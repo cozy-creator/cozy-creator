@@ -399,7 +399,8 @@ pub struct StrassenAttnDesc {
     pub seq_q: i32,
     pub seq_k: i32,
     pub head_dim: i32,
-    /// `0 = STRASSEN_ATTN_INT8_DENSE`, `1 = STRASSEN_ATTN_SOL_INT8`.
+    /// `0 = INT8_DENSE`, `1 = SOL_INT8`, `2 = SAGE2_FP8`, `3 = SOL_WGMMA`,
+    /// `4 = FP8_DENSE`, `5 = SOL_FP8`.
     pub mode: i32,
     pub q_start_row: i32,
     pub sink_q_tokens: i32,
@@ -415,6 +416,10 @@ pub struct StrassenAttnDesc {
 impl StrassenAttnDesc {
     pub const MODE_INT8_DENSE: i32 = 0;
     pub const MODE_SOL_INT8: i32 = 1;
+    pub const MODE_SAGE2_FP8: i32 = 2;
+    pub const MODE_SOL_WGMMA: i32 = 3;
+    pub const MODE_FP8_DENSE: i32 = 4;
+    pub const MODE_SOL_FP8: i32 = 5;
 }
 
 /// Unified deterministic workspace byte sizing (`crates/strassen/csrc/attn/attn_int8_sm80.cu`).
@@ -2318,6 +2323,8 @@ pub(crate) struct StrassenQuantOpsBundle {
 /// continue loading cleanly.
 #[cfg(feature = "cuda")]
 pub(crate) struct StrassenAttnSolBundle {
+    pub(crate) attn_workspace_bytes: Option<FnStrassenAttnWorkspaceBytes>,
+    pub(crate) attn_fwd: Option<FnStrassenAttnFwd>,
     pub(crate) workspace_bytes: Option<FnStrassenAttnSolWorkspaceBytes>,
     pub(crate) int8_dense_bf16: Option<FnStrassenAttnInt8DenseBf16>,
     pub(crate) sol_bf16: Option<FnStrassenAttnSolBf16>,
@@ -2329,9 +2336,17 @@ pub(crate) struct StrassenAttnSolBundle {
 #[cfg(feature = "cuda")]
 impl StrassenAttnSolBundle {
     fn from_library(lib: &Library) -> Self {
-        // SAFETY: All optional symbols match exact `extern "C"` signatures in `strassen_attn_sol.cu`.
+        // SAFETY: All optional symbols match exact `extern "C"` signatures in `crates/strassen/csrc/attn/strassen_attn.h`.
         unsafe {
             Self {
+                attn_workspace_bytes: lib
+                    .get::<FnStrassenAttnWorkspaceBytes>(b"strassen_attn_workspace_bytes\0")
+                    .ok()
+                    .map(|s| *s),
+                attn_fwd: lib
+                    .get::<FnStrassenAttnFwd>(b"strassen_attn_fwd\0")
+                    .ok()
+                    .map(|s| *s),
                 workspace_bytes: lib
                     .get::<FnStrassenAttnSolWorkspaceBytes>(b"strassen_attn_sol_workspace_bytes\0")
                     .ok()
@@ -3002,16 +3017,25 @@ impl KernelSidecarBundle {
             .is_some_and(|e| e.gather_rows_bf16.is_some() && e.moe_combine_bf16.is_some())
     }
 
-    /// Whether the loaded sidecar exports Category B Sol block-sparse attention (`strassen_attn_sol.cu`).
+    /// Whether the loaded sidecar exports unified `strassen_attn_{workspace_bytes,fwd}`
+    /// (`crates/strassen/csrc/attn/`).
     #[inline]
-    pub fn has_sol_attn(&self) -> bool {
-        self.attn_sol.workspace_bytes.is_some() && self.attn_sol.sol_bf16.is_some()
+    pub fn has_attn_fwd(&self) -> bool {
+        self.attn_sol.attn_workspace_bytes.is_some() && self.attn_sol.attn_fwd.is_some()
     }
 
-    /// Whether the loaded sidecar exports Category B dense INT8 attention (`strassen_attn_sol.cu`).
+    /// Whether the loaded sidecar exports Category B Sol block-sparse attention (`crates/strassen/csrc/attn/`).
+    #[inline]
+    pub fn has_sol_attn(&self) -> bool {
+        self.has_attn_fwd()
+            || (self.attn_sol.workspace_bytes.is_some() && self.attn_sol.sol_bf16.is_some())
+    }
+
+    /// Whether the loaded sidecar exports Category B dense INT8 attention (`crates/strassen/csrc/attn/`).
     #[inline]
     pub fn has_int8_attn(&self) -> bool {
-        self.attn_sol.workspace_bytes.is_some() && self.attn_sol.int8_dense_bf16.is_some()
+        self.has_attn_fwd()
+            || (self.attn_sol.workspace_bytes.is_some() && self.attn_sol.int8_dense_bf16.is_some())
     }
 
     /// Whether the loaded sidecar exports Category B FP8 Hadamard-128 quantizer (`strassen_attn_fp8_hadamard_quant_bf16`).
@@ -3362,7 +3386,10 @@ mod tests {
         let attn_common = include_str!("../../csrc/attn/common.cuh");
         let attn_quant = include_str!("../../csrc/attn/quant_prep.cu");
         let attn_route = include_str!("../../csrc/attn/sol_route.cu");
+        let attn_merge_tc = include_str!("../../csrc/attn/sol_approx_merge_tc.cu");
         let attn_sm80 = include_str!("../../csrc/attn/attn_int8_sm80.cu");
+        let attn_sm90 = include_str!("../../csrc/attn/attn_wgmma_sm90.cu");
+        let attn_sm100 = include_str!("../../csrc/attn/attn_tcgen05_sm100.cu");
         for sym in [
             "STRASSEN_EXPORT int strassen_attn_workspace_bytes(",
             "STRASSEN_EXPORT int strassen_attn_fwd(",
@@ -3382,6 +3409,17 @@ mod tests {
                 "attn/strassen_attn.h is missing expected C-ABI declaration `{sym}`"
             );
         }
+        for mode_tok in [
+            "STRASSEN_ATTN_SAGE2_FP8 = 2",
+            "STRASSEN_ATTN_SOL_WGMMA = 3",
+            "STRASSEN_ATTN_FP8_DENSE = 4",
+            "STRASSEN_ATTN_SOL_FP8 = 5",
+        ] {
+            assert!(
+                attn_hdr.contains(mode_tok),
+                "attn/strassen_attn.h missing mode enum `{mode_tok}`"
+            );
+        }
         assert!(
             attn_common.contains("__CUDA_ARCH__ != 1030")
                 && attn_sm80.contains("__CUDA_ARCH__ != 1030"),
@@ -3389,12 +3427,43 @@ mod tests {
         );
         assert!(
             attn_quant.contains("attn_quant_v_pass1_amax_kernel")
-                && attn_quant.contains("attn_quant_v_pass2_transpose_kernel"),
-            "attn/quant_prep.cu must implement 2-pass pre-transposed V-quantizer"
+                && attn_quant.contains("attn_quant_v_pass2_transpose_kernel")
+                && attn_quant.contains("attn_quant_v_fp8_pass2_transpose_kernel"),
+            "attn/quant_prep.cu must implement 2-pass pre-transposed INT8 & FP8 V-quantizers"
         );
         assert!(
-            attn_route.contains("sol_route_128_kernel") && !attn_route.contains("if (warp == 0)"),
-            "attn/sol_route.cu must be warp-cooperative without warp-0 serialization"
+            attn_route.contains("sol_route_128_kernel")
+                && attn_route.contains("sol_pool_4x2_kernel")
+                && !attn_route.contains("if (warp == 0)"),
+            "attn/sol_route.cu must be warp-cooperative without warp-0 serialization and include 4x2 pooling"
+        );
+        assert!(
+            attn_merge_tc.contains("sol_approx_merge_bitmask_tc_kernel")
+                && attn_merge_tc.contains("sol_approx_merge_pooled_tc_kernel")
+                && attn_merge_tc.contains("sol_merge_prefix_keys_tc_kernel")
+                && !attn_merge_tc.contains("mma.sync.aligned.m16n8k32"),
+            "attn/sol_approx_merge_tc.cu must implement BF16 Tensor-Core LSE merges with zero INT8 MMA"
+        );
+        assert!(
+            attn_sm90.contains("__CUDA_ARCH__ == 900")
+                && attn_sm90.contains("wgmma.mma_async.sync.aligned.m64n64k32.s32.s8.s8")
+                && attn_sm90.contains("wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3")
+                && attn_sm90.contains("fence.proxy.async.shared::cta;")
+                && attn_sm90.contains("__align__(1024)")
+                && attn_sm90.contains("base_offset << 49"),
+            "attn/attn_wgmma_sm90.cu must implement guarded Hopper sm_90a WGMMA kernels with proxy fence and 1024B-aligned base_offset descriptors"
+        );
+        assert!(
+            attn_sm100.contains("__CUDA_ARCH__ == 1000")
+                && attn_sm100.contains("__CUDA_ARCH__ == 1030")
+                && attn_sm100.contains("tcgen05.mma.cta_group::1.kind::f8f6f4")
+                && attn_sm100.contains("fence.proxy.async.shared::cta;")
+                && attn_sm100.contains("fence.mbarrier_init.release.cluster;")
+                && attn_sm100.contains("__align__(1024)")
+                && attn_sm100.contains("base_offset << 49")
+                && !attn_sm100.contains("s32.s8.s8")
+                && !attn_sm100.contains("s32.u8.s8"),
+            "attn/attn_tcgen05_sm100.cu must implement guarded Blackwell tcgen05 FP8 kernels with fences, 1024B-aligned base_offset descriptors, and zero INT8 MMA"
         );
 
         let build_sh = include_str!("../../scripts/build_sidecar.sh");
@@ -3403,7 +3472,10 @@ mod tests {
             "strassen_audio_f32.cu",
             "quant_prep",
             "sol_route",
+            "sol_approx_merge_tc",
             "attn_int8_sm80",
+            "attn_wgmma_sm90.cu",
+            "attn_tcgen05_sm100.cu",
             "gemm_fp8.cu",
             "gemm_tma.cu",
             "svdq.cu",
@@ -3431,7 +3503,10 @@ mod tests {
             "strassen_audio_f32.cu",
             "quant_prep",
             "sol_route",
+            "sol_approx_merge_tc",
             "attn_int8_sm80",
+            "attn_wgmma_sm90.cu",
+            "attn_tcgen05_sm100.cu",
             "svdq.cu",
             "w4a8.cu",
             "conv8.cu",
@@ -3581,6 +3656,8 @@ mod tests {
             assert!(StrassenAudioF32Bundle::try_from_library(&this_lib).is_none());
 
             let attn_sol = StrassenAttnSolBundle::from_library(&this_lib);
+            assert!(attn_sol.attn_workspace_bytes.is_none());
+            assert!(attn_sol.attn_fwd.is_none());
             assert!(attn_sol.workspace_bytes.is_none());
             assert!(attn_sol.int8_dense_bf16.is_none());
             assert!(attn_sol.sol_bf16.is_none());
@@ -3619,6 +3696,7 @@ mod tests {
                 attn_sol,
                 quant,
             };
+            assert!(!bundle.has_attn_fwd());
             assert!(!bundle.has_sol_attn());
             assert!(!bundle.has_int8_attn());
             assert!(!bundle.has_fp8_attn_hadamard());

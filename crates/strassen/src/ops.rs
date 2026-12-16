@@ -4794,7 +4794,7 @@ mod tests {
     #[test]
     fn exhaustive_op_x_sm_dispatch_matrix() {
         use crate::kernels::KernelRegistry;
-        use crate::v1::adapter::{AttentionPolicy, InferenceProfile, QuantPolicy};
+        use crate::v1::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload, QuantPolicy};
 
         let reg = KernelRegistry::native_inventory();
         let all_caps = QuantKernelCapabilities {
@@ -4978,21 +4978,24 @@ mod tests {
                 }
             }
 
-            // 7. AttentionPolicy constructors validate cleanly across every InferenceProfile x SM.
+            // 7. AttentionPolicy table resolves and validates cleanly across every Workload x Profile x SM,
+            //    with strictly zero 4-bit automatic defaults.
             for profile in all_profiles {
-                for pol in [
-                    AttentionPolicy::for_h3_turbo(profile, arch),
-                    AttentionPolicy::for_h3_regular(profile, arch),
-                    AttentionPolicy::for_h3_regenerate(profile, arch),
-                    AttentionPolicy::for_image_model(profile, arch),
-                ] {
+                for &workload in ModelWorkload::ALL {
+                    let pol = AttentionPolicy::from_table(workload, profile, arch);
                     let eff = pol
                         .effective_backend(arch, 5, 6, 8, 16_384, 512, false)
                         .unwrap_or_else(|e| {
-                            panic!("effective_backend failed for ({arch:?}, {profile:?}): {e}")
+                            panic!(
+                                "effective_backend failed for ({workload:?}, {arch:?}, {profile:?}): {e}"
+                            )
                         });
+                    assert!(
+                        !eff.is_4bit(),
+                        "automatic AttentionTable entry ({workload:?}, {profile:?}, {arch:?}) must never select 4-bit {eff:?}"
+                    );
                     eff.validate_for_arch(arch).unwrap_or_else(|e| {
-                        panic!("validate_for_arch failed for ({arch:?}, {profile:?}, {eff:?}): {e}")
+                        panic!("validate_for_arch failed for ({workload:?}, {arch:?}, {profile:?}, {eff:?}): {e}")
                     });
                 }
             }
@@ -5002,7 +5005,9 @@ mod tests {
     #[test]
     fn test_op_arch_matrix_invariants() {
         use crate::kernels::catalog::ARCH_SPECS;
-        use crate::v1::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile};
+        use crate::v1::adapter::{
+            AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload,
+        };
 
         #[derive(Debug, Clone, Copy)]
         enum OpKind {
@@ -5027,9 +5032,11 @@ mod tests {
             OpKind::Sdpa(AttentionBackend::Cudnn9),
             OpKind::Sdpa(AttentionBackend::Fa2),
             OpKind::Sdpa(AttentionBackend::Int8Dense),
+            OpKind::Sdpa(AttentionBackend::Sage2Fp8),
             OpKind::Sdpa(AttentionBackend::Fp8Dense),
             OpKind::Sdpa(AttentionBackend::Sol),
             OpKind::Sdpa(AttentionBackend::SolInt8),
+            OpKind::Sdpa(AttentionBackend::SolWgmma),
             OpKind::Sdpa(AttentionBackend::SolFp8),
             OpKind::Sdpa(AttentionBackend::Attn4),
             OpKind::Sdpa(AttentionBackend::Sage3),
@@ -5086,26 +5093,34 @@ mod tests {
                     }
                     OpKind::Sdpa(backend) => {
                         let res = backend.validate_for_arch(arch);
-                        if !spec.has_int8_tc
-                            && matches!(
-                                backend,
-                                AttentionBackend::Int8Dense | AttentionBackend::SolInt8
-                            )
-                        {
-                            assert!(
-                                res.is_err(),
-                                "{arch:?} lacks INT8 TC and must refuse {backend:?}"
+                        if matches!(
+                            backend,
+                            AttentionBackend::Int8Dense | AttentionBackend::SolInt8
+                        ) {
+                            assert_eq!(
+                                res.is_ok(),
+                                spec.has_int8_tc,
+                                "{arch:?} INT8 TC validation mismatch for {backend:?}"
                             );
                         }
-                        if !spec.has_fp8_tc
-                            && matches!(
-                                backend,
-                                AttentionBackend::Fp8Dense | AttentionBackend::SolFp8
-                            )
-                        {
-                            assert!(
-                                res.is_err(),
-                                "{arch:?} lacks FP8 TC and must refuse {backend:?}"
+                        if matches!(
+                            backend,
+                            AttentionBackend::Sage2Fp8 | AttentionBackend::SolWgmma
+                        ) {
+                            assert_eq!(
+                                res.is_ok(),
+                                spec.has_wgmma,
+                                "{arch:?} Hopper WGMMA validation mismatch for {backend:?}"
+                            );
+                        }
+                        if matches!(
+                            backend,
+                            AttentionBackend::Fp8Dense | AttentionBackend::SolFp8
+                        ) {
+                            assert_eq!(
+                                res.is_ok(),
+                                spec.has_tcgen05,
+                                "{arch:?} Blackwell tcgen05 validation mismatch for {backend:?}"
                             );
                         }
                         if matches!(backend, AttentionBackend::Attn4) {
@@ -5138,19 +5153,20 @@ mod tests {
                 }
             }
 
-            // Datacenter Hopper/Blackwell H3 automatic Sol guard invariant:
-            // Sm90 / Sm100 / Sm103 stay on dense native WGMMA FA3 / tcgen05 UMMA SDPA under
-            // automatic Fast/Aggressive profiles (never routing to slow SM80 mma.sync Sol).
+            // H3 automatic Sol coverage invariant across all 8 SMs:
+            // Sm80/86/89/120/121 -> SolInt8, Sm90 -> native Hopper SolWgmma, Sm100/103 -> native
+            // Blackwell tcgen05 SolFp8 (all engage at seq_len = 32_768 >= 16_384).
             for profile in [InferenceProfile::Fast, InferenceProfile::Aggressive] {
-                for pol in [
-                    AttentionPolicy::for_h3_turbo(profile, arch),
-                    AttentionPolicy::for_h3_regular(profile, arch),
-                    AttentionPolicy::for_h3_regenerate(profile, arch),
+                for workload in [
+                    ModelWorkload::H3Turbo,
+                    ModelWorkload::H3Regular,
+                    ModelWorkload::H3Regenerate,
                 ] {
+                    let pol = AttentionPolicy::from_table(workload, profile, arch);
                     let sparse = pol.is_sparse_call(5, 10, 30, 32_768, 512, false);
                     assert_eq!(
                         sparse, spec.allows_auto_h3_sol,
-                        "H3 auto Sol mismatch for ({arch:?}, {profile:?})"
+                        "H3 auto Sol mismatch for ({workload:?}, {arch:?}, {profile:?})"
                     );
                 }
             }

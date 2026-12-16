@@ -20,8 +20,12 @@ extern "C" {
 
 // Kernel execution mode for `StrassenAttnDesc::mode`.
 typedef enum StrassenAttnMode {
-    STRASSEN_ATTN_INT8_DENSE = 0,
-    STRASSEN_ATTN_SOL_INT8 = 1,
+    STRASSEN_ATTN_INT8_DENSE = 0,  // Class A (sm_80/86/89/120/121): INT8 QK + INT8 PV dense
+    STRASSEN_ATTN_SOL_INT8 = 1,    // Class A (sm_80/86/89/120/121): INT8 QK + INT8 PV Sol sparse
+    STRASSEN_ATTN_SAGE2_FP8 = 2,   // Class B (sm_90a WGMMA): INT8 QK + FP8 E4M3 PV dense
+    STRASSEN_ATTN_SOL_WGMMA = 3,   // Class B (sm_90a WGMMA): WGMMA Sol sparse + TC approx merge
+    STRASSEN_ATTN_FP8_DENSE = 4,   // Class C (sm_100a/103a tcgen05): Hadamard-128 FP8 E4M3 dense
+    STRASSEN_ATTN_SOL_FP8 = 5,     // Class C (sm_100a/103a tcgen05): 256x128 super-tile Sol FP8
 } StrassenAttnMode;
 
 // Unified C-ABI descriptor for Strassen quantized dense & Sol block-sparse attention.

@@ -1037,9 +1037,51 @@ impl Attention {
 
                 let mut dispatched_cat_b = false;
                 if d == 128 && b > 0 && s_q > 0 && s_k > 0 {
+                    use crate::kernels::abi::StrassenAttnDesc;
+                    let arch = ctx.engine().arch();
                     match resolved_backend {
                         AttentionBackend::Int8Dense => {
-                            if cuda.ops().has_int8_attn() {
+                            if cuda.ops().has_attn_fwd() {
+                                let ws_bytes = cuda.ops().attn_workspace_bytes(
+                                    b as i32,
+                                    h_q as i32,
+                                    s_q as i32,
+                                    s_k as i32,
+                                    d as i32,
+                                    StrassenAttnDesc::MODE_INT8_DENSE,
+                                )?;
+                                ctx.scope(|ws_ctx| {
+                                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                                    cuda.ops().attn_fwd(
+                                        cuda.resolve_va(q)?,
+                                        cuda.resolve_va(&k_mha)?,
+                                        cuda.resolve_va(&v_mha)?,
+                                        cuda.resolve_va(&out_target)?,
+                                        None,
+                                        None,
+                                        None,
+                                        cuda.resolve_va(&ws)?,
+                                        ws_bytes,
+                                        b as i32,
+                                        h_q as i32,
+                                        s_q as i32,
+                                        s_k as i32,
+                                        d as i32,
+                                        StrassenAttnDesc::MODE_INT8_DENSE,
+                                        0,
+                                        0,
+                                        0,
+                                        q_stride,
+                                        k_stride,
+                                        v_stride,
+                                        o_stride,
+                                        scale,
+                                        0.0,
+                                        cuda.compute_stream(),
+                                    )
+                                })?;
+                                dispatched_cat_b = true;
+                            } else if cuda.ops().has_int8_attn() {
                                 let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
                                     b as i32,
                                     h_q as i32,
@@ -1047,7 +1089,7 @@ impl Attention {
                                     s_k as i32,
                                     d as i32,
                                     false,
-                                    policy.int8_pv,
+                                    true,
                                     false,
                                 )?;
                                 ctx.scope(|ws_ctx| {
@@ -1070,7 +1112,7 @@ impl Attention {
                                         v_stride,
                                         o_stride,
                                         scale,
-                                        policy.int8_pv,
+                                        true,
                                         None,
                                         None,
                                         cuda.compute_stream(),
@@ -1081,25 +1123,247 @@ impl Attention {
                                 static WARN_MISSING_INT8_ATTN: Once = Once::new();
                                 handle_missing_attn_sidecar_symbol(
                                     resolved_backend,
-                                    "strassen_attn_int8_dense_bf16",
-                                    ctx.engine().arch(),
+                                    "strassen_attn_fwd",
+                                    arch,
                                     policy.explicit_backend,
                                     &WARN_MISSING_INT8_ATTN,
                                 )?;
                             }
                         }
-                        AttentionBackend::Sol | AttentionBackend::SolInt8 => {
-                            if ctx.engine().arch() == crate::kernels::SmArch::Sm103 {
-                                static WARN_SOL_SM103: Once = Once::new();
+                        AttentionBackend::Sage2Fp8 => {
+                            if !arch.spec().has_wgmma {
+                                static WARN_SAGE2_NON_SM90: Once = Once::new();
                                 handle_unimplemented_attn_backend(
                                     resolved_backend,
-                                    "Sol INT8 MMA attention is unsupported on sm_103 (no hardware INT8 Tensor Cores)",
-                                    ctx.engine().arch(),
+                                    "Sage2Fp8 WGMMA attention requires Hopper sm_90a",
+                                    arch,
                                     policy.explicit_backend,
-                                    &WARN_SOL_SM103,
+                                    &WARN_SAGE2_NON_SM90,
                                 )?;
-                            } else if b == 1 && s_q == s_k {
-                                if cuda.ops().has_sol_attn() {
+                            } else if cuda.ops().has_attn_fwd() {
+                                let ws_bytes = cuda.ops().attn_workspace_bytes(
+                                    b as i32,
+                                    h_q as i32,
+                                    s_q as i32,
+                                    s_k as i32,
+                                    d as i32,
+                                    StrassenAttnDesc::MODE_SAGE2_FP8,
+                                )?;
+                                ctx.scope(|ws_ctx| {
+                                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                                    cuda.ops().attn_fwd(
+                                        cuda.resolve_va(q)?,
+                                        cuda.resolve_va(&k_mha)?,
+                                        cuda.resolve_va(&v_mha)?,
+                                        cuda.resolve_va(&out_target)?,
+                                        None,
+                                        None,
+                                        None,
+                                        cuda.resolve_va(&ws)?,
+                                        ws_bytes,
+                                        b as i32,
+                                        h_q as i32,
+                                        s_q as i32,
+                                        s_k as i32,
+                                        d as i32,
+                                        StrassenAttnDesc::MODE_SAGE2_FP8,
+                                        0,
+                                        0,
+                                        0,
+                                        q_stride,
+                                        k_stride,
+                                        v_stride,
+                                        o_stride,
+                                        scale,
+                                        0.0,
+                                        cuda.compute_stream(),
+                                    )
+                                })?;
+                                dispatched_cat_b = true;
+                            } else {
+                                static WARN_MISSING_SAGE2_FP8: Once = Once::new();
+                                handle_missing_attn_sidecar_symbol(
+                                    resolved_backend,
+                                    "strassen_attn_fwd",
+                                    arch,
+                                    policy.explicit_backend,
+                                    &WARN_MISSING_SAGE2_FP8,
+                                )?;
+                            }
+                        }
+                        AttentionBackend::Fp8Dense => {
+                            if !arch.spec().has_tcgen05 {
+                                static WARN_FP8_DENSE_NON_TCGEN05: Once = Once::new();
+                                handle_unimplemented_attn_backend(
+                                    resolved_backend,
+                                    "Fp8Dense tcgen05 attention requires Blackwell sm_100a/sm_103a",
+                                    arch,
+                                    policy.explicit_backend,
+                                    &WARN_FP8_DENSE_NON_TCGEN05,
+                                )?;
+                            } else if cuda.ops().has_attn_fwd() {
+                                let ws_bytes = cuda.ops().attn_workspace_bytes(
+                                    b as i32,
+                                    h_q as i32,
+                                    s_q as i32,
+                                    s_k as i32,
+                                    d as i32,
+                                    StrassenAttnDesc::MODE_FP8_DENSE,
+                                )?;
+                                ctx.scope(|ws_ctx| {
+                                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                                    cuda.ops().attn_fwd(
+                                        cuda.resolve_va(q)?,
+                                        cuda.resolve_va(&k_mha)?,
+                                        cuda.resolve_va(&v_mha)?,
+                                        cuda.resolve_va(&out_target)?,
+                                        None,
+                                        None,
+                                        None,
+                                        cuda.resolve_va(&ws)?,
+                                        ws_bytes,
+                                        b as i32,
+                                        h_q as i32,
+                                        s_q as i32,
+                                        s_k as i32,
+                                        d as i32,
+                                        StrassenAttnDesc::MODE_FP8_DENSE,
+                                        0,
+                                        0,
+                                        0,
+                                        q_stride,
+                                        k_stride,
+                                        v_stride,
+                                        o_stride,
+                                        scale,
+                                        0.0,
+                                        cuda.compute_stream(),
+                                    )
+                                })?;
+                                dispatched_cat_b = true;
+                            } else {
+                                static WARN_MISSING_FP8_DENSE: Once = Once::new();
+                                handle_missing_attn_sidecar_symbol(
+                                    resolved_backend,
+                                    "strassen_attn_fwd",
+                                    arch,
+                                    policy.explicit_backend,
+                                    &WARN_MISSING_FP8_DENSE,
+                                )?;
+                            }
+                        }
+                        AttentionBackend::Sol
+                        | AttentionBackend::SolInt8
+                        | AttentionBackend::SolWgmma
+                        | AttentionBackend::SolFp8 => {
+                            // Resolve the arch-adaptive `Sol` alias to the native hardware class
+                            // Sol kernel (`SolInt8` on MmaSync, `SolWgmma` on Hopper, `SolFp8` on
+                            // Blackwell `tcgen05` — strictly zero INT8 MMA on `sm_103`).
+                            let concrete_sol = if resolved_backend == AttentionBackend::Sol {
+                                crate::v1::adapter::ArchClass::from_sm_arch(arch)
+                                    .sol_sparse_backend()
+                            } else {
+                                resolved_backend
+                            };
+                            let sol_mode = match concrete_sol {
+                                AttentionBackend::SolInt8 => {
+                                    if !arch.spec().has_int8_tc {
+                                        static WARN_SOL_SM103: Once = Once::new();
+                                        handle_unimplemented_attn_backend(
+                                            concrete_sol,
+                                            "Sol INT8 MMA attention is unsupported on sm_103 (no hardware INT8 Tensor Cores)",
+                                            arch,
+                                            policy.explicit_backend,
+                                            &WARN_SOL_SM103,
+                                        )?;
+                                        None
+                                    } else {
+                                        Some(StrassenAttnDesc::MODE_SOL_INT8)
+                                    }
+                                }
+                                AttentionBackend::SolWgmma => {
+                                    if !arch.spec().has_wgmma {
+                                        static WARN_SOL_WGMMA_NON_SM90: Once = Once::new();
+                                        handle_unimplemented_attn_backend(
+                                            concrete_sol,
+                                            "SolWgmma attention requires Hopper sm_90a",
+                                            arch,
+                                            policy.explicit_backend,
+                                            &WARN_SOL_WGMMA_NON_SM90,
+                                        )?;
+                                        None
+                                    } else {
+                                        Some(StrassenAttnDesc::MODE_SOL_WGMMA)
+                                    }
+                                }
+                                AttentionBackend::SolFp8 => {
+                                    if !arch.spec().has_tcgen05 {
+                                        static WARN_SOL_FP8_NON_TCGEN05: Once = Once::new();
+                                        handle_unimplemented_attn_backend(
+                                            concrete_sol,
+                                            "SolFp8 tcgen05 attention requires Blackwell sm_100a/sm_103a",
+                                            arch,
+                                            policy.explicit_backend,
+                                            &WARN_SOL_FP8_NON_TCGEN05,
+                                        )?;
+                                        None
+                                    } else {
+                                        Some(StrassenAttnDesc::MODE_SOL_FP8)
+                                    }
+                                }
+                                _ => None,
+                            };
+
+                            if let Some(mode) = sol_mode
+                                && b == 1
+                                && s_q == s_k
+                            {
+                                let prefix_clamped = eff_prefix.min(s_q);
+                                let mut launched_sol = false;
+                                if cuda.ops().has_attn_fwd() {
+                                    let ws_bytes = cuda.ops().attn_workspace_bytes(
+                                        b as i32,
+                                        h_q as i32,
+                                        s_q as i32,
+                                        s_k as i32,
+                                        d as i32,
+                                        mode,
+                                    )?;
+                                    ctx.scope(|ws_ctx| {
+                                        let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
+                                        cuda.ops().attn_fwd(
+                                            cuda.resolve_va(q)?,
+                                            cuda.resolve_va(&k_mha)?,
+                                            cuda.resolve_va(&v_mha)?,
+                                            cuda.resolve_va(&out_target)?,
+                                            None,
+                                            None,
+                                            None,
+                                            cuda.resolve_va(&ws)?,
+                                            ws_bytes,
+                                            b as i32,
+                                            h_q as i32,
+                                            s_q as i32,
+                                            s_k as i32,
+                                            d as i32,
+                                            mode,
+                                            prefix_clamped as i32,
+                                            0,
+                                            prefix_clamped as i32,
+                                            q_stride,
+                                            k_stride,
+                                            v_stride,
+                                            o_stride,
+                                            scale,
+                                            policy.tau,
+                                            cuda.compute_stream(),
+                                        )
+                                    })?;
+                                    launched_sol = true;
+                                } else if mode == StrassenAttnDesc::MODE_SOL_INT8
+                                    && cuda.ops().has_sol_attn()
+                                {
+                                    // Clean fallback for older sidecars exporting only `strassen_attn_sol_bf16`.
                                     let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
                                         b as i32,
                                         h_q as i32,
@@ -1107,10 +1371,9 @@ impl Attention {
                                         s_k as i32,
                                         d as i32,
                                         true,
-                                        policy.int8_pv,
+                                        true,
                                         false,
                                     )?;
-                                    let prefix_clamped = eff_prefix.min(s_q);
                                     ctx.scope(|ws_ctx| {
                                         let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
                                         cuda.ops().attn_sol_bf16(
@@ -1134,20 +1397,34 @@ impl Attention {
                                             policy.tau,
                                             0,
                                             prefix_clamped as i32,
-                                            policy.int8_pv,
+                                            true,
                                             None,
                                             None,
                                             cuda.compute_stream(),
                                         )
                                     })?;
-                                    // Recompute protected prefix query rows with exact lossless dense attention!
+                                    launched_sol = true;
+                                } else {
+                                    static WARN_MISSING_SOL_ATTN: Once = Once::new();
+                                    handle_missing_attn_sidecar_symbol(
+                                        resolved_backend,
+                                        "strassen_attn_fwd",
+                                        arch,
+                                        policy.explicit_backend,
+                                        &WARN_MISSING_SOL_ATTN,
+                                    )?;
+                                }
+
+                                if launched_sol {
+                                    // Compute protected prefix query rows [0..prefix_clamped) ONCE
+                                    // with exact 16-bit lossless dense attention.
                                     if prefix_clamped > 0 {
                                         let use_cudnn_pref = match policy.exact_backend {
                                             AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
                                             AttentionBackend::Fa2 => false,
                                             _ => {
                                                 select_sdpa_backend(
-                                                    ctx.engine().arch(),
+                                                    arch,
                                                     d,
                                                     cuda.ops().cudnn_sdpa_available(),
                                                 ) == SdpaBackend::Cudnn9Flash
@@ -1196,27 +1473,8 @@ impl Attention {
                                         }
                                     }
                                     dispatched_cat_b = true;
-                                } else {
-                                    static WARN_MISSING_SOL_ATTN: Once = Once::new();
-                                    handle_missing_attn_sidecar_symbol(
-                                        resolved_backend,
-                                        "strassen_attn_sol_bf16",
-                                        ctx.engine().arch(),
-                                        policy.explicit_backend,
-                                        &WARN_MISSING_SOL_ATTN,
-                                    )?;
                                 }
                             }
-                        }
-                        AttentionBackend::SolFp8 => {
-                            static WARN_UNAVAILABLE_SOL_FP8: Once = Once::new();
-                            handle_unimplemented_attn_backend(
-                                resolved_backend,
-                                "FP8 block-sparse Sol attention kernel is not yet exported by the CUDA sidecar",
-                                ctx.engine().arch(),
-                                policy.explicit_backend,
-                                &WARN_UNAVAILABLE_SOL_FP8,
-                            )?;
                         }
                         AttentionBackend::Attn4 => {
                             if cuda.ops().has_attn4() {
@@ -1270,122 +1528,20 @@ impl Attention {
                                 handle_missing_attn_sidecar_symbol(
                                     resolved_backend,
                                     "strassen_attn4_fwd",
-                                    ctx.engine().arch(),
+                                    arch,
                                     policy.explicit_backend,
                                     &WARN_MISSING_ATTN4,
                                 )?;
-                                if cuda.ops().has_int8_attn() {
-                                    let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
-                                        b as i32,
-                                        h_q as i32,
-                                        s_q as i32,
-                                        s_k as i32,
-                                        d as i32,
-                                        false,
-                                        policy.int8_pv,
-                                        false,
-                                    )?;
-                                    ctx.scope(|ws_ctx| {
-                                        let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
-                                        cuda.ops().attn_int8_dense_bf16(
-                                            cuda.resolve_va(q)?,
-                                            cuda.resolve_va(&k_mha)?,
-                                            cuda.resolve_va(&v_mha)?,
-                                            cuda.resolve_va(&out_target)?,
-                                            None,
-                                            cuda.resolve_va(&ws)?,
-                                            ws_bytes,
-                                            b as i32,
-                                            h_q as i32,
-                                            s_q as i32,
-                                            s_k as i32,
-                                            d as i32,
-                                            q_stride,
-                                            k_stride,
-                                            v_stride,
-                                            o_stride,
-                                            scale,
-                                            policy.int8_pv,
-                                            None,
-                                            None,
-                                            cuda.compute_stream(),
-                                        )
-                                    })?;
-                                    dispatched_cat_b = true;
-                                }
                             }
                         }
                         AttentionBackend::Sage3 => {
-                            // Sage3 per_block_mean=false was already validated by `effective_backend`.
-                            // Refuse explicit pins loudly (whether sidecar lacks sage3 or the launch
-                            // path is unwired), and warn once on profile-auto fallback to INT8/dense.
-                            if !cuda.ops().has_sage3() {
-                                static WARN_MISSING_SAGE3: Once = Once::new();
-                                handle_missing_attn_sidecar_symbol(
-                                    resolved_backend,
-                                    "strassen_sage3_fwd",
-                                    ctx.engine().arch(),
-                                    policy.explicit_backend,
-                                    &WARN_MISSING_SAGE3,
-                                )?;
-                            } else {
-                                static WARN_UNWIRED_SAGE3: Once = Once::new();
-                                handle_unimplemented_attn_backend(
-                                    resolved_backend,
-                                    "Sage3 FP4 attention launch path is not yet wired",
-                                    ctx.engine().arch(),
-                                    policy.explicit_backend,
-                                    &WARN_UNWIRED_SAGE3,
-                                )?;
-                            }
-                            if cuda.ops().has_int8_attn() {
-                                let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
-                                    b as i32,
-                                    h_q as i32,
-                                    s_q as i32,
-                                    s_k as i32,
-                                    d as i32,
-                                    false,
-                                    policy.int8_pv,
-                                    false,
-                                )?;
-                                ctx.scope(|ws_ctx| {
-                                    let ws = ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?;
-                                    cuda.ops().attn_int8_dense_bf16(
-                                        cuda.resolve_va(q)?,
-                                        cuda.resolve_va(&k_mha)?,
-                                        cuda.resolve_va(&v_mha)?,
-                                        cuda.resolve_va(&out_target)?,
-                                        None,
-                                        cuda.resolve_va(&ws)?,
-                                        ws_bytes,
-                                        b as i32,
-                                        h_q as i32,
-                                        s_q as i32,
-                                        s_k as i32,
-                                        d as i32,
-                                        q_stride,
-                                        k_stride,
-                                        v_stride,
-                                        o_stride,
-                                        scale,
-                                        policy.int8_pv,
-                                        None,
-                                        None,
-                                        cuda.compute_stream(),
-                                    )
-                                })?;
-                                dispatched_cat_b = true;
-                            }
-                        }
-                        AttentionBackend::Fp8Dense => {
-                            static WARN_UNAVAILABLE_FP8_DENSE: Once = Once::new();
+                            static WARN_UNSUPPORTED_SAGE3: Once = Once::new();
                             handle_unimplemented_attn_backend(
                                 resolved_backend,
-                                "dense FP8 attention kernel is not yet exported by the CUDA sidecar",
-                                ctx.engine().arch(),
+                                "Sage3 4-bit FP4 attention is not wired and is never auto-selected",
+                                arch,
                                 policy.explicit_backend,
-                                &WARN_UNAVAILABLE_FP8_DENSE,
+                                &WARN_UNSUPPORTED_SAGE3,
                             )?;
                         }
                         AttentionBackend::Auto
@@ -2113,15 +2269,16 @@ mod gqa_tests {
     #[test]
     fn missing_attn_sidecar_symbol_warns_on_auto_and_errors_on_explicit_pin() {
         use crate::kernels::SmArch;
-        use crate::v1::adapter::{AttentionPolicy, InferenceProfile};
+        use crate::v1::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
 
         static TEST_ONCE: Once = Once::new();
-        let auto_policy = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm89);
+        let auto_policy =
+            AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm89);
         assert!(!auto_policy.explicit_backend);
         assert!(
             handle_missing_attn_sidecar_symbol(
                 AttentionBackend::SolInt8,
-                "strassen_attn_sol_bf16",
+                "strassen_attn_fwd",
                 SmArch::Sm89,
                 auto_policy.explicit_backend,
                 &TEST_ONCE,
@@ -2136,7 +2293,7 @@ mod gqa_tests {
         assert!(pinned_policy.explicit_backend);
         let err = handle_missing_attn_sidecar_symbol(
             AttentionBackend::SolInt8,
-            "strassen_attn_sol_bf16",
+            "strassen_attn_fwd",
             SmArch::Sm89,
             pinned_policy.explicit_backend,
             &TEST_ONCE,
@@ -2144,7 +2301,7 @@ mod gqa_tests {
         .unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("libstrassen_kernels_sm89.so") && msg.contains("strassen_attn_sol_bf16"),
+            msg.contains("libstrassen_kernels_sm89.so") && msg.contains("strassen_attn_fwd"),
             "explicit pin missing sidecar symbol must return actionable error, got: {msg}"
         );
     }
@@ -2152,20 +2309,21 @@ mod gqa_tests {
     #[test]
     fn unimplemented_attn_backends_warn_on_auto_and_error_on_explicit_pin() {
         use crate::kernels::SmArch;
-        use crate::v1::adapter::{AttentionPolicy, InferenceProfile};
+        use crate::v1::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
 
         static TEST_ONCE_FP8: Once = Once::new();
         static TEST_ONCE_SOL_FP8: Once = Once::new();
         static TEST_ONCE_SAGE3: Once = Once::new();
 
-        // Profile-auto Fp8Dense / SolFp8 / Sage3 warn once and fall back cleanly.
-        let b300_img = AttentionPolicy::for_image_model(InferenceProfile::Fast, SmArch::Sm103);
+        // Profile-auto Fp8Dense / SolFp8 warn once and fall back cleanly if an older sidecar lacks symbols.
+        let b300_img =
+            AttentionPolicy::from_table(ModelWorkload::ImageDit, InferenceProfile::Fast, SmArch::Sm103);
         assert_eq!(b300_img.backend, AttentionBackend::Fp8Dense);
         assert!(!b300_img.explicit_backend);
         assert!(
-            handle_unimplemented_attn_backend(
+            handle_missing_attn_sidecar_symbol(
                 AttentionBackend::Fp8Dense,
-                "dense FP8 attention kernel is not yet exported by the CUDA sidecar",
+                "strassen_attn_fwd",
                 SmArch::Sm103,
                 b300_img.explicit_backend,
                 &TEST_ONCE_FP8,
@@ -2173,13 +2331,14 @@ mod gqa_tests {
             .is_ok()
         );
 
-        let b300_sol = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm103);
+        let b300_sol =
+            AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm103);
         assert_eq!(b300_sol.backend, AttentionBackend::SolFp8);
         assert!(!b300_sol.explicit_backend);
         assert!(
-            handle_unimplemented_attn_backend(
+            handle_missing_attn_sidecar_symbol(
                 AttentionBackend::SolFp8,
-                "FP8 block-sparse Sol attention kernel is not yet exported by the CUDA sidecar",
+                "strassen_attn_fwd",
                 SmArch::Sm103,
                 b300_sol.explicit_backend,
                 &TEST_ONCE_SOL_FP8,
@@ -2187,45 +2346,41 @@ mod gqa_tests {
             .is_ok()
         );
 
-        let rtx5090_agg =
-            AttentionPolicy::for_image_model(InferenceProfile::Aggressive, SmArch::Sm120);
-        assert_eq!(rtx5090_agg.backend, AttentionBackend::Sage3);
-        assert!(!rtx5090_agg.explicit_backend);
-        assert!(
-            handle_unimplemented_attn_backend(
-                AttentionBackend::Sage3,
-                "Sage3 FP4 attention launch path is not yet wired",
-                SmArch::Sm120,
-                rtx5090_agg.explicit_backend,
-                &TEST_ONCE_SAGE3,
-            )
-            .is_ok()
+        // Aggressive on sm_120 uses 8-bit Int8Dense (NEVER 4-bit Sage3!).
+        let rtx5090_agg = AttentionPolicy::from_table(
+            ModelWorkload::ImageDit,
+            InferenceProfile::Aggressive,
+            SmArch::Sm120,
         );
+        assert_eq!(rtx5090_agg.backend, AttentionBackend::Int8Dense);
+        assert!(!rtx5090_agg.backend.is_4bit());
 
-        // Explicit pins MUST fail loudly with Error::Unsupported rather than silently running BF16/INT8.
-        for (backend, arch, once) in [
-            (AttentionBackend::Fp8Dense, SmArch::Sm103, &TEST_ONCE_FP8),
-            (AttentionBackend::SolFp8, SmArch::Sm103, &TEST_ONCE_SOL_FP8),
-            (AttentionBackend::SolFp8, SmArch::Sm120, &TEST_ONCE_SOL_FP8),
-            (AttentionBackend::Sage3, SmArch::Sm120, &TEST_ONCE_SAGE3),
-        ] {
-            let pinned = AttentionPolicy::auto()
-                .with_validated_backend(backend, arch)
-                .unwrap();
-            assert!(pinned.explicit_backend);
-            let err = handle_unimplemented_attn_backend(
-                backend,
-                "not yet wired",
-                arch,
-                pinned.explicit_backend,
-                once,
-            )
-            .expect_err("explicitly pinned unimplemented attention backend must fail loudly");
+        // Arch-mismatched tcgen05 pins (`Fp8Dense`/`SolFp8` on `Sm120`) are refused loudly at
+        // policy validation itself, while unwired `Sage3` fails loudly with `Error::Unsupported`.
+        for backend in [AttentionBackend::Fp8Dense, AttentionBackend::SolFp8] {
             assert!(
-                matches!(err, Error::Unsupported(_)),
-                "expected Error::Unsupported for explicit {backend:?} pin on {arch:?}, got {err:?}"
+                AttentionPolicy::auto()
+                    .with_validated_backend(backend, SmArch::Sm120)
+                    .is_err(),
+                "{backend:?} must be refused at policy validation on non-tcgen05 Sm120"
             );
         }
+        let pinned_sage3 = AttentionPolicy::auto()
+            .with_validated_backend(AttentionBackend::Sage3, SmArch::Sm120)
+            .unwrap();
+        assert!(pinned_sage3.explicit_backend);
+        let err = handle_unimplemented_attn_backend(
+            AttentionBackend::Sage3,
+            "not supported on this arch",
+            SmArch::Sm120,
+            pinned_sage3.explicit_backend,
+            &TEST_ONCE_SAGE3,
+        )
+        .expect_err("explicitly pinned unwired Sage3 must fail loudly");
+        assert!(
+            matches!(err, Error::Unsupported(_)),
+            "expected Error::Unsupported for explicit Sage3 pin on Sm120, got {err:?}"
+        );
     }
 
     #[test]

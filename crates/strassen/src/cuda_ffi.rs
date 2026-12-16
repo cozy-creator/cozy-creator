@@ -8340,13 +8340,19 @@ impl StrassenKernelOps {
     // Category B Opt-In Sol / INT8 / FP8-Hadamard / Attn4 / Sage3 Attention
     // ========================================================================
 
-    /// Whether the loaded sidecar exports Category B Sol block-sparse attention (`strassen_attn_sol.cu`).
+    /// Whether the loaded sidecar exports unified `strassen_attn_{workspace_bytes,fwd}`.
+    #[inline]
+    pub fn has_attn_fwd(&self) -> bool {
+        self.sidecar.has_attn_fwd()
+    }
+
+    /// Whether the loaded sidecar exports Category B Sol block-sparse attention (`crates/strassen/csrc/attn/`).
     #[inline]
     pub fn has_sol_attn(&self) -> bool {
         self.sidecar.has_sol_attn()
     }
 
-    /// Whether the loaded sidecar exports Category B dense INT8 attention (`strassen_attn_sol.cu`).
+    /// Whether the loaded sidecar exports Category B dense INT8 attention (`crates/strassen/csrc/attn/`).
     #[inline]
     pub fn has_int8_attn(&self) -> bool {
         self.sidecar.has_int8_attn()
@@ -8368,6 +8374,123 @@ impl StrassenKernelOps {
     #[inline]
     pub fn has_sage3(&self) -> bool {
         self.sidecar.has_sage3()
+    }
+
+    /// Compute deterministic scratch workspace bytes via unified `strassen_attn_workspace_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_workspace_bytes(
+        &self,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        mode: i32,
+    ) -> Result<usize> {
+        let Some(func) = self.sidecar.attn_sol().attn_workspace_bytes else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_attn_workspace_bytes; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let desc = crate::kernels::abi::StrassenAttnDesc {
+            q: std::ptr::null(),
+            k: std::ptr::null(),
+            v: std::ptr::null(),
+            out: std::ptr::null_mut(),
+            lse_out: std::ptr::null_mut(),
+            prev_k_mean: std::ptr::null(),
+            next_k_mean: std::ptr::null_mut(),
+            batch,
+            heads,
+            seq_q,
+            seq_k,
+            head_dim,
+            mode,
+            q_start_row: 0,
+            sink_q_tokens: 0,
+            sink_k_tokens: 0,
+            q_seq_stride: 0,
+            k_seq_stride: 0,
+            v_seq_stride: 0,
+            o_seq_stride: 0,
+            scale: 0.0,
+            tau: 0.0,
+        };
+        let mut out_bytes: usize = 0;
+        // SAFETY: Pure host size calculation writing to stack `out_bytes`.
+        check_cu("strassen_attn_workspace_bytes", unsafe {
+            func(&desc, &mut out_bytes)
+        })?;
+        Ok(out_bytes)
+    }
+
+    /// Execute unified quantized dense or Sol block-sparse attention via `strassen_attn_fwd`
+    /// (`Int8Dense`/`SolInt8` on SM80+, `Sage2Fp8`/`SolWgmma` on SM90a, `Fp8Dense`/`SolFp8` on
+    /// SM100a/103a) with explicit native `q_start_row` prefix-skip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_fwd(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        lse_out: Option<CuDevicePtr>,
+        prev_k_mean: Option<CuDevicePtr>,
+        next_k_mean: Option<CuDevicePtr>,
+        workspace: CuDevicePtr,
+        workspace_bytes: usize,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        mode: i32,
+        q_start_row: i32,
+        sink_q_tokens: i32,
+        sink_k_tokens: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        tau: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.attn_sol().attn_fwd else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_attn_fwd; rebuild with crates/strassen/scripts/build_sidecar.sh"
+                    .into(),
+            ));
+        };
+        let desc = crate::kernels::abi::StrassenAttnDesc {
+            q: q as *const c_void,
+            k: k as *const c_void,
+            v: v as *const c_void,
+            out: out as *mut c_void,
+            lse_out: lse_out.map_or(std::ptr::null_mut(), |p| p as *mut f32),
+            prev_k_mean: prev_k_mean.map_or(std::ptr::null(), |p| p as *const f32),
+            next_k_mean: next_k_mean.map_or(std::ptr::null_mut(), |p| p as *mut f32),
+            batch,
+            heads,
+            seq_q,
+            seq_k,
+            head_dim,
+            mode,
+            q_start_row,
+            sink_q_tokens,
+            sink_k_tokens,
+            q_seq_stride,
+            k_seq_stride,
+            v_seq_stride,
+            o_seq_stride,
+            scale,
+            tau,
+        };
+        // SAFETY: Caller supplies valid BF16 Q/K/V/O and workspace buffers matching sizes & strides.
+        check_cu("strassen_attn_fwd", unsafe {
+            func(&desc, workspace as *mut c_void, workspace_bytes, stream.raw())
+        })
     }
 
     /// Compute deterministic scratch workspace bytes for `strassen_attn_{int8_dense,sol}_bf16`.

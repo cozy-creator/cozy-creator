@@ -856,16 +856,15 @@ impl MinimaxH3Weights {
 struct AttentionPolicyKey {
     profile: InferenceProfile,
     backend: AttentionBackend,
+    dense_step_backend: AttentionBackend,
     exact_backend: AttentionBackend,
     dense_first_steps: usize,
     dense_last_steps: usize,
     outlier_layers: Vec<usize>,
     protected_prefix: usize,
     tau_bits: u32,
-    int8_pv: bool,
     sol_block_size: usize,
-    min_sol_seq_len: usize,
-    sage3_per_block_mean: bool,
+    min_seq_len: usize,
     explicit_backend: bool,
 }
 
@@ -874,16 +873,15 @@ impl From<&AttentionPolicy> for AttentionPolicyKey {
         Self {
             profile: p.profile,
             backend: p.backend,
+            dense_step_backend: p.dense_step_backend,
             exact_backend: p.exact_backend,
             dense_first_steps: p.dense_first_steps,
             dense_last_steps: p.dense_last_steps,
             outlier_layers: p.outlier_layers.clone(),
             protected_prefix: p.protected_prefix,
             tau_bits: p.tau.to_bits(),
-            int8_pv: p.int8_pv,
             sol_block_size: p.sol_block_size,
-            min_sol_seq_len: p.min_sol_seq_len,
-            sage3_per_block_mean: p.sage3_per_block_mean,
+            min_seq_len: p.min_seq_len,
             explicit_backend: p.explicit_backend,
         }
     }
@@ -2345,7 +2343,7 @@ fn h3_step_attention_regime(
         );
     let sparse_regime = usize::from(is_sparse);
     // For sparse Sol policies, every non-sparse step (dense-first steps, prefix-heavy clips, or
-    // H100 `< min_sol_seq_len` clips) executes the exact same dense fallback backend regardless of
+    // `< min_seq_len` clips) executes the exact same dense fallback backend regardless of
     // `step_idx`, so `dense_step` tracks `!is_sparse` to avoid spurious StepGraph recapture.
     let dense_step = if policy.backend.is_sparse() {
         usize::from(!is_sparse)
@@ -4207,11 +4205,12 @@ mod tests {
 
     #[test]
     fn step_graph_geometry_hash_invalidates_at_sol_dense_to_sparse_boundary() {
-        use strassen::adapter::InferenceProfile;
+        use strassen::adapter::{InferenceProfile, ModelWorkload};
         use strassen::SmArch;
 
         // 4+4 Turbo Fast policy on RTX 4090: Steps 0..3 dense, Steps 4..7 Sol sparse.
-        let policy = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm89);
+        let policy =
+            AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm89);
         let total_tokens = 20_000usize;
         let protected_prefix = 2_000usize; // 10% < 29.29% prefix-heavy cutoff
         let num_steps = 8usize;
@@ -4344,11 +4343,12 @@ mod tests {
             );
         }
 
-        // On Sm90 (H100), live 15s measurement showed Hopper WGMMA FA3 dense (`37.0 s/step`)
-        // beats Ampere-WMMA Sol (`70.2 s/step`) even at 15s (`~99k` tokens), so automatic
-        // `for_h3_turbo` keeps all 8 steps on dense FA3 (single StepGraph hash across 5s and 15s),
-        // while an explicitly Sol-pinned policy still transitions cleanly at Step 4.
-        let h100_policy = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm90);
+        // On Sm90 (H100), native Hopper WGMMA `SolWgmma` engages at `seq >= 16_384`
+        // (`H3_DATACENTER_MIN_SOL_SEQ_LEN`): short sequences (`< 16_384`) stay on dense
+        // `Sage2Fp8` (one StepGraph hash), while 5s–15s clips (`33k–99k`) invalidate StepGraph
+        // at the Step 3 (dense `Sage2Fp8`) -> Step 4 (sparse `SolWgmma`) boundary.
+        let h100_policy =
+            AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm90);
         let h100_gh = |pol: &AttentionPolicy, seq: usize, step_idx: usize| {
             let (sparse_regime, dense_step) = h3_step_attention_regime(
                 pol,
@@ -4360,23 +4360,28 @@ mod tests {
             );
             h3_denoise_step_geometry_hash(seq, seq, 3072, seq, 1, sparse_regime, dense_step)
         };
+        let short_step0 = h100_gh(&h100_policy, 8_192, 0);
+        for s in 1..8 {
+            assert_eq!(
+                h100_gh(&h100_policy, 8_192, s),
+                short_step0,
+                "H100 below-crossover (< 16k) steps 0..8 must share one dense StepGraph hash"
+            );
+        }
         for seq_len in [33_000usize, 70_000, 99_000] {
-            let step0 = h100_gh(&h100_policy, seq_len, 0);
-            for s in 1..8 {
-                assert_eq!(
-                    h100_gh(&h100_policy, seq_len, s),
-                    step0,
-                    "H100 dense-guarded steps 0..8 at seq={seq_len} must share one StepGraph hash"
-                );
-            }
+            assert_ne!(
+                h100_gh(&h100_policy, seq_len, 3),
+                h100_gh(&h100_policy, seq_len, 4),
+                "H100 native SolWgmma at seq={seq_len} must invalidate StepGraph at dense -> Sol boundary"
+            );
         }
         let h100_pinned = h100_policy
-            .with_validated_backend(AttentionBackend::SolInt8, SmArch::Sm90)
+            .with_validated_backend(AttentionBackend::SolWgmma, SmArch::Sm90)
             .unwrap();
         assert_ne!(
-            h100_gh(&h100_pinned, 70_000, 3),
-            h100_gh(&h100_pinned, 70_000, 4),
-            "H100 explicitly Sol-pinned video must invalidate StepGraph at dense -> Sol boundary"
+            h100_gh(&h100_pinned, 8_192, 3),
+            h100_gh(&h100_pinned, 8_192, 4),
+            "H100 explicitly Sol-pinned clip must invalidate StepGraph at dense -> Sol boundary even below 16k"
         );
     }
 
