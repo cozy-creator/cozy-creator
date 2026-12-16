@@ -201,8 +201,6 @@ pub struct Start {
     pub application: String,
     #[serde(default)]
     pub package_interface: PathBuf,
-    #[serde(default = "one")]
-    pub sequence_parallel_degree: u32,
     /// Import torch, the Runtime and the package and stop: no device is touched.
     #[serde(default, skip_serializing_if = "is_false")]
     pub import_only: bool,
@@ -252,7 +250,6 @@ impl Default for Start {
             devices: String::new(),
             application: String::new(),
             package_interface: PathBuf::new(),
-            sequence_parallel_degree: 1,
             import_only: false,
             call_interfaces: Vec::new(),
             constructions: Vec::new(),
@@ -294,8 +291,6 @@ pub struct Load {
     pub actor: String,
     #[serde(default)]
     pub devices: String,
-    #[serde(default = "one")]
-    pub sequence_parallel_degree: u32,
     /// Its model slots, one or several (H3 turbo: base + refiner). A call that constructs nothing
     /// sends one weightless binding.
     pub models: Vec<Binding>,
@@ -423,8 +418,9 @@ pub struct Invoke {
     /// machine's model store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<PathBuf>,
-    /// Optional explicit GPU ordinals targeted by this invoke inside a multi-lane node-wide
-    /// `cozy-runtime` daemon (e.g. `[0]`, `[1]`, `[0, 1]`). Empty falls back to `Start.devices`.
+    /// Single source of truth for executor-visible logical CUDA ordinals targeted by this invoke
+    /// (matching the executor's `CUDA_VISIBLE_DEVICES` mask, e.g. `[0]`, `[1]`, `[0, 1]`).
+    /// Empty only for CPU / deviceless entrypoints (`accelerator == false`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_devices: Vec<i32>,
 }
@@ -650,6 +646,27 @@ pub enum Kind {
     Unknown,
 }
 
+/// Compiled-in, truthful multi-GPU capability reported by `cozy-runtime` in [`Hello`].
+/// Derived strictly from registered multi-rank implementations, never from static JSON manifests.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParallelCapability {
+    /// Canonical model family (`"minimax-h3"`, `"minimax-h3-image"`, `"ltx25"`, `"kandinsky-6"`).
+    pub family: String,
+    /// Supported entrypoints within `family` (e.g. `["generate", "fl2va_segment", "ref2va_segment"]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub entrypoints: Vec<String>,
+    /// Exact degrees this compiled runtime can execute (e.g. `[1, 2, 3, 4, 7, 8]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub supported_degrees: Vec<u32>,
+    /// Minimum total sequence tokens before Ulysses is worthwhile on NVLink/NVSwitch.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub min_tokens_nvlink: usize,
+    /// Minimum total sequence tokens before Ulysses is worthwhile on PCIe Gen4/5.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub min_tokens_pcie: usize,
+}
+
 /// An executor's `hello` reply: who it is, its versions and its seal.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -682,6 +699,9 @@ pub struct Hello {
     /// gang scheduling (`Command::OpenLane`); `0` on older single-GPU binaries.
     #[serde(skip_serializing_if = "is_zero")]
     pub multi_lane: u32,
+    /// Truthful, code-derived multi-GPU parallel capabilities supported by this runtime binary.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parallel_capabilities: Vec<ParallelCapability>,
 }
 
 /// One preview of a call's latents (`author.preview`): the step it shows, and its picture.
@@ -857,9 +877,6 @@ pub struct Frame {
     /// Map: this explicit program was prepared now. None is weight-only warming.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepared: Option<bool>,
-    /// `start` of a group (degree > 1): the follower ranks' pids, rank 1 first.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub follower_pids: Vec<u32>,
     /// `start` on a CUDA device: why its Runtime serves it none of its native kernels (the pure wheel, or kernels that don't
     /// load); empty: it does (cl-913).
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -1306,9 +1323,6 @@ fn is_unknown_kind(kind: &Kind) -> bool {
 fn is_zero_ms(value: &f64) -> bool {
     *value == 0.0
 }
-fn one() -> u32 {
-    1
-}
 /// The Runtime's own default retained-output capacity (`MAX_OUTPUT_BYTES`).
 fn max_output_bytes() -> u64 {
     256 << 20
@@ -1387,6 +1401,7 @@ mod tests {
                 releases: 1,
                 prewarms: 1,
                 multi_lane: 1,
+                parallel_capabilities: Vec::new(),
             },
             ..Frame::default()
         };
@@ -1613,6 +1628,30 @@ mod tests {
             Command::Invoke(inv) => assert_eq!(inv.target_devices, vec![0, 1]),
             other => panic!("expected Invoke, got {other:?}"),
         }
+
+        // Hello with `parallel_capabilities` omits empty vec and round-trips populated entries.
+        assert!(legacy_hello.hello.parallel_capabilities.is_empty());
+        assert!(legacy_json.get("parallel_capabilities").is_none());
+        let cap = ParallelCapability {
+            family: "minimax-h3".into(),
+            entrypoints: vec!["generate".into(), "ref2va_segment".into()],
+            supported_degrees: vec![1, 2, 3, 4],
+            min_tokens_nvlink: 10_000,
+            min_tokens_pcie: 24_000,
+        };
+        let cap_hello = Frame {
+            reply: "hello".into(),
+            ok: true,
+            hello: Hello {
+                multi_lane: 1,
+                parallel_capabilities: vec![cap.clone()],
+                ..Hello::default()
+            },
+            ..Frame::default()
+        };
+        let cap_wire = serde_json::to_vec(&cap_hello).expect("encode cap hello");
+        let cap_decoded: Frame = serde_json::from_slice(&cap_wire).expect("decode cap hello");
+        assert_eq!(cap_decoded.hello.parallel_capabilities, vec![cap]);
     }
 
     #[test]

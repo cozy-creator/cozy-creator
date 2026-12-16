@@ -4832,7 +4832,6 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 devices: self.wire_devices.clone(),
                 application: "cozy-llm".into(),
                 package_interface: PathBuf::new(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -4894,7 +4893,6 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 tensorfs: None,
                 actor: String::new(),
                 devices: self.wire_devices.clone(),
-                sequence_parallel_degree: 1,
                 models,
                 attention_pin: String::new(),
             })))?;

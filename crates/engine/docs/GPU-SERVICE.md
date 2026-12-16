@@ -38,17 +38,19 @@ The machine builds its `GpuConfig` at start (`serve.rs`) from its GPUs and `conf
   base and LoRA). Several slots load as one many-model construction (`Load.models`).
 - Choices with `source`, `profiles` or `adapters` are unsupported.
 - Exactly one `ModelGrant` must match each slot. Declared `component_use` must be within its components.
-- Degree: the widest group every slot declares (`sequence_parallel.degrees`, one always)
-  within the machine envelope and `RunSpec.gpus` when positive: a cap the run's children inherit,
-  never a refusal. Model lanes/checkpoint overrides never change it; the Hub resolves models for the
+- Degree: determined automatically from the machine envelope and runtime-advertised
+  `Hello::parallel_capabilities` (single-GPU `1` for any model/entrypoint without wired in-process
+  multi-rank execution). Static JSON `sequence_parallel.degrees` claims are not trusted, and
+  `RunSpec.gpus` is provisioning-only (`--on new[:sku] --gpus N`), never a runtime parallelism
+  override. Model lanes/checkpoint overrides never change it; the Hub resolves models for the
   selected group's GPUs. Busy GPUs cause queuing, not a smaller group.
 - Degree 0 (deviceless): `accelerator=False`, or a machine without GPUs. Such a call runs on a
   pooled deviceless executor within CPU room; idle ones are ended by host pressure, least recently
   used first, before any GPU executor. Degree 1: a call that constructs nothing, on one GPU, an
   process with its own GPU allocations.
 - Allocations (`gpu_allocation.rs`), as Slurm's: a deviceless root (a request with no parent)
-  holds a contiguous lane, `--gpus` wide or as wide as the widest group its environment's models
-  run on here. It is registered when the root dispatches and bound when its first GPU step is
+  holds a contiguous lane as wide as the widest group its environment's models automatically run
+  on here. It is registered when the root dispatches and bound when its first GPU step is
   ready; its steps (child calls, any depth) run only inside it, one call per GPU. It ends at
   `Context.release_gpus()` (in-flight calls keep their GPUs until they return) or when the root's
   call ends. A GPU call is its own root for the call's duration, and its family (its calls, any
@@ -102,16 +104,13 @@ The machine builds its `GpuConfig` at start (`serve.rs`) from its GPUs and `conf
   completed requests', and any nonterminal run's) is killed, since nothing can adopt it. GPU
   dispatch stays fenced until each exit is observed. Leftover executor scopes of this machine
   (cgroups, tokens) are killed and removed. A leader still tearing down (no pidfd yet) is watched by sampling.
-- Groups (degree K > 1): one executor sealed to the K GPUs with the NCCL seal (`NCCL_NVLS_ENABLE=0`,
-  `NCCL_P2P_LEVEL=NVL`); `Start`/`Load` carry `sequence_parallel_degree: K`. Rank 0 spawns, dials back
-  and forms its followers inside `Start` (Runtime `RankGroup`); the machine never talks to a follower.
-  Each rank owns its local memory. Followers' pids from `Start` are recorded for their GPUs'
-  measurements, host accounting and exact process lifetimes; no GPU ledger handles are shared.
-  Teardown waits for every group member's exit. Startup fences GPU dispatch until a previous
-  machine's leaders and their followers are gone. A refusal or poisoned group call fails the run
-  with the executor's own code (a group's first fault names its GPU). A group forks from the generation's import-only parent like a
-  single GPU does: the child takes the lane and NCCL seal with its environment; followers are spawned
-  by rank 0.
+- Multi-GPU execution (degree K > 1): hosted in-process by the node-wide `cozy-runtime` daemon
+  (`Hello::multi_lane == 1`, zero follower OS processes). Engine populates `Invoke.target_devices`
+  with the assigned executor-visible logical CUDA ordinals on every GPU invoke as the single source
+  of truth; `cozy-runtime` fails closed with typed error code `unsupported_multi_gpu` whenever
+  `target_devices.len() > 1` targets a model/entrypoint without compiled multi-rank execution.
+  Legacy multi-process `RankGroup` / `follower_pids` formation and `Start`/`Load.sequence_parallel_degree`
+  have been removed.
 - Executors on one GPU trade memory through its ledger (`crates/varena/src/ledger`, one page in
   `/dev/shm`), in both modes: one the driver refuses asks its peers, each works out its own share and
   trims what is idle, and the allocation retries. The machine makes no byte decision. It watches the
@@ -129,13 +128,10 @@ The machine builds its `GpuConfig` at start (`serve.rs`) from its GPUs and `conf
   triage bundle (`triage.rs`: terminal, traceback, executor pid and stderr tail; canonical JSON
   under `execution/triage/`, fsynced) and binds it in the journal; its detail is the outcome's
   `reason.detail`.
-- A call whose executor cannot settle (a follower that died mid-call, the leader's poisoned
-  latch, or no quiescence) always keeps a bundle, before its kill, with its `fault` (`GPU 1's
-  process 5163 ended`, else the latch) beside the stderr tail. Every rank writes the leader's
-  stderr (followers inherit its descriptor), so the dead rank's own last words, its abort or CUDA
-  error, are in that tail: the run's reason detail and log carry the fault and its last 50 stderr
-  lines, a failed child's caller gets the traceback and them, and the machine's engine log names
-  the fault with the same lines.
+- A call whose executor cannot settle (a poisoned latch or no quiescence) always keeps a bundle,
+  before its kill, with its `fault` beside the stderr tail. The run's reason detail and log carry
+  the fault and its last 50 stderr lines, a failed child's caller gets the traceback and them, and
+  the machine's engine log names the fault with the same lines.
 - Start happens only after `authorize_managed`.
 - Invoke must be quiescent. A reusable executor's old cancellation handle is disabled and its
   process detached from that invocation before pool return. Owned CPU output encoding and

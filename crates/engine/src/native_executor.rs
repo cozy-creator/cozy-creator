@@ -280,11 +280,12 @@ impl NativeExecutor {
         }
     }
 
-    /// Whether this native executor binary spawns multi-GPU follower ranks and reports
-    /// `follower_pids` in its `Start` reply (required by Calcifer for `degree > 1` groups).
+    /// Whether this native executor binary natively handles multi-GPU groups without requiring
+    /// a `Hello::multi_lane > 0` node-daemon capability negotiation.
     ///
-    /// Native Strassen (`cozy-runtime`) currently executes as a single-GPU process returning
-    /// `follower_pids: []`, so multi-GPU group scheduling must cap it to `degree = 1`.
+    /// Native Strassen (`cozy-runtime`) negotiates multi-lane capability via `Hello`; until
+    /// `Hello::parallel_capabilities` advertises wired multi-rank execution, Engine keeps
+    /// constructed Strassen models single-GPU (`degree = 1`).
     pub(crate) fn supports_multi_gpu_group(&self) -> bool {
         match self {
             Self::Strassen(_) | Self::StrassenMultiCall(_) | Self::StrassenWasm { .. } => false,
@@ -2046,7 +2047,6 @@ mod tests {
             devices: String::new(),
             application: held.record.application.clone(),
             package_interface: PathBuf::new(),
-            sequence_parallel_degree: 1,
             import_only: false,
             call_interfaces: vec![],
             constructions: vec![],
@@ -2066,7 +2066,6 @@ mod tests {
             tensorfs: None,
             actor: String::new(),
             devices: String::new(),
-            sequence_parallel_degree: 1,
             models: vec![Binding {
                 model_class: "Flux2Transformer2DModel".into(),
                 snapshot: "synthetic".into(),
@@ -2329,7 +2328,6 @@ mod tests {
                     devices: String::new(),
                     application: held.record.application.clone(),
                     package_interface: PathBuf::new(),
-                    sequence_parallel_degree: 1,
                     import_only: false,
                     call_interfaces: vec![],
                     constructions: vec![],
@@ -2353,7 +2351,6 @@ mod tests {
             tensorfs: None,
             actor: String::new(),
             devices: String::new(),
-            sequence_parallel_degree: 1,
             models: vec![Binding {
                 model_class: "Flux2Transformer2DModel".into(),
                 snapshot: header_path.to_string_lossy().into_owned(),
@@ -2763,8 +2760,10 @@ mod tests {
         make_fake_exec(&fake_runtime);
         make_fake_exec(&fake_llm);
 
-        // Publish real `_/minimax-h3` (which declares `sequence_parallel.degrees: [2, 4, 7, 8]`)
-        // under `NativeExecutor::Strassen`.
+        // Publish real `_/minimax-h3` under `NativeExecutor::Strassen`.
+        // Static JSON `sequence_parallel.degrees` claims are removed and ignored; Engine keeps
+        // constructed models single-GPU (`degree = 1`, `widths = [1]`) until `Hello::parallel_capabilities`
+        // advertises real multi-rank execution.
         let h3_builtin =
             api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
         let gens_dir = dir.path().join("gens");
@@ -2784,17 +2783,13 @@ mod tests {
         let upscale_entry =
             api::interface::entrypoint(&h3_held.record.interface, "upscale").unwrap();
 
-        // On a 2-GPU host:
-        // - `Generation::groups(2)` caps Strassen to `[1]`
-        // - Auto-scheduled `degree_for(..., wanted=0)` returns `1` (never 2 -> never `group_unformed`!)
-        // - Explicit `--gpus 2` (`wanted=2`) also cleanly caps to `1`
-        // - `widths(..., wanted=0)` returns `[1]`
+        // On a 2-GPU host, constructed models schedule strictly single-GPU (`[1]`):
         assert_eq!(h3_held.record.groups(2), vec![1]);
         assert_eq!(pool.degree_for(upscale_entry, Some(&h3_held.record), 0), 1);
         assert_eq!(pool.degree_for(upscale_entry, Some(&h3_held.record), 2), 1);
         assert_eq!(pool.widths(upscale_entry, &h3_held.record, 0), vec![1]);
 
-        // Also verify `_/ltx-2.5/generate` (direct GPU entrypoint declaring `degrees: [2, 4, 8]`).
+        // Also verify `_/ltx-2.5/generate` schedules strictly single-GPU (`[1]`).
         let ltx_builtin =
             api::builtins::find_by_application("ltx_2_5:app").expect("ltx-2.5 builtin present");
         let ltx_gen_id = "22222222222222222222222222222222";
@@ -2815,13 +2810,14 @@ mod tests {
         assert_eq!(pool.degree_for(ltx_gen_entry, Some(&ltx_held.record), 0), 1);
         assert_eq!(pool.widths(ltx_gen_entry, &ltx_held.record, 0), vec![1]);
 
-        // Non-Strassen multi-GPU-capable generation (e.g. Python or Llm) still schedules `degree=2`.
+        // Even non-Strassen records stay single-GPU without runtime-advertised capabilities,
+        // while `NativeExecutor::Llm` preserves `supports_multi_gpu_group() == true`.
         let mut multi_gpu_record = h3_held.record.clone();
         multi_gpu_record.native_executor = None;
-        assert_eq!(pool.degree_for(upscale_entry, Some(&multi_gpu_record), 0), 2);
-        assert_eq!(pool.widths(upscale_entry, &multi_gpu_record, 0), vec![1, 2]);
+        assert_eq!(pool.degree_for(upscale_entry, Some(&multi_gpu_record), 0), 1);
+        assert_eq!(pool.widths(upscale_entry, &multi_gpu_record, 0), vec![1]);
         multi_gpu_record.native_executor = Some(NativeExecutor::Llm(fake_llm));
         assert!(multi_gpu_record.supports_multi_gpu_group());
-        assert_eq!(pool.degree_for(upscale_entry, Some(&multi_gpu_record), 0), 2);
+        assert_eq!(pool.degree_for(upscale_entry, Some(&multi_gpu_record), 0), 1);
     }
 }

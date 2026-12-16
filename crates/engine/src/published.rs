@@ -4242,12 +4242,16 @@ mod tests {
             "malformed/missing/single-GPU plan checks must never trigger a node daemon probe"
         );
 
-        // Ulysses entrypoint on a cold 2-GPU pool with multi-lane binary unlocks `true` on Run #1.
-        assert!(plan_supports_multi_gpu_group(&service, &pool_2gpu, &valid_inst, "generate", 2, Some(&multi_native)));
-        assert!(pool_2gpu.node_daemon_pid_for(&multi_bin).is_some());
+        // Static JSON `sequence_parallel.degrees` claims are no longer trusted: even on a 2-GPU
+        // pool with a multi-lane binary, `plan_supports_multi_gpu_group` MUST return `false` and
+        // MUST NOT eagerly probe a daemon based on static JSON manifests.
+        assert!(!plan_supports_multi_gpu_group(&service, &pool_2gpu, &valid_inst, "generate", 2, Some(&multi_native)));
+        assert!(pool_2gpu.node_daemon_pid_for(&multi_bin).is_none());
 
-        // Legacy single-lane binary safely returns `false` and leaves no daemon PID.
-        assert!(!plan_supports_multi_gpu_group(&service, &pool_2gpu, &valid_inst, "generate", 2, Some(&legacy_native)));
+        // Direct multi-lane capability probe still distinguishes multi-lane vs legacy binaries.
+        assert!(pool_2gpu.supports_multi_gpu_for_native(Some(&multi_native)));
+        assert!(pool_2gpu.node_daemon_pid_for(&multi_bin).is_some());
+        assert!(!pool_2gpu.supports_multi_gpu_for_native(Some(&legacy_native)));
         assert!(pool_2gpu.node_daemon_pid_for(&legacy_bin).is_none());
 
         // `machine_row(gpu, true)` vs `machine_row(gpu, false)` must produce distinct cache keys

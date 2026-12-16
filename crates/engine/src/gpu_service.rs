@@ -529,32 +529,17 @@ pub(crate) fn constructed(model: &serde_json::Value) -> bool {
     model.get("weights").and_then(serde_json::Value::as_bool) != Some(true)
 }
 
-/// The widest group every constructed slot declares (`sequence_parallel.degrees`, one always)
-/// within `available` GPUs and, when one is asked for, `wanted`; Runtime `machine_lanes.widths`.
-/// A count asked for is a cap, never a refusal: a caller's `--gpus 2` gives its one-GPU children one.
+/// The widest group every constructed slot supports within `available` GPUs and, when one is
+/// asked for, `wanted`. Static JSON `sequence_parallel.degrees` claims are no longer trusted;
+/// constructed models stay single-GPU (`1`) until runtime-advertised `Hello::parallel_capabilities`
+/// wires real in-process multi-rank execution.
 pub(crate) fn group_degree(models: &[serde_json::Value], wanted: u32, available: usize) -> u32 {
     group_degrees(models, wanted, available).last().copied().unwrap_or(1)
 }
 
 /// Every group `group_degree` chooses among, smallest first: one at least.
-pub(crate) fn group_degrees(models: &[serde_json::Value], wanted: u32, available: usize) -> Vec<u32> {
-    let cap = match wanted {
-        0 => available,
-        wanted => available.min(wanted as usize),
-    };
-    let mut common: std::collections::BTreeSet<u32> = (1..=64).collect();
-    for model in models.iter().filter(|model| constructed(model)) {
-        let mut declared = std::collections::BTreeSet::from([1u32]);
-        if let Some(rows) = model
-            .pointer("/sequence_parallel/degrees")
-            .and_then(serde_json::Value::as_array)
-        {
-            declared.extend(rows.iter().filter_map(|d| d.as_u64()).map(|d| d as u32));
-        }
-        common = common.intersection(&declared).copied().collect();
-    }
-    let groups: Vec<u32> = common.into_iter().filter(|d| *d as usize <= cap).collect();
-    if groups.is_empty() { vec![1] } else { groups }
+pub(crate) fn group_degrees(_models: &[serde_json::Value], _wanted: u32, _available: usize) -> Vec<u32> {
+    vec![1]
 }
 
 /// How far a function is prepared on this machine: a warm set member's `level`, and what
@@ -654,10 +639,8 @@ struct Session {
     generation: String,
     /// The App it serves: its environment's root, or a callee's App in it.
     application: String,
-    /// GPUs of its group; its followers (rank 1 first) once it started, held by pidfd so a
-    /// call that fails can name the GPU whose process ended first.
+    /// GPUs of its lane (1 for single-GPU, K for in-process multi-GPU gang).
     degree: u32,
-    followers: Vec<platform::process::Exact>,
     /// Its Start ran: its devices, group and package are up.
     started: bool,
     /// Immutable categorical device mode, negotiated before this executor opens CUDA.
@@ -2063,7 +2046,7 @@ impl Pool {
             .iter()
             .filter(|(_, session)| which(session))
             .filter(|(_, session)| {
-                !executor_births(&session.executor.birth, &session.followers)
+                !executor_births(&session.executor.birth)
                     .iter()
                     .any(|birth| askers.contains(&birth.pid))
             })
@@ -2703,6 +2686,20 @@ impl Pool {
             .collect::<Vec<_>>()
             .join(","))
     }
+    /// Executor-visible logical CUDA ordinals for `gpus` starting at envelope index `start`, sent
+    /// in `Invoke.target_devices` as the single source of truth for GPU assignment (empty for CPU).
+    ///
+    /// - A lane-attached node-wide daemon is sealed to `all_devices()` (`0..N`), so envelope slots
+    ///   `start..start + gpus.len()` map directly to logical ordinals `start..start + gpus.len()`.
+    /// - A standalone per-lane spawned executor is sealed to `lane_devices(start, degree)`, so its
+    ///   CUDA-visible logical ordinals are always `0..gpus.len()`.
+    fn lane_target_devices(&self, start: usize, gpus: &[Device], lane_attached: bool) -> Vec<i32> {
+        if gpus.is_empty() {
+            return Vec::new();
+        }
+        let base = if lane_attached { start } else { 0 };
+        (0..gpus.len()).map(|offset| (base + offset) as i32).collect()
+    }
     /// Every GPU in this machine's envelope, comma-separated (used to seal the single node-wide
     /// `cozy-runtime` daemon across GPUs `0..N-1`).
     fn all_devices(&self) -> io::Result<String> {
@@ -3211,12 +3208,11 @@ impl Pool {
     }
     /// Each idle executor's processes, its leader first, and when it last came back idle, least
     /// recently used first: what a full disk may end to let the models they hold open go
-    /// (`Service::room_for`). Each rank of a group opens what it loads under its own pid
-    /// (Runtime's `_follower_load`), so its followers' holds are the group's.
+    /// (`Service::room_for`).
     pub(crate) fn idle_executors(&self) -> Vec<(Vec<u32>, Instant)> {
         let each = |s: &Session| {
             let mut pids = vec![s.executor.birth.pid];
-            for birth in executor_births(&s.executor.birth, &s.followers) {
+            for birth in executor_births(&s.executor.birth) {
                 if !pids.contains(&birth.pid) {
                     pids.push(birth.pid);
                 }
@@ -3537,7 +3533,7 @@ impl Pool {
         let mut callbacks = Callbacks {
             engine, pool: self, id: preparation.map_or("", Stoppable::id), seen: Default::default(),
             generation: &member.held.record, spool: None, caller: None, calls: None,
-            formation: None, host: self.host.as_deref(),
+            host: self.host.as_deref(),
         };
         let reply = session.executor.command(
             &Command::Map(Map {
@@ -3658,7 +3654,7 @@ impl Pool {
                 return Ok(Disposition::Cached);
             }
             drop(idle);
-            let births = executor_births(&session.executor.birth, &session.followers);
+            let births = executor_births(&session.executor.birth);
             let (plan, start) = (session.env.clone(), session.start);
             session.executor.terminate()?;
             self.retire_returned(&plan, start, &births);
@@ -3828,7 +3824,7 @@ impl Pool {
                         births.extend(pending.processes.iter().cloned());
                     }
                     if births.is_empty() {
-                        births.extend(record.process.iter().flat_map(|birth| executor_births(birth, &[])));
+                        births.extend(record.process.iter().flat_map(executor_births));
                     }
                 }
                 // Never block waiting for a still-alive supervised node-wide daemon OS process
@@ -3974,7 +3970,7 @@ impl Pool {
             keys.iter().filter_map(|key| sessions.remove(key)).collect()
         };
         for session in gone {
-            let births = executor_births(&session.executor.birth, &session.followers);
+            let births = executor_births(&session.executor.birth);
             self.retire_returned(&session.env, session.start, &births);
         }
         let gone: Vec<_> = self.tenants.lock().unwrap().values().filter(|t| t.exact.ended())
@@ -5868,7 +5864,6 @@ impl Pool {
                     call_interfaces: crate::calls::call_interfaces(held),
                     constructions: vec![],
                     package_interface: interface,
-                    sequence_parallel_degree: 1,
                     import_only: true,
                     memo: executor.memo_settings(),
                     gpu_memory_limit: None,
@@ -6150,7 +6145,7 @@ impl Pool {
                 say(engine, id, &stage);
                 let born = Mutex::new(vec![]);
                 let on_birth = |birth: &Birth, cancel: &Cancellation| {
-                    born.lock().unwrap().extend(executor_births(birth, &[]));
+                    born.lock().unwrap().extend(executor_births(birth));
                     engine.register_managed(id, birth.clone(), stops(cancel.clone()))
                 };
                 let created = self.new_session(engine, &held, &plan, start, on_birth);
@@ -6977,7 +6972,6 @@ impl Pool {
             generation: plan.generation.clone(),
             application: held.record.application.clone(),
             degree: plan.degree,
-            followers: vec![],
             started: false,
             loaded: BTreeMap::new(),
             loaded_apps: BTreeMap::new(),
@@ -7052,6 +7046,8 @@ impl Pool {
             false => error,
         };
         let lane = self.lane_devices(start, degree)?;
+        let target_devices =
+            self.lane_target_devices(start, gpus, session.executor.is_lane_attached());
         let mut callbacks = Callbacks {
             engine,
             pool: self,
@@ -7061,13 +7057,6 @@ impl Pool {
             spool: None,
             caller: None,
             calls,
-            formation: Some(Formation {
-                tenants: self.tenants.clone(),
-                leader: session.executor.birth.clone(),
-                plan: session.env.clone(),
-                start,
-                width: session.degree as usize,
-            }),
             host: self.host.as_deref(),
         };
         if !session.started {
@@ -7090,7 +7079,6 @@ impl Pool {
                     devices: lane.clone(),
                     application: held.record.application.clone(),
                     package_interface: interface_path.clone(),
-                    sequence_parallel_degree: ranks,
                     import_only: false,
                     call_interfaces: crate::calls::call_interfaces(held),
                     constructions: constructions(&plan),
@@ -7114,32 +7102,6 @@ impl Pool {
                 serde_json::from_value(started.stages.clone()).unwrap_or_default();
             if session.launch.mode == "spawn" {
                 crate::machine::speed::imported(std::time::Duration::from_secs_f64(session.launch.ms / 1e3), &session.launch.start);
-            }
-            let in_process_multi_gpu = ranks > 1 && session.executor.hello.multi_lane > 0;
-            if !in_process_multi_gpu && started.follower_pids.len() + 1 != ranks as usize {
-                return Err(io::Error::other(Refused {
-                    code: "group_unformed".into(),
-                    detail: format!(
-                        "a {degree}-GPU start reported followers {:?}",
-                        started.follower_pids
-                    ),
-                }));
-            }
-            session.followers = if in_process_multi_gpu {
-                vec![]
-            } else {
-                callbacks
-                    .formation
-                    .as_ref()
-                    .map_or(Ok(vec![]), |formation| {
-                        formation.register(&started.follower_pids)
-                    })?
-            };
-            if !in_process_multi_gpu && session.followers.len() + 1 != ranks as usize {
-                return Err(io::Error::other(Refused {
-                    code: "group_unformed".into(),
-                    detail: "a follower exited before its GPU ledger could be associated".into(),
-                }));
             }
             session.started = true;
         }
@@ -7170,7 +7132,6 @@ impl Pool {
                     actor: actor.clone(),
                     construction: construction.clone(),
                     devices: lane.clone(),
-                    sequence_parallel_degree: ranks,
                     models: vec![Binding {
                         application: held.record.application.clone(),
                         package_interface: interface_path.to_string_lossy().into_owned(),
@@ -7194,7 +7155,6 @@ impl Pool {
                         actor,
                         construction: construction.clone(),
                         devices: lane.clone(),
-                        sequence_parallel_degree: ranks,
                         models: plan.slots.iter().map(load).collect(),
                         // The request it loads for names a kernel: its build is imported first.
                         attention_pin: match load_only {
@@ -7335,9 +7295,8 @@ impl Pool {
         let prepared = command_ok(prepared)?;
         // The GPU permits already scheduled this call. Its shape names only its measurements.
         let shape = shape(&prepared.features);
-        let pids: Vec<u32> = std::iter::once(session.executor.birth.pid).chain(session.followers.iter().map(|f| f.birth().pid)).collect();
-        let ranks = gpus.iter().enumerate().map(|(rank, gpu)| memory::Rank {
-            pid: pids.get(rank).copied().unwrap_or(session.executor.birth.pid),
+        let ranks = gpus.iter().map(|gpu| memory::Rank {
+            pid: session.executor.birth.pid,
             gpu: gpu.memory.as_ref().map_or_else(String::new, |memory| memory.uuid.clone()),
         }).collect();
         let call = memory::Call { ranks, package: construction.clone(), shape: shape.clone() };
@@ -7373,9 +7332,8 @@ impl Pool {
             crate::slowed::without_kernels(engine, id, &session.kernels_absent);
         }
         let invoking = session.executor.lookahead().invoking(id);
-        // A call alone in its process is asked to stop on a cancel, so its reply keeps what it measured
-        // (cl-1154). A group's ranks are killed: its followers could wait on a collective rank 0 left.
-        let stoppable = session.followers.is_empty().then(|| session.executor.stoppable(id));
+        // Request cooperative stop on cancel so the reply preserves measured timings (cl-1154).
+        let stoppable = session.executor.stoppable(id);
         engine.watch_previews(id, session.executor.previews(id));
         engine.notify_activity(); // Queued work may have arrived before this executor became ready.
         self.invoked(id);
@@ -7407,7 +7365,7 @@ impl Pool {
             display_limit: self.display_limit(&lane),
             scratch: Some(scratch),
             store,
-            target_devices: Vec::new(),
+            target_devices,
         }));
         let use_custom_kernel_watchdog = held
             .record
@@ -7451,32 +7409,22 @@ impl Pool {
                 tracing::warn!("run {id}: applied attention pin not recorded: {error}");
             }
         }
-        // Rank 0 answered, so a follower that ended during the call is the group's first fault.
-        let lost = self.lost_followers(start, degree, &session.followers);
         let cuda_poisoned = is_reply_cuda_poisoned(&reply);
-        let lost_state =
-            !reply.quiescent || !reply.poisoned.is_empty() || !lost.is_empty() || cuda_poisoned;
+        let lost_state = !reply.quiescent || !reply.poisoned.is_empty() || cuda_poisoned;
         if !reply.ok || lost_state {
-            let mut reason = unsettled(&reply, &lost);
+            let mut reason = unsettled(&reply);
             if cuda_poisoned && reason.code != CUDA_CONTEXT_POISONED_CODE {
                 reason.code = CUDA_CONTEXT_POISONED_CODE.into();
             }
-            // What ended its GPU state: a follower that died (its pid and GPU), else the leader's
-            // own latch. Every rank writes the leader's stderr (followers inherit its fd), so the
-            // dead rank's last words, its abort or CUDA error, are in the tail kept with it.
-            let fault = match (lost.is_empty(), reply.poisoned.is_empty(), cuda_poisoned) {
-                (false, _, _) => lost.clone(),
-                (true, false, _) => reply.poisoned.clone(),
-                (true, true, true) => reason.detail.clone(),
-                (true, true, false) if lost_state => {
+            let fault = match (reply.poisoned.is_empty(), cuda_poisoned) {
+                (false, _) => reply.poisoned.clone(),
+                (true, true) => reason.detail.clone(),
+                (true, false) if lost_state => {
                     "the executor did not settle quiescent".to_string()
                 }
-                (true, true, false) => String::new(),
+                (true, false) => String::new(),
             };
-            // The author's failure keeps its traceback and origin in triage; a group fault keeps
-            // the dead rank's stderr too. Kept before the kill, while the leader still holds it.
-            // A follower that died first leaves a leader's traceback that only says the group broke.
-            match reply.outcome.as_ref().filter(|o| !o.traceback.is_empty() && lost.is_empty()) {
+            match reply.outcome.as_ref().filter(|o| !o.traceback.is_empty()) {
                 Some(outcome) => keep_triage(engine, id, &session.executor, outcome, &fault),
                 None if lost_state => {
                     keep_lifecycle_triage(engine, id, session.executor.birth.pid,
@@ -7551,22 +7499,6 @@ impl Pool {
             .map(|slot| (slot.binding.model_binding_path.clone(), slot.placeable.iter().map(|component| (component.clone(), 1)).collect()))
             .collect()
     }
-
-    /// Followers whose process has ended, as people name their GPUs ("GPU 1's process 3224
-    /// ended"); empty while the whole group lives.
-    fn lost_followers(&self, start: usize, degree: u32, followers: &[platform::process::Exact]) -> String {
-        let lane = self.lane(start, degree).unwrap_or_default();
-        followers
-            .iter()
-            .enumerate()
-            .filter(|(_, follower)| follower.ended())
-            .map(|(index, follower)| {
-                let gpu = lane.get(index + 1).map_or("?", |d| d.entry.as_str());
-                format!("GPU {gpu}'s process {} ended", follower.birth().pid)
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
 }
 
 /// No deadline authorizes release: exact kernel exits wake the existing activity loop.
@@ -7608,9 +7540,8 @@ fn await_executor_exit(engine: &Arc<Engine>, births: &[Birth]) {
     }
 }
 
-fn executor_births(leader: &Birth, followers: &[platform::process::Exact]) -> Vec<Birth> {
+fn executor_births(leader: &Birth) -> Vec<Birth> {
     let mut processes = platform::process::group_members(leader);
-    processes.extend(followers.iter().map(|exact| exact.birth().clone()));
     processes.push(leader.clone());
     processes
 }
@@ -7625,16 +7556,16 @@ fn session_exit_births(session: &Session) -> Vec<Birth> {
     if session.executor.is_lane_attached() && session.executor.is_alive() {
         return Vec::new();
     }
-    executor_births(&session.executor.birth, &session.followers)
+    executor_births(&session.executor.birth)
 }
 
 fn defer_completion(
     engine: &Arc<Engine>, id: &str, session: &Session, outcome: Outcome,
 ) -> io::Result<()> {
-    // Always name the exact registered executor birth (plus followers) so `journal.defer_completion`
+    // Always name the exact registered executor birth so `journal.defer_completion`
     // holds custody cleanly until `returned_managed` clears `pending.processes` and `keep_idle`
     // preserves the warm lane session, or `settle` filters live shared node-daemon births on error.
-    engine.defer_completion(id, outcome, executor_births(&session.executor.birth, &session.followers))
+    engine.defer_completion(id, outcome, executor_births(&session.executor.birth))
 }
 
 /// A request's shape key: its normalized features (PrepareRequest's axes, in name order) as
@@ -7834,10 +7765,7 @@ fn host_out_of_memory() -> String {
 
 /// Why an invoke ends its executor: the call's outcome, else the executor's own refusal (an
 /// older Runtime answers `ok: false` when the attempt raised outside its handler), never "".
-fn unsettled(reply: &Frame, lost: &str) -> Refused {
-    if !lost.is_empty() {
-        return Refused { code: "group_broken".into(), detail: format!("{lost} during the call") };
-    }
+fn unsettled(reply: &Frame) -> Refused {
     let (code, detail) = match &reply.outcome {
         // A successful outcome's `ok` names no fault: what ended the executor comes below.
         Some(o) if !o.code.is_empty() && o.code != "ok" => (o.code.as_str(), o.message.as_str()),
@@ -8185,8 +8113,7 @@ pub(crate) fn output_bindings(bindings: Vec<device_executor::AssetBinding>) -> V
         .collect()
 }
 
-/// An executor's refusal of a lifecycle command (start, load), in its own words:
-/// a group's names the GPU whose fault came first (Runtime `RankGroup` latches it).
+/// An executor's refusal of a lifecycle command (start, load), in its own words.
 #[derive(Debug)]
 struct Refused {
     code: String,
@@ -8292,35 +8219,6 @@ fn constructions(plan: &Plan) -> Vec<Construction> {
     plan.slots.iter().map(slot).collect()
 }
 
-/// A group's formation: rank 0 reports each follower it spawned (a progress frame's
-/// `follower_pids`, before the follower opens memory, then Start's reply), and each becomes its
-/// GPU's tenant at once, so its lease peer is known when it dials.
-struct Formation {
-    tenants: memory::Tenants,
-    leader: Birth,
-    plan: String,
-    start: usize,
-    width: usize,
-}
-
-impl Formation {
-    /// The reported followers in rank 0's own process group, each registered as its tenant.
-    fn register(&self, pids: &[u32]) -> io::Result<Vec<Exact>> {
-        let members = platform::process::group_members(&self.leader);
-        let followers: Vec<Exact> = pids
-            .iter()
-            .filter_map(|pid| members.iter().find(|m| m.pid == *pid))
-            .filter_map(|birth| Exact::open(birth).ok().flatten())
-            .collect();
-        let tenant = |follower: &Exact| -> io::Result<(u32, Tenant)> {
-            let tenant = Tenant { plan: self.plan.clone(), start: self.start, width: self.width, exact: follower.try_clone()? };
-            Ok((follower.birth().pid, tenant))
-        };
-        self.tenants.register(followers.iter().map(tenant).collect::<io::Result<Vec<_>>>()?);
-        Ok(followers)
-    }
-}
-
 struct Callbacks<'a> {
     engine: &'a Arc<Engine>,
     pool: &'a Pool,
@@ -8334,19 +8232,12 @@ struct Callbacks<'a> {
     caller: Option<&'a crate::calls::Caller>,
     /// The machine's calls: a weights output goes to its run's destination through them.
     calls: Option<&'a Arc<crate::calls::Calls>>,
-    /// Its executor's group, forming at Start.
-    formation: Option<Formation>,
     /// The host watcher: each frame nudges it to look (the only wakeup where the kernel gives
     /// none, cgroup v1 with PSI denied).
     host: Option<&'a memory::Host>,
 }
 impl Services for Callbacks<'_> {
     fn progress(&mut self, frame: &Frame) {
-        if let (Some(formation), false) = (&self.formation, frame.follower_pids.is_empty()) {
-            if let Err(error) = formation.register(&frame.follower_pids) {
-                tracing::warn!("run {}: followers {:?} unregistered: {error}", self.id, frame.follower_pids);
-            }
-        }
         if let Some(host) = self.host {
             host.nudge();
         }
@@ -9046,7 +8937,6 @@ mod gpu_affinity_tests {
             generation: "gen-1".into(),
             application: "app:main".into(),
             degree,
-            followers: vec![],
             started: true,
             loaded,
             loaded_apps: BTreeMap::new(),
@@ -10039,12 +9929,14 @@ if __name__ == "__main__":
         let upscale_entry =
             api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
 
-        // On a cold 2-GPU pool, capability check lazily probes `Hello` once (~10ms, zero GPU VRAM)
-        // so Run #1 immediately unlocks multi-GPU Ulysses (`degree == 2`) and subsequent lanes
-        // attach to the exact same probed daemon PID without double-spawning.
+        // On a cold 2-GPU pool, `supports_multi_gpu_for` lazily probes `Hello` once (~10ms, zero
+        // GPU VRAM) and subsequent lanes attach to the exact same probed daemon PID without
+        // double-spawning. Static JSON manifests no longer force `degree > 1`, so `degree_for`
+        // stays single-GPU (`1`) until `Hello::parallel_capabilities` advertises wired multi-rank
+        // execution.
         assert!(pool.node_daemon_pid_for(&mock_bin).is_none());
         assert!(pool.supports_multi_gpu_for(&held.record));
-        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 2);
+        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 1);
         let probed_pid = pool
             .node_daemon_pid_for(&mock_bin)
             .expect("cold capability probe must spawn node daemon once");
@@ -10069,10 +9961,11 @@ if __name__ == "__main__":
         assert_eq!(lane0.executor.birth.pid, daemon_pid);
         assert_eq!(lane1.executor.birth.pid, daemon_pid);
 
-        // Capability negotiated (`Hello::multi_lane == 1`): multi-GPU Ulysses degree=2 unlocked!
+        // Capability negotiated (`Hello::multi_lane == 1`), while static JSON manifests stay
+        // single-GPU (`degree == 1`, `widths == [1]`) until runtime advertises real capabilities.
         assert!(pool.supports_multi_gpu_for(&held.record));
-        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 2);
-        assert_eq!(pool.widths(upscale_entry, &held.record, 0), vec![1, 2]);
+        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 1);
+        assert_eq!(pool.widths(upscale_entry, &held.record, 0), vec![1]);
 
         // Return Lane 0 and Lane 1 idle with cached models, then open Gang Lane 0..2 on SAME PID.
         lane0.started = true;
@@ -10108,21 +10001,19 @@ if __name__ == "__main__":
             2,
             "idle GPU 0 & GPU 1 lanes must stay alive in pool across Ulysses gang start"
         );
-        // Gang Start succeeds with `follower_pids: []` because `multi_lane == 1`!
+        // Gang Start succeeds cleanly in-process because `multi_lane == 1`!
         let start_reply = gang
             .executor
             .command(
                 &Command::Start(Start {
                     devices: "0,1".into(),
                     application: held.record.application.clone(),
-                    sequence_parallel_degree: 2,
                     ..Start::default()
                 }),
                 &mut device_executor::Baseline,
             )
             .expect("gang Start");
         assert!(start_reply.ok);
-        assert!(start_reply.follower_pids.is_empty());
         drop(gang);
 
         // 2. Crash & Recovery: unexpectedly kill the node daemon process and verify supervisor
@@ -10274,7 +10165,6 @@ if __name__ == "__main__":
                 &Command::Start(Start {
                     devices: "1".into(),
                     application: held.record.application.clone(),
-                    sequence_parallel_degree: 1,
                     ..Start::default()
                 }),
                 &mut device_executor::Baseline,
@@ -11240,12 +11130,11 @@ if __name__ == "__main__":
     }
 
     #[test]
-    fn cold_multi_gpu_pool_schedules_ulysses_degree_2_on_run_1_and_caps_legacy_single_lane_to_1() {
+    fn cold_multi_gpu_pool_ignores_static_json_degrees_and_probes_multi_lane_daemon() {
         // 1. Fresh cold 2-GPU pool with a multi-lane `cozy-runtime` (`Hello::multi_lane == 1`):
-        //    BEFORE any prior run populates `node_daemons`, a 2-GPU Ulysses-capable entrypoint
-        //    (`sequence_parallel: { degrees: [2, 4] }`) MUST get `degree == 2` on Run #1 for both
-        //    auto-width (`wanted == 0`) and explicit `--gpus 2` (`wanted == 2`), while a
-        //    single-GPU-only entrypoint does NOT trigger an unnecessary probe.
+        //    Static JSON `sequence_parallel: { degrees: [2, 4] }` claims are IGNORED (`degree == 1`,
+        //    `widths == [1]`, zero unnecessary daemon probe). Explicit multi-lane capability checks
+        //    (`supports_multi_gpu_for`) still probe once, cache the daemon PID, and survive retirement.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let mock_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-cold-ulysses", 1);
@@ -11262,7 +11151,7 @@ if __name__ == "__main__":
                     { "path": "single_gpu.models.base", "class": "SingleGpuModel" }
                 ]
             });
-            let ulysses_entry = serde_json::json!({
+            let stale_json_ulysses_entry = serde_json::json!({
                 "name": "ulysses_generate",
                 "models": [
                     {
@@ -11273,33 +11162,33 @@ if __name__ == "__main__":
                 ]
             });
 
-            // Truly cold pool: `node_daemons` is empty, and a single-GPU-only job never spawns.
+            // Truly cold pool: neither single-GPU nor stale static JSON `sequence_parallel` claims
+            // spawn a daemon or lock GPUs 1..K-1.
             assert!(pool.node_daemon_pid_for(&mock_bin).is_none());
             assert_eq!(pool.degree_for(&single_gpu_entry, Some(&held.record), 0), 1);
             assert_eq!(pool.widths(&single_gpu_entry, &held.record, 0), vec![1]);
+            assert_eq!(pool.degree_for(&stale_json_ulysses_entry, Some(&held.record), 0), 1);
+            assert_eq!(pool.degree_for(&stale_json_ulysses_entry, Some(&held.record), 2), 1);
+            assert_eq!(pool.widths(&stale_json_ulysses_entry, &held.record, 0), vec![1]);
+            assert_eq!(pool.widths(&stale_json_ulysses_entry, &held.record, 2), vec![1]);
             assert!(
                 pool.node_daemon_pid_for(&mock_bin).is_none(),
-                "single-GPU-only entrypoints must not eagerly spawn a node daemon during scheduling"
+                "stale static JSON sequence_parallel claims must never trigger multi-GPU scheduling or spawn a daemon"
             );
 
-            // Run #1 for Ulysses-capable job (`sequence_parallel: [2, 4]`): immediately schedules
-            // `degree == 2` on the cold 2-GPU pool!
-            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 0), 2);
-            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 2), 2);
-            assert_eq!(pool.widths(&ulysses_entry, &held.record, 0), vec![1, 2]);
-            assert_eq!(pool.widths(&ulysses_entry, &held.record, 2), vec![2]);
+            // Explicit capability probe unlocks `supports_multi_gpu_for` and caches the daemon PID.
             assert!(pool.supports_multi_gpu_for(&held.record));
             assert!(pool.supports_multi_gpu_for_native(held.record.native_executor.as_ref()));
 
             let probed_pid = pool
                 .node_daemon_pid_for(&mock_bin)
-                .expect("cold Ulysses scheduling must probe and cache active node daemon");
+                .expect("capability probe must spawn and cache active node daemon");
 
-            // Run #1 gang session opens directly on the already-probed daemon PID (zero double-spawn).
+            // Gang session opens directly on the already-probed daemon PID (zero double-spawn).
             let plan_2gpu = make_strassen_plan(&held, &mock_bin, 2);
             let mut gang = pool
                 .new_session(&engine, &held, &plan_2gpu, 0, |_, _| Ok(()))
-                .expect("open Run #1 2-GPU Ulysses gang lane");
+                .expect("open 2-GPU gang lane");
             assert_eq!(gang.launch.mode, "node_daemon");
             assert_eq!(gang.executor.birth.pid, probed_pid);
             let start_reply = gang
@@ -11308,32 +11197,30 @@ if __name__ == "__main__":
                     &Command::Start(Start {
                         devices: "0,1".into(),
                         application: held.record.application.clone(),
-                        sequence_parallel_degree: 2,
                         ..Start::default()
                     }),
                     &mut device_executor::Baseline,
                 )
-                .expect("Run #1 gang Start");
+                .expect("gang Start");
             assert!(start_reply.ok);
-            assert!(start_reply.follower_pids.is_empty());
 
             // After a poisoned daemon is retired (clearing `node_daemons` state back to `None`),
-            // the very next scheduling decision must still lazily re-probe and schedule `degree == 2`.
+            // the next capability probe cleanly spawns a fresh daemon.
             let old_birth = gang.executor.birth.clone();
             drop(gang);
             assert!(pool.retire_poisoned_node_daemon(&old_birth));
             assert!(pool.node_daemon_pid_for(&mock_bin).is_none());
-            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 2), 2);
+            assert!(pool.supports_multi_gpu_for(&held.record));
             let new_pid = pool
                 .node_daemon_pid_for(&mock_bin)
-                .expect("post-retirement scheduling must re-probe fresh daemon");
+                .expect("post-retirement probe must spawn fresh daemon");
             assert_ne!(new_pid, probed_pid);
 
             pool.stop().expect("stop multi-lane pool cleanly");
         }
 
         // 2. Fresh cold 2-GPU pool with a legacy single-lane `cozy-runtime` (`Hello::multi_lane == 0`):
-        //    MUST refuse multi-GPU scheduling, refuse session launch, and never leave a lingering daemon.
+        //    MUST refuse multi-GPU capability, refuse session launch, and never leave a lingering daemon.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let legacy_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-cold-legacy", 0);
@@ -11346,11 +11233,7 @@ if __name__ == "__main__":
             let ulysses_entry = serde_json::json!({
                 "name": "ulysses_generate",
                 "models": [
-                    {
-                        "path": "ulysses_generate.models.base",
-                        "class": "UlyssesModel",
-                        "sequence_parallel": { "degrees": [2, 4] }
-                    }
+                    { "path": "ulysses_generate.models.base", "class": "UlyssesModel" }
                 ]
             });
 
@@ -11372,6 +11255,41 @@ if __name__ == "__main__":
     }
 
     #[test]
+    fn lane_target_devices_populates_executor_visible_logical_ordinals_and_empty_for_cpu() {
+        // Test partitioned physical envelope ("2,3") AND UUID-addressed envelope ("GPU-aaaa,GPU-bbbb")
+        // so both node-daemon (`lane_attached = true`, sealed to `all_devices()`) and standalone
+        // per-lane executors (`lane_attached = false`, sealed to `lane_devices(start, degree)`)
+        // always emit executor-visible logical CUDA ordinals matching `CUDA_VISIBLE_DEVICES`.
+        for devices in ["2,3", "GPU-aaaa,GPU-bbbb"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": devices }))
+                .expect("gpu config");
+            let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
+
+            let cpu_lane = pool.lane(0, 0).expect("cpu lane");
+            assert!(pool.lane_target_devices(0, cpu_lane, true).is_empty());
+            assert!(pool.lane_target_devices(0, cpu_lane, false).is_empty());
+
+            let gpu0 = pool.lane(0, 1).expect("envelope slot 0");
+            assert_eq!(pool.lane_target_devices(0, gpu0, true), vec![0]);
+            assert_eq!(pool.lane_target_devices(0, gpu0, false), vec![0]);
+
+            // Envelope slot 1: node daemon sees all 2 devices so slot 1 is logical ordinal 1;
+            // standalone executor is sealed to just slot 1 so its logical CUDA ordinal is 0!
+            let gpu1 = pool.lane(1, 1).expect("envelope slot 1");
+            assert_eq!(pool.lane_target_devices(1, gpu1, true), vec![1]);
+            assert_eq!(pool.lane_target_devices(1, gpu1, false), vec![0]);
+
+            let gang01 = pool.lane(0, 2).expect("gang 0..2");
+            assert_eq!(pool.lane_target_devices(0, gang01, true), vec![0, 1]);
+            assert_eq!(pool.lane_target_devices(0, gang01, false), vec![0, 1]);
+
+            pool.stop().expect("stop pool");
+        }
+    }
+
+    #[test]
     fn cached_checks_never_spawn_probe_failure_cleans_dir_with_cooldown_and_idle_daemon_reaps() {
         // 1. Read-only/cached helpers (`widths_cached`, `degree_for_cached`,
         //    `supports_multi_gpu_cached`) AND pure-CPU (`accelerator: false`, no/empty `calls`)
@@ -11387,11 +11305,7 @@ if __name__ == "__main__":
             let ulysses_entry = serde_json::json!({
                 "name": "ulysses_generate",
                 "models": [
-                    {
-                        "path": "ulysses_generate.models.base",
-                        "class": "UlyssesModel",
-                        "sequence_parallel": { "degrees": [2, 4] }
-                    }
+                    { "path": "ulysses_generate.models.base", "class": "UlyssesModel" }
                 ]
             });
             let cpu_no_calls = serde_json::json!({
@@ -11421,7 +11335,7 @@ if __name__ == "__main__":
             // 2. Once probed active, `idle_handles()` includes the daemon's pidfd, and if the
             //    idle daemon crashes before Run #1, `reap()` reaps it cleanly and preserves
             //    `supports_multi_gpu_cached == true` (`MultiLaneKnown`) for queued dispatches.
-            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 2), 2);
+            assert!(pool.supports_multi_gpu_for(&held.record));
             let pid = pool
                 .node_daemon_pid_for(&mock_bin)
                 .expect("probed daemon active");
@@ -11482,16 +11396,6 @@ if __name__ == "__main__":
             let pool_root = dir.path().join("pool");
             let pool = Pool::new(&pool_root, cfg, store).expect("pool");
             let held = make_held_strassen_gen(dir.path(), broken_bin.clone());
-            let ulysses_entry = serde_json::json!({
-                "name": "ulysses_generate",
-                "models": [
-                    {
-                        "path": "ulysses_generate.models.base",
-                        "class": "UlyssesModel",
-                        "sequence_parallel": { "degrees": [2, 4] }
-                    }
-                ]
-            });
 
             // Snapshot entries in `pool_root` before failed probes.
             let count_uuid_dirs = || -> usize {
@@ -11509,10 +11413,10 @@ if __name__ == "__main__":
             };
             assert_eq!(count_uuid_dirs(), 0);
 
-            // Call `degree_for` 4 times back-to-back: broken binary must only be spawned ONCE
-            // due to `ProbeFailed` cooldown, and must leak ZERO `<uuid>/` directories!
+            // Call `supports_multi_gpu_for` 4 times back-to-back: broken binary must only be
+            // spawned ONCE due to `ProbeFailed` cooldown, and must leak ZERO `<uuid>/` directories!
             for _ in 0..4 {
-                assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 2), 1);
+                assert!(!pool.supports_multi_gpu_for(&held.record));
             }
             let launches = fs::read_to_string(&counter_file)
                 .unwrap_or_default()
@@ -11529,9 +11433,9 @@ if __name__ == "__main__":
             );
 
             // Strassen hot-swap (`retire_native_executors`) clears the cooldown so a newly swapped
-            // binary is probed freshly on the next scheduling decision.
+            // binary is probed freshly on the next capability check.
             pool.retire_native_executors().expect("retire native");
-            assert_eq!(pool.degree_for(&ulysses_entry, Some(&held.record), 2), 1);
+            assert!(!pool.supports_multi_gpu_for(&held.record));
             let launches_after = fs::read_to_string(&counter_file)
                 .unwrap_or_default()
                 .lines()

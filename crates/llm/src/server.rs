@@ -4629,7 +4629,6 @@ mod tests {
             devices: "0".into(),
             application: "llm".into(),
             package_interface: PathBuf::new(),
-            sequence_parallel_degree: 1,
             import_only: false,
             call_interfaces: Vec::new(),
             constructions: Vec::new(),
@@ -4746,7 +4745,6 @@ mod tests {
             tensorfs: None,
             actor: String::new(),
             devices: "0".into(),
-            sequence_parallel_degree: 1,
             models: vec![Binding {
                 store: dir.path().to_string_lossy().into_owned(),
                 snapshot: header_ref.id(),
@@ -6014,7 +6012,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: String::new(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     store: dir.path().to_string_lossy().into_owned(),
                     snapshot: snap.into(),
@@ -6076,7 +6073,6 @@ mod tests {
                 devices: String::new(),
                 application: "cozy-llm".into(),
                 package_interface: PathBuf::new(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -6135,7 +6131,6 @@ mod tests {
                     tensorfs: None,
                     actor: String::new(),
                     devices: String::new(),
-                    sequence_parallel_degree: 1,
                     models: vec![Binding {
                         store: dir.path().to_string_lossy().into_owned(),
                         snapshot: snap_a.clone(),
@@ -6162,7 +6157,6 @@ mod tests {
                     tensorfs: None,
                     actor: String::new(),
                     devices: String::new(),
-                    sequence_parallel_degree: 1,
                     models: vec![Binding {
                         store: dir.path().to_string_lossy().into_owned(),
                         snapshot: snap_a.clone(),
@@ -6185,7 +6179,6 @@ mod tests {
                     tensorfs: None,
                     actor: String::new(),
                     devices: String::new(),
-                    sequence_parallel_degree: 1,
                     models: vec![Binding {
                         store: dir.path().to_string_lossy().into_owned(),
                         snapshot: snap_b.clone(),
@@ -6294,7 +6287,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: String::new(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     store: dir.path().to_string_lossy().into_owned(),
                     snapshot: snap.into(),
@@ -6490,7 +6482,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: String::new(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     store: store_dir.path().to_string_lossy().into_owned(),
                     snapshot: snap.into(),
@@ -6880,7 +6871,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: String::new(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     store: store_dir.path().to_string_lossy().into_owned(),
                     snapshot: snap.clone(),
@@ -7465,7 +7455,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: String::new(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     store: dir.path().to_string_lossy().into_owned(),
                     snapshot: snap.into(),
@@ -7625,7 +7614,6 @@ mod tests {
                     tensorfs: None,
                     actor: String::new(),
                     devices: String::new(),
-                    sequence_parallel_degree: 1,
                     models: vec![Binding {
                         store: dir.path().to_string_lossy().into_owned(),
                         snapshot: snap,
@@ -8499,7 +8487,6 @@ mod tests {
                 devices: String::new(),
                 application: "cozy-llm".into(),
                 package_interface: PathBuf::new(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -8528,7 +8515,6 @@ mod tests {
                     tensorfs: None,
                     actor: String::new(),
                     devices: String::new(),
-                    sequence_parallel_degree: 1,
                     models: vec![executor_api::Binding {
                         store: dir.path().to_string_lossy().into_owned(),
                         snapshot: snap.clone(),
@@ -8758,7 +8744,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: String::new(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     store: dir.path().to_string_lossy().into_owned(),
                     snapshot: snap.into(),
@@ -8878,7 +8863,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: String::new(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     store: dir.path().to_string_lossy().into_owned(),
                     snapshot: snap.into(),
@@ -8956,7 +8940,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: String::new(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     store: dir.path().to_string_lossy().into_owned(),
                     snapshot: snap.into(),
@@ -9027,7 +9010,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: String::new(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     store: dir.path().to_string_lossy().into_owned(),
                     snapshot: snap.into(),
@@ -9105,7 +9087,6 @@ mod tests {
             tensorfs: None,
             actor: String::new(),
             devices: String::new(),
-            sequence_parallel_degree: 1,
             models: vec![Binding {
                 store: dir.path().to_string_lossy().into_owned(),
                 snapshot: snap_a.clone(),

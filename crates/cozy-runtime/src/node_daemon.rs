@@ -1506,7 +1506,7 @@ mod tests {
 
         // 2. Open 3 concurrent lanes (GPU 0, GPU 1, and 2-GPU Ulysses gang [0, 1]) inside ONE
         //    cozy-runtime daemon process!
-        let mut open_and_start = |name: &str, devices: &str, degree: u32| -> LocalStream {
+        let mut open_and_start = |name: &str, devices: &str| -> LocalStream {
             let sock = dir.path().join(format!("{name}.sock"));
             let listener = LocalListener::bind(&sock).expect("bind lane");
             let reply = exchange(
@@ -1531,21 +1531,16 @@ mod tests {
                 &Command::Start(Start {
                     devices: devices.into(),
                     application: "flux_2.app:app".into(),
-                    sequence_parallel_degree: degree,
                     ..Start::default()
                 }),
             );
             assert!(start.ok, "start {name} failed: {start:?}");
-            assert!(
-                start.follower_pids.is_empty(),
-                "in-process multi-lane daemon uses 0 follower OS processes"
-            );
             lane
         };
 
-        let lane0 = open_and_start("lane-0", "0", 1);
-        let lane1 = open_and_start("lane-1", "1", 1);
-        let gang = open_and_start("gang-0-1", "0,1", 2);
+        let lane0 = open_and_start("lane-0", "0");
+        let lane1 = open_and_start("lane-1", "1");
+        let gang = open_and_start("gang-0-1", "0,1");
 
         // Close lanes first, then control stream -> clean shutdown with zero hangs.
         drop((lane0, lane1, gang, ctrl));

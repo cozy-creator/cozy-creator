@@ -74,8 +74,8 @@ impl Generation {
         self.native_executor.is_some()
     }
 
-    /// True when this generation's executor supports multi-GPU distributed groups (`degree > 1`
-    /// with follower rank processes reporting `follower_pids` in `Start`).
+    /// True when this generation's executor supports multi-GPU groups without requiring
+    /// node-daemon `Hello::multi_lane` negotiation.
     pub(crate) fn supports_multi_gpu_group(&self) -> bool {
         self.native_executor
             .as_ref()

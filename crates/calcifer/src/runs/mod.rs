@@ -736,6 +736,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         crate::private_io::check_project_placement(&project, &root, &set)?
     } else { set };
     let mut on = set.first().cloned().unwrap_or_else(|| default_on(api));
+    validate_provisioning_gpus(&on, ask.gpus, ask.warm.is_some())?;
     // A machine on an older minor this computer may move is updated first, which the client follows, then asks again (cl-1069). Before
     // anything is resolved there, local code's install too. Of several, placement does this for each.
     if let (On::Machine(machine), For::Run, 1) = (&on, purpose, set.len()) {
@@ -858,7 +859,9 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // Its size and cost as its function's estimate reads the payload (cl-1286): its own variables, else the guess.
     let cost = input.as_ref().map(|input| std::sync::Arc::new(::needs::Cost::declared(&callable.request, &callable.estimate, input)));
     let size = cost.as_ref().map(|cost| cost.size.clone()).unwrap_or_default();
-    let gpus = ask.gpus.unwrap_or(0);
+    // Existing machines always schedule multi-GPU width automatically (`0`); `ask.gpus` only
+    // selects the rental size when provisioning with `--on new[:sku]`.
+    let gpus = 0;
     let (estimates, count) = match purpose {
         For::Estimate(count) => (true, count),
         _ => (false, 1),
@@ -909,7 +912,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             }
             offers = offered;
         }
-        Resolved::Release { package, card, .. } if matches!(on, On::New(None)) => {
+        Resolved::Release { package, card, .. } if should_consider_instead_of_renting(&on, ask.gpus) => {
             let run = Weighed { hub: &hub, package, release: &card.release, function: &callable.name, spec: &submit.spec, size, gpus, gpu: needs_gpu };
             if let Some((machine, said, offered)) = instead_of_renting(api, run).await {
                 // Not what was asked: said as a warning, which every client shows.
@@ -1112,6 +1115,22 @@ fn project_of(api: &Api, ask: &RunRequest) -> Result<Option<PathBuf>, Error> {
     Ok(project)
 }
 
+fn should_consider_instead_of_renting(on: &On, gpus: Option<u32>) -> bool {
+    matches!(on, On::New(None)) && gpus.is_none()
+}
+
+fn validate_provisioning_gpus(on: &On, gpus: Option<u32>, warm: bool) -> Result<(), Error> {
+    if gpus.is_some() && !warm && !matches!(on, On::New(_)) {
+        return Err(Error::new(
+            Kind::Usage,
+            "gpus_requires_new",
+            "--gpus only sets the GPU count when provisioning a new machine with --on new[:sku]; multi-GPU execution on existing machines is automatic.",
+        )
+        .next("cozy machine rent <sku> --gpus <N>"));
+    }
+    Ok(())
+}
+
 /// Binds the ask's terms to `callable` of `code` (a warm run, its model choices only) into the
 /// submission, and what binding said.
 async fn call(
@@ -1124,6 +1143,7 @@ async fn call(
 ) -> Result<(SubmitRun, Vec<Note>, Vec<(String, crate::artifacts::ResolvedArtifact)>), Error> {
     if let Some(gpus) = ask.gpus {
         api::calcifer::gpu_count(&gpus.to_string()).map_err(|why| Error::new(Kind::Usage, "gpus_invalid", why))?;
+        validate_provisioning_gpus(&code.on, Some(gpus), ask.warm.is_some())?;
     }
     if let Some(pin) = &ask.attention_kernel {
         api::calcifer::attention_pin(pin).map_err(|why| Error::new(Kind::Usage, "attention_kernel_invalid", why))?;
@@ -1971,6 +1991,32 @@ mod tests {
         assert!(note.message.contains("sdxl/image"));
         assert!(note.message.contains("person-a/pony-mix"));
         assert!(note.message.contains("kungfu/wushu-action@0.80"));
+    }
+
+    #[test]
+    fn provisioning_gpus_rejected_for_existing_machines_and_allowed_for_new() {
+        use super::{On, validate_provisioning_gpus};
+
+        assert!(validate_provisioning_gpus(&On::New(None), Some(4), false).is_ok());
+        assert!(validate_provisioning_gpus(&On::New(Some("h100".into())), Some(4), false).is_ok());
+        assert!(validate_provisioning_gpus(&On::Machine("local".into()), None, false).is_ok());
+        assert!(validate_provisioning_gpus(&On::Machine("pod-a".into()), Some(2), true).is_ok());
+
+        for on in [On::Any, On::Machine("local".into()), On::Machine("pod-a".into())] {
+            let err = validate_provisioning_gpus(&on, Some(2), false).unwrap_err();
+            assert_eq!(err.code, "gpus_requires_new");
+        }
+    }
+
+    #[test]
+    fn explicit_provisioning_gpus_skips_instead_of_renting_diversion() {
+        use super::{On, should_consider_instead_of_renting};
+
+        assert!(should_consider_instead_of_renting(&On::New(None), None));
+        assert!(!should_consider_instead_of_renting(&On::New(None), Some(2)));
+        assert!(!should_consider_instead_of_renting(&On::New(None), Some(4)));
+        assert!(!should_consider_instead_of_renting(&On::New(Some("h100".into())), None));
+        assert!(!should_consider_instead_of_renting(&On::Machine("pod-a".into()), None));
     }
 }
 

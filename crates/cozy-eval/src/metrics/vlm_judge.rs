@@ -1937,7 +1937,6 @@ impl CozyLlamaJudge {
                 devices: devices.clone(),
                 application: "cozy-eval".to_owned(),
                 package_interface: PathBuf::new(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: Vec::new(),
                 constructions: Vec::new(),
@@ -1968,7 +1967,6 @@ impl CozyLlamaJudge {
                     tensorfs: None,
                     actor: String::new(),
                     devices: devices.clone(),
-                    sequence_parallel_degree: 1,
                     models: vec![Binding {
                         model_class: "CozyLlama".to_owned(),
                         snapshot: snapshot.to_string_lossy().into_owned(),
