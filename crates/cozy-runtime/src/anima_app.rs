@@ -41,12 +41,12 @@ use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 use tensorfs::store::Checkpoint;
 
 use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgba8,
 };
 use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, resolve_anima_hidden_states_cached,
 };
-use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
+use crate::media_io::{ImageFormat, ImageInputSource, encode_rgba_with_format};
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, local_file_fingerprint};
 #[cfg(feature = "cuda")]
@@ -1060,14 +1060,14 @@ pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
             return Ok((images, true, 0));
         }
 
-        let rgb = out.image.ok_or_else(|| {
+        let rgba = out.image.ok_or_else(|| {
             Error::Config("AnimaPipeline produced no decoded image (VAE missing)".into())
         })?;
-        let out_w = rgb.width as u32;
-        let out_h = rgb.height as u32;
-        let rgb_data = apply_image_face_identity_post_pass(
+        let out_w = rgba.width as u32;
+        let out_h = rgba.height as u32;
+        let rgba_data = apply_image_face_identity_post_pass_rgba8(
             extras.face_identity,
-            rgb.data,
+            rgba.data,
             out_w,
             out_h,
             &face_ref_images,
@@ -1075,7 +1075,7 @@ pub(crate) fn execute_anima_with_pipeline<W: Write + Send>(
             Some(Arc::clone(&engine)),
             "anima",
         )?;
-        let encoded = encode_rgb_with_format(&rgb_data, out_w, out_h, extras.output_format)?;
+        let encoded = encode_rgba_with_format(&rgba_data, out_w, out_h, extras.output_format)?;
         images.push(GeneratedImage {
             png_bytes: encoded,
             width: out_w,

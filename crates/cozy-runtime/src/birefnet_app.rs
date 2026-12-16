@@ -25,9 +25,7 @@ use crate::dispatch::ModelFamily;
 use strassen::Result;
 use tensorfs::sha256::hex_digest;
 
-use crate::media_io::{
-    ImageFormat, ImageInputSource, encode_rgb_with_format, encode_rgba_with_format,
-};
+use crate::media_io::{ImageFormat, ImageInputSource, encode_rgba_with_format};
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
 };
@@ -218,39 +216,28 @@ pub fn execute_birefnet_with_model<W: Write>(
 
     send_progress_frame(writer, request_id, "segmenting", 1, 1, ms, 1)?;
 
-    let (bytes, has_alpha) = match req.output_mode {
+    let (rgba, has_alpha) = match req.output_mode {
         BiRefNetOutputMode::RgbaCutout => {
             let cutout = birefnet::composite_rgba_cutout(&rgb_img, &alpha)?;
-            (
-                encode_rgba_with_format(&cutout.data, iw, ih, req.output_format)?,
-                true,
-            )
+            (cutout.data.clone(), true)
         }
         BiRefNetOutputMode::WhiteBackground => {
             let white = birefnet::composite_on_white(&rgb_img, &alpha)?;
-            (
-                encode_rgb_with_format(&white.data, iw, ih, req.output_format)?,
-                false,
-            )
+            (strassen_media::image::rgb8_to_rgba8(&white.data), false)
         }
         BiRefNetOutputMode::CustomRgb(bg) => {
             let comp = composite_on_rgb(&rgb_img, &alpha, bg)?;
-            (
-                encode_rgb_with_format(&comp.data, iw, ih, req.output_format)?,
-                false,
-            )
+            (strassen_media::image::rgb8_to_rgba8(&comp.data), false)
         }
         BiRefNetOutputMode::AlphaMask => {
-            let mut mask_rgb = Vec::with_capacity((iw as usize) * (ih as usize) * 3);
+            let mut mask_rgba = Vec::with_capacity((iw as usize) * (ih as usize) * 4);
             for &a in &alpha.alpha_u8 {
-                mask_rgb.extend_from_slice(&[a, a, a]);
+                mask_rgba.extend_from_slice(&[a, a, a, 255]);
             }
-            (
-                encode_rgb_with_format(&mask_rgb, iw, ih, req.output_format)?,
-                false,
-            )
+            (mask_rgba, false)
         }
     };
+    let bytes = encode_rgba_with_format(&rgba, iw, ih, req.output_format)?;
 
     let peak_vram_bytes = ctx.engine().mem_info().map_or(0, |(used, _)| used);
     Ok(BiRefNetOutput {
@@ -410,39 +397,28 @@ pub fn run_birefnet_synthetic_pipeline<W: Write>(
         .collect();
     let alpha = birefnet::AlphaMatte::from_f32(iw as usize, ih as usize, alpha_f32)?;
     send_progress_frame(writer, request_id, "segmenting", 1, 1, 0.5, 1)?;
-    let (bytes, has_alpha) = match req.output_mode {
+    let (rgba, has_alpha) = match req.output_mode {
         BiRefNetOutputMode::RgbaCutout => {
             let cut = birefnet::composite_rgba_cutout(&rgb_img, &alpha)?;
-            (
-                encode_rgba_with_format(&cut.data, iw, ih, req.output_format)?,
-                true,
-            )
+            (cut.data.clone(), true)
         }
         BiRefNetOutputMode::WhiteBackground => {
             let w = birefnet::composite_on_white(&rgb_img, &alpha)?;
-            (
-                encode_rgb_with_format(&w.data, iw, ih, req.output_format)?,
-                false,
-            )
+            (strassen_media::image::rgb8_to_rgba8(&w.data), false)
         }
         BiRefNetOutputMode::CustomRgb(bg) => {
             let c = composite_on_rgb(&rgb_img, &alpha, bg)?;
-            (
-                encode_rgb_with_format(&c.data, iw, ih, req.output_format)?,
-                false,
-            )
+            (strassen_media::image::rgb8_to_rgba8(&c.data), false)
         }
         BiRefNetOutputMode::AlphaMask => {
-            let mut mask_rgb = Vec::with_capacity((iw as usize) * (ih as usize) * 3);
+            let mut mask_rgba = Vec::with_capacity((iw as usize) * (ih as usize) * 4);
             for &a in &alpha.alpha_u8 {
-                mask_rgb.extend_from_slice(&[a, a, a]);
+                mask_rgba.extend_from_slice(&[a, a, a, 255]);
             }
-            (
-                encode_rgb_with_format(&mask_rgb, iw, ih, req.output_format)?,
-                false,
-            )
+            (mask_rgba, false)
         }
     };
+    let bytes = encode_rgba_with_format(&rgba, iw, ih, req.output_format)?;
     Ok(BiRefNetOutput {
         bytes,
         media_type: req.output_format.media_type(),

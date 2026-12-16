@@ -3611,7 +3611,7 @@ impl ExecutorSession {
                 primary.as_ref(),
                 Some((_, ResolvedModel::FaceIdentity { .. }))
             );
-            if primary.is_none() || primary_is_face_identity {
+            if !is_explicit_vae_slot && (primary.is_none() || primary_is_face_identity) {
                 match resolve_model(ck.header()) {
                     Ok(model) => {
                         if primary.is_none()
@@ -4971,8 +4971,9 @@ impl ExecutorSession {
             MossImageRequestExtras::default()
         };
         let fibo2_extras = if family == ModelFamily::Fibo2 {
-            match Fibo2RequestExtras::from_payload(
+            match Fibo2RequestExtras::from_payload_with_app(
                 &prep.payload.0,
+                construction_app,
                 &prep.entrypoint,
                 &BTreeMap::new(),
             ) {
@@ -5048,6 +5049,26 @@ impl ExecutorSession {
             && !params.turbo
         {
             params.steps = sdxl_extras.scheduler.default_steps();
+        }
+        if family == ModelFamily::Fibo2 && fibo2_extras.rmbg3_mode.is_some() {
+            let obj = prep.payload.0.as_object();
+            params.prompt = crate::fibo2_app::rmbg3_prompt_json();
+            params.turbo = true;
+            if obj.is_none_or(|o| {
+                o.get("steps").is_none_or(Value::is_null)
+                    && o.get("num_inference_steps").is_none_or(Value::is_null)
+            }) {
+                params.steps = crate::fibo2_app::RMBG3_STEPS;
+            }
+            if obj.is_none_or(|o| {
+                o.get("guidance").is_none_or(Value::is_null)
+                    && o.get("guidance_scale").is_none_or(Value::is_null)
+            }) {
+                params.guidance_scale = crate::fibo2_app::RMBG3_GUIDANCE;
+            }
+            if obj.is_none_or(|o| o.get("seed").is_none_or(Value::is_null)) {
+                params.seed = 0;
+            }
         }
 
         if matches!(output_schema, OutputSchema::Single(_)) && params.num_images > 1 {
@@ -5196,6 +5217,9 @@ impl ExecutorSession {
                 "prompt_upsampling".into(),
                 Value::from(qwen_image_2_extras.prompt_upsampling),
             );
+            if qwen_image_2_extras.transparent {
+                features.insert("transparent".into(), Value::from(true));
+            }
         }
         if family == ModelFamily::Flux3Klein {
             features.insert(
@@ -5258,6 +5282,9 @@ impl ExecutorSession {
             );
             if fibo2_extras.has_edit_target {
                 features.insert("edit_preserve".into(), Value::from(true));
+            }
+            if let Some(rmbg_mode) = fibo2_extras.rmbg3_mode {
+                features.insert("output_mode".into(), Value::from(rmbg_mode.as_str()));
             }
         }
         if family == ModelFamily::Ideogram46 {
@@ -18277,8 +18304,9 @@ mod tests {
                 );
             }
         }
-        // `orbit` shares `ModelFamily::MinimaxH3` and has its own built-in manifest.
+        // `orbit` shares `ModelFamily::MinimaxH3` and `rmbg-3` shares `ModelFamily::Fibo2`.
         assert!(api::builtins::find_by_application("orbit:app").is_some());
+        assert!(api::builtins::find_by_application("rmbg_3:app").is_some());
     }
 
     #[test]

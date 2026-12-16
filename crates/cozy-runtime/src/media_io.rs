@@ -901,7 +901,12 @@ pub fn encode_rgb_with_format(
     }
 }
 
-/// Encode RGBA8 pixels in the requested [`ImageFormat`] (`png` RGBA or lossless `webp` RGBA).
+/// Encode uniform RGBA8 pixels (`width * height * 4` bytes) in the requested [`ImageFormat`]
+/// (`png` or lossless `webp`):
+/// - Keeps opaque encoding compact (`color_type = 2` RGB PNG / `alpha_is_used = false` WebP) when
+///   every pixel has `alpha == 255`.
+/// - Preserves full 8-bit alpha (`color_type = 6` RGBA PNG / `alpha_is_used = true` WebP) whenever
+///   any pixel has `alpha < 255`.
 pub fn encode_rgba_with_format(
     rgba: &[u8],
     width: u32,
@@ -909,10 +914,56 @@ pub fn encode_rgba_with_format(
     format: ImageFormat,
 ) -> Result<Vec<u8>> {
     match format {
-        ImageFormat::Png => encode_png_rgba(rgba, width, height),
+        ImageFormat::Png => strassen_media::image::encode_png_rgba_auto(rgba, width, height)
+            .map_err(|e| Error::Media(format!("PNG RGBA encode failed: {e}"))),
         ImageFormat::Webp => strassen_media::image::encode_webp_rgba(rgba, width, height)
             .map_err(|e| Error::Media(format!("WebP RGBA encode failed: {e}"))),
     }
+}
+
+/// Encode a uniform [`strassen_media::image::RgbaImage`] in the requested [`ImageFormat`].
+pub fn encode_uniform_rgba(
+    image: &strassen_media::image::RgbaImage,
+    format: ImageFormat,
+) -> Result<Vec<u8>> {
+    encode_rgba_with_format(&image.data, image.width as u32, image.height as u32, format)
+}
+
+/// Run an RGB8 pixel post-processor (`f`) over a uniform RGBA8 buffer while preserving every
+/// pixel's exact 8-bit alpha value (`0..=255`).
+pub fn apply_rgb_postprocess_to_rgba8<F>(mut rgba: Vec<u8>, f: F) -> Result<Vec<u8>>
+where
+    F: FnOnce(Vec<u8>) -> Result<Vec<u8>>,
+{
+    if !rgba.len().is_multiple_of(4) {
+        return Err(Error::Media(format!(
+            "RGBA8 buffer length {} is not a multiple of 4",
+            rgba.len()
+        )));
+    }
+    let pixels = rgba.len() / 4;
+    let rgb = strassen_media::image::rgba8_to_rgb8(&rgba);
+    let processed = f(rgb)?;
+    let expected_rgb = pixels
+        .checked_mul(3)
+        .ok_or_else(|| Error::Media("RGBA8 post-process byte count overflow".into()))?;
+    if processed.len() != expected_rgb {
+        return Err(Error::Media(format!(
+            "RGB post-processor returned {} bytes, expected {expected_rgb}",
+            processed.len()
+        )));
+    }
+    for (dst, src) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(processed.as_chunks::<3>().0)
+    {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
+    Ok(rgba)
 }
 
 /// Apply shared smart non-fighting RGB8 pixel preservation (`qwen_image_2::preserve_unchanged_rgb8`)
@@ -1014,6 +1065,36 @@ pub fn maybe_preserve_edit_rgb8_masked(
     let generated_rgb = output_rgb.clone();
     let preserved = maybe_preserve_edit_rgb8(edit_source, output_rgb, width, height, model_label)?;
     blend_outpaint_mask_rgb8(&preserved, &generated_rgb, mask)
+}
+
+/// Uniform RGBA8 wrapper around [`maybe_preserve_edit_rgb8_masked`]: returns `output_rgba`
+/// untouched with zero overhead when `edit_source` is `None`, and preserves exact 8-bit alpha
+/// when edit preservation runs.
+pub fn maybe_preserve_edit_rgba8_masked(
+    edit_source: Option<&qwen_image_2::SourceImage>,
+    outpaint_mask: Option<&[u8]>,
+    output_rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    model_label: &str,
+) -> Result<Vec<u8>> {
+    if edit_source.is_none() {
+        return Ok(output_rgba);
+    }
+    apply_rgb_postprocess_to_rgba8(output_rgba, |rgb| {
+        maybe_preserve_edit_rgb8_masked(edit_source, outpaint_mask, rgb, width, height, model_label)
+    })
+}
+
+/// Uniform RGBA8 wrapper around [`maybe_preserve_edit_rgb8`].
+pub fn maybe_preserve_edit_rgba8(
+    edit_source: Option<&qwen_image_2::SourceImage>,
+    output_rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    model_label: &str,
+) -> Result<Vec<u8>> {
+    maybe_preserve_edit_rgba8_masked(edit_source, None, output_rgba, width, height, model_label)
 }
 
 /// Returns `true` when `err` represents GPU VRAM exhaustion (`Error::OutOfMemory` or a CUDA
@@ -1218,6 +1299,26 @@ mod tests {
         let (decoded, w, h) = sdxl::png::decode_webp_lossless_rgba(&webp).unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(decoded, rgba);
+
+        // Uniform RGBA encoder emits compact RGB PNG/opaque WebP when all pixels have A=255,
+        // and preserves full 8-bit alpha whenever any pixel has A<255.
+        let png_alpha = encode_rgba_with_format(&rgba, 2, 2, ImageFormat::Png).unwrap();
+        assert_eq!(png_alpha[25], 6);
+        let opaque_rgba = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        let png_opaque = encode_rgba_with_format(&opaque_rgba, 2, 1, ImageFormat::Png).unwrap();
+        assert_eq!(png_opaque[25], 2);
+        let webp_opaque = encode_rgba_with_format(&opaque_rgba, 2, 1, ImageFormat::Webp).unwrap();
+        let webp_hdr = strassen_media::image::decode_webp_lossless_header(&webp_opaque).unwrap();
+        assert!(!webp_hdr.alpha_is_used);
+        let post = apply_rgb_postprocess_to_rgba8(rgba.clone(), |mut rgb| {
+            rgb[0] = 77;
+            Ok(rgb)
+        })
+        .unwrap();
+        assert_eq!(post[0], 77);
+        assert_eq!(post[3], 255);
+        assert_eq!(post[7], 128);
+        assert_eq!(post[11], 0);
 
         // Universal lossless WebP default + explicit PNG opt-in.
         assert_eq!(ImageFormat::default(), ImageFormat::Webp);

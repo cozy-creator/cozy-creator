@@ -715,6 +715,25 @@ pub struct DecodedImage {
     pub data: Vec<u8>,
 }
 
+impl DecodedImage {
+    /// Convert into a uniform packed RGBA8 buffer (`[H, W, 4]`), setting `A = 255` for opaque
+    /// RGB8 buffers and returning RGBA8 buffers directly without copying.
+    pub fn into_rgba8(self) -> Vec<u8> {
+        match self.format {
+            PixelFormat::Rgba8 => self.data,
+            PixelFormat::Rgb8 => strassen_media::image::rgb8_to_rgba8(&self.data),
+        }
+    }
+
+    /// Borrow or lift pixels into a uniform packed RGBA8 buffer (`[H, W, 4]`).
+    pub fn to_rgba8(&self) -> Vec<u8> {
+        match self.format {
+            PixelFormat::Rgba8 => self.data.clone(),
+            PixelFormat::Rgb8 => strassen_media::image::rgb8_to_rgba8(&self.data),
+        }
+    }
+}
+
 /// Convert interleaved `RGBA8` (`[H, W, 4]`, `[0, 255]`) to `NCHW` `[1, 4, H, W]` `f32` in `[-1, 1]`
 /// matching Diffusers `VaeImageProcessor.preprocess`.
 pub fn preprocess_rgba8_to_nchw_f32(rgba: &[u8], width: usize, height: usize) -> Result<Vec<f32>> {

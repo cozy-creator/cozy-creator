@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(test)]
 use sdxl::png::{encode_png_rgb, f32_chw_to_rgb_u8};
+use strassen_media::image::{encode_png_rgba_auto, f32_chw_to_rgba_u8};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::vae::VaeConfig;
 use sdxl::vae::{VaeDecoder, VaeTileConfig, check_finite_rgb, flux2_unpatchify_bn_f32};
@@ -30,7 +32,7 @@ use crate::edit_frame::{
 };
 use crate::face_identity_app::FaceIdentityMode;
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::face_identity_app::{FaceIdentityBindings, apply_image_face_identity_post_pass};
+use crate::face_identity_app::{FaceIdentityBindings, apply_image_face_identity_post_pass_rgba8};
 use crate::llm_client::{
     SharedLlmClientCache, ExtractedHiddenStates, Flux2EncoderProfile, LlmClientConfig,
     resolve_flux2_text_embeds_cached,
@@ -39,7 +41,7 @@ use crate::media_io::{
     ImageFormat, ImageInputSource, parse_reference_role_field, record_edit_reference_index,
 };
 #[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::media_io::{encode_rgb_with_format, maybe_preserve_edit_rgb8_masked};
+use crate::media_io::{encode_rgba_with_format, maybe_preserve_edit_rgba8_masked};
 use crate::sdxl_app::upload_nchw_for_vae;
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 
@@ -666,10 +668,11 @@ pub fn decode_flux2_latent_with_check_finite_rgb(
         &unpacked,
         [1, vae_decoder.config.latent_channels as usize, h_lat, w_lat],
     )?;
-    let rgb_chw_f32 = vae_decoder.decode_tiled_to_host_f32(ctx, &z, false, tile)?;
-    let (rgb_u8, _stats) = f32_chw_to_rgb_u8(&rgb_chw_f32, width, height)
+    let decoded_chw_f32 = vae_decoder.decode_tiled_to_host_f32(ctx, &z, false, tile)?;
+    let out_c = vae_decoder.config.out_channels as usize;
+    let (rgba_u8, _stats) = f32_chw_to_rgba_u8(&decoded_chw_f32, out_c, width, height)
         .map_err(|e| Error::Kernel(e.to_string()))?;
-    encode_png_rgb(&rgb_u8, width, height).map_err(|e| Error::Kernel(e.to_string()))
+    encode_png_rgba_auto(&rgba_u8, width, height).map_err(|e| Error::Kernel(e.to_string()))
 }
 
 /// Minimum usable GPU VRAM required to keep the `FLUX.2` `AutoencoderKLFlux2` decoder co-resident
@@ -1044,22 +1047,22 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             let decode_t0 = Instant::now();
             check_finite_rgb(&latent_f32)
                 .map_err(|e| Error::Kernel(format!("FLUX.2 latent: {e}")))?;
-            let (rgb, vrep) = vae_decoder
-                .decode_host_f32_tiled(&latent_f32, params.width, params.height, tile_cfg)
+            let (rgba, vrep) = vae_decoder
+                .decode_host_f32_tiled_rgba(&latent_f32, params.width, params.height, tile_cfg)
                 .map_err(|e| Error::Config(format!("FLUX.2 VAE decode: {e}")))?;
             *peak = (*peak).max(vrep.peak_vram_bytes);
 
-            let rgb = maybe_preserve_edit_rgb8_masked(
+            let rgba = maybe_preserve_edit_rgba8_masked(
                 raw_edit_source.as_ref(),
                 outpaint_mask.as_deref(),
-                rgb,
+                rgba,
                 params.width,
                 params.height,
                 "flux-2",
             )?;
-            let rgb = apply_image_face_identity_post_pass(
+            let rgba = apply_image_face_identity_post_pass_rgba8(
                 extras.face_identity,
-                rgb,
+                rgba,
                 params.width,
                 params.height,
                 &decoded_refs,
@@ -1068,7 +1071,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 "flux-2",
             )?;
             let png_bytes =
-                encode_rgb_with_format(&rgb, params.width, params.height, extras.output_format)?;
+                encode_rgba_with_format(&rgba, params.width, params.height, extras.output_format)?;
             let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
             if cancel_flag.load(Ordering::Acquire) {
                 return Ok((Vec::new(), true));

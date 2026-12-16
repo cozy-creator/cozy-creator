@@ -897,7 +897,7 @@ fn moss_pipeline_endpoint_router_and_end_to_end_with_asymmetric_vae() {
     let (out, png) = pipe.generate_png(&req, &mut cb).expect("generate_png");
     assert!(out.latents.is_some());
     assert_eq!(out.images.len(), 1);
-    assert_eq!(out.images[0].shape(), &[8, 8, 3]);
+    assert_eq!(out.images[0].shape(), &[8, 8, 4]);
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     // Also exercise `ImageToImage` with `StartFrame` (`denoise = 0.6`).
@@ -911,7 +911,7 @@ fn moss_pipeline_endpoint_router_and_end_to_end_with_asymmetric_vae() {
     );
     let out_i2i = pipe.generate(&req_start, &mut cb).expect("img2img");
     assert_eq!(out_i2i.images.len(), 1);
-    assert_eq!(out_i2i.images[0].shape(), &[8, 8, 3]);
+    assert_eq!(out_i2i.images[0].shape(), &[8, 8, 4]);
 }
 
 #[test]

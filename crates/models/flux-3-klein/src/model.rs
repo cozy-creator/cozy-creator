@@ -13,7 +13,7 @@ use strassen_components::rope::{
     rope_tables_alias,
 };
 use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
-use strassen_media::image::encode_png_rgb;
+use strassen_media::image::encode_png_rgba_auto;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -1582,15 +1582,15 @@ impl Flux3KleinPipeline {
             )
         })?;
         let shape = img.shape();
-        if shape.len() != 3 || shape[2] != 3 || img.dtype() != DType::U8 {
+        if shape.len() != 3 || shape[2] != 4 || img.dtype() != DType::U8 {
             return Err(strassen::Error::Config(format!(
-                "expected [H, W, 3] U8 decoded image, got shape={shape:?} dtype={}",
+                "expected [H, W, 4] U8 decoded RGBA image, got shape={shape:?} dtype={}",
                 img.dtype()
             )));
         }
         let ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024)?;
-        let rgb = ctx.to_host_bytes(img)?;
-        let png = encode_png_rgb(&rgb, shape[1] as u32, shape[0] as u32)
+        let rgba = ctx.to_host_bytes(img)?;
+        let png = encode_png_rgba_auto(&rgba, shape[1] as u32, shape[0] as u32)
             .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
         Ok((output, png))
     }
@@ -2058,10 +2058,10 @@ impl Pipeline for Flux3KleinPipeline {
             let vae_ctx = vae_ctx_owned.as_ref().unwrap_or(&ctx);
             vae_ctx.begin_step();
             let decoded =
-                vae.decode_tokens_to_rgb8(vae_ctx, &lat_out, rows, cols, self.tile_config)?;
+                vae.decode_tokens_to_rgba8(vae_ctx, &lat_out, rows, cols, self.tile_config)?;
             let img_tensor = Tensor::from_host_bytes(
-                decoded.rgb8,
-                [decoded.height as usize, decoded.width as usize, 3],
+                decoded.rgba8,
+                [decoded.height as usize, decoded.width as usize, 4],
                 DType::U8,
             )?;
             out = out.with_image(img_tensor);

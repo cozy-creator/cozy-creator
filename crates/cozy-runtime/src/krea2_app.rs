@@ -41,16 +41,16 @@ use strassen_components::rope::persist_rope;
 use tensorfs::store::Checkpoint;
 
 use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
+    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgba8,
 };
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
     resolve_hidden_states_cached,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, encode_rgb_with_format, encode_rgba_with_format,
-    is_vram_oom_error, maybe_preserve_edit_rgb8, parse_reference_role_field,
-    query_engine_free_vram, record_edit_reference_index, release_engine_ephemera_only,
+    ImageFormat, ImageInputSource, encode_rgba_with_format, is_vram_oom_error,
+    maybe_preserve_edit_rgba8, parse_reference_role_field, query_engine_free_vram,
+    record_edit_reference_index, release_engine_ephemera_only,
 };
 use crate::minimax_h3_app::resize_rgb8;
 use crate::sdxl_app::deterministic_gaussian_f32;
@@ -1969,34 +1969,27 @@ fn execute_krea2_with_ctx<W: Write + Send>(
             }
             Err(err) => return Err(err),
         };
-        let encoded = match decoded.format {
-            qwen_image_2::PixelFormat::Rgb8 => {
-                let rgb = maybe_preserve_edit_rgb8(
-                    raw_edit_source.as_ref(),
-                    decoded.data,
-                    decoded.width,
-                    decoded.height,
-                    "krea-2",
-                )?;
-                let rgb = apply_image_face_identity_post_pass(
-                    extras.face_identity,
-                    rgb,
-                    decoded.width,
-                    decoded.height,
-                    &face_ref_images,
-                    face_identity_bindings,
-                    Some(Arc::clone(&engine)),
-                    "krea-2",
-                )?;
-                encode_rgb_with_format(&rgb, decoded.width, decoded.height, extras.output_format)?
-            }
-            qwen_image_2::PixelFormat::Rgba8 => encode_rgba_with_format(
-                &decoded.data,
-                decoded.width,
-                decoded.height,
-                extras.output_format,
-            )?,
-        };
+        let out_w = decoded.width;
+        let out_h = decoded.height;
+        let rgba = decoded.into_rgba8();
+        let rgba = maybe_preserve_edit_rgba8(
+            raw_edit_source.as_ref(),
+            rgba,
+            out_w,
+            out_h,
+            "krea-2",
+        )?;
+        let rgba = apply_image_face_identity_post_pass_rgba8(
+            extras.face_identity,
+            rgba,
+            out_w,
+            out_h,
+            &face_ref_images,
+            face_identity_bindings,
+            Some(Arc::clone(&engine)),
+            "krea-2",
+        )?;
+        let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         send_progress_frame(
             writer,
@@ -2009,8 +2002,8 @@ fn execute_krea2_with_ctx<W: Write + Send>(
         )?;
         images.push(GeneratedImage {
             png_bytes: encoded,
-            width: decoded.width,
-            height: decoded.height,
+            width: out_w,
+            height: out_h,
             seed: img_seed,
         });
     }
