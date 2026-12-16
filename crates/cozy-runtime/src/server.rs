@@ -3014,6 +3014,7 @@ impl ExecutorSession {
                 releases: 1,
                 prewarms: 1,
                 multi_lane,
+                parallel_capabilities: Vec::new(),
             },
             ..Frame::default()
         }
@@ -6899,6 +6900,25 @@ impl ExecutorSession {
             });
         }
         if let Some(plugin) = self.wasm_plugin.clone() {
+            if invoke.target_devices.len() > 1 {
+                return Ok(Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id,
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "refused".into(),
+                        origin: "runtime".into(),
+                        code: "unsupported_multi_gpu".into(),
+                        message: format!(
+                            "multi-GPU execution on devices {:?} is not supported for wasm plugin entrypoint {}: supported degrees are [1]",
+                            invoke.target_devices, invoke.entrypoint
+                        ),
+                        traceback: String::new(),
+                    }),
+                    ..Frame::default()
+                });
+            }
             return self.on_invoke_wasm(plugin, invoke, writer);
         }
         let t0 = Instant::now();
@@ -7052,12 +7072,59 @@ impl ExecutorSession {
             .map(|p| Arc::clone(&p.cancelled))
             .unwrap_or_else(|| acquire_cancel_flag(&self.cancelled_ids, &invoke.request_id));
 
-        // Resolve effective target GPU ordinals for this invoke (`Invoke::target_devices` takes
-        // precedence over `Start::devices` inside a multi-lane node-wide daemon).
+        // Resolve and validate effective target GPU ordinals for this invoke (`Invoke::target_devices`
+        // is the single source of truth; `Start::devices` is only a single-GPU fallback when omitted).
         let (devices, target_devs): (String, Vec<i32>) = if !invoke.target_devices.is_empty() {
+            if invoke.target_devices.iter().any(|&d| d < 0) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id.clone(),
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "refused".into(),
+                        origin: "runtime".into(),
+                        code: "invalid_target_devices".into(),
+                        message: format!(
+                            "Invoke.target_devices contains negative GPU ordinal(s): {:?}",
+                            invoke.target_devices
+                        ),
+                        traceback: String::new(),
+                    }),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                });
+            }
             let mut devs = invoke.target_devices.clone();
             devs.sort_unstable();
-            devs.dedup();
+            if devs.windows(2).any(|w| w[0] == w[1]) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id.clone(),
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "refused".into(),
+                        origin: "runtime".into(),
+                        code: "invalid_target_devices".into(),
+                        message: format!(
+                            "Invoke.target_devices contains duplicate GPU ordinal(s): {:?}",
+                            invoke.target_devices
+                        ),
+                        traceback: String::new(),
+                    }),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                });
+            }
             let spec = devs
                 .iter()
                 .map(|d| d.to_string())
@@ -7069,6 +7136,41 @@ impl ExecutorSession {
         } else {
             (String::new(), Vec::new())
         };
+
+        // Fail closed on multi-GPU dispatch: never silently drop `target_devs[1..]` and execute
+        // single-GPU on GPU 0 while leaving follower GPUs idle. Only models/entrypoints with real
+        // compiled multi-rank execution registered in `Hello::parallel_capabilities` may run on
+        // multiple GPUs.
+        if target_devs.len() > 1 {
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            let family = self
+                .constructions
+                .get(&invoke.construction)
+                .map(|c| c.family().as_str())
+                .unwrap_or("unknown");
+            let message = format!(
+                "multi-GPU execution on devices {target_devs:?} is not supported for {family}/{}: supported degrees are [1]",
+                invoke.entrypoint
+            );
+            return Ok(Frame {
+                reply: "invoke".into(),
+                ok: true,
+                request_id: invoke.request_id.clone(),
+                quiescent: true,
+                outcome: Some(Outcome {
+                    terminal: "refused".into(),
+                    origin: "runtime".into(),
+                    code: "unsupported_multi_gpu".into(),
+                    message,
+                    traceback: String::new(),
+                }),
+                metrics: Some(Metrics {
+                    handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                    ..Default::default()
+                }),
+                ..Frame::default()
+            });
+        }
 
         // Preempt any speculative `PreEncodeText` currently running on our target GPU(s) so an
         // arriving DiT or Ulysses gang acquires immediately without waiting behind speculative TE.
@@ -13991,7 +14093,6 @@ mod tests {
             devices: "cuda:0".into(),
             application: "flux-2".into(),
             package_interface: Default::default(),
-            sequence_parallel_degree: 1,
             import_only: false,
             call_interfaces: vec![],
             constructions: vec![],
@@ -14012,7 +14113,6 @@ mod tests {
             tensorfs: None,
             actor: String::new(),
             devices: "cuda:0".into(),
-            sequence_parallel_degree: 1,
             models: vec![Binding {
                 model_class: "Flux2Transformer2DModel".into(),
                 snapshot: header_path.to_string_lossy().into_owned(),
@@ -14456,7 +14556,6 @@ mod tests {
                 devices: "cuda:0".into(),
                 application: "sdxl".into(),
                 package_interface: iface_path,
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -14474,7 +14573,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     model_class: "UNet2DConditionModel".into(),
                     model_binding_path: "generate.models.unet".into(),
@@ -14600,7 +14698,6 @@ mod tests {
                 devices: "cuda:0".into(),
                 application: "sdxl".into(),
                 package_interface: iface_path,
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -14618,7 +14715,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     model_class: "UNet2DConditionModel".into(),
                     model_binding_path: "generate.models.unet".into(),
@@ -14850,7 +14946,6 @@ mod tests {
                 devices: "cuda:0".into(),
                 application: "flux-2".into(),
                 package_interface: iface_path,
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -15034,7 +15129,6 @@ mod tests {
                 devices: "cuda:0".into(),
                 application: "minimax-h3".into(),
                 package_interface: Default::default(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -15052,7 +15146,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     model_class: "MiniMaxH3Transformer3DModel".into(),
                     snapshot: header_path.to_string_lossy().into_owned(),
@@ -15307,7 +15400,6 @@ mod tests {
                     devices: "cuda:0".into(),
                     application: "minimax-h3".into(),
                     package_interface: Default::default(),
-                    sequence_parallel_degree: 1,
                     import_only: false,
                     call_interfaces: vec![],
                     constructions: vec![],
@@ -15330,7 +15422,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![
                     Binding {
                         model_class: "MiniMaxH3Transformer3DModel".into(),
@@ -15393,7 +15484,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![
                     Binding {
                         model_class: "Flux2Transformer2DModel".into(),
@@ -15552,7 +15642,6 @@ mod tests {
                 devices: "cuda:0".into(),
                 application: "minimax-h3".into(),
                 package_interface: Default::default(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -15570,7 +15659,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     model_class: "MiniMaxH3Transformer3DModel".into(),
                     snapshot: h3_path.to_string_lossy().into_owned(),
@@ -15660,7 +15748,6 @@ mod tests {
                     devices: "cuda:0".into(),
                     application: "minimax-h3".into(),
                     package_interface: Default::default(),
-                    sequence_parallel_degree: 1,
                     import_only: false,
                     call_interfaces: vec![],
                     constructions: vec![],
@@ -15683,7 +15770,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     model_class: "MiniMaxH3Transformer3DModel".into(),
                     snapshot: h3_path.to_string_lossy().into_owned(),
@@ -15857,7 +15943,6 @@ mod tests {
                     devices: "cuda:0".into(),
                     application: "cozy-tier1".into(),
                     package_interface: Default::default(),
-                    sequence_parallel_degree: 1,
                     import_only: false,
                     call_interfaces: vec![],
                     constructions: vec![],
@@ -15884,7 +15969,6 @@ mod tests {
                     tensorfs: None,
                     actor: String::new(),
                     devices: "cuda:0".into(),
-                    sequence_parallel_degree: 1,
                     models: vec![Binding {
                         model_class: String::new(),
                         snapshot: path.to_string_lossy().into_owned(),
@@ -16545,7 +16629,6 @@ mod tests {
             tensorfs: None,
             actor: String::new(),
             devices: "cuda:0".into(),
-            sequence_parallel_degree: 1,
             models: vec![
                 Binding {
                     snapshot: dit_dir.display().to_string(),
@@ -16651,7 +16734,6 @@ mod tests {
                         tensorfs: None,
                         actor: String::new(),
                         devices: "cuda:0".into(),
-                        sequence_parallel_degree: 1,
                         models: vec![Binding {
                             snapshot: ck_dir.display().to_string(),
                             ..Default::default()
@@ -16708,7 +16790,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     snapshot: rvsr_dir.display().to_string(),
                     ..Default::default()
@@ -17340,7 +17421,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     model_class: "Flux2Transformer2DModel".into(),
                     snapshot: header_path.to_string_lossy().into_owned(),
@@ -17484,7 +17564,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     model_class: "Flux2Transformer2DModel".into(),
                     snapshot: header_path.to_string_lossy().into_owned(),
@@ -17682,7 +17761,6 @@ mod tests {
                     devices: "cuda:0".into(),
                     application: "cozy-h3-upscale".into(),
                     package_interface: Default::default(),
-                    sequence_parallel_degree: 1,
                     import_only: false,
                     call_interfaces: vec![],
                     constructions: vec![],
@@ -17704,7 +17782,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![
                     Binding {
                         model_class: String::new(),
@@ -17866,7 +17943,6 @@ mod tests {
                     devices: "cuda:0".into(),
                     application: "cozy-qwen-image-2".into(),
                     package_interface: Default::default(),
-                    sequence_parallel_degree: 1,
                     import_only: false,
                     call_interfaces: vec![],
                     constructions: vec![],
@@ -17890,7 +17966,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![
                     Binding {
                         model_parameter_name: "model".into(),
@@ -17981,7 +18056,6 @@ mod tests {
                     devices: "cuda:0".into(),
                     application: "flux_2:app".into(),
                     package_interface: Default::default(),
-                    sequence_parallel_degree: 1,
                     import_only: false,
                     call_interfaces: vec![],
                     constructions: vec![],
@@ -18006,7 +18080,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![
                     Binding {
                         model_parameter_name: "face_detector".into(),
@@ -18048,7 +18121,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![
                     Binding {
                         model_parameter_name: "face_detector".into(),
@@ -18157,7 +18229,6 @@ mod tests {
                 devices: "cuda:0".into(),
                 application: "flux_2:app".into(),
                 package_interface: PathBuf::new(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -18358,7 +18429,6 @@ mod tests {
                 devices: "0".into(),
                 application: "qwen_image_2:app".into(),
                 package_interface: PathBuf::new(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: Vec::new(),
                 constructions: Vec::new(),
@@ -18386,7 +18456,6 @@ mod tests {
                 devices: "0".into(),
                 application: "qwen_image_2:app".into(),
                 package_interface: PathBuf::new(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: Vec::new(),
                 constructions: Vec::new(),
@@ -18416,7 +18485,6 @@ mod tests {
                 devices: "0".into(),
                 application: "sdxl:app".into(),
                 package_interface: PathBuf::new(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: Vec::new(),
                 constructions: Vec::new(),
@@ -18447,7 +18515,6 @@ mod tests {
                 devices: "0".into(),
                 application: "fibo_2:app".into(),
                 package_interface: PathBuf::new(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: Vec::new(),
                 constructions: Vec::new(),
@@ -18470,7 +18537,6 @@ mod tests {
                 devices: "0".into(),
                 application: "fibo_2:app".into(),
                 package_interface: PathBuf::new(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: Vec::new(),
                 constructions: Vec::new(),
@@ -18881,7 +18947,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "1".into(),
-                sequence_parallel_degree: 1,
                 models: Vec::new(),
                 attention_pin: String::new(),
             })))
@@ -19092,7 +19157,6 @@ mod tests {
                     devices: "0".into(),
                     application: "flux-2".into(),
                     package_interface: flux_iface.clone(),
-                    sequence_parallel_degree: 1,
                     import_only: false,
                     call_interfaces: Vec::new(),
                     constructions: Vec::new(),
@@ -19116,7 +19180,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     application: "flux-2".into(),
                     package_interface: flux_iface.display().to_string(),
@@ -19135,7 +19198,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     application: "sdxl".into(),
                     package_interface: sdxl_iface.display().to_string(),
@@ -19300,7 +19362,6 @@ mod tests {
                     devices: "0".into(),
                     application: "flux-2".into(),
                     package_interface: PathBuf::new(),
-                    sequence_parallel_degree: 1,
                     import_only: false,
                     call_interfaces: Vec::new(),
                     constructions: Vec::new(),
@@ -19420,7 +19481,6 @@ mod tests {
                     devices: "0".into(),
                     application: "sdxl".into(),
                     package_interface: PathBuf::new(),
-                    sequence_parallel_degree: 1,
                     import_only: false,
                     call_interfaces: Vec::new(),
                     constructions: Vec::new(),
@@ -19443,7 +19503,6 @@ mod tests {
                     tensorfs: None,
                     actor: String::new(),
                     devices: "0".into(),
-                    sequence_parallel_degree: 1,
                     models: vec![Binding {
                         application: "sdxl".into(),
                         model_parameter_name: "model".into(),
@@ -19652,7 +19711,6 @@ mod tests {
                     devices: "0".into(),
                     application: "flux-2".into(),
                     package_interface: PathBuf::new(),
-                    sequence_parallel_degree: 1,
                     import_only: false,
                     call_interfaces: Vec::new(),
                     constructions: Vec::new(),
@@ -19675,7 +19733,6 @@ mod tests {
                     tensorfs: None,
                     actor: String::new(),
                     devices: "0".into(),
-                    sequence_parallel_degree: 1,
                     models: vec![Binding {
                         application: "flux-2".into(),
                         model_parameter_name: "model".into(),
@@ -20307,7 +20364,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     model_class: "Flux2Transformer2DModel".into(),
                     snapshot: header_path.to_string_lossy().into_owned(),
@@ -20440,7 +20496,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     model_class: "Flux2Transformer2DModel".into(),
                     snapshot: header_path.to_string_lossy().into_owned(),
@@ -20561,7 +20616,6 @@ mod tests {
             devices: "cuda:0,cuda:1".into(),
             application: "flux_2:app".into(),
             package_interface: PathBuf::new(),
-            sequence_parallel_degree: 1,
             import_only: false,
             call_interfaces: vec![],
             constructions: vec![],
@@ -20581,7 +20635,6 @@ mod tests {
             devices: "cuda:0".into(),
             application: "flux_2:app".into(),
             package_interface: PathBuf::new(),
-            sequence_parallel_degree: 1,
             import_only: false,
             call_interfaces: vec![],
             constructions: vec![],
@@ -20865,7 +20918,6 @@ mod tests {
                 devices: String::new(),
                 application: "sdxl".into(),
                 package_interface: PathBuf::new(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -20891,7 +20943,6 @@ mod tests {
                 actor: String::new(),
                 construction: "c-readthrough".into(),
                 devices: String::new(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     store: dir.path().to_string_lossy().into_owned(),
                     snapshot: header_ref.id(),
@@ -21759,7 +21810,6 @@ mod tests {
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     model_class: "Flux2Transformer2DModel".into(),
                     snapshot: header_path.to_string_lossy().into_owned(),
@@ -21924,7 +21974,6 @@ mod tests {
                     tensorfs: None,
                     actor: String::new(),
                     devices: "cuda:0".into(),
-                    sequence_parallel_degree: 1,
                     models: vec![Binding {
                         model_class: "Flux2Transformer2DModel".into(),
                         snapshot: header_path.to_string_lossy().into_owned(),
@@ -22020,7 +22069,6 @@ mod tests {
                     actor: String::new(),
                     construction: "fibo-2-c".into(),
                     devices: "cuda:0".into(),
-                    sequence_parallel_degree: 1,
                     models: vec![Binding {
                         model_class: "Flux2Transformer2DModel".into(),
                         snapshot: header_path.to_string_lossy().into_owned(),
@@ -22038,7 +22086,6 @@ mod tests {
                     actor: String::new(),
                     construction: "qwen-img-c".into(),
                     devices: "cuda:0".into(),
-                    sequence_parallel_degree: 1,
                     models: vec![Binding {
                         model_class: "Flux2Transformer2DModel".into(),
                         snapshot: header_path.to_string_lossy().into_owned(),
@@ -22112,7 +22159,6 @@ mod tests {
                 actor: String::new(),
                 construction: "fibo-2-ram".into(),
                 devices: "cuda:0".into(),
-                sequence_parallel_degree: 1,
                 models: vec![Binding {
                     model_class: "Flux2Transformer2DModel".into(),
                     snapshot: header_path.to_string_lossy().into_owned(),
@@ -22382,7 +22428,6 @@ mod tests {
                 devices: String::new(),
                 application: "sdxl".into(),
                 package_interface: PathBuf::new(),
-                sequence_parallel_degree: 1,
                 import_only: false,
                 call_interfaces: vec![],
                 constructions: vec![],
@@ -22415,7 +22460,6 @@ mod tests {
                 actor: String::new(),
                 construction: "c-opt-skip".into(),
                 devices: String::new(),
-                sequence_parallel_degree: 1,
                 models: vec![
                     make_binding("generate.models.edit_upsampler", &edit_upsampler_hdr),
                     make_binding("generate.models.expander", &expander_hdr),
@@ -23009,7 +23053,6 @@ mod tests {
             tensorfs: None,
             actor: String::new(),
             devices: "cuda:0".into(),
-            sequence_parallel_degree: 1,
             models: vec![executor_api::Binding {
                 application: "acme:custom_kernel_pkg".into(),
                 package_interface: custom_iface.display().to_string(),
@@ -23327,7 +23370,6 @@ mod tests {
                     tensorfs: None,
                     actor: String::new(),
                     devices: "cuda:0,cuda:1".into(),
-                    sequence_parallel_degree: 1,
                     models: vec![Binding {
                         model_class: "BiRefNet".into(),
                         snapshot: biref_path.to_string_lossy().into_owned(),
@@ -23408,5 +23450,151 @@ mod tests {
             gpu1.model("biref-gpu1").map(|r| r.residency),
             Some(ModelResidencyTier::Cold)
         );
+    }
+
+    #[test]
+    fn hello_advertises_empty_parallel_capabilities_until_multi_rank_wired() {
+        let mut session = ExecutorSession::new(ServerConfig {
+            cpu_smoke_mode: true,
+            ..ServerConfig::default()
+        });
+        let hello = session.handle_command(Command::Hello).expect("hello reply");
+        assert!(hello.ok);
+        assert!(
+            hello.hello.parallel_capabilities.is_empty(),
+            "runtime must not advertise multi-GPU parallel capabilities before real MultiRankApp execution is wired"
+        );
+    }
+
+    #[test]
+    fn invoke_multi_gpu_target_devices_fails_closed_with_unsupported_multi_gpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.header.cbor");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+        let spool = dir.path().join("spool");
+
+        let mut invoke = match sample_invoke_command("req-multi-gpu", &spool) {
+            Command::Invoke(inv) => *inv,
+            _ => unreachable!(),
+        };
+        invoke.target_devices = vec![0, 1];
+
+        let frames = round_trip_commands(
+            vec![
+                sample_start_command(),
+                sample_load_command(&header_path),
+                Command::PrepareRequest(PrepareRequest {
+                    request_id: "req-multi-gpu".into(),
+                    construction: "c1".into(),
+                    entrypoint: "generate_turbo".into(),
+                    payload: Json(json!({ "width": 512, "height": 512, "steps": 4 })),
+                    attention_kernel: String::new(),
+                    bits: 8,
+                    input_metadata: BTreeMap::new(),
+                }),
+                Command::Invoke(Box::new(invoke)),
+            ],
+            ServerConfig {
+                cpu_smoke_mode: true,
+                ..ServerConfig::default()
+            },
+        );
+        let reply = frames.last().expect("invoke reply");
+        assert_eq!(reply.reply, "invoke");
+        assert!(reply.ok, "typed refusal must keep daemon healthy");
+        assert!(reply.quiescent, "typed refusal must stay quiescent");
+        assert_eq!(reply.request_id, "req-multi-gpu");
+        let outcome = reply.outcome.as_ref().expect("typed Outcome");
+        assert_eq!(outcome.terminal, "refused");
+        assert_eq!(outcome.origin, "runtime");
+        assert_eq!(outcome.code, "unsupported_multi_gpu");
+        assert!(
+            outcome.message.contains("[0, 1]") && outcome.message.contains("flux2/generate_turbo"),
+            "refusal must name devices and family/entrypoint, got: {}",
+            outcome.message
+        );
+        assert!(
+            !spool.join(RESULT_DOCUMENT).exists(),
+            "fail-closed refusal must never execute single-GPU fallback on GPU 0"
+        );
+    }
+
+    #[test]
+    fn invoke_multi_gpu_start_devices_fallback_fails_closed_with_unsupported_multi_gpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.header.cbor");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+        let spool = dir.path().join("spool-fallback");
+
+        let mut start = match sample_start_command() {
+            Command::Start(s) => s,
+            _ => unreachable!(),
+        };
+        start.devices = "0,1".into();
+
+        let frames = round_trip_commands(
+            vec![
+                Command::Start(start),
+                sample_load_command(&header_path),
+                Command::PrepareRequest(PrepareRequest {
+                    request_id: "req-multi-start".into(),
+                    construction: "c1".into(),
+                    entrypoint: "generate_turbo".into(),
+                    payload: Json(json!({ "width": 512, "height": 512, "steps": 4 })),
+                    attention_kernel: String::new(),
+                    bits: 8,
+                    input_metadata: BTreeMap::new(),
+                }),
+                sample_invoke_command("req-multi-start", &spool),
+            ],
+            ServerConfig {
+                cpu_smoke_mode: true,
+                ..ServerConfig::default()
+            },
+        );
+        let reply = frames.last().expect("invoke reply");
+        assert!(reply.ok && reply.quiescent);
+        let outcome = reply.outcome.as_ref().expect("typed Outcome");
+        assert_eq!(outcome.terminal, "refused");
+        assert_eq!(outcome.code, "unsupported_multi_gpu");
+        assert!(
+            !spool.join(RESULT_DOCUMENT).exists(),
+            "multi-GPU Start.devices fallback must fail closed rather than collapsing to GPU 0"
+        );
+    }
+
+    #[test]
+    fn invoke_invalid_target_devices_negative_or_duplicate_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.header.cbor");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+
+        for (req_id, bad_devs) in [
+            ("req-neg-dev", vec![-1]),
+            ("req-dup-dev", vec![0, 0]),
+        ] {
+            let spool = dir.path().join(req_id);
+            let mut invoke = match sample_invoke_command(req_id, &spool) {
+                Command::Invoke(inv) => *inv,
+                _ => unreachable!(),
+            };
+            invoke.target_devices = bad_devs;
+            let frames = round_trip_commands(
+                vec![
+                    sample_start_command(),
+                    sample_load_command(&header_path),
+                    Command::Invoke(Box::new(invoke)),
+                ],
+                ServerConfig {
+                    cpu_smoke_mode: true,
+                    ..ServerConfig::default()
+                },
+            );
+            let reply = frames.last().expect("invoke reply");
+            assert!(reply.ok && reply.quiescent);
+            let outcome = reply.outcome.as_ref().expect("typed Outcome");
+            assert_eq!(outcome.terminal, "refused");
+            assert_eq!(outcome.code, "invalid_target_devices");
+        }
     }
 }

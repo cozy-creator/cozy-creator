@@ -77,9 +77,6 @@ pub(crate) type Tenants = Arc<Registry>;
 pub(crate) struct Registry(Mutex<BTreeMap<u32, Tenant>>);
 impl Registry {
     pub(crate) fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, BTreeMap<u32, Tenant>>> { self.0.lock() }
-    pub(crate) fn register(&self, tenants: impl IntoIterator<Item = (u32, Tenant)>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).extend(tenants);
-    }
 }
 
 #[derive(Default)]

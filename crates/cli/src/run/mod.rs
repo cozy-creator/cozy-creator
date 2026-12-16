@@ -59,7 +59,7 @@ struct RunArgs {
     /// machines (`cozy machine use`), else any.
     #[arg(long = "on", value_name = "MACHINE[,MACHINE]")]
     on: Option<String>,
-    /// Limit GPU use; with --on new, rent this many GPUs. Automatic when omitted.
+    /// With --on new[:sku], rent this many GPUs. Refused for existing machines (multi-GPU scheduling is automatic).
     #[arg(long, value_name = "N", value_parser = api::calcifer::gpu_count)]
     gpus: Option<u32>,
     /// Main model precision lane (bf16, fp8 or int8). Auto-selected when omitted.
@@ -442,11 +442,13 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         }
         None => None,
     };
+    let on = args.on.as_deref().map(api::calcifer::on_set).transpose()?.unwrap_or_default();
+    validate_run_gpus(&on, args.gpus)?;
     Ok(RunRequest {
         target,
         code,
         // None: Calcifer's to say, the project's machines, else by what this OS runs and the machines there are.
-        on: args.on.as_deref().map(api::calcifer::on_set).transpose()?.unwrap_or_default(),
+        on,
         hub: ctx.hub().to_string(),
         input,
         input_text: None,
@@ -465,6 +467,20 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
         agreed: None,
         stays: args.stays,
     })
+}
+
+/// `--gpus` on `cozy run` is strictly for provisioning a new rental (`--on new[:sku]`); runtime
+/// multi-GPU parallelism on existing machines is selected automatically.
+fn validate_run_gpus(on: &[On], gpus: Option<u32>) -> Result<(), Error> {
+    if gpus.is_some() && !matches!(on, [On::New(_)]) {
+        return Err(Error::new(
+            Kind::Usage,
+            "gpus_requires_new",
+            "--gpus only sets the GPU count when provisioning a new machine with --on new[:sku]; multi-GPU execution on existing machines is automatic.",
+        )
+        .next("cozy machine rent <sku> --gpus <N>"));
+    }
+    Ok(())
 }
 
 /// What a term may name here: itself (a positional file), its value (`key=value`, a folder too), or the strings of its JSON (`key:=<json>`).
@@ -718,5 +734,23 @@ mod tests {
             Some(Verb::Release { ref reference, on: Some(ref machine) })
                 if reference == "lease-abc123" && machine == "pod-a"
         ));
+    }
+
+    #[test]
+    fn run_gpus_requires_on_new_provisioning() {
+        assert!(validate_run_gpus(&[], None).is_ok());
+        assert!(validate_run_gpus(&[On::Machine("pod-a".into())], None).is_ok());
+        assert!(validate_run_gpus(&[On::New(None)], Some(4)).is_ok());
+        assert!(validate_run_gpus(&[On::New(Some("h100".into()))], Some(4)).is_ok());
+
+        for target in [
+            vec![],
+            vec![On::Any],
+            vec![On::Machine("local".into())],
+            vec![On::Machine("pod-a".into())],
+        ] {
+            let err = validate_run_gpus(&target, Some(2)).unwrap_err();
+            assert_eq!(err.code, "gpus_requires_new");
+        }
     }
 }

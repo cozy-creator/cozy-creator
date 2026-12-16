@@ -35,15 +35,11 @@ pub use audio_vae::{
 pub use canvas::{
     LTX25_AUDIO_NOISE_STREAM, LTX25_MAX_DURATION_SECS, LTX25_MIN_DURATION_SECS,
     LTX25_TWO_STAGE_SPATIAL_ALIGN, LTX25_VIDEO_NOISE_STREAM, Ltx25CanvasOutput,
-    Ltx25CanvasScheduler, Ltx25CrossAttnMode, Ltx25NoiseDraw, Ltx25Resolution,
-    Ltx25SequenceParallelConfig, Ltx25ShardedBlockPlan, Ltx25TwoStageOutput, Ltx25TwoStagePlan,
-    Ltx25TwoStageRequest, TemporalRegionMask, UnequalUlyssesPlan, ancestral_euler_step,
-    counter_gaussian_f32, gather_cross_modal_sequence, noised_masked_f32,
-    pack_audio_latents_4d_to_2d_f32, pack_video_latents_5d_to_2d_f32, reference_cross_sdpa_f32,
-    replicated_kv_cross_attention_tensor, resolve_canvas_dimensions, run_canvas_av,
-    run_two_stage_av, shard_cross_modal_sequence, snap_duration_frames, snap_retake_grid,
-    unequal_ulysses_cross_attention_f32, unequal_ulysses_cross_attention_tensor,
-    unpack_audio_latents_2d_to_4d_f32, unpack_video_latents_2d_to_5d_f32,
+    Ltx25CanvasScheduler, Ltx25NoiseDraw, Ltx25Resolution, Ltx25TwoStageOutput, Ltx25TwoStagePlan,
+    Ltx25TwoStageRequest, TemporalRegionMask, ancestral_euler_step, counter_gaussian_f32,
+    noised_masked_f32, pack_audio_latents_4d_to_2d_f32, pack_video_latents_5d_to_2d_f32,
+    resolve_canvas_dimensions, run_canvas_av, run_two_stage_av, snap_duration_frames,
+    snap_retake_grid, unpack_audio_latents_2d_to_4d_f32, unpack_video_latents_2d_to_5d_f32,
 };
 pub use connectors::{
     LTX25_CONNECTOR_TENSORS_PER_BLOCK, LTX25_CONNECTORS_CAPTION_CHANNELS,

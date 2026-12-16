@@ -505,7 +505,8 @@ impl Runs {
             true => crate::origin::priority::prepare(0, false, 0),
             false => self.order(id, spec, 0),
         };
-        Asker { owner: spec.owner.clone(), providers: spec.providers.clone(), gpus: spec.gpus, order }
+        let runtime_gpus = if spec.parent.is_empty() { 0 } else { spec.gpus };
+        Asker { owner: spec.owner.clone(), providers: spec.providers.clone(), gpus: runtime_gpus, order }
     }
 
     /// What run `id` needs of `installation` (`access::Needs`, cl-1102), whose environment need not be built yet (cl-966): `wants`,
@@ -722,7 +723,7 @@ impl Runs {
             },
             attention_kernel: spec.attention_kernel.clone(),
             attention_capture: spec.attention_capture.clone(),
-            gpus: spec.gpus,
+            gpus: if spec.parent.is_empty() { 0 } else { spec.gpus },
             lane: spec.lane.clone(),
             inputs: spec.inputs.clone(),
             parent: spec.parent.clone(),
@@ -1594,13 +1595,16 @@ impl Runs {
             return warm_result(installed, models);
         }
         let entry = declared.expect("checked above");
+        // Root runs always use automatic GPU scheduling (`0`): `spec.gpus` is provisioning-only
+        // (`--on new[:sku] --gpus N`). Child runs inherit their root's bound GPU lane width.
+        let runtime_gpus = if spec.parent.is_empty() { 0 } else { spec.gpus };
         let degree = match (&plan, self.service.pool()) {
             (Some(plan), _) => plan.degree,
-            (None, Some(pool)) => pool.degree_for(entry, Some(&generation.record), spec.gpus),
+            (None, Some(pool)) => pool.degree_for(entry, Some(&generation.record), runtime_gpus),
             (None, None) => 0,
         };
         let widths = match self.service.pool() {
-            Some(pool) if spec.parent.is_empty() => pool.widths(entry, &generation.record, spec.gpus),
+            Some(pool) if spec.parent.is_empty() => pool.widths(entry, &generation.record, 0),
             _ => vec![],
         };
         // A memoized callable's run is answered from the success this machine holds for its
@@ -1642,7 +1646,7 @@ impl Runs {
                 owner: spec.owner.clone(),
                 attention_kernel: spec.attention_kernel.clone(),
                 attention_capture: spec.attention_capture.clone(),
-                gpus: spec.gpus,
+                gpus: runtime_gpus,
                 lane: spec.lane.clone(),
                 models: spec.models.clone(),
                 guessing: ahead.as_ref().filter(|_| plan.is_none()).map(Arc::downgrade),
@@ -1668,7 +1672,7 @@ impl Runs {
                 input: spec.input,
                 attention_kernel: spec.attention_kernel,
                 attention_capture: spec.attention_capture,
-                gpus: spec.gpus,
+                gpus: runtime_gpus,
                 lane: spec.lane.clone(),
                 inputs: spec.inputs,
                 degree,
