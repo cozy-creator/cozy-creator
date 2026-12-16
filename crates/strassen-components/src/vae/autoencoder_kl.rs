@@ -471,16 +471,25 @@ impl VaeTileConfig {
 /// Ordered strictly from smallest (minimum atomic tile) to largest (fastest untiled pass)
 /// so `Ord` satisfies `varena::AdaptiveOp::step_down`'s strict-decrease invariant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(usize)]
 pub enum VaeTileLevel {
-    Tile32 = 32,
-    Tile64 = 64,
-    Tile128 = 128,
-    Tile256 = 256,
-    Full = usize::MAX,
+    Tile32,
+    Tile64,
+    Tile128,
+    Tile256,
+    Full,
 }
 
 impl VaeTileLevel {
+    const fn tile_extent(self) -> usize {
+        match self {
+            Self::Tile32 => 32,
+            Self::Tile64 => 64,
+            Self::Tile128 => 128,
+            Self::Tile256 => 256,
+            Self::Full => usize::MAX,
+        }
+    }
+
     /// Coarsest meaningful starting level for latent extent `(h_lat, w_lat)` and optional upper
     /// tile cap `max_tile`.
     pub const fn initial_for_extent(
@@ -510,8 +519,9 @@ impl VaeTileLevel {
         let mut idx = 0;
         while idx < candidates.len() {
             let cand = candidates[idx];
-            if (cand as usize) < (self as usize)
-                && ((cand as usize) < max_lat || matches!(cand, Self::Tile32))
+            let cand_ext = cand.tile_extent();
+            if cand_ext < self.tile_extent()
+                && (cand_ext < max_lat || matches!(cand, Self::Tile32))
             {
                 return Some(cand);
             }
