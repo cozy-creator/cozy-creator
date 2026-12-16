@@ -379,6 +379,16 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
         return Err(Error::new(Kind::Validation, "edit_text_unsupported", msg)
             .remedy("Use `<name>` to inline a text asset, and reserve `<edit:name>` for image or video assets."));
     }
+    if binder.edit_target.is_some()
+        && !api::calcifer::tool::supports_instruction_edit(call.package)
+    {
+        let msg = format!(
+            "{}: {} does not support instruction-based image editing (`<edit:name>`).",
+            call.name, call.title
+        );
+        return Err(Error::new(Kind::Validation, "edit_unsupported", msg)
+            .remedy(api::calcifer::tool::INSTRUCTION_EDIT_UNSUPPORTED_REMEDY));
+    }
     if !binder.extra_edits.is_empty() {
         let first = binder.edit_target.as_ref().map(|(_, written)| written.as_str()).unwrap_or_default();
         let extra: Vec<String> = binder.extra_edits.iter().map(|raw| format!("<{raw}>")).collect();
@@ -389,16 +399,6 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
         );
         return Err(Error::new(Kind::Validation, "multiple_edit_targets", msg)
             .remedy("Keep `<edit:name>` on the single asset you are editing and change the others to `<name>`."));
-    }
-    if binder.edit_target.is_some()
-        && !api::calcifer::tool::supports_instruction_edit(call.package)
-    {
-        let msg = format!(
-            "{}: {} does not support instruction-based image editing (`<edit:name>`).",
-            call.name, call.title
-        );
-        return Err(Error::new(Kind::Validation, "edit_unsupported", msg)
-            .remedy(api::calcifer::tool::INSTRUCTION_EDIT_UNSUPPORTED_REMEDY));
     }
     if let Some(first) = binder.nothing.first() {
         let said: Vec<String> = binder.nothing.iter().map(|mention| call.doc.not_there(mention, call.reserved, call.lock)).collect();
@@ -4114,6 +4114,33 @@ mod tests {
             assert!(remedy.contains("Qwen-Image 2.1"));
             assert!(remedy.contains("Fibo-2"));
         }
+
+        // 1b. Multiple `<edit:...>` mentions on SDXL still report `edit_unsupported` first (not `multiple_edit_targets`).
+        let multi_edit_fields: Map<String, Value> = serde_json::from_value(json!({
+            "instructions": "Combine <edit:hero> and <edit:mask>"
+        }))
+        .unwrap();
+        let err_multi = bind(&Call {
+            name: "shot",
+            tool: "sdxl/image",
+            package: "_/sdxl",
+            title: "SDXL",
+            callable: sdxl_callable,
+            fields: &multi_edit_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(2),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            prefer_cleaned: false,
+            enhanced: None,
+        })
+        .unwrap_err();
+        assert_eq!(err_multi.kind, Kind::Validation);
+        assert_eq!(err_multi.code, "edit_unsupported");
 
         // 2. Plain `<hero>` references, explicit `image` img2img, and ControlNet `inpaint` still bind cleanly.
         let ref_and_inpaint_fields: Map<String, Value> = serde_json::from_value(json!({

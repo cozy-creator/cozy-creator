@@ -1700,25 +1700,29 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn refs_array_has_edit_role(refs: &Value) -> bool {
-    refs.as_array().is_some_and(|items| {
-        items.iter().any(|item| {
-            item.get("role")
-                .and_then(Value::as_str)
-                .is_some_and(|role| role.trim().eq_ignore_ascii_case("edit"))
-        })
-    })
+fn item_has_edit_role(item: &Value) -> bool {
+    item.get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|role| role.trim().eq_ignore_ascii_case("edit"))
+}
+
+fn refs_has_edit_role(refs: &Value) -> bool {
+    match refs {
+        Value::Array(items) => items.iter().any(item_has_edit_role),
+        Value::Object(map) => map.values().any(item_has_edit_role),
+        _ => false,
+    }
 }
 
 fn document_has_edit_role(document: &Map<String, Value>) -> bool {
     for (name, value) in document {
         if matches!(name.as_str(), "references" | "reference_images" | "pictures")
-            && refs_array_has_edit_role(value)
+            && refs_has_edit_role(value)
         {
             return true;
         }
         if let Some(refs) = value.as_object().and_then(|obj| obj.get("references"))
-            && refs_array_has_edit_role(refs)
+            && refs_has_edit_role(refs)
         {
             return true;
         }
