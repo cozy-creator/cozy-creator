@@ -3800,7 +3800,7 @@ mod tests {
         cfg.upsample_residual = vec![false, false];
         cfg.decoder_spatial_padding_mode = SpatialPaddingMode::Zeros;
         cfg.tiling.enabled = false;
-        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::F32, 73);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 73);
         let vae = AutoencoderKLLTX2Video::load(cfg, &loader).unwrap();
         let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
 
