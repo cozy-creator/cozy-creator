@@ -72,6 +72,7 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("workflow", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("workflow run", meta(Mutability::MutatesCloud, Cost::MayIncurCloudSpend, false, false)),
     ("workflow watch", meta(Mutability::ReadOnly, Cost::None, false, false)),
+    ("workflow output", meta(Mutability::MutatesLocal, Cost::None, false, false)),
     ("workflow ls", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("workflow cancel", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("get", meta(Mutability::ReadOnly, Cost::None, true, false)),

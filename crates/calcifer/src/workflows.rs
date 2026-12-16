@@ -24,7 +24,7 @@ use axum::{
         Path, Query, State,
         rejection::{BytesRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{self, KeepAlive, Sse},
@@ -46,7 +46,24 @@ pub(crate) struct WorkflowQuery {
     #[serde(default)]
     machine: Option<String>,
     #[serde(default)]
+    on: Option<String>,
+    #[serde(default)]
     after: u64,
+}
+
+impl WorkflowQuery {
+    fn target_machine(&self) -> Option<&str> {
+        self.on
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.machine
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
 }
 
 fn wants_events(headers: &HeaderMap) -> bool {
@@ -72,7 +89,12 @@ fn map_link_error(machine: &str, err: LinkError) -> Error {
             next,
         } => {
             let kind = match code.as_str() {
-                "workflow_not_found" => Kind::NotFound,
+                "workflow_not_found"
+                | "workflow_output_not_found"
+                | "run_not_found"
+                | "output_not_found"
+                | "artifact_not_found"
+                | "object_not_found" => Kind::NotFound,
                 "workflow_id_conflict" => Kind::Conflict,
                 "wasm_runtime_disabled" => Kind::Unavailable,
                 _ => Kind::Validation,
@@ -134,6 +156,8 @@ async fn resolve_workflow_machine(
     if let Some(name) = remembered {
         return resolve_target_machine(api, Some(&name)).await;
     }
+    // Wake `local` lazily so cold local workflows resolve without requiring `?on=local`.
+    let _ = api.machines.local_up().await;
     // Scan live linked machines to locate a workflow started before a Calcifer restart.
     let rows = api
         .machines
@@ -199,12 +223,7 @@ pub(crate) async fn list(
     query: Result<Query<WorkflowQuery>, QueryRejection>,
 ) -> Result<Json<WorkflowList>, Refusal> {
     let Query(query) = query.map_err(Refusal::from)?;
-    if let Some(name) = query
-        .machine
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(name) = query.target_machine() {
         let (machine_name, link) = resolve_target_machine(&api, Some(name))
             .await
             .map_err(Refusal)?;
@@ -251,7 +270,7 @@ pub(crate) async fn show(
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
     let Query(query) = query.map_err(Refusal::from)?;
-    let (machine_name, link) = resolve_workflow_machine(&api, &id, query.machine.as_deref())
+    let (machine_name, link) = resolve_workflow_machine(&api, &id, query.target_machine())
         .await
         .map_err(Refusal)?;
     if !wants_events(&headers) {
@@ -300,7 +319,7 @@ pub(crate) async fn cancel(
     query: Result<Query<WorkflowQuery>, QueryRejection>,
 ) -> Result<Json<WorkflowState>, Refusal> {
     let Query(query) = query.map_err(Refusal::from)?;
-    let (machine_name, link) = resolve_workflow_machine(&api, &id, query.machine.as_deref())
+    let (machine_name, link) = resolve_workflow_machine(&api, &id, query.target_machine())
         .await
         .map_err(Refusal)?;
     let mut state = link
@@ -309,4 +328,288 @@ pub(crate) async fn cancel(
         .map_err(|e| Refusal(map_link_error(&machine_name, e)))?;
     state.machine = Some(machine_name);
     Ok(Json(state))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestedRange {
+    Whole,
+    Explicit(u64, u64),
+    OpenFrom(u64),
+    Suffix(u64),
+}
+
+fn parse_requested_range(headers: &HeaderMap) -> Result<RequestedRange, Error> {
+    let Some(raw) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
+        return Ok(RequestedRange::Whole);
+    };
+    let invalid = || Error::validation("range_unsatisfiable", "invalid HTTP Range header");
+    let Some((first, last)) = raw
+        .trim()
+        .strip_prefix("bytes=")
+        .and_then(|r| r.split_once('-'))
+    else {
+        return Err(invalid());
+    };
+    let number = |text: &str| text.trim().parse::<u64>().map_err(|_| invalid());
+    match (first.trim(), last.trim()) {
+        ("", suffix) => {
+            let n = number(suffix)?;
+            if n == 0 {
+                return Err(invalid());
+            }
+            Ok(RequestedRange::Suffix(n))
+        }
+        (start, "") => Ok(RequestedRange::OpenFrom(number(start)?)),
+        (start, end) => {
+            let start = number(start)?;
+            let last = number(end)?;
+            if start > last {
+                return Err(invalid());
+            }
+            let end_excl = last.checked_add(1).ok_or_else(invalid)?;
+            Ok(RequestedRange::Explicit(start, end_excl))
+        }
+    }
+}
+
+fn parse_if_match_rev(headers: &HeaderMap) -> (Option<&str>, u64) {
+    let Some(raw) = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()) else {
+        return (None, 0);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed.contains(',') {
+        return (Some(trimmed), 0);
+    }
+    let rev = trimmed.trim_matches('"').parse::<u64>().unwrap_or(0);
+    (Some(trimmed), rev)
+}
+
+fn if_match_allows(header_val: Option<&str>, rev: u64) -> bool {
+    let Some(wanted) = header_val else {
+        return true;
+    };
+    let tag = format!("\"{rev}\"");
+    wanted.trim() == "*" || wanted.split(',').any(|t| t.trim() == tag)
+}
+
+fn sanitize_content_type(media_type: &str) -> HeaderValue {
+    HeaderValue::from_str(media_type.trim())
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"))
+}
+
+fn status_envelope_response(status: StatusCode, err: Error) -> Response {
+    (status, Json(api::error::Envelope { error: err })).into_response()
+}
+
+fn build_workflow_output_response(
+    output: crate::machine_client::Output,
+    range_requested: bool,
+) -> Response {
+    let content_type = sanitize_content_type(&output.media_type);
+    let etag = HeaderValue::from_str(&format!("\"{}\"", output.rev))
+        .unwrap_or_else(|_| HeaderValue::from_static("\"1\""));
+    let (status, content_length, content_range) =
+        if range_requested && output.range.1 > output.range.0 {
+            let len = output.range.1 - output.range.0;
+            let cr = format!(
+                "bytes {}-{}/{}",
+                output.range.0,
+                output.range.1 - 1,
+                output.length
+            );
+            (
+                StatusCode::PARTIAL_CONTENT,
+                len,
+                HeaderValue::from_str(&cr).ok(),
+            )
+        } else {
+            (StatusCode::OK, output.length, None)
+        };
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ETAG, etag)
+        .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
+        .header(header::CONTENT_LENGTH, content_length);
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+    let stream = output
+        .body
+        .map(|chunk| chunk.map_err(std::io::Error::other));
+    builder
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// `GET /v1/workflows/{id}/outputs/{name}`: proxy an emitted workflow output's bytes from its machine.
+pub(crate) async fn output(
+    State(api): State<Arc<Api>>,
+    Path((id, name)): Path<(String, String)>,
+    query: Result<Query<WorkflowQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let Query(query) = query.map_err(Refusal::from)?;
+    let requested = match parse_requested_range(&headers) {
+        Ok(r) => r,
+        Err(err) => {
+            return Ok(status_envelope_response(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                err,
+            ));
+        }
+    };
+    let (if_match_raw, if_match_rev) = parse_if_match_rev(&headers);
+    let (machine_name, link) = resolve_workflow_machine(&api, &id, query.target_machine())
+        .await
+        .map_err(Refusal)?;
+
+    let map_output_err = |err: LinkError| -> Result<Response, Refusal> {
+        match err {
+            LinkError::NotFound | LinkError::NoRun => Err(Refusal(Error::not_found(
+                "workflow_output_not_found",
+                format!("workflow {id:?} has no emitted output {name:?} on {machine_name}"),
+            ))),
+            LinkError::Refused {
+                code,
+                message,
+                remedy,
+                next,
+            } if code == "output_revision_moved" => {
+                let mut e = Error::conflict(code, message);
+                if let Some(r) = remedy {
+                    e = e.remedy(r);
+                }
+                for n in next {
+                    e = e.next(n);
+                }
+                Ok(status_envelope_response(StatusCode::PRECONDITION_FAILED, e))
+            }
+            LinkError::Refused {
+                code,
+                message,
+                remedy,
+                next,
+            } if code == "range_unsatisfiable" => {
+                let mut e = Error::validation(code, message);
+                if let Some(r) = remedy {
+                    e = e.remedy(r);
+                }
+                for n in next {
+                    e = e.next(n);
+                }
+                Ok(status_envelope_response(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    e,
+                ))
+            }
+            other => Err(Refusal(map_link_error(&machine_name, other))),
+        }
+    };
+
+    let (range_tuple, range_requested) = match requested {
+        RequestedRange::Whole => ((0, 0), false),
+        RequestedRange::Explicit(start, end) => ((start, end), true),
+        RequestedRange::OpenFrom(start) => ((start, u64::MAX), true),
+        RequestedRange::Suffix(n) => {
+            let probe = match link
+                .read_workflow_output(&id, &name, (0, 1), if_match_rev)
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => return map_output_err(e),
+            };
+            let start = probe.length.saturating_sub(n);
+            ((start, probe.length), true)
+        }
+    };
+
+    let output = match link
+        .read_workflow_output(&id, &name, range_tuple, if_match_rev)
+        .await
+    {
+        Ok(out) => out,
+        Err(e) => return map_output_err(e),
+    };
+    if !if_match_allows(if_match_raw, output.rev) {
+        return Ok(status_envelope_response(
+            StatusCode::PRECONDITION_FAILED,
+            Error::conflict(
+                "output_revision_moved",
+                format!("the output is at revision {}", output.rev),
+            ),
+        ));
+    }
+    Ok(build_workflow_output_response(output, range_requested))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn workflow_output_response_sanitizes_media_type_and_supports_partial_range() {
+        let make = |media_type: &str, range: (u64, u64), length: u64, bytes: &'static [u8]| {
+            crate::machine_client::Output {
+                rev: 7,
+                length,
+                range,
+                media_type: media_type.to_owned(),
+                body: Box::pin(futures_util::stream::once(std::future::ready(Ok(
+                    Bytes::from_static(bytes),
+                )))),
+            }
+        };
+
+        // Control chars / CRLF injection in remote media_type must fall back safely without panicking.
+        let injected = build_workflow_output_response(
+            make("image/png\r\nX-Injected: bad", (0, 5), 5, b"hello"),
+            false,
+        );
+        assert_eq!(injected.status(), StatusCode::OK);
+        assert_eq!(
+            injected.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            injected.headers().get(header::ACCEPT_RANGES).unwrap(),
+            "bytes"
+        );
+
+        // Empty media type falls back to application/octet-stream.
+        let empty = build_workflow_output_response(make("   ", (0, 5), 5, b"hello"), false);
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert_eq!(
+            empty.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
+
+        // Partial range emits 206 + Content-Range + exact slice Content-Length.
+        let partial = build_workflow_output_response(make("image/png", (2, 6), 10, b"cdef"), true);
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(partial.headers().get(header::CONTENT_LENGTH).unwrap(), "4");
+        assert_eq!(
+            partial.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 2-5/10"
+        );
+        assert_eq!(partial.headers().get(header::ETAG).unwrap(), "\"7\"");
+
+        // Invalid range header parses as Err rather than panicking.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(header::RANGE, HeaderValue::from_static("bytes=10-5"));
+        assert!(parse_requested_range(&bad_headers).is_err());
+
+        let mut open_headers = HeaderMap::new();
+        open_headers.insert(header::RANGE, HeaderValue::from_static("bytes=4-"));
+        assert_eq!(
+            parse_requested_range(&open_headers).unwrap(),
+            RequestedRange::OpenFrom(4)
+        );
+    }
 }

@@ -572,6 +572,24 @@ impl Machine {
         json(send(self.request(Method::DELETE, path::WORKFLOW, &[id])).await?).await
     }
 
+    /// `[range.0, range.1)` (or all when `range.1 <= range.0`; open-ended when `range.1 == u64::MAX`)
+    /// of emitted output `name` of detached `.wasm` workflow `id` at revision `rev` (0: newest)
+    /// (`GET /v1/workflows/{id}/outputs/{name}`).
+    pub(crate) async fn get_workflow_output(
+        &self,
+        id: &str,
+        name: &str,
+        range: (u64, u64),
+        rev: u64,
+    ) -> Result<Output, Error> {
+        read_range(
+            self.request(Method::GET, path::WORKFLOW_OUTPUT, &[id, name]),
+            range,
+            rev,
+        )
+        .await
+    }
+
     /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
     pub(crate) async fn lease_artifact(
         &self,
@@ -822,7 +840,7 @@ impl Bulk {
 async fn read_output(
     mut request: RequestBuilder,
     target: &OutputAt,
-    (first, end): (u64, u64),
+    range: (u64, u64),
     rev: u64,
 ) -> Result<Output, Error> {
     if target.index > 0 {
@@ -831,13 +849,29 @@ async fn read_output(
     if !target.member.is_empty() {
         request = request.query(&[("member", &target.member)]);
     }
+    read_range(request, range, rev).await
+}
+
+async fn read_range(
+    mut request: RequestBuilder,
+    (first, end): (u64, u64),
+    rev: u64,
+) -> Result<Output, Error> {
     if end > first {
-        request = request.header(header::RANGE, format!("bytes={first}-{}", end - 1));
+        let spec = if end == u64::MAX {
+            format!("bytes={first}-")
+        } else {
+            format!("bytes={first}-{}", end - 1)
+        };
+        request = request.header(header::RANGE, spec);
     }
     if rev > 0 {
         request = request.header(header::IF_MATCH, format!("\"{rev}\""));
     }
-    let response = send(request).await?;
+    output_from_response(send(request).await?).await
+}
+
+async fn output_from_response(response: Response) -> Result<Output, Error> {
     let headers = response.headers();
     let text = |name: header::HeaderName| {
         headers

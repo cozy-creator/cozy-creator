@@ -824,6 +824,25 @@ paths:
         '404':
           description: '`workflow_not_found`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
+  /v1/workflows/{id}/outputs/{name}:
+    parameters:
+      - {name: id, in: path, required: true, description: Workflow ID, schema: {type: string}}
+      - {name: name, in: path, required: true, description: Emitted workflow output name, schema: {type: string}}
+    get:
+      summary: Stream a preserved emitted output of a detached `.wasm` workflow (`WORKFLOWS_V1`).
+      operationId: get_workflow_output
+      responses:
+        '200':
+          description: Emitted output bytes
+          content:
+            application/octet-stream: {schema: {type: string, format: binary}}
+        '206':
+          description: Partial output byte range
+          content:
+            application/octet-stream: {schema: {type: string, format: binary}}
+        '404':
+          description: '`workflow_not_found` or `workflow_output_not_found`'
+          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
 
 components:
   schemas:

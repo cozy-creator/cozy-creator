@@ -319,6 +319,18 @@ impl Link {
         Ok(self.machine.cancel_workflow(id).await?)
     }
 
+    /// Streams `[range.0, range.1)` (or all when `range.1 <= range.0`) of emitted output `name`
+    /// of detached `.wasm` workflow `id` at revision `rev` (0: newest).
+    pub(crate) async fn read_workflow_output(
+        &self,
+        id: &str,
+        name: &str,
+        range: (u64, u64),
+        rev: u64,
+    ) -> Result<Output, LinkError> {
+        Ok(self.machine.read_workflow_output(id, name, range, rev).await?)
+    }
+
     /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
     pub(crate) async fn lease_artifact(
         &self,

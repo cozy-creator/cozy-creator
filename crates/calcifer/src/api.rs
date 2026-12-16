@@ -287,6 +287,10 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
             "/v1/workflows/{id}",
             get(crate::workflows::show).delete(crate::workflows::cancel),
         )
+        .route(
+            "/v1/workflows/{id}/outputs/{name}",
+            get(crate::workflows::output),
+        )
         // OpenAI's API, under its own base (`/v1/openai`): its paths (`models`, `files`) are Cozy's own under `/v1` (xs-209).
         .route("/v1/openai/responses", post(crate::responses::create).layer(DefaultBodyLimit::max(crate::responses::MAX_BODY)))
         .route("/v1/openai/models", get(crate::responses::models))

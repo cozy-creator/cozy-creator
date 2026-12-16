@@ -56,7 +56,7 @@ pub(super) struct Machine {
     runs: Arc<Runs>,
 }
 
-pub(super) fn router(identity: Arc<MachineIdentity>, runs: Arc<Runs>) -> Router {
+pub(crate) fn router(identity: Arc<MachineIdentity>, runs: Arc<Runs>) -> Router {
     let vaults = super::vault::router(identity.clone());
     routes()
         .route(path::PRIVATE_CLOSE, post(private_close_request))
@@ -93,6 +93,7 @@ fn routes() -> Router<Machine> {
         .route(path::PAIR_CLAIM, post(pair_claim).layer(DefaultBodyLimit::max(64 << 10)))
         .route(path::WORKFLOWS, post(create_workflow).layer(DefaultBodyLimit::max(48 << 20)).get(list_workflows))
         .route(path::WORKFLOW, get(get_workflow).delete(cancel_workflow))
+        .route(path::WORKFLOW_OUTPUT, get(get_workflow_output))
         .route(path::HEALTH, get(health))
         .fallback(|| async { Refusal::from(Error::not_found("route_not_found", "this machine serves no such path")) })
         .method_not_allowed_fallback(|| async {
@@ -896,17 +897,35 @@ async fn output(
         })
         .await?;
     let tag = format!("\"{}\"", snapshot.rev);
+    snapshot_response(&headers, snapshot, &tag, m.authority(&caller), m.identity.lifecycle.clone())
+}
+
+fn snapshot_response(
+    headers: &HeaderMap,
+    snapshot: OutputSnapshot,
+    tag: &str,
+    authority: StreamAuthority,
+    lifecycle: Arc<crate::machine::lifecycle::Lifecycle>,
+) -> Answer {
     let wanted = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok());
     if wanted.is_some_and(|wanted| wanted.trim() != "*" && !wanted.split(',').any(|t| t.trim() == tag)) {
         let moved = Error::conflict("output_revision_moved", format!("the output is at revision {}", snapshot.rev));
         return Err(Refusal(moved, Some(StatusCode::PRECONDITION_FAILED)));
     }
-    let OutputSnapshot { parts, length, media_type, .. } = snapshot;
-    let mut response = ranged(&headers, parts, length, m.authority(&caller), m.identity.lifecycle.clone())?;
-    let headers = response.headers_mut();
-    headers.insert(header::ETAG, HeaderValue::from_str(&tag).expect("a revision is ASCII"));
+    let OutputSnapshot {
+        parts,
+        length,
+        media_type,
+        ..
+    } = snapshot;
+    let mut response = ranged(headers, parts, length, authority, lifecycle)?;
+    let out_headers = response.headers_mut();
+    out_headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(tag).expect("a revision is ASCII"),
+    );
     if let Ok(media_type) = HeaderValue::from_str(&media_type) {
-        headers.insert(header::CONTENT_TYPE, media_type);
+        out_headers.insert(header::CONTENT_TYPE, media_type);
     }
     Ok(response)
 }
@@ -1435,6 +1454,29 @@ async fn cancel_workflow(
     let actor = caller.actor;
     let state = m.call(move |runs| runs.workflows.cancel(actor, &id)).await?;
     Ok(json(StatusCode::OK, &state))
+}
+
+/// `GET /v1/workflows/{id}/outputs/{name}`: stream an emitted `.wasm` workflow output with
+/// `Content-Type`, `ETag`, and `Range` support, scoped strictly to callers owning the workflow.
+async fn get_workflow_output(
+    State(m): State<Machine>,
+    Path((id, name)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    let actor = caller.actor;
+    let snapshot = m
+        .call(move |runs| runs.workflows.open_output(runs, actor, &id, &name))
+        .await?;
+    let tag = format!("\"{}\"", snapshot.rev);
+    snapshot_response(
+        &headers,
+        snapshot,
+        &tag,
+        m.authority(&caller),
+        m.identity.lifecycle.clone(),
+    )
 }
 
 /// `/v1/health`: answers a bare probe, refuses one that carries a credential.
