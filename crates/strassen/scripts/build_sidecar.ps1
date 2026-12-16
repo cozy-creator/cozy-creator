@@ -137,12 +137,15 @@ try {
     Invoke-Nvcc ($CommonFlags + @("-c", (Join-Path $CsrcDir "strassen_audio_f32.cu"), "-o", $ObjAudioF32))
     $Objs.Add($ObjAudioF32)
 
-    $AttnSolSrc = Join-Path $CsrcDir "strassen_attn_sol.cu"
-    if (Test-Path -LiteralPath $AttnSolSrc) {
-        Write-Host "[strassen-kernels] compiling strassen_attn_sol.cu for sm_$NormArch (Category B Sol/INT8/FP8 attention, exact IEEE fp32)..."
-        $ObjAttnSol = Join-Path $BuildTmp "strassen_attn_sol.obj"
-        Invoke-Nvcc ($CommonFlags + @("-c", $AttnSolSrc, "-o", $ObjAttnSol))
-        $Objs.Add($ObjAttnSol)
+    $AttnDir = Join-Path $CsrcDir "attn"
+    if (Test-Path -LiteralPath $AttnDir -PathType Container) {
+        Write-Host "[strassen-kernels] compiling attn\{quant_prep,sol_route,attn_int8_sm80}.cu for sm_$NormArch (Class-A INT8 dense & Sol block-sparse attention, exact IEEE fp32)..."
+        foreach ($AttnUnit in @("quant_prep", "sol_route", "attn_int8_sm80")) {
+            $AttnSrc = Join-Path $AttnDir "$AttnUnit.cu"
+            $ObjAttn = Join-Path $BuildTmp "attn_$AttnUnit.obj"
+            Invoke-Nvcc ($CommonFlags + @("-I$AttnDir", "-c", $AttnSrc, "-o", $ObjAttn))
+            $Objs.Add($ObjAttn)
+        }
     }
 
     $EnableCozyKernels = if ($env:STRASSEN_INCLUDE_COZY_KERNELS) { $env:STRASSEN_INCLUDE_COZY_KERNELS } else { "auto" }
@@ -382,6 +385,25 @@ try {
         "-o", $Out
     )
     Invoke-Nvcc $LinkArgs
+
+    $DumpbinCmd = Get-Command "dumpbin" -ErrorAction SilentlyContinue
+    if ((Test-Path -LiteralPath $AttnDir -PathType Container) -and $DumpbinCmd) {
+        $ExportLines = (& dumpbin /NOLOGO /EXPORTS $Out) -join "`n"
+        foreach ($Sym in @(
+            "strassen_attn_workspace_bytes",
+            "strassen_attn_fwd",
+            "strassen_attn_sol_workspace_bytes",
+            "strassen_attn_int8_dense_bf16",
+            "strassen_attn_sol_bf16",
+            "strassen_sol_merge_prefix_keys_bf16",
+            "strassen_sol_approx_merge_bf16",
+            "strassen_attn_fp8_hadamard_quant_bf16"
+        )) {
+            if ($ExportLines -notmatch "\b$([regex]::Escape($Sym))\b") {
+                throw "$Out is missing expected attention C-ABI export '$Sym'"
+            }
+        }
+    }
 
     $Item = Get-Item -LiteralPath $Out
     Write-Host ("[strassen-kernels] built sidecar successfully: {0} ({1:N2} MiB)" -f $Item.FullName, ($Item.Length / 1MB))

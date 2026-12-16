@@ -25,7 +25,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
+use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy, has_outlier_key_gain};
 use strassen::engine::Engine;
 use strassen::internal::graph::BlockGraphSpec;
 use strassen::QuantLane;
@@ -1560,13 +1560,17 @@ impl H3ImageRefinerBlock {
         let (heads, hd) = (self.attn.heads, self.attn.head_dim);
         ctx.scope(|s| {
             let h1 = self.norm1.forward(s, x)?;
-            let q = self.to_q.forward(s, &h1)?;
-            let k = self.to_k.forward(s, &h1)?;
-            let v = self.to_v.forward(s, &h1)?;
+            let prep_qkv =
+                Linear::prepare_int8_input(s, &h1, &[&self.to_q, &self.to_k, &self.to_v])?;
+            let q = self.to_q.forward_prepared(s, &prep_qkv)?;
+            let k = self.to_k.forward_prepared(s, &prep_qkv)?;
+            let v = self.to_v.forward_prepared(s, &prep_qkv)?;
             let q = self.norm_q.forward(s, &q.view([1, seq, heads, hd])?)?;
             let k = self.norm_k.forward(s, &k.view([1, seq, heads, hd])?)?;
             let v = v.view([1, seq, heads, hd])?;
-            let attn_out = self.attn.forward(s, &q, &k, &v, AttnSpec::new())?;
+            let attn_out =
+                self.attn
+                    .forward(s, &q, &k, &v, AttnSpec::new().with_exact_layer(true))?;
             let proj = self
                 .to_out
                 .forward(s, &attn_out.view([seq, heads * hd])?)?;
@@ -1661,6 +1665,7 @@ pub struct MinimaxH3ImageBlock {
     ff_in: Linear,
     ff_out: Linear,
     attn: Attention,
+    has_outlier_keys: bool,
 }
 
 /// Run-length encode `token_tags[0..text_len]` into contiguous `(Range<usize>, modality_tag)`
@@ -1704,6 +1709,8 @@ impl MinimaxH3ImageBlock {
     fn forward_in_place(
         &self,
         ctx: &StepCtx,
+        blk_idx: usize,
+        step_idx: usize,
         packed_hidden: &mut Tensor,
         rope: &RopeTable,
         temb_silu: Option<&Tensor>,
@@ -1815,9 +1822,14 @@ impl MinimaxH3ImageBlock {
                     0,
                     1,
                 )?;
-                let q = self.to_q.forward(as_ctx, &h_attn_in)?;
-                let k = self.to_k.forward(as_ctx, &h_attn_in)?;
-                let v = self.to_v.forward(as_ctx, &h_attn_in)?;
+                let prep_qkv = Linear::prepare_int8_input(
+                    as_ctx,
+                    &h_attn_in,
+                    &[&self.to_q, &self.to_k, &self.to_v],
+                )?;
+                let q = self.to_q.forward_prepared(as_ctx, &prep_qkv)?;
+                let k = self.to_k.forward_prepared(as_ctx, &prep_qkv)?;
+                let v = self.to_v.forward_prepared(as_ctx, &prep_qkv)?;
                 let mut q4 = q.view([1, seq, heads, hd])?;
                 let mut k4 = k.view([1, seq, heads, hd])?;
                 rope.apply_qk_in_place(
@@ -1828,7 +1840,18 @@ impl MinimaxH3ImageBlock {
                     Some(&self.norm_k),
                 )?;
                 let v4 = v.view([1, seq, heads, hd])?;
-                let attn_out = self.attn.forward(as_ctx, &q4, &k4, &v4, AttnSpec::new())?;
+                let is_exact_layer = blk_idx <= 1 || self.has_outlier_keys;
+                let attn_out = self.attn.forward(
+                    as_ctx,
+                    &q4,
+                    &k4,
+                    &v4,
+                    AttnSpec::new()
+                        .with_layer(blk_idx)
+                        .with_step(step_idx)
+                        .with_total_steps(H3_IMAGE_STEPS)
+                        .with_exact_layer(is_exact_layer),
+                )?;
                 let attn_proj = self
                     .to_out
                     .forward(as_ctx, &attn_out.view([seq, heads * hd])?)?;
@@ -1995,12 +2018,18 @@ impl MinimaxH3ImageWeights {
                         b.pp("adaln_proj").linear_bias("linear", t_dim, adaln_out)?,
                     ))
                 };
+                let norm_k = ba.rms_norm("norm_k", hd, dit.qk_norm_eps)?;
+                let has_outlier_keys = norm_k
+                    .weight
+                    .as_ref()
+                    .and_then(|w| g.read_weight_f32(w))
+                    .is_some_and(|vals| has_outlier_key_gain(&vals));
                 Ok(MinimaxH3ImageBlock {
                     adaln,
                     norm1: b.rms_norm("norm1", hidden, dit.norm_eps)?,
                     norm2: b.rms_norm("norm2", hidden, dit.norm_eps)?,
                     norm_q: ba.rms_norm("norm_q", hd, dit.qk_norm_eps)?,
-                    norm_k: ba.rms_norm("norm_k", hd, dit.qk_norm_eps)?,
+                    norm_k,
                     to_q: ba.linear("to_q", hidden, inner)?,
                     to_k: ba.linear("to_k", hidden, inner)?,
                     to_v: ba.linear("to_v", hidden, inner)?,
@@ -2008,6 +2037,7 @@ impl MinimaxH3ImageWeights {
                     ff_in: bf.linear("0.proj", hidden, 2 * ffn)?,
                     ff_out: bf.linear("2", ffn, hidden)?,
                     attn: Attention::new(heads, hd),
+                    has_outlier_keys,
                 })
             },
         )?;
@@ -2424,6 +2454,16 @@ impl MinimaxH3ImagePipeline {
                 )));
             }
 
+            let policy = ctx.attn_policy();
+            let is_sparse = self.engine.has_sol_attn()
+                && policy.is_sparse_call(2, step_idx, H3_IMAGE_STEPS, seq, 0, false);
+            let sparse_regime = usize::from(is_sparse);
+            let dense_step = if policy.backend.is_sparse() {
+                usize::from(!is_sparse)
+            } else {
+                usize::from(policy.should_use_dense(2, step_idx, H3_IMAGE_STEPS))
+            };
+
             let mut geom_dims = vec![
                 arena_id,
                 seq,
@@ -2437,6 +2477,8 @@ impl MinimaxH3ImagePipeline {
                 ref_t_slot.unwrap_or(usize::MAX),
                 target_t_slot,
                 usize::from(is_pruned),
+                sparse_regime,
+                dense_step,
                 text_runs.len(),
             ];
             for (r, tag) in &text_runs {
@@ -2530,6 +2572,8 @@ impl MinimaxH3ImagePipeline {
                         };
                         blk.forward_in_place(
                             s,
+                            blk_idx,
+                            step_idx,
                             &mut packed_hidden,
                             &rope,
                             temb_ref,
@@ -3538,7 +3582,7 @@ mod tests {
             };
             let mut graph = StepGraph::new(true);
             let geom = geometry_hash(&[ctx.scratch().arena_id() as usize, seq, 32]);
-            for _step in 0..3 {
+            for step in 0..3 {
                 pipe.weights
                     .blocks
                     .for_each_with_geometry(&mut ctx, geom, Some(&mut graph), |s, blk_idx, blk| {
@@ -3548,6 +3592,8 @@ mod tests {
                         };
                         blk.forward_in_place(
                             s,
+                            blk_idx,
+                            step,
                             &mut packed_hidden,
                             &rope,
                             temb_buf.as_ref(),
