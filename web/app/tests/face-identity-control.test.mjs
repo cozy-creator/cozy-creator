@@ -869,3 +869,9 @@ test("palette groups face-identity/refine_faces and face-identity/swap_face clea
   assert.equal(toolFitsNode(swapFaceTool, videoAsset), false)
 })
 
+test("face identity mode tooltips match expected copy", () => {
+  assert.equal(FACE_IDENTITY_OFF_TOOLTIP, "Off: standard generation without face post-pass")
+  assert.equal(FACE_IDENTITY_REFINE_TOOLTIP, "Refine: zoomed face detailer (natural lighting)")
+  assert.equal(FACE_IDENTITY_LOCK_TOOLTIP, "Lock: post-gen face swap for strict likeness")
+})
+

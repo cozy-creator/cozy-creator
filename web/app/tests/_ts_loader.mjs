@@ -17,6 +17,7 @@ if (typeof globalThis.window.removeEventListener !== "function") globalThis.wind
 if (!globalThis.window.location) globalThis.window.location = { origin: "http://127.0.0.1:8080", reload() {} }
 if (typeof globalThis.innerWidth === "undefined") globalThis.innerWidth = 1280
 if (typeof globalThis.innerHeight === "undefined") globalThis.innerHeight = 800
+if (typeof globalThis.devicePixelRatio === "undefined") globalThis.devicePixelRatio = 1
 if (typeof globalThis.requestAnimationFrame !== "function") globalThis.requestAnimationFrame = () => 0
 if (typeof globalThis.cancelAnimationFrame !== "function") globalThis.cancelAnimationFrame = () => {}
 if (typeof globalThis.document === "undefined") {
@@ -26,9 +27,9 @@ if (typeof globalThis.document === "undefined") {
     addEventListener() {},
     removeEventListener() {},
     querySelector() { return null },
-    documentElement: { style: { setProperty() {} } },
+    documentElement: { dataset: {}, style: { setProperty() {} } },
     createElement() {
-      return { style: {}, setAttribute() {}, addEventListener() {}, removeEventListener() {} }
+      return { style: {}, setAttribute() {}, addEventListener() {}, removeEventListener() {}, getContext() { return null } }
     },
   }
 }
@@ -36,10 +37,25 @@ if (typeof globalThis.document === "undefined") {
 const require = createRequire(path.join(appDir, "package.json"))
 const ts = require("typescript")
 
+const STATIC_ASSET_RE = /\.(?:webp|png|jpe?g|svg|woff2)$/i
+
 const tmpDirs = []
-process.on("exit", () => {
-  for (const dir of tmpDirs) fs.rmSync(dir, { recursive: true, force: true })
-})
+function cleanupTmpDirs() {
+  for (const dir of tmpDirs.splice(0)) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // Best-effort cleanup on process exit or signal.
+    }
+  }
+}
+process.on("exit", cleanupTmpDirs)
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.once(sig, () => {
+    cleanupTmpDirs()
+    process.kill(process.pid, sig)
+  })
+}
 
 export function createTsLoader({ stubs = {}, transform } = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-test-"))
@@ -55,13 +71,17 @@ export function createTsLoader({ stubs = {}, transform } = {}) {
         fs.writeFileSync(target, stubs[specifier])
         bareStubFiles.set(specifier, target)
       }
-      return bareStubFiles.get(specifier)
+      return pathToFileURL(bareStubFiles.get(specifier)).href
     }
-    let resolved = require.resolve(specifier)
-    if (resolved.endsWith(".cjs") && fs.existsSync(resolved.slice(0, -4) + ".js")) {
-      resolved = resolved.slice(0, -4) + ".js"
+    try {
+      return import.meta.resolve(specifier)
+    } catch {
+      let resolved = require.resolve(specifier)
+      if (resolved.endsWith(".cjs") && fs.existsSync(resolved.slice(0, -4) + ".js")) {
+        resolved = resolved.slice(0, -4) + ".js"
+      }
+      return pathToFileURL(resolved).href
     }
-    return resolved
   }
 
   function resolveSpecifier(fromFile, specifier) {
@@ -72,13 +92,20 @@ export function createTsLoader({ stubs = {}, transform } = {}) {
         .find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
       return found ? pathToFileURL(compile(found)).href : null
     }
-    return pathToFileURL(resolveBare(specifier)).href
+    return resolveBare(specifier)
   }
 
   function compile(filename) {
     if (compiled.has(filename)) return compiled.get(filename)
     const rel = path.relative(srcDir, filename).replace(/\\/g, "/")
     const outRel = rel.startsWith("..") ? path.join("__ext__", path.relative(repoRoot, filename)) : rel
+    if (Object.hasOwn(stubs, rel)) {
+      const target = path.join(tmpDir, outRel.replace(/\.(?:tsx?|js)$/, ".mjs"))
+      compiled.set(filename, target)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.writeFileSync(target, stubs[rel])
+      return target
+    }
     if (filename.endsWith(".json")) {
       const target = path.join(tmpDir, outRel + ".mjs")
       compiled.set(filename, target)
@@ -86,13 +113,15 @@ export function createTsLoader({ stubs = {}, transform } = {}) {
       fs.writeFileSync(target, `export default ${fs.readFileSync(filename, "utf8")};\n`)
       return target
     }
-    const target = path.join(tmpDir, outRel.replace(/\.(?:tsx?|js)$/, ".mjs"))
-    compiled.set(filename, target)
-    if (Object.hasOwn(stubs, rel)) {
+    if (STATIC_ASSET_RE.test(filename)) {
+      const target = path.join(tmpDir, outRel + ".mjs")
+      compiled.set(filename, target)
       fs.mkdirSync(path.dirname(target), { recursive: true })
-      fs.writeFileSync(target, stubs[rel])
+      fs.writeFileSync(target, `export default ${JSON.stringify(rel)};\n`)
       return target
     }
+    const target = path.join(tmpDir, outRel.replace(/\.(?:tsx?|js)$/, ".mjs"))
+    compiled.set(filename, target)
     let source = fs.readFileSync(filename, "utf8")
     if (transform) source = transform(rel, source) ?? source
 
@@ -103,10 +132,16 @@ export function createTsLoader({ stubs = {}, transform } = {}) {
           const spec = node.moduleSpecifier.text
           if (spec.endsWith(".css")) return undefined
           const next = resolveSpecifier(filename, spec)
-          if (next) return f.updateImportDeclaration(node, node.modifiers, node.importClause, f.createStringLiteral(next), node.attributes)
+          if (next) {
+            const attrs = next.endsWith(".json.mjs") ? undefined : node.attributes
+            return f.updateImportDeclaration(node, node.modifiers, node.importClause, f.createStringLiteral(next), attrs)
+          }
         } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
           const next = resolveSpecifier(filename, node.moduleSpecifier.text)
-          if (next) return f.updateExportDeclaration(node, node.modifiers, node.isTypeOnly, node.exportClause, f.createStringLiteral(next), node.attributes)
+          if (next) {
+            const attrs = next.endsWith(".json.mjs") ? undefined : node.attributes
+            return f.updateExportDeclaration(node, node.modifiers, node.isTypeOnly, node.exportClause, f.createStringLiteral(next), attrs)
+          }
         }
         return node
       }
@@ -129,5 +164,5 @@ export function createTsLoader({ stubs = {}, transform } = {}) {
   }
 }
 
-const defaultLoader = createTsLoader()
-export const loadTs = defaultLoader.loadTs
+let defaultLoader = null
+export const loadTs = (rel) => (defaultLoader ??= createTsLoader()).loadTs(rel)

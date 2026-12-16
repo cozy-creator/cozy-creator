@@ -2,9 +2,6 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { createTsLoader } from "./_ts_loader.mjs"
 
-globalThis.document.createElement = () => createMockVideo()
-globalThis.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 0)
-globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
 if (typeof globalThis.HTMLMediaElement === "undefined") {
   globalThis.HTMLMediaElement = { HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2 }
 }
@@ -251,6 +248,14 @@ test("Preview applies shared audio to its video element and cleans up on stop", 
 
   const createdVideos = []
   const prevCreateElement = globalThis.document.createElement
+  const prevRaf = globalThis.requestAnimationFrame
+  const prevCancelRaf = globalThis.cancelAnimationFrame
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = setTimeout(() => fn(Date.now()), 0)
+    id.unref?.()
+    return id
+  }
+  globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
   globalThis.document.createElement = (tag) => {
     if (tag === "video") {
       const video = createMockVideo()
@@ -311,5 +316,7 @@ test("Preview applies shared audio to its video element and cleans up on stop", 
     assert.equal(video.muted, true)
   } finally {
     globalThis.document.createElement = prevCreateElement
+    globalThis.requestAnimationFrame = prevRaf
+    globalThis.cancelAnimationFrame = prevCancelRaf
   }
 })

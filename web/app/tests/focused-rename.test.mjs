@@ -2,8 +2,6 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { loadTs } from "./_ts_loader.mjs"
 
-globalThis.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 0)
-globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
 if (typeof globalThis.localStorage === "undefined") {
   const mem = new Map()
   globalThis.localStorage = {

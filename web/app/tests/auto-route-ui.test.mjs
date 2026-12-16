@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import path from "node:path"
 import test from "node:test"
-import { createTsLoader } from "./_ts_loader.mjs"
+import { createTsLoader, srcDir } from "./_ts_loader.mjs"
 
 if (typeof globalThis.localStorage === "undefined") {
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
@@ -919,5 +921,18 @@ test("CanvasStore.setTool migrates Original prompt, initializes startingFields, 
     saidNotes.some((n) => typeof n.text === "string" && n.text.startsWith("Took Auto off auto_1.")),
     `Expected "Took Auto off auto_1." toast, got: ${JSON.stringify(saidNotes)}`,
   )
+})
+
+test("AUTO_TOOL_TOOLTIP and src/canvas/ case-safety invariants hold", () => {
+  assert.ok(AUTO_TOOL_TOOLTIP.includes("Auto (Qwen4-35B)"), "AUTO_TOOL_TOOLTIP includes Auto (Qwen4-35B)")
+
+  // Case-safety check across web/app/src/canvas/ (macOS/Windows build.sh collision guard)
+  const canvasFiles = fs.readdirSync(path.join(srcDir, "canvas"))
+  const lowerSeen = new Map()
+  for (const entry of canvasFiles) {
+    const key = entry.toLowerCase()
+    assert.equal(lowerSeen.has(key), false, `Case collision in src/canvas/: ${entry} vs ${lowerSeen.get(key)}`)
+    lowerSeen.set(key, entry)
+  }
 })
 
