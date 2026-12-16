@@ -16,7 +16,7 @@ macro_rules! orders {
 
 /// Every class with a reference, by its `_class_name` (Diffusers) or `architectures[0]`
 /// (Transformers).
-const ORDERS: [(&str, &str); 17] = orders![
+const ORDERS: [(&str, &str); 16] = orders![
     "AnimaTextConditioner",
     "AutoencoderKL",
     "AutoencoderKLFlux2",
@@ -32,7 +32,6 @@ const ORDERS: [(&str, &str); 17] = orders![
     "Qwen3VLForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
     "QwenImage21Transformer2DModel",
-    "QwenImageTransformer2DModel",
     "UNet2DConditionModel",
 ];
 
