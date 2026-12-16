@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 
 use super::{
     CONTROL_ACK, Error, OwnedChild, Provider, Result, STARTUP_SAMPLE, ViewGuard, Words,
-    acknowledge, helper_view, io_error, validate_secret,
+    acknowledge, helper_view, io_error, sys, validate_secret,
 };
 
 pub(crate) const ROLE_DETACHED: &str = "__cozy_vault_supervisor";
@@ -1141,15 +1141,7 @@ struct SecurefsBackend {
 
 impl DetachedBackend for SecurefsBackend {
     fn is_mounted(&mut self) -> Result<bool> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            Ok(self.child.identity.is_some()
-                && self.provider.identity(&self.view)? == self.child.identity)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            self.provider.is_mounted(&self.view)
-        }
+        self.child.identity.is_current(&self.provider, &self.view)
     }
 
     fn try_unmount(&mut self) -> Result<()> {
@@ -1166,29 +1158,24 @@ impl DetachedBackend for SecurefsBackend {
                 .map_err(io_error("read securefs status"))?
                 .is_some()
             {
-                self.provider.cleanup_dead(&self.view, &self.child.identity);
+                self.child.identity.cleanup_dead(&self.view);
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(50));
         }
         let _ = self.child.child.kill();
         let _ = self.child.child.wait();
-        self.provider.cleanup_dead(&self.view, &self.child.identity);
+        self.child.identity.cleanup_dead(&self.view);
         Ok(())
     }
 
     fn force_teardown(&mut self) {
-        #[cfg(not(target_os = "macos"))]
-        if self.child.identity.is_some()
-            && self.provider.identity(&self.view).ok().as_ref() == Some(&self.child.identity)
-        {
-            let _ = self
-                .provider
-                .unmount_with_budget(&self.view, Duration::from_secs(2));
-        }
+        self.child
+            .identity
+            .unmount_if_current(&self.provider, &self.view, Duration::from_secs(2));
         let _ = self.child.child.kill();
         let _ = self.child.child.wait();
-        self.provider.cleanup_dead(&self.view, &self.child.identity);
+        self.child.identity.cleanup_dead(&self.view);
     }
 
     fn check_exited(&mut self) -> Result<bool> {
@@ -1282,29 +1269,14 @@ pub(crate) fn supervise_detached(arguments: &[std::ffi::OsString]) -> Result<()>
     // Bind local control listener before mounting so readiness guarantees RPC is immediately reachable.
     if let Some(socket_dir) = socket_path.parent() {
         platform::durable::private_dir(socket_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let meta = fs::symlink_metadata(socket_dir)
-                .map_err(io_error("verify supervisor socket directory"))?;
-            let euid = platform::process::effective_uid();
-            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
-                return Err(Error::Invalid(
-                    "supervisor socket directory failed ownership or symlink check",
-                ));
-            }
-        }
+        sys::verify_socket_dir(socket_dir)?;
     }
     let _ = fs::remove_file(&socket_path);
     let listener = platform::ipc::LocalListener::bind(&socket_path)?;
-    #[cfg(unix)]
-    {
-        let _ = platform::durable::set_mode(&socket_path, 0o600);
-    }
+    sys::protect_socket(&socket_path);
 
-    #[cfg(target_os = "macos")]
-    if provider.native {
-        return super::apfs::serve_detached(super::apfs::DetachedRequest {
+    if sys::is_native(&provider.ext) {
+        return sys::serve_detached_native(sys::NativeDetachedRequest {
             provider,
             backing,
             view,
@@ -1325,8 +1297,7 @@ pub(crate) fn supervise_detached(arguments: &[std::ffi::OsString]) -> Result<()>
     let mut command = provider.command("mount");
     // Child securefs must NOT inherit our blocked session signal mask.
     platform::process::reset_child_signals(&mut command);
-    #[cfg(target_os = "macos")]
-    command.args(["-o", "backend=fskit"]);
+    sys::configure_securefs_mount(&mut command);
     if read_only {
         command.args(["-o", "ro"]);
     }
@@ -1338,9 +1309,8 @@ pub(crate) fn supervise_detached(arguments: &[std::ffi::OsString]) -> Result<()>
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(io_error("start securefs"))?,
-        provider: provider.clone(),
         view: view.clone(),
-        identity: None,
+        identity: sys::ChildIdentity::default(),
     };
     let mut provider_input = child
         .child
@@ -1402,10 +1372,7 @@ pub(crate) fn supervise_detached(arguments: &[std::ffi::OsString]) -> Result<()>
             return Err(provider.failure_said("mount", status, &said));
         }
         if provider.is_mounted(&view).unwrap_or(false) {
-            #[cfg(not(target_os = "macos"))]
-            {
-                child.identity = provider.identity(&view)?;
-            }
+            child.identity.capture(&provider, &view)?;
             guard.seal()?;
             if let Some(words) = &words {
                 words.forget();

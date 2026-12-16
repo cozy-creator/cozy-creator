@@ -2290,47 +2290,17 @@ impl ExecutorServer {
         let Some(binding) = load.models.first() else {
             return refusal("load", "invalid_load", "load command contained no model bindings");
         };
-        if binding.snapshot.is_empty() && binding.view.is_none() {
-            return refusal(
-                "load",
-                "invalid_load",
-                "binding has neither snapshot digest nor inline view",
-            );
-        }
-
-        let model_label = describe_binding_label(binding);
-        let component = binding.components.first().map(String::as_str);
+        let opened_base =
+            match OpenedBinding::open(binding, "model", &self.root, &self.active_fetcher) {
+                Ok(opened) => opened,
+                Err(reply) => return reply,
+            };
+        let model_label = opened_base.label;
+        let store_path = opened_base.store_path;
+        let checkpoint = opened_base.checkpoint;
+        let component_owned = opened_base.component;
+        let component = component_owned.as_deref();
         let comp_label = component.unwrap_or("default");
-
-        let store_path = if binding.store.is_empty() {
-            self.root.clone()
-        } else {
-            PathBuf::from(&binding.store)
-        };
-        let store = match Store::open(&store_path) {
-            Ok(s) => s,
-            Err(err) => {
-                return refusal(
-                    "load",
-                    "store_open_failed",
-                    format!(
-                        "failed to open TensorFS store {:?} for model {model_label}: {err}",
-                        store_path.display()
-                    ),
-                );
-            }
-        };
-
-        let checkpoint = match open_binding_checkpoint(&store, binding) {
-            Ok(ck) => ck.with_fetcher(Arc::clone(&self.active_fetcher) as Arc<dyn ObjectFetcher>),
-            Err(err) => {
-                return refusal(
-                    "load",
-                    "checkpoint_open_failed",
-                    format!("failed to open checkpoint for model {model_label}: {err}"),
-                );
-            }
-        };
 
         // Optional trailing bindings (`load.models[1..]`) carry PEFT LoRA adapter checkpoints
         // baked onto the base LLM + vision projector in FP32.
@@ -2338,45 +2308,16 @@ impl ExecutorServer {
             let mut lora_sources: Vec<(Checkpoint, Option<String>)> =
                 Vec::with_capacity(load.models.len() - 1);
             for lora_binding in &load.models[1..] {
-                if lora_binding.snapshot.is_empty() && lora_binding.view.is_none() {
-                    return refusal(
-                        "load",
-                        "invalid_load",
-                        "LoRA binding has neither snapshot digest nor inline view",
-                    );
-                }
-                let lora_label = describe_binding_label(lora_binding);
-                let lora_store_path = if lora_binding.store.is_empty() {
-                    store_path.clone()
-                } else {
-                    PathBuf::from(&lora_binding.store)
+                let opened = match OpenedBinding::open(
+                    lora_binding,
+                    "LoRA",
+                    &store_path,
+                    &self.active_fetcher,
+                ) {
+                    Ok(opened) => opened,
+                    Err(reply) => return reply,
                 };
-                let lora_store = match Store::open(&lora_store_path) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        return refusal(
-                            "load",
-                            "store_open_failed",
-                            format!(
-                                "failed to open TensorFS store {:?} for LoRA {lora_label}: {err}",
-                                lora_store_path.display()
-                            ),
-                        );
-                    }
-                };
-                let lora_ck = match open_binding_checkpoint(&lora_store, lora_binding) {
-                    Ok(ck) => ck
-                        .with_fetcher(Arc::clone(&self.active_fetcher) as Arc<dyn ObjectFetcher>),
-                    Err(err) => {
-                        return refusal(
-                            "load",
-                            "checkpoint_open_failed",
-                            format!("failed to open LoRA checkpoint {lora_label}: {err}"),
-                        );
-                    }
-                };
-                let lora_comp = lora_binding.components.first().cloned();
-                lora_sources.push((lora_ck, lora_comp));
+                lora_sources.push((opened.checkpoint, opened.component));
             }
             match LoraOverlay::from_checkpoints(lora_sources) {
                 Ok(overlay) => {
@@ -4405,6 +4346,61 @@ pub fn write_result_document(spool: &Path, doc: &Value) -> io::Result<(String, u
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let digest = format!("sha256:{}", hex_digest(&bytes));
     Ok((digest, bytes.len() as u64))
+}
+
+struct OpenedBinding {
+    label: String,
+    store_path: PathBuf,
+    checkpoint: Checkpoint,
+    component: Option<String>,
+}
+
+impl OpenedBinding {
+    fn open(
+        binding: &executor_api::Binding,
+        role: &str,
+        fallback_store: &Path,
+        active_fetcher: &Arc<SwappableObjectFetcher>,
+    ) -> std::result::Result<Self, Value> {
+        if binding.snapshot.is_empty() && binding.view.is_none() {
+            return Err(refusal(
+                "load",
+                "invalid_load",
+                format!("{role} binding has neither snapshot digest nor inline view"),
+            ));
+        }
+        let label = describe_binding_label(binding);
+        let store_path = if binding.store.is_empty() {
+            fallback_store.to_path_buf()
+        } else {
+            PathBuf::from(&binding.store)
+        };
+        let store = Store::open(&store_path).map_err(|err| {
+            refusal(
+                "load",
+                "store_open_failed",
+                format!(
+                    "failed to open TensorFS store {:?} for {role} {label}: {err}",
+                    store_path.display()
+                ),
+            )
+        })?;
+        let checkpoint = open_binding_checkpoint(&store, binding)
+            .map(|ck| ck.with_fetcher(Arc::clone(active_fetcher) as Arc<dyn ObjectFetcher>))
+            .map_err(|err| {
+                refusal(
+                    "load",
+                    "checkpoint_open_failed",
+                    format!("failed to open checkpoint for {role} {label}: {err}"),
+                )
+            })?;
+        Ok(Self {
+            label,
+            store_path,
+            checkpoint,
+            component: binding.components.first().cloned(),
+        })
+    }
 }
 
 fn describe_binding_label(binding: &executor_api::Binding) -> String {

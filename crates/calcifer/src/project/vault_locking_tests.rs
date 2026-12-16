@@ -4,11 +4,75 @@ use super::super::{db, written};
 
 static VAULT_TEST_SERIAL: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+#[derive(Clone)]
+struct FakeMount {
+    view: PathBuf,
+    mounted: Arc<AtomicBool>,
+    busy_unmount: Arc<AtomicBool>,
+    forced_end: Arc<AtomicBool>,
+    detached: Arc<AtomicBool>,
+}
+
+impl MountHandle for FakeMount {
+    fn view(&self) -> &FsPath {
+        &self.view
+    }
+
+    fn view_now(&self) -> Option<PathBuf> {
+        Some(self.view.clone())
+    }
+
+    fn is_mounted(&self) -> project_mount::Result<bool> {
+        Ok(self.mounted.load(Ordering::Acquire))
+    }
+
+    fn reconcile(&mut self) -> project_mount::Result<()> {
+        Ok(())
+    }
+
+    fn try_unmount(&mut self) -> project_mount::Result<()> {
+        if self.busy_unmount.load(Ordering::Acquire) {
+            return Err(project_mount::Error::Busy(self.view.clone()));
+        }
+        self.mounted.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn end(&mut self) -> project_mount::Result<()> {
+        self.forced_end.store(true, Ordering::Release);
+        self.mounted.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn detach(self: Box<Self>) -> Box<dyn MountHandle> {
+        self.detached.store(true, Ordering::Release);
+        Box::new(DetachedMount(self.view))
+    }
+
+    fn touch(
+        &self,
+        _idle_deadline_ms: Option<i64>,
+        _hard_deadline_ms: Option<i64>,
+        _held: u8,
+    ) -> project_mount::Result<()> {
+        Ok(())
+    }
+
+    fn reauth(
+        &self,
+        _idle_timeout_s: u64,
+        _idle_deadline_ms: Option<i64>,
+        _hard_deadline_ms: Option<i64>,
+    ) -> project_mount::Result<()> {
+        Ok(())
+    }
+}
+
 struct TestVault {
     id: String,
     root: PathBuf,
     passphrase: String,
-    mount: TestMount,
+    mount: FakeMount,
     _guard: CleanupRoot,
 }
 
@@ -68,7 +132,7 @@ fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphrase: &str) 
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
     }
 
-    let mount = TestMount {
+    let mount = FakeMount {
         view: view.clone(),
         mounted: Arc::new(AtomicBool::new(true)),
         busy_unmount: Arc::new(AtomicBool::new(false)),
@@ -81,7 +145,7 @@ fn open_test_vault(api: &Arc<Api>, base: &FsPath, name: &str, passphrase: &str) 
     let now = super::super::now_ms();
     let session = Session {
         identity: MountIdentity::fresh(),
-        mount: SessionMount::Test(mount.clone()),
+        mount: Box::new(mount.clone()),
         secret: Some(created.secret),
         keybag: created.keybag,
         idle: DEFAULT_IDLE,
@@ -682,7 +746,7 @@ async fn adopt_live_never_reaps_live_supervisor_or_out_of_bounds_socket_and_deta
     assert!(!bad_rec_path.exists(), "dead tampered record should be reaped");
     assert!(victim.exists(), "adopt_live must NEVER unlink a socket_path outside vault-mounts");
 
-    // 3. detach_all skips sessions already marked closing, and SessionMount::Detached::try_unmount errors.
+    // 3. detach_all skips sessions already marked closing, and DetachedMount::try_unmount errors.
     let vault = open_test_vault(&api, temp.path(), "closing-skip", "pass-closing-1");
     {
         let s = held(&vault.root).unwrap();
@@ -692,7 +756,7 @@ async fn adopt_live_never_reaps_live_supervisor_or_out_of_bounds_socket_and_deta
     assert!(held(&vault.root).is_some(), "detach_all must skip a session already closing");
     assert!(!vault.mount.detached.load(Ordering::Acquire));
 
-    let mut detached_mount = SessionMount::Detached(PathBuf::from("/tmp/detached"));
-    assert!(detached_mount.try_unmount().is_err(), "SessionMount::Detached::try_unmount must refuse");
-    assert!(detached_mount.end().is_err(), "SessionMount::Detached::end must refuse");
+    let mut detached_mount = DetachedMount(PathBuf::from("/tmp/detached"));
+    assert!(detached_mount.try_unmount().is_err(), "DetachedMount::try_unmount must refuse");
+    assert!(detached_mount.end().is_err(), "DetachedMount::end must refuse");
 }

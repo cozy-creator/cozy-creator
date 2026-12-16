@@ -871,6 +871,265 @@ fn is_moe_gate_weight_requiring_f32(llama_name: &str) -> bool {
             || llama_name.ends_with(".ffn_gate_inp_shexp.weight"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShapeRewrite {
+    Identity,
+    /// `[d_inner, 1, d_conv] -> [d_inner, d_conv]` (Qwen3.5 depthwise `linear_attn.conv1d.weight`).
+    SqueezeAxis1Of3,
+    /// `[1, n_embd] -> [n_embd]` (MoE `mlp.shared_expert_gate.weight`).
+    SqueezeAxis0Of2,
+}
+
+impl ShapeRewrite {
+    fn apply(self, shape: &[u64]) -> Vec<u64> {
+        match self {
+            Self::Identity => shape.to_vec(),
+            Self::SqueezeAxis1Of3 if shape.len() == 3 && shape[1] == 1 => {
+                vec![shape[0], shape[2]]
+            }
+            Self::SqueezeAxis0Of2 if shape.len() == 2 && shape[0] == 1 => vec![shape[1]],
+            _ => shape.to_vec(),
+        }
+    }
+}
+
+/// Declarative per-tensor HF → `llama.cpp` shape/dtype/element rewrite rule.
+struct TensorTransformRule {
+    /// Empty slice matches any HuggingFace architecture.
+    arches: &'static [&'static str],
+    key_matcher: fn(&str) -> bool,
+    shape_rewrite: ShapeRewrite,
+    force_f32: bool,
+    /// When true, also overrides encoded Q8_0/logical plans (e.g. MoE router/shared-expert gates).
+    force_encoded_f32: bool,
+    element_transform: F32ElementTransform,
+}
+
+const TENSOR_TRANSFORM_RULES: &[TensorTransformRule] = &[
+    TensorTransformRule {
+        arches: &["qwen35", "qwen35moe"],
+        key_matcher: is_qwen35_ssm_conv1d_weight,
+        shape_rewrite: ShapeRewrite::SqueezeAxis1Of3,
+        force_f32: true,
+        force_encoded_f32: false,
+        element_transform: F32ElementTransform::None,
+    },
+    TensorTransformRule {
+        arches: &["qwen35", "qwen35moe"],
+        key_matcher: is_qwen35_ssm_a_tensor,
+        shape_rewrite: ShapeRewrite::Identity,
+        force_f32: true,
+        force_encoded_f32: false,
+        element_transform: F32ElementTransform::NegExp,
+    },
+    TensorTransformRule {
+        arches: &["qwen35", "qwen35moe"],
+        key_matcher: is_qwen35_zero_centered_norm,
+        shape_rewrite: ShapeRewrite::Identity,
+        force_f32: true,
+        force_encoded_f32: false,
+        element_transform: F32ElementTransform::AddOne,
+    },
+    TensorTransformRule {
+        arches: &[],
+        key_matcher: is_moe_gate_inp_shexp_weight,
+        shape_rewrite: ShapeRewrite::SqueezeAxis0Of2,
+        force_f32: true,
+        force_encoded_f32: true,
+        element_transform: F32ElementTransform::None,
+    },
+    TensorTransformRule {
+        arches: &[],
+        key_matcher: is_moe_gate_weight_requiring_f32,
+        shape_rewrite: ShapeRewrite::Identity,
+        force_f32: true,
+        force_encoded_f32: true,
+        element_transform: F32ElementTransform::None,
+    },
+];
+
+fn match_tensor_transform_rule(
+    arch_name: Option<&str>,
+    llama_name: &str,
+) -> Option<&'static TensorTransformRule> {
+    TENSOR_TRANSFORM_RULES.iter().find(|rule| {
+        (rule.arches.is_empty() || arch_name.is_some_and(|arch| rule.arches.contains(&arch)))
+            && (rule.key_matcher)(llama_name)
+    })
+}
+
+struct TensorReadPlan {
+    ty: GgmlType,
+    nbytes: u64,
+    sources: Vec<Location>,
+    read_mode: TensorReadMode,
+    clear_companions: bool,
+}
+
+fn promote_to_f32(
+    tensor_key: &str,
+    effective_shape: &[u64],
+    numel: u64,
+) -> Result<(GgmlType, u64)> {
+    let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
+    let nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
+        tensor: tensor_key.to_owned(),
+        shape: effective_shape.to_vec(),
+        ggml_type: f32_ty.name.to_owned(),
+        detail: "promoted f32 byte length overflows u64".into(),
+    })?;
+    Ok((f32_ty, nbytes))
+}
+
+fn promote_encoded_to_f32(
+    component: &str,
+    tensor_key: &str,
+    llama_name: &str,
+    effective_shape: &[u64],
+    numel: u64,
+    logical_dtype: Dtype,
+    clear_companions: bool,
+) -> Result<TensorReadPlan> {
+    let (ty, nbytes) = promote_to_f32(tensor_key, effective_shape, numel)?;
+    let read_mode = match logical_dtype {
+        Dtype::BF16 | Dtype::F16 => TensorReadMode::PromoteEncodedToF32 {
+            component: component.to_owned(),
+            cozy_key: tensor_key.to_owned(),
+            logical_dtype,
+        },
+        Dtype::F32 => TensorReadMode::DecodeEncodedLogical {
+            component: component.to_owned(),
+            cozy_key: tensor_key.to_owned(),
+            logical_dtype,
+        },
+        other => {
+            return Err(LoadError::UnsupportedEncoding {
+                tensor: tensor_key.to_owned(),
+                detail: format!(
+                    "cannot force encoded logical dtype {other} to f32 for `{llama_name}`"
+                ),
+            });
+        }
+    };
+    Ok(TensorReadPlan {
+        ty,
+        nbytes,
+        sources: Vec::new(),
+        read_mode,
+        clear_companions,
+    })
+}
+
+/// Single promotion resolver collapsing all `ResolvedSource` × dtype promotion cases.
+#[allow(clippy::too_many_arguments)]
+fn resolve_tensor_read_plan(
+    resolved: ResolvedSource,
+    tensor: &Tensor,
+    component: &str,
+    llama_name: &str,
+    effective_shape: &[u64],
+    numel: u64,
+    src_ty: GgmlType,
+    src_nbytes: u64,
+    force_f32: bool,
+    force_encoded_f32: bool,
+) -> Result<TensorReadPlan> {
+    let should_promote = force_f32 && matches!(tensor.dtype, Dtype::BF16 | Dtype::F16);
+    match resolved {
+        ResolvedSource::Direct(loc) => {
+            if loc.length != src_nbytes {
+                return Err(LoadError::ByteLengthMismatch {
+                    tensor: tensor.key.clone(),
+                    expected: src_nbytes,
+                    found: loc.length,
+                });
+            }
+            if should_promote && matches!(tensor.body, Body::Data(_)) {
+                let (ty, nbytes) = promote_to_f32(&tensor.key, effective_shape, numel)?;
+                Ok(TensorReadPlan {
+                    ty,
+                    nbytes,
+                    sources: vec![loc],
+                    read_mode: TensorReadMode::PromoteDirectToF32 {
+                        source_dtype: tensor.dtype.clone(),
+                    },
+                    clear_companions: false,
+                })
+            } else if force_f32 && !matches!(tensor.body, Body::Data(_)) {
+                promote_encoded_to_f32(
+                    component,
+                    &tensor.key,
+                    llama_name,
+                    effective_shape,
+                    numel,
+                    tensor.dtype.clone(),
+                    true,
+                )
+            } else {
+                Ok(TensorReadPlan {
+                    ty: src_ty,
+                    nbytes: src_nbytes,
+                    sources: vec![loc],
+                    read_mode: TensorReadMode::Direct,
+                    clear_companions: false,
+                })
+            }
+        }
+        ResolvedSource::TranscodeEncodedToQ8_0 { logical_dtype } => {
+            if force_encoded_f32 || should_promote {
+                promote_encoded_to_f32(
+                    component,
+                    &tensor.key,
+                    llama_name,
+                    effective_shape,
+                    numel,
+                    logical_dtype,
+                    false,
+                )
+            } else {
+                Ok(TensorReadPlan {
+                    ty: src_ty,
+                    nbytes: src_nbytes,
+                    sources: Vec::new(),
+                    read_mode: TensorReadMode::TranscodeEncodedToQ8_0 {
+                        component: component.to_owned(),
+                        cozy_key: tensor.key.clone(),
+                        logical_dtype,
+                    },
+                    clear_companions: false,
+                })
+            }
+        }
+        ResolvedSource::DecodeEncodedLogical { logical_dtype } => {
+            if (should_promote || force_encoded_f32)
+                && matches!(logical_dtype, Dtype::BF16 | Dtype::F16)
+            {
+                promote_encoded_to_f32(
+                    component,
+                    &tensor.key,
+                    llama_name,
+                    effective_shape,
+                    numel,
+                    logical_dtype,
+                    false,
+                )
+            } else {
+                Ok(TensorReadPlan {
+                    ty: src_ty,
+                    nbytes: src_nbytes,
+                    sources: Vec::new(),
+                    read_mode: TensorReadMode::DecodeEncodedLogical {
+                        component: component.to_owned(),
+                        cozy_key: tensor.key.clone(),
+                        logical_dtype,
+                    },
+                    clear_companions: false,
+                })
+            }
+        }
+    }
+}
+
 /// Parse a TensorFS / HuggingFace split per-expert MoE weight key into
 /// `(block_index, expert_index, target_gguf_name)` for architectures whose `llama.cpp`
 /// graph expects stacked 3D expert tensors (`blk.{bid}.ffn_*_exps.weight`).
@@ -1486,7 +1745,7 @@ impl GgufMetadataPlan {
                 Err(_) if is_vision_only_tensor_key(&tensor.key) => continue,
                 Err(err) => return Err(err),
             };
-            let mut ty = resolved.ggml_type;
+            let src_ty = resolved.ggml_type;
             let mut extras = resolved.companions;
             if (tensor.shape.len() > GGML_MAX_DIMS
                 || matches!(tensor.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2))
@@ -1494,196 +1753,48 @@ impl GgufMetadataPlan {
             {
                 continue;
             }
-            let is_qwen35_hf =
-                skip_all_vision && matches!(arch_name, Some("qwen35" | "qwen35moe"));
-            let is_qwen35_ssm_conv1d = is_qwen35_hf && is_qwen35_ssm_conv1d_weight(&llama_name);
-            let is_qwen35_ssm_a = is_qwen35_hf && is_qwen35_ssm_a_tensor(&llama_name);
-            let is_qwen35_zero_norm = is_qwen35_hf && is_qwen35_zero_centered_norm(&llama_name);
-            let is_moe_gate_inp_shexp =
-                skip_all_vision && is_moe_gate_inp_shexp_weight(&llama_name);
-            let is_moe_gate_f32 = skip_all_vision && is_moe_gate_weight_requiring_f32(&llama_name);
-
-            // Qwen3.5 HF stores depthwise `linear_attn.conv1d.weight` as 3D `[d_inner, 1, d_conv]`
-            // (typically BF16), whereas `llama.cpp` expects 2D `ne = [d_conv, d_inner]` in `F32`.
-            // Qwen3.5-MoE HF stores `mlp.shared_expert_gate.weight` as 2D `[1, n_embd]`, whereas
-            // `llama.cpp` expects 1D `ne = [n_embd]` in `F32`.
-            let effective_shape: Vec<u64> =
-                if is_qwen35_ssm_conv1d && tensor.shape.len() == 3 && tensor.shape[1] == 1 {
-                    vec![tensor.shape[0], tensor.shape[2]]
-                } else if is_moe_gate_inp_shexp && tensor.shape.len() == 2 && tensor.shape[0] == 1 {
-                    vec![tensor.shape[1]]
-                } else {
-                    tensor.shape.clone()
-                };
-            let ne = cozy_shape_to_ggml_ne(&tensor.key, ty, &effective_shape)?;
+            let rule = skip_all_vision
+                .then(|| match_tensor_transform_rule(arch_name, &llama_name))
+                .flatten();
+            let effective_shape = rule.map_or_else(
+                || tensor.shape.clone(),
+                |r| r.shape_rewrite.apply(&tensor.shape),
+            );
+            let ne = cozy_shape_to_ggml_ne(&tensor.key, src_ty, &effective_shape)?;
             let numel: u64 = ne.iter().product();
-            let src_nbytes = ty.bytes(numel).expect("validated by cozy_shape_to_ggml_ne");
+            let src_nbytes = src_ty.bytes(numel).expect("validated by cozy_shape_to_ggml_ne");
             // In `llama.cpp`, 1D norm & bias tensors (plus Qwen3.5 `ssm_conv1d.weight`, `ssm_a`,
             // zero-centered RMSNorm weights, and MoE router/shared-expert gate weights
             // `ffn_gate_inp.weight` & `ffn_gate_inp_shexp.weight`) must be `GGML_TYPE_F32` (never
             // quantized/BF16/F16); keeping them as `BF16` or quantized triggers `GGML_ABORT` or
             // degraded routing accuracy.
-            let force_f32 = skip_all_vision
-                && (tensor.shape.len() == 1
-                    || is_qwen35_ssm_conv1d
-                    || is_qwen35_ssm_a
-                    || is_qwen35_zero_norm
-                    || is_moe_gate_f32);
-            let promote_to_f32 = force_f32 && matches!(tensor.dtype, Dtype::BF16 | Dtype::F16);
-            let f32_transform = if is_qwen35_ssm_a {
-                F32ElementTransform::NegExp
-            } else if is_qwen35_zero_norm {
-                F32ElementTransform::AddOne
-            } else {
-                F32ElementTransform::None
-            };
-            let mut nbytes = src_nbytes;
-            let (sources, read_mode) = match resolved.source {
-                ResolvedSource::Direct(loc) => {
-                    if loc.length != src_nbytes {
-                        return Err(LoadError::ByteLengthMismatch {
-                            tensor: tensor.key.clone(),
-                            expected: src_nbytes,
-                            found: loc.length,
-                        });
-                    }
-                    if promote_to_f32 && matches!(tensor.body, Body::Data(_)) {
-                        let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
-                        nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
-                            tensor: tensor.key.clone(),
-                            shape: effective_shape.clone(),
-                            ggml_type: f32_ty.name.to_owned(),
-                            detail: "promoted f32 byte length overflows u64".into(),
-                        })?;
-                        ty = f32_ty;
-                        (
-                            vec![loc],
-                            TensorReadMode::PromoteDirectToF32 {
-                                source_dtype: tensor.dtype.clone(),
-                            },
-                        )
-                    } else if force_f32 && !matches!(tensor.body, Body::Data(_)) {
-                        let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
-                        nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
-                            tensor: tensor.key.clone(),
-                            shape: effective_shape.clone(),
-                            ggml_type: f32_ty.name.to_owned(),
-                            detail: "promoted f32 byte length overflows u64".into(),
-                        })?;
-                        ty = f32_ty;
-                        extras.clear();
-                        if matches!(tensor.dtype, Dtype::BF16 | Dtype::F16) {
-                            (
-                                Vec::new(),
-                                TensorReadMode::PromoteEncodedToF32 {
-                                    component: component.name.clone(),
-                                    cozy_key: tensor.key.clone(),
-                                    logical_dtype: tensor.dtype.clone(),
-                                },
-                            )
-                        } else if tensor.dtype == Dtype::F32 {
-                            (
-                                Vec::new(),
-                                TensorReadMode::DecodeEncodedLogical {
-                                    component: component.name.clone(),
-                                    cozy_key: tensor.key.clone(),
-                                    logical_dtype: tensor.dtype.clone(),
-                                },
-                            )
-                        } else {
-                            return Err(LoadError::UnsupportedEncoding {
-                                tensor: tensor.key.clone(),
-                                detail: format!(
-                                    "cannot force encoded logical dtype {} to f32 for `{llama_name}`",
-                                    tensor.dtype
-                                ),
-                            });
-                        }
-                    } else {
-                        (vec![loc], TensorReadMode::Direct)
-                    }
-                }
-                ResolvedSource::TranscodeEncodedToQ8_0 { logical_dtype } => {
-                    if is_moe_gate_f32 || promote_to_f32 {
-                        let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
-                        nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
-                            tensor: tensor.key.clone(),
-                            shape: effective_shape.clone(),
-                            ggml_type: f32_ty.name.to_owned(),
-                            detail: "promoted f32 byte length overflows u64".into(),
-                        })?;
-                        ty = f32_ty;
-                        if matches!(logical_dtype, Dtype::BF16 | Dtype::F16) {
-                            (
-                                Vec::new(),
-                                TensorReadMode::PromoteEncodedToF32 {
-                                    component: component.name.clone(),
-                                    cozy_key: tensor.key.clone(),
-                                    logical_dtype,
-                                },
-                            )
-                        } else if logical_dtype == Dtype::F32 {
-                            (
-                                Vec::new(),
-                                TensorReadMode::DecodeEncodedLogical {
-                                    component: component.name.clone(),
-                                    cozy_key: tensor.key.clone(),
-                                    logical_dtype,
-                                },
-                            )
-                        } else {
-                            return Err(LoadError::UnsupportedEncoding {
-                                tensor: tensor.key.clone(),
-                                detail: format!(
-                                    "cannot force encoded logical dtype {logical_dtype} to f32 for `{llama_name}`"
-                                ),
-                            });
-                        }
-                    } else {
-                        (
-                            Vec::new(),
-                            TensorReadMode::TranscodeEncodedToQ8_0 {
-                                component: component.name.clone(),
-                                cozy_key: tensor.key.clone(),
-                                logical_dtype,
-                            },
-                        )
-                    }
-                }
-                ResolvedSource::DecodeEncodedLogical { logical_dtype } => {
-                    if (promote_to_f32 || is_moe_gate_f32)
-                        && matches!(logical_dtype, Dtype::BF16 | Dtype::F16)
-                    {
-                        let f32_ty = GgmlType::by_name("f32").expect("f32 is a built-in ggml type");
-                        nbytes = f32_ty.bytes(numel).ok_or_else(|| LoadError::InvalidShape {
-                            tensor: tensor.key.clone(),
-                            shape: effective_shape.clone(),
-                            ggml_type: f32_ty.name.to_owned(),
-                            detail: "promoted f32 byte length overflows u64".into(),
-                        })?;
-                        ty = f32_ty;
-                        (
-                            Vec::new(),
-                            TensorReadMode::PromoteEncodedToF32 {
-                                component: component.name.clone(),
-                                cozy_key: tensor.key.clone(),
-                                logical_dtype,
-                            },
-                        )
-                    } else {
-                        (
-                            Vec::new(),
-                            TensorReadMode::DecodeEncodedLogical {
-                                component: component.name.clone(),
-                                cozy_key: tensor.key.clone(),
-                                logical_dtype,
-                            },
-                        )
-                    }
-                }
-            };
+            let force_f32 =
+                skip_all_vision && (tensor.shape.len() == 1 || rule.is_some_and(|r| r.force_f32));
+            let force_encoded_f32 = rule.is_some_and(|r| r.force_encoded_f32);
+            let f32_transform = rule.map_or(F32ElementTransform::None, |r| r.element_transform);
+            let plan = resolve_tensor_read_plan(
+                resolved.source,
+                tensor,
+                &component.name,
+                &llama_name,
+                &effective_shape,
+                numel,
+                src_ty,
+                src_nbytes,
+                force_f32,
+                force_encoded_f32,
+            )?;
+            if plan.clear_companions {
+                extras.clear();
+            }
+            let ty = plan.ty;
+            let nbytes = plan.nbytes;
+            let sources = plan.sources;
+            let read_mode = plan.read_mode;
 
-            let qwen35_v_reorder = if is_qwen35_hf {
+            let qwen35_v_reorder = if skip_all_vision
+                && matches!(arch_name, Some("qwen35" | "qwen35moe"))
+            {
                 resolve_qwen35_v_reorder(arch_name.unwrap_or("qwen35"), &llama_name, &ne, kv)?
             } else {
                 None
@@ -12277,5 +12388,145 @@ mod tests {
                 "direct ggml.q8_0 read of {llama_name} must match pre-reordered q8_0 bit-for-bit"
             );
         }
+    }
+
+    #[test]
+    fn tensor_transform_rules_match_qwen35_and_moe_gates() {
+        let conv = match_tensor_transform_rule(Some("qwen35"), "blk.0.ssm_conv1d.weight")
+            .expect("qwen35 conv1d rule");
+        assert_eq!(conv.shape_rewrite, ShapeRewrite::SqueezeAxis1Of3);
+        assert_eq!(conv.shape_rewrite.apply(&[64, 1, 4]), vec![64, 4]);
+        assert!(conv.force_f32);
+        assert_eq!(conv.element_transform, F32ElementTransform::None);
+
+        assert!(
+            match_tensor_transform_rule(Some("llama"), "blk.0.ssm_conv1d.weight").is_none(),
+            "qwen35 rules must not match non-qwen35 architectures"
+        );
+
+        let ssm_a =
+            match_tensor_transform_rule(Some("qwen35moe"), "blk.2.ssm_a").expect("ssm_a rule");
+        assert_eq!(ssm_a.element_transform, F32ElementTransform::NegExp);
+
+        let norm = match_tensor_transform_rule(Some("qwen35"), "blk.1.attn_norm.weight")
+            .expect("zero-centered norm rule");
+        assert_eq!(norm.element_transform, F32ElementTransform::AddOne);
+
+        let shexp =
+            match_tensor_transform_rule(Some("qwen3moe"), "blk.0.ffn_gate_inp_shexp.weight")
+                .expect("shared expert gate rule");
+        assert_eq!(shexp.shape_rewrite, ShapeRewrite::SqueezeAxis0Of2);
+        assert_eq!(shexp.shape_rewrite.apply(&[1, 128]), vec![128]);
+        assert!(shexp.force_encoded_f32);
+
+        let router = match_tensor_transform_rule(None, "blk.0.ffn_gate_inp.weight")
+            .expect("MoE router gate rule");
+        assert_eq!(router.shape_rewrite, ShapeRewrite::Identity);
+        assert!(router.force_encoded_f32);
+    }
+
+    #[test]
+    fn resolve_tensor_read_plan_covers_direct_transcode_and_decode_promotion() {
+        let bf16_ty = GgmlType::by_name("bf16").expect("bf16");
+        let q8_ty = GgmlType::by_name("q8_0").expect("q8_0");
+        let loc = Location {
+            chunk: 0,
+            offset: 0,
+            length: 16,
+        };
+        let direct_bf16 = Tensor {
+            key: "blk.0.attn_norm.weight".into(),
+            dtype: Dtype::BF16,
+            shape: vec![8],
+            body: Body::Data(loc),
+        };
+
+        let promoted = resolve_tensor_read_plan(
+            ResolvedSource::Direct(loc),
+            &direct_bf16,
+            "model",
+            "blk.0.attn_norm.weight",
+            &[8],
+            8,
+            bf16_ty,
+            16,
+            true,
+            false,
+        )
+        .expect("direct bf16 promotion");
+        assert_eq!(promoted.ty.name, "f32");
+        assert_eq!(promoted.nbytes, 32);
+        assert_eq!(
+            promoted.read_mode,
+            TensorReadMode::PromoteDirectToF32 {
+                source_dtype: Dtype::BF16
+            }
+        );
+
+        let passthrough = resolve_tensor_read_plan(
+            ResolvedSource::Direct(loc),
+            &direct_bf16,
+            "model",
+            "blk.0.attn_norm.weight",
+            &[8],
+            8,
+            bf16_ty,
+            16,
+            false,
+            false,
+        )
+        .expect("direct passthrough");
+        assert_eq!(passthrough.ty.name, "bf16");
+        assert_eq!(passthrough.read_mode, TensorReadMode::Direct);
+
+        let transcode_promoted = resolve_tensor_read_plan(
+            ResolvedSource::TranscodeEncodedToQ8_0 {
+                logical_dtype: Dtype::BF16,
+            },
+            &direct_bf16,
+            "model",
+            "blk.0.ffn_gate_inp.weight",
+            &[8],
+            8,
+            q8_ty,
+            16,
+            true,
+            true,
+        )
+        .expect("transcode promoted to f32");
+        assert_eq!(transcode_promoted.ty.name, "f32");
+        assert_eq!(transcode_promoted.nbytes, 32);
+        assert!(matches!(
+            transcode_promoted.read_mode,
+            TensorReadMode::PromoteEncodedToF32 {
+                logical_dtype: Dtype::BF16,
+                ..
+            }
+        ));
+
+        let decode_promoted = resolve_tensor_read_plan(
+            ResolvedSource::DecodeEncodedLogical {
+                logical_dtype: Dtype::F16,
+            },
+            &direct_bf16,
+            "model",
+            "blk.0.ffn_gate_inp.weight",
+            &[8],
+            8,
+            bf16_ty,
+            16,
+            true,
+            true,
+        )
+        .expect("decode promoted to f32");
+        assert_eq!(decode_promoted.ty.name, "f32");
+        assert_eq!(decode_promoted.nbytes, 32);
+        assert!(matches!(
+            decode_promoted.read_mode,
+            TensorReadMode::PromoteEncodedToF32 {
+                logical_dtype: Dtype::F16,
+                ..
+            }
+        ));
     }
 }
