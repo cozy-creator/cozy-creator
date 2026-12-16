@@ -165,7 +165,7 @@ fn parse_bool_like(val: &Value) -> Option<bool> {
         },
         Value::String(s) => match s
             .trim()
-            .trim_end_matches(|c: char| matches!(c, '.' | '!' | ','))
+            .trim_end_matches(['.', '!', ','])
             .trim()
             .to_ascii_lowercase()
             .as_str()
@@ -264,7 +264,7 @@ pub fn resolve_dpg_questions(item: &EvalItem) -> Vec<DpgQuestion> {
 pub fn parse_expected_count(s: &str) -> Option<u32> {
     let cleaned = s
         .trim()
-        .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?'))
+        .trim_end_matches(['.', ',', '!', '?'])
         .trim()
         .to_ascii_lowercase();
     if let Ok(n) = cleaned.parse::<u32>() {

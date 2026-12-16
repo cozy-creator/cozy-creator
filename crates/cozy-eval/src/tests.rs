@@ -6257,16 +6257,18 @@ fn multi_ref_vlm_judge_scene_reference_rule_and_sc_only_parsing() {
     scene_ref_item.expect_scene_change = true;
     scene_ref_item.extra_references = vec![
         ReferenceAsset {
-            path: "refs/scene_kitchen.png".to_owned(),
+            path: Some("refs/scene_kitchen.png".to_owned()),
+            url: None,
             sha256: None,
-            description: "Target kitchen scene".to_owned(),
-            style: ReferenceStyle::Scene,
+            width: None,
+            height: None,
         },
         ReferenceAsset {
-            path: "refs/mug.png".to_owned(),
+            path: Some("refs/mug.png".to_owned()),
+            url: None,
             sha256: None,
-            description: "Blue ceramic mug".to_owned(),
-            style: ReferenceStyle::Object,
+            width: None,
+            height: None,
         },
     ];
     assert!(is_scene_reference_item(&scene_ref_item));
@@ -6323,10 +6325,10 @@ fn multi_ref_vlm_judge_scene_reference_rule_and_sc_only_parsing() {
     let reqs = judge.backend().captured.lock().unwrap();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].images.len(), 4);
-    assert_eq!(reqs[0].images[0].label, "ref_1");
-    assert_eq!(reqs[0].images[1].label, "ref_2");
-    assert_eq!(reqs[0].images[2].label, "ref_3");
-    assert_eq!(reqs[0].images[3].label, "output");
+    assert_eq!(reqs[0].images[0].id, "ref_1");
+    assert_eq!(reqs[0].images[1].id, "ref_2");
+    assert_eq!(reqs[0].images[2].id, "ref_3");
+    assert_eq!(reqs[0].images[3].id, "output");
 }
 
 #[test]
@@ -6476,9 +6478,11 @@ fn preservation_and_identity_gating_excludes_noops_copypastes_and_non_humans() {
     assert_eq!(m1.dinov2_i.as_ref().unwrap().count, 2);
     assert!((m1.dinov2_i.as_ref().unwrap().mean - 0.85).abs() < 1e-6);
 
-    // SSIM only includes ok_human (0.70), excluding noop_edit (0.99)
-    assert_eq!(m1.ssim_luma.as_ref().unwrap().count, 1);
-    assert!((m1.ssim_luma.as_ref().unwrap().mean - 0.70).abs() < 1e-6);
+    // Track-level SSIM only includes ok_human (0.70), excluding noop_edit (0.99)
+    let ref_ssim = m1.tracks[&EvalTrack::ReferenceIdentity].ssim_luma.as_ref().unwrap();
+    assert_eq!(ref_ssim.count, 1);
+    assert!((ref_ssim.mean - 0.70).abs() < 1e-6);
+    assert!(m1.tracks[&EvalTrack::ImageEdit].ssim_luma.is_none());
 }
 
 #[test]
@@ -6515,10 +6519,11 @@ fn arena_resolution_normalization_multi_ref_bias_diagnostics_and_per_track_best_
     multi_item.id = "oc_scene_multi_01".to_owned();
     multi_item.category = "scene_character".to_owned();
     multi_item.extra_references = vec![ReferenceAsset {
-        path: "refs/scene_bg.png".to_owned(),
+        path: Some("refs/scene_bg.png".to_owned()),
+        url: None,
         sha256: None,
-        description: "Scene background".to_owned(),
-        style: ReferenceStyle::Scene,
+        width: None,
+        height: None,
     }];
     let ref1_path = ds_dir.join(multi_item.reference_path().unwrap());
     let ref2_path = ds_dir.join("refs/scene_bg.png");
@@ -6573,14 +6578,14 @@ fn arena_resolution_normalization_multi_ref_bias_diagnostics_and_per_track_best_
     for req in captured_reqs.iter() {
         // 2 references + 2 candidates = 4 images
         assert_eq!(req.images.len(), 4);
-        assert_eq!(req.images[0].label, "ref_1");
-        assert_eq!(req.images[1].label, "ref_2");
-        assert_eq!(req.images[2].label, "candidate_a");
-        assert_eq!(req.images[3].label, "candidate_b");
+        assert_eq!(req.images[0].id, "ref_1");
+        assert_eq!(req.images[1].id, "ref_2");
+        assert_eq!(req.images[2].id, "cand_1");
+        assert_eq!(req.images[3].id, "cand_2");
         assert!(req.prompt.contains("Images 1 to 2: INPUT REFERENCES"));
         // Both candidate images normalized to matching 128x128 dimensions
-        assert_eq!((req.images[2].width, req.images[2].height), (128, 128));
-        assert_eq!((req.images[3].width, req.images[3].height), (128, 128));
+        assert_eq!((req.images[2].image.width, req.images[2].image.height), (128, 128));
+        assert_eq!((req.images[3].image.width, req.images[3].image.height), (128, 128));
     }
     assert_eq!(report.bias_diagnostics.swap_evaluated_matches, 1);
     assert_eq!(report.bias_diagnostics.swap_agreed_matches, 1);
