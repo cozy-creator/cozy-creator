@@ -9,8 +9,16 @@ export const AUTO_TOOL_HINT = "Picks best model, checkpoint, LoRAs & prompt"
 /** Tooltip shown on the active Auto chip in the Focus tool bar. */
 export const AUTO_TOOL_TOOLTIP = "Auto (Qwen4-35B) — picks best model, checkpoint, LoRAs & prompt"
 
-const PRIMARY_MODEL_SLOTS = ["checkpoint", "model", "base", "unet", "dit", "transformer"]
-const AUXILIARY_MODEL_SLOTS = [
+export const PRIMARY_MODEL_SLOTS = [
+  "checkpoint",
+  "model",
+  "base",
+  "unet",
+  "dit",
+  "transformer",
+  "full",
+] as const
+export const AUXILIARY_MODEL_SLOTS = [
   "lora",
   "adapter",
   "controlnet",
@@ -21,7 +29,10 @@ const AUXILIARY_MODEL_SLOTS = [
   "upscaler",
   "refiner",
   "mmproj",
-]
+  "drafter",
+  "expander",
+  "upsampler",
+] as const
 
 /** Platform / prompt fields that `buildPinSetupPatch` must never copy from `routed.params`. */
 const DISALLOWED_PIN_PARAM_KEYS = new Set([
@@ -44,7 +55,7 @@ const DISALLOWED_PIN_PARAM_KEYS = new Set([
   "starred",
 ])
 
-function stripRelease(raw: string): string {
+export function stripRelease(raw: string): string {
   const trimmed = raw.trim()
   const at = trimmed.indexOf("@")
   return (at >= 0 ? trimmed.slice(0, at) : trimmed).trim()
@@ -214,9 +225,14 @@ export function formatAutoRouteSummary(
   }
 }
 
-function slotLeaf(slot: string): string {
+export function slotLeaf(slot: string): string {
   const idx = slot.lastIndexOf(".models.")
   return idx >= 0 ? slot.slice(idx + ".models.".length) : slot
+}
+
+export function isAuxiliaryModelSlot(slot: string): boolean {
+  const lower = slotLeaf(slot).toLowerCase().replaceAll("-", "_")
+  return AUXILIARY_MODEL_SLOTS.some((aux) => lower.includes(aux))
 }
 
 /** Resolves the primary checkpoint slot name for a concrete tool, matching Rust `router::primary_slot_name`. */
@@ -228,10 +244,7 @@ export function resolvePrimaryModelSlot(tool?: Tool): string | undefined {
     const found = slots.find((slot) => slotLeaf(slot.slot).toLowerCase() === preferred)
     if (found) return slotLeaf(found.slot)
   }
-  const nonAux = slots.find((slot) => {
-    const lower = slotLeaf(slot.slot).toLowerCase().replaceAll("-", "_")
-    return !AUXILIARY_MODEL_SLOTS.some((aux) => lower.includes(aux))
-  })
+  const nonAux = slots.find((slot) => !isAuxiliaryModelSlot(slot.slot))
   if (nonAux) return slotLeaf(nonAux.slot)
   return slotLeaf(slots[0].slot)
 }

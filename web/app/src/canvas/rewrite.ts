@@ -4,7 +4,7 @@
  *
  * Pure module with zero DOM or React dependencies so it can be unit-tested directly under Node 24.
  */
-import { isAutoTool } from "./autoRoute"
+import { isAutoTool, isAuxiliaryModelSlot, PRIMARY_MODEL_SLOTS, slotLeaf, stripRelease } from "./autoRoute"
 
 export type RewriteMode = "auto" | "expand" | "polish" | "shorten"
 
@@ -271,31 +271,6 @@ export async function consumeRewriteStream(
   }
 }
 
-const PRIMARY_MODEL_SLOTS = ["checkpoint", "model", "base", "unet", "dit", "transformer"]
-const AUXILIARY_MODEL_SLOTS = [
-  "lora",
-  "adapter",
-  "controlnet",
-  "vae",
-  "clip",
-  "text_encoder",
-  "encoder",
-  "upscaler",
-  "refiner",
-  "mmproj",
-]
-
-function stripRelease(raw: string): string {
-  const trimmed = raw.trim()
-  const at = trimmed.indexOf("@")
-  return (at >= 0 ? trimmed.slice(0, at) : trimmed).trim()
-}
-
-function slotLeaf(slot: string): string {
-  const idx = slot.lastIndexOf(".models.")
-  return idx >= 0 ? slot.slice(idx + ".models.".length) : slot
-}
-
 function modelRefOf(entry: unknown): string | undefined {
   if (typeof entry === "string") {
     const trimmed = entry.trim()
@@ -325,8 +300,7 @@ function primaryModelRef(modelsField: unknown): string | undefined {
       if (found) return found
     }
     for (const [slot, entry] of entries) {
-      const lower = slotLeaf(slot).toLowerCase().replaceAll("-", "_")
-      if (AUXILIARY_MODEL_SLOTS.some((aux) => lower.includes(aux))) continue
+      if (isAuxiliaryModelSlot(slot)) continue
       const found = modelRefOf(entry)
       if (found) return found
     }
@@ -376,10 +350,7 @@ export function inferModelForRewrite(
       const found = chosen.find((item) => slotLeaf(item.slot).toLowerCase() === preferred && item.model.trim())
       if (found) return found.model.trim()
     }
-    const nonAux = chosen.find((item) => {
-      const lower = slotLeaf(item.slot).toLowerCase().replaceAll("-", "_")
-      return !AUXILIARY_MODEL_SLOTS.some((aux) => lower.includes(aux)) && item.model.trim()
-    })
+    const nonAux = chosen.find((item) => !isAuxiliaryModelSlot(item.slot) && item.model.trim())
     if (nonAux) return nonAux.model.trim()
   }
   return undefined

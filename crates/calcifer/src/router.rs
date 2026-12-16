@@ -56,32 +56,6 @@ const ROUTER_MAX_TOKENS: u32 = 1024;
 const LORA_STRENGTH_MIN: f64 = -2.0;
 const LORA_STRENGTH_MAX: f64 = 2.0;
 
-/// Primary model slot names checked in priority order when constructing `models` overrides.
-const PRIMARY_SLOT_NAMES: &[&str] = &[
-    "model",
-    "checkpoint",
-    "base",
-    "unet",
-    "dit",
-    "transformer",
-    "full",
-];
-
-/// Auxiliary slot names ignored when inferring a tool's primary checkpoint/LoRA slot.
-const AUXILIARY_SLOT_NAMES: &[&str] = &[
-    "vae",
-    "clip",
-    "text_encoder",
-    "encoder",
-    "controlnet",
-    "upscaler",
-    "refiner",
-    "mmproj",
-    "drafter",
-    "expander",
-    "upsampler",
-];
-
 /// Input passed to the Qwen4-35B Auto router.
 #[derive(Clone, Debug)]
 pub(crate) struct RouteInput {
@@ -971,28 +945,9 @@ fn default_candidate<'a>(candidates: &'a [CatalogTool], node_kind: &str) -> &'a 
 }
 
 fn primary_slot_name(tool: &CatalogTool) -> Option<String> {
-    if tool.slots.is_empty() {
-        return None;
-    }
-    fn leaf(slot: &str) -> &str {
-        slot.rsplit_once(".models.").map_or(slot, |(_, p)| p)
-    }
-    for preferred in PRIMARY_SLOT_NAMES {
-        if let Some(found) = tool
-            .slots
-            .iter()
-            .find(|s| leaf(&s.slot).eq_ignore_ascii_case(preferred))
-        {
-            return Some(leaf(&found.slot).to_owned());
-        }
-    }
-    if let Some(found) = tool.slots.iter().find(|s| {
-        let lower = leaf(&s.slot).to_ascii_lowercase().replace('-', "_");
-        !AUXILIARY_SLOT_NAMES.iter().any(|aux| lower.contains(aux))
-    }) {
-        return Some(leaf(&found.slot).to_owned());
-    }
-    tool.slots.first().map(|s| leaf(&s.slot).to_owned())
+    model_ref::find_primary_slot(&tool.slots, |s| s.slot.as_str())
+        .or_else(|| tool.slots.first())
+        .map(|s| model_ref::slot_leaf(&s.slot).to_owned())
 }
 
 fn is_whitelisted_param(key: &str, tool: &CatalogTool) -> bool {

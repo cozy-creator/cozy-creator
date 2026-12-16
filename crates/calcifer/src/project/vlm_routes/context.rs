@@ -283,24 +283,8 @@ fn context(
     let is_auto = tool::is_auto(&prepared.request.tool);
     let tool_id = prepared.request.tool.clone();
     let expert = prepared.request.expert.clone();
-    let effective_tags = {
-        let mut tags = prepared.request.model_tags.clone();
-        if let Some(dialect) = expert
-            .as_ref()
-            .and_then(|e| e.prompting.as_ref())
-            .and_then(|p| p.dialect.as_deref())
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-        {
-            let tag = if dialect.to_ascii_lowercase().starts_with("dialect-") {
-                dialect.to_owned()
-            } else {
-                format!("dialect-{dialect}")
-            };
-            tags.insert(0, tag);
-        }
-        tags
-    };
+    let effective_tags =
+        rewrite::effective_model_tags(&prepared.request.model_tags, expert.as_ref());
     let lineage = (!is_auto)
         .then(|| rewrite::lineage_for(&tool_id, prepared.request.model.as_deref(), &effective_tags))
         .flatten();
