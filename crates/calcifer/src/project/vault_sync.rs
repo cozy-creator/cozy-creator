@@ -561,6 +561,8 @@ async fn sync_project_dir_with_gate(
     let had_local_media_changes =
         remote_latest_seq == 0 || pre_pull_media_digest != cursor.pushed_media_digest;
 
+    #[cfg(test)]
+    tests::checkpoint(view_dir, tests::Step::Listed).await;
     // 3. Pull any newer encrypted envelopes from the peer (network only, no local gate held).
     let mut pulled_deltas = 0u64;
     let mut pulled_automerge_chunks: Vec<Vec<u8>> = Vec::new();
@@ -680,6 +682,8 @@ async fn sync_project_dir_with_gate(
         downloaded_bytes += bytes;
     }
 
+    #[cfg(test)]
+    tests::checkpoint(view_dir, tests::Step::Merge).await;
     // 5. Commit pulled Automerge deltas + lock metadata into local `project.db` (bounded local gate).
     if pulled_deltas > 0 {
         let _read = admit_opt(gate_root).await?;
@@ -919,6 +923,8 @@ pub(crate) async fn materialize_cloned_view(
     let generation = keys.generation();
     let project_id = keys.project_id().to_owned();
 
+    #[cfg(test)]
+    tests::checkpoint(logical_root, tests::Step::CloneLog).await;
     let mut after = 0u64;
     let mut deltas_applied = 0u64;
     let mut am_chunks: Vec<Vec<u8>> = Vec::new();
