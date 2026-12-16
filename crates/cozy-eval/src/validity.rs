@@ -1288,7 +1288,42 @@ pub fn compare_reports(
     let mut all_regressions = Vec::new();
     let mut all_improvements = Vec::new();
 
+    // Full-report aggregates are comparable only for a one-to-one cohort.
+    // A partial intersection must never be reported as a full regression pass.
+    let coverage = |items: &[ItemEvalScore]| {
+        let mut by_model = BTreeMap::<String, BTreeSet<(EvalTrack, String)>>::new();
+        let mut duplicates = BTreeSet::new();
+        for row in items {
+            let samples = by_model.entry(row.model.clone()).or_default();
+            if !samples.insert((row.track, row.item_id.clone())) {
+                duplicates.insert(row.model.clone());
+            }
+        }
+        (by_model, duplicates)
+    };
+    let (base_samples, base_dupes) = coverage(&baseline.items);
+    let (cand_samples, cand_dupes) = coverage(&candidate.items);
+    let empty = BTreeSet::new();
+    if common_models.len() != baseline.aggregates.len() || common_models.len() != candidate.aggregates.len() {
+        warnings.push(format!(
+            "Incomplete model coverage: {} shared, {} baseline, {} candidate",
+            common_models.len(), baseline.aggregates.len(), candidate.aggregates.len(),
+        ));
+    }
     for model in common_models {
+        let before = base_samples.get(&model).unwrap_or(&empty);
+        let after = cand_samples.get(&model).unwrap_or(&empty);
+        let duplicate = base_dupes.contains(&model) || cand_dupes.contains(&model);
+        if before.is_empty() || before != after || duplicate
+            || baseline.aggregates[&model].total != before.len()
+            || candidate.aggregates[&model].total != after.len()
+        {
+            warnings.push(format!(
+                "{model} sample coverage mismatch: {} matched, {} baseline, {} candidate, duplicates={duplicate}",
+                before.intersection(after).count(), before.len(), after.len(),
+            ));
+            continue;
+        }
         let base = &baseline.aggregates[&model];
         let cand = &candidate.aggregates[&model];
 

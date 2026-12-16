@@ -3362,7 +3362,8 @@ impl CalciferRewriteHttpClient {
         outcome.output_video = (status == ArmRunStatus::Ok && is_video).then_some(out_str);
         outcome.output_size = output_size;
 
-        fs::write(&meta_path, serde_json::to_string_pretty(&outcome)? + "\n")?;
+        let key = arm_key(spec, item, PromptExpanderArm::UniversalQwen4, seed, cfg)?;
+        crate::render_cache::save(&meta_path, &out_media, key, &outcome, status == ArmRunStatus::Ok)?;
         Ok(outcome)
     }
 }
@@ -4784,6 +4785,37 @@ pub fn build_arm_request_payload(
     )
 }
 
+fn arm_key(
+    spec: &ModelSpec, item: &PromptExpanderItem, arm: PromptExpanderArm,
+    seed: u64, cfg: &PromptExpanderConfig,
+) -> Result<String> {
+    crate::render_cache::key(
+        (spec, item, arm, seed, cfg.megapixels_override, &cfg.lane, &cfg.git_sha),
+        &cfg.datasets_dir,
+        item.all_reference_paths(),
+    )
+}
+
+fn cached_arm(
+    media: &Path, meta: &Path, key: &str, video: bool, cfg: &PromptExpanderConfig,
+) -> Result<Option<ArmOutcome>> {
+    if cfg.dry_run || (cfg.overwrite && !cfg.score_only) || !media.is_file() {
+        return Ok(None);
+    }
+    if let Some(mut cached) = crate::render_cache::load::<ArmOutcome>(meta, media, key, cfg.score_only)?
+        && cached.status == ArmRunStatus::Ok
+        && if video { is_valid_video_file(media) } else { is_valid_image_file(media) }
+    {
+        let path = media.to_string_lossy().into_owned();
+        cached.status = ArmRunStatus::SkippedExisting;
+        cached.output_image = (!video).then(|| path.clone());
+        cached.output_video = video.then_some(path);
+        reset_cached_scores_for_rescore(&mut cached);
+        return Ok(Some(cached));
+    }
+    Ok(None)
+}
+
 fn reset_cached_scores_for_rescore(outcome: &mut ArmOutcome) {
     outcome.signal = None;
     outcome.copy_paste = None;
@@ -4866,50 +4898,9 @@ fn execute_render_arm(
         .filter(|s| !s.is_empty() && supports_negative_for_tool(&spec.target))
         .map(str::to_owned);
 
-    let existing_valid = if is_video {
-        is_valid_video_file(&out_media)
-    } else {
-        is_valid_image_file(&out_media)
-    };
-    if !cfg.dry_run && (!cfg.overwrite || cfg.score_only) && existing_valid {
-        if let Ok(raw_meta) = fs::read_to_string(&meta_path)
-            && let Ok(mut cached) = serde_json::from_str::<ArmOutcome>(&raw_meta)
-        {
-            let out_str = out_media.to_string_lossy().into_owned();
-            cached.status = ArmRunStatus::SkippedExisting;
-            cached.output_image = (!is_video).then(|| out_str.clone());
-            cached.output_video = is_video.then_some(out_str);
-            if cfg.score_only {
-                reset_cached_scores_for_rescore(&mut cached);
-            }
-            return Ok(cached);
-        }
-        let out_str = out_media.to_string_lossy().into_owned();
-        let out_size = if is_video {
-            probe_video_file(&out_media, 10)
-                .ok()
-                .flatten()
-                .map(|p| [p.width, p.height])
-        } else {
-            decode_image_file_rgb(&out_media)
-                .ok()
-                .map(|(w, h, _)| [w, h])
-        };
-        let mut out = empty_arm_outcome(
-            arm,
-            ArmRunStatus::SkippedExisting,
-            active_prompt.to_owned(),
-            neg_sent,
-            expanded_prompt_initial,
-            expander_label,
-            rewrite_latency_ms,
-            contracts,
-            String::new(),
-        );
-        out.output_image = (!is_video).then(|| out_str.clone());
-        out.output_video = is_video.then_some(out_str);
-        out.output_size = out_size;
-        return Ok(out);
+    let key = if cfg.dry_run { String::new() } else { arm_key(spec, item, arm, seed, cfg)? };
+    if let Some(cached) = cached_arm(&out_media, &meta_path, &key, is_video, cfg)? {
+        return Ok(cached);
     }
 
     if cfg.score_only {
@@ -5059,7 +5050,7 @@ fn execute_render_arm(
     outcome.output_video = (status == ArmRunStatus::Ok && is_video).then_some(out_str);
     outcome.output_size = output_size;
 
-    fs::write(&meta_path, serde_json::to_string_pretty(&outcome)? + "\n")?;
+    crate::render_cache::save(&meta_path, &out_media, key, &outcome, status == ArmRunStatus::Ok)?;
     Ok(outcome)
 }
 
@@ -5985,26 +5976,14 @@ where
                 .join(item.track.as_str());
             let arm3_media = arm3_out_dir.join(format!("{}.{}", item.id, spec.output_extension()));
             let arm3_meta = arm3_out_dir.join(format!("{}.meta.json", item.id));
-            let arm3_existing = !cfg.dry_run
-                && (!cfg.overwrite || cfg.score_only)
-                && if spec.modality == ModelModality::Video {
-                    is_valid_video_file(&arm3_media)
-                } else {
-                    is_valid_image_file(&arm3_media)
-                };
-
-            let mut arm3 = if arm3_existing
-                && let Ok(raw_meta) = fs::read_to_string(&arm3_meta)
-                && let Ok(mut cached) = serde_json::from_str::<ArmOutcome>(&raw_meta)
-            {
-                let arm3_is_video = spec.modality == ModelModality::Video;
-                let out_str = arm3_media.to_string_lossy().into_owned();
-                cached.status = ArmRunStatus::SkippedExisting;
-                cached.output_image = (!arm3_is_video).then(|| out_str.clone());
-                cached.output_video = arm3_is_video.then_some(out_str);
-                if cfg.score_only {
-                    reset_cached_scores_for_rescore(&mut cached);
-                }
+            let arm3_key = if cfg.dry_run {
+                String::new()
+            } else {
+                arm_key(spec, item, PromptExpanderArm::UniversalQwen4, seed, cfg)?
+            };
+            let mut arm3 = if let Some(cached) = cached_arm(
+                &arm3_media, &arm3_meta, &arm3_key, spec.modality == ModelModality::Video, cfg,
+            )? {
                 cached
             } else if cfg.score_only {
                 execute_render_arm(
@@ -7990,6 +7969,21 @@ mod tests {
         }
     }
 
+    fn seed_control_arms(cfg: &PromptExpanderConfig, model: &ModelSpec, items: &[&PromptExpanderItem], png: &[u8]) {
+        for item in items {
+            for arm in [PromptExpanderArm::Raw, PromptExpanderArm::OfficialPe] {
+                let media = cfg.results_dir.join(&model.name).join(arm.as_str())
+                    .join(item.track.as_str()).join(format!("{}.png", item.id));
+                fs::create_dir_all(media.parent().unwrap()).unwrap();
+                fs::write(&media, png).unwrap();
+                let key = arm_key(model, item, arm, item.seed, cfg).unwrap();
+                let record = empty_arm_outcome(arm, ArmRunStatus::Ok, item.draft_prompt.clone(),
+                    None, None, None, None, None, String::new());
+                crate::render_cache::save(&media.with_extension("meta.json"), &media, key, &record, true).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn calcifer_http_client_stages_rewrites_verifies_binder_and_recovers_from_errors() {
         use std::sync::{
@@ -8007,12 +8001,15 @@ mod tests {
 
         let catalog = prompt_expander_model_catalog();
         let qwen = catalog.iter().find(|m| m.name == "qwen-image-2").unwrap();
-        let corpus = test_prompt_expander_corpus();
+        let mut corpus = test_prompt_expander_corpus();
         let edit_item = corpus
             .items
-            .iter()
+            .iter_mut()
             .find(|i| i.id == "test_edit_01")
             .unwrap();
+
+        edit_item.reference.as_mut().unwrap().path = Some("ref.png".into());
+        let edit_item = &*edit_item;
 
         // 1. Happy path: stage ref1 -> /rewrite (Image 1 without `<edit:ref1>` under `#4612`) ->
         //    POST /assets (Original `<edit:ref1>` + `enhanced`) -> GET ?call=true binder preflight ->
@@ -8338,17 +8335,7 @@ mod tests {
             height: None,
         });
 
-        for id in [&item1.id, &item2.id] {
-            for arm in [PromptExpanderArm::Raw, PromptExpanderArm::OfficialPe] {
-                let p = results_dir
-                    .join(&qwen.name)
-                    .join(arm.as_str())
-                    .join(item1.track.as_str())
-                    .join(format!("{id}.png"));
-                fs::create_dir_all(p.parent().unwrap()).unwrap();
-                fs::write(&p, &ref_bytes).unwrap();
-            }
-        }
+        seed_control_arms(&cfg, qwen, &[&item1, &item2], &ref_bytes);
         let arm3_cached = results_dir
             .join(&qwen.name)
             .join(PromptExpanderArm::UniversalQwen4.as_str())
@@ -8707,18 +8694,6 @@ mod tests {
         let proj_dir = dir.path().join("proj");
         fs::create_dir_all(&proj_dir).unwrap();
         fs::write(proj_dir.join("project.db"), b"").unwrap();
-        for id in [&item1.id, &item2.id, &item3.id] {
-            for arm in [PromptExpanderArm::Raw, PromptExpanderArm::OfficialPe] {
-                let p = results_dir
-                    .join(&qwen.name)
-                    .join(arm.as_str())
-                    .join(item1.track.as_str())
-                    .join(format!("{id}.png"));
-                fs::create_dir_all(p.parent().unwrap()).unwrap();
-                fs::write(&p, &img_a_bytes).unwrap();
-            }
-        }
-
         let client = CalciferRewriteHttpClient::new(&srv.url, "proj_iso");
         let cfg = PromptExpanderConfig {
             project_dir: proj_dir,
@@ -8731,6 +8706,7 @@ mod tests {
             ..PromptExpanderConfig::default()
         };
 
+        seed_control_arms(&cfg, qwen, &[&item1, &item2, &item3], &img_a_bytes);
         let report = run_prompt_expander_benchmark_with_scorers::<
             CalciferRewriteHttpClient,
             crate::metrics::vlm_judge::CozyLlamaJudge,

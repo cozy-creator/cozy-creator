@@ -2873,7 +2873,14 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
         overwrite: false,
         ..RunnerConfig::default()
     };
-    let log = run_suite(&[CheckpointTarget::from_model(ltx)], &[item], &cfg).unwrap();
+    let target = CheckpointTarget::from_model(ltx);
+    let mut prior = crate::runner::run_one(&target, item, &RunnerConfig {
+        dry_run: true, ..cfg.clone()
+    }).unwrap();
+    prior.status = RunStatus::Ok;
+    let key = crate::runner::render_key(&target, item, &cfg, prior.request.as_ref().unwrap()).unwrap();
+    crate::render_cache::save(&existing_mp4.with_extension("meta.json"), &existing_mp4, key, &prior, true).unwrap();
+    let log = run_suite(&[target], &[item], &cfg).unwrap();
     assert_eq!(log.total, 1);
     assert_eq!(log.skipped_existing, 1);
     assert_eq!(log.records[0].status, RunStatus::SkippedExisting);
@@ -6869,4 +6876,62 @@ fn compare_requires_matching_samples_with_no_duplicates() {
     let matched = compare_reports(&base, &report(&["b", "a"]), &ComparisonConfig::default()).unwrap();
     assert_eq!(matched.verdict, Verdict::Pass);
     assert_eq!(matched.models.len(), 1);
+}
+
+#[test]
+fn render_cache_binds_request_reference_bytes_and_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let model = default_model_catalog().into_iter().find(|m| m.name == "sdxl").unwrap();
+    let mut target = CheckpointTarget::from_model(model);
+    target.step = Some(50);
+    let mut item = sample_image_suite().items.remove(0);
+    item.input_image = Some("ref.png".to_owned());
+    let mut cfg = RunnerConfig {
+        results_dir: dir.join("results"),
+        datasets_dir: dir.to_path_buf(),
+        lane: Some("bf16".to_owned()),
+        cozy_bin: dir.join("never-executed").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let path = cfg.results_dir.join(&target.label).join(item.track.as_str())
+        .join(format!("{}.png", item.id));
+    let meta = path.with_extension("meta.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    write_image_rgb(&path, &gradient_image(128, 128, 0).data, 128, 128).unwrap();
+    std::fs::write(dir.join("ref.png"), b"reference").unwrap();
+    let make_key = |t: &CheckpointTarget, i: &EvalItem, c: &RunnerConfig| {
+        let request = build_request_payload(&t.model, i, dir, c.seed, c.megapixels_override).unwrap();
+        crate::runner::render_key(t, i, c, &request).unwrap()
+    };
+    let key = make_key(&target, &item, &cfg);
+    let mut record = crate::runner::run_one(&target, &item, &RunnerConfig {
+        dry_run: true, ..cfg.clone()
+    }).unwrap();
+    record.status = RunStatus::Ok;
+    crate::render_cache::save(&meta, &path, key.clone(), &record, true).unwrap();
+    let hit = crate::runner::run_one(&target, &item, &cfg).unwrap();
+    assert_eq!(hit.status, RunStatus::SkippedExisting);
+    assert_eq!(hit.request, record.request);
+    cfg.seed = 999;
+    assert_ne!(key, make_key(&target, &item, &cfg));
+    assert!(crate::runner::run_one(&target, &item, &cfg).is_err());
+    cfg.seed = 42;
+    cfg.lane = Some("int8".into());
+    assert_ne!(key, make_key(&target, &item, &cfg));
+    cfg.lane = Some("bf16".into());
+    target.step = Some(900);
+    assert_ne!(key, make_key(&target, &item, &cfg));
+    target.step = Some(50);
+    cfg.extra_lora_overrides.push("changed".into());
+    assert_ne!(key, make_key(&target, &item, &cfg));
+    cfg.extra_lora_overrides.clear();
+    item.prompt.push('!');
+    assert_ne!(key, make_key(&target, &item, &cfg));
+    item.prompt.pop();
+    std::fs::write(dir.join("ref.png"), b"changed").unwrap();
+    assert_ne!(key, make_key(&target, &item, &cfg));
+    write_image_rgb(&path, &gradient_image(128, 128, 9).data, 128, 128).unwrap();
+    assert!(crate::render_cache::load::<serde_json::Value>(&meta, &path, &key, false).unwrap().is_none());
+    assert!(crate::render_cache::load::<serde_json::Value>(&meta, &path, &key, true).is_err());
 }

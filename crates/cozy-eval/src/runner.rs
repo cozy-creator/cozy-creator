@@ -748,6 +748,17 @@ pub(crate) fn run_command_with_timeout(
     }
 }
 
+pub(crate) fn render_key(
+    target: &CheckpointTarget, item: &EvalItem, cfg: &RunnerConfig, payload: &Value,
+) -> Result<String> {
+    crate::render_cache::key(
+        (target, payload, &cfg.lane, &cfg.machine, &cfg.cozy_bin,
+         &cfg.extra_model_overrides, &cfg.extra_lora_overrides),
+        &cfg.datasets_dir,
+        item.all_reference_paths().into_iter().chain(item.video_path()),
+    )
+}
+
 /// Execute one `(target, item)` pair via `cozy run` (or resume/dry-run).
 pub fn run_one(
     target: &CheckpointTarget,
@@ -763,52 +774,6 @@ pub fn run_one(
     let meta_path = out_dir.join(format!("{}.meta.json", item.id));
     let req_path = out_dir.join(format!("{}.request.json", item.id));
     let seed = item.seed.unwrap_or(cfg.seed);
-
-    let existing_valid = if is_video {
-        is_valid_video_file(&out_media)
-    } else {
-        is_valid_image_file(&out_media)
-    };
-
-    if !cfg.dry_run && !cfg.overwrite && existing_valid {
-        let prev_meta = fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<RunRecord>(&s).ok());
-        let prev_elapsed = prev_meta.as_ref().and_then(|r| r.elapsed_s);
-        let out_size = if is_video {
-            prev_meta.as_ref().and_then(|r| r.output_size).or_else(|| {
-                probe_video_file(&out_media, 10)
-                    .ok()
-                    .flatten()
-                    .map(|p| [p.width, p.height])
-            })
-        } else {
-            decode_image_file_rgb(&out_media)
-                .ok()
-                .map(|(w, h, _)| [w, h])
-        };
-        let out_str = out_media.to_string_lossy().into_owned();
-        return Ok(RunRecord {
-            model: target.label.clone(),
-            target: target.model.target.clone(),
-            step: target.step,
-            track,
-            item_id: item.id.clone(),
-            status: RunStatus::SkippedExisting,
-            exit_code: Some(0),
-            elapsed_s: prev_elapsed,
-            machine: cfg.machine.clone(),
-            lane: cfg.lane.clone(),
-            seed,
-            output_image: (!is_video).then(|| out_str.clone()),
-            output_video: is_video.then_some(out_str),
-            output_size: out_size,
-            cmd: Vec::new(),
-            request: None,
-            stdout_tail: String::new(),
-            stderr_tail: String::new(),
-        });
-    }
 
     let payload = build_request_payload(
         &target.model,
@@ -853,6 +818,19 @@ pub fn run_one(
             stdout_tail: String::new(),
             stderr_tail: String::new(),
         });
+    }
+
+    let key = render_key(target, item, cfg, &payload)?;
+    if !cfg.overwrite && out_media.is_file()
+        && let Some(mut previous) = crate::render_cache::load::<RunRecord>(&meta_path, &out_media, &key, false)?
+        && previous.status == RunStatus::Ok
+        && if is_video { is_valid_video_file(&out_media) } else { is_valid_image_file(&out_media) }
+    {
+        let path = out_media.to_string_lossy().into_owned();
+        previous.status = RunStatus::SkippedExisting;
+        previous.output_image = (!is_video).then(|| path.clone());
+        previous.output_video = is_video.then_some(path);
+        return Ok(previous);
     }
 
     fs::create_dir_all(&out_dir)?;
@@ -929,7 +907,7 @@ pub fn run_one(
         stdout_tail: tail_string(&stdout, 2000),
         stderr_tail: tail_string(&stderr, 2000),
     };
-    fs::write(&meta_path, serde_json::to_string_pretty(&record)? + "\n")?;
+    crate::render_cache::save(&meta_path, &out_media, key, &record, status == RunStatus::Ok)?;
     Ok(record)
 }
 
