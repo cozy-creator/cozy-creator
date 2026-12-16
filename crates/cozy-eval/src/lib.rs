@@ -19,7 +19,6 @@
 pub mod arena;
 pub mod manifest;
 pub mod metrics;
-pub mod pe_corpus;
 pub mod prompt_expander;
 pub mod protocols;
 pub mod report;
@@ -99,11 +98,9 @@ pub use arena::{
 };
 pub use manifest::{
     BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, GenEvalConstraint,
-    ModelModality, ModelSpec, PromptStyle, ReferenceAsset, ReferenceStyle,
-    default_benchmark_suite, default_full_benchmark_suite, default_model_catalog,
-    default_video_benchmark_suite, primary_image_model_names, primary_model_names,
-    primary_video_model_names, resolve_hub_dataset, resolve_hub_dataset_with, verify_file_sha256,
-    verify_suite_references,
+    ModelModality, ModelSpec, PromptStyle, ReferenceAsset, ReferenceStyle, default_model_catalog,
+    primary_image_model_names, primary_model_names, primary_video_model_names, resolve_hub_dataset,
+    resolve_hub_dataset_with, verify_file_sha256, verify_suite_references,
 };
 pub use metrics::clip::{
     CLIP_BOS_TOKEN_ID, CLIP_EOS_TOKEN_ID, CLIP_IMAGE_MEAN, CLIP_IMAGE_STD,
@@ -127,12 +124,6 @@ pub use metrics::fid::{
     compute_mean_and_covariance, frechet_distance, frechet_distance_f32,
     frechet_distance_from_stats, kernel_inception_distance, kernel_inception_distance_f32,
     symmetric_eigendecomposition, symmetric_eigenvalues,
-};
-pub use metrics::reward::{
-    ClipImageRewardScorer, ClipTextRewardScorer, CompositeRewardScorer, Dinov2RewardScorer,
-    DpgRewardScorer, FaceIdRewardScorer, GenEvalRewardScorer, MediaOutput, OcrRewardScorer,
-    PickScoreRewardScorer, RewardScorer, ScoreBreakdown, VerbatimCopyPenaltyScorer,
-    VideoQualityRewardScorer, VlmRewardScorer,
 };
 pub use metrics::similarity::{
     ColorHistogramScorer, DistributionScorer, ImageTextScorer, PairwiseDiversityReport,
@@ -167,30 +158,29 @@ pub use metrics::vlm_judge::{
 pub use metrics::{
     Metric, MetricCostClass, MetricInput, MetricOutput, MetricRegistry, MetricScope, MetricSpec,
 };
-pub use pe_corpus::{
-    apply_item_shard, large_n_prompt_expander_corpus, parse_shard_spec, resolve_corpus_preset,
-};
 pub use prompt_expander::{
     ArmOutcome, ArmRunStatus, ArmSummaryStats, BlindSlotMapping, CalciferRewriteHttpClient,
     CalciferRewriteSseDone, ItemComparisonRecord, ModelComparisonSummary, OfficialPeConfig,
     OrderingVerdict, PROMPT_EXPANDER_SCHEMA_VERSION, PromptContractChecks, PromptExpanderArm,
     PromptExpanderConfig, PromptExpanderCorpus, PromptExpanderItem, PromptExpanderReport,
     PromptExpanderScorers, PromptRewriterBackend, RewriteCallOutput, RewriteCallRequest,
-    TrackComparisonSummary, build_arm_request_payload, build_arm_request_payload_with_negative,
-    build_calcifer_arm3_box_fields, build_calcifer_rewrite_request_body,
-    build_prompt_expander_report, calcifer_model_key, check_prompt_contracts,
-    clean_rewritten_prompt, clean_rewritten_prompt_for_profile, default_prompt_expander_corpus,
+    TrackComparisonSummary, apply_item_shard, build_arm_request_payload,
+    build_arm_request_payload_with_negative, build_calcifer_arm3_box_fields,
+    build_calcifer_rewrite_request_body, build_prompt_expander_report, calcifer_model_key,
+    check_prompt_contracts, clean_rewritten_prompt, clean_rewritten_prompt_for_profile,
     detect_self_judge_warning, deterministic_blind_order, discover_calcifer_holder,
     evaluate_ordering_verdict, extract_cozy_run_result_prompt, extract_mention_tokens,
     find_live_calcifer_holder_in_paths, infer_dry_run_profile_id,
     normalize_raw_prompt_for_model, official_pe_for_model, parse_calcifer_rewrite_sse,
     parse_calcifer_rewrite_sse_detailed, parse_calcifer_rewrite_sse_full,
-    parse_minimax_h3_rewritten_prompt, parse_split_rewrite_output, percent_encode_path_segment,
-    profile_preserves_angle_mentions, prompt_expander_model_catalog, render_blind_abc_strip,
-    render_prompt_expander_html, render_prompt_expander_markdown, resolve_prompt_field_for_box,
-    resolve_prompt_expander_models, resolve_token_for_calcifer_url, run_prompt_expander_benchmark,
-    run_prompt_expander_benchmark_with_scorers, save_prompt_expander_json,
-    supports_negative_for_tool, verify_calcifer_bound_call, verify_preserved_mentions,
+    parse_minimax_h3_rewritten_prompt, parse_shard_spec, parse_split_rewrite_output,
+    percent_encode_path_segment, profile_preserves_angle_mentions, prompt_expander_model_catalog,
+    render_blind_abc_strip, render_prompt_expander_html, render_prompt_expander_markdown,
+    resolve_hub_prompt_expander_corpus, resolve_hub_prompt_expander_corpus_with,
+    resolve_prompt_field_for_box, resolve_prompt_expander_models, resolve_token_for_calcifer_url,
+    run_prompt_expander_benchmark, run_prompt_expander_benchmark_with_scorers,
+    save_prompt_expander_json, supports_negative_for_tool, verify_calcifer_bound_call,
+    verify_corpus_references, verify_preserved_mentions,
 };
 pub use protocols::{
     AbsenceCheckResult, AbsenceItemResult, DpgItemResult, DpgNodeResult, DpgProtocolSummary,

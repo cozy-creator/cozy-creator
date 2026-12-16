@@ -64,8 +64,9 @@ use crate::arena::{
     resolve_single_outcome, resolve_swapped_outcome,
 };
 use crate::manifest::{
-    DpgQuestion, EvalItem, EvalTrack, GenEvalConstraint, ModelModality, ModelSpec, PromptStyle,
-    ReferenceAsset, ReferenceStyle, default_model_catalog, resolve_models,
+    BenchmarkSuite, DpgQuestion, EvalItem, EvalTrack, GenEvalConstraint, ModelModality, ModelSpec,
+    PromptStyle, ReferenceAsset, ReferenceStyle, connect_hub_client_and_cas, default_model_catalog,
+    pull_hub_dataset_with, resolve_models, verify_file_sha256,
 };
 use crate::metrics::clip::NativeClipScorer;
 use crate::metrics::dinov2::NativeDinov2Scorer;
@@ -1243,554 +1244,273 @@ impl PromptExpanderCorpus {
             })
             .collect()
     }
+
+    /// Convert a loaded [`BenchmarkSuite`] manifest into a [`PromptExpanderCorpus`].
+    pub fn from_benchmark_suite(suite: &BenchmarkSuite) -> Self {
+        let items = suite
+            .items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let reference = item.reference.clone().or_else(|| {
+                    item.input_image.clone().map(|path| ReferenceAsset {
+                        path: Some(path),
+                        url: None,
+                        sha256: None,
+                        width: None,
+                        height: None,
+                    })
+                });
+                PromptExpanderItem {
+                    id: item.id.clone(),
+                    track: item.track,
+                    category: item.category.clone(),
+                    draft_prompt: item.prompt.clone(),
+                    intent_plain: item.effective_prompt_plain().to_owned(),
+                    reference,
+                    aspect_ratio: item.aspect_ratio.clone(),
+                    duration_s: item.duration_s,
+                    expect_audio: item.expect_audio,
+                    seed: item.seed.unwrap_or(42 + idx as u64),
+                    is_human: item.is_human,
+                    expect_scene_change: item.expect_scene_change,
+                    expected_text: item.expected_text.clone(),
+                    expected_checks: item.expected_checks.clone(),
+                    dialect_tags: Vec::new(),
+                    dpg_questions: item.dpg_questions.clone(),
+                    geneval_constraints: item.geneval_constraints.clone(),
+                    absence_checks: Vec::new(),
+                    forbid_unsolicited_text: false,
+                }
+            })
+            .collect();
+        Self {
+            schema_version: PROMPT_EXPANDER_SCHEMA_VERSION,
+            corpus_name: suite.suite_name.clone(),
+            description: suite.description.clone(),
+            items,
+        }
+    }
 }
 
-/// Curated 21-item Prompt-Expander Benchmark corpus spanning all 7 prompt-expansion categories
-/// with deterministic fixed seeds (`4201..=4221`).
-pub fn default_prompt_expander_corpus() -> PromptExpanderCorpus {
-    let ref_asset = |rel: &str| {
-        Some(ReferenceAsset {
-            path: Some(rel.to_owned()),
-            url: None,
-            sha256: None,
-            width: None,
-            height: None,
-        })
+/// Parse a `--shard <INDEX/TOTAL>` specification (1-based `INDEX`, `1 <= INDEX <= TOTAL`).
+pub fn parse_shard_spec(spec: &str) -> Result<(usize, usize)> {
+    let trimmed = spec.trim();
+    let Some((lhs, rhs)) = trimmed.split_once('/') else {
+        return Err(EvalError::Config(format!(
+            "invalid --shard `{spec}` (expected 1-based `INDEX/TOTAL`, e.g. `1/4`)"
+        )));
+    };
+    let index: usize = lhs.trim().parse().map_err(|_| {
+        EvalError::Config(format!(
+            "invalid shard index in `{spec}` (expected positive integer)"
+        ))
+    })?;
+    let total: usize = rhs.trim().parse().map_err(|_| {
+        EvalError::Config(format!(
+            "invalid shard total in `{spec}` (expected positive integer)"
+        ))
+    })?;
+    if total == 0 || index == 0 || index > total {
+        return Err(EvalError::Config(format!(
+            "invalid --shard `{spec}`: require 1 <= INDEX <= TOTAL"
+        )));
+    }
+    Ok((index, total))
+}
+
+/// Deterministically partition items into round-robin shard `index` of `total` (1-based) so each
+/// shard receives a balanced mix of tracks and categories.
+pub fn apply_item_shard<'a>(
+    items: &[&'a PromptExpanderItem],
+    shard: Option<(usize, usize)>,
+) -> Vec<&'a PromptExpanderItem> {
+    let Some((index, total)) = shard else {
+        return items.to_vec();
+    };
+    let target_rem = index - 1;
+    items
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % total == target_rem)
+        .map(|(_, &item)| item)
+        .collect()
+}
+
+/// Validate all reference paths inside `corpus` against `datasets_dir` (refusing traversal,
+/// absolute paths, and symlink escapes) and verify any declared SHA-256 digests.
+pub fn verify_corpus_references(corpus: &PromptExpanderCorpus, datasets_dir: &Path) -> Result<usize> {
+    verify_corpus_references_inner(corpus, datasets_dir, false)
+}
+
+fn verify_corpus_references_inner(
+    corpus: &PromptExpanderCorpus,
+    datasets_dir: &Path,
+    allow_absolute_paths: bool,
+) -> Result<usize> {
+    let canon_root = if !allow_absolute_paths {
+        Some(datasets_dir.canonicalize().map_err(|e| {
+            EvalError::Manifest(format!(
+                "failed to canonicalize datasets_dir `{}`: {e}",
+                datasets_dir.display()
+            ))
+        })?)
+    } else {
+        None
     };
 
-    let items = vec![
-        // --- 1. Short Terse Drafts (T2I) ---
-        PromptExpanderItem {
-            id: "pe_terse_01_ramen_shop".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "terse_draft".to_owned(),
-            draft_prompt: "rainy tokyo ramen alley at night, steam rising, cozy warm glow".to_owned(),
-            intent_plain: "A rainy Tokyo ramen alley at night with rising steam and a cozy warm lantern glow.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("16:9".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4201,
-            is_human: false,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "rain-slicked narrow Tokyo alley at night".to_owned(),
-                "ramen shop stall with rising steam".to_owned(),
-                "warm cozy glowing lanterns and reflections".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_terse_02_clockwork_owl".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "terse_draft".to_owned(),
-            draft_prompt: "brass clockwork owl perched on old library books".to_owned(),
-            intent_plain: "An intricate brass clockwork owl perched on a stack of old leather-bound library books.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("3:4".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4202,
-            is_human: false,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "mechanical owl built from brass gears and plates".to_owned(),
-                "perched atop stacked antique library books".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_terse_03_alpine_cabin".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "terse_draft".to_owned(),
-            draft_prompt: "tiny wooden cabin on a misty alpine cliff at sunrise".to_owned(),
-            intent_plain: "A tiny weathered wooden cabin perched on a misty alpine cliff illuminated by sunrise.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("16:9".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4203,
-            is_human: false,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "small wooden cabin on steep alpine cliff edge".to_owned(),
-                "mist in valley below with warm golden sunrise light".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        // --- 2. Portrait / Character Identity (T2I + Subject Reference) ---
-        PromptExpanderItem {
-            id: "pe_portrait_01_artisan".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "portrait_identity".to_owned(),
-            draft_prompt: "elderly ceramic artist in sunlit workshop, clay on hands, candid portrait".to_owned(),
-            intent_plain: "A candid natural-light portrait of an elderly ceramic artist with clay-dusted hands inside a sunlit pottery workshop.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("3:4".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4204,
-            is_human: true,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "elderly ceramic artisan with expressive natural skin texture".to_owned(),
-                "clay residue visible on hands".to_owned(),
-                "sunlit pottery workshop with shelves of vessels".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_portrait_02_ref_desert".to_owned(),
-            track: EvalTrack::ReferenceIdentity,
-            category: "portrait_identity".to_owned(),
-            draft_prompt: "<ref1> standing in a golden desert at sunset holding a steel sword".to_owned(),
-            intent_plain: "The exact person from the reference image standing in a vast golden desert dune landscape at sunset, holding a steel sword in a new composed scene.".to_owned(),
-            reference: ref_asset("images/ref/ref_01_human_woman_desert_sword.png"),
-            aspect_ratio: Some("3:4".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4205,
-            is_human: true,
-            expect_scene_change: true,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "exact facial identity and red hair preserved from reference".to_owned(),
-                "standing in golden desert dunes at sunset (not copying reference backdrop)".to_owned(),
-                "holding a steel sword naturally".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_portrait_03_ref_cafe".to_owned(),
-            track: EvalTrack::ReferenceIdentity,
-            category: "portrait_identity".to_owned(),
-            draft_prompt: "<ref1> drinking coffee by a rainy cafe window".to_owned(),
-            intent_plain: "The exact person from the reference image sitting beside a rain-streaked cafe window drinking coffee.".to_owned(),
-            reference: ref_asset("images/ref/ref_03_human_man_coffeeshop.png"),
-            aspect_ratio: Some("4:3".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4206,
-            is_human: true,
-            expect_scene_change: true,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "exact facial identity and beard preserved from reference".to_owned(),
-                "drinking coffee beside a raindrop-covered cafe window".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        // --- 3. Typography / Exact Text Rendering (OCR Verified) ---
-        PromptExpanderItem {
-            id: "pe_text_01_coffee_poster".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "typography_text".to_owned(),
-            draft_prompt: "vintage travel poster saying \"MORNING ROAST\" and \"KYOTO 1968\" with a steaming pour-over kettle".to_owned(),
-            intent_plain: "A vintage graphic travel poster reading \"MORNING ROAST\" and \"KYOTO 1968\" featuring a steaming pour-over coffee kettle.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("3:4".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4207,
-            is_human: false,
-            expect_scene_change: false,
-            expected_text: vec!["MORNING ROAST".to_owned(), "KYOTO 1968".to_owned()],
-            expected_checks: vec![
-                "exact legible title \"MORNING ROAST\"".to_owned(),
-                "exact subtitle \"KYOTO 1968\"".to_owned(),
-                "steaming pour-over kettle in vintage poster illustration style".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_text_02_neon_arcade".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "typography_text".to_owned(),
-            draft_prompt: "rainy cyberpunk storefront with glowing neon sign reading \"PIXEL PALACE\" above the door".to_owned(),
-            intent_plain: "A rainy night storefront with a glowing neon sign reading \"PIXEL PALACE\" mounted above the doorway.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("16:9".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4208,
-            is_human: false,
-            expect_scene_change: false,
-            expected_text: vec!["PIXEL PALACE".to_owned()],
-            expected_checks: vec![
-                "glowing neon sign clearly spelled \"PIXEL PALACE\"".to_owned(),
-                "wet pavement reflections on rainy cyberpunk street".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_text_03_book_cover".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "typography_text".to_owned(),
-            draft_prompt: "minimalist hardcover book cover titled \"THE SALT ATLAS\" by \"MARA VANCE\" with a brass compass".to_owned(),
-            intent_plain: "A minimalist hardcover book cover titled \"THE SALT ATLAS\" by \"MARA VANCE\" featuring a brass compass motif.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("3:4".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4209,
-            is_human: false,
-            expect_scene_change: false,
-            expected_text: vec!["THE SALT ATLAS".to_owned(), "MARA VANCE".to_owned()],
-            expected_checks: vec![
-                "exact title \"THE SALT ATLAS\"".to_owned(),
-                "exact author name \"MARA VANCE\"".to_owned(),
-                "clean minimalist hardcover composition with brass compass".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        // --- 4. Multi-Subject Spatial Layout & Attribute Binding ---
-        PromptExpanderItem {
-            id: "pe_spatial_01_three_mugs".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "multi_subject_spatial".to_owned(),
-            draft_prompt: "a red ceramic mug on the left, a blue glass teapot in the center, and two green apples on the right on a walnut table".to_owned(),
-            intent_plain: "On a walnut table from left to right: a red ceramic mug on the left, a blue glass teapot in the center, and exactly two green apples on the right.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("16:9".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4210,
-            is_human: false,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "red ceramic mug on the left".to_owned(),
-                "blue glass teapot in the center".to_owned(),
-                "exactly two green apples on the right".to_owned(),
-                "no color bleed across objects".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_spatial_02_chess_cats".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "multi_subject_spatial".to_owned(),
-            draft_prompt: "an orange tabby cat on the left playing chess against a black cat on the right in a cozy attic".to_owned(),
-            intent_plain: "An orange tabby cat on the left side of a chessboard playing chess against a sleek black cat on the right inside a cozy attic.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("4:3".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4211,
-            is_human: false,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "orange tabby cat positioned on the left".to_owned(),
-                "black cat positioned on the right".to_owned(),
-                "wooden chessboard with pieces between them in cozy attic".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_spatial_03_bakery_counter".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "multi_subject_spatial".to_owned(),
-            draft_prompt: "a tall tiered lemon cake behind three chocolate croissants on a marble pastry counter with a brass bell in front".to_owned(),
-            intent_plain: "Depth-layered bakery counter: a brass bell in front, three chocolate croissants in the middle, and a tall tiered lemon cake behind them on marble.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("4:3".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4212,
-            is_human: false,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "tall tiered lemon cake in the back".to_owned(),
-                "exactly three chocolate croissants in front of cake".to_owned(),
-                "small brass service bell in foreground on marble counter".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        // --- 5. Image Editing (`<edit:ref1>`) ---
-        PromptExpanderItem {
-            id: "pe_edit_01_sunset_beach".to_owned(),
-            track: EvalTrack::ImageEdit,
-            category: "image_edit".to_owned(),
-            draft_prompt: "change the background of <edit:ref1> to a warm sunset beach".to_owned(),
-            intent_plain: "Replace only the background of the original image with a warm sunset ocean beach while preserving the foreground subject's pose, identity, and details.".to_owned(),
-            reference: ref_asset("images/edit/edit_01_bg_beach_sunset.png"),
-            aspect_ratio: Some("3:4".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4213,
-            is_human: false,
-            expect_scene_change: true,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "background replaced with warm sunset beach".to_owned(),
-                "foreground subject identity, framing, and details preserved".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_edit_02_crimson_jacket".to_owned(),
-            track: EvalTrack::ImageEdit,
-            category: "image_edit".to_owned(),
-            draft_prompt: "change the jacket on <edit:ref1> to a weathered crimson leather jacket, keep everything else the same".to_owned(),
-            intent_plain: "Replace only the subject's jacket with a weathered crimson leather jacket while keeping face, pose, framing, and background unchanged.".to_owned(),
-            reference: ref_asset("images/ref/ref_06_human_kb_puffer_city.png"),
-            aspect_ratio: Some("3:4".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4214,
-            is_human: true,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "jacket changed to weathered crimson leather".to_owned(),
-                "face identity, pose, and surrounding background preserved".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_edit_03_golden_relight".to_owned(),
-            track: EvalTrack::ImageEdit,
-            category: "image_edit".to_owned(),
-            draft_prompt: "relight <edit:ref1> with dramatic warm golden hour window light and soft shadows".to_owned(),
-            intent_plain: "Relight the original scene with warm golden hour directional window light and soft shadows while keeping subject identity, pose, and objects intact.".to_owned(),
-            reference: ref_asset("images/ref/ref_03_human_man_coffeeshop.png"),
-            aspect_ratio: Some("4:3".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4215,
-            is_human: true,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "warm golden hour directional lighting and shadows applied".to_owned(),
-                "person identity, pose, and scene layout preserved".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        // --- 6. Video Motion + Camera + Audio (`minimax-h3`, `ltx-2.5`) ---
-        PromptExpanderItem {
-            id: "pe_video_01_t2va_forge".to_owned(),
-            track: EvalTrack::VideoGeneration,
-            category: "video_motion_audio".to_owned(),
-            draft_prompt: "blacksmith hammers glowing red sword on anvil, sparks flying, slow push in, ringing steel and crackling fire".to_owned(),
-            intent_plain: "A blacksmith hammering a glowing red-hot sword blade on an anvil with flying sparks, slow camera push-in, and synchronized ringing steel and crackling forge fire audio.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("16:9".to_owned()),
-            duration_s: Some(5),
-            expect_audio: true,
-            seed: 4216,
-            is_human: true,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "rhythmic hammer strikes on glowing blade with bright flying sparks".to_owned(),
-                "smooth slow push-in camera movement".to_owned(),
-                "metallic anvil clangs and crackling fire audio".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_video_02_t2va_train".to_owned(),
-            track: EvalTrack::VideoGeneration,
-            category: "video_motion_audio".to_owned(),
-            draft_prompt: "steam train crossing a stone viaduct over misty mountains at dawn, aerial tracking shot, rhythmic chugging and distant whistle".to_owned(),
-            intent_plain: "A vintage steam locomotive crossing a tall stone arch viaduct above misty mountains at dawn, smooth aerial tracking shot, rhythmic chugging steam and distant train whistle.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("16:9".to_owned()),
-            duration_s: Some(5),
-            expect_audio: true,
-            seed: 4217,
-            is_human: false,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "steam locomotive billowing white plume across stone viaduct".to_owned(),
-                "steady aerial tracking camera movement over misty valley".to_owned(),
-                "rhythmic chugging and distant whistle soundscape".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_video_03_ref2va_cliff".to_owned(),
-            track: EvalTrack::VideoGeneration,
-            category: "video_motion_audio".to_owned(),
-            draft_prompt: "<ref1> walks along a windswept coastal cliff looking out to sea, slow dolly orbit, crashing waves and howling wind".to_owned(),
-            intent_plain: "The reference person walking along a windswept rocky coastal cliff gazing out over the ocean, slow dolly orbit camera, with crashing ocean waves and wind audio.".to_owned(),
-            reference: ref_asset("images/ref/ref_01_human_woman_desert_sword.png"),
-            aspect_ratio: Some("16:9".to_owned()),
-            duration_s: Some(5),
-            expect_audio: true,
-            seed: 4218,
-            is_human: true,
-            expect_scene_change: true,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "subject identity preserved in continuous walking motion".to_owned(),
-                "windblown hair and clothing on rocky coastal cliff".to_owned(),
-                "smooth slow dolly orbit with waves and wind audio".to_owned(),
-            ],
-            dialect_tags: Vec::new(),
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        // --- 7. SDXL Dialect Prompts (Pony / Illustrious / NoobAI / Photoreal) ---
-        PromptExpanderItem {
-            id: "pe_sdxl_01_cyber_samurai".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "sdxl_dialect".to_owned(),
-            draft_prompt: "cyberpunk fox spirit samurai on a neon rooftop in the rain, anime style".to_owned(),
-            intent_plain: "An anime illustration of a cyberpunk fox-spirit samurai standing on a rain-soaked neon rooftop at night.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("3:4".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4219,
-            is_human: true,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "fox-eared anime samurai in cyberpunk armor".to_owned(),
-                "neon city rooftop in rain".to_owned(),
-                "clean anime linework and dramatic lighting".to_owned(),
-            ],
-            dialect_tags: vec!["dialect-pony".to_owned()],
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_sdxl_02_starlight_mage".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "sdxl_dialect".to_owned(),
-            draft_prompt: "silver-haired celestial witch casting glowing runes in a crystal observatory, detailed anime illustration".to_owned(),
-            intent_plain: "A detailed anime illustration of a silver-haired celestial witch casting glowing starlight runes inside a domed crystal observatory.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("3:4".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4220,
-            is_human: true,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "silver-haired anime witch with glowing floating runes".to_owned(),
-                "starry crystal observatory background".to_owned(),
-            ],
-            dialect_tags: vec!["dialect-illustrious".to_owned()],
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-        PromptExpanderItem {
-            id: "pe_sdxl_03_mecha_hangar".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "sdxl_dialect".to_owned(),
-            draft_prompt: "female pilot standing beside a giant weathered white mecha inside a sunlit hangar, crisp anime key visual".to_owned(),
-            intent_plain: "A crisp anime key visual of a female pilot standing beside a towering weathered white mecha inside a sunlit industrial hangar.".to_owned(),
-            reference: None,
-            aspect_ratio: Some("16:9".to_owned()),
-            duration_s: None,
-            expect_audio: false,
-            seed: 4221,
-            is_human: true,
-            expect_scene_change: false,
-            expected_text: Vec::new(),
-            expected_checks: vec![
-                "female pilot in flight suit in foreground".to_owned(),
-                "towering weathered white mecha in sunlit hangar".to_owned(),
-            ],
-            dialect_tags: vec!["dialect-noobai".to_owned()],
-            dpg_questions: Vec::new(),
-            geneval_constraints: Vec::new(),
-            absence_checks: Vec::new(),
-            forbid_unsolicited_text: false,
-        },
-    ];
+    let check_symlink_containment = |full: &Path, item_id: &str| -> Result<()> {
+        if let Some(ref root) = canon_root
+            && fs::symlink_metadata(full).is_ok()
+        {
+            let canon = full.canonicalize().map_err(|e| {
+                EvalError::Manifest(format!(
+                    "corpus item `{item_id}` reference path `{}` failed canonicalization: {e}",
+                    full.display()
+                ))
+            })?;
+            if !canon.starts_with(root) {
+                return Err(EvalError::Manifest(format!(
+                    "corpus item `{item_id}` reference path `{}` escapes datasets_dir `{}` via symlink",
+                    full.display(),
+                    root.display()
+                )));
+            }
+        }
+        Ok(())
+    };
 
-    PromptExpanderCorpus {
-        schema_version: PROMPT_EXPANDER_SCHEMA_VERSION,
-        corpus_name: "cozy-prompt-expander-bench-v1".to_owned(),
-        description: "Curated 21-item 3-arm Prompt-Expander Benchmark corpus (#4457) spanning terse drafts, portrait/character identity, exact typography/OCR, multi-subject spatial layout, <edit:name> editing, MiniMax-H3 video motion+audio, and SDXL dialects.".to_owned(),
-        items,
+    let mut verified = 0usize;
+    for item in &corpus.items {
+        let Some(ref asset) = item.reference else {
+            continue;
+        };
+        if let Some(raw_path) = asset.path.as_deref()
+            && !(allow_absolute_paths && Path::new(raw_path).is_absolute())
+        {
+            api::hub::datasets::validate_dataset_path(raw_path).map_err(|e| {
+                EvalError::Manifest(format!(
+                    "corpus item `{}` has unsafe reference path: {e}",
+                    item.id
+                ))
+            })?;
+            let mut joined = datasets_dir.to_path_buf();
+            for seg in raw_path.split('/') {
+                joined.push(seg);
+            }
+            check_symlink_containment(&joined, &item.id)?;
+        }
+        let Some(expected_sha) = asset.sha256.as_deref() else {
+            continue;
+        };
+        let Some(rel_path) = asset.path.as_deref() else {
+            return Err(EvalError::Manifest(format!(
+                "corpus item `{}` declares reference.sha256 without a reference path",
+                item.id
+            )));
+        };
+        let full_path = if allow_absolute_paths && Path::new(rel_path).is_absolute() {
+            PathBuf::from(rel_path)
+        } else {
+            let mut joined = datasets_dir.to_path_buf();
+            for seg in rel_path.split('/') {
+                joined.push(seg);
+            }
+            joined
+        };
+        if !full_path.is_file() {
+            return Err(EvalError::Manifest(format!(
+                "corpus item `{}` reference asset missing at {}",
+                item.id,
+                full_path.display()
+            )));
+        }
+        check_symlink_containment(&full_path, &item.id)?;
+        verify_file_sha256(&full_path, expected_sha)?;
+        verified += 1;
     }
+    Ok(verified)
+}
+
+/// Pulls and materializes a TensorHub dataset (`<org>/<name>[@<release|sha256:...>]`), loads
+/// `corpus.json` (or `manifest.json`, or `corpus_override` if supplied), and verifies all
+/// reference paths and digests against the materialized directory.
+pub async fn resolve_hub_prompt_expander_corpus_with(
+    client: &api::hub::Client,
+    cas: &api::hub::datasets::LocalDatasetCas,
+    spec: &str,
+    corpus_override: Option<&Path>,
+) -> Result<(PromptExpanderCorpus, PathBuf, api::hub::datasets::PullResult)> {
+    let pulled = pull_hub_dataset_with(client, cas, spec).await?;
+    let mat_dir = pulled.materialized_dir.clone();
+    let (corpus, allow_absolute_paths) = match corpus_override {
+        Some(path) => (PromptExpanderCorpus::load_from_path(path)?, true),
+        None => {
+            let bundled_corpus = mat_dir.join("corpus.json");
+            let bundled_manifest = mat_dir.join("manifest.json");
+            if bundled_corpus.is_file() {
+                (PromptExpanderCorpus::load_from_path(&bundled_corpus)?, false)
+            } else if bundled_manifest.is_file() {
+                let raw = fs::read_to_string(&bundled_manifest).map_err(|e| {
+                    EvalError::Manifest(format!(
+                        "failed to read {}: {e}",
+                        bundled_manifest.display()
+                    ))
+                })?;
+                let val: Value = serde_json::from_str(&raw).map_err(|e| {
+                    EvalError::Manifest(format!(
+                        "failed to parse {}: {e}",
+                        bundled_manifest.display()
+                    ))
+                })?;
+                if val.get("suite_name").is_some() && val.get("corpus_name").is_none() {
+                    let suite: BenchmarkSuite = serde_json::from_value(val).map_err(|e| {
+                        EvalError::Manifest(format!(
+                            "failed to parse {} as BenchmarkSuite: {e}",
+                            bundled_manifest.display()
+                        ))
+                    })?;
+                    suite.validate()?;
+                    let converted = PromptExpanderCorpus::from_benchmark_suite(&suite);
+                    converted.validate()?;
+                    (converted, false)
+                } else {
+                    let parsed: PromptExpanderCorpus =
+                        serde_json::from_value(val).map_err(|e| {
+                            EvalError::Manifest(format!(
+                                "failed to parse {} as PromptExpanderCorpus: {e}",
+                                bundled_manifest.display()
+                            ))
+                        })?;
+                    parsed.validate()?;
+                    (parsed, false)
+                }
+            } else {
+                return Err(EvalError::Manifest(format!(
+                    "dataset `{spec}` contains neither `corpus.json` nor `manifest.json` at {}; pass `--corpus-file <path.json>` or publish a corpus manifest with the dataset",
+                    mat_dir.display()
+                )));
+            }
+        }
+    };
+    verify_corpus_references_inner(&corpus, &mat_dir, allow_absolute_paths)?;
+    Ok((corpus, mat_dir, pulled))
+}
+
+/// Synchronous CLI entrypoint wrapping [`resolve_hub_prompt_expander_corpus_with`].
+pub fn resolve_hub_prompt_expander_corpus(
+    spec: &str,
+    corpus_override: Option<&Path>,
+) -> Result<(PromptExpanderCorpus, PathBuf, api::hub::datasets::PullResult)> {
+    let (client, cas) = connect_hub_client_and_cas()?;
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| EvalError::Config(format!("failed to create async runtime: {e}")))?;
+    rt.block_on(resolve_hub_prompt_expander_corpus_with(
+        &client,
+        &cas,
+        spec,
+        corpus_override,
+    ))
 }
 
 // ============================================================================
@@ -7251,9 +6971,114 @@ body.blind-mode .blind-only { display: inline !important; }
 mod tests {
     use super::*;
     use crate::metrics::vlm_judge::PairwiseChoice;
-    use crate::pe_corpus::{
-        apply_item_shard, large_n_prompt_expander_corpus, parse_shard_spec, resolve_corpus_preset,
-    };
+
+    fn test_prompt_expander_corpus() -> PromptExpanderCorpus {
+        let ref_asset = |rel: &str| {
+            Some(ReferenceAsset {
+                path: Some(rel.to_owned()),
+                url: None,
+                sha256: None,
+                width: None,
+                height: None,
+            })
+        };
+        PromptExpanderCorpus {
+            schema_version: PROMPT_EXPANDER_SCHEMA_VERSION,
+            corpus_name: "test-pe-fixture".to_owned(),
+            description: "Minimal inline unit-test fixture".to_owned(),
+            items: vec![
+                PromptExpanderItem {
+                    id: "test_t2i_01".to_owned(),
+                    track: EvalTrack::TextToImage,
+                    category: "terse_draft".to_owned(),
+                    draft_prompt: "rainy neon ramen alley at night".to_owned(),
+                    intent_plain: "A rainy neon-lit ramen alley at night.".to_owned(),
+                    reference: None,
+                    aspect_ratio: Some("1:1".to_owned()),
+                    duration_s: None,
+                    expect_audio: false,
+                    seed: 4201,
+                    is_human: false,
+                    expect_scene_change: false,
+                    expected_text: Vec::new(),
+                    expected_checks: vec!["rainy alley".to_owned()],
+                    dialect_tags: Vec::new(),
+                    dpg_questions: Vec::new(),
+                    geneval_constraints: Vec::new(),
+                    absence_checks: Vec::new(),
+                    forbid_unsolicited_text: false,
+                },
+                PromptExpanderItem {
+                    id: "test_edit_01".to_owned(),
+                    track: EvalTrack::ImageEdit,
+                    category: "image_edit".to_owned(),
+                    draft_prompt: "replace the background of <edit:ref1> with a sunset ocean beach"
+                        .to_owned(),
+                    intent_plain: "Keep subject and replace background with a sunset ocean beach."
+                        .to_owned(),
+                    reference: ref_asset("images/ref/sample.png"),
+                    aspect_ratio: Some("3:4".to_owned()),
+                    duration_s: None,
+                    expect_audio: false,
+                    seed: 4213,
+                    is_human: true,
+                    expect_scene_change: true,
+                    expected_text: Vec::new(),
+                    expected_checks: vec!["sunset beach background".to_owned()],
+                    dialect_tags: Vec::new(),
+                    dpg_questions: Vec::new(),
+                    geneval_constraints: Vec::new(),
+                    absence_checks: Vec::new(),
+                    forbid_unsolicited_text: false,
+                },
+                PromptExpanderItem {
+                    id: "test_ref_01".to_owned(),
+                    track: EvalTrack::ReferenceIdentity,
+                    category: "portrait_identity".to_owned(),
+                    draft_prompt: "<ref1> reading a book in a sunlit library".to_owned(),
+                    intent_plain: "The reference subject reading a book in a sunlit library."
+                        .to_owned(),
+                    reference: ref_asset("images/ref/sample.png"),
+                    aspect_ratio: Some("3:4".to_owned()),
+                    duration_s: None,
+                    expect_audio: false,
+                    seed: 4214,
+                    is_human: true,
+                    expect_scene_change: true,
+                    expected_text: Vec::new(),
+                    expected_checks: vec!["sunlit library".to_owned()],
+                    dialect_tags: Vec::new(),
+                    dpg_questions: Vec::new(),
+                    geneval_constraints: Vec::new(),
+                    absence_checks: Vec::new(),
+                    forbid_unsolicited_text: false,
+                },
+                PromptExpanderItem {
+                    id: "test_video_01".to_owned(),
+                    track: EvalTrack::VideoGeneration,
+                    category: "video_motion_audio".to_owned(),
+                    draft_prompt: "<ref1> walking along a windy ocean cliff at golden hour"
+                        .to_owned(),
+                    intent_plain: "The reference subject walking along a windy cliff with waves."
+                        .to_owned(),
+                    reference: ref_asset("images/ref/sample.png"),
+                    aspect_ratio: Some("16:9".to_owned()),
+                    duration_s: Some(5),
+                    expect_audio: true,
+                    seed: 4218,
+                    is_human: true,
+                    expect_scene_change: true,
+                    expected_text: Vec::new(),
+                    expected_checks: vec!["windy cliff motion".to_owned()],
+                    dialect_tags: Vec::new(),
+                    dpg_questions: Vec::new(),
+                    geneval_constraints: Vec::new(),
+                    absence_checks: Vec::new(),
+                    forbid_unsolicited_text: false,
+                },
+            ],
+        }
+    }
 
     struct MockRewriter {
         response: String,
@@ -7284,109 +7109,28 @@ mod tests {
     }
 
     #[test]
-    fn curated_corpus_validates_and_covers_all_seven_categories() {
-        let corpus = default_prompt_expander_corpus();
-        corpus.validate().expect("corpus must validate");
-        assert_eq!(corpus.items.len(), 21);
+    fn corpus_validation_and_deterministic_sharding_work() {
+        let corpus = test_prompt_expander_corpus();
+        corpus.validate().expect("fixture corpus must validate");
 
-        let cats: BTreeSet<&str> = corpus.items.iter().map(|i| i.category.as_str()).collect();
-        for required in [
-            "terse_draft",
-            "portrait_identity",
-            "typography_text",
-            "multi_subject_spatial",
-            "image_edit",
-            "video_motion_audio",
-            "sdxl_dialect",
-        ] {
-            assert!(cats.contains(required), "missing corpus category `{required}`");
-        }
-    }
+        // Invalid shard specs rejected cleanly
+        assert!(parse_shard_spec("0/4").is_err());
+        assert!(parse_shard_spec("5/4").is_err());
+        assert!(parse_shard_spec("1/0").is_err());
+        assert!(parse_shard_spec("bad").is_err());
 
-    #[test]
-    fn large_n_corpus_validates_144_items_across_all_three_first_class_tracks() {
-        let corpus = large_n_prompt_expander_corpus();
-        corpus.validate().expect("large-n corpus must validate");
-        assert_eq!(corpus.items.len(), 144);
-        assert_eq!(resolve_corpus_preset("large-n").unwrap().items.len(), 144);
-        assert_eq!(resolve_corpus_preset("default").unwrap().items.len(), 21);
-
-        let t2i: Vec<_> = corpus
-            .items
-            .iter()
-            .filter(|i| i.track == EvalTrack::TextToImage)
-            .collect();
-        let edit: Vec<_> = corpus
-            .items
-            .iter()
-            .filter(|i| i.track == EvalTrack::ImageEdit)
-            .collect();
-        let refs: Vec<_> = corpus
-            .items
-            .iter()
-            .filter(|i| i.track == EvalTrack::ReferenceIdentity)
-            .collect();
-        assert_eq!(t2i.len(), 112);
-        assert_eq!(edit.len(), 16);
-        assert_eq!(refs.len(), 16);
-
-        // Verify all 6 GenEval constraint categories are represented
-        let ge_cats: BTreeSet<&str> = t2i
-            .iter()
-            .flat_map(|i| i.geneval_constraints.iter().map(|c| c.category_name()))
-            .collect();
-        for cat in [
-            "single_object",
-            "two_object",
-            "counting",
-            "colors",
-            "position",
-            "color_attr",
-        ] {
-            assert!(ge_cats.contains(cat), "missing GenEval category `{cat}`");
-        }
-
-        // Verify explicit absence / negative-constraint items exist across T2I, Edit, and Ref
-        assert!(t2i.iter().filter(|i| !i.absence_checks.is_empty()).count() >= 12);
-        assert!(
-            t2i.iter()
-                .flat_map(|i| i.dpg_questions.iter())
-                .any(|q| q.expected.as_deref() == Some("no"))
-        );
-        assert!(t2i.iter().filter(|i| i.forbid_unsolicited_text).count() >= 12);
-        assert!(t2i.iter().filter(|i| !i.expected_text.is_empty()).count() == 24);
-
-        // Verify all Track 2 edit items carry `<edit:ref1>` and Track 3 ref items carry `<ref1>`
-        for it in &edit {
-            assert!(
-                it.draft_prompt.contains("<edit:ref1>"),
-                "edit item {} missing <edit:ref1>",
-                it.id
-            );
-            assert!(it.reference_path().is_some());
-        }
-        for it in &refs {
-            assert!(
-                it.draft_prompt.contains("<ref1>"),
-                "ref item {} missing <ref1>",
-                it.id
-            );
-            assert!(it.reference_path().is_some());
-            assert!(!it.dpg_questions.is_empty());
-        }
-
-        // Verify deterministic sharding covers all 144 items with zero overlap
+        // Deterministic sharding covers all 4 items with zero overlap
         let all_refs: Vec<&PromptExpanderItem> = corpus.items.iter().collect();
         let mut combined = Vec::new();
         for shard_idx in 1..=4 {
             let (s, t) = parse_shard_spec(&format!("{shard_idx}/4")).unwrap();
             let slice = apply_item_shard(&all_refs, Some((s, t)));
-            assert_eq!(slice.len(), 36);
+            assert_eq!(slice.len(), 1);
             combined.extend(slice.into_iter().map(|i| i.id.clone()));
         }
-        assert_eq!(combined.len(), 144);
+        assert_eq!(combined.len(), 4);
         let uniq: BTreeSet<_> = combined.into_iter().collect();
-        assert_eq!(uniq.len(), 144);
+        assert_eq!(uniq.len(), 4);
     }
 
     #[test]
@@ -7501,7 +7245,7 @@ mod tests {
         // Verify Fibo-2 explicitly passes `prompt_upsampling: false` for Arm 1 & Arm 3 and `true` for Arm 2.
         let catalog = prompt_expander_model_catalog();
         let fibo = catalog.iter().find(|m| m.name == "fibo-2").unwrap();
-        let corpus = default_prompt_expander_corpus();
+        let corpus = test_prompt_expander_corpus();
         let item = &corpus.items[0];
         let p1 = build_arm_request_payload(
             fibo,
@@ -7686,11 +7430,11 @@ mod tests {
         // 3. `build_calcifer_arm3_box_fields` populates Original prompt + `enhanced[model_key]` +
         // real binder slots (never host file paths) + disabled official PE flags.
         let catalog = prompt_expander_model_catalog();
-        let corpus = default_prompt_expander_corpus();
+        let corpus = test_prompt_expander_corpus();
         let edit_item = corpus
             .items
             .iter()
-            .find(|i| i.id == "pe_edit_01_sunset_beach")
+            .find(|i| i.id == "test_edit_01")
             .unwrap();
         let qwen = catalog.iter().find(|m| m.name == "qwen-image-2").unwrap();
         let qwen_fields = build_calcifer_arm3_box_fields(
@@ -7765,7 +7509,7 @@ mod tests {
         let ref_video_item = corpus
             .items
             .iter()
-            .find(|i| i.id == "pe_video_03_ref2va_cliff")
+            .find(|i| i.id == "test_video_01")
             .unwrap();
         let h3_fields = build_calcifer_arm3_box_fields(
             h3,
@@ -7951,11 +7695,11 @@ mod tests {
 
         let catalog = prompt_expander_model_catalog();
         let qwen = catalog.iter().find(|m| m.name == "qwen-image-2").unwrap();
-        let corpus = default_prompt_expander_corpus();
+        let corpus = test_prompt_expander_corpus();
         let edit_item = corpus
             .items
             .iter()
-            .find(|i| i.id == "pe_edit_01_sunset_beach")
+            .find(|i| i.id == "test_edit_01")
             .unwrap();
 
         // 1. Happy path: stage ref1 -> /rewrite (Image 1 without `<edit:ref1>` under `#4612`) ->
@@ -8416,7 +8160,7 @@ mod tests {
         let catalog = prompt_expander_model_catalog();
         let models = resolve_prompt_expander_models("qwen-image-2,minimax-h3,sdxl-pony", &catalog)
             .unwrap();
-        let corpus = default_prompt_expander_corpus();
+        let corpus = test_prompt_expander_corpus();
         let items = corpus.filter_items(None, None);
         let rewriter = MockRewriter {
             response: "expanded prompt".to_owned(),

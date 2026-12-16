@@ -26,7 +26,7 @@ use crate::metrics::video::probe_video_file;
 use crate::{EvalError, Result};
 
 /// Protected substrings refused for benchmark scratch project paths.
-const FORBIDDEN_PROJECT_SUBSTRINGS: &[&str] = &["luluka", "documents", "desktop"];
+const FORBIDDEN_PROJECT_SUBSTRINGS: &[&str] = &["documents", "desktop"];
 
 /// Named model or fine-tune/training checkpoint to execute across a suite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
