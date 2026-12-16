@@ -131,6 +131,14 @@ struct SlotBinding {
     is_media: bool,
 }
 
+/// Accumulated reference/warning state while binding mentions across Original carry-over and active prompt text.
+struct PromptBindState {
+    references: Vec<Value>,
+    keys: HashMap<String, usize>,
+    said: Vec<String>,
+    nothing: Vec<String>,
+}
+
 struct Binder<'a> {
     call: &'a Call<'a>,
     bound: Bound,
@@ -445,6 +453,11 @@ pub(crate) fn cleanable_refs(call: &Call) -> Vec<CleanCandidate> {
     let mut out = vec![];
     let mut seen = BTreeSet::new();
     for field in &call.callable.request.fields {
+        if let Type::Prompt(kinds) = field.ty.plain()
+            && let Some(orig) = binder.overridden_original_prompt(field)
+        {
+            binder.collect_cleanable_text(kinds, &orig, &mut seen, &mut out);
+        }
         let Some(value) = binder.effective_value(field) else { continue };
         binder.collect_cleanable(&field.ty, &value, &mut seen, &mut out);
     }
@@ -488,6 +501,20 @@ impl<'a> Binder<'a> {
             return Some(Cow::Owned(Value::String(value.to_owned())));
         }
         self.call.fields.get(&field.name).map(Cow::Borrowed)
+    }
+
+    /// Returns the original prompt string (with any `<text_box>` wrappers expanded cycle-safely)
+    /// when `field` is the primary prompt field currently overridden by a non-empty `enhanced.prompt`,
+    /// so Original's media references, `<edit:...>` targets, and `<slot:...>` attachments are always
+    /// carried forward even when Enhanced uses a model's native reference convention without `<name>`
+    /// angle brackets.
+    fn overridden_original_prompt(&self, field: &Field) -> Option<String> {
+        if primary_prompt_field(self.call.callable) != Some(field.name.as_str()) {
+            return None;
+        }
+        self.call.enhanced_value(field)?;
+        let raw = self.call.fields.get(&field.name).and_then(Value::as_str)?;
+        Some(self.call.doc.expand_text_mentions(raw, self.call.reserved))
     }
     fn declared_slot(&self, slot_key: &str) -> Option<DeclaredSlot<'a>> {
         let field = self
@@ -580,11 +607,35 @@ impl<'a> Binder<'a> {
     fn scan_edited(&mut self) {
         let (mut keys, mut versions) = (BTreeSet::new(), BTreeSet::new());
         for field in &self.call.callable.request.fields {
+            if let Type::Prompt(_) = field.ty.plain()
+                && let Some(orig) = self.overridden_original_prompt(field)
+            {
+                self.collect_edited_text(&orig, &mut keys, &mut versions);
+            }
             let Some(value) = self.effective_value(field) else { continue };
             self.collect_edited(&field.ty, &value, &mut keys, &mut versions);
         }
         self.edited_keys = keys;
         self.edited_versions = versions;
+    }
+
+    fn collect_edited_text(&self, text: &str, edited_keys: &mut BTreeSet<String>, edited_versions: &mut BTreeSet<(String, u32)>) {
+        for inner in mentions(text) {
+            if self.tag(inner) {
+                continue;
+            }
+            let Some(mention) = self.mention_of(inner) else { continue };
+            if !mention.is_edit() || self.text_box(&mention) {
+                continue;
+            }
+            edited_keys.insert(self.canonical_target_key(&mention));
+            if mention.span.is_none()
+                && let Some(j) = self.box_of(&mention)
+                && let Some((_, version)) = self.resolve_version(j, &mention)
+            {
+                edited_versions.insert((name_key(&self.call.doc.assets[j].name), version));
+            }
+        }
     }
 
     fn collect_edited(&self, ty: &Type, value: &Value, edited_keys: &mut BTreeSet<String>, edited_versions: &mut BTreeSet<(String, u32)>) {
@@ -593,22 +644,7 @@ impl<'a> Binder<'a> {
         }
         match (ty.plain(), value) {
             (Type::Prompt(_), Value::String(text)) => {
-                for inner in mentions(text) {
-                    if self.tag(inner) {
-                        continue;
-                    }
-                    let Some(mention) = self.mention_of(inner) else { continue };
-                    if !mention.is_edit() || self.text_box(&mention) {
-                        continue;
-                    }
-                    edited_keys.insert(self.canonical_target_key(&mention));
-                    if mention.span.is_none()
-                        && let Some(j) = self.box_of(&mention)
-                        && let Some((_, version)) = self.resolve_version(j, &mention)
-                    {
-                        edited_versions.insert((name_key(&self.call.doc.assets[j].name), version));
-                    }
-                }
+                self.collect_edited_text(text, edited_keys, edited_versions);
             }
             (Type::List(item), Value::Array(rows)) => {
                 for row in rows {
@@ -637,6 +673,59 @@ impl<'a> Binder<'a> {
             })
     }
 
+    fn collect_cleanable_text(
+        &self,
+        kinds: &[String],
+        text: &str,
+        seen: &mut BTreeSet<(String, u32, String)>,
+        out: &mut Vec<CleanCandidate>,
+    ) {
+        if !kinds.iter().any(|k| k == "image" || k == "file") {
+            return;
+        }
+        for inner in mentions(text) {
+            if self.tag(inner) {
+                continue;
+            }
+            let Some(mention) = self.mention_of(inner) else { continue };
+            if !mention.role.is_reference() || mention.part.is_some() || mention.span.is_some() {
+                continue;
+            }
+            let Some(j) = self.box_of(&mention) else { continue };
+            let asset = &self.call.doc.assets[j];
+            if asset.text.is_some() || asset.asset_type.as_deref() == Some("environment") {
+                continue;
+            }
+            let Some((files, version)) = self.resolve_version(j, &mention) else { continue };
+            if self.edited_versions.contains(&(name_key(&asset.name), version)) {
+                continue;
+            }
+            let files: Files = files.into_iter().filter(|(_, sha256)| !self.call.gone.contains(sha256)).collect();
+            if files.is_empty() || files.contains_key("cleaned") {
+                continue;
+            }
+            let Some(main) = folder::main_of(&files).cloned() else { continue };
+            let role = files.iter().find(|(_, sha256)| **sha256 == main).map(|(role, _)| role.as_str()).unwrap_or_default();
+            let kind = MEDIA
+                .iter()
+                .copied()
+                .find(|media| *media == role)
+                .or_else(|| self.call.lock.files.get(&main).and_then(folder::File::media))
+                .unwrap_or(role);
+            if kind != "image" {
+                continue;
+            }
+            let key = (name_key(&asset.name), version, main.clone());
+            if seen.insert(key) {
+                out.push(CleanCandidate {
+                    asset_name: asset.name.clone(),
+                    version,
+                    sha256: main,
+                });
+            }
+        }
+    }
+
     fn collect_cleanable(
         &self,
         ty: &Type,
@@ -649,50 +738,7 @@ impl<'a> Binder<'a> {
         }
         match (ty.plain(), value) {
             (Type::Prompt(kinds), Value::String(text)) => {
-                if !kinds.iter().any(|k| k == "image" || k == "file") {
-                    return;
-                }
-                for inner in mentions(text) {
-                    if self.tag(inner) {
-                        continue;
-                    }
-                    let Some(mention) = self.mention_of(inner) else { continue };
-                    if !mention.role.is_reference() || mention.part.is_some() || mention.span.is_some() {
-                        continue;
-                    }
-                    let Some(j) = self.box_of(&mention) else { continue };
-                    let asset = &self.call.doc.assets[j];
-                    if asset.text.is_some() || asset.asset_type.as_deref() == Some("environment") {
-                        continue;
-                    }
-                    let Some((files, version)) = self.resolve_version(j, &mention) else { continue };
-                    if self.edited_versions.contains(&(name_key(&asset.name), version)) {
-                        continue;
-                    }
-                    let files: Files = files.into_iter().filter(|(_, sha256)| !self.call.gone.contains(sha256)).collect();
-                    if files.is_empty() || files.contains_key("cleaned") {
-                        continue;
-                    }
-                    let Some(main) = folder::main_of(&files).cloned() else { continue };
-                    let role = files.iter().find(|(_, sha256)| **sha256 == main).map(|(role, _)| role.as_str()).unwrap_or_default();
-                    let kind = MEDIA
-                        .iter()
-                        .copied()
-                        .find(|media| *media == role)
-                        .or_else(|| self.call.lock.files.get(&main).and_then(folder::File::media))
-                        .unwrap_or(role);
-                    if kind != "image" {
-                        continue;
-                    }
-                    let key = (name_key(&asset.name), version, main.clone());
-                    if seen.insert(key) {
-                        out.push(CleanCandidate {
-                            asset_name: asset.name.clone(),
-                            version,
-                            sha256: main,
-                        });
-                    }
-                }
+                self.collect_cleanable_text(kinds, text, seen, out);
             }
             (Type::List(item), Value::Array(rows)) => {
                 for row in rows {
@@ -736,7 +782,14 @@ impl<'a> Binder<'a> {
                 continue;
             }
             let Some(value) = self.effective_value(field) else { continue };
-            if let Some(value) = self.typed(at, &ptr, &field.ty, &value)? {
+            let carried = self.overridden_original_prompt(field);
+            let bound = match (field.ty.plain(), value.as_ref(), carried.as_deref()) {
+                (Type::Prompt(kinds), Value::String(text), Some(orig)) => {
+                    Some(self.prompt_with_carried(at, &ptr, kinds, text, Some(orig)))
+                }
+                _ => self.typed(at, &ptr, &field.ty, &value)?,
+            };
+            if let Some(value) = bound {
                 self.bound.payload.insert(at.to_owned(), value);
             }
         }
@@ -923,11 +976,7 @@ impl<'a> Binder<'a> {
         mention.spelled(&base)
     }
 
-    /// A prompt: its text, each mention spelled as its box spells itself, and each box it mentions, once, in the order first mentioned; a
-    /// version of words goes in place, as its words. Interface-declared `<slot:name>` mentions bind directly into the matching tool slot
-    /// (never substituted with `.cleaned`) and are stripped cleanly from prompt text. What it can't use goes as its name, left out.
-    fn prompt(&mut self, at: &str, ptr: &str, kinds: &[String], text: &str) -> Value {
-        let takes: Vec<&str> = kinds.iter().map(String::as_str).chain(["text"]).collect();
+    fn check_malformed_prompt_roles(&mut self, text: &str) {
         for raw in graph::bracketed(text) {
             match graph::malformed_role(raw) {
                 Some(MentionRole::Edit) => {
@@ -946,257 +995,311 @@ impl<'a> Binder<'a> {
                 _ => {}
             }
         }
-        let (mut references, mut keys, mut said, mut nothing): (Vec<Value>, HashMap<String, usize>, Vec<String>, Vec<String>) =
-            (vec![], HashMap::new(), vec![], vec![]);
-        let text = replace_prompt_mentions(text, &mut |inner| {
-            if self.tag(inner) {
-                return PromptAction::Keep;
-            }
-            let Some(mention) = self.mention_of(inner) else {
+    }
+
+    fn bind_prompt_mention(
+        &mut self,
+        at: &str,
+        ptr: &str,
+        takes: &[&str],
+        inner: &str,
+        carried_only: bool,
+        state: &mut PromptBindState,
+    ) -> PromptAction {
+        if self.tag(inner) {
+            return PromptAction::Keep;
+        }
+        let Some(mention) = self.mention_of(inner) else {
+            return PromptAction::Keep;
+        };
+        if let MentionRole::Slot(raw_prefix) = mention.role {
+            let slot_key = graph::slot_field_key(raw_prefix);
+            let Some(slot) = self.declared_slot(&slot_key) else {
+                if !self.unknown_slots.iter().any(|(raw, _)| raw == inner) {
+                    self.unknown_slots.push((inner.to_owned(), slot_key.clone()));
+                }
+                self.left_out(at, inner, format!("{} has no {} slot", self.call.title, slot_key.replace('_', " ")));
                 return PromptAction::Keep;
             };
-            if let MentionRole::Slot(raw_prefix) = mention.role {
-                let slot_key = graph::slot_field_key(raw_prefix);
-                let Some(slot) = self.declared_slot(&slot_key) else {
-                    if !self.unknown_slots.iter().any(|(raw, _)| raw == inner) {
-                        self.unknown_slots.push((inner.to_owned(), slot_key.clone()));
-                    }
-                    self.left_out(at, inner, format!("{} has no {} slot", self.call.title, slot_key.replace('_', " ")));
-                    return PromptAction::Keep;
-                };
-                let slot_name = slot.field.name.clone();
-                let slot_kind = slot.kind;
-                let slot_extras = slot.extras;
-                let slot_many = slot.many;
-                let Some(kind) = self.kind_of(&mention) else {
-                    nothing.push(inner.to_owned());
-                    return PromptAction::Keep;
-                };
-                if self.text_box(&mention) || kind == TEXT || (slot_kind != "file" && kind != slot_kind) {
-                    if !self.wrong_slot_kinds.iter().any(|(raw, _, _, _)| raw == inner) {
-                        self.wrong_slot_kinds
-                            .push((inner.to_owned(), slot_name.clone(), slot_kind.to_owned(), kind.clone()));
-                    }
-                    self.left_out(
-                        at,
-                        inner,
-                        format!("{}'s {} takes {}, not {}", self.call.title, slot_name.replace('_', " "), a(slot_kind), a(&kind)),
-                    );
-                    return PromptAction::Keep;
+            let slot_name = slot.field.name.clone();
+            let slot_kind = slot.kind;
+            let slot_extras = slot.extras;
+            let slot_many = slot.many;
+            let Some(kind) = self.kind_of(&mention) else {
+                if !state.nothing.iter().any(|held| held == inner) {
+                    state.nothing.push(inner.to_owned());
                 }
-                let canonical = self.canonical_target_key(&mention);
-                if !slot_many {
-                    match self.slot_seen.get(&slot_name) {
-                        None => {
-                            self.slot_seen.insert(slot_name.clone(), (canonical.clone(), inner.to_owned()));
-                        }
-                        Some((first_key, first_written)) if *first_key != canonical => {
-                            if !self.duplicate_slots.iter().any(|(f, _, w)| f == &slot_name && w == inner) {
-                                self.duplicate_slots.push((slot_name.clone(), first_written.clone(), inner.to_owned()));
-                            }
-                            return PromptAction::Strip;
-                        }
-                        Some(_) => return PromptAction::Strip,
-                    }
+                return PromptAction::Keep;
+            };
+            if self.text_box(&mention) || kind == TEXT || (slot_kind != "file" && kind != slot_kind) {
+                if !self.wrong_slot_kinds.iter().any(|(raw, _, _, _)| raw == inner) {
+                    self.wrong_slot_kinds
+                        .push((inner.to_owned(), slot_name.clone(), slot_kind.to_owned(), kind.clone()));
                 }
-                let Some(named) = self.named(&mention).flatten() else {
-                    if self.foreseen {
-                        let placeholder = Named {
-                            key: inner.to_owned(),
-                            kind,
+                self.left_out(
+                    at,
+                    inner,
+                    format!("{}'s {} takes {}, not {}", self.call.title, slot_name.replace('_', " "), a(slot_kind), a(&kind)),
+                );
+                return PromptAction::Keep;
+            }
+            let canonical = self.canonical_target_key(&mention);
+            if !slot_many {
+                match self.slot_seen.get(&slot_name) {
+                    None => {
+                        self.slot_seen.insert(slot_name.clone(), (canonical.clone(), inner.to_owned()));
+                    }
+                    Some((first_key, first_written)) if *first_key != canonical => {
+                        if !self.duplicate_slots.iter().any(|(f, _, w)| f == &slot_name && w == inner) {
+                            self.duplicate_slots.push((slot_name.clone(), first_written.clone(), inner.to_owned()));
+                        }
+                        return PromptAction::Strip;
+                    }
+                    Some(_) => return PromptAction::Strip,
+                }
+            }
+            let Some(named) = self.named(&mention).flatten() else {
+                if self.foreseen {
+                    let placeholder = Named {
+                        key: inner.to_owned(),
+                        kind,
+                        file: String::new(),
+                        files: Files::new(),
+                        description: self.box_of(&mention).map(|j| self.call.doc.assets[j].description.clone()).unwrap_or_default(),
+                        metadata: Map::new(),
+                        made_by: String::new(),
+                        own: false,
+                        asset_type: self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.clone()),
+                    };
+                    let value = match slot_extras {
+                        Some(extras) => self.media(&placeholder, extras),
+                        None => json!(""),
+                    };
+                    let entry = self.slot_bindings.entry(slot_name).or_default();
+                    if !entry.iter().any(|held| held.canonical_key == canonical) {
+                        entry.push(SlotBinding {
+                            canonical_key: canonical,
+                            written: inner.to_owned(),
+                            value,
                             file: String::new(),
-                            files: Files::new(),
-                            description: self.box_of(&mention).map(|j| self.call.doc.assets[j].description.clone()).unwrap_or_default(),
-                            metadata: Map::new(),
-                            made_by: String::new(),
-                            own: false,
-                            asset_type: self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.clone()),
-                        };
-                        let value = match slot_extras {
-                            Some(extras) => self.media(&placeholder, extras),
-                            None => json!(""),
-                        };
-                        let entry = self.slot_bindings.entry(slot_name).or_default();
-                        if !entry.iter().any(|held| held.canonical_key == canonical) {
-                            entry.push(SlotBinding {
-                                canonical_key: canonical,
-                                written: inner.to_owned(),
-                                value,
-                                file: String::new(),
-                                is_media: slot_extras.is_some(),
-                            });
-                        }
-                    } else {
-                        said.push(format!("{}'s {slot_name}: <{inner}> has no file on this computer, so Cozy left it empty.", self.call.name));
+                            is_media: slot_extras.is_some(),
+                        });
                     }
-                    return PromptAction::Strip;
-                };
-                if slot_kind != "file" && named.kind != slot_kind {
-                    if !self.wrong_slot_kinds.iter().any(|(raw, _, _, _)| raw == inner) {
-                        self.wrong_slot_kinds
-                            .push((inner.to_owned(), slot_name.clone(), slot_kind.to_owned(), named.kind.clone()));
-                    }
-                    self.left_out(
-                        at,
-                        inner,
-                        format!("{}'s {} takes {}, not {}", self.call.title, slot_name.replace('_', " "), a(slot_kind), a(&named.kind)),
-                    );
-                    return PromptAction::Keep;
-                }
-                // Slot attachments ALWAYS use the original full asset (`named.file`), never a `.cleaned` cutout.
-                let value = match slot_extras {
-                    Some(extras) => self.media(&named, extras),
-                    None => json!(named.file),
-                };
-                let entry = self.slot_bindings.entry(slot_name).or_default();
-                if !entry.iter().any(|held| held.canonical_key == canonical) {
-                    entry.push(SlotBinding {
-                        canonical_key: canonical,
-                        written: inner.to_owned(),
-                        value,
-                        file: named.file,
-                        is_media: slot_extras.is_some(),
-                    });
+                } else {
+                    state.said.push(format!("{}'s {slot_name}: <{inner}> has no file on this computer, so Cozy left it empty.", self.call.name));
                 }
                 return PromptAction::Strip;
-            }
-            let Some(kind) = self.kind_of(&mention) else {
-                nothing.push(inner.to_owned());
-                return PromptAction::Keep;
             };
-            if self.text_box(&mention) {
-                if mention.is_edit() && !self.text_edits.iter().any(|held| held == inner) {
-                    self.text_edits.push(inner.to_owned());
+            if slot_kind != "file" && named.kind != slot_kind {
+                if !self.wrong_slot_kinds.iter().any(|(raw, _, _, _)| raw == inner) {
+                    self.wrong_slot_kinds
+                        .push((inner.to_owned(), slot_name.clone(), slot_kind.to_owned(), named.kind.clone()));
                 }
+                self.left_out(
+                    at,
+                    inner,
+                    format!("{}'s {} takes {}, not {}", self.call.title, slot_name.replace('_', " "), a(slot_kind), a(&named.kind)),
+                );
                 return PromptAction::Keep;
             }
-            if mention.is_edit() && kind == TEXT {
+            // Slot attachments ALWAYS use the original full asset (`named.file`), never a `.cleaned` cutout.
+            let value = match slot_extras {
+                Some(extras) => self.media(&named, extras),
+                None => json!(named.file),
+            };
+            let entry = self.slot_bindings.entry(slot_name).or_default();
+            if !entry.iter().any(|held| held.canonical_key == canonical) {
+                entry.push(SlotBinding {
+                    canonical_key: canonical,
+                    written: inner.to_owned(),
+                    value,
+                    file: named.file,
+                    is_media: slot_extras.is_some(),
+                });
+            }
+            return PromptAction::Strip;
+        }
+        let Some(kind) = self.kind_of(&mention) else {
+            if !state.nothing.iter().any(|held| held == inner) {
+                state.nothing.push(inner.to_owned());
+            }
+            return PromptAction::Keep;
+        };
+        if self.text_box(&mention) {
+            if mention.is_edit() && !self.text_edits.iter().any(|held| held == inner) {
+                self.text_edits.push(inner.to_owned());
+            }
+            return PromptAction::Keep;
+        }
+        if mention.is_edit() && kind == TEXT {
+            if !self.text_edits.iter().any(|held| held == inner) {
+                self.text_edits.push(inner.to_owned());
+            }
+            return PromptAction::Keep;
+        }
+        if carried_only && kind == TEXT {
+            return PromptAction::Keep;
+        }
+        if let Some(why) = self.unusable(takes, &kind) {
+            self.left_out(at, inner, why);
+            return PromptAction::Words(mention.name.to_owned());
+        }
+        if mention.is_edit() {
+            let canonical = self.canonical_target_key(&mention);
+            match &self.edit_target {
+                None => self.edit_target = Some((canonical, inner.to_owned())),
+                Some((first, _)) if *first != canonical => {
+                    if !self.extra_edits.iter().any(|held| held == inner) {
+                        self.extra_edits.push(inner.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let is_edited = self.is_edited_mention(&mention);
+        let role = if is_edited { "edit" } else { "reference" };
+        let Some(named) = self.named(&mention).flatten() else {
+            if self.foreseen {
+                let foreseen_key = self
+                    .box_of(&mention)
+                    .map(|j| mention.spelled(&self.call.doc.assets[j].name))
+                    .unwrap_or_else(|| mention.spelled(mention.name));
+                match state.keys.get(&foreseen_key).copied() {
+                    Some(idx) => {
+                        if is_edited {
+                            state.references[idx]["role"] = json!("edit");
+                        }
+                    }
+                    None => {
+                        let idx = state.references.len();
+                        state.keys.insert(foreseen_key.clone(), idx);
+                        let description = self
+                            .box_of(&mention)
+                            .map_or("", |j| self.call.doc.assets[j].description.as_str());
+                        let mut reference = json!({
+                            "key": foreseen_key,
+                            "type": kind,
+                            "file": "",
+                            "description": description,
+                            "role": role,
+                        });
+                        if let Some(asset_type) = self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.as_ref()) {
+                            reference["asset_type"] = json!(asset_type);
+                        }
+                        state.references.push(reference);
+                    }
+                }
+            }
+            state.said.push(self.no_file(at, inner));
+            return PromptAction::Words(mention.name.to_owned());
+        };
+        // A part that couldn't be cut is sent whole, which may be a kind this can't use.
+        if let Some(why) = self.unusable(takes, &named.kind) {
+            self.left_out(at, inner, why);
+            return PromptAction::Words(mention.name.to_owned());
+        }
+        if named.kind == TEXT {
+            if mention.is_edit() {
                 if !self.text_edits.iter().any(|held| held == inner) {
                     self.text_edits.push(inner.to_owned());
                 }
                 return PromptAction::Keep;
             }
-            if let Some(why) = self.unusable(&takes, &kind) {
-                self.left_out(at, inner, why);
-                return PromptAction::Words(mention.name.to_owned());
+            if carried_only {
+                return PromptAction::Keep;
             }
-            if mention.is_edit() {
-                let canonical = self.canonical_target_key(&mention);
-                match &self.edit_target {
-                    None => self.edit_target = Some((canonical, inner.to_owned())),
-                    Some((first, _)) if *first != canonical => {
-                        if !self.extra_edits.iter().any(|held| held == inner) {
-                            self.extra_edits.push(inner.to_owned());
-                        }
-                    }
-                    _ => {}
-                }
+            let words = self.words_of(&named);
+            if words.is_none() {
+                state.said.push(self.no_file(at, inner));
             }
-            let is_edited = self.is_edited_mention(&mention);
-            let role = if is_edited { "edit" } else { "reference" };
-            let Some(named) = self.named(&mention).flatten() else {
-                if self.foreseen {
-                    let foreseen_key = self
-                        .box_of(&mention)
-                        .map(|j| mention.spelled(&self.call.doc.assets[j].name))
-                        .unwrap_or_else(|| mention.spelled(mention.name));
-                    match keys.get(&foreseen_key).copied() {
-                        Some(idx) => {
-                            if is_edited {
-                                references[idx]["role"] = json!("edit");
-                            }
-                        }
-                        None => {
-                            let idx = references.len();
-                            keys.insert(foreseen_key.clone(), idx);
-                            let description = self
-                                .box_of(&mention)
-                                .map_or("", |j| self.call.doc.assets[j].description.as_str());
-                            let mut reference = json!({
-                                "key": foreseen_key,
-                                "type": kind,
-                                "file": "",
-                                "description": description,
-                                "role": role,
-                            });
-                            if let Some(asset_type) = self.box_of(&mention).and_then(|j| self.call.doc.assets[j].asset_type.as_ref()) {
-                                reference["asset_type"] = json!(asset_type);
-                            }
-                            references.push(reference);
-                        }
-                    }
-                }
-                said.push(self.no_file(at, inner));
-                return PromptAction::Words(mention.name.to_owned());
-            };
-            // A part that couldn't be cut is sent whole, which may be a kind this can't use.
-            if let Some(why) = self.unusable(&takes, &named.kind) {
-                self.left_out(at, inner, why);
-                return PromptAction::Words(mention.name.to_owned());
-            }
-            if named.kind == TEXT {
-                if mention.is_edit() {
-                    if !self.text_edits.iter().any(|held| held == inner) {
-                        self.text_edits.push(inner.to_owned());
-                    }
-                    return PromptAction::Keep;
-                }
-                let words = self.words_of(&named);
-                if words.is_none() {
-                    said.push(self.no_file(at, inner));
-                }
-                return PromptAction::Words(words.unwrap_or_else(|| mention.name.to_owned()));
-            }
-            match keys.get(&named.key).copied() {
-                Some(idx) => {
-                    if is_edited {
-                        references[idx]["role"] = json!("edit");
-                        references[idx]["file"] = json!(named.file);
-                    }
-                }
-                None => {
-                    let idx = references.len();
-                    keys.insert(named.key.clone(), idx);
-                    let file = if self.call.prefer_cleaned
-                        && !is_edited
-                        && named.kind == "image"
-                        && mention.part.is_none()
-                        && mention.span.is_none()
-                        && named.asset_type.as_deref() != Some("environment")
-                        && let Some(cleaned) = named.files.get("cleaned").filter(|sha| !self.call.gone.contains(*sha))
-                    {
-                        cleaned.as_str()
-                    } else {
-                        named.file.as_str()
-                    };
-                    self.record_cut_slot(&format!("{ptr}/references/{idx}/file"), file);
-                    let mut reference = json!({
-                        "key": named.key,
-                        "type": named.kind,
-                        "file": file,
-                        "description": named.description,
-                        "role": role,
-                    });
-                    if let Some(asset_type) = &named.asset_type {
-                        reference["asset_type"] = json!(asset_type);
-                    }
-                    if !named.metadata.is_empty() {
-                        reference["metadata"] = Value::Object(named.metadata.clone());
-                    }
-                    references.push(reference);
+            return PromptAction::Words(words.unwrap_or_else(|| mention.name.to_owned()));
+        }
+        match state.keys.get(&named.key).copied() {
+            Some(idx) => {
+                if is_edited {
+                    state.references[idx]["role"] = json!("edit");
+                    state.references[idx]["file"] = json!(named.file);
                 }
             }
-            PromptAction::Words(format!("<{}>", named.key))
+            None => {
+                let idx = state.references.len();
+                state.keys.insert(named.key.clone(), idx);
+                let file = if self.call.prefer_cleaned
+                    && !is_edited
+                    && named.kind == "image"
+                    && mention.part.is_none()
+                    && mention.span.is_none()
+                    && named.asset_type.as_deref() != Some("environment")
+                    && let Some(cleaned) = named.files.get("cleaned").filter(|sha| !self.call.gone.contains(*sha))
+                {
+                    cleaned.as_str()
+                } else {
+                    named.file.as_str()
+                };
+                self.record_cut_slot(&format!("{ptr}/references/{idx}/file"), file);
+                let mut reference = json!({
+                    "key": named.key,
+                    "type": named.kind,
+                    "file": file,
+                    "description": named.description,
+                    "role": role,
+                });
+                if let Some(asset_type) = &named.asset_type {
+                    reference["asset_type"] = json!(asset_type);
+                }
+                if !named.metadata.is_empty() {
+                    reference["metadata"] = Value::Object(named.metadata.clone());
+                }
+                state.references.push(reference);
+            }
+        }
+        PromptAction::Words(format!("<{}>", named.key))
+    }
+
+    /// A prompt: its text, each mention spelled as its box spells itself, and each box it mentions, once, in the order first mentioned; a
+    /// version of words goes in place, as its words. Interface-declared `<slot:name>` mentions bind directly into the matching tool slot
+    /// (never substituted with `.cleaned`) and are stripped cleanly from prompt text. What it can't use goes as its name, left out.
+    fn prompt(&mut self, at: &str, ptr: &str, kinds: &[String], text: &str) -> Value {
+        self.prompt_with_carried(at, ptr, kinds, text, None)
+    }
+
+    fn prompt_with_carried(
+        &mut self,
+        at: &str,
+        ptr: &str,
+        kinds: &[String],
+        text: &str,
+        carried: Option<&str>,
+    ) -> Value {
+        let takes: Vec<&str> = kinds.iter().map(String::as_str).chain(["text"]).collect();
+        if let Some(orig) = carried {
+            self.check_malformed_prompt_roles(orig);
+        }
+        self.check_malformed_prompt_roles(text);
+        let mut state = PromptBindState {
+            references: vec![],
+            keys: HashMap::new(),
+            said: vec![],
+            nothing: vec![],
+        };
+        if let Some(orig) = carried {
+            for inner in mentions(orig) {
+                let _ = self.bind_prompt_mention(at, ptr, &takes, inner, true, &mut state);
+            }
+        }
+        let text = replace_prompt_mentions(text, &mut |inner| {
+            self.bind_prompt_mention(at, ptr, &takes, inner, false, &mut state)
         });
-        if references
+        if state
+            .references
             .iter()
             .any(|r| r.get("type").and_then(Value::as_str) == Some("image"))
         {
             self.has_prompt_image_ref = true;
         }
-        said.into_iter().for_each(|line| self.warn(line));
-        self.nothing.extend(nothing);
-        json!({"text": text, "references": references})
+        state.said.into_iter().for_each(|line| self.warn(line));
+        self.nothing.extend(state.nothing);
+        json!({"text": text, "references": state.references})
     }
 
     /// What's said of `<inner>`, written at `at`, whose file isn't here: its name goes instead.
@@ -3371,7 +3474,7 @@ mod tests {
         }))
         .unwrap();
         let enhanced_no_refs = EnhancedPrompt {
-            prompt: Some("Pure landscape with zero mentions".into()),
+            prompt: Some("Portrait of the woman from image 1 in soft golden hour light".into()),
             negative_prompt: Some("ignored negative".into()),
         };
         let flux_call = Call {
@@ -3384,11 +3487,34 @@ mod tests {
             ..call
         };
         let bound_flux = bind(&flux_call).unwrap();
-        assert_eq!(bound_flux.payload["instructions"]["text"], json!("Pure landscape with zero mentions"));
+        assert_eq!(
+            bound_flux.payload["instructions"]["text"],
+            json!("Portrait of the woman from image 1 in soft golden hour light")
+        );
         assert!(!bound_flux.payload.contains_key("negative_prompt"));
-        // Because the effective enhanced prompt has no image refs, `face_identity` is gated off!
-        assert!(!bound_flux.payload.contains_key("face_identity"));
+        // Original's `<hero>` image reference is ALWAYS carried forward even when Enhanced has zero
+        // `<...>` brackets, so `<hero>` stays attached AND `face_identity` remains active!
+        let flux_refs = bound_flux.payload["instructions"]["references"].as_array().unwrap();
+        assert_eq!(flux_refs.len(), 1);
+        assert_eq!(flux_refs[0]["key"], json!("hero"));
+        assert_eq!(flux_refs[0]["role"], json!("reference"));
+        assert_eq!(flux_refs[0]["file"], json!(hero_clean));
+        assert_eq!(bound_flux.payload["face_identity"], json!("lock"));
         assert!(bound_flux.warnings.is_empty());
+
+        // When NEITHER Original nor Enhanced references any image, `face_identity` is gated off cleanly.
+        let flux_plain_fields: Map<String, Value> = serde_json::from_value(json!({
+            "instructions": "a quiet alpine valley at dawn",
+            "face_identity": "lock"
+        }))
+        .unwrap();
+        let flux_plain_call = Call {
+            fields: &flux_plain_fields,
+            ..flux_call
+        };
+        let bound_flux_plain = bind(&flux_plain_call).unwrap();
+        assert_eq!(bound_flux_plain.payload["instructions"]["references"], json!([]));
+        assert!(!bound_flux_plain.payload.contains_key("face_identity"));
 
         // 4. Plain `Type::Str` primary prompt tool (e.g., Kandinsky-6) also honors enhanced positive + negative.
         let str_callable: Callable = serde_json::from_value(json!({
@@ -3418,5 +3544,298 @@ mod tests {
         let bound_str = bind(&str_call).unwrap();
         assert_eq!(bound_str.payload["prompt"], json!("Enhanced prose"));
         assert_eq!(bound_str.payload["negative_prompt"], json!("blurry"));
+    }
+
+    #[test]
+    fn enhanced_prompt_without_brackets_preserves_original_image_edit_and_slot_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let (alice_orig, alice_clean) = (sha('a'), sha('b'));
+        let (scene_orig, scene_clean) = (sha('c'), sha('d'));
+        let opening_orig = sha('e');
+        let prop_orig = sha('f');
+        let mut lock = Lock::default();
+        for (digest, ext) in [
+            (&alice_orig, "png"),
+            (&alice_clean, "webp"),
+            (&scene_orig, "png"),
+            (&scene_clean, "webp"),
+            (&opening_orig, "png"),
+            (&prop_orig, "png"),
+        ] {
+            lock.files.insert(
+                digest.clone(),
+                folder::File {
+                    sha256: digest.clone(),
+                    path: format!("files/{}.{ext}", digest.trim_start_matches("sha256:")),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "alice-id".into(),
+                    name: "alice".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("asset_type".into(), json!("character")),
+                        ("description".into(), json!("Woman with auburn hair in a navy beret.")),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "scene-id".into(),
+                    name: "scene".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("asset_type".into(), json!("environment")),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "opening-id".into(),
+                    name: "opening".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("asset_type".into(), json!("environment")),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "prop-id".into(),
+                    name: "prop".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("asset_type".into(), json!("prop")),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "notes-id".into(),
+                    name: "notes".into(),
+                    fields: vec![("text".into(), json!("warm 35mm film grain"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "shot-id".into(),
+                    name: "shot".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+            ],
+        };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = vec![
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), alice_orig.clone()), ("cleaned".into(), alice_clean.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), scene_orig.clone()), ("cleaned".into(), scene_clean.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), opening_orig.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), prop_orig.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing::default(),
+            Standing::default(),
+        ];
+
+        let callable: Callable = serde_json::from_value(json!({
+            "name": "image",
+            "request": {
+                "fields": [
+                    {"name": "instructions", "type": {"prompt": ["image"]}, "wire": "required"},
+                    {"name": "first_frame", "type": {"union": ["null", {"asset": "image"}]}, "wire": "optional"}
+                ]
+            }
+        }))
+        .unwrap();
+        let fields: Map<String, Value> = serde_json::from_value(json!({
+            "instructions": "<first-frame:opening> Place <alice> inside <edit:scene> using <notes>",
+            "face_identity": "refine"
+        }))
+        .unwrap();
+        let gone = BTreeSet::new();
+        // Enhanced prompt uses natural positional prose with ZERO `<...>` brackets for Original refs,
+        // and even references an extra `<prop>` directly.
+        let enhanced = EnhancedPrompt {
+            prompt: Some("Keep the lighting of Image 1 while placing the woman from Image 2 beside <prop>.".into()),
+            negative_prompt: None,
+        };
+        let call = Call {
+            name: "shot",
+            tool: "ideogram-4-6/image",
+            package: "_/ideogram-4-6",
+            title: "Ideogram 4.6",
+            callable: &callable,
+            fields: &fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(5),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            prefer_cleaned: true,
+            enhanced: Some(&enhanced),
+        };
+        let bound = bind(&call).unwrap();
+        // 1. Enhanced text stays clean (no `<alice>` or `<edit:scene>` leaked into text).
+        assert_eq!(
+            bound.payload["instructions"]["text"],
+            json!("Keep the lighting of Image 1 while placing the woman from Image 2 beside <prop>.")
+        );
+        // 2. Original's `<first-frame:opening>` slot is still bound!
+        assert_eq!(bound.payload["first_frame"], json!(opening_orig));
+        // 3. Original's `<alice>` (cleaned cutout) and `<edit:scene>` (un-cleaned edit target)
+        //    are preserved in exact Original order, followed by Enhanced's `<prop>`, while `<notes>`
+        //    text box is NOT attached as a media reference.
+        let refs = bound.payload["instructions"]["references"].as_array().unwrap();
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[0]["key"], json!("alice"));
+        assert_eq!(refs[0]["role"], json!("reference"));
+        assert_eq!(refs[0]["file"], json!(alice_clean));
+        assert_eq!(refs[1]["key"], json!("scene"));
+        assert_eq!(refs[1]["role"], json!("edit"));
+        assert_eq!(refs[1]["file"], json!(scene_orig));
+        assert_eq!(refs[2]["key"], json!("prop"));
+        assert_eq!(refs[2]["role"], json!("reference"));
+        assert_eq!(refs[2]["file"], json!(prop_orig));
+        // 4. `face_identity` remains active because Original's image refs are attached.
+        assert_eq!(bound.payload["face_identity"], json!("refine"));
+        // 5. `cleanable_refs` picks up `<prop>` (lacks `.cleaned`) and skips `<edit:scene>` & `<alice>` (already cleaned).
+        assert_eq!(
+            cleanable_refs(&call),
+            vec![CleanCandidate { asset_name: "prop".into(), version: 1, sha256: prop_orig }]
+        );
+        // 6. `foreseen` carries Original refs + slot bindings identically.
+        let prev = foreseen(&call);
+        assert_eq!(prev["first_frame"], json!(opening_orig));
+        assert_eq!(prev["instructions"]["references"].as_array().unwrap().len(), 3);
+
+        // 7. Native-bracket model (e.g. MiniMax-H3) mentioning `<alice>` & `<edit:scene>` in BOTH
+        //    Original and Enhanced never duplicates references or triggers `multiple_edit_targets`.
+        let enhanced_native = EnhancedPrompt {
+            prompt: Some("subject_definitions:\n<alice>: woman\n<edit:scene>: cafe".into()),
+            negative_prompt: None,
+        };
+        let native_call = Call {
+            enhanced: Some(&enhanced_native),
+            ..call
+        };
+        let bound_native = bind(&native_call).unwrap();
+        let native_refs = bound_native.payload["instructions"]["references"].as_array().unwrap();
+        assert_eq!(native_refs.len(), 2);
+        assert_eq!(native_refs[0]["key"], json!("alice"));
+        assert_eq!(native_refs[1]["key"], json!("scene"));
+        assert_eq!(native_refs[1]["role"], json!("edit"));
+
+        // 8. Text box in Original wrapping media/edit/slot mentions (`<cast>` -> `"<first-frame:opening> <alice> in <edit:scene>"`)
+        //    is expanded cycle-safely when Enhanced has zero `<...>` brackets so nested refs stay bound.
+        let cast_written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "alice-id".into(),
+                    name: "alice".into(),
+                    fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("character"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "scene-id".into(),
+                    name: "scene".into(),
+                    fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("environment"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "opening-id".into(),
+                    name: "opening".into(),
+                    fields: vec![("node_kind".into(), json!("image")), ("asset_type".into(), json!("environment"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "cast-id".into(),
+                    name: "cast".into(),
+                    fields: vec![("text".into(), json!("<first-frame:opening> <alice> inside <edit:scene>"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "shot-id".into(),
+                    name: "shot".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+            ],
+        };
+        let cast_doc = Doc::of(&Folder::at(dir.path()), &cast_written, &lock).unwrap();
+        let cast_stand = vec![
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), alice_orig.clone()), ("cleaned".into(), alice_clean.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), scene_orig.clone()), ("cleaned".into(), scene_clean.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), opening_orig.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing::default(),
+            Standing::default(),
+        ];
+        let cast_fields: Map<String, Value> = serde_json::from_value(json!({
+            "instructions": "<cast> in golden hour light",
+            "face_identity": "lock"
+        }))
+        .unwrap();
+        let cast_enh = EnhancedPrompt {
+            prompt: Some("Golden hour edit of Image 1 placing the woman from Image 2 near the window.".into()),
+            negative_prompt: None,
+        };
+        let cast_call = Call {
+            doc: &cast_doc,
+            own: Some(4),
+            stand: &cast_stand,
+            fields: &cast_fields,
+            enhanced: Some(&cast_enh),
+            ..call
+        };
+        let bound_cast = bind(&cast_call).unwrap();
+        assert_eq!(bound_cast.payload["first_frame"], json!(opening_orig));
+        assert_eq!(bound_cast.payload["face_identity"], json!("lock"));
+        let cast_refs = bound_cast.payload["instructions"]["references"].as_array().unwrap();
+        assert_eq!(cast_refs.len(), 2);
+        assert_eq!(cast_refs[0]["key"], json!("alice"));
+        assert_eq!(cast_refs[0]["role"], json!("reference"));
+        assert_eq!(cast_refs[0]["file"], json!(alice_clean));
+        assert_eq!(cast_refs[1]["key"], json!("scene"));
+        assert_eq!(cast_refs[1]["role"], json!("edit"));
+        assert_eq!(cast_refs[1]["file"], json!(scene_orig));
     }
 }

@@ -729,11 +729,21 @@ test("buildFaceRefTogglePatch syncs active enhanced[modelKey].prompt, removes ac
   assert.equal(addPatch.enhanced["flux-2/image"].negative_prompt, "blurry, <person_1>")
   assert.equal(addPatch.enhanced["sdxl/image"].prompt, "Other model entry stays intact")
 
-  // Adding when Original already has <person_1> but Enhanced lacks it updates Enhanced without duplicating Original.
+  // Original's `<person_1>` stays active for Face Identity even when Enhanced uses natural prose with zero `<...>` brackets.
   const origAlreadyHas = {
     instructions: "Woman <person_1> in a cafe",
-    enhanced: { "flux-2/image": { prompt: "Cinematic portrait in a warm Parisian cafe" } },
+    enhanced: { "flux-2/image": { prompt: "Cinematic portrait of the woman from image 1 in a warm Parisian cafe" } },
   }
+  const carriedEff = effectiveFaceValues(fluxTool.fields, origAlreadyHas, "flux-2/image")
+  assert.deepEqual(activeFaceReferences(fluxTool.fields, carriedEff, resolveKind), ["person_1"])
+  // Normalized dedup avoids prepending `<person_1>` ahead of `<person_1.2>` or `<edit:person_1>` in Enhanced.
+  const versionedEnhanced = {
+    instructions: "Woman <person_1> in a cafe",
+    enhanced: { "flux-2/image": { prompt: "Portrait of <person_1.2> in a Parisian cafe" } },
+  }
+  const versionedEff = effectiveFaceValues(fluxTool.fields, versionedEnhanced, "flux-2/image")
+  assert.equal(versionedEff.instructions, "Portrait of <person_1.2> in a Parisian cafe")
+  assert.deepEqual(activeFaceReferences(fluxTool.fields, versionedEff, resolveKind), ["person_1.2"])
   const addOnlyEnhanced = buildFaceRefTogglePatch({
     fields: fluxTool.fields,
     values: origAlreadyHas,
@@ -744,7 +754,7 @@ test("buildFaceRefTogglePatch syncs active enhanced[modelKey].prompt, removes ac
   assert.equal("instructions" in addOnlyEnhanced, false)
   assert.equal(
     addOnlyEnhanced.enhanced["flux-2/image"].prompt,
-    "Cinematic portrait in a warm Parisian cafe <person_1>",
+    "Cinematic portrait of the woman from image 1 in a warm Parisian cafe <person_1>",
   )
 
   // Removing strips from BOTH Enhanced and Original while leaving negative_prompt untouched.

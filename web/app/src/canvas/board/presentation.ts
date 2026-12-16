@@ -185,7 +185,8 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
     if (sent) references.push(...sent.map((sha256) => ({ sha256, kind: "image" })))
     else {
       const activeWords = run ? words : effectivePromptText(words, values.enhanced, enhancedModelKey(asset.tool, values.models) ?? "")
-      if (activeWords) references.push(...store.mentionedPictures(name, mentionsIn(activeWords)).map((picture) => ({ sha256: picture.sha256, kind: "image", shape: picture.shape })))
+      const mentioned = run ? mentionsIn(activeWords) : [...new Set([...mentionsIn(words), ...mentionsIn(activeWords)])]
+      if (mentioned.length) references.push(...store.mentionedPictures(name, mentioned).map((picture) => ({ sha256: picture.sha256, kind: "image", shape: picture.shape })))
     }
   }
   // Its run writing words: they stand in for what it showed, growing as they come, until its version lands with them (xs-209).

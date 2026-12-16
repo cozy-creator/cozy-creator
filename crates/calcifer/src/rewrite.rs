@@ -71,6 +71,34 @@ pub(crate) struct RewriteRequest {
     pub(crate) supports_negative: bool,
 }
 
+/// How a model's text encoder expects referenced project images/media to be addressed in an
+/// enhanced prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReferenceStyle {
+    /// Keep Cozy `<name>` / `<edit:name>` / `<slot:name>` angle-bracket tokens verbatim
+    /// (`minimax-h3` / `minimax-h3-edit` story compiler & 6-section Ref2VA template).
+    CozyMentions,
+    /// Positional `Picture 1`, `Picture 2`, ... without Cozy `<name>` brackets
+    /// (`minimax-h3-image`, `minimax-h3-image-edit`).
+    PictureNumbered,
+    /// Positional `Image 1`, `Image 2`, ... without Cozy `<name>` or `<image1>` brackets
+    /// (`qwen-image-2`, `qwen-image-2-edit`).
+    ImageNumbered,
+    /// Natural prose positional references (`image 1`, `image 2`, ... or natural subject phrasing
+    /// without Cozy `<name>` brackets: `ideogram-4-6`, `fibo-2`, `flux-2`, `moss-image`, `hy-nomas`).
+    NaturalPositional,
+    /// Visual-trait / Danbooru-tag description with zero angle-bracket mention tokens
+    /// (`sdxl`, `dialect-pony`, `dialect-illustrious`, `dialect-noobai`, `anima`).
+    VisualTraitsOnly,
+}
+
+impl ReferenceStyle {
+    /// Whether this model's prompting template natively uses Cozy `<name>` angle-bracket mentions.
+    pub(crate) fn preserves_angle_mentions(self) -> bool {
+        matches!(self, Self::CozyMentions)
+    }
+}
+
 /// A declarative tool/checkpoint prompt engineering profile.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PromptProfile {
@@ -82,6 +110,8 @@ pub(crate) struct PromptProfile {
     pub(crate) edit_mode: bool,
     /// Whether this profile emits structured JSON directly (`ideogram-4-6`, `fibo-2` T2I).
     pub(crate) json_output: bool,
+    /// Native convention used to refer to attached project reference images/media.
+    pub(crate) reference_style: ReferenceStyle,
     /// Expert system-prompt rules distilled from each model's official prompting guide.
     pub(crate) rules: &'static str,
     /// Recommended sampling temperature for this profile.
@@ -95,6 +125,7 @@ const PROFILE_MINIMAX_H3: PromptProfile = PromptProfile {
     label: "MiniMax-H3 Video",
     edit_mode: false,
     json_output: false,
+    reference_style: ReferenceStyle::CozyMentions,
     rules: "\
 You are an expert video prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE.
 Write vivid, physically grounded cinema prose describing concrete subject actions, expressions, lighting, materials, environment, camera framing, camera movement (motion type + amplitude + speed, e.g. 'slow medium dolly in', 'gentle pan right'), pacing, and synchronized audio/soundscape cues.
@@ -108,6 +139,7 @@ const PROFILE_MINIMAX_H3_EDIT: PromptProfile = PromptProfile {
     label: "MiniMax-H3 Video Edit",
     edit_mode: true,
     json_output: false,
+    reference_style: ReferenceStyle::CozyMentions,
     rules: "\
 You are an expert video editing prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE_ref_en.md.
 Clearly specify what changes on the edited subject/plate and what remains preserved (camera framing, timing, untouched subjects, background continuity). Use explicit timestamped continuity cues (`At MM:SS.mmm, ...`) when describing sequential edits over a clip, with concrete camera motion type + amplitude + speed, lighting integration, and synchronized audio/soundscape cues.
@@ -121,12 +153,13 @@ const PROFILE_MINIMAX_H3_IMAGE: PromptProfile = PromptProfile {
     label: "MiniMax-H3 Image",
     edit_mode: false,
     json_output: false,
+    reference_style: ReferenceStyle::PictureNumbered,
     rules: "\
 You are an expert image prompt writer for MiniMax-H3-Image following the official t2i-en guide.
 Expand the draft into rich, concrete photographic or artistic prose specifying subject appearance, pose, expression, wardrobe, lighting direction and color temperature, materials, texture, lens/depth of field, and mood.
 Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
 Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
-If reference `<name>` subjects are present, place them naturally into a brand-new composed scene without copying any studio backdrop. Never add filler buzzwords ('8k', 'trending on artstation'). Output only the prompt text.",
+If reference images are present, refer to them naturally as Picture 1, Picture 2, etc. (never with `<name>` angle brackets) and place their subjects into a brand-new composed scene without copying any studio backdrop. Never add filler buzzwords ('8k', 'trending on artstation'). Output only the prompt text.",
     temperature: 0.45,
     max_tokens: 768,
 };
@@ -136,9 +169,10 @@ const PROFILE_MINIMAX_H3_IMAGE_EDIT: PromptProfile = PromptProfile {
     label: "MiniMax-H3 Image Edit",
     edit_mode: true,
     json_output: false,
+    reference_style: ReferenceStyle::PictureNumbered,
     rules: "\
 You are an expert image editing prompt writer for MiniMax-H3-Image following the official edit-en guide.
-Explicitly state the exact changes to make on the `<edit:...>` target image AND explicitly state what must remain fully preserved (untouched subjects, pose, framing, camera angle, background elements, lighting consistency unless changed). Describe materials, lighting integration, and shadows naturally so the edit blends seamlessly.
+Explicitly state the exact changes to make on Picture 1 (the target image being edited), referencing any additional inputs as Picture 2, Picture 3, etc. (never with `<name>` or `<edit:...>` angle brackets), AND explicitly state what must remain fully preserved (untouched subjects, pose, framing, camera angle, background elements, lighting consistency unless changed). Describe materials, lighting integration, and shadows naturally so the edit blends seamlessly.
 Output only the prompt text.",
     temperature: 0.35,
     max_tokens: 768,
@@ -149,12 +183,13 @@ const PROFILE_DIALECT_PONY: PromptProfile = PromptProfile {
     label: "SDXL (Pony v6)",
     edit_mode: false,
     json_output: false,
+    reference_style: ReferenceStyle::VisualTraitsOnly,
     rules: "\
 You are an expert prompt writer for Pony Diffusion V6 XL checkpoints.
 Format the prompt strictly in Pony V6 Booru tag syntax within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
 1. Always begin with the canonical quality tag prefix: `score_9, score_8_up, score_7_up` (never put `score_6_up`, `score_5_up`, or `score_4_up` in the positive prompt). For stylized/anime Pony checkpoints, add an appropriate source tag (`source_anime`, `source_cartoon`, or `source_pony`) when stylized; for photorealistic Pony checkpoints, omit `source_anime`/`source_cartoon`/`source_pony`.
 2. Follow with clean, concise, comma-separated booru/visual tags ordered by: subject count/identity (`1girl`/`1boy`), appearance & clothing, pose/action/expression, setting/background, lighting/atmosphere, framing/camera angle.
-3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Do NOT write prose paragraphs or markdown.",
+3. When reference images are attached, describe their concrete visual traits (hair, eyes, outfit, accessories) as Danbooru tags — NEVER emit `<name>` or `<edit:name>` angle-bracket tokens (reference images are attached automatically). Do NOT write prose paragraphs or markdown.",
     temperature: 0.35,
     max_tokens: 512,
 };
@@ -164,12 +199,13 @@ const PROFILE_DIALECT_ILLUSTRIOUS: PromptProfile = PromptProfile {
     label: "SDXL (Illustrious)",
     edit_mode: false,
     json_output: false,
+    reference_style: ReferenceStyle::VisualTraitsOnly,
     rules: "\
 You are an expert prompt writer for Illustrious-XL checkpoints.
 Format the prompt strictly in Illustrious Danbooru tag dialect within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
 1. Lead with `masterpiece, best quality, newest` (plus `very aesthetic` for anime/illustration). Explicitly AVOID Pony `score_9` / `score_8_up` prefixes.
 2. Follow with concise, structured comma-separated Danbooru tags ordered by: subject count (`1girl`/`1boy`) & character traits, hair/eyes, outfit, pose, expression, lighting/color palette, setting/background, and camera angle/composition.
-3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Avoid verbose prose sentences or markdown.",
+3. When reference images are attached, describe their concrete visual traits (hair, eyes, outfit, accessories) as Danbooru tags — NEVER emit `<name>` or `<edit:name>` angle-bracket tokens (reference images are attached automatically). Avoid verbose prose sentences or markdown.",
     temperature: 0.35,
     max_tokens: 512,
 };
@@ -179,12 +215,13 @@ const PROFILE_DIALECT_NOOBAI: PromptProfile = PromptProfile {
     label: "SDXL (NoobAI)",
     edit_mode: false,
     json_output: false,
+    reference_style: ReferenceStyle::VisualTraitsOnly,
     rules: "\
 You are an expert prompt writer for NoobAI-XL (v-pred / eps) checkpoints.
 Format the prompt strictly in NoobAI Danbooru tag dialect within ~55-65 CLIP tokens (comfortably inside CLIP's 77-token window):
 1. Lead with `masterpiece, best quality, newest` (plus `very aesthetic` for anime/illustration). Explicitly AVOID Pony `score_9` / `score_8_up` prefixes.
 2. Follow with concise, structured comma-separated Danbooru tags ordered by: subject count (`1girl`/`1boy`) & identity, hair/eyes, outfit, pose, expression, lighting/shading/atmosphere, setting/background, and framing/perspective.
-3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Avoid verbose prose paragraphs or markdown.",
+3. When reference images are attached, describe their concrete visual traits (hair, eyes, outfit, accessories) as Danbooru tags — NEVER emit `<name>` or `<edit:name>` angle-bracket tokens (reference images are attached automatically). Avoid verbose prose paragraphs or markdown.",
     temperature: 0.35,
     max_tokens: 512,
 };
@@ -194,6 +231,7 @@ const PROFILE_SDXL: PromptProfile = PromptProfile {
     label: "SDXL",
     edit_mode: false,
     json_output: false,
+    reference_style: ReferenceStyle::VisualTraitsOnly,
     rules: "\
 You are an expert prompt writer for photorealistic and fine-art SDXL checkpoints (e.g. CyberRealistic XL, epiCRealism XL, Juggernaut XL, RealVisXL).
 Write a crisp, front-loaded natural photography or fine-art prompt of strictly 40-55 words so it fits comfortably inside CLIP's 75-77-token window: front-load the primary subject, concrete physical traits and action, natural skin/material texture, lighting direction and mood, camera lens/aperture, and clean framing.
@@ -208,9 +246,10 @@ const PROFILE_QWEN_IMAGE_2: PromptProfile = PromptProfile {
     label: "Qwen-Image 2.1 (Reference)",
     edit_mode: false,
     json_output: false,
+    reference_style: ReferenceStyle::ImageNumbered,
     rules: "\
 You are an expert prompt writer for Qwen-Image 2.1 in Text-to-Image / Subject-Reference generation mode.
-When `<name>` subject references are present, explicitly design a brand-new scene, pose, expression, camera angle, lighting setup, and full environment using `<name>` strictly as subject identity reference (never copying any white/gray studio cutout, pose, or backdrop from the reference image).
+When reference images are present, refer to them naturally as Image 1, Image 2, etc. (NEVER with `<name>` or `<image1>` angle brackets) and explicitly design a brand-new scene, pose, expression, camera angle, lighting setup, and full environment using those subjects strictly as identity references (never copying any white/gray studio cutout, pose, or backdrop from the reference image).
 Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
 Describe concrete visual details, materials, lighting, color palette, and exact quoted text if typography is requested. Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings. Output only the prompt text.",
     temperature: 0.45,
@@ -222,9 +261,10 @@ const PROFILE_QWEN_IMAGE_2_EDIT: PromptProfile = PromptProfile {
     label: "Qwen-Image 2.1 (Edit)",
     edit_mode: true,
     json_output: false,
+    reference_style: ReferenceStyle::ImageNumbered,
     rules: "\
 You are an expert image-editing prompt writer for Qwen-Image 2.1 in Edit mode.
-Name the exact, targeted modifications to apply to `<edit:...>` (what is changed, added, removed, or relit) and explicitly instruct preserving all untouched regions, subject identity, framing, pose, and background details of `<edit:...>`.
+Name the exact, targeted modifications to apply to Image 1 (the target image being edited — what is changed, added, removed, or relit), referring to any additional references as Image 2, Image 3, etc. (NEVER with `<name>`, `<edit:...>`, or `<image1>` angle brackets), and explicitly instruct preserving all untouched regions, subject identity, framing, pose, and background details of Image 1.
 Be concrete about lighting match, shadows, reflections, and material texture. Output only the prompt text.",
     temperature: 0.35,
     max_tokens: 768,
@@ -235,6 +275,7 @@ const PROFILE_IDEOGRAM_4_6: PromptProfile = PromptProfile {
     label: "Ideogram 4.6",
     edit_mode: false,
     json_output: true,
+    reference_style: ReferenceStyle::NaturalPositional,
     rules: "\
 You are an expert prompt composer for Ideogram 4.6 (Text-to-Image), emitting Ideogram 4.6's exact native structured JSON schema directly.
 Output ONLY a single valid compact JSON object with these exact top-level keys in order (no `aspect_ratio`, no `bbox`, no extra keys, no markdown code fences, no commentary):
@@ -245,7 +286,7 @@ Schema rules:
 3. `compositional_deconstruction.elements`: distinct subjects, props, figures, and products as `{\"type\":\"obj\",\"desc\":\"...\"}` entries describing concrete materials, pose, framing, and placement in words (never coordinates or bounding boxes).
 4. Typography (`{\"type\":\"text\",\"text\":\"...\",\"desc\":\"...\"}`): include `\"type\":\"text\"` entries ONLY for exact text requested or quoted by the user. Keep EVERY exact user-quoted text literal verbatim inside `\"text\"` without altering spelling, capitalization, or punctuation, and describe font style, weight, material, color, and exact placement in `\"desc\"`.
 CRITICAL: ZERO hallucinated extra slogans, dates, labels, menus, or unsolicited signage — omit `\"type\":\"text\"` elements entirely if the user requested no text, keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
-Strictly preserve the user's explicit time-of-day, weather, and core lighting mood, and keep any `<name>` mention tokens verbatim inside descriptions.",
+Strictly preserve the user's explicit time-of-day, weather, and core lighting mood, and NEVER emit raw `<name>` angle-bracket tokens.",
     temperature: 0.35,
     max_tokens: 1536,
 };
@@ -255,10 +296,14 @@ const PROFILE_IDEOGRAM_4_6_EDIT: PromptProfile = PromptProfile {
     label: "Ideogram 4.6 (Edit)",
     edit_mode: true,
     json_output: false,
+    reference_style: ReferenceStyle::NaturalPositional,
     rules: "\
-You are an expert image-editing prompt writer for Ideogram 4.6.
-Write concise, direct plain-text edit instructions (NOT JSON) specifying the exact targeted changes to apply to `<edit:...>` (what is modified, added, removed, replaced, or relit) and explicitly stating what must remain preserved (untouched subjects, identity, pose, framing, existing typography, background, and lighting continuity unless changed).
-Keep EVERY exact user-quoted text literal verbatim without altering spelling, capitalization, or punctuation, and NEVER invent unsolicited signage or extra taglines. Output only the plain edit prompt text.",
+You are an expert image-editing and image-reference prompt writer for Ideogram 4.6.
+Write concise, natural plain-text edit instructions (NOT JSON):
+- When editing a target image (Image 1), specify the exact targeted changes to apply (what is modified, added, removed, replaced, or relit) and explicitly state what must remain preserved (untouched subjects, identity, pose, framing, existing typography, background, and lighting continuity unless changed).
+- When composing a brand-new scene from reference image(s), describe the complete scene, pose, expression, wardrobe, lighting, and setting in vivid natural prose, referring to each subject cleanly by its visual identity and position (e.g., 'the woman from the first image', 'Image 1', 'Image 2') without copying any plain or studio backdrop.
+- NEVER emit raw `<name>` or `<edit:name>` angle-bracket tokens in the output — all referenced images are attached automatically in order.
+- Keep EVERY exact user-quoted text literal verbatim without altering spelling, capitalization, or punctuation, and NEVER invent unsolicited signage or extra taglines. Output only the plain prompt text.",
     temperature: 0.35,
     max_tokens: 768,
 };
@@ -268,6 +313,7 @@ const PROFILE_MOSS_IMAGE: PromptProfile = PromptProfile {
     label: "MOSS-Image",
     edit_mode: false,
     json_output: false,
+    reference_style: ReferenceStyle::NaturalPositional,
     rules: "\
 You are an expert prompt writer for MOSS-Image.
 Write detailed, concrete descriptive prose that explicitly names every subject and object (never use vague subjectless verbs like 'make it red' or 'change the outfit' — always name the concrete subject/element).
@@ -281,6 +327,7 @@ const PROFILE_FIBO_2: PromptProfile = PromptProfile {
     label: "Fibo-2",
     edit_mode: false,
     json_output: true,
+    reference_style: ReferenceStyle::NaturalPositional,
     rules: "\
 You are an expert prompt composer for Bria Fibo 2.0 (Text-to-Image), emitting Fibo 2.0's exact native structured JSON schema directly.
 Output ONLY a single valid compact JSON object with these exact top-level keys in canonical order (no markdown code fences, no commentary, no extra top-level keys):
@@ -302,9 +349,10 @@ const PROFILE_FIBO_2_EDIT: PromptProfile = PromptProfile {
     label: "Fibo-2 (Edit)",
     edit_mode: true,
     json_output: false,
+    reference_style: ReferenceStyle::NaturalPositional,
     rules: "\
 You are an expert image-editing prompt writer for Bria Fibo 2.0.
-Write concise, direct plain-text edit instructions (NOT JSON) specifying the exact targeted changes to apply to `<edit:...>` or referenced images (what is changed, added, removed, or relit) and explicitly stating what must remain preserved (subject identity, pose, framing, untouched regions, background, and lighting continuity unless changed).
+Write concise, direct plain-text edit instructions (NOT JSON) specifying the exact targeted changes to apply to the target image (Image 1) or referenced image(s) (what is changed, added, removed, or relit) and explicitly stating what must remain preserved (subject identity, pose, framing, untouched regions, background, and lighting continuity unless changed). Refer to subjects naturally (or as image 1, image 2 when multiple images are attached) and NEVER emit raw `<name>` or `<edit:name>` angle-bracket tokens.
 Keep EVERY exact user-quoted text literal verbatim and NEVER invent unsolicited signage or extra taglines. Output only the plain edit prompt text.",
     temperature: 0.35,
     max_tokens: 768,
@@ -315,12 +363,13 @@ const PROFILE_ANIMA: PromptProfile = PromptProfile {
     label: "Anima",
     edit_mode: false,
     json_output: false,
+    reference_style: ReferenceStyle::VisualTraitsOnly,
     rules: "\
 You are an expert prompt writer for Anima (Danbooru-tag anime and illustration model).
 Format the prompt strictly in Anima's Danbooru tag dialect:
 1. Lead with `masterpiece, best quality, newest` (explicitly avoid Pony `score_9` / `score_8_up` prefixes).
 2. Follow with crisp, structured comma-separated Danbooru visual tags ordered by: subject count (`1girl`/`1boy`) & character traits, hair/eyes, outfit, pose, expression, lighting/color palette, environment/background, and camera framing.
-3. Keep all `<name>` and `<edit:name>` mention tokens verbatim inside the tag list. Avoid bloated prose paragraphs, unsolicited signage, or markdown.",
+3. When reference images are attached, describe their concrete visual traits as Danbooru tags — NEVER emit `<name>` or `<edit:name>` angle-bracket tokens (reference images are attached automatically). Avoid bloated prose paragraphs, unsolicited signage, or markdown.",
     temperature: 0.35,
     max_tokens: 512,
 };
@@ -330,6 +379,7 @@ const PROFILE_HY_NOMAS: PromptProfile = PromptProfile {
     label: "Cinematic Video",
     edit_mode: false,
     json_output: false,
+    reference_style: ReferenceStyle::NaturalPositional,
     rules: "\
 You are an expert cinematic video prompt writer (Hy-Nomas / LTX-2.5 / Kandinsky-6).
 Write concrete temporal motion prose detailing subject movement and choreography, camera trajectory (dolly, tracking, crane, handheld, pan, speed, framing), lighting evolution, material/atmospheric motion (wind, rain, reflections, particles), and synchronized ambient soundscape / audio cues.
@@ -343,6 +393,7 @@ const PROFILE_FLUX_2: PromptProfile = PromptProfile {
     label: "Natural Visual",
     edit_mode: false,
     json_output: false,
+    reference_style: ReferenceStyle::NaturalPositional,
     rules: "\
 You are an expert visual prompt writer for modern diffusion and flow-matching image models (FLUX.2, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).
 Write crisp, vivid, natural-language visual prose covering subject identity, pose and expression, clothing and surface textures, setting and spatial composition, lighting direction and atmosphere, and photographic or artistic style.
@@ -696,6 +747,55 @@ pub(crate) fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<
     missing
 }
 
+/// Whether `profile_id` expects Cozy `<name>` / `<edit:name>` angle-bracket tokens verbatim in
+/// rewritten prompts (currently only `minimax-h3` and `minimax-h3-edit`).
+pub(crate) fn profile_preserves_angle_mentions(profile_id: &str) -> bool {
+    matches!(profile_id, "minimax-h3" | "minimax-h3-edit")
+}
+
+/// Restores any omitted Cozy `<name>` / `<edit:name>` / `<slot:name>` tokens into `rewritten`
+/// for profiles whose native prompting template uses angle-bracket mentions (`minimax-h3`).
+/// Returns `(restored_prompt, restored_tokens)` where `restored_tokens` is empty when all tokens
+/// were already preserved.
+pub(crate) fn restore_missing_mentions(original: &str, rewritten: &str) -> (String, Vec<String>) {
+    let missing = verify_preserved_mentions(original, rewritten);
+    if missing.is_empty() {
+        return (rewritten.to_owned(), Vec::new());
+    }
+    let joined = missing.join(", ");
+    let trimmed = rewritten.trim();
+    let restored = if trimmed.is_empty() {
+        joined
+    } else {
+        format!("Featuring {joined}: {trimmed}")
+    };
+    (restored, missing)
+}
+
+fn format_mention_token(m: &RewriteMention) -> String {
+    if m.role.eq_ignore_ascii_case("edit") {
+        format!("<edit:{}>", m.key)
+    } else if m.role.eq_ignore_ascii_case("reference") || m.role.trim().is_empty() {
+        format!("<{}>", m.key)
+    } else {
+        format!("<{}:{}>", m.role.replace('_', "-"), m.key)
+    }
+}
+
+fn canonical_media_key(key: &str) -> String {
+    match graph::mention(key) {
+        Some(m) => m.spelled(&graph::name_key(m.name)).to_ascii_lowercase(),
+        None => graph::name_key(key),
+    }
+}
+
+fn is_positional_image_mention(m: &RewriteMention) -> bool {
+    (m.role.eq_ignore_ascii_case("reference")
+        || m.role.eq_ignore_ascii_case("edit")
+        || m.role.trim().is_empty())
+        && m.kind.eq_ignore_ascii_case("image")
+}
+
 /// Assembles the `(system_prompt, user_prompt, profile)` tuple for a [`RewriteRequest`].
 pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static PromptProfile) {
     let original_tokens = extract_mention_tokens(&req.prompt);
@@ -762,10 +862,12 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     };
 
     let (pkg, _) = parse_tool_parts(&req.tool);
-    // Fibo 2.0 treats any image reference as an image-conditioned edit and refuses JSON prompts
-    // without `edit_instruction`, so route Fibo calls with image references to the concise edit
-    // profile while keeping text/audio-only mentions on native T2I JSON.
-    let effective_edit = has_edit || (pkg == "fibo-2" && has_image_refs);
+    // Fibo 2.0 and Ideogram 4.6 both switch from native T2I JSON to natural-prose I2I/edit prompts
+    // whenever image references are attached (`fibo-2` refuses JSON without `edit_instruction`, and
+    // `ideogram-4-6` formats reference prompts with its I2I template instead of T2I JSON). Keep
+    // text/audio-only mentions on native T2I JSON.
+    let effective_edit =
+        has_edit || (matches!(pkg.as_str(), "fibo-2" | "ideogram-4-6") && has_image_refs);
     let profile = profile_for(
         &req.tool,
         req.model.as_deref(),
@@ -885,48 +987,154 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         ));
     }
 
-    // Referenced asset context (with cached VLM descriptions!).
+    // Referenced asset context (with cached VLM descriptions and positional image numbering
+    // matching `cozy-runtime`'s `promote_edit_to_front()` ordering).
     if !req.mentions.is_empty() {
         system.push_str("\n\nREFERENCED PROJECT ASSETS:\n");
-        for m in &req.mentions {
-            let token = if m.role.eq_ignore_ascii_case("edit") {
-                format!("<edit:{}>", m.key)
-            } else if m.role.eq_ignore_ascii_case("reference") || m.role.trim().is_empty() {
-                format!("<{}>", m.key)
-            } else {
-                format!("<{}:{}>", m.role.replace('_', "-"), m.key)
+        if profile.reference_style.preserves_angle_mentions() {
+            for m in &req.mentions {
+                let token = format_mention_token(m);
+                system.push_str(&format!("- {token} (kind={}, role={}", m.kind, m.role));
+                if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
+                    system.push_str(&format!(", asset_type={asset_type}"));
+                }
+                system.push(')');
+                if let Some(desc) = m
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    system.push_str(&format!(": {desc}"));
+                }
+                system.push('\n');
+            }
+        } else {
+            let label_prefix = match profile.reference_style {
+                ReferenceStyle::PictureNumbered => "Picture",
+                _ => "Image",
             };
-            system.push_str(&format!("- {token} (kind={}, role={}", m.kind, m.role));
-            if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
-                system.push_str(&format!(", asset_type={asset_type}"));
+            let mut image_refs: Vec<&RewriteMention> = Vec::new();
+            let mut image_pos: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for m in req.mentions.iter().filter(|m| is_positional_image_mention(m)) {
+                let key = canonical_media_key(&m.key);
+                match image_pos.get(&key).copied() {
+                    Some(existing) => {
+                        if m.role.eq_ignore_ascii_case("edit")
+                            && !image_refs[existing].role.eq_ignore_ascii_case("edit")
+                        {
+                            image_refs[existing] = m;
+                        }
+                    }
+                    None => {
+                        image_pos.insert(key, image_refs.len());
+                        image_refs.push(m);
+                    }
+                }
             }
-            system.push(')');
-            if let Some(desc) = m
-                .description
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            if let Some(edit_pos) = image_refs
+                .iter()
+                .position(|m| m.role.eq_ignore_ascii_case("edit"))
+                && edit_pos > 0
             {
-                system.push_str(&format!(": {desc}"));
+                let edit_ref = image_refs.remove(edit_pos);
+                image_refs.insert(0, edit_ref);
             }
-            system.push('\n');
+            for (idx, m) in image_refs.iter().enumerate() {
+                let token = format_mention_token(m);
+                system.push_str(&format!(
+                    "- {label_prefix} {} ({token}, kind={}, role={}",
+                    idx + 1,
+                    m.kind,
+                    m.role
+                ));
+                if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
+                    system.push_str(&format!(", asset_type={asset_type}"));
+                }
+                system.push(')');
+                if let Some(desc) = m
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    system.push_str(&format!(": {desc}"));
+                }
+                system.push('\n');
+            }
+            for m in req.mentions.iter().filter(|m| !is_positional_image_mention(m)) {
+                let token = format_mention_token(m);
+                system.push_str(&format!("- {token} (kind={}, role={}", m.kind, m.role));
+                if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
+                    system.push_str(&format!(", asset_type={asset_type}"));
+                }
+                system.push(')');
+                if let Some(desc) = m
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    system.push_str(&format!(": {desc}"));
+                }
+                system.push('\n');
+            }
         }
     }
 
-    // Hard mention-preservation invariant.
+    // Hard mention / reference-convention invariant.
     system.push_str("\nHARD RULES:\n");
-    if !original_tokens.is_empty() {
-        system.push_str(&format!(
-            "- You MUST preserve EVERY one of these mention tokens verbatim (exact spelling, brackets, and any `edit:` or slot prefix): {}.\n",
-            original_tokens.join(", ")
-        ));
-        system.push_str(
-            "- Do NOT rename, remove, split, or invent any new `<...>` mention tokens.\n",
-        );
+    if profile.reference_style.preserves_angle_mentions() {
+        if !original_tokens.is_empty() {
+            system.push_str(&format!(
+                "- You MUST preserve EVERY one of these mention tokens verbatim (exact spelling, brackets, and any `edit:` or slot prefix): {}.\n",
+                original_tokens.join(", ")
+            ));
+            system.push_str(
+                "- Do NOT rename, remove, split, or invent any new `<...>` mention tokens.\n",
+            );
+        } else {
+            system.push_str(
+                "- Do NOT invent any `<...>` mention tokens that were not in the user's draft.\n",
+            );
+        }
     } else {
-        system.push_str(
-            "- Do NOT invent any `<...>` mention tokens that were not in the user's draft.\n",
-        );
+        if !original_tokens.is_empty() {
+            system.push_str(&format!(
+                "- Do NOT include raw angle-bracket mention tokens ({}) in your output — all referenced images/assets are attached automatically in the exact order listed above.\n",
+                original_tokens.join(", ")
+            ));
+        } else {
+            system.push_str(
+                "- Do NOT emit any `<...>` angle-bracket mention tokens in your output.\n",
+            );
+        }
+        if has_image_refs {
+            match profile.reference_style {
+                ReferenceStyle::PictureNumbered => {
+                    system.push_str(
+                        "- Refer to the attached images using MiniMax-H3-Image's positional convention (`Picture 1`, `Picture 2`, ...) and concrete visual identity.\n",
+                    );
+                }
+                ReferenceStyle::ImageNumbered => {
+                    system.push_str(
+                        "- Refer to the attached images naturally by position (`Image 1`, `Image 2`, ... — never `<image1>` brackets) and concrete visual identity.\n",
+                    );
+                }
+                ReferenceStyle::NaturalPositional => {
+                    system.push_str(
+                        "- Refer to the attached images in natural prose matching their order (e.g. 'the subject from the first image', 'image 1', 'image 2') and concrete visual traits.\n",
+                    );
+                }
+                ReferenceStyle::VisualTraitsOnly => {
+                    system.push_str(
+                        "- Translate each referenced subject's appearance directly into concrete visual traits/tags using the provided images and descriptions.\n",
+                    );
+                }
+                ReferenceStyle::CozyMentions => {}
+            }
+        }
     }
     system.push_str(
         "- Strictly preserve the user's explicit time-of-day, weather, and core lighting mood without drifting (e.g., never turn \"at night\" into overcast dusk or daytime).\n",
@@ -938,9 +1146,15 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     }
     if req.supports_negative {
         if !original_tokens.is_empty() {
-            system.push_str(
-                "- Keep ALL `<...>` mention tokens strictly inside the `POSITIVE:` section (NEVER place `<...>` mention tokens inside `NEGATIVE:`).\n",
-            );
+            if profile.reference_style.preserves_angle_mentions() {
+                system.push_str(
+                    "- Keep ALL `<...>` mention tokens strictly inside the `POSITIVE:` section (NEVER place `<...>` mention tokens inside `NEGATIVE:`).\n",
+                );
+            } else {
+                system.push_str(
+                    "- NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`.\n",
+                );
+            }
         }
         system.push_str("\nOUTPUT FORMAT (POSITIVE + NEGATIVE SPLIT):\n");
         system.push_str(
@@ -2609,7 +2823,8 @@ mod tests {
         assert!(system.contains("POSITIVE:"));
         assert!(system.contains("NEGATIVE:"));
         assert!(system.contains("score_6, score_5, score_4"));
-        assert!(system.contains("strictly inside the `POSITIVE:` section"));
+        assert!(system.contains("NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`"));
+        assert!(system.contains("Do NOT include raw angle-bracket mention tokens (<hero>)"));
 
         let no_neg = RewriteRequest {
             tool: "flux-2/image".into(),
@@ -2948,6 +3163,195 @@ mod tests {
             profile_for("ideogram-4-6/edit", None, &[], false).id,
             "ideogram-4-6-edit"
         );
+
+        // Plain `<character>` / image reference mentions on Ideogram 4.6 route to natural prose
+        // (`ideogram-4-6-edit`, NOT T2I JSON) using positional natural references without `<alice>` brackets.
+        let ref_req = RewriteRequest {
+            prompt: "Portrait of <alice> drinking espresso at a sunlit Parisian cafe".into(),
+            mentions: vec![RewriteMention {
+                key: "alice".into(),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: Some("Young woman with curly auburn hair in a navy beret.".into()),
+            }],
+            mode: RewriteMode::Expand,
+            ..t2i_req.clone()
+        };
+        let (sys_ref, _, prof_ref) = build_messages(&ref_req);
+        assert_eq!(prof_ref.id, "ideogram-4-6-edit");
+        assert!(prof_ref.edit_mode);
+        assert!(!prof_ref.json_output);
+        assert_eq!(prof_ref.reference_style, ReferenceStyle::NaturalPositional);
+        assert!(sys_ref.contains("- Image 1 (<alice>, kind=image, role=reference"));
+        assert!(sys_ref.contains("Do NOT include raw angle-bracket mention tokens (<alice>)"));
+        assert!(!sys_ref.contains("compositional_deconstruction"));
+
+        // Text-box-only mentions on Ideogram 4.6 stay on native T2I JSON (`ideogram-4-6`).
+        let text_only_req = RewriteRequest {
+            prompt: "Design a poster using the brief in <notes>".into(),
+            mentions: vec![RewriteMention {
+                key: "notes".into(),
+                role: "reference".into(),
+                kind: "text".into(),
+                asset_type: None,
+                description: Some("Vintage alpine railway travel poster concept.".into()),
+            }],
+            ..t2i_req
+        };
+        let (_, _, prof_text_only) = build_messages(&text_only_req);
+        assert_eq!(prof_text_only.id, "ideogram-4-6");
+        assert!(prof_text_only.json_output);
+    }
+
+    #[test]
+    fn reference_conventions_preserve_brackets_only_for_native_models_and_promote_edit_image_first() {
+        let base_mentions = vec![
+            RewriteMention {
+                key: "alice".into(),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: Some("Woman with auburn hair.".into()),
+            },
+            RewriteMention {
+                key: "cafe".into(),
+                role: "edit".into(),
+                kind: "image".into(),
+                asset_type: Some("environment".into()),
+                description: Some("Warm Parisian sidewalk cafe.".into()),
+            },
+        ];
+
+        // 1. MiniMax-H3 (native angle-bracket template): keeps `<alice>` and `<edit:cafe>` verbatim.
+        let h3_req = RewriteRequest {
+            tool: "minimax-h3/generate".into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "summary".into(),
+            prompt: "Place <alice> inside <edit:cafe>".into(),
+            mentions: base_mentions.clone(),
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("16:9".into()),
+            supports_negative: false,
+        };
+        let (sys_h3, _, prof_h3) = build_messages(&h3_req);
+        assert!(prof_h3.reference_style.preserves_angle_mentions());
+        assert!(profile_preserves_angle_mentions(prof_h3.id));
+        assert!(sys_h3.contains("You MUST preserve EVERY one of these mention tokens verbatim"));
+        assert!(sys_h3.contains("- <alice> (kind=image, role=reference"));
+        assert!(sys_h3.contains("- <edit:cafe> (kind=image, role=edit"));
+
+        // 2. Qwen-Image 2.1: promotes `<edit:cafe>` to Image 1 and `<alice>` to Image 2, forbids `<...>` brackets.
+        let qwen_req = RewriteRequest {
+            tool: "qwen-image-2/image".into(),
+            ..h3_req.clone()
+        };
+        let (sys_qwen, _, prof_qwen) = build_messages(&qwen_req);
+        assert_eq!(prof_qwen.id, "qwen-image-2-edit");
+        assert_eq!(prof_qwen.reference_style, ReferenceStyle::ImageNumbered);
+        assert!(!profile_preserves_angle_mentions(prof_qwen.id));
+        let img1_pos = sys_qwen.find("- Image 1 (<edit:cafe>").expect("edit promoted to Image 1");
+        let img2_pos = sys_qwen.find("- Image 2 (<alice>").expect("ref placed at Image 2");
+        assert!(img1_pos < img2_pos);
+        assert!(sys_qwen.contains("Do NOT include raw angle-bracket mention tokens"));
+        assert!(sys_qwen.contains("never `<image1>` brackets"));
+
+        // 3. MiniMax-H3-Image: promotes `<edit:cafe>` to Picture 1 and `<alice>` to Picture 2.
+        let h3_img_req = RewriteRequest {
+            tool: "minimax-h3-image/generate".into(),
+            ..h3_req.clone()
+        };
+        let (sys_h3_img, _, prof_h3_img) = build_messages(&h3_img_req);
+        assert_eq!(prof_h3_img.id, "minimax-h3-image-edit");
+        assert_eq!(prof_h3_img.reference_style, ReferenceStyle::PictureNumbered);
+        assert!(sys_h3_img.contains("- Picture 1 (<edit:cafe>"));
+        assert!(sys_h3_img.contains("- Picture 2 (<alice>"));
+        assert!(sys_h3_img.contains("`Picture 1`, `Picture 2`"));
+
+        // 4. SDXL / Pony / Illustrious / Anima: visual traits directly, zero `<...>` brackets.
+        let sdxl_req = RewriteRequest {
+            tool: "sdxl/image".into(),
+            supports_negative: true,
+            ..h3_req
+        };
+        let (sys_sdxl, _, prof_sdxl) = build_messages(&sdxl_req);
+        assert_eq!(prof_sdxl.reference_style, ReferenceStyle::VisualTraitsOnly);
+        assert!(sys_sdxl.contains("Translate each referenced subject's appearance directly"));
+        assert!(sys_sdxl.contains("NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`"));
+
+        // 5. `restore_missing_mentions` restores omitted tokens cleanly for native-bracket profiles.
+        let (restored, missing) =
+            restore_missing_mentions("Follow <alice> inside <edit:cafe>", "Slow dolly in across the courtyard.");
+        assert_eq!(missing, vec!["<alice>".to_owned(), "<edit:cafe>".to_owned()]);
+        assert_eq!(
+            restored,
+            "Featuring <alice>, <edit:cafe>: Slow dolly in across the courtyard."
+        );
+        let (kept, none_missing) =
+            restore_missing_mentions("Follow <alice>", "[Shot 1] <alice> walks forward.");
+        assert!(none_missing.is_empty());
+        assert_eq!(kept, "[Shot 1] <alice> walks forward.");
+
+        // 6. Non-image mentions (`video`, `unknown`) never consume `Image 1` / `Picture 1` numbers,
+        //    and same-asset `<alice>` + `<edit:alice>` collapses into ONE edit entry promoted to Image 1.
+        let mixed_kinds_req = RewriteRequest {
+            tool: "ideogram-4-6/image".into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "instructions".into(),
+            prompt: "Use <clip>, <uncreated>, <coast>, <alice>, and change <edit:alice>".into(),
+            mentions: vec![
+                RewriteMention {
+                    key: "clip".into(),
+                    role: "reference".into(),
+                    kind: "video".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "uncreated".into(),
+                    role: "reference".into(),
+                    kind: "unknown".into(),
+                    asset_type: None,
+                    description: None,
+                },
+                RewriteMention {
+                    key: "coast".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: Some("environment".into()),
+                    description: Some("Basalt cliffs.".into()),
+                },
+                RewriteMention {
+                    key: "alice".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: Some("character".into()),
+                    description: Some("Woman with auburn hair.".into()),
+                },
+                RewriteMention {
+                    key: "alice".into(),
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    asset_type: Some("character".into()),
+                    description: Some("Woman with auburn hair.".into()),
+                },
+            ],
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: false,
+        };
+        let (sys_mixed_kinds, _, _) = build_messages(&mixed_kinds_req);
+        assert!(sys_mixed_kinds.contains("- Image 1 (<edit:alice>, kind=image, role=edit"));
+        assert!(sys_mixed_kinds.contains("- Image 2 (<coast>, kind=image, role=reference"));
+        assert!(!sys_mixed_kinds.contains("Image 3"));
+        assert!(!sys_mixed_kinds.contains("Image 1 (<clip>"));
+        assert!(!sys_mixed_kinds.contains("Image 1 (<uncreated>"));
+        assert!(sys_mixed_kinds.contains("- <clip> (kind=video, role=reference)"));
+        assert!(sys_mixed_kinds.contains("- <uncreated> (kind=unknown, role=reference)"));
     }
 
     #[test]

@@ -233,7 +233,8 @@ export function hasPlainFaceRefInText(text: string, refName: string): boolean {
   })
 }
 
-/** Returns `values` overlaid with the active `enhanced[modelKey].prompt` on the primary prompt field
+/** Returns `values` overlaid with the active `enhanced[modelKey].prompt` on the primary prompt field,
+ *  carrying forward any mentions from Original not spelled with `<...>` in Enhanced
  *  (matching `crates/calcifer/src/project/binder.rs` effective-prompt resolution). */
 export function effectiveFaceValues(
   fields: readonly ToolField[],
@@ -248,7 +249,10 @@ export function effectiveFaceValues(
   if (!primary || primary.member) return values
   const original = typeof values[primary.field] === "string" ? (values[primary.field] as string) : ""
   const effective = effectivePromptText(original, values.enhanced, modelKey)
-  return { ...values, [primary.field]: effective }
+  const effectiveKeys = new Set(mentionsIn(effective).map(faceRefKey))
+  const carried = mentionsIn(original).filter((m) => !effectiveKeys.has(faceRefKey(m)))
+  const combined = carried.length > 0 ? `${carried.map((m) => `<${m}>`).join(" ")} ${effective}`.trim() : effective
+  return { ...values, [primary.field]: combined }
 }
 
 /** Recursively removes plain `<mention>` across all non-negative image-accepting prompt fields (top-level, non-list groups, and list groups). */
