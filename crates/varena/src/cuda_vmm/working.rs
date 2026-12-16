@@ -808,6 +808,7 @@ impl Device {
             error,
             Error::OutOfMemory { .. }
                 | Error::Exhausted { .. }
+                | Error::InsufficientPhysicalVram { .. }
                 | Error::CaptureMap { .. }
                 | Error::Invalid(_)
                 | Error::PhaseOverlap

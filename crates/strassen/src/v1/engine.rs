@@ -2414,33 +2414,48 @@ impl Engine {
                             return Ok(());
                         }
                         // Exceeded virtual reservation: fall back safely to raw `DeviceBuf`.
+                        let prev_mapped = vmm.mapped_bytes();
                         let alloc_len =
-                            next_cuda_scratch_capacity(vmm.mapped_bytes(), capacity_bytes);
-                        let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
-                        let copy_len =
-                            live_prefix_bytes.min(vmm.mapped_bytes()).min(new_buf.bytes());
-                        if copy_len > 0 {
+                            next_cuda_scratch_capacity(prev_mapped, capacity_bytes);
+                        let copy_len = live_prefix_bytes.min(prev_mapped);
+                        if copy_len == 0 {
+                            if prev_mapped > 0 {
+                                cuda.sync_compute_stream()?;
+                            }
+                            // Drop old VMM physical backing before allocating replacement slab so
+                            // growth never demands 2x peak scratch VRAM simultaneously.
+                            slabs.remove(&arena_id);
+                            let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                            slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
+                        } else {
+                            let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                            let copy_len = copy_len.min(new_buf.bytes());
                             cuda.dtod_async(new_buf.ptr(), vmm.ptr(), copy_len)?;
-                        }
-                        if vmm.mapped_bytes() > 0 {
                             cuda.sync_compute_stream()?;
+                            slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
                         }
-                        slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
                         cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
                         return Ok(());
                     }
                     // Existing raw fallback slab needs growth.
                     let prev_cap = existing.bytes();
                     let alloc_len = next_cuda_scratch_capacity(prev_cap, capacity_bytes);
-                    let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
-                    let copy_len = live_prefix_bytes.min(prev_cap).min(new_buf.bytes());
-                    if copy_len > 0 {
+                    let copy_len = live_prefix_bytes.min(prev_cap);
+                    if copy_len == 0 {
+                        cuda.sync_compute_stream()?;
+                        // Drop old raw buffer before allocating replacement slab to avoid 2x peak VRAM.
+                        slabs.remove(&arena_id);
+                        let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                        slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
+                    } else {
+                        let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                        let copy_len = copy_len.min(new_buf.bytes());
                         cuda.dtod_async(new_buf.ptr(), existing.ptr(), copy_len)?;
+                        // Drain compute_stream strictly BEFORE dropping old raw `DeviceBuf` so any
+                        // prior in-flight kernels reading/writing it complete first!
+                        cuda.sync_compute_stream()?;
+                        slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
                     }
-                    // Drain compute_stream strictly BEFORE dropping old raw `DeviceBuf` so any
-                    // prior in-flight kernels reading/writing it complete first!
-                    cuda.sync_compute_stream()?;
-                    slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
                     cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
                     return Ok(());
                 }
@@ -3368,10 +3383,11 @@ impl CudaEngineInner {
                 if vmm.ensure_mapped(target)? {
                     return Ok(());
                 }
-                // Exceeded virtual reservation: sync & fall back to raw `DeviceBuf`.
+                // Exceeded virtual reservation: sync, drop old physical pages, and fall back safely.
                 if vmm.mapped_bytes() > 0 {
                     self.sync_compute_stream()?;
                 }
+                *slot = None;
                 self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
                 *slot = Some(CudaScratchSlab::Raw(DeviceBuf::alloc(
                     Arc::clone(&self.driver),
@@ -3381,6 +3397,9 @@ impl CudaEngineInner {
             }
             Some(CudaScratchSlab::Raw(_)) => {
                 self.sync_compute_stream()?;
+                // Free the dead buffer before allocating its replacement so conv scratch growth
+                // never holds 2x VRAM simultaneously.
+                *slot = None;
                 self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
                 *slot = Some(CudaScratchSlab::Raw(DeviceBuf::alloc(
                     Arc::clone(&self.driver),

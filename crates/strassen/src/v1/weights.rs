@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Header;
 
-use crate::raw_graph::{VmmBudget, recommended_varena_lookahead_depth};
+use crate::raw_graph::VmmBudget;
 use crate::kernels::{QuantLane, SmArch};
 use crate::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
 use crate::v1::adapter::{QuantPolicy, canonicalize_module_key};
@@ -44,32 +44,19 @@ use crate::raw_weights::varena_bind::{ActiveRegionPin, BoundBlockRegion};
 #[cfg(feature = "cuda")]
 use crate::raw_weights::{BlockRegionLayout, BoundPart, BoundTensor};
 
-/// Automatic residency / streaming mode chosen for a [`StreamedBlocks`] sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum StreamingPolicy {
-    /// All blocks fit simultaneously in the VRAM streaming window (zero evictions per step).
-    FullResident,
-    /// Adjacent blocks overlap via double-buffered async prefetch/eviction.
-    DoubleBuffered,
-    /// Tight VRAM window (or large blocks under `<= 6.25 GiB` cap): strict single-slot demand
-    /// streaming (prefetch -> execute -> evict).
-    SingleSlot,
-}
-
-/// Automatically select [`StreamingPolicy`] from VRAM capacity, pinned + activation footprint,
-/// and per-block aligned byte sizes.
-pub fn select_streaming_policy(
+/// Validate the single physical impossibility condition for streamed blocks: the largest single
+/// atomic block must fit inside the available VRAM window (`vram - pinned - activation`).
+///
+/// `varena` handles residency continuously via an always-armed `Plan` + `varena-ahead` lookahead
+/// (O(1) resident hits when all blocks fit, Belady prefix retention + sliding-window streaming the
+/// instant live VRAM tightens) — never switching between discrete streaming policies.
+fn validate_single_block_fit(
     vram_budget_bytes: u64,
     pinned_bytes: u64,
     activation_bytes: u64,
     block_bytes: &[u64],
-) -> Result<StreamingPolicy> {
+) -> Result<()> {
     let budget = VmmBudget::new(vram_budget_bytes, pinned_bytes, activation_bytes)?;
-    if block_bytes.is_empty() {
-        return Ok(StreamingPolicy::FullResident);
-    }
     let max_block = block_bytes.iter().copied().max().unwrap_or(0);
     if max_block > budget.stream_window_bytes {
         return Err(Error::Schedule(format!(
@@ -77,23 +64,7 @@ pub fn select_streaming_policy(
             budget.stream_window_bytes
         )));
     }
-    let all_fit = block_bytes
-        .iter()
-        .try_fold(0u64, |acc, &b| acc.checked_add(b))
-        .is_some_and(|total| total <= budget.stream_window_bytes);
-    if all_fit {
-        return Ok(StreamingPolicy::FullResident);
-    }
-    let all_pairs_fit = block_bytes.windows(2).all(|w| {
-        w[0].checked_add(w[1])
-            .is_some_and(|s| s <= budget.stream_window_bytes)
-    });
-    let lookahead = recommended_varena_lookahead_depth(Some(vram_budget_bytes), max_block);
-    if all_pairs_fit && lookahead >= 2 {
-        Ok(StreamingPolicy::DoubleBuffered)
-    } else {
-        Ok(StreamingPolicy::SingleSlot)
-    }
+    Ok(())
 }
 
 /// 2D convolution configuration (`#[non_exhaustive]` for SemVer safety).
@@ -1310,7 +1281,7 @@ impl WeightLoader {
     }
 
     /// Configure the VRAM budget and activation estimate used by [`Self::streamed_blocks`]
-    /// to auto-select [`StreamingPolicy`].
+    /// to verify that at least one single atomic block physically fits in VRAM.
     pub fn with_vram_budget(self, vram_budget_bytes: u64, activation_budget_bytes: u64) -> Self {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2376,11 +2347,11 @@ impl WeightLoader {
 
     /// Define a streamed sequence of transformer/UNet blocks.
     ///
-    /// Records each block's 256B-aligned [`BlockGroupManifest`] and automatically selects
-    /// [`StreamingPolicy`] (`FullResident` vs `DoubleBuffered` vs `SingleSlot`) based on the
-    /// configured VRAM budget, pinned weight footprint, and block byte sizes. Under `--features cuda`
-    /// with a live CUDA [`Engine`], packs each block into a `varena` `Region` (or standalone
-    /// `DeviceBuf`) and prepares a deferred `varena::plan::Plan` automatically.
+    /// Records each block's 256B-aligned [`BlockGroupManifest`] and verifies single-block physical
+    /// fit. Under `--features cuda` with a live CUDA [`Engine`], packs each block into a `varena`
+    /// `Region` and ALWAYS arms a `varena::plan::Plan` + async `varena-ahead` lookahead (O(1)
+    /// resident hits when all blocks fit, automatic Belady prefix retention + sliding-window
+    /// prefetch the instant live VRAM tightens).
     pub fn streamed_blocks<B>(
         &self,
         count: usize,
@@ -2418,12 +2389,9 @@ impl WeightLoader {
             )
         };
         let block_sizes: Vec<u64> = manifests.iter().map(|m| m.aligned_bytes).collect();
-        let policy = if is_manifest_mode {
-            select_streaming_policy(vram_budget, pinned_bytes, activation_budget, &block_sizes)
-                .unwrap_or(StreamingPolicy::SingleSlot)
-        } else {
-            select_streaming_policy(vram_budget, pinned_bytes, activation_budget, &block_sizes)?
-        };
+        if !is_manifest_mode {
+            validate_single_block_fit(vram_budget, pinned_bytes, activation_budget, &block_sizes)?;
+        }
 
         #[cfg(feature = "metal")]
         if let Some(ref engine) = engine_opt
@@ -2444,16 +2412,15 @@ impl WeightLoader {
                 let reg = self.bind_cuda_group(&engine, manifest, entries, false)?;
                 regions.push(reg);
             }
-            let strict_single_slot = policy == StreamingPolicy::SingleSlot;
             let plan_regions: Vec<Arc<varena::Region>> = regions
                 .iter()
                 .filter_map(|r| r.varena_region())
                 .collect();
             let plan_activated = Arc::new(AtomicBool::new(false));
-            let plan = if !strict_single_slot
-                && policy == StreamingPolicy::DoubleBuffered
-                && !plan_regions.is_empty()
-            {
+            // Always construct and register the `varena::Plan` regardless of total VRAM size:
+            // O(1) resident hits when all blocks fit, automatic prefix retention + Belady
+            // furthest-next-use + async lookahead the instant live VRAM tightens.
+            let plan = if should_arm_varena_plan(plan_regions.len()) {
                 let p = varena::plan::Plan::new(
                     cuda.device(),
                     vec![("denoise".to_owned(), plan_regions)],
@@ -2469,7 +2436,6 @@ impl WeightLoader {
                 regions,
                 upload: cuda.varena_upload(),
                 plan_activated,
-                strict_single_slot,
                 engine,
             })
         } else {
@@ -2482,7 +2448,6 @@ impl WeightLoader {
         Ok(StreamedBlocks {
             blocks,
             manifests,
-            policy,
             total_runs: 0,
             block_id_offset: 0,
             phase_id: 0,
@@ -3735,6 +3700,12 @@ fn build_cuda_region_layout(
 
 #[cfg(any(feature = "cuda", test))]
 #[inline]
+fn should_arm_varena_plan(region_count: usize) -> bool {
+    region_count > 0
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[inline]
 fn should_activate_plan_before_loop(
     graphs_enabled: bool,
     all_captured_before: bool,
@@ -3753,7 +3724,6 @@ struct CudaStreamedState {
     regions: Vec<Arc<BoundBlockRegion>>,
     upload: Option<Arc<VarenaUploadContext>>,
     plan_activated: Arc<AtomicBool>,
-    strict_single_slot: bool,
     engine: Arc<Engine>,
 }
 
@@ -3780,13 +3750,12 @@ impl Drop for CudaStreamedState {
     }
 }
 
-/// Ordered sequence of streamed model blocks with automatic [`StreamingPolicy`] selection,
-/// live `varena` `Region`/`Plan`/`Pin` lifecycle management (under `--features cuda`),
+/// Ordered sequence of streamed model blocks with continuous always-armed `varena`
+/// `Region`/`Plan`/`Pin` lifecycle management (under `--features cuda`),
 /// cancellation polling at every block boundary, and transparent [`StepGraph`] integration.
 pub struct StreamedBlocks<B> {
     blocks: Vec<B>,
     manifests: Vec<BlockGroupManifest>,
-    policy: StreamingPolicy,
     total_runs: u64,
     block_id_offset: usize,
     phase_id: u16,
@@ -3799,7 +3768,6 @@ impl<B: fmt::Debug> fmt::Debug for StreamedBlocks<B> {
         f.debug_struct("StreamedBlocks")
             .field("blocks", &self.blocks)
             .field("manifests", &self.manifests)
-            .field("policy", &self.policy)
             .field("total_runs", &self.total_runs)
             .field("block_id_offset", &self.block_id_offset)
             .field("phase_id", &self.phase_id)
@@ -3818,12 +3786,6 @@ impl<B> StreamedBlocks<B> {
         self.blocks.is_empty()
     }
 
-    /// Selected streaming policy (`FullResident`, `DoubleBuffered`, or `SingleSlot`).
-    #[inline]
-    pub fn policy(&self) -> StreamingPolicy {
-        self.policy
-    }
-
     /// Per-block weight manifests in execution order.
     #[inline]
     pub fn block_manifests(&self) -> &[BlockGroupManifest] {
@@ -3834,60 +3796,6 @@ impl<B> StreamedBlocks<B> {
     #[inline]
     pub fn get(&self, idx: usize) -> Option<&B> {
         self.blocks.get(idx)
-    }
-
-    /// Re-evaluate [`StreamingPolicy`] against an explicit VRAM budget (fails loudly if a single
-    /// block cannot fit in the streaming window) and synchronize live CUDA `varena` streaming state.
-    pub fn with_vram_budget(
-        mut self,
-        vram_budget_bytes: u64,
-        pinned_bytes: u64,
-        activation_bytes: u64,
-    ) -> Result<Self> {
-        let block_sizes: Vec<u64> = self.manifests.iter().map(|m| m.aligned_bytes).collect();
-        self.policy = select_streaming_policy(
-            vram_budget_bytes,
-            pinned_bytes,
-            activation_bytes,
-            &block_sizes,
-        )?;
-        #[cfg(feature = "cuda")]
-        if let Some(ref mut cs) = self.cuda_streaming {
-            let new_strict = self.policy == StreamingPolicy::SingleSlot;
-            cs.strict_single_slot = new_strict;
-            if self.policy != StreamingPolicy::DoubleBuffered {
-                if let Some(ref plan) = cs.plan
-                    && (cs.plan_activated.load(Ordering::Acquire) || plan.is_active())
-                {
-                    let _ = plan.deactivate();
-                    if let Some(ref upload) = cs.upload {
-                        let _ = upload.sync_copy_stream();
-                    }
-                }
-                cs.plan_activated.store(false, Ordering::Release);
-                if let Some(ref upload) = cs.upload {
-                    upload.set_ahead_enabled(false);
-                }
-                cs.plan = None;
-            } else if cs.plan.is_none() {
-                let cuda = cs.engine.cuda_inner()?;
-                let plan_regions: Vec<Arc<varena::Region>> = cs
-                    .regions
-                    .iter()
-                    .filter_map(|r| r.varena_region())
-                    .collect();
-                if !plan_regions.is_empty() {
-                    let p = varena::plan::Plan::new(
-                        cuda.device(),
-                        vec![("denoise".to_owned(), plan_regions)],
-                    )
-                    .map_err(map_varena_err)?;
-                    cuda.register_vmm_plan(&p, &cs.plan_activated);
-                    cs.plan = Some(p);
-                }
-            }
-        }
-        Ok(self)
     }
 
     /// Total number of block executions completed across all steps.
@@ -3958,12 +3866,11 @@ impl<B> StreamedBlocks<B> {
     ///
     /// Under `--features cuda` with a live CUDA `Engine`:
     /// - Acquires `varena::Pin` on `compute_stream` before each block and releases via fenced
-    ///   `release_pin_fenced` on drop.
-    /// - Keeps background `varena-ahead` / `plan.activate("denoise")` disabled while any block
-    ///   still needs CUDA Graph capture, activating lookahead strictly AFTER all blocks are
-    ///   captured (eliminating the H200 64 GB capture race permanently).
-    /// - Synchronizes compute stream between blocks in `StreamingPolicy::SingleSlot` mode so
-    ///   physical pages are immediately reclaimable on 6 GiB GPUs.
+    ///   `release_pin_fenced` on drop (no forced per-block `sync_compute()` stall).
+    /// - Keeps background `varena-ahead` / `plan.activate("denoise")` disabled only while any block
+    ///   still needs CUDA Graph capture, activating the always-armed plan strictly AFTER all blocks
+    ///   are captured (eliminating the capture race while preserving continuous sliding-window
+    ///   prefetch on every GPU tier).
     pub fn for_each_with_geometry(
         &mut self,
         ctx: &mut StepCtx,
@@ -3991,11 +3898,9 @@ impl<B> StreamedBlocks<B> {
             if should_activate_plan_before_loop(graphs_enabled, all_captured_before, plan_active) {
                 if let Some(ref upload) = cs.upload {
                     upload.set_async_enabled(true);
-                    upload.set_ahead_enabled(!cs.strict_single_slot);
+                    upload.set_ahead_enabled(true);
                 }
-                if !cs.strict_single_slot
-                    && let Some(ref plan) = cs.plan
-                {
+                if let Some(ref plan) = cs.plan {
                     if let Ok(cuda) = cs.engine.cuda_inner() {
                         cuda.deactivate_other_vmm_plans(plan);
                     }
@@ -4045,16 +3950,9 @@ impl<B> StreamedBlocks<B> {
             };
 
             #[cfg(feature = "cuda")]
-            {
-                if active_pin.is_some() {
-                    drop(active_pin);
-                    ctx.record_timeline_event("vmm_unpin", Some(&self.manifests[idx].name));
-                }
-                if let Some(ref cs) = self.cuda_streaming
-                    && cs.strict_single_slot
-                {
-                    cs.engine.sync_compute()?;
-                }
+            if active_pin.is_some() {
+                drop(active_pin);
+                ctx.record_timeline_event("vmm_unpin", Some(&self.manifests[idx].name));
             }
 
             run_res?;
@@ -4080,11 +3978,9 @@ impl<B> StreamedBlocks<B> {
             if all_captured {
                 if let Some(ref upload) = cs.upload {
                     upload.set_async_enabled(true);
-                    upload.set_ahead_enabled(!cs.strict_single_slot);
+                    upload.set_ahead_enabled(true);
                 }
-                if !cs.strict_single_slot
-                    && let Some(ref plan) = cs.plan
-                {
+                if let Some(ref plan) = cs.plan {
                     if let Ok(cuda) = cs.engine.cuda_inner() {
                         cuda.deactivate_other_vmm_plans(plan);
                     }
@@ -4378,42 +4274,33 @@ mod tests {
     }
 
     #[test]
-    fn streamed_blocks_auto_selects_full_resident_double_buffered_and_single_slot() {
+    fn streamed_blocks_always_arms_varena_plan_and_checks_single_block_physical_fit() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
 
-        // 8 blocks of 400 MiB each (3.2 GiB total)
+        // Plan arming is unconditional whenever there is at least 1 block region (never disabled
+        // on 32 GB / 80 GB "full resident" GPUs or 6 GB "single slot" GPUs).
+        assert!(!should_arm_varena_plan(0));
+        assert!(should_arm_varena_plan(1));
+        assert!(should_arm_varena_plan(60));
+
+        // 8 blocks of 400 MiB fit on 24 GiB, 32 GiB, 12 GiB, and 4 GiB GPUs alike.
         let blocks_400m = vec![400 * MIB; 8];
+        assert!(validate_single_block_fit(24 * GIB, 512 * MIB, GIB, &blocks_400m).is_ok());
+        assert!(validate_single_block_fit(32 * GIB, 512 * MIB, GIB, &blocks_400m).is_ok());
+        assert!(validate_single_block_fit(4 * GIB, 512 * MIB, 512 * MIB, &blocks_400m).is_ok());
 
-        // 24 GiB GPU -> FullResident
-        assert_eq!(
-            select_streaming_policy(24 * GIB, 512 * MIB, GIB, &blocks_400m).unwrap(),
-            StreamingPolicy::FullResident
-        );
-
-        // 4 GiB GPU (pinned 512 MiB + act 512 MiB -> 3 GiB stream window < 3.2 GiB total,
-        // but pair 800 MiB <= 3 GiB and max_block 400 MiB <= 512 MiB) -> DoubleBuffered
-        assert_eq!(
-            select_streaming_policy(4 * GIB, 512 * MIB, 512 * MIB, &blocks_400m).unwrap(),
-            StreamingPolicy::DoubleBuffered
-        );
-
-        // 6 GiB GPU with FLUX.2 klein-9b 910 MiB blocks -> SingleSlot (strict <=6.25 GiB guard)
+        // 6 GiB GPU with 910 MiB blocks & 2.5 GiB GPU with 1.2 GiB blocks both fit 1 atomic block.
         let blocks_910m = vec![910 * MIB; 8];
-        assert_eq!(
-            select_streaming_policy(6 * GIB, 512 * MIB, GIB, &blocks_910m).unwrap(),
-            StreamingPolicy::SingleSlot
-        );
-
-        // Tight 2.5 GiB GPU with 1.2 GiB blocks (pair 2.4 GiB > 1.5 GiB window, single fits) -> SingleSlot
+        assert!(validate_single_block_fit(6 * GIB, 512 * MIB, GIB, &blocks_910m).is_ok());
         let blocks_1200m = vec![1200 * MIB; 4];
-        assert_eq!(
-            select_streaming_policy(2560 * MIB, 512 * MIB, 512 * MIB, &blocks_1200m).unwrap(),
-            StreamingPolicy::SingleSlot
-        );
+        assert!(validate_single_block_fit(2560 * MIB, 512 * MIB, 512 * MIB, &blocks_1200m).is_ok());
 
-        // Block larger than stream window -> loud Schedule error!
-        assert!(select_streaming_policy(2 * GIB, 512 * MIB, 512 * MIB, &blocks_1200m).is_err());
+        // Single block larger than physical stream window -> loud Schedule error!
+        assert!(validate_single_block_fit(2 * GIB, 512 * MIB, 512 * MIB, &blocks_1200m).is_err());
+
+        // Empty block list is always valid.
+        assert!(validate_single_block_fit(2 * GIB, 512 * MIB, 512 * MIB, &[]).is_ok());
     }
 
     #[test]
@@ -4546,7 +4433,7 @@ mod tests {
         assert_eq!(m.weights[0].key, "ok.weight");
         assert!(m.groups[0].sub_phases.is_empty());
 
-        // Synthetic mode propagates select_streaming_policy errors loudly (does not swallow into SingleSlot)
+        // Synthetic mode propagates single-block physical fit errors loudly
         let tiny_vram = WeightLoader::synthetic(QuantLane::Bf16, 1).with_vram_budget(1024, 512);
         let too_large = tiny_vram.streamed_blocks(
             2,
@@ -4556,12 +4443,9 @@ mod tests {
         assert!(too_large.is_err());
         assert!(tiny_vram.finish_manifest().groups.is_empty());
 
-        // Adjacent pair u64 overflow in select_streaming_policy must not wrap/misclassify
+        // Large single-block sizes must never overflow single-block physical fit check
         let huge = u64::MAX / 2 + 1024;
-        assert_eq!(
-            select_streaming_policy(u64::MAX, 0, 0, &[huge, huge]).unwrap(),
-            StreamingPolicy::SingleSlot
-        );
+        assert!(validate_single_block_fit(u64::MAX, 0, 0, &[huge, huge]).is_ok());
     }
 
     #[test]

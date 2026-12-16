@@ -621,6 +621,89 @@ pub(crate) fn reclaim_idle(device: i32, wait_retired: bool) -> Result<usize> {
     Ok(completed)
 }
 
+/// Trim ONLY completed/idle working slabs, retired/contentless regions, and idle graph pools on
+/// `device` — NEVER evicting resident model weights (`Step::Weights` / `Step::HighWeights`).
+pub(crate) fn trim_working(device: i32) -> Result<usize> {
+    if working::existing(device)?.is_none() {
+        return Ok(0);
+    }
+    let mut seq = Sequence::new(
+        device,
+        usize::MAX,
+        Wait::No,
+        Protect::default(),
+        ReclaimReason::Room,
+    )?;
+    let _ = seq.run(Step::CompletedWorking, usize::MAX, false)?;
+    let _ = seq.run(Step::Contentless, usize::MAX, false)?;
+    let _ = seq.run(Step::IdlePools, usize::MAX, false)?;
+    Ok(seq.released)
+}
+
+/// Execute an external CUDA allocation closure (`cuMemAlloc_v2`, `cuMemCreate`, etc.) through
+/// `varena`'s incremental demand-reclaim sequence:
+/// 1. Fast path: try `try_alloc()` directly with zero reclaim overhead.
+/// 2. Non-evicting trim: invoke `on_reclaim(false)` (e.g. graph mempool trim) and `trim_working`,
+///    then retry `try_alloc()` without evicting any resident model weights.
+/// 3. Full 10-step demand reclaim: invoke `on_reclaim(true)` (e.g. cuDNN scratch release) and run
+///    `reclaim::acquire` (`CompletedWorking -> Contentless -> IdlePools -> PendingWorking ->
+///    IdlePeers -> Weights -> Join -> OwnerCaches -> Peers -> HighWeights`), retrying `try_alloc`
+///    after each step so only the minimum idle bytes needed are evicted.
+pub(crate) fn acquire_external<T>(
+    device: i32,
+    bytes: usize,
+    mut on_reclaim: impl FnMut(bool),
+    mut try_alloc: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    // 1. Fast path: zero reclaim when VRAM already fits.
+    match try_alloc() {
+        Ok(val) => return Ok(val),
+        Err(Error::OutOfMemory { .. }) => {}
+        Err(err) => return Err(err),
+    }
+
+    // 2. Non-evicting trim (graph mempool + completed working slabs / idle pools only).
+    on_reclaim(false);
+    let has_varena = working::existing(device).ok().flatten().is_some();
+    if has_varena {
+        let _ = trim_working(device);
+    }
+    match try_alloc() {
+        Ok(val) => return Ok(val),
+        Err(Error::OutOfMemory { .. }) => {}
+        Err(err) => return Err(err),
+    }
+
+    // 3. Release external scratch (e.g. cuDNN scratch) before escalating to weight eviction.
+    on_reclaim(true);
+    if !has_varena {
+        return try_alloc();
+    }
+
+    match acquire(
+        device,
+        bytes,
+        Wait::Yes,
+        Protect {
+            outside: true,
+            ..Default::default()
+        },
+        || match try_alloc() {
+            Ok(val) => Ok(val),
+            Err(Error::OutOfMemory { requested_bytes }) => {
+                Err(AllocationFailure::DriverOutOfMemory(requested_bytes))
+            }
+            Err(err) => Err(AllocationFailure::Other(err)),
+        },
+    ) {
+        Ok(val) => Ok(val),
+        Err(Error::CaptureActive) => Err(Error::OutOfMemory {
+            requested_bytes: bytes,
+        }),
+        Err(err) => Err(err),
+    }
+}
+
 /// Reclaim ONLY the specified idle, unpinned VMM `region_ids` on `device` (including both
 /// normal-priority and `high`-priority regions owned by the demoted model), returning exact
 /// physical bytes released while leaving every other model's resident VMM pages untouched.
