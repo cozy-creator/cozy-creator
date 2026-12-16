@@ -429,7 +429,7 @@ pub mod gpu {
     use strassen::nn::{RopeLayout, RopeTable};
     use strassen::scheduler::{FlowScheduleKind, build_schedule};
     use strassen::graph::StepGraph;
-    use strassen::weights::{StreamingPolicy, WeightLoader};
+    use strassen::weights::WeightLoader;
     use strassen::{Error, Result};
 
     /// Final output of a FLUX.2 GPU denoising run (packed latent + telemetry + cancel flag).
@@ -949,12 +949,7 @@ pub mod gpu {
             };
 
             let vmm = self.engine.vmm_telemetry();
-            let streaming_mode = match self.transformer.blocks.policy() {
-                StreamingPolicy::FullResident => "full_resident",
-                StreamingPolicy::DoubleBuffered => "double_buffered_streaming",
-                StreamingPolicy::SingleSlot => "single_slot_streaming",
-                _ => "auto",
-            };
+            let streaming_mode = "continuous_varena_plan";
             let report = Flux2BenchReport {
                 variant: Flux2Model::new(self.transformer.config.clone()).variant_name(),
                 sm_code: self.engine.arch().sm_code(),

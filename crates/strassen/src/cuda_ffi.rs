@@ -706,43 +706,71 @@ impl CudaDriver {
         check_cu("cuDeviceGraphMemTrim", unsafe { f(device) })
     }
 
-    fn reclaim_for_cuda_oom(&self, device: CuDevice, needed_bytes: usize, blocking: bool) {
-        let _ = self.device_graph_mem_trim(device);
-        if blocking {
-            release_loaded_cudnn_scratch(device);
-        }
-        let _ = varena::reclaim_idle(device, blocking);
-        let _ = varena::make_driver_room(device);
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        {
-            let target = (needed_bytes as u64).max(512 * 1024 * 1024);
-            let _ = varena::ensure_free_from_idle_peers(device, target);
+    /// Run a raw CUDA allocation (`cuMemAlloc_v2` / `cuMemCreate`) through `varena`'s single
+    /// unified demand-reclaim sequence (`varena::acquire_with_reclaim`):
+    /// 1. Fast path with zero reclaim when VRAM already fits.
+    /// 2. Non-evicting trim (`cuDeviceGraphMemTrim` + `varena::trim_working`) before touching weights.
+    /// 3. Full 10-step `varena::reclaim::acquire` (including cuDNN scratch release, idle peers,
+    ///    and Belady-ranked weights) retrying after each step before ever propagating OOM.
+    fn alloc_with_varena_reclaim<T>(
+        &self,
+        device: CuDevice,
+        bytes: usize,
+        op_name: &'static str,
+        mut try_cu: impl FnMut() -> std::result::Result<T, c_int>,
+    ) -> Result<T> {
+        let res = varena::acquire_with_reclaim(
+            device,
+            bytes,
+            |blocking| {
+                let _ = self.device_graph_mem_trim(device);
+                if blocking {
+                    release_loaded_cudnn_scratch(device);
+                }
+            },
+            || match try_cu() {
+                Ok(val) => Ok(val),
+                Err(code) => {
+                    if code == 2 {
+                        Err(varena::Error::OutOfMemory {
+                            requested_bytes: bytes,
+                        })
+                    } else {
+                        Err(varena::Error::Cuda {
+                            operation: op_name,
+                            code,
+                        })
+                    }
+                }
+            },
+        );
+        match res {
+            Ok(val) => Ok(val),
+            Err(varena::Error::OutOfMemory { .. }) => {
+                check_cu(op_name, 2)?;
+                unreachable!()
+            }
+            Err(varena::Error::Cuda { operation, code }) => {
+                check_cu(operation, code)?;
+                unreachable!()
+            }
+            Err(err) => Err(varena_bridge::map_varena_err(err)),
         }
     }
 
     /// Allocate `bytes` of device memory on the current CUDA context (`cuMemAlloc_v2`),
-    /// cooperatively reclaiming local `varena` idle pages, `LlmSidecarVramDonor`, and idle
-    /// cross-process peers before failing with `CUDA_ERROR_OUT_OF_MEMORY`.
+    /// routing OOM recovery through `varena`'s unified demand-reclaim sequence before failing.
     pub fn mem_alloc(&self, bytes: usize) -> Result<CuDevicePtr> {
         if bytes == 0 {
             return Ok(0);
         }
-        let mut ptr: CuDevicePtr = 0;
-        // SAFETY: `ptr` is a valid out-pointer on the active CUDA context.
-        let mut code = unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) };
-        if code == 2 {
-            let dev = self.current_device().unwrap_or(0);
-            self.reclaim_for_cuda_oom(dev, bytes, false);
+        let dev = self.current_device().unwrap_or(0);
+        self.alloc_with_varena_reclaim(dev, bytes, "cuMemAlloc_v2", || {
+            let mut ptr: CuDevicePtr = 0;
             // SAFETY: `ptr` is a valid out-pointer on the active CUDA context.
-            code = unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) };
-            if code == 2 {
-                self.reclaim_for_cuda_oom(dev, bytes.saturating_add(1024 * 1024 * 1024), true);
-                // SAFETY: `ptr` is a valid out-pointer on the active CUDA context.
-                code = unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) };
-            }
-        }
-        check_cu("cuMemAlloc_v2", code)?;
-        Ok(ptr)
+            let code = unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) };
+            if code == 0 { Ok(ptr) } else { Err(code) }
+        })
     }
 
     /// Free device memory previously allocated by `mem_alloc` (`cuMemFree_v2`).
@@ -1409,26 +1437,16 @@ impl CudaDriver {
     }
 
     /// Allocate `size` bytes of physical device memory (`cuMemCreate`) on `device`,
-    /// cooperatively reclaiming local `varena` idle pages, `LlmSidecarVramDonor`, and idle
-    /// cross-process peers before failing with `CUDA_ERROR_OUT_OF_MEMORY`.
+    /// routing OOM recovery through `varena`'s unified demand-reclaim sequence before failing.
     pub fn vmm_create(&self, device: CuDevice, size: usize) -> Result<CuMemGenericAllocationHandle> {
         let vmm = self.vmm_fns()?;
         let prop = Self::vmm_device_prop(device);
-        let mut handle: CuMemGenericAllocationHandle = 0;
-        // SAFETY: `handle` and `prop` are valid stack pointers; `size` satisfies granularity.
-        let mut code = unsafe { (vmm.cu_mem_create)(&mut handle, size, &prop, 0) };
-        if code == 2 {
-            self.reclaim_for_cuda_oom(device, size, false);
+        self.alloc_with_varena_reclaim(device, size, "cuMemCreate", || {
+            let mut handle: CuMemGenericAllocationHandle = 0;
             // SAFETY: `handle` and `prop` are valid stack pointers; `size` satisfies granularity.
-            code = unsafe { (vmm.cu_mem_create)(&mut handle, size, &prop, 0) };
-            if code == 2 {
-                self.reclaim_for_cuda_oom(device, size.saturating_add(1024 * 1024 * 1024), true);
-                // SAFETY: `handle` and `prop` are valid stack pointers; `size` satisfies granularity.
-                code = unsafe { (vmm.cu_mem_create)(&mut handle, size, &prop, 0) };
-            }
-        }
-        check_cu("cuMemCreate", code)?;
-        Ok(handle)
+            let code = unsafe { (vmm.cu_mem_create)(&mut handle, size, &prop, 0) };
+            if code == 0 { Ok(handle) } else { Err(code) }
+        })
     }
 
     /// Map physical allocation `handle` into `[ptr, ptr + size)` (`cuMemMap`).
@@ -9435,6 +9453,14 @@ pub mod varena_bridge {
             } => Error::OutOfMemory(format!(
                 "varena VMM budget exhausted: requested {} ({requested_bytes} B), only {} ({available_bytes} B) available",
                 crate::cuda_errors::format_bytes_human(requested_bytes as u64),
+                crate::cuda_errors::format_bytes_human(available_bytes as u64)
+            )),
+            varena::Error::InsufficientPhysicalVram {
+                required_bytes,
+                available_bytes,
+            } => Error::OutOfMemory(format!(
+                "insufficient physical GPU VRAM: minimum atomic requirement {} ({required_bytes} B) exceeds {} ({available_bytes} B) available",
+                crate::cuda_errors::format_bytes_human(required_bytes as u64),
                 crate::cuda_errors::format_bytes_human(available_bytes as u64)
             )),
             varena::Error::DeviceFault { operation, code } => Error::Kernel(format!(

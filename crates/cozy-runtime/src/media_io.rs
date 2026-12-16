@@ -1035,8 +1035,9 @@ pub(crate) fn query_engine_free_vram(engine: &Engine) -> Option<u64> {
 }
 
 /// Stage 1 non-evicting GPU ephemera trim prior to VAE decode: releases scratch slabs,
-/// CUDA Graph mempool, and idle unpinned `varena` slabs while preserving DiT VMM weight pages,
-/// captured `StepGraph`s (`graph_scratch_generation`), and warm `cozy-llama` text encoders.
+/// CUDA Graph mempool, and completed/idle `varena` working slabs while preserving ALL resident
+/// DiT VMM weight pages, captured `StepGraph`s (`graph_scratch_generation`), and warm
+/// `cozy-llama` text encoders.
 pub(crate) fn release_engine_ephemera_only(engine: &Engine) {
     engine.release_ephemeral_buffers();
     let _ = engine.trim_device_graph_mempool();
@@ -1044,7 +1045,7 @@ pub(crate) fn release_engine_ephemera_only(engine: &Engine) {
     {
         let dev = engine.device_ordinal();
         if dev >= 0 {
-            let _ = strassen::internal::alloc::reclaim_idle(dev, false);
+            let _ = strassen::internal::alloc::trim_working(dev);
         }
     }
     #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
