@@ -165,15 +165,16 @@ impl ArchSpec {
         if !is_windows && self.prefers_tma_int8 {
             syms.push("strassen_int8_tma_gemm");
         }
-        if !is_windows
-            && matches!(
-                self.fp8_gemm_strategy,
-                Fp8GemmStrategy::WgmmaHybridCublasLt { .. }
-                    | Fp8GemmStrategy::Tcgen05
-                    | Fp8GemmStrategy::MmaSyncSm120
-            )
-        {
+        if matches!(
+            self.fp8_gemm_strategy,
+            Fp8GemmStrategy::WgmmaHybridCublasLt { .. }
+                | Fp8GemmStrategy::Tcgen05
+                | Fp8GemmStrategy::MmaSyncSm120
+        ) {
             syms.push("strassen_fp8_gemm");
+        }
+        if self.has_nvfp4_tc {
+            syms.push("strassen_nvfp4_gemm");
         }
         if matches!(self.nvfp4_strategy, Nvfp4Strategy::MmaSyncBlockScaled) {
             syms.extend_from_slice(&["strassen_svdq_quantize", "strassen_svdq_gemm"]);
@@ -1840,9 +1841,28 @@ mod tests {
             } else {
                 assert!(!linux_syms.contains(&"strassen_int8_tma_gemm"));
             }
-            // Windows MSVC currently skips CUTLASS TMA GEMMs (`gemm_tma.cu` / `gemm_fp8.cu`).
+            // INT8 TMA (`gemm_tma.cu`) remains Linux-only; FP8 TMA (`strassen_win_gemm_fp8.cu`)
+            // and plain NVFP4 (`strassen_nvfp4.cu`) are exported on both Linux and Windows.
             assert!(!win_syms.contains(&"strassen_int8_tma_gemm"));
-            assert!(!win_syms.contains(&"strassen_fp8_gemm"));
+            if matches!(
+                spec.fp8_gemm_strategy,
+                Fp8GemmStrategy::WgmmaHybridCublasLt { .. }
+                    | Fp8GemmStrategy::Tcgen05
+                    | Fp8GemmStrategy::MmaSyncSm120
+            ) {
+                assert!(linux_syms.contains(&"strassen_fp8_gemm"));
+                assert!(win_syms.contains(&"strassen_fp8_gemm"));
+            } else {
+                assert!(!linux_syms.contains(&"strassen_fp8_gemm"));
+                assert!(!win_syms.contains(&"strassen_fp8_gemm"));
+            }
+            if spec.has_nvfp4_tc {
+                assert!(linux_syms.contains(&"strassen_nvfp4_gemm"));
+                assert!(win_syms.contains(&"strassen_nvfp4_gemm"));
+            } else {
+                assert!(!linux_syms.contains(&"strassen_nvfp4_gemm"));
+                assert!(!win_syms.contains(&"strassen_nvfp4_gemm"));
+            }
         }
 
         // The publish workflow and installer consume these exact lists.

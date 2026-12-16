@@ -1316,6 +1316,9 @@ jobs:
               90|100|103|120|121) required_syms+=(strassen_fp8_gemm) ;;
             esac
             case "$sm" in
+              100|103|120|121) required_syms+=(strassen_nvfp4_gemm) ;;
+            esac
+            case "$sm" in
               120|121) required_syms+=(strassen_svdq_quantize strassen_svdq_gemm) ;;
             esac
             for sym in "${required_syms[@]}"; do
@@ -1465,9 +1468,8 @@ jobs:
           $BundleDir = Join-Path $PWD "dist\strassen-sidecars-$Target"
           New-Item -ItemType Directory -Force -Path $BundleDir | Out-Null
 
-          # Builds full per-SM Windows CUDA sidecars (elementwise/cuDNN/VAE + pinned cozy-runtime
-          # quantized/Conv8/W4A8/SVDQ + CUTLASS mma.sync INT8 GEMM; TMA GEMMs remain Linux-only
-          # due to MSVC C2719).
+          # Builds full per-SM Windows CUDA sidecars (elementwise/cuDNN/VAE/NVFP4/MoE + pinned
+          # cozy-runtime quantized/Conv8/W4A8/SVDQ + CUTLASS mma.sync INT8 & MSVC-safe FP8 TMA GEMM).
           $CozyRuntimeDir = Join-Path $PWD "third_party\cozy-runtime"
           $CutlassDir = Join-Path $PWD "third_party\cutlass"
           foreach ($Sm in ((Get-Content -Raw crates/strassen/windows-sm.txt).Trim() -split ',')) {
@@ -1499,7 +1501,12 @@ jobs:
               $RequiredSyms += @("strassen_attn_fp8_hadamard_quant_bf16")
             }
             if ($Sm -eq "120" -or $Sm -eq "121") {
-              $RequiredSyms += @("strassen_svdq_quantize", "strassen_svdq_gemm")
+              $RequiredSyms += @(
+                "strassen_fp8_gemm",
+                "strassen_nvfp4_gemm",
+                "strassen_svdq_quantize",
+                "strassen_svdq_gemm"
+              )
             }
             foreach ($Sym in $RequiredSyms) {
               if ($ExportsText -notmatch "(?m)\b$([regex]::Escape($Sym))\b") {

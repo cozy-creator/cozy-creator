@@ -398,6 +398,288 @@ __global__ void kaiser_sinc_downsample1d_f32_kernel(
     }
 }
 
+// ============================================================================
+// 8. cuBLASLt-Backed Strict-FP32 Conv1d / ConvTranspose1d Helpers & F32 Bias Add
+// ============================================================================
+
+__global__ void im2col_1d_f32_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ col,
+    int c_in,
+    int l_in,
+    int batch_idx,
+    int c_in_start,
+    int cin_g,
+    int ox_start,
+    int l_tile,
+    int kernel,
+    int stride,
+    int pad_left,
+    int dilation,
+    int pad_mode) {
+    const int k_cols = cin_g * kernel;
+    const int64_t total = static_cast<int64_t>(l_tile) * k_cols;
+    const int64_t grid_stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t l_in_64 = static_cast<int64_t>(l_in);
+    const int64_t x_batch_base = static_cast<int64_t>(batch_idx) * c_in + c_in_start;
+
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += grid_stride) {
+        const int kc = static_cast<int>(idx % k_cols);
+        const int ox_rel = static_cast<int>(idx / k_cols);
+        const int ic_l = kc / kernel;
+        const int k = kc - ic_l * kernel;
+
+        int64_t ix = static_cast<int64_t>(ox_start + ox_rel) * stride - pad_left
+            + static_cast<int64_t>(k) * dilation;
+        float val = 0.0f;
+        if (pad_mode == 0) {
+            if (ix >= 0 && ix < l_in_64) {
+                val = x[(x_batch_base + ic_l) * l_in_64 + ix];
+            }
+        } else if (pad_mode == 1) {
+            if (ix < 0) {
+                ix = 0;
+            } else if (ix >= l_in_64) {
+                ix = l_in_64 - 1;
+            }
+            val = x[(x_batch_base + ic_l) * l_in_64 + ix];
+        } else {
+            if (ix < 0) {
+                ix = -ix;
+            } else if (ix >= l_in_64) {
+                ix = 2 * (l_in_64 - 1) - ix;
+            }
+            val = x[(x_batch_base + ic_l) * l_in_64 + ix];
+        }
+        col[idx] = val;
+    }
+}
+
+constexpr int kAudioTransTile = 32;
+constexpr int kAudioTransRows = 8;
+
+// Bank-conflict-free tiled transpose `[l_tile, cout_g]` -> `out[b, c_out_start.., ox_start..]`
+// with optional fused per-channel bias addition.
+__global__ void transpose_add_bias_1d_f32_kernel(
+    const float* __restrict__ y_t,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int c_out,
+    int l_out,
+    int batch_idx,
+    int c_out_start,
+    int cout_g,
+    int ox_start,
+    int l_tile) {
+    __shared__ float tile[kAudioTransTile][kAudioTransTile + 1];
+    const int64_t bx = static_cast<int64_t>(blockIdx.x);
+    const int64_t by = static_cast<int64_t>(blockIdx.y);
+    const int64_t x_in = bx * kAudioTransTile + threadIdx.x;  // oc_l
+    const int64_t y_in_base = by * kAudioTransTile + threadIdx.y;  // ox_rel
+
+#pragma unroll
+    for (int j = 0; j < kAudioTransTile; j += kAudioTransRows) {
+        const int64_t r = y_in_base + j;
+        if (r < l_tile && x_in < cout_g) {
+            tile[threadIdx.y + j][threadIdx.x] = y_t[r * cout_g + x_in];
+        }
+    }
+    __syncthreads();
+
+    const int64_t ox_rel_out = by * kAudioTransTile + threadIdx.x;
+    const int64_t oc_l_base = bx * kAudioTransTile + threadIdx.y;
+    const int64_t out_batch_base = static_cast<int64_t>(batch_idx) * c_out + c_out_start;
+    const int64_t l_out_64 = static_cast<int64_t>(l_out);
+
+#pragma unroll
+    for (int j = 0; j < kAudioTransTile; j += kAudioTransRows) {
+        const int64_t oc_l = oc_l_base + j;
+        if (oc_l < cout_g && ox_rel_out < l_tile) {
+            float v = tile[threadIdx.x][threadIdx.y + j];
+            if (bias != nullptr) {
+                v += bias[c_out_start + oc_l];
+            }
+            out[(out_batch_base + oc_l) * l_out_64 + ox_start + ox_rel_out] = v;
+        }
+    }
+}
+
+// Bank-conflict-free tiled transpose `x[b, c_in_start..+cin_g, 0..l_in]` -> `x_t[l_in, cin_g]`.
+__global__ void transpose_pack_1d_f32_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ x_t,
+    int c_in,
+    int l_in,
+    int batch_idx,
+    int c_in_start,
+    int cin_g) {
+    __shared__ float tile[kAudioTransTile][kAudioTransTile + 1];
+    const int64_t bx = static_cast<int64_t>(blockIdx.x);
+    const int64_t by = static_cast<int64_t>(blockIdx.y);
+    const int64_t ix = bx * kAudioTransTile + threadIdx.x;
+    const int64_t ic_l_base = by * kAudioTransTile + threadIdx.y;
+    const int64_t x_batch_base = static_cast<int64_t>(batch_idx) * c_in + c_in_start;
+    const int64_t l_in_64 = static_cast<int64_t>(l_in);
+
+#pragma unroll
+    for (int j = 0; j < kAudioTransTile; j += kAudioTransRows) {
+        const int64_t ic_l = ic_l_base + j;
+        if (ic_l < cin_g && ix < l_in) {
+            tile[threadIdx.y + j][threadIdx.x] = x[(x_batch_base + ic_l) * l_in_64 + ix];
+        }
+    }
+    __syncthreads();
+
+    const int64_t ic_l_out = by * kAudioTransTile + threadIdx.x;
+    const int64_t ix_out_base = bx * kAudioTransTile + threadIdx.y;
+
+#pragma unroll
+    for (int j = 0; j < kAudioTransTile; j += kAudioTransRows) {
+        const int64_t ix_out = ix_out_base + j;
+        if (ix_out < l_in && ic_l_out < cin_g) {
+            x_t[ix_out * cin_g + ic_l_out] = tile[threadIdx.x][threadIdx.y + j];
+        }
+    }
+}
+
+// Atomic-free deterministic gather from `col[l_in, cout_g * K]` into `out[b, c_out_start.., 0..l_out]`
+// with fused per-channel bias addition.
+__global__ void col2im_1d_f32_kernel(
+    const float* __restrict__ col,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int c_out,
+    int l_in,
+    int l_out,
+    int batch_idx,
+    int c_out_start,
+    int cout_g,
+    int kernel,
+    int stride,
+    int padding,
+    int dilation) {
+    const int64_t total = static_cast<int64_t>(cout_g) * l_out;
+    const int64_t grid_stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t col_row_stride = static_cast<int64_t>(cout_g) * kernel;
+    const int64_t out_batch_base = static_cast<int64_t>(batch_idx) * c_out + c_out_start;
+    const int64_t l_in_64 = static_cast<int64_t>(l_in);
+    const int64_t l_out_64 = static_cast<int64_t>(l_out);
+
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += grid_stride) {
+        const int ox = static_cast<int>(idx % l_out);
+        const int oc_l = static_cast<int>(idx / l_out);
+        const int64_t ox_pad = static_cast<int64_t>(ox) + padding;
+        const int64_t oc_k_base = static_cast<int64_t>(oc_l) * kernel;
+
+        float acc = bias != nullptr ? bias[c_out_start + oc_l] : 0.0f;
+        for (int k = 0; k < kernel; ++k) {
+            const int64_t num = ox_pad - static_cast<int64_t>(k) * dilation;
+            if (num < 0 || (num % stride) != 0) {
+                continue;
+            }
+            const int64_t ix = num / stride;
+            if (ix >= l_in_64) {
+                continue;
+            }
+            acc += col[ix * col_row_stride + oc_k_base + k];
+        }
+        out[(out_batch_base + oc_l) * l_out_64 + ox] = acc;
+    }
+}
+
+// Shared-memory halo depthwise Conv1d (`groups == c_in == c_out`, strict FP32).
+__global__ void conv1d_depthwise_halo_f32_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int batch,
+    int channels,
+    int l_in,
+    int l_out,
+    int kernel,
+    int pad_left,
+    int pad_mode) {
+    // Handles stride == 1 && dilation == 1 && kernel <= 65 with shared-memory halo reuse.
+    constexpr int kTileL = 256;
+    __shared__ float smem[kTileL + 64];
+
+    const int bc = static_cast<int>(blockIdx.y);
+    if (bc >= batch * channels) {
+        return;
+    }
+    const int c = bc % channels;
+    const int ox_base = static_cast<int>(blockIdx.x) * kTileL;
+    const int halo = kernel - 1;
+    const int load_len = kTileL + halo;
+    const int64_t l_in_64 = static_cast<int64_t>(l_in);
+    const float* x_row = x + static_cast<int64_t>(bc) * l_in_64;
+
+    for (int t = static_cast<int>(threadIdx.x); t < load_len; t += kTileL) {
+        int64_t ix = static_cast<int64_t>(ox_base + t) - pad_left;
+        float val = 0.0f;
+        if (pad_mode == 0) {
+            if (ix >= 0 && ix < l_in_64) {
+                val = x_row[ix];
+            }
+        } else if (pad_mode == 1) {
+            if (ix < 0) ix = 0;
+            else if (ix >= l_in_64) ix = l_in_64 - 1;
+            val = x_row[ix];
+        } else {
+            if (ix < 0) ix = -ix;
+            else if (ix >= l_in_64) ix = 2 * (l_in_64 - 1) - ix;
+            val = x_row[ix];
+        }
+        smem[t] = val;
+    }
+    __syncthreads();
+
+    const int ox = ox_base + static_cast<int>(threadIdx.x);
+    if (ox < l_out) {
+        const float* w_row = weight + static_cast<int64_t>(c) * kernel;
+        float acc = bias != nullptr ? bias[c] : 0.0f;
+        for (int k = 0; k < kernel; ++k) {
+            acc = fmaf(smem[threadIdx.x + k], w_row[k], acc);
+        }
+        out[static_cast<int64_t>(bc) * l_out + ox] = acc;
+    }
+}
+
+__global__ void add_bias_f32_kernel(
+    float* __restrict__ y,
+    const float* __restrict__ bias,
+    int64_t rows,
+    int cols) {
+    const int64_t total = rows * cols;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        y[idx] += bias[idx % cols];
+    }
+}
+
+__global__ void add_nchw_bias_f32_kernel(
+    float* __restrict__ y,
+    const float* __restrict__ bias,
+    int batch,
+    int channels,
+    int64_t spatial) {
+    const int64_t total = static_cast<int64_t>(batch) * channels * spatial;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int c = static_cast<int>((idx / spatial) % channels);
+        y[idx] += bias[c];
+    }
+}
+
 }  // namespace
 }  // namespace strassen_audio
 
@@ -750,6 +1032,209 @@ STRASSEN_EXPORT int strassen_kaiser_sinc_resample1d_f32(
         strassen_audio::kaiser_sinc_downsample1d_f32_kernel<<<blocks, kThreads, 0, stream>>>(
             x, filter, out, batch, channels, l_in, filter_len, ratio, pad_left, l_out);
     }
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_im2col_1d_f32(
+    const float* x,
+    float* col,
+    int c_in,
+    int l_in,
+    int batch_idx,
+    int c_in_start,
+    int cin_g,
+    int ox_start,
+    int l_tile,
+    int kernel,
+    int stride,
+    int pad_left,
+    int dilation,
+    int pad_mode,
+    cudaStream_t stream) {
+    if (x == nullptr || col == nullptr || c_in <= 0 || l_in <= 0 || batch_idx < 0
+        || c_in_start < 0 || cin_g <= 0 || c_in_start + cin_g > c_in
+        || ox_start < 0 || l_tile <= 0 || kernel <= 0 || stride <= 0 || dilation <= 0
+        || pad_left < 0 || pad_mode < 0 || pad_mode > 2) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t total = static_cast<int64_t>(l_tile) * cin_g * kernel;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = strassen_audio::grid_1d(total, kThreads);
+    strassen_audio::im2col_1d_f32_kernel<<<blocks, kThreads, 0, stream>>>(
+        x, col, c_in, l_in, batch_idx, c_in_start, cin_g, ox_start, l_tile,
+        kernel, stride, pad_left, dilation, pad_mode);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_transpose_add_bias_1d_f32(
+    const float* y_t,
+    const float* bias,
+    float* out,
+    int c_out,
+    int l_out,
+    int batch_idx,
+    int c_out_start,
+    int cout_g,
+    int ox_start,
+    int l_tile,
+    cudaStream_t stream) {
+    if (y_t == nullptr || out == nullptr || c_out <= 0 || l_out <= 0 || batch_idx < 0
+        || c_out_start < 0 || cout_g <= 0 || c_out_start + cout_g > c_out
+        || ox_start < 0 || l_tile <= 0 || ox_start + l_tile > l_out) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const dim3 grid(
+        static_cast<unsigned int>((cout_g + strassen_audio::kAudioTransTile - 1) / strassen_audio::kAudioTransTile),
+        static_cast<unsigned int>((l_tile + strassen_audio::kAudioTransTile - 1) / strassen_audio::kAudioTransTile),
+        1u);
+    const dim3 block(strassen_audio::kAudioTransTile, strassen_audio::kAudioTransRows, 1u);
+    strassen_audio::transpose_add_bias_1d_f32_kernel<<<grid, block, 0, stream>>>(
+        y_t, bias, out, c_out, l_out, batch_idx, c_out_start, cout_g, ox_start, l_tile);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_transpose_pack_1d_f32(
+    const float* x,
+    float* x_t,
+    int c_in,
+    int l_in,
+    int batch_idx,
+    int c_in_start,
+    int cin_g,
+    cudaStream_t stream) {
+    if (x == nullptr || x_t == nullptr || c_in <= 0 || l_in <= 0 || batch_idx < 0
+        || c_in_start < 0 || cin_g <= 0 || c_in_start + cin_g > c_in) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const dim3 grid(
+        static_cast<unsigned int>((l_in + strassen_audio::kAudioTransTile - 1) / strassen_audio::kAudioTransTile),
+        static_cast<unsigned int>((cin_g + strassen_audio::kAudioTransTile - 1) / strassen_audio::kAudioTransTile),
+        1u);
+    const dim3 block(strassen_audio::kAudioTransTile, strassen_audio::kAudioTransRows, 1u);
+    strassen_audio::transpose_pack_1d_f32_kernel<<<grid, block, 0, stream>>>(
+        x, x_t, c_in, l_in, batch_idx, c_in_start, cin_g);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_col2im_1d_f32(
+    const float* col,
+    const float* bias,
+    float* out,
+    int c_out,
+    int l_in,
+    int l_out,
+    int batch_idx,
+    int c_out_start,
+    int cout_g,
+    int kernel,
+    int stride,
+    int padding,
+    int dilation,
+    cudaStream_t stream) {
+    if (col == nullptr || out == nullptr || c_out <= 0 || l_in <= 0 || l_out <= 0
+        || batch_idx < 0 || c_out_start < 0 || cout_g <= 0 || c_out_start + cout_g > c_out
+        || kernel <= 0 || stride <= 0 || padding < 0 || dilation <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t total = static_cast<int64_t>(cout_g) * l_out;
+    constexpr int kThreads = 256;
+    const unsigned int blocks = strassen_audio::grid_1d(total, kThreads);
+    strassen_audio::col2im_1d_f32_kernel<<<blocks, kThreads, 0, stream>>>(
+        col, bias, out, c_out, l_in, l_out, batch_idx, c_out_start, cout_g,
+        kernel, stride, padding, dilation);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_conv1d_depthwise_f32(
+    const float* x,
+    const float* weight,
+    const float* bias,
+    float* out,
+    int batch,
+    int channels,
+    int l_in,
+    int kernel,
+    int stride,
+    int pad_left,
+    int pad_right,
+    int dilation,
+    int pad_mode,
+    cudaStream_t stream) {
+    if (x == nullptr || weight == nullptr || out == nullptr
+        || batch <= 0 || channels <= 0 || l_in <= 0 || kernel <= 0 || stride <= 0 || dilation <= 0
+        || pad_left < 0 || pad_right < 0 || pad_mode < 0 || pad_mode > 2) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (pad_mode == 2 && ((pad_left > 0 && pad_left >= l_in) || (pad_right > 0 && pad_right >= l_in))) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t eff_k = static_cast<int64_t>(dilation) * (kernel - 1) + 1;
+    const int64_t padded_len = static_cast<int64_t>(l_in) + pad_left + pad_right;
+    if (padded_len < eff_k) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t l_out_64 = (padded_len - eff_k) / stride + 1;
+    if (l_out_64 <= 0 || l_out_64 > INT32_MAX) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int l_out = static_cast<int>(l_out_64);
+    if (stride == 1 && dilation == 1 && kernel <= 65 && batch * channels <= 65535) {
+        constexpr int kTileL = 256;
+        const dim3 grid(
+            static_cast<unsigned int>((l_out + kTileL - 1) / kTileL),
+            static_cast<unsigned int>(batch * channels),
+            1u);
+        strassen_audio::conv1d_depthwise_halo_f32_kernel<<<grid, kTileL, 0, stream>>>(
+            x, weight, bias, out, batch, channels, l_in, l_out, kernel, pad_left, pad_mode);
+        return static_cast<int>(cudaGetLastError());
+    }
+    return strassen_conv1d_f32(
+        x, weight, bias, out, batch, channels, l_in, channels, kernel, stride,
+        pad_left, pad_right, dilation, channels, pad_mode, stream);
+}
+
+STRASSEN_EXPORT int strassen_add_bias_f32(
+    float* y,
+    const float* bias,
+    int64_t rows,
+    int cols,
+    cudaStream_t stream) {
+    if (rows < 0 || cols <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (rows == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (y == nullptr || bias == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    const unsigned int blocks = strassen_audio::grid_1d(rows * cols, kThreads);
+    strassen_audio::add_bias_f32_kernel<<<blocks, kThreads, 0, stream>>>(y, bias, rows, cols);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_add_nchw_bias_f32(
+    float* y,
+    const float* bias,
+    int batch,
+    int channels,
+    int64_t spatial,
+    cudaStream_t stream) {
+    if (batch < 0 || channels <= 0 || spatial < 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (batch == 0 || spatial == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (y == nullptr || bias == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    constexpr int kThreads = 256;
+    const int64_t total = static_cast<int64_t>(batch) * channels * spatial;
+    const unsigned int blocks = strassen_audio::grid_1d(total, kThreads);
+    strassen_audio::add_nchw_bias_f32_kernel<<<blocks, kThreads, 0, stream>>>(
+        y, bias, batch, channels, spatial);
     return static_cast<int>(cudaGetLastError());
 }
 

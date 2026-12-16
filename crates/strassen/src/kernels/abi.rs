@@ -880,6 +880,94 @@ pub type FnStrassenCudnnConv2dBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// Query required cuDNN 9 5D Conv3d Graph workspace bytes (and NDHWC transpose scratch bytes when
+/// `is_ndhwc == 0`) with zero GPU allocations (`strassen_cudnn.cu`). Returns `< 0` when unsupported.
+pub type FnStrassenCudnnConv3dWorkspaceBytes = unsafe extern "C" fn(
+    n: c_int,
+    c_in: c_int,
+    d_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    c_out: c_int,
+    kt: c_int,
+    kh: c_int,
+    kw: c_int,
+    stride_t: c_int,
+    stride_h: c_int,
+    stride_w: c_int,
+    pad_t_left: c_int,
+    pad_t_right: c_int,
+    pad_h: c_int,
+    pad_w: c_int,
+    dilation_t: c_int,
+    dilation_h: c_int,
+    dilation_w: c_int,
+    is_f32: c_int,
+    is_ndhwc: c_int,
+    out_ndhwc_scratch_bytes: *mut usize,
+) -> i64;
+
+/// cuDNN 9 Graph 5D NDHWC Conv3d forward (`strassen_cudnn_conv3d_ndhwc_{bf16,f32}`).
+pub type FnStrassenCudnnConv3dNdhwc = unsafe extern "C" fn(
+    x_ndhwc: *const c_void,
+    w_ndhwc: *const c_void,
+    y_ndhwc: *mut c_void,
+    n: c_int,
+    c_in: c_int,
+    d_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    c_out: c_int,
+    kt: c_int,
+    kh: c_int,
+    kw: c_int,
+    stride_t: c_int,
+    stride_h: c_int,
+    stride_w: c_int,
+    pad_t_left: c_int,
+    pad_t_right: c_int,
+    pad_h: c_int,
+    pad_w: c_int,
+    dilation_t: c_int,
+    dilation_h: c_int,
+    dilation_w: c_int,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    stream: CuStream,
+) -> CuResult;
+
+/// cuDNN 9 Graph 5D NCDHW Conv3d forward with explicit caller-supplied NDHWC transpose scratch
+/// (`strassen_cudnn_conv3d_{bf16,f32}_ex`).
+pub type FnStrassenCudnnConv3dEx = unsafe extern "C" fn(
+    x: *const c_void,
+    w: *const c_void,
+    y: *mut c_void,
+    n: c_int,
+    c_in: c_int,
+    d_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    c_out: c_int,
+    kt: c_int,
+    kh: c_int,
+    kw: c_int,
+    stride_t: c_int,
+    stride_h: c_int,
+    stride_w: c_int,
+    pad_t_left: c_int,
+    pad_t_right: c_int,
+    pad_h: c_int,
+    pad_w: c_int,
+    dilation_t: c_int,
+    dilation_h: c_int,
+    dilation_w: c_int,
+    ndhwc_scratch: *mut c_void,
+    ndhwc_scratch_bytes: usize,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    stream: CuStream,
+) -> CuResult;
+
 /// xs-234 Slice 1: single-pass fused pre/post DiT epilogue kernels (`strassen_elementwise.cu`).
 pub type FnStrassenFusedAdalnRmsNormBf16 = unsafe extern "C" fn(
     out: *mut c_void,
@@ -1194,6 +1282,50 @@ pub type FnStrassenMoeCombineBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// GPU-native FP32 softmax + deterministic lowest-index tie-broken top-K MoE router (`strassen_moe.cu`).
+pub type FnStrassenMoeRouteTopkF32 = unsafe extern "C" fn(
+    logits: *const f32,
+    topk_indices: *mut i32,
+    topk_weights: *mut f32,
+    expert_counts: *mut i32,
+    num_tokens: c_int,
+    num_experts: c_int,
+    top_k: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// GPU-native exclusive prefix sum (`expert_offsets[E+1]`) + deterministic stable token permutation (`strassen_moe.cu`).
+pub type FnStrassenMoePermuteIndicesI32 = unsafe extern "C" fn(
+    topk_indices: *const i32,
+    topk_weights: *const f32,
+    expert_counts: *const i32,
+    expert_offsets: *mut i32,
+    sorted_token_indices: *mut i32,
+    sorted_weights: *mut f32,
+    inv_pos: *mut i32,
+    num_tokens: c_int,
+    num_experts: c_int,
+    top_k: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Persistent Tensor Core (`mma.sync.aligned.m16n8k16`) BF16 Grouped GEMM reading `expert_offsets`
+/// from device memory (`strassen_moe.cu`).
+pub type FnStrassenMoeGroupedGemmBf16 = unsafe extern "C" fn(
+    x_sorted: *const c_void,
+    weights_stacked: *const c_void,
+    weight_ptrs: *const *const c_void,
+    biases_stacked: *const c_void,
+    bias_ptrs: *const *const c_void,
+    expert_offsets: *const i32,
+    y_sorted: *mut c_void,
+    num_experts: c_int,
+    total_tokens: c_int,
+    n_out: c_int,
+    k_in: c_int,
+    stream: CuStream,
+) -> CuResult;
+
 /// xs-234 Slice 4 / xs-238: strict-FP32 Audio VAE / Vocoder kernels (`strassen_audio_f32.cu`).
 pub type FnStrassenSnake1dF32 = unsafe extern "C" fn(
     x: *const f32,
@@ -1251,6 +1383,100 @@ pub type FnStrassenConvTranspose1dF32 = unsafe extern "C" fn(
     output_padding: c_int,
     dilation: c_int,
     groups: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenIm2Col1dF32 = unsafe extern "C" fn(
+    x: *const f32,
+    col: *mut f32,
+    c_in: c_int,
+    l_in: c_int,
+    batch_idx: c_int,
+    c_in_start: c_int,
+    cin_g: c_int,
+    ox_start: c_int,
+    l_tile: c_int,
+    kernel: c_int,
+    stride: c_int,
+    pad_left: c_int,
+    dilation: c_int,
+    pad_mode: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenTransposeAddBias1dF32 = unsafe extern "C" fn(
+    y_t: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    c_out: c_int,
+    l_out: c_int,
+    batch_idx: c_int,
+    c_out_start: c_int,
+    cout_g: c_int,
+    ox_start: c_int,
+    l_tile: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenTransposePack1dF32 = unsafe extern "C" fn(
+    x: *const f32,
+    x_t: *mut f32,
+    c_in: c_int,
+    l_in: c_int,
+    batch_idx: c_int,
+    c_in_start: c_int,
+    cin_g: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenCol2Im1dF32 = unsafe extern "C" fn(
+    col: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    c_out: c_int,
+    l_in: c_int,
+    l_out: c_int,
+    batch_idx: c_int,
+    c_out_start: c_int,
+    cout_g: c_int,
+    kernel: c_int,
+    stride: c_int,
+    padding: c_int,
+    dilation: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenConv1dDepthwiseF32 = unsafe extern "C" fn(
+    x: *const f32,
+    weight: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    batch: c_int,
+    channels: c_int,
+    l_in: c_int,
+    kernel: c_int,
+    stride: c_int,
+    pad_left: c_int,
+    pad_right: c_int,
+    dilation: c_int,
+    pad_mode: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenAddBiasF32 = unsafe extern "C" fn(
+    y: *mut f32,
+    bias: *const f32,
+    rows: i64,
+    cols: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+pub type FnStrassenAddNchwBiasF32 = unsafe extern "C" fn(
+    y: *mut f32,
+    bias: *const f32,
+    batch: c_int,
+    channels: c_int,
+    spatial: i64,
     stream: CuStream,
 ) -> CuResult;
 
@@ -2085,9 +2311,12 @@ pub(crate) struct StrassenElementwiseBundle {
     pub(crate) situ_bf16: Option<FnStrassenSituBf16>,
     pub(crate) sigmoid_mul_bf16: Option<FnStrassenSigmoidMulBf16>,
     pub(crate) row_softmax_bf16: Option<FnStrassenRowSoftmaxBf16>,
-    // Optional MoE gather/combine BF16 kernels (graceful fallback if older sidecar loaded).
+    // Optional MoE gather/combine & GPU-native routing / Grouped GEMM kernels.
     pub(crate) gather_rows_bf16: Option<FnStrassenGatherRowsBf16>,
     pub(crate) moe_combine_bf16: Option<FnStrassenMoeCombineBf16>,
+    pub(crate) moe_route_topk_f32: Option<FnStrassenMoeRouteTopkF32>,
+    pub(crate) moe_permute_indices_i32: Option<FnStrassenMoePermuteIndicesI32>,
+    pub(crate) moe_grouped_gemm_bf16: Option<FnStrassenMoeGroupedGemmBf16>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2183,6 +2412,18 @@ impl StrassenElementwiseBundle {
                     .get::<FnStrassenMoeCombineBf16>(b"strassen_moe_combine_bf16\0")
                     .ok()
                     .map(|s| *s),
+                moe_route_topk_f32: lib
+                    .get::<FnStrassenMoeRouteTopkF32>(b"strassen_moe_route_topk_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                moe_permute_indices_i32: lib
+                    .get::<FnStrassenMoePermuteIndicesI32>(b"strassen_moe_permute_indices_i32\0")
+                    .ok()
+                    .map(|s| *s),
+                moe_grouped_gemm_bf16: lib
+                    .get::<FnStrassenMoeGroupedGemmBf16>(b"strassen_moe_grouped_gemm_bf16\0")
+                    .ok()
+                    .map(|s| *s),
             })
         }
     }
@@ -2211,6 +2452,11 @@ pub(crate) struct StrassenCudnnBundle {
     pub(crate) conv2d_bf16_ex: Option<FnStrassenCudnnConv2dBf16Ex>,
     pub(crate) conv2d_nhwc_prepare: Option<FnStrassenCudnnConv2dPrepare>,
     pub(crate) conv2d_nhwc_bf16: Option<FnStrassenCudnnConv2dBf16>,
+    pub(crate) conv3d_workspace_bytes: Option<FnStrassenCudnnConv3dWorkspaceBytes>,
+    pub(crate) conv3d_ndhwc_bf16: Option<FnStrassenCudnnConv3dNdhwc>,
+    pub(crate) conv3d_ndhwc_f32: Option<FnStrassenCudnnConv3dNdhwc>,
+    pub(crate) conv3d_bf16_ex: Option<FnStrassenCudnnConv3dEx>,
+    pub(crate) conv3d_f32_ex: Option<FnStrassenCudnnConv3dEx>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2284,6 +2530,28 @@ impl StrassenCudnnBundle {
                     .map(|s| *s),
                 conv2d_nhwc_bf16: lib
                     .get::<FnStrassenCudnnConv2dBf16>(b"strassen_cudnn_conv2d_nhwc_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                conv3d_workspace_bytes: lib
+                    .get::<FnStrassenCudnnConv3dWorkspaceBytes>(
+                        b"strassen_cudnn_conv3d_workspace_bytes\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                conv3d_ndhwc_bf16: lib
+                    .get::<FnStrassenCudnnConv3dNdhwc>(b"strassen_cudnn_conv3d_ndhwc_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                conv3d_ndhwc_f32: lib
+                    .get::<FnStrassenCudnnConv3dNdhwc>(b"strassen_cudnn_conv3d_ndhwc_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                conv3d_bf16_ex: lib
+                    .get::<FnStrassenCudnnConv3dEx>(b"strassen_cudnn_conv3d_bf16_ex\0")
+                    .ok()
+                    .map(|s| *s),
+                conv3d_f32_ex: lib
+                    .get::<FnStrassenCudnnConv3dEx>(b"strassen_cudnn_conv3d_f32_ex\0")
                     .ok()
                     .map(|s| *s),
             })
@@ -2599,6 +2867,14 @@ pub(crate) struct StrassenAudioF32Bundle {
     pub(crate) silu_f32: Option<FnStrassenSiluF32>,
     pub(crate) pad_1d_replicate: Option<FnStrassenPad1dReplicate>,
     pub(crate) kaiser_sinc_resample1d_f32: Option<FnStrassenKaiserSincResample1dF32>,
+    // Optional cuBLASLt-backed FP32 Conv1d / ConvTranspose1d helpers & F32 bias add.
+    pub(crate) im2col_1d_f32: Option<FnStrassenIm2Col1dF32>,
+    pub(crate) transpose_add_bias_1d_f32: Option<FnStrassenTransposeAddBias1dF32>,
+    pub(crate) transpose_pack_1d_f32: Option<FnStrassenTransposePack1dF32>,
+    pub(crate) col2im_1d_f32: Option<FnStrassenCol2Im1dF32>,
+    pub(crate) conv1d_depthwise_f32: Option<FnStrassenConv1dDepthwiseF32>,
+    pub(crate) add_bias_f32: Option<FnStrassenAddBiasF32>,
+    pub(crate) add_nchw_bias_f32: Option<FnStrassenAddNchwBiasF32>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2643,6 +2919,34 @@ impl StrassenAudioF32Bundle {
                     .get::<FnStrassenKaiserSincResample1dF32>(
                         b"strassen_kaiser_sinc_resample1d_f32\0",
                     )
+                    .ok()
+                    .map(|s| *s),
+                im2col_1d_f32: lib
+                    .get::<FnStrassenIm2Col1dF32>(b"strassen_im2col_1d_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                transpose_add_bias_1d_f32: lib
+                    .get::<FnStrassenTransposeAddBias1dF32>(b"strassen_transpose_add_bias_1d_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                transpose_pack_1d_f32: lib
+                    .get::<FnStrassenTransposePack1dF32>(b"strassen_transpose_pack_1d_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                col2im_1d_f32: lib
+                    .get::<FnStrassenCol2Im1dF32>(b"strassen_col2im_1d_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                conv1d_depthwise_f32: lib
+                    .get::<FnStrassenConv1dDepthwiseF32>(b"strassen_conv1d_depthwise_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                add_bias_f32: lib
+                    .get::<FnStrassenAddBiasF32>(b"strassen_add_bias_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                add_nchw_bias_f32: lib
+                    .get::<FnStrassenAddNchwBiasF32>(b"strassen_add_nchw_bias_f32\0")
                     .ok()
                     .map(|s| *s),
             })
@@ -2977,6 +3281,16 @@ impl KernelSidecarBundle {
             .is_some_and(|c| c.conv2d_nhwc_bf16.is_some() && c.conv2d_prepare.is_some())
     }
 
+    /// Whether the loaded sidecar exports native cuDNN 9 5D Conv3d (`strassen_cudnn_conv3d_*`).
+    #[inline]
+    pub fn has_cudnn_conv3d(&self) -> bool {
+        self.cudnn.as_ref().is_some_and(|c| {
+            c.conv3d_workspace_bytes.is_some()
+                && c.conv3d_ndhwc_bf16.is_some()
+                && c.conv3d_bf16_ex.is_some()
+        })
+    }
+
     /// Whether the loaded sidecar exports `strassen_cudnn_scratch_generation`.
     #[inline]
     pub fn has_cudnn_scratch_generation(&self) -> bool {
@@ -3166,6 +3480,12 @@ mod tests {
         );
         assert_eq!(size_of::<FnStrassenCudnnConv2dPrepare>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenCudnnConv2dBf16>(), size_of::<usize>());
+        assert_eq!(
+            size_of::<FnStrassenCudnnConv3dWorkspaceBytes>(),
+            size_of::<usize>()
+        );
+        assert_eq!(size_of::<FnStrassenCudnnConv3dNdhwc>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenCudnnConv3dEx>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenFp8Gemm>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenInt8TmaGemm>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenConv8>(), size_of::<usize>());
@@ -3217,6 +3537,15 @@ mod tests {
         assert_eq!(size_of::<FnStrassenRowSoftmaxBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenGatherRowsBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenMoeCombineBf16>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenMoeRouteTopkF32>(), size_of::<usize>());
+        assert_eq!(
+            size_of::<FnStrassenMoePermuteIndicesI32>(),
+            size_of::<usize>()
+        );
+        assert_eq!(
+            size_of::<FnStrassenMoeGroupedGemmBf16>(),
+            size_of::<usize>()
+        );
         assert_eq!(
             size_of::<FnStrassenCudnnScratchGeneration>(),
             size_of::<usize>()
@@ -3302,6 +3631,13 @@ mod tests {
             "STRASSEN_EXPORT int strassen_silu_f32(",
             "STRASSEN_EXPORT int strassen_pad_1d_replicate(",
             "STRASSEN_EXPORT int strassen_kaiser_sinc_resample1d_f32(",
+            "STRASSEN_EXPORT int strassen_im2col_1d_f32(",
+            "STRASSEN_EXPORT int strassen_transpose_add_bias_1d_f32(",
+            "STRASSEN_EXPORT int strassen_transpose_pack_1d_f32(",
+            "STRASSEN_EXPORT int strassen_col2im_1d_f32(",
+            "STRASSEN_EXPORT int strassen_conv1d_depthwise_f32(",
+            "STRASSEN_EXPORT int strassen_add_bias_f32(",
+            "STRASSEN_EXPORT int strassen_add_nchw_bias_f32(",
         ] {
             assert!(
                 audio_src.contains(sym),
@@ -3324,6 +3660,11 @@ mod tests {
             "int strassen_cudnn_conv2d_nhwc_bf16(",
             "int strassen_cudnn_conv2d_bf16_ex(",
             "int strassen_cudnn_conv2d_bf16(",
+            "int64_t strassen_cudnn_conv3d_workspace_bytes(",
+            "int strassen_cudnn_conv3d_ndhwc_bf16(",
+            "int strassen_cudnn_conv3d_ndhwc_f32(",
+            "int strassen_cudnn_conv3d_bf16_ex(",
+            "int strassen_cudnn_conv3d_f32_ex(",
         ] {
             assert!(
                 cudnn_src.contains(sym),
@@ -3334,6 +3675,37 @@ mod tests {
             assert!(
                 !cudnn_src.contains(forbidden),
                 "strassen_cudnn.cu must route all workspace/scratch through varena (found `{forbidden}`)"
+            );
+        }
+
+        let nvfp4_src = include_str!("../../csrc/strassen_nvfp4.cu");
+        assert!(
+            nvfp4_src.contains("STRASSEN_EXPORT int strassen_nvfp4_gemm("),
+            "strassen_nvfp4.cu is missing expected STRASSEN_EXPORT C-ABI entrypoint `strassen_nvfp4_gemm`"
+        );
+
+        let moe_src = include_str!("../../csrc/strassen_moe.cu");
+        for sym in [
+            "STRASSEN_EXPORT int strassen_moe_route_topk_f32(",
+            "STRASSEN_EXPORT int strassen_moe_permute_indices_i32(",
+            "STRASSEN_EXPORT int strassen_moe_grouped_gemm_bf16(",
+        ] {
+            assert!(
+                moe_src.contains(sym),
+                "strassen_moe.cu is missing expected STRASSEN_EXPORT C-ABI entrypoint `{sym}`"
+            );
+        }
+
+        let win_fp8_src = include_str!("../../csrc/strassen_win_gemm_fp8.cu");
+        for token in [
+            "struct alignas(8) MsvcSafeParams",
+            "void strassen_msvc_tma_kernel(",
+            "cudaLaunchKernelEx(",
+            "cudaError_t fp8_gemm(",
+        ] {
+            assert!(
+                win_fp8_src.contains(token),
+                "strassen_win_gemm_fp8.cu is missing expected MSVC C2719-safe token `{token}`"
             );
         }
 

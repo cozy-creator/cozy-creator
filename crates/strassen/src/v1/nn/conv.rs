@@ -1314,10 +1314,6 @@ impl Conv3d {
             }
             if is_ndhwc {
                 // Native NDHWC dense 3D convolution on CUDA.
-                // Fast path: lone-frame single-tap BF16 (`T_in == 1 && T_out == 1 && taps.len() == 1`,
-                // e.g. `AutoencoderKLQwenImage` / `krea-2` causal 3D VAE decoder): extracts ONLY the
-                // single active temporal kernel slice and executes cuDNN 9 NHWC Tensor Core 2D conv
-                // directly with ZERO activation transposes and ZERO FP32 accumulator overhead!
                 let x_c = contiguous(ctx, x)?;
                 let out = ctx
                     .alloc([n, t_out, h_out, w_out, c_out], x_c.dtype())?
@@ -1326,6 +1322,143 @@ impl Conv3d {
                     return Ok(out);
                 }
                 let (kt, kh, kw) = cfg.kernel;
+
+                // Primary path: native cuDNN 9 Graph 5D NDHWC Conv3d (BF16 or FP32) with native
+                // asymmetric pre/post causal temporal padding `(pt_l, pt_r)` and `varena`-backed
+                // workspace — zero temporal padding copies, zero activation permutes.
+                let is_f32 = x_c.dtype() == DType::F32;
+                let dtype_ok = if is_f32 {
+                    self.weight.dtype == DType::F32
+                        && self
+                            .bias
+                            .as_ref()
+                            .is_none_or(|b| b.dtype == DType::F32 && cuda.ops().has_add_bias_f32())
+                } else {
+                    x_c.dtype() == DType::Bf16
+                        && self.weight.dtype == DType::Bf16
+                        && self.bias.as_ref().is_none_or(|b| b.dtype == DType::Bf16)
+                };
+                if dtype_ok
+                    && self.weight.as_tensor().ndim() == 5
+                    && self.weight.as_tensor().is_contiguous()
+                    && cuda.ops().cudnn_conv3d_available()
+                    && let (
+                        Ok(n_i),
+                        Ok(cin_i),
+                        Ok(tin_i),
+                        Ok(hin_i),
+                        Ok(win_i),
+                        Ok(cout_i),
+                        Ok(kt_i),
+                        Ok(kh_i),
+                        Ok(kw_i),
+                        Ok(st_i),
+                        Ok(sh_i),
+                        Ok(sw_i),
+                        Ok(ptl_i),
+                        Ok(ptr_i),
+                        Ok(ph_i),
+                        Ok(pw_i),
+                    ) = (
+                        i32::try_from(n),
+                        i32::try_from(c_in),
+                        i32::try_from(t_in),
+                        i32::try_from(h_in),
+                        i32::try_from(w_in),
+                        i32::try_from(c_out),
+                        i32::try_from(kt),
+                        i32::try_from(kh),
+                        i32::try_from(kw),
+                        i32::try_from(cfg.stride.0),
+                        i32::try_from(cfg.stride.1),
+                        i32::try_from(cfg.stride.2),
+                        i32::try_from(pt_l),
+                        i32::try_from(pt_r),
+                        i32::try_from(ph),
+                        i32::try_from(pw),
+                    )
+                {
+                    let cudnn5d_res = ctx.scope(|s| {
+                        let w_ndhwc = if kt == 1 && kh == 1 && kw == 1 {
+                            self.weight.as_tensor().clone()
+                        } else if !is_f32
+                            && let Some(conv_ops) = cuda.conv_vae_ops()
+                        {
+                            let buf = s
+                                .alloc([c_out, kt, kh, kw, c_in], DType::Bf16)?
+                                .with_layout(Layout::Nhwc);
+                            conv_ops.nchw_to_nhwc_bf16(
+                                cuda.resolve_va(self.weight.as_tensor())?,
+                                cuda.resolve_va(&buf)?,
+                                c_out,
+                                c_in,
+                                kt * kh * kw,
+                                cuda.compute_stream(),
+                            )?;
+                            buf
+                        } else {
+                            contiguous(s, &self.weight.as_tensor().permute(&[0, 2, 3, 4, 1])?)?
+                        };
+                        // Resolve all scratch VAs strictly AFTER all `s.alloc` calls!
+                        cuda.ops().cudnn_conv3d_ndhwc(
+                            is_f32,
+                            cuda.resolve_va(&x_c)?,
+                            cuda.resolve_va(&w_ndhwc)?,
+                            cuda.resolve_va(&out)?,
+                            n_i,
+                            cin_i,
+                            tin_i,
+                            hin_i,
+                            win_i,
+                            cout_i,
+                            kt_i,
+                            kh_i,
+                            kw_i,
+                            st_i,
+                            sh_i,
+                            sw_i,
+                            ptl_i,
+                            ptr_i,
+                            ph_i,
+                            pw_i,
+                            1,
+                            1,
+                            1,
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )
+                    });
+                    match cudnn5d_res {
+                        Ok(()) => {
+                            if let Some(ref b) = self.bias {
+                                let rows = (n * t_out * h_out * w_out) as i64;
+                                if is_f32 {
+                                    cuda.ops().add_bias_f32(
+                                        cuda.resolve_va(&out)?,
+                                        cuda.resolve_va(b.as_tensor())?,
+                                        rows,
+                                        cout_i,
+                                        cuda.compute_stream(),
+                                    )?;
+                                } else {
+                                    cuda.ops().add_bias_bf16(
+                                        cuda.resolve_va(&out)?,
+                                        cuda.resolve_va(b.as_tensor())?,
+                                        rows,
+                                        cout_i,
+                                        cuda.compute_stream(),
+                                    )?;
+                                }
+                            }
+                            return Ok(out);
+                        }
+                        Err(Error::Unsupported(_)) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+
+                // Secondary fast path: lone-frame single-tap BF16 (`T_in == 1 && T_out == 1`)
+                // via cuDNN 9 NHWC 2D conv when 5D cuDNN is absent/declined.
                 let taps = plan_temporal_unroll_taps(t_in, t_out, kt, cfg.stride.0, pt_l);
                 if x_c.dtype() == DType::Bf16
                     && self.weight.dtype == DType::Bf16
@@ -1472,6 +1605,58 @@ impl Conv3d {
                             self.weight.key, b.dtype
                         )));
                     }
+                    if out.numel() == 0 {
+                        return Ok(out);
+                    }
+                    if self.weight.as_tensor().ndim() == 5
+                        && self.weight.as_tensor().is_contiguous()
+                        && cuda.ops().cudnn_conv3d_available()
+                        && (bias_va.is_none() || cuda.ops().has_add_bias_f32())
+                    {
+                        match cuda.ops().cudnn_conv3d_ncdhw(
+                            true,
+                            cuda.resolve_va(&x_c)?,
+                            w_va,
+                            cuda.resolve_va(&out)?,
+                            n_i,
+                            c_in_i,
+                            t_in_i,
+                            h_in_i,
+                            w_in_i,
+                            c_out_i,
+                            kt_i,
+                            kh_i,
+                            kw_i,
+                            st_i,
+                            sh_i,
+                            sw_i,
+                            ptl_i,
+                            ptr_i,
+                            ph_i,
+                            pw_i,
+                            1,
+                            1,
+                            1,
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        ) {
+                            Ok(()) => {
+                                if let Some(b_va) = bias_va {
+                                    cuda.ops().add_nchw_bias_f32(
+                                        cuda.resolve_va(&out)?,
+                                        b_va,
+                                        n_i,
+                                        c_out_i,
+                                        (t_out * h_out * w_out) as i64,
+                                        cuda.compute_stream(),
+                                    )?;
+                                }
+                                return Ok(out);
+                            }
+                            Err(Error::Unsupported(_)) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
                     cuda.ops().conv3d_f32(
                         cuda.resolve_va(&x_c)?,
                         w_va,
@@ -1514,6 +1699,63 @@ impl Conv3d {
                     }
                     if out.numel() == 0 {
                         return Ok(out);
+                    }
+                    // Primary path: native cuDNN 9 5D Graph BF16 Conv3d with `varena`-backed
+                    // workspace & NDHWC transpose scratch and native asymmetric `(pt_l, pt_r)`.
+                    if self.weight.as_tensor().ndim() == 5
+                        && self.weight.as_tensor().is_contiguous()
+                        && cuda.ops().cudnn_conv3d_available()
+                        && (bias_va.is_none() || cuda.conv_vae_ops().is_some())
+                    {
+                        match cuda.ops().cudnn_conv3d_ncdhw(
+                            false,
+                            cuda.resolve_va(&x_c)?,
+                            w_va,
+                            cuda.resolve_va(&out)?,
+                            n_i,
+                            c_in_i,
+                            t_in_i,
+                            h_in_i,
+                            w_in_i,
+                            c_out_i,
+                            kt_i,
+                            kh_i,
+                            kw_i,
+                            st_i,
+                            sh_i,
+                            sw_i,
+                            ptl_i,
+                            ptr_i,
+                            ph_i,
+                            pw_i,
+                            1,
+                            1,
+                            1,
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        ) {
+                            Ok(()) => {
+                                if let Some(b_va) = bias_va {
+                                    let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                                        Error::Kernel(
+                                            "CUDA cuDNN 5D Conv3d bias requires strassen_conv_vae add_nchw_bias_bf16"
+                                                .into(),
+                                        )
+                                    })?;
+                                    conv_ops.add_nchw_bias_bf16(
+                                        cuda.resolve_va(&out)?,
+                                        b_va,
+                                        n,
+                                        c_out,
+                                        t_out * h_out * w_out,
+                                        cuda.compute_stream(),
+                                    )?;
+                                }
+                                return Ok(out);
+                            }
+                            Err(Error::Unsupported(_)) => {}
+                            Err(err) => return Err(err),
+                        }
                     }
                     // Universal Tensor Core BF16 Conv3d via temporal unrolling onto cuDNN 9 /
                     // cuBLASLt BF16 Conv2d (with exact FP32 accumulation across `kt` taps).
@@ -2385,6 +2627,116 @@ impl Conv1d {
                     Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
                     None => None,
                 };
+                let groups = self.config.groups;
+                let cin_g = c_in / groups;
+                let cout_g = c_out / groups;
+                if cuda.ops().has_conv1d_gemm_helpers() {
+                    if groups == c_in && c_out == c_in {
+                        cuda.ops().conv1d_depthwise_f32(
+                            cuda.resolve_va(&x_c)?,
+                            cuda.resolve_va(self.weight.as_tensor())?,
+                            bias_va,
+                            cuda.resolve_va(&out)?,
+                            to_i32(n, "batch")?,
+                            to_i32(c_in, "channels")?,
+                            to_i32(l_in, "l_in")?,
+                            to_i32(self.config.kernel, "kernel")?,
+                            to_i32(self.config.stride, "stride")?,
+                            to_i32(pad_left, "pad_left")?,
+                            to_i32(pad_right, "pad_right")?,
+                            to_i32(self.config.dilation, "dilation")?,
+                            self.config.pad_mode.to_c_code(),
+                            cuda.compute_stream(),
+                        )?;
+                        return Ok(out);
+                    }
+                    let k_cols = cin_g * self.config.kernel;
+                    if k_cols >= 4 && cout_g >= 4 {
+                        // Strip-tiled `im2col_1d_f32` + strict IEEE `cuBLASLt` SGEMM + fused
+                        // tiled transpose/bias add (bounded <= ~32 MiB working scratch).
+                        let per_pos_elems = k_cols + cout_g;
+                        let max_tile = (8 * 1024 * 1024 / per_pos_elems).clamp(1, l_out);
+                        let cin_i = to_i32(c_in, "c_in")?;
+                        let lin_i = to_i32(l_in, "l_in")?;
+                        let cout_i = to_i32(c_out, "c_out")?;
+                        let lout_i = to_i32(l_out, "l_out")?;
+                        let cin_g_i = to_i32(cin_g, "cin_g")?;
+                        let cout_g_i = to_i32(cout_g, "cout_g")?;
+                        let k_i = to_i32(self.config.kernel, "kernel")?;
+                        let st_i = to_i32(self.config.stride, "stride")?;
+                        let pl_i = to_i32(pad_left, "pad_left")?;
+                        let dil_i = to_i32(self.config.dilation, "dilation")?;
+                        let mode_i = self.config.pad_mode.to_c_code();
+                        let w_group_bytes = (cout_g * k_cols * 4) as u64;
+                        ctx.scope(|s| {
+                            let col_buf = s.alloc([max_tile, k_cols], DType::F32)?;
+                            let y_t_buf = s.alloc([max_tile, cout_g], DType::F32)?;
+                            // Resolve VAs strictly AFTER all `s.alloc` calls!
+                            let x_va = cuda.resolve_va(&x_c)?;
+                            let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+                            let out_va = cuda.resolve_va(&out)?;
+                            let col_va = cuda.resolve_va(&col_buf)?;
+                            let y_t_va = cuda.resolve_va(&y_t_buf)?;
+                            for bi in 0..n {
+                                let bi_i = to_i32(bi, "batch_idx")?;
+                                for g in 0..groups {
+                                    let c_in_start_i = to_i32(g * cin_g, "c_in_start")?;
+                                    let c_out_start_i = to_i32(g * cout_g, "c_out_start")?;
+                                    let w_g_va = w_va + (g as u64) * w_group_bytes;
+                                    let mut ox_start = 0usize;
+                                    while ox_start < l_out {
+                                        let l_tile = (l_out - ox_start).min(max_tile);
+                                        let ox_start_i = to_i32(ox_start, "ox_start")?;
+                                        let l_tile_i = to_i32(l_tile, "l_tile")?;
+                                        cuda.ops().im2col_1d_f32(
+                                            x_va,
+                                            col_va,
+                                            cin_i,
+                                            lin_i,
+                                            bi_i,
+                                            c_in_start_i,
+                                            cin_g_i,
+                                            ox_start_i,
+                                            l_tile_i,
+                                            k_i,
+                                            st_i,
+                                            pl_i,
+                                            dil_i,
+                                            mode_i,
+                                            cuda.compute_stream(),
+                                        )?;
+                                        cuda.cublas().linear_f32(
+                                            col_va,
+                                            w_g_va,
+                                            y_t_va,
+                                            l_tile,
+                                            cout_g,
+                                            k_cols,
+                                            cuda.cublas_workspace(),
+                                            cuda.compute_stream(),
+                                        )?;
+                                        cuda.ops().transpose_add_bias_1d_f32(
+                                            y_t_va,
+                                            bias_va,
+                                            out_va,
+                                            cout_i,
+                                            lout_i,
+                                            bi_i,
+                                            c_out_start_i,
+                                            cout_g_i,
+                                            ox_start_i,
+                                            l_tile_i,
+                                            cuda.compute_stream(),
+                                        )?;
+                                        ox_start += l_tile;
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })?;
+                        return Ok(out);
+                    }
+                }
                 cuda.ops().conv1d_f32(
                     cuda.resolve_va(&x_c)?,
                     cuda.resolve_va(self.weight.as_tensor())?,
@@ -2741,6 +3093,87 @@ impl ConvTranspose1d {
                     Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
                     None => None,
                 };
+                let groups = self.config.groups;
+                let cin_g = c_in / groups;
+                let cout_g = c_out / groups;
+                let col_elems = l_in
+                    .saturating_mul(cout_g)
+                    .saturating_mul(self.config.kernel);
+                if cuda.ops().has_conv_transpose1d_gemm_helpers()
+                    && cin_g >= 4
+                    && col_elems <= 16 * 1024 * 1024
+                {
+                    // Strict IEEE `cuBLASLt` SGEMM (`x_t[L_in, C_in_g] @ W_g[C_in_g, C_out_g * K]`)
+                    // followed by atomic-free deterministic gather `col2im_1d_f32` + fused bias.
+                    let cin_i = to_i32(c_in, "c_in")?;
+                    let lin_i = to_i32(l_in, "l_in")?;
+                    let cout_i = to_i32(c_out, "c_out")?;
+                    let lout_i = to_i32(l_out, "l_out")?;
+                    let cin_g_i = to_i32(cin_g, "cin_g")?;
+                    let cout_g_i = to_i32(cout_g, "cout_g")?;
+                    let k_i = to_i32(self.config.kernel, "kernel")?;
+                    let st_i = to_i32(self.config.stride, "stride")?;
+                    let pad_i = to_i32(self.config.padding, "padding")?;
+                    let dil_i = to_i32(self.config.dilation, "dilation")?;
+                    let n_cols = cout_g * self.config.kernel;
+                    let w_group_bytes = (cin_g * n_cols * 4) as u64;
+                    ctx.scope(|s| {
+                        let x_t_buf = s.alloc([l_in, cin_g], DType::F32)?;
+                        let col_buf = s.alloc([l_in, n_cols], DType::F32)?;
+                        // Resolve VAs strictly AFTER all `s.alloc` calls!
+                        let x_va = cuda.resolve_va(&x_c)?;
+                        let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+                        let out_va = cuda.resolve_va(&out)?;
+                        let x_t_va = cuda.resolve_va(&x_t_buf)?;
+                        let col_va = cuda.resolve_va(&col_buf)?;
+                        for bi in 0..n {
+                            let bi_i = to_i32(bi, "batch_idx")?;
+                            for g in 0..groups {
+                                let c_in_start_i = to_i32(g * cin_g, "c_in_start")?;
+                                let c_out_start_i = to_i32(g * cout_g, "c_out_start")?;
+                                let w_g_va = w_va + (g as u64) * w_group_bytes;
+                                cuda.ops().transpose_pack_1d_f32(
+                                    x_va,
+                                    x_t_va,
+                                    cin_i,
+                                    lin_i,
+                                    bi_i,
+                                    c_in_start_i,
+                                    cin_g_i,
+                                    cuda.compute_stream(),
+                                )?;
+                                cuda.cublas().matmul_nn_f32(
+                                    x_t_va,
+                                    w_g_va,
+                                    col_va,
+                                    l_in,
+                                    n_cols,
+                                    cin_g,
+                                    cuda.cublas_workspace(),
+                                    cuda.compute_stream(),
+                                )?;
+                                cuda.ops().col2im_1d_f32(
+                                    col_va,
+                                    bias_va,
+                                    out_va,
+                                    cout_i,
+                                    lin_i,
+                                    lout_i,
+                                    bi_i,
+                                    c_out_start_i,
+                                    cout_g_i,
+                                    k_i,
+                                    st_i,
+                                    pad_i,
+                                    dil_i,
+                                    cuda.compute_stream(),
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(out);
+                }
                 cuda.ops().conv_transpose1d_f32(
                     cuda.resolve_va(&x_c)?,
                     cuda.resolve_va(self.weight.as_tensor())?,

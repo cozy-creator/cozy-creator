@@ -12,6 +12,7 @@
 //   xcrun -sdk macosx metallib strassen_kernels.air -o strassen_kernels_apple.metallib
 
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // ---------------------------------------------------------------------------
@@ -261,6 +262,8 @@ struct Im2ColParams {
 // ---------------------------------------------------------------------------
 // Generic cast kernel
 // ---------------------------------------------------------------------------
+
+#ifndef STRASSEN_METAL_A9_ONLY
 
 kernel void cast_dtype(
     const device uchar* src [[buffer(0)]],
@@ -909,3 +912,326 @@ kernel void im2col_2d_##SUFFIX(                                                 
 DEFINE_STRASSEN_KERNELS(bf16, ushort, load_bf16, store_bf16)
 DEFINE_STRASSEN_KERNELS(f16,  half,   load_f16,  store_f16)
 DEFINE_STRASSEN_KERNELS(f32,  float,  load_f32,  store_f32)
+
+// ---------------------------------------------------------------------------
+// High-throughput `simdgroup_matrix` MMA GEMM (`gemm_sgm_*`) & Skinny-M GEMV
+// (`gemv_simd_*`) + `simdgroup_matrix` FlashAttention (`flash_sdpa_sgm_*`)
+// ---------------------------------------------------------------------------
+
+#define DEFINE_GEMV_SIMD(SUFFIX, T, LOAD, STORE)                                                \
+kernel void gemv_simd_##SUFFIX(                                                                 \
+    const device T* A          [[buffer(0)]],                                                   \
+    const device T* B          [[buffer(1)]],                                                   \
+    const device uchar* bias   [[buffer(2)]],                                                   \
+    device T* C                [[buffer(3)]],                                                   \
+    constant GemmParams& p     [[buffer(4)]],                                                   \
+    uint tgid                  [[threadgroup_position_in_grid]],                                \
+    uint simd_lane             [[thread_index_in_simdgroup]],                                   \
+    uint simd_id               [[simdgroup_index_in_threadgroup]])                              \
+{                                                                                               \
+    uint col = tgid * 4u + simd_id;                                                             \
+    if (col >= p.n) return;                                                                     \
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};                            \
+    uint b_base = col * p.k;                                                                    \
+    for (uint kk = simd_lane; kk < p.k; kk += 32u) {                                            \
+        float bv = LOAD(B, b_base + kk);                                                        \
+        for (uint rm = 0u; rm < p.m; ++rm) {                                                    \
+            acc[rm] = fma(LOAD(A, rm * p.k + kk), bv, acc[rm]);                                 \
+        }                                                                                       \
+    }                                                                                           \
+    float b_val = (p.has_bias != 0u) ? load_any(bias, col, p.bias_dtype) : 0.0f;                \
+    for (uint rm = 0u; rm < p.m; ++rm) {                                                        \
+        float sum = simd_sum(acc[rm]);                                                          \
+        if (simd_lane == 0u) {                                                                  \
+            STORE(C, rm * p.n + col, sum + b_val);                                              \
+        }                                                                                       \
+    }                                                                                           \
+}
+
+DEFINE_GEMV_SIMD(bf16, ushort, load_bf16, store_bf16)
+DEFINE_GEMV_SIMD(f16,  half,   load_f16,  store_f16)
+DEFINE_GEMV_SIMD(f32,  float,  load_f32,  store_f32)
+
+#endif  // !STRASSEN_METAL_A9_ONLY
+
+// `simdgroup_matrix` MMA GEMM (64x64 output tile, 4 simdgroups = 128 threads, 2x2 simdgroup layout).
+// `MMA_T` is `half` (f16), `float` (bf16_a7 / f32), or `bfloat` (bf16_a9 on Apple9+).
+#define DEFINE_GEMM_SGM(NAME, T, MMA_T, BK_VAL, LOAD_TO_MMA, STORE_F32)                         \
+kernel void gemm_sgm_##NAME(                                                                    \
+    const device T* A          [[buffer(0)]],                                                   \
+    const device T* B          [[buffer(1)]],                                                   \
+    const device uchar* bias   [[buffer(2)]],                                                   \
+    device T* C                [[buffer(3)]],                                                   \
+    constant GemmParams& p     [[buffer(4)]],                                                   \
+    uint2 tgid                 [[threadgroup_position_in_grid]],                                \
+    uint tid                   [[thread_index_in_threadgroup]],                                 \
+    uint simd_lane             [[thread_index_in_simdgroup]],                                   \
+    uint simd_id               [[simdgroup_index_in_threadgroup]])                              \
+{                                                                                               \
+    constexpr uint BM = 64u;                                                                    \
+    constexpr uint BN = 64u;                                                                    \
+    constexpr uint BK = BK_VAL;                                                                 \
+    constexpr uint STRIDE = BK + 4u;                                                            \
+    threadgroup MMA_T As[BM][STRIDE];                                                           \
+    threadgroup MMA_T Bs[BN][STRIDE];                                                           \
+    threadgroup float stage[4][8][8];                                                           \
+    uint block_m = tgid.y * BM;                                                                 \
+    uint block_n = tgid.x * BN;                                                                 \
+    uint warp_m = (simd_id >> 1u) * 32u;                                                        \
+    uint warp_n = (simd_id & 1u) * 32u;                                                         \
+    simdgroup_float8x8 acc[4][4];                                                               \
+    for (uint mi = 0u; mi < 4u; ++mi) {                                                         \
+        for (uint ni = 0u; ni < 4u; ++ni) {                                                     \
+            acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);                      \
+        }                                                                                       \
+    }                                                                                           \
+    constexpr uint TILE_ELEMS = BM * BK;                                                        \
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {                                                    \
+        for (uint idx = tid; idx < TILE_ELEMS; idx += 128u) {                                   \
+            uint r = idx / BK;                                                                  \
+            uint c = idx - r * BK;                                                              \
+            uint gm = block_m + r;                                                              \
+            uint gn = block_n + r;                                                              \
+            uint gk = k0 + c;                                                                   \
+            As[r][c] = (gm < p.m && gk < p.k) ? LOAD_TO_MMA(A, gm * p.k + gk) : MMA_T(0.0f);    \
+            Bs[r][c] = (gn < p.n && gk < p.k) ? LOAD_TO_MMA(B, gn * p.k + gk) : MMA_T(0.0f);    \
+        }                                                                                       \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                        \
+        for (uint ks = 0u; ks < BK; ks += 8u) {                                                 \
+            simdgroup_matrix<MMA_T, 8, 8> a_frag[4];                                            \
+            simdgroup_matrix<MMA_T, 8, 8> b_frag[4];                                            \
+            for (uint mi = 0u; mi < 4u; ++mi) {                                                 \
+                simdgroup_load(a_frag[mi], &As[warp_m + mi * 8u][ks], STRIDE);                  \
+            }                                                                                   \
+            for (uint ni = 0u; ni < 4u; ++ni) {                                                 \
+                simdgroup_load(b_frag[ni], &Bs[warp_n + ni * 8u][ks], STRIDE,                   \
+                               ulong2(0u, 0u), true);                                           \
+            }                                                                                   \
+            for (uint mi = 0u; mi < 4u; ++mi) {                                                 \
+                for (uint ni = 0u; ni < 4u; ++ni) {                                             \
+                    simdgroup_multiply_accumulate(acc[mi][ni], a_frag[mi], b_frag[ni],          \
+                                                  acc[mi][ni]);                                 \
+                }                                                                               \
+            }                                                                                   \
+        }                                                                                       \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                        \
+    }                                                                                           \
+    for (uint mi = 0u; mi < 4u; ++mi) {                                                         \
+        for (uint ni = 0u; ni < 4u; ++ni) {                                                     \
+            simdgroup_store(acc[mi][ni], &stage[simd_id][0][0], 8u);                            \
+            simdgroup_barrier(mem_flags::mem_threadgroup);                                      \
+            for (uint pass = 0u; pass < 2u; ++pass) {                                           \
+                uint elem = simd_lane + pass * 32u;                                             \
+                uint lr = elem >> 3u;                                                           \
+                uint lc = elem & 7u;                                                            \
+                uint gm = block_m + warp_m + mi * 8u + lr;                                      \
+                uint gn = block_n + warp_n + ni * 8u + lc;                                      \
+                if (gm < p.m && gn < p.n) {                                                     \
+                    float v = stage[simd_id][lr][lc];                                           \
+                    if (p.has_bias != 0u) {                                                     \
+                        v += load_any(bias, gn, p.bias_dtype);                                  \
+                    }                                                                           \
+                    STORE_F32(C, gm * p.n + gn, v);                                             \
+                }                                                                               \
+            }                                                                                   \
+            simdgroup_barrier(mem_flags::mem_threadgroup);                                      \
+        }                                                                                       \
+    }                                                                                           \
+}
+
+#ifndef STRASSEN_METAL_A9_ONLY
+inline float load_bf16_to_f32(const device ushort* ptr, uint idx) { return load_bf16(ptr, idx); }
+inline half  load_f16_to_half(const device half* ptr, uint idx)   { return ptr[idx]; }
+inline float load_f32_to_f32(const device float* ptr, uint idx)   { return ptr[idx]; }
+
+DEFINE_GEMM_SGM(bf16_a7, ushort, float, 16u, load_bf16_to_f32, store_bf16)
+DEFINE_GEMM_SGM(f16,     half,   half,  32u, load_f16_to_half, store_f16)
+DEFINE_GEMM_SGM(f32,     float,  float, 16u, load_f32_to_f32,  store_f32)
+#endif
+
+// `simdgroup_matrix` FlashAttention (BQ = 32, head_dim <= 128, GQA + bottom-right causal mask).
+// 4 simdgroups (128 threads); each simdgroup owns 8 query rows across all head_dim <= 128.
+#define DEFINE_FLASH_SDPA_SGM(NAME, T, MMA_T, BK_VAL, LOAD_F32, TO_MMA, STORE_F32)              \
+kernel void flash_sdpa_sgm_##NAME(                                                              \
+    const device T* q          [[buffer(0)]],                                                   \
+    const device T* k          [[buffer(1)]],                                                   \
+    const device T* v          [[buffer(2)]],                                                   \
+    device T* out              [[buffer(3)]],                                                   \
+    constant SdpaParams& p     [[buffer(4)]],                                                   \
+    uint3 tgid                 [[threadgroup_position_in_grid]],                                \
+    uint tid                   [[thread_index_in_threadgroup]],                                 \
+    uint simd_lane             [[thread_index_in_simdgroup]],                                   \
+    uint simd_id               [[simdgroup_index_in_threadgroup]])                              \
+{                                                                                               \
+    constexpr uint BQ = 32u;                                                                    \
+    constexpr uint BK = BK_VAL;                                                                 \
+    constexpr uint D_MAX = 128u;                                                                \
+    uint q_block = tgid.x * BQ;                                                                 \
+    uint h       = tgid.y;                                                                      \
+    uint b       = tgid.z;                                                                      \
+    if (b >= p.batch || h >= p.heads) return;                                                   \
+    uint heads_per_kv = max(p.heads / max(p.kv_heads, 1u), 1u);                                 \
+    uint kvh = h / heads_per_kv;                                                                \
+    uint d = p.head_dim;                                                                        \
+    uint d_tiles = (d + 7u) >> 3u;                                                              \
+    uint r_base = simd_id * 8u;                                                                 \
+    threadgroup MMA_T Q_tile[BQ][D_MAX];                                                        \
+    threadgroup MMA_T KV_tile[BK][D_MAX];                                                       \
+    threadgroup float S_tile[BQ][BK];                                                           \
+    threadgroup MMA_T P_tile[BQ][BK];                                                           \
+    threadgroup float o_stage[4][8][8];                                                         \
+    threadgroup float row_m[BQ];                                                                \
+    threadgroup float row_l[BQ];                                                                \
+    threadgroup float row_alpha[BQ];                                                            \
+    if (tid < BQ) {                                                                             \
+        row_m[tid] = -INFINITY;                                                                 \
+        row_l[tid] = 0.0f;                                                                      \
+        row_alpha[tid] = 1.0f;                                                                  \
+    }                                                                                           \
+    for (uint idx = tid; idx < BQ * D_MAX; idx += 128u) {                                       \
+        uint r = idx / D_MAX;                                                                   \
+        uint di = idx - r * D_MAX;                                                              \
+        uint q_idx = q_block + r;                                                               \
+        float qv = (q_idx < p.seq_q && di < d)                                                  \
+            ? (LOAD_F32(q, b * p.q_batch_stride + q_idx * p.q_seq_stride + h * d + di)          \
+               * p.scale)                                                                       \
+            : 0.0f;                                                                             \
+        Q_tile[r][di] = TO_MMA(qv);                                                             \
+    }                                                                                           \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                            \
+    simdgroup_float8x8 o_acc[16];                                                               \
+    for (uint kd = 0u; kd < d_tiles; ++kd) {                                                    \
+        o_acc[kd] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);                            \
+    }                                                                                           \
+    uint causal_shift = (p.seq_k > p.seq_q) ? (p.seq_k - p.seq_q) : 0u;                         \
+    uint block_k_limit = (p.causal != 0u)                                                       \
+        ? min(p.seq_k, q_block + BQ + causal_shift)                                             \
+        : p.seq_k;                                                                              \
+    for (uint k_start = 0u; k_start < block_k_limit; k_start += BK) {                           \
+        for (uint idx = tid; idx < BK * D_MAX; idx += 128u) {                                   \
+            uint j = idx / D_MAX;                                                               \
+            uint di = idx - j * D_MAX;                                                          \
+            uint k_pos = k_start + j;                                                           \
+            float kv = (k_pos < p.seq_k && di < d)                                              \
+                ? LOAD_F32(k, b * p.k_batch_stride + k_pos * p.k_seq_stride + kvh * d + di)     \
+                : 0.0f;                                                                         \
+            KV_tile[j][di] = TO_MMA(kv);                                                        \
+        }                                                                                       \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                        \
+        constexpr uint K_TILES = BK / 8u;                                                       \
+        for (uint kb = 0u; kb < K_TILES; ++kb) {                                                \
+            simdgroup_float8x8 s_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);         \
+            for (uint kd = 0u; kd < d_tiles; ++kd) {                                            \
+                simdgroup_matrix<MMA_T, 8, 8> q_frag;                                           \
+                simdgroup_matrix<MMA_T, 8, 8> k_frag;                                           \
+                simdgroup_load(q_frag, &Q_tile[r_base][kd * 8u], D_MAX);                        \
+                simdgroup_load(k_frag, &KV_tile[kb * 8u][kd * 8u], D_MAX,                       \
+                               ulong2(0u, 0u), true);                                           \
+                simdgroup_multiply_accumulate(s_acc, q_frag, k_frag, s_acc);                    \
+            }                                                                                   \
+            simdgroup_store(s_acc, &S_tile[r_base][kb * 8u], BK);                               \
+        }                                                                                       \
+        simdgroup_barrier(mem_flags::mem_threadgroup);                                          \
+        for (uint r = 0u; r < 8u; ++r) {                                                        \
+            uint lr = r_base + r;                                                               \
+            uint q_idx = q_block + lr;                                                          \
+            uint causal_lim = (p.causal != 0u)                                                  \
+                ? min(p.seq_k, q_idx + 1u + causal_shift)                                       \
+                : p.seq_k;                                                                      \
+            bool valid_k = (q_idx < p.seq_q) && (simd_lane < BK)                                \
+                && ((k_start + simd_lane) < causal_lim);                                        \
+            float s_val = valid_k ? S_tile[lr][simd_lane] : -INFINITY;                          \
+            float r_max = simd_max(s_val);                                                      \
+            float m_old = row_m[lr];                                                            \
+            float m_new = max(m_old, r_max);                                                    \
+            float alpha = (m_old == -INFINITY || m_new == -INFINITY)                            \
+                ? 0.0f : exp(m_old - m_new);                                                    \
+            float prob = (valid_k && m_new != -INFINITY) ? exp(s_val - m_new) : 0.0f;           \
+            float r_sum = simd_sum(prob);                                                       \
+            if (simd_lane == 0u) {                                                              \
+                row_m[lr] = m_new;                                                              \
+                row_l[lr] = row_l[lr] * alpha + r_sum;                                          \
+                row_alpha[lr] = alpha;                                                          \
+            }                                                                                   \
+            if (simd_lane < BK) {                                                               \
+                P_tile[lr][simd_lane] = TO_MMA(prob);                                           \
+            }                                                                                   \
+        }                                                                                       \
+        simdgroup_barrier(mem_flags::mem_threadgroup);                                          \
+        for (uint kd = 0u; kd < d_tiles; ++kd) {                                                \
+            simdgroup_store(o_acc[kd], &o_stage[simd_id][0][0], 8u);                            \
+            simdgroup_barrier(mem_flags::mem_threadgroup);                                      \
+            for (uint pass = 0u; pass < 2u; ++pass) {                                           \
+                uint elem = simd_lane + pass * 32u;                                             \
+                uint rr = elem >> 3u;                                                           \
+                uint cc = elem & 7u;                                                            \
+                o_stage[simd_id][rr][cc] *= row_alpha[r_base + rr];                             \
+            }                                                                                   \
+            simdgroup_barrier(mem_flags::mem_threadgroup);                                      \
+            simdgroup_load(o_acc[kd], &o_stage[simd_id][0][0], 8u);                             \
+        }                                                                                       \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                        \
+        for (uint idx = tid; idx < BK * D_MAX; idx += 128u) {                                   \
+            uint j = idx / D_MAX;                                                               \
+            uint di = idx - j * D_MAX;                                                          \
+            uint k_pos = k_start + j;                                                           \
+            float vv = (k_pos < p.seq_k && di < d)                                              \
+                ? LOAD_F32(v, b * p.v_batch_stride + k_pos * p.v_seq_stride + kvh * d + di)     \
+                : 0.0f;                                                                         \
+            KV_tile[j][di] = TO_MMA(vv);                                                        \
+        }                                                                                       \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                        \
+        for (uint kd = 0u; kd < d_tiles; ++kd) {                                                \
+            for (uint kb = 0u; kb < K_TILES; ++kb) {                                            \
+                simdgroup_matrix<MMA_T, 8, 8> p_frag;                                           \
+                simdgroup_matrix<MMA_T, 8, 8> v_frag;                                           \
+                simdgroup_load(p_frag, &P_tile[r_base][kb * 8u], BK);                           \
+                simdgroup_load(v_frag, &KV_tile[kb * 8u][kd * 8u], D_MAX);                      \
+                simdgroup_multiply_accumulate(o_acc[kd], p_frag, v_frag, o_acc[kd]);            \
+            }                                                                                   \
+        }                                                                                       \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                        \
+    }                                                                                           \
+    for (uint kd = 0u; kd < d_tiles; ++kd) {                                                    \
+        simdgroup_store(o_acc[kd], &o_stage[simd_id][0][0], 8u);                                \
+        simdgroup_barrier(mem_flags::mem_threadgroup);                                          \
+        for (uint pass = 0u; pass < 2u; ++pass) {                                               \
+            uint elem = simd_lane + pass * 32u;                                                 \
+            uint rr = elem >> 3u;                                                               \
+            uint cc = elem & 7u;                                                                \
+            uint q_idx = q_block + r_base + rr;                                                 \
+            uint di = kd * 8u + cc;                                                             \
+            if (q_idx < p.seq_q && di < d) {                                                    \
+                float l = row_l[r_base + rr];                                                   \
+                float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;                                   \
+                uint o_off = b * p.out_batch_stride + q_idx * p.out_seq_stride + h * d + di;    \
+                STORE_F32(out, o_off, o_stage[simd_id][rr][cc] * inv_l);                        \
+            }                                                                                   \
+        }                                                                                       \
+        simdgroup_barrier(mem_flags::mem_threadgroup);                                          \
+    }                                                                                           \
+}
+
+#ifndef STRASSEN_METAL_A9_ONLY
+inline float to_f32_mma(float v) { return v; }
+inline half  to_f16_mma(float v) { return half(v); }
+
+DEFINE_FLASH_SDPA_SGM(bf16_a7, ushort, float, 16u, load_bf16, to_f32_mma, store_bf16)
+DEFINE_FLASH_SDPA_SGM(f16,     half,   half,  32u, load_f16,  to_f16_mma, store_f16)
+DEFINE_FLASH_SDPA_SGM(f32,     float,  float, 16u, load_f32,  to_f32_mma, store_f32)
+#endif  // !STRASSEN_METAL_A9_ONLY
+
+// ---------------------------------------------------------------------------
+// Apple9+ (M3/M4/M5) native hardware `bfloat` (`simdgroup_bfloat8x8`) kernels
+// Compiled into the universal `.metallib` via `-std=metal3.2 -DSTRASSEN_METAL_NATIVE_BF16=1`
+// and at runtime via `MetalContext` when `supports_apple9()` is true.
+// ---------------------------------------------------------------------------
+#if defined(STRASSEN_METAL_NATIVE_BF16) && defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310)
+inline bfloat load_bf16_to_bfloat(const device ushort* ptr, uint idx) {
+    return as_type<bfloat>(ptr[idx]);
+}
+inline bfloat to_bf16_mma(float v) { return bfloat(v); }
+
+DEFINE_GEMM_SGM(bf16_a9, ushort, bfloat, 32u, load_bf16_to_bfloat, store_bf16)
+DEFINE_FLASH_SDPA_SGM(bf16_a9, ushort, bfloat, 32u, load_bf16, to_bf16_mma, store_bf16)
+#endif

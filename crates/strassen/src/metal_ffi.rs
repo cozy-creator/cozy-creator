@@ -23,7 +23,7 @@ use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
 
@@ -67,6 +67,49 @@ pub(crate) enum MetalDType {
     Bf16,
     F16,
     F32,
+}
+
+/// Apple Silicon Metal GPU capability family (`#4652`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetalGpuFamily {
+    /// M1 / M2 (Pro/Max/Ultra): `simdgroup_float8x8` / `simdgroup_half8x8` MMA (`-std=metal3.1`).
+    Apple7_8,
+    /// M3 / M4 / M5 (Pro/Max/Ultra): native hardware `bfloat` (`simdgroup_bfloat8x8`, `-std=metal3.2`).
+    Apple9Plus,
+}
+
+/// Declarative Apple Silicon Metal kernel capability & dispatch table mirroring CUDA's `ArchSpec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalArchSpec {
+    pub family: MetalGpuFamily,
+    pub has_native_bfloat_mma: bool,
+    pub gemm_bf16_kernel: &'static str,
+    pub sdpa_bf16_kernel: &'static str,
+}
+
+impl MetalArchSpec {
+    pub const APPLE7_8: Self = Self {
+        family: MetalGpuFamily::Apple7_8,
+        has_native_bfloat_mma: false,
+        gemm_bf16_kernel: "gemm_sgm_bf16_a7",
+        sdpa_bf16_kernel: "flash_sdpa_sgm_bf16_a7",
+    };
+
+    pub const APPLE9_PLUS: Self = Self {
+        family: MetalGpuFamily::Apple9Plus,
+        has_native_bfloat_mma: true,
+        gemm_bf16_kernel: "gemm_sgm_bf16_a9",
+        sdpa_bf16_kernel: "flash_sdpa_sgm_bf16_a9",
+    };
+
+    #[inline]
+    pub const fn for_device(supports_apple9: bool, has_apple9_bf16_kernels: bool) -> Self {
+        if supports_apple9 && has_apple9_bf16_kernels {
+            Self::APPLE9_PLUS
+        } else {
+            Self::APPLE7_8
+        }
+    }
 }
 
 /// Pure-Rust MPS eligibility check for `matmul_nt` (`C[M, N] = A[M, K] * B[N, K]^T + bias?[N]`).
@@ -1288,6 +1331,7 @@ const MAX_BATCHED_OPS: usize = 512;
 pub struct MetalContext {
     pool: MetalBufferPool,
     supports_apple9: bool,
+    has_apple9_bf16_kernels: bool,
     dummy_buf: Arc<MetalBufferHandle>,
     #[cfg(target_os = "macos")]
     rt: &'static objc_metal::MetalObjc,
@@ -1318,6 +1362,7 @@ impl std::fmt::Debug for MetalContext {
         f.debug_struct("MetalContext")
             .field("device", &self.pool.device_name())
             .field("supports_apple9", &self.supports_apple9)
+            .field("has_apple9_bf16_kernels", &self.has_apple9_bf16_kernels)
             .field("used_bytes", &self.pool.used_bytes())
             .field("budget_bytes", &self.pool.budget_bytes())
             .finish()
@@ -1376,7 +1421,14 @@ impl MetalContext {
                 for src_path in metal_source_search_candidates() {
                     if src_path.is_file() {
                         let source = std::fs::read_to_string(&src_path)?;
-                        match rt.compile_library_from_source(device, &source) {
+                        let compile_res = if supports_apple9 {
+                            let a9_src = format!("#define STRASSEN_METAL_NATIVE_BF16 1\n{source}");
+                            rt.compile_library_from_source(device, &a9_src)
+                                .or_else(|_| rt.compile_library_from_source(device, &source))
+                        } else {
+                            rt.compile_library_from_source(device, &source)
+                        };
+                        match compile_res {
                             Ok(lib) => {
                                 library_guard = Some(objc_metal::OwnedObjc::new(rt, lib));
                                 break;
@@ -1394,17 +1446,42 @@ impl MetalContext {
                     ))
                 })
             })?;
+            let lib_raw = library_guard.into_raw();
+            let has_apple9_bf16_kernels = if supports_apple9 {
+                let probe_gemm = rt.new_compute_pipeline(device, lib_raw.0, "gemm_sgm_bf16_a9");
+                let probe_sdpa =
+                    rt.new_compute_pipeline(device, lib_raw.0, "flash_sdpa_sgm_bf16_a9");
+                match (probe_gemm, probe_sdpa) {
+                    (Ok(p1), Ok(p2)) => {
+                        rt.release(p1);
+                        rt.release(p2);
+                        true
+                    }
+                    (Ok(p1), Err(_)) => {
+                        rt.release(p1);
+                        false
+                    }
+                    (Err(_), Ok(p2)) => {
+                        rt.release(p2);
+                        false
+                    }
+                    (Err(_), Err(_)) => false,
+                }
+            } else {
+                false
+            };
 
             let dummy_buf = pool.alloc(256).map_err(map_metal_err)?;
 
             Ok(Self {
                 pool,
                 supports_apple9,
+                has_apple9_bf16_kernels,
                 dummy_buf,
                 rt,
                 device,
                 queue: queue_guard.into_raw(),
-                library: library_guard.into_raw(),
+                library: lib_raw,
                 pipelines: Mutex::new(HashMap::new()),
                 commit_lock: Mutex::new(()),
                 pending: Mutex::new(objc_metal::PendingCmdBuf {
@@ -1438,6 +1515,12 @@ impl MetalContext {
     #[inline]
     pub fn supports_apple9(&self) -> bool {
         self.supports_apple9
+    }
+
+    /// Declarative Metal hardware capability & kernel selection spec for this device.
+    #[inline]
+    pub fn arch_spec(&self) -> MetalArchSpec {
+        MetalArchSpec::for_device(self.supports_apple9, self.has_apple9_bf16_kernels)
     }
 
     /// Small zeroed placeholder buffer for optional shader bindings (`weight`/`bias`/`gate` = None).
@@ -2279,6 +2362,26 @@ impl MetalContext {
         if params.batch == 0 || params.seq_q == 0 || params.heads == 0 {
             return Ok(());
         }
+        // Use hardware `simdgroup_matrix` FlashAttention (`BQ = 32`) for all `head_dim <= 128`
+        // (covers FLUX, Qwen, SDXL, LTX-2.5, Hunyuan, Llama), falling back to `sdpa_forward_*`
+        // for `128 < head_dim <= 256`.
+        if params.head_dim <= 128 {
+            let spec = self.arch_spec();
+            let kernel_name = match dtype {
+                MetalDType::Bf16 => spec.sdpa_bf16_kernel,
+                MetalDType::F16 => "flash_sdpa_sgm_f16",
+                MetalDType::F32 => "flash_sdpa_sgm_f32",
+            };
+            let q_blocks = (params.seq_q as usize).div_ceil(32);
+            return self.dispatch_kernel(
+                kernel_name,
+                &[q, k, v, out],
+                &params,
+                MTLSize::d3(q_blocks, params.heads as usize, params.batch as usize),
+                MTLSize::d1(128),
+                true,
+            );
+        }
         let q_groups = (params.seq_q as usize).div_ceil(4);
         self.dispatch_kernel(
             &format!("sdpa_forward_{}", dtype.suffix()),
@@ -2355,18 +2458,6 @@ impl MetalContext {
             }
         }
 
-        if dtype == MetalDType::Bf16 && m.saturating_mul(n).saturating_mul(k) >= 64 * 64 * 64 {
-            static WARN_METAL_BF16_SCALAR_GEMM: Once = Once::new();
-            WARN_METAL_BF16_SCALAR_GEMM.call_once(|| {
-                tracing::warn!(
-                    m,
-                    n,
-                    k,
-                    "Metal MPSMatrixMultiplication does not support BF16; dispatching large BF16 GEMM to scalar gemm_tiled_bf16"
-                );
-            });
-        }
-
         let (bias_slice, bias_dt) = match bias {
             Some((s, dt)) => (s, dt),
             None => (self.dummy_slice(), dtype),
@@ -2381,12 +2472,28 @@ impl MetalContext {
             _p1: 0,
             _p2: 0,
         };
+        if m <= 8 && k >= 64 {
+            return self.dispatch_kernel(
+                &format!("gemv_simd_{}", dtype.suffix()),
+                &[a, b, bias_slice, c],
+                &p,
+                MTLSize::d1(n.div_ceil(4)),
+                MTLSize::d1(128),
+                true,
+            );
+        }
+        let spec = self.arch_spec();
+        let kernel_name = match dtype {
+            MetalDType::Bf16 => spec.gemm_bf16_kernel,
+            MetalDType::F16 => "gemm_sgm_f16",
+            MetalDType::F32 => "gemm_sgm_f32",
+        };
         self.dispatch_kernel(
-            &format!("gemm_tiled_{}", dtype.suffix()),
+            kernel_name,
             &[a, b, bias_slice, c],
             &p,
-            MTLSize::d2(n.div_ceil(16), m.div_ceil(16)),
-            MTLSize::d2(16, 16),
+            MTLSize::d2(n.div_ceil(64), m.div_ceil(64)),
+            MTLSize::d1(128),
             true,
         )
     }
@@ -2551,6 +2658,45 @@ mod tests {
         assert_eq!(to_u32(42, "ok").unwrap(), 42);
         #[cfg(target_pointer_width = "64")]
         assert!(to_u32((u32::MAX as usize) + 1, "overflow").is_err());
+    }
+
+    #[test]
+    fn metal_arch_spec_and_simdgroup_matrix_shader_exports() {
+        let a7 = MetalArchSpec::for_device(false, false);
+        assert_eq!(a7.family, MetalGpuFamily::Apple7_8);
+        assert!(!a7.has_native_bfloat_mma);
+        assert_eq!(a7.gemm_bf16_kernel, "gemm_sgm_bf16_a7");
+        assert_eq!(a7.sdpa_bf16_kernel, "flash_sdpa_sgm_bf16_a7");
+
+        // Apple9 hardware with an older metallib lacking `_a9` falls back cleanly to `_a7`.
+        let a9_fallback = MetalArchSpec::for_device(true, false);
+        assert_eq!(a9_fallback, MetalArchSpec::APPLE7_8);
+
+        let a9 = MetalArchSpec::for_device(true, true);
+        assert_eq!(a9.family, MetalGpuFamily::Apple9Plus);
+        assert!(a9.has_native_bfloat_mma);
+        assert_eq!(a9.gemm_bf16_kernel, "gemm_sgm_bf16_a9");
+        assert_eq!(a9.sdpa_bf16_kernel, "flash_sdpa_sgm_bf16_a9");
+
+        let metal_src = include_str!("../csrc/metal/strassen_kernels.metal");
+        for token in [
+            "#include <metal_simdgroup_matrix>",
+            "DEFINE_GEMV_SIMD(bf16,",
+            "DEFINE_GEMM_SGM(bf16_a7,",
+            "DEFINE_GEMM_SGM(f16,",
+            "DEFINE_GEMM_SGM(f32,",
+            "DEFINE_GEMM_SGM(bf16_a9,",
+            "DEFINE_FLASH_SDPA_SGM(bf16_a7,",
+            "DEFINE_FLASH_SDPA_SGM(f16,",
+            "DEFINE_FLASH_SDPA_SGM(f32,",
+            "DEFINE_FLASH_SDPA_SGM(bf16_a9,",
+            "simdgroup_multiply_accumulate",
+        ] {
+            assert!(
+                metal_src.contains(token),
+                "strassen_kernels.metal is missing expected simdgroup_matrix token `{token}`"
+            );
+        }
     }
 
     #[test]

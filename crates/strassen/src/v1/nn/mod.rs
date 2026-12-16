@@ -32,8 +32,9 @@ pub use conv::{
 };
 pub use linear::{Linear, LinearPrologue, PreparedFp8Input, PreparedInt8Input};
 pub use moe::{
-    MoeRouting, embedding_lookup, moe_combine_scatter_add, moe_gather_rows, moe_route_topk,
-    scatter_rows_in_place,
+    MoeRouting, MoeRoutingDevice, embedding_lookup, moe_combine_scatter_add,
+    moe_combine_scatter_add_device, moe_gather_rows, moe_gather_rows_device, moe_grouped_gemm_bf16,
+    moe_route_topk, moe_route_topk_device, scatter_rows_in_place,
 };
 pub use norm::{AdalnTable, GroupNorm, LayerNorm, LayerScale, RMSNorm, RMSNorm2d};
 pub use ops::{
