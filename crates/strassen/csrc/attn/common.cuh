@@ -24,9 +24,12 @@ constexpr int kWarpSize = 32;
 constexpr int kWarps = 8;                    // 8 warps = 256 threads/CTA
 constexpr int kThreads = kWarps * kWarpSize; // 256
 constexpr int kCtaQ = 128;                   // 8 warps x 16 query rows/warp
-constexpr int kCtaK = 64;                    // 64 keys per KV tile
+constexpr int kCtaK = 64;                    // 64 keys per KV tile (Class A / Class B)
+constexpr int kCtaKBlackwell = 128;          // 128 keys per KV tile (Class C tcgen05)
 constexpr int kSolBlockQ = 64;               // 64-token Sol query routing block
 constexpr int kSolBlockK = 64;               // 64-token Sol key routing block
+constexpr int kSolSuperTileQ = 256;          // 4 x 64-token Sol super-tile Q (Class C)
+constexpr int kSolSuperTileK = 128;          // 2 x 64-token Sol super-tile K (Class C)
 constexpr int kHeadDim = 128;                // Head dimension D = 128
 constexpr int kKMeanChunkRows = 1024;
 constexpr int kVChunkRows = 512;
@@ -228,6 +231,26 @@ __device__ __forceinline__ uint8_t float_to_fp8_e4m3fn(float x) {
     }
     return static_cast<uint8_t>(sign | (static_cast<uint32_t>(exp) << 3) | (mant & 7u));
 #endif
+}
+
+// Pack two float32 values into two FP8 E4M3fn bytes (lo in bits [0..7], hi in bits [8..15]).
+__device__ __forceinline__ uint16_t float2_to_fp8_e4m3fn_x2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t packed = 0;
+    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(hi), "f"(lo));
+    return packed;
+#else
+    return static_cast<uint16_t>(float_to_fp8_e4m3fn(lo)) |
+           (static_cast<uint16_t>(float_to_fp8_e4m3fn(hi)) << 8);
+#endif
+}
+
+// Pack four float32 values into four FP8 E4M3fn bytes in a uint32_t.
+__device__ __forceinline__ uint32_t float4_to_fp8_e4m3fn_x4(
+    float v0, float v1, float v2, float v3) {
+    const uint16_t lo = float2_to_fp8_e4m3fn_x2(v0, v1);
+    const uint16_t hi = float2_to_fp8_e4m3fn_x2(v2, v3);
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
 }
 
 // Warp-butterfly H_128 random-sign Hadamard rotation over 32 lanes x 4 channels = 128 dims.
@@ -476,7 +499,173 @@ __host__ inline bool compute_workspace_layout(
     return true;
 }
 
-__host__ inline cudaError_t check_int8_tensor_core_arch() {
+struct HopperWorkspaceLayout {
+    WorkspaceLayout base;
+    size_t lse_tmp_off;
+    size_t total_bytes;
+};
+
+__host__ inline bool compute_hopper_workspace_layout(
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int sparse_mode,
+    HopperWorkspaceLayout* out) {
+    if (out == nullptr ||
+        !compute_workspace_layout(batch, heads, seq_q, seq_k, head_dim, sparse_mode, &out->base)) {
+        return false;
+    }
+    size_t off = out->base.total_bytes;
+    if (sparse_mode != 0) {
+        const size_t bh = static_cast<size_t>(batch) * static_cast<size_t>(heads);
+        out->lse_tmp_off = off;
+        off = align_up_256(off + bh * static_cast<size_t>(seq_q) * sizeof(float));
+    } else {
+        out->lse_tmp_off = 0;
+    }
+    out->total_bytes = off;
+    return true;
+}
+
+struct BlackwellWorkspaceLayout {
+    size_t q_f8_off;
+    size_t k_f8_off;
+    size_t v_f8_t_off;
+    size_t q_descale_off;
+    size_t k_descale_off;
+    size_t v_amax_partial_off;
+    size_t v_scale_off;
+    size_t q_c_off;
+    size_t k_c_off;
+    size_t v_m_off;
+    size_t thresh_off;
+    size_t exact_counts_off;
+    size_t exact_indices_off;
+    size_t exact_bitmask_off;
+    size_t pooled_mask_off;
+    size_t pooled_counts_off;
+    size_t pooled_indices_off;
+    size_t lse_tmp_off;
+    size_t total_bytes;
+
+    int num_q_cta;
+    int num_q_blk;
+    int num_k_blk;
+    int num_k_words;
+    int num_v_chunks;
+    int q_tiles_256;
+    int k_tiles_128;
+    int seq_q_pad;
+    int seq_k_pad;
+};
+
+__host__ inline bool compute_blackwell_workspace_layout(
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int sparse_mode,
+    BlackwellWorkspaceLayout* out) {
+    if (batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim != kHeadDim || out == nullptr) {
+        return false;
+    }
+    const int num_q_cta = ceil_div(seq_q, kCtaQ);
+    const int num_q_blk = ceil_div(seq_q, kSolBlockQ);
+    const int num_k_blk = ceil_div(seq_k, kSolBlockK);
+    const int num_k_words = ceil_div(num_k_blk, 32);
+    const int num_v_chunks = ceil_div(seq_k, kVChunkRows);
+    const int q_tiles_256 = ceil_div(seq_q, kSolSuperTileQ);
+    const int k_tiles_128 = ceil_div(seq_k, kSolSuperTileK);
+    const int seq_q_pad = num_q_cta * kCtaQ;
+    const int seq_k_pad = k_tiles_128 * kCtaKBlackwell;
+    const size_t bh = static_cast<size_t>(batch) * static_cast<size_t>(heads);
+
+    size_t off = 0;
+    out->q_f8_off = off;
+    off = align_up_256(off + bh * static_cast<size_t>(seq_q_pad) * static_cast<size_t>(kHeadDim) * sizeof(uint8_t));
+
+    out->k_f8_off = off;
+    off = align_up_256(off + bh * static_cast<size_t>(seq_k_pad) * static_cast<size_t>(kHeadDim) * sizeof(uint8_t));
+
+    out->v_f8_t_off = off;
+    off = align_up_256(off + bh * static_cast<size_t>(kHeadDim) * static_cast<size_t>(seq_k_pad) * sizeof(uint8_t));
+
+    out->q_descale_off = off;
+    off = align_up_256(off + bh * sizeof(float));
+
+    out->k_descale_off = off;
+    off = align_up_256(off + bh * sizeof(float));
+
+    out->v_amax_partial_off = off;
+    off = align_up_256(off + bh * static_cast<size_t>(num_v_chunks) * static_cast<size_t>(kHeadDim) * sizeof(float));
+
+    out->v_scale_off = off;
+    off = align_up_256(off + bh * static_cast<size_t>(kHeadDim) * sizeof(float));
+
+    if (sparse_mode != 0) {
+        out->q_c_off = off;
+        off = align_up_256(off + bh * static_cast<size_t>(num_q_blk) * static_cast<size_t>(kHeadDim) * sizeof(__nv_bfloat16));
+
+        out->k_c_off = off;
+        off = align_up_256(off + bh * static_cast<size_t>(num_k_blk) * static_cast<size_t>(kHeadDim) * sizeof(__nv_bfloat16));
+
+        out->v_m_off = off;
+        off = align_up_256(off + bh * static_cast<size_t>(num_k_blk) * static_cast<size_t>(kHeadDim) * sizeof(__nv_bfloat16));
+
+        out->thresh_off = off;
+        off = align_up_256(off + bh * static_cast<size_t>(num_q_blk) * sizeof(float));
+
+        out->exact_counts_off = off;
+        off = align_up_256(off + bh * static_cast<size_t>(num_q_cta) * sizeof(int32_t));
+
+        out->exact_indices_off = off;
+        off = align_up_256(off + bh * static_cast<size_t>(num_q_cta) * static_cast<size_t>(num_k_blk) * sizeof(int32_t));
+
+        out->exact_bitmask_off = off;
+        off = align_up_256(off + bh * static_cast<size_t>(num_q_cta) * static_cast<size_t>(num_k_words) * sizeof(uint32_t));
+
+        out->pooled_mask_off = off;
+        off = align_up_256(off + bh * static_cast<size_t>(q_tiles_256) * static_cast<size_t>(k_tiles_128) * sizeof(int8_t));
+
+        out->pooled_counts_off = off;
+        off = align_up_256(off + bh * static_cast<size_t>(q_tiles_256) * sizeof(int32_t));
+
+        out->pooled_indices_off = off;
+        off = align_up_256(off + bh * static_cast<size_t>(q_tiles_256) * static_cast<size_t>(k_tiles_128) * sizeof(int32_t));
+
+        out->lse_tmp_off = off;
+        off = align_up_256(off + bh * static_cast<size_t>(seq_q) * sizeof(float));
+    } else {
+        out->q_c_off = 0;
+        out->k_c_off = 0;
+        out->v_m_off = 0;
+        out->thresh_off = 0;
+        out->exact_counts_off = 0;
+        out->exact_indices_off = 0;
+        out->exact_bitmask_off = 0;
+        out->pooled_mask_off = 0;
+        out->pooled_counts_off = 0;
+        out->pooled_indices_off = 0;
+        out->lse_tmp_off = 0;
+    }
+
+    out->total_bytes = off;
+    out->num_q_cta = num_q_cta;
+    out->num_q_blk = num_q_blk;
+    out->num_k_blk = num_k_blk;
+    out->num_k_words = num_k_words;
+    out->num_v_chunks = num_v_chunks;
+    out->q_tiles_256 = q_tiles_256;
+    out->k_tiles_128 = k_tiles_128;
+    out->seq_q_pad = seq_q_pad;
+    out->seq_k_pad = seq_k_pad;
+    return true;
+}
+
+__host__ inline cudaError_t get_current_device_sm(int* out_sm) {
     int dev = 0;
     cudaError_t err = cudaGetDevice(&dev);
     if (err != cudaSuccess) {
@@ -492,12 +681,39 @@ __host__ inline cudaError_t check_int8_tensor_core_arch() {
     if (err != cudaSuccess) {
         return err;
     }
-    const int sm = major * 10 + minor;
+    *out_sm = major * 10 + minor;
+    return cudaSuccess;
+}
+
+__host__ inline cudaError_t check_int8_tensor_core_arch() {
+    int sm = 0;
+    cudaError_t err = get_current_device_sm(&sm);
+    if (err != cudaSuccess) {
+        return err;
+    }
     if (sm < 80 || sm == 103) {
         // SM103 (B300) lacks hardware INT8 Tensor Cores; SM < 80 lacks m16n8k32 s8 MMA.
         return cudaErrorNotSupported;
     }
     return cudaSuccess;
+}
+
+__host__ inline cudaError_t check_sm90_wgmma_arch() {
+    int sm = 0;
+    cudaError_t err = get_current_device_sm(&sm);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    return (sm == 90) ? cudaSuccess : cudaErrorNotSupported;
+}
+
+__host__ inline cudaError_t check_sm100_tcgen05_arch() {
+    int sm = 0;
+    cudaError_t err = get_current_device_sm(&sm);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    return (sm == 100 || sm == 103) ? cudaSuccess : cudaErrorNotSupported;
 }
 
 // ============================================================================
@@ -588,6 +804,167 @@ cudaError_t launch_fp8_hadamard_quant(
     int heads,
     int seq_len,
     int64_t x_seq_stride,
+    cudaStream_t stream);
+
+cudaError_t launch_quant_v_fp8_transposed(
+    const __nv_bfloat16* v,
+    float* v_amax_partial,
+    uint8_t* v_f8_t,
+    float* v_scale,
+    __nv_bfloat16* v_m,
+    int batch,
+    int heads,
+    int seq_k,
+    int num_k_blk,
+    int num_v_chunks,
+    int seq_k_pad,
+    int64_t v_seq_stride,
+    cudaStream_t stream);
+
+cudaError_t launch_fp8_hadamard_quant_bhsd(
+    const __nv_bfloat16* x,
+    uint8_t* out_fp8_bhsd,
+    float* out_descale,
+    __nv_bfloat16* x_c,
+    int batch,
+    int heads,
+    int seq_len,
+    int seq_pad,
+    int num_blk,
+    int64_t x_seq_stride,
+    cudaStream_t stream);
+
+cudaError_t launch_sol_pool_4x2(
+    const uint32_t* exact_bitmask,
+    int8_t* pooled_mask,
+    int32_t* pooled_counts,
+    int32_t* pooled_indices,
+    int batch,
+    int heads,
+    int num_q_cta,
+    int num_k_blk,
+    int num_k_words,
+    int q_tiles_256,
+    int k_tiles_128,
+    int q_tile_start,
+    int sink_q_end_tile,
+    int sink_k_end_tile,
+    cudaStream_t stream);
+
+cudaError_t launch_sol_approx_merge_bitmask_tc(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_c,
+    const __nv_bfloat16* v_m,
+    const uint32_t* exact_bitmask,
+    __nv_bfloat16* out,
+    float* lse_bh_io,
+    float* lse_bsh_out,
+    const int64_t* k_sum_i64,
+    const float* prev_k_mean,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int q_start_row,
+    int q_cta_start,
+    int num_q_cta,
+    int num_k_blk,
+    int num_k_words,
+    int64_t q_seq_stride,
+    int64_t o_seq_stride,
+    float scale_log2,
+    cudaStream_t stream);
+
+cudaError_t launch_sol_approx_merge_pooled_tc(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_c,
+    const __nv_bfloat16* v_m,
+    const int8_t* pooled_mask,
+    __nv_bfloat16* out,
+    const float* lse_bh,
+    float* lse_bsh_out,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int q_start_row,
+    int num_k_blk,
+    int q_tiles,
+    int k_tiles,
+    int tile_q_blocks,
+    int tile_k_blocks,
+    int64_t q_seq_stride,
+    int64_t o_seq_stride,
+    float scale_log2,
+    cudaStream_t stream);
+
+cudaError_t launch_sol_merge_prefix_keys_tc(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_prefix,
+    const __nv_bfloat16* v_prefix,
+    __nv_bfloat16* out,
+    float* lse_bsh_io,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_prefix,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale_log2,
+    cudaStream_t stream);
+
+cudaError_t launch_attn_wgmma_sm90(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    __nv_bfloat16* out,
+    float* lse_out,
+    void* workspace,
+    size_t workspace_bytes,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale,
+    float tau,
+    int q_start_row,
+    int sink_q_tokens,
+    int sink_k_tokens,
+    const float* prev_k_mean,
+    float* next_k_mean,
+    bool sparse_mode,
+    cudaStream_t stream);
+
+cudaError_t launch_attn_tcgen05_sm100(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    __nv_bfloat16* out,
+    float* lse_out,
+    void* workspace,
+    size_t workspace_bytes,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale,
+    float tau,
+    int q_start_row,
+    int sink_q_tokens,
+    int sink_k_tokens,
+    bool sparse_mode,
     cudaStream_t stream);
 
 }  // namespace strassen_attn

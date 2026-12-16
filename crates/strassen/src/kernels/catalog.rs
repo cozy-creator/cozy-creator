@@ -124,9 +124,8 @@ pub struct ArchSpec {
 
     // Attention & Conv strategies
     pub prefers_cudnn_sdpa: bool,
-    /// Whether automatic H3 `Fast`/`Aggressive` profiles engage SM80 `mma.sync` Sol sparse attention
-    /// (`false` on Hopper `sm_90` and datacenter Blackwell `sm_100`/`sm_103` where native WGMMA FA3 /
-    /// `tcgen05` UMMA cuDNN SDPA beats SM80 Sol; explicit Sol pins still override).
+    /// Whether automatic H3 `Fast`/`Aggressive` profiles engage native Sol block-sparse attention
+    /// (`SolInt8` on `MmaSync`, `SolWgmma` on Hopper `sm_90a`, `SolFp8` on Blackwell `sm_100a/103a`).
     pub allows_auto_h3_sol: bool,
     pub has_attn4_int4: bool,
     pub has_sage3_fp4: bool,
@@ -282,7 +281,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
         w4a8_unpack_min_m: Some(32),
         prefers_cudnn_sdpa: true,
-        allows_auto_h3_sol: false,
+        allows_auto_h3_sol: true,
         has_attn4_int4: false,
         has_sage3_fp4: false,
         conv8_tile_config: None,
@@ -307,7 +306,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         nvfp4_strategy: Nvfp4Strategy::Tcgen05BlockScaled,
         w4a8_unpack_min_m: Some(32),
         prefers_cudnn_sdpa: true,
-        allows_auto_h3_sol: false,
+        allows_auto_h3_sol: true,
         has_attn4_int4: false,
         has_sage3_fp4: false,
         conv8_tile_config: None,
@@ -332,7 +331,7 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         nvfp4_strategy: Nvfp4Strategy::Tcgen05BlockScaled,
         w4a8_unpack_min_m: None,
         prefers_cudnn_sdpa: true,
-        allows_auto_h3_sol: false,
+        allows_auto_h3_sol: true,
         has_attn4_int4: false,
         has_sage3_fp4: false,
         conv8_tile_config: None,

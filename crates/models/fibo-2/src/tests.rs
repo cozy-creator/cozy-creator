@@ -1099,7 +1099,11 @@ fn fibo2_prepared_qkv_swiglu_batched_adaln_and_split_slices_match_reference_and_
     let mut pipe = Fibo2Pipeline::new(Arc::clone(&engine), model);
     assert_eq!(pipe.attn_policy().profile, InferenceProfile::Quality);
     assert_eq!(pipe.attn_policy().backend, AttentionBackend::Auto);
-    let fast_pol = AttentionPolicy::for_image_model(InferenceProfile::Fast, SmArch::Sm120);
+    let fast_pol = AttentionPolicy::from_table(
+        strassen::adapter::ModelWorkload::ImageDit,
+        InferenceProfile::Fast,
+        SmArch::Sm120,
+    );
     pipe.set_attn_policy(fast_pol.clone());
     assert_eq!(pipe.attn_policy(), &fast_pol);
 }

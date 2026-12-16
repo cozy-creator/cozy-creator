@@ -791,184 +791,7 @@ __global__ void __launch_bounds__(kThreads, 2) attn_int8_sol_mma_128_kernel(
 }
 
 // ============================================================================
-// 2. Upgraded Warp-Per-Row Prefix-Keys LSE Merge (Zero Inner-Loop __syncthreads)
-// ============================================================================
-
-__global__ void __launch_bounds__(kThreads) sol_merge_prefix_keys_bf16_kernel(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k_prefix,
-    const __nv_bfloat16* __restrict__ v_prefix,
-    __nv_bfloat16* __restrict__ out,
-    float* __restrict__ lse,
-    int heads,
-    int seq_q,
-    int seq_prefix,
-    int64_t q_seq_stride,
-    int64_t k_seq_stride,
-    int64_t v_seq_stride,
-    int64_t o_seq_stride,
-    float scale_log2) {
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int row = blockIdx.x * kWarps + warp;
-    const int head = blockIdx.y;
-    const int b = blockIdx.z;
-    if (row >= seq_q) {
-        return;
-    }
-
-    const __nv_bfloat16* q_ptr =
-        q + (static_cast<int64_t>(b) * seq_q + row) * q_seq_stride + static_cast<int64_t>(head) * kHeadDim + lane * 4;
-    const __nv_bfloat16* k_head =
-        k_prefix + static_cast<int64_t>(b) * seq_prefix * k_seq_stride + static_cast<int64_t>(head) * kHeadDim + lane * 4;
-    const __nv_bfloat16* v_head =
-        v_prefix + static_cast<int64_t>(b) * seq_prefix * v_seq_stride + static_cast<int64_t>(head) * kHeadDim + lane * 4;
-    __nv_bfloat16* o_ptr =
-        out + (static_cast<int64_t>(b) * seq_q + row) * o_seq_stride + static_cast<int64_t>(head) * kHeadDim + lane * 4;
-
-    float q_val[4];
-    load_bf16x4(q_ptr, q_val);
-
-    float m_p = -INFINITY;
-    float l_p = 0.0f;
-    float o_p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    for (int kp = 0; kp < seq_prefix; ++kp) {
-        float k_val[4];
-        float v_val[4];
-        load_bf16x4(k_head + static_cast<int64_t>(kp) * k_seq_stride, k_val);
-        load_bf16x4(v_head + static_cast<int64_t>(kp) * v_seq_stride, v_val);
-        const float dot = warp_reduce_sum(
-            q_val[0] * k_val[0] + q_val[1] * k_val[1] + q_val[2] * k_val[2] + q_val[3] * k_val[3]);
-        const float s = dot * scale_log2;
-        const float m_new = fmaxf(m_p, s);
-        const float alpha = (m_p == -INFINITY) ? 0.0f : exp2f(m_p - m_new);
-        const float p = exp2f(s - m_new);
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            o_p[c] = o_p[c] * alpha + p * v_val[c];
-        }
-        l_p = l_p * alpha + p;
-        m_p = m_new;
-    }
-
-    if (l_p <= 0.0f) {
-        return;
-    }
-
-    const int64_t lse_idx = (static_cast<int64_t>(b) * seq_q + row) * heads + head;
-    const float lse_old_log2 = lse[lse_idx] * kLog2E;
-    const float lse_pref_log2 = m_p + log2f(l_p);
-    const float top = fmaxf(lse_old_log2, lse_pref_log2);
-    const float w_old = (lse_old_log2 == -INFINITY) ? 0.0f : exp2f(lse_old_log2 - top);
-    const float w_pref = exp2f(lse_pref_log2 - top);
-    const float denom = w_old + w_pref;
-    const float inv_lp = 1.0f / l_p;
-
-    float old_o[4];
-    load_bf16x4(o_ptr, old_o);
-    float merged[4];
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        const float pref_o = o_p[c] * inv_lp;
-        merged[c] = (denom > 0.0f) ? ((old_o[c] * w_old + pref_o * w_pref) / denom) : old_o[c];
-    }
-    store_bf16x4(o_ptr, merged);
-
-    if (lane == 0) {
-        lse[lse_idx] = (top + log2f(fmaxf(denom, 1e-30f))) * kLn2;
-    }
-}
-
-// ============================================================================
-// 3. Upgraded Warp-Per-Row Sol Approximate Merge (Zero Inner-Loop __syncthreads)
-// ============================================================================
-
-__global__ void __launch_bounds__(kThreads) sol_approx_merge_bf16_kernel(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k_c,
-    const __nv_bfloat16* __restrict__ v_m,
-    const int8_t* __restrict__ pooled_mask,
-    __nv_bfloat16* __restrict__ out,
-    const float* __restrict__ lse,
-    int heads,
-    int tokens,
-    int num_blocks,
-    int q_tiles,
-    int k_tiles,
-    int tile_q_blocks,
-    int tile_k_blocks,
-    float scale_log2) {
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int row = blockIdx.x * kWarps + warp;
-    const int head = blockIdx.y;
-    if (row >= tokens) {
-        return;
-    }
-
-    const int64_t row_off = (static_cast<int64_t>(row) * heads + head) * kHeadDim + lane * 4;
-    float q_val[4];
-    load_bf16x4(q + row_off, q_val);
-
-    const int q_tile = row / (tile_q_blocks * kSolBlockQ);
-    const int8_t* pooled_row = pooled_mask + (static_cast<int64_t>(head) * q_tiles + q_tile) * k_tiles;
-    const __nv_bfloat16* kc_head = k_c + static_cast<int64_t>(head) * num_blocks * kHeadDim + lane * 4;
-    const __nv_bfloat16* vm_head = v_m + static_cast<int64_t>(head) * num_blocks * kHeadDim + lane * 4;
-
-    float m_i = -INFINITY;
-    float l_i = 0.0f;
-    float o_i[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    for (int j = 0; j < num_blocks; ++j) {
-        const int kt = j / tile_k_blocks;
-        if (kt < k_tiles && pooled_row[kt] != 0) {
-            continue;
-        }
-        float kc_val[4];
-        float vm_val[4];
-        load_bf16x4(kc_head + static_cast<int64_t>(j) * kHeadDim, kc_val);
-        load_bf16x4(vm_head + static_cast<int64_t>(j) * kHeadDim, vm_val);
-        const float dot = warp_reduce_sum(
-            q_val[0] * kc_val[0] + q_val[1] * kc_val[1] + q_val[2] * kc_val[2] + q_val[3] * kc_val[3]);
-        const int len_j = min(kSolBlockK, tokens - j * kSolBlockK);
-        const float s = dot * scale_log2 + log2f(static_cast<float>(len_j));
-        const float m_new = fmaxf(m_i, s);
-        const float alpha = (m_i == -INFINITY) ? 0.0f : exp2f(m_i - m_new);
-        const float p = exp2f(s - m_new);
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            o_i[c] = o_i[c] * alpha + p * vm_val[c];
-        }
-        l_i = l_i * alpha + p;
-        m_i = m_new;
-    }
-
-    if (l_i <= 0.0f) {
-        return;
-    }
-
-    float exact_out[4];
-    load_bf16x4(out + row_off, exact_out);
-    const float lse_exact = lse[static_cast<int64_t>(head) * tokens + row] * kLog2E;
-    const float lse_approx = m_i + log2f(fmaxf(l_i, 1e-30f));
-    const float top = fmaxf(lse_exact, lse_approx);
-    const float w_exact = exp2f(lse_exact - top);
-    const float w_approx = exp2f(lse_approx - top);
-    const float inv_li = 1.0f / fmaxf(l_i, 1e-30f);
-    const float inv_denom = 1.0f / (w_exact + w_approx);
-
-    float merged[4];
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        const float approx = o_i[c] * inv_li;
-        merged[c] = (exact_out[c] * w_exact + approx * w_approx) * inv_denom;
-    }
-    store_bf16x4(out + row_off, merged);
-}
-
-// ============================================================================
-// 4. Unified Host Pipeline Launcher
+// 2. Unified Host Pipeline Launcher (Class-A INT8 Dense & Sol Block-Sparse)
 // ============================================================================
 
 template <bool kSparse, bool kReturnLse>
@@ -1133,17 +956,43 @@ STRASSEN_EXPORT int strassen_attn_workspace_bytes(
     if (desc == nullptr || out_bytes == nullptr) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    if (desc->mode != STRASSEN_ATTN_INT8_DENSE && desc->mode != STRASSEN_ATTN_SOL_INT8) {
-        return static_cast<int>(cudaErrorInvalidValue);
+    switch (desc->mode) {
+        case STRASSEN_ATTN_INT8_DENSE:
+        case STRASSEN_ATTN_SOL_INT8: {
+            strassen_attn::WorkspaceLayout layout{};
+            if (!strassen_attn::compute_workspace_layout(
+                    desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
+                    (desc->mode == STRASSEN_ATTN_SOL_INT8) ? 1 : 0, &layout)) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+            *out_bytes = layout.total_bytes;
+            return static_cast<int>(cudaSuccess);
+        }
+        case STRASSEN_ATTN_SAGE2_FP8:
+        case STRASSEN_ATTN_SOL_WGMMA: {
+            strassen_attn::HopperWorkspaceLayout layout{};
+            if (!strassen_attn::compute_hopper_workspace_layout(
+                    desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
+                    (desc->mode == STRASSEN_ATTN_SOL_WGMMA) ? 1 : 0, &layout)) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+            *out_bytes = layout.total_bytes;
+            return static_cast<int>(cudaSuccess);
+        }
+        case STRASSEN_ATTN_FP8_DENSE:
+        case STRASSEN_ATTN_SOL_FP8: {
+            strassen_attn::BlackwellWorkspaceLayout layout{};
+            if (!strassen_attn::compute_blackwell_workspace_layout(
+                    desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
+                    (desc->mode == STRASSEN_ATTN_SOL_FP8) ? 1 : 0, &layout)) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+            *out_bytes = layout.total_bytes;
+            return static_cast<int>(cudaSuccess);
+        }
+        default:
+            return static_cast<int>(cudaErrorInvalidValue);
     }
-    strassen_attn::WorkspaceLayout layout{};
-    if (!strassen_attn::compute_workspace_layout(
-            desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
-            (desc->mode == STRASSEN_ATTN_SOL_INT8) ? 1 : 0, &layout)) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    *out_bytes = layout.total_bytes;
-    return static_cast<int>(cudaSuccess);
 }
 
 STRASSEN_EXPORT int strassen_attn_fwd(
@@ -1161,38 +1010,58 @@ STRASSEN_EXPORT int strassen_attn_fwd(
     const bool ret_lse = (desc->lse_out != nullptr);
     cudaError_t err = cudaErrorInvalidValue;
 
-    if (desc->mode == STRASSEN_ATTN_INT8_DENSE) {
-        if (ret_lse) {
-            err = strassen_attn::launch_int8_sol_impl<false, true>(
-                qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
-                desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
-                desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
-                desc->scale, 0.0f, desc->q_start_row, 0, 0,
-                desc->prev_k_mean, desc->next_k_mean, stream);
-        } else {
-            err = strassen_attn::launch_int8_sol_impl<false, false>(
-                qp, kp, vp, op, nullptr, workspace, workspace_bytes,
-                desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
-                desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
-                desc->scale, 0.0f, desc->q_start_row, 0, 0,
-                desc->prev_k_mean, desc->next_k_mean, stream);
-        }
-    } else if (desc->mode == STRASSEN_ATTN_SOL_INT8) {
-        if (ret_lse) {
-            err = strassen_attn::launch_int8_sol_impl<true, true>(
+    switch (desc->mode) {
+        case STRASSEN_ATTN_INT8_DENSE:
+            err = ret_lse
+                      ? strassen_attn::launch_int8_sol_impl<false, true>(
+                            qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
+                            desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
+                            desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
+                            desc->scale, 0.0f, desc->q_start_row, 0, 0,
+                            desc->prev_k_mean, desc->next_k_mean, stream)
+                      : strassen_attn::launch_int8_sol_impl<false, false>(
+                            qp, kp, vp, op, nullptr, workspace, workspace_bytes,
+                            desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
+                            desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
+                            desc->scale, 0.0f, desc->q_start_row, 0, 0,
+                            desc->prev_k_mean, desc->next_k_mean, stream);
+            break;
+        case STRASSEN_ATTN_SOL_INT8:
+            err = ret_lse
+                      ? strassen_attn::launch_int8_sol_impl<true, true>(
+                            qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
+                            desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
+                            desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
+                            desc->scale, desc->tau, desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens,
+                            desc->prev_k_mean, desc->next_k_mean, stream)
+                      : strassen_attn::launch_int8_sol_impl<true, false>(
+                            qp, kp, vp, op, nullptr, workspace, workspace_bytes,
+                            desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
+                            desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
+                            desc->scale, desc->tau, desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens,
+                            desc->prev_k_mean, desc->next_k_mean, stream);
+            break;
+        case STRASSEN_ATTN_SAGE2_FP8:
+        case STRASSEN_ATTN_SOL_WGMMA:
+            err = strassen_attn::launch_attn_wgmma_sm90(
                 qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
                 desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
                 desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
                 desc->scale, desc->tau, desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens,
-                desc->prev_k_mean, desc->next_k_mean, stream);
-        } else {
-            err = strassen_attn::launch_int8_sol_impl<true, false>(
-                qp, kp, vp, op, nullptr, workspace, workspace_bytes,
+                desc->prev_k_mean, desc->next_k_mean, (desc->mode == STRASSEN_ATTN_SOL_WGMMA), stream);
+            break;
+        case STRASSEN_ATTN_FP8_DENSE:
+        case STRASSEN_ATTN_SOL_FP8:
+            err = strassen_attn::launch_attn_tcgen05_sm100(
+                qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
                 desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
                 desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
                 desc->scale, desc->tau, desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens,
-                desc->prev_k_mean, desc->next_k_mean, stream);
-        }
+                (desc->mode == STRASSEN_ATTN_SOL_FP8), stream);
+            break;
+        default:
+            err = cudaErrorInvalidValue;
+            break;
     }
     return static_cast<int>(err);
 }
@@ -1329,13 +1198,13 @@ STRASSEN_EXPORT int strassen_sol_merge_prefix_keys_bf16(
         head_dim != strassen_attn::kHeadDim) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    const dim3 grid(strassen_attn::ceil_div(seq_q, strassen_attn::kWarps), heads, batch);
-    strassen_attn::sol_merge_prefix_keys_bf16_kernel<<<grid, strassen_attn::kThreads, 0, stream>>>(
+    return static_cast<int>(strassen_attn::launch_sol_merge_prefix_keys_tc(
         static_cast<const __nv_bfloat16*>(q),
         static_cast<const __nv_bfloat16*>(k_prefix),
         static_cast<const __nv_bfloat16*>(v_prefix),
         static_cast<__nv_bfloat16*>(out),
         lse,
+        batch,
         heads,
         seq_q,
         seq_prefix,
@@ -1343,8 +1212,8 @@ STRASSEN_EXPORT int strassen_sol_merge_prefix_keys_bf16(
         k_seq_stride,
         v_seq_stride,
         o_seq_stride,
-        scale * strassen_attn::kLog2E);
-    return static_cast<int>(cudaGetLastError());
+        scale * strassen_attn::kLog2E,
+        stream));
 }
 
 STRASSEN_EXPORT int strassen_sol_approx_merge_bf16(
@@ -1370,23 +1239,29 @@ STRASSEN_EXPORT int strassen_sol_approx_merge_bf16(
         head_dim != strassen_attn::kHeadDim) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    const dim3 grid(strassen_attn::ceil_div(tokens, strassen_attn::kWarps), heads, 1);
-    strassen_attn::sol_approx_merge_bf16_kernel<<<grid, strassen_attn::kThreads, 0, stream>>>(
+    const int64_t seq_stride = static_cast<int64_t>(heads) * strassen_attn::kHeadDim;
+    return static_cast<int>(strassen_attn::launch_sol_approx_merge_pooled_tc(
         static_cast<const __nv_bfloat16*>(q),
         static_cast<const __nv_bfloat16*>(k_c),
         static_cast<const __nv_bfloat16*>(v_m),
         pooled_mask,
         static_cast<__nv_bfloat16*>(out),
         lse,
+        nullptr,
+        1,
         heads,
         tokens,
+        tokens,
+        0,
         num_blocks,
         q_tiles,
         k_tiles,
         tile_q_blocks,
         tile_k_blocks,
-        scale * strassen_attn::kLog2E);
-    return static_cast<int>(cudaGetLastError());
+        seq_stride,
+        seq_stride,
+        scale * strassen_attn::kLog2E,
+        stream));
 }
 
 STRASSEN_EXPORT int strassen_attn_fp8_hadamard_quant_bf16(

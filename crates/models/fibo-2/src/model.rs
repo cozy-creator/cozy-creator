@@ -1204,6 +1204,7 @@ fn attn_policy_fingerprint(ctx: &StepCtx) -> usize {
     };
     mix(p.profile.as_str().as_bytes());
     mix(p.backend.as_str().as_bytes());
+    mix(p.dense_step_backend.as_str().as_bytes());
     mix(p.exact_backend.as_str().as_bytes());
     mix(&(p.dense_first_steps as u64).to_le_bytes());
     mix(&(p.dense_last_steps as u64).to_le_bytes());
@@ -1213,9 +1214,9 @@ fn attn_policy_fingerprint(ctx: &StepCtx) -> usize {
     }
     mix(&(p.protected_prefix as u64).to_le_bytes());
     mix(&p.tau.to_bits().to_le_bytes());
-    mix(&[u8::from(p.int8_pv), u8::from(p.sage3_per_block_mean), u8::from(p.explicit_backend)]);
+    mix(&[u8::from(p.explicit_backend)]);
     mix(&(p.sol_block_size as u64).to_le_bytes());
-    mix(&(p.min_sol_seq_len as u64).to_le_bytes());
+    mix(&(p.min_seq_len as u64).to_le_bytes());
     h as usize
 }
 
