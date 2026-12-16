@@ -208,58 +208,75 @@ impl VlmBackendArgs {
     }
 }
 
-/// Shared native Strassen CLIP / PickScore / DINOv2 scorer weights used by `score` and `prompt-expander`.
+/// Shared native Strassen CLIP-I / DINOv2 scorer weights used by `score` and `prompt-expander`.
 #[derive(Debug, Args)]
 pub(crate) struct NativeScorerArgs {
-    /// Path to native Strassen CLIP vision `.safetensors` weights (enables CLIP-I, and CLIP-T with text+tokenizer).
+    /// Path to native Strassen CLIP vision `.safetensors` weights (enables CLIP-I).
     #[arg(long)]
     pub(crate) clip_vision_model: Option<PathBuf>,
-    /// Optional path to separate CLIP text `.safetensors` weights (omit if combined in `--clip-vision-model`).
-    #[arg(long)]
+    /// Retired flag (fails loudly: CLIP-T dropped in favor of VLM SC + DPG + OCR).
+    #[arg(long, hide = true)]
     pub(crate) clip_text_model: Option<PathBuf>,
-    /// Path to CLIP tokenizer (`tokenizer.json` file, or directory with `tokenizer.json` or `vocab.json` + `merges.txt`).
-    #[arg(long)]
+    /// Retired flag (fails loudly: CLIP-T dropped in favor of VLM SC + DPG + OCR).
+    #[arg(long, hide = true)]
     pub(crate) clip_tokenizer: Option<PathBuf>,
-    /// Path to native Strassen PickScore_v1 (CLIP-ViT-H/14) `.safetensors` weights.
-    #[arg(long)]
+    /// Retired flag (fails loudly: PickScore dropped in favor of HPSv3 + Pairwise Arena).
+    #[arg(long, hide = true)]
     pub(crate) pickscore_model: Option<PathBuf>,
-    /// Optional path to PickScore tokenizer (falls back to sibling tokenizer or `--clip-tokenizer`).
-    #[arg(long)]
+    /// Retired flag (fails loudly: PickScore dropped in favor of HPSv3 + Pairwise Arena).
+    #[arg(long, hide = true)]
     pub(crate) pickscore_tokenizer: Option<PathBuf>,
-    /// Path to native Strassen DINOv2 `.safetensors` weights (enables DINOv2-I subject similarity and video subject consistency).
+    /// Path to native Strassen DINOv2 `.safetensors` weights (enables gated DINOv2-I subject similarity and video subject consistency).
     #[arg(long)]
     pub(crate) dinov2_weights: Option<PathBuf>,
 }
 
 pub(crate) struct LoadedNativeScorers {
     pub(crate) clip: Option<NativeClipScorer>,
-    pub(crate) pickscore: Option<NativeClipScorer>,
     pub(crate) dinov2: Option<NativeDinov2Scorer>,
 }
 
 impl NativeScorerArgs {
+    pub(crate) fn validate_retired_flags(&self) -> Result<()> {
+        for (flag, is_set, reason) in [
+            (
+                "--pickscore-model",
+                self.pickscore_model.is_some(),
+                "PickScore was retired in favor of HPSv3 + Pairwise Arena",
+            ),
+            (
+                "--pickscore-tokenizer",
+                self.pickscore_tokenizer.is_some(),
+                "PickScore was retired in favor of HPSv3 + Pairwise Arena",
+            ),
+            (
+                "--clip-text-model",
+                self.clip_text_model.is_some(),
+                "CLIP-T was retired in favor of VLM SC + DPG + OCR",
+            ),
+            (
+                "--clip-tokenizer",
+                self.clip_tokenizer.is_some(),
+                "CLIP-T was retired in favor of VLM SC + DPG + OCR",
+            ),
+        ] {
+            if is_set {
+                return Err(EvalError::Config(format!(
+                    "`{flag}` has been retired: {reason}."
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn load(
         &self,
         shared_engine: &mut Option<Arc<Engine>>,
     ) -> Result<LoadedNativeScorers> {
-        let clip = load_optional_clip_scorer(
-            self.clip_vision_model.as_deref(),
-            self.clip_text_model.as_deref(),
-            self.clip_tokenizer.as_deref(),
-            shared_engine,
-        )?;
-        let pickscore = load_optional_pickscore_scorer(
-            self.pickscore_model.as_deref(),
-            self.pickscore_tokenizer.as_deref(),
-            self.clip_tokenizer.as_deref(),
-            shared_engine,
-        )?;
+        self.validate_retired_flags()?;
+        let clip = load_optional_clip_scorer(self.clip_vision_model.as_deref(), shared_engine)?;
         let dinov2 = load_optional_dinov2_scorer(self.dinov2_weights.as_deref(), shared_engine)?;
-        Ok(LoadedNativeScorers {
-            clip,
-            pickscore,
-            dinov2,
-        })
+        Ok(LoadedNativeScorers { clip, dinov2 })
     }
 }
 
@@ -366,58 +383,15 @@ pub(crate) fn load_optional_face_id_scorer(
 
 fn load_optional_clip_scorer(
     clip_vision_model: Option<&Path>,
-    clip_text_model: Option<&Path>,
-    clip_tokenizer: Option<&Path>,
     shared_engine: &mut Option<Arc<Engine>>,
 ) -> Result<Option<NativeClipScorer>> {
-    match (clip_vision_model, clip_text_model, clip_tokenizer) {
-        (None, None, None) => Ok(None),
-        (None, Some(_), _) | (None, _, Some(_)) => Err(EvalError::Config(
-            "--clip-text-model and --clip-tokenizer require --clip-vision-model".into(),
-        )),
-        (Some(vision_path), text_opt, tok_opt) => {
-            let engine = shared_engine
-                .get_or_insert_with(default_strassen_engine)
-                .clone();
-            let scorer =
-                NativeClipScorer::from_safetensors_files(vision_path, text_opt, tok_opt, engine)?;
-            Ok(Some(scorer))
-        }
-    }
-}
-
-fn load_optional_pickscore_scorer(
-    pickscore_model: Option<&Path>,
-    pickscore_tokenizer: Option<&Path>,
-    fallback_clip_tokenizer: Option<&Path>,
-    shared_engine: &mut Option<Arc<Engine>>,
-) -> Result<Option<NativeClipScorer>> {
-    let Some(model_path) = pickscore_model else {
-        if pickscore_tokenizer.is_some() {
-            return Err(EvalError::Config(
-                "--pickscore-tokenizer requires --pickscore-model".into(),
-            ));
-        }
+    let Some(vision_path) = clip_vision_model else {
         return Ok(None);
-    };
-    let tok_path = if let Some(tp) = pickscore_tokenizer {
-        tp.to_path_buf()
-    } else if let Some(parent) = model_path.parent()
-        && (parent.join("tokenizer.json").is_file()
-            || (parent.join("vocab.json").is_file() && parent.join("merges.txt").is_file()))
-    {
-        parent.to_path_buf()
-    } else if let Some(fallback) = fallback_clip_tokenizer {
-        fallback.to_path_buf()
-    } else {
-        return Err(EvalError::Config(
-            "--pickscore-model requires --pickscore-tokenizer (or a sibling tokenizer.json / vocab.json+merges.txt)".into(),
-        ));
     };
     let engine = shared_engine
         .get_or_insert_with(default_strassen_engine)
         .clone();
-    let scorer = NativeClipScorer::from_pickscore_files(model_path, &tok_path, engine)?;
+    let scorer = NativeClipScorer::from_safetensors_files(vision_path, None, None, engine)?;
     Ok(Some(scorer))
 }
 

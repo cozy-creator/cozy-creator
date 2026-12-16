@@ -20,6 +20,24 @@ use crate::{EvalError, Result};
 /// Schema version for evaluation reports and protocols.
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
+/// Minimum VLM Semantic Consistency (`SC`) required for an Edit/Ref item to count toward gated
+/// preservation and identity aggregates (`Edit SSIM`, `DINOv2-I`, `ArcFace` / `FaceID`).
+pub const PRESERVATION_GATE_MIN_VLM_SC: f64 = 8.0;
+
+/// Return `true` when an evaluated item passes the success gate (`VLM SC >= 8.0 && !vlm_cp`)
+/// required for preservation/identity aggregation so ignored no-op edits and copy-pastes cannot
+/// inflate `Edit SSIM`, `DINOv2-I`, or `FaceID`.
+///
+/// When no VLM judge ran on the cohort (`any_vlm_judged == false`), unjudged items (`vlm == None`)
+/// remain eligible so offline / paired-parity / `--skip-judge` runs continue to summarize raw
+/// structural metrics.
+pub fn passes_preservation_gate(vlm: Option<&VieScore>, any_vlm_judged: bool) -> bool {
+    match vlm {
+        Some(v) => v.sc >= PRESERVATION_GATE_MIN_VLM_SC && !v.copy_paste_detected,
+        None => !any_vlm_judged,
+    }
+}
+
 /// Immutable protocol stamp attached to every evaluation report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvalProtocol {
@@ -45,8 +63,6 @@ pub struct EvalProtocol {
     pub face_id_backend: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub clip_backend: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub pickscore_backend: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dinov2_backend: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -82,7 +98,6 @@ impl EvalProtocol {
             vlm_preset: String::new(),
             face_id_backend: "disabled".to_owned(),
             clip_backend: "disabled".to_owned(),
-            pickscore_backend: String::new(),
             dinov2_backend: String::new(),
             metric_impls: BTreeMap::new(),
         }
@@ -181,10 +196,6 @@ pub struct ItemEvalScore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_i_sim: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clip_t_sim: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pick_score: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dinov2_i: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dinov2_subject_consistency: Option<f64>,
@@ -215,12 +226,8 @@ impl ItemEvalScore {
         if is_degenerate {
             flags.insert(FailureFlag::DegenerateOutput);
         }
-        let cp_pixel = self
-            .copy_paste
-            .as_ref()
-            .is_some_and(|c| c.verbatim_copy_suspected);
         let cp_vlm = self.vlm.as_ref().is_some_and(|v| v.copy_paste_detected);
-        if cp_pixel || cp_vlm {
+        if cp_vlm {
             flags.insert(FailureFlag::VerbatimCopy);
         }
         if self.is_human
@@ -309,17 +316,12 @@ pub struct TrackAggregate {
     pub passed: usize,
     pub pass_rate: f64,
     pub vlm_sc: Option<MetricStats>,
-    pub vlm_pq: Option<MetricStats>,
     pub vlm_overall: Option<MetricStats>,
     pub face_id: Option<MetricStats>,
     pub subject_sim: Option<MetricStats>,
     pub image_text_sim: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_i_sim: Option<MetricStats>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clip_t_sim: Option<MetricStats>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pick_score: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dinov2_i: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,17 +365,12 @@ pub struct ModelAggregate {
     pub passed: usize,
     pub pass_rate: f64,
     pub vlm_sc: Option<MetricStats>,
-    pub vlm_pq: Option<MetricStats>,
     pub vlm_overall: Option<MetricStats>,
     pub face_id: Option<MetricStats>,
     pub subject_sim: Option<MetricStats>,
     pub image_text_sim: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_i_sim: Option<MetricStats>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clip_t_sim: Option<MetricStats>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pick_score: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dinov2_i: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -430,6 +427,8 @@ pub fn aggregate_report(
             *flag_counts.entry(FailureFlag::ModeCollapse).or_insert(0) += 1;
         }
 
+        let any_vlm_judged = ok_items.iter().any(|r| r.vlm.is_some());
+
         out.insert(
             model.clone(),
             ModelAggregate {
@@ -448,12 +447,6 @@ pub fn aggregate_report(
                         .filter_map(|r| r.vlm.as_ref().map(|v| v.sc))
                         .collect::<Vec<_>>(),
                 ),
-                vlm_pq: MetricStats::from_values(
-                    &ok_items
-                        .iter()
-                        .filter_map(|r| r.vlm.as_ref().map(|v| v.pq))
-                        .collect::<Vec<_>>(),
-                ),
                 vlm_overall: MetricStats::from_values(
                     &ok_items
                         .iter()
@@ -463,6 +456,9 @@ pub fn aggregate_report(
                 face_id: MetricStats::from_values(
                     &ok_items
                         .iter()
+                        .filter(|r| {
+                            r.is_human && passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged)
+                        })
                         .filter_map(|r| r.face_id.as_ref().and_then(|f| f.similarity))
                         .collect::<Vec<_>>(),
                 ),
@@ -478,14 +474,12 @@ pub fn aggregate_report(
                 clip_i_sim: MetricStats::from_values(
                     &ok_items.iter().filter_map(|r| r.clip_i_sim).collect::<Vec<_>>(),
                 ),
-                clip_t_sim: MetricStats::from_values(
-                    &ok_items.iter().filter_map(|r| r.clip_t_sim).collect::<Vec<_>>(),
-                ),
-                pick_score: MetricStats::from_values(
-                    &ok_items.iter().filter_map(|r| r.pick_score).collect::<Vec<_>>(),
-                ),
                 dinov2_i: MetricStats::from_values(
-                    &ok_items.iter().filter_map(|r| r.dinov2_i).collect::<Vec<_>>(),
+                    &ok_items
+                        .iter()
+                        .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                        .filter_map(|r| r.dinov2_i)
+                        .collect::<Vec<_>>(),
                 ),
                 dinov2_subject_consistency: MetricStats::from_values(
                     &ok_items
@@ -547,6 +541,7 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
     let total = slice.len();
     let ok_items: Vec<&ItemEvalScore> = slice.iter().copied().filter(|r| r.status == "ok").collect();
     let passed = slice.iter().filter(|r| r.passed()).count();
+    let any_vlm_judged = ok_items.iter().any(|r| r.vlm.is_some());
     TrackAggregate {
         track,
         total,
@@ -563,12 +558,6 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
                 .filter_map(|r| r.vlm.as_ref().map(|v| v.sc))
                 .collect::<Vec<_>>(),
         ),
-        vlm_pq: MetricStats::from_values(
-            &ok_items
-                .iter()
-                .filter_map(|r| r.vlm.as_ref().map(|v| v.pq))
-                .collect::<Vec<_>>(),
-        ),
         vlm_overall: MetricStats::from_values(
             &ok_items
                 .iter()
@@ -578,6 +567,7 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
         face_id: MetricStats::from_values(
             &ok_items
                 .iter()
+                .filter(|r| r.is_human && passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
                 .filter_map(|r| r.face_id.as_ref().and_then(|f| f.similarity))
                 .collect::<Vec<_>>(),
         ),
@@ -593,14 +583,12 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
         clip_i_sim: MetricStats::from_values(
             &ok_items.iter().filter_map(|r| r.clip_i_sim).collect::<Vec<_>>(),
         ),
-        clip_t_sim: MetricStats::from_values(
-            &ok_items.iter().filter_map(|r| r.clip_t_sim).collect::<Vec<_>>(),
-        ),
-        pick_score: MetricStats::from_values(
-            &ok_items.iter().filter_map(|r| r.pick_score).collect::<Vec<_>>(),
-        ),
         dinov2_i: MetricStats::from_values(
-            &ok_items.iter().filter_map(|r| r.dinov2_i).collect::<Vec<_>>(),
+            &ok_items
+                .iter()
+                .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                .filter_map(|r| r.dinov2_i)
+                .collect::<Vec<_>>(),
         ),
         dinov2_subject_consistency: MetricStats::from_values(
             &ok_items
@@ -614,6 +602,7 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
         ssim_luma: MetricStats::from_values(
             &ok_items
                 .iter()
+                .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
                 .filter_map(|r| r.copy_paste.as_ref().map(|c| c.ssim_luma))
                 .collect::<Vec<_>>(),
         ),
@@ -1134,14 +1123,9 @@ pub struct ModelComparison {
     pub pass_rate: MetricDelta,
     pub vlm_overall: Option<MetricDelta>,
     pub vlm_sc: Option<MetricDelta>,
-    pub vlm_pq: Option<MetricDelta>,
     pub face_id: Option<MetricDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_i_sim: Option<MetricDelta>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clip_t_sim: Option<MetricDelta>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pick_score: Option<MetricDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dinov2_i: Option<MetricDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1257,21 +1241,6 @@ pub fn compare_reports(
             "CLIP backend drift: baseline={base_clip_backend} vs candidate={cand_clip_backend}"
         ));
     }
-    let base_pick_backend = if baseline.protocol.pickscore_backend.is_empty() {
-        "disabled"
-    } else {
-        baseline.protocol.pickscore_backend.as_str()
-    };
-    let cand_pick_backend = if candidate.protocol.pickscore_backend.is_empty() {
-        "disabled"
-    } else {
-        candidate.protocol.pickscore_backend.as_str()
-    };
-    if base_pick_backend != cand_pick_backend {
-        warnings.push(format!(
-            "PickScore backend drift: baseline={base_pick_backend} vs candidate={cand_pick_backend}"
-        ));
-    }
     let base_dinov2_backend = if baseline.protocol.dinov2_backend.is_empty() {
         "disabled"
     } else {
@@ -1332,23 +1301,11 @@ pub fn compare_reports(
             (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
             _ => None,
         };
-        let vlm_pq = match (&base.vlm_pq, &cand.vlm_pq) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
         let face_id = match (&base.face_id, &cand.face_id) {
             (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
             _ => None,
         };
         let clip_i_sim = match (&base.clip_i_sim, &cand.clip_i_sim) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
-        let clip_t_sim = match (&base.clip_t_sim, &cand.clip_t_sim) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
-        let pick_score = match (&base.pick_score, &cand.pick_score) {
             (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
             _ => None,
         };
@@ -1525,11 +1482,8 @@ pub fn compare_reports(
             pass_rate,
             vlm_overall,
             vlm_sc,
-            vlm_pq,
             face_id,
             clip_i_sim,
-            clip_t_sim,
-            pick_score,
             dinov2_i,
             dinov2_subject_consistency,
             face_id_consistency,
@@ -1580,9 +1534,7 @@ pub struct CheckpointPoint {
     pub identity_score: Option<f64>,
     /// Mean prompt adherence (`VIEScore SC`, 0–10).
     pub adherence_sc: Option<f64>,
-    /// Mean perceptual quality (`VIEScore PQ`, 0–10).
-    pub quality_pq: Option<f64>,
-    /// Mean composite `VIEScore O` (0–10).
+    /// Mean primary summary score (equals `adherence_sc` for VIEScore, or preset overall).
     pub overall_o: Option<f64>,
     /// Population pairwise diversity score in `[0, 1]` (higher = less mode collapse).
     pub diversity_score: Option<f64>,
@@ -1605,7 +1557,6 @@ impl CheckpointPoint {
             step,
             identity_score,
             adherence_sc: agg.vlm_sc.as_ref().map(|s| s.mean),
-            quality_pq: agg.vlm_pq.as_ref().map(|s| s.mean),
             overall_o: agg.vlm_overall.as_ref().map(|s| s.mean),
             diversity_score: agg.diversity.as_ref().map(|d| d.diversity_score),
             copy_paste_flags: agg
@@ -1640,7 +1591,7 @@ pub struct TrajectoryAlert {
 pub struct TrajectoryReport {
     pub series_name: String,
     pub checkpoints: Vec<CheckpointPoint>,
-    /// Labels of checkpoints on the Pareto frontier over `(identity_score, adherence_sc, quality_pq)`.
+    /// Labels of checkpoints on the Pareto frontier over `(identity_score, adherence_sc)`.
     pub pareto_frontier: Vec<String>,
     /// Recommended best checkpoint (highest composite `overall_o` or balanced score on the Pareto
     /// frontier without copy-paste/collapse alerts).
@@ -1655,7 +1606,7 @@ pub fn analyze_trajectory(series: &EvalSeries) -> TrajectoryReport {
     let mut checkpoints = series.checkpoints.clone();
     checkpoints.sort_by_key(|c| c.step);
 
-    // 1. Pareto frontier over (identity, adherence_sc, quality_pq)
+    // 1. Pareto frontier over (identity, adherence_sc)
     let mut pareto_frontier = Vec::new();
     for (i, a) in checkpoints.iter().enumerate() {
         let dominated = checkpoints.iter().enumerate().any(|(j, b)| {
@@ -1666,11 +1617,9 @@ pub fn analyze_trajectory(series: &EvalSeries) -> TrajectoryReport {
             let b_id = b.identity_score.unwrap_or(0.0);
             let a_sc = a.adherence_sc.unwrap_or(0.0);
             let b_sc = b.adherence_sc.unwrap_or(0.0);
-            let a_pq = a.quality_pq.unwrap_or(0.0);
-            let b_pq = b.quality_pq.unwrap_or(0.0);
 
-            let ge_all = b_id >= a_id && b_sc >= a_sc && b_pq >= a_pq;
-            let gt_any = b_id > a_id || b_sc > a_sc || b_pq > a_pq;
+            let ge_all = b_id >= a_id && b_sc >= a_sc;
+            let gt_any = b_id > a_id || b_sc > a_sc;
             ge_all && gt_any
         });
         if !dominated {

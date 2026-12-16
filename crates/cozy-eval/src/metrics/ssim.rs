@@ -1,5 +1,5 @@
-//! Pure-Rust luminance/RGB SSIM, 5-scale MS-SSIM, PSNR, edge-preserving diff, no-reference signal
-//! integrity checks, and the **Verbatim-Copy Collapse Detector**.
+//! Pure-Rust luminance/RGB SSIM, 5-scale MS-SSIM, PSNR, edge-preserving diff, and no-reference
+//! signal integrity checks.
 //!
 //! Zero Python / OpenCV / external image crate dependencies — built strictly on `strassen-media`.
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use strassen_media::{RgbImage, RoundingMode, resize_lanczos3_rgb8};
 
-use crate::manifest::{EvalLane, EvalTrack};
+use crate::manifest::EvalLane;
 use crate::metrics::similarity::rgb_histogram_similarity;
 use crate::metrics::{Metric, MetricCostClass, MetricInput, MetricOutput, MetricScope, MetricSpec};
 use crate::{EvalError, Result};
@@ -21,24 +21,13 @@ const MS_SSIM_WEIGHTS: [f64; 5] = [0.0448, 0.2856, 0.3001, 0.2363, 0.1333];
 const SSIM_C1: f64 = 0.01 * 0.01;
 const SSIM_C2: f64 = 0.03 * 0.03;
 
-/// Configuration thresholds for the Verbatim-Copy Collapse Detector.
+/// Configuration for paired structural similarity / pixel-change analysis.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CopyPasteConfig {
     /// Canonical square comparison size (default `512`).
     pub compare_size: usize,
     /// Block size for windowed SSIM (default `8`).
     pub ssim_block: usize,
-    /// Primary scene-change SSIM threshold above which verbatim copy is flagged (default `0.85`).
-    pub scene_change_ssim_threshold: f64,
-    /// Secondary scene-change rule: low L1 + moderately high SSIM (catches slight blur/color-shift
-    /// copies like old `minimax-h3-image` / `fibo-2` failures).
-    pub scene_change_tight_ssim: f64,
-    pub scene_change_tight_l1: f64,
-    /// Local edit unchanged rule: if SSIM >= this, L1 <= threshold, and changed pixels <= fraction,
-    /// the model ignored the edit instruction altogether.
-    pub local_edit_unchanged_ssim: f64,
-    pub local_edit_unchanged_l1: f64,
-    pub local_edit_unchanged_frac: f64,
     /// Pixel channel-mean L1 delta above which a pixel counts as "changed" (default `0.05`).
     pub changed_pixel_threshold: f64,
 }
@@ -48,18 +37,16 @@ impl Default for CopyPasteConfig {
         Self {
             compare_size: 512,
             ssim_block: 8,
-            scene_change_ssim_threshold: 0.85,
-            scene_change_tight_ssim: 0.72,
-            scene_change_tight_l1: 0.06,
-            local_edit_unchanged_ssim: 0.96,
-            local_edit_unchanged_l1: 0.02,
-            local_edit_unchanged_frac: 0.03,
             changed_pixel_threshold: 0.05,
         }
     }
 }
 
-/// Complete structural similarity and verbatim-copy analysis for a `(reference, output)` pair.
+/// Complete structural similarity and pixel-change analysis for a `(reference, output)` pair.
+///
+/// Copy-paste / ignored-edit detection is handled by the scene-aware VLM judge
+/// (`VieScore::copy_paste_detected`), while these raw structural metrics feed gated Edit SSIM
+/// preservation summaries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CopyPasteReport {
     /// Rec.601 luminance windowed SSIM in `[-1.0, 1.0]`.
@@ -80,12 +67,6 @@ pub struct CopyPasteReport {
     pub edge_diff: f64,
     /// 32-bin RGB histogram cosine similarity in `[0.0, 1.0]`.
     pub hist_sim: f64,
-    /// `true` when the output collapsed to copying the input reference instead of following the
-    /// scene-change or edit prompt.
-    pub verbatim_copy_suspected: bool,
-    /// Human-readable trigger explanation when `verbatim_copy_suspected` is `true`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
 }
 
 /// Reference-free per-image signal integrity & imaging statistics.
@@ -402,12 +383,10 @@ fn sobel_mag(p: &[f64], w: usize, x: usize, y: usize) -> f64 {
     gx.hypot(gy)
 }
 
-/// Run the full Verbatim-Copy Collapse Detector on a `(reference, output)` pair.
+/// Compute raw structural similarity & pixel-change metrics on a `(reference, output)` pair.
 pub fn compute_copy_paste_report(
     reference: &RgbImage,
     output: &RgbImage,
-    track: EvalTrack,
-    expect_scene_change: bool,
     cfg: &CopyPasteConfig,
 ) -> Result<CopyPasteReport> {
     let (ra, rb) = ensure_matching_dimensions(reference, output, Some(cfg.compare_size))?;
@@ -419,33 +398,6 @@ pub fn compute_copy_paste_report(
     let edge_diff = edge_preservation_diff(&ra, &rb)?;
     let hist_sim = rgb_histogram_similarity(&ra, &rb, 32);
 
-    let mut verbatim_copy_suspected = false;
-    let mut reason = None;
-
-    if expect_scene_change {
-        if ssim_luma >= cfg.scene_change_ssim_threshold {
-            verbatim_copy_suspected = true;
-            reason = Some(format!(
-                "scene_change_verbatim_copy (ssim={ssim_luma:.3} >= {:.2}, edge_diff={edge_diff:.3})",
-                cfg.scene_change_ssim_threshold
-            ));
-        } else if norm_l1 <= cfg.scene_change_tight_l1 && ssim_luma >= cfg.scene_change_tight_ssim {
-            verbatim_copy_suspected = true;
-            reason = Some(format!(
-                "scene_change_near_copy (ssim={ssim_luma:.3}, l1={norm_l1:.3}, edge_diff={edge_diff:.3})"
-            ));
-        }
-    } else if track == EvalTrack::ImageEdit
-        && ssim_luma >= cfg.local_edit_unchanged_ssim
-        && norm_l1 <= cfg.local_edit_unchanged_l1
-        && frac_changed <= cfg.local_edit_unchanged_frac
-    {
-        verbatim_copy_suspected = true;
-        reason = Some(format!(
-            "edit_ignored_unchanged (ssim={ssim_luma:.3}, l1={norm_l1:.3}, changed={frac_changed:.3})"
-        ));
-    }
-
     Ok(CopyPasteReport {
         ssim_luma: round4(ssim_luma),
         ssim_rgb: round4(ssim_rgb),
@@ -456,8 +408,6 @@ pub fn compute_copy_paste_report(
         frac_changed: round4(frac_changed),
         edge_diff: round4(edge_diff),
         hist_sim: round4(hist_sim),
-        verbatim_copy_suspected,
-        reason,
     })
 }
 
@@ -599,67 +549,6 @@ impl Metric for SsimMetric {
             value: round4(ssim_luma),
             details,
             flags: Vec::new(),
-        }))
-    }
-}
-
-/// Verbatim-copy collapse guard metric admissible across `QualityBenchmark` & `TrainingTrajectory`.
-#[derive(Debug, Clone, Default)]
-pub struct VerbatimCopyMetric {
-    pub config: CopyPasteConfig,
-}
-
-impl Metric for VerbatimCopyMetric {
-    fn spec(&self) -> MetricSpec {
-        MetricSpec {
-            name: "verbatim_copy".to_owned(),
-            impl_version: "cozy-eval/verbatim-copy@1".to_owned(),
-            cost_class: MetricCostClass::CheapDeterministic,
-            scope: MetricScope::PairedReference,
-            admissible_lanes: vec![EvalLane::QualityBenchmark, EvalLane::TrainingTrajectory],
-            description: "Detects reference-copy collapse on scene-change and ignored-edit prompts".to_owned(),
-        }
-    }
-
-    fn evaluate(&self, input: &MetricInput<'_>) -> Result<Option<MetricOutput>> {
-        let Some(reference) = input.reference else {
-            return Ok(None);
-        };
-        let report = compute_copy_paste_report(
-            reference,
-            input.output,
-            input.item.track,
-            input.item.expect_scene_change,
-            &self.config,
-        )?;
-        let mut details = BTreeMap::new();
-        details.insert("ssim_luma".to_owned(), json!(report.ssim_luma));
-        details.insert("ms_ssim".to_owned(), json!(report.ms_ssim));
-        details.insert("norm_l1".to_owned(), json!(report.norm_l1));
-        details.insert("edge_diff".to_owned(), json!(report.edge_diff));
-        details.insert("frac_changed".to_owned(), json!(report.frac_changed));
-        details.insert(
-            "verbatim_copy_suspected".to_owned(),
-            json!(report.verbatim_copy_suspected),
-        );
-        if let Some(ref reason) = report.reason {
-            details.insert("reason".to_owned(), json!(reason));
-        }
-        let flags = if report.verbatim_copy_suspected {
-            vec!["verbatim_copy".to_owned()]
-        } else {
-            Vec::new()
-        };
-        Ok(Some(MetricOutput {
-            name: self.spec().name,
-            impl_version: self.spec().impl_version,
-            value: if report.verbatim_copy_suspected {
-                1.0
-            } else {
-                0.0
-            },
-            details,
-            flags,
         }))
     }
 }

@@ -58,17 +58,16 @@ use strassen_media::{
 };
 
 use crate::arena::{
-    ARENA_ELO_ANCHOR, ArenaMatchRecord, ArenaModelRating, ArenaOutcome,
+    ARENA_ELO_ANCHOR, ArenaBiasDiagnostics, ArenaMatchRecord, ArenaModelRating, ArenaOutcome,
     DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, PairwiseStats, binomial_two_sided_p_value,
-    bootstrap_bradley_terry_elo_ci, bootstrap_pairwise_win_rate_ci, compute_bradley_terry_elo,
-    resolve_single_outcome, resolve_swapped_outcome,
+    bootstrap_bradley_terry_elo_ci, bootstrap_pairwise_win_rate_ci, compute_arena_bias_diagnostics,
+    compute_bradley_terry_elo, resolve_single_outcome, resolve_swapped_outcome,
 };
 use crate::manifest::{
     BenchmarkSuite, DpgQuestion, EvalItem, EvalTrack, GenEvalConstraint, ModelModality, ModelSpec,
     PromptStyle, ReferenceAsset, ReferenceStyle, connect_hub_client_and_cas, default_model_catalog,
     pull_hub_dataset_with, resolve_models, verify_file_sha256,
 };
-use crate::metrics::clip::NativeClipScorer;
 use crate::metrics::dinov2::NativeDinov2Scorer;
 use crate::metrics::ssim::{
     CopyPasteConfig, CopyPasteReport, ImageSignalStats, compute_copy_paste_report,
@@ -81,8 +80,9 @@ use crate::metrics::video::{
 use crate::metrics::vlm_judge::{
     DEFAULT_COZY_VLM_BATCH_SIZE, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS,
     MAX_COZY_RUN_BATCH_SIZE, VieScore, VieScoreJudge, VlmBatchItem, VlmBatchMedia, VlmImage,
-    VlmJudgeBackend, VlmRequest, VlmRubricPreset, build_pairwise_prompt, parse_pairwise_verdict,
-    resize_for_vlm, strip_think_blocks, truncate_chars,
+    VlmJudgeBackend, VlmRequest, VlmRubricPreset, build_pairwise_prompt_with_refs,
+    normalize_pair_for_arena, parse_pairwise_verdict, resize_for_vlm, strip_think_blocks,
+    truncate_chars,
 };
 use crate::protocols::{
     AbsenceItemResult, DpgItemResult, GenEvalItemResult, OcrItemResult, build_absence_prompt,
@@ -96,6 +96,7 @@ use crate::runner::{
     find_exported_video, is_valid_image_file, is_valid_video_file, resolve_cozy_bin,
     run_command_with_timeout, tail_string, validate_target_label,
 };
+use crate::validity::passes_preservation_gate;
 use crate::{EvalError, Result};
 
 /// Schema version for `PromptExpanderReport` and `PromptExpanderCorpus` JSON files.
@@ -3544,13 +3545,7 @@ pub struct ArmOutcome {
     pub dpg: Option<DpgItemResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absence: Option<AbsenceItemResult>,
-    /// Native Strassen PickScore_v1 human-preference score (zero-VLM reward model).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pick_score: Option<f64>,
-    /// Native Strassen CLIP-T text-image cosine similarity against original raw intent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clip_t_sim: Option<f64>,
-    /// Native Strassen DINOv2-I subject preservation similarity (Track 3 Image-Reference; no FaceID).
+    /// Native Strassen DINOv2-I subject preservation similarity (Track 3 Image-Reference / Edit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dinov2_i: Option<f64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -3581,8 +3576,6 @@ impl ArmOutcome {
             geneval: None,
             dpg: None,
             absence: None,
-            pick_score: None,
-            clip_t_sim: None,
             dinov2_i: None,
             error: reason.to_owned(),
         }
@@ -3684,6 +3677,9 @@ pub struct ItemComparisonRecord {
     pub intent_plain: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_image: Option<String>,
+    /// Additional resolved reference image paths (`ref2`, `ref3`, ...) for multi-reference items.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_reference_images: Vec<String>,
     pub has_official_pe: bool,
     pub arm1_raw: ArmOutcome,
     pub arm2_official_pe: ArmOutcome,
@@ -3705,8 +3701,6 @@ pub struct ArmSummaryStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_vlm_sc: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mean_vlm_pq: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_vlm_overall: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_geneval_strict: Option<f64>,
@@ -3725,22 +3719,13 @@ pub struct ArmSummaryStats {
     /// Fraction of evaluated `forbid_unsolicited_text` items containing hallucinated extra words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsolicited_text_rate: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mean_pick_score: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mean_clip_t: Option<f64>,
+    /// Gated DINOv2-I subject preservation similarity (`VLM SC >= 8 && !vlm_cp` when judged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_dinov2_i: Option<f64>,
-    /// Official GEdit-Bench semantic compliance mean (strictly on `EvalTrack::ImageEdit`).
+    /// Semantic compliance mean on `EvalTrack::ImageEdit` (`VLM SC`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gedit_g_sc: Option<f64>,
-    /// Official GEdit-Bench perceptual quality mean (strictly on `EvalTrack::ImageEdit`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gedit_g_pq: Option<f64>,
-    /// Official GEdit-Bench `G_O = mean(sqrt(SC * PQ))` (strictly on `EvalTrack::ImageEdit`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gedit_g_o: Option<f64>,
-    /// Mean input-vs-output SSIM preservation on `EvalTrack::ImageEdit`.
+    /// Gated input-vs-output SSIM preservation on `EvalTrack::ImageEdit` (`VLM SC >= 8 && !vlm_cp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_edit_ssim: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3758,7 +3743,8 @@ pub struct ArmSummaryStats {
     pub copy_paste_count: usize,
 }
 
-/// Per-track (`t2i`, `edit`, `ref`, `video`) 3-arm breakdown summary with Bradley-Terry Elo (95% CI).
+/// Per-track (`t2i`, `edit`, `ref`, `video`) 3-arm breakdown summary with Bradley-Terry Elo (95% CI),
+/// per-track `best_arm` selection, and swap-agreement / position-bias diagnostics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackComparisonSummary {
     pub track: EvalTrack,
@@ -3766,6 +3752,11 @@ pub struct TrackComparisonSummary {
     pub arm_stats: BTreeMap<String, ArmSummaryStats>,
     pub pairwise_matrix: BTreeMap<String, BTreeMap<String, PairwiseStats>>,
     pub elo_ratings: Vec<ArenaModelRating>,
+    /// Winning arm selected specifically for this `(model, track)` slice (never global across tracks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_arm: Option<String>,
+    #[serde(default)]
+    pub bias_diagnostics: ArenaBiasDiagnostics,
 }
 
 /// Target ordering verification verdict (`Arm 3 > Arm 2 > Arm 1` for 3-arm models,
@@ -3807,6 +3798,9 @@ pub struct ModelComparisonSummary {
     pub elo_ratings: Vec<ArenaModelRating>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_track: BTreeMap<String, TrackComparisonSummary>,
+    /// Per-`(model, track)` winning arm map (`track -> arm_slug`), selecting independently per track.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub best_arm_by_track: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub win_rate_3_vs_2: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3838,6 +3832,8 @@ pub struct PromptExpanderReport {
     pub overall_arm_stats: BTreeMap<String, ArmSummaryStats>,
     pub overall_pairwise_matrix: BTreeMap<String, BTreeMap<String, PairwiseStats>>,
     pub overall_elo_ratings: Vec<ArenaModelRating>,
+    #[serde(default)]
+    pub bias_diagnostics: ArenaBiasDiagnostics,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_track: BTreeMap<String, TrackComparisonSummary>,
     pub overall_ordering_verdict: OrderingVerdict,
@@ -3862,7 +3858,7 @@ pub fn detect_self_judge_warning(rewriter_backend: &str, vlm_judge: &str) -> Opt
     let same_calcifer_qwen4 = rw.contains("calcifer-rewrite") && vj.contains("qwen4");
     if same_qwen4 || same_calcifer_qwen4 {
         return Some(format!(
-            "SELF-JUDGE WARNING: VLM judge `{vlm_judge}` shares the Qwen4 family with Arm 3 rewriter `{rewriter_backend}`. Use an independent non-Qwen judge (`--vlm-url` with Gemini/Claude/GPT/Gemma-4) or dedicated reward models (`--pickscore-model`, `--clip-vision-model`, `--dinov2-weights`) for unbiased conclusions."
+            "SELF-JUDGE WARNING: VLM judge `{vlm_judge}` shares the Qwen4 family with Arm 3 rewriter `{rewriter_backend}`. Use an independent non-Qwen judge (`--vlm-url` with Gemini/Claude/GPT/Gemma-4) or dedicated scorers (`--dinov2-weights`) for unbiased conclusions."
         ));
     }
     None
@@ -3872,7 +3868,6 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[(EvalTrack, &ArmOutcome)]) 
     let mut rendered = 0usize;
     let mut judged = 0usize;
     let mut scs = Vec::new();
-    let mut pqs = Vec::new();
     let mut overalls = Vec::new();
     let mut geneval_scores = Vec::new();
     let mut dpg_scores = Vec::new();
@@ -3883,12 +3878,8 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[(EvalTrack, &ArmOutcome)]) 
     let mut ocr_precs = Vec::new();
     let mut unsol_total = 0usize;
     let mut unsol_hits = 0usize;
-    let mut pick_scores = Vec::new();
-    let mut clip_ts = Vec::new();
     let mut dinov2_is = Vec::new();
     let mut gedit_scs = Vec::new();
-    let mut gedit_pqs = Vec::new();
-    let mut gedit_os = Vec::new();
     let mut edit_ssims = Vec::new();
     let mut rw_ms = Vec::new();
     let mut render_s = Vec::new();
@@ -3901,6 +3892,10 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[(EvalTrack, &ArmOutcome)]) 
     let mut json_total = 0usize;
     let mut json_ok = 0usize;
     let mut copy_paste_count = 0usize;
+
+    let any_vlm_judged = outcomes
+        .iter()
+        .any(|(_, o)| o.status != ArmRunStatus::NotApplicable && o.vlm.is_some());
 
     for &(track, o) in outcomes {
         if o.status == ArmRunStatus::NotApplicable {
@@ -3944,24 +3939,17 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[(EvalTrack, &ArmOutcome)]) 
         if let Some(ref vlm) = o.vlm {
             judged += 1;
             scs.push(vlm.sc);
-            pqs.push(vlm.pq);
             overalls.push(vlm.overall);
-            if track == EvalTrack::ImageEdit && vlm.sc.is_finite() && vlm.pq.is_finite() {
+            if track == EvalTrack::ImageEdit && vlm.sc.is_finite() {
                 gedit_scs.push(vlm.sc);
-                gedit_pqs.push(vlm.pq);
-                gedit_os.push((vlm.sc.max(0.0) * vlm.pq.max(0.0)).sqrt());
             }
             if vlm.copy_paste_detected {
                 copy_paste_count += 1;
             }
-        } else if o
-            .copy_paste
-            .as_ref()
-            .is_some_and(|c| c.verbatim_copy_suspected)
-        {
-            copy_paste_count += 1;
         }
+        let preservation_ok = passes_preservation_gate(o.vlm.as_ref(), any_vlm_judged);
         if track == EvalTrack::ImageEdit
+            && preservation_ok
             && let Some(ref cp) = o.copy_paste
             && cp.ssim_luma.is_finite()
         {
@@ -3988,13 +3976,7 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[(EvalTrack, &ArmOutcome)]) 
                 unsol_hits += 1;
             }
         }
-        if let Some(ps) = o.pick_score {
-            pick_scores.push(ps);
-        }
-        if let Some(ct) = o.clip_t_sim {
-            clip_ts.push(ct);
-        }
-        if let Some(di) = o.dinov2_i {
+        if preservation_ok && let Some(di) = o.dinov2_i {
             dinov2_is.push(di);
         }
     }
@@ -4010,7 +3992,6 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[(EvalTrack, &ArmOutcome)]) 
         items_rendered: rendered,
         items_judged: judged,
         mean_vlm_sc: mean_opt(&scs).map(round2),
-        mean_vlm_pq: mean_opt(&pqs).map(round2),
         mean_vlm_overall: mean_opt(&overalls).map(round2),
         mean_geneval_strict: mean_opt(&geneval_scores),
         mean_dpg_score: mean_opt(&dpg_scores),
@@ -4021,12 +4002,8 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[(EvalTrack, &ArmOutcome)]) 
         mean_ocr_word_precision: mean_opt(&ocr_precs),
         unsolicited_text_rate: (unsol_total > 0)
             .then(|| round4((unsol_hits as f64) / (unsol_total as f64))),
-        mean_pick_score: mean_opt(&pick_scores).map(round2),
-        mean_clip_t: mean_opt(&clip_ts),
         mean_dinov2_i: mean_opt(&dinov2_is),
         gedit_g_sc: mean_opt(&gedit_scs).map(round2),
-        gedit_g_pq: mean_opt(&gedit_pqs).map(round2),
-        gedit_g_o: mean_opt(&gedit_os).map(round2),
         mean_edit_ssim: mean_opt(&edit_ssims),
         mean_rewrite_latency_ms: mean_opt(&rw_ms).map(round2),
         mean_render_elapsed_s: mean_opt(&render_s).map(round2),
@@ -4040,6 +4017,43 @@ fn summarize_arm(arm: PromptExpanderArm, outcomes: &[(EvalTrack, &ArmOutcome)]) 
             .then(|| round4((json_ok as f64) / (json_total as f64))),
         copy_paste_count,
     }
+}
+
+/// Select the best arm strictly for one `(model, track)` slice (by Bradley-Terry Elo when pairwise
+/// matches exist, falling back to `mean_vlm_sc` when pairwise judging was skipped).
+pub fn select_best_arm_for_track(
+    arm_stats: &BTreeMap<String, ArmSummaryStats>,
+    elo_ratings: &[ArenaModelRating],
+) -> Option<String> {
+    let has_matches = elo_ratings.iter().any(|r| r.total_matches > 0);
+    if has_matches {
+        return elo_ratings
+            .iter()
+            .filter(|r| r.total_matches > 0)
+            .max_by(|a, b| {
+                let sc_a = arm_stats
+                    .get(&a.model)
+                    .and_then(|s| s.mean_vlm_sc)
+                    .unwrap_or(-1.0);
+                let sc_b = arm_stats
+                    .get(&b.model)
+                    .and_then(|s| s.mean_vlm_sc)
+                    .unwrap_or(-1.0);
+                a.elo
+                    .total_cmp(&b.elo)
+                    .then_with(|| sc_a.total_cmp(&sc_b))
+                    .then_with(|| a.win_rate.total_cmp(&b.win_rate))
+                    .then_with(|| b.model.cmp(&a.model))
+            })
+            .map(|r| r.model.clone());
+    }
+    arm_stats
+        .iter()
+        .filter_map(|(arm, st)| st.mean_vlm_sc.map(|sc| (arm, sc)))
+        .max_by(|(arm_a, sc_a), (arm_b, sc_b)| {
+            sc_a.total_cmp(sc_b).then_with(|| arm_b.cmp(arm_a))
+        })
+        .map(|(arm, _)| arm.clone())
 }
 
 fn build_track_summaries(
@@ -4083,7 +4097,9 @@ fn build_track_summaries(
             .iter()
             .flat_map(|r| r.pairwise_matches.iter().cloned())
             .collect();
+        let bias_diagnostics = compute_arena_bias_diagnostics(&track_matches);
         let (pairwise_matrix, elo_ratings) = build_arm_pairwise_matrix(&active_arms, &track_matches)?;
+        let best_arm = select_best_arm_for_track(&arm_stats, &elo_ratings);
         out.insert(
             track.as_str().to_owned(),
             TrackComparisonSummary {
@@ -4092,6 +4108,8 @@ fn build_track_summaries(
                 arm_stats,
                 pairwise_matrix,
                 elo_ratings,
+                best_arm,
+                bias_diagnostics,
             },
         );
     }
@@ -4274,17 +4292,17 @@ pub fn evaluate_ordering_verdict(
     win_rate_3_vs_1: Option<f64>,
     win_rate_2_vs_1: Option<f64>,
 ) -> (OrderingVerdict, String) {
-    let o1 = arm_stats
+    let sc1 = arm_stats
         .get(PromptExpanderArm::Raw.as_str())
-        .and_then(|s| s.mean_vlm_overall);
-    let o2 = arm_stats
+        .and_then(|s| s.mean_vlm_sc);
+    let sc2 = arm_stats
         .get(PromptExpanderArm::OfficialPe.as_str())
-        .and_then(|s| s.mean_vlm_overall);
-    let o3 = arm_stats
+        .and_then(|s| s.mean_vlm_sc);
+    let sc3 = arm_stats
         .get(PromptExpanderArm::UniversalQwen4.as_str())
-        .and_then(|s| s.mean_vlm_overall);
+        .and_then(|s| s.mean_vlm_sc);
 
-    let has_pointwise = o1.is_some() && o3.is_some() && (!has_official_pe || o2.is_some());
+    let has_pointwise = sc1.is_some() && sc3.is_some() && (!has_official_pe || sc2.is_some());
     let has_pairwise = win_rate_3_vs_1.is_some()
         && (!has_official_pe || (win_rate_3_vs_2.is_some() && win_rate_2_vs_1.is_some()));
 
@@ -4296,7 +4314,7 @@ pub fn evaluate_ordering_verdict(
     }
 
     if has_official_pe {
-        let pw_ok = match (o1, o2, o3) {
+        let pw_ok = match (sc1, sc2, sc3) {
             (Some(v1), Some(v2), Some(v3)) => Some(v3 >= v2 && v2 >= v1 && v3 > v1),
             _ => None,
         };
@@ -4304,7 +4322,7 @@ pub fn evaluate_ordering_verdict(
             (Some(w32), Some(w21), Some(w31)) => Some(w32 >= 0.5 && w21 >= 0.5 && w31 > 0.5),
             _ => None,
         };
-        let beats_raw = o3.zip(o1).is_some_and(|(v3, v1)| v3 > v1)
+        let beats_raw = sc3.zip(sc1).is_some_and(|(v3, v1)| v3 > v1)
             || win_rate_3_vs_1.is_some_and(|w| w > 0.5);
 
         let verdict = match (pw_ok, pair_ok) {
@@ -4316,17 +4334,17 @@ pub fn evaluate_ordering_verdict(
             _ => OrderingVerdict::Failed,
         };
         let notes = format!(
-            "3-arm target `Arm 3 > Arm 2 > Arm 1`: VIEScore O [A1={}, A2={}, A3={}]; Pairwise WR [3v2={}, 3v1={}, 2v1={}].",
-            fmt_opt2(o1),
-            fmt_opt2(o2),
-            fmt_opt2(o3),
+            "3-arm target `Arm 3 > Arm 2 > Arm 1`: VLM SC [A1={}, A2={}, A3={}]; Pairwise WR [3v2={}, 3v1={}, 2v1={}].",
+            fmt_opt2(sc1),
+            fmt_opt2(sc2),
+            fmt_opt2(sc3),
             fmt_pct(win_rate_3_vs_2),
             fmt_pct(win_rate_3_vs_1),
             fmt_pct(win_rate_2_vs_1),
         );
         (verdict, notes)
     } else {
-        let pw_ok = o3.zip(o1).map(|(v3, v1)| v3 > v1);
+        let pw_ok = sc3.zip(sc1).map(|(v3, v1)| v3 > v1);
         let pair_ok = win_rate_3_vs_1.map(|w| w > 0.5);
         let verdict = match (pw_ok, pair_ok) {
             (Some(true), Some(true)) | (Some(true), None) | (None, Some(true)) => {
@@ -4336,9 +4354,9 @@ pub fn evaluate_ordering_verdict(
             _ => OrderingVerdict::Failed,
         };
         let notes = format!(
-            "2-arm target `Arm 3 > Arm 1` (no official PE): VIEScore O [A1={}, A3={}]; Pairwise WR [3v1={}].",
-            fmt_opt2(o1),
-            fmt_opt2(o3),
+            "2-arm target `Arm 3 > Arm 1` (no official PE): VLM SC [A1={}, A3={}]; Pairwise WR [3v1={}].",
+            fmt_opt2(sc1),
+            fmt_opt2(sc3),
             fmt_pct(win_rate_3_vs_1),
         );
         (verdict, notes)
@@ -4411,6 +4429,10 @@ pub fn build_prompt_expander_report(
         let (pairwise_matrix, elo_ratings) =
             build_arm_pairwise_matrix(&active_arms, &model_matches)?;
         let model_by_track = build_track_summaries(recs)?;
+        let best_arm_by_track: BTreeMap<String, String> = model_by_track
+            .iter()
+            .filter_map(|(tk, ts)| ts.best_arm.as_ref().map(|arm| (tk.clone(), arm.clone())))
+            .collect();
 
         let wr_32 = pairwise_win_rate(
             &pairwise_matrix,
@@ -4439,6 +4461,7 @@ pub fn build_prompt_expander_report(
             pairwise_matrix,
             elo_ratings,
             by_track: model_by_track,
+            best_arm_by_track,
             win_rate_3_vs_2: wr_32,
             win_rate_3_vs_1: wr_31,
             win_rate_2_vs_1: wr_21,
@@ -4484,6 +4507,7 @@ pub fn build_prompt_expander_report(
         .iter()
         .flat_map(|r| r.pairwise_matches.iter().cloned())
         .collect();
+    let bias_diagnostics = compute_arena_bias_diagnostics(&all_matches);
     let (overall_pairwise_matrix, overall_elo_ratings) =
         build_arm_pairwise_matrix(&overall_arms, &all_matches)?;
     let all_rec_refs: Vec<&ItemComparisonRecord> = records.iter().collect();
@@ -4597,6 +4621,7 @@ pub fn build_prompt_expander_report(
         overall_arm_stats,
         overall_pairwise_matrix,
         overall_elo_ratings,
+        bias_diagnostics,
         by_track,
         overall_ordering_verdict,
         overall_ordering_notes,
@@ -4674,12 +4699,9 @@ impl Default for PromptExpanderConfig {
 
 /// Optional native Strassen objective metric scorers for Prompt-Expander benchmarking.
 ///
-/// FaceID / ArcFace is intentionally omitted from prompt-expander evaluation; `dinov2` measures
-/// general subject preservation on Track 3 (`ref`).
+/// `dinov2` measures gated subject preservation on Edit / Ref tracks (`VLM SC >= 8 && !vlm_cp`).
 #[derive(Default)]
 pub struct PromptExpanderScorers<'a> {
-    pub pickscore: Option<&'a NativeClipScorer>,
-    pub clip: Option<&'a NativeClipScorer>,
     pub dinov2: Option<&'a NativeDinov2Scorer>,
 }
 
@@ -4772,8 +4794,6 @@ fn reset_cached_scores_for_rescore(outcome: &mut ArmOutcome) {
     outcome.geneval = None;
     outcome.dpg = None;
     outcome.absence = None;
-    outcome.pick_score = None;
-    outcome.clip_t_sim = None;
     outcome.dinov2_i = None;
 }
 
@@ -4811,8 +4831,6 @@ fn empty_arm_outcome(
         geneval: None,
         dpg: None,
         absence: None,
-        pick_score: None,
-        clip_t_sim: None,
         dinov2_i: None,
         error,
     }
@@ -5069,9 +5087,21 @@ fn load_ref_rgb(path_opt: Option<&str>) -> Result<Option<RgbImage>> {
     Ok(Some(RgbImage::new(w as usize, h as usize, data)?))
 }
 
+fn load_all_ref_rgbs(rec: &ItemComparisonRecord) -> Result<Vec<RgbImage>> {
+    let mut out = Vec::new();
+    if let Some(img) = load_ref_rgb(rec.reference_image.as_deref())? {
+        out.push(img);
+    }
+    for extra_path in &rec.extra_reference_images {
+        if let Some(img) = load_ref_rgb(Some(extra_path.as_str()))? {
+            out.push(img);
+        }
+    }
+    Ok(out)
+}
+
 fn score_arm_local(
     item: &PromptExpanderItem,
-    eval_item: &EvalItem,
     reference: Option<&RgbImage>,
     outcome: &mut ArmOutcome,
     scorers: &PromptExpanderScorers<'_>,
@@ -5088,19 +5118,6 @@ fn score_arm_local(
                 && let Ok(Some((vmetrics, keyframes))) =
                     evaluate_video_file(vid_path, &cfg.video_cfg)
             {
-                if let Some(mid) = keyframes.get(keyframes.len() / 2) {
-                    if let Some(ps) = scorers.pickscore {
-                        outcome.pick_score =
-                            ps.pick_score(eval_item.effective_prompt_plain(), mid).ok();
-                    }
-                    if let Some(clip) = scorers.clip
-                        && clip.has_text_encoder()
-                    {
-                        outcome.clip_t_sim = clip
-                            .clip_text_similarity(eval_item.effective_prompt_plain(), mid)
-                            .ok();
-                    }
-                }
                 if let (Some(ref_img), Some(first), Some(dinov2)) =
                     (reference, keyframes.first(), scorers.dinov2)
                 {
@@ -5117,26 +5134,8 @@ fn score_arm_local(
         if let Some(ref_img) = reference
             && item.track.expects_reference_image()
         {
-            outcome.copy_paste = compute_copy_paste_report(
-                ref_img,
-                &img,
-                item.track,
-                item.expect_scene_change,
-                &CopyPasteConfig::default(),
-            )
-            .ok();
-        }
-        if let Some(ps) = scorers.pickscore {
-            outcome.pick_score = ps
-                .pick_score(eval_item.effective_prompt_plain(), &img)
-                .ok();
-        }
-        if let Some(clip) = scorers.clip
-            && clip.has_text_encoder()
-        {
-            outcome.clip_t_sim = clip
-                .clip_text_similarity(eval_item.effective_prompt_plain(), &img)
-                .ok();
+            outcome.copy_paste =
+                compute_copy_paste_report(ref_img, &img, &CopyPasteConfig::default()).ok();
         }
         if let (Some(ref_img), Some(dinov2)) = (reference, scorers.dinov2) {
             outcome.dinov2_i = dinov2.dinov2_i(ref_img, &img).ok();
@@ -5180,7 +5179,7 @@ fn build_pairwise_vlm_request<B: VlmJudgeBackend>(
     backend: &B,
     prompt: &str,
     is_video: bool,
-    reference: Option<&RgbImage>,
+    references: &[RgbImage],
     first: &ArmOutcome,
     second: &ArmOutcome,
     anon_dir: &Path,
@@ -5189,14 +5188,19 @@ fn build_pairwise_vlm_request<B: VlmJudgeBackend>(
 ) -> Result<Option<VlmRequest>> {
     let mut images = Vec::new();
     let mut videos = Vec::new();
-    if let Some(r) = reference {
+    for (idx, r) in references.iter().enumerate() {
+        let id = if references.len() == 1 {
+            "ref".to_owned()
+        } else {
+            format!("ref_{}", idx + 1)
+        };
         images.push(VlmImage {
-            id: "ref".to_owned(),
+            id,
             image: resize_for_vlm(r, cfg.vlm_max_side)?,
         });
     }
-    for (slot, out) in [("cand_1", first), ("cand_2", second)] {
-        if is_video {
+    if is_video {
+        for (slot, out) in [("cand_1", first), ("cand_2", second)] {
             let Some(ref vp) = out.output_video else {
                 return Ok(None);
             };
@@ -5218,15 +5222,23 @@ fn build_pairwise_vlm_request<B: VlmJudgeBackend>(
                     _ => return Ok(None),
                 }
             }
-        } else {
-            let Some(img) = load_arm_rgb(out)? else {
-                return Ok(None);
-            };
-            images.push(VlmImage {
-                id: slot.to_owned(),
-                image: resize_for_vlm(&img, cfg.vlm_max_side)?,
-            });
         }
+    } else {
+        let Some(img_a) = load_arm_rgb(first)? else {
+            return Ok(None);
+        };
+        let Some(img_b) = load_arm_rgb(second)? else {
+            return Ok(None);
+        };
+        let (norm_a, norm_b) = normalize_pair_for_arena(&img_a, &img_b, cfg.vlm_max_side)?;
+        images.push(VlmImage {
+            id: "cand_1".to_owned(),
+            image: norm_a,
+        });
+        images.push(VlmImage {
+            id: "cand_2".to_owned(),
+            image: norm_b,
+        });
     }
     Ok(Some(VlmRequest {
         prompt: prompt.to_owned(),
@@ -5273,20 +5285,20 @@ fn run_batched_vlm_scoring<B: VlmJudgeBackend>(
         }
     }
 
-    // 1. Batched Pointwise VLM Rubric (VIEScore / UnifiedReward / HPSv3 + component scores)
+    // 1. Batched Pointwise VLM Rubric (VIEScore SC / UnifiedReward / HPSv3 + component scores)
     for chunk in rendered_slots.chunks(chunk_size) {
-        let mut active: Vec<(usize, PromptExpanderArm, OwnedVlmMedia, Option<RgbImage>)> =
+        let mut active: Vec<(usize, PromptExpanderArm, OwnedVlmMedia, Vec<RgbImage>)> =
             Vec::with_capacity(chunk.len());
         for &(rec_idx, arm) in chunk {
             let rec = &records[rec_idx];
             let outcome = arm_ref(rec, arm);
-            let ref_img = load_ref_rgb(rec.reference_image.as_deref())?;
+            let ref_imgs = load_all_ref_rgbs(rec)?;
             if rec.track == EvalTrack::VideoGeneration {
                 if let Some(ref vid_str) = outcome.output_video {
                     let vp = PathBuf::from(vid_str);
                     if vp.is_file() {
                         if judge.supports_native_video() {
-                            active.push((rec_idx, arm, OwnedVlmMedia::VideoFile(vp), ref_img));
+                            active.push((rec_idx, arm, OwnedVlmMedia::VideoFile(vp), ref_imgs));
                         } else if let Ok(VideoExtractionOutcome::Extracted(data)) =
                             extract_video_data(&vp, &cfg.video_cfg)
                             && !data.keyframes.is_empty()
@@ -5295,13 +5307,13 @@ fn run_batched_vlm_scoring<B: VlmJudgeBackend>(
                                 rec_idx,
                                 arm,
                                 OwnedVlmMedia::VideoFrames(data.keyframes),
-                                ref_img,
+                                ref_imgs,
                             ));
                         }
                     }
                 }
             } else if let Some(img) = load_arm_rgb(outcome)? {
-                active.push((rec_idx, arm, OwnedVlmMedia::Image(img), ref_img));
+                active.push((rec_idx, arm, OwnedVlmMedia::Image(img), ref_imgs));
             }
         }
         if active.is_empty() {
@@ -5309,14 +5321,14 @@ fn run_batched_vlm_scoring<B: VlmJudgeBackend>(
         }
         let batch_items: Vec<VlmBatchItem<'_>> = active
             .iter()
-            .map(|(rec_idx, _, media, ref_img)| VlmBatchItem {
+            .map(|(rec_idx, _, media, ref_imgs)| VlmBatchItem {
                 item: &metas[*rec_idx].eval_item_raw,
                 media: match media {
                     OwnedVlmMedia::Image(img) => VlmBatchMedia::Image(img),
                     OwnedVlmMedia::VideoFrames(frames) => VlmBatchMedia::VideoFrames(frames),
                     OwnedVlmMedia::VideoFile(path) => VlmBatchMedia::VideoFile(path),
                 },
-                reference: ref_img.as_ref(),
+                references: ref_imgs.iter().collect(),
             })
             .collect();
         match judge.judge_batch_results_with_components(&batch_items) {
@@ -5606,12 +5618,12 @@ fn run_batched_vlm_scoring<B: VlmJudgeBackend>(
             for (idx_in_chunk, &(rec_idx, arm_a, arm_b)) in chunk.iter().enumerate() {
                 let rec = &records[rec_idx];
                 let eval_item = &metas[rec_idx].eval_item_raw;
-                let ref_img = load_ref_rgb(rec.reference_image.as_deref())?;
+                let ref_imgs = load_all_ref_rgbs(rec)?;
                 let is_video = rec.track == EvalTrack::VideoGeneration;
-                let prompt = build_pairwise_prompt(
+                let prompt = build_pairwise_prompt_with_refs(
                     eval_item,
                     cfg.vlm_preset,
-                    ref_img.is_some(),
+                    ref_imgs.len(),
                     is_video,
                 );
                 let out_a = arm_ref(rec, arm_a);
@@ -5620,7 +5632,7 @@ fn run_batched_vlm_scoring<B: VlmJudgeBackend>(
                     backend,
                     &prompt,
                     is_video,
-                    ref_img.as_ref(),
+                    &ref_imgs,
                     out_a,
                     out_b,
                     anon_dir.path(),
@@ -5635,7 +5647,7 @@ fn run_batched_vlm_scoring<B: VlmJudgeBackend>(
                         backend,
                         &prompt,
                         is_video,
-                        ref_img.as_ref(),
+                        &ref_imgs,
                         out_b,
                         out_a,
                         anon_dir.path(),
@@ -6163,20 +6175,13 @@ where
                 ));
             };
 
-            // --- Local Native Strassen Scoring (Signal, SSIM/Copy-Paste, PickScore, CLIP-T, DINOv2-I) ---
+            // --- Local Native Strassen Scoring (Signal, Edit SSIM, DINOv2-I) ---
             if !cfg.dry_run {
-                score_arm_local(item, &eval_item_raw, ref_rgb.as_ref(), &mut arm1, scorers, cfg)?;
+                score_arm_local(item, ref_rgb.as_ref(), &mut arm1, scorers, cfg)?;
                 if has_official_pe {
-                    score_arm_local(
-                        item,
-                        &eval_item_raw,
-                        ref_rgb.as_ref(),
-                        &mut arm2,
-                        scorers,
-                        cfg,
-                    )?;
+                    score_arm_local(item, ref_rgb.as_ref(), &mut arm2, scorers, cfg)?;
                 }
-                score_arm_local(item, &eval_item_raw, ref_rgb.as_ref(), &mut arm3, scorers, cfg)?;
+                score_arm_local(item, ref_rgb.as_ref(), &mut arm3, scorers, cfg)?;
             }
 
             // --- Deterministic Blind A/B/C Mapping & Optional Contact Strip ---
@@ -6215,6 +6220,11 @@ where
                 }
             }
 
+            let extra_reference_images: Vec<String> = all_refs_resolved
+                .iter()
+                .skip(1)
+                .map(|(_, p)| p.to_string_lossy().into_owned())
+                .collect();
             let intent_plain = eval_item_raw.prompt_plain.clone();
             records.push(ItemComparisonRecord {
                 model: spec.name.clone(),
@@ -6226,6 +6236,7 @@ where
                 raw_draft: item.draft_prompt.clone(),
                 intent_plain,
                 reference_image: ref_path_resolved.map(|p| p.to_string_lossy().into_owned()),
+                extra_reference_images,
                 has_official_pe,
                 arm1_raw: arm1,
                 arm2_official_pe: arm2,
@@ -6399,22 +6410,26 @@ pub fn render_prompt_expander_markdown(report: &PromptExpanderReport) -> String 
             "- **Arm 3 Rewriter:** `{}` | **VLM Judge:** `{}` (`{}` | swap={})",
             report.rewriter_backend, report.vlm_judge, report.vlm_preset, report.swap_debiasing
         ),
+        format!(
+            "- **Arena Swap Diagnostics:** agreement=`{:.1}%` (`{}/{}`) | pos1-bias=`{}` | pos2-bias=`{}` | one-sided-ties=`{}`",
+            report.bias_diagnostics.swap_agreement_rate * 100.0,
+            report.bias_diagnostics.swap_agreed_matches,
+            report.bias_diagnostics.swap_evaluated_matches,
+            report.bias_diagnostics.pos1_bias_count,
+            report.bias_diagnostics.pos2_bias_count,
+            report.bias_diagnostics.one_sided_tie_count,
+        ),
         format!("- **Timestamp (UTC):** `{}`", report.timestamp_utc),
         String::new(),
-        "## Overall Arm Summary (All 4 Metric Families)".to_owned(),
+        "## Overall Arm Summary".to_owned(),
         String::new(),
-        "| Arm | Rendered | VLM O (SC / PQ) | GenEval | DPG | Absence | OCR Exact / Word | Unsol Text | PickScore | CLIP-T | DINOv2-I | GEdit G_O (SSIM) | Mentions / Quotes / JSON | Latency | Copy-Paste |".to_owned(),
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned(),
+        "| Arm | Rendered | VLM SC | GenEval | DPG | Absence | OCR Exact / Word | Unsol Text | DINOv2-I (SC>=8) | Edit SC (Gated SSIM) | Mentions / Quotes / JSON | Latency | Copy-Paste |".to_owned(),
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned(),
     ]);
 
     for arm in PromptExpanderArm::all() {
         if let Some(st) = report.overall_arm_stats.get(arm.as_str()) {
-            let vlm_str = format!(
-                "**{}** ({} / {})",
-                fmt_opt2(st.mean_vlm_overall),
-                fmt_opt2(st.mean_vlm_sc),
-                fmt_opt2(st.mean_vlm_pq)
-            );
+            let vlm_str = format!("**{}**", fmt_opt2(st.mean_vlm_sc));
             let ocr_str = format!(
                 "{} / {}",
                 fmt_pct(st.mean_ocr_exact),
@@ -6422,7 +6437,7 @@ pub fn render_prompt_expander_markdown(report: &PromptExpanderReport) -> String 
             );
             let gedit_str = format!(
                 "{} ({})",
-                fmt_opt2(st.gedit_g_o),
+                fmt_opt2(st.gedit_g_sc),
                 fmt_opt3(st.mean_edit_ssim)
             );
             let contracts_str = format!(
@@ -6432,7 +6447,7 @@ pub fn render_prompt_expander_markdown(report: &PromptExpanderReport) -> String 
                 fmt_pct(st.json_schema_valid_rate)
             );
             lines.push(format!(
-                "| **{}** | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| **{}** | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 arm.short_label(),
                 st.items_rendered,
                 st.items_total,
@@ -6442,8 +6457,6 @@ pub fn render_prompt_expander_markdown(report: &PromptExpanderReport) -> String 
                 fmt_pct(st.mean_absence_pass),
                 ocr_str,
                 fmt_pct(st.unsolicited_text_rate),
-                fmt_opt2(st.mean_pick_score),
-                fmt_opt3(st.mean_clip_t),
                 fmt_opt3(st.mean_dinov2_i),
                 gedit_str,
                 contracts_str,
@@ -6512,10 +6525,17 @@ pub fn render_prompt_expander_markdown(report: &PromptExpanderReport) -> String 
         lines.push("## Per-Track Breakdown (`t2i`, `edit`, `ref`)".to_owned());
         for (track_key, ts) in &report.by_track {
             lines.push(String::new());
-            lines.push(format!("### Track `{track_key}` ({} records)", ts.items_total));
+            let best_label = ts.best_arm.as_deref().unwrap_or("—");
+            lines.push(format!(
+                "### Track `{track_key}` ({} records | Best Arm: `{best_label}` | Swap Agreement: `{:.1}%`, pos1=`{}`, pos2=`{}`)",
+                ts.items_total,
+                ts.bias_diagnostics.swap_agreement_rate * 100.0,
+                ts.bias_diagnostics.pos1_bias_count,
+                ts.bias_diagnostics.pos2_bias_count,
+            ));
             lines.push(String::new());
-            lines.push("| Arm | Rendered | VLM O | GenEval | DPG | Absence | OCR Exact | PickScore | CLIP-T | DINOv2-I | GEdit G_SC / G_PQ / G_O | Edit SSIM | Mentions OK | Elo [95% CI] |".to_owned());
-            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            lines.push("| Arm | Rendered | VLM SC | GenEval | DPG | Absence | OCR Exact | DINOv2-I (SC>=8) | Edit SC | Edit SSIM (SC>=8) | Mentions OK | Elo [95% CI] |".to_owned());
+            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
             for arm in PromptExpanderArm::all() {
                 if let Some(st) = ts.arm_stats.get(arm.as_str()) {
                     let elo_str = ts
@@ -6524,26 +6544,18 @@ pub fn render_prompt_expander_markdown(report: &PromptExpanderReport) -> String 
                         .find(|r| r.model == arm.as_str())
                         .map(fmt_elo_ci)
                         .unwrap_or_else(|| "—".to_owned());
-                    let gedit = format!(
-                        "{} / {} / {}",
-                        fmt_opt2(st.gedit_g_sc),
-                        fmt_opt2(st.gedit_g_pq),
-                        fmt_opt2(st.gedit_g_o)
-                    );
                     lines.push(format!(
-                        "| **{}** | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                        "| **{}** | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                         arm.short_label(),
                         st.items_rendered,
                         st.items_total,
-                        fmt_opt2(st.mean_vlm_overall),
+                        fmt_opt2(st.mean_vlm_sc),
                         fmt_pct(st.mean_geneval_strict),
                         fmt_pct(st.mean_dpg_score),
                         fmt_pct(st.mean_absence_pass),
                         fmt_pct(st.mean_ocr_exact),
-                        fmt_opt2(st.mean_pick_score),
-                        fmt_opt3(st.mean_clip_t),
                         fmt_opt3(st.mean_dinov2_i),
-                        gedit,
+                        fmt_opt2(st.gedit_g_sc),
                         fmt_opt3(st.mean_edit_ssim),
                         fmt_pct(st.mention_preservation_rate),
                         elo_str,
@@ -6556,30 +6568,39 @@ pub fn render_prompt_expander_markdown(report: &PromptExpanderReport) -> String 
     lines.push(String::new());
     lines.push("## Per-Model 3-Arm Scorecard".to_owned());
     lines.push(String::new());
-    lines.push("| Model | Mode | Arm 1 O | Arm 2 O | Arm 3 O | A3 GenEval | A3 DPG | A3 Absence | A3 OCR | A3 PickScore | A3 DINOv2-I | A3 GEdit G_O | 3v2 WR | 3v1 WR | 2v1 WR | Arm 3 Latency | Verdict |".to_owned());
-    lines.push("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|".to_owned());
+    lines.push("| Model | Mode | Arm 1 SC | Arm 2 SC | Arm 3 SC | A3 GenEval | A3 DPG | A3 Absence | A3 OCR | A3 DINOv2-I (SC>=8) | A3 Edit SSIM (SC>=8) | 3v2 WR | 3v1 WR | 2v1 WR | Best Arm / Track | Arm 3 Latency | Verdict |".to_owned());
+    lines.push("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|".to_owned());
     for m in &report.models {
         let s1 = m.arm_stats.get(PromptExpanderArm::Raw.as_str());
         let s2 = m.arm_stats.get(PromptExpanderArm::OfficialPe.as_str());
         let s3 = m.arm_stats.get(PromptExpanderArm::UniversalQwen4.as_str());
         let mode = if m.has_official_pe { "3-arm" } else { "2-arm" };
+        let best_by_track = if m.best_arm_by_track.is_empty() {
+            "—".to_owned()
+        } else {
+            m.best_arm_by_track
+                .iter()
+                .map(|(tk, arm)| format!("{tk}:{arm}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         lines.push(format!(
             "| `{}` | {} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | **{}** |",
             md_cell(&m.model),
             mode,
-            fmt_opt2(s1.and_then(|s| s.mean_vlm_overall)),
-            fmt_opt2(s2.and_then(|s| s.mean_vlm_overall)),
-            fmt_opt2(s3.and_then(|s| s.mean_vlm_overall)),
+            fmt_opt2(s1.and_then(|s| s.mean_vlm_sc)),
+            fmt_opt2(s2.and_then(|s| s.mean_vlm_sc)),
+            fmt_opt2(s3.and_then(|s| s.mean_vlm_sc)),
             fmt_pct(s3.and_then(|s| s.mean_geneval_strict)),
             fmt_pct(s3.and_then(|s| s.mean_dpg_score)),
             fmt_pct(s3.and_then(|s| s.mean_absence_pass)),
             fmt_pct(s3.and_then(|s| s.mean_ocr_exact)),
-            fmt_opt2(s3.and_then(|s| s.mean_pick_score)),
             fmt_opt3(s3.and_then(|s| s.mean_dinov2_i)),
-            fmt_opt2(s3.and_then(|s| s.gedit_g_o)),
+            fmt_opt3(s3.and_then(|s| s.mean_edit_ssim)),
             fmt_pct(m.win_rate_3_vs_2),
             fmt_pct(m.win_rate_3_vs_1),
             fmt_pct(m.win_rate_2_vs_1),
+            md_cell(&best_by_track),
             fmt_ms(s3.and_then(|s| s.mean_rewrite_latency_ms)),
             m.ordering_verdict.as_str(),
         ));
@@ -6708,8 +6729,8 @@ fn render_arm_card_html(
     h.push_str("<div class=\"metrics-row reveal-only\">");
     if let Some(ref vlm) = arm.vlm {
         h.push_str(&format!(
-            "<span class=\"pill pill-score\">O {:.2} (SC {:.1} / PQ {:.1})</span>",
-            vlm.overall, vlm.sc, vlm.pq
+            "<span class=\"pill pill-score\">SC {:.1}</span>",
+            vlm.sc
         ));
         if vlm.copy_paste_detected {
             h.push_str("<span class=\"pill pill-bad\">COPY-PASTE</span>");
@@ -6752,12 +6773,6 @@ fn render_arm_card_html(
                 ocr.unsolicited_word_count
             ));
         }
-    }
-    if let Some(ps) = arm.pick_score {
-        h.push_str(&format!("<span class=\"pill pill-score\">Pick {ps:.2}</span>"));
-    }
-    if let Some(ct) = arm.clip_t_sim {
-        h.push_str(&format!("<span class=\"pill pill-score\">CLIP-T {ct:.3}</span>"));
     }
     if let Some(di) = arm.dinov2_i {
         h.push_str(&format!("<span class=\"pill pill-score\">DINOv2 {di:.3}</span>"));
@@ -6971,17 +6986,12 @@ body.blind-mode .blind-only { display: inline !important; }
     html.push_str("</div>\n");
 
     // Overall summary panel
-    html.push_str("<div class=\"panel reveal-only\"><h2>Overall 3-Arm Summary (All 4 Metric Families)</h2><table><thead><tr>");
-    html.push_str("<th>Arm</th><th>Rendered</th><th>VLM O (SC/PQ)</th><th>GenEval</th><th>DPG</th><th>Absence</th><th>OCR Exact/Word</th><th>Unsol Text</th><th>PickScore</th><th>CLIP-T</th><th>DINOv2-I</th><th>GEdit G_O (SSIM)</th><th>Mentions/Quotes/JSON</th><th>Latency</th><th>Copy-Paste</th>");
+    html.push_str("<div class=\"panel reveal-only\"><h2>Overall 3-Arm Summary</h2><table><thead><tr>");
+    html.push_str("<th>Arm</th><th>Rendered</th><th>VLM SC</th><th>GenEval</th><th>DPG</th><th>Absence</th><th>OCR Exact/Word</th><th>Unsol Text</th><th>DINOv2-I (SC&gt;=8)</th><th>Edit SC (Gated SSIM)</th><th>Mentions/Quotes/JSON</th><th>Latency</th><th>Copy-Paste</th>");
     html.push_str("</tr></thead><tbody>");
     for arm in PromptExpanderArm::all() {
         if let Some(st) = report.overall_arm_stats.get(arm.as_str()) {
-            let vlm_s = format!(
-                "{} ({}/{})",
-                fmt_opt2(st.mean_vlm_overall),
-                fmt_opt2(st.mean_vlm_sc),
-                fmt_opt2(st.mean_vlm_pq)
-            );
+            let vlm_s = fmt_opt2(st.mean_vlm_sc);
             let ocr_s = format!(
                 "{} / {}",
                 fmt_pct(st.mean_ocr_exact),
@@ -6989,7 +6999,7 @@ body.blind-mode .blind-only { display: inline !important; }
             );
             let gedit_s = format!(
                 "{} ({})",
-                fmt_opt2(st.gedit_g_o),
+                fmt_opt2(st.gedit_g_sc),
                 fmt_opt3(st.mean_edit_ssim)
             );
             let contracts_s = format!(
@@ -6999,7 +7009,7 @@ body.blind-mode .blind-only { display: inline !important; }
                 fmt_pct(st.json_schema_valid_rate)
             );
             html.push_str(&format!(
-                "<tr><td><strong>{}</strong></td><td>{}/{}</td><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td><strong>{}</strong></td><td>{}/{}</td><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 escape_html(arm.short_label()),
                 st.items_rendered,
                 st.items_total,
@@ -7009,8 +7019,6 @@ body.blind-mode .blind-only { display: inline !important; }
                 escape_html(&fmt_pct(st.mean_absence_pass)),
                 escape_html(&ocr_s),
                 escape_html(&fmt_pct(st.unsolicited_text_rate)),
-                escape_html(&fmt_opt2(st.mean_pick_score)),
-                escape_html(&fmt_opt3(st.mean_clip_t)),
                 escape_html(&fmt_opt3(st.mean_dinov2_i)),
                 escape_html(&gedit_s),
                 escape_html(&contracts_s),
@@ -7025,12 +7033,17 @@ body.blind-mode .blind-only { display: inline !important; }
     if !report.by_track.is_empty() {
         html.push_str("<div class=\"panel reveal-only\"><h2>Per-Track Breakdown (t2i / edit / ref)</h2>");
         for (track_key, ts) in &report.by_track {
+            let best_label = ts.best_arm.as_deref().unwrap_or("—");
             html.push_str(&format!(
-                "<h3>Track <code>{}</code> ({} records)</h3><table><thead><tr>",
+                "<h3>Track <code>{}</code> ({} records · Best Arm: <code>{}</code> · Swap Agreement: {:.1}%, pos1={}, pos2={})</h3><table><thead><tr>",
                 escape_html(track_key),
-                ts.items_total
+                ts.items_total,
+                escape_html(best_label),
+                ts.bias_diagnostics.swap_agreement_rate * 100.0,
+                ts.bias_diagnostics.pos1_bias_count,
+                ts.bias_diagnostics.pos2_bias_count,
             ));
-            html.push_str("<th>Arm</th><th>Rendered</th><th>VLM O</th><th>GenEval</th><th>DPG</th><th>Absence</th><th>OCR Exact</th><th>PickScore</th><th>CLIP-T</th><th>DINOv2-I</th><th>GEdit G_O</th><th>Edit SSIM</th><th>Mentions OK</th><th>Elo [95% CI]</th>");
+            html.push_str("<th>Arm</th><th>Rendered</th><th>VLM SC</th><th>GenEval</th><th>DPG</th><th>Absence</th><th>OCR Exact</th><th>DINOv2-I (SC&gt;=8)</th><th>Edit SC</th><th>Edit SSIM (SC&gt;=8)</th><th>Mentions OK</th><th>Elo [95% CI]</th>");
             html.push_str("</tr></thead><tbody>");
             for arm in PromptExpanderArm::all() {
                 if let Some(st) = ts.arm_stats.get(arm.as_str()) {
@@ -7041,19 +7054,17 @@ body.blind-mode .blind-only { display: inline !important; }
                         .map(fmt_elo_ci_plain)
                         .unwrap_or_else(|| "—".to_owned());
                     html.push_str(&format!(
-                        "<tr><td><strong>{}</strong></td><td>{}/{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                        "<tr><td><strong>{}</strong></td><td>{}/{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                         escape_html(arm.short_label()),
                         st.items_rendered,
                         st.items_total,
-                        escape_html(&fmt_opt2(st.mean_vlm_overall)),
+                        escape_html(&fmt_opt2(st.mean_vlm_sc)),
                         escape_html(&fmt_pct(st.mean_geneval_strict)),
                         escape_html(&fmt_pct(st.mean_dpg_score)),
                         escape_html(&fmt_pct(st.mean_absence_pass)),
                         escape_html(&fmt_pct(st.mean_ocr_exact)),
-                        escape_html(&fmt_opt2(st.mean_pick_score)),
-                        escape_html(&fmt_opt3(st.mean_clip_t)),
                         escape_html(&fmt_opt3(st.mean_dinov2_i)),
-                        escape_html(&fmt_opt2(st.gedit_g_o)),
+                        escape_html(&fmt_opt2(st.gedit_g_sc)),
                         escape_html(&fmt_opt3(st.mean_edit_ssim)),
                         escape_html(&fmt_pct(st.mention_preservation_rate)),
                         escape_html(&elo_s),
@@ -7067,29 +7078,38 @@ body.blind-mode .blind-only { display: inline !important; }
 
     // Per-model table
     html.push_str("<div class=\"panel reveal-only\"><h2>Per-Model Leaderboard &amp; Win-Rate Matrix</h2><table><thead><tr>");
-    html.push_str("<th>Model</th><th>Mode</th><th>Official PE</th><th>Arm 1 O</th><th>Arm 2 O</th><th>Arm 3 O</th><th>A3 GenEval</th><th>A3 DPG</th><th>A3 Absence</th><th>A3 OCR</th><th>A3 PickScore</th><th>A3 DINOv2</th><th>3v2 WR</th><th>3v1 WR</th><th>2v1 WR</th><th>Latency</th><th>Verdict</th>");
+    html.push_str("<th>Model</th><th>Mode</th><th>Official PE</th><th>Arm 1 SC</th><th>Arm 2 SC</th><th>Arm 3 SC</th><th>A3 GenEval</th><th>A3 DPG</th><th>A3 Absence</th><th>A3 OCR</th><th>A3 DINOv2 (SC&gt;=8)</th><th>3v2 WR</th><th>3v1 WR</th><th>2v1 WR</th><th>Best Arm / Track</th><th>Latency</th><th>Verdict</th>");
     html.push_str("</tr></thead><tbody>");
     for m in &report.models {
         let s1 = m.arm_stats.get(PromptExpanderArm::Raw.as_str());
         let s2 = m.arm_stats.get(PromptExpanderArm::OfficialPe.as_str());
         let s3 = m.arm_stats.get(PromptExpanderArm::UniversalQwen4.as_str());
+        let best_by_track = if m.best_arm_by_track.is_empty() {
+            "—".to_owned()
+        } else {
+            m.best_arm_by_track
+                .iter()
+                .map(|(tk, arm)| format!("{tk}:{arm}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         html.push_str(&format!(
             "<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><strong>{}</strong></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge {}\">{}</span></td></tr>",
             escape_html(&m.model),
             if m.has_official_pe { "3-arm" } else { "2-arm" },
             escape_html(m.official_pe_label.as_deref().unwrap_or("—")),
-            escape_html(&fmt_opt2(s1.and_then(|s| s.mean_vlm_overall))),
-            escape_html(&fmt_opt2(s2.and_then(|s| s.mean_vlm_overall))),
-            escape_html(&fmt_opt2(s3.and_then(|s| s.mean_vlm_overall))),
+            escape_html(&fmt_opt2(s1.and_then(|s| s.mean_vlm_sc))),
+            escape_html(&fmt_opt2(s2.and_then(|s| s.mean_vlm_sc))),
+            escape_html(&fmt_opt2(s3.and_then(|s| s.mean_vlm_sc))),
             escape_html(&fmt_pct(s3.and_then(|s| s.mean_geneval_strict))),
             escape_html(&fmt_pct(s3.and_then(|s| s.mean_dpg_score))),
             escape_html(&fmt_pct(s3.and_then(|s| s.mean_absence_pass))),
             escape_html(&fmt_pct(s3.and_then(|s| s.mean_ocr_exact))),
-            escape_html(&fmt_opt2(s3.and_then(|s| s.mean_pick_score))),
             escape_html(&fmt_opt3(s3.and_then(|s| s.mean_dinov2_i))),
             escape_html(&fmt_pct(m.win_rate_3_vs_2)),
             escape_html(&fmt_pct(m.win_rate_3_vs_1)),
             escape_html(&fmt_pct(m.win_rate_2_vs_1)),
+            escape_html(&best_by_track),
             escape_html(&fmt_ms(s3.and_then(|s| s.mean_rewrite_latency_ms))),
             verdict_css_class(m.ordering_verdict),
             escape_html(m.ordering_verdict.as_str()),
@@ -8794,7 +8814,7 @@ mod tests {
 
     #[test]
     fn ordering_verdict_and_html_markdown_render_deterministically() {
-        let make_arm = |arm: PromptExpanderArm, sc: f64, pq: f64, lat: Option<u64>| ArmOutcome {
+        let make_arm = |arm: PromptExpanderArm, sc: f64, lat: Option<u64>| ArmOutcome {
             arm,
             status: ArmRunStatus::Ok,
             prompt_sent: format!("prompt for {arm}"),
@@ -8812,8 +8832,8 @@ mod tests {
             video: None,
             vlm: Some(VieScore {
                 sc,
-                pq,
-                overall: round2((sc * pq).sqrt()),
+                pq: None,
+                overall: sc,
                 copy_paste_detected: false,
                 rationale: "clean render".to_owned(),
                 raw_response: String::new(),
@@ -8823,8 +8843,6 @@ mod tests {
             geneval: None,
             dpg: None,
             absence: None,
-            pick_score: Some(21.5),
-            clip_t_sim: Some(0.32),
             dinov2_i: None,
             error: String::new(),
         };
@@ -8861,10 +8879,11 @@ mod tests {
             raw_draft: "rainy tokyo ramen alley".to_owned(),
             intent_plain: "rainy tokyo ramen alley".to_owned(),
             reference_image: None,
+            extra_reference_images: Vec::new(),
             has_official_pe: true,
-            arm1_raw: make_arm(PromptExpanderArm::Raw, 6.5, 7.0, None),
-            arm2_official_pe: make_arm(PromptExpanderArm::OfficialPe, 8.0, 8.0, None),
-            arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 9.2, 9.0, Some(380)),
+            arm1_raw: make_arm(PromptExpanderArm::Raw, 6.5, None),
+            arm2_official_pe: make_arm(PromptExpanderArm::OfficialPe, 8.0, None),
+            arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 9.2, Some(380)),
             blind_mapping: deterministic_blind_order(4201, "qwen-image-2", "pe_terse_01_ramen_shop", true),
             blind_strip_path: None,
             pairwise_matches: vec![m32, m31, m21],
@@ -8995,7 +9014,7 @@ mod tests {
             video: None,
             vlm: Some(VieScore {
                 sc: score,
-                pq: score,
+                pq: None,
                 overall: score,
                 copy_paste_detected: false,
                 rationale: "ok".to_owned(),
@@ -9006,8 +9025,6 @@ mod tests {
             geneval: None,
             dpg: None,
             absence: None,
-            pick_score: None,
-            clip_t_sim: None,
             dinov2_i: None,
             error: String::new(),
         };
@@ -9035,6 +9052,7 @@ mod tests {
             raw_draft: "rainy tokyo ramen alley".to_owned(),
             intent_plain: "rainy tokyo ramen alley".to_owned(),
             reference_image: None,
+            extra_reference_images: Vec::new(),
             has_official_pe: true,
             arm1_raw: make_arm(PromptExpanderArm::Raw, 7.0),
             arm2_official_pe: make_arm(PromptExpanderArm::OfficialPe, 8.2),
@@ -9077,6 +9095,7 @@ mod tests {
             raw_draft: "cyberpunk fox samurai".to_owned(),
             intent_plain: "cyberpunk fox samurai".to_owned(),
             reference_image: None,
+            extra_reference_images: Vec::new(),
             has_official_pe: false,
             arm1_raw: make_arm(PromptExpanderArm::Raw, 5.5),
             arm2_official_pe: ArmOutcome::not_applicable(
@@ -9129,6 +9148,7 @@ mod tests {
             raw_draft: "cyberpunk fox samurai".to_owned(),
             intent_plain: "cyberpunk fox samurai".to_owned(),
             reference_image: None,
+            extra_reference_images: Vec::new(),
             has_official_pe: false,
             arm1_raw: make_arm(PromptExpanderArm::Raw, 8.0),
             arm2_official_pe: ArmOutcome::not_applicable(

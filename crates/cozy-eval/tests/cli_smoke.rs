@@ -357,8 +357,6 @@ fn cli_bare_filenames_lora_forwarding_and_multi_model_label_refusal() {
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
-        clip_t_sim: None,
-        pick_score: None,
         dinov2_i: None,
         dinov2_subject_consistency: None,
         dpg: None,
@@ -540,7 +538,7 @@ fn cli_list_models_null_control_and_video_dry_run_smoke() {
         face_id: None,
         vlm: Some(cozy_eval::VieScore {
             sc: vlm_o,
-            pq: vlm_o,
+            pq: None,
             overall: vlm_o,
             copy_paste_detected: false,
             rationale: "ok".to_owned(),
@@ -549,8 +547,6 @@ fn cli_list_models_null_control_and_video_dry_run_smoke() {
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
-        clip_t_sim: None,
-        pick_score: None,
         dinov2_i: None,
         dinov2_subject_consistency: None,
         dpg: None,
@@ -935,7 +931,8 @@ fn cli_v2_arena_and_score_help_flags_and_path_traversal_rejection() {
         );
     }
 
-    // 2. `cozy-eval score --help` advertises --protocol, --vlm-preset, --pickscore-model, qwen3.6/ask
+    // 2. `cozy-eval score --help` advertises --protocol, --vlm-preset, --dinov2-weights, qwen3.6/ask
+    //    and hides retired --pickscore-model / --pickscore-tokenizer flags
     let score_help = Command::new(bin)
         .current_dir(dir.path())
         .args(["score", "--help"])
@@ -950,13 +947,22 @@ fn cli_v2_arena_and_score_help_flags_and_path_traversal_rejection() {
     for flag in [
         "--protocol",
         "--vlm-preset",
-        "--pickscore-model",
-        "--pickscore-tokenizer",
+        "--dinov2-weights",
         "qwen3.6/ask",
     ] {
         assert!(
             score_out.contains(flag),
             "expected `{flag}` in `cozy-eval score --help`:\n{score_out}"
+        );
+    }
+    for retired in [
+        "--pickscore-model",
+        "--pickscore-tokenizer",
+        "--clip-text-model",
+    ] {
+        assert!(
+            !score_out.contains(retired),
+            "retired flag `{retired}` should be hidden from `cozy-eval score --help`:\n{score_out}"
         );
     }
 
@@ -1626,4 +1632,46 @@ fn cli_prompt_expander_requires_dataset_and_supports_corpus_file_and_sharding() 
     assert_eq!(shard_report["models"].as_array().unwrap().len(), 7);
     assert_eq!(shard_report["corpus_name"], "cli-smoke-pe-corpus");
     assert!(shard_report["by_track"].is_object());
+}
+
+#[test]
+fn cli_retired_pickscore_and_clip_text_flags_fail_loudly() {
+    let bin = env!("CARGO_BIN_EXE_cozy-eval");
+    let dir = tempfile::tempdir().unwrap();
+    let results_dir = dir.path().join("results");
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&results_dir).unwrap();
+
+    for (flag, val, expected_substr) in [
+        ("--pickscore-model", "/tmp/pickscore.safetensors", "--pickscore-model"),
+        ("--clip-text-model", "/tmp/clip_text.safetensors", "--clip-text-model"),
+    ] {
+        let out = Command::new(bin)
+            .current_dir(dir.path())
+            .args([
+                "score",
+                "--models",
+                "flux-3-klein",
+                "--results-dir",
+                results_dir.to_str().unwrap(),
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+                "--no-sheets",
+                flag,
+                val,
+            ])
+            .output()
+            .expect("run cozy-eval score with retired flag");
+        assert!(
+            !out.status.success(),
+            "retired flag {flag} must fail loudly, stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("retired") && stderr.contains(expected_substr),
+            "expected explicit retirement refusal for {flag}, got:\n{stderr}"
+        );
+    }
 }

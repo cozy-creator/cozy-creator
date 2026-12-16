@@ -90,11 +90,12 @@ pub enum EvalError {
 pub type Result<T> = std::result::Result<T, EvalError>;
 
 pub use arena::{
-    ARENA_ELO_ANCHOR, ArenaConfig, ArenaMatchRecord, ArenaModelRating, ArenaOutcome, ArenaReport,
-    DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, PairwiseStats, binomial_two_sided_p_value,
-    bootstrap_bradley_terry_elo_ci, bootstrap_pairwise_win_rate_ci, build_arena_report,
-    compute_bradley_terry_elo, render_arena_markdown, render_blind_comparison_strip,
-    resolve_single_outcome, resolve_swapped_outcome, run_arena, save_arena_report,
+    ARENA_ELO_ANCHOR, ArenaBiasDiagnostics, ArenaConfig, ArenaMatchRecord, ArenaModelRating,
+    ArenaOutcome, ArenaReport, DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, PairwiseStats,
+    binomial_two_sided_p_value, bootstrap_bradley_terry_elo_ci, bootstrap_pairwise_win_rate_ci,
+    build_arena_report, compute_arena_bias_diagnostics, compute_bradley_terry_elo,
+    render_arena_markdown, render_blind_comparison_strip, resolve_single_outcome,
+    resolve_swapped_outcome, run_arena, save_arena_report,
 };
 pub use manifest::{
     BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, GenEvalConstraint,
@@ -132,9 +133,8 @@ pub use metrics::similarity::{
 };
 pub use metrics::ssim::{
     CopyPasteConfig, CopyPasteReport, ImageSignalMetric, ImageSignalStats, SsimMetric,
-    VerbatimCopyMetric, compute_copy_paste_report, compute_image_signal_stats,
-    compute_ms_ssim_luma, compute_psnr, compute_ssim_luma, compute_ssim_rgb,
-    edge_preservation_diff,
+    compute_copy_paste_report, compute_image_signal_stats, compute_ms_ssim_luma, compute_psnr,
+    compute_ssim_luma, compute_ssim_rgb, edge_preservation_diff,
 };
 pub use metrics::video::{
     AudioQualityMetrics, DEFAULT_VIDEO_KEYFRAMES, ExtractedVideoData, VideoEvalConfig,
@@ -146,14 +146,16 @@ pub use metrics::vlm_judge::{
     CozyLlamaJudge, CozyLlamaTransport, CozyRunPromptInput, DEFAULT_COZY_VLM_BATCH_SIZE,
     DEFAULT_COZY_VLM_TARGET, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS, HpsV3Score,
     MAX_COZY_RUN_BATCH_SIZE, PairwiseChoice, PairwiseVerdict, ScoredWithComponents,
-    UnifiedRewardScore, VieScore,
-    VieScoreJudge, VlmBackend, VlmBatchItem, VlmBatchMedia, VlmImage, VlmJudgeBackend, VlmRequest,
-    VlmRubricPreset, build_cozy_run_ask_payload, build_cozy_run_vlm_command, build_hpsv3_prompt,
-    build_pairwise_prompt, build_rubric_prompt, build_unified_reward_prompt,
-    build_viescore_prompt, format_ipc_vlm_chat_prompt, parse_cozy_run_texts, parse_hpsv3_response,
-    parse_pairwise_verdict, parse_rubric_response, parse_rubric_response_with_components,
-    parse_unified_reward_response, parse_viescore_response, strip_think_blocks,
-    validate_vlm_machine, validate_vlm_target,
+    UnifiedRewardScore, VieScore, VieScoreJudge, VlmBackend, VlmBatchItem, VlmBatchMedia, VlmImage,
+    VlmJudgeBackend, VlmRequest, VlmRubricPreset, build_cozy_run_ask_payload,
+    build_cozy_run_vlm_command, build_hpsv3_prompt, build_hpsv3_prompt_with_refs,
+    build_pairwise_prompt, build_pairwise_prompt_with_refs, build_rubric_prompt,
+    build_rubric_prompt_with_refs, build_unified_reward_prompt,
+    build_unified_reward_prompt_with_refs, build_viescore_prompt, build_viescore_prompt_with_refs,
+    format_ipc_vlm_chat_prompt, is_scene_reference_item, normalize_pair_for_arena,
+    parse_cozy_run_texts, parse_hpsv3_response, parse_pairwise_verdict, parse_rubric_response,
+    parse_rubric_response_with_components, parse_unified_reward_response, parse_viescore_response,
+    strip_think_blocks, validate_vlm_machine, validate_vlm_target,
 };
 pub use metrics::{
     Metric, MetricCostClass, MetricInput, MetricOutput, MetricRegistry, MetricScope, MetricSpec,
@@ -180,8 +182,8 @@ pub use prompt_expander::{
     resolve_prompt_field_for_box, resolve_prompt_expander_models, resolve_token_for_calcifer_url,
     run_prompt_expander_benchmark, run_prompt_expander_benchmark_with_scorers,
     save_prompt_expander_json, scope_prompt_ref_mentions, scoped_arm3_box_name, scoped_item_hash,
-    scoped_ref_asset_name, supports_negative_for_tool, verify_calcifer_bound_call,
-    verify_corpus_references, verify_preserved_mentions,
+    scoped_ref_asset_name, select_best_arm_for_track, supports_negative_for_tool,
+    verify_calcifer_bound_call, verify_corpus_references, verify_preserved_mentions,
 };
 pub use protocols::{
     AbsenceCheckResult, AbsenceItemResult, DpgItemResult, DpgNodeResult, DpgProtocolSummary,
@@ -191,13 +193,13 @@ pub use protocols::{
     ProtocolReports, VBench2ProtocolSummary, aggregate_dpg_protocol, aggregate_gedit_protocol,
     aggregate_geneval_protocol, aggregate_ocr_protocol, aggregate_vbench2_protocol,
     build_absence_prompt, build_dpg_vqa_prompt, build_geneval_prompt, build_ocr_prompt,
-    compute_protocol_reports, dpg_expected_yes, effective_expected_text, evaluate_absence_results,
-    evaluate_dpg_dependency_graph, evaluate_geneval_results, extract_quoted_text,
-    grade_absence_item, grade_dpg_item, grade_geneval_item, grade_ocr_item,
-    grade_ocr_with_targets, levenshtein_distance, normalize_ocr_text,
-    normalized_levenshtein_similarity, parse_absence_response, parse_dpg_vqa_response,
-    parse_geneval_response, parse_ocr_response, parse_protocol_modes, resolve_dpg_questions,
-    score_ocr_targets,
+    compute_protocol_reports, dpg_expected_count, dpg_expected_yes, effective_expected_text,
+    evaluate_absence_results, evaluate_dpg_dependency_graph, evaluate_geneval_results,
+    extract_quoted_text, format_dpg_question_for_vqa, grade_absence_item, grade_dpg_item,
+    grade_geneval_item, grade_ocr_item, grade_ocr_with_targets, is_counting_dpg_question,
+    levenshtein_distance, normalize_ocr_text, normalized_levenshtein_similarity,
+    parse_absence_response, parse_dpg_vqa_response, parse_expected_count, parse_geneval_response,
+    parse_ocr_response, parse_protocol_modes, resolve_dpg_questions, score_ocr_targets,
 };
 pub use report::{
     EvalReport, load_json_report, render_comparison_markdown, render_distribution_markdown,
@@ -216,7 +218,7 @@ pub use sheet::{
 pub use validity::{
     CheckpointPoint, ComparisonConfig, ComparisonReport, EvalProtocol, EvalSeries, FailureFlag,
     GateThresholds, GateVerdict, ItemEvalScore, MetricDelta, MetricStats, ModelAggregate,
-    NullControlReport, TrackAggregate, TrajectoryAlert, TrajectoryReport, Verdict,
-    aggregate_report, analyze_trajectory, compare_reports, evaluate_gate, measure_null_control,
-    validate_lane_for_changes,
+    NullControlReport, PRESERVATION_GATE_MIN_VLM_SC, TrackAggregate, TrajectoryAlert,
+    TrajectoryReport, Verdict, aggregate_report, analyze_trajectory, compare_reports,
+    evaluate_gate, measure_null_control, passes_preservation_gate, validate_lane_for_changes,
 };

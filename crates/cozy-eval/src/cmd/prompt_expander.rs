@@ -175,6 +175,7 @@ impl PromptExpanderArgs {
                 )));
             }
         }
+        self.native_scorers.validate_retired_flags()?;
         Ok(())
     }
 
@@ -273,17 +274,15 @@ impl PromptExpanderArgs {
             )?
         };
 
-        // Load optional native Strassen scorers (PickScore_v1, CLIP-T, DINOv2-I; zero FaceID).
+        // Load optional native Strassen DINOv2-I scorer (retired PickScore/CLIP-T flags fail loudly).
         let mut strassen_engine = None;
-        let (clip_scorer, pickscore_scorer, dinov2_scorer) = if self.dry_run {
-            (None, None, None)
+        let dinov2_scorer = if self.dry_run {
+            None
         } else {
             let loaded = self.native_scorers.load(&mut strassen_engine)?;
-            (loaded.clip, loaded.pickscore, loaded.dinov2)
+            loaded.dinov2
         };
         let scorers = PromptExpanderScorers {
-            pickscore: pickscore_scorer.as_ref(),
-            clip: clip_scorer.as_ref(),
             dinov2: dinov2_scorer.as_ref(),
         };
 

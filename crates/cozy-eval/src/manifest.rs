@@ -301,7 +301,7 @@ pub struct DpgQuestion {
     pub question: String,
     /// Optional parent node IDs; under the official DPG-Bench rule, if any parent answers `No`,
     /// all descendant nodes automatically score `0.0`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, alias = "parents", skip_serializing_if = "Vec::is_empty")]
     pub parent_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<String>,
