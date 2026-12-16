@@ -70,7 +70,7 @@ use crate::llm_client::{
     Qwen3VlMode, SharedLlmClientCache, extract_checkpoint_digest,
 };
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-use crate::llm_client::{CozyLlamaClient, LlmMemorySnapshot};
+use crate::llm_client::{CozyLlamaClient, LlmMemorySnapshot, WarmLoadedTeEntry};
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::llm_client::{
     SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, shared_daemon_socket_path,
@@ -109,7 +109,9 @@ use crate::vram_authority::{
     VmmScratchPoolHandle,
 };
 use crate::vram_authority::{GpuMemoryAuthority, LlmMemorySource, ModelResidencyTier};
-use crate::warm_cache::{ConstructionWarmCache, WarmResidency, component_weights_fingerprint};
+use crate::warm_cache::{
+    ConstructionWarmCache, WarmDemoteOutcome, WarmResidency, component_weights_fingerprint,
+};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::{SharedFlux2VaeCache, WarmRunner};
 use crate::wasm_host::{
@@ -356,6 +358,8 @@ struct LoadedConstruction {
 /// shared Host RAM without IPC roundtrips or lock inversions.
 struct WarmCacheDemoter {
     construction: String,
+    #[cfg_attr(any(feature = "cuda", feature = "metal"), allow(dead_code))]
+    family: ModelFamily,
     warm_runner: Weak<ConstructionWarmCache>,
     fallback_gpu_id: i32,
     estimated_vram_bytes: u64,
@@ -401,6 +405,13 @@ impl DemotableLaneModel for WarmCacheDemoter {
             == Some(WarmResidency::Gpu)
     }
 
+    fn is_host_ram_resident(&self) -> bool {
+        self.warm_runner
+            .upgrade()
+            .and_then(|c| c.residency())
+            == Some(WarmResidency::HostRam)
+    }
+
     fn demote_to_host_ram(&self) -> u64 {
         let Some(cache) = self.warm_runner.upgrade() else {
             return 0;
@@ -411,8 +422,11 @@ impl DemotableLaneModel for WarmCacheDemoter {
         #[cfg(any(feature = "cuda", feature = "metal"))]
         {
             if cache
-                .demote_to_ram_with(WarmRunner::release_gpu_ephemera)
-                .is_some()
+                .demote_to_ram_or_evict(
+                    WarmRunner::supports_host_ram_demotion,
+                    WarmRunner::release_gpu_ephemera,
+                )
+                .is_changed()
             {
                 return self.estimated_vram_bytes;
             }
@@ -420,7 +434,11 @@ impl DemotableLaneModel for WarmCacheDemoter {
         }
         #[cfg(not(any(feature = "cuda", feature = "metal")))]
         {
-            if cache.demote_to_ram().is_some() {
+            let can_demote = family_supports_host_ram_demotion(self.family);
+            if cache
+                .demote_to_ram_or_evict(|_| can_demote, |_| {})
+                .is_changed()
+            {
                 self.estimated_vram_bytes
             } else {
                 0
@@ -443,29 +461,32 @@ impl LoadedConstruction {
         }
     }
 
-    /// Demote the warm GPU runner to host RAM (`Map(Level::Ram)`): releases this construction's
-    /// ephemeral GPU buffers AND targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`)
-    /// immediately without touching sibling `Level::Gpu` models' resident VRAM pages. When
-    /// `reclaim_device_idle` is `true` (no sibling remains at `Level::Gpu`), also runs device-wide
-    /// `varena::reclaim_idle(device, true)` to sweep any remaining idle working slabs / pools.
-    fn demote_warm_runner_to_ram(&self, reclaim_device_idle: bool) -> bool {
+    /// Demote the warm GPU runner to host RAM (`Map(Level::Ram)`): for VMM-backed runners,
+    /// releases ephemeral GPU buffers, cached `StepGraph` persistent `DeviceBuf`s, shared VAE
+    /// strong refs, and targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) while
+    /// keeping sibling `Level::Gpu` models' resident VRAM pages untouched. For non-VMM runners
+    /// (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`), drops the runner outside the lock (`EvictedToCold`)
+    /// so non-VMM GPU weights are genuinely freed instead of becoming un-evictable `HostRam` zombies.
+    fn demote_warm_runner_to_ram(&self, reclaim_device_idle: bool) -> WarmDemoteOutcome {
         #[cfg(any(feature = "cuda", feature = "metal"))]
         {
-            if let Some(device) = self
-                .warm_runner
-                .demote_to_ram_with(WarmRunner::release_gpu_ephemera)
+            let outcome = self.warm_runner.demote_to_ram_or_evict(
+                WarmRunner::supports_host_ram_demotion,
+                WarmRunner::release_gpu_ephemera,
+            );
+            if let Some(device) = outcome.device()
+                && reclaim_device_idle
             {
-                if reclaim_device_idle {
-                    reclaim_gpu_idle(device);
-                }
-                return true;
+                reclaim_gpu_idle(device);
             }
-            false
+            outcome
         }
         #[cfg(not(any(feature = "cuda", feature = "metal")))]
         {
             let _ = reclaim_device_idle;
-            self.warm_runner.demote_to_ram().is_some()
+            let can_demote = family_supports_host_ram_demotion(self.family());
+            self.warm_runner
+                .demote_to_ram_or_evict(|_| can_demote, |_| {})
         }
     }
 
@@ -865,6 +886,7 @@ fn make_llm_vram_donor(cache: &SharedLlmClientCache, device: i32) -> Arc<LlmSide
     Arc::new(LlmSidecarVramDonor {
         device,
         slot: Arc::clone(&cache.slot),
+        warm_resident_tes: Arc::clone(&cache.warm_resident_tes),
         in_flight: Arc::clone(&cache.in_flight),
         child_pid: Arc::clone(&cache.child_pid),
         shared_daemon: Arc::clone(&cache.shared_daemon),
@@ -878,6 +900,7 @@ struct LlmSidecarVramDonor {
     device: i32,
     #[cfg_attr(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))), allow(dead_code))]
     slot: Arc<Mutex<Option<CozyLlamaClient>>>,
+    warm_resident_tes: Arc<Mutex<Vec<WarmLoadedTeEntry>>>,
     in_flight: Arc<AtomicU32>,
     child_pid: Arc<AtomicU32>,
     shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
@@ -887,6 +910,15 @@ struct LlmSidecarVramDonor {
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 impl LlmSidecarVramDonor {
     fn record_rpc_snapshot(&self, snap: Option<LlmMemorySnapshot>) {
+        if snap
+            .as_ref()
+            .is_none_or(|s| s.loaded_constructions == 0)
+        {
+            self.warm_resident_tes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
         *self
             .last_memory_snapshot
             .lock()
@@ -3635,40 +3667,29 @@ impl ExecutorSession {
                 Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
             };
 
-            let default_geom = match model.family() {
-                ModelFamily::MinimaxH3 => DenoiseGeometry::video(
-                    minimax_h3::H3_DEFAULT_WIDTH,
-                    minimax_h3::H3_DEFAULT_HEIGHT,
-                    minimax_h3::H3_MIN_FRAMES,
-                ),
-                ModelFamily::Ltx25 => DenoiseGeometry::video(1280, 704, 121),
-                ModelFamily::HyNomas => DenoiseGeometry::video(
-                    hy_nomas::HY_NOMAS_DEFAULT_WIDTH,
-                    hy_nomas::HY_NOMAS_DEFAULT_HEIGHT,
-                    hy_nomas::HY_NOMAS_DEFAULT_FRAMES,
-                ),
-                ModelFamily::Kandinsky6 => DenoiseGeometry::video(
-                    kandinsky_6::KANDINSKY6_DEFAULT_WIDTH,
-                    kandinsky_6::KANDINSKY6_DEFAULT_HEIGHT,
-                    kandinsky_6::KANDINSKY6_DEFAULT_FRAMES,
-                ),
-                ModelFamily::MinimaxH3Image => {
-                    DenoiseGeometry::image(2048, 2048).with_text_tokens(128)
-                }
-                ModelFamily::PH3Image => {
-                    DenoiseGeometry::image(1024, 1024).with_text_tokens(128)
-                }
-                ModelFamily::QwenImage2 => DenoiseGeometry::image(2048, 2048).with_text_tokens(512),
-                ModelFamily::RelayVsr => DenoiseGeometry::image(512, 512).with_text_tokens(0),
-                _ => DenoiseGeometry::image_1024(),
-            };
-            let act_bytes = arch.estimate_activation_bytes(&default_geom);
+            let mut default_geom = default_denoise_geometry_for_family(model.family());
+            let mut act_bytes = arch.estimate_activation_bytes(&default_geom);
             let budget = match VmmBudget::new(
                 self.vram_budget_bytes,
                 weights.pinned.aligned_bytes,
                 act_bytes,
             ) {
                 Ok(b) => b,
+                Err(_) if default_geom != DenoiseGeometry::image_1024() => {
+                    // Ultra-tight explicit VRAM cap (e.g. 4–6 GiB): fall back to 1 MP load-time
+                    // verification while runtime `request_geometry_peak_delta_bytes` still budgets
+                    // larger invoke resolutions.
+                    default_geom = DenoiseGeometry::image_1024();
+                    act_bytes = arch.estimate_activation_bytes(&default_geom);
+                    match VmmBudget::new(
+                        self.vram_budget_bytes,
+                        weights.pinned.aligned_bytes,
+                        act_bytes,
+                    ) {
+                        Ok(b) => b,
+                        Err(e) => return refusal("load", "insufficient_vram_budget", &e.to_string()),
+                    }
+                }
                 Err(e) => return refusal("load", "insufficient_vram_budget", &e.to_string()),
             };
             let specs: Vec<_> = weights
@@ -3734,6 +3755,7 @@ impl ExecutorSession {
             self.lane_id,
             Arc::new(WarmCacheDemoter {
                 construction: load.construction.clone(),
+                family,
                 warm_runner: Arc::downgrade(&warm_runner),
                 fallback_gpu_id,
                 estimated_vram_bytes: stored_bytes,
@@ -6140,9 +6162,25 @@ impl ExecutorSession {
             .warm_runner
             .with_runner(WarmRunner::engines)
             .unwrap_or_default();
-        let initial_required_headroom = required_vram_headroom_bytes(
+        let incoming_uses_vmm = incoming_engines
+            .iter()
+            .any(|e| e.device_ordinal() == dev && e.use_vmm_streaming());
+        let incoming_resident_weight_bytes = if incoming_already_on_gpu && incoming_uses_vmm {
+            incoming_engines
+                .iter()
+                .filter(|e| e.device_ordinal() == dev)
+                .fold(0u64, |acc, e| acc.saturating_add(e.vmm_weight_vram_bytes()))
+        } else if incoming_already_on_gpu {
+            weight_bytes
+        } else {
+            0
+        };
+        let incoming_weights_still_resident =
+            incoming_already_on_gpu && (!incoming_uses_vmm || incoming_resident_weight_bytes > 0);
+        let initial_required_headroom = required_vram_headroom_for_resident_bytes(
             verified_peak,
             weight_bytes,
+            incoming_resident_weight_bytes,
             incoming_already_on_gpu,
             total_vram,
         );
@@ -6161,7 +6199,7 @@ impl ExecutorSession {
                 if !te_matches {
                     return false;
                 }
-                let te_pid = dev_llm.child_pid.load(Ordering::Acquire);
+                let te_pid = dev_llm.active_or_shared_pid();
                 let te_nvml = (te_pid != 0)
                     .then(|| varena::nvml_process_used_bytes(dev, te_pid))
                     .flatten();
@@ -6172,7 +6210,7 @@ impl ExecutorSession {
                 );
                 should_preserve_matching_te(
                     te_matches,
-                    incoming_already_on_gpu,
+                    incoming_weights_still_resident,
                     post_te_required_headroom,
                     te_vram,
                     total_vram,
@@ -6229,7 +6267,7 @@ impl ExecutorSession {
             Some(live_free),
             &protected,
             AdmissionPolicy {
-                demote_siblings_before_llm: !incoming_already_on_gpu,
+                demote_siblings_before_llm: !incoming_weights_still_resident,
                 preserve_llm_sidecar: preserve_matching_te,
             },
         ) {
@@ -6320,19 +6358,33 @@ impl ExecutorSession {
                         }
                         AdmissionAction::DemoteModelToHostRam { model, .. } => {
                             if let Some(other) = self.constructions.get_mut(model) {
-                                let demoted = other.demote_warm_runner_to_ram(false);
-                                other.warm_level = Some(Level::Ram);
-                                if demoted {
-                                    demoted_any = true;
+                                let outcome = other.demote_warm_runner_to_ram(false);
+                                match outcome {
+                                    WarmDemoteOutcome::DemotedToHostRam(_) => {
+                                        other.warm_level = Some(Level::Ram);
+                                        demoted_any = true;
+                                        gpu_ctx.set_model_residency(
+                                            model,
+                                            ModelResidencyTier::HostRam,
+                                            0,
+                                            other.effective_verified_peak_vram(),
+                                            other.estimated_host_ram_bytes(),
+                                            other.warm_runner.last_used_seq().unwrap_or(0),
+                                        );
+                                    }
+                                    WarmDemoteOutcome::EvictedToCold(_)
+                                    | WarmDemoteOutcome::Empty => {
+                                        other.warm_level = None;
+                                        gpu_ctx.set_model_residency(
+                                            model,
+                                            ModelResidencyTier::Cold,
+                                            0,
+                                            other.effective_verified_peak_vram(),
+                                            0,
+                                            0,
+                                        );
+                                    }
                                 }
-                                gpu_ctx.set_model_residency(
-                                    model,
-                                    ModelResidencyTier::HostRam,
-                                    0,
-                                    other.effective_verified_peak_vram(),
-                                    other.estimated_host_ram_bytes(),
-                                    other.warm_runner.last_used_seq().unwrap_or(0),
-                                );
                                 for &d in devs {
                                     strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
                                 }
@@ -6340,9 +6392,10 @@ impl ExecutorSession {
                                     evicted_sibling = %model,
                                     incoming = %incoming_name,
                                     device = dev,
+                                    outcome = ?outcome,
                                     free_after_mib = query_free().unwrap_or(0) >> 20,
                                     required_mib = active_required >> 20,
-                                    "GpuMemoryAuthority Tier 3: demoted idle LRU sibling GPU -> HostRam (targeted VMM reclaim)"
+                                    "GpuMemoryAuthority Tier 3: demoted/evicted idle LRU sibling off GPU"
                                 );
                             } else if let Some(freed) = self
                                 .node_state
@@ -6466,7 +6519,7 @@ impl ExecutorSession {
                 &siblings,
                 has_idle_llm,
                 has_shared_flux2_vae,
-                incoming_already_on_gpu && !invalidated_incoming,
+                incoming_weights_still_resident && !invalidated_incoming,
             );
             if !fallback_plan.is_empty() {
                 applied += execute_vram_pressure_plan(
@@ -6477,10 +6530,15 @@ impl ExecutorSession {
                     |action| match action {
                         VramEvictionAction::DemoteSiblingToRam(name) => {
                             if let Some(other) = self.constructions.get_mut(name) {
-                                let demoted = other.demote_warm_runner_to_ram(false);
-                                other.warm_level = Some(Level::Ram);
-                                if demoted {
-                                    demoted_any = true;
+                                match other.demote_warm_runner_to_ram(false) {
+                                    WarmDemoteOutcome::DemotedToHostRam(_) => {
+                                        other.warm_level = Some(Level::Ram);
+                                        demoted_any = true;
+                                    }
+                                    WarmDemoteOutcome::EvictedToCold(_)
+                                    | WarmDemoteOutcome::Empty => {
+                                        other.warm_level = None;
+                                    }
                                 }
                                 for &d in devs {
                                     strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
@@ -6676,18 +6734,25 @@ impl ExecutorSession {
             Level::Ram => {
                 // Owner decision (2026-12-10 & 2026-12-12): demote this construction's GPU scratch
                 // AND targeted VMM weight pages (`Engine::reclaim_own_vmm_weights`) immediately
-                // while keeping pre-packed host-RAM weight regions and stable-VA `StepGraph`s alive
-                // within the safe host-RAM budget — leaving sibling `Level::Gpu` constructions'
-                // resident VRAM pages untouched. Run device-wide `reclaim_idle` only when no
-                // sibling construction (in this lane or any sibling daemon lane) remains at
-                // `Level::Gpu` or active on this GPU.
-                loaded.demote_warm_runner_to_ram(!any_other_gpu);
+                // while keeping pre-packed host-RAM weight regions alive within the safe host-RAM
+                // budget — leaving sibling `Level::Gpu` constructions' resident VRAM pages
+                // untouched. Non-VMM runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) drop to
+                // `Cold` so non-VMM GPU weights never leak across `Map(Level::Ram)`. Run
+                // device-wide `reclaim_idle` only when no sibling construction (in this lane or
+                // any sibling daemon lane) remains at `Level::Gpu` or active on this GPU.
+                let outcome = loaded.demote_warm_runner_to_ram(!any_other_gpu);
+                loaded.warm_level = match outcome {
+                    WarmDemoteOutcome::EvictedToCold(_) => None,
+                    WarmDemoteOutcome::DemotedToHostRam(_) | WarmDemoteOutcome::Empty => {
+                        Some(Level::Ram)
+                    }
+                };
             }
             Level::Gpu => {
                 loaded.warm_runner.promote_to_gpu();
+                loaded.warm_level = Some(Level::Gpu);
             }
         }
-        loaded.warm_level = Some(map.level);
         if map.level == Level::Ram {
             self.enforce_host_ram_budget();
         }
@@ -7088,16 +7153,26 @@ impl ExecutorSession {
                 // queued Ulysses gang so the gang can claim VRAM immediately without stalling.
                 for (name, c) in &mut self.constructions {
                     if c.warm_runner.residency() == Some(WarmResidency::Gpu) {
-                        c.demote_warm_runner_to_ram(false);
-                        c.warm_level = Some(Level::Ram);
+                        let outcome = c.demote_warm_runner_to_ram(false);
+                        let (next_level, next_tier, next_host_bytes) = match outcome {
+                            WarmDemoteOutcome::DemotedToHostRam(_) => (
+                                Some(Level::Ram),
+                                ModelResidencyTier::HostRam,
+                                c.estimated_host_ram_bytes(),
+                            ),
+                            WarmDemoteOutcome::EvictedToCold(_) | WarmDemoteOutcome::Empty => {
+                                (None, ModelResidencyTier::Cold, 0)
+                            }
+                        };
+                        c.warm_level = next_level;
                         for &d in &target_devs {
                             if let Some(ctx) = self.vram_authority.device(d) {
                                 ctx.set_model_residency(
                                     name,
-                                    ModelResidencyTier::HostRam,
+                                    next_tier,
                                     0,
                                     c.effective_verified_peak_vram(),
-                                    c.estimated_host_ram_bytes(),
+                                    next_host_bytes,
                                     c.warm_runner.last_used_seq().unwrap_or(0),
                                 );
                             }
@@ -9158,6 +9233,55 @@ fn estimate_reference_tokens(width: u32, height: u32, ref_image_count: u32) -> u
     ref_image_count.saturating_mul(per_ref_tokens)
 }
 
+/// Whether a model family's GPU runner uses VMM weight paging and can cleanly demote GPU weights
+/// to warm host RAM (`Map(Level::Ram)`) without stranding non-VMM GPU buffers.
+///
+/// Non-VMM utility runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) construct CUDA engines with
+/// `with_vmm_streaming(false)` and must drop to `Cold` on demotion to genuinely free GPU weights.
+#[cfg_attr(any(feature = "cuda", feature = "metal"), allow(dead_code))]
+fn family_supports_host_ram_demotion(family: ModelFamily) -> bool {
+    !matches!(
+        family,
+        ModelFamily::BiRefNet | ModelFamily::UpscaleDat2 | ModelFamily::FaceIdentity
+    )
+}
+
+/// Canonical default `DenoiseGeometry` matching each model family's default output resolution in
+/// `parse_generation_params` (used by `on_load` VMM budget / schedule verification and idle
+/// `non_vmm_vae_vram_overhead_bytes` accounting).
+fn default_denoise_geometry_for_family(family: ModelFamily) -> DenoiseGeometry {
+    match family {
+        ModelFamily::MinimaxH3 => DenoiseGeometry::video(
+            minimax_h3::H3_DEFAULT_WIDTH,
+            minimax_h3::H3_DEFAULT_HEIGHT,
+            minimax_h3::H3_MIN_FRAMES,
+        ),
+        ModelFamily::Ltx25 => DenoiseGeometry::video(1280, 704, 121),
+        ModelFamily::HyNomas => DenoiseGeometry::video(
+            hy_nomas::HY_NOMAS_DEFAULT_WIDTH,
+            hy_nomas::HY_NOMAS_DEFAULT_HEIGHT,
+            hy_nomas::HY_NOMAS_DEFAULT_FRAMES,
+        ),
+        ModelFamily::Kandinsky6 => DenoiseGeometry::video(
+            kandinsky_6::KANDINSKY6_DEFAULT_WIDTH,
+            kandinsky_6::KANDINSKY6_DEFAULT_HEIGHT,
+            kandinsky_6::KANDINSKY6_DEFAULT_FRAMES,
+        ),
+        ModelFamily::MinimaxH3Image | ModelFamily::PH3Image => {
+            DenoiseGeometry::image(2048, 2048).with_text_tokens(128)
+        }
+        ModelFamily::QwenImage2 => DenoiseGeometry::image(2048, 2048).with_text_tokens(512),
+        ModelFamily::Flux2
+        | ModelFamily::Flux3Klein
+        | ModelFamily::Krea2
+        | ModelFamily::Ideogram46
+        | ModelFamily::Sdxl => DenoiseGeometry::image(2048, 2048),
+        ModelFamily::MossImage => DenoiseGeometry::image(1440, 1440),
+        ModelFamily::RelayVsr => DenoiseGeometry::image(512, 512).with_text_tokens(0),
+        _ => DenoiseGeometry::image_1024(),
+    }
+}
+
 fn uses_non_vmm_shared_flux2_vae(family: ModelFamily) -> bool {
     matches!(
         family,
@@ -9182,9 +9306,14 @@ fn non_vmm_vae_vram_overhead_bytes(
     }
     let mut extra = bundled_vae_weight_bytes;
     if uses_non_vmm_shared_flux2_vae(family) {
-        let pixels = geom.map_or(1024u64 * 1024, |g| {
-            u64::from(g.width.max(1)).saturating_mul(u64::from(g.height.max(1)))
-        });
+        let default_geom = default_denoise_geometry_for_family(family);
+        let pixels = geom.map_or_else(
+            || {
+                u64::from(default_geom.width.max(1))
+                    .saturating_mul(u64::from(default_geom.height.max(1)))
+            },
+            |g| u64::from(g.width.max(1)).saturating_mul(u64::from(g.height.max(1))),
+        );
         let area_scale = pixels.div_ceil(1024 * 1024).clamp(1, 3);
         let runtime = NON_VMM_FLUX2_VAE_RUNTIME_BASE_BYTES
             .saturating_mul(area_scale)
@@ -9311,13 +9440,18 @@ fn can_preserve_opportunistic_te_for_invoke(
 /// - Already resident on GPU: dynamic activation/workspace portion
 ///   `(model_peak - min(weight_bytes, model_peak)) + safety_headroom`.
 /// - Caps the final target at `total_vram_bytes - MIN_DRIVER_OVERHEAD_BYTES` when `total_vram_bytes > 0`.
+/// Same as [`required_vram_headroom_bytes`], deducting only the actual live `resident_weight_bytes`
+/// currently mapped on GPU when `incoming_already_on_gpu == true` so a VMM model whose weight
+/// pages were previously evicted (e.g. by pre-LLM Tier-3 reclaim or `varena` cooperative reclaim)
+/// still demands weight-reload headroom before invoke.
 #[cfg_attr(
     not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
     allow(dead_code)
 )]
-fn required_vram_headroom_bytes(
+fn required_vram_headroom_for_resident_bytes(
     verified_peak_vram: u64,
     weight_bytes: u64,
+    resident_weight_bytes: u64,
     incoming_already_on_gpu: bool,
     total_vram_bytes: u64,
 ) -> u64 {
@@ -9328,7 +9462,7 @@ fn required_vram_headroom_bytes(
     };
     let safety = vram_safety_headroom_bytes(model_peak);
     let raw = if incoming_already_on_gpu {
-        let resident_weights = weight_bytes.min(model_peak);
+        let resident_weights = resident_weight_bytes.min(weight_bytes).min(model_peak);
         model_peak
             .saturating_sub(resident_weights)
             .saturating_add(safety)
@@ -9340,6 +9474,25 @@ fn required_vram_headroom_bytes(
     } else {
         raw
     }
+}
+
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+fn required_vram_headroom_bytes(
+    verified_peak_vram: u64,
+    weight_bytes: u64,
+    incoming_already_on_gpu: bool,
+    total_vram_bytes: u64,
+) -> u64 {
+    required_vram_headroom_for_resident_bytes(
+        verified_peak_vram,
+        weight_bytes,
+        weight_bytes,
+        incoming_already_on_gpu,
+        total_vram_bytes,
+    )
 }
 
 /// Align effective GPU capacity across `GpuDeviceContext` and `required_vram_headroom_bytes` so
@@ -22928,5 +23081,147 @@ mod tests {
         });
         assert!(!load_refused.ok);
         assert_eq!(load_refused.code, "custom_gpu_kernel_isolation_required");
+    }
+
+    #[test]
+    fn default_denoise_geometry_and_non_vmm_vae_overhead_budget_4mp_and_2mp_defaults() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+
+        for fam in [
+            ModelFamily::PH3Image,
+            ModelFamily::MinimaxH3Image,
+            ModelFamily::QwenImage2,
+            ModelFamily::Flux2,
+            ModelFamily::Flux3Klein,
+            ModelFamily::Krea2,
+            ModelFamily::Ideogram46,
+            ModelFamily::Sdxl,
+        ] {
+            let g = default_denoise_geometry_for_family(fam);
+            assert_eq!(
+                (g.width, g.height),
+                (2048, 2048),
+                "{fam:?} must default to 4 MP (2048x2048) on load"
+            );
+        }
+        let moss_g = default_denoise_geometry_for_family(ModelFamily::MossImage);
+        assert_eq!((moss_g.width, moss_g.height), (1440, 1440));
+        let fibo_g = default_denoise_geometry_for_family(ModelFamily::Fibo2);
+        assert_eq!((fibo_g.width, fibo_g.height), (1024, 1024));
+
+        // When `geom == None` (idle authority accounting), 4 MP shared-Flux2Vae families budget
+        // 3 GiB non-VMM VAE runtime overhead while 1 MP Fibo2 keeps 1536 MiB.
+        assert_eq!(
+            non_vmm_vae_vram_overhead_bytes(ModelFamily::Ideogram46, true, 168 * mib, None),
+            168 * mib + 3 * gib
+        );
+        assert_eq!(
+            non_vmm_vae_vram_overhead_bytes(ModelFamily::Flux2, true, 168 * mib, None),
+            168 * mib + 3 * gib
+        );
+        assert_eq!(
+            non_vmm_vae_vram_overhead_bytes(ModelFamily::Flux3Klein, true, 168 * mib, None),
+            168 * mib + 3 * gib
+        );
+        assert_eq!(
+            non_vmm_vae_vram_overhead_bytes(ModelFamily::Fibo2, true, 168 * mib, None),
+            168 * mib + 1536 * mib
+        );
+    }
+
+    #[test]
+    fn required_vram_headroom_accounts_for_evicted_vmm_pages_on_warm_gpu_runner() {
+        let gib = 1024u64 * 1024 * 1024;
+        let total_5090 = 32 * gib;
+        let peak = 24 * gib;
+        let weights = 20 * gib;
+
+        // Fully resident VMM weights (20 GiB on GPU) only demand activation + safety headroom.
+        let full_resident =
+            required_vram_headroom_for_resident_bytes(peak, weights, weights, true, total_5090);
+        // Evicted VMM weights (0 B currently mapped on GPU despite `WarmResidency::Gpu`) MUST
+        // demand the full cold peak + safety headroom so siblings/TEs are cleared before reload.
+        let evicted_vmm =
+            required_vram_headroom_for_resident_bytes(peak, weights, 0, true, total_5090);
+        let cold = required_vram_headroom_bytes(peak, weights, false, total_5090);
+        assert_eq!(evicted_vmm, cold);
+        assert!(evicted_vmm > full_resident + 15 * gib);
+
+        // Partial VMM residency (8 GiB mapped out of 20 GiB) demands the unmapped 12 GiB + acts.
+        let partial =
+            required_vram_headroom_for_resident_bytes(peak, weights, 8 * gib, true, total_5090);
+        assert!(partial > full_resident);
+        assert!(partial < evicted_vmm);
+    }
+
+    #[test]
+    fn non_vmm_utility_families_cannot_demote_to_host_ram_and_evict_to_cold() {
+        for fam in [
+            ModelFamily::BiRefNet,
+            ModelFamily::UpscaleDat2,
+            ModelFamily::FaceIdentity,
+        ] {
+            assert!(
+                !family_supports_host_ram_demotion(fam),
+                "non-VMM utility family {fam:?} must evict to Cold instead of stranding HostRam"
+            );
+        }
+        for fam in [
+            ModelFamily::Flux2,
+            ModelFamily::Fibo2,
+            ModelFamily::Krea2,
+            ModelFamily::Ideogram46,
+            ModelFamily::Flux3Klein,
+        ] {
+            assert!(family_supports_host_ram_demotion(fam));
+        }
+
+        // Verify WarmCacheDemoter drops non-VMM utility runners to Cold (is_host_ram_resident == false)
+        // and updates NodeDaemonState's `vram_authority` to `ModelResidencyTier::Cold`.
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        {
+            use crate::warm_cache::WarmRunnerKey;
+
+            let authority = Arc::new(GpuMemoryAuthority::new());
+            let node = NodeDaemonState::with_authority(Arc::clone(&authority), &[0]);
+            let gpu0 = authority.get_or_create_device(0, 32 * 1024 * 1024 * 1024);
+            let warm_runner = Arc::new(ConstructionWarmCache::new());
+            let key = WarmRunnerKey::new(
+                ModelFamily::BiRefNet,
+                0,
+                32 * 1024 * 1024 * 1024,
+                "birefnet-sha",
+                "",
+                strassen::adapter::QuantPolicy::force_bf16(),
+            );
+            warm_runner.insert(key, ());
+            gpu0.set_model_residency(
+                "birefnet",
+                ModelResidencyTier::Gpu,
+                512 * 1024 * 1024,
+                768 * 1024 * 1024,
+                512 * 1024 * 1024,
+                1,
+            );
+            node.register_demotable_model(
+                1,
+                Arc::new(WarmCacheDemoter {
+                    construction: "birefnet".into(),
+                    family: ModelFamily::BiRefNet,
+                    warm_runner: Arc::downgrade(&warm_runner),
+                    fallback_gpu_id: 0,
+                    estimated_vram_bytes: 512 * 1024 * 1024,
+                }),
+            );
+
+            let freed = node.demote_sibling_model_on_gpu(0, "birefnet", 2);
+            assert_eq!(freed, Some(512 * 1024 * 1024));
+            assert_eq!(warm_runner.residency(), None);
+            let rec = gpu0.model("birefnet").expect("tracked in authority");
+            assert_eq!(rec.residency, ModelResidencyTier::Cold);
+            assert_eq!(rec.weight_vram_bytes, 0);
+            assert_eq!(rec.host_ram_bytes, 0);
+        }
     }
 }

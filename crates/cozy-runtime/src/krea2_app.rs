@@ -2030,6 +2030,8 @@ pub(crate) struct WarmKrea2Runner {
 #[cfg(feature = "cuda")]
 impl WarmKrea2Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
+        let _ = self.engine.sync_compute();
+        self.pipeline.clear_graph_cache();
         self.engine.release_ephemeral_buffers();
         self.engine.reclaim_own_vmm_weights();
     }

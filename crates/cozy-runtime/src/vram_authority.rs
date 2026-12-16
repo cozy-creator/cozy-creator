@@ -42,9 +42,46 @@ use crate::warm_cache::SharedFlux2VaeCache;
 pub const DEFAULT_DRIVER_OVERHEAD_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Conservative fallback VRAM estimate per cached `SharedFlux2VaeEntry` when the engine reports
-/// `0` (e.g. non-VMM or unloaded inspection).
-#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+/// `0` VMM weight bytes (non-VMM `with_vmm_streaming(false)` `Flux2Vae` weights).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 const DEFAULT_SHARED_FLUX2_VAE_ENTRY_BYTES: u64 = 640 * 1024 * 1024;
+
+/// Compute total resident VRAM bytes for one `SharedFlux2VaeEntry`:
+/// when `vmm_weight_bytes == 0` (the non-VMM `with_vmm_streaming(false)` case), always counts
+/// `DEFAULT_SHARED_FLUX2_VAE_ENTRY_BYTES` PLUS any live `ephemeral_bytes` so non-zero scratch
+/// never masks the ~640 MiB non-VMM VAE weight footprint.
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn shared_flux2_vae_entry_vram_bytes(
+    vmm_weight_bytes: u64,
+    ephemeral_bytes: u64,
+) -> u64 {
+    let weight_bytes = if vmm_weight_bytes > 0 {
+        vmm_weight_bytes
+    } else {
+        DEFAULT_SHARED_FLUX2_VAE_ENTRY_BYTES
+    };
+    weight_bytes.saturating_add(ephemeral_bytes)
+}
+
+/// Compute actual VRAM bytes released when `SharedFlux2VaePool::trim()` pops and drops one entry:
+/// non-VMM weights (`DEFAULT_SHARED_FLUX2_VAE_ENTRY_BYTES`) are only credited when the cache held
+/// the sole remaining `Arc<Flux2Vae>` reference (`sole_owner == true`), preventing false freed-VRAM
+/// accounting if an active/warm runner still pins a strong `Arc`.
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn shared_flux2_vae_trim_freed_bytes(
+    sole_owner: bool,
+    vmm_reclaimed_bytes: u64,
+    ephemeral_freed_bytes: u64,
+) -> u64 {
+    let non_vmm_weights_freed = if sole_owner && vmm_reclaimed_bytes == 0 {
+        DEFAULT_SHARED_FLUX2_VAE_ENTRY_BYTES
+    } else {
+        0
+    };
+    ephemeral_freed_bytes
+        .saturating_add(vmm_reclaimed_bytes)
+        .saturating_add(non_vmm_weights_freed)
+}
 
 /// Category of an ephemeral or shared GPU cache pool registered with [`GpuDeviceContext`].
 ///
@@ -255,15 +292,10 @@ impl SharedFlux2VaePool {
         entries
             .iter()
             .map(|entry| {
-                let measured = entry
-                    .engine
-                    .vmm_weight_vram_bytes()
-                    .saturating_add(entry.engine.ephemeral_vram_bytes());
-                if measured > 0 {
-                    measured
-                } else {
-                    DEFAULT_SHARED_FLUX2_VAE_ENTRY_BYTES
-                }
+                shared_flux2_vae_entry_vram_bytes(
+                    entry.engine.vmm_weight_vram_bytes(),
+                    entry.engine.ephemeral_vram_bytes(),
+                )
             })
             .fold(0u64, u64::saturating_add)
     }
@@ -307,12 +339,18 @@ impl EphemeralVramPool for SharedFlux2VaePool {
         if entries.is_empty() {
             return 0;
         }
-        let freed = Self::measure_entries(&entries);
-        for entry in &entries {
-            entry.engine.release_ephemeral_buffers();
-            let _ = entry.engine.reclaim_own_vmm_weights();
+        let mut freed = 0u64;
+        for entry in entries {
+            let ephemeral_freed = entry.engine.release_ephemeral_buffers_reporting();
+            let vmm_reclaimed = entry.engine.reclaim_own_vmm_weights() as u64;
+            let sole_owner = Arc::strong_count(&entry.vae) == 1;
+            drop(entry);
+            freed = freed.saturating_add(shared_flux2_vae_trim_freed_bytes(
+                sole_owner,
+                vmm_reclaimed,
+                ephemeral_freed,
+            ));
         }
-        drop(entries);
         freed
     }
 }
@@ -2052,5 +2090,37 @@ mod tests {
             )
             .expect_err("must not count preserved LLM VRAM as reclaimable headroom");
         assert_eq!(err_preserved.reclaimable_bytes, 30 * GIB);
+    }
+
+    #[test]
+    fn shared_flux2_vae_entry_vram_accounting_and_sole_owner_trim() {
+        let mib = 1024u64 * 1024;
+        // Non-VMM entry (`vmm_weight_bytes == 0`) with 64 MiB live scratch MUST include both the
+        // 640 MiB non-VMM VAE weights AND the 64 MiB scratch (never hide weights behind scratch).
+        assert_eq!(
+            shared_flux2_vae_entry_vram_bytes(0, 0),
+            DEFAULT_SHARED_FLUX2_VAE_ENTRY_BYTES
+        );
+        assert_eq!(
+            shared_flux2_vae_entry_vram_bytes(0, 64 * mib),
+            DEFAULT_SHARED_FLUX2_VAE_ENTRY_BYTES + 64 * mib
+        );
+        // VMM-backed entry reports exact VMM weights + scratch.
+        assert_eq!(
+            shared_flux2_vae_entry_vram_bytes(677 * mib, 64 * mib),
+            (677 + 64) * mib
+        );
+
+        // Trim only credits non-VMM weight bytes when `Arc::strong_count == 1` (sole owner);
+        // when a runner still retains a strong `Arc`, only reclaimed ephemeral/VMM bytes count.
+        assert_eq!(
+            shared_flux2_vae_trim_freed_bytes(true, 0, 64 * mib),
+            DEFAULT_SHARED_FLUX2_VAE_ENTRY_BYTES + 64 * mib
+        );
+        assert_eq!(
+            shared_flux2_vae_trim_freed_bytes(false, 0, 64 * mib),
+            64 * mib
+        );
+        assert_eq!(shared_flux2_vae_trim_freed_bytes(false, 0, 0), 0);
     }
 }

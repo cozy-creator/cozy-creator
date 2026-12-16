@@ -474,8 +474,14 @@ pub trait DemotableLaneModel: Send + Sync {
     /// Whether the model currently occupies GPU VRAM (`WarmResidency::Gpu`).
     fn is_gpu_resident(&self) -> bool;
     /// Demote this model from GPU VRAM to warm Host RAM (keeping pre-packed host-RAM weight slabs
-    /// alive in Phase 1's shared host-RAM pool), returning estimated VRAM bytes released.
+    /// alive in Phase 1's shared host-RAM pool), or evict non-VMM models cleanly to `Cold`,
+    /// returning estimated VRAM bytes released.
     fn demote_to_host_ram(&self) -> u64;
+    /// Whether this model retains warm host-RAM weights after [`Self::demote_to_host_ram`]
+    /// (`false` for non-VMM runners that drop GPU weights completely to `Cold`).
+    fn is_host_ram_resident(&self) -> bool {
+        true
+    }
 }
 
 /// Summary of in-process VRAM quiescing performed on target GPUs ahead of a Ulysses gang job.
@@ -845,29 +851,30 @@ impl NodeDaemonState {
             return None;
         }
         let freed = model.demote_to_host_ram();
+        let next_tier = if model.is_host_ram_resident() {
+            ModelResidencyTier::HostRam
+        } else {
+            ModelResidencyTier::Cold
+        };
         for &g in &model_gpus {
             if let Some(ctx) = self.vram_authority.device(g) {
                 let prev = ctx.model(construction);
                 let peak = prev.as_ref().map_or(0, |r| r.verified_peak_vram_bytes);
-                let host_bytes = prev
-                    .as_ref()
-                    .map(|r| {
-                        if r.host_ram_bytes > 0 {
-                            r.host_ram_bytes
-                        } else {
-                            r.weight_vram_bytes.max(freed)
-                        }
-                    })
-                    .unwrap_or(freed);
+                let host_bytes = if next_tier == ModelResidencyTier::HostRam {
+                    prev.as_ref()
+                        .map(|r| {
+                            if r.host_ram_bytes > 0 {
+                                r.host_ram_bytes
+                            } else {
+                                r.weight_vram_bytes.max(freed)
+                            }
+                        })
+                        .unwrap_or(freed)
+                } else {
+                    0
+                };
                 let seq = prev.as_ref().map_or(0, |r| r.last_used_seq);
-                ctx.set_model_residency(
-                    construction,
-                    ModelResidencyTier::HostRam,
-                    0,
-                    peak,
-                    host_bytes,
-                    seq,
-                );
+                ctx.set_model_residency(construction, next_tier, 0, peak, host_bytes, seq);
             }
         }
         Some(freed)
@@ -917,29 +924,30 @@ impl NodeDaemonState {
                 continue;
             }
             let freed = model.demote_to_host_ram();
+            let next_tier = if model.is_host_ram_resident() {
+                ModelResidencyTier::HostRam
+            } else {
+                ModelResidencyTier::Cold
+            };
             for &g in &model_gpus {
                 if let Some(ctx) = self.vram_authority.device(g) {
                     let prev = ctx.model(&name);
                     let peak = prev.as_ref().map_or(0, |r| r.verified_peak_vram_bytes);
-                    let host_bytes = prev
-                        .as_ref()
-                        .map(|r| {
-                            if r.host_ram_bytes > 0 {
-                                r.host_ram_bytes
-                            } else {
-                                r.weight_vram_bytes.max(freed)
-                            }
-                        })
-                        .unwrap_or(freed);
+                    let host_bytes = if next_tier == ModelResidencyTier::HostRam {
+                        prev.as_ref()
+                            .map(|r| {
+                                if r.host_ram_bytes > 0 {
+                                    r.host_ram_bytes
+                                } else {
+                                    r.weight_vram_bytes.max(freed)
+                                }
+                            })
+                            .unwrap_or(freed)
+                    } else {
+                        0
+                    };
                     let seq = prev.as_ref().map_or(0, |r| r.last_used_seq);
-                    ctx.set_model_residency(
-                        &name,
-                        ModelResidencyTier::HostRam,
-                        0,
-                        peak,
-                        host_bytes,
-                        seq,
-                    );
+                    ctx.set_model_residency(&name, next_tier, 0, peak, host_bytes, seq);
                 }
             }
             report.demoted_models.push(name);
@@ -1036,29 +1044,30 @@ impl NodeDaemonState {
                 continue;
             }
             let freed = model.demote_to_host_ram();
+            let next_tier = if model.is_host_ram_resident() {
+                ModelResidencyTier::HostRam
+            } else {
+                ModelResidencyTier::Cold
+            };
             for &g in &model_gpus {
                 if let Some(ctx) = self.vram_authority.device(g) {
                     let prev = ctx.model(&name);
                     let peak = prev.as_ref().map_or(0, |r| r.verified_peak_vram_bytes);
-                    let host_bytes = prev
-                        .as_ref()
-                        .map(|r| {
-                            if r.host_ram_bytes > 0 {
-                                r.host_ram_bytes
-                            } else {
-                                r.weight_vram_bytes.max(freed)
-                            }
-                        })
-                        .unwrap_or(freed);
+                    let host_bytes = if next_tier == ModelResidencyTier::HostRam {
+                        prev.as_ref()
+                            .map(|r| {
+                                if r.host_ram_bytes > 0 {
+                                    r.host_ram_bytes
+                                } else {
+                                    r.weight_vram_bytes.max(freed)
+                                }
+                            })
+                            .unwrap_or(freed)
+                    } else {
+                        0
+                    };
                     let seq = prev.as_ref().map_or(0, |r| r.last_used_seq);
-                    ctx.set_model_residency(
-                        &name,
-                        ModelResidencyTier::HostRam,
-                        0,
-                        peak,
-                        host_bytes,
-                        seq,
-                    );
+                    ctx.set_model_residency(&name, next_tier, 0, peak, host_bytes, seq);
                 }
             }
             demoted += 1;
