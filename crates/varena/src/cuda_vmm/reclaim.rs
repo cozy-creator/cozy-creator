@@ -677,7 +677,23 @@ pub(crate) fn acquire_external<T>(
     // 3. Release external scratch (e.g. cuDNN scratch) before escalating to weight eviction.
     on_reclaim(true);
     if !has_varena {
-        return try_alloc();
+        match try_alloc() {
+            Ok(val) => return Ok(val),
+            Err(Error::OutOfMemory { .. }) => {}
+            Err(err) => return Err(err),
+        }
+        // Non-VMM engine fallback: still ask idle peer processes / external VRAM donors
+        // (e.g. warm `cozy-llama` sidecar) to release headroom before propagating OOM.
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            let target = (bytes as u64).max(512 * 1024 * 1024);
+            if crate::cooperative::ensure_free_from_idle_peers(device, target) {
+                return try_alloc();
+            }
+        }
+        return Err(Error::OutOfMemory {
+            requested_bytes: bytes,
+        });
     }
 
     match acquire(

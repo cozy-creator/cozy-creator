@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::marker::PhantomData;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::chunk_slab;
@@ -330,6 +330,7 @@ pub struct PipelinePlan {
     device: &'static Device,
     plan: Arc<plan::Plan>,
     kinds: HashMap<&'static str, PhaseKind>,
+    active: AtomicBool,
 }
 
 impl PipelinePlan {
@@ -345,17 +346,29 @@ impl PipelinePlan {
 
     /// Enter `phase_name` and return an RAII [`PhaseGuard`]. Dropping `PhaseGuard` cleanly exits
     /// the phase on normal return, error, cancellation, or unwind.
+    ///
+    /// Rejects overlapping `enter()` calls on the same plan with [`Error::PhaseOverlap`].
     pub fn enter(self: &Arc<Self>, phase_name: &str) -> Result<PhaseGuard> {
         let kind = *self
             .kinds
             .get(phase_name)
             .ok_or(Error::Invalid("unknown phase in pipeline plan"))?;
-        self.plan.activate(phase_name)?;
-        self.device.set_active_phase_kind(kind)?;
-        Ok(PhaseGuard {
+        if self
+            .active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Error::PhaseOverlap);
+        }
+        // Construct the RAII guard immediately after claiming `active` so any error or panic in
+        // `activate` / `set_active_phase_kind` cleanly rolls back both `plan` and `active`.
+        let guard = PhaseGuard {
             plan: Arc::clone(self),
             phase_name: phase_name.to_owned(),
-        })
+        };
+        self.plan.activate(phase_name)?;
+        self.device.set_active_phase_kind(kind)?;
+        Ok(guard)
     }
 }
 
@@ -402,6 +415,7 @@ impl PhaseGuard {
 impl Drop for PhaseGuard {
     fn drop(&mut self) {
         let _ = self.plan.plan.deactivate();
+        self.plan.active.store(false, Ordering::Release);
     }
 }
 
@@ -519,17 +533,24 @@ fn run_adaptive_on_device<Op: AdaptiveOp>(
     loop {
         let can_step_down = op.step_down(level).is_some();
         let _host_guard = HostSpilloverGuard::suppress_while(can_step_down);
-        let mut scope = owner.working_scope(stream);
+        let outcome = {
+            let mut scope = owner.working_scope(stream);
+            op.execute(level, &mut scope)
+        };
 
-        match op.execute(level, &mut scope) {
+        match outcome {
             Ok(out) => {
                 let proven_epoch = device.room_epoch();
                 device.record_adaptive_level(&key, proven_epoch, level);
                 return Ok(out);
             }
             Err(Error::OutOfMemory { .. } | Error::Exhausted { .. }) if can_step_down => {
-                drop(scope);
                 let next = op.step_down(level).expect("checked can_step_down");
+                if next >= level {
+                    return Err(Error::Invalid(
+                        "AdaptiveOp::step_down must return a strictly smaller level",
+                    ));
+                }
                 let refusal_epoch = device.room_epoch();
                 device.record_adaptive_level(&key, refusal_epoch, next);
                 level = next;
@@ -573,12 +594,16 @@ impl Device {
             device: self,
             plan,
             kinds,
+            active: AtomicBool::new(false),
         }))
     }
 
     /// The ONLY upfront refusal check in the entire codebase: verifies
-    /// `max_atomic_weight + min_atomic_working + min_pinned_state + driver_reserve <= effective_vram`.
+    /// `max_atomic_weight + min_atomic_working + min_pinned_state + driver_reserve <= physical_card_vram`.
     ///
+    /// Validates strictly against physical GPU capacity (or configured ceiling cap) minus
+    /// non-reclaimable driver reserve — NEVER subtracting transient reclaimable `outside` usage
+    /// (such as an idle `cozy-llama` sidecar or idle sibling peer) that `varena` reclaims on demand.
     /// Refuses with [`Error::InsufficientPhysicalVram`] ONLY when execution is physically
     /// impossible on this GPU.
     pub fn check_physical_fit(&self, floor: PhysicalFloor) -> Result<()> {
@@ -603,8 +628,7 @@ impl Device {
             }
             return Ok(());
         }
-        let effective = card.saturating_sub(self.outside.load(Ordering::Acquire));
-        check_physical_fit_against(effective, self.driver_room(), floor)
+        check_physical_fit_against(card, self.driver_room(), floor)
     }
 
     /// Begin a request boundary (RAII). Resets per-request high-water telemetry, prepares driver
@@ -703,16 +727,21 @@ mod tests {
             Err(Error::InsufficientPhysicalVram { .. })
         ));
 
-        // Device::check_physical_fit integrates ceiling, outside, and driver_room cleanly.
-        let dev = mock_device(31, 24 * GIB, Some(12 * GIB), 1 * GIB, 512 * MIB);
+        // Device::check_physical_fit validates against physical card capacity (respecting ceiling)
+        // minus non-reclaimable driver_room — transient reclaimable `outside` (e.g. a 28 GiB idle
+        // cozy-llama sidecar on a 32 GiB GPU) must NOT trigger a spurious refusal!
+        let dev = mock_device(31, 32 * GIB, None, 28 * GIB, 512 * MIB);
         assert!(dev.check_physical_fit(floor_ok).is_ok());
+
+        let capped = mock_device(31, 24 * GIB, Some(12 * GIB), 10 * GIB, 512 * MIB);
+        assert!(capped.check_physical_fit(floor_ok).is_ok());
         let impossible = PhysicalFloor {
             max_atomic_weight_bytes: 10 * GIB,
             min_atomic_working_bytes: 2 * GIB,
             min_pinned_state_bytes: 0,
         };
         assert!(matches!(
-            dev.check_physical_fit(impossible),
+            capped.check_physical_fit(impossible),
             Err(Error::InsufficientPhysicalVram { .. })
         ));
     }
@@ -775,6 +804,22 @@ mod tests {
             !uses.wait_for_fill_settlement(steady_seq),
             "steady Cold state with unchanged seq must not spin"
         );
+
+        // Case 5: Quarantined/poisoned fill stuck in `Contents::Loading` must wake waiters via
+        // `notify_poisoned()` instead of deadlocking forever.
+        let poisoned_uses = Arc::new(Uses::new());
+        poisoned_uses.set(Contents::Loading);
+        let seq_before = poisoned_uses.fill_seq();
+        let p_clone = Arc::clone(&poisoned_uses);
+        let poisoner = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            p_clone.notify_poisoned();
+        });
+        assert!(
+            poisoned_uses.wait_for_fill_settlement(seq_before),
+            "poisoning must wake Loading waiters immediately so prepare_on surfaces Error::Poisoned"
+        );
+        poisoner.join().unwrap();
     }
 
     #[test]
@@ -867,6 +912,30 @@ mod tests {
         assert!(matches!(err, Error::OutOfMemory { .. }));
         assert_eq!(op.attempts.last(), Some(&(32, false)));
         assert!(!working::fallback());
+
+        // 5. Buggy non-decreasing `step_down` fails fast with `Error::Invalid` instead of looping.
+        struct NonMonotonicOp;
+        impl AdaptiveOp for NonMonotonicOp {
+            type Level = u32;
+            type Output = ();
+            fn site_key(&self) -> String {
+                "non_monotonic_op".to_owned()
+            }
+            fn max_level(&self) -> u32 {
+                64
+            }
+            fn step_down(&self, current: u32) -> Option<u32> {
+                Some(current) // Buggy: fails to strictly decrease
+            }
+            fn execute(&mut self, _level: u32, _scope: &mut WorkingScope<'_>) -> Result<()> {
+                Err(Error::OutOfMemory {
+                    requested_bytes: 64 * MIB,
+                })
+            }
+        }
+        let err = owner.run_adaptive(0, &mut NonMonotonicOp).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)));
+        assert!(!working::fallback());
     }
 
     #[test]
@@ -897,6 +966,9 @@ mod tests {
             let guard = plan.enter("text_encode").unwrap();
             assert!(plan.is_active());
             assert_eq!(guard.phase_name(), "text_encode");
+            // Overlapping `enter()` on the same plan must be refused without deactivating `guard`.
+            assert!(matches!(plan.enter("denoise"), Err(Error::PhaseOverlap)));
+            assert!(plan.is_active());
             let state = dev.lock().unwrap();
             let active = state.plan_phase.as_ref().expect("active phase");
             assert!(

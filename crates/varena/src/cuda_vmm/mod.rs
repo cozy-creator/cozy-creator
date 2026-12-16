@@ -217,6 +217,9 @@ struct Uses {
     // `Contents::Loading` fill (from `varena-ahead`, `preupload_if_free`, or a peer thread).
     fill_seq: Mutex<u64>,
     fill_done: Condvar,
+    // Set when this region or its owning device is poisoned so waiters never deadlock on a
+    // quarantined fill left in `Contents::Loading`.
+    poisoned: AtomicBool,
     // Ordinary foreign storage may disappear before its submitted CUDA work completes.
     // A context join that starts at or after this device join number covers the release.
     // Zero: only a native caller with a checked last-consumer fence releases without it.
@@ -243,6 +246,7 @@ impl Uses {
             contents: AtomicU8::new(Contents::Cold as u8),
             fill_seq: Mutex::new(0),
             fill_done: Condvar::new(),
+            poisoned: AtomicBool::new(false),
             unjoined: AtomicU64::new(0),
             waits: Mutex::new(Vec::new()),
             generation: AtomicU64::new(0),
@@ -273,22 +277,32 @@ impl Uses {
             }
         }
     }
+    pub(crate) fn notify_poisoned(&self) {
+        let mut seq = self.fill_seq.lock().unwrap_or_else(|e| e.into_inner());
+        self.poisoned.store(true, Ordering::Release);
+        *seq = seq.wrapping_add(1);
+        self.fill_done.notify_all();
+    }
     fn fill_seq(&self) -> u64 {
         *self.fill_seq.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// Wait until any in-flight `Contents::Loading` fill transitions to `Published`, `Ready`,
-    /// `Cold`, or `Retired`.
+    /// `Cold`, or `Retired` — or until this region/device is poisoned.
     ///
     /// Returns `true` when `Region::use_on` should retry `prepare_on` (we waited for a live
-    /// fill to settle, or a transition occurred after `seq_before` closing any TOCTOU window, or
-    /// the contents are now `Ready`/`Published`). Returns `false` for non-loading `Busy` states
+    /// fill to settle, or a transition/poison occurred after `seq_before` closing any TOCTOU
+    /// window, or the contents are now `Ready`/`Published`). On poison, retrying `prepare_on`
+    /// immediately surfaces `Err(Error::Poisoned)`. Returns `false` for non-loading `Busy` states
     /// (e.g. escaped foreign storage holding pins on a `Cold` region) so callers never spin.
     fn wait_for_fill_settlement(&self, seq_before: u64) -> bool {
         let mut seq = self.fill_seq.lock().unwrap_or_else(|e| e.into_inner());
         let mut waited = false;
-        while self.state() == Contents::Loading {
+        while self.state() == Contents::Loading && !self.poisoned.load(Ordering::Acquire) {
             waited = true;
             seq = self.fill_done.wait(seq).unwrap_or_else(|e| e.into_inner());
+        }
+        if self.poisoned.load(Ordering::Acquire) {
+            return true;
         }
         waited || *seq != seq_before || matches!(self.state(), Contents::Ready | Contents::Published)
     }
@@ -1849,6 +1863,9 @@ pub type ProducerGuard = GlobalCaptureGuard;
 
 pub(crate) fn poison(state: &mut State, error: Error) -> Error {
     state.poison = Some(error.to_string());
+    for entry in state.entries.values() {
+        entry.uses.notify_poisoned();
+    }
     error
 }
 
@@ -1910,8 +1927,14 @@ impl Region {
         if self.pid != std::process::id() {
             return;
         }
-        let mut state = self.gpu.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.poison.get_or_insert_with(|| detail.into());
+        {
+            let mut state = self.gpu.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.poison.get_or_insert_with(|| detail.into());
+            for entry in state.entries.values() {
+                entry.uses.notify_poisoned();
+            }
+        }
+        self.uses.notify_poisoned();
     }
 
     /// Stamp this region's last consumers. No driver call, gate or wait.

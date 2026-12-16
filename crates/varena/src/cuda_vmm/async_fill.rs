@@ -451,8 +451,9 @@ impl Payload {
         } else {
             "producer"
         };
-        self.region()
-            .poison(format!("asynchronous fill {phase}: {error}"));
+        let region = self.region();
+        region.poison(format!("asynchronous fill {phase}: {error}"));
+        region.uses.notify_poisoned();
         if self.control.check().is_ok() {
             // A worker panic may poison the observer while a waiter is asleep.
             // Publish under the recovered guard, leaving poison intact so
@@ -517,7 +518,9 @@ impl Payload {
                 if let Some(slab) = fill.slab_fill.take() {
                     slab.abort_fill();
                 }
-                region.uses.set(Contents::Cold);
+                // Keep `Contents::Loading` until `retire()` drops `completed_pin` so waking
+                // `Region::use_on` waiters immediately observe `pins == 0` instead of bouncing
+                // with `Error::Busy`.
             }
             self.completed = true;
             observed.facts.completed = true;
@@ -568,6 +571,9 @@ impl Payload {
             drop(unsafe { pin.into_completed_region() });
         }
         if !self.publish {
+            // Publish Cold strictly AFTER `completed_pin` is released so waiters woken by
+            // `set(Contents::Cold)` observe `pins == 0` and can retry cleanly.
+            region.uses.set(Contents::Cold);
             let _ = region.release_unready()?;
         }
         drop(self.guard.take());

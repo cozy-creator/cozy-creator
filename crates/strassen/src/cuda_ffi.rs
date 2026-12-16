@@ -719,7 +719,6 @@ impl CudaDriver {
         op_name: &'static str,
         mut try_cu: impl FnMut() -> std::result::Result<T, c_int>,
     ) -> Result<T> {
-        let mut last_code: c_int = 0;
         let res = varena::acquire_with_reclaim(
             device,
             bytes,
@@ -732,7 +731,6 @@ impl CudaDriver {
             || match try_cu() {
                 Ok(val) => Ok(val),
                 Err(code) => {
-                    last_code = code;
                     if code == 2 {
                         Err(varena::Error::OutOfMemory {
                             requested_bytes: bytes,
@@ -752,8 +750,8 @@ impl CudaDriver {
                 check_cu(op_name, 2)?;
                 unreachable!()
             }
-            Err(_) if last_code != 0 => {
-                check_cu(op_name, last_code)?;
+            Err(varena::Error::Cuda { operation, code }) => {
+                check_cu(operation, code)?;
                 unreachable!()
             }
             Err(err) => Err(varena_bridge::map_varena_err(err)),
