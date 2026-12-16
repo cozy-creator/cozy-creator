@@ -59,23 +59,64 @@ impl Told {
     }
 }
 
+/// Presence of a nullable node patch field: omitted (`Absent`), explicitly cleared (`Null`), or set (`Present`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum FieldPresence<T> {
+    #[default]
+    Absent,
+    Null,
+    Present(T),
+}
+
+impl<T> FieldPresence<T> {
+    fn is_set(&self) -> bool {
+        !matches!(self, Self::Absent)
+    }
+
+    fn is_present(&self) -> bool {
+        matches!(self, Self::Present(_))
+    }
+
+    fn present(&self) -> Option<&T> {
+        match self {
+            Self::Present(value) => Some(value),
+            Self::Absent | Self::Null => None,
+        }
+    }
+
+    fn as_option(&self) -> Option<Option<&T>> {
+        match self {
+            Self::Absent => None,
+            Self::Null => Some(None),
+            Self::Present(value) => Some(Some(value)),
+        }
+    }
+
+    fn from_option(value: Option<T>) -> Self {
+        match value {
+            Some(value) => Self::Present(value),
+            None => Self::Null,
+        }
+    }
+}
+
 /// One node of the file as written.
 struct Wrote {
     name: String,
     rev: Option<String>,
     kind: Option<String>,
-    asset_type: Option<Option<String>>,
+    asset_type: FieldPresence<String>,
     description: Option<String>,
     text: Option<String>,
-    /// Canvas attachment target (text node only): `Some(Some(host))` attaches, `Some(None)` detaches.
-    attached_to: Option<Option<String>>,
+    /// Canvas attachment target (text node only): `Present(host)` attaches, `Null` detaches.
+    attached_to: FieldPresence<String>,
     /// Canvas collapsed state (text node only).
     collapsed: Option<bool>,
     /// Per-model enhanced prompts (`enhanced[model_key] -> { prompt, negative_prompt }`).
     enhanced: Option<BTreeMap<String, EnhancedPrompt>>,
     /// Its tool block, by the tool as written; a null block takes the tool off.
     tool: Option<(String, Option<Map<String, Value>>)>,
-    approved: Option<Option<u32>>,
+    approved: FieldPresence<u32>,
     /// What its takes import: held files, `sha256:<hex>`, in order.
     files: Vec<String>,
     /// Its other take entries, which are read-only.
@@ -86,14 +127,14 @@ impl Wrote {
     /// Whether it says anything but its rev.
     fn says(&self) -> bool {
         self.kind.is_some()
-            || self.asset_type.is_some()
+            || self.asset_type.is_set()
             || self.description.is_some()
             || self.text.is_some()
-            || self.attached_to.is_some()
+            || self.attached_to.is_set()
             || self.collapsed.is_some()
             || self.enhanced.is_some()
             || self.tool.is_some()
-            || self.approved.is_some()
+            || self.approved.is_set()
             || !self.files.is_empty()
     }
 }
@@ -108,14 +149,14 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
         name: name.to_owned(),
         rev: None,
         kind: None,
-        asset_type: None,
+        asset_type: FieldPresence::Absent,
         description: None,
         text: None,
-        attached_to: None,
+        attached_to: FieldPresence::Absent,
         collapsed: None,
         enhanced: None,
         tool: None,
-        approved: None,
+        approved: FieldPresence::Absent,
         files: vec![],
         takes: vec![],
     };
@@ -136,20 +177,19 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
                 None => told.error(path, format!("kind is image, video, audio, text or edit, not {value}")),
             },
             ASSET_TYPE => match value {
-                Value::Null => wrote.asset_type = Some(None),
+                Value::Null => wrote.asset_type = FieldPresence::Null,
                 value => match format::asset_type(Some(value)) {
-                    Ok(Some(kind)) => wrote.asset_type = Some(Some(kind.to_owned())),
-                    Ok(None) => wrote.asset_type = Some(None),
+                    Ok(kind) => wrote.asset_type = FieldPresence::from_option(kind.map(str::to_owned)),
                     Err(_) => told.error(path, format!("asset_type is character, prop, environment or null, not {value}")),
                 },
             },
             "description" => wrote.description = words(key, value, told),
             "text" => wrote.text = words(key, value, told),
             "attached_to" => match value {
-                Value::Null => wrote.attached_to = Some(None),
+                Value::Null => wrote.attached_to = FieldPresence::Null,
                 Value::String(target) => {
                     let trimmed = target.trim();
-                    wrote.attached_to = Some((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+                    wrote.attached_to = FieldPresence::from_option((!trimmed.is_empty()).then(|| trimmed.to_owned()));
                 }
                 other => told.error(path, format!("attached_to is a host node's name or null, not {other}")),
             },
@@ -171,9 +211,9 @@ fn wrote(name: &str, value: &Value, told: &mut Told) -> Option<Wrote> {
                 other => told.error(path, format!("a rev is what cozy get printed, not {other}")),
             },
             "approved" => match value {
-                Value::Null => wrote.approved = Some(None),
+                Value::Null => wrote.approved = FieldPresence::Null,
                 value => match value.as_u64().and_then(|number| u32::try_from(number).ok()).filter(|number| *number > 0) {
-                    Some(number) => wrote.approved = Some(Some(number)),
+                    Some(number) => wrote.approved = FieldPresence::Present(number),
                     None => told.error(path, format!("approved is a take's number, or null, not {value}")),
                 },
             },
@@ -249,6 +289,226 @@ struct ToolSlot {
     multiple: bool,
 }
 
+/// Mutable state accumulated while merging an existing node's fields against its base rev.
+struct NodeMerge<'m> {
+    name: &'m str,
+    rev: &'m str,
+    wrote: &'m Wrote,
+    was: &'m View,
+    now: &'m View,
+    heads: &'m [String],
+    ask: AssetPatch,
+    changed: Vec<String>,
+    approved: Option<Option<u32>>,
+    card: CardChange,
+}
+
+#[derive(Clone, Copy)]
+enum NodeFieldKind {
+    Scalar {
+        crdt_key: &'static str,
+        extract_wrote: fn(&Wrote) -> Option<Value>,
+        extract_view: fn(&View) -> Value,
+        validate_wrote: fn(&mut Planning<'_>, &NodeMerge<'_>, &str) -> bool,
+        apply: fn(&mut Planning<'_>, &mut NodeMerge<'_>, &str, Value, Value),
+    },
+    CrdtWords {
+        text_node_only: bool,
+        extract_wrote: fn(&Wrote) -> Option<&str>,
+        extract_view: fn(&View) -> Option<&str>,
+    },
+    CardLayout {
+        apply: fn(&mut Planning<'_>, &mut NodeMerge<'_>, &str),
+    },
+}
+
+struct NodeFieldSpec {
+    key: &'static str,
+    kind: NodeFieldKind,
+}
+
+fn always_valid(_planning: &mut Planning<'_>, _merge: &NodeMerge<'_>, _path: &str) -> bool {
+    true
+}
+
+fn apply_kind(
+    planning: &mut Planning<'_>,
+    merge: &mut NodeMerge<'_>,
+    path: &str,
+    _before: Value,
+    merged: Value,
+) {
+    let kind = merged.as_str().unwrap_or_default().to_owned();
+    let has_tool = merge.now.tool.is_some() || matches!(&merge.wrote.tool, Some((_, Some(_))));
+    let both_media =
+        format::KINDS.contains(&kind.as_str()) && format::KINDS.contains(&merge.now.kind.as_str());
+    match (has_tool, both_media) {
+        (false, true) => {
+            merge.ask.fields.insert(NODE_KIND.to_owned(), json!(kind));
+            merge.changed.push(format!("kind {kind}"));
+        }
+        (true, _) => planning.told.error(
+            path,
+            format!("a node's tool makes its kind: {} is {}", merge.name, merge.now.kind),
+        ),
+        (false, false) => planning.told.error(
+            path,
+            format!(
+                "{} is {}: a {} node can't become {kind}; make a new node",
+                merge.name, merge.now.kind, merge.now.kind
+            ),
+        ),
+    }
+}
+
+fn apply_asset_type(
+    planning: &mut Planning<'_>,
+    merge: &mut NodeMerge<'_>,
+    path: &str,
+    before: Value,
+    merged: Value,
+) {
+    merge.ask.fields.insert(ASSET_TYPE.to_owned(), merged.clone());
+    planning.change(path, before, merged);
+    merge.changed.push(ASSET_TYPE.to_owned());
+}
+
+fn validate_approved(planning: &mut Planning<'_>, merge: &NodeMerge<'_>, path: &str) -> bool {
+    let Some(&number) = merge.wrote.approved.present() else {
+        return true;
+    };
+    let numbers: Vec<u32> = planning
+        .lock
+        .asset(merge.name)
+        .into_iter()
+        .flat_map(|held| &held.versions)
+        .map(|version| version.number)
+        .collect();
+    let numbered = planning.lock.asset(merge.name).map_or(0, |held| held.numbered);
+    let coming = number > numbered && (number - numbered) as usize <= merge.wrote.files.len();
+    if !numbers.contains(&number) && !coming {
+        let has = if numbers.is_empty() {
+            "none".to_owned()
+        } else {
+            numbers.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+        };
+        planning
+            .told
+            .error(path, format!("{} has no take {number}: it has {has}", merge.name));
+        return false;
+    }
+    true
+}
+
+fn apply_approved(
+    planning: &mut Planning<'_>,
+    merge: &mut NodeMerge<'_>,
+    path: &str,
+    before: Value,
+    merged: Value,
+) {
+    let number = merged.as_u64().and_then(|number| u32::try_from(number).ok());
+    merge.approved = Some(number);
+    planning.change(path, before, merged);
+    merge.changed.push(
+        number.map_or_else(|| "unapproved".to_owned(), |number| format!("approved {number}")),
+    );
+}
+
+fn apply_attached_to(planning: &mut Planning<'_>, merge: &mut NodeMerge<'_>, path: &str) {
+    let now_attached = planning
+        .canvas
+        .get(&name_key(merge.name))
+        .and_then(|row| row.card.attached_to.clone());
+    if let Some(next_attached) =
+        planning.resolve_attached_to(merge.name, &merge.now.kind, &merge.wrote.attached_to)
+        && next_attached != now_attached
+    {
+        merge.card.attached_to = Some(next_attached.clone());
+        planning.change(path, json!(now_attached), json!(next_attached));
+        merge.changed.push("attached_to".to_owned());
+    }
+}
+
+fn apply_collapsed(planning: &mut Planning<'_>, merge: &mut NodeMerge<'_>, path: &str) {
+    let Some(next_collapsed) = merge.wrote.collapsed else {
+        return;
+    };
+    let now_collapsed = planning
+        .canvas
+        .get(&name_key(merge.name))
+        .is_some_and(|row| row.card.collapsed);
+    if next_collapsed && merge.now.kind != TEXT {
+        planning.told.error(path, "only a text node can be collapsed");
+    } else if next_collapsed != now_collapsed {
+        merge.card.collapsed = Some(next_collapsed);
+        planning.change(path, json!(now_collapsed), json!(next_collapsed));
+        merge.changed.push("collapsed".to_owned());
+    }
+}
+
+/// Declarative descriptor table for 3-way merging node fields in `Planning::existing`.
+const NODE_FIELDS: &[NodeFieldSpec] = &[
+    NodeFieldSpec {
+        key: "kind",
+        kind: NodeFieldKind::Scalar {
+            crdt_key: NODE_KIND,
+            extract_wrote: |w| w.kind.as_ref().map(|k| json!(k)),
+            extract_view: |v| json!(v.kind),
+            validate_wrote: always_valid,
+            apply: apply_kind,
+        },
+    },
+    NodeFieldSpec {
+        key: ASSET_TYPE,
+        kind: NodeFieldKind::Scalar {
+            crdt_key: ASSET_TYPE,
+            extract_wrote: |w| w.asset_type.as_option().map(|v| json!(v)),
+            extract_view: |v| json!(v.asset_type),
+            validate_wrote: always_valid,
+            apply: apply_asset_type,
+        },
+    },
+    NodeFieldSpec {
+        key: "description",
+        kind: NodeFieldKind::CrdtWords {
+            text_node_only: false,
+            extract_wrote: |w| w.description.as_deref(),
+            extract_view: |v| Some(v.description.as_str()),
+        },
+    },
+    NodeFieldSpec {
+        key: TEXT,
+        kind: NodeFieldKind::CrdtWords {
+            text_node_only: true,
+            extract_wrote: |w| w.text.as_deref(),
+            extract_view: |v| v.text.as_deref(),
+        },
+    },
+    NodeFieldSpec {
+        key: "approved",
+        kind: NodeFieldKind::Scalar {
+            crdt_key: "approved",
+            extract_wrote: |w| w.approved.as_option().map(|v| json!(v)),
+            extract_view: |v| json!(v.approved),
+            validate_wrote: validate_approved,
+            apply: apply_approved,
+        },
+    },
+    NodeFieldSpec {
+        key: "attached_to",
+        kind: NodeFieldKind::CardLayout {
+            apply: apply_attached_to,
+        },
+    },
+    NodeFieldSpec {
+        key: "collapsed",
+        kind: NodeFieldKind::CardLayout {
+            apply: apply_collapsed,
+        },
+    },
+];
+
 /// What the plan reads, and what it says.
 struct Planning<'a> {
     folder: &'a Folder,
@@ -302,9 +562,12 @@ impl Planning<'_> {
         }
     }
 
-    fn resolve_attached_to(&mut self, name: &str, kind: &str, mine: &Option<Option<String>>) -> Option<Option<String>> {
-        let Some(mine) = mine else { return None };
-        let Some(raw_host) = mine else { return Some(None) };
+    fn resolve_attached_to(&mut self, name: &str, kind: &str, mine: &FieldPresence<String>) -> Option<Option<String>> {
+        let raw_host = match mine {
+            FieldPresence::Absent => return None,
+            FieldPresence::Null => return Some(None),
+            FieldPresence::Present(host) => host,
+        };
         let path = format!("{name}.attached_to");
         if kind != TEXT {
             self.told.error(path, "only a text node can attach to another node");
@@ -367,18 +630,18 @@ impl Planning<'_> {
         if let Some(description) = wrote.description.as_ref().filter(|words| !words.trim().is_empty()) {
             fields.insert("description".to_owned(), json!(description));
         }
-        if let Some(Some(asset_type)) = &wrote.asset_type {
+        if let Some(asset_type) = wrote.asset_type.present() {
             fields.insert(ASSET_TYPE.to_owned(), json!(asset_type));
         }
         if let Some(enhanced) = wrote.enhanced.as_ref().filter(|map| !map.is_empty()) {
             fields.insert(ENHANCED.to_owned(), format::enhanced_to_value(enhanced));
         }
-        let approved = wrote.approved.flatten();
+        let approved = wrote.approved.present().copied();
         if approved.is_some_and(|number| number as usize > wrote.files.len()) {
             self.told.error(format!("{name}.approved"), format!("a new node's takes are its files: it has {}", wrote.files.len()));
         }
         let mut changed: Vec<String> = [
-            (ASSET_TYPE, wrote.asset_type.as_ref().is_some_and(Option::is_some)),
+            (ASSET_TYPE, wrote.asset_type.is_present()),
             ("description", wrote.description.is_some()),
             (TEXT, wrote.text.is_some()),
             (ENHANCED, wrote.enhanced.as_ref().is_some_and(|map| !map.is_empty())),
@@ -517,56 +780,23 @@ impl Planning<'_> {
             return None;
         };
         let heads = heads.clone();
-        let mut ask = AssetPatch { fields: Map::new(), tool: None, typed: None };
-        let mut changed = vec![];
+        let mut merge = NodeMerge {
+            name: &name,
+            rev,
+            wrote,
+            was: &was,
+            now: &now,
+            heads: &heads,
+            ask: AssetPatch { fields: Map::new(), tool: None, typed: None },
+            changed: vec![],
+            approved: None,
+            card: CardChange::default(),
+        };
+        for spec in NODE_FIELDS {
+            self.merge_node_field(spec, &mut merge);
+        }
+        let NodeMerge { mut ask, mut changed, approved, card: card_change, .. } = merge;
         let path = |key: &str| format!("{name}.{key}");
-        if let Some(kind) = &wrote.kind {
-            self.kept(&path("kind"), &json!(kind), &json!(was.kind), &json!(now.kind), &name, Some(NODE_KIND), rev);
-        }
-        if let Some(kind) = &wrote.kind
-            && let Some(kind) = self.scalar(&path("kind"), &json!(kind), &json!(was.kind), &json!(now.kind), rev, &name, Some(NODE_KIND))
-        {
-            let kind = kind.as_str().unwrap_or_default().to_owned();
-            if kind != now.kind {
-                match (now.tool.is_some() || matches!(&wrote.tool, Some((_, Some(_)))), format::KINDS.contains(&kind.as_str()) && format::KINDS.contains(&now.kind.as_str())) {
-                    (false, true) => {
-                        ask.fields.insert(NODE_KIND.to_owned(), json!(kind));
-                        changed.push(format!("kind {kind}"));
-                    }
-                    (true, _) => self.told.error(path("kind"), format!("a node's tool makes its kind: {name} is {}", now.kind)),
-                    (false, false) => self.told.error(path("kind"), format!("{name} is {}: a {} node can't become {kind}; make a new node", now.kind, now.kind)),
-                }
-            }
-        }
-        if let Some(mine) = &wrote.asset_type {
-            self.kept(&path(ASSET_TYPE), &json!(mine), &json!(was.asset_type), &json!(now.asset_type), &name, Some(ASSET_TYPE), rev);
-            if let Some(merged) = self.scalar(&path(ASSET_TYPE), &json!(mine), &json!(was.asset_type), &json!(now.asset_type), rev, &name, Some(ASSET_TYPE))
-                && merged != json!(now.asset_type)
-            {
-                ask.fields.insert(ASSET_TYPE.to_owned(), merged.clone());
-                self.change(&path(ASSET_TYPE), json!(now.asset_type), merged);
-                changed.push(ASSET_TYPE.to_owned());
-            }
-        }
-        for (key, mine, was_words, now_words) in [
-            ("description", &wrote.description, Some(&was.description), Some(&now.description)),
-            (TEXT, &wrote.text, was.text.as_ref(), now.text.as_ref()),
-        ] {
-            let Some(mine) = mine else { continue };
-            let Some(now_words) = now_words else {
-                self.told.error(path(key), "only a text node has text");
-                continue;
-            };
-            let was_words = was_words.cloned().unwrap_or_default();
-            self.kept(&path(key), &json!(mine), &json!(was_words), &json!(now_words), &name, Some(key), rev);
-            if let Some(words) = self.words(&path(key), &now.id, key, &heads, rev, &name, &was_words, mine, now_words)
-                && canonical(&json!(words)) != canonical(&json!(now_words))
-            {
-                ask.fields.insert(key.to_owned(), json!(words));
-                self.change(&path(key), json!(now_words), json!(words));
-                changed.push(key.to_owned());
-            }
-        }
         if let Some((id, block)) = &wrote.tool {
             self.tool_block(&name, id, block.as_ref(), &was, &now, &heads, rev, &mut ask, &mut changed);
         }
@@ -639,29 +869,6 @@ impl Planning<'_> {
                 changed.push(at);
             }
         }
-        let mut approved = None;
-        if let Some(mine) = wrote.approved {
-            let numbers: Vec<u32> = self.lock.asset(&name).into_iter().flat_map(|held| &held.versions).map(|version| version.number).collect();
-            let numbered = self.lock.asset(&name).map_or(0, |held| held.numbered);
-            let coming = |number: u32| number > numbered && (number - numbered) as usize <= wrote.files.len();
-            match mine {
-                Some(number) if !numbers.contains(&number) && !coming(number) => {
-                    let has = if numbers.is_empty() { "none".to_owned() } else { numbers.iter().map(u32::to_string).collect::<Vec<_>>().join(", ") };
-                    self.told.error(path("approved"), format!("{name} has no take {number}: it has {has}"));
-                }
-                _ => {
-                    self.kept(&path("approved"), &json!(mine), &json!(was.approved), &json!(now.approved), &name, Some("approved"), rev);
-                    if let Some(merged) = self.scalar(&path("approved"), &json!(mine), &json!(was.approved), &json!(now.approved), rev, &name, Some("approved"))
-                        && merged != json!(now.approved)
-                    {
-                        let number = merged.as_u64().and_then(|number| u32::try_from(number).ok());
-                        approved = Some(number);
-                        self.change(&path("approved"), json!(now.approved), merged);
-                        changed.push(number.map_or_else(|| "unapproved".to_owned(), |number| format!("approved {number}")));
-                    }
-                }
-            }
-        }
         let numbered = self.lock.asset(&name).map_or(0, |held| held.numbered);
         for (at, _) in wrote.files.iter().enumerate() {
             changed.push(format!("take {}", numbered as usize + at + 1));
@@ -677,31 +884,84 @@ impl Planning<'_> {
                 self.told.notes.push(Said::new(path("takes"), "a take's own fields are read-only, and leaving one out deletes nothing: left as they are"));
             }
         }
-        let mut card_change = CardChange::default();
-        let current_card = self.canvas.get(&name_key(&name)).map(|row| &row.card);
-        let now_attached = current_card.and_then(|card| card.attached_to.clone());
-        let now_collapsed = current_card.is_some_and(|card| card.collapsed);
-        if let Some(next_attached) = self.resolve_attached_to(&name, &now.kind, &wrote.attached_to)
-            && next_attached != now_attached
-        {
-            card_change.attached_to = Some(next_attached.clone());
-            self.change(&path("attached_to"), json!(now_attached), json!(next_attached));
-            changed.push("attached_to".to_owned());
-        }
-        if let Some(next_collapsed) = wrote.collapsed {
-            if next_collapsed && now.kind != TEXT {
-                self.told.error(path("collapsed"), "only a text node can be collapsed");
-            } else if next_collapsed != now_collapsed {
-                card_change.collapsed = Some(next_collapsed);
-                self.change(&path("collapsed"), json!(now_collapsed), json!(next_collapsed));
-                changed.push("collapsed".to_owned());
-            }
-        }
         let card = (!card_change.is_empty()).then_some(card_change);
         let write = (!ask.fields.is_empty() || ask.tool.is_some() || approved.is_some() || card.is_some() || !wrote.files.is_empty())
             .then(|| Write::Edit { ask, approved, files: wrote.files.clone(), card });
         let did = if write.is_some() { "configured" } else { "unchanged" };
         Some(Planned { name, did, changed, write, on: Some(boxed) })
+    }
+
+    fn merge_node_field(&mut self, spec: &NodeFieldSpec, merge: &mut NodeMerge<'_>) {
+        let field_path = format!("{}.{}", merge.name, spec.key);
+        match spec.kind {
+            NodeFieldKind::Scalar {
+                crdt_key,
+                extract_wrote,
+                extract_view,
+                validate_wrote,
+                apply,
+            } => {
+                let Some(mine) = extract_wrote(merge.wrote) else {
+                    return;
+                };
+                if !validate_wrote(self, merge, &field_path) {
+                    return;
+                }
+                let base = extract_view(merge.was);
+                let theirs = extract_view(merge.now);
+                self.kept(&field_path, &mine, &base, &theirs, merge.name, Some(crdt_key), merge.rev);
+                if let Some(merged) =
+                    self.scalar(&field_path, &mine, &base, &theirs, merge.rev, merge.name, Some(crdt_key))
+                    && merged != theirs
+                {
+                    apply(self, merge, &field_path, theirs, merged);
+                }
+            }
+            NodeFieldKind::CrdtWords {
+                text_node_only,
+                extract_wrote,
+                extract_view,
+            } => {
+                let Some(mine) = extract_wrote(merge.wrote) else {
+                    return;
+                };
+                let Some(now_words) = extract_view(merge.now) else {
+                    if text_node_only {
+                        self.told.error(field_path, "only a text node has text");
+                    }
+                    return;
+                };
+                let was_words = extract_view(merge.was).unwrap_or_default();
+                self.kept(
+                    &field_path,
+                    &json!(mine),
+                    &json!(was_words),
+                    &json!(now_words),
+                    merge.name,
+                    Some(spec.key),
+                    merge.rev,
+                );
+                if let Some(words) = self.words(
+                    &field_path,
+                    &merge.now.id,
+                    spec.key,
+                    merge.heads,
+                    merge.rev,
+                    merge.name,
+                    was_words,
+                    mine,
+                    now_words,
+                ) && canonical(&json!(words)) != canonical(&json!(now_words))
+                {
+                    merge.ask.fields.insert(spec.key.to_owned(), json!(words));
+                    self.change(&field_path, json!(now_words), json!(words));
+                    merge.changed.push(spec.key.to_owned());
+                }
+            }
+            NodeFieldKind::CardLayout { apply } => {
+                apply(self, merge, &field_path);
+            }
+        }
     }
 
     /// Whether what `wrote` says of a node with no rev is what it holds now: then it changes nothing.
@@ -718,14 +978,14 @@ impl Planning<'_> {
         let current_card = self.canvas.get(&name_key(&now.name)).map(|row| &row.card);
         let now_attached = current_card.and_then(|card| card.attached_to.as_deref());
         let now_collapsed = current_card.is_some_and(|card| card.collapsed);
-        let same_attached = wrote.attached_to.as_ref().is_none_or(|mine| match (mine.as_deref(), now_attached) {
+        let same_attached = wrote.attached_to.as_option().is_none_or(|mine| match (mine.map(String::as_str), now_attached) {
             (Some(a), Some(b)) => name_key(a) == name_key(b),
             (None, None) => true,
             _ => false,
         });
         let same_collapsed = wrote.collapsed.is_none_or(|flag| flag == now_collapsed);
         wrote.kind.as_ref().is_none_or(|kind| *kind == now.kind)
-            && wrote.asset_type.as_ref().is_none_or(|asset_type| *asset_type == now.asset_type)
+            && wrote.asset_type.as_option().is_none_or(|asset_type| asset_type == now.asset_type.as_ref())
             && words(&wrote.description, &now.description)
             && words(&wrote.text, now.text.as_deref().unwrap_or_default())
             && same_attached
@@ -734,7 +994,7 @@ impl Planning<'_> {
                 canonical(&format::enhanced_to_value(mine)) == canonical(&format::enhanced_to_value(&now.enhanced))
             })
             && block
-            && wrote.approved.is_none_or(|approved| approved == now.approved)
+            && wrote.approved.as_option().is_none_or(|approved| approved.copied() == now.approved)
             && wrote.files.is_empty()
     }
 
@@ -1538,11 +1798,15 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
     let batch_attached: HashMap<String, String> = wrote
         .iter()
         .filter_map(|item| {
-            let Some(Some(target)) = &item.attached_to else { return None };
+            let target = item.attached_to.present()?;
             Some((name_key(&item.name), name_key(target)))
         })
         .collect();
-    let batch_detached: BTreeSet<String> = wrote.iter().filter(|item| matches!(item.attached_to, Some(None))).map(|item| name_key(&item.name)).collect();
+    let batch_detached: BTreeSet<String> = wrote
+        .iter()
+        .filter(|item| matches!(item.attached_to, FieldPresence::Null))
+        .map(|item| name_key(&item.name))
+        .collect();
     let mut planning = Planning {
         folder,
         lock: &lock,
@@ -2142,11 +2406,15 @@ mod tests {
             let batch_attached: HashMap<String, String> = parsed
                 .iter()
                 .filter_map(|item| {
-                    let Some(Some(target)) = &item.attached_to else { return None };
+                    let target = item.attached_to.present()?;
                     Some((name_key(&item.name), name_key(target)))
                 })
                 .collect();
-            let batch_detached: BTreeSet<String> = parsed.iter().filter(|item| matches!(item.attached_to, Some(None))).map(|item| name_key(&item.name)).collect();
+            let batch_detached: BTreeSet<String> = parsed
+                .iter()
+                .filter(|item| matches!(item.attached_to, FieldPresence::Null))
+                .map(|item| name_key(&item.name))
+                .collect();
             let mut planning = Planning {
                 folder: &folder,
                 lock: &lock,

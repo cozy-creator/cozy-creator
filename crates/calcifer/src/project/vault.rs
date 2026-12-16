@@ -134,98 +134,59 @@ fn off_the_workers<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-enum SessionMount {
-    Live(Mounted),
-    Detached(PathBuf),
-    #[cfg(test)]
-    Test(TestMount),
+trait MountHandle: Send {
+    fn view(&self) -> &FsPath;
+    fn view_now(&self) -> Option<PathBuf>;
+    fn is_mounted(&self) -> project_mount::Result<bool>;
+    fn reconcile(&mut self) -> project_mount::Result<()>;
+    fn try_unmount(&mut self) -> project_mount::Result<()>;
+    fn end(&mut self) -> project_mount::Result<()>;
+    fn detach(self: Box<Self>) -> Box<dyn MountHandle>;
+    fn touch(
+        &self,
+        idle_deadline_ms: Option<i64>,
+        hard_deadline_ms: Option<i64>,
+        held: u8,
+    ) -> project_mount::Result<()>;
+    fn reauth(
+        &self,
+        idle_timeout_s: u64,
+        idle_deadline_ms: Option<i64>,
+        hard_deadline_ms: Option<i64>,
+    ) -> project_mount::Result<()>;
 }
 
-#[cfg(test)]
-#[derive(Clone)]
-struct TestMount {
-    view: PathBuf,
-    mounted: Arc<AtomicBool>,
-    busy_unmount: Arc<AtomicBool>,
-    forced_end: Arc<AtomicBool>,
-    detached: Arc<AtomicBool>,
-}
+struct LiveMount(Mounted);
 
-impl SessionMount {
+impl MountHandle for LiveMount {
     fn view(&self) -> &FsPath {
-        match self {
-            Self::Live(mount) => mount.view(),
-            Self::Detached(view) => view,
-            #[cfg(test)]
-            Self::Test(mount) => &mount.view,
-        }
+        self.0.view()
     }
 
     fn view_now(&self) -> Option<PathBuf> {
-        match self {
-            Self::Live(mount) => mount.view_now(),
-            Self::Detached(view) => Some(view.clone()),
-            #[cfg(test)]
-            Self::Test(mount) => Some(mount.view.clone()),
-        }
+        self.0.view_now()
     }
 
     fn is_mounted(&self) -> project_mount::Result<bool> {
-        match self {
-            Self::Live(mount) => mount.is_mounted(),
-            Self::Detached(_) => Ok(false),
-            #[cfg(test)]
-            Self::Test(mount) => Ok(mount.mounted.load(Ordering::Acquire)),
-        }
+        self.0.is_mounted()
     }
 
     fn reconcile(&mut self) -> project_mount::Result<()> {
-        match self {
-            Self::Live(mount) => mount.reconcile(),
-            Self::Detached(_) => Ok(()),
-            #[cfg(test)]
-            Self::Test(_) => Ok(()),
-        }
+        self.0.reconcile()
     }
 
     fn try_unmount(&mut self) -> project_mount::Result<()> {
-        match self {
-            Self::Live(mount) => mount.try_unmount(),
-            Self::Detached(_) => Err(project_mount::Error::Invalid("cannot unmount a detached vault handle")),
-            #[cfg(test)]
-            Self::Test(mount) => {
-                if mount.busy_unmount.load(Ordering::Acquire) {
-                    return Err(project_mount::Error::Busy(mount.view.clone()));
-                }
-                mount.mounted.store(false, Ordering::Release);
-                Ok(())
-            }
-        }
+        self.0.try_unmount()
     }
 
     fn end(&mut self) -> project_mount::Result<()> {
-        match self {
-            Self::Live(mount) => mount.end(),
-            Self::Detached(_) => Err(project_mount::Error::Invalid("cannot end a detached vault handle")),
-            #[cfg(test)]
-            Self::Test(mount) => {
-                mount.forced_end.store(true, Ordering::Release);
-                mount.mounted.store(false, Ordering::Release);
-                Ok(())
-            }
-        }
+        self.0.end()
     }
 
-    fn detach(&mut self) {
-        let view = self.view().to_path_buf();
-        match std::mem::replace(self, Self::Detached(view)) {
-            Self::Live(mount) => mount.detach(),
-            Self::Detached(_) => {}
-            #[cfg(test)]
-            Self::Test(mount) => {
-                mount.detached.store(true, Ordering::Release);
-            }
-        }
+    fn detach(self: Box<Self>) -> Box<dyn MountHandle> {
+        let view = self.0.view().to_path_buf();
+        self.0.detach();
+        Box::new(DetachedMount(view))
     }
 
     fn touch(
@@ -234,12 +195,7 @@ impl SessionMount {
         hard_deadline_ms: Option<i64>,
         held: u8,
     ) -> project_mount::Result<()> {
-        match self {
-            Self::Live(mount) => mount.touch(idle_deadline_ms, hard_deadline_ms, held),
-            Self::Detached(_) => Ok(()),
-            #[cfg(test)]
-            Self::Test(_) => Ok(()),
-        }
+        self.0.touch(idle_deadline_ms, hard_deadline_ms, held)
     }
 
     fn reauth(
@@ -248,12 +204,61 @@ impl SessionMount {
         idle_deadline_ms: Option<i64>,
         hard_deadline_ms: Option<i64>,
     ) -> project_mount::Result<()> {
-        match self {
-            Self::Live(mount) => mount.reauth(idle_timeout_s, idle_deadline_ms, hard_deadline_ms),
-            Self::Detached(_) => Ok(()),
-            #[cfg(test)]
-            Self::Test(_) => Ok(()),
-        }
+        self.0.reauth(idle_timeout_s, idle_deadline_ms, hard_deadline_ms)
+    }
+}
+
+struct DetachedMount(PathBuf);
+
+impl MountHandle for DetachedMount {
+    fn view(&self) -> &FsPath {
+        &self.0
+    }
+
+    fn view_now(&self) -> Option<PathBuf> {
+        Some(self.0.clone())
+    }
+
+    fn is_mounted(&self) -> project_mount::Result<bool> {
+        Ok(false)
+    }
+
+    fn reconcile(&mut self) -> project_mount::Result<()> {
+        Ok(())
+    }
+
+    fn try_unmount(&mut self) -> project_mount::Result<()> {
+        Err(project_mount::Error::Invalid(
+            "cannot unmount a detached vault handle",
+        ))
+    }
+
+    fn end(&mut self) -> project_mount::Result<()> {
+        Err(project_mount::Error::Invalid(
+            "cannot end a detached vault handle",
+        ))
+    }
+
+    fn detach(self: Box<Self>) -> Box<dyn MountHandle> {
+        self
+    }
+
+    fn touch(
+        &self,
+        _idle_deadline_ms: Option<i64>,
+        _hard_deadline_ms: Option<i64>,
+        _held: u8,
+    ) -> project_mount::Result<()> {
+        Ok(())
+    }
+
+    fn reauth(
+        &self,
+        _idle_timeout_s: u64,
+        _idle_deadline_ms: Option<i64>,
+        _hard_deadline_ms: Option<i64>,
+    ) -> project_mount::Result<()> {
+        Ok(())
     }
 }
 
@@ -298,7 +303,7 @@ struct MountRecord {
 
 struct Session {
     identity: MountIdentity,
-    mount: SessionMount,
+    mount: Box<dyn MountHandle>,
     /// Unlocked plaintext project secret, held in memory only (never persisted to disk).
     /// `None` after Calcifer restarts and adopts an already-mounted detached supervisor until
     /// the user reauthenticates in-place via `cozy vault unlock`.
@@ -1469,7 +1474,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     let supervisor = mounted.supervisor();
     let session = Session {
         identity,
-        mount: SessionMount::Live(mounted),
+        mount: Box::new(LiveMount(mounted)),
         secret: Some(secret),
         keybag,
         idle,
@@ -1727,7 +1732,7 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
             let supervisor = mounted.supervisor();
             let session = Session {
                 identity: MountIdentity::from_nonce(&record.mount_nonce),
-                mount: SessionMount::Live(mounted),
+                mount: Box::new(LiveMount(mounted)),
                 secret: None,
                 keybag,
                 idle: record.idle_timeout_s,
@@ -1828,7 +1833,10 @@ pub(crate) fn detach_all() {
         let id = session.keybag.project_id().to_owned();
         KEY_ROOTS.lock().expect("vault project roots").remove(&id);
         sync_supervisor(&root, &mut session, true);
-        session.mount.detach();
+        let placeholder: Box<dyn MountHandle> =
+            Box::new(DetachedMount(session.mount.view().to_path_buf()));
+        let previous = std::mem::replace(&mut session.mount, placeholder);
+        session.mount = previous.detach();
         forget_said(&root);
     }
 }
