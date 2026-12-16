@@ -27,8 +27,6 @@ use minimax_h3::image_h3::{
     unpatchify_h3_image_rows,
 };
 use minimax_h3::ref2va::DeterministicNormalRng;
-use minimax_h3::video_vae::decoder::select_h3_video_decode_tiling;
-use minimax_h3::video_vae::tiling::H3SpatialDecodePlan;
 use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
@@ -915,10 +913,6 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         let lc = cfg.dit.in_channels as usize;
         let needed_decode_bytes =
             estimate_h3_image_vae_decode_bytes(&cfg.vae_decoder, target_width, target_height);
-        let canonical_plan = H3SpatialDecodePlan::Tiled {
-            tile_size: cfg.vae_decoder.tile_size,
-            min_overlap: cfg.vae_decoder.min_overlap,
-        };
         let chunk = decode_with_vram_guard_and_retry(
             "minimax-h3-image",
             needed_decode_bytes,
@@ -926,25 +920,16 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
             |force_llm| {
                 reclaim_vram_for_vae_decode(&engine, needed_decode_bytes, llm_cache, force_llm);
             },
-            |is_retry| {
-                let plan = if is_retry {
-                    canonical_plan
-                } else {
-                    let free_vram = query_engine_free_vram(&engine).unwrap_or(0);
-                    select_h3_video_decode_tiling(
-                        &cfg.vae_decoder,
-                        target_height as usize,
-                        target_width as usize,
-                        free_vram,
-                    )
-                };
+            |_is_retry| {
+                // `H3ViTDecoder(Image2d)` was trained strictly with canonical 256×256 spatial
+                // tiling; untiled or larger-tile decode produces severe 16×16 checkerboard grids.
                 let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
                 let z_t = dec_ctx.from_host_f32(
                     &latent_4d,
                     [1, lc, target_lat_h as usize, target_lat_w as usize],
                 )?;
                 vae_bridge
-                    .decode_image_rgb8_with_plan(&mut dec_ctx, &z_t, plan)
+                    .decode_image_rgb8(&mut dec_ctx, &z_t, true)
                     .map_err(map_h3_image_vae_decode_err)
             },
         )?;

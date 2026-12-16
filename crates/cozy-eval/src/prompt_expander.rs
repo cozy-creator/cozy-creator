@@ -2710,6 +2710,40 @@ impl CalciferRewriteHttpClient {
         })
     }
 
+    /// Delete a staged reference asset (e.g. `"ref1"`, `"ref2"`, `"ref3"`) from this Calcifer
+    /// project (`DELETE /v1/projects/{id}/assets/{name}`), treating `404 Not Found` as already
+    /// absent so cleanup is idempotent.
+    pub fn delete_reference_asset(&self, asset_name: &str) -> Result<()> {
+        let base_url = self.calcifer_url.clone();
+        let proj = percent_encode_path_segment(&self.project_id);
+        let asset_name_owned = asset_name.to_owned();
+        let asset_seg = percent_encode_path_segment(asset_name);
+        let token = self.bearer_token.clone();
+        let timeout = Duration::from_secs(self.timeout_secs.max(30));
+
+        run_calcifer_async(async move {
+            let http = build_calcifer_http_client(timeout)?;
+            let del_url = format!("{base_url}/v1/projects/{proj}/assets/{asset_seg}");
+            let del_key = next_idempotency_key(&format!("del-{asset_name_owned}"));
+            let del_resp =
+                apply_calcifer_headers(http.delete(&del_url), token.as_deref(), Some(&del_key))
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        EvalError::Runner(format!("Calcifer DELETE {del_url} failed: {e}"))
+                    })?;
+            let del_status = del_resp.status();
+            let del_body = del_resp.text().await.unwrap_or_default();
+            if !del_status.is_success() && del_status != reqwest::StatusCode::NOT_FOUND {
+                return Err(EvalError::Runner(format!(
+                    "Calcifer DELETE {del_url} returned {del_status}: {}",
+                    extract_calcifer_error_message(&del_body)
+                )));
+            }
+            Ok(())
+        })
+    }
+
     /// Create an Arm 3 project box (`pe_arm3`) with the draft prompt + `enhanced[model_key]`,
     /// verify real binder resolution via `GET /v1/projects/{id}/assets/{name}?call=true`, run it
     /// via `POST /v1/projects/{id}/runs`, poll for completion, download the rendered artifact via
@@ -5659,7 +5693,28 @@ where
     let mut records = Vec::new();
     let mut eval_metas: Vec<RecordEvalMeta<'_>> = Vec::new();
     let sheets_dir = cfg.out_dir.join("blind_sheets");
-    let mut last_staged_ref_shas: BTreeMap<String, String> = BTreeMap::new();
+
+    // Purge any stale staged `ref1..refN` project assets left over from an interrupted run
+    // BEFORE Arm 1 / Arm 2 execute `cozy run` in `cfg.project_dir` (Calcifer's binder resolves
+    // project boxes before inline `references`).
+    if !cfg.dry_run
+        && !cfg.score_only
+        && let Some(ref calcifer) = cfg.calcifer_client
+    {
+        let max_ref_slots = items
+            .iter()
+            .map(|item| item.all_reference_paths().len())
+            .max()
+            .unwrap_or(0);
+        for slot_idx in 1..=max_ref_slots {
+            let slot_name = format!("ref{slot_idx}");
+            if let Err(err) = calcifer.delete_reference_asset(&slot_name) {
+                eprintln!(
+                    "warning: failed purging pre-existing project reference asset `{slot_name}`: {err}"
+                );
+            }
+        }
+    }
 
     for spec in models {
         let official_pe = official_pe_for_model(&spec.name);
@@ -5851,14 +5906,14 @@ where
                 )?
             } else if let Some(ref calcifer) = cfg.calcifer_client {
                 let mut staged_ok: Result<()> = Ok(());
+                let mut staged_slots: Vec<String> = Vec::with_capacity(all_refs_resolved.len());
                 for (slot_name, rp) in &all_refs_resolved {
                     if !rp.is_file() {
                         continue;
                     }
-                    let prev_sha = last_staged_ref_shas.remove(slot_name);
-                    match calcifer.stage_reference_asset(slot_name, rp, prev_sha.as_deref()) {
-                        Ok(sha) => {
-                            last_staged_ref_shas.insert(slot_name.clone(), sha);
+                    match calcifer.stage_reference_asset(slot_name, rp, None) {
+                        Ok(_sha) => {
+                            staged_slots.push(slot_name.clone());
                         }
                         Err(e) => {
                             staged_ok = Err(e);
@@ -5867,7 +5922,7 @@ where
                     }
                 }
 
-                if let Err(e) = staged_ok {
+                let arm3_outcome = if let Err(e) = staged_ok {
                     empty_arm_outcome(
                         PromptExpanderArm::UniversalQwen4,
                         ArmRunStatus::RewriteFailed,
@@ -5948,7 +6003,20 @@ where
                             e.to_string(),
                         ),
                     }
+                };
+
+                // Unstage every `refN` project asset immediately after Arm 3 finishes so:
+                // 1. Subsequent items' Arm 1 / Arm 2 inline `cozy run` references (`<edit:ref1>`,
+                //    `<ref1>`) never collide with a persistent project box left by Arm 3.
+                // 2. Subsequent items with fewer refs never inherit stale `ref2`/`ref3` boxes.
+                for slot_name in staged_slots.iter().rev() {
+                    if let Err(err) = calcifer.delete_reference_asset(slot_name) {
+                        eprintln!(
+                            "warning: failed unstaging project reference asset `{slot_name}` after Arm 3: {err}"
+                        );
+                    }
                 }
+                arm3_outcome
             } else {
                 return Err(EvalError::Config(
                     "Arm 3 requires Calcifer (`--calcifer-url` or running Calcifer daemon in `calcifer.lock`)".into(),
@@ -7630,131 +7698,136 @@ mod tests {
         assert!(find_live_calcifer_holder_in_paths(&[tmp_lock.path().join("missing.lock")]).is_none());
     }
 
+    struct MockHttpReq {
+        method: String,
+        target: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    type MockHandler =
+        std::sync::Arc<dyn Fn(&MockHttpReq) -> (u16, &'static str, Vec<u8>) + Send + Sync>;
+
+    struct LoopbackMockServer {
+        url: String,
+        addr: std::net::SocketAddr,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackMockServer {
+        fn start(handler: MockHandler) -> Self {
+            use std::io::{Read as _, Write as _};
+            use std::net::{Shutdown, TcpListener};
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering as AtomicOrdering},
+            };
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+
+            let handle = std::thread::spawn(move || {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    if stop_bg.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut hdr_end = None;
+                    while hdr_end.is_none() {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    hdr_end = Some(pos + 4);
+                                }
+                            }
+                        }
+                    }
+                    let Some(end) = hdr_end else {
+                        continue;
+                    };
+                    let hdr_text = String::from_utf8_lossy(&buf[..end]).into_owned();
+                    let mut lines = hdr_text.split("\r\n");
+                    let req_line = lines.next().unwrap_or_default();
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_owned();
+                    let target = parts.next().unwrap_or_default().to_owned();
+                    let mut headers = BTreeMap::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers.insert(
+                                k.trim().to_ascii_lowercase(),
+                                v.trim().to_owned(),
+                            );
+                        }
+                    }
+                    let content_len = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while buf.len() < end + content_len {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let body = buf[end..buf.len().min(end + content_len)].to_vec();
+                    let req = MockHttpReq {
+                        method,
+                        target,
+                        headers,
+                        body,
+                    };
+                    let (status, ctype, resp_body) = handler(&req);
+                    let reason = match status {
+                        200 => "OK",
+                        201 => "Created",
+                        404 => "Not Found",
+                        _ => "Internal Server Error",
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&resp_body);
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+            });
+
+            Self {
+                url: format!("http://{addr}"),
+                addr,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for LoopbackMockServer {
+        fn drop(&mut self) {
+            self.stop
+                .store(true, std::sync::atomic::Ordering::Release);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     #[test]
     fn calcifer_http_client_stages_rewrites_verifies_binder_and_recovers_from_errors() {
-        use std::io::{Read as _, Write as _};
-        use std::net::{Shutdown, TcpListener, TcpStream};
         use std::sync::{
             Arc, Mutex,
             atomic::{AtomicBool, Ordering as AtomicOrdering},
         };
-
-        struct MockHttpReq {
-            method: String,
-            target: String,
-            headers: BTreeMap<String, String>,
-            body: Vec<u8>,
-        }
-        type MockHandler =
-            Arc<dyn Fn(&MockHttpReq) -> (u16, &'static str, Vec<u8>) + Send + Sync>;
-
-        struct LoopbackMockServer {
-            url: String,
-            addr: std::net::SocketAddr,
-            stop: Arc<AtomicBool>,
-            handle: Option<std::thread::JoinHandle<()>>,
-        }
-
-        impl LoopbackMockServer {
-            fn start(handler: MockHandler) -> Self {
-                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                let addr = listener.local_addr().unwrap();
-                let stop = Arc::new(AtomicBool::new(false));
-                let stop_bg = Arc::clone(&stop);
-
-                let handle = std::thread::spawn(move || {
-                    while let Ok((mut stream, _)) = listener.accept() {
-                        if stop_bg.load(AtomicOrdering::Acquire) {
-                            break;
-                        }
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let mut buf = Vec::new();
-                        let mut chunk = [0u8; 4096];
-                        let mut hdr_end = None;
-                        while hdr_end.is_none() {
-                            match stream.read(&mut chunk) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    buf.extend_from_slice(&chunk[..n]);
-                                    if let Some(pos) =
-                                        buf.windows(4).position(|w| w == b"\r\n\r\n")
-                                    {
-                                        hdr_end = Some(pos + 4);
-                                    }
-                                }
-                            }
-                        }
-                        let Some(end) = hdr_end else {
-                            continue;
-                        };
-                        let hdr_text = String::from_utf8_lossy(&buf[..end]).into_owned();
-                        let mut lines = hdr_text.split("\r\n");
-                        let req_line = lines.next().unwrap_or_default();
-                        let mut parts = req_line.split_whitespace();
-                        let method = parts.next().unwrap_or_default().to_owned();
-                        let target = parts.next().unwrap_or_default().to_owned();
-                        let mut headers = BTreeMap::new();
-                        for line in lines {
-                            if let Some((k, v)) = line.split_once(':') {
-                                headers.insert(
-                                    k.trim().to_ascii_lowercase(),
-                                    v.trim().to_owned(),
-                                );
-                            }
-                        }
-                        let content_len = headers
-                            .get("content-length")
-                            .and_then(|v| v.parse::<usize>().ok())
-                            .unwrap_or(0);
-                        while buf.len() < end + content_len {
-                            match stream.read(&mut chunk) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                            }
-                        }
-                        let body = buf[end..buf.len().min(end + content_len)].to_vec();
-                        let req = MockHttpReq {
-                            method,
-                            target,
-                            headers,
-                            body,
-                        };
-                        let (status, ctype, resp_body) = handler(&req);
-                        let reason = match status {
-                            200 => "OK",
-                            201 => "Created",
-                            404 => "Not Found",
-                            _ => "Internal Server Error",
-                        };
-                        let head = format!(
-                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            resp_body.len()
-                        );
-                        let _ = stream.write_all(head.as_bytes());
-                        let _ = stream.write_all(&resp_body);
-                        let _ = stream.flush();
-                        let _ = stream.shutdown(Shutdown::Both);
-                    }
-                });
-
-                Self {
-                    url: format!("http://{addr}"),
-                    addr,
-                    stop,
-                    handle: Some(handle),
-                }
-            }
-        }
-
-        impl Drop for LoopbackMockServer {
-            fn drop(&mut self) {
-                self.stop.store(true, AtomicOrdering::Release);
-                let _ = TcpStream::connect(self.addr);
-                if let Some(h) = self.handle.take() {
-                    let _ = h.join();
-                }
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let ref_png = dir.path().join("ref.png");
@@ -8111,6 +8184,340 @@ mod tests {
             ArmRunStatus::RewriteFailed
         );
         assert_eq!(report.records[1].arm3_universal_qwen4.status, ArmRunStatus::Ok);
+    }
+
+    #[test]
+    fn multi_item_arm3_unstages_refs_and_prevents_cross_item_collision() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_png = |name: &str, seed_byte: u8| -> (String, Vec<u8>, String) {
+            let path = dir.path().join(name);
+            let pixels: Vec<u8> = (0..(32 * 32 * 3))
+                .map(|i| (((i * 29) + usize::from(seed_byte) * 17) % 251) as u8)
+                .collect();
+            write_image_rgb(&path, &pixels, 32, 32).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let sha = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+            (name.to_owned(), bytes, sha)
+        };
+        let (img_a_rel, img_a_bytes, sha_a) = make_png("item1_ref1.png", 1);
+        let (img_b_rel, _img_b_bytes, sha_b) = make_png("item1_ref2.png", 2);
+        let (img_c_rel, _img_c_bytes, sha_c) = make_png("item1_ref3.png", 3);
+        let (img_d_rel, _img_d_bytes, sha_d) = make_png("item2_ref1.png", 4);
+        let (img_e_rel, _img_e_bytes, sha_e) = make_png("item3_ref1.png", 5);
+        let (img_f_rel, _img_f_bytes, sha_f) = make_png("item3_ref2.png", 6);
+
+        let catalog = prompt_expander_model_catalog();
+        let qwen = catalog.iter().find(|m| m.name == "qwen-image-2").unwrap();
+        let corpus = test_prompt_expander_corpus();
+        let base_edit = corpus
+            .items
+            .iter()
+            .find(|i| i.id == "test_edit_01")
+            .unwrap();
+        let mk_ref = |rel: &str| ReferenceAsset {
+            path: Some(rel.to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        };
+
+        // Item 1: 3 refs (`ref1`, `ref2`, `ref3`).
+        let mut item1 = base_edit.clone();
+        item1.id = "collision_item_1".to_owned();
+        item1.draft_prompt =
+            "edit <edit:ref1> using style from <ref2> and lighting from <ref3>".to_owned();
+        item1.reference = Some(mk_ref(&img_a_rel));
+        item1.extra_references = vec![mk_ref(&img_b_rel), mk_ref(&img_c_rel)];
+
+        // Item 2: 1 ref (`ref1` = img_d, DIFFERENT SHA from item1's `ref1`!).
+        let mut item2 = base_edit.clone();
+        item2.id = "collision_item_2".to_owned();
+        item2.draft_prompt = "replace background of <edit:ref1> with snowy mountains".to_owned();
+        item2.reference = Some(mk_ref(&img_d_rel));
+        item2.extra_references = Vec::new();
+
+        // Item 3: 2 refs where `ref2` import fails (partial staging must still unstage `ref1`).
+        let mut item3 = base_edit.clone();
+        item3.id = "collision_item_3".to_owned();
+        item3.draft_prompt = "blend <edit:ref1> with <ref2>".to_owned();
+        item3.reference = Some(mk_ref(&img_e_rel));
+        item3.extra_references = vec![mk_ref(&img_f_rel)];
+
+        // Pre-populate stale `ref1`/`ref2`/`ref3` boxes from a simulated prior crashed run.
+        let mut initial_assets = BTreeMap::new();
+        initial_assets.insert("ref1".to_owned(), "sha256:stale_prior_1".to_owned());
+        initial_assets.insert("ref2".to_owned(), "sha256:stale_prior_2".to_owned());
+        initial_assets.insert("ref3".to_owned(), "sha256:stale_prior_3".to_owned());
+        let live_assets = Arc::new(Mutex::new(initial_assets));
+        let rewrite_snapshots = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+        let assets_at_first_import = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+
+        let live_srv = Arc::clone(&live_assets);
+        let rw_snaps_srv = Arc::clone(&rewrite_snapshots);
+        let import_snaps_srv = Arc::clone(&assets_at_first_import);
+        let rendered_png_srv = img_a_bytes.clone();
+        let sha_f_srv = sha_f.clone();
+
+        let srv = LoopbackMockServer::start(Arc::new(move |req: &MockHttpReq| {
+            let mut assets = live_srv.lock().unwrap();
+            if req.method == "GET"
+                && let Some(slot) = req.target.strip_prefix("/v1/projects/proj_iso/assets/ref")
+            {
+                let name = format!("ref{slot}");
+                if let Some(sha) = assets.get(&name) {
+                    let av = json!({
+                        "asset": {
+                            "name": name,
+                            "standing": "current",
+                            "kind": "image",
+                            "noun": "version",
+                            "versions": 1,
+                            "sha256": sha,
+                            "absent": false,
+                            "status": "version 1"
+                        },
+                        "versions": []
+                    });
+                    return (200, "application/json", av.to_string().into_bytes());
+                }
+                return (
+                    404,
+                    "application/json",
+                    br#"{"code":"asset_unknown","message":"not found"}"#.to_vec(),
+                );
+            }
+            if req.method == "DELETE"
+                && let Some(slot) = req.target.strip_prefix("/v1/projects/proj_iso/assets/ref")
+            {
+                let name = format!("ref{slot}");
+                return if assets.remove(&name).is_some() {
+                    (200, "application/json", br#"{"deleted":true}"#.to_vec())
+                } else {
+                    (
+                        404,
+                        "application/json",
+                        br#"{"code":"asset_unknown","message":"not found"}"#.to_vec(),
+                    )
+                };
+            }
+            if req.method == "PUT"
+                && req.target.starts_with("/v1/project-files/sha256:")
+                && req.target.ends_with("?project=proj_iso")
+            {
+                let digest = req
+                    .target
+                    .trim_start_matches("/v1/project-files/")
+                    .trim_end_matches("?project=proj_iso");
+                return (
+                    201,
+                    "application/json",
+                    format!(
+                        "{{\"digest\":\"{digest}\",\"length\":{},\"media_type\":\"image/png\"}}",
+                        req.body.len()
+                    )
+                    .into_bytes(),
+                );
+            }
+
+            match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/v1/projects/proj_iso/imports") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    let name = body["name"].as_str().unwrap().to_owned();
+                    let source = body["source"].as_str().unwrap().to_owned();
+                    if name == "ref1" {
+                        import_snaps_srv.lock().unwrap().push(assets.clone());
+                    }
+                    if source == sha_f_srv {
+                        return (
+                            500,
+                            "application/json",
+                            br#"{"code":"import_failed","message":"injected ref2 failure"}"#
+                                .to_vec(),
+                        );
+                    }
+                    assets.insert(name.clone(), source.clone());
+                    (
+                        201,
+                        "application/json",
+                        format!(
+                            "{{\"name\":\"{name}\",\"sha256\":\"{source}\",\"field\":\"image\",\"path\":\"files/{name}.png\"}}"
+                        )
+                        .into_bytes(),
+                    )
+                }
+                ("POST", "/v1/projects/proj_iso/rewrite") => {
+                    rw_snaps_srv.lock().unwrap().push(assets.clone());
+                    let sse = "event: done\ndata: {\"prompt\":\"Keep subject in Image 1 intact and apply requested edit.\",\"profile\":\"qwen-image-2-edit\",\"profile_label\":\"Qwen-Image 2.1 (Edit)\",\"model_key\":\"qwen-image-2/generate\",\"supports_negative\":false,\"warnings\":[]}\n\n";
+                    (200, "text/event-stream", sse.as_bytes().to_vec())
+                }
+                ("DELETE", "/v1/projects/proj_iso/assets/pe_arm3") => (
+                    404,
+                    "application/json",
+                    br#"{"code":"asset_unknown","message":"absent"}"#.to_vec(),
+                ),
+                ("POST", "/v1/projects/proj_iso/assets") => (
+                    201,
+                    "application/json",
+                    br#"{"name":"pe_arm3","etag":"etag-1"}"#.to_vec(),
+                ),
+                ("GET", "/v1/projects/proj_iso/assets/pe_arm3?call=true") => {
+                    let ref1_sha = assets.get("ref1").cloned().unwrap_or_default();
+                    let av = json!({
+                        "asset": {
+                            "name": "pe_arm3",
+                            "standing": "missing",
+                            "kind": "image",
+                            "noun": "version",
+                            "versions": 0,
+                            "status": "no version yet"
+                        },
+                        "versions": [],
+                        "call": {
+                            "prompt": {
+                                "text": "Keep subject in Image 1 intact and apply requested edit.",
+                                "references": [{
+                                    "key": "ref1",
+                                    "type": "image",
+                                    "file": ref1_sha,
+                                    "role": "edit"
+                                }]
+                            },
+                            "prompt_upsampling": false
+                        }
+                    });
+                    (200, "application/json", av.to_string().into_bytes())
+                }
+                ("POST", "/v1/projects/proj_iso/runs") => (
+                    200,
+                    "application/json",
+                    json!({
+                        "id": "proj_iso",
+                        "path": "/tmp/proj_iso",
+                        "board": { "seq": 1, "began_at_ms": 0 }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/v1/projects/proj_iso/assets/pe_arm3") => (
+                    200,
+                    "application/json",
+                    json!({
+                        "asset": {
+                            "name": "pe_arm3",
+                            "standing": "current",
+                            "kind": "image",
+                            "noun": "version",
+                            "versions": 1,
+                            "path": "files/rendered.png",
+                            "status": "version 1"
+                        },
+                        "versions": []
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("GET", "/v1/projects/proj_iso/files/rendered.png") => {
+                    (200, "image/png", rendered_png_srv.clone())
+                }
+                _ => (
+                    500,
+                    "application/json",
+                    format!(
+                        "{{\"code\":\"unexpected\",\"message\":\"{} {}\"}}",
+                        req.method, req.target
+                    )
+                    .into_bytes(),
+                ),
+            }
+        }));
+
+        let results_dir = dir.path().join("results");
+        let proj_dir = dir.path().join("proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::write(proj_dir.join("project.db"), b"").unwrap();
+        for id in [&item1.id, &item2.id, &item3.id] {
+            for arm in [PromptExpanderArm::Raw, PromptExpanderArm::OfficialPe] {
+                let p = results_dir
+                    .join(&qwen.name)
+                    .join(arm.as_str())
+                    .join(item1.track.as_str())
+                    .join(format!("{id}.png"));
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(&p, &img_a_bytes).unwrap();
+            }
+        }
+
+        let client = CalciferRewriteHttpClient::new(&srv.url, "proj_iso");
+        let cfg = PromptExpanderConfig {
+            project_dir: proj_dir,
+            datasets_dir: dir.path().to_path_buf(),
+            results_dir,
+            out_dir: dir.path().join("out"),
+            calcifer_client: Some(client),
+            overwrite: false,
+            skip_pairwise: true,
+            ..PromptExpanderConfig::default()
+        };
+
+        let report = run_prompt_expander_benchmark_with_scorers::<
+            CalciferRewriteHttpClient,
+            crate::metrics::vlm_judge::CozyLlamaJudge,
+        >(
+            std::slice::from_ref(qwen),
+            &[&item1, &item2, &item3],
+            "ref-collision-isolation-test",
+            None,
+            None,
+            &PromptExpanderScorers::default(),
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(report.records.len(), 3);
+        assert_eq!(report.records[0].arm3_universal_qwen4.status, ArmRunStatus::Ok);
+        assert_eq!(report.records[1].arm3_universal_qwen4.status, ArmRunStatus::Ok);
+        assert_eq!(
+            report.records[2].arm3_universal_qwen4.status,
+            ArmRunStatus::RewriteFailed
+        );
+
+        // 1. Before every single item's `ref1` import (including item 1 after pre-loop purge,
+        //    item 2 after item 1's 3-ref Arm 3, and item 3 after item 2's Arm 3), the project
+        //    MUST contain ZERO lingering `refN` boxes (so Arm 1 / Arm 2 inline refs cannot collide!).
+        let import_snaps = assets_at_first_import.lock().unwrap();
+        assert_eq!(import_snaps.len(), 3);
+        for (idx, snap) in import_snaps.iter().enumerate() {
+            assert!(
+                snap.is_empty(),
+                "item {} saw stale staged project assets before ref1 import: {snap:?}",
+                idx + 1
+            );
+        }
+
+        // 2. During rewrite: item 1 saw exactly `{ref1: sha_a, ref2: sha_b, ref3: sha_c}`;
+        //    item 2 saw ONLY `{ref1: sha_d}` (zero stale `ref2`/`ref3` and zero stale `sha_a`!).
+        let rw_snaps = rewrite_snapshots.lock().unwrap();
+        assert_eq!(rw_snaps.len(), 2);
+        assert_eq!(
+            rw_snaps[0],
+            BTreeMap::from([
+                ("ref1".to_owned(), sha_a),
+                ("ref2".to_owned(), sha_b),
+                ("ref3".to_owned(), sha_c),
+            ])
+        );
+        assert_eq!(rw_snaps[1], BTreeMap::from([("ref1".to_owned(), sha_d)]));
+
+        // 3. Even after item 3's partial staging failure (`ref1` ok, `ref2` failed), `ref1`
+        //    (`sha_e`) was unstaged cleanly so zero `refN` project assets remain.
+        assert!(
+            live_assets.lock().unwrap().is_empty(),
+            "stale ref assets remained after benchmark completion: {:?} (expected empty, sha_e={sha_e})",
+            *live_assets.lock().unwrap()
+        );
     }
 
     #[test]

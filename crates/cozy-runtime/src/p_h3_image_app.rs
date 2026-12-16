@@ -32,8 +32,6 @@ use minimax_h3::p_h3_image::{
 };
 use minimax_h3::ref2va::{DeterministicNormalRng, Ref2VaPackedPlan};
 use minimax_h3::runner::MinimaxH3Pipeline;
-use minimax_h3::video_vae::decoder::select_h3_video_decode_tiling;
-use minimax_h3::video_vae::tiling::H3SpatialDecodePlan;
 use minimax_h3::{H3DualSchedule, MinimaxH3Scheduler};
 use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
@@ -52,7 +50,7 @@ use crate::llm_client::{
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, encode_rgb_with_format,
     is_vram_oom_error, maybe_preserve_edit_rgb8, parse_reference_role_field,
-    query_engine_free_vram, reclaim_vram_for_vae_decode, record_edit_reference_index,
+    reclaim_vram_for_vae_decode, record_edit_reference_index,
 };
 use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
@@ -990,24 +988,15 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
             )?;
         }
         let decode_t0 = Instant::now();
-        let canonical_plan = H3SpatialDecodePlan::Tiled {
-            tile_size: vae_bridge.decoder_config().tile_size,
-            min_overlap: vae_bridge.decoder_config().min_overlap,
-        };
-        let free_vram = query_engine_free_vram(&engine).unwrap_or(0);
-        let initial_plan = select_h3_video_decode_tiling(
-            vae_bridge.decoder_config(),
-            target_height as usize,
-            target_width as usize,
-            free_vram,
-        );
         let map_ph3_vae_err = |e: minimax_h3::MinimaxH3Error| match e {
             minimax_h3::MinimaxH3Error::Strassen(Error::OutOfMemory(msg)) => {
                 Error::OutOfMemory(format!("p-h3-image VAE decode: {msg}"))
             }
             other => Error::Kernel(format!("p-h3-image VAE decode: {other}")),
         };
-        let run_decode_attempt = |bridge: &mut PH3ImageVaeBridge, plan: H3SpatialDecodePlan| {
+        let run_decode_attempt = |bridge: &mut PH3ImageVaeBridge| {
+            // `H3ViTDecoder(PH3Image3d)` was trained strictly with canonical 256×256 spatial
+            // tiling; untiled or larger-tile decode produces severe 16×16 checkerboard grids.
             let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
             let z_5d = unpatchify_h3_image_rows_tensor(
                 &dec_ctx,
@@ -1017,17 +1006,15 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
             )
             .map_err(|e| Error::Kernel(e.to_string()))?;
             bridge
-                .decode_image_rgb8_with_plan(&mut dec_ctx, &z_5d, plan)
+                .decode_image_rgb8(&mut dec_ctx, &z_5d, true)
                 .map_err(map_ph3_vae_err)
         };
-        let chunk = match run_decode_attempt(vae_bridge, initial_plan) {
+        let chunk = match run_decode_attempt(vae_bridge) {
             Ok(c) => c,
             Err(err) if is_vram_oom_error(&err) => {
                 tracing::warn!(
                     error = %err,
-                    initial_plan = ?initial_plan,
-                    fallback_plan = ?canonical_plan,
-                    "p-h3-image VAE decode hit VRAM OOM; reclaiming VRAM and retrying with canonical tiling"
+                    "p-h3-image VAE decode hit VRAM OOM; reclaiming VRAM and retrying with canonical 256x256 tiling"
                 );
                 vae_bridge.clear_graph_state();
                 reclaim_vram_for_vae_decode(
@@ -1036,7 +1023,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
                     llm_cache,
                     true,
                 );
-                run_decode_attempt(vae_bridge, canonical_plan)?
+                run_decode_attempt(vae_bridge)?
             }
             Err(err) => return Err(err),
         };
