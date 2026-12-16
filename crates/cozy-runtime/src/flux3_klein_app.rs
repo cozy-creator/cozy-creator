@@ -19,7 +19,7 @@ use std::time::Instant;
 use flux_3_klein::{
     FLUX3_BASE_DEFAULT_GUIDANCE, FLUX3_BASE_DEFAULT_STEPS, FLUX3_MAX_REFERENCES,
     FLUX3_TURBO_DEFAULT_STEPS, FLUX3_UPSCALE_DEFAULT_DENOISE, Flux3KleinPipeline, canvas_box,
-    detect_layout_table, reconcile_layout_table, with_layout_table,
+    detect_layout_table, reconcile_layout_table, valid_box, with_layout_table,
 };
 use serde_json::{Map, Value};
 use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
@@ -168,6 +168,13 @@ fn parse_flux3_normalized_box(val: &Value, field: &str) -> std::result::Result<[
     if x0 == x1 || y0 == y1 {
         return Err(format!(
             "FLUX.3 Klein `{field}` must have non-zero width and height, got {coords:?}"
+        ));
+    }
+    let grid = canvas_box([x0, y0, x1, y1]);
+    let grid_val = Value::Array(grid.into_iter().map(Value::from).collect());
+    if valid_box(&grid_val).is_none() {
+        return Err(format!(
+            "FLUX.3 Klein `{field}` collapses to a degenerate 0-1000 canvas box {grid:?}"
         ));
     }
     Ok([x0, y0, x1, y1])
@@ -1550,6 +1557,15 @@ mod tests {
         assert!(
             Flux3KleinRequestExtras::from_payload(
                 &json!({"regions": [{"box": [0.5, 0.2, 0.5, 0.8], "prompt": "flat"}]}),
+                "generate",
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+        // Sub-grid box collapsing to `[0, 0, 0, 0]` on the 0..=1000 canvas must be rejected.
+        assert!(
+            Flux3KleinRequestExtras::from_payload(
+                &json!({"regions": [{"box": [0.0, 0.0, 0.0004, 0.0004], "prompt": "subgrid"}]}),
                 "generate",
                 &BTreeMap::new(),
             )

@@ -440,8 +440,10 @@ pub(crate) fn extract_flux2_lora_slots<'a>(
         });
     }
     for (slot_name, ck) in slots {
+        let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
         if Arc::ptr_eq(ck, primary_checkpoint)
             || &ck.id().sha256 == primary_sha
+            || matches!(leaf, "full" | "model")
             || crate::server::is_optional_companion_slot(slot_name)
         {
             continue;
@@ -2257,6 +2259,44 @@ mod tests {
             .expect("composed view must produce a non-empty LoraSet");
         assert_eq!(loaded.len(), 1);
         assert!((loaded.adapters()[0].strength - 0.75).abs() < 1e-6);
+
+        // An inactive dual-slot `"image.models.full"` bundle carrying a composed adapter view
+        // must never leak its adapter onto a plain active primary checkpoint.
+        let plain_comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("flux2", "1", "Flux2Transformer2DModel"),
+            config: Config::default(),
+            tensors: vec![TfTensor {
+                key: "transformer_blocks.0.attn.to_q.weight".into(),
+                dtype: TfDtype::F32,
+                shape: vec![d as u64, d as u64],
+                body: loc(base_off, base_len),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        };
+        let plain_hdr = Header::new(
+            vec![store.put_bytes(&chunk).unwrap()],
+            None,
+            vec![plain_comp],
+            Metadata::new(),
+        )
+        .unwrap();
+        let plain_ref = store.put_bytes(&plain_hdr.to_cbor().unwrap()).unwrap();
+        let plain_ck = Arc::new(store.checkpoint_by_digest(&plain_ref.sha256).unwrap());
+        let leaked = extract_flux2_lora_slots(
+            "flux-2-klein-9b",
+            true,
+            &plain_ck,
+            [
+                ("image.models.model", &plain_ck),
+                ("image.models.full", &composed_ck),
+            ],
+        );
+        assert!(
+            leaked.is_empty(),
+            "inactive full/model DiT slots must never leak adapters onto active_dit"
+        );
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {

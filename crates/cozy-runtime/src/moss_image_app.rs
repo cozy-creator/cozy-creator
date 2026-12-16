@@ -1087,6 +1087,28 @@ mod tests {
         assert_eq!(extras.regions.len(), 1);
         assert_eq!(extras.output_format, ImageFormat::Webp);
 
+        // Verify the exact `moss-image.json` wire key `"box"` also deserializes cleanly into
+        // `LayoutRegion::box_norm` and compiles to valid MOSS layout JSON.
+        let wire_extras = MossImageRequestExtras::from_payload(
+            &json!({
+                "regions": [{
+                    "box": [0.1, 0.2, 0.8, 0.9],
+                    "prompt": "cobalt vase",
+                    "text": "MOSS"
+                }]
+            }),
+            "image",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(wire_extras.regions.len(), 1);
+        assert_eq!(wire_extras.regions[0].box_norm, [0.1, 0.2, 0.8, 0.9]);
+        assert_eq!(wire_extras.regions[0].text.as_deref(), Some("MOSS"));
+        let compiled_wire =
+            compile_layout_prompt("Studio still life", &wire_extras.regions, 1024, 1024).unwrap();
+        assert!(compiled_wire.contains("\"cobalt vase\""));
+        assert!(compiled_wire.contains("\"MOSS\""));
+
         // End-to-end tiny CPU MossImagePipeline + MossVae + mock cozy-llama!
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("moss-llm.ipc");

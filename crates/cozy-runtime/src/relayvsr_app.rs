@@ -258,8 +258,13 @@ fn parse_relayvsr_aspect_ratio(raw: &str) -> std::result::Result<AspectRatio, St
             "unsupported relayvsr `aspect_ratio` {raw:?} (ratio {ratio:.3} must be in 1:4..=4:1)"
         ));
     }
-    let w_scaled = (aw * 1000.0).round() as u64;
-    let h_scaled = (ah * 1000.0).round() as u64;
+    let (norm_w, norm_h) = if aw <= 10_000.0 && ah <= 10_000.0 {
+        (aw, ah)
+    } else {
+        (ratio, 1.0)
+    };
+    let w_scaled = (norm_w * 1000.0).round() as u64;
+    let h_scaled = (norm_h * 1000.0).round() as u64;
     let g = gcd_u64(w_scaled.max(1), h_scaled.max(1));
     let w_u32 = u32::try_from((w_scaled / g).max(1))
         .map_err(|_| format!("relayvsr `aspect_ratio` {raw:?} width overflows u32"))?;
@@ -423,9 +428,19 @@ fn mux_relayvsr_mp4(
     let w = first.width as u32;
     let h = first.height as u32;
     let mp4_path = work_dir.join("relayvsr_out.mp4");
-    let active_audio = audio.filter(|a| !a.left.is_empty() && a.left.len() == a.right.len());
+    let video_fps = fps.round().max(1.0) as u32;
+    let max_audio_samples = |sample_rate: u32| -> usize {
+        ((frames.len() as f64 / f64::from(video_fps)) * f64::from(sample_rate))
+            .round()
+            .max(0.0) as usize
+    };
+    let active_audio = audio.filter(|a| {
+        !a.left.is_empty()
+            && a.left.len() == a.right.len()
+            && max_audio_samples(a.sample_rate) > 0
+    });
     let mut cfg = Mp4StreamWriterConfig::new(&mp4_path, w, h).with_preset("ultrafast");
-    cfg.fps = fps.round().max(1.0) as u32;
+    cfg.fps = video_fps;
     cfg = match active_audio {
         Some(a) => cfg.with_audio(Some(Mp4AudioConfig {
             sample_rate: a.sample_rate,
@@ -442,8 +457,9 @@ fn mux_relayvsr_mp4(
             .map_err(|e| Error::Kernel(format!("MP4 mux push: {e}")))?;
     }
     if let Some(a) = active_audio {
+        let clamped_len = a.left.len().min(max_audio_samples(a.sample_rate));
         writer
-            .push_audio_stereo_f32(&a.left, &a.right)
+            .push_audio_stereo_f32(&a.left[..clamped_len], &a.right[..clamped_len])
             .map_err(|e| Error::Kernel(format!("MP4 mux audio push: {e}")))?;
     }
     let _summary = writer
@@ -1005,6 +1021,15 @@ mod tests {
         .unwrap();
         assert_eq!(r_pres.aspect_ratio, None);
 
+        // Huge finite ratio pairs normalize cleanly via `ratio` without u64 saturation.
+        let r_huge = RelayVsrRequest::from_payload(
+            &json!({"video": "in.mp4", "aspect_ratio": "1e20:2e20"}),
+            "upscale",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(r_huge.aspect_ratio, Some(AspectRatio::Custom(1, 2)));
+
         assert!(
             RelayVsrRequest::from_payload(
                 &json!({"video": "in.mp4", "aspect_ratio": "10:1"}),
@@ -1014,7 +1039,8 @@ mod tests {
             .is_err()
         );
 
-        // 2. Live MP4 audio passthrough (preserved when input has audio; silent when input is silent).
+        // 2. Live MP4 audio passthrough (preserved when input has audio, bounded to video
+        //    duration so audio never freezes the last frame; silent when input is silent).
         if !ffmpeg_available() || !ffprobe_available() {
             return;
         }
@@ -1033,7 +1059,8 @@ mod tests {
         )
         .unwrap();
         sw.push_rgb8_chunk(&vec![100u8; 4 * frame_bytes], 4).unwrap();
-        let tone = vec![0.15f32; 8_000];
+        // Deliberately write 1.0 s of audio for a 4-frame (~0.167 s) clip to verify duration clamping.
+        let tone = vec![0.15f32; 32_000];
         sw.push_audio_stereo_f32(&tone, &tone).unwrap();
         sw.finish().unwrap();
 
@@ -1061,6 +1088,11 @@ mod tests {
         );
         let out_audio = Mp4Reader::read_audio_stereo_f32(&av_out_path, 32_000, None, None).unwrap();
         assert!(!out_audio.left.is_empty());
+        assert!(
+            out_audio.left.len() < 16_000,
+            "relayvsr must clamp remuxed audio to video duration (got {} samples)",
+            out_audio.left.len()
+        );
 
         // Silent input MP4 stays silent.
         let src_silent = dir.path().join("src_silent.mp4");

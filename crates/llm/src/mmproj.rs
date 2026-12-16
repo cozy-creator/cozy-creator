@@ -1340,40 +1340,44 @@ fn load_preprocessor_config(ck: &Checkpoint, component: &Component) -> Option<se
         None
     };
 
-    for filename in ["preprocessor_config.json", "processor_config.json"] {
-        // 1. Prefer exact root key on the target component, then subdirectory suffix (e.g.
-        //    `processor/preprocessor_config.json`).
-        if component.assets.contains_key(filename)
-            && let Some(map) = try_read(&component.name, filename)
-        {
-            return Some(map);
-        }
-        for key in component.assets.keys() {
-            if key != filename
-                && suffix_matches(key.as_str(), filename)
-                && let Some(map) = try_read(&component.name, key.as_str())
+    let search_component = |comp: &Component| -> Option<serde_json::Map<String, Json>> {
+        for filename in ["preprocessor_config.json", "processor_config.json"] {
+            if comp.assets.contains_key(filename)
+                && let Some(map) = try_read(&comp.name, filename)
             {
                 return Some(map);
             }
-        }
-        // 2. Fallback to sibling components in the same checkpoint (e.g. a dedicated `processor` component).
-        for sibling in ck.header().components() {
-            if sibling.name == component.name {
-                continue;
-            }
-            if sibling.assets.contains_key(filename)
-                && let Some(map) = try_read(&sibling.name, filename)
-            {
-                return Some(map);
-            }
-            for key in sibling.assets.keys() {
+            for key in comp.assets.keys() {
                 if key != filename
                     && suffix_matches(key.as_str(), filename)
-                    && let Some(map) = try_read(&sibling.name, key.as_str())
+                    && let Some(map) = try_read(&comp.name, key.as_str())
                 {
                     return Some(map);
                 }
             }
+        }
+        None
+    };
+
+    // 1. Check BOTH preprocessor/processor config filenames on the target component first.
+    if let Some(map) = search_component(component) {
+        return Some(map);
+    }
+    // 2. Fallback to sibling components, prioritizing a dedicated `"processor"` component first.
+    for sibling in ck
+        .header()
+        .components()
+        .iter()
+        .filter(|c| c.name != component.name && c.name == "processor")
+        .chain(
+            ck.header()
+                .components()
+                .iter()
+                .filter(|c| c.name != component.name && c.name != "processor"),
+        )
+    {
+        if let Some(map) = search_component(sibling) {
+            return Some(map);
         }
     }
     None
@@ -4784,5 +4788,47 @@ mod tests {
             loaded.get("max_pixels").and_then(Json::as_u64),
             Some(16777216)
         );
+
+        // Target component's `processor_config.json` must take priority over a sibling component's
+        // `preprocessor_config.json`.
+        let target_ref = store
+            .put_bytes(&serde_json::to_vec(&serde_json::json!({"min_pixels": 12345})).unwrap())
+            .unwrap();
+        let sibling_ref = store
+            .put_bytes(&serde_json::to_vec(&serde_json::json!({"min_pixels": 99999})).unwrap())
+            .unwrap();
+        let mut target_assets = BTreeMap::new();
+        target_assets.insert("processor_config.json".to_owned(), target_ref);
+        let mut sibling_assets = BTreeMap::new();
+        sibling_assets.insert("preprocessor_config.json".to_owned(), sibling_ref);
+        let hdr2 = Header::new(
+            Vec::new(),
+            None,
+            vec![
+                Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("qwen3_vl", "1", "Qwen3VLForConditionalGeneration"),
+                    config: Config::new(),
+                    tensors: Vec::new(),
+                    assets: target_assets,
+                    ..Default::default()
+                },
+                Component {
+                    name: "processor".into(),
+                    class: ClassRef::new("qwen3_vl", "1", "Qwen3VLProcessor"),
+                    config: Config::new(),
+                    tensors: Vec::new(),
+                    assets: sibling_assets,
+                    ..Default::default()
+                },
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let ck2_ref = store.put_bytes(&hdr2.to_cbor().unwrap()).unwrap();
+        let ck2 = store.checkpoint(&ck2_ref).unwrap();
+        let loaded2 = load_preprocessor_config(&ck2, ck2.component("text_encoder").unwrap())
+            .expect("must prefer target component processor_config.json");
+        assert_eq!(loaded2.get("min_pixels").and_then(Json::as_u64), Some(12345));
     }
 }
