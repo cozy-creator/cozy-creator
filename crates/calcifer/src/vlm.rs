@@ -47,6 +47,9 @@ pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 /// (such as the 36.9 GB `qwen4-35b-a3b-uncensored@0.2.0` checkpoint on a fresh pod), or
 /// starting its executor before emitting its first output token.
 pub(crate) const COLD_START_TIMEOUT: Duration = Duration::from_secs(600);
+/// Maximum number of preparation runs (`Submitted { preparing: true, .. }`, such as a fresh
+/// machine's runtime update or local package install) to wait out before re-submitting `qwen4/ask`.
+const MAX_PREPARE_ATTEMPTS: usize = 3;
 /// Maximum error response body bytes captured from a failing HTTP VLM backend.
 const MAX_ERROR_BODY: usize = 4096;
 /// Maximum buffered length of a single SSE line from an upstream VLM stream (1 MiB).
@@ -1492,6 +1495,213 @@ fn extract_qwen_result_text(result: Option<&Value>) -> Option<String> {
     obj.get("text").and_then(Value::as_str).map(str::to_owned)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrepareRetryState {
+    waited: usize,
+    max_attempts: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepareStep {
+    /// The submitted run is ready to stream directly (`preparing == false`).
+    Ready,
+    /// Wait for the returned preparation run to finish, then re-submit under a fresh key.
+    WaitAndRetry,
+    /// Exceeded `max_attempts` consecutive `preparing == true` responses; fail with `vlm_preparing`.
+    Exhausted,
+}
+
+impl PrepareRetryState {
+    fn new(max_attempts: usize) -> Self {
+        Self {
+            waited: 0,
+            max_attempts,
+        }
+    }
+
+    fn on_submitted(&mut self, preparing: bool) -> PrepareStep {
+        if !preparing {
+            return PrepareStep::Ready;
+        }
+        if self.waited >= self.max_attempts {
+            return PrepareStep::Exhausted;
+        }
+        self.waited += 1;
+        PrepareStep::WaitAndRetry
+    }
+}
+
+fn is_terminal_status(status: Status) -> bool {
+    matches!(
+        status,
+        Status::Completed | Status::Failed | Status::Canceled
+    )
+}
+
+fn prep_subject(run: &Run) -> String {
+    match run.machine.as_deref().filter(|m| !m.trim().is_empty()) {
+        Some(machine) => format!("Machine {machine} preparation ({})", run.target),
+        None => format!("Calcifer preparation ({})", run.target),
+    }
+}
+
+fn vlm_preparing_error(machine: &str, run: &Run) -> Error {
+    let message = if run.machine.as_deref().is_none_or(|m| m.trim().is_empty()) {
+        format!(
+            "Calcifer is still running a preparation update ({}) before VLM can run. Retry once it finishes.",
+            run.target
+        )
+    } else {
+        format!(
+            "Machine {machine} is still installing or preparing ({}) before VLM can run. Retry once it finishes.",
+            run.target
+        )
+    };
+    Error::new(Kind::Unavailable, "vlm_preparing", message)
+        .remedy("Wait for preparation to complete and retry.")
+}
+
+fn prep_timeout_error(run: Option<&Run>, machine: &str) -> Error {
+    let message = match run {
+        Some(run) => match run.machine.as_deref().filter(|m| !m.trim().is_empty()) {
+            Some(m) => format!(
+                "Timed out waiting for machine {m} preparation ({}) to finish.",
+                run.target
+            ),
+            None => format!(
+                "Timed out waiting for Calcifer preparation ({}) to finish.",
+                run.target
+            ),
+        },
+        None => {
+            format!("Timed out waiting for preparation on {machine} to finish before starting VLM.")
+        }
+    };
+    Error::new(Kind::Unavailable, "vlm_timeout", message)
+}
+
+fn prep_stream_closed_error(run: &Run) -> Error {
+    let target = match run.machine.as_deref().filter(|m| !m.trim().is_empty()) {
+        Some(m) => format!("machine {m} preparation ({})", run.target),
+        None => format!("Calcifer preparation ({})", run.target),
+    };
+    Error::new(
+        Kind::Unavailable,
+        "vlm_run_failed",
+        format!("Lost Calcifer event stream while waiting for {target}."),
+    )
+}
+
+fn prep_run_failed_error(run: &Run, canceled: bool) -> Error {
+    let subject = prep_subject(run);
+    let detail = run
+        .reason
+        .as_ref()
+        .map(|r| r.message.trim())
+        .filter(|msg| !msg.is_empty());
+    let msg = match (canceled, detail) {
+        (true, Some(detail)) => format!("{subject} was canceled: {detail}"),
+        (true, None) => format!("{subject} was canceled."),
+        (false, Some(detail)) => format!("{subject} failed: {detail}"),
+        (false, None) => format!("{subject} failed."),
+    };
+    Error::new(Kind::Unavailable, "vlm_run_failed", msg)
+}
+
+enum PrepareOutcome {
+    Pending,
+    Completed,
+    Failed(Error),
+}
+
+fn classify_prepare_run(run: &Run) -> PrepareOutcome {
+    match run.status {
+        Status::Completed => PrepareOutcome::Completed,
+        Status::Failed => PrepareOutcome::Failed(prep_run_failed_error(run, false)),
+        Status::Canceled => PrepareOutcome::Failed(prep_run_failed_error(run, true)),
+        _ => PrepareOutcome::Pending,
+    }
+}
+
+fn classify_prepare_event(event: &Event) -> PrepareOutcome {
+    match event {
+        Event::Completed { .. } => PrepareOutcome::Completed,
+        Event::Failed { run, .. } => PrepareOutcome::Failed(prep_run_failed_error(run, false)),
+        Event::Canceled { run, .. } => PrepareOutcome::Failed(prep_run_failed_error(run, true)),
+        _ => PrepareOutcome::Pending,
+    }
+}
+
+async fn wait_for_preparing_run<F>(
+    run: &Run,
+    tail: &mut broadcast::Receiver<(RunId, Event)>,
+    stop: &mut watch::Receiver<bool>,
+    mut cancel: Option<&mut watch::Receiver<bool>>,
+    prep_deadline: Instant,
+    lookup_run: F,
+) -> Result<(), Error>
+where
+    F: Fn(&RunId) -> Option<Run>,
+{
+    match classify_prepare_run(run) {
+        PrepareOutcome::Completed => return Ok(()),
+        PrepareOutcome::Failed(err) => return Err(err),
+        PrepareOutcome::Pending => {}
+    }
+
+    loop {
+        let received = tokio::select! {
+            biased;
+            () = wait_canceled(Some(&mut *stop)) => {
+                return Err(Error::new(
+                    Kind::Unavailable,
+                    "calcifer_stopping",
+                    "Calcifer is stopping.",
+                ));
+            }
+            () = wait_canceled(cancel.as_deref_mut()) => {
+                return Err(Error::new(
+                    Kind::Conflict,
+                    "canceled",
+                    "VLM request was canceled.",
+                ));
+            }
+            () = tokio::time::sleep_until(prep_deadline) => {
+                return Err(prep_timeout_error(Some(run), ""));
+            }
+            ev = tail.recv() => ev,
+        };
+
+        match received {
+            Ok((id, event)) if id == run.id => match classify_prepare_event(&event) {
+                PrepareOutcome::Completed => return Ok(()),
+                PrepareOutcome::Failed(err) => return Err(err),
+                PrepareOutcome::Pending => {}
+            },
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if let Some(snapshot) = lookup_run(&run.id) {
+                    match classify_prepare_run(&snapshot) {
+                        PrepareOutcome::Completed => return Ok(()),
+                        PrepareOutcome::Failed(err) => return Err(err),
+                        PrepareOutcome::Pending => {}
+                    }
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                if let Some(snapshot) = lookup_run(&run.id) {
+                    match classify_prepare_run(&snapshot) {
+                        PrepareOutcome::Completed => return Ok(()),
+                        PrepareOutcome::Failed(err) => return Err(err),
+                        PrepareOutcome::Pending => {}
+                    }
+                }
+                return Err(prep_stream_closed_error(run));
+            }
+        }
+    }
+}
+
 async fn stream_calcifer_run(
     api: &Arc<Api>,
     project_id: &str,
@@ -1499,7 +1709,7 @@ async fn stream_calcifer_run(
     checkpoint: &str,
     req: ChatRequest,
 ) -> Result<BoxStream<'static, Result<String, Error>>, Error> {
-    let mut timeout = CalciferRunTimeout::new(Instant::now(), req.timeout, COLD_START_TIMEOUT);
+    let req_timeout = req.timeout;
     let mut image_digests = Vec::with_capacity(req.images.len());
     for img in &req.images {
         if let Some(sha) = &img.file_sha256 {
@@ -1553,22 +1763,77 @@ async fn stream_calcifer_run(
         ..Default::default()
     };
 
-    let tail = api.calcifer.subscribe();
-    let mut nonce = [0u8; 12];
-    getrandom::fill(&mut nonce).expect("OS provides randomness");
-    let key = format!("vlm-{}", hex::encode(nonce));
-    let submitted = crate::runs::request(api, &key, ask).await?;
-    if submitted.preparing {
-        return Err(Error::new(
-            Kind::Unavailable,
-            "vlm_preparing",
-            format!(
-                "Machine {machine} is still installing or preparing the VLM runtime. Retry once it finishes."
-            ),
-        )
-        .remedy("Wait for machine preparation to complete and retry."));
-    }
+    let mut stop = api.stop_signal();
+    let mut cancel = req.cancel;
+    let mut prepare_state = PrepareRetryState::new(MAX_PREPARE_ATTEMPTS);
+    let prep_deadline = Instant::now() + COLD_START_TIMEOUT.max(req_timeout);
 
+    let (submitted, tail) = loop {
+        if *stop.borrow() {
+            return Err(Error::new(
+                Kind::Unavailable,
+                "calcifer_stopping",
+                "Calcifer is stopping.",
+            ));
+        }
+        if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(Error::new(
+                Kind::Conflict,
+                "canceled",
+                "VLM request was canceled.",
+            ));
+        }
+        if Instant::now() >= prep_deadline {
+            return Err(prep_timeout_error(None, machine));
+        }
+
+        let mut tail = api.calcifer.subscribe();
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).expect("OS provides randomness");
+        let key = format!("vlm-{}", hex::encode(nonce));
+        let submitted = crate::runs::request(api, &key, ask.clone()).await?;
+        match prepare_state.on_submitted(submitted.preparing) {
+            PrepareStep::Ready => break (submitted, tail),
+            PrepareStep::Exhausted => {
+                // Never cancel shared singleton preparation runs (`Prepared::Install` /
+                // `Prepared::Cozy`); let them finish in the background.
+                return Err(vlm_preparing_error(machine, &submitted.run));
+            }
+            PrepareStep::WaitAndRetry => {
+                // Preparation runs are shared machine/daemon maintenance runs, NOT owned by this
+                // single VLM request. Intentionally do NOT attach `CalciferRunGuard`, so caller
+                // cancellation or timeout simply stops waiting without canceling the shared update.
+                tracing::info!(
+                    run = %submitted.run.id,
+                    machine,
+                    target = %submitted.run.target,
+                    attempt = prepare_state.waited,
+                    max_attempts = MAX_PREPARE_ATTEMPTS,
+                    "waiting for preparation run before re-submitting VLM request"
+                );
+                wait_for_preparing_run(
+                    &submitted.run,
+                    &mut tail,
+                    &mut stop,
+                    cancel.as_mut(),
+                    prep_deadline,
+                    |run_id| {
+                        api.calcifer
+                            .run_store(run_id.as_str())
+                            .and_then(|store| store.run(run_id.as_str()))
+                            .ok()
+                            .flatten()
+                            .and_then(|row| api.calcifer.record(&row).ok())
+                    },
+                )
+                .await?;
+            }
+        }
+    };
+
+    // Give the actual `qwen4/ask` run its own fresh cold-start/stall timeout budget independent of
+    // any time spent waiting for machine or daemon preparation above.
+    let mut timeout = CalciferRunTimeout::new(Instant::now(), req_timeout, COLD_START_TIMEOUT);
     timeout.seed_from_run(&submitted.run);
 
     let mut pending = VecDeque::new();
@@ -1576,10 +1841,7 @@ async fn stream_calcifer_run(
     let mut ended = false;
     let mut done = false;
 
-    if matches!(
-        submitted.run.status,
-        Status::Completed | Status::Failed | Status::Canceled
-    ) {
+    if is_terminal_status(submitted.run.status) {
         ended = true;
         done = true;
         if submitted.run.status == Status::Completed {
@@ -1608,8 +1870,8 @@ async fn stream_calcifer_run(
             ended,
         },
         tail,
-        stop: api.stop_signal(),
-        cancel: req.cancel,
+        stop,
+        cancel,
         timeout,
         stripper,
         emitted_raw: String::new(),
@@ -2606,5 +2868,405 @@ mod tests {
         let gen_err = tracker.timeout_error();
         assert_eq!(gen_err.kind, Kind::Unavailable);
         assert_eq!(gen_err.code, "vlm_timeout");
+    }
+
+    fn test_prep_run_snapshot(
+        id: &str,
+        target: &str,
+        machine: Option<&str>,
+        status: &str,
+        reason: Option<(&str, &str)>,
+    ) -> Run {
+        let reason_val = reason.map(|(code, message)| {
+            json!({
+                "code": code,
+                "message": message,
+                "origin": "machine",
+            })
+        });
+        serde_json::from_value(json!({
+            "id": id,
+            "number": 2,
+            "kind": "call",
+            "target": target,
+            "hub": "https://tensorhub.com",
+            "machine": machine,
+            "status": status,
+            "reason": reason_val,
+            "created_at_ms": 2_000,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn prepare_retry_state_bounds_retries_and_formats_prep_errors() {
+        let mut immediate = PrepareRetryState::new(MAX_PREPARE_ATTEMPTS);
+        assert_eq!(immediate.on_submitted(false), PrepareStep::Ready);
+        assert_eq!(immediate.waited, 0);
+
+        let mut bounded = PrepareRetryState::new(MAX_PREPARE_ATTEMPTS);
+        for expected in 1..=MAX_PREPARE_ATTEMPTS {
+            assert_eq!(bounded.on_submitted(true), PrepareStep::WaitAndRetry);
+            assert_eq!(bounded.waited, expected);
+        }
+        // A non-preparing response on the attempt right after the final prep retry succeeds.
+        let mut succeeds_on_last = bounded.clone();
+        assert_eq!(succeeds_on_last.on_submitted(false), PrepareStep::Ready);
+        // Another consecutive preparing response exceeds the cap and fails cleanly.
+        assert_eq!(bounded.on_submitted(true), PrepareStep::Exhausted);
+
+        let machine_prep = test_prep_run_snapshot(
+            "run-prep-m",
+            "machine/update",
+            Some("kyouko"),
+            "queued",
+            None,
+        );
+        let machine_err = vlm_preparing_error("kyouko", &machine_prep);
+        assert_eq!(machine_err.kind, Kind::Unavailable);
+        assert_eq!(machine_err.code, "vlm_preparing");
+        assert!(machine_err.message.contains("kyouko"));
+        assert!(machine_err.remedy.is_some());
+
+        let daemon_prep = test_prep_run_snapshot("run-prep-c", "cozy/update", None, "queued", None);
+        let daemon_err = vlm_preparing_error("kyouko", &daemon_prep);
+        assert_eq!(daemon_err.kind, Kind::Unavailable);
+        assert_eq!(daemon_err.code, "vlm_preparing");
+        assert!(daemon_err.message.contains("Calcifer"));
+        assert!(!daemon_err.message.contains("kyouko"));
+
+        let timeout_machine = prep_timeout_error(Some(&machine_prep), "kyouko");
+        assert_eq!(timeout_machine.kind, Kind::Unavailable);
+        assert_eq!(timeout_machine.code, "vlm_timeout");
+        assert!(
+            timeout_machine
+                .message
+                .contains("machine kyouko preparation")
+        );
+        assert!(!timeout_machine.message.contains("VLM model download"));
+
+        let timeout_daemon = prep_timeout_error(Some(&daemon_prep), "kyouko");
+        assert_eq!(timeout_daemon.code, "vlm_timeout");
+        assert!(timeout_daemon.message.contains("Calcifer preparation"));
+        assert!(!timeout_daemon.message.contains("kyouko"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_preparing_run_handles_already_terminal_runs() {
+        let (_tx, mut tail) = broadcast::channel::<(RunId, Event)>(4);
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+
+        let completed = test_prep_run_snapshot(
+            "run-prep-done",
+            "machine/update",
+            Some("kyouko"),
+            "completed",
+            None,
+        );
+        assert!(
+            wait_for_preparing_run(&completed, &mut tail, &mut stop_rx, None, deadline, |_| {
+                None
+            })
+            .await
+            .is_ok()
+        );
+
+        let failed = test_prep_run_snapshot(
+            "run-prep-fail",
+            "machine/update",
+            Some("kyouko"),
+            "failed",
+            Some(("install_failed", "wheel hash mismatch")),
+        );
+        let err =
+            wait_for_preparing_run(&failed, &mut tail, &mut stop_rx, None, deadline, |_| None)
+                .await
+                .expect_err("failed prep run must return error");
+        assert_eq!(err.kind, Kind::Unavailable);
+        assert_eq!(err.code, "vlm_run_failed");
+        assert!(
+            err.message
+                .contains("Machine kyouko preparation (machine/update)")
+        );
+        assert!(err.message.contains("wheel hash mismatch"));
+
+        let daemon_failed = test_prep_run_snapshot(
+            "run-prep-cozy-fail",
+            "cozy/update",
+            None,
+            "failed",
+            Some(("download_failed", "release tarball checksum mismatch")),
+        );
+        let err = wait_for_preparing_run(
+            &daemon_failed,
+            &mut tail,
+            &mut stop_rx,
+            None,
+            deadline,
+            |_| None,
+        )
+        .await
+        .expect_err("failed daemon prep run must return error");
+        assert_eq!(err.kind, Kind::Unavailable);
+        assert_eq!(err.code, "vlm_run_failed");
+        assert!(err.message.contains("Calcifer preparation (cozy/update)"));
+        assert!(err.message.contains("release tarball checksum mismatch"));
+
+        let canceled = test_prep_run_snapshot(
+            "run-prep-cancel",
+            "machine/update",
+            Some("kyouko"),
+            "canceled",
+            Some(("superseded", "superseded by newer release")),
+        );
+        let err =
+            wait_for_preparing_run(&canceled, &mut tail, &mut stop_rx, None, deadline, |_| None)
+                .await
+                .expect_err("canceled prep run must return error");
+        assert_eq!(err.kind, Kind::Unavailable);
+        assert_eq!(err.code, "vlm_run_failed");
+        assert!(err.message.contains("canceled"));
+        assert!(err.message.contains("superseded by newer release"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_preparing_run_tracks_events_cancel_timeout_lag_and_closed() {
+        let queued = test_prep_run_snapshot(
+            "run-prep-live",
+            "machine/update",
+            Some("kyouko"),
+            "queued",
+            None,
+        );
+        let other_id = RunId::try_from("run-unrelated-1".to_owned()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+
+        // 1. Live prep run progresses and completes on broadcast stream.
+        let (tx, mut tail) = broadcast::channel::<(RunId, Event)>(8);
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let _ = tx.send((
+            other_id.clone(),
+            Event::Failed {
+                sequence_number: 1,
+                run: test_prep_run_snapshot(
+                    "run-unrelated-1",
+                    "machine/update",
+                    Some("other"),
+                    "failed",
+                    Some(("boom", "unrelated error")),
+                ),
+            },
+        ));
+        let _ = tx.send((
+            queued.id.clone(),
+            Event::InProgress {
+                sequence_number: 2,
+                run: test_prep_run_snapshot(
+                    "run-prep-live",
+                    "machine/update",
+                    Some("kyouko"),
+                    "in_progress",
+                    None,
+                ),
+            },
+        ));
+        let _ = tx.send((
+            queued.id.clone(),
+            Event::Completed {
+                sequence_number: 3,
+                run: test_prep_run_snapshot(
+                    "run-prep-live",
+                    "machine/update",
+                    Some("kyouko"),
+                    "completed",
+                    None,
+                ),
+            },
+        ));
+        assert!(
+            wait_for_preparing_run(
+                &queued,
+                &mut tail,
+                &mut stop_rx,
+                Some(&mut cancel_rx),
+                deadline,
+                |_| None,
+            )
+            .await
+            .is_ok()
+        );
+
+        // 2. Live prep run fails and surfaces actual reason.
+        let (tx, mut tail) = broadcast::channel::<(RunId, Event)>(4);
+        let _ = tx.send((
+            queued.id.clone(),
+            Event::Failed {
+                sequence_number: 4,
+                run: test_prep_run_snapshot(
+                    "run-prep-live",
+                    "machine/update",
+                    Some("kyouko"),
+                    "failed",
+                    Some(("runtime_update_failed", "no space left on device")),
+                ),
+            },
+        ));
+        let err = wait_for_preparing_run(
+            &queued,
+            &mut tail,
+            &mut stop_rx,
+            Some(&mut cancel_rx),
+            deadline,
+            |_| None,
+        )
+        .await
+        .expect_err("live failure must return error");
+        assert_eq!(err.kind, Kind::Unavailable);
+        assert_eq!(err.code, "vlm_run_failed");
+        assert!(err.message.contains("no space left on device"));
+
+        // 3. User cancellation stops waiting cleanly without canceling the shared prep run.
+        let (_tx, mut tail) = broadcast::channel::<(RunId, Event)>(4);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let _ = cancel_tx.send(true);
+        let err = wait_for_preparing_run(
+            &queued,
+            &mut tail,
+            &mut stop_rx,
+            Some(&mut cancel_rx),
+            deadline,
+            |_| None,
+        )
+        .await
+        .expect_err("user cancel must return canceled error");
+        assert_eq!(err.kind, Kind::Conflict);
+        assert_eq!(err.code, "canceled");
+
+        // 4. Calcifer stop signal stops waiting cleanly.
+        let (stop_tx, mut stop_rx_stopping) = watch::channel(false);
+        let _ = stop_tx.send(true);
+        let err = wait_for_preparing_run(
+            &queued,
+            &mut tail,
+            &mut stop_rx_stopping,
+            None,
+            deadline,
+            |_| None,
+        )
+        .await
+        .expect_err("stop signal must return calcifer_stopping error");
+        assert_eq!(err.kind, Kind::Unavailable);
+        assert_eq!(err.code, "calcifer_stopping");
+
+        // 5. Dedicated prep_deadline expiry returns a preparation-specific vlm_timeout error.
+        let (_tx, mut quiet_tail) = broadcast::channel::<(RunId, Event)>(4);
+        let short_deadline = Instant::now() + Duration::from_millis(5);
+        let err = wait_for_preparing_run(
+            &queued,
+            &mut quiet_tail,
+            &mut stop_rx,
+            None,
+            short_deadline,
+            |_| None,
+        )
+        .await
+        .expect_err("expired prep_deadline must return vlm_timeout");
+        assert_eq!(err.kind, Kind::Unavailable);
+        assert_eq!(err.code, "vlm_timeout");
+        assert!(err.message.contains("machine kyouko preparation"));
+        assert!(!err.message.contains("VLM model download"));
+
+        // 6. Broadcast lag recovers completion from the store lookup callback.
+        let (lag_tx, mut lag_tail) = broadcast::channel::<(RunId, Event)>(1);
+        let _ = lag_tx.send((
+            other_id.clone(),
+            Event::Log {
+                sequence_number: 1,
+                at_ms: 1_000,
+                level: "info".into(),
+                text: "msg 1".into(),
+            },
+        ));
+        let _ = lag_tx.send((
+            other_id,
+            Event::Log {
+                sequence_number: 2,
+                at_ms: 2_000,
+                level: "info".into(),
+                text: "msg 2".into(),
+            },
+        ));
+        let completed = test_prep_run_snapshot(
+            "run-prep-live",
+            "machine/update",
+            Some("kyouko"),
+            "completed",
+            None,
+        );
+        assert!(
+            wait_for_preparing_run(&queued, &mut lag_tail, &mut stop_rx, None, deadline, |id| {
+                (id == &queued.id).then(|| completed.clone())
+            })
+            .await
+            .is_ok()
+        );
+
+        // 7. Broadcast channel closing recovers terminal completion/failure via snapshot lookup,
+        // and returns an error when no terminal state is present.
+        let (closed_ok_tx, mut closed_ok_tail) = broadcast::channel::<(RunId, Event)>(1);
+        drop(closed_ok_tx);
+        assert!(
+            wait_for_preparing_run(
+                &queued,
+                &mut closed_ok_tail,
+                &mut stop_rx,
+                None,
+                deadline,
+                |id| (id == &queued.id).then(|| completed.clone()),
+            )
+            .await
+            .is_ok()
+        );
+
+        let (closed_fail_tx, mut closed_fail_tail) = broadcast::channel::<(RunId, Event)>(1);
+        drop(closed_fail_tx);
+        let failed = test_prep_run_snapshot(
+            "run-prep-live",
+            "machine/update",
+            Some("kyouko"),
+            "failed",
+            Some(("update_failed", "ssh unreachable")),
+        );
+        let err = wait_for_preparing_run(
+            &queued,
+            &mut closed_fail_tail,
+            &mut stop_rx,
+            None,
+            deadline,
+            |id| (id == &queued.id).then(|| failed.clone()),
+        )
+        .await
+        .expect_err("closed stream with failed snapshot must return terminal error");
+        assert_eq!(err.kind, Kind::Unavailable);
+        assert_eq!(err.code, "vlm_run_failed");
+        assert!(err.message.contains("ssh unreachable"));
+
+        let (closed_lost_tx, mut closed_lost_tail) = broadcast::channel::<(RunId, Event)>(1);
+        drop(closed_lost_tx);
+        let err = wait_for_preparing_run(
+            &queued,
+            &mut closed_lost_tail,
+            &mut stop_rx,
+            None,
+            deadline,
+            |_| None,
+        )
+        .await
+        .expect_err("closed stream without terminal snapshot must return stream-lost error");
+        assert_eq!(err.kind, Kind::Unavailable);
+        assert_eq!(err.code, "vlm_run_failed");
+        assert!(err.message.contains("Lost Calcifer event stream"));
     }
 }
