@@ -1,4 +1,4 @@
-//! `varena` C-ABI allocator bridge for `ggml-cuda`.
+//! `varena` allocator bridge for `ggml-cuda`.
 //!
 //! Exports `extern "C"` callbacks (`cozy_varena_cuda_alloc`, `cozy_varena_cuda_free`, and
 //! `cozy_varena_release_external_buffer`) matching `ggml_backend_cuda_allocator` from
@@ -8,7 +8,7 @@
 //! cuBLAS workspaces) flows through one `AllocatorBridge`, keeping the process inside `varena`'s
 //! unified GPU memory budget alongside diffusion models.
 //!
-//! - With `--features cuda`, `VarenaBackend` delegates directly to `varena_client::Gpu` (`vr_v1_*`).
+//! - With `--features cuda`, `VarenaBackend` calls `varena` directly as a statically linked `rlib`.
 //! - Without `--features cuda`, `AccountingBackend` enforces the same budget/pointer-table/free
 //!   invariants purely in host bookkeeping so `cargo check` and unit tests run with zero GPU.
 
@@ -515,13 +515,20 @@ impl DeviceBackend for AccountingBackend {
 
 // --------------------------------------------------------------------------- live varena backend
 
-/// Live `varena` v1 C-ABI backend (`--features cuda`), delegating `ggml-cuda` allocations to
-/// `varena_client::Gpu::alloc` on an explicit non-default CUDA stream.
+/// Live `varena` backend (`--features cuda`), delegating `ggml-cuda` allocations directly to
+/// `varena::working::alloc` on an explicit non-default CUDA stream.
 #[cfg(feature = "cuda")]
 pub struct VarenaBackend {
     devices: Mutex<HashMap<i32, VarenaDeviceState>>,
-    allocations: Mutex<HashMap<u64, varena_client::Allocation>>,
+    allocations: Mutex<HashMap<u64, VarenaAllocation>>,
     next_token: Mutex<u64>,
+}
+
+#[cfg(feature = "cuda")]
+struct VarenaAllocation {
+    device: i32,
+    ptr: u64,
+    stream: u64,
 }
 
 #[cfg(feature = "cuda")]
@@ -652,9 +659,31 @@ impl OwnedCudaStream {
 
 #[cfg(feature = "cuda")]
 struct VarenaDeviceState {
-    gpu: varena_client::Gpu,
-    stream: varena_client::Stream,
+    raw_stream: u64,
     owned_stream: Option<OwnedCudaStream>,
+}
+
+#[cfg(feature = "cuda")]
+fn open_varena_device(device: i32) -> Result<(), AllocError> {
+    if device < 0 {
+        return Err(AllocError::Backend {
+            device,
+            message: "device must be nonnegative".into(),
+        });
+    }
+    varena::activate(device, true).map_err(|e| AllocError::Backend {
+        device,
+        message: e.to_string(),
+    })?;
+    varena::working::initialize(device).map_err(|e| AllocError::Backend {
+        device,
+        message: e.to_string(),
+    })?;
+    let _ = varena::Device::open(device).map_err(|e| AllocError::Backend {
+        device,
+        message: e.to_string(),
+    })?;
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
@@ -664,25 +693,15 @@ impl VarenaBackend {
     pub fn open_device_auto(device: i32) -> Result<Self, AllocError> {
         let owned = OwnedCudaStream::create(device)?;
         let raw_stream = owned.raw_u64();
-        let gpu = match varena_client::Gpu::open(device) {
-            Ok(g) => g,
-            Err(e) => {
-                owned.close();
-                return Err(AllocError::Backend {
-                    device,
-                    message: e.to_string(),
-                });
-            }
-        };
-        // SAFETY: `owned` belongs to `device`'s primary context and is dropped only after `gpu`,
-        // `stream`, and deferred `varena` retirements drain in `Drop for VarenaBackend`.
-        let stream = unsafe { gpu.borrow_stream(raw_stream) };
+        if let Err(e) = open_varena_device(device) {
+            owned.close();
+            return Err(e);
+        }
         let mut devices = HashMap::new();
         devices.insert(
             device,
             VarenaDeviceState {
-                gpu,
-                stream,
+                raw_stream,
                 owned_stream: Some(owned),
             },
         );
@@ -699,18 +718,18 @@ impl VarenaBackend {
     /// `raw_stream` must be a live, non-default `CUstream` belonging to `device`'s primary CUDA
     /// context and outliving all allocations made through this backend.
     pub unsafe fn open_device(device: i32, raw_stream: u64) -> Result<Self, AllocError> {
-        let gpu = varena_client::Gpu::open(device).map_err(|e| AllocError::Backend {
-            device,
-            message: e.to_string(),
-        })?;
-        // SAFETY: Caller guarantees `raw_stream` is a live primary-context CUDA stream.
-        let stream = unsafe { gpu.borrow_stream(raw_stream) };
+        if raw_stream <= 2 {
+            return Err(AllocError::Backend {
+                device,
+                message: "use an explicit CUDA stream handle, not a default-stream sentinel".into(),
+            });
+        }
+        open_varena_device(device)?;
         let mut devices = HashMap::new();
         devices.insert(
             device,
             VarenaDeviceState {
-                gpu,
-                stream,
+                raw_stream,
                 owned_stream: None,
             },
         );
@@ -721,27 +740,29 @@ impl VarenaBackend {
         })
     }
 
-    /// Query `varena`'s current room snapshot on `device`.
-    pub fn room(&self, device: i32) -> Result<varena_client::Room, AllocError> {
+    fn ensure_device_open(&self, device: i32) -> Result<u64, AllocError> {
         let devs = self.devices.lock().expect("devices lock poisoned");
-        let state = devs.get(&device).ok_or_else(|| AllocError::Backend {
-            device,
-            message: "device not opened in VarenaBackend".into(),
-        })?;
-        state.gpu.room().map_err(|e| AllocError::Backend {
+        devs.get(&device)
+            .map(|state| state.raw_stream)
+            .ok_or_else(|| AllocError::Backend {
+                device,
+                message: "device not opened in VarenaBackend".into(),
+            })
+    }
+
+    /// Query `varena`'s current room snapshot on `device`.
+    pub fn room(&self, device: i32) -> Result<varena::working::Room, AllocError> {
+        let _ = self.ensure_device_open(device)?;
+        varena::working::room(device).map_err(|e| AllocError::Backend {
             device,
             message: e.to_string(),
         })
     }
 
-    /// Query `varena`'s current process stats on `device`.
-    pub fn stats(&self, device: i32) -> Result<varena_client::Stats, AllocError> {
-        let devs = self.devices.lock().expect("devices lock poisoned");
-        let state = devs.get(&device).ok_or_else(|| AllocError::Backend {
-            device,
-            message: "device not opened in VarenaBackend".into(),
-        })?;
-        state.gpu.stats().map_err(|e| AllocError::Backend {
+    /// Query `varena`'s current working stats on `device`.
+    pub fn stats(&self, device: i32) -> Result<varena::working::WorkingStats, AllocError> {
+        let _ = self.ensure_device_open(device)?;
+        varena::working::stats(device).map_err(|e| AllocError::Backend {
             device,
             message: e.to_string(),
         })
@@ -751,27 +772,28 @@ impl VarenaBackend {
     pub fn telemetry_json(&self, device: i32) -> Option<serde_json::Value> {
         let room = self.room(device).ok()?;
         let stats = self.stats(device).ok()?;
+        let weights_resident = varena::resident_bytes(device).ok()? as u64;
         Some(serde_json::json!({
             "device": device,
             "room": {
-                "capacity": room.capacity,
-                "working_live": room.working_live,
-                "pinned": room.pinned,
-                "weights_resident": room.weights_resident,
-                "free": room.free,
+                "capacity": room.capacity as u64,
+                "working_live": room.working_live as u64,
+                "pinned": room.pinned as u64,
+                "weights_resident": room.weights_resident as u64,
+                "free": room.free as u64,
             },
             "stats": {
-                "weights_resident": stats.weights_resident,
-                "working_live": stats.working_live,
-                "working_capacity": stats.working_capacity,
-                "working_mapped": stats.working_mapped,
-                "working_pending": stats.working_pending,
-                "working_free": stats.working_free,
-                "working_peak": stats.working_peak,
+                "weights_resident": weights_resident,
+                "working_live": stats.allocated_bytes as u64,
+                "working_capacity": stats.allocated_capacity as u64,
+                "working_mapped": stats.mapped_bytes as u64,
+                "working_pending": stats.pending_bytes as u64,
+                "working_free": stats.free_bytes as u64,
+                "working_peak": stats.allocated_peak as u64,
                 "allocations": stats.allocations,
                 "frees": stats.frees,
-                "driver_calls": stats.driver_calls,
-                "driver_ooms": stats.driver_ooms,
+                "driver_calls": stats.driver_memory_calls,
+                "driver_ooms": stats.driver_physical_ooms,
             }
         }))
     }
@@ -780,18 +802,20 @@ impl VarenaBackend {
 #[cfg(feature = "cuda")]
 impl Drop for VarenaBackend {
     fn drop(&mut self) {
-        // 1. Drop all live allocations first.
+        // 1. Free all live allocations first and seal their streams.
         if let Ok(mut allocs) = self.allocations.lock() {
-            allocs.clear();
+            for (_, alloc) in allocs.drain() {
+                let _ = varena::working::free(alloc.device, alloc.ptr, alloc.stream);
+                let _ = varena::working::seal_stream(alloc.device, alloc.stream);
+            }
         }
-        // 2. Drop varena `Gpu` + borrowed `Stream` handles while keeping owned CUDA streams alive.
+        // 2. Collect owned CUDA streams before draining deferred varena retirements.
         let mut owned_streams = Vec::new();
         if let Ok(mut devs) = self.devices.lock() {
             for (_, mut st) in devs.drain() {
                 if let Some(owned) = st.owned_stream.take() {
                     owned_streams.push(owned);
                 }
-                drop(st);
             }
         }
         if owned_streams.is_empty() {
@@ -801,7 +825,7 @@ impl Drop for VarenaBackend {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut drained = false;
         while std::time::Instant::now() < deadline {
-            match varena_client::retirement_stats() {
+            match varena::retirement_stats() {
                 Ok(stats) if stats.quarantined == 0 && stats.queued == 0 => {
                     drained = true;
                     break;
@@ -824,28 +848,19 @@ impl Drop for VarenaBackend {
 #[cfg(feature = "cuda")]
 impl DeviceBackend for VarenaBackend {
     fn alloc_raw(&self, device: i32, size: usize) -> Result<(usize, u64), AllocError> {
-        let devs = self.devices.lock().expect("devices lock poisoned");
-        let state = devs.get(&device).ok_or_else(|| AllocError::Backend {
-            device,
-            message: "device not opened in VarenaBackend".into(),
-        })?;
-        let allocation = state
-            .gpu
-            .alloc(size as u64, &state.stream)
-            .map_err(|e| match e.status {
-                varena_client::Status::Exhausted => AllocError::Exhausted {
-                    device,
-                    requested: size,
-                    available: 0,
-                },
-                _ => AllocError::Backend {
-                    device,
-                    message: e.to_string(),
-                },
-            })?;
-        let ptr = allocation.ptr().map_err(|e| AllocError::Backend {
-            device,
-            message: e.to_string(),
+        let raw_stream = self.ensure_device_open(device)?;
+        let ptr = varena::working::alloc(device, size, raw_stream, None).map_err(|e| match e {
+            varena::Error::OutOfMemory { .. }
+            | varena::Error::CaptureMap { .. }
+            | varena::Error::Exhausted { .. } => AllocError::Exhausted {
+                device,
+                requested: size,
+                available: 0,
+            },
+            other => AllocError::Backend {
+                device,
+                message: other.to_string(),
+            },
         })?;
         let mut tok = self.next_token.lock().expect("token lock poisoned");
         let token = *tok;
@@ -853,25 +868,32 @@ impl DeviceBackend for VarenaBackend {
         self.allocations
             .lock()
             .expect("allocations lock poisoned")
-            .insert(token, allocation);
+            .insert(
+                token,
+                VarenaAllocation {
+                    device,
+                    ptr,
+                    stream: raw_stream,
+                },
+            );
         Ok((ptr as usize, token))
     }
 
     fn free_raw(&self, _device: i32, _addr: usize, token: u64, _size: usize) {
-        if let Some(mut allocation) = self
+        if let Some(alloc) = self
             .allocations
             .lock()
             .expect("allocations lock poisoned")
             .remove(&token)
         {
-            let _ = allocation.free();
+            let _ = varena::working::free(alloc.device, alloc.ptr, alloc.stream);
+            let _ = varena::working::seal_stream(alloc.device, alloc.stream);
         }
     }
 
     fn reclaim_idle(&self, device: i32) -> u64 {
-        let devs = self.devices.lock().expect("devices lock poisoned");
-        if let Some(state) = devs.get(&device) {
-            state.gpu.reclaim_idle(true).unwrap_or(0)
+        if self.ensure_device_open(device).is_ok() {
+            varena::reclaim_idle(device, true).unwrap_or(0) as u64
         } else {
             0
         }
@@ -879,7 +901,7 @@ impl DeviceBackend for VarenaBackend {
 
     fn device_vram_room(&self, device: i32) -> Option<(u64, u64)> {
         let room = self.room(device).ok()?;
-        Some((room.free, room.capacity))
+        Some((room.free as u64, room.capacity as u64))
     }
 }
 
@@ -911,38 +933,17 @@ pub const LLM_PINNED_HOST_BUDGET_DEN: u64 = 100;
 /// Conservative fallback cap when total host RAM cannot be queried from the OS (`12 GiB`).
 const FALLBACK_LLM_PINNED_HOST_BUDGET_BYTES: usize = 12 * 1024 * 1024 * 1024;
 
-/// Query `(host_budget_total_bytes, live_admission_bytes)` using `platform::contain::host_memory`
-/// with the exact same reserve/headroom rules as `varena::ledger::host::{budget, admission}`.
+/// Query `(host_budget_total_bytes, live_admission_bytes)` directly from
+/// `varena::ledger::host::{budget, admission}`.
 ///
 /// Returns `(None, i64::MAX)` when host memory figures are unreadable.
 pub fn host_ram_budget_and_admission() -> (Option<u64>, i64) {
-    const GIB: u64 = 1 << 30;
-    const LEAST_HEADROOM: i64 = 512 << 20;
-
-    let memory = platform::contain::host_memory::read();
-    if memory.available < 0 || memory.bound <= 0 {
+    let now = varena::ledger::host::budget();
+    if now.total <= 0 {
         return (None, i64::MAX);
     }
-    let in_play = u64::try_from(memory.available.saturating_add(memory.active)).unwrap_or(0);
-    let (swap_total, swap_free) = platform::contain::host_memory::swap();
-    let reserve_u64 = (in_play / 4)
-        .clamp(4 * GIB, 16 * GIB)
-        .saturating_add((swap_total / 4).saturating_sub(swap_free));
-    let reserve = i64::try_from(reserve_u64).unwrap_or(i64::MAX);
-    let held = (memory.bound - memory.available - memory.active).max(0);
-    let computer = platform::contain::host_memory::computer()
-        .and_then(|c| i64::try_from(c).ok())
-        .unwrap_or(memory.bound);
-    let (total, headroom) = if memory.bound < computer {
-        (memory.bound, (memory.bound / 16).max(LEAST_HEADROOM))
-    } else {
-        (computer.saturating_sub(reserve), 0)
-    };
-    if total <= 0 {
-        return (None, i64::MAX);
-    }
-    let admission = total.saturating_sub(held).saturating_sub(headroom);
-    (u64::try_from(total).ok(), admission)
+    let admission = varena::ledger::host::admission(&now);
+    (u64::try_from(now.total).ok(), admission)
 }
 
 /// Pure check whether live host-RAM `admission_bytes` (which already excludes the OS/cgroup

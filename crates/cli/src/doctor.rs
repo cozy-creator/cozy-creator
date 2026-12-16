@@ -44,7 +44,7 @@ pub(crate) struct Args {
     /// otherwise fetches when a feature first needs them. The installers run it.
     #[arg(long)]
     fix: bool,
-    /// Install or repair missing local GPU runtime sidecars (per-SM CUDA kernels, libvarena,
+    /// Install or repair missing local GPU runtime sidecars (per-SM CUDA kernels,
     /// cozy-llama, or Apple Metal shaders) without requiring the CUDA Toolkit.
     #[arg(long)]
     install_gpu: bool,

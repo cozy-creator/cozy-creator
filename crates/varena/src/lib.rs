@@ -39,12 +39,16 @@ pub mod source;
 #[cfg(feature = "cuda")]
 pub use source::Source;
 #[cfg(feature = "cuda")]
-/// Versioned public ABI. All frontends resolve this shared library.
-pub mod abi;
-#[cfg(feature = "cuda")]
 pub mod plan;
 #[cfg(feature = "cuda")]
 mod retirement;
+#[cfg(feature = "cuda")]
+pub use retirement::Stats as RetirementStats;
+#[cfg(feature = "cuda")]
+/// Snapshot of deferred native retirement queue counters.
+pub fn retirement_stats() -> Result<RetirementStats> {
+    retirement::stats()
+}
 #[cfg(feature = "cuda")]
 pub mod working;
 #[cfg(feature = "cuda")]

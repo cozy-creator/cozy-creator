@@ -14,7 +14,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LLAMA_LIB_DIR");
     println!("cargo:rerun-if-env-changed=LLAMA_SRC_DIR");
     println!("cargo:rerun-if-env-changed=LLAMA_MTMD");
-    println!("cargo:rerun-if-env-changed=VARENA_LIB_DIR");
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-env-changed=AR");
     println!("cargo:rerun-if-changed=csrc/llama_shim.cpp");
@@ -26,12 +25,6 @@ fn main() {
         let sub_lib = dir.join("lib");
         if sub_lib.is_dir() {
             println!("cargo:rustc-link-search=native={}", sub_lib.to_string_lossy());
-        }
-    }
-    if let Some(dir) = std::env::var_os("VARENA_LIB_DIR").map(PathBuf::from) {
-        println!("cargo:rustc-link-search=native={}", dir.to_string_lossy());
-        if is_msvc && std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
-            stage_msvc_varena_import_lib(&dir);
         }
     }
 
@@ -68,31 +61,6 @@ fn main() {
             println!("cargo:rustc-link-lib=framework=MetalKit");
         }
     }
-}
-
-/// On MSVC, `cargo rustc -p varena --crate-type cdylib` emits `varena.dll` + `varena.dll.lib`,
-/// whereas `varena-client` links `#[link(name = "varena")]` (`varena.lib`). When `varena.lib`
-/// is absent in `varena_dir` but `varena.dll.lib` is present, stage a copy in `OUT_DIR` so the
-/// MSVC linker resolves `varena.lib` without mutating `VARENA_LIB_DIR`.
-fn stage_msvc_varena_import_lib(varena_dir: &Path) {
-    if varena_dir.join("varena.lib").exists() {
-        return;
-    }
-    let dll_lib = varena_dir.join("varena.dll.lib");
-    if !dll_lib.exists() {
-        return;
-    }
-    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR set by cargo"));
-    let staged = out_dir.join("varena.lib");
-    std::fs::copy(&dll_lib, &staged).unwrap_or_else(|e| {
-        panic!(
-            "failed to stage MSVC import library {} -> {}: {e}",
-            dll_lib.display(),
-            staged.display()
-        )
-    });
-    println!("cargo:rerun-if-changed={}", dll_lib.display());
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
 }
 
 fn llama_lib_search_dirs(dir: &Path) -> [PathBuf; 2] {

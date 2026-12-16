@@ -4,7 +4,7 @@
 //! Used by `cozy doctor`, `cozy doctor --install-gpu`, and `cozy update --sidecars` to inspect
 //! and provision native GPU sidecars without requiring the CUDA Toolkit:
 //! - Matching per-SM CUDA kernel sidecar (`libstrassen_kernels_sm{80,86,89,90,100,120}.so` / `.dll`),
-//! - `libvarena.so` / `varena.dll` + Windows CUDA redistrib DLLs,
+//! - Windows CUDA redistrib DLLs,
 //! - `cozy-llama` + `libllama` / `libggml-*` / `libmtmd`, or macOS `strassen_kernels_apple.metallib`.
 //!
 //! Security & durability invariants:
@@ -706,9 +706,6 @@ pub fn check_completeness_with(
             if !has_any_file(&bin_dirs, &["cozy-llama", "cozy-llm"]) {
                 missing_runtime.push("cozy-llama".to_owned());
             }
-            if !has_any_file(&lib_dirs, &["libvarena.so"]) {
-                missing_runtime.push("libvarena.so".to_owned());
-            }
             for lib in ["libllama", "libggml", "libggml-cuda"] {
                 if !has_shared_lib_prefix(&lib_dirs, lib, ".so") {
                     missing_runtime.push(format!("{lib}.so"));
@@ -722,9 +719,6 @@ pub fn check_completeness_with(
             if !has_any_file(&bin_dirs, &["cozy-llama", "cozy-llm"]) {
                 missing_runtime.push("cozy-llm".to_owned());
             }
-            if !has_any_file(&lib_dirs, &["libvarena.so"]) {
-                missing_runtime.push("libvarena.so".to_owned());
-            }
         }
         "x86_64-pc-windows-msvc" => {
             if require_standalone_runtime && !has_any_file(&bin_dirs, &["cozy-runtime.exe"]) {
@@ -734,7 +728,6 @@ pub fn check_completeness_with(
                 missing_runtime.push("cozy-llama.exe".to_owned());
             }
             for dll in [
-                "varena.dll",
                 "llama.dll",
                 "ggml.dll",
                 "ggml-cuda.dll",
@@ -1208,7 +1201,7 @@ mod provision {
         let mut swaps: Vec<StagedSwap> = Vec::new();
         let mut unavailable_sm_arches: Vec<String> = Vec::new();
 
-        // 1. Base runtime archive (`libvarena`, `cozy-llama` + llama/ggml/mtmd libs, Windows CUDA DLLs, or Apple .metallib).
+        // 1. Base runtime archive (`cozy-llama` + llama/ggml/mtmd libs, Windows CUDA DLLs, or Apple .metallib).
         let runtime_stamp = dirs.lib_dir.join(".strassen-runtime.sha256");
         let need_runtime = if !completeness.missing_runtime_items.is_empty() {
             true
@@ -1821,19 +1814,19 @@ mod tests {
         fs::create_dir_all(&staging).unwrap();
         fs::create_dir_all(&dest).unwrap();
 
-        let existing = dest.join("libvarena.so");
-        fs::write(&existing, b"old-varena").unwrap();
+        let existing = dest.join("libllama.so");
+        fs::write(&existing, b"old-llama").unwrap();
 
-        let staged_varena = staging.join("libvarena.so");
+        let staged_llama = staging.join("libllama.so");
         let staged_sm89 = staging.join("libstrassen_kernels_sm89.so");
-        fs::write(&staged_varena, b"new-varena").unwrap();
+        fs::write(&staged_llama, b"new-llama").unwrap();
         fs::write(&staged_sm89, b"new-sm89").unwrap();
 
         // 1. Mid-batch failure (missing staged file for second item) rolls back first item!
         let bad_batch = vec![
             StagedSwap {
-                name: "libvarena.so".into(),
-                staged: staged_varena.clone(),
+                name: "libllama.so".into(),
+                staged: staged_llama.clone(),
                 target: existing.clone(),
                 symlink_target: None,
                 executable: false,
@@ -1847,7 +1840,7 @@ mod tests {
             },
         ];
         assert!(atomic_commit_swaps(&bad_batch).is_err());
-        assert_eq!(fs::read(&existing).unwrap(), b"old-varena");
+        assert_eq!(fs::read(&existing).unwrap(), b"old-llama");
         assert!(
             fs::read_dir(&dest)
                 .unwrap()
@@ -1859,8 +1852,8 @@ mod tests {
         // 2. Clean batch atomically commits all files and cleans up `.previous` backups.
         let good_batch = vec![
             StagedSwap {
-                name: "libvarena.so".into(),
-                staged: staged_varena,
+                name: "libllama.so".into(),
+                staged: staged_llama,
                 target: existing.clone(),
                 symlink_target: None,
                 executable: false,
@@ -1874,7 +1867,7 @@ mod tests {
             },
         ];
         atomic_commit_swaps(&good_batch).unwrap();
-        assert_eq!(fs::read(&existing).unwrap(), b"new-varena");
+        assert_eq!(fs::read(&existing).unwrap(), b"new-llama");
         assert_eq!(
             fs::read(dest.join("libstrassen_kernels_sm89.so")).unwrap(),
             b"new-sm89"
@@ -1899,13 +1892,13 @@ mod tests {
         let sm89 = GpuBackend::Cuda(vec!["sm89".into()]);
         let empty = check_completeness_with(&dirs, "x86_64-unknown-linux-gnu", &sm89, false);
         assert!(!empty.is_complete());
-        assert!(empty.missing_runtime_items.contains(&"libvarena.so".into()));
+        assert!(!empty.missing_runtime_items.contains(&"libvarena.so".into()));
         assert!(empty.missing_runtime_items.contains(&"cozy-llama".into()));
+        assert!(empty.missing_runtime_items.contains(&"libllama.so".into()));
         assert_eq!(empty.missing_sm_arches, vec!["sm89".to_owned()]);
 
         for file in [
             "cozy-llama",
-            "libvarena.so",
             "libllama.so.0",
             "libggml.so.0",
             "libggml-cuda.so.0",

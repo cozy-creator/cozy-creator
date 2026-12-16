@@ -1,7 +1,6 @@
 //! One retirer for the process. An owner that may not be destroyed on an arbitrary stack (GIL
 //! held, capture active, a finalizer) comes here and polls until its work is done. A failed job
 //! stays here forever: nothing unproven is ever destroyed.
-use crate::abi;
 use crate::{Error, Pin, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -9,10 +8,7 @@ use std::time::Duration;
 
 pub(crate) enum Job {
     Fill(crate::async_fill::Payload),
-    Source(abi::source::Retirement),
     Pin { _pin: Pin, failure: Error },
-    Handle(u64),
-    Owner(#[allow(dead_code)] abi::Owned),
     #[cfg(test)]
     TestDrop(#[allow(dead_code)] TestDropGuard),
 }
@@ -33,32 +29,26 @@ impl Job {
     fn poll(&mut self) -> Result<bool> {
         match self {
             Self::Fill(job) => job.retire(),
-            Self::Source(job) => job.poll(),
             Self::Pin { failure, .. } => Err(failure.clone()),
-            Self::Handle(id) => abi::retire_handle(*id),
-            Self::Owner(_) => Ok(true),
             #[cfg(test)]
             Self::TestDrop(_) => Ok(true),
         }
     }
     fn failed(&mut self, error: &Error) {
-        abi::note_failure(error);
         match self {
             Self::Fill(job) => job.retirement_failed(error),
             Self::Pin { failure, .. } => *failure = error.clone(),
-            Self::Handle(id) => abi::handle_failed(*id, error),
-            _ => {}
+            #[cfg(test)]
+            Self::TestDrop(_) => {}
         }
     }
 }
 
-#[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub queued: u64,
     pub retired: u64,
     pub quarantined: u64,
-    pub abandoned_cache_bytes: u64,
 }
 
 struct Retirer {
@@ -66,7 +56,6 @@ struct Retirer {
     quarantine: Mutex<Vec<Job>>,
     queued: AtomicU64,
     retired: AtomicU64,
-    abandoned: AtomicU64,
 }
 
 static RETIRER: OnceLock<std::result::Result<Arc<Retirer>, String>> = OnceLock::new();
@@ -80,7 +69,6 @@ fn retirer() -> Result<&'static Arc<Retirer>> {
             quarantine: Mutex::default(),
             queued: AtomicU64::new(0),
             retired: AtomicU64::new(0),
-            abandoned: AtomicU64::new(0),
         });
         let worker = retirer.clone();
         std::thread::Builder::new()
@@ -117,12 +105,6 @@ pub(crate) fn quarantine(mut job: Job, error: &Error) {
     }
 }
 
-pub(crate) fn abandoned(bytes: u64) {
-    if let Some(Ok(retirer)) = RETIRER.get() {
-        retirer.abandoned.fetch_add(bytes, Ordering::Relaxed);
-    }
-}
-
 pub(crate) fn stats() -> Result<Stats> {
     crate::check_process()?;
     let Some(Ok(retirer)) = RETIRER.get() else {
@@ -133,7 +115,6 @@ pub(crate) fn stats() -> Result<Stats> {
         queued: retirer.queued.load(Ordering::Relaxed),
         retired: retirer.retired.load(Ordering::Relaxed),
         quarantined,
-        abandoned_cache_bytes: retirer.abandoned.load(Ordering::Relaxed),
     })
 }
 
@@ -173,13 +154,8 @@ fn run(retirer: Arc<Retirer>, receiver: mpsc::Receiver<Job>) {
                     let job = pending.swap_remove(index);
                     let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(job)));
                     retirer.queued.fetch_sub(1, Ordering::Relaxed);
-                    match dropped {
-                        Ok(()) => {
-                            retirer.retired.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(_) => {
-                            abi::note_failure(&Error::Poisoned("retirement drop panicked".into()));
-                        }
+                    if dropped.is_ok() {
+                        retirer.retired.fetch_add(1, Ordering::Relaxed);
                     }
                     quiet = 0;
                 }

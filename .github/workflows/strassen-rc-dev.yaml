@@ -1,11 +1,11 @@
 name: strassen-rc-dev
 # Moving Strassen RC-dev release bundle for rented pods on rc/<x.y.z> branches.
-# Publishes Linux x86_64 binaries (`cozy-runtime`, `libvarena.so`, `cozy-llama`) and an attested
+# Publishes Linux x86_64 binaries (`cozy-runtime`, `cozy-llama`) and an attested
 # `strassen-rc-dev-manifest.json` (per-binary SHA-256 + immutable asset URLs) on the moving GitHub
 # prerelease `strassen-rc-dev` (--prerelease --latest=false).
 #
-# Incremental speed: whenever `crates/varena` or `crates/llm` didn't change, `libvarena.so` and
-# `cozy-llama` are reused directly from the prior `strassen-rc-dev` manifest (or seeded from the
+# Incremental speed: whenever `crates/varena` or `crates/llm` didn't change, `cozy-llama` is
+# reused directly from the prior `strassen-rc-dev` manifest (or seeded from the
 # latest immutable `strassen-v*` release), so routine `cozy-runtime` / `crates/strassen` /
 # `crates/models` updates only compile `cozy-runtime` (~6-7 min with warm rust-cache).
 #
@@ -22,7 +22,6 @@ on:
       - 'crates/cozy-runtime/**'
       - 'crates/models/**'
       - 'crates/varena/**'
-      - 'crates/varena-client/**'
       - 'crates/llm/**'
       - 'crates/tensorfs/**'
       - 'crates/tensorfs-cuda/**'
@@ -36,7 +35,7 @@ on:
   workflow_dispatch:
     inputs:
       force_rebuild:
-        description: "Rebuild all binaries (cozy-runtime, libvarena.so, cozy-llama) even if unchanged"
+        description: "Rebuild all binaries (cozy-runtime, cozy-llama) even if unchanged"
         type: boolean
         default: false
       sm_arches:
@@ -65,7 +64,6 @@ jobs:
     timeout-minutes: 15
     outputs:
       runtime_action: ${{ steps.plan.outputs.runtime_action }}
-      varena_action: ${{ steps.plan.outputs.varena_action }}
       llama_action: ${{ steps.plan.outputs.llama_action }}
       needs_publish: ${{ steps.plan.outputs.needs_publish }}
       sm_arches: ${{ steps.plan.outputs.sm_arches }}
@@ -182,17 +180,15 @@ jobs:
           }
 
           runtime_action=$(decide "cozy-runtime" "cozy-runtime" "false")
-          varena_action=$(decide "libvarena.so" "varena" "true")
           llama_action=$(decide "cozy-llama" "cozy-llm" "true")
 
           needs_publish="false"
-          if [ "$runtime_action" != "reuse-rc-dev" ] || [ "$varena_action" != "reuse-rc-dev" ] || [ "$llama_action" != "reuse-rc-dev" ]; then
+          if [ "$runtime_action" != "reuse-rc-dev" ] || [ "$llama_action" != "reuse-rc-dev" ]; then
             needs_publish="true"
           fi
 
           {
             echo "runtime_action=$runtime_action"
-            echo "varena_action=$varena_action"
             echo "llama_action=$llama_action"
             echo "needs_publish=$needs_publish"
             echo "sm_arches=$arches"
@@ -205,14 +201,13 @@ jobs:
             echo "| Binary | Action |"
             echo "|---|---|"
             echo "| \`cozy-runtime\` | \`$runtime_action\` |"
-            echo "| \`libvarena.so\` | \`$varena_action\` |"
             echo "| \`cozy-llama\` | \`$llama_action\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build-native:
     name: build-native (linux-x86_64)
     needs: [plan]
-    if: ${{ needs.plan.outputs.runtime_action == 'build' || needs.plan.outputs.varena_action == 'build' }}
+    if: ${{ needs.plan.outputs.runtime_action == 'build' }}
     runs-on: ubuntu-24.04
     container:
       image: quay.io/pypa/manylinux_2_28_x86_64
@@ -251,7 +246,6 @@ jobs:
         shell: bash
         env:
           RUNTIME_ACTION: ${{ needs.plan.outputs.runtime_action }}
-          VARENA_ACTION: ${{ needs.plan.outputs.varena_action }}
         run: |
           set -euo pipefail
           stage="dist/native"
@@ -262,12 +256,6 @@ jobs:
             cargo build --release --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime --features cuda
             cp "target/$TARGET/release/cozy-runtime" "$stage/cozy-runtime"
             chmod 0755 "$stage/cozy-runtime"
-          fi
-
-          if [ "$VARENA_ACTION" = "build" ]; then
-            cargo rustc --release --locked --target "$TARGET" -p varena --lib --features cuda --crate-type cdylib
-            cp "target/$TARGET/release/libvarena.so" "$stage/libvarena.so"
-            chmod 0755 "$stage/libvarena.so"
           fi
 
           for bin in "$stage"/*; do
@@ -416,8 +404,6 @@ jobs:
             LIB_DIR="$(dirname "$found_lib")"
           fi
 
-          cargo rustc --release --locked --target "$TARGET" -p varena --lib --features cuda --crate-type cdylib
-
           cuda_stub_dir="$(mktemp -d)"
           trap 'rm -rf "$cuda_stub_dir"' EXIT
           if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && [ ! -e /usr/lib/x86_64-linux-gnu/libcuda.so.1 ]; then
@@ -426,7 +412,6 @@ jobs:
 
           LLAMA_SRC_DIR="$PWD/build-llama/llama.cpp" \
           LLAMA_LIB_DIR="$LIB_DIR" \
-          VARENA_LIB_DIR="$PWD/target/$TARGET/release" \
           cargo rustc --release --locked --target "$TARGET" \
             -p cozy-llm --bin cozy-llama --features cuda,llama -- \
             -C 'link-arg=-Wl,--disable-new-dtags' \
@@ -442,7 +427,7 @@ jobs:
           cp "target/$TARGET/release/cozy-llama" "$stage/cozy-llama"
           chmod 0755 "$stage/cozy-llama"
 
-          verify_ld_path="$LIB_DIR:$PWD/target/$TARGET/release:/usr/local/cuda/lib64:$cuda_stub_dir"
+          verify_ld_path="$LIB_DIR:/usr/local/cuda/lib64:$cuda_stub_dir"
           ldd_out="$(LD_LIBRARY_PATH="$verify_ld_path" ldd "$stage/cozy-llama")"
           printf '%s\n' "$ldd_out"
           if printf '%s\n' "$ldd_out" | grep -F 'not found'; then
@@ -493,7 +478,6 @@ jobs:
         name: Assemble binaries and emit strassen-rc-dev-manifest.json
         env:
           RUNTIME_ACTION: ${{ needs.plan.outputs.runtime_action }}
-          VARENA_ACTION: ${{ needs.plan.outputs.varena_action }}
           LLAMA_ACTION: ${{ needs.plan.outputs.llama_action }}
         run: |
           set -euo pipefail
@@ -504,7 +488,7 @@ jobs:
           if ! gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" -R "$REPO" --target "$SHA" --prerelease --latest=false \
               --title "Strassen RC-dev builds" \
-              --notes "Moving Strassen RC-dev binaries (cozy-runtime, libvarena.so, cozy-llama) for rented pods."
+              --notes "Moving Strassen RC-dev binaries (cozy-runtime, cozy-llama) for rented pods."
           fi
           gh api -X PATCH "repos/$REPO/git/refs/tags/$RELEASE_TAG" -f sha="$SHA" -F force=true >/dev/null
 
@@ -533,7 +517,6 @@ jobs:
             chmod 0755 "built/$bin_name"
           }
 
-          case "$VARENA_ACTION" in seed-release:*) seed_binary "${VARENA_ACTION#seed-release:}" "libvarena.so" ;; esac
           case "$LLAMA_ACTION" in seed-release:*) seed_binary "${LLAMA_ACTION#seed-release:}" "cozy-llama" ;; esac
 
           # Stage immutable commit-stamped asset names for every binary being uploaded this run.
@@ -548,11 +531,9 @@ jobs:
           }
 
           runtime_asset="cozy-runtime-${sha8}-linux-x86_64"
-          varena_asset="libvarena-${sha8}-linux-x86_64.so"
           llama_asset="cozy-llama-${sha8}-linux-x86_64"
 
           stage_upload "cozy-runtime" "$RUNTIME_ACTION" "$runtime_asset"
-          stage_upload "libvarena.so" "$VARENA_ACTION" "$varena_asset"
           stage_upload "cozy-llama" "$LLAMA_ACTION" "$llama_asset"
 
           # Upload new immutable binary assets BEFORE swapping the manifest so every URL resolves immediately.
@@ -565,7 +546,6 @@ jobs:
           # Emit strassen-rc-dev-manifest.json combining newly uploaded binaries and reused entries.
           PREV_MANIFEST="$prev_manifest" \
           RUNTIME_ASSET="$runtime_asset" \
-          VARENA_ASSET="$varena_asset" \
           LLAMA_ASSET="$llama_asset" \
           BASE_URL="$base_url" \
           python3 - <<'PY' > strassen-rc-dev-manifest.json
@@ -578,7 +558,6 @@ jobs:
 
           specs = [
               ("cozy-runtime", os.environ["RUNTIME_ACTION"], os.environ["RUNTIME_ASSET"], "executable"),
-              ("libvarena.so", os.environ["VARENA_ACTION"], os.environ["VARENA_ASSET"], "library"),
               ("cozy-llama", os.environ["LLAMA_ACTION"], os.environ["LLAMA_ASSET"], "executable"),
           ]
 
@@ -711,5 +690,5 @@ jobs:
           done
 
           gh release edit "$RELEASE_TAG" -R "$REPO" \
-            --notes "Moving Strassen RC-dev builds for $BRANCH at $SHA (cozy-runtime: ${{ needs.plan.outputs.runtime_action }}, libvarena.so: ${{ needs.plan.outputs.varena_action }}, cozy-llama: ${{ needs.plan.outputs.llama_action }})."
+            --notes "Moving Strassen RC-dev builds for $BRANCH at $SHA (cozy-runtime: ${{ needs.plan.outputs.runtime_action }}, cozy-llama: ${{ needs.plan.outputs.llama_action }})."
           echo "Published $RELEASE_TAG for $BRANCH @ ${SHA:0:8}" >> "$GITHUB_STEP_SUMMARY"

@@ -199,8 +199,6 @@ if [[ -z "${MTMD_LIB}" ]]; then
   exit 1
 fi
 
-VARENA_LIB_DIR="${REPO_ROOT}/target/release"
-
 cat <<EOF
 
 ==> Build succeeded! Shared libraries verified in: ${LIB_DIR}
@@ -210,10 +208,8 @@ Export these environment variables and build cozy-llm:
 
   export LLAMA_SRC_DIR="${SRC_DIR}"
   export LLAMA_LIB_DIR="${LIB_DIR}"
-  export VARENA_LIB_DIR="${VARENA_LIB_DIR}"
-  export LD_LIBRARY_PATH="\${LLAMA_LIB_DIR}:\${VARENA_LIB_DIR}:\${LD_LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="\${LLAMA_LIB_DIR}:\${LD_LIBRARY_PATH:-}"
 
-  RUSTFLAGS="-C prefer-dynamic" cargo build --release -p tensorfs -p varena
   cargo build --release -p cozy-llm --features cuda,llama
 
 Run standalone generation / parity benchmark:

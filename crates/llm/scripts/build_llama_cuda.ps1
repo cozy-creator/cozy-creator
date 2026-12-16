@@ -385,8 +385,6 @@ if (-not (Test-PrebuiltReady)) {
     throw "Install verification failed under $InstallDir"
 }
 
-$VarenaLibDir = Join-Path $RepoRoot "target\release"
-
 Write-Host ""
 Write-Host "==> Build succeeded! Windows CUDA llama.cpp installed in: $InstallDir"
 Write-Host "    DLLs:    $InstallBinDir"
@@ -397,8 +395,6 @@ Write-Host "Export these environment variables and build cozy-llama.exe:"
 Write-Host ""
 Write-Host "  `$env:LLAMA_SRC_DIR  = `"$InstallDir`""
 Write-Host "  `$env:LLAMA_LIB_DIR  = `"$InstallLibDir`""
-Write-Host "  `$env:VARENA_LIB_DIR = `"$VarenaLibDir`""
-Write-Host "  `$env:PATH           = `"$InstallBinDir;$VarenaLibDir;`$env:PATH`""
+Write-Host "  `$env:PATH           = `"$InstallBinDir;`$env:PATH`""
 Write-Host ""
-Write-Host "  cargo rustc --release -p varena --lib --features cuda --crate-type cdylib"
 Write-Host "  cargo build --release -p cozy-llm --bin cozy-llama --features cuda,llama"

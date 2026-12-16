@@ -48,15 +48,13 @@ cargo clippy --locked -p cozy-llm --no-deps --all-targets --all-features -- -D w
    ```bash
    CMAKE_CUDA_ARCHITECTURES=89 crates/llm/scripts/build_llama_cuda.sh
    ```
-2. Build `libvarena.so` and `cozy-llm` with `--features cuda,llama` (using the env vars printed
+2. Build `cozy-llm` with `--features cuda,llama` (using the env vars printed
    by `build_llama_cuda.sh`):
    ```bash
    export LLAMA_SRC_DIR=/w/cozy-llama-b12466/llama.cpp
    export LLAMA_LIB_DIR=/w/cozy-llama-b12466/build/bin
-   export VARENA_LIB_DIR=$PWD/target/release
-   export LD_LIBRARY_PATH="${LLAMA_LIB_DIR}:${VARENA_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+   export LD_LIBRARY_PATH="${LLAMA_LIB_DIR}:${LD_LIBRARY_PATH:-}"
 
-   cargo build --release -p varena
    cargo build --release -p cozy-llm --features cuda,llama
    ```
 3. Run standalone zero-GGUF generation & tok/s parity benchmark:

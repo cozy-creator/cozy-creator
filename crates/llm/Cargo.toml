@@ -21,8 +21,8 @@ path = "src/bin/cozy_llm.rs"
 
 [features]
 default = []
-# Link libvarena via varena-client for live CUDA device allocations under varena's unified budget.
-cuda = ["dep:varena-client", "dep:libloading"]
+# Link varena directly for live CUDA device allocations under varena's unified budget.
+cuda = ["varena/cuda", "varena/kernel-fork-guard", "dep:libloading"]
 # Link Metal + Accelerate/BLAS ggml backends and Apple frameworks on macOS alongside `llama`.
 metal = []
 # Link patched libllama / libggml / libggml-base (and libggml-cuda / libggml-metal when enabled).
@@ -40,7 +40,7 @@ tensorfs.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-varena-client = { path = "../varena-client", optional = true }
+varena.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }

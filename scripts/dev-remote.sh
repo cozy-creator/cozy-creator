@@ -25,7 +25,7 @@
 #   --remote-build    Alias: use keyless `--source` for owned dev rentals, or SSH with `--ssh`/`--release`/`--with-llama`
 #   --with-engine     Also build and update the `cozy` Engine binary (triggers Engine restart)
 #   --engine-only     Build just the remote `cozy` Engine binary (works on a CPU rental)
-#   --with-llama      Also build and push `cozy-llama` and `libvarena.so` (uses `--ssh` or `--local`)
+#   --with-llama      Also build and push `cozy-llama` (uses `--ssh` or `--local`)
 #   --debug           Build debug profile (CARGO_PROFILE_DEV_DEBUG=0) for faster link cycles
 #   --release         Build release profile (uses `--ssh` or `--local`)
 #   --cozy <BIN>      Path to `cozy` CLI binary (default: cozy on PATH)
@@ -503,18 +503,13 @@ build_local() {
     fi
 
     if ((with_llama)); then
-        say "building libvarena.so and cozy-llama ($profile) locally"
+        say "building cozy-llama ($profile) locally"
         mkdir -p "$staging/strassen"
-        cargo rustc --locked "${profile_flag[@]}" --jobs "$jobs" \
-            -p varena --lib --features cuda --crate-type cdylib
-        cp "$CARGO_TARGET_DIR/$out_subdir/libvarena.so" "$staging/strassen/libvarena.so"
-        chmod 0755 "$staging/strassen/libvarena.so"
 
         local llama_features="cuda"
         if [[ -n ${LLAMA_SRC_DIR:-} && -n ${LLAMA_LIB_DIR:-} ]]; then
             llama_features="cuda,llama"
         fi
-        VARENA_LIB_DIR="$CARGO_TARGET_DIR/$out_subdir" \
         cargo rustc --locked "${profile_flag[@]}" --jobs "$jobs" \
             -p cozy-llm --bin cozy-llama --features "$llama_features" -- \
             -C 'link-arg=-Wl,--disable-new-dtags' \
@@ -595,16 +590,11 @@ fi
 
 if [ "$with_llama" = "1" ]; then
     mkdir -p "$stage/strassen"
-    cargo rustc --locked ${profile_flag:+$profile_flag} --jobs "$jobs" \
-        -p varena --lib --features cuda --crate-type cdylib
-    cp "$target/$out_subdir/libvarena.so" "$stage/strassen/libvarena.so"
-    chmod 0755 "$stage/strassen/libvarena.so"
 
     llama_features="cuda"
     if [ -n "${LLAMA_SRC_DIR:-}" ] && [ -n "${LLAMA_LIB_DIR:-}" ]; then
         llama_features="cuda,llama"
     fi
-    VARENA_LIB_DIR="$target/$out_subdir" \
     cargo rustc --locked ${profile_flag:+$profile_flag} --jobs "$jobs" \
         -p cozy-llm --bin cozy-llama --features "$llama_features" -- \
         -C 'link-arg=-Wl,--disable-new-dtags' \
