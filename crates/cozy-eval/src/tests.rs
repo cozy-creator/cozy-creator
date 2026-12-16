@@ -5113,6 +5113,20 @@ fn v2_adversarial_fixes_dpg_ocr_gedit_arena_and_preset_drift() {
         parse_dpg_vqa_response(r#"{"answers": {" Q1 ": true, "Q2": "no"}}"#, &dpg_qs).unwrap();
     assert_eq!(case_ok.get("q1"), Some(&true));
     assert_eq!(case_ok.get("q2"), Some(&false));
+    let punct_ok =
+        parse_dpg_vqa_response(r#"{"answers": {"q1": "Yes.", "q2": "No!"}}"#, &dpg_qs).unwrap();
+    assert_eq!(punct_ok.get("q1"), Some(&true));
+    assert_eq!(punct_ok.get("q2"), Some(&false));
+    assert!(
+        parse_dpg_vqa_response(r#"{"answers": {"q1": "3", "q2": true}}"#, &dpg_qs).is_err(),
+        "non-boolean count string \"3\" must be rejected rather than coerced"
+    );
+    assert!(
+        parse_dpg_vqa_response(r#"{"answers": {"q1": 3, "q2": true}}"#, &dpg_qs).is_err(),
+        "non-boolean numeric count 3 must be rejected rather than coerced to true"
+    );
+    let dpg_prompt = crate::protocols::build_dpg_vqa_prompt(&sample_image_suite().items[0], &dpg_qs);
+    assert!(dpg_prompt.contains("strict JSON boolean (`true` or `false`)"));
 
     // 2. OCR word-boundary exact match ("CAT" vs "SCATTERED"), punctuation-aware word accuracy
     //    ("HELLO" vs "HELLO, WORLD!"), leading apostrophes ('90s / 'til) + escaped \" quotes,

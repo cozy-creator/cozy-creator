@@ -158,8 +158,18 @@ fn mean_opt(values: &[f64]) -> Option<f64> {
 fn parse_bool_like(val: &Value) -> Option<bool> {
     match val {
         Value::Bool(b) => Some(*b),
-        Value::Number(n) => n.as_i64().map(|i| i != 0),
-        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+        Value::Number(n) => match n.as_i64() {
+            Some(1) => Some(true),
+            Some(0) => Some(false),
+            _ => None,
+        },
+        Value::String(s) => match s
+            .trim()
+            .trim_end_matches(|c: char| matches!(c, '.' | '!' | ','))
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "yes" | "true" | "1" | "pass" | "passed" | "y" => Some(true),
             "no" | "false" | "0" | "fail" | "failed" | "n" => Some(false),
             _ => None,
@@ -391,6 +401,7 @@ pub fn build_dpg_vqa_prompt(item: &EvalItem, questions: &[DpgQuestion]) -> Strin
     format!(
         "You are an exact visual question answering (VQA) grader for DPG-Bench.\n\
          Inspect the generated image carefully against the prompt and answer EVERY binary Yes/No question below.\n\
+         Every answer value MUST be a strict JSON boolean (`true` or `false`) — NEVER a count, number, or text string (even for counting questions, answer `true` if the stated count holds and `false` otherwise).\n\
          Prompt: {}\n\n\
          Questions:\n{list}\n\
          Respond ONLY with a valid JSON object mapping every question id to true (Yes) or false (No):\n\

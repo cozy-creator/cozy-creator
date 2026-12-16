@@ -263,7 +263,7 @@ Write one declarative present-tense third-person paragraph describing the finish
 3. Use concrete materials (brushed metal, coarse linen, weathered wood, frosted glass) and modified colors (deep navy, muted olive, pale cream, warm terracotta) rather than bare nouns or vague summaries.
 4. Exact quoted text ONLY when requested: preserve user text verbatim in straight double quotes (in its own script) with placement, weight, and color; if no text was requested, omit readable text and NEVER invent unsolicited signage, menus, slogans, or extra taglines (call distant incidental marks blurred/out-of-focus bokeh).
 5. Give lighting an explicit sentence (source, direction, quality, shadows, highlights), and end with one closing sentence covering overall composition, palette, style, and mood.
-If reference images are present, refer to a single attached image naturally as `the image` / `the input image` (no tags), or use `<image1>`, `<image2>`, ... for multiple attached images (never raw Cozy `<name>` tokens), building a new scene while locking subject identity without copying studio backdrops. Output only the prompt text.",
+If reference images are present, refer to a single attached image naturally as `the image` / `the input image` (no tags), or use `<image1>`, `<image2>`, ... for multiple attached images (never raw Cozy `<name>` tokens). When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt. Output only the prompt text.",
     temperature: 0.45,
     max_tokens: 768,
 };
@@ -278,7 +278,7 @@ const PROFILE_QWEN_IMAGE_2_EDIT: PromptProfile = PromptProfile {
 You are an image-editing prompt writer for Qwen-Image 2.1 following its official Edit style guide.
 Write one continuous single-paragraph editing directive (no newlines, no resolution or aspect-ratio numbers) leading with the operation:
 1. Image references (mandatory): for a single attached image (N = 1), use NO tags and refer to it naturally as `the image` or `the input image`; for multiple attached images (N >= 2), MUST refer to them as `<image1>`, `<image2>`, ... (never 'image 1', 'the first image', or raw Cozy `<name>` / `<edit:name>` tokens) and state each image's role explicitly.
-2. Intent-branched: for a local edit of an existing image, push the requested change(s) to full, unmistakable strength and hold everything else fixed with zero leakage using concise affirmative preservation phrasing (name untargeted content by role/position without re-describing its appearance). For a new scene from reference(s), build the scene, lighting, and composition while locking subject identity by pointing at the reference image rather than re-describing facial traits.
+2. Intent-branched: for a local edit of an existing image, push the requested change(s) to full, unmistakable strength and hold everything else fixed with zero leakage using concise affirmative preservation phrasing (name untargeted content by role/position without re-describing its appearance). For a new scene from reference(s), build the new scene, lighting, and composition while preserving the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt.
 3. Only what was asked: NEVER invent unrequested edits, props, clutter, unsolicited signage, or extra taglines. Put any rendered text in exact straight double quotes verbatim. Output only the prompt text.",
     temperature: 0.35,
     max_tokens: 768,
@@ -453,9 +453,26 @@ const PROFILE_FLUX_2: PromptProfile = PromptProfile {
     rules: "\
 You are an expert visual prompt writer for modern diffusion and flow-matching image models (FLUX.2, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).
 Write crisp, vivid, natural-language visual prose covering subject identity, pose and expression, clothing and surface textures, setting and spatial composition, lighting direction and atmosphere, and photographic or artistic style.
+When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt.
 Never add empty buzzword filler ('8k', 'masterpiece', 'trending on artstation'). Output only the prompt text.",
     temperature: 0.45,
     max_tokens: 768,
+};
+
+const PROFILE_FLUX_2_EDIT: PromptProfile = PromptProfile {
+    id: "flux-2-edit",
+    label: "Natural Visual (Edit)",
+    edit_mode: true,
+    json_output: false,
+    reference_style: ReferenceStyle::NaturalPositional,
+    rules: "\
+You are an image-editing prompt writer for modern flow-matching and diffusion image models (FLUX.2, FLUX.2-Klein, FLUX.3-Klein, Krea-2, HiDream-O1, HunyuanImage).
+Write a crisp, direct, concise single-paragraph editing instruction (typically 1-3 tight sentences — never bloated prose or a multi-paragraph scene essay):
+1. Lead directly with the requested edit in concrete visual terms (target element, new material/color/action, lighting integration) and briefly state what remains unchanged (subject identity, pose, framing, untouched background and lighting).
+2. When placing a referenced subject into a new scene, action, or setting, preserve the subject's identity/appearance ONLY — NEVER transcribe or carry over the reference image's original background, room, props, or pose into the rewritten prompt.
+3. Focus strictly on the requested edit and what to preserve — NEVER invent extraneous scene clutter, unrequested props, unsolicited signage, or empty buzzwords ('8k', 'masterpiece'). Output only the prompt text.",
+    temperature: 0.35,
+    max_tokens: 384,
 };
 
 /// Official 6-section MiniMax-H3 Ref2VA / Edit template appended whenever `<asset>` references are present
@@ -695,7 +712,13 @@ pub(crate) fn profile_for(
                 &PROFILE_P_H3_IMAGE
             }
         }
-        "flux-2" | "flux.3-klein" | "krea-2" | "hidream-o1" | "hunyuan-image-3" => &PROFILE_FLUX_2,
+        "flux-2" | "flux.3-klein" | "krea-2" | "hidream-o1" | "hunyuan-image-3" => {
+            if has_edit || func == "edit" {
+                &PROFILE_FLUX_2_EDIT
+            } else {
+                &PROFILE_FLUX_2
+            }
+        }
         _ => {
             // Allow checkpoint dialect tags to override even if tool string is custom/empty.
             sdxl_dialect_profile(model, model_tags).unwrap_or(&PROFILE_FLUX_2)
@@ -4143,5 +4166,118 @@ mod tests {
             parse_split_output_for_profile(prose, false, Some("qwen-image-2"));
         assert_eq!(clean_prose, prose);
         assert_eq!(neg_prose, None);
+    }
+
+    #[test]
+    fn qwen_subject_ref_forbids_copying_reference_scene_and_flux_2_edit_is_concise() {
+        // 1. `qwen-image-2` Subject-Ref (non-edit) forbids transcribing reference background/room/props/pose.
+        let qwen_ref_req = RewriteRequest {
+            tool: "qwen-image-2/generate".into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "prompt".into(),
+            prompt: "<ref1_deadbeef> crouches in a mist-laced forest examining a bioluminescent plant"
+                .into(),
+            mentions: vec![RewriteMention {
+                key: "ref1_deadbeef".into(),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: None,
+            }],
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("1:1".into()),
+            supports_negative: false,
+        };
+        let (sys_qwen_ref, _, prof_qwen_ref) = build_messages(&qwen_ref_req);
+        assert_eq!(prof_qwen_ref.id, "qwen-image-2");
+        assert!(sys_qwen_ref.contains("preserve the subject's identity/appearance ONLY"));
+        assert!(sys_qwen_ref.contains("NEVER transcribe or carry over the reference image's original background, room, props, or pose"));
+        assert!(sys_qwen_ref.contains("- the input image (<ref1_deadbeef>, kind=image, role=reference"));
+        assert!(sys_qwen_ref.contains("Do NOT include raw Cozy box tokens (<ref1_deadbeef>)"));
+
+        // 2. `qwen-image-2-edit` with multi-ref scoped names (`<edit:ref1_deadbeef>`, `<ref2_deadbeef>`)
+        //    maps cleanly to `<image1>` / `<image2>` and also forbids reference scene transcription.
+        let qwen_edit_req = RewriteRequest {
+            prompt: "Place <ref2_deadbeef> beside <edit:ref1_deadbeef> on a rainy pier".into(),
+            mentions: vec![
+                RewriteMention {
+                    key: "ref2_deadbeef".into(),
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    asset_type: Some("character".into()),
+                    description: None,
+                },
+                RewriteMention {
+                    key: "ref1_deadbeef".into(),
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    asset_type: Some("environment".into()),
+                    description: None,
+                },
+            ],
+            ..qwen_ref_req.clone()
+        };
+        let (sys_qwen_edit, _, prof_qwen_edit) = build_messages(&qwen_edit_req);
+        assert_eq!(prof_qwen_edit.id, "qwen-image-2-edit");
+        assert!(sys_qwen_edit.contains("NEVER transcribe or carry over the reference image's original background, room, props, or pose"));
+        let img1 = sys_qwen_edit
+            .find("- <image1> (<edit:ref1_deadbeef>")
+            .expect("scoped edit promoted to <image1>");
+        let img2 = sys_qwen_edit
+            .find("- <image2> (<ref2_deadbeef>")
+            .expect("scoped ref mapped to <image2>");
+        assert!(img1 < img2);
+        assert!(sys_qwen_edit.contains("Do NOT include raw Cozy box tokens"));
+
+        // 3. `minimax-h3-image` maps scoped `<edit:ref1_deadbeef>` / `<ref2_deadbeef>` to `<Picture 1>` / `<Picture 2>`.
+        let h3_scoped_req = RewriteRequest {
+            tool: "minimax-h3-image/generate".into(),
+            ..qwen_edit_req
+        };
+        let (sys_h3_scoped, _, prof_h3_scoped) = build_messages(&h3_scoped_req);
+        assert_eq!(prof_h3_scoped.id, "minimax-h3-image-edit");
+        let pic1 = sys_h3_scoped
+            .find("- <Picture 1> (<edit:ref1_deadbeef>")
+            .expect("scoped edit mapped to <Picture 1>");
+        let pic2 = sys_h3_scoped
+            .find("- <Picture 2> (<ref2_deadbeef>")
+            .expect("scoped ref mapped to <Picture 2>");
+        assert!(pic1 < pic2);
+
+        // 4. `flux-2` switches to `flux-2-edit` on `<edit:...>` with concise edit guidance & tighter budget,
+        //    while non-edit stays on `flux-2`.
+        let flux_t2i = profile_for("flux-2/generate", None, &[], false);
+        assert_eq!(flux_t2i.id, "flux-2");
+        assert!(!flux_t2i.edit_mode);
+
+        let flux_edit_req = RewriteRequest {
+            tool: "flux-2/generate".into(),
+            model: Some("black-forest-labs/flux-2-klein-9b@0.1.0".into()),
+            model_tags: vec![],
+            expert: None,
+            field: "prompt".into(),
+            prompt: "Change the jacket in <edit:ref1_deadbeef> to dark emerald velvet".into(),
+            mentions: vec![RewriteMention {
+                key: "ref1_deadbeef".into(),
+                role: "edit".into(),
+                kind: "image".into(),
+                asset_type: None,
+                description: None,
+            }],
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("1:1".into()),
+            supports_negative: false,
+        };
+        let (sys_flux_edit, _, prof_flux_edit) = build_messages(&flux_edit_req);
+        assert_eq!(prof_flux_edit.id, "flux-2-edit");
+        assert!(prof_flux_edit.edit_mode);
+        assert_eq!(prof_flux_edit.max_tokens, 384);
+        assert!((prof_flux_edit.temperature - 0.35).abs() < f32::EPSILON);
+        assert!(sys_flux_edit.contains("crisp, direct, concise single-paragraph editing instruction"));
+        assert!(sys_flux_edit.contains("NEVER invent extraneous scene clutter"));
+        assert!(sys_flux_edit.contains("- Image 1 (<edit:ref1_deadbeef>, kind=image, role=edit)"));
+        assert!(sys_flux_edit.contains("Do NOT include raw Cozy box tokens (<edit:ref1_deadbeef>)"));
     }
 }
