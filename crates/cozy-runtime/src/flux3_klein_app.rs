@@ -61,6 +61,8 @@ use tensorfs::store::Checkpoint;
 #[derive(Debug, Clone)]
 pub struct Flux3KleinRequestExtras {
     pub references: Vec<ImageInputSource>,
+    /// Ordered reference mention keys matching `references` (`<key>` / `<edit:key>` -> `image N`).
+    pub reference_keys: Vec<String>,
     /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present on a
     /// non-`upscale` run.
     pub has_edit_target: bool,
@@ -84,6 +86,7 @@ impl Default for Flux3KleinRequestExtras {
     fn default() -> Self {
         Self {
             references: Vec::new(),
+            reference_keys: Vec::new(),
             has_edit_target: false,
             init_image: None,
             denoise: 1.0,
@@ -191,11 +194,62 @@ pub fn resolve_flux3_klein_canvas_dimensions(
         && !extras.upscale
         && extras.megapixels.is_none()
     {
-        Ok(flux3_klein_reference_canvas(ref_w, ref_h).1)
+        if u64::from(ref_w).saturating_mul(u64::from(ref_h)) < 1_048_576 {
+            let target_mp = (f64::from(ref_w) * f64::from(ref_h) / 1_048_576.0).clamp(1.0, 4.0);
+            resolve_flux3_klein_size(ref_w, ref_h, target_mp)
+        } else {
+            Ok(flux3_klein_reference_canvas(ref_w, ref_h).1)
+        }
     } else {
         let target_mp = extras.megapixels.unwrap_or(4.0);
         resolve_flux3_klein_size(ref_w, ref_h, target_mp)
     }
+}
+
+/// Rewrite `<key>` and `<edit:key>` mentions into 1-based `image N` labels before Qwen3-VL-4B
+/// prompt encoding (matching `flux2_app.rs`).
+pub fn resolve_flux3_klein_effective_prompt(
+    prompt: &str,
+    extras: &Flux3KleinRequestExtras,
+) -> String {
+    if extras.reference_keys.is_empty() || !prompt.contains('<') {
+        return prompt.to_owned();
+    }
+    let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
+    for (idx, key) in extras.reference_keys.iter().enumerate() {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        replacements
+            .entry(trimmed)
+            .or_insert_with(|| format!("image {}", idx + 1));
+    }
+    if replacements.is_empty() {
+        return prompt.to_owned();
+    }
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>') {
+            let candidate = after_open[..close].trim();
+            let lookup = candidate
+                .get(..5)
+                .filter(|head| head.eq_ignore_ascii_case("edit:"))
+                .map_or(candidate, |_| candidate[5..].trim());
+            if let Some(replacement) = replacements.get(lookup) {
+                out.push_str(replacement);
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
 }
 
 impl Flux3KleinRequestExtras {
@@ -226,6 +280,7 @@ impl Flux3KleinRequestExtras {
         };
 
         let mut references = Vec::new();
+        let mut reference_keys = Vec::new();
         let mut edit_ref_index: Option<usize> = None;
         if let Some(arr_val) = obj
             .get("references")
@@ -244,6 +299,15 @@ impl Flux3KleinRequestExtras {
             }
             for (i, item) in arr.iter().enumerate() {
                 let role = parse_reference_role_field(item)?;
+                let ref_key = item
+                    .as_object()
+                    .and_then(|m| {
+                        m.get("key")
+                            .or_else(|| m.get("name"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("")
+                    .to_owned();
                 let idx = references.len();
                 record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                 references.push(ImageInputSource::from_json(
@@ -251,12 +315,15 @@ impl Flux3KleinRequestExtras {
                     inputs_map,
                     &format!("references[{i}]"),
                 )?);
+                reference_keys.push(ref_key);
             }
             if let Some(idx) = edit_ref_index
                 && idx > 0
             {
                 let img = references.remove(idx);
+                let key = reference_keys.remove(idx);
                 references.insert(0, img);
+                reference_keys.insert(0, key);
                 edit_ref_index = Some(0);
             }
         }
@@ -271,7 +338,8 @@ impl Flux3KleinRequestExtras {
             if extracted.promote_edit_to_front() {
                 edit_ref_index = Some(0);
             }
-            for (_, src) in extracted.image_references {
+            for (key, src) in extracted.image_references {
+                reference_keys.push(key);
                 references.push(src);
             }
         }
@@ -362,6 +430,7 @@ impl Flux3KleinRequestExtras {
 
         Ok(Self {
             references,
+            reference_keys,
             has_edit_target,
             init_image,
             denoise,
@@ -446,9 +515,11 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
     let cfg = pipeline.transformer().config.clone();
     let expected_dim = cfg.joint_attention_dim;
 
-    // 1. Extract positive (and optional negative for base CFG) Qwen3-VL-4B conditioning.
+    // 1. Extract positive (and optional negative for base CFG) Qwen3-VL-4B conditioning,
+    //    rewriting `<key>` / `<edit:key>` tokens to 1-based `image N` references.
+    let effective_prompt = resolve_flux3_klein_effective_prompt(&params.prompt, extras);
     let pos_hs = prepare_flux3_klein_conditioning_cached(
-        &params.prompt,
+        &effective_prompt,
         expected_dim,
         llm_cfg,
         llm_cache,
@@ -994,7 +1065,8 @@ mod tests {
     #[test]
     fn flux3_klein_megapixels_and_single_reference_aspect_ratio_preservation() {
         // 1. Single reference with omitted aspect_ratio/width/height/megapixels preserves its
-        //    native aspect ratio via `reference_canvas` (`packages/flux-3-klein/flux_3_klein/klein.py:139-148`).
+        //    aspect ratio with a 1.0 MP minimum floor (`512x512` -> `1024x1024`, `1280x720` ->
+        //    `1376x768`), while >= 1 MP references keep native dimensions via `reference_canvas`.
         let extras = Flux3KleinRequestExtras::from_payload(
             &json!({"references": ["img0.png"]}),
             "generate_turbo",
@@ -1004,9 +1076,19 @@ mod tests {
         assert!(!extras.explicit_dimensions);
         assert_eq!(extras.megapixels, None);
         assert_eq!(
+            resolve_flux3_klein_canvas_dimensions(1024, 1024, &extras, Some((512, 512)), 1)
+                .unwrap(),
+            (1024, 1024)
+        );
+        assert_eq!(
             resolve_flux3_klein_canvas_dimensions(1024, 1024, &extras, Some((1280, 720)), 1)
                 .unwrap(),
-            (1280, 720)
+            (1376, 768)
+        );
+        assert_eq!(
+            resolve_flux3_klein_canvas_dimensions(1024, 1024, &extras, Some((1920, 1080)), 1)
+                .unwrap(),
+            (1920, 1088)
         );
         // Oversized single reference (> 4 MiP) is fitted down while preserving aspect ratio on 16px grid.
         let (w_big, h_big) =
@@ -1102,6 +1184,30 @@ mod tests {
                 &BTreeMap::new(),
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn flux3_klein_rewrites_mentions_and_edit_tokens_after_edit_promotion() {
+        let payload = json!({
+            "prompt": {
+                "text": "Place <hat> on <edit:hero> in the park",
+                "references": [
+                    {"key": "hat", "type": "image", "file": {"path": "/tmp/hat.png"}, "role": "reference"},
+                    {"key": "hero", "type": "image", "file": {"path": "/tmp/hero.png"}, "role": "edit"}
+                ]
+            }
+        });
+        let extras =
+            Flux3KleinRequestExtras::from_payload(&payload, "generate", &BTreeMap::new()).unwrap();
+        assert!(extras.has_edit_target);
+        assert_eq!(
+            extras.reference_keys,
+            vec!["hero".to_owned(), "hat".to_owned()]
+        );
+        assert_eq!(
+            resolve_flux3_klein_effective_prompt("Place <hat> on <edit:hero> in the park", &extras),
+            "Place image 2 on image 1 in the park"
         );
     }
 }

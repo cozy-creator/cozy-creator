@@ -518,7 +518,7 @@ impl<'a> RewriteProject<'a> {
         let model_tags =
             resolve_model_tags_from(self.cache, &self.hub, effective_model, asked.model_tags);
         let expert = resolve_model_expert_from(self.cache, &self.hub, effective_model);
-        let rewrite_req = RewriteRequest {
+        let mut rewrite_req = RewriteRequest {
             tool,
             model,
             model_tags,
@@ -531,6 +531,10 @@ impl<'a> RewriteProject<'a> {
             supports_negative,
         };
         let (system, user, profile) = rewrite::build_messages(&rewrite_req);
+        // Structured JSON profiles (`fibo-2`, `ideogram-4-6`) never emit plain-text `NEGATIVE:`
+        // splits (e.g. `fibo-2/generate` uses structured JSON negatives internally).
+        let supports_negative = supports_negative && !profile.json_output;
+        rewrite_req.supports_negative = supports_negative;
 
         PreparedRewrite {
             request: rewrite_req,

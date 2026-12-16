@@ -155,7 +155,7 @@ impl Default for Flux2RequestExtras {
 /// - On `flux-2/upscale`, fits `megapixels` (default `4.0` MP).
 /// - On `<edit:name>` edits (`has_edit_target == true`) or explicit `edit_frame`, fits the framed
 ///   aspect ratio at `megapixels` (defaulting to the framed target's binary megapixels clamped to
-///   `0.25..=4.0` MP).
+///   `1.0..=4.0` MP).
 pub fn resolve_flux2_upscale_dimensions(
     params_w: u32,
     params_h: u32,
@@ -175,7 +175,7 @@ pub fn resolve_flux2_upscale_dimensions(
                 .edit_frame
                 .map_or((sw, sh), |f| f.framed_dimensions(sw, sh));
             let target_mp = extras.megapixels.unwrap_or_else(|| {
-                (f64::from(fw) * f64::from(fh) / (1024.0 * 1024.0)).clamp(0.25, 4.0)
+                (f64::from(fw) * f64::from(fh) / (1024.0 * 1024.0)).clamp(1.0, 4.0)
             });
             let (w, h, _warns) =
                 flux_2::fit_canvas_size(fw, fh, target_mp).map_err(|e| e.to_string())?;
@@ -1851,6 +1851,28 @@ mod tests {
         assert!(fw > fh, "2x horizontal outpaint of 3:4 must be landscape, got {fw}x{fh}");
         assert_eq!(fw % flux_2::FLUX2_PATCH_PX, 0);
         assert_eq!(fh % flux_2::FLUX2_PATCH_PX, 0);
+
+        // 6. Small `<edit:...>` target (e.g. 480x576 ≈ 0.26 MP) floors at 1.0 MP preserving aspect ratio.
+        let small_edit = Flux2RequestExtras::from_payload(
+            &json!({
+                "prompt": {
+                    "text": "recolor <hero>",
+                    "references": [{"key": "hero", "type": "image", "file": "in0", "role": "edit"}]
+                }
+            }),
+            &inputs,
+        )
+        .unwrap();
+        let (sw, sh) =
+            resolve_flux2_upscale_dimensions(2048, 2048, &small_edit, Some((480, 576))).unwrap();
+        assert!(
+            sh > sw,
+            "5:6 portrait edit must stay portrait, got {sw}x{sh}"
+        );
+        assert!(
+            u64::from(sw) * u64::from(sh) >= 950_000,
+            "small edit must floor at ~1.0 MP, got {sw}x{sh}"
+        );
         assert!(
             Flux2RequestExtras::from_payload(
                 &json!({"edit_frame": {"x": 0.0, "y": 0.0, "w": 0.0, "h": 1.0}}),

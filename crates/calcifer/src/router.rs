@@ -1092,8 +1092,10 @@ fn contains_trigger_ci(prompt: &str, trigger: &str) -> bool {
 ///    `face_identity`) while preserving explicit user-set node params (never silently overriding
 ///    user `aspect_ratio` / `megapixels` / `face_identity` / `duration` / `seed`).
 /// 5. `negative_prompt` is stripped unless the chosen tool declares `negative_prompt`.
-/// 6. `prompt` runs `rewrite::clean_prompt_output` and `rewrite::verify_preserved_mentions` —
-///    recording a warning and preserving any dropped `<...>` mentions cleanly.
+/// 6. `prompt` runs `rewrite::clean_prompt_output` and, for profiles whose native template uses
+///    Cozy `<...>` angle mentions (`minimax-h3`, `minimax-h3-edit`), runs
+///    `rewrite::verify_preserved_mentions` — recording a warning and preserving dropped mentions
+///    without corrupting JSON or positional-reference prompts.
 pub(crate) fn validate_and_finalize_plan(
     raw_output: &str,
     router_model: Option<String>,
@@ -1260,17 +1262,28 @@ pub(crate) fn validate_and_finalize_plan(
             prompt.push_str(trigger);
         }
     }
-    let missing_mentions = rewrite::verify_preserved_mentions(&input.original_prompt, &prompt);
-    if !missing_mentions.is_empty() {
-        warnings.push(format!(
-            "Router omitted original mention(s): {}; preserved them automatically.",
-            missing_mentions.join(", ")
-        ));
-        prompt = format!("{} {prompt}", missing_mentions.join(" "));
+    let chosen_profile = rewrite::profile_for(
+        &chosen.id,
+        selected_checkpoint
+            .as_deref()
+            .or(chosen.default_model.as_deref()),
+        &[],
+        false,
+    );
+    if rewrite::profile_preserves_angle_mentions(chosen_profile.id) {
+        let missing_mentions = rewrite::verify_preserved_mentions(&input.original_prompt, &prompt);
+        if !missing_mentions.is_empty() {
+            warnings.push(format!(
+                "Router omitted original mention(s): {}; preserved them automatically.",
+                missing_mentions.join(", ")
+            ));
+            prompt = format!("{} {prompt}", missing_mentions.join(" "));
+        }
     }
 
-    // 5. Gate `negative_prompt` strictly on `chosen.supports_negative_prompt`.
-    let negative_prompt = if chosen.supports_negative_prompt {
+    // 5. Gate `negative_prompt` strictly on `chosen.supports_negative_prompt` (and skip plain-text
+    //    negatives on structured JSON profiles like `fibo-2` / `ideogram-4-6`).
+    let negative_prompt = if chosen.supports_negative_prompt && !chosen_profile.json_output {
         raw.negative_prompt
             .as_deref()
             .map(rewrite::clean_prompt_output)
@@ -2157,8 +2170,8 @@ mod tests {
         // CFG-free `flux-2/image` MUST strip `negative_prompt`.
         assert_eq!(plan.negative_prompt, None);
         assert_eq!(plan.provenance.negative_prompt, None);
-        // Omitted `<hero>` was warned and preserved automatically.
-        assert!(plan.prompt.contains("<hero>"));
+        // Non-angle-mention tools (`flux-2/image`) MUST NOT prepend raw `<hero>` tokens.
+        assert!(!plan.prompt.contains("<hero>"));
         assert!(
             plan.provenance
                 .warnings
@@ -2178,11 +2191,87 @@ mod tests {
                 .any(|w| w.contains("incompatible LoRA"))
         );
         assert!(
-            plan.provenance
+            !plan
+                .provenance
                 .warnings
                 .iter()
                 .any(|w| w.contains("omitted original mention"))
         );
+
+        // Case B: Native angle-mention video tool (`minimax-h3/generate`) DOES warn & restore
+        // omitted `<hero>` tokens automatically.
+        let video_catalog = crate::toolbox::build_tool_catalog(&tools, &entries, Some("video"));
+        let video_candidates = filter_candidate_tools(
+            &video_catalog,
+            "video",
+            "Follow <hero> across the cliffs",
+            &[],
+        );
+        let raw_h3 = r#"{
+          "tool": "minimax-h3/generate",
+          "params": {},
+          "prompt": "[Shot 1] Wide tracking shot across basalt cliffs at dusk.",
+          "rationale": "Video test"
+        }"#;
+        let video_input = RouteInput {
+            node_kind: "video".into(),
+            original_prompt: "Follow <hero> across the cliffs".into(),
+            mentions: vec![],
+            user_params: Map::new(),
+            images: vec![],
+        };
+        let video_plan = validate_and_finalize_plan(
+            raw_h3,
+            Some("qwen4".into()),
+            &video_input,
+            &video_candidates,
+            &video_catalog,
+            &tools,
+        )
+        .unwrap();
+        assert_eq!(video_plan.tool, "minimax-h3/generate");
+        assert!(video_plan.prompt.contains("<hero>"));
+        assert!(
+            video_plan
+                .provenance
+                .warnings
+                .iter()
+                .any(|w| w.contains("omitted original mention"))
+        );
+
+        // Case C: JSON-output tool (`ideogram-4-6/image`) with `<edit:foo>` MUST NOT prepend
+        // `<edit:foo> ` onto the JSON payload.
+        let edit_candidates =
+            filter_candidate_tools(&catalog, "image", "Recolor jacket on <edit:foo>", &[]);
+        let raw_ideo = r#"{
+          "tool": "ideogram-4-6/image",
+          "params": {},
+          "prompt": "{\"instruction_caption\":{\"high_level_instruction\":\"Recolor jacket in image 1 to green\"}}",
+          "rationale": "Ideogram JSON edit"
+        }"#;
+        let edit_input = RouteInput {
+            node_kind: "image".into(),
+            original_prompt: "Recolor jacket on <edit:foo>".into(),
+            mentions: vec![],
+            user_params: Map::new(),
+            images: vec![],
+        };
+        let ideo_plan = validate_and_finalize_plan(
+            raw_ideo,
+            Some("qwen4".into()),
+            &edit_input,
+            &edit_candidates,
+            &catalog,
+            &tools,
+        )
+        .unwrap();
+        assert_eq!(ideo_plan.tool, "ideogram-4-6/image");
+        assert!(
+            ideo_plan.prompt.starts_with('{'),
+            "JSON prompt must not be corrupted with prepended angle mention: {}",
+            ideo_plan.prompt
+        );
+        assert!(!ideo_plan.prompt.contains("<edit:foo>"));
     }
 
     #[test]
