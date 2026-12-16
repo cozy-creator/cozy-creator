@@ -39,7 +39,7 @@ on:
       sm_arches:
         description: "Comma-separated Linux CUDA SM architectures to build"
         required: false
-        default: '80,86,89,90,100,120'
+        default: '80,86,89,90,100,103,120,121'
         type: string
       reuse_sidecars_from:
         description: "Optional immutable versioned strassen-v* release tag to reuse verified CUDA sidecars from (e.g. strassen-v0.29.4)"
@@ -137,7 +137,7 @@ jobs:
           ws_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           sha8="${GITHUB_SHA:0:8}"
           version="${tag:-${ws_version}+g${sha8}}"
-          arches="${INPUT_SM_ARCHES:-80,86,89,90,100,120}"
+          arches="${INPUT_SM_ARCHES:-80,86,89,90,100,103,120,121}"
           for sm in ${arches//,/ }; do
             case "$sm" in
               80|86|89|90|100|103|120|121) ;;
@@ -335,19 +335,47 @@ jobs:
           set -euo pipefail
           nvcc --version
 
-          # Use -real (SASS-only) for every SM except the last, which keeps SASS+PTX
-          # (e.g. 80-real;86-real;89-real;90-real;100-real;120). Avoids embedding and
-          # compressing 5 redundant virtual PTX stages per translation unit while keeping
-          # full native SASS across all target SMs and forward PTX on the top SM.
-          IFS=',' read -r -a sm_list <<< "$SM_ARCHES"
+          # Filter CMAKE_CUDA_ARCHITECTURES to architectures accepted by pinned llama.cpp CMake
+          # (`103` runs via `100` PTX forward-compat; `121` runs via `120` PTX forward-compat)
+          # while Strassen sidecars compile native SASS for all 8 SMs (`80..121`).
+          # Use -real (SASS-only) for every SM except the last (and `100`/`120` when carrying
+          # PTX forward-compat for `103`/`121`).
+          IFS=',' read -r -a raw_sm_list <<< "$SM_ARCHES"
+          need_100_ptx=0
+          need_120_ptx=0
+          sm_list=()
+          for sm in "${raw_sm_list[@]}"; do
+            case "$sm" in
+              103)
+                need_100_ptx=1
+                sm="100"
+                ;;
+              121)
+                need_120_ptx=1
+                sm="120"
+                ;;
+            esac
+            seen=0
+            if [ "${#sm_list[@]}" -gt 0 ]; then
+              for existing in "${sm_list[@]}"; do
+                if [ "$existing" = "$sm" ]; then
+                  seen=1
+                  break
+                fi
+              done
+            fi
+            if [ "$seen" -eq 0 ]; then
+              sm_list+=("$sm")
+            fi
+          done
           cuda_arch_list=()
           last_idx=$(( ${#sm_list[@]} - 1 ))
           for i in "${!sm_list[@]}"; do
             sm="${sm_list[$i]}"
-            if [ "$i" -lt "$last_idx" ]; then
-              cuda_arch_list+=("${sm}-real")
-            else
+            if [ "$i" -eq "$last_idx" ] || { [ "$sm" = "100" ] && [ "$need_100_ptx" -eq 1 ]; } || { [ "$sm" = "120" ] && [ "$need_120_ptx" -eq 1 ]; }; then
               cuda_arch_list+=("${sm}")
+            else
+              cuda_arch_list+=("${sm}-real")
             fi
           done
           CUDA_ARCHES="$(IFS=';'; echo "${cuda_arch_list[*]}")"
@@ -1446,7 +1474,8 @@ jobs:
               -CutlassDir $CutlassDir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            # Verify expected quantized/CUTLASS symbols were exported from the DLL.
+            # Verify expected quantized/CUTLASS/Sol symbols were exported from the DLL
+            # (matching `ArchSpec::required_sidecar_symbols(is_windows = true)`).
             $ExportsText = (& dumpbin /EXPORTS $OutDll | Out-String)
             if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed for $OutDll" }
             $RequiredSyms = @(
@@ -1456,8 +1485,14 @@ jobs:
               "strassen_rms_rope",
               "cozy_int8_mma_sync_gemm",
               "strassen_w4a8_gemm",
-              "strassen_conv8"
+              "strassen_conv8",
+              "strassen_attn_sol_workspace_bytes",
+              "strassen_attn_sol_bf16",
+              "strassen_attn_int8_dense_bf16"
             )
+            if ([int]$Sm -ge 89) {
+              $RequiredSyms += @("strassen_attn_fp8_hadamard_quant_bf16")
+            }
             if ($Sm -eq "120" -or $Sm -eq "121") {
               $RequiredSyms += @("strassen_svdq_quantize", "strassen_svdq_gemm")
             }

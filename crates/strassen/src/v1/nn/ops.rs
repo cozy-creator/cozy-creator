@@ -653,48 +653,65 @@ pub fn affine_modulate(
                 x_c.dtype()
             )));
         }
-        let mut out_mut = out;
-        copy_into(ctx, &x_c, &mut out_mut)?;
-        gate_residual_in_place(ctx, &mut out_mut, &x_c, Some(scale))?;
+        let dim_i32 = i32::try_from(cols)
+            .map_err(|_| Error::Config(format!("nn::affine_modulate cols {cols} overflows i32")))?;
+        // Materialize contiguous modulation inputs strictly BEFORE resolving CUDA VAs so scratch
+        // slab growth cannot invalidate previously resolved device pointers.
         let sh_c = contiguous(ctx, shift)?;
-        if shift_rows == rows {
-            let sh_view = if sh_c.shape() == out_mut.shape() {
-                sh_c
-            } else {
-                sh_c.view(out_mut.dim_vec())?
-            };
-            add_in_place(ctx, &mut out_mut, &sh_view)?;
-        } else {
+        let sc_c = contiguous(ctx, scale)?;
+        let rpf_sh = if shift_rows == 1 { 0 } else { rows_per_shift };
+        let rpf_sc = if scale_rows == 1 { 0 } else { rows_per_scale };
+        if rpf_sh == rpf_sc {
             let cuda = ctx.engine().cuda_inner()?;
-            let out_va = cuda.resolve_va(&out_mut)?;
+            let x_va = cuda.resolve_va(&x_c)?;
             let sh_va = cuda.resolve_va(&sh_c)?;
-            let rpf = rows_per_shift.max(1) as usize;
-            let row_bytes = (cols * DType::Bf16.byte_size()) as u64;
-            for f in 0..shift_rows {
-                let dst_va = out_va + (f * rpf) as u64 * row_bytes;
-                let bias_va = sh_va + f as u64 * row_bytes;
-                if cuda
-                    .ops()
-                    .add_bias_bf16(
-                        dst_va,
-                        bias_va,
-                        rpf as i64,
-                        cols as i32,
-                        cuda.compute_stream(),
-                    )
-                    .is_err()
-                {
-                    let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
-                        Error::Kernel(
-                            "CUDA sidecar missing strassen_add_bias_bf16 for nn::affine_modulate"
-                                .into(),
-                        )
-                    })?;
-                    conv_ops.add_bias_bf16(dst_va, bias_va, rpf, cols, cuda.compute_stream())?;
-                }
-            }
+            let sc_va = cuda.resolve_va(&sc_c)?;
+            let out_va = cuda.resolve_va(&out)?;
+            cuda.ops().affine_modulate_bf16(
+                x_va,
+                Some(sh_va),
+                Some(sc_va),
+                out_va,
+                rows as i64,
+                dim_i32,
+                rpf_sh,
+                cuda.compute_stream(),
+            )?;
+        } else {
+            // Use a non-aliasing temporary buffer so `affine_modulate_kernel`'s `__restrict__`
+            // `x` and `out` pointers never alias across the two passes.
+            ctx.scope(|s| {
+                let tmp = s.alloc_like(&x_c)?;
+                let cuda = s.engine().cuda_inner()?;
+                let x_va = cuda.resolve_va(&x_c)?;
+                let sh_va = cuda.resolve_va(&sh_c)?;
+                let sc_va = cuda.resolve_va(&sc_c)?;
+                let tmp_va = cuda.resolve_va(&tmp)?;
+                let out_va = cuda.resolve_va(&out)?;
+                let stream = cuda.compute_stream();
+                cuda.ops().affine_modulate_bf16(
+                    x_va,
+                    None,
+                    Some(sc_va),
+                    tmp_va,
+                    rows as i64,
+                    dim_i32,
+                    rpf_sc,
+                    stream,
+                )?;
+                cuda.ops().affine_modulate_bf16(
+                    tmp_va,
+                    Some(sh_va),
+                    None,
+                    out_va,
+                    rows as i64,
+                    dim_i32,
+                    rpf_sh,
+                    stream,
+                )
+            })?;
         }
-        return Ok(out_mut);
+        return Ok(out);
     }
 
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
@@ -3440,6 +3457,30 @@ pub fn tiled_single_head_sdpa_bf16(
     out: &mut Tensor,
     tile_q: usize,
 ) -> Result<()> {
+    let scale = if q.ndim() == 4 {
+        let d = q.dim(3)?;
+        if d > 0 {
+            1.0_f32 / (d as f32).sqrt()
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+    tiled_single_head_sdpa_bf16_scaled(ctx, q, k, v, out, tile_q, scale)
+}
+
+/// Internal explicit-scale entrypoint backing [`tiled_single_head_sdpa_bf16`] and
+/// [`crate::v1::nn::attention::Attention`] auto-routing for single-head `d > 256` VAE attention.
+pub(crate) fn tiled_single_head_sdpa_bf16_scaled(
+    ctx: &StepCtx,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    out: &mut Tensor,
+    tile_q: usize,
+    scale: f32,
+) -> Result<()> {
     q.validate_live()?;
     k.validate_live()?;
     v.validate_live()?;
@@ -3492,7 +3533,6 @@ pub fn tiled_single_head_sdpa_bf16(
         ));
     }
     let bq = if tile_q == 0 { 2048 } else { tile_q }.min(seq_q);
-    let scale = 1.0_f32 / (d as f32).sqrt();
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {

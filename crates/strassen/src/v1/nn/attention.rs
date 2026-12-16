@@ -9,7 +9,7 @@
 use crate::v1::ctx::StepCtx;
 use crate::v1::nn::ops::cat;
 #[cfg(feature = "cuda")]
-use crate::v1::nn::ops::{contiguous, to_dtype};
+use crate::v1::nn::ops::{contiguous, tiled_single_head_sdpa_bf16_scaled, to_dtype};
 #[cfg(feature = "cuda")]
 use crate::v1::tensor::DType;
 use crate::v1::tensor::{Layout, Tensor};
@@ -877,10 +877,9 @@ impl Attention {
             ));
         }
 
-        // Large head_dim (e.g. SDXL VAE head_dim=512) dispatches through `StrassenConvVaeOps::flash_sdpa_bf16`
-        // which requires contiguous Q/K/V/O buffers.
+        // Large head_dim (e.g. SDXL VAE head_dim=512) requires contiguous Q/K/V/O buffers.
         let need_contiguous_out = d > 256 || spec.head_gate.is_some();
-        let (out_target, needs_copy_back) = if !need_contiguous_out || out.is_contiguous() {
+        let (mut out_target, needs_copy_back) = if !need_contiguous_out || out.is_contiguous() {
             (out.clone(), false)
         } else {
             (ctx.alloc([b, s_q, h_q, d], out.dtype())?, true)
@@ -988,27 +987,45 @@ impl Attention {
                     cuda.compute_stream(),
                 )?;
             } else if d > 256 {
-                let q_c = contiguous(ctx, q)?;
-                let k_c = contiguous(ctx, &k_mha)?;
-                let v_c = contiguous(ctx, &v_mha)?;
-                let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
-                    Error::Kernel(format!(
-                        "CUDA Attention head_dim={d} (>256) requires strassen_conv_vae bundle"
-                    ))
-                })?;
-                conv_ops.flash_sdpa_bf16(
-                    cuda.resolve_va(&q_c)?,
-                    cuda.resolve_va(&k_c)?,
-                    cuda.resolve_va(&v_c)?,
-                    cuda.resolve_va(&out_target)?,
-                    b,
+                if should_use_tiled_single_head_sdpa(
                     h_q,
-                    s_q,
-                    s_k,
+                    h_kv,
                     d,
-                    scale,
-                    cuda.compute_stream(),
-                )?;
+                    spec.causal,
+                    cuda.ops().has_row_softmax_bf16(),
+                ) {
+                    tiled_single_head_sdpa_bf16_scaled(
+                        ctx,
+                        q,
+                        &k_mha,
+                        &v_mha,
+                        &mut out_target,
+                        2048,
+                        scale,
+                    )?;
+                } else {
+                    let q_c = contiguous(ctx, q)?;
+                    let k_c = contiguous(ctx, &k_mha)?;
+                    let v_c = contiguous(ctx, &v_mha)?;
+                    let conv_ops = cuda.conv_vae_ops().ok_or_else(|| {
+                        Error::Kernel(format!(
+                            "CUDA Attention head_dim={d} (>256) requires strassen_conv_vae bundle"
+                        ))
+                    })?;
+                    conv_ops.flash_sdpa_bf16(
+                        cuda.resolve_va(&q_c)?,
+                        cuda.resolve_va(&k_c)?,
+                        cuda.resolve_va(&v_c)?,
+                        cuda.resolve_va(&out_target)?,
+                        b,
+                        h_q,
+                        s_q,
+                        s_k,
+                        d,
+                        scale,
+                        cuda.compute_stream(),
+                    )?;
+                }
             } else {
                 // Never hold resolved device VAs across `ws_ctx.alloc` or any scratch allocation:
                 // if the backing raw scratch slab grows (`cuMemAlloc` + `cuMemFree`), previously
@@ -1787,6 +1804,21 @@ pub(crate) fn expand_gqa_kv_tensor(
     repeated.view([b, seq, num_heads, head_dim])
 }
 
+/// Whether `Attention::forward_cuda_into` should auto-route single-head `d > 256` attention
+/// (SDXL / FLUX / Krea-2 VAE mid-block `heads == 1, d == 512`) to cuBLASLt Tensor Core
+/// `tiled_single_head_sdpa_bf16_scaled` instead of the scalar `flash_sdpa_hd512_bf16` fallback.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn should_use_tiled_single_head_sdpa(
+    h_q: usize,
+    h_kv: usize,
+    d: usize,
+    causal: bool,
+    has_row_softmax: bool,
+) -> bool {
+    h_q == 1 && h_kv == 1 && d > 256 && !causal && has_row_softmax
+}
+
 #[cfg(test)]
 mod gqa_tests {
     use super::*;
@@ -2285,5 +2317,19 @@ mod gqa_tests {
             scope_count >= 5,
             "expected at least 5 ws_ctx.alloc scopes (Int8Dense, Sol, Attn4, Attn4 fallback, Sage3 fallback), found {scope_count}"
         );
+    }
+
+    #[test]
+    fn single_head_large_head_dim_routes_to_tiled_tensor_core_sdpa() {
+        // SDXL / FLUX / Krea-2 VAE mid-block (heads=1, d=512, non-causal) MUST route to tiled Tensor Core SDPA.
+        assert!(should_use_tiled_single_head_sdpa(1, 1, 512, false, true));
+        assert!(should_use_tiled_single_head_sdpa(1, 1, 384, false, true));
+        // Standard head_dim <= 256 stays on cuDNN 9 / FA2.
+        assert!(!should_use_tiled_single_head_sdpa(1, 1, 256, false, true));
+        assert!(!should_use_tiled_single_head_sdpa(1, 1, 128, false, true));
+        // Multi-head, causal, or missing row_softmax stays on scalar fallback.
+        assert!(!should_use_tiled_single_head_sdpa(2, 2, 512, false, true));
+        assert!(!should_use_tiled_single_head_sdpa(1, 1, 512, true, true));
+        assert!(!should_use_tiled_single_head_sdpa(1, 1, 512, false, false));
     }
 }

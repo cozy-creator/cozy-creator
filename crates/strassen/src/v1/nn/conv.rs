@@ -1201,11 +1201,23 @@ impl Conv3d {
             let effective_lane = ctx
                 .quant_policy()
                 .resolve_lane(&self.weight.key, self.weight.lane, arch);
+            let voxels = n * t_in * h_in * w_in;
             if effective_lane == QuantLane::Int8ConvRot
                 && self.weight.lane == QuantLane::Int8ConvRot
                 && crate::ops::select_conv8_config(arch, cuda.ops().has_conv8()).is_some()
+                && cuda.ops().has_int8_convrot()
                 && cfg.stride == (1, 1, 1)
-                && pt_l == pt_r
+                && conv8_temporal_padding_supported(pt_l, pt_r)
+                && matches!(x.dtype(), DType::Bf16 | DType::Fp16)
+                && voxels > 0
+                && c_in > 0
+                && c_in.is_multiple_of(256)
+                && c_in <= 32_768
+                && c_out > 0
+                && c_out.is_multiple_of(8)
+                && cfg.kernel.0 <= 8
+                && cfg.kernel.1 <= 8
+                && cfg.kernel.2 <= 8
             {
                 if !is_ndhwc {
                     return Err(Error::Config(format!(
@@ -1217,56 +1229,84 @@ impl Conv3d {
                 let out = ctx
                     .alloc([n, t_out, h_out, w_out, c_out], x.dtype())?
                     .with_layout(Layout::Nhwc);
+                if out.numel() == 0 {
+                    return Ok(out);
+                }
+                let trs = cfg.kernel.0 * cfg.kernel.1 * cfg.kernel.2;
+                let (w_dtype, _w_shape, w_len) =
+                    cuda.resolve_weight_part_meta(&self.weight, "weight")?;
+                let (s_dtype, s_shape, s_len) =
+                    cuda.resolve_weight_part_meta(&self.weight, "scale")?;
+                let ws_tap = validate_conv8_weight_parts(
+                    &self.weight.key,
+                    c_out,
+                    trs,
+                    c_in,
+                    &w_dtype,
+                    w_len,
+                    &s_dtype,
+                    &s_shape,
+                    s_len,
+                )?;
                 return ctx.scope(|s| {
-                    let voxels = n * t_in * h_in * w_in;
+                    // Allocate all scratch buffers and optional F32 bias cast strictly BEFORE
+                    // resolving any CUDA VAs so scratch slab growth cannot invalidate pointers.
                     let x_q = s.alloc([n, t_in, h_in, w_in, c_in], DType::I8)?;
                     let x_scales = s.alloc([voxels], DType::F32)?;
                     let x_c = contiguous(s, x)?;
-                    cuda.ops().conv8_quant(
-                        cuda.resolve_va(&x_c)?,
-                        0,
-                        0,
-                        cuda.resolve_va(&x_q)?,
-                        cuda.resolve_va(&x_scales)?,
-                        voxels as i64,
-                        c_in as i64,
-                        false,
-                        x_c.dtype() == DType::Fp16,
-                        s.engine().sm_count(),
-                        cuda.compute_stream(),
-                    )?;
-                    let trs = cfg.kernel.0 * cfg.kernel.1 * cfg.kernel.2;
+                    let bias_f32: Option<Tensor> = match &self.bias {
+                        Some(b) if b.dtype == DType::F32 => Some(b.as_tensor().clone()),
+                        Some(b) => Some(to_dtype(s, b.as_tensor(), DType::F32)?),
+                        None => None,
+                    };
+                    let x_c_va = cuda.resolve_va(&x_c)?;
+                    let x_q_va = cuda.resolve_va(&x_q)?;
+                    let x_scales_va = cuda.resolve_va(&x_scales)?;
                     let w_va = cuda.resolve_va(self.weight.as_tensor())?;
                     let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
-                    let bias_view = match &self.bias {
+                    let out_va = cuda.resolve_va(&out)?;
+                    let bias_view = match &bias_f32 {
                         Some(b) => Some(TensorView::new(
-                            cuda.resolve_va(b.as_tensor())?,
-                            b.dtype,
+                            cuda.resolve_va(b)?,
+                            DType::F32,
                             vec![c_out],
                         )?),
                         None => None,
                     };
+                    // Rotate and quantize each voxel's `c_in` channels with regular H256
+                    // (`cozy_int8_rotate_quantize`, exact match for `conv8.cuh` `rotate_quant`,
+                    // works for any `c_in % 256 == 0 <= 32768` with no NULL norm pointers).
+                    gpu_ops::quantize_int8_convrot(
+                        cuda.ops(),
+                        arch,
+                        &TensorView::new(x_c_va, x_c.dtype(), vec![voxels, c_in])?,
+                        &TensorView::new(x_q_va, DType::I8, vec![voxels, c_in])?,
+                        &TensorView::new(x_scales_va, DType::F32, vec![voxels])?,
+                        None,
+                        cuda.compute_stream(),
+                    )?;
+                    let ws_dims = if ws_tap {
+                        vec![c_out, trs]
+                    } else {
+                        vec![c_out]
+                    };
                     gpu_ops::conv8_3d(
                         cuda.ops(),
                         arch,
-                        &TensorView::new(
-                            cuda.resolve_va(&x_q)?,
-                            DType::I8,
-                            vec![n, t_in, h_in, w_in, c_in],
-                        )?,
-                        &TensorView::new(cuda.resolve_va(&x_scales)?, DType::F32, vec![voxels])?,
+                        &TensorView::new(x_q_va, DType::I8, vec![n, t_in, h_in, w_in, c_in])?,
+                        &TensorView::new(x_scales_va, DType::F32, vec![voxels])?,
                         &TensorView::new(w_va, DType::I8, vec![c_out, trs, c_in])?,
-                        &TensorView::new(ws_va, DType::F32, vec![c_out])?,
+                        &TensorView::new(ws_va, DType::F32, ws_dims)?,
                         bias_view.as_ref(),
                         None,
-                        &TensorView::new(
-                            cuda.resolve_va(&out)?,
-                            out.dtype(),
-                            vec![n, t_out, h_out, w_out, c_out],
-                        )?,
-                        (cfg.kernel.0 as i32, cfg.kernel.1 as i32, cfg.kernel.2 as i32),
+                        &TensorView::new(out_va, out.dtype(), vec![n, t_out, h_out, w_out, c_out])?,
+                        (
+                            cfg.kernel.0 as i32,
+                            cfg.kernel.1 as i32,
+                            cfg.kernel.2 as i32,
+                        ),
                         (pt_l as i32, ph as i32, pw as i32),
-                        false,
+                        ws_tap,
                         cuda.compute_stream(),
                     )?;
                     Ok(out)
@@ -2777,6 +2817,74 @@ impl ConvTranspose1d {
     }
 }
 
+/// Validate bound `conv8_3d` `"weight"` (`I8`, `c_out * trs * c_in` B) and `"scale"` (`F32`,
+/// either `[c_out]` per-channel or `[c_out, trs]` per-tap) parts. Returns `Ok(ws_tap)`.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn validate_conv8_weight_parts(
+    key: &str,
+    c_out: usize,
+    trs: usize,
+    c_in: usize,
+    w_dtype: &str,
+    w_len: u64,
+    s_dtype: &str,
+    s_shape: &[u64],
+    s_len: u64,
+) -> Result<bool> {
+    if !w_dtype.eq_ignore_ascii_case("i8") {
+        return Err(Error::Weights(format!(
+            "CUDA Conv3d {key:?} conv8_3d requires I8 weight part, got {w_dtype:?}"
+        )));
+    }
+    let expected_w_len = (c_out as u64)
+        .checked_mul(trs as u64)
+        .and_then(|v| v.checked_mul(c_in as u64))
+        .ok_or_else(|| Error::Config(format!("Conv3d {key:?} conv8_3d weight size overflow")))?;
+    if w_len != expected_w_len {
+        return Err(Error::Weights(format!(
+            "CUDA Conv3d {key:?} conv8_3d weight byte length {w_len} != expected {expected_w_len}"
+        )));
+    }
+    if !s_dtype.eq_ignore_ascii_case("f32") {
+        return Err(Error::Weights(format!(
+            "CUDA Conv3d {key:?} conv8_3d requires F32 scale part, got {s_dtype:?}"
+        )));
+    }
+    let scale_numel = s_shape
+        .iter()
+        .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::Weights(format!("Conv3d {key:?} conv8_3d scale shape overflow")))?;
+    let per_tap = (c_out as u64)
+        .checked_mul(trs as u64)
+        .ok_or_else(|| Error::Config(format!("Conv3d {key:?} conv8_3d scale size overflow")))?;
+    let ws_tap = if trs > 1 && scale_numel == per_tap {
+        true
+    } else if scale_numel == c_out as u64 {
+        false
+    } else {
+        return Err(Error::Weights(format!(
+            "CUDA Conv3d {key:?} conv8_3d scale shape {s_shape:?} (numel={scale_numel}) must be [{c_out}] or [{c_out}, {trs}]"
+        )));
+    };
+    if s_len != scale_numel * 4 {
+        return Err(Error::Weights(format!(
+            "CUDA Conv3d {key:?} conv8_3d scale byte length {s_len} != expected {}",
+            scale_numel * 4
+        )));
+    }
+    Ok(ws_tap)
+}
+
+/// Whether `(pt_l, pt_r)` temporal padding is directly supported by `conv8.cuh`
+/// (which indexes strictly via left-padding `pt` and explicit output extent `Z`, supporting both
+/// symmetric `(pt, pt)` and causal left-only `(pt_l, 0)` padding).
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn conv8_temporal_padding_supported(pt_l: usize, pt_r: usize) -> bool {
+    pt_l == pt_r || pt_r == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3187,6 +3295,79 @@ mod tests {
         assert_eq!(
             max_temporal_unroll_chunk_frames(300 * 1024 * 1024, 300 * 1024 * 1024, 0),
             1
+        );
+    }
+
+    #[test]
+    fn conv8_supports_symmetric_and_causal_left_only_temporal_padding() {
+        // Symmetric temporal padding (pt_l == pt_r)
+        assert!(conv8_temporal_padding_supported(0, 0));
+        assert!(conv8_temporal_padding_supported(1, 1));
+        assert!(conv8_temporal_padding_supported(2, 2));
+        // Causal left-only temporal padding (pt_l > 0, pt_r == 0)
+        assert!(conv8_temporal_padding_supported(1, 0));
+        assert!(conv8_temporal_padding_supported(2, 0));
+        assert!(conv8_temporal_padding_supported(4, 0));
+        // Asymmetric right-padded shapes remain rejected
+        assert!(!conv8_temporal_padding_supported(0, 1));
+        assert!(!conv8_temporal_padding_supported(2, 1));
+
+        // Weight/scale part validation: per-channel [c_out] and per-tap [c_out, trs] F32 scales.
+        assert!(
+            !validate_conv8_weight_parts(
+                "conv",
+                64,
+                27,
+                256,
+                "I8",
+                64 * 27 * 256,
+                "F32",
+                &[64],
+                64 * 4,
+            )
+            .unwrap()
+        );
+        assert!(
+            validate_conv8_weight_parts(
+                "conv",
+                64,
+                27,
+                256,
+                "i8",
+                64 * 27 * 256,
+                "f32",
+                &[64, 27],
+                64 * 27 * 4,
+            )
+            .unwrap()
+        );
+        assert!(
+            validate_conv8_weight_parts(
+                "conv",
+                64,
+                27,
+                256,
+                "BF16",
+                64 * 27 * 256 * 2,
+                "F32",
+                &[64],
+                64 * 4,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_conv8_weight_parts(
+                "conv",
+                64,
+                27,
+                256,
+                "I8",
+                64 * 27 * 256,
+                "BF16",
+                &[64],
+                64 * 2,
+            )
+            .is_err()
         );
     }
 }

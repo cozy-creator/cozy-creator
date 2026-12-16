@@ -1190,7 +1190,7 @@ mod tests {
         }
         assert_eq!(AttnBackend::Cudnn.resolve(120, true), AttnBackend::Cudnn);
         assert_eq!(AttnBackend::Cudnn.resolve(120, false), AttnBackend::Fa2);
-        assert!(!BenchWeightLane::Auto.resolve_allow_int8(100, true));
+        assert!(BenchWeightLane::Auto.resolve_allow_int8(100, true));
         assert!(!BenchWeightLane::Auto.resolve_allow_int8(103, true));
         assert!(BenchWeightLane::Int8.resolve_allow_int8(100, true));
         assert!(BenchWeightLane::Auto.resolve_allow_int8(89, true));

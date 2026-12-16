@@ -50,6 +50,384 @@ pub enum SmArch {
     Sm121,
 }
 
+/// Hardware INT8 GEMM execution strategy for an NVIDIA [`SmArch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Int8GemmStrategy {
+    /// Hardware lacks INT8 Tensor Cores (Blackwell B300 `sm_103`).
+    Unsupported,
+    /// SM80+ `mma.sync` (`gemm_sm80.cu`), with single-launch GEMV for `M <= 4`.
+    MmaSync,
+    /// Hopper `sm_90a` WGMMA TMA (`gemm_tma.cu`), falling back to `MmaSync`.
+    TmaWgmma,
+    /// Datacenter Blackwell `sm_100a` `tcgen05` TMA (`gemm_tma.cu`), falling back to `MmaSync`.
+    TmaTcgen05,
+    /// Consumer Blackwell `sm_120a`/`sm_121a` TMA INT8 (falling back to `MmaSync`).
+    TmaSm120,
+}
+
+/// Hardware FP8 E4M3 GEMM execution strategy for an NVIDIA [`SmArch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fp8GemmStrategy {
+    /// Ampere `sm_80`/`sm_86`: no hardware FP8 Tensor Cores.
+    FusedDequantBf16,
+    /// Ada `sm_89`: cuBLASLt `OUTER_VEC_32F` rowwise / `SCALAR_32F` tensorwise.
+    CublasLtOnly,
+    /// Hopper `sm_90a`: cuBLASLt for `M >= cublas_min_m && N >= cublas_min_n`, else CUTLASS WGMMA (`gemm_fp8.cu`).
+    WgmmaHybridCublasLt {
+        cublas_min_m: usize,
+        cublas_min_n: usize,
+    },
+    /// Datacenter Blackwell `sm_100a`/`sm_103a`: CUTLASS `tcgen05` FP8 (`gemm_fp8.cu`), fallback cuBLASLt.
+    Tcgen05,
+    /// Consumer Blackwell `sm_120a`/`sm_121a`: CUTLASS TMA `mma.sync` FP8 (`gemm_fp8.cu`), fallback cuBLASLt.
+    MmaSyncSm120,
+}
+
+/// Hardware NVFP4 / SVDQuant execution strategy for an NVIDIA [`SmArch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Nvfp4Strategy {
+    /// Ampere/Ada/Hopper: no hardware FP4 Tensor Cores.
+    FusedDequantBf16,
+    /// Datacenter Blackwell `sm_100a`/`sm_103a`: `tcgen05` block-scaled FP4 / cuBLASLt NVFP4.
+    Tcgen05BlockScaled,
+    /// Consumer Blackwell `sm_120a`/`sm_121a`: `mma.sync.kind::mxf4nvf4` (`svdq.cu`) / cuBLASLt NVFP4.
+    MmaSyncBlockScaled,
+}
+
+/// Declarative per-SM hardware capability & dispatch specification (single source of truth
+/// replacing scattered `SmArch` / `QuantLane` match ladders across `catalog.rs`, `ops.rs`,
+/// and `adapter.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchSpec {
+    pub arch: SmArch,
+    pub sm_code: u32,
+    /// Whether architecture-accelerated `sm_XXa` SASS targets are compiled (`sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`, `sm_121a`).
+    pub uses_arch_accelerated_suffix: bool,
+
+    // Hardware tensor-core primitives
+    pub has_int8_tc: bool,
+    pub has_fp8_tc: bool,
+    pub has_nvfp4_tc: bool,
+    pub has_wgmma: bool,
+    pub has_tcgen05: bool,
+
+    // Linear / Quantization strategies
+    pub default_quant_lane: QuantLane,
+    pub prefers_tma_int8: bool,
+    pub int8_gemm_strategy: Int8GemmStrategy,
+    pub fp8_gemm_strategy: Fp8GemmStrategy,
+    pub nvfp4_strategy: Nvfp4Strategy,
+    pub w4a8_unpack_min_m: Option<usize>,
+
+    // Attention & Conv strategies
+    pub prefers_cudnn_sdpa: bool,
+    /// Whether automatic H3 `Fast`/`Aggressive` profiles engage SM80 `mma.sync` Sol sparse attention
+    /// (`false` on Hopper `sm_90` and datacenter Blackwell `sm_100`/`sm_103` where native WGMMA FA3 /
+    /// `tcgen05` UMMA cuDNN SDPA beats SM80 Sol; explicit Sol pins still override).
+    pub allows_auto_h3_sol: bool,
+    pub has_attn4_int4: bool,
+    pub has_sage3_fp4: bool,
+    /// Preferred `conv/conv8.cu` tile config (`None` => cuDNN 9 BF16 3D Conv wins or INT8 unsupported).
+    pub conv8_tile_config: Option<i32>,
+
+    // Packaging contract (checked against `.github/workflows/strassen-publish.yaml`)
+    pub ship_linux_x86_64: bool,
+    pub ship_linux_aarch64: bool,
+    pub ship_windows_x86_64: bool,
+}
+
+impl ArchSpec {
+    /// Canonical required C-ABI symbols exported by the per-SM sidecar library for `(self, is_windows)`.
+    ///
+    /// Mirrors `.github/workflows/strassen-publish.yaml` (`nm` on Linux, `dumpbin /EXPORTS` on Windows).
+    pub fn required_sidecar_symbols(self, is_windows: bool) -> Vec<&'static str> {
+        let mut syms = vec![
+            "cozy_int8_rotate_quantize",
+            "strassen_fp8_quantize",
+            "strassen_int8_gemv",
+            "strassen_rms_rope",
+        ];
+        if self.has_int8_tc {
+            syms.extend_from_slice(&[
+                "cozy_int8_mma_sync_gemm",
+                "strassen_w4a8_gemm",
+                "strassen_conv8",
+                "strassen_attn_sol_workspace_bytes",
+                "strassen_attn_sol_bf16",
+                "strassen_attn_int8_dense_bf16",
+            ]);
+        }
+        if self.has_fp8_tc {
+            syms.push("strassen_attn_fp8_hadamard_quant_bf16");
+        }
+        if !is_windows && self.prefers_tma_int8 {
+            syms.push("strassen_int8_tma_gemm");
+        }
+        if !is_windows
+            && matches!(
+                self.fp8_gemm_strategy,
+                Fp8GemmStrategy::WgmmaHybridCublasLt { .. }
+                    | Fp8GemmStrategy::Tcgen05
+                    | Fp8GemmStrategy::MmaSyncSm120
+            )
+        {
+            syms.push("strassen_fp8_gemm");
+        }
+        if matches!(self.nvfp4_strategy, Nvfp4Strategy::MmaSyncBlockScaled) {
+            syms.extend_from_slice(&["strassen_svdq_quantize", "strassen_svdq_gemm"]);
+        }
+        syms
+    }
+}
+
+/// Canonical declarative hardware capability table across all 8 supported NVIDIA SM architectures.
+///
+/// Indexed directly by `arch as usize` (verified at compile time against [`SmArch::ALL`]).
+pub const ARCH_SPECS: [ArchSpec; 8] = [
+    // Sm80 (Ampere A100)
+    ArchSpec {
+        arch: SmArch::Sm80,
+        sm_code: 80,
+        uses_arch_accelerated_suffix: false,
+        has_int8_tc: true,
+        has_fp8_tc: false,
+        has_nvfp4_tc: false,
+        has_wgmma: false,
+        has_tcgen05: false,
+        default_quant_lane: QuantLane::Int8ConvRot,
+        prefers_tma_int8: false,
+        int8_gemm_strategy: Int8GemmStrategy::MmaSync,
+        fp8_gemm_strategy: Fp8GemmStrategy::FusedDequantBf16,
+        nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
+        w4a8_unpack_min_m: Some(2048),
+        prefers_cudnn_sdpa: false,
+        allows_auto_h3_sol: true,
+        has_attn4_int4: true,
+        has_sage3_fp4: false,
+        conv8_tile_config: Some(2),
+        ship_linux_x86_64: true,
+        ship_linux_aarch64: true,
+        ship_windows_x86_64: false,
+    },
+    // Sm86 (Ampere RTX 30)
+    ArchSpec {
+        arch: SmArch::Sm86,
+        sm_code: 86,
+        uses_arch_accelerated_suffix: false,
+        has_int8_tc: true,
+        has_fp8_tc: false,
+        has_nvfp4_tc: false,
+        has_wgmma: false,
+        has_tcgen05: false,
+        default_quant_lane: QuantLane::Int8ConvRot,
+        prefers_tma_int8: false,
+        int8_gemm_strategy: Int8GemmStrategy::MmaSync,
+        fp8_gemm_strategy: Fp8GemmStrategy::FusedDequantBf16,
+        nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
+        w4a8_unpack_min_m: Some(2048),
+        prefers_cudnn_sdpa: false,
+        allows_auto_h3_sol: true,
+        has_attn4_int4: true,
+        has_sage3_fp4: false,
+        conv8_tile_config: Some(0),
+        ship_linux_x86_64: true,
+        ship_linux_aarch64: true,
+        ship_windows_x86_64: true,
+    },
+    // Sm89 (Ada RTX 40 / L40S)
+    ArchSpec {
+        arch: SmArch::Sm89,
+        sm_code: 89,
+        uses_arch_accelerated_suffix: false,
+        has_int8_tc: true,
+        has_fp8_tc: true,
+        has_nvfp4_tc: false,
+        has_wgmma: false,
+        has_tcgen05: false,
+        default_quant_lane: QuantLane::Int8ConvRot,
+        prefers_tma_int8: false,
+        int8_gemm_strategy: Int8GemmStrategy::MmaSync,
+        fp8_gemm_strategy: Fp8GemmStrategy::CublasLtOnly,
+        nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
+        w4a8_unpack_min_m: Some(2048),
+        prefers_cudnn_sdpa: true,
+        allows_auto_h3_sol: true,
+        has_attn4_int4: true,
+        has_sage3_fp4: false,
+        conv8_tile_config: Some(0),
+        ship_linux_x86_64: true,
+        ship_linux_aarch64: true,
+        ship_windows_x86_64: true,
+    },
+    // Sm90 (Hopper H100 / H200)
+    ArchSpec {
+        arch: SmArch::Sm90,
+        sm_code: 90,
+        uses_arch_accelerated_suffix: true,
+        has_int8_tc: true,
+        has_fp8_tc: true,
+        has_nvfp4_tc: false,
+        has_wgmma: true,
+        has_tcgen05: false,
+        default_quant_lane: QuantLane::Fp8Rowwise,
+        prefers_tma_int8: true,
+        int8_gemm_strategy: Int8GemmStrategy::TmaWgmma,
+        fp8_gemm_strategy: Fp8GemmStrategy::WgmmaHybridCublasLt {
+            cublas_min_m: 4096,
+            cublas_min_n: 2048,
+        },
+        nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
+        w4a8_unpack_min_m: Some(32),
+        prefers_cudnn_sdpa: true,
+        allows_auto_h3_sol: false,
+        has_attn4_int4: false,
+        has_sage3_fp4: false,
+        conv8_tile_config: None,
+        ship_linux_x86_64: true,
+        ship_linux_aarch64: true,
+        ship_windows_x86_64: false,
+    },
+    // Sm100 (Datacenter Blackwell B200)
+    ArchSpec {
+        arch: SmArch::Sm100,
+        sm_code: 100,
+        uses_arch_accelerated_suffix: true,
+        has_int8_tc: true,
+        has_fp8_tc: true,
+        has_nvfp4_tc: true,
+        has_wgmma: false,
+        has_tcgen05: true,
+        default_quant_lane: QuantLane::Fp8Rowwise,
+        prefers_tma_int8: true,
+        int8_gemm_strategy: Int8GemmStrategy::TmaTcgen05,
+        fp8_gemm_strategy: Fp8GemmStrategy::Tcgen05,
+        nvfp4_strategy: Nvfp4Strategy::Tcgen05BlockScaled,
+        w4a8_unpack_min_m: Some(32),
+        prefers_cudnn_sdpa: true,
+        allows_auto_h3_sol: false,
+        has_attn4_int4: false,
+        has_sage3_fp4: false,
+        conv8_tile_config: None,
+        ship_linux_x86_64: true,
+        ship_linux_aarch64: true,
+        ship_windows_x86_64: false,
+    },
+    // Sm103 (Datacenter Blackwell B300 — lacks hardware INT8 Tensor Cores)
+    ArchSpec {
+        arch: SmArch::Sm103,
+        sm_code: 103,
+        uses_arch_accelerated_suffix: true,
+        has_int8_tc: false,
+        has_fp8_tc: true,
+        has_nvfp4_tc: true,
+        has_wgmma: false,
+        has_tcgen05: true,
+        default_quant_lane: QuantLane::Fp8Rowwise,
+        prefers_tma_int8: false,
+        int8_gemm_strategy: Int8GemmStrategy::Unsupported,
+        fp8_gemm_strategy: Fp8GemmStrategy::Tcgen05,
+        nvfp4_strategy: Nvfp4Strategy::Tcgen05BlockScaled,
+        w4a8_unpack_min_m: None,
+        prefers_cudnn_sdpa: true,
+        allows_auto_h3_sol: false,
+        has_attn4_int4: false,
+        has_sage3_fp4: false,
+        conv8_tile_config: None,
+        ship_linux_x86_64: true,
+        ship_linux_aarch64: true,
+        ship_windows_x86_64: false,
+    },
+    // Sm120 (Consumer / Prosumer Blackwell RTX 50 / PRO 6000)
+    ArchSpec {
+        arch: SmArch::Sm120,
+        sm_code: 120,
+        uses_arch_accelerated_suffix: true,
+        has_int8_tc: true,
+        has_fp8_tc: true,
+        has_nvfp4_tc: true,
+        has_wgmma: false,
+        has_tcgen05: false,
+        default_quant_lane: QuantLane::SvdqNvfp4,
+        prefers_tma_int8: false,
+        int8_gemm_strategy: Int8GemmStrategy::TmaSm120,
+        fp8_gemm_strategy: Fp8GemmStrategy::MmaSyncSm120,
+        nvfp4_strategy: Nvfp4Strategy::MmaSyncBlockScaled,
+        w4a8_unpack_min_m: Some(2048),
+        prefers_cudnn_sdpa: true,
+        allows_auto_h3_sol: true,
+        has_attn4_int4: false,
+        has_sage3_fp4: true,
+        conv8_tile_config: Some(0),
+        ship_linux_x86_64: true,
+        ship_linux_aarch64: true,
+        ship_windows_x86_64: true,
+    },
+    // Sm121 (Blackwell DGX Spark)
+    ArchSpec {
+        arch: SmArch::Sm121,
+        sm_code: 121,
+        uses_arch_accelerated_suffix: true,
+        has_int8_tc: true,
+        has_fp8_tc: true,
+        has_nvfp4_tc: true,
+        has_wgmma: false,
+        has_tcgen05: false,
+        default_quant_lane: QuantLane::SvdqNvfp4,
+        prefers_tma_int8: false,
+        int8_gemm_strategy: Int8GemmStrategy::TmaSm120,
+        fp8_gemm_strategy: Fp8GemmStrategy::MmaSyncSm120,
+        nvfp4_strategy: Nvfp4Strategy::MmaSyncBlockScaled,
+        w4a8_unpack_min_m: Some(2048),
+        prefers_cudnn_sdpa: true,
+        allows_auto_h3_sol: true,
+        has_attn4_int4: false,
+        has_sage3_fp4: true,
+        conv8_tile_config: Some(0),
+        ship_linux_x86_64: true,
+        ship_linux_aarch64: true,
+        ship_windows_x86_64: false,
+    },
+];
+
+// Compile-time invariants verifying `ARCH_SPECS` matches `SmArch::ALL` in canonical index order
+// and obeys hardware tensor-core self-consistency rules across every SM target.
+const _: () = {
+    assert!(ARCH_SPECS.len() == SmArch::ALL.len());
+    let mut i = 0;
+    while i < ARCH_SPECS.len() {
+        let spec = &ARCH_SPECS[i];
+        assert!(spec.arch as usize == i);
+        assert!(SmArch::ALL[i] as usize == i);
+        if !spec.has_int8_tc {
+            assert!(matches!(
+                spec.int8_gemm_strategy,
+                Int8GemmStrategy::Unsupported
+            ));
+            assert!(!spec.prefers_tma_int8);
+            assert!(spec.w4a8_unpack_min_m.is_none());
+            assert!(spec.conv8_tile_config.is_none());
+        }
+        if !spec.has_fp8_tc {
+            assert!(matches!(
+                spec.fp8_gemm_strategy,
+                Fp8GemmStrategy::FusedDequantBf16
+            ));
+        }
+        if !spec.has_nvfp4_tc {
+            assert!(matches!(
+                spec.nvfp4_strategy,
+                Nvfp4Strategy::FusedDequantBf16
+            ));
+            assert!(!spec.has_sage3_fp4);
+        }
+        assert!(!(spec.has_wgmma && spec.has_tcgen05));
+        i += 1;
+    }
+};
+
 impl SmArch {
     /// All supported NVIDIA SM architectures in canonical order.
     pub const ALL: &'static [Self] = &[
@@ -63,18 +441,16 @@ impl SmArch {
         Self::Sm121,
     ];
 
+    /// Declarative hardware capability & dispatch specification for this SM architecture.
+    #[inline]
+    pub const fn spec(self) -> &'static ArchSpec {
+        &ARCH_SPECS[self as usize]
+    }
+
     /// Numeric compute capability (`major * 10 + minor`).
-    pub fn sm_code(self) -> u32 {
-        match self {
-            Self::Sm80 => 80,
-            Self::Sm86 => 86,
-            Self::Sm89 => 89,
-            Self::Sm90 => 90,
-            Self::Sm100 => 100,
-            Self::Sm103 => 103,
-            Self::Sm120 => 120,
-            Self::Sm121 => 121,
-        }
+    #[inline]
+    pub const fn sm_code(self) -> u32 {
+        self.spec().sm_code
     }
 
     /// Parse `sm80`, `sm86`, `sm89`, `sm90`, `sm100`, `sm103`, `sm120`, `sm121`.
@@ -95,64 +471,52 @@ impl SmArch {
     }
 
     /// Map a numeric CUDA compute capability (`major * 10 + minor`) to [`SmArch`].
-    pub fn from_sm_code(code: u32) -> Option<Self> {
-        match code {
-            80 => Some(Self::Sm80),
-            86 => Some(Self::Sm86),
-            89 => Some(Self::Sm89),
-            90 => Some(Self::Sm90),
-            100 => Some(Self::Sm100),
-            103 => Some(Self::Sm103),
-            120 => Some(Self::Sm120),
-            121 => Some(Self::Sm121),
-            _ => None,
+    pub const fn from_sm_code(code: u32) -> Option<Self> {
+        let mut i = 0;
+        while i < ARCH_SPECS.len() {
+            if ARCH_SPECS[i].sm_code == code {
+                return Some(ARCH_SPECS[i].arch);
+            }
+            i += 1;
         }
+        None
     }
 
-    pub fn supports_wgmma(self) -> bool {
-        matches!(self, Self::Sm90)
+    #[inline]
+    pub const fn supports_wgmma(self) -> bool {
+        self.spec().has_wgmma
     }
 
-    pub fn supports_tcgen05(self) -> bool {
-        matches!(self, Self::Sm100 | Self::Sm103)
+    #[inline]
+    pub const fn supports_tcgen05(self) -> bool {
+        self.spec().has_tcgen05
     }
 
-    pub fn supports_fp8(self) -> bool {
-        matches!(
-            self,
-            Self::Sm89 | Self::Sm90 | Self::Sm100 | Self::Sm103 | Self::Sm120 | Self::Sm121
-        )
+    #[inline]
+    pub const fn supports_fp8(self) -> bool {
+        self.spec().has_fp8_tc
     }
 
-    pub fn supports_blackwell_fp4(self) -> bool {
-        matches!(self, Self::Sm100 | Self::Sm103 | Self::Sm120 | Self::Sm121)
+    #[inline]
+    pub const fn supports_blackwell_fp4(self) -> bool {
+        self.spec().has_nvfp4_tc
     }
 
     /// Whether `--attn-backend auto` should prefer runtime-loaded cuDNN 9 Flash SDPA
     /// (Ada `sm_89`, Hopper `sm_90` WGMMA FA3, and Blackwell `sm_100`/`sm_103`/`sm_120`/`sm_121`)
     /// over Strassen's portable SM80 PTX MMA FA2 kernel (retained as the fallback on Ampere
     /// `sm_80`/`sm_86` or whenever `libcudnn.so.9` is unavailable at runtime).
-    ///
-    /// Live benchmark proof (ComfyUI HEAD vs Strassen across 5 GPUs): Krea 2 (GQA) bypassed
-    /// `prefers_cudnn_sdpa()` via `should_try_native_cudnn_gqa` and beat ComfyUI by 10–37% on
-    /// all 5 GPUs, whereas MHA `head_dim == 128` models (MOSS-Image, Qwen-Image 2.1, Fibo-2,
-    /// MiniMax-H3 dense steps) beat ComfyUI on `sm_90` and lost by 1.3–2.6x on `sm_89`/`sm_120`
-    /// when pinned to SM80 `StrassenFlashMma`.
-    pub fn prefers_cudnn_sdpa(self) -> bool {
-        matches!(
-            self,
-            Self::Sm89 | Self::Sm90 | Self::Sm100 | Self::Sm103 | Self::Sm120 | Self::Sm121
-        )
+    #[inline]
+    pub const fn prefers_cudnn_sdpa(self) -> bool {
+        self.spec().prefers_cudnn_sdpa
     }
 
-    /// Whether `--lane auto` should enable SM80 `int8.convrot` (`mma.sync`) linear GEMMs.
-    ///
-    /// Real-silicon findings:
-    /// - On RTX 4090 (`sm_89`) and RTX 5090 (`sm_120`), `int8.convrot` is 2.02x–2.85x faster than BF16.
-    /// - On datacenter Blackwell B200/B300 (`sm_100`/`sm_103`), legacy SM80 `int8.convrot` is 1.73x
-    ///   SLOWER than dense `tcgen05` UMMA BF16 cuBLASLt, so `--lane auto` prefers dense BF16.
-    pub fn prefers_sm80_int8_convrot(self) -> bool {
-        !self.supports_tcgen05()
+    /// Whether `--lane auto` should enable native `int8.convrot` linear GEMMs on this GPU
+    /// (`mma.sync` on `sm_80`/`sm_86`/`sm_89`/`sm_120`/`sm_121`, WGMMA TMA on `sm_90`, and
+    /// `tcgen05` TMA on `sm_100`; disabled only on `sm_103` B300 which lacks INT8 Tensor Cores).
+    #[inline]
+    pub const fn prefers_sm80_int8_convrot(self) -> bool {
+        self.spec().has_int8_tc
     }
 
     /// Preferred default quantization lane for `--lane auto` on this GPU architecture.
@@ -160,21 +524,15 @@ impl SmArch {
     /// - `sm_103` (B300) lacks hardware INT8 Tensor Cores and uses `tcgen05` FP8 rowwise.
     /// - `sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_100`/`sm_120`/`sm_121` use `int8.convrot` when
     ///   INT8 kernels are available, otherwise dense `bf16`.
-    pub fn preferred_auto_lane(self, int8_available: bool) -> QuantLane {
-        match self {
-            Self::Sm103 => QuantLane::Fp8Rowwise,
-            Self::Sm80
-            | Self::Sm86
-            | Self::Sm89
-            | Self::Sm90
-            | Self::Sm100
-            | Self::Sm120
-            | Self::Sm121
-                if int8_available =>
-            {
-                QuantLane::Int8ConvRot
-            }
-            _ => QuantLane::Bf16,
+    #[inline]
+    pub const fn preferred_auto_lane(self, int8_available: bool) -> QuantLane {
+        let spec = self.spec();
+        if !spec.has_int8_tc {
+            spec.default_quant_lane
+        } else if int8_available {
+            QuantLane::Int8ConvRot
+        } else {
+            QuantLane::Bf16
         }
     }
 
@@ -868,7 +1226,8 @@ impl KernelRegistry {
     /// - `Sm90` / `Sm100`: `Int8ConvRot` selects TMA WGMMA / `tcgen05` (`gemm.int8_convrot_tma`).
     /// - `Sm80`/`Sm86`/`Sm89`/`Sm120`/`Sm121`: `Int8ConvRot` selects `gemm.int8_convrot_mma_sync`.
     pub fn select_linear(&self, arch: SmArch, lane: QuantLane) -> Result<&'static KernelDescriptor> {
-        if arch == SmArch::Sm103
+        let spec = arch.spec();
+        if !spec.has_int8_tc
             && lane == QuantLane::Int8ConvRot
             && let Some(desc) = self
                 .descriptors
@@ -879,7 +1238,7 @@ impl KernelRegistry {
         }
         let preferred_ids: &[&str] = match lane {
             QuantLane::Int8ConvRot => {
-                if arch.supports_wgmma() || arch == SmArch::Sm100 {
+                if spec.prefers_tma_int8 {
                     &["gemm.int8_convrot_tma", "gemm.int8_convrot_mma_sync"]
                 } else {
                     &["gemm.int8_convrot_mma_sync", "gemm.int8_convrot_tma"]
@@ -889,7 +1248,7 @@ impl KernelRegistry {
                 &["gemm.fp8_rowwise", "gemm.cublaslt_dense"]
             }
             QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 => {
-                if arch.supports_blackwell_fp4() {
+                if spec.has_nvfp4_tc {
                     &["gemm.svdq_nvfp4", "gemm.w4a8_convrot"]
                 } else {
                     &["gemm.w4a8_convrot"]
@@ -918,12 +1277,13 @@ impl KernelRegistry {
         arch: SmArch,
         lane: QuantLane,
     ) -> Result<&'static KernelDescriptor> {
-        let preferred_ids: &[&str] = if arch.supports_tcgen05() {
+        let spec = arch.spec();
+        let preferred_ids: &[&str] = if spec.has_tcgen05 {
             // Datacenter Blackwell B200/B300: cuDNN 9 tcgen05 UMMA SDPA (~1,450–1,505 TF).
             &["attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
-        } else if arch.supports_blackwell_fp4() {
+        } else if spec.has_sage3_fp4 {
             &["attn.sage3_fp4", "attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
-        } else if arch.supports_wgmma() {
+        } else if spec.has_wgmma {
             &["attn.fa3_hopper", "attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
         } else if matches!(
             lane,
@@ -1093,12 +1453,11 @@ mod tests {
     fn sm100_b200_vs_sm120_rtx5090_lane_and_attention_preferences() {
         let reg = KernelRegistry::native_inventory();
 
-        // B200 / B300 (tcgen05 UMMA): avoid legacy SM80 int8.convrot and prefer cuDNN 9 tcgen05
-        // UMMA SDPA. B200 (Sm100) uses native tcgen05 TMA INT8 (`gemm.int8_convrot_tma`), while
-        // B300 (Sm103) lacks hardware INT8 Tensor Cores and falls back to `gemm.cublaslt_dense`
-        // (with auto-lane selecting `Fp8Rowwise`).
+        // B200 (Sm100) has native tcgen05 TMA INT8 (`gemm.int8_convrot_tma`, `has_int8_tc=true`),
+        // while B300 (Sm103) lacks hardware INT8 Tensor Cores and falls back to `gemm.cublaslt_dense`
+        // (with auto-lane selecting `Fp8Rowwise`). Both prefer cuDNN 9 tcgen05 UMMA SDPA.
         for arch in [SmArch::Sm100, SmArch::Sm103] {
-            assert!(!arch.prefers_sm80_int8_convrot());
+            assert_eq!(arch.prefers_sm80_int8_convrot(), arch == SmArch::Sm100);
             assert!(arch.supports_blackwell_fp4());
             assert!(arch.supports_fp8());
             assert!(arch.prefers_cudnn_sdpa());
@@ -1435,6 +1794,70 @@ mod tests {
                 .id,
             "attn.sage3_fp4"
         );
+    }
+
+    #[test]
+    fn arch_specs_table_packaging_and_required_sidecar_symbols_invariants() {
+        assert_eq!(ARCH_SPECS.len(), SmArch::ALL.len());
+        for (i, &arch) in SmArch::ALL.iter().enumerate() {
+            let spec = arch.spec();
+            assert_eq!(spec.arch, arch);
+            assert_eq!(ARCH_SPECS[i].arch, arch);
+            assert_eq!(SmArch::from_sm_code(spec.sm_code), Some(arch));
+            assert!(spec.ship_linux_x86_64, "{arch:?} must ship on linux-x86_64");
+            assert!(
+                spec.ship_linux_aarch64,
+                "{arch:?} must ship on linux-aarch64"
+            );
+
+            let linux_syms = spec.required_sidecar_symbols(false);
+            let win_syms = spec.required_sidecar_symbols(true);
+            assert!(linux_syms.contains(&"strassen_fp8_quantize"));
+            assert!(win_syms.contains(&"strassen_fp8_quantize"));
+
+            if spec.has_int8_tc {
+                assert!(linux_syms.contains(&"cozy_int8_mma_sync_gemm"));
+                assert!(linux_syms.contains(&"strassen_attn_sol_bf16"));
+                assert!(linux_syms.contains(&"strassen_attn_int8_dense_bf16"));
+                assert!(win_syms.contains(&"strassen_attn_sol_workspace_bytes"));
+                assert!(win_syms.contains(&"strassen_attn_sol_bf16"));
+                assert!(win_syms.contains(&"strassen_attn_int8_dense_bf16"));
+            } else {
+                assert!(!linux_syms.contains(&"cozy_int8_mma_sync_gemm"));
+                assert!(!linux_syms.contains(&"strassen_w4a8_gemm"));
+                assert!(!linux_syms.contains(&"strassen_conv8"));
+                assert!(!linux_syms.contains(&"strassen_attn_sol_bf16"));
+            }
+
+            if spec.has_fp8_tc {
+                assert!(linux_syms.contains(&"strassen_attn_fp8_hadamard_quant_bf16"));
+                assert!(win_syms.contains(&"strassen_attn_fp8_hadamard_quant_bf16"));
+            } else {
+                assert!(!linux_syms.contains(&"strassen_attn_fp8_hadamard_quant_bf16"));
+            }
+
+            if spec.prefers_tma_int8 {
+                assert!(linux_syms.contains(&"strassen_int8_tma_gemm"));
+            } else {
+                assert!(!linux_syms.contains(&"strassen_int8_tma_gemm"));
+            }
+            // Windows MSVC currently skips CUTLASS TMA GEMMs (`gemm_tma.cu` / `gemm_fp8.cu`).
+            assert!(!win_syms.contains(&"strassen_int8_tma_gemm"));
+            assert!(!win_syms.contains(&"strassen_fp8_gemm"));
+        }
+
+        // Verify sm_103 & sm_121 are explicitly covered in the Linux packaging contract.
+        assert!(SmArch::Sm103.spec().ship_linux_x86_64);
+        assert!(SmArch::Sm103.spec().ship_linux_aarch64);
+        assert!(SmArch::Sm121.spec().ship_linux_x86_64);
+        assert!(SmArch::Sm121.spec().ship_linux_aarch64);
+        // Verify Windows ships sm_86, sm_89, sm_120.
+        let win_arches: Vec<SmArch> = ARCH_SPECS
+            .iter()
+            .filter(|s| s.ship_windows_x86_64)
+            .map(|s| s.arch)
+            .collect();
+        assert_eq!(win_arches, vec![SmArch::Sm86, SmArch::Sm89, SmArch::Sm120]);
     }
 
     #[test]
