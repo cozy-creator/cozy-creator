@@ -82,10 +82,6 @@ impl Reports {
         }
     }
 
-    pub(crate) fn settings(&self) -> Settings {
-        Settings { send_performance_data: self.send.load(Ordering::Relaxed) }
-    }
-
     /// The install ID, made and kept the first time; None when it can't be kept (the report goes without one).
     fn install(&self) -> Option<String> {
         let mut id = lock(&self.id);
@@ -110,16 +106,32 @@ impl Reports {
 }
 
 impl Machines {
+    pub(crate) fn settings(&self) -> Settings {
+        let (dev_mode, use_ssh) = *lock(&self.dev_ssh);
+        Settings {
+            send_performance_data: self.reports.send.load(Ordering::Relaxed),
+            dev_mode,
+            use_ssh,
+        }
+    }
+
     /// Changes this computer's settings: written to config.toml first, so a Calcifer started next keeps them. Turned off, what
     /// waits is dropped and the install ID deleted.
     pub(crate) fn change_settings(&self, settings: &Settings) -> Result<Settings, Error> {
-        config::set_send_performance_data(&self.home, settings.send_performance_data)?;
+        config::validate_dev_ssh(settings.dev_mode, settings.use_ssh)?;
+        config::set_calcifer_settings(
+            &self.home,
+            settings.send_performance_data,
+            settings.dev_mode,
+            settings.use_ssh,
+        )?;
         self.reports.send.store(settings.send_performance_data, Ordering::Relaxed);
+        *lock(&self.dev_ssh) = (settings.dev_mode, settings.use_ssh);
         if !settings.send_performance_data {
             *lock(&self.reports.waiting) = Waiting::default();
             self.reports.forget();
         }
-        Ok(self.reports.settings())
+        Ok(self.settings())
     }
 
     /// Queues a settled run's report, unless performance data is off or the run is not one to report.
@@ -359,7 +371,7 @@ fn code(code: &str) -> bool {
 
 /// `GET /v1/settings`.
 pub(crate) async fn show(axum::extract::State(api): axum::extract::State<Arc<crate::api::Api>>) -> axum::Json<Settings> {
-    axum::Json(api.machines.reports.settings())
+    axum::Json(api.machines.settings())
 }
 
 /// `PUT /v1/settings`: the whole of them.

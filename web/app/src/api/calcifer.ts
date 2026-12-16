@@ -3346,7 +3346,15 @@ export type Settings = {
  * Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
  * outputs or names, and nothing that says who ran it (cl-1006).
  */
-send_performance_data: boolean, };
+send_performance_data: boolean,
+/**
+ * Developer mode: unlocks dev-only features such as `use_ssh`.
+ */
+dev_mode: boolean,
+/**
+ * Automatically attach the local default SSH public key to every rental; requires `dev_mode = true`.
+ */
+use_ssh: boolean, };
 
 /**
  * `POST /v1/machines/share`: creates a single-use pairing token for this computer's machine.
@@ -4031,5 +4039,5 @@ export type Warning = { code: string, message: string, };
  */
 export type When = { field: string, values?: Array<JsonValue>, };
 
-/** Film and media's own ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
-export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2","2.39:1","1.85:1","1.90:1","1.43:1","1.37:1","1.66:1"]
+/** Clean whole-number standard ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
+export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2"]

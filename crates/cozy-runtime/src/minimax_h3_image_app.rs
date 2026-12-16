@@ -41,7 +41,7 @@ use crate::face_identity_app::{
 };
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
-    SharedLlmClientCache, resolve_hidden_states_cached, resolve_minimax_h3_image_expander_caption,
+    SharedLlmClientCache, resolve_minimax_h3_image_expander_caption,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, decode_with_vram_guard_and_retry,
@@ -538,6 +538,27 @@ pub fn prepare_minimax_h3_image_conditioning_cached(
     llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
+    prepare_minimax_h3_image_conditioning_cached_with_stage(
+        prompt,
+        ref_images_rgb,
+        expected_hidden_dim,
+        llm_cfg,
+        llm_cache,
+        precomputed_override,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_minimax_h3_image_conditioning_cached_with_stage(
+    prompt: &str,
+    ref_images_rgb: &[(u32, u32, Vec<u8>)],
+    expected_hidden_dim: usize,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+    emit: impl FnMut(&str),
+) -> Result<ExtractedHiddenStates> {
     let mut llm_refs = Vec::with_capacity(ref_images_rgb.len());
     for (w, h, rgb) in ref_images_rgb {
         let (vw, vh) = bound_short_edge(*w, *h, H3_IMAGE_VISION_SHORT_EDGES)
@@ -551,7 +572,7 @@ pub fn prepare_minimax_h3_image_conditioning_cached(
         };
         llm_refs.push(LlmRefMedia::Image(LlmRgbImage::new(vw, vh, resized)?));
     }
-    let hs = resolve_hidden_states_cached(
+    let hs = crate::llm_client::resolve_hidden_states_cached_with_stage(
         llm_cfg,
         llm_cache,
         precomputed_override,
@@ -561,6 +582,7 @@ pub fn prepare_minimax_h3_image_conditioning_cached(
             Some(expected_hidden_dim),
         ),
         "MiniMax-H3-Image Qwen3-VL hidden states",
+        emit,
     )?;
     if hs.hidden_dim != expected_hidden_dim {
         return Err(Error::Config(format!(
@@ -779,14 +801,16 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     }
 
     // 2. Extract real Qwen3-VL layer-50 conditioning via `cozy-llama` or precomputed override.
-    let _ = send_stage_frame(writer, request_id, "encoding prompt");
-    let text_hs = prepare_minimax_h3_image_conditioning_cached(
+    let text_hs = prepare_minimax_h3_image_conditioning_cached_with_stage(
         effective_prompt,
         &ref_decoded,
         cfg.dit.text_dim as usize,
         llm_cfg,
         llm_cache,
         req.hidden_states_path.as_deref(),
+        |stage| {
+            let _ = send_stage_frame(writer, request_id, stage);
+        },
     )?;
 
     let engine = Arc::clone(pipeline.engine());

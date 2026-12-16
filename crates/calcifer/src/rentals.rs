@@ -272,6 +272,9 @@ impl Machines {
     /// Nothing is recorded or kept.
     pub(crate) async fn quote(&self, hub: &str, sku: &str, shape: Shape) -> Result<Quote, Error> {
         let origin = config::Origin::parse(hub)?;
+        let mut shape = shape;
+        let (dev_mode, use_ssh) = *lock(&self.dev_ssh);
+        shape.ssh_key = resolve_rental_ssh_key(shape.ssh_key, dev_mode, use_ssh, &self.user_home)?;
         let (request, ..) = request(sku, shape);
         Ok(quote_of(&self.quoted(&origin, &request).await?))
     }
@@ -468,6 +471,8 @@ impl Machines {
     ) -> Result<(Ask, bool), Error> {
         let origin = config::Origin::parse(hub)?;
         let mut shape = shape;
+        let (dev_mode, use_ssh) = *lock(&self.dev_ssh);
+        shape.ssh_key = resolve_rental_ssh_key(shape.ssh_key, dev_mode, use_ssh, &self.user_home)?;
         shape.image = resolve_rental_image(shape.image, config::rental_image().as_deref());
         let mut intent = serde_json::json!({"hub": origin, "sku": sku, "gpus": shape.gpus,
             "disk_gb": shape.disk_gb});
@@ -2408,6 +2413,31 @@ pub(crate) struct RenderOrder {
 /// Whether the render a rental is ordered for is over (cl-1066): its walk's answer, read as the order is asked.
 pub(crate) type Over = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Resolve the effective SSH public key for a rental:
+/// - Enforces `use_ssh => dev_mode` loudly.
+/// - Preserves any explicit `requested` SSH public key override (e.g. `--ssh <file>`).
+/// - When `requested` is absent and `dev_mode && use_ssh`, reads and validates the user's default
+///   OpenSSH public key from `user_home/.ssh/` (`id_ed25519.pub`, `id_ecdsa.pub`, `id_rsa.pub`).
+fn resolve_rental_ssh_key(
+    requested: Option<String>,
+    dev_mode: bool,
+    use_ssh: bool,
+    user_home: &std::path::Path,
+) -> Result<Option<String>, Error> {
+    config::validate_dev_ssh(dev_mode, use_ssh)?;
+    if let Some(key) = requested.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }) {
+        return Ok(Some(key));
+    }
+    if dev_mode && use_ssh {
+        let (_path, key) = config::read_default_ssh_public_key(user_home)?;
+        return Ok(Some(key));
+    }
+    Ok(None)
+}
+
 /// Resolve the effective rental image override: explicit `requested` value wins over `env_val`;
 /// empty or whitespace-only values normalize to `None`.
 fn resolve_rental_image(requested: Option<String>, env_val: Option<&str>) -> Option<String> {
@@ -2618,6 +2648,67 @@ fn prune_orphan_rental_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rental_ssh_key_enforces_dev_mode_auto_attaches_default_pub_and_honors_explicit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh_dir = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+
+        // Default `dev_mode = false, use_ssh = false` -> `None`.
+        assert_eq!(resolve_rental_ssh_key(None, false, false, dir.path()).unwrap(), None);
+
+        // `use_ssh = true` without `dev_mode = true` fails loudly even with an explicit key.
+        let err = resolve_rental_ssh_key(None, false, true, dir.path()).unwrap_err();
+        assert_eq!(err.code, "use_ssh_requires_dev_mode");
+
+        // `dev_mode = true, use_ssh = true` with no `.pub` key fails clearly.
+        let missing = resolve_rental_ssh_key(None, true, true, dir.path()).unwrap_err();
+        assert_eq!(missing.code, "ssh_key_missing");
+
+        // Falls back to `id_rsa.pub` when `id_ed25519.pub` is absent.
+        let rsa_pub = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCtest rsa@local";
+        std::fs::write(ssh_dir.join("id_rsa.pub"), format!("{rsa_pub}\n")).unwrap();
+        assert_eq!(
+            resolve_rental_ssh_key(None, true, true, dir.path()).unwrap().as_deref(),
+            Some(rsa_pub)
+        );
+
+        // Prefers `id_ed25519.pub` over `id_rsa.pub` and attaches it onto the rental request.
+        let ed_pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest ed25519@local";
+        std::fs::write(ssh_dir.join("id_ed25519.pub"), format!("{ed_pub}\n")).unwrap();
+        let auto_key = resolve_rental_ssh_key(None, true, true, dir.path()).unwrap();
+        assert_eq!(auto_key.as_deref(), Some(ed_pub));
+        let (req, _, _) = request_with_env(
+            "rtx-5090",
+            Shape { ssh_key: auto_key, ..Shape::default() },
+            None,
+        );
+        assert_eq!(
+            req.development.as_ref().map(|d| d.ssh_public_key.as_str()),
+            Some(ed_pub)
+        );
+
+        // Explicit `ssh_key` override always wins over default `.pub`.
+        let explicit = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIcustom custom@host";
+        assert_eq!(
+            resolve_rental_ssh_key(Some(explicit.into()), true, true, dir.path()).unwrap().as_deref(),
+            Some(explicit)
+        );
+        assert_eq!(
+            resolve_rental_ssh_key(Some(explicit.into()), false, false, dir.path()).unwrap().as_deref(),
+            Some(explicit)
+        );
+
+        // Private key mistakenly placed in `id_ed25519.pub` is refused.
+        std::fs::write(
+            ssh_dir.join("id_ed25519.pub"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let bad = resolve_rental_ssh_key(None, true, true, dir.path()).unwrap_err();
+        assert_eq!(bad.code, "ssh_key_invalid");
+    }
 
     #[test]
     fn rental_request_forwards_explicit_image_or_env_fallback_and_omits_when_unset() {

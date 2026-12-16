@@ -789,6 +789,7 @@ impl LoadedFaceIdentityModels {
 fn load_face_identity_models_from_bindings(
     engine: Arc<Engine>,
     bindings: &FaceIdentityBindings,
+    load_swapper: bool,
 ) -> Result<LoadedFaceIdentityModels> {
     let Some(det_slot) = bindings.face_detector.as_ref() else {
         return Err(Error::Config(
@@ -830,7 +831,9 @@ fn load_face_identity_models_from_bindings(
         None
     };
 
-    let swapper = if let Some(swp_slot) = bindings.face_swapper.as_ref() {
+    let swapper = if load_swapper
+        && let Some(swp_slot) = bindings.face_swapper.as_ref()
+    {
         let swp_base = WeightLoader::from_checkpoint_live(
             Arc::clone(&engine),
             Arc::clone(&swp_slot.checkpoint),
@@ -923,7 +926,11 @@ pub fn apply_image_face_identity_post_pass_rgb_images(
                 ));
             }
         };
-        let models = load_face_identity_models_from_bindings(active_engine, bindings)?;
+        let models = load_face_identity_models_from_bindings(
+            active_engine,
+            bindings,
+            mode == FaceIdentityMode::Lock,
+        )?;
         let opts = FaceIdentityPostPassOptions::for_mode(mode);
         let result = models
             .apply_post_pass(&generated, references, &opts)
@@ -1002,7 +1009,11 @@ pub fn apply_video_face_identity_post_pass_flat_rgb(
             );
         }
         drop(frames_rgb);
-        let models = load_face_identity_models_from_bindings(active_engine, bindings)?;
+        let models = load_face_identity_models_from_bindings(
+            active_engine,
+            bindings,
+            mode == FaceIdentityMode::Lock,
+        )?;
         let opts = FaceIdentityPostPassOptions::for_mode(mode);
         let (processed_frames, faces_detected, faces_processed) = models
             .apply_video_post_pass(&frames, references, &opts)
@@ -1378,6 +1389,7 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
     writer: &mut W,
 ) -> Result<FaceIdentityOutput> {
     let quant_policy = QuantPolicy::force_bf16();
+    let load_swapper = req.entrypoint.mode() == FaceIdentityMode::Lock;
     let warm_key = build_face_identity_warm_key(
         device,
         vram_budget_bytes,
@@ -1385,7 +1397,8 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
         bindings,
         sidecar_path,
         quant_policy,
-    );
+    )
+    .with_flag("load_swapper", if load_swapper { "1" } else { "0" });
     let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
         let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
@@ -1399,7 +1412,11 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
                     .with_sidecar_path(sidecar_path)
                     .with_optional_vram_budget_bytes(vram_cap_bytes),
             )?;
-            let models = load_face_identity_models_from_bindings(Arc::clone(&engine), bindings)?;
+            let models = load_face_identity_models_from_bindings(
+                Arc::clone(&engine),
+                bindings,
+                load_swapper,
+            )?;
             WarmFaceIdentityRunner { engine, models }
         }
     };

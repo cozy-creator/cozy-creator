@@ -2359,8 +2359,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         }
     }
 
-    let _ = send_stage_frame(writer, request_id, "encoding prompt");
-    let hs: ExtractedHiddenStates = resolve_hidden_states_cached(
+    let hs: ExtractedHiddenStates = crate::llm_client::resolve_hidden_states_cached_with_stage(
         llm_cfg,
         llm_cache,
         req.precomputed_hidden_states.as_deref(),
@@ -2371,6 +2370,9 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
             Some(text_dim),
         ),
         "MiniMax-H3 Qwen3-VL hidden states",
+        |stage| {
+            let _ = send_stage_frame(writer, request_id, stage);
+        },
     )?;
 
     if cancel_flag.load(Ordering::Acquire) {

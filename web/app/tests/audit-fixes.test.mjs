@@ -90,7 +90,7 @@ test("P0-6: cozy-webrtc parseLink and answer reject SDP injection and malformed 
 // P1-1: Strassen native stages & media-agnostic decoding
 test("P1-1: Strassen native stages and underscore fallback in runs/words.ts", async () => {
   const { stageName, stageOf, countsOf } = await loadTs("panels/runs/words.ts")
-  assert.equal(stageName("denoising"), "Rendering")
+  assert.equal(stageName("denoising"), "Denoising")
   assert.equal(countsOf({ stage: "denoising", completed: 3, total: 10 }), "step")
   assert.equal(stageName("encoding_draft"), "Encoding draft")
   assert.equal(stageOf("encoding_draft")?.phase, "saving")
