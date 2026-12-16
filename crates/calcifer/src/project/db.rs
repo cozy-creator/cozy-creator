@@ -4,7 +4,7 @@
 //! document (cl-885: 600 ms of a 5,000-box project's every open); it's decoded only to write, to merge, for history (`document`), or when
 //! the rows don't stand at it. `integrity` holds the rows to the document.
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, btree_map::Entry},
     fs::OpenOptions,
     path::Path,
     sync::Arc,
@@ -12,11 +12,12 @@ use std::{
 
 use api::error::{Error, Kind};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params, types::Value as Sql};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::{
     crdt,
-    folder::{Asset, File, Lock, Measured, Version, WalkFile},
+    folder::{Asset, File, Lock, Measured, TOMBSTONE, Version, WalkFile},
     graph::name_key,
     written::{Boxed, Written},
 };
@@ -1314,12 +1315,7 @@ pub(super) fn apply_synced_merge(
     // Read these under the same write lock as the merge. Any edit committed while
     // the peer log or media was in flight must still be sent, even on a pull-only sync.
     let heads_changed = cursor.heads_changed(&doc);
-    let takes = take_states(&before_lock);
-    let local_changes: BTreeMap<_, _> = takes.iter()
-        .filter(|(id, state)| cursor.synced_takes.get(*id) != Some(*state))
-        .map(|(id, state)| (id.clone(), *state))
-        .collect();
-    let takes_changed = takes != cursor.synced_takes;
+    let takes_changed = take_states(&before_lock) != cursor.synced_takes;
     let crdt_changed = doc.merge_incremental(automerge_chunks)?;
     let mut after_lock = before_lock.clone();
     let mut lock_changed = false;
@@ -1334,7 +1330,7 @@ pub(super) fn apply_synced_merge(
             lock_changed = true;
         }
     }
-    merge_assets(&mut after_lock.assets, remote_assets, &local_changes)?;
+    merge_assets(&mut after_lock.assets, remote_assets)?;
     let moved_pin = doc.reconcile_take_pins(&mut after_lock)?;
     lock_changed |= before_lock.assets != after_lock.assets;
 
@@ -1399,77 +1395,256 @@ pub(super) fn apply_synced_merge(
     }, heads_changed || moved_pin, takes_changed))
 }
 
+/// Per-take discard state tracked as a `(rev, discarded)` LWW register so concurrent
+/// discards, restores, and take imports converge commutatively across every replay order.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+pub(super) struct TakeState {
+    pub(super) rev: u64,
+    pub(super) discarded: bool,
+}
+
+impl<'de> Deserialize<'de> for TakeState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Full { rev: u64, discarded: bool },
+            Tuple(u64, bool),
+            Legacy(bool),
+        }
+        match Repr::deserialize(deserializer)? {
+            Repr::Full { rev, discarded } | Repr::Tuple(rev, discarded) => {
+                Ok(Self { rev, discarded })
+            }
+            Repr::Legacy(discarded) => Ok(Self { rev: 0, discarded }),
+        }
+    }
+}
+
 /// Discard and restore can be lock-only edits with neither new media nor CRDT heads.
-pub(super) fn take_states(lock: &Lock) -> BTreeMap<String, bool> {
-    lock.assets.values().flat_map(|asset| {
-        asset.versions.iter().map(|v| (v.id.clone(), false))
-            .chain(asset.discarded.iter().map(|v| (v.id.clone(), true)))
-    }).collect()
+pub(super) fn take_states(lock: &Lock) -> BTreeMap<String, TakeState> {
+    lock.assets
+        .values()
+        .flat_map(|asset| {
+            asset
+                .versions
+                .iter()
+                .map(|v| (v.id.clone(), TakeState { rev: v.discard_rev, discarded: false }))
+                .chain(
+                    asset
+                        .discarded
+                        .iter()
+                        .map(|v| (v.id.clone(), TakeState { rev: v.discard_rev, discarded: true })),
+                )
+        })
+        .collect()
+}
+
+/// Strips a deterministic collision suffix (`~<asset_id>`) previously appended to a live display key.
+pub(super) fn base_display_key<'a>(key: &'a str, asset_id: &str) -> &'a str {
+    if asset_id.is_empty() || key.contains(TOMBSTONE) {
+        return key;
+    }
+    key.strip_suffix(asset_id)
+        .and_then(|rest| rest.strip_suffix('~'))
+        .unwrap_or(key)
+}
+
+/// Inserts `asset` into `map` under `preferred`, deterministically disambiguating if
+/// another distinct asset temporarily or permanently shares the same display key.
+pub(super) fn insert_asset_entry(
+    map: &mut BTreeMap<String, Asset>,
+    preferred: String,
+    asset: Asset,
+) {
+    if !map.contains_key(&preferred) {
+        map.insert(preferred, asset);
+        return;
+    }
+    let key = if let Some((base, _)) = preferred.split_once(TOMBSTONE) {
+        (1..)
+            .map(|n| format!("{base}{TOMBSTONE}{n}"))
+            .find(|candidate| !map.contains_key(candidate))
+            .expect("a free tombstone key")
+    } else {
+        let base = base_display_key(&preferred, &asset.id);
+        let tagged = if asset.id.is_empty() {
+            format!("{base}~dup")
+        } else {
+            format!("{base}~{}", asset.id)
+        };
+        if !map.contains_key(&tagged) {
+            tagged
+        } else {
+            (2..)
+                .map(|n| format!("{tagged}~{n}"))
+                .find(|candidate| !map.contains_key(candidate))
+                .expect("a free disambiguated key")
+        }
+    };
+    map.insert(key, asset);
 }
 
 /// One replay rule for live sync, multi-envelope pulls and clean clones. Names and
-/// numbers are display labels. A conflicting ID must never replace a different take.
+/// numbers are display labels. Assets are always merged by permanent `asset.id` first
+/// and only re-keyed into display keys afterward.
 pub(super) fn merge_assets(
     local: &mut BTreeMap<String, Asset>,
     incoming: &BTreeMap<String, Asset>,
-    pending: &BTreeMap<String, bool>,
 ) -> Result<(), Error> {
-    let mut names: HashMap<_, _> = local.iter().map(|(key, asset)| (asset.id.clone(), key.clone())).collect();
+    let mut by_id: BTreeMap<String, (String, Asset)> = BTreeMap::new();
+    let mut unidentified: Vec<(String, Asset)> = Vec::new();
+    for (key, asset) in std::mem::take(local) {
+        if asset.id.is_empty() {
+            unidentified.push((key, asset));
+            continue;
+        }
+        let base = base_display_key(&key, &asset.id).to_owned();
+        match by_id.entry(asset.id.clone()) {
+            Entry::Vacant(slot) => {
+                slot.insert((base, asset));
+            }
+            Entry::Occupied(mut slot) => {
+                let (held_key, held) = slot.get_mut();
+                merge_asset(held, &asset)?;
+                if held_key.contains(TOMBSTONE) && !base.contains(TOMBSTONE) {
+                    *held_key = base;
+                    if !asset.name.is_empty() {
+                        held.name = asset.name;
+                    }
+                    held.deleted_ms = asset.deleted_ms;
+                    held.held = asset.held;
+                }
+            }
+        }
+    }
     for (key, remote) in incoming {
         if remote.id.is_empty() {
-            return Err(Error::conflict("vault_asset_identity", "A synced asset has no permanent ID."));
+            return Err(Error::conflict(
+                "vault_asset_identity",
+                "A synced asset has no permanent ID.",
+            ));
         }
-        let name = names.entry(remote.id.clone()).or_insert_with(|| key.clone());
-        let held = local.entry(name.clone()).or_insert_with(|| Asset {
-            versions: Vec::new(),
-            discarded: Vec::new(),
-            ..remote.clone()
-        });
-        if held.id != remote.id {
-            return Err(Error::conflict("vault_asset_identity", format!("Different synced assets both use {key}.")));
+        let base = base_display_key(key, &remote.id).to_owned();
+        match by_id.entry(remote.id.clone()) {
+            Entry::Vacant(slot) => {
+                let mut fresh = Asset {
+                    versions: Vec::new(),
+                    discarded: Vec::new(),
+                    ..remote.clone()
+                };
+                merge_asset(&mut fresh, remote)?;
+                slot.insert((base, fresh));
+            }
+            Entry::Occupied(mut slot) => {
+                let (held_key, held) = slot.get_mut();
+                merge_asset(held, remote)?;
+                *held_key = base;
+                if !remote.name.is_empty() {
+                    held.name = remote.name.clone();
+                }
+                if !remote.kind.is_empty() && held.kind.is_empty() {
+                    held.kind = remote.kind.clone();
+                }
+                held.deleted_ms = remote.deleted_ms;
+                held.held = remote.held.clone();
+            }
         }
-        merge_asset(held, remote, pending)?;
+    }
+    for (key, asset) in unidentified {
+        insert_asset_entry(local, key, asset);
+    }
+    for (_, (preferred, asset)) in by_id {
+        insert_asset_entry(local, preferred, asset);
     }
     Ok(())
 }
 
-fn merge_asset(local: &mut Asset, remote: &Asset, pending: &BTreeMap<String, bool>) -> Result<(), Error> {
-    let mut by_id = BTreeMap::new();
+fn merge_asset(local: &mut Asset, remote: &Asset) -> Result<(), Error> {
+    let mut by_id: BTreeMap<String, (Version, TakeState)> = BTreeMap::new();
     for asset in [&*local, remote] {
-        let mut versions: Vec<_> = asset.versions.iter().map(|v| (v, false))
-            .chain(asset.discarded.iter().map(|v| (v, true))).collect();
+        let mut versions: Vec<_> = asset
+            .versions
+            .iter()
+            .map(|v| (v, false))
+            .chain(asset.discarded.iter().map(|v| (v, true)))
+            .collect();
         versions.sort_by_key(|(v, _)| v.number);
         let mut text = None;
         for (version, discarded) in versions {
             if version.id.is_empty() || version.number == 0 {
-                return Err(Error::conflict("vault_take_identity", "A synced take lacks an ID or display number."));
+                return Err(Error::conflict(
+                    "vault_take_identity",
+                    "A synced take lacks an ID or display number.",
+                ));
             }
-            if version.text.is_some() { text.clone_from(&version.text); }
+            if version.text.is_some() {
+                text.clone_from(&version.text);
+            }
             let mut take = version.clone();
             take.text.clone_from(&text);
-            let state = pending.get(&take.id).copied().unwrap_or(discarded);
-            if let Some((old, _)) = by_id.insert(take.id.clone(), (take, state))
-                && old.files != version.files {
-                return Err(Error::conflict("vault_take_identity", "Different media claim the same synced take ID."));
+            let state = TakeState {
+                rev: take.discard_rev,
+                discarded,
+            };
+            match by_id.entry(take.id.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert((take, state));
+                }
+                Entry::Occupied(mut slot) => {
+                    let (old, old_state) = slot.get_mut();
+                    if old.files != version.files {
+                        return Err(Error::conflict(
+                            "vault_take_identity",
+                            "Different media claim the same synced take ID.",
+                        ));
+                    }
+                    let claimed_old = old.original_number.unwrap_or(old.number);
+                    let claimed_new = take.original_number.unwrap_or(take.number);
+                    let winner = (*old_state).max(state);
+                    if state > *old_state {
+                        *old = take;
+                        *old_state = winner;
+                    }
+                    old.discard_rev = winner.rev;
+                    if claimed_old != claimed_new {
+                        old.original_number = Some(claimed_old.min(claimed_new));
+                    }
+                }
             }
         }
     }
     let mut ordered = by_id.into_values().collect::<Vec<_>>();
-    ordered.sort_by(|(a, _), (b, _)| (a.original_number.unwrap_or(a.number), &a.id)
-        .cmp(&(b.original_number.unwrap_or(b.number), &b.id)));
+    ordered.sort_by(|(a, _), (b, _)| {
+        (a.original_number.unwrap_or(a.number), &a.id)
+            .cmp(&(b.original_number.unwrap_or(b.number), &b.id))
+    });
     local.versions.clear();
     local.discarded.clear();
     let mut previous = 0u32;
     let mut text = None;
-    for (mut take, discarded) in ordered {
+    for (mut take, state) in ordered {
         let claimed = take.original_number.unwrap_or(take.number);
-        take.number = if claimed > previous { claimed } else {
-            previous.checked_add(1).ok_or_else(|| Error::conflict("vault_take_number", "No free take number."))?
+        take.number = if claimed > previous {
+            claimed
+        } else {
+            previous
+                .checked_add(1)
+                .ok_or_else(|| Error::conflict("vault_take_number", "No free take number."))?
         };
         take.original_number = (claimed != take.number).then_some(claimed);
+        take.discard_rev = state.rev;
         previous = take.number;
-        if take.text == text { take.text = None; } else { text.clone_from(&take.text); }
-        if discarded { local.discarded.push(take); } else { local.versions.push(take); }
+        if take.text == text {
+            take.text = None;
+        } else {
+            text.clone_from(&take.text);
+        }
+        if state.discarded {
+            local.discarded.push(take);
+        } else {
+            local.versions.push(take);
+        }
     }
     local.numbered = local.numbered.max(remote.numbered).max(previous);
     Ok(())

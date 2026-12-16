@@ -317,16 +317,46 @@ impl Document {
         let mut changed = false;
         // A rename keeps the same asset ID. Let the merged document determine its
         // visible name even if we replayed a snapshot under its old name first.
-        for (mut key, mut asset) in std::mem::take(&mut lock.assets) {
-            if let Some(row) = boxes.get(&asset.id).filter(|row| present(row)) {
-                asset.name = text(row, "name");
-                key = name_key(&asset.name);
-            }
-            if lock.assets.insert(key, asset).is_some() {
-                return Err(Error::conflict("vault_asset_identity", "Different assets claim the same synced name."));
+        // Never re-key tombstones onto live box keys, and disambiguate duplicate
+        // box names deterministically instead of failing sync.
+        let mut tombstones = Vec::new();
+        let mut present_assets = Vec::new();
+        let mut other_assets = Vec::new();
+        for (key, mut asset) in std::mem::take(&mut lock.assets) {
+            if key.contains(super::folder::TOMBSTONE) {
+                tombstones.push((key, asset));
+            } else if let Some(row) = boxes.get(&asset.id).filter(|row| present(row)) {
+                let name = text(row, "name");
+                if !name.is_empty() {
+                    asset.name = name;
+                }
+                let desired = name_key(&asset.name);
+                let preferred = if desired.is_empty() {
+                    super::db::base_display_key(&key, &asset.id).to_owned()
+                } else {
+                    desired
+                };
+                present_assets.push((preferred, asset));
+            } else {
+                let preferred = super::db::base_display_key(&key, &asset.id).to_owned();
+                other_assets.push((preferred, asset));
             }
         }
-        for asset in lock.assets.values() {
+        present_assets.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+        other_assets.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+        for (key, asset) in tombstones {
+            super::db::insert_asset_entry(&mut lock.assets, key, asset);
+        }
+        for (key, asset) in present_assets {
+            super::db::insert_asset_entry(&mut lock.assets, key, asset);
+        }
+        for (key, asset) in other_assets {
+            super::db::insert_asset_entry(&mut lock.assets, key, asset);
+        }
+        for (key, asset) in &lock.assets {
+            if key.contains(super::folder::TOMBSTONE) {
+                continue;
+            }
             let Some(row) = boxes.get_mut(&asset.id).filter(|row| present(row)) else { continue };
             let fields = &row["fields"];
             let Some(number) = fields["selected_version"].as_u64() else { continue };

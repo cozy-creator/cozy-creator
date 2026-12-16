@@ -110,7 +110,7 @@ pub(super) struct PeerSyncCursor {
     #[serde(default)]
     synced_heads: Vec<String>,
     #[serde(default)]
-    pub(super) synced_takes: BTreeMap<String, bool>,
+    pub(super) synced_takes: BTreeMap<String, db::TakeState>,
     #[serde(default)]
     // Only our own acknowledged appends beyond a gap need separate tracking.
     applied_envelopes: BTreeSet<String>,
@@ -399,7 +399,18 @@ pub(super) async fn clone_vault(
     let engine = if unencrypted {
         None
     } else {
-        Some(tokio::task::block_in_place(|| vault::preflight_creation(&api)).map_err(Refusal)?)
+        let api_for_preflight = Arc::clone(&api);
+        Some(
+            tokio::task::spawn_blocking(move || vault::preflight_creation(&api_for_preflight))
+                .await
+                .map_err(|_| {
+                    Refusal(Error::internal(
+                        "vault_clone_join",
+                        "vault preflight task stopped",
+                    ))
+                })?
+                .map_err(Refusal)?,
+        )
     };
 
     let (row, client) = api.machines.vault_peer(&machine).await.map_err(Refusal)?;
@@ -412,19 +423,47 @@ pub(super) async fn clone_vault(
     // handler may unlink anything under a user-supplied path shared with another request.
     let (dest_dir, stage) = stage_clone(&raw_dest).map_err(Refusal)?;
     let mut result = if let Some(engine) = engine {
-        let mounted = tokio::task::block_in_place(|| {
-            vault::stage_cloned_mount(stage.path(), &keybag, &secret, &engine)
+        let stage_path = stage.path().to_path_buf();
+        let (mounted, keybag, secret) = tokio::task::spawn_blocking(move || {
+            let mounted = vault::stage_cloned_mount(&stage_path, &keybag, &secret, &engine)?;
+            Ok::<_, Error>((mounted, keybag, secret))
         })
+        .await
+        .map_err(|_| {
+            Refusal(Error::internal(
+                "vault_clone_join",
+                "vault clone mount task stopped",
+            ))
+        })?
         .map_err(Refusal)?;
         let result =
             materialize_cloned_view(&dest_dir, mounted.view(), keys, &row.name, &client, true)
                 .await;
-        tokio::task::block_in_place(|| mounted.close()).map_err(Refusal)?;
+        tokio::task::spawn_blocking(move || mounted.close())
+            .await
+            .map_err(|_| {
+                Refusal(Error::internal(
+                    "vault_clone_join",
+                    "vault clone unmount task stopped",
+                ))
+            })?
+            .map_err(Refusal)?;
         let result = result.map_err(Refusal)?;
         publish_clone(&api, stage, &dest_dir).map_err(Refusal)?;
         // No runtime paths or mount registrations point at the stage after the rename.
-        tokio::task::block_in_place(|| vault::open_cloned_mount(&api, &dest_dir, keybag, secret))
-            .map_err(Refusal)?;
+        let api_for_open = Arc::clone(&api);
+        let dest_for_open = dest_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            vault::open_cloned_mount(&api_for_open, &dest_for_open, keybag, secret)
+        })
+        .await
+        .map_err(|_| {
+            Refusal(Error::internal(
+                "vault_clone_join",
+                "vault clone open task stopped",
+            ))
+        })?
+        .map_err(Refusal)?;
         result
     } else {
         let result =
@@ -447,14 +486,30 @@ pub(super) async fn clone_vault(
 }
 
 fn stage_clone(raw: &FsPath) -> Result<(PathBuf, tempfile::TempDir), Error> {
-    let (Some(parent), Some(name)) = (raw.parent(), raw.file_name()) else {
+    let (Some(raw_parent), Some(name)) = (raw.parent(), raw.file_name()) else {
         return Err(Error::validation(
             "project_path",
             "Choose a project directory.",
         ));
     };
-    fs::create_dir_all(parent).map_err(clone_io)?;
-    let parent = platform::durable::canonical(parent).map_err(clone_io)?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        FsPath::new(".")
+    } else {
+        raw_parent
+    };
+    let abs_parent = std::path::absolute(parent).map_err(clone_io)?;
+    let abs_dest = abs_parent.join(name);
+    // Run guards before creating any missing parent directories so a refused target
+    // (e.g. under an encrypted project or a `.cozy-*` folder) leaves no stray directories.
+    super::refuse_own_folder(&abs_dest)?;
+    super::refuse_encrypted_parent(&abs_dest)?;
+    if let Some(existing) = abs_parent.ancestors().find(|dir| dir.exists()) {
+        let canonical_existing = platform::durable::canonical(existing).map_err(clone_io)?;
+        super::refuse_encrypted_parent(&canonical_existing)?;
+    }
+    ensure_empty_dest(&abs_dest)?;
+    fs::create_dir_all(&abs_parent).map_err(clone_io)?;
+    let parent = platform::durable::canonical(&abs_parent).map_err(clone_io)?;
     let dest = parent.join(name);
     super::refuse_own_folder(&dest)?;
     super::refuse_encrypted_parent(&dest)?;
@@ -604,17 +659,23 @@ async fn sync_project_dir_with_gate(
     #[cfg(test)]
     tests::checkpoint(view_dir, tests::Step::Listed).await;
     // 3. Pull any newer encrypted envelopes from the peer (network only, no local gate held).
-    let pulled = if remote_latest_seq > cursor.last_synced_seq {
+    let PulledLog {
+        deltas_applied: pulled_deltas,
+        am_chunks: pulled_am_chunks,
+        media_files: pulled_media_files,
+        lock: pulled_lock,
+        project_code: pulled_project_code,
+        project_key: pulled_project_key,
+    } = if remote_latest_seq > cursor.last_synced_seq {
         pull_log(client, machine_name, &keys, &mut cursor).await?
     } else {
         PulledLog::default()
     };
-    let pulled_deltas = pulled.deltas_applied;
 
     // 4. Download and stream-decrypt any missing or corrupt media blobs referenced by pulled envelopes.
     let mut downloaded_blobs = 0u64;
     let mut downloaded_bytes = 0u64;
-    for (sha256, ext) in &pulled.media_files {
+    for (sha256, ext) in &pulled_media_files {
         if !valid_hex_64(sha256) || !valid_bare_ext(ext) {
             continue;
         }
@@ -653,11 +714,11 @@ async fn sync_project_dir_with_gate(
             tokio::task::spawn_blocking(move || {
                 db::apply_synced_merge(
                     &db_for_merge,
-                    &pulled.am_chunks,
-                    &pulled.lock.assets,
-                    &pulled.lock.files,
-                    pulled.project_code.as_deref(),
-                    pulled.project_key.as_deref(),
+                    &pulled_am_chunks,
+                    &pulled_lock.assets,
+                    &pulled_lock.files,
+                    pulled_project_code.as_deref(),
+                    pulled_project_key.as_deref(),
                     &merge_cursor,
                 )
             })
@@ -863,7 +924,17 @@ async fn sync_project_dir_with_gate(
     cursor.generation = generation;
     cursor.synced_heads = snapshot.doc.heads();
     cursor.synced_takes = db::take_states(&snapshot.lock);
-    cursor.pushed_media_digest = media_inventory_digest(&local_media);
+    if need_push {
+        cursor.pushed_media_digest = media_inventory_digest(&local_media);
+    } else if !pulled_media_files.is_empty() {
+        let mut synced_media = pre_pull_media;
+        for sha in pulled_media_files.keys() {
+            if let Some(ext) = local_media.get(sha) {
+                synced_media.insert(sha.clone(), ext.clone());
+            }
+        }
+        cursor.pushed_media_digest = media_inventory_digest(&synced_media);
+    }
     cursor.last_sync_at_ms = synced_at_ms;
     cursor.last_remote_bytes = Some(remote_bytes);
     cursor.last_remote_quota_bytes = Some(remote_quota_bytes);
@@ -1017,7 +1088,7 @@ async fn pull_log(
                 media_files.insert(sha, ext);
             }
             if let Some(assets) = payload.lock_assets {
-                db::merge_assets(&mut lock.assets, &assets, &BTreeMap::new())?;
+                db::merge_assets(&mut lock.assets, &assets)?;
             }
             if let Some(files) = payload.lock_files {
                 for (k, v) in files {

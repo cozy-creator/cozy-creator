@@ -1,7 +1,8 @@
 //! Controlled interleavings against a real pinned TLS VaultPeer. Every operation reopens project.db.
 use super::*;
+use super::super::{KEYBAG_FILE, stage_clone};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::{LazyLock, Mutex},
 };
@@ -547,7 +548,7 @@ fn take_numbering_is_stable_across_partial_merges() {
     for order in [["a", "b", "c"], ["c", "b", "a"], ["b", "c", "a"]] {
         let mut assets = BTreeMap::new();
         for id in order {
-            db::merge_assets(&mut assets, &branch(id), &BTreeMap::new()).unwrap();
+            db::merge_assets(&mut assets, &branch(id)).unwrap();
         }
         let asset = &assets["one"];
         for (index, id) in ["a", "b", "c"].into_iter().enumerate() {
@@ -557,4 +558,276 @@ fn take_numbering_is_stable_across_partial_merges() {
         }
         assert_eq!(asset.numbered, 4);
     }
+}
+
+fn import_on(dir: &FsPath, box_name: &str, media: &[u8]) -> (String, String) {
+    let hash = format!("sha256:{}", write_media(dir, "png", media));
+    let mut id = String::new();
+    edit(dir, |lock, _| {
+        let (num, _) =
+            lock.joined_import(box_name, "image", [("image".into(), hash.clone())].into());
+        id = lock
+            .asset(box_name)
+            .unwrap()
+            .version(num)
+            .unwrap()
+            .id
+            .clone();
+    });
+    (id, hash)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn box_rename_and_name_reuse_converge_across_live_sync_and_clone() {
+    for reverse in [false, true] {
+        let f = Fixture::new().await;
+        let t1 = import_on(&f.a, "one", b"take 1 original");
+        f.replicas().await;
+
+        // Replica A renames "one" -> "two", then creates a brand-new box named "one" with a new take.
+        edit(&f.a, |lock, written| {
+            written.renamed("one", "two").unwrap();
+            crate::project::renamed(lock, "one", "two");
+        });
+        add_box(&f.a, "one", "reused name");
+        let t2 = import_on(&f.a, "one", b"take 2 new one");
+
+        // Replica B (still offline on the old name) imports another take into the original box.
+        let t3 = import_on(&f.b, "one", b"take 3 offline on old one");
+
+        let (first, second) = if reverse {
+            (&f.b, &f.a)
+        } else {
+            (&f.a, &f.b)
+        };
+        for dir in [first, second, first, second] {
+            f.sync(dir).await;
+        }
+        let c = f.home.path().join(format!("clone-{reverse}"));
+        f.clone_to(&c).await;
+
+        for dir in [&f.a, &f.b, &c] {
+            let at = dir.join(db::DB);
+            let conn = db::open(&at).unwrap();
+            let stored = db::load(&conn, &at).unwrap();
+            assert_eq!(
+                box_prompts(dir),
+                [
+                    ("one".into(), "reused name".into()),
+                    ("two".into(), "original".into()),
+                ]
+                .into(),
+                "{}",
+                dir.display()
+            );
+            let renamed = stored.lock.asset("two").expect("renamed asset under two");
+            let reused = stored.lock.asset("one").expect("reused asset under one");
+            assert_ne!(renamed.id, reused.id);
+            assert_eq!(renamed.name, "two");
+            assert_eq!(reused.name, "one");
+            let renamed_ids: BTreeSet<_> = renamed.versions.iter().map(|v| v.id.as_str()).collect();
+            assert_eq!(
+                renamed_ids,
+                BTreeSet::from([t1.0.as_str(), t3.0.as_str()]),
+                "{}",
+                dir.display()
+            );
+            let reused_ids: BTreeSet<_> = reused.versions.iter().map(|v| v.id.as_str()).collect();
+            assert_eq!(
+                reused_ids,
+                BTreeSet::from([t2.0.as_str()]),
+                "{}",
+                dir.display()
+            );
+            assert!(db::integrity(&conn, &at).unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_duplicate_box_names_and_tombstones_reconcile_without_conflict() {
+    let f = Fixture::new().await;
+    f.replicas().await;
+    add_box(&f.a, "dup", "from A");
+    let ta = import_on(&f.a, "dup", b"dup take A");
+    add_box(&f.b, "dup", "from B");
+    let tb = import_on(&f.b, "dup", b"dup take B");
+
+    for dir in [&f.a, &f.b, &f.a, &f.b] {
+        f.sync(dir).await;
+    }
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    for dir in [&f.a, &f.b, &c] {
+        let at = dir.join(db::DB);
+        let conn = db::open(&at).unwrap();
+        let stored = db::load(&conn, &at).unwrap();
+        let all_takes: BTreeSet<_> = stored
+            .lock
+            .assets
+            .values()
+            .flat_map(|a| a.versions.iter().map(|v| v.id.as_str()))
+            .collect();
+        assert!(all_takes.contains(ta.0.as_str()), "{}", dir.display());
+        assert!(all_takes.contains(tb.0.as_str()), "{}", dir.display());
+        assert!(db::integrity(&conn, &at).unwrap().is_empty());
+    }
+
+    // Verify reconcile_take_pins never re-keys a tombstone entry onto a live box key.
+    let at = f.a.join(db::DB);
+    let mut snapshot = db::read_sync_snapshot(&at).unwrap();
+    let live_id = snapshot.lock.asset("one").map(|a| a.id.clone()).unwrap_or_else(|| {
+        let conn = db::open(&at).unwrap();
+        db::load(&conn, &at).unwrap().written.boxes[0].id.clone()
+    });
+    snapshot.lock.assets.insert(
+        format!("one{}1", folder::TOMBSTONE),
+        folder::Asset {
+            id: live_id,
+            name: "one".into(),
+            deleted_ms: Some(1),
+            ..Default::default()
+        },
+    );
+    snapshot.doc.reconcile_take_pins(&mut snapshot.lock).unwrap();
+    assert!(snapshot
+        .lock
+        .assets
+        .contains_key(&format!("one{}1", folder::TOMBSTONE)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_discard_and_take_import_converge_and_preserve_restore() {
+    let f = Fixture::new().await;
+    let t1 = import_on(&f.a, "one", b"take 1 shared");
+    f.replicas().await;
+
+    // Offline: A discards T1 while B concurrently imports T2.
+    edit(&f.a, |lock, _| {
+        lock.asset_mut("one", "image").discard(1);
+    });
+    let t2 = import_on(&f.b, "one", b"take 2 from B");
+
+    // Force the exact concurrent push race: both list seq 1, A commits seq 2 first,
+    // then B commits seq 3 (recording seq 3 in applied_envelopes with a gap at seq 2).
+    let hold_b = pause(&f.b, Step::Listed);
+    let sync_b = f.sync(&f.b);
+    tokio::pin!(sync_b);
+    tokio::select! {
+        _ = &mut sync_b => panic!("B finished before Listed checkpoint"),
+        () = hold_b.arrived.notified() => {}
+    }
+    let left = f.sync(&f.a).await;
+    hold_b.resume.notify_one();
+    let right = sync_b.await;
+    assert_eq!((left.pushed_deltas, right.pushed_deltas), (1, 1));
+
+    // Converge A and B, then clone fresh replica C.
+    for dir in [&f.a, &f.b, &f.a, &f.b] {
+        f.sync(dir).await;
+    }
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+
+    for dir in [&f.a, &f.b, &c] {
+        let at = dir.join(db::DB);
+        let conn = db::open(&at).unwrap();
+        let stored = db::load(&conn, &at).unwrap();
+        let asset = stored.lock.asset("one").unwrap();
+        let active: Vec<_> = asset.versions.iter().map(|v| v.id.as_str()).collect();
+        let discarded: Vec<_> = asset
+            .discarded
+            .iter()
+            .map(|v| (v.id.as_str(), v.discard_rev))
+            .collect();
+        assert_eq!(active, vec![t2.0.as_str()], "active takes in {}", dir.display());
+        assert_eq!(
+            discarded,
+            vec![(t1.0.as_str(), 1)],
+            "discarded takes in {}",
+            dir.display()
+        );
+        assert!(db::integrity(&conn, &at).unwrap().is_empty());
+    }
+
+    // Now B restores T1; verify A, B, and fresh clone D all converge to restored T1 + T2.
+    edit(&f.b, |lock, _| {
+        lock.asset_mut("one", "image").undiscard(1);
+    });
+    let pushed_restore = f.sync(&f.b).await;
+    assert_eq!(pushed_restore.pushed_deltas, 1);
+    f.sync(&f.a).await;
+    let d = f.home.path().join("D");
+    f.clone_to(&d).await;
+
+    for dir in [&f.a, &f.b, &d] {
+        let at = dir.join(db::DB);
+        let conn = db::open(&at).unwrap();
+        let stored = db::load(&conn, &at).unwrap();
+        let asset = stored.lock.asset("one").unwrap();
+        assert!(asset.discarded.is_empty(), "discarded in {}", dir.display());
+        let active: BTreeMap<_, _> = asset
+            .versions
+            .iter()
+            .map(|v| (v.id.as_str(), v.discard_rev))
+            .collect();
+        assert_eq!(
+            active,
+            BTreeMap::from([(t1.0.as_str(), 2), (t2.0.as_str(), 0)]),
+            "restored takes in {}",
+            dir.display()
+        );
+        assert!(db::integrity(&conn, &at).unwrap().is_empty());
+    }
+    let noop_a = f.sync(&f.a).await;
+    let noop_b = f.sync(&f.b).await;
+    assert_eq!((noop_a.pushed_deltas, noop_a.pulled_deltas), (0, 0));
+    assert_eq!((noop_b.pushed_deltas, noop_b.pulled_deltas), (0, 0));
+}
+
+#[test]
+fn stage_clone_handles_bare_relative_path_and_guards_before_creating_dirs() {
+    // Bare relative path must normalize empty parent to "." instead of failing with ENOENT.
+    let bare = format!("cozy-bare-rel-clone-{}", crate::project::new_key());
+    let (dest, stage) = stage_clone(FsPath::new(&bare)).expect("bare relative stage_clone");
+    let expected = platform::durable::canonical(FsPath::new("."))
+        .unwrap()
+        .join(&bare);
+    assert_eq!(dest, expected);
+    assert!(stage.path().is_dir());
+    drop(stage);
+
+    // Refusing a clone under an encrypted project must NOT create missing subdirectories.
+    let home = tempfile::tempdir().unwrap();
+    let enc = home.path().join("encrypted-proj");
+    fs::create_dir(&enc).unwrap();
+    let created = Keybag::create(&crate::project::new_key(), password()).unwrap();
+    created.keybag.save(&enc.join(KEYBAG_FILE)).unwrap();
+
+    let nested = enc.join("new-sub").join("deep").join("cloned");
+    let err = stage_clone(&nested).unwrap_err();
+    assert_eq!(err.code, "vault_nested_project");
+    assert!(
+        !enc.join("new-sub").exists(),
+        "stage_clone must not create subdirectories under a refused encrypted parent"
+    );
+
+    #[cfg(unix)]
+    {
+        let link = home.path().join("enc-link");
+        std::os::unix::fs::symlink(&enc, &link).unwrap();
+        let via_link = link.join("via-link-sub").join("cloned");
+        let err = stage_clone(&via_link).unwrap_err();
+        assert_eq!(err.code, "vault_nested_project");
+        assert!(
+            !enc.join("via-link-sub").exists(),
+            "stage_clone must resolve symlinks before creating subdirectories"
+        );
+    }
+
+    // Refusing a `.cozy-*` folder name must NOT create missing parent directories.
+    let missing_parent = home.path().join("never-created");
+    let err = stage_clone(&missing_parent.join(".cozy-clone-bad")).unwrap_err();
+    assert_eq!(err.code, "project_own_folder");
+    assert!(!missing_parent.exists());
 }
