@@ -235,39 +235,34 @@ pub fn prompt_expander_model_catalog() -> Vec<ModelSpec> {
         "model",
         "purplesmartai/pony-diffusion-v6-xl@0.1.0",
     );
-    sdxl_pony.edit_use_img2img = true;
-    sdxl_pony.edit_strength = 0.75;
+    sdxl_pony.supports_edit = false;
     sdxl_pony.primary = false;
     sdxl_pony.notes = "SDXL Pony Diffusion V6 XL (`dialect-pony` Booru tag syntax)".to_owned();
 
     let mut sdxl_pony_real = ModelSpec::standard("sdxl-pony-real", "sdxl/generate")
         .with_model_override("model", "cyberdelia/cyberrealistic-pony@0.1.0");
-    sdxl_pony_real.edit_use_img2img = true;
-    sdxl_pony_real.edit_strength = 0.75;
+    sdxl_pony_real.supports_edit = false;
     sdxl_pony_real.primary = false;
     sdxl_pony_real.notes =
         "SDXL CyberRealistic Pony (`dialect-pony` photoreal fine-tune)".to_owned();
 
     let mut sdxl_illustrious = ModelSpec::standard("sdxl-illustrious", "sdxl/generate")
         .with_model_override("model", "wai0731/wai-illustrious-sdxl@0.1.0");
-    sdxl_illustrious.edit_use_img2img = true;
-    sdxl_illustrious.edit_strength = 0.75;
+    sdxl_illustrious.supports_edit = false;
     sdxl_illustrious.primary = false;
     sdxl_illustrious.notes =
         "SDXL WAI Illustrious-XL (`dialect-illustrious` Danbooru tag syntax)".to_owned();
 
     let mut sdxl_illustrious_real = ModelSpec::standard("sdxl-illustrious-real", "sdxl/generate")
         .with_model_override("model", "stable-yogi/realism-illustrious@0.1.0");
-    sdxl_illustrious_real.edit_use_img2img = true;
-    sdxl_illustrious_real.edit_strength = 0.75;
+    sdxl_illustrious_real.supports_edit = false;
     sdxl_illustrious_real.primary = false;
     sdxl_illustrious_real.notes =
         "SDXL Realism Illustrious (`dialect-illustrious` photoreal fine-tune)".to_owned();
 
     let mut sdxl_noobai = ModelSpec::standard("sdxl-noobai", "sdxl/generate")
         .with_model_override("model", "l-a-x/noobai-xl@0.1.0");
-    sdxl_noobai.edit_use_img2img = true;
-    sdxl_noobai.edit_strength = 0.75;
+    sdxl_noobai.supports_edit = false;
     sdxl_noobai.primary = false;
     sdxl_noobai.notes = "SDXL NoobAI-XL (`dialect-noobai` Danbooru tag syntax)".to_owned();
 
@@ -8187,6 +8182,42 @@ mod tests {
         assert!(!h3.has_official_pe);
         let pony = report.models.iter().find(|m| m.model == "sdxl-pony").unwrap();
         assert!(!pony.has_official_pe);
+        // SDXL / Pony / Illustrious do not support instruction-based ImageEdit and must skip edit items cleanly.
+        assert!(
+            !report
+                .records
+                .iter()
+                .any(|r| r.model == "sdxl-pony" && r.track == EvalTrack::ImageEdit),
+            "sdxl-pony must skip ImageEdit items"
+        );
+        assert!(
+            report
+                .records
+                .iter()
+                .any(|r| r.model == "sdxl-pony" && r.track == EvalTrack::TextToImage)
+        );
+        assert!(
+            report
+                .records
+                .iter()
+                .any(|r| r.model == "sdxl-pony" && r.track == EvalTrack::ReferenceIdentity)
+        );
+        assert!(
+            report
+                .records
+                .iter()
+                .any(|r| r.model == "qwen-image-2" && r.track == EvalTrack::ImageEdit)
+        );
+        for spec in catalog
+            .iter()
+            .filter(|m| m.name == "sdxl" || m.name.starts_with("sdxl-"))
+        {
+            assert!(
+                !spec.supports_edit,
+                "SDXL model `{}` must not support ImageEdit",
+                spec.name
+            );
+        }
     }
 
     #[test]

@@ -556,13 +556,42 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(qwen_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
     assert_eq!(qwen_edit["references"][0]["role"], json!("edit"));
 
-    // SDXL edit adds img2img `image` + `strength` and emits `<edit:ref1>` + `"role": "edit"`
-    let sdxl = catalog.iter().find(|m| m.name == "sdxl").unwrap();
-    let edit_payload = build_request_payload(sdxl, edit_item, dir.path(), 99, None).unwrap();
+    // Img2img edit models (`anima`) add img2img `image` + `strength` and emit `<edit:ref1>` + `"role": "edit"`
+    let anima = catalog.iter().find(|m| m.name == "anima").unwrap();
+    let edit_payload = build_request_payload(anima, edit_item, dir.path(), 99, None).unwrap();
     assert!(edit_payload.get("image").is_some());
     assert_eq!(edit_payload["strength"], json!(0.75));
     assert!(edit_payload["prompt"].as_str().unwrap().contains("<edit:ref1>"));
     assert_eq!(edit_payload["references"][0]["role"], json!("edit"));
+
+    // Base SDXL does not support instruction-based ImageEdit, while still supporting T2I and Ref
+    let sdxl = catalog.iter().find(|m| m.name == "sdxl").unwrap();
+    assert!(!sdxl.supports_edit);
+    assert!(sdxl.supports_item(&suite.items[0]));
+    assert!(sdxl.supports_item(ref_item));
+    assert!(!sdxl.supports_item(edit_item));
+    let sdxl_dry_cfg = RunnerConfig {
+        project_dir: dir.path().join("scratch_sdxl"),
+        datasets_dir: dir.path().to_path_buf(),
+        results_dir: dir.path().join("sdxl_results"),
+        dry_run: true,
+        ..RunnerConfig::default()
+    };
+    let all_items: Vec<&EvalItem> = suite.items.iter().collect();
+    let sdxl_log = run_suite(
+        &[CheckpointTarget::from_model(sdxl.clone())],
+        &all_items,
+        &sdxl_dry_cfg,
+    )
+    .unwrap();
+    assert_eq!(sdxl_log.total, 2);
+    assert!(
+        sdxl_log
+            .records
+            .iter()
+            .all(|r| r.track != EvalTrack::ImageEdit),
+        "sdxl must skip ImageEdit items cleanly"
+    );
 
     // Plain `Type::Str` models (`hunyuan-image-3`, `hidream-o1`) do NOT parse `<edit:...>` or
     // `"role": "edit"`, so Track 3 ImageEdit must leave `<ref1>` intact without injecting `role`.
@@ -2321,7 +2350,10 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
 
         // 3. Pick representative benchmark items and verify every emitted payload key & required field
         let sample_items: Vec<&EvalItem> = match spec.modality {
-            ModelModality::Image => vec![ref_img_item, edit_img_item],
+            ModelModality::Image => [ref_img_item, edit_img_item]
+                .into_iter()
+                .filter(|item| spec.supports_item(item))
+                .collect(),
             ModelModality::Video => match spec.reference_style {
                 ReferenceStyle::VideoInput => vec![vsr_item],
                 _ if spec.requires_reference => vec![i2v_item],

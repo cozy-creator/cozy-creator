@@ -526,6 +526,9 @@ pub struct ModelSpec {
     /// Per-track extra JSON keys applied when building payloads for a specific [`EvalTrack`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub track_overrides: BTreeMap<EvalTrack, BTreeMap<String, serde_json::Value>>,
+    /// Whether Track 3 (`edit`) instruction-based image editing is supported by this model.
+    #[serde(default = "default_true")]
+    pub supports_edit: bool,
     /// Whether Track 3 (`edit`) should also populate img2img `image` + `strength`.
     #[serde(default)]
     pub edit_use_img2img: bool,
@@ -582,6 +585,7 @@ impl ModelSpec {
             lora_overrides: Vec::new(),
             extra_inputs: BTreeMap::new(),
             track_overrides: BTreeMap::new(),
+            supports_edit: true,
             edit_use_img2img: false,
             edit_strength: 0.75,
             supports_aspect_ratio: true,
@@ -598,6 +602,7 @@ impl ModelSpec {
         let mut spec = Self::standard(name, target);
         spec.modality = ModelModality::Video;
         spec.reference_style = ReferenceStyle::FirstFrame;
+        spec.supports_edit = false;
         spec.supports_megapixels = false;
         spec
     }
@@ -607,9 +612,12 @@ impl ModelSpec {
         self.modality.output_extension()
     }
 
-    /// Whether this model can validly execute `item` given modality and required media inputs.
+    /// Whether this model can validly execute `item` given modality, track support, and required media inputs.
     pub fn supports_item(&self, item: &EvalItem) -> bool {
         if self.modality != item.track.modality() {
+            return false;
+        }
+        if item.track == EvalTrack::ImageEdit && !self.supports_edit {
             return false;
         }
         match self.modality {
@@ -1006,9 +1014,8 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
         .to_owned();
 
     let mut sdxl = ModelSpec::standard("sdxl", "sdxl/generate");
-    sdxl.edit_use_img2img = true;
-    sdxl.edit_strength = 0.75;
-    sdxl.notes = "SDXL 1.0; Track 2 uses IP-Adapter+FaceID, Track 3 adds img2img image+strength"
+    sdxl.supports_edit = false;
+    sdxl.notes = "SDXL 1.0; T2I + Track 2 IP-Adapter/FaceID (no instruction-based ImageEdit)"
         .to_owned();
 
     let mut ideogram = ModelSpec::standard("ideogram-4-6", "ideogram-4-6/generate");
