@@ -117,11 +117,20 @@ impl SmArch {
     }
 
     /// Whether `--attn-backend auto` should prefer runtime-loaded cuDNN 9 Flash SDPA
-    /// (Hopper `sm_90` WGMMA FA3: 3.4x faster; Blackwell `sm_100`/`sm_103` `tcgen05` UMMA:
-    /// 5.8x–6.0x faster) over Strassen's portable SM80 PTX MMA FA2 kernel (which already beats
-    /// PyTorch/cuDNN on RTX 5090 `sm_120`).
+    /// (Ada `sm_89`, Hopper `sm_90` WGMMA FA3, and Blackwell `sm_100`/`sm_103`/`sm_120`/`sm_121`)
+    /// over Strassen's portable SM80 PTX MMA FA2 kernel (retained as the fallback on Ampere
+    /// `sm_80`/`sm_86` or whenever `libcudnn.so.9` is unavailable at runtime).
+    ///
+    /// Live benchmark proof (ComfyUI HEAD vs Strassen across 5 GPUs): Krea 2 (GQA) bypassed
+    /// `prefers_cudnn_sdpa()` via `should_try_native_cudnn_gqa` and beat ComfyUI by 10–37% on
+    /// all 5 GPUs, whereas MHA `head_dim == 128` models (MOSS-Image, Qwen-Image 2.1, Fibo-2,
+    /// MiniMax-H3 dense steps) beat ComfyUI on `sm_90` and lost by 1.3–2.6x on `sm_89`/`sm_120`
+    /// when pinned to SM80 `StrassenFlashMma`.
     pub fn prefers_cudnn_sdpa(self) -> bool {
-        matches!(self, Self::Sm90 | Self::Sm100 | Self::Sm103)
+        matches!(
+            self,
+            Self::Sm89 | Self::Sm90 | Self::Sm100 | Self::Sm103 | Self::Sm120 | Self::Sm121
+        )
     }
 
     /// Whether `--lane auto` should enable SM80 `int8.convrot` (`mma.sync`) linear GEMMs.
@@ -1091,17 +1100,20 @@ mod tests {
         assert_eq!(SmArch::Sm103.preferred_auto_lane(true), QuantLane::Fp8Rowwise);
         assert_eq!(SmArch::Sm103.preferred_auto_lane(false), QuantLane::Fp8Rowwise);
 
-        // RTX 4090 (sm_89) & RTX 5090 (sm_120): prefer int8.convrot / NVFP4, and keep portable
-        // PTX MMA FA2 (non-cuDNN) in auto mode.
-        for arch in [SmArch::Sm89, SmArch::Sm120] {
+        // Ada (sm_89) & Consumer Blackwell (sm_120/sm_121): prefer int8.convrot / NVFP4 and
+        // cuDNN 9 Flash SDPA in auto mode (verified on live RTX 5090 / 4090 / PRO 6000
+        // benchmarks against ComfyUI HEAD; Ampere sm_80/sm_86 remain on SM80 PTX MMA FA2).
+        for arch in [SmArch::Sm89, SmArch::Sm120, SmArch::Sm121] {
             assert!(arch.prefers_sm80_int8_convrot());
             assert_eq!(arch.preferred_auto_lane(true), QuantLane::Int8ConvRot);
-            assert!(!arch.prefers_cudnn_sdpa());
+            assert!(arch.prefers_cudnn_sdpa());
             assert_eq!(
                 reg.select_linear(arch, QuantLane::Int8ConvRot).unwrap().id,
                 "gemm.int8_convrot_mma_sync"
             );
         }
+        assert!(!SmArch::Sm80.prefers_cudnn_sdpa());
+        assert!(!SmArch::Sm86.prefers_cudnn_sdpa());
         assert_eq!(
             reg.select_linear(SmArch::Sm120, QuantLane::Nvfp4)
                 .unwrap()
@@ -1336,7 +1348,17 @@ mod tests {
                 arch,
                 SmArch::Sm100 | SmArch::Sm103 | SmArch::Sm120 | SmArch::Sm121
             );
-            let expected_cudnn_sdpa = matches!(arch, SmArch::Sm90 | SmArch::Sm100 | SmArch::Sm103);
+            // Live RTX 5090 / 4090 / PRO 6000 + H200 / B200 benchmarks show cuDNN 9 Flash SDPA
+            // beats SM80 PTX MMA FA2 across Ada, Hopper, and Blackwell (Ampere remains FA2).
+            let expected_cudnn_sdpa = matches!(
+                arch,
+                SmArch::Sm89
+                    | SmArch::Sm90
+                    | SmArch::Sm100
+                    | SmArch::Sm103
+                    | SmArch::Sm120
+                    | SmArch::Sm121
+            );
             let expected_auto_with_int8 = if arch == SmArch::Sm103 {
                 QuantLane::Fp8Rowwise
             } else {

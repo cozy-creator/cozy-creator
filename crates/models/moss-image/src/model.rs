@@ -761,10 +761,9 @@ pub struct MossStepState {
     pub rope_cond: RopeTable,
     /// Optional pre-projected unconditional text stream `[uncond_txt_tokens, dim]`.
     pub text_hidden_uncond: Option<Tensor>,
-    /// Optional fixed-VA unconditional joint stream `[img_tokens + uncond_txt_tokens, dim]`.
-    pub joint_hidden_uncond: Option<Tensor>,
     /// Optional fixed-VA packed CFG joint stream `[2*img_tokens + cond_txt_tokens + uncond_txt_tokens, dim]`
-    /// enabling `B = 2` batched execution on non-skipped CFG blocks (`!= UNCOND_SKIP`).
+    /// enabling `B = 2` batched execution on non-skipped CFG blocks (`!= UNCOND_SKIP`) and
+    /// serving as the backing uncond slice (`[s_cond..s_cond + s_uncond]`) for single-pass `forward_velocity`.
     pub joint_hidden_cfg_packed: Option<Tensor>,
     pub rope_uncond: Option<RopeTable>,
     /// Precomputed persistent packed CFG RoPE table `[s_cond + s_uncond, half]`
@@ -808,7 +807,6 @@ impl MossStepState {
 
         let (
             text_hidden_uncond,
-            joint_hidden_uncond,
             joint_hidden_cfg_packed,
             rope_cfg_packed,
             pred_uncond,
@@ -857,14 +855,13 @@ impl MossStepState {
                 )?;
                 (
                     Some(ctx.alloc_persistent([ut, cfg.dim], DType::Bf16)?),
-                    Some(ctx.alloc_persistent([s_uncond, cfg.dim], DType::Bf16)?),
                     Some(ctx.alloc_persistent([s_cond + s_uncond, cfg.dim], DType::Bf16)?),
                     Some(packed_rope),
                     Some(ctx.alloc_persistent([img_tokens, cfg.latent_channels], DType::Bf16)?),
                     ut,
                 )
             }
-            (None, None) => (None, None, None, None, None, 0),
+            (None, None) => (None, None, None, None, 0),
             _ => {
                 return Err(strassen::Error::Config(
                     "MossStepState::allocate requires uncond_txt_tokens and rope_uncond to both be Some or both None"
@@ -885,7 +882,6 @@ impl MossStepState {
                 .alloc_persistent([img_tokens + cond_txt_tokens, cfg.dim], DType::Bf16)?,
             rope_cond,
             text_hidden_uncond,
-            joint_hidden_uncond,
             joint_hidden_cfg_packed,
             rope_uncond,
             rope_cfg_packed,
@@ -898,7 +894,6 @@ impl MossStepState {
     #[inline]
     pub fn has_cfg(&self) -> bool {
         self.text_hidden_uncond.is_some()
-            && self.joint_hidden_uncond.is_some()
             && self.joint_hidden_cfg_packed.is_some()
             && self.rope_uncond.is_some()
             && self.rope_cfg_packed.is_some()
@@ -1184,10 +1179,24 @@ impl MOSSImageTransformer {
         let t_bytes = moss_timestep_sinusoidal_bf16(timestep, self.config.freq_dim);
         ctx.upload_bf16_into(&mut state.t_sin, &t_bytes)?;
 
+        let s_cond = img_tokens + state.cond_txt_tokens;
+        let mut uncond_joint_hidden = if is_uncond {
+            Some(
+                state
+                    .joint_hidden_cfg_packed
+                    .as_ref()
+                    .expect("checked has_cfg")
+                    .narrow(0, s_cond, img_tokens + txt_tokens)?,
+            )
+        } else {
+            None
+        };
         let (text_src, joint_hidden, rope) = if is_uncond {
             (
                 state.text_hidden_uncond.as_ref().expect("checked has_cfg"),
-                state.joint_hidden_uncond.as_mut().expect("checked has_cfg"),
+                uncond_joint_hidden
+                    .as_mut()
+                    .expect("allocated uncond slice when is_uncond"),
                 state.rope_uncond.as_ref().expect("checked has_cfg"),
             )
         } else {

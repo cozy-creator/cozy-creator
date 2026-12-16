@@ -417,6 +417,8 @@ pub fn execute_relayvsr_with_pipeline<W: Write>(
     }
     send_progress_frame(writer, request_id, "upscaling", 1, 2, up_ms, 1)?;
 
+    // Emit `"muxing"` BEFORE `mux_relayvsr_mp4` so stage telemetry separates upscaling from MP4 muxing.
+    send_progress_frame(writer, request_id, "muxing", 1, 2, 0.0, 1)?;
     let mux_t0 = Instant::now();
     let (mp4_bytes, width, height) = mux_relayvsr_mp4(work_dir, &up.frames, fps)?;
     let mux_ms = mux_t0.elapsed().as_secs_f64() * 1000.0;
@@ -664,6 +666,7 @@ pub fn run_relayvsr_synthetic_pipeline<W: Write>(
         up_frames.push(RgbFrame::new(out_w as usize, out_h as usize, resized)?);
     }
     send_progress_frame(writer, request_id, "upscaling", 1, 2, 0.5, 1)?;
+    send_progress_frame(writer, request_id, "muxing", 1, 2, 0.0, 1)?;
     let (mp4_bytes, width, height) = mux_relayvsr_mp4(work_dir, &up_frames, fps)?;
     send_progress_frame(writer, request_id, "muxing", 2, 2, 0.5, 2)?;
 
@@ -849,8 +852,8 @@ mod tests {
         assert_eq!((out.width, out.height), (16, 16));
         assert!(out.mp4_bytes.len() > 32);
 
-        // Verify `execute_relayvsr_with_pipeline` emits an initial `"upscaling"` (step 0/2)
-        // progress frame BEFORE GPU upscaling begins (separating MP4 decode from upscaling).
+        // Verify `execute_relayvsr_with_pipeline` emits `"upscaling"` (0/2) before upscaling and
+        // `"muxing"` (1/2) before `mux_relayvsr_mp4` (separating decode, upscale, and mux stages).
         let mut live_sink = Vec::new();
         let live_out = execute_relayvsr_with_pipeline(
             "req-rvsr-live",
@@ -876,6 +879,7 @@ mod tests {
             vec![
                 ("upscaling".to_owned(), Some(0), Some(2)),
                 ("upscaling".to_owned(), Some(1), Some(2)),
+                ("muxing".to_owned(), Some(1), Some(2)),
                 ("muxing".to_owned(), Some(2), Some(2)),
             ]
         );

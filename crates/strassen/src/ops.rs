@@ -13,9 +13,9 @@ use crate::{Error, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AttnBackend {
-    /// Automatic per-SM selection: cuDNN 9 Flash SDPA on `sm_90`/`sm_100`/`sm_103` when
-    /// available (WGMMA FA3 on H200, `tcgen05` UMMA on B200/B300), and portable PTX MMA
-    /// FlashAttention-2 (`fa2`) on `sm_80`/`sm_86`/`sm_89`/`sm_120`.
+    /// Automatic per-SM selection: cuDNN 9 Flash SDPA on `sm_89`/`sm_90`/`sm_100`/`sm_103`/
+    /// `sm_120`/`sm_121` when available, and portable PTX MMA FlashAttention-2 (`fa2`) on
+    /// `sm_80`/`sm_86` (or whenever `libcudnn.so.9` is unavailable at runtime).
     #[default]
     Auto,
     /// High-occupancy SM80+ PTX MMA FlashAttention-2 (`strassen_flash_sdpa_bf16`).
@@ -136,9 +136,10 @@ pub enum LinearBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SdpaBackend {
-    /// Runtime-loaded cuDNN 9 Composite Flash SDPA (`sm_90` WGMMA FA3, `sm_100`/`sm_103` `tcgen05` UMMA, `head_dim=64`).
+    /// Runtime-loaded cuDNN 9 Composite Flash SDPA (`sm_89`/`sm_90` WGMMA FA3 /
+    /// `sm_100`/`sm_103` `tcgen05` UMMA / `sm_120`/`sm_121`, `head_dim <= 256`).
     Cudnn9Flash,
-    /// Strassen PTX `mma.sync` FlashAttention-2 (`head_dim=128`, Ampere/Ada/SM120).
+    /// Strassen PTX `mma.sync` FlashAttention-2 (`head_dim=128`, Ampere `sm_80`/`sm_86` or no-cuDNN fallback).
     StrassenFlashMma,
     /// Strassen scalar-tiled online-softmax SDPA fallback (arbitrary `head_dim`).
     StrassenFlashScalar,
@@ -201,6 +202,7 @@ pub fn select_sdpa_backend(
     has_cudnn_sdpa: bool,
 ) -> SdpaBackend {
     if has_cudnn_sdpa
+        && head_dim <= 256
         && (arch.prefers_cudnn_sdpa() || (head_dim == 64 && arch != SmArch::Sm86))
     {
         return SdpaBackend::Cudnn9Flash;
@@ -3161,11 +3163,33 @@ mod tests {
             select_sdpa_backend(SmArch::Sm103, 128, false),
             SdpaBackend::StrassenFlashMma
         );
-        // SM89 / SM120 use Strassen PTX MMA FA2 for head_dim=128 and cuDNN 9 for SDXL head_dim=64.
-        assert_eq!(
-            select_sdpa_backend(SmArch::Sm120, 128, true),
-            SdpaBackend::StrassenFlashMma
-        );
+        // Ada (sm_89) & Consumer Blackwell (sm_120/sm_121) prefer cuDNN 9 Flash SDPA for
+        // head_dim <= 256 (verified on live RTX 5090 / 4090 / PRO 6000 runs vs ComfyUI HEAD),
+        // falling back cleanly to Strassen PTX MMA FA2 when cuDNN 9 is unavailable at runtime.
+        for sm in [SmArch::Sm89, SmArch::Sm120, SmArch::Sm121] {
+            assert_eq!(
+                select_sdpa_backend(sm, 128, true),
+                SdpaBackend::Cudnn9Flash,
+                "select_sdpa_backend({sm:?}, 128, true)"
+            );
+            assert_eq!(
+                select_sdpa_backend(sm, 128, false),
+                SdpaBackend::StrassenFlashMma,
+                "select_sdpa_backend({sm:?}, 128, false)"
+            );
+            assert_eq!(
+                select_sdpa_backend(sm, 384, true),
+                SdpaBackend::StrassenFlashScalar,
+                "select_sdpa_backend({sm:?}, 384, true)"
+            );
+        }
+        for sm in [SmArch::Sm80, SmArch::Sm86] {
+            assert_eq!(
+                select_sdpa_backend(sm, 128, true),
+                SdpaBackend::StrassenFlashMma,
+                "select_sdpa_backend({sm:?}, 128, true)"
+            );
+        }
         assert_eq!(
             select_sdpa_backend(SmArch::Sm120, 64, true),
             SdpaBackend::Cudnn9Flash
@@ -4348,8 +4372,17 @@ mod tests {
         };
 
         for sm in ALL_SMS {
-            // 1. SDPA backend (head_dim=128 with cuDNN 9): Hopper/B200/B300 -> cuDNN 9, others -> FA2.
-            let expected_sdpa = if matches!(sm, SmArch::Sm90 | SmArch::Sm100 | SmArch::Sm103) {
+            // 1. SDPA backend (head_dim=128 with cuDNN 9): Ada/Hopper/Blackwell -> cuDNN 9
+            //    (verified on live RTX 5090 / 4090 / PRO 6000 / H200 / B200 runs), Ampere -> FA2.
+            let expected_sdpa = if matches!(
+                sm,
+                SmArch::Sm89
+                    | SmArch::Sm90
+                    | SmArch::Sm100
+                    | SmArch::Sm103
+                    | SmArch::Sm120
+                    | SmArch::Sm121
+            ) {
                 SdpaBackend::Cudnn9Flash
             } else {
                 SdpaBackend::StrassenFlashMma

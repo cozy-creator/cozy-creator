@@ -1919,13 +1919,26 @@ fn execute_krea2_with_ctx<W: Write + Send>(
             peak_vram_bytes = peak_vram_bytes.max(used);
         }
 
-        let decode_t0 = Instant::now();
         if pipeline.vae.is_none() {
             return Err(Error::Config(
                 "Krea2Pipeline returned no decoded image (missing AutoencoderKLQwenImage VAE)"
                     .into(),
             ));
         }
+        // Emit `"decoding"` before `decode_latents_image` so stage telemetry attributes VAE decode
+        // time to `"decoding"` instead of trailing onto the final `"denoising"` step.
+        if !cancel_flag.load(Ordering::Acquire) {
+            send_progress_frame(
+                writer,
+                request_id,
+                "decoding",
+                u64::from(img_idx),
+                u64::from(num_images),
+                0.0,
+                total_steps_all + u64::from(img_idx),
+            )?;
+        }
+        let decode_t0 = Instant::now();
         vae_ctx.begin_step();
         let decoded = pipeline.decode_latents_image(
             &vae_ctx,
@@ -2293,6 +2306,26 @@ mod tests {
         assert_eq!((images[0].width, images[0].height), (side, side));
         assert_eq!(&images[0].png_bytes[..4], b"RIFF");
         assert_eq!(&images[0].png_bytes[8..12], b"WEBP");
+
+        // Verify `"decoding"` 0/1 precedes 1/1 so stage telemetry attributes VAE decode accurately.
+        let mut cursor = std::io::Cursor::new(&sink);
+        let mut stages: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
+        while let Ok(Some(raw)) = executor_api::read_frame(&mut cursor) {
+            if let Ok(frame) = serde_json::from_slice::<executor_api::Frame>(&raw)
+                && !frame.stage.is_empty()
+            {
+                stages.push((frame.stage, frame.position, frame.total));
+            }
+        }
+        assert_eq!(
+            stages,
+            vec![
+                ("denoising".to_owned(), Some(1), Some(2)),
+                ("denoising".to_owned(), Some(2), Some(2)),
+                ("decoding".to_owned(), Some(0), Some(1)),
+                ("decoding".to_owned(), Some(1), Some(1)),
+            ]
+        );
 
         // Refuses silent fallback when no cozy-llama socket or precomputed file is set.
         assert!(
