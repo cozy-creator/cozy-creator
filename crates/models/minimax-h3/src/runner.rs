@@ -3064,8 +3064,7 @@ pub fn run_cuda_benchmark(
 
     let mut eng_cfg = EngineConfig::new()
         .with_device(cfg.device)
-        .with_sidecar_path(cfg.sidecar_path.clone())
-        .with_vmm_streaming(cfg.use_vmm);
+        .with_sidecar_path(cfg.sidecar_path.clone());
     if let Some(lim) = cfg.vram_limit_bytes {
         eng_cfg = eng_cfg.with_vram_budget_bytes(lim);
     }

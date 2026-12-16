@@ -334,7 +334,7 @@ pub(crate) fn resolve_tracks_for_suite(
 pub(crate) fn default_strassen_engine() -> Arc<Engine> {
     #[cfg(feature = "cuda")]
     {
-        let cfg = EngineConfig::new().with_device(0).with_vmm_streaming(false);
+        let cfg = EngineConfig::new().with_device(0);
         match Engine::cuda(cfg) {
             Ok(engine) => return engine,
             Err(err) => {

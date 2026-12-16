@@ -1180,8 +1180,7 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
                 let vae_engine = Engine::cuda(
                     EngineConfig::new()
                         .with_device(device)
-                        .with_sidecar_path(sidecar_path)
-                        .with_vmm_streaming(false),
+                        .with_sidecar_path(sidecar_path),
                 )?;
                 let vae =
                     Flux2Vae::from_checkpoint(Arc::clone(&vae_engine), Arc::clone(&vae_source))?;
@@ -1283,7 +1282,6 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
                 EngineConfig::new()
                     .with_device(device)
                     .with_sidecar_path(sidecar_path)
-                    .with_vmm_streaming(true)
                     .with_optional_vram_budget_bytes(vram_cap_bytes),
             )?;
 

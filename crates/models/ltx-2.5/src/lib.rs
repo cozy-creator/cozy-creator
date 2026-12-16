@@ -83,8 +83,9 @@ pub use video_vae::{
     LTX25_VIDEO_VAE_DEFAULT_TILE_SAMPLE_MIN_WIDTH,
     LTX25_VIDEO_VAE_DEFAULT_TILE_SAMPLE_STRIDE_HEIGHT,
     LTX25_VIDEO_VAE_DEFAULT_TILE_SAMPLE_STRIDE_WIDTH, LTX25_VIDEO_VAE_ENCODER_TENSOR_COUNT,
-    LTX25_VIDEO_VAE_STATS_TENSOR_COUNT, LTX25_VIDEO_VAE_TENSOR_COUNT, Ltx25VideoScaleMode,
-    Ltx25VideoTileConfig, Ltx25VideoVaeConfig, SpatialPaddingMode, blend_h, blend_v,
+    LTX25_VIDEO_VAE_STATS_TENSOR_COUNT, LTX25_VIDEO_VAE_TENSOR_COUNT, Ltx25DecodeLevel,
+    Ltx25VideoScaleMode, Ltx25VideoTileConfig, Ltx25VideoVaeConfig, SpatialPaddingMode, blend_h,
+    blend_v,
     denormalize_latents_5d, depth_to_space_3d, looks_like_ltx25_video_vae_component,
     normalize_latents_5d, patchify_3d, per_channel_rms_norm_3d, space_to_depth_3d, unpatchify_3d,
 };

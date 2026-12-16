@@ -500,9 +500,7 @@ pub mod gpu {
             }
 
             let total_t0 = Instant::now();
-            let mut ecfg = EngineConfig::new()
-                .with_device(config.device)
-                .with_vmm_streaming(config.use_vmm);
+            let mut ecfg = EngineConfig::new().with_device(config.device);
             if !config.sidecar_path.as_os_str().is_empty() {
                 ecfg = ecfg.with_sidecar_path(&config.sidecar_path);
             }

@@ -193,6 +193,181 @@ impl Ltx25VideoTileConfig {
     }
 }
 
+/// Preserve `strassen::Error::OutOfMemory` (and other typed `strassen::Error` variants) when
+/// converting `Ltx25Error` back across `StepCtx::scope` / `scoped_out` boundaries so
+/// `varena::run_adaptive` always sees OOMs and steps down instead of failing mid-run.
+#[inline]
+fn ltx_err_to_strassen(err: Ltx25Error) -> strassen::Error {
+    match err {
+        Ltx25Error::Dit(se) => se,
+        other => strassen::Error::Config(other.to_string()),
+    }
+}
+
+/// Adaptive `(temporal_chunk, spatial_tile)` granularity for 3D causal LTX-2.5 Video VAE
+/// decoding, ordered strictly from smallest (minimum atomic unit) to largest (fastest untiled
+/// pass) so `Ord` matches `varena::AdaptiveOp::step_down`'s strict-decrease invariant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Ltx25DecodeLevel {
+    /// 1-latent temporal stride (`M=1, S=1` -> 9 pixel frames/chunk) + 256×256 spatial tiles.
+    Temporal1Spatial256,
+    /// 1-latent temporal stride (`M=1, S=1` -> 9 pixel frames/chunk) + 512×512 spatial tiles.
+    Temporal1Spatial512,
+    /// Half-duration temporal chunks (1-latent overlap blend) + 512×512 spatial tiles.
+    HalfTemporalSpatial512,
+    /// Half-duration temporal chunks (1-latent overlap blend) + full spatial frame.
+    HalfTemporalFullSpatial,
+    /// Full untiled temporal + spatial pass (fastest when VRAM fits).
+    Full,
+}
+
+impl Ltx25DecodeLevel {
+    /// Coarsest starting level for `(f, sample_h, sample_w)` and `s_ratio`.
+    pub const fn initial_for_shape(
+        f: usize,
+        sample_h: usize,
+        sample_w: usize,
+        s_ratio: usize,
+    ) -> Self {
+        let can_temporal = f > 2;
+        let can_spatial_256 = (sample_h > 256 || sample_w > 256)
+            && s_ratio > 0
+            && 256usize.is_multiple_of(s_ratio)
+            && 192usize.is_multiple_of(s_ratio);
+        if !can_temporal && !can_spatial_256 {
+            Self::Temporal1Spatial256
+        } else {
+            Self::Full
+        }
+    }
+
+    /// Next strictly smaller `(temporal_chunk, spatial_tile)` level on `OutOfMemory`:
+    /// `(Full, Full) -> (half_t, Full) -> (half_t, 512) -> (1, 512) -> (1, 256) -> None`.
+    pub const fn step_down(
+        self,
+        f: usize,
+        sample_h: usize,
+        sample_w: usize,
+        s_ratio: usize,
+    ) -> Option<Self> {
+        let has_half_t = f > 3;
+        let has_t1 = f > 2;
+        let can_spatial_512 = (sample_h > 512 || sample_w > 512)
+            && s_ratio > 0
+            && 512usize.is_multiple_of(s_ratio)
+            && 448usize.is_multiple_of(s_ratio);
+        let can_spatial_256 = (sample_h > 256 || sample_w > 256)
+            && s_ratio > 0
+            && 256usize.is_multiple_of(s_ratio)
+            && 192usize.is_multiple_of(s_ratio);
+
+        match self {
+            Self::Full => {
+                if has_half_t {
+                    Some(Self::HalfTemporalFullSpatial)
+                } else if can_spatial_512 {
+                    Some(Self::HalfTemporalSpatial512)
+                } else if has_t1 {
+                    Some(Self::Temporal1Spatial512)
+                } else if can_spatial_256 {
+                    Some(Self::Temporal1Spatial256)
+                } else {
+                    None
+                }
+            }
+            Self::HalfTemporalFullSpatial => {
+                if can_spatial_512 {
+                    Some(Self::HalfTemporalSpatial512)
+                } else if has_t1 {
+                    Some(Self::Temporal1Spatial512)
+                } else if can_spatial_256 {
+                    Some(Self::Temporal1Spatial256)
+                } else {
+                    None
+                }
+            }
+            Self::HalfTemporalSpatial512 => {
+                if has_t1 {
+                    Some(Self::Temporal1Spatial512)
+                } else if can_spatial_256 {
+                    Some(Self::Temporal1Spatial256)
+                } else {
+                    None
+                }
+            }
+            Self::Temporal1Spatial512 => {
+                if can_spatial_256 {
+                    Some(Self::Temporal1Spatial256)
+                } else {
+                    None
+                }
+            }
+            Self::Temporal1Spatial256 => None,
+        }
+    }
+
+    /// Resolve concrete `(temporal_chunk_min_f, temporal_chunk_stride_f)` and spatial
+    /// [`Ltx25VideoTileConfig`] for `(f, sample_h, sample_w, s_ratio)`.
+    pub fn resolve(
+        self,
+        f: usize,
+        sample_h: usize,
+        sample_w: usize,
+        s_ratio: usize,
+    ) -> (Option<(usize, usize)>, Ltx25VideoTileConfig) {
+        let untiled_spatial = Ltx25VideoTileConfig {
+            enabled: false,
+            ..Ltx25VideoTileConfig::default()
+        };
+        let spatial_512 = if (sample_h > 512 || sample_w > 512)
+            && s_ratio > 0
+            && 512usize.is_multiple_of(s_ratio)
+            && 448usize.is_multiple_of(s_ratio)
+        {
+            Ltx25VideoTileConfig {
+                enabled: true,
+                tile_sample_min_height: 512,
+                tile_sample_min_width: 512,
+                tile_sample_stride_height: 448,
+                tile_sample_stride_width: 448,
+            }
+        } else {
+            untiled_spatial
+        };
+        let spatial_256 = if (sample_h > 256 || sample_w > 256)
+            && s_ratio > 0
+            && 256usize.is_multiple_of(s_ratio)
+            && 192usize.is_multiple_of(s_ratio)
+        {
+            Ltx25VideoTileConfig {
+                enabled: true,
+                tile_sample_min_height: 256,
+                tile_sample_min_width: 256,
+                tile_sample_stride_height: 192,
+                tile_sample_stride_width: 192,
+            }
+        } else {
+            untiled_spatial
+        };
+        let half_temporal = if f > 3 {
+            let m = (f / 2).max(2);
+            let s = (m - 1).max(1);
+            Some((m, s))
+        } else {
+            None
+        };
+        let t1_temporal = if f > 2 { Some((1, 1)) } else { None };
+
+        match self {
+            Self::Full => (None, untiled_spatial),
+            Self::HalfTemporalFullSpatial => (half_temporal, untiled_spatial),
+            Self::HalfTemporalSpatial512 => (half_temporal, spatial_512),
+            Self::Temporal1Spatial512 => (t1_temporal, spatial_512),
+            Self::Temporal1Spatial256 => (t1_temporal, spatial_256),
+        }
+    }
+}
+
 /// Configuration for LTX-2.5 `AutoencoderKLLTX2Video`.
 ///
 /// Field ordering matches Diffusers `AutoencoderKLLTX2Video` `vae/config.json`:
@@ -1482,7 +1657,7 @@ impl Ltx25VideoDownsampler3d {
             // Residual path: space-to-depth -> channel group mean (`[B, out_c, T_o, H_o, W_o]`).
             let residual = s.scoped_out([b, self.out_channels, to, ho, wo], dtype, |rs, res_out| {
                 let s2d = space_to_depth_3d(rs, &prepended, self.stride)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    .map_err(ltx_err_to_strassen)?;
                 if self.group_size == 1 {
                     return copy_into(rs, &s2d, res_out);
                 }
@@ -1504,7 +1679,7 @@ impl Ltx25VideoDownsampler3d {
             // Main conv path: causal conv3d -> space-to-depth -> add residual.
             let conv_out = self.conv.forward(s, &prepended, causal)?;
             let mut main = space_to_depth_3d(s, &conv_out, self.stride)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                .map_err(ltx_err_to_strassen)?;
             add_in_place(s, &mut main, &residual)?;
             copy_into(s, &main, out)
         })?)
@@ -1563,7 +1738,7 @@ impl Ltx25VideoUpsampler3d {
             // Main path: causal conv3d -> depth-to-space -> trim leading `st - 1` frames.
             let conv_out = self.conv.forward(s, x, causal)?;
             let d2s = depth_to_space_3d(s, &conv_out, self.stride)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                .map_err(ltx_err_to_strassen)?;
             let mut main = if st > 1 {
                 d2s.narrow(2, st - 1, to)?.contiguous(s)?
             } else {
@@ -1572,7 +1747,7 @@ impl Ltx25VideoUpsampler3d {
 
             if self.residual {
                 let res_d2s = depth_to_space_3d(s, x, self.stride)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    .map_err(ltx_err_to_strassen)?;
                 let res_trim = if st > 1 {
                     res_d2s.narrow(2, st - 1, to)?.contiguous(s)?
                 } else {
@@ -1613,7 +1788,7 @@ fn run_resnet_chain_constant_scratch(
             stage_ctx.scope(|s| {
                 let next = resnet
                     .forward_inner(s, &h, causal)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    .map_err(ltx_err_to_strassen)?;
                 copy_into(s, &next, &mut h)
             })?;
         }
@@ -2019,17 +2194,17 @@ impl AutoencoderKLLTX2Video {
             ctx.scoped_out([b, 2 * z_ch, f_lat, h_lat, w_lat], dtype, |s, out| {
                 let patched =
                     patchify_3d(s, pixels, self.config.patch_size, self.config.patch_size_t)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                        .map_err(ltx_err_to_strassen)?;
                 let mut h_t = enc.conv_in.forward(s, &patched, use_causal)?;
                 for block in &enc.down_blocks {
                     h_t = block
                         .forward(s, &h_t, use_causal)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                        .map_err(ltx_err_to_strassen)?;
                 }
                 h_t = run_resnet_chain_constant_scratch(s, &enc.mid_resnets, &h_t, use_causal)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    .map_err(ltx_err_to_strassen)?;
                 h_t = per_channel_rms_norm_3d(s, &h_t, self.config.rms_norm_eps, true)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    .map_err(ltx_err_to_strassen)?;
                 let raw = enc.conv_out.forward(s, &h_t, use_causal)?; // [B, z_ch + 1, f, h, w]
 
                 // Diffusers: repeat the single logvar channel `z_ch - 1` more times so total channels = `2 * z_ch`.
@@ -2153,15 +2328,15 @@ impl AutoencoderKLLTX2Video {
                                 .narrow(4, j, tile_px_w)?;
                             let mut tile = self
                                 .encode_moments_untiled(ts, &tile_in, causal)
-                                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                                .map_err(ltx_err_to_strassen)?;
 
                             if !above_strips.is_empty() {
                                 tile = blend_v(ts, &above_strips[col], &tile, blend_rows)
-                                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                                    .map_err(ltx_err_to_strassen)?;
                             }
                             if let Some(ref left) = left_strip {
                                 tile = blend_h(ts, left, &tile, blend_cols)
-                                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                                    .map_err(ltx_err_to_strassen)?;
                             }
 
                             if let Some(ref mut dst) = below_strip {
@@ -2251,7 +2426,7 @@ impl AutoencoderKLLTX2Video {
         Ok(ctx.scoped_out(out_shape, pixels.dtype(), |s, out| {
             let moments = self
                 .encode_moments(s, pixels, causal)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                .map_err(ltx_err_to_strassen)?;
             let mean = moments.narrow(1, 0, z_ch)?;
             copy_into(s, &mean, out)
         })?)
@@ -2289,9 +2464,9 @@ impl AutoencoderKLLTX2Video {
         Ok(ctx.scoped_out(out_shape, pixels.dtype(), |s, out| {
             let unnorm = self
                 .encode_unnormalized(s, pixels, causal)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                .map_err(ltx_err_to_strassen)?;
             let norm = normalize_latents_5d(s, &unnorm, &mean, &std, self.config.scaling_factor)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                .map_err(ltx_err_to_strassen)?;
             copy_into(s, &norm, out)
         })?)
     }
@@ -2361,18 +2536,18 @@ impl AutoencoderKLLTX2Video {
                 let lat_contig = latents.contiguous(s)?;
                 let mut h_t = dec.conv_in.forward(s, &lat_contig, use_causal)?;
                 h_t = run_resnet_chain_constant_scratch(s, &dec.mid_resnets, &h_t, use_causal)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    .map_err(ltx_err_to_strassen)?;
                 for up in &dec.up_blocks {
                     h_t = up
                         .forward(s, &h_t, use_causal)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                        .map_err(ltx_err_to_strassen)?;
                 }
                 h_t = per_channel_rms_norm_3d(s, &h_t, self.config.rms_norm_eps, true)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    .map_err(ltx_err_to_strassen)?;
                 let patched = dec.conv_out.forward(s, &h_t, use_causal)?;
                 let pixels =
                     unpatchify_3d(s, &patched, self.config.patch_size, self.config.patch_size_t)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                        .map_err(ltx_err_to_strassen)?;
                 copy_into(s, &pixels, out)
             },
         )
@@ -2646,11 +2821,11 @@ impl AutoencoderKLLTX2Video {
 
                                 if !above_strips.is_empty() {
                                     tile = blend_v(ts, &above_strips[col], &tile, blend_rows)
-                                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                                        .map_err(ltx_err_to_strassen)?;
                                 }
                                 if let Some(ref left) = left_strip {
                                     tile = blend_h(ts, left, &tile, blend_cols)
-                                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                                        .map_err(ltx_err_to_strassen)?;
                                 }
 
                                 if let Some(ref mut dst) = below_strip {
@@ -2689,6 +2864,235 @@ impl AutoencoderKLLTX2Video {
                 },
             )
         })?)
+    }
+
+    fn upload_latents_5d(
+        s: &StepCtx,
+        host: &[f32],
+        shape: [usize; 5],
+        dtype: DType,
+    ) -> strassen::Result<Tensor> {
+        match dtype {
+            DType::Bf16 => s.from_host_f32_as_bf16(host, shape),
+            DType::F32 => s.from_host_f32(host, shape),
+            other => Err(strassen::Error::Unsupported(format!(
+                "AutoencoderKLLTX2Video adaptive decode requires BF16 or F32, got {other}"
+            ))),
+        }
+    }
+
+    /// Decode a denormalized host 5D latent `[B, C, F, H, W]` at one concrete
+    /// `(temporal_chunk, spatial_tile)` configuration, stitching temporal chunks directly in
+    /// host RAM using Diffusers `AutoencoderKLLTX2Video._temporal_tiled_decode` + `blend_t`
+    /// so peak GPU VRAM scales strictly with ONE chunk rather than the full 121-frame video.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_denormalized_host_f32_once(
+        &self,
+        ctx: &StepCtx,
+        latents_host: &[f32],
+        shape: [usize; 5],
+        dtype: DType,
+        causal: Option<bool>,
+        temporal_spec: Option<(usize, usize)>,
+        spatial_tile: Ltx25VideoTileConfig,
+    ) -> strassen::Result<([usize; 5], Vec<f32>)> {
+        let [b, c, f, h, w] = shape;
+        let s_ratio = self.config.spatial_compression_ratio();
+        let t_ratio = self.config.temporal_compression_ratio();
+        let out_c = self.config.out_channels;
+        let out_t = (f - 1) * t_ratio + 1;
+        let sample_h = h * s_ratio;
+        let sample_w = w * s_ratio;
+        let out_shape = [b, out_c, out_t, sample_h, sample_w];
+
+        let Some((tile_lat_min_f, tile_lat_stride_f)) = temporal_spec else {
+            let px_host = ctx.scope(|s| {
+                let z_t = Self::upload_latents_5d(s, latents_host, shape, dtype)?;
+                let px_t = self
+                    .decode_denormalized_with_tiling(s, &z_t, causal, spatial_tile)
+                    .map_err(ltx_err_to_strassen)?;
+                s.to_host_f32(&px_t)
+            })?;
+            return Ok((out_shape, px_host));
+        };
+
+        let tile_sample_stride_f = tile_lat_stride_f * t_ratio;
+        let blend_num_frames = tile_lat_min_f.saturating_sub(tile_lat_stride_f) * t_ratio;
+        let lat_hw = h * w;
+        let px_hw = sample_h * sample_w;
+        let mut out_host = vec![0.0_f32; b * out_c * out_t * px_hw];
+        let mut written_t = 0usize;
+        let mut prev_tail: Option<(usize, Vec<f32>)> = None;
+
+        let mut t_idx = 0usize;
+        while t_idx < f && written_t < out_t {
+            let t_end = (t_idx + tile_lat_min_f + 1).min(f);
+            let chunk_f = t_end - t_idx;
+            if t_idx > 0 && chunk_f <= 1 {
+                break;
+            }
+
+            let mut chunk_z_host = vec![0.0_f32; b * c * chunk_f * lat_hw];
+            for bi in 0..b {
+                for ci in 0..c {
+                    let src_bc = (bi * c + ci) * f;
+                    let dst_bc = (bi * c + ci) * chunk_f;
+                    let src_start = (src_bc + t_idx) * lat_hw;
+                    let dst_start = dst_bc * lat_hw;
+                    chunk_z_host[dst_start..dst_start + chunk_f * lat_hw]
+                        .copy_from_slice(&latents_host[src_start..src_start + chunk_f * lat_hw]);
+                }
+            }
+
+            let mut chunk_px_host = ctx.scope(|s| {
+                let z_t =
+                    Self::upload_latents_5d(s, &chunk_z_host, [b, c, chunk_f, h, w], dtype)?;
+                let px_t = self
+                    .decode_denormalized_with_tiling(s, &z_t, causal, spatial_tile)
+                    .map_err(ltx_err_to_strassen)?;
+                s.to_host_f32(&px_t)
+            })?;
+
+            let chunk_out_t = (chunk_f - 1) * t_ratio + 1;
+            // `Ltx25VideoUpsampler3d` trims leading `st - 1` frames, so for `t_idx > 0`,
+            // `chunk_px[0]` is global frame `t_idx * t_ratio` (the duplicate causal anchor already
+            // emitted by the previous chunk), and `chunk_px[1..chunk_out_t]` are global frames
+            // `t_idx * t_ratio + 1 ..= (t_end - 1) * t_ratio`.
+            let frame_offset = usize::from(t_idx > 0);
+            let eff_t = chunk_out_t.saturating_sub(frame_offset);
+            if eff_t == 0 {
+                break;
+            }
+
+            // Capture unblended trailing `blend_num_frames` frames BEFORE blending with `prev_tail`,
+            // matching Diffusers `_temporal_tiled_decode` (`row[i - 1][:, :, -blend_num_frames:]`).
+            let next_tail = if blend_num_frames > 0 {
+                let tail_len = eff_t.min(blend_num_frames);
+                let tail_start = frame_offset + eff_t - tail_len;
+                let mut tail = vec![0.0_f32; b * out_c * tail_len * px_hw];
+                for bi in 0..b {
+                    for ci in 0..out_c {
+                        let src_off = ((bi * out_c + ci) * chunk_out_t + tail_start) * px_hw;
+                        let dst_off = ((bi * out_c + ci) * tail_len) * px_hw;
+                        tail[dst_off..dst_off + tail_len * px_hw]
+                            .copy_from_slice(&chunk_px_host[src_off..src_off + tail_len * px_hw]);
+                    }
+                }
+                Some((tail_len, tail))
+            } else {
+                None
+            };
+
+            if t_idx > 0
+                && blend_num_frames > 0
+                && let Some((prev_t, ref prev)) = prev_tail
+            {
+                let ext = prev_t.min(eff_t).min(blend_num_frames);
+                for x in 0..ext {
+                    let w_b = (x as f32) / (ext as f32);
+                    let w_a = 1.0 - w_b;
+                    let prev_f = prev_t - ext + x;
+                    for bi in 0..b {
+                        for ci in 0..out_c {
+                            let a_off = ((bi * out_c + ci) * prev_t + prev_f) * px_hw;
+                            let b_off = ((bi * out_c + ci) * chunk_out_t + frame_offset + x) * px_hw;
+                            for p in 0..px_hw {
+                                chunk_px_host[b_off + p] =
+                                    prev[a_off + p] * w_a + chunk_px_host[b_off + p] * w_b;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let target_emit = if t_idx == 0 {
+                tile_sample_stride_f + 1
+            } else {
+                tile_sample_stride_f
+            };
+            let emit_t = target_emit.min(eff_t).min(out_t - written_t);
+            for bi in 0..b {
+                for ci in 0..out_c {
+                    let src_off = ((bi * out_c + ci) * chunk_out_t + frame_offset) * px_hw;
+                    let dst_off = ((bi * out_c + ci) * out_t + written_t) * px_hw;
+                    out_host[dst_off..dst_off + emit_t * px_hw]
+                        .copy_from_slice(&chunk_px_host[src_off..src_off + emit_t * px_hw]);
+                }
+            }
+            written_t += emit_t;
+            prev_tail = next_tail;
+            t_idx += tile_lat_stride_f;
+        }
+
+        if written_t != out_t {
+            return Err(strassen::Error::Kernel(format!(
+                "temporal tiled video VAE decode produced {written_t} frames, expected {out_t}"
+            )));
+        }
+        Ok((out_shape, out_host))
+    }
+
+    /// Adaptive reactive-OOM 3D causal Video VAE decode backed by `varena::run_adaptive`:
+    /// tries `(Full, Full)` first for maximum throughput on 48–96 GB GPUs, and steps down
+    /// `(Full, Full) -> (half_t, Full) -> (half_t, 512) -> (1, 512) -> (1, 256)` on `OutOfMemory`
+    /// with zero hardcoded VRAM threshold ladders!
+    pub fn decode_denormalized_host_f32_adaptive(
+        &self,
+        ctx: &StepCtx,
+        latents_host: &[f32],
+        shape: [usize; 5],
+        dtype: DType,
+        causal: Option<bool>,
+    ) -> Result<([usize; 5], Vec<f32>)> {
+        let [b, c, f, h, w] = shape;
+        if c != self.config.latent_channels {
+            return Err(Ltx25Error::Config(format!(
+                "decoder input channels ({c}) != configured latent_channels ({})",
+                self.config.latent_channels
+            )));
+        }
+        if b == 0 || f == 0 || h == 0 || w == 0 {
+            return Err(Ltx25Error::Grid(format!(
+                "decoder latent grid [B={b}, F={f}, H={h}, W={w}] must be positive"
+            )));
+        }
+        let expected_elems = b
+            .checked_mul(c)
+            .and_then(|v| v.checked_mul(f))
+            .and_then(|v| v.checked_mul(h))
+            .and_then(|v| v.checked_mul(w))
+            .ok_or_else(|| Ltx25Error::Grid("decoder latent shape overflow".into()))?;
+        if latents_host.len() != expected_elems {
+            return Err(Ltx25Error::Config(format!(
+                "decoder host latent length {} != expected {expected_elems} for {:?}",
+                latents_host.len(),
+                shape
+            )));
+        }
+
+        let s_ratio = self.config.spatial_compression_ratio();
+        let sample_h = h * s_ratio;
+        let sample_w = w * s_ratio;
+        let initial_level = Ltx25DecodeLevel::initial_for_shape(f, sample_h, sample_w, s_ratio);
+        let site_key = format!("ltx25_video_vae_decode:{}x{}x{}x{}x{}", b, c, f, h, w);
+
+        Ok(ctx.engine().run_adaptive(
+            site_key,
+            initial_level,
+            |lvl| lvl.step_down(f, sample_h, sample_w, s_ratio),
+            |lvl| {
+                let (temporal_spec, spatial_tile) = lvl.resolve(f, sample_h, sample_w, s_ratio);
+                self.decode_denormalized_host_f32_once(
+                    ctx,
+                    latents_host,
+                    shape,
+                    dtype,
+                    causal,
+                    temporal_spec,
+                    spatial_tile,
+                )
+            },
+        )?)
     }
 
     /// Decode already-denormalized latents `[B, 128, f, h, w]` -> `[B, 3, 8*(f - 1) + 1, 32*h, 32*w]`,
@@ -2739,10 +3143,10 @@ impl AutoencoderKLLTX2Video {
                 &std,
                 self.config.scaling_factor,
             )
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+            .map_err(ltx_err_to_strassen)?;
             let decoded = self
                 .decode_denormalized(s, &denorm, causal)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                .map_err(ltx_err_to_strassen)?;
             copy_into(s, &decoded, out)
         })?)
     }
@@ -3369,5 +3773,130 @@ mod tests {
         );
         assert!(tc_tight.enabled);
         assert_eq!(tc_tight.tile_sample_min_height, 256);
+    }
+
+    #[test]
+    fn adaptive_decode_level_steps_down_monotonically_and_temporal_chunking_matches_shape() {
+        // 121-frame 768x512 video (f=16, sample_h=512, sample_w=768, s_ratio=32) steps down cleanly:
+        // (Full, Full) -> (half_t, Full) -> (half_t, 512) -> (1, 512) -> (1, 256) -> None.
+        let mut chain = vec![Ltx25DecodeLevel::initial_for_shape(16, 512, 768, 32)];
+        while let Some(next) = chain.last().unwrap().step_down(16, 512, 768, 32) {
+            assert!(next < *chain.last().unwrap());
+            chain.push(next);
+        }
+        assert_eq!(
+            chain,
+            vec![
+                Ltx25DecodeLevel::Full,
+                Ltx25DecodeLevel::HalfTemporalFullSpatial,
+                Ltx25DecodeLevel::HalfTemporalSpatial512,
+                Ltx25DecodeLevel::Temporal1Spatial512,
+                Ltx25DecodeLevel::Temporal1Spatial256,
+            ]
+        );
+
+        // Verify temporal-chunked decode produces exact expected frame count and finite pixels on CPU.
+        let engine = Engine::cpu(SmArch::Sm89);
+        let mut cfg = tiny_vae_config();
+        cfg.upsample_residual = vec![false, false];
+        cfg.decoder_spatial_padding_mode = SpatialPaddingMode::Zeros;
+        cfg.tiling.enabled = false;
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 73);
+        let vae = AutoencoderKLLTX2Video::load(cfg, &loader).unwrap();
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
+
+        let shape = [1, 4, 5, 2, 2];
+        let z_host: Vec<f32> = (0..(4 * 5 * 2 * 2))
+            .map(|i| ((i % 13) as f32) * 0.05 - 0.3)
+            .collect();
+        let (full_shape, full_px) = vae
+            .decode_denormalized_host_f32_adaptive(&ctx, &z_host, shape, DType::F32, None)
+            .unwrap();
+        assert_eq!(full_shape, [1, 3, 9, 8, 8]);
+        assert!(full_px.iter().all(|v| v.is_finite()));
+
+        let untiled_spatial = Ltx25VideoTileConfig {
+            enabled: false,
+            ..Ltx25VideoTileConfig::default()
+        };
+        let (chunk_shape, chunk_px) = vae
+            .decode_denormalized_host_f32_once(
+                &ctx,
+                &z_host,
+                shape,
+                DType::F32,
+                None,
+                Some((2, 1)),
+                untiled_spatial,
+            )
+            .unwrap();
+        assert_eq!(chunk_shape, full_shape);
+        assert_eq!(chunk_px.len(), full_px.len());
+        assert!(chunk_px.iter().all(|v| v.is_finite()));
+
+        // Causal frame alignment check:
+        // 1. Frames 0..3 from chunk 0 (stride=1, t_ratio=2 -> tile_sample_stride_f + 1 = 3)
+        //    must match untiled decode within tight tolerance (exact causal context).
+        let out_c = full_shape[1];
+        let out_t = full_shape[2];
+        let px_hw = full_shape[3] * full_shape[4];
+        let frame_max_diff = |a: &[f32], b: &[f32], t: usize| -> f32 {
+            let mut max_d = 0.0_f32;
+            for ci in 0..out_c {
+                let off = (ci * out_t + t) * px_hw;
+                for p in 0..px_hw {
+                    max_d = max_d.max((a[off + p] - b[off + p]).abs());
+                }
+            }
+            max_d
+        };
+        for t in 0..3 {
+            let diff = frame_max_diff(&full_px, &chunk_px, t);
+            assert!(
+                diff < 1e-4,
+                "leading causal frame {t} diverged between untiled and chunked decode: {diff}"
+            );
+        }
+
+        // 2. Causal impulse test on latent frame `f - 1` (= 4): adding a spike ONLY at the final
+        //    latent frame must leave pixel frames `0..7` untouched and shift pixel frames `7` and `8`
+        //    in BOTH untiled and temporal-chunked decode (catches any 1-frame shift or dropped tail).
+        let mut z_spike = z_host.clone();
+        for ci in 0..4 {
+            let base = (ci * 5 + 4) * 4;
+            for p in 0..4 {
+                z_spike[base + p] += 4.0;
+            }
+        }
+        let (_, full_spike_px) = vae
+            .decode_denormalized_host_f32_adaptive(&ctx, &z_spike, shape, DType::F32, None)
+            .unwrap();
+        let (_, chunk_spike_px) = vae
+            .decode_denormalized_host_f32_once(
+                &ctx,
+                &z_spike,
+                shape,
+                DType::F32,
+                None,
+                Some((2, 1)),
+                untiled_spatial,
+            )
+            .unwrap();
+        for t in 0..7 {
+            let full_delta = frame_max_diff(&full_spike_px, &full_px, t);
+            let chunk_delta = frame_max_diff(&chunk_spike_px, &chunk_px, t);
+            assert!(
+                full_delta < 1e-4 && chunk_delta < 1e-4,
+                "causal frame {t} leaked future latent 4: full={full_delta}, chunk={chunk_delta}"
+            );
+        }
+        for t in 7..9 {
+            let full_delta = frame_max_diff(&full_spike_px, &full_px, t);
+            let chunk_delta = frame_max_diff(&chunk_spike_px, &chunk_px, t);
+            assert!(
+                full_delta > 1e-3 && chunk_delta > 1e-3,
+                "final latent 4 impulse missing at aligned frame {t}: full={full_delta}, chunk={chunk_delta}"
+            );
+        }
     }
 }

@@ -2434,7 +2434,7 @@ impl WeightLoader {
             Some(CudaStreamedState {
                 plan,
                 regions,
-                upload: cuda.varena_upload(),
+                upload: Some(cuda.varena_upload()),
                 plan_activated,
                 engine,
             })
@@ -2515,7 +2515,7 @@ impl WeightLoader {
             }
             Some(CudaExpertBankState {
                 regions,
-                upload: cuda.varena_upload(),
+                upload: Some(cuda.varena_upload()),
                 engine,
             })
         } else {
@@ -2553,100 +2553,53 @@ impl WeightLoader {
 
         let region = {
             let rt = cuda.runtime().lock().unwrap_or_else(|e| e.into_inner());
-            if let (Some(vdev), Some(upload)) = (cuda.varena_device(), cuda.varena_upload()) {
-                let set_name = if is_pinned { "pinned" } else { "denoise" };
-                match &mode_snapshot {
-                    LoaderMode::Checkpoint {
-                        spec,
-                        live_checkpoint: Some(ck),
-                        ..
-                    } => {
-                        let (reg, _disk_bytes) = BoundBlockRegion::from_checkpoint_varena(
-                            &rt,
-                            vdev,
-                            upload,
-                            ck,
-                            &spec.component,
-                            layout,
-                            set_name,
-                        )?;
-                        reg
-                    }
-                    LoaderMode::HostMap {
-                        tensors,
-                        metadata,
-                        allow_float_cast,
-                        seed,
-                    } => {
-                        let resolved;
-                        let map_ref = if *allow_float_cast {
-                            resolved = resolve_host_map_for_entries(
-                                entries,
-                                tensors,
-                                metadata.as_deref(),
-                            )?;
-                            &resolved
-                        } else {
-                            tensors.as_ref()
-                        };
-                        BoundBlockRegion::from_host_bytes_varena(
-                            &rt, vdev, upload, layout, map_ref, *seed, set_name,
-                        )?
-                    }
-                    LoaderMode::Synthetic { seed, .. } => BoundBlockRegion::from_synthetic_varena(
-                        &rt, vdev, upload, layout, *seed, set_name,
-                    )?,
-                    _ => BoundBlockRegion::from_synthetic_varena(
-                        &rt, vdev, upload, layout, 0, set_name,
-                    )?,
+            let vdev = cuda.varena_device();
+            let upload = cuda.varena_upload();
+            let set_name = if is_pinned { "pinned" } else { "denoise" };
+            match &mode_snapshot {
+                LoaderMode::Checkpoint {
+                    spec,
+                    live_checkpoint: Some(ck),
+                    ..
+                } => {
+                    let (reg, _disk_bytes) = BoundBlockRegion::from_checkpoint_varena(
+                        &rt,
+                        vdev,
+                        upload,
+                        ck,
+                        &spec.component,
+                        layout,
+                        set_name,
+                    )?;
+                    reg
                 }
-            } else {
-                match &mode_snapshot {
-                    LoaderMode::Checkpoint {
-                        spec,
-                        live_checkpoint: Some(ck),
-                        ..
-                    } => {
-                        let (reg, _, _) = BoundBlockRegion::from_checkpoint_standalone(
-                            &rt,
-                            ck,
-                            &spec.component,
-                            layout,
+                LoaderMode::HostMap {
+                    tensors,
+                    metadata,
+                    allow_float_cast,
+                    seed,
+                } => {
+                    let resolved;
+                    let map_ref = if *allow_float_cast {
+                        resolved = resolve_host_map_for_entries(
+                            entries,
+                            tensors,
+                            metadata.as_deref(),
                         )?;
-                        reg
-                    }
-                    LoaderMode::HostMap {
-                        tensors,
-                        metadata,
-                        allow_float_cast,
-                        seed,
-                    } => {
-                        let resolved;
-                        let map_ref = if *allow_float_cast {
-                            resolved = resolve_host_map_for_entries(
-                                entries,
-                                tensors,
-                                metadata.as_deref(),
-                            )?;
-                            &resolved
-                        } else {
-                            tensors.as_ref()
-                        };
-                        let (reg, _) = BoundBlockRegion::from_host_bytes_standalone(
-                            &rt, layout, map_ref, *seed,
-                        )?;
-                        reg
-                    }
-                    LoaderMode::Synthetic { seed, .. } => {
-                        let (reg, _) =
-                            BoundBlockRegion::from_synthetic_standalone(&rt, layout, *seed)?;
-                        reg
-                    }
-                    _ => {
-                        let (reg, _) = BoundBlockRegion::from_synthetic_standalone(&rt, layout, 0)?;
-                        reg
-                    }
+                        &resolved
+                    } else {
+                        tensors.as_ref()
+                    };
+                    BoundBlockRegion::from_host_bytes_varena(
+                        &rt, vdev, upload, layout, map_ref, *seed, set_name,
+                    )?
                 }
+                LoaderMode::Synthetic { seed, .. } => BoundBlockRegion::from_synthetic_varena(
+                    &rt, vdev, upload, layout, *seed, set_name,
+                )?,
+                _ => BoundBlockRegion::from_synthetic_varena(
+                    &rt, vdev, upload, layout, 0, set_name,
+                )?,
             }
         };
 

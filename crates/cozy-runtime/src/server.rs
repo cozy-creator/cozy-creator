@@ -9215,11 +9215,9 @@ pub(crate) fn build_gpu_engine(
     device: i32,
     sidecar_path: &Path,
     vram_cap_bytes: Option<u64>,
-    vmm_streaming: bool,
 ) -> Result<Arc<strassen::engine::Engine>> {
     let mut cfg = strassen::engine::EngineConfig::new()
         .with_device(device)
-        .with_vmm_streaming(vmm_streaming)
         .with_shared_gpu(strassen::engine::default_shared_gpu())
         .with_optional_vram_budget_bytes(vram_cap_bytes);
     if !sidecar_path.as_os_str().is_empty() {
@@ -9249,9 +9247,9 @@ pub(crate) fn reclaim_gpu_idle(device: i32) {
     }
 }
 
-/// Base non-VMM runtime VRAM (allocator pool + 1024×1024 conv2d/GroupNorm feature maps +
-/// cuDNN workspace) held by a co-resident non-VMM `Flux2Vae` engine (`with_vmm_streaming(false)`
-/// in `fibo2_app.rs`, `flux2_app.rs`, `flux3_klein_app.rs`, `ideogram_4_6_app.rs`).
+/// Base runtime VRAM (allocator pool + 1024×1024 conv2d/GroupNorm feature maps +
+/// cuDNN workspace) held by a co-resident `Flux2Vae` engine
+/// in `fibo2_app.rs`, `flux2_app.rs`, `flux3_klein_app.rs`, `ideogram_4_6_app.rs`.
 const NON_VMM_FLUX2_VAE_RUNTIME_BASE_BYTES: u64 = 1536 * 1024 * 1024;
 /// Cap on resolution-scaled non-VMM `Flux2Vae` runtime buffer overhead.
 const NON_VMM_FLUX2_VAE_RUNTIME_MAX_BYTES: u64 = 3 * 1024 * 1024 * 1024;
@@ -9278,8 +9276,8 @@ fn estimate_reference_tokens(width: u32, height: u32, ref_image_count: u32) -> u
 /// Whether a model family's GPU runner uses VMM weight paging and can cleanly demote GPU weights
 /// to warm host RAM (`Map(Level::Ram)`) without stranding non-VMM GPU buffers.
 ///
-/// Non-VMM utility runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) construct CUDA engines with
-/// `with_vmm_streaming(false)` and must drop to `Cold` on demotion to genuinely free GPU weights.
+/// Utility runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) drop to `Cold` on demotion
+/// rather than staging host-RAM demotion snapshots.
 fn family_supports_host_ram_demotion(family: ModelFamily) -> bool {
     !matches!(
         family,
@@ -9348,9 +9346,9 @@ fn uses_non_vmm_shared_flux2_vae(family: ModelFamily) -> bool {
     )
 }
 
-/// Co-resident non-VMM VAE VRAM overhead for a construction (bundled `"vae"` weights when inside
-/// the primary checkpoint manifest + non-VMM `shared_flux2_vae` runtime pool/activations/cuDNN
-/// workspace for families whose VAE runs with `with_vmm_streaming(false)`).
+/// Co-resident VAE VRAM overhead for a construction (bundled `"vae"` weights when inside
+/// the primary checkpoint manifest + `shared_flux2_vae` runtime pool/activations/cuDNN
+/// workspace).
 fn non_vmm_vae_vram_overhead_bytes(
     family: ModelFamily,
     has_vae: bool,

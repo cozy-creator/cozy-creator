@@ -1344,22 +1344,10 @@ pub fn run_two_stage_av(
     )?;
 
     // 5. Release Stage-2 DiT ephemeral buffers + idle streamed block VRAM pages before 3D causal
-    //    Video VAE decode (critical on 32 GiB consumer GPUs like RTX 5090 where the 22B 48-block
-    //    DiT fills VRAM during denoising), then denormalize & decode final video (+ optional
-    //    audio VAE -> BWE vocoder) with VRAM-aware spatial tiling.
+    //    Video VAE decode, then denormalize & decode final video via reactive `varena::run_adaptive`
+    //    `(temporal_chunk, spatial_tile)` step-down (+ optional audio VAE -> BWE vocoder).
     debug_assert_eq!(ctx.scratch().cursor(), 0);
     pipeline.release_streamed_residency();
-    let free_vram = pipeline
-        .engine()
-        .mem_info()
-        .map(|(used, total)| total.saturating_sub(used));
-    let tile_cfg = video_vae.select_tiling_for_free_vram(
-        s2_grid.latent_frames,
-        s2_grid.latent_height,
-        s2_grid.latent_width,
-        DType::Bf16,
-        free_vram,
-    );
 
     let final_v_5d_norm = unpack_video_latents_2d_to_5d_f32(
         &s2_out_v_packed,
@@ -1369,71 +1357,72 @@ pub fn run_two_stage_av(
         s2_grid.latent_width,
     )?;
 
-    let (
-        final_video_latents_5d,
-        decoded_video_shape,
-        decoded_video_f32,
-        final_audio_latents_4d,
-        decoded_audio_shape,
-        decoded_audio_waveform_f32,
-    ) = ctx.scope(|s| {
-        let v_norm_t = s.from_host_f32_as_bf16(
-            &final_v_5d_norm,
-            [1, v_c, s2_grid.latent_frames, s2_grid.latent_height, s2_grid.latent_width],
-        )?;
+    let v_shape = [
+        1,
+        v_c,
+        s2_grid.latent_frames,
+        s2_grid.latent_height,
+        s2_grid.latent_width,
+    ];
+    let final_video_latents_5d = ctx.scope(|s| {
+        let v_norm_t = s.from_host_f32_as_bf16(&final_v_5d_norm, v_shape)?;
         let v_denorm_t = video_vae
             .denormalize_latents(s, &v_norm_t)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let v_denorm_host = s.to_host_f32(&v_denorm_t)?;
-        let pixels_t = video_vae
-            .decode_denormalized_with_tiling(s, &v_denorm_t, None, tile_cfg)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let px_shape = [
-            pixels_t.dim(0)?,
-            pixels_t.dim(1)?,
-            pixels_t.dim(2)?,
-            pixels_t.dim(3)?,
-            pixels_t.dim(4)?,
-        ];
-        let px_host = s.to_host_f32(&pixels_t)?;
-
-        let a_packed_t = s.from_host_f32(&s2_out_a_packed, [1, s2_grid.audio_tokens(), a_c_packed])?;
-        let a_denorm_packed = audio_vae
-            .denormalize_packed(s, &a_packed_t)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let a_denorm_packed_host = s.to_host_f32(&a_denorm_packed)?;
-        let a_denorm_4d_host = unpack_audio_latents_2d_to_4d_f32(
-            &a_denorm_packed_host,
-            a_c,
-            s2_grid.audio_tokens(),
-            a_m,
-        )
-        .map_err(|e| strassen::Error::Config(e.to_string()))?;
-
-        let (audio_shape, audio_wav) = if req.decode_audio {
-            let a_4d_t = s.from_host_f32(&a_denorm_4d_host, [1, a_c, s2_grid.audio_tokens(), a_m])?;
-            let mel_t = audio_vae
-                .decode(s, &a_4d_t)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
-            let wav_t = vocoder
-                .forward(s, &mel_t)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
-            let w_shape = [wav_t.dim(0)?, wav_t.dim(1)?, wav_t.dim(2)?];
-            let w_host = s.to_host_f32(&wav_t)?;
-            (Some(w_shape), Some(w_host))
-        } else {
-            (None, None)
-        };
-
-        Ok((
-            v_denorm_host,
-            px_shape,
-            px_host,
-            a_denorm_4d_host,
-            audio_shape,
-            audio_wav,
-        ))
+            .map_err(|e| match e {
+                Ltx25Error::Dit(se) => se,
+                other => strassen::Error::Config(other.to_string()),
+            })?;
+        s.to_host_f32(&v_denorm_t)
     })?;
+
+    let (decoded_video_shape, decoded_video_f32) = video_vae
+        .decode_denormalized_host_f32_adaptive(
+            &ctx,
+            &final_video_latents_5d,
+            v_shape,
+            DType::Bf16,
+            None,
+        )?;
+
+    let (final_audio_latents_4d, decoded_audio_shape, decoded_audio_waveform_f32) =
+        ctx.scope(|s| {
+            let a_packed_t =
+                s.from_host_f32(&s2_out_a_packed, [1, s2_grid.audio_tokens(), a_c_packed])?;
+            let a_denorm_packed = audio_vae
+                .denormalize_packed(s, &a_packed_t)
+                .map_err(|e| match e {
+                    Ltx25Error::Dit(se) => se,
+                    other => strassen::Error::Config(other.to_string()),
+                })?;
+            let a_denorm_packed_host = s.to_host_f32(&a_denorm_packed)?;
+            let a_denorm_4d_host = unpack_audio_latents_2d_to_4d_f32(
+                &a_denorm_packed_host,
+                a_c,
+                s2_grid.audio_tokens(),
+                a_m,
+            )
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+
+            let (audio_shape, audio_wav) = if req.decode_audio {
+                let a_4d_t =
+                    s.from_host_f32(&a_denorm_4d_host, [1, a_c, s2_grid.audio_tokens(), a_m])?;
+                let mel_t = audio_vae.decode(s, &a_4d_t).map_err(|e| match e {
+                    Ltx25Error::Dit(se) => se,
+                    other => strassen::Error::Config(other.to_string()),
+                })?;
+                let wav_t = vocoder.forward(s, &mel_t).map_err(|e| match e {
+                    Ltx25Error::Dit(se) => se,
+                    other => strassen::Error::Config(other.to_string()),
+                })?;
+                let w_shape = [wav_t.dim(0)?, wav_t.dim(1)?, wav_t.dim(2)?];
+                let w_host = s.to_host_f32(&wav_t)?;
+                (Some(w_shape), Some(w_host))
+            } else {
+                (None, None)
+            };
+
+            Ok((a_denorm_4d_host, audio_shape, audio_wav))
+        })?;
 
     Ok(Ltx25TwoStageOutput {
         stage1_video_latents_5d,

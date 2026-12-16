@@ -191,9 +191,7 @@ pub mod gpu {
             }
 
             let t0 = Instant::now();
-            let mut ecfg = EngineConfig::new()
-                .with_device(config.device)
-                .with_vmm_streaming(config.use_vmm);
+            let mut ecfg = EngineConfig::new().with_device(config.device);
             if !config.sidecar_path.as_os_str().is_empty() {
                 ecfg = ecfg.with_sidecar_path(&config.sidecar_path);
             }
@@ -496,9 +494,7 @@ pub mod gpu {
 
     /// Run standalone `--decode-only` GPU Conv2d VAE decode (SDXL `z=4` & FLUX.2 `z=32`).
     pub fn run_decode_only(config: &SdxlBenchConfig) -> Result<SdxlBenchReport> {
-        let mut ecfg = EngineConfig::new()
-            .with_device(config.device)
-            .with_vmm_streaming(false);
+        let mut ecfg = EngineConfig::new().with_device(config.device);
         if !config.sidecar_path.as_os_str().is_empty() {
             ecfg = ecfg.with_sidecar_path(&config.sidecar_path);
         }

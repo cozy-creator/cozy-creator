@@ -1476,8 +1476,19 @@ fn decode_sdxl_latent_tiled_to_png_with_inpaint(
 ) -> Result<Vec<u8>> {
     let h_lat = (height / SDXL_LATENT_SCALE) as usize;
     let w_lat = (width / SDXL_LATENT_SCALE) as usize;
-    let z = upload_nchw_for_vae(ctx, latent_f32, [1, 4, h_lat, w_lat])?;
-    let rgb_chw_f32 = vae_decoder.decode_tiled_to_host_f32(ctx, &z, true, tile)?;
+    let vae_dtype = if ctx.engine().is_cuda() || ctx.engine().is_metal() {
+        strassen::tensor::DType::Bf16
+    } else {
+        strassen::tensor::DType::F32
+    };
+    let rgb_chw_f32 = vae_decoder.decode_host_f32_adaptive(
+        ctx,
+        latent_f32,
+        [1, 4, h_lat, w_lat],
+        vae_dtype,
+        true,
+        Some(tile),
+    )?;
     let (mut rgb_u8, _stats) = f32_chw_to_rgb_u8(&rgb_chw_f32, width, height)
         .map_err(|e| Error::Kernel(e.to_string()))?;
     if let Some((orig_rgb, pixel_mask)) = inpaint_composite {
@@ -2560,7 +2571,6 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                     device,
                     sidecar_path,
                     vram_cap_bytes,
-                    true,
                 )?;
                 let model_cfg = SdxlConfig::from_component(
                     primary_checkpoint
@@ -2937,7 +2947,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
                 )?);
             }
             let dec_ctx = warm.vae_ctx.as_ref().expect("SDXL vae_ctx initialized above");
-            let tile_cfg = VaeTileConfig::for_vram(warm.engine.vram_budget_bytes());
+            let tile_cfg = VaeTileConfig::full();
             let inpaint_comp = prepared_inpaint
                 .as_ref()
                 .map(|inp| (inp.orig_rgb_u8.as_slice(), inp.masks.pixel_mask.as_slice()));
@@ -3003,7 +3013,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
     if let Some(ev_dev) = warm_cache.clear() {
         crate::server::reclaim_gpu_idle(ev_dev);
     }
-    let engine = crate::server::build_gpu_engine(device, sidecar_path, vram_cap_bytes, true)?;
+    let engine = crate::server::build_gpu_engine(device, sidecar_path, vram_cap_bytes)?;
     let model_cfg = SdxlConfig::from_component(
         primary_checkpoint
             .component("unet")
@@ -3317,7 +3327,7 @@ pub(crate) fn run_sdxl_real_gpu_pipeline<W: Write>(
             &latent_f32,
             params.width,
             params.height,
-            VaeTileConfig::for_vram(engine.vram_budget_bytes()),
+            VaeTileConfig::full(),
             inpaint_comp,
             raw_edit_source.as_ref(),
             sdxl_face_identity,

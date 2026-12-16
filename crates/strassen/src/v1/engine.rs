@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -78,9 +79,9 @@ pub(crate) fn vmm_round_up(bytes: usize, granularity: usize) -> Option<usize> {
     }
 }
 
-/// Low-level VMM page operations shared between live CUDA (`cuda_ffi::VmmScratchSlab`) and
-/// deterministic CPU unit tests (`MockVmmOps`), keeping 100% of the state machine zero-`unsafe`.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+/// Low-level VMM page operations for deterministic CPU unit tests (`MockVmmOps`), keeping 100%
+/// of the state machine zero-`unsafe`. Live CUDA slabs delegate directly to `varena::StableScratch`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) trait VmmPageOps {
     fn granularity(&self) -> Result<usize>;
     fn reserve(&self, size: usize) -> Result<u64>;
@@ -92,7 +93,7 @@ pub(crate) trait VmmPageOps {
     fn release(&self, handle: u64) -> Result<()>;
 }
 
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 struct VmmChunk {
     offset: usize,
@@ -107,7 +108,7 @@ struct VmmChunk {
 ///   `unmap_physical()` -> `ensure_mapped()` / `remap_high_water()` cycles.
 /// - Partial `map` / `set_access_rw` errors roll back cleanly without leaking physical handles.
 /// - `Drop` unmaps & releases every mapped physical handle and frees the virtual reservation.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct VmmSlabMachine<O: VmmPageOps> {
     ops: O,
@@ -119,7 +120,7 @@ pub(crate) struct VmmSlabMachine<O: VmmPageOps> {
     chunks: Vec<VmmChunk>,
 }
 
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 impl<O: VmmPageOps> VmmSlabMachine<O> {
     pub(crate) fn reserve(ops: O, reserve_bytes: usize) -> Result<Self> {
         let granularity = ops.granularity()?;
@@ -498,7 +499,6 @@ pub struct EngineConfig {
     pub arch_override: Option<SmArch>,
     pub sidecar_path: Option<PathBuf>,
     pub vram_budget_bytes: Option<u64>,
-    pub use_vmm_streaming: bool,
     pub shared_gpu: bool,
     pub cublas_workspace_bytes: usize,
     pub max_graph_slots: usize,
@@ -511,7 +511,6 @@ impl Default for EngineConfig {
             arch_override: None,
             sidecar_path: None,
             vram_budget_bytes: None,
-            use_vmm_streaming: true,
             shared_gpu: false,
             cublas_workspace_bytes: DEFAULT_CUBLAS_WORKSPACE_BYTES,
             max_graph_slots: DEFAULT_MAX_GRAPH_SLOTS,
@@ -548,12 +547,6 @@ impl EngineConfig {
     /// live GPU's actual total memory for planning budgets).
     pub fn with_optional_vram_budget_bytes(mut self, bytes: Option<u64>) -> Self {
         self.vram_budget_bytes = bytes;
-        self
-    }
-
-    /// Enable or disable demand-paged CUDA VMM weight streaming (enabled by default).
-    pub fn with_vmm_streaming(mut self, enabled: bool) -> Self {
-        self.use_vmm_streaming = enabled;
         self
     }
 
@@ -783,8 +776,9 @@ pub(crate) struct CudaEngineInner {
     cublas: CublasLt,
     ops: StrassenKernelOps,
     conv_vae_ops: Option<StrassenConvVaeOps>,
-    varena_upload: Option<Arc<VarenaUploadContext>>,
-    varena_device: Option<&'static varena::Device>,
+    varena_upload: Arc<VarenaUploadContext>,
+    varena_owner: varena::OwnerHandle,
+    varena_device: &'static varena::Device,
     device: CuDevice,
     context: ContextHandle,
     vmm_scratch_supported: bool,
@@ -803,10 +797,8 @@ impl Drop for CudaEngineInner {
         if let Ok(mut rt) = self.runtime.lock() {
             rt.destroy_block_graphs();
         }
-        if let Some(ref upload) = self.varena_upload {
-            upload.set_ahead_enabled(false);
-            let _ = upload.sync_copy_stream();
-        }
+        self.varena_upload.set_ahead_enabled(false);
+        let _ = self.varena_upload.sync_copy_stream();
     }
 }
 
@@ -815,7 +807,7 @@ impl fmt::Debug for CudaEngineInner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CudaEngineInner")
             .field("device", &self.device)
-            .field("use_vmm_streaming", &self.varena_device.is_some())
+            .field("use_vmm_streaming", &true)
             .field("max_graph_slots", &self.max_graph_slots)
             .finish()
     }
@@ -1062,20 +1054,19 @@ impl Engine {
             }
         };
 
-        let varena_device = if config.use_vmm_streaming {
-            let shared = config.shared_gpu || default_shared_gpu();
-            varena::activate(config.device, shared).map_err(map_varena_err)?;
-            let limit = match config.vram_budget_bytes {
-                Some(limit) => Some(usize::try_from(limit).map_err(|_| {
-                    Error::Config(format!("vram_budget_bytes {limit} exceeds usize"))
-                })?),
-                None => None,
-            };
-            varena::set_limit(config.device, limit).map_err(map_varena_err)?;
-            Some(varena::Device::open(config.device).map_err(map_varena_err)?)
-        } else {
-            None
+        let shared = config.shared_gpu || default_shared_gpu();
+        varena::activate(config.device, shared).map_err(map_varena_err)?;
+        let limit = match config.vram_budget_bytes {
+            Some(limit) => Some(usize::try_from(limit).map_err(|_| {
+                Error::Config(format!("vram_budget_bytes {limit} exceeds usize"))
+            })?),
+            None => None,
         };
+        varena::set_limit(config.device, limit).map_err(map_varena_err)?;
+        let varena_device = varena::Device::open(config.device).map_err(map_varena_err)?;
+        let varena_owner = varena_device
+            .register_owner("strassen-engine")
+            .map_err(map_varena_err)?;
 
         let runtime =
             CudaBlockGraphRuntime::new_on_device(config.device, config.max_graph_slots)?;
@@ -1105,17 +1096,16 @@ impl Engine {
             .saturating_mul(256 * 1024)
             .saturating_add(8 * 1024 * 1024)
             .next_multiple_of(8 * 1024 * 1024);
-        let cublas_workspace = runtime.alloc_buf(
+        let cublas_workspace = DeviceBuf::alloc_on_stream(
+            Arc::clone(&driver),
+            device,
             config
                 .cublas_workspace_bytes
                 .max(streamk_min_bytes)
                 .max(1024 * 1024),
+            compute_stream,
         )?;
-        let varena_upload = if varena_device.is_some() {
-            Some(Arc::new(VarenaUploadContext::from_runtime(&runtime)?))
-        } else {
-            None
-        };
+        let varena_upload = Arc::new(VarenaUploadContext::from_runtime(&runtime)?);
 
         let vram_budget_bytes = match config.vram_budget_bytes {
             Some(lim) => lim,
@@ -1152,6 +1142,7 @@ impl Engine {
                 ops,
                 conv_vae_ops,
                 varena_upload,
+                varena_owner,
                 varena_device,
                 device,
                 context,
@@ -1256,20 +1247,11 @@ impl Engine {
         !self.is_cuda() && !self.is_metal()
     }
 
-    /// Returns `true` when CUDA demand-paged VMM streaming is enabled on this engine.
+    /// Returns `true` when CUDA demand-paged VMM streaming is enabled on this engine
+    /// (unconditionally `true` for every CUDA engine).
     #[inline]
     pub fn use_vmm_streaming(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        {
-            matches!(
-                &self.backend,
-                EngineBackend::Cuda(c) if c.varena_device.is_some()
-            )
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            false
-        }
+        self.is_cuda()
     }
 
     /// Returns `true` when this engine's loaded CUDA sidecar exports Category B Sol block-sparse
@@ -1457,18 +1439,14 @@ impl Engine {
         self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Snapshot live VMM residency & DMA telemetry (`None` when VMM streaming is disabled or on CPU).
+    /// Snapshot live VMM residency & DMA telemetry (`None` on CPU/Metal).
     pub fn vmm_telemetry(&self) -> Option<VmmTelemetry> {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend
-            && let Some(vdev) = c.varena_device
-            && let Ok(st) = vdev.stats()
+            && let Ok(st) = c.varena_device.stats()
         {
-            let gran = vdev.granularity().max(1);
-            let h2d = c
-                .varena_upload
-                .as_ref()
-                .map_or(0, |u| u.h2d_bytes_moved());
+            let gran = c.varena_device.granularity().max(1);
+            let h2d = c.varena_upload.h2d_bytes_moved();
             return Some(VmmTelemetry {
                 resident_bytes: st.resident_bytes as u64,
                 filled_bytes: st.filled_bytes,
@@ -1514,8 +1492,140 @@ impl Engine {
             let _ = c.driver.synchronize_stream(c.copy_stream);
             let _ = c.driver.device_graph_mem_trim(c.device);
             let _ = c.ops.cudnn_release_scratch(c.device);
-            if c.varena_device.is_some() {
-                let _ = varena::reclaim_idle(c.device, true);
+            let _ = varena::reclaim_idle(c.device, true);
+        }
+    }
+
+    /// Execute a splittable GPU operation at the coarsest (fastest) granularity that fits live
+    /// VRAM without OOM, stepping down reactively on `Error::OutOfMemory` via `varena::run_adaptive`
+    /// on CUDA (suppressing pinned-host spillover while stepping down, caching proven levels per
+    /// `room_epoch`, releasing partial ephemeral scratch before each retry, and unlocking
+    /// pinned-host spillover at the minimum atomic unit where `step_down(level).is_none()`).
+    pub fn run_adaptive<L, T>(
+        &self,
+        site_key: impl Into<String>,
+        max_level: L,
+        step_down: impl Fn(L) -> Option<L>,
+        mut execute: impl FnMut(L) -> Result<T>,
+    ) -> Result<T>
+    where
+        L: Copy + Eq + Ord + Hash + fmt::Debug + Send + Sync + 'static,
+    {
+        let site_key = site_key.into();
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            struct EngineAdaptiveAdapter<'a, L, S, F> {
+                engine: &'a Engine,
+                site_key: String,
+                max_level: L,
+                step_down: S,
+                execute: F,
+                last_non_oom_err: Option<Error>,
+                last_oom_err: Option<Error>,
+            }
+            impl<L, T, S, F> varena::AdaptiveOp for EngineAdaptiveAdapter<'_, L, S, F>
+            where
+                L: Copy + Eq + Ord + Hash + fmt::Debug + Send + Sync + 'static,
+                S: Fn(L) -> Option<L>,
+                F: FnMut(L) -> Result<T>,
+            {
+                type Level = L;
+                type Output = T;
+
+                fn site_key(&self) -> String {
+                    self.site_key.clone()
+                }
+
+                fn max_level(&self) -> Self::Level {
+                    self.max_level
+                }
+
+                fn step_down(&self, current: Self::Level) -> Option<Self::Level> {
+                    (self.step_down)(current)
+                }
+
+                fn execute(
+                    &mut self,
+                    level: Self::Level,
+                    _scope: &mut varena::WorkingScope<'_>,
+                ) -> varena::Result<Self::Output> {
+                    match (self.execute)(level) {
+                        Ok(out) => Ok(out),
+                        Err(err @ Error::OutOfMemory(_)) => {
+                            if let Some(next) = (self.step_down)(level) {
+                                tracing::warn!(
+                                    site = %self.site_key,
+                                    failed_level = ?level,
+                                    next_level = ?next,
+                                    error = %err,
+                                    "reactive OOM step-down via varena::run_adaptive; releasing partial scratch and retrying"
+                                );
+                                self.engine.release_ephemeral_buffers();
+                                let _ = self.engine.release_cudnn_scratch();
+                            }
+                            self.last_oom_err = Some(err);
+                            Err(varena::Error::OutOfMemory { requested_bytes: 0 })
+                        }
+                        Err(err) => {
+                            self.last_non_oom_err = Some(err);
+                            Err(varena::Error::Invalid("strassen adaptive op failed"))
+                        }
+                    }
+                }
+            }
+
+            let mut adapter = EngineAdaptiveAdapter {
+                engine: self,
+                site_key,
+                max_level,
+                step_down,
+                execute,
+                last_non_oom_err: None,
+                last_oom_err: None,
+            };
+            return match varena::run_adaptive(
+                &cuda.varena_owner,
+                cuda.compute_stream.raw() as u64,
+                &mut adapter,
+            ) {
+                Ok(out) => Ok(out),
+                Err(verr) => {
+                    if let Some(err) = adapter.last_non_oom_err.take() {
+                        Err(err)
+                    } else if let Some(err) = adapter.last_oom_err.take() {
+                        Err(err)
+                    } else {
+                        Err(map_varena_err(verr))
+                    }
+                }
+            };
+        }
+
+        let mut level = max_level;
+        loop {
+            match execute(level) {
+                Ok(out) => return Ok(out),
+                Err(err @ Error::OutOfMemory(_)) => {
+                    let Some(next) = step_down(level) else {
+                        return Err(err);
+                    };
+                    if next >= level {
+                        return Err(Error::Config(format!(
+                            "adaptive op {site_key:?} step_down must return a strictly smaller level (got {next:?} >= {level:?})"
+                        )));
+                    }
+                    tracing::warn!(
+                        site = %site_key,
+                        failed_level = ?level,
+                        next_level = ?next,
+                        error = %err,
+                        "reactive OOM step-down; releasing partial scratch and retrying"
+                    );
+                    self.release_ephemeral_buffers();
+                    let _ = self.release_cudnn_scratch();
+                    level = next;
+                }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -1526,20 +1636,15 @@ impl Engine {
     ///
     /// Virtual address reservations and pre-packed host-RAM weight backing remain intact so
     /// re-promoting this model reloads over PCIe into identical VAs with zero graph recapture.
-    /// Returns exact physical bytes released (`0` on CPU / Metal or when VMM streaming is off).
+    /// Returns exact physical bytes released (`0` on CPU / Metal).
     pub fn reclaim_own_vmm_weights(&self) -> usize {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(cuda) = &self.backend {
-            if cuda.varena_device.is_none() {
-                return 0;
-            }
             let _ctx = cuda.driver.push_context(cuda.context).ok();
             cuda.deactivate_vmm_plans();
             let _ = cuda.sync_compute_stream();
             let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
-            if let Some(ref upload) = cuda.varena_upload {
-                let _ = upload.sync_copy_stream();
-            }
+            let _ = cuda.varena_upload.sync_copy_stream();
             let bounds: Vec<Arc<BoundBlockRegion>> = {
                 let map = cuda
                     .weight_regions
@@ -1868,9 +1973,7 @@ impl Engine {
                 cuda.deactivate_vmm_plans();
                 let _ = cuda.sync_compute_stream();
                 let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
-                if let Some(ref upload) = cuda.varena_upload {
-                    let _ = upload.sync_copy_stream();
-                }
+                let _ = cuda.varena_upload.sync_copy_stream();
 
                 let mut any_non_vmm_freed = false;
 
@@ -1984,8 +2087,8 @@ impl Engine {
                 }
 
                 // 4. Only destroy captured `CUgraphExec`s and bump `conv_scratch_generation` when
-                //    raw `cuMemAlloc` allocations were actually freed. When all scratch slabs &
-                //    conv buffers are VMM-backed, every baked VA remains bit-identical!
+                //    non-stable-VA working buffers were actually freed. When all scratch slabs &
+                //    conv buffers are stable-VA `VmmScratchSlab`, every baked VA stays identical!
                 if any_non_vmm_freed {
                     if let Ok(mut rt) = cuda.runtime.lock() {
                         rt.destroy_block_graphs();
@@ -1997,8 +2100,9 @@ impl Engine {
                     cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
                 }
                 // Trim unused physical VRAM trapped in the driver's per-device CUDA Graph mempool
-                // (safe no-op on live instantiated `CUgraphExec`s and older drivers).
+                // and completed `varena::working` slabs (zero weight evictions).
                 let _ = cuda.driver.device_graph_mem_trim(cuda.device);
+                let _ = varena::trim_working(cuda.device);
             }
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => {
@@ -2045,9 +2149,7 @@ impl Engine {
                 let _ctx = cuda.driver.push_context(cuda.context).ok();
                 let _ = cuda.sync_compute_stream();
                 let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
-                if let Some(ref upload) = cuda.varena_upload {
-                    let _ = upload.sync_copy_stream();
-                }
+                let _ = cuda.varena_upload.sync_copy_stream();
                 if let Ok(mut rt) = cuda.runtime.lock() {
                     rt.destroy_block_graphs();
                 }
@@ -2176,9 +2278,7 @@ impl Engine {
                 if let Some(region) = removed {
                     let _ = cuda.sync_compute_stream();
                     let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
-                    if let Some(ref upload) = cuda.varena_upload {
-                        let _ = upload.sync_copy_stream();
-                    }
+                    let _ = cuda.varena_upload.sync_copy_stream();
                     let mut ohwi = cuda
                         .conv_ohwi_cache
                         .lock()
@@ -2421,15 +2521,25 @@ impl Engine {
                         if copy_len == 0 {
                             // Always sync before removing the VMM reservation (even if `prev_mapped == 0`,
                             // a prior capture/replay may still reference its VA) and bump generation
-                            // strictly BEFORE `DeviceBuf::alloc` so an allocation failure still
+                            // strictly BEFORE `DeviceBuf::alloc_on_stream` so an allocation failure still
                             // invalidates every captured `StepGraph`.
                             cuda.sync_compute_stream()?;
                             slabs.remove(&arena_id);
                             cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                            let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                            let new_buf = DeviceBuf::alloc_on_stream(
+                                Arc::clone(&cuda.driver),
+                                cuda.device,
+                                alloc_len,
+                                cuda.compute_stream,
+                            )?;
                             slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
                         } else {
-                            let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                            let new_buf = DeviceBuf::alloc_on_stream(
+                                Arc::clone(&cuda.driver),
+                                cuda.device,
+                                alloc_len,
+                                cuda.compute_stream,
+                            )?;
                             let copy_len = copy_len.min(new_buf.bytes());
                             cuda.dtod_async(new_buf.ptr(), vmm.ptr(), copy_len)?;
                             cuda.sync_compute_stream()?;
@@ -2438,24 +2548,34 @@ impl Engine {
                         }
                         return Ok(());
                     }
-                    // Existing raw fallback slab needs growth.
+                    // Existing fallback working slab needs growth.
                     let prev_cap = existing.bytes();
                     let alloc_len = next_cuda_scratch_capacity(prev_cap, capacity_bytes);
                     let copy_len = live_prefix_bytes.min(prev_cap);
                     if copy_len == 0 {
                         cuda.sync_compute_stream()?;
-                        // Drop old raw buffer and bump generation strictly BEFORE allocating the
+                        // Drop old buffer and bump generation strictly BEFORE allocating the
                         // replacement slab so a failed allocation never leaves stale captured
                         // graphs referencing a freed VA.
                         slabs.remove(&arena_id);
                         cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                        let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                        let new_buf = DeviceBuf::alloc_on_stream(
+                            Arc::clone(&cuda.driver),
+                            cuda.device,
+                            alloc_len,
+                            cuda.compute_stream,
+                        )?;
                         slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
                     } else {
-                        let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                        let new_buf = DeviceBuf::alloc_on_stream(
+                            Arc::clone(&cuda.driver),
+                            cuda.device,
+                            alloc_len,
+                            cuda.compute_stream,
+                        )?;
                         let copy_len = copy_len.min(new_buf.bytes());
                         cuda.dtod_async(new_buf.ptr(), existing.ptr(), copy_len)?;
-                        // Drain compute_stream strictly BEFORE dropping old raw `DeviceBuf` so any
+                        // Drain compute_stream strictly BEFORE dropping old `DeviceBuf` so any
                         // prior in-flight kernels reading/writing it complete first!
                         cuda.sync_compute_stream()?;
                         slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
@@ -2480,7 +2600,12 @@ impl Engine {
                     slabs.insert(arena_id, CudaScratchSlab::Vmm(vmm));
                     return Ok(());
                 }
-                let new_buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                let new_buf = DeviceBuf::alloc_on_stream(
+                    Arc::clone(&cuda.driver),
+                    cuda.device,
+                    alloc_len,
+                    cuda.compute_stream,
+                )?;
                 slabs.insert(arena_id, CudaScratchSlab::Raw(new_buf));
                 Ok(())
             }
@@ -2531,7 +2656,12 @@ impl Engine {
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let alloc_len = byte_len.max(256);
-                let buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                let buf = DeviceBuf::alloc_on_stream(
+                    Arc::clone(&cuda.driver),
+                    cuda.device,
+                    alloc_len,
+                    cuda.compute_stream,
+                )?;
                 Ok(PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self)))
             }
             #[cfg(feature = "metal")]
@@ -2555,7 +2685,12 @@ impl Engine {
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let alloc_len = data.len().max(256);
-                let buf = DeviceBuf::alloc(Arc::clone(&cuda.driver), alloc_len)?;
+                let buf = DeviceBuf::alloc_on_stream(
+                    Arc::clone(&cuda.driver),
+                    cuda.device,
+                    alloc_len,
+                    cuda.compute_stream,
+                )?;
                 if !data.is_empty() {
                     buf.upload_sync(data, cuda.compute_stream)?;
                 }
@@ -2778,7 +2913,12 @@ impl Engine {
                         return Ok(Vec::new());
                     }
                     let src_va = cuda.resolve_va(tensor)?;
-                    let tmp = DeviceBuf::alloc(Arc::clone(&cuda.driver), byte_len)?;
+                    let tmp = DeviceBuf::alloc_on_stream(
+                        Arc::clone(&cuda.driver),
+                        cuda.device,
+                        byte_len,
+                        cuda.compute_stream,
+                    )?;
                     cuda.dtod_async(tmp.ptr(), src_va, byte_len)?;
                     let mut out = vec![0u8; byte_len];
                     tmp.download_sync(&mut out, cuda.compute_stream)?;
@@ -3126,13 +3266,13 @@ impl CudaEngineInner {
     }
 
     #[inline]
-    pub(crate) fn varena_device(&self) -> Option<&'static varena::Device> {
+    pub(crate) fn varena_device(&self) -> &'static varena::Device {
         self.varena_device
     }
 
     #[inline]
-    pub(crate) fn varena_upload(&self) -> Option<Arc<VarenaUploadContext>> {
-        self.varena_upload.clone()
+    pub(crate) fn varena_upload(&self) -> Arc<VarenaUploadContext> {
+        Arc::clone(&self.varena_upload)
     }
 
     /// Register a `StreamedBlocks` `varena::plan::Plan` and its `plan_activated` flag so
@@ -3144,29 +3284,23 @@ impl CudaEngineInner {
         activated: &Arc<AtomicBool>,
     ) {
         self.vmm_plans.register(plan, activated);
-        if let Some(ref upload) = self.varena_upload {
-            upload.set_streaming_hint(true);
-        }
+        self.varena_upload.set_streaming_hint(true);
     }
 
     /// Deactivate all active `varena::plan::Plan`s registered on this engine and stop background
     /// lookahead prefetching.
     pub(crate) fn deactivate_vmm_plans(&self) {
         self.vmm_plans.deactivate_all_except(None);
-        if let Some(ref upload) = self.varena_upload {
-            upload.set_ahead_enabled(false);
-            let _ = upload.sync_copy_stream();
-        }
+        self.varena_upload.set_ahead_enabled(false);
+        let _ = self.varena_upload.sync_copy_stream();
     }
 
     /// Deactivate any OTHER active `varena::plan::Plan`s registered on this same engine before
     /// activating `keep` (prevents multi-`StreamedBlocks` models like Fibo-2 / Flux-3-Klein from
     /// colliding on `device.plan`).
     pub(crate) fn deactivate_other_vmm_plans(&self, keep: &Arc<varena::plan::Plan>) {
-        if self.vmm_plans.deactivate_all_except(Some(keep)) > 0
-            && let Some(ref upload) = self.varena_upload
-        {
-            let _ = upload.sync_copy_stream();
+        if self.vmm_plans.deactivate_all_except(Some(keep)) > 0 {
+            let _ = self.varena_upload.sync_copy_stream();
         }
     }
 
@@ -3401,9 +3535,11 @@ impl CudaEngineInner {
                 self.sync_compute_stream()?;
                 *slot = None;
                 self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                *slot = Some(CudaScratchSlab::Raw(DeviceBuf::alloc(
+                *slot = Some(CudaScratchSlab::Raw(DeviceBuf::alloc_on_stream(
                     Arc::clone(&self.driver),
+                    self.device,
                     cap,
+                    self.compute_stream,
                 )?));
                 Ok(())
             }
@@ -3413,9 +3549,11 @@ impl CudaEngineInner {
                 // never holds 2x VRAM simultaneously.
                 *slot = None;
                 self.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
-                *slot = Some(CudaScratchSlab::Raw(DeviceBuf::alloc(
+                *slot = Some(CudaScratchSlab::Raw(DeviceBuf::alloc_on_stream(
                     Arc::clone(&self.driver),
+                    self.device,
                     cap,
+                    self.compute_stream,
                 )?));
                 Ok(())
             }
@@ -3433,9 +3571,11 @@ impl CudaEngineInner {
                     *slot = Some(CudaScratchSlab::Vmm(vmm));
                     return Ok(());
                 }
-                *slot = Some(CudaScratchSlab::Raw(DeviceBuf::alloc(
+                *slot = Some(CudaScratchSlab::Raw(DeviceBuf::alloc_on_stream(
                     Arc::clone(&self.driver),
+                    self.device,
                     cap,
+                    self.compute_stream,
                 )?));
                 Ok(())
             }
@@ -3521,7 +3661,12 @@ impl CudaEngineInner {
             .and_then(|v| v.checked_mul(kw))
             .and_then(|v| v.checked_mul(2))
             .ok_or_else(|| Error::Config("Conv2d OHWI weight cache size overflow".into()))?;
-        let buf = Arc::new(DeviceBuf::alloc(Arc::clone(&self.driver), bytes.max(256))?);
+        let buf = Arc::new(DeviceBuf::alloc_on_stream(
+            Arc::clone(&self.driver),
+            self.device,
+            bytes.max(256),
+            self.compute_stream,
+        )?);
         conv_ops.nchw_to_nhwc_bf16(
             w_va,
             buf.ptr(),
@@ -3564,9 +3709,11 @@ impl CudaEngineInner {
         }
         let weights = build_weights();
         let bytes = encode_f32_to_bytes(&weights, DType::F32)?;
-        let buf = Arc::new(DeviceBuf::alloc(
+        let buf = Arc::new(DeviceBuf::alloc_on_stream(
             Arc::clone(&self.driver),
+            self.device,
             bytes.len().max(256),
+            self.compute_stream,
         )?);
         buf.upload_sync(&bytes, self.compute_stream)?;
         let mut map = self
@@ -3598,8 +3745,18 @@ impl CudaEngineInner {
         }
         let down_bytes = encode_f32_to_bytes(down_f32, DType::Bf16)?;
         let up_bytes = encode_f32_to_bytes(up_f32, DType::Bf16)?;
-        let down_buf = DeviceBuf::alloc(Arc::clone(&self.driver), down_bytes.len().max(256))?;
-        let up_buf = DeviceBuf::alloc(Arc::clone(&self.driver), up_bytes.len().max(256))?;
+        let down_buf = DeviceBuf::alloc_on_stream(
+            Arc::clone(&self.driver),
+            self.device,
+            down_bytes.len().max(256),
+            self.compute_stream,
+        )?;
+        let up_buf = DeviceBuf::alloc_on_stream(
+            Arc::clone(&self.driver),
+            self.device,
+            up_bytes.len().max(256),
+            self.compute_stream,
+        )?;
         down_buf.upload_sync(&down_bytes, self.compute_stream)?;
         up_buf.upload_sync(&up_bytes, self.compute_stream)?;
         let pair = (Arc::new(down_buf), Arc::new(up_buf));
@@ -3639,11 +3796,7 @@ impl CudaEngineInner {
         if has_prior {
             self.sync_compute_stream()?;
         }
-        let cap_guard = if self.varena_device.is_some() {
-            Some(varena::enter_capture(self.device).map_err(map_varena_err)?)
-        } else {
-            None
-        };
+        let cap_guard = Some(varena::enter_capture(self.device).map_err(map_varena_err)?);
         let res = {
             let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             rt.begin_stream_capture()
@@ -3669,11 +3822,7 @@ impl CudaEngineInner {
         };
         drop(cap_guard);
         end_res?;
-        let _replay_guard = if self.varena_device.is_some() {
-            Some(varena::enter_replay(self.device).map_err(map_varena_err)?)
-        } else {
-            None
-        };
+        let _replay_guard = varena::enter_replay(self.device).map_err(map_varena_err)?;
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.launch_block_graph(slot)
     }
@@ -3691,11 +3840,7 @@ impl CudaEngineInner {
     /// `varena::enter_replay` so concurrent graph capture waits for replay to finish.
     pub(crate) fn launch_graph(&self, slot: usize) -> Result<()> {
         self.ensure_conv_scratch_rematerialized()?;
-        let _replay_guard = if self.varena_device.is_some() {
-            Some(varena::enter_replay(self.device).map_err(map_varena_err)?)
-        } else {
-            None
-        };
+        let _replay_guard = varena::enter_replay(self.device).map_err(map_varena_err)?;
         let rt = self.runtime.try_lock().map_err(|_| {
             Error::Schedule("cannot launch CUDA graph while capture holds runtime lock".into())
         })?;
@@ -4552,11 +4697,8 @@ mod tests {
         assert_eq!(single_vec[0].nccl_version(), None);
         assert!(single_vec[0].revoke_on_cancel(Duration::from_millis(10)).is_ok());
 
-        // EngineConfig::with_vmm_streaming & with_shared_gpu + process-wide default_shared_gpu
-        let cfg = EngineConfig::new()
-            .with_vmm_streaming(false)
-            .with_shared_gpu(true);
-        assert!(!cfg.use_vmm_streaming);
+        // EngineConfig::with_shared_gpu + process-wide default_shared_gpu
+        let cfg = EngineConfig::new().with_shared_gpu(true);
         assert!(cfg.shared_gpu);
         assert!(!engine.use_vmm_streaming());
         assert_eq!(engine.reclaim_own_vmm_weights(), 0);
@@ -4566,6 +4708,36 @@ mod tests {
         assert!(default_shared_gpu());
         set_default_shared_gpu(false);
         assert!(!default_shared_gpu());
+
+        // Engine::run_adaptive steps down reactively on OutOfMemory and propagates non-OOM immediately.
+        let mut attempts = Vec::new();
+        let chosen = engine
+            .run_adaptive(
+                "unit_test_adaptive",
+                256usize,
+                |cur| if cur <= 32 { None } else { Some(cur / 2) },
+                |lvl| {
+                    attempts.push(lvl);
+                    if lvl > 64 {
+                        Err(Error::OutOfMemory(format!("tile {lvl} OOM")))
+                    } else {
+                        Ok(lvl)
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(chosen, 64);
+        assert_eq!(attempts, vec![256, 128, 64]);
+
+        let err = engine
+            .run_adaptive(
+                "unit_test_adaptive_non_oom",
+                128usize,
+                |cur| Some(cur / 2),
+                |_| Err::<usize, _>(Error::Config("bad shape".into())),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
 
         // DType::I64 encode/decode roundtrip
         let enc = encode_f32_to_bytes(&[42.0, -7.0], DType::I64).unwrap();
