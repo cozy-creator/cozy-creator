@@ -6846,3 +6846,27 @@ fn ocr_exact_match_handles_outer_sentence_punctuation_and_fullwidth_chars() {
     assert_eq!(res_neg.exact_match_accuracy, 0.0);
     assert_eq!(res_neg.word_accuracy, 0.0);
 }
+
+#[test]
+fn compare_requires_matching_samples_with_no_duplicates() {
+    let report = |ids: &[&str]| {
+        let protocol = EvalProtocol::new("suite", EvalLane::QualityBenchmark, vec![], 42);
+        let rows: Vec<_> = ids.iter()
+            .map(|id| make_scored_item("sdxl", EvalTrack::TextToImage, id, 9., 9., None, false))
+            .collect();
+        let models = vec!["sdxl".to_owned()];
+        let agg = aggregate_report(&rows, &models, &BTreeMap::new());
+        let gate = evaluate_gate(&protocol, &agg, &GateThresholds::default(), None).unwrap();
+        EvalReport::build(protocol, models, vec![EvalTrack::TextToImage], agg, gate, rows).unwrap()
+    };
+    let base = report(&["a", "b"]);
+    for ids in [&["c", "d"][..], &["a"], &["a", "b", "b"], &["b", "c"]] {
+        let cmp = compare_reports(&base, &report(ids), &ComparisonConfig::default()).unwrap();
+        assert_eq!(cmp.verdict, Verdict::Indeterminate, "{ids:?}");
+        assert!(!cmp.warnings.is_empty());
+        assert!(cmp.models.is_empty());
+    }
+    let matched = compare_reports(&base, &report(&["b", "a"]), &ComparisonConfig::default()).unwrap();
+    assert_eq!(matched.verdict, Verdict::Pass);
+    assert_eq!(matched.models.len(), 1);
+}
