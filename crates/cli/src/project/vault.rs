@@ -34,10 +34,28 @@ struct Unlock {
     /// Use a saved recovery secret from this file. Use - for stdin.
     #[arg(long, value_name = "FILE")]
     recovery_file: Option<PathBuf>,
+    /// Lock after this many seconds without activity. 0 disables idle expiry.
     #[arg(long, default_value_t = api::calcifer::project::DEFAULT_VAULT_IDLE_SECONDS)]
     idle: u64,
+    /// Maximum unlock duration in seconds, even while active. 0 disables the maximum.
     #[arg(long, default_value_t = 0)]
     max_duration: u64,
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct UnlockArgs {
+    /// Project directory to unlock. Defaults to the current directory.
+    #[arg(value_hint = clap::ValueHint::DirPath)]
+    directory: Option<PathBuf>,
+    #[command(flatten)]
+    unlock: Unlock,
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct LockArgs {
+    /// Project directory to lock. Defaults to the current directory.
+    #[arg(value_hint = clap::ValueHint::DirPath)]
+    directory: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -708,6 +726,16 @@ async fn clone_cmd(ctx: &Context, args: CloneArgs) -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub(crate) async fn unlock_cmd(ctx: &Context, args: UnlockArgs) -> Result<ExitCode, Error> {
+    let path = vault_path(args.directory)?;
+    unlock(ctx, &path, args.unlock).await
+}
+
+pub(crate) async fn lock_cmd(ctx: &Context, args: LockArgs) -> Result<ExitCode, Error> {
+    let path = vault_path(args.directory)?;
+    change(ctx, &path, ask("lock"), None).await
+}
+
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     match args.command {
         Command::Status(status_args) => status_cmd(ctx, args.directory, status_args).await,
@@ -893,5 +921,121 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn top_level_unlock_and_lock_parse_alongside_open_and_vault() {
+        use crate::{Cli, Command as RootCommand};
+        use clap::Parser as _;
+
+        let cli = Cli::try_parse_from(["cozy", "unlock"]).unwrap();
+        let Some(RootCommand::Unlock(args)) = cli.command else {
+            panic!("expected top-level unlock");
+        };
+        assert_eq!(args.directory, None);
+        assert_eq!(args.unlock.passphrase_file, None);
+        assert_eq!(args.unlock.recovery_file, None);
+        assert_eq!(
+            args.unlock.idle,
+            api::calcifer::project::DEFAULT_VAULT_IDLE_SECONDS
+        );
+        assert_eq!(args.unlock.max_duration, 0);
+
+        let cli = Cli::try_parse_from([
+            "cozy",
+            "unlock",
+            "./my-project",
+            "--passphrase-file",
+            "./pass.txt",
+            "--idle",
+            "0",
+            "--max-duration",
+            "3600",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        let Some(RootCommand::Unlock(args)) = cli.command else {
+            panic!("expected top-level unlock");
+        };
+        assert_eq!(
+            args.directory,
+            Some(std::path::PathBuf::from("./my-project"))
+        );
+        assert_eq!(
+            args.unlock.passphrase_file,
+            Some(std::path::PathBuf::from("./pass.txt"))
+        );
+        assert_eq!(args.unlock.recovery_file, None);
+        assert_eq!(args.unlock.idle, 0);
+        assert_eq!(args.unlock.max_duration, 3600);
+
+        let cli = Cli::try_parse_from(["cozy", "unlock", "--recovery-file", "-"]).unwrap();
+        let Some(RootCommand::Unlock(args)) = cli.command else {
+            panic!("expected top-level unlock");
+        };
+        assert_eq!(
+            args.unlock.recovery_file,
+            Some(std::path::PathBuf::from("-"))
+        );
+        assert_eq!(args.unlock.passphrase_file, None);
+
+        assert!(
+            Cli::try_parse_from([
+                "cozy",
+                "unlock",
+                "--passphrase-file",
+                "a.txt",
+                "--recovery-file",
+                "b.txt",
+            ])
+            .is_err()
+        );
+
+        let cli = Cli::try_parse_from(["cozy", "lock"]).unwrap();
+        let Some(RootCommand::Lock(args)) = cli.command else {
+            panic!("expected top-level lock");
+        };
+        assert_eq!(args.directory, None);
+
+        let cli = Cli::try_parse_from(["cozy", "lock", "./my-project", "--json"]).unwrap();
+        assert!(cli.json);
+        let Some(RootCommand::Lock(args)) = cli.command else {
+            panic!("expected top-level lock");
+        };
+        assert_eq!(
+            args.directory,
+            Some(std::path::PathBuf::from("./my-project"))
+        );
+
+        let cli = Cli::try_parse_from(["cozy", "open", "./my-project"]).unwrap();
+        assert!(matches!(cli.command, Some(RootCommand::Open(_))));
+
+        let cli = Cli::try_parse_from([
+            "cozy",
+            "vault",
+            "--directory",
+            "./my-project",
+            "unlock",
+            "--passphrase-file",
+            "./pass.txt",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(RootCommand::Vault(super::Args {
+                directory: Some(_),
+                command: super::Command::Unlock(_),
+            }))
+        ));
+
+        let cli = Cli::try_parse_from(["cozy", "vault", "lock"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(RootCommand::Vault(super::Args {
+                directory: None,
+                command: super::Command::Lock,
+            }))
+        ));
     }
 }
