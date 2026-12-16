@@ -28,6 +28,38 @@ pub(crate) fn open(root: &Path) -> io::Result<Arc<Store>> {
     Ok(Arc::new(store))
 }
 
+/// Rental worker images built before the v1 format reset initialize their store format tag as
+/// `tensorfs.store/3`, which has the identical on-disk layout to `tensorfs.store/1`. When a
+/// rental self-updates over mTLS to a v1 Engine, re-stamp `format` in place so the update
+/// succeeds without rolling back and cached objects remain usable.
+pub(crate) fn normalize_rental_store_format(root: &Path) -> io::Result<()> {
+    let record = root.join("format");
+    let bytes = match std::fs::read(&record) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    #[derive(serde::Deserialize)]
+    struct FormatRecord {
+        format: String,
+    }
+    if let Ok(found) = serde_json::from_slice::<FormatRecord>(&bytes) {
+        if found.format == "tensorfs.store/3" {
+            let target_format = format!("tensorfs.store/{}", tensorfs::STORE_FORMAT);
+            let target = format!("{{\"format\":\"{target_format}\"}}");
+            platform::durable::replace(&record, target.as_bytes(), 0o644)
+                .map_err(io::Error::from)?;
+            tracing::info!(
+                "{}: normalized rental store format {} -> {}",
+                record.display(),
+                found.format,
+                target_format
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Locks an engine that can't exit (cl-977) may still hold, which this one would otherwise wait on for good: the store's GC fence
 /// and each environment install's turn. A held one is replaced by a fresh file, as though that Engine had crashed mid-way, which
 /// what those locks guard already survives.
@@ -601,5 +633,37 @@ mod tests {
         let after_drop = store.collect_garbage(u64::MAX, std::time::Duration::ZERO).unwrap();
         assert_eq!(after_drop.skipped_leased_objects, 0);
         assert!(!store.holds(&blob));
+    }
+
+    #[test]
+    fn normalize_rental_store_format_upgrades_v3_and_preserves_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).unwrap();
+        let blob = store.put_bytes(b"cached-rental-weight-blob").unwrap();
+        drop(store);
+
+        // Simulate a pre-v1 rental worker image stamping `tensorfs.store/3`.
+        let record = dir.path().join("format");
+        std::fs::write(&record, br#"{"format":"tensorfs.store/3"}"#).unwrap();
+        assert!(open(dir.path()).is_err(), "v3 format must fail before rental normalization");
+
+        normalize_rental_store_format(dir.path()).unwrap();
+        let reopened = open(dir.path()).expect("normalized rental store must open");
+        assert!(reopened.holds(&blob), "existing cached blobs must survive format normalization");
+        let on_disk = std::fs::read_to_string(&record).unwrap();
+        assert_eq!(on_disk, format!("{{\"format\":\"tensorfs.store/{}\"}}", tensorfs::STORE_FORMAT));
+    }
+
+    #[test]
+    fn normalize_rental_store_format_leaves_unknown_format_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("format");
+        std::fs::write(&record, br#"{"format":"tensorfs.store/99"}"#).unwrap();
+
+        normalize_rental_store_format(dir.path()).unwrap();
+        assert!(
+            open(dir.path()).is_err(),
+            "unknown future store format must remain refused"
+        );
     }
 }

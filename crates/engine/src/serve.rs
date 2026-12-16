@@ -204,6 +204,9 @@ fn run_machine(
     // Earlier services that can't exit, which the stable parent recorded (cl-977).
     let stuck = crate::machine::stuck::current(&paths);
     let holder = stuck.first().map(|stuck| format!("the engine before this one ({})", stuck.line()));
+    if rental {
+        crate::storage::normalize_rental_store_format(&layout.store)?;
+    }
     let (_owned, store) = own(&engine, &layout.store, holder.as_deref())?;
     if holder.is_some() {
         crate::storage::take_over_locks(store.root(), &generations);
