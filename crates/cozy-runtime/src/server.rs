@@ -23294,8 +23294,8 @@ mod tests {
         let weights = CheckpointResolver::synthetic_bf16(&flux_model).unwrap();
         let geom_4mp = default_denoise_geometry_for_family(ModelFamily::Flux2);
         let geom_1mp = fallback_1mp_image_geometry(&geom_4mp).unwrap();
-        let act_4mp = flux_model.estimate_activation_bytes(&geom_4mp);
-        let act_1mp = flux_model.estimate_activation_bytes(&geom_1mp);
+        let act_4mp = DitArchitecture::estimate_activation_bytes(&flux_model, &geom_4mp);
+        let act_1mp = DitArchitecture::estimate_activation_bytes(&flux_model, &geom_1mp);
         let max_block = weights.blocks.iter().map(|b| b.aligned_bytes).max().unwrap();
         let tight_budget = weights.pinned.aligned_bytes + act_4mp + (max_block / 2);
         assert!(VmmBudget::new(tight_budget, weights.pinned.aligned_bytes, act_4mp).is_ok());
