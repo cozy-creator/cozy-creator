@@ -394,9 +394,12 @@ pub struct EvalItem {
     /// Plain-language prompt without `<ref1>` tokens, used by VLM judges and CLIP-T scorers.
     #[serde(default)]
     pub prompt_plain: String,
-    /// Structured reference asset metadata (preferred schema).
+    /// Structured reference asset metadata (preferred schema, bound as `<ref1>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<ReferenceAsset>,
+    /// Additional reference images (`ref2`, `ref3`, ...) for multi-image benchmarks (e.g. OmniContext).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_references: Vec<ReferenceAsset>,
     /// Compatibility alias for flat string path manifests (`"input_image": "images/ref/..."`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_image: Option<String>,
@@ -466,6 +469,20 @@ impl EvalItem {
             .as_ref()
             .and_then(|r| r.path.as_deref())
             .or(self.input_image.as_deref())
+    }
+
+    /// Resolve all reference image paths in binding order (`ref1`, `ref2`, `ref3`, ...).
+    pub fn all_reference_paths(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(p) = self.reference_path() {
+            out.push(p);
+        }
+        for extra in &self.extra_references {
+            if let Some(p) = extra.path.as_deref() {
+                out.push(p);
+            }
+        }
+        out
     }
 
     /// Resolve the optional expected SHA-256 hex digest of the reference image.
@@ -826,8 +843,8 @@ fn verify_suite_references_inner(
 
     let mut verified = 0usize;
     for item in &suite.items {
-        // Validate every declared path field (`reference.path`, legacy `input_image`, and
-        // `input_video`) even when `sha256` is `None`.
+        // Validate every declared path field (`reference.path`, `extra_references[].path`,
+        // legacy `input_image`, and `input_video`) even when `sha256` is `None`.
         for raw_path in [
             item.reference.as_ref().and_then(|r| r.path.as_deref()),
             item.input_image.as_deref(),
@@ -835,7 +852,11 @@ fn verify_suite_references_inner(
         ]
         .into_iter()
         .flatten()
-        {
+        .chain(
+            item.extra_references
+                .iter()
+                .filter_map(|r| r.path.as_deref()),
+        ) {
             if allow_absolute_paths && Path::new(raw_path).is_absolute() {
                 continue;
             }
@@ -849,34 +870,43 @@ fn verify_suite_references_inner(
             check_symlink_containment(&joined, &item.id)?;
         }
 
-        let Some(expected_sha) = item.reference_sha256() else {
-            continue;
-        };
-        let Some(rel_path) = item.reference_path() else {
-            return Err(EvalError::Manifest(format!(
-                "item `{}` declares reference.sha256 without a reference path",
-                item.id
-            )));
-        };
-        let full_path = if allow_absolute_paths && Path::new(rel_path).is_absolute() {
-            PathBuf::from(rel_path)
-        } else {
-            let mut joined = datasets_dir.to_path_buf();
-            for seg in rel_path.split('/') {
-                joined.push(seg);
+        let mut check_asset_sha = |rel_path_opt: Option<&str>, expected_sha: &str| -> Result<()> {
+            let Some(rel_path) = rel_path_opt else {
+                return Err(EvalError::Manifest(format!(
+                    "item `{}` declares reference.sha256 without a reference path",
+                    item.id
+                )));
+            };
+            let full_path = if allow_absolute_paths && Path::new(rel_path).is_absolute() {
+                PathBuf::from(rel_path)
+            } else {
+                let mut joined = datasets_dir.to_path_buf();
+                for seg in rel_path.split('/') {
+                    joined.push(seg);
+                }
+                joined
+            };
+            if !full_path.is_file() {
+                return Err(EvalError::Manifest(format!(
+                    "item `{}` reference asset missing at {}",
+                    item.id,
+                    full_path.display()
+                )));
             }
-            joined
+            check_symlink_containment(&full_path, &item.id)?;
+            verify_file_sha256(&full_path, expected_sha)?;
+            verified += 1;
+            Ok(())
         };
-        if !full_path.is_file() {
-            return Err(EvalError::Manifest(format!(
-                "item `{}` reference asset missing at {}",
-                item.id,
-                full_path.display()
-            )));
+
+        if let Some(expected_sha) = item.reference_sha256() {
+            check_asset_sha(item.reference_path(), expected_sha)?;
         }
-        check_symlink_containment(&full_path, &item.id)?;
-        verify_file_sha256(&full_path, expected_sha)?;
-        verified += 1;
+        for extra in &item.extra_references {
+            if let Some(expected_sha) = extra.sha256.as_deref() {
+                check_asset_sha(extra.path.as_deref(), expected_sha)?;
+            }
+        }
     }
     Ok(verified)
 }
@@ -974,8 +1004,8 @@ pub fn resolve_hub_dataset(
 /// Canonical catalog of Cozy image models (12 primary + turbo/base & 80 GB class variants) and
 /// all 6 Cozy video / AV / world / VSR models, verified against `crates/api/builtins/*.json`.
 pub fn default_model_catalog() -> Vec<ModelSpec> {
-    // Owner decision (2026-12-13): `keep_unchanged` is retired; `EvalTrack::ImageEdit` drives
-    // automatic smart pixel preservation via `<edit:ref1>` + `"role": "edit"`.
+    // `keep_unchanged` is retired; `EvalTrack::ImageEdit` drives automatic smart pixel
+    // preservation via `<edit:ref1>` + `"role": "edit"`.
     let mut qwen = ModelSpec::standard("qwen-image-2", "qwen-image-2/generate");
     qwen.megapixels_min = Some(1.0);
     qwen.megapixels_max = Some(4.0);

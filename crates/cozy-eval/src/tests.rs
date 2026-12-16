@@ -192,6 +192,7 @@ fn sample_image_suite() -> BenchmarkSuite {
                 prompt: "A large blue box with three small yellow boxes on top.".to_owned(),
                 prompt_plain: "A large blue box with three small yellow boxes on top.".to_owned(),
                 reference: None,
+                extra_references: Vec::new(),
                 input_image: None,
                 input_video: None,
                 aspect_ratio: Some("1:1".to_owned()),
@@ -223,6 +224,7 @@ fn sample_image_suite() -> BenchmarkSuite {
                     width: None,
                     height: None,
                 }),
+                extra_references: Vec::new(),
                 input_image: Some("images/ref/sample_ref.png".to_owned()),
                 input_video: None,
                 aspect_ratio: Some("3:4".to_owned()),
@@ -256,6 +258,7 @@ fn sample_image_suite() -> BenchmarkSuite {
                     width: None,
                     height: None,
                 }),
+                extra_references: Vec::new(),
                 input_image: Some("images/ref/sample_ref.png".to_owned()),
                 input_video: None,
                 aspect_ratio: Some("1:1".to_owned()),
@@ -294,6 +297,7 @@ fn sample_video_suite() -> BenchmarkSuite {
                 prompt_plain: "Sparkling water pouring from a glass pitcher onto a wooden table."
                     .to_owned(),
                 reference: None,
+                extra_references: Vec::new(),
                 input_image: None,
                 input_video: None,
                 aspect_ratio: Some("16:9".to_owned()),
@@ -325,6 +329,7 @@ fn sample_video_suite() -> BenchmarkSuite {
                     width: None,
                     height: None,
                 }),
+                extra_references: Vec::new(),
                 input_image: Some("images/ref/sample_ref.png".to_owned()),
                 input_video: None,
                 aspect_ratio: Some("16:9".to_owned()),
@@ -357,6 +362,7 @@ fn sample_video_suite() -> BenchmarkSuite {
                     width: None,
                     height: None,
                 }),
+                extra_references: Vec::new(),
                 input_image: Some("images/ref/sample_ref.png".to_owned()),
                 input_video: None,
                 aspect_ratio: Some("16:9".to_owned()),
@@ -382,6 +388,7 @@ fn sample_video_suite() -> BenchmarkSuite {
                 prompt: "Upscale street clip.".to_owned(),
                 prompt_plain: "Upscale street clip cleanly.".to_owned(),
                 reference: None,
+                extra_references: Vec::new(),
                 input_image: None,
                 input_video: Some("videos/sample_lr.mp4".to_owned()),
                 aspect_ratio: Some("16:9".to_owned()),
@@ -1759,6 +1766,7 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
                 width: Some(64),
                 height: Some(64),
             }),
+            extra_references: Vec::new(),
             input_image: None,
             input_video: None,
             aspect_ratio: Some("1:1".to_owned()),
@@ -1943,6 +1951,365 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
             "expected unsafe legacy input_image refusal for {bad_path:?}, got: {err2}"
         );
     }
+}
+
+#[tokio::test]
+async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing_manifest_refusal() {
+    use crate::prompt_expander::{
+        PROMPT_EXPANDER_SCHEMA_VERSION, PromptExpanderCorpus, PromptExpanderItem,
+        resolve_hub_prompt_expander_corpus_with, verify_corpus_references,
+    };
+    use crate::resolve_hub_dataset_with;
+    use api::hub::datasets::{DatasetTree, DatasetTreeFile, LocalDatasetCas};
+    use api::hub::{Client, Credential};
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::net::TcpListener;
+
+    fn spawn_mock_hub(
+        dataset: &str,
+        release: &str,
+        entries: Vec<(&str, Vec<u8>)>,
+    ) -> (String, String) {
+        let mut files = BTreeMap::new();
+        let mut blobs = BTreeMap::new();
+        for (rel, bytes) in entries {
+            let sha = hex::encode(Sha256::digest(&bytes));
+            files.insert(
+                rel.to_owned(),
+                DatasetTreeFile {
+                    sha256: sha.clone(),
+                    length: bytes.len() as i64,
+                    media_type: Some(if rel.ends_with(".json") {
+                        "application/json".to_owned()
+                    } else {
+                        "image/png".to_owned()
+                    }),
+                },
+            );
+            blobs.insert(sha, bytes);
+        }
+        let tree = DatasetTree::new(files);
+        let (tree_sha, tree_bytes) = tree.digest_and_bytes().unwrap();
+        let tree_len = tree_bytes.len();
+        blobs.insert(tree_sha.clone(), tree_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let origin_srv = origin.clone();
+        let tree_sha_srv = tree_sha.clone();
+        let ds_owned = dataset.to_owned();
+        let rel_owned = release.to_owned();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut discard = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut discard);
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                if path == "/v1/datasets/grants" {
+                    let objects: Vec<serde_json::Value> = blobs
+                        .iter()
+                        .map(|(sha, data)| {
+                            json!({
+                                "digest": format!("sha256:{sha}"),
+                                "size": data.len(),
+                                "kind": if sha == &tree_sha_srv { "tree" } else { "file" },
+                                "url": format!("{origin_srv}/blob/{sha}"),
+                            })
+                        })
+                        .collect();
+                    let body = json!({
+                        "expires_at": "2026-12-31T00:00:00Z",
+                        "max_objects": 10000,
+                        "objects": objects,
+                        "resolved": [{
+                            "want": 0,
+                            "dataset": ds_owned,
+                            "release": rel_owned,
+                            "snapshot": {"sha256": tree_sha_srv, "length": tree_len}
+                        }],
+                        "refused": [],
+                        "next": null
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if let Some(sha) = path.strip_prefix("/blob/") {
+                    if let Some(data) = blobs.get(sha) {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(data);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+        (origin, tree_sha)
+    }
+
+    let r1_bytes = b"SYNTHETIC-REF-1-BYTES".to_vec();
+    let r2_bytes = b"SYNTHETIC-REF-2-BYTES".to_vec();
+    let r1_sha = hex::encode(Sha256::digest(&r1_bytes));
+    let r2_sha = hex::encode(Sha256::digest(&r2_bytes));
+
+    // (a) Dataset with `corpus.json` + reference + extra_references SHA-256 verification
+    let pe_corpus = PromptExpanderCorpus {
+        schema_version: PROMPT_EXPANDER_SCHEMA_VERSION,
+        corpus_name: "acme/omnicontext-mini".to_owned(),
+        description: "Multi-image test corpus".to_owned(),
+        items: vec![PromptExpanderItem {
+            id: "omni_01".to_owned(),
+            track: EvalTrack::ReferenceIdentity,
+            category: "multi_subject".to_owned(),
+            draft_prompt: "Place <ref1> holding <ref2> on a wooden bench".to_owned(),
+            intent_plain: "Subject 1 holding subject 2 on a wooden bench.".to_owned(),
+            reference: Some(ReferenceAsset {
+                path: Some("images/ref/r1.png".to_owned()),
+                url: None,
+                sha256: Some(r1_sha.clone()),
+                width: Some(64),
+                height: Some(64),
+            }),
+            extra_references: vec![ReferenceAsset {
+                path: Some("images/ref/r2.png".to_owned()),
+                url: None,
+                sha256: Some(r2_sha.clone()),
+                width: Some(64),
+                height: Some(64),
+            }],
+            aspect_ratio: Some("1:1".to_owned()),
+            duration_s: None,
+            expect_audio: false,
+            seed: 4201,
+            is_human: true,
+            expect_scene_change: true,
+            expected_text: Vec::new(),
+            expected_checks: Vec::new(),
+            dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
+        }],
+    };
+    let (origin_a, _) = spawn_mock_hub(
+        "acme/pe-corpus",
+        "1.0.0",
+        vec![
+            ("corpus.json", serde_json::to_vec_pretty(&pe_corpus).unwrap()),
+            ("images/ref/r1.png", r1_bytes.clone()),
+            ("images/ref/r2.png", r2_bytes.clone()),
+        ],
+    );
+    let cache_a = tempfile::tempdir().unwrap();
+    let cas_a = LocalDatasetCas::new(cache_a.path());
+    let client_a = Client::connect(&origin_a, reqwest::Client::new(), Credential::Anonymous);
+    let (loaded_corpus, mat_a, _) =
+        resolve_hub_prompt_expander_corpus_with(&client_a, &cas_a, "acme/pe-corpus@1.0.0", None)
+            .await
+            .unwrap();
+    assert_eq!(loaded_corpus.corpus_name, "acme/omnicontext-mini");
+    assert_eq!(loaded_corpus.items[0].all_reference_paths().len(), 2);
+    assert_eq!(verify_corpus_references(&loaded_corpus, &mat_a).unwrap(), 2);
+
+    // Tampered sha256 on extra_references must fail verify_corpus_references loudly
+    let mut bad_sha = loaded_corpus.clone();
+    bad_sha.items[0].extra_references[0].sha256 = Some("0".repeat(64));
+    assert!(
+        verify_corpus_references(&bad_sha, &mat_a)
+            .unwrap_err()
+            .to_string()
+            .contains("SHA-256 mismatch")
+    );
+
+    // Traversal path in reference or extra_references must fail verify_corpus_references loudly
+    let mut bad_path = loaded_corpus.clone();
+    bad_path.items[0].extra_references[0].path = Some("../../../etc/passwd".to_owned());
+    bad_path.items[0].extra_references[0].sha256 = None;
+    assert!(
+        verify_corpus_references(&bad_path, &mat_a)
+            .unwrap_err()
+            .to_string()
+            .contains("unsafe reference path")
+    );
+
+    // (b) Dataset with only `manifest.json` falls back via PromptExpanderCorpus::from_benchmark_suite
+    let mut suite = sample_image_suite();
+    suite.suite_name = "acme/manifest-only-suite".to_owned();
+    suite.items.truncate(2);
+    suite.items[1].reference = Some(ReferenceAsset {
+        path: Some("images/ref/r1.png".to_owned()),
+        url: None,
+        sha256: Some(r1_sha),
+        width: None,
+        height: None,
+    });
+    suite.items[1].input_image = None;
+    suite.items[1].extra_references = vec![ReferenceAsset {
+        path: Some("images/ref/r2.png".to_owned()),
+        url: None,
+        sha256: Some(r2_sha),
+        width: None,
+        height: None,
+    }];
+    let (origin_b, _) = spawn_mock_hub(
+        "acme/manifest-only",
+        "1.0.0",
+        vec![
+            ("manifest.json", serde_json::to_vec_pretty(&suite).unwrap()),
+            ("images/ref/r1.png", r1_bytes.clone()),
+            ("images/ref/r2.png", r2_bytes),
+        ],
+    );
+    let cache_b = tempfile::tempdir().unwrap();
+    let cas_b = LocalDatasetCas::new(cache_b.path());
+    let client_b = Client::connect(&origin_b, reqwest::Client::new(), Credential::Anonymous);
+    let (converted_corpus, mat_b, _) =
+        resolve_hub_prompt_expander_corpus_with(&client_b, &cas_b, "acme/manifest-only@1.0.0", None)
+            .await
+            .unwrap();
+    assert_eq!(converted_corpus.corpus_name, "acme/manifest-only-suite");
+    assert_eq!(converted_corpus.items.len(), 2);
+    assert_eq!(converted_corpus.items[1].extra_references.len(), 1);
+    assert_eq!(
+        verify_corpus_references(&converted_corpus, &mat_b).unwrap(),
+        2
+    );
+
+    // (c) Dataset missing both `corpus.json` and `manifest.json` must fail loudly in both loaders
+    let (origin_c, _) = spawn_mock_hub(
+        "acme/no-manifest",
+        "1.0.0",
+        vec![("images/ref/r1.png", r1_bytes)],
+    );
+    let cache_c = tempfile::tempdir().unwrap();
+    let cas_c = LocalDatasetCas::new(cache_c.path());
+    let client_c = Client::connect(&origin_c, reqwest::Client::new(), Credential::Anonymous);
+    let suite_err = resolve_hub_dataset_with(&client_c, &cas_c, "acme/no-manifest@1.0.0", None)
+        .await
+        .unwrap_err();
+    assert!(
+        suite_err.to_string().contains("manifest.json"),
+        "expected missing manifest.json refusal, got: {suite_err}"
+    );
+    let pe_err =
+        resolve_hub_prompt_expander_corpus_with(&client_c, &cas_c, "acme/no-manifest@1.0.0", None)
+            .await
+            .unwrap_err();
+    assert!(
+        pe_err.to_string().contains("corpus.json") && pe_err.to_string().contains("manifest.json"),
+        "expected missing corpus.json/manifest.json refusal, got: {pe_err}"
+    );
+}
+
+#[test]
+fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxes() {
+    use crate::prompt_expander::{
+        PromptExpanderCorpus, build_calcifer_arm3_box_fields,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut suite = sample_image_suite();
+    let mut multi = suite.items.remove(1);
+    multi.prompt = "Combine <ref1> with <ref2> inside <ref3>".to_owned();
+    multi.reference = Some(ReferenceAsset {
+        path: Some("images/r1.png".to_owned()),
+        url: None,
+        sha256: None,
+        width: None,
+        height: None,
+    });
+    multi.input_image = None;
+    multi.extra_references = vec![
+        ReferenceAsset {
+            path: Some("images/r2.png".to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        },
+        ReferenceAsset {
+            path: Some("images/r3.png".to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        },
+    ];
+    assert_eq!(
+        multi.all_reference_paths(),
+        vec!["images/r1.png", "images/r2.png", "images/r3.png"]
+    );
+
+    let catalog = default_model_catalog();
+    let qwen = catalog.iter().find(|m| m.name == "qwen-image-2").unwrap();
+    let qwen_payload = build_request_payload(qwen, &multi, dir.path(), 42, Some(1.0)).unwrap();
+    let refs = qwen_payload["references"].as_array().unwrap();
+    assert_eq!(refs.len(), 3);
+    assert_eq!(refs[0]["name"], json!("ref1"));
+    assert_eq!(refs[1]["name"], json!("ref2"));
+    assert_eq!(refs[2]["name"], json!("ref3"));
+
+    let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
+    let hidream_payload =
+        build_request_payload(hidream, &multi, dir.path(), 42, Some(1.0)).unwrap();
+    let pics = hidream_payload["pictures"].as_array().unwrap();
+    assert_eq!(pics.len(), 3);
+    assert_eq!(pics[0]["name"], json!("ref1"));
+    assert_eq!(pics[1]["name"], json!("ref2"));
+    assert_eq!(pics[2]["name"], json!("ref3"));
+
+    suite.items = vec![multi];
+    let pe_corpus = PromptExpanderCorpus::from_benchmark_suite(&suite);
+    let pe_item = &pe_corpus.items[0];
+    let box_fields = build_calcifer_arm3_box_fields(
+        hidream,
+        pe_item,
+        &pe_item.draft_prompt,
+        "Expanded prompt with <ref1>, <ref2>, and <ref3>",
+        None,
+        "hidream-o1/generate",
+        42,
+        Some(1.0),
+    )
+    .unwrap();
+    assert_eq!(
+        box_fields["pictures"],
+        json!([
+            { "name": "ref1", "image": "<ref1>" },
+            { "name": "ref2", "image": "<ref2>" },
+            { "name": "ref3", "image": "<ref3>" }
+        ])
+    );
 }
 
 // ============================================================================

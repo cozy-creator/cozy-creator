@@ -1070,9 +1070,12 @@ pub struct PromptExpanderItem {
     /// Plain-language original intent statement used by VLM judges across all 3 arms.
     #[serde(default)]
     pub intent_plain: String,
-    /// Optional reference image asset for `ref`, `edit`, and `Ref2VA` items.
+    /// Optional reference image asset for `ref`, `edit`, and `Ref2VA` items (bound as `<ref1>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<ReferenceAsset>,
+    /// Additional reference images (`ref2`, `ref3`, ...) for multi-image benchmarks (e.g. OmniContext).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_references: Vec<ReferenceAsset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1129,6 +1132,7 @@ impl PromptExpanderItem {
             prompt: active_prompt,
             prompt_plain: plain,
             reference: self.reference.clone(),
+            extra_references: self.extra_references.clone(),
             input_image,
             input_video: None,
             aspect_ratio: self.aspect_ratio.clone(),
@@ -1149,9 +1153,23 @@ impl PromptExpanderItem {
         }
     }
 
-    /// Relative or absolute reference image path, if any.
+    /// Relative or absolute primary reference image path, if any.
     pub fn reference_path(&self) -> Option<&str> {
         self.reference.as_ref().and_then(|r| r.path.as_deref())
+    }
+
+    /// All reference image paths in binding order (`ref1`, `ref2`, `ref3`, ...).
+    pub fn all_reference_paths(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(p) = self.reference_path() {
+            out.push(p);
+        }
+        for extra in &self.extra_references {
+            if let Some(p) = extra.path.as_deref() {
+                out.push(p);
+            }
+        }
+        out
     }
 }
 
@@ -1263,6 +1281,7 @@ impl PromptExpanderCorpus {
                     draft_prompt: item.prompt.clone(),
                     intent_plain: item.effective_prompt_plain().to_owned(),
                     reference,
+                    extra_references: item.extra_references.clone(),
                     aspect_ratio: item.aspect_ratio.clone(),
                     duration_s: item.duration_s,
                     expect_audio: item.expect_audio,
@@ -1377,52 +1396,51 @@ fn verify_corpus_references_inner(
 
     let mut verified = 0usize;
     for item in &corpus.items {
-        let Some(ref asset) = item.reference else {
-            continue;
-        };
-        if let Some(raw_path) = asset.path.as_deref()
-            && !(allow_absolute_paths && Path::new(raw_path).is_absolute())
-        {
-            api::hub::datasets::validate_dataset_path(raw_path).map_err(|e| {
-                EvalError::Manifest(format!(
-                    "corpus item `{}` has unsafe reference path: {e}",
+        for asset in item.reference.iter().chain(item.extra_references.iter()) {
+            if let Some(raw_path) = asset.path.as_deref()
+                && !(allow_absolute_paths && Path::new(raw_path).is_absolute())
+            {
+                api::hub::datasets::validate_dataset_path(raw_path).map_err(|e| {
+                    EvalError::Manifest(format!(
+                        "corpus item `{}` has unsafe reference path: {e}",
+                        item.id
+                    ))
+                })?;
+                let mut joined = datasets_dir.to_path_buf();
+                for seg in raw_path.split('/') {
+                    joined.push(seg);
+                }
+                check_symlink_containment(&joined, &item.id)?;
+            }
+            let Some(expected_sha) = asset.sha256.as_deref() else {
+                continue;
+            };
+            let Some(rel_path) = asset.path.as_deref() else {
+                return Err(EvalError::Manifest(format!(
+                    "corpus item `{}` declares reference.sha256 without a reference path",
                     item.id
-                ))
-            })?;
-            let mut joined = datasets_dir.to_path_buf();
-            for seg in raw_path.split('/') {
-                joined.push(seg);
+                )));
+            };
+            let full_path = if allow_absolute_paths && Path::new(rel_path).is_absolute() {
+                PathBuf::from(rel_path)
+            } else {
+                let mut joined = datasets_dir.to_path_buf();
+                for seg in rel_path.split('/') {
+                    joined.push(seg);
+                }
+                joined
+            };
+            if !full_path.is_file() {
+                return Err(EvalError::Manifest(format!(
+                    "corpus item `{}` reference asset missing at {}",
+                    item.id,
+                    full_path.display()
+                )));
             }
-            check_symlink_containment(&joined, &item.id)?;
+            check_symlink_containment(&full_path, &item.id)?;
+            verify_file_sha256(&full_path, expected_sha)?;
+            verified += 1;
         }
-        let Some(expected_sha) = asset.sha256.as_deref() else {
-            continue;
-        };
-        let Some(rel_path) = asset.path.as_deref() else {
-            return Err(EvalError::Manifest(format!(
-                "corpus item `{}` declares reference.sha256 without a reference path",
-                item.id
-            )));
-        };
-        let full_path = if allow_absolute_paths && Path::new(rel_path).is_absolute() {
-            PathBuf::from(rel_path)
-        } else {
-            let mut joined = datasets_dir.to_path_buf();
-            for seg in rel_path.split('/') {
-                joined.push(seg);
-            }
-            joined
-        };
-        if !full_path.is_file() {
-            return Err(EvalError::Manifest(format!(
-                "corpus item `{}` reference asset missing at {}",
-                item.id,
-                full_path.display()
-            )));
-        }
-        check_symlink_containment(&full_path, &item.id)?;
-        verify_file_sha256(&full_path, expected_sha)?;
-        verified += 1;
     }
     Ok(verified)
 }
@@ -1900,13 +1918,17 @@ pub fn build_calcifer_arm3_box_fields(
         }
     }
 
-    if item.reference_path().is_some() {
+    let ref_paths = item.all_reference_paths();
+    if !ref_paths.is_empty() {
         match spec.reference_style {
             ReferenceStyle::Pictures => {
-                fields.insert(
-                    "pictures".to_owned(),
-                    json!([{ "name": "ref1", "image": "<ref1>" }]),
-                );
+                let pics: Vec<Value> = (0..ref_paths.len())
+                    .map(|idx| {
+                        let slot = format!("ref{}", idx + 1);
+                        json!({ "name": slot, "image": format!("<{slot}>") })
+                    })
+                    .collect();
+                fields.insert("pictures".to_owned(), Value::Array(pics));
             }
             ReferenceStyle::FirstFrame => {
                 fields.insert("first_frame".to_owned(), json!("<ref1>"));
@@ -2531,6 +2553,17 @@ impl CalciferRewriteHttpClient {
         path: &Path,
         cached_sha256: Option<&str>,
     ) -> Result<String> {
+        self.stage_reference_asset("ref1", path, cached_sha256)
+    }
+
+    /// Stage a local reference image file into this Calcifer project under `asset_name`
+    /// (e.g. `"ref1"`, `"ref2"`, `"ref3"`), returning `"sha256:<hex>"`.
+    pub fn stage_reference_asset(
+        &self,
+        asset_name: &str,
+        path: &Path,
+        cached_sha256: Option<&str>,
+    ) -> Result<String> {
         let bytes = fs::read(path).map_err(|e| {
             EvalError::Manifest(format!(
                 "failed to read reference image {}: {e}",
@@ -2546,6 +2579,8 @@ impl CalciferRewriteHttpClient {
         let base_url = self.calcifer_url.clone();
         let proj = percent_encode_path_segment(&self.project_id);
         let proj_raw = self.project_id.clone();
+        let asset_name_owned = asset_name.to_owned();
+        let asset_seg = percent_encode_path_segment(asset_name);
         let token = self.bearer_token.clone();
         let timeout = Duration::from_secs(self.timeout_secs.max(30));
         let sha_ret = sha256.clone();
@@ -2553,7 +2588,7 @@ impl CalciferRewriteHttpClient {
         run_calcifer_async(async move {
             let http = build_calcifer_http_client(timeout)?;
 
-            let get_ref_url = format!("{base_url}/v1/projects/{proj}/assets/ref1");
+            let get_ref_url = format!("{base_url}/v1/projects/{proj}/assets/{asset_seg}");
             if let Ok(resp) =
                 apply_calcifer_headers(http.get(&get_ref_url), token.as_deref(), None)
                     .send()
@@ -2595,8 +2630,8 @@ impl CalciferRewriteHttpClient {
                 )));
             }
 
-            let del_url = format!("{base_url}/v1/projects/{proj}/assets/ref1");
-            let del_key = next_idempotency_key("del-ref1");
+            let del_url = format!("{base_url}/v1/projects/{proj}/assets/{asset_seg}");
+            let del_key = next_idempotency_key(&format!("del-{asset_name_owned}"));
             let del_resp =
                 apply_calcifer_headers(http.delete(&del_url), token.as_deref(), Some(&del_key))
                     .send()
@@ -2614,10 +2649,10 @@ impl CalciferRewriteHttpClient {
             }
 
             let import_url = format!("{base_url}/v1/projects/{proj}/imports");
-            let import_key = next_idempotency_key("import-ref1");
+            let import_key = next_idempotency_key(&format!("import-{asset_name_owned}"));
             let import_req = CalciferProjectImport {
                 source: sha256,
-                name: Some("ref1".to_owned()),
+                name: Some(asset_name_owned),
                 at: None,
                 description: None,
                 exact: true,
@@ -4455,8 +4490,8 @@ impl Default for PromptExpanderConfig {
 
 /// Optional native Strassen objective metric scorers for Prompt-Expander benchmarking.
 ///
-/// Per owner decision (2026-12-15), FaceID / ArcFace is intentionally omitted from prompt-expander
-/// evaluation; `dinov2` measures general subject preservation on Track 3 (`ref`).
+/// FaceID / ArcFace is intentionally omitted from prompt-expander evaluation; `dinov2` measures
+/// general subject preservation on Track 3 (`ref`).
 #[derive(Default)]
 pub struct PromptExpanderScorers<'a> {
     pub pickscore: Option<&'a NativeClipScorer>,
@@ -5596,7 +5631,7 @@ where
     let mut records = Vec::new();
     let mut eval_metas: Vec<RecordEvalMeta<'_>> = Vec::new();
     let sheets_dir = cfg.out_dir.join("blind_sheets");
-    let mut last_staged_ref_sha: Option<String> = None;
+    let mut last_staged_ref_shas: BTreeMap<String, String> = BTreeMap::new();
 
     for spec in models {
         let official_pe = official_pe_for_model(&spec.name);
@@ -5780,20 +5815,36 @@ where
                     cfg,
                 )?
             } else if let Some(ref calcifer) = cfg.calcifer_client {
-                let staged_ok: Result<()> = if let Some(ref rp) = ref_path_resolved
-                    && rp.is_file()
-                {
-                    let prev_sha = last_staged_ref_sha.take();
-                    match calcifer.stage_reference_asset_ref1(rp, prev_sha.as_deref()) {
-                        Ok(sha) => {
-                            last_staged_ref_sha = Some(sha);
-                            Ok(())
-                        }
-                        Err(e) => Err(e),
+                let mut staged_ok: Result<()> = Ok(());
+                let all_refs_resolved: Vec<(String, PathBuf)> = item
+                    .all_reference_paths()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, rel)| {
+                        let p = Path::new(rel);
+                        let full = if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            cfg.datasets_dir.join(p)
+                        };
+                        (format!("ref{}", idx + 1), full)
+                    })
+                    .collect();
+                for (slot_name, rp) in &all_refs_resolved {
+                    if !rp.is_file() {
+                        continue;
                     }
-                } else {
-                    Ok(())
-                };
+                    let prev_sha = last_staged_ref_shas.remove(slot_name);
+                    match calcifer.stage_reference_asset(slot_name, rp, prev_sha.as_deref()) {
+                        Ok(sha) => {
+                            last_staged_ref_shas.insert(slot_name.clone(), sha);
+                        }
+                        Err(e) => {
+                            staged_ok = Err(e);
+                            break;
+                        }
+                    }
+                }
 
                 if let Err(e) = staged_ok {
                     empty_arm_outcome(
@@ -5805,7 +5856,7 @@ where
                         Some(format!("calcifer:{dry_profile_id}")),
                         None,
                         None,
-                        format!("failed staging project reference asset ref1: {e}"),
+                        format!("failed staging project reference asset: {e}"),
                     )
                 } else {
                     let rw_req = RewriteCallRequest {
@@ -6989,6 +7040,7 @@ mod tests {
                     draft_prompt: "rainy neon ramen alley at night".to_owned(),
                     intent_plain: "A rainy neon-lit ramen alley at night.".to_owned(),
                     reference: None,
+                    extra_references: Vec::new(),
                     aspect_ratio: Some("1:1".to_owned()),
                     duration_s: None,
                     expect_audio: false,
@@ -7012,6 +7064,7 @@ mod tests {
                     intent_plain: "Keep subject and replace background with a sunset ocean beach."
                         .to_owned(),
                     reference: ref_asset("images/ref/sample.png"),
+                    extra_references: Vec::new(),
                     aspect_ratio: Some("3:4".to_owned()),
                     duration_s: None,
                     expect_audio: false,
@@ -7034,6 +7087,7 @@ mod tests {
                     intent_plain: "The reference subject reading a book in a sunlit library."
                         .to_owned(),
                     reference: ref_asset("images/ref/sample.png"),
+                    extra_references: Vec::new(),
                     aspect_ratio: Some("3:4".to_owned()),
                     duration_s: None,
                     expect_audio: false,
@@ -7057,6 +7111,7 @@ mod tests {
                     intent_plain: "The reference subject walking along a windy cliff with waves."
                         .to_owned(),
                     reference: ref_asset("images/ref/sample.png"),
+                    extra_references: Vec::new(),
                     aspect_ratio: Some("16:9".to_owned()),
                     duration_s: Some(5),
                     expect_audio: true,

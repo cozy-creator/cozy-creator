@@ -365,15 +365,20 @@ pub fn build_request_payload(
             payload.insert("video".to_owned(), Value::String(abs_str));
         }
         ReferenceStyle::Pictures => {
-            if let Some(ref_rel) = item.reference_path() {
+            let ref_paths = item.all_reference_paths();
+            if !ref_paths.is_empty() {
                 // `hidream-o1` and `hunyuan-image-3` declare `prompt` as plain `Type::Str` and use
                 // `pictures` without `<edit:...>` or `"role": "edit"` parsing; keep `<ref1>` intact
                 // and normalize any `<edit:ref1>` token back to `<ref1>`.
-                let abs_str = resolve_media_path(ref_rel, datasets_dir);
-                payload.insert(
-                    "pictures".to_owned(),
-                    json!([{ "name": "ref1", "image": abs_str }]),
-                );
+                let pics: Vec<Value> = ref_paths
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, rel)| {
+                        let abs_str = resolve_media_path(rel, datasets_dir);
+                        json!({ "name": format!("ref{}", idx + 1), "image": abs_str })
+                    })
+                    .collect();
+                payload.insert("pictures".to_owned(), Value::Array(pics));
                 if spec.prompt_style == PromptStyle::Field && !spec.prompt_field.is_empty() {
                     let bound_prompt = if item.prompt.contains("<edit:ref1>") {
                         item.prompt.replace("<edit:ref1>", "<ref1>")
@@ -399,8 +404,9 @@ pub fn build_request_payload(
             }
         }
         ReferenceStyle::InlineReferences => {
-            if let Some(ref_rel) = item.reference_path() {
-                let abs_str = resolve_media_path(ref_rel, datasets_dir);
+            let ref_paths = item.all_reference_paths();
+            if let Some(&first_rel) = ref_paths.first() {
+                let first_abs = resolve_media_path(first_rel, datasets_dir);
                 let is_edit_track = item.track == EvalTrack::ImageEdit;
                 if spec.prompt_style == PromptStyle::Field && !spec.prompt_field.is_empty() {
                     if is_edit_track {
@@ -417,14 +423,26 @@ pub fn build_request_payload(
                         payload.insert(spec.prompt_field.clone(), Value::String(bound_prompt));
                     }
                 }
-                let ref_entry = if is_edit_track {
-                    json!([{ "name": "ref1", "image": abs_str, "role": "edit" }])
-                } else {
-                    json!([{ "name": "ref1", "image": abs_str }])
-                };
-                payload.insert("references".to_owned(), ref_entry);
+                let refs_arr: Vec<Value> = ref_paths
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, rel)| {
+                        let abs_str = if idx == 0 {
+                            first_abs.clone()
+                        } else {
+                            resolve_media_path(rel, datasets_dir)
+                        };
+                        let name = format!("ref{}", idx + 1);
+                        if idx == 0 && is_edit_track {
+                            json!({ "name": name, "image": abs_str, "role": "edit" })
+                        } else {
+                            json!({ "name": name, "image": abs_str })
+                        }
+                    })
+                    .collect();
+                payload.insert("references".to_owned(), Value::Array(refs_arr));
                 if is_edit_track && spec.edit_use_img2img {
-                    payload.insert("image".to_owned(), Value::String(abs_str));
+                    payload.insert("image".to_owned(), Value::String(first_abs));
                     payload.insert("strength".to_owned(), json!(spec.edit_strength));
                 }
             } else if spec.requires_reference {

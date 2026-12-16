@@ -2573,15 +2573,47 @@ mod tests {
         drop(g2);
         assert!(!p1.exists(), "TempDir guard must clean up scratch dir on drop");
 
+        let corpus_path = dir.path().join("corpus.json");
+        let fixture_corpus = cozy_eval::prompt_expander::PromptExpanderCorpus {
+            schema_version: cozy_eval::prompt_expander::PROMPT_EXPANDER_SCHEMA_VERSION,
+            corpus_name: "main-temp-dir-smoke".to_owned(),
+            description: "Minimal inline CLI unit-test fixture".to_owned(),
+            items: vec![cozy_eval::prompt_expander::PromptExpanderItem {
+                id: "pe_temp_dir_smoke".to_owned(),
+                track: EvalTrack::TextToImage,
+                category: "terse_draft".to_owned(),
+                draft_prompt: "rainy neon ramen alley".to_owned(),
+                intent_plain: "A rainy neon ramen alley.".to_owned(),
+                reference: None,
+                extra_references: Vec::new(),
+                aspect_ratio: Some("1:1".to_owned()),
+                duration_s: None,
+                expect_audio: false,
+                seed: 4201,
+                is_human: false,
+                expect_scene_change: false,
+                expected_text: Vec::new(),
+                expected_checks: Vec::new(),
+                dialect_tags: Vec::new(),
+                dpg_questions: Vec::new(),
+                geneval_constraints: Vec::new(),
+                absence_checks: Vec::new(),
+                forbid_unsolicited_text: false,
+            }],
+        };
+        fixture_corpus.save_to_path(&corpus_path).unwrap();
+
         let cli = Cli::try_parse_from([
             "cozy-eval",
             "prompt-expander",
+            "--corpus-file",
+            corpus_path.to_str().unwrap(),
             "--dry-run",
             "--skip-judge",
             "--models",
             "qwen-image-2",
             "--items",
-            "pe_terse_01_ramen_shop",
+            "pe_temp_dir_smoke",
             "--results-dir",
             results.to_str().unwrap(),
             "--out-dir",
