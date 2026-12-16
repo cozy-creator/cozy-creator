@@ -45,8 +45,8 @@ use crate::ref2va::{GaussianRng, StepTimestepPlan, frame_position_grid};
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoder, H3ViTDecoderConfig, Rgb8FrameChunk};
 use crate::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
 use crate::video_vae::tiling::{
-    H3SpatialDecodePlan, denormalize_ncthw_to_rgb8_frames, normalize_rgb8_frames_to_ncthw,
-    round_trip_f16_tensor, sample_posterior_tensor, upload_tensor_matching_dtype,
+    denormalize_ncthw_to_rgb8_frames, normalize_rgb8_frames_to_ncthw, round_trip_f16_tensor,
+    sample_posterior_tensor, upload_tensor_matching_dtype,
 };
 use crate::{
     H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_KEYFRAME_NOISE_AUG, H3_PATCH_SIZE, H3_TEXT_TAG,
@@ -1482,11 +1482,6 @@ impl PH3ImageVaeBridge {
         stats.normalize_tensor(ctx, &f16_rt)
     }
 
-    /// Return the underlying [`H3ViTDecoderConfig`] for VRAM-aware spatial decode planning.
-    pub fn decoder_config(&self) -> &H3ViTDecoderConfig {
-        &self.decoder.config
-    }
-
     /// Release any cached [`H3ViTDecoder`] `StepGraph` and fixed-VA buffer state cleanly.
     pub fn clear_graph_state(&mut self) {
         self.decoder.clear_graph_state();
@@ -1494,31 +1489,16 @@ impl PH3ImageVaeBridge {
 
     /// Decode normalized `[1, 24, 1, H_lat, W_lat]` image latents through shared
     /// `H3ViTDecoder(PH3Image3d)` into an interleaved `RGB8` [`Rgb8FrameChunk`].
+    ///
+    /// Production `H3ViTDecoder(PH3Image3d)` checkpoints were trained strictly with fixed `256×256`
+    /// spatial tiling (`use_tiling = true`); untiled decoding of larger canvases produces severe
+    /// `16×16` pixel checkerboard artifacts (`use_tiling = false` is only for small synthetic test
+    /// grids `<= tile_size`).
     pub fn decode_image_rgb8(
         &mut self,
         ctx: &mut StepCtx,
         z_normalized_5d: &Tensor,
         use_tiling: bool,
-    ) -> Result<Rgb8FrameChunk> {
-        let plan = if use_tiling {
-            H3SpatialDecodePlan::Tiled {
-                tile_size: self.decoder.config.tile_size,
-                min_overlap: self.decoder.config.min_overlap,
-            }
-        } else {
-            H3SpatialDecodePlan::Untiled
-        };
-        self.decode_image_rgb8_with_plan(ctx, z_normalized_5d, plan)
-    }
-
-    /// Decode normalized `[1, 24, 1, H_lat, W_lat]` image latents through shared
-    /// `H3ViTDecoder(PH3Image3d)` using an explicit [`H3SpatialDecodePlan`]
-    /// (`Untiled`, `512×512`, or canonical `256×256`).
-    pub fn decode_image_rgb8_with_plan(
-        &mut self,
-        ctx: &mut StepCtx,
-        z_normalized_5d: &Tensor,
-        plan: H3SpatialDecodePlan,
     ) -> Result<Rgb8FrameChunk> {
         let res = (|| -> Result<Rgb8FrameChunk> {
             if z_normalized_5d.ndim() != 5 || z_normalized_5d.dim(2)? != 1 {
@@ -1530,7 +1510,7 @@ impl PH3ImageVaeBridge {
             let stats = self.decoder.config.latent_stats()?;
             let z_denorm = stats.denormalize_tensor(ctx, z_normalized_5d)?;
             let z_cast = strassen::nn::to_dtype(ctx, &z_denorm, self.decoder.weight_dtype())?;
-            let decoded = self.decoder.decode_clip_with_plan(ctx, &z_cast, plan)?;
+            let decoded = self.decoder.decode_clip(ctx, &z_cast, use_tiling)?;
             let (h, w) = (decoded.dim(3)?, decoded.dim(4)?);
             let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
             let data = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;

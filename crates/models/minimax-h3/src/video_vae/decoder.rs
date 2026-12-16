@@ -772,11 +772,16 @@ pub fn estimate_h3_video_decode_working_set_bytes(
 }
 
 /// Select the fastest spatial decode plan for `(pix_h, pix_w)` that fits within `free_vram_bytes`:
-/// 1. [`H3SpatialDecodePlan::Untiled`] when the frame is already at most `cfg.tile_size` OR full
-///    untiled decode fits comfortably inside `free_vram_bytes` (zero stitching, near-half ViT tokens).
-/// 2. Large `512 × 512` tiles when the frame exceeds `512 px` and `512 × 512` tiles fit cleanly.
-/// 3. Canonical `cfg.tile_size × cfg.tile_size` (`256 × 256`, `64` px overlap) whenever VRAM is
-///    tight or unknown (`free_vram_bytes == 0`).
+/// - For image modes ([`H3DecoderMode::Image2d`] / [`H3DecoderMode::PH3Image3d`]), ALWAYS returns
+///   canonical `cfg.tile_size × cfg.tile_size` (`256 × 256`, `64` px overlap). These ViT decoders
+///   were trained strictly on fixed `256 × 256` tiles; untiled or `512 × 512` decoding triggers
+///   severe uniform `16 × 16` pixel checkerboard artifacts across the decoded image.
+/// - For [`H3DecoderMode::Video3d`]:
+///   1. [`H3SpatialDecodePlan::Untiled`] when the frame is already at most `cfg.tile_size` OR full
+///      untiled decode fits comfortably inside `free_vram_bytes` (zero stitching, near-half ViT tokens).
+///   2. Large `512 × 512` tiles when the frame exceeds `512 px` and `512 × 512` tiles fit cleanly.
+///   3. Canonical `cfg.tile_size × cfg.tile_size` (`256 × 256`, `64` px overlap) whenever VRAM is
+///      tight or unknown (`free_vram_bytes == 0`).
 pub fn select_h3_video_decode_tiling(
     cfg: &H3ViTDecoderConfig,
     pix_h: usize,
@@ -787,6 +792,9 @@ pub fn select_h3_video_decode_tiling(
         tile_size: cfg.tile_size,
         min_overlap: cfg.min_overlap,
     };
+    if matches!(cfg.mode, H3DecoderMode::Image2d | H3DecoderMode::PH3Image3d) {
+        return canonical;
+    }
     if pix_h <= cfg.tile_size && pix_w <= cfg.tile_size {
         return H3SpatialDecodePlan::Untiled;
     }

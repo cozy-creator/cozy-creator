@@ -1182,7 +1182,13 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
                 "- Do NOT include raw angle-bracket mention tokens ({}) in your output — all referenced images/assets are attached automatically in the exact order listed above.\n",
                 original_tokens.join(", ")
             ));
-        } else {
+        } else if !has_image_refs
+            || !matches!(
+                profile.reference_style,
+                ReferenceStyle::PictureNumbered | ReferenceStyle::ImageNumbered
+            )
+            || (profile.reference_style == ReferenceStyle::ImageNumbered && image_ref_count < 2)
+        {
             system.push_str(
                 "- Do NOT emit any `<...>` angle-bracket mention tokens in your output.\n",
             );
@@ -1228,16 +1234,28 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         );
     }
     if req.supports_negative {
-        if !original_tokens.is_empty() {
-            if profile.reference_style.preserves_angle_mentions() {
+        match profile.reference_style {
+            ReferenceStyle::CozyMentions if !original_tokens.is_empty() => {
                 system.push_str(
                     "- Keep ALL `<...>` mention tokens strictly inside the `POSITIVE:` section (NEVER place `<...>` mention tokens inside `NEGATIVE:`).\n",
                 );
-            } else {
+            }
+            ReferenceStyle::PictureNumbered if has_image_refs => {
+                system.push_str(
+                    "- Keep native `<Picture 1>`, `<Picture 2>`, ..., and `<Subject 1>`, `<Subject 2>`, ... tags strictly inside the `POSITIVE:` section (NEVER emit raw Cozy `<name>` / `<edit:name>` tokens, and NEVER place any `<...>` tags inside `NEGATIVE:`).\n",
+                );
+            }
+            ReferenceStyle::ImageNumbered if has_image_refs && image_ref_count >= 2 => {
+                system.push_str(
+                    "- Keep native `<image1>`, `<image2>`, ... tags strictly inside the `POSITIVE:` section (NEVER emit raw Cozy `<name>` / `<edit:name>` tokens, and NEVER place any `<...>` tags inside `NEGATIVE:`).\n",
+                );
+            }
+            _ if !original_tokens.is_empty() => {
                 system.push_str(
                     "- NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`.\n",
                 );
             }
+            _ => {}
         }
         system.push_str("\nOUTPUT FORMAT (POSITIVE + NEGATIVE SPLIT):\n");
         system.push_str(
@@ -3617,6 +3635,99 @@ mod tests {
         assert!(!sys_mixed_kinds.contains("Image 1 (<uncreated>"));
         assert!(sys_mixed_kinds.contains("- <clip> (kind=video, role=reference)"));
         assert!(sys_mixed_kinds.contains("- <uncreated> (kind=unknown, role=reference)"));
+    }
+
+    #[test]
+    fn picture_and_image_numbered_profiles_allow_native_tags_in_positive_when_supports_negative() {
+        let two_img_mentions = vec![
+            RewriteMention {
+                key: "alice".into(),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: Some("Woman with auburn hair.".into()),
+            },
+            RewriteMention {
+                key: "cafe".into(),
+                role: "edit".into(),
+                kind: "image".into(),
+                asset_type: Some("environment".into()),
+                description: Some("Warm sunlit corner cafe.".into()),
+            },
+        ];
+
+        // 1. `minimax-h3-image` with `supports_negative: true` and attached images must NOT emit
+        //    the contradictory blanket `"NEVER place <...> mention tokens inside POSITIVE: or NEGATIVE:"`
+        //    line, and must explicitly keep `<Picture N>` / `<Subject N>` in `POSITIVE:` only.
+        let h3_img_req = RewriteRequest {
+            tool: "minimax-h3-image/generate".into(),
+            model: None,
+            model_tags: vec![],
+            expert: None,
+            field: "prompt".into(),
+            prompt: "Put <alice> inside <edit:cafe> at sunset, no crowd".into(),
+            mentions: two_img_mentions.clone(),
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: true,
+        };
+        let (sys_h3_img, _, prof_h3_img) = build_messages(&h3_img_req);
+        assert_eq!(prof_h3_img.reference_style, ReferenceStyle::PictureNumbered);
+        assert!(
+            !sys_h3_img
+                .contains("NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`"),
+            "minimax-h3-image must not contradict <Picture 1>/<Subject 1> template with blanket angle-bracket ban"
+        );
+        assert!(sys_h3_img.contains("Keep native `<Picture 1>`, `<Picture 2>`, ..., and `<Subject 1>`, `<Subject 2>`, ... tags strictly inside the `POSITIVE:` section"));
+        assert!(sys_h3_img.contains("NEVER place any `<...>` tags inside `NEGATIVE:`"));
+
+        // 2. `p-h3-image` with `supports_negative: true` and an edit image must also allow
+        //    `<Picture 1>` in `POSITIVE:` while forbidding `<...>` tags in `NEGATIVE:`.
+        let ph3_img_req = RewriteRequest {
+            tool: "p-h3-image/generate".into(),
+            prompt: "Make <edit:cafe> rainy at dusk, no pedestrians".into(),
+            mentions: vec![two_img_mentions[1].clone()],
+            ..h3_img_req.clone()
+        };
+        let (sys_ph3_img, _, prof_ph3_img) = build_messages(&ph3_img_req);
+        assert_eq!(prof_ph3_img.reference_style, ReferenceStyle::PictureNumbered);
+        assert!(
+            !sys_ph3_img
+                .contains("NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`"),
+            "p-h3-image must not contradict <Picture 1> template with blanket angle-bracket ban"
+        );
+        assert!(sys_ph3_img.contains("Keep native `<Picture 1>`, `<Picture 2>`, ..., and `<Subject 1>`, `<Subject 2>`, ... tags strictly inside the `POSITIVE:` section"));
+        assert!(sys_ph3_img.contains("NEVER place any `<...>` tags inside `NEGATIVE:`"));
+
+        // 3. `ImageNumbered` (`qwen-image-2`) with `supports_negative: true`:
+        //    - N >= 2 images -> keep native `<image1>`, `<image2>` strictly inside `POSITIVE:`.
+        //    - N == 1 image -> uses natural prose (`the input image`), so blanket `<...>` ban stays.
+        let qwen_multi_req = RewriteRequest {
+            tool: "qwen-image-2/generate".into(),
+            ..h3_img_req.clone()
+        };
+        let (sys_qwen_multi, _, prof_qwen_multi) = build_messages(&qwen_multi_req);
+        assert_eq!(prof_qwen_multi.reference_style, ReferenceStyle::ImageNumbered);
+        assert!(
+            !sys_qwen_multi
+                .contains("NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`")
+        );
+        assert!(sys_qwen_multi.contains(
+            "Keep native `<image1>`, `<image2>`, ... tags strictly inside the `POSITIVE:` section"
+        ));
+        assert!(sys_qwen_multi.contains("NEVER place any `<...>` tags inside `NEGATIVE:`"));
+
+        let qwen_single_req = RewriteRequest {
+            tool: "qwen-image-2/generate".into(),
+            prompt: "Make <edit:cafe> rainy at dusk".into(),
+            mentions: vec![two_img_mentions[1].clone()],
+            ..h3_img_req
+        };
+        let (sys_qwen_single, _, prof_qwen_single) = build_messages(&qwen_single_req);
+        assert_eq!(prof_qwen_single.reference_style, ReferenceStyle::ImageNumbered);
+        assert!(sys_qwen_single.contains(
+            "NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`"
+        ));
     }
 
     #[test]

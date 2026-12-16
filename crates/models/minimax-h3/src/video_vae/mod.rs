@@ -1381,44 +1381,24 @@ mod tests {
     }
 
     #[test]
-    fn image_modes_select_adaptive_untiled_large_and_canonical_tiling() {
+    fn image_modes_always_require_canonical_256_spatial_tiling() {
         const GIB: u64 = 1024 * 1024 * 1024;
+        // `H3ViTDecoder` in image modes (`Image2d` for `minimax-h3-image` and `PH3Image3d` for
+        // `p-h3-image`) was trained strictly with fixed 256×256 spatial tiling; untiled or
+        // 512×512 decode produces severe uniform 16×16 pixel checkerboard artifacts.
         for cfg in [H3ViTDecoderConfig::image_2d(), H3ViTDecoderConfig::ph3_image_3d()] {
-            // 1. Default 4 MP (`2048×2048`): untiled when VRAM fits (e.g. 16 GiB free),
-            //    canonical `256×256` when unknown (`0`) or ultra-tight (`512 MiB`).
-            assert_eq!(
-                select_h3_video_decode_tiling(&cfg, 2048, 2048, 16 * GIB),
-                H3SpatialDecodePlan::Untiled
-            );
-            assert_eq!(
-                select_h3_video_decode_tiling(&cfg, 2048, 2048, 0),
-                H3SpatialDecodePlan::canonical()
-            );
-            assert_eq!(
-                select_h3_video_decode_tiling(&cfg, 2048, 2048, 512 * 1024 * 1024),
-                H3SpatialDecodePlan::canonical()
-            );
-
-            // 2. 8 MP (`2912×2912`): untiled on datacenter VRAM, `512×512` intermediate tier
-            //    when untiled exceeds free VRAM, canonical `256×256` when VRAM is tight.
-            let untiled_8mp = estimate_h3_video_decode_working_set_bytes(
-                &cfg,
-                2912,
-                2912,
-                H3SpatialDecodePlan::Untiled,
-                16 * GIB,
-            );
-            assert_eq!(
-                select_h3_video_decode_tiling(&cfg, 2912, 2912, untiled_8mp + GIB),
-                H3SpatialDecodePlan::Untiled
-            );
-            assert_eq!(
-                select_h3_video_decode_tiling(&cfg, 2912, 2912, untiled_8mp.saturating_sub(1)),
-                H3SpatialDecodePlan::Tiled {
-                    tile_size: H3_VAE_LARGE_TILE_SIZE,
-                    min_overlap: MIN_OVERLAP,
+            assert_eq!(cfg.tile_size, TILE_SIZE);
+            assert_eq!(cfg.min_overlap, MIN_OVERLAP);
+            for (h, w) in [(256, 256), (1024, 1024), (2048, 2048), (2912, 2912)] {
+                for free_vram in [0u64, 512 * 1024 * 1024, 16 * GIB, 80 * GIB] {
+                    assert_eq!(
+                        select_h3_video_decode_tiling(&cfg, h, w, free_vram),
+                        H3SpatialDecodePlan::canonical(),
+                        "mode={:?} ({h}x{w}, free={free_vram}) must always use canonical 256x256 tiling",
+                        cfg.mode
+                    );
                 }
-            );
+            }
         }
     }
 }
