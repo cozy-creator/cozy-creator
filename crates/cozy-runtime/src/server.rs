@@ -12202,7 +12202,7 @@ fn resolve_and_validate_invoke_devices(
     invoke_target_devices: &[i32],
     cuda_visible_devices: Option<&str>,
     target_label: &str,
-) -> Result<(String, Vec<i32>), InvokeDeviceError> {
+) -> std::result::Result<(String, Vec<i32>), InvokeDeviceError> {
     if !invoke_target_devices.is_empty() {
         if invoke_target_devices.iter().any(|&d| d < 0) {
             return Err(InvokeDeviceError::InvalidTargetDevices(format!(
