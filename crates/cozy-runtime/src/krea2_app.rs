@@ -1945,14 +1945,17 @@ fn execute_krea2_with_ctx<W: Write + Send>(
             krea_params.height,
             free_vram,
         );
-        vae_ctx.begin_step();
-        let decoded = match pipeline.decode_latents_image(
-            &vae_ctx,
-            &final_latents,
-            krea_params.width,
-            krea_params.height,
-            initial_strip.as_ref(),
-        ) {
+        let run_decode_attempt = |strip: Option<&qwen_image_2::vae::RowStripConfig>| {
+            let dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+            pipeline.decode_latents_image(
+                &dec_ctx,
+                &final_latents,
+                krea_params.width,
+                krea_params.height,
+                strip,
+            )
+        };
+        let decoded = match run_decode_attempt(initial_strip.as_ref()) {
             Ok(d) => d,
             Err(err) if initial_strip.is_none() && is_vram_oom_error(&err) => {
                 tracing::warn!(
@@ -1962,15 +1965,9 @@ fn execute_krea2_with_ctx<W: Write + Send>(
                     "krea-2 untiled VAE decode hit VRAM OOM; releasing ephemera and retrying with row-strip tiling"
                 );
                 release_engine_ephemera_only(&engine);
-                vae_ctx.begin_step();
+                let _ = engine.release_cudnn_scratch();
                 let fallback_strip = qwen_image_2::vae::RowStripConfig::default();
-                pipeline.decode_latents_image(
-                    &vae_ctx,
-                    &final_latents,
-                    krea_params.width,
-                    krea_params.height,
-                    Some(&fallback_strip),
-                )?
+                run_decode_attempt(Some(&fallback_strip))?
             }
             Err(err) => return Err(err),
         };

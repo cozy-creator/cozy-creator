@@ -639,10 +639,10 @@ impl AnimaPipeline {
         // Single host readback after all denoising steps complete.
         let latents_f32 = ctx.to_host_f32(&latents_dev)?;
 
-        // 5. Decode denoised latents via QwenImageRgb VAE (row-strip tiled).
+        // 5. Decode denoised latents via QwenImageRgb VAE (adaptive untiled with row-strip OOM fallback).
         drop(_plan_guard);
         let image = if let Some(ref vae) = self.vae {
-            ctx.begin_step();
+            let vae_engine = Arc::clone(ctx.engine());
             let vae_dtype = vae.weight_dtype();
             let denorm_f32 = denormalize_latents_nchw_f32(
                 &latents_f32,
@@ -652,10 +652,7 @@ impl AnimaPipeline {
                 &vae.config.latents_mean,
                 &vae.config.latents_std,
             )?;
-            let z_f32 = ctx.from_host_f32(&denorm_f32, [1, lat_c, lat_h, lat_w])?;
-            let z_vae = nn::to_dtype(&ctx, &z_f32, vae_dtype)?.with_layout(Layout::Nchw);
-            let free_vram = ctx
-                .engine()
+            let free_vram = vae_engine
                 .mem_info()
                 .map(|(used, total)| total.saturating_sub(used));
             let initial_strip = QwenImage21Vae::select_row_strip_config_for_free_vram(
@@ -663,25 +660,27 @@ impl AnimaPipeline {
                 params.height,
                 free_vram,
             );
-            let decoded_nchw = if let Some(ref strip_cfg) = initial_strip {
-                vae.decode_nchw_row_strips(&ctx, &z_vae, strip_cfg)
-            } else {
-                match vae.decode_nchw(&ctx, &z_vae) {
-                    Ok(t) => Ok(t),
-                    Err(Error::OutOfMemory(_)) => {
-                        ctx.engine().release_ephemeral_buffers();
-                        ctx.begin_step();
-                        let z_f32_retry =
-                            ctx.from_host_f32(&denorm_f32, [1, lat_c, lat_h, lat_w])?;
-                        let z_vae_retry =
-                            nn::to_dtype(&ctx, &z_f32_retry, vae_dtype)?.with_layout(Layout::Nchw);
-                        vae.decode_nchw_row_strips(&ctx, &z_vae_retry, &RowStripConfig::default())
-                    }
-                    Err(e) => Err(e),
+            let run_decode_attempt = |strip_cfg: Option<&RowStripConfig>| -> Result<Vec<f32>> {
+                let dec_ctx = StepCtx::with_engine(Arc::clone(&vae_engine), 64 * 1024 * 1024)?;
+                let z_f32 = dec_ctx.from_host_f32(&denorm_f32, [1, lat_c, lat_h, lat_w])?;
+                let z_vae = nn::to_dtype(&dec_ctx, &z_f32, vae_dtype)?.with_layout(Layout::Nchw);
+                let decoded_nchw = if let Some(cfg) = strip_cfg {
+                    vae.decode_nchw_row_strips(&dec_ctx, &z_vae, cfg)?
+                } else {
+                    vae.decode_nchw(&dec_ctx, &z_vae)?
+                };
+                dec_ctx.to_host_f32(&decoded_nchw)
+            };
+            let decoded_f32 = match run_decode_attempt(initial_strip.as_ref()) {
+                Ok(vals) => Ok(vals),
+                Err(err) if initial_strip.is_none() && is_vram_oom_error(&err) => {
+                    vae_engine.release_ephemeral_buffers();
+                    let _ = vae_engine.release_cudnn_scratch();
+                    run_decode_attempt(Some(&RowStripConfig::default()))
                 }
+                Err(err) => Err(err),
             }
             .map_err(|e| Error::Kernel(format!("Anima VAE decode failed: {e}")))?;
-            let decoded_f32 = ctx.to_host_f32(&decoded_nchw)?;
             check_finite_rgb(&decoded_f32)
                 .map_err(|e| Error::Kernel(format!("Anima VAE decode non-finite pixels: {e}")))?;
             let hw = (params.width as usize) * (params.height as usize);
@@ -855,6 +854,16 @@ pub fn denormalize_latents_nchw_f32(
         }
     }
     Ok(denorm)
+}
+
+/// Returns `true` when `err` represents a GPU/VRAM out-of-memory failure (either direct
+/// `Error::OutOfMemory` or a wrapped CUDA/cuDNN kernel OOM error string).
+fn is_vram_oom_error(err: &Error) -> bool {
+    if matches!(err, Error::OutOfMemory(_)) {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("cuda_error_out_of_memory") || msg.contains("out of memory")
 }
 
 #[cfg(test)]
@@ -1922,5 +1931,19 @@ mod tests {
             cfg_effect > 1e-4,
             "batched CFG must visibly differ from unguided pass (max_diff={cfg_effect})"
         );
+    }
+
+    #[test]
+    fn anima_vram_oom_matcher_detects_direct_and_wrapped_oom() {
+        assert!(is_vram_oom_error(&Error::OutOfMemory("alloc failed".into())));
+        assert!(is_vram_oom_error(&Error::Kernel(
+            "cuMemAlloc_v2 returned CUDA_ERROR_OUT_OF_MEMORY".into()
+        )));
+        assert!(is_vram_oom_error(&Error::Kernel(
+            "cuDNN conv2d failed: Out of Memory".into()
+        )));
+        assert!(!is_vram_oom_error(&Error::Kernel(
+            "shape mismatch in conv2d".into()
+        )));
     }
 }
