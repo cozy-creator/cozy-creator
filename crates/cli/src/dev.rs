@@ -12,6 +12,7 @@ const DEV_ONLY: &[(&[&str], &str)] = &[
     (&["run"], "attention_capture"),
     (&["model", "show"], "gpu"),
     (&["model", "show"], "components"),
+    (&["update"], "rc"),
 ];
 
 /// `cozy`'s grammar with every dev-only entry hidden.
@@ -102,6 +103,36 @@ mod tests {
             .try_get_matches_from(["cozy", "machine", "update", "pod", "--engine", "0.29.0"])
             .unwrap();
         admit(&released, false).unwrap();
+    }
+
+    #[test]
+    fn update_rc_flag_is_development_only() {
+        for argv in [
+            vec!["cozy", "update", "--rc"],
+            vec!["cozy", "update", "--rc", "rc-0.29.0"],
+            vec!["cozy", "update", "--rc=rc-0.29.0"],
+        ] {
+            let matches = hide(crate::Cli::command())
+                .try_get_matches_from(argv.clone())
+                .unwrap();
+            assert_eq!(
+                admit(&matches, false).unwrap_err().code,
+                "dev_only",
+                "expected dev_only refusal for {argv:?}"
+            );
+            admit(&matches, true).unwrap();
+        }
+
+        for argv in [
+            vec!["cozy", "update"],
+            vec!["cozy", "update", "0.29.0"],
+            vec!["cozy", "update", "--sidecars"],
+        ] {
+            let matches = hide(crate::Cli::command())
+                .try_get_matches_from(argv)
+                .unwrap();
+            admit(&matches, false).unwrap();
+        }
     }
 
     #[test]

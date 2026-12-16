@@ -23,16 +23,27 @@ pub(crate) struct Args {
     /// or Apple Metal shaders) instead of updating the cozy binary.
     #[arg(long)]
     sidecars: bool,
+    /// Dev-only: install the latest rolling RC prerelease build (e.g. `rc-0.29.0`). Omit TAG to follow the open RC.
+    #[arg(
+        long,
+        value_name = "TAG",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with_all = ["version", "sidecars"]
+    )]
+    rc: Option<String>,
 }
 
 #[derive(Serialize)]
 struct Updated {
-    from: &'static str,
+    from: String,
     to: String,
     binary: PathBuf,
     archive: String,
     sha256: String,
     signer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel: Option<String>,
     calcifer: Step,
     machine: Adopted,
 }
@@ -46,6 +57,11 @@ enum Step {
 }
 
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
+    if let Some(rc_tag) = args.rc {
+        let explicit = (!rc_tag.trim().is_empty()).then_some(rc_tag);
+        update_rc(ctx, explicit.as_deref()).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if args.sidecars {
         update_sidecars(ctx, args.version.as_deref()).await?;
         return Ok(ExitCode::SUCCESS);
@@ -186,8 +202,87 @@ async fn update(ctx: &Context, wanted: Option<&str>) -> Result<Option<PathBuf>, 
     let installed = api::update::install(&dir, download_url.is_some(), &release, &binary, &mut moved).await;
     bar.finish_and_clear();
     let installed = installed?;
-    let version = installed.to.clone();
+    finish_install(ctx, current.to_owned(), installed, None).await
+}
 
+/// `cozy update --rc [TAG]`: dev-only rolling RC prerelease updater. Downloads the newest asset
+/// from `rc-<ver>`'s `SHA256SUMS` (with `SHA256SUMS.old` fallback), verifies SHA-256 and
+/// `--version`, atomically replaces the home's single installed `cozy` binary, and restarts Calcifer.
+async fn update_rc(ctx: &Context, wanted_tag: Option<&str>) -> Result<Option<PathBuf>, Error> {
+    if !ctx.config.dev {
+        return Err(Error::new(
+            Kind::Usage,
+            "dev_only",
+            "`cozy update --rc` is dev-only".to_owned(),
+        )
+        .remedy("put `dev = true` at the top of ~/.cozy/config.toml"));
+    }
+    let _ = crate::completion::install(&ctx.user_home);
+    let binary = crate::calcifer_client::installed(&ctx.home)?;
+    let explicit_tag = wanted_tag.is_some();
+    let rc_version = match wanted_tag {
+        Some(tag) => api::update::normalize_rc_tag(tag)?,
+        None => api::update::open_rc(::api::VERSION),
+    };
+    let channel = format!("rc-{rc_version}");
+    let download_url = ctx
+        .config
+        .download_url
+        .as_ref()
+        .map(|url| url.as_str().to_owned());
+    let dir = api::update::rc_dir(download_url.as_deref(), &rc_version)?;
+    let release = api::update::rc_release(&dir, &rc_version).await?;
+    let version = release.version.clone();
+    let current = installed_version(&binary);
+    if binary.exists() {
+        match rc_moves(&version, &current, explicit_tag) {
+            Move::Up => {}
+            Move::Stay => {
+                if ctx.json {
+                    crate::output::json(&rc_up_to_date_document(
+                        &current, &version, &binary, &channel,
+                    ));
+                } else {
+                    println!("cozy {current} is already the newest {channel} build");
+                }
+                return Ok(None);
+            }
+            Move::Down => {
+                let said = format!(
+                    "the {channel} build, cozy {version}, is older than this cozy {current}: an update never goes back unless the RC tag is named"
+                );
+                return Err(
+                    Error::new(Kind::Conflict, "cozy_downgrade", said)
+                        .next(format!("cozy update --rc {channel}")),
+                );
+            }
+        }
+    }
+    crate::output::say(ctx, &format!("fetching cozy {version} ({channel})"));
+    let bar = crate::progress::Transfer::stderr(ctx.term.stderr, "Downloading Cozy");
+    bar.phase("Downloading and checking RC binary");
+    let mut moved = |at: u64| {
+        bar.update(crate::progress::TransferCounts {
+            files_done: 0,
+            files_total: Some(1),
+            bytes_done: at,
+            bytes_total: None,
+            bytes_moved: at,
+        });
+    };
+    let installed = api::update::install_rc(&dir, &release, &binary, &mut moved).await;
+    bar.finish_and_clear();
+    let installed = installed?;
+    finish_install(ctx, current, installed, Some(channel)).await
+}
+
+async fn finish_install(
+    ctx: &Context,
+    from: String,
+    installed: api::update::Installed,
+    channel: Option<String>,
+) -> Result<Option<PathBuf>, Error> {
+    let version = installed.to.clone();
     let calcifer = match crate::daemon::restart(ctx).await {
         Ok(true) => Step::Restarted,
         Ok(false) => Step::NotRunning,
@@ -209,12 +304,13 @@ async fn update(ctx: &Context, wanted: Option<&str>) -> Result<Option<PathBuf>, 
         adopted => adopted,
     };
     let updated = Updated {
-        from: current,
+        from,
         to: version,
         binary: installed.binary,
         archive: installed.archive,
         sha256: installed.sha256,
         signer: installed.signer,
+        channel,
         calcifer,
         machine,
     };
@@ -231,7 +327,19 @@ async fn update(ctx: &Context, wanted: Option<&str>) -> Result<Option<PathBuf>, 
             updated.binary.display()
         );
         if !updated.archive.is_empty() {
-            println!("  {} sha256 {}, signed by {}", updated.archive, updated.sha256, updated.signer);
+            if !updated.signer.is_empty() {
+                println!(
+                    "  {} sha256 {}, signed by {}",
+                    updated.archive, updated.sha256, updated.signer
+                );
+            } else if let Some(channel) = updated.channel.as_deref() {
+                println!(
+                    "  {} sha256 {} (verified against {channel} SHA256SUMS)",
+                    updated.archive, updated.sha256
+                );
+            } else {
+                println!("  {} sha256 {}", updated.archive, updated.sha256);
+            }
         }
         println!("  calcifer: {}", step(&updated.calcifer));
         println!("  machine: {}", adopted(&updated.machine));
@@ -250,10 +358,11 @@ struct Offered {
     declined: String,
 }
 
-/// At the start of a command a person runs, a newer patch or minor release is offered (cl-1069, Paul 11-16: "ask them if they want to
-/// update, rather than forcibly updating them … that gives them the ability to remain on the older version"): yes installs it as
-/// `cozy update` does and the command goes on as it; no keeps this one until the next release. The newest is read at most once a day,
-/// waiting at most 3 s. A dev build, `--yes`, `--json`, or no terminal on stdin, stdout and stderr is offered nothing.
+/// At the start of a command a person runs, a newer patch or minor promoted `master` release is offered (cl-1069, Paul 11-16:
+/// "ask them if they want to update, rather than forcibly updating them … that gives them the ability to remain on the older version"):
+/// yes installs it as `cozy update` does and the command goes on as it; no keeps this one until the next release. Rolling `rc-*`
+/// prereleases are never offered here. The newest is read at most once a day, waiting at most 3 s. A dev build, `--yes`, `--json`,
+/// or no terminal on stdin, stdout and stderr is offered nothing.
 pub(crate) async fn offer(ctx: &Context) {
     if ::api::prerelease::dev(::api::VERSION) || ctx.yes || !crate::output::can_ask(ctx) || !ctx.term.stdout {
         return;
@@ -378,6 +487,29 @@ fn installed() -> Result<PathBuf, Error> {
     exe.canonicalize().map_err(local)
 }
 
+/// Version currently installed at `binary`, avoiding a subprocess when `binary` is this process.
+fn installed_version(binary: &Path) -> String {
+    let same = std::env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .ok()
+        .zip(binary.canonicalize().ok())
+        .is_some_and(|(exe, bin)| exe == bin);
+    if same {
+        return ::api::VERSION.to_owned();
+    }
+    std::process::Command::new(binary)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout.trim().strip_prefix("cozy ").map(str::to_owned)
+        })
+        .unwrap_or_else(|| ::api::VERSION.to_owned())
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Move {
     Up,
     Stay,
@@ -395,6 +527,29 @@ fn moves(version: &str, current: &str) -> Move {
         std::cmp::Ordering::Greater => Move::Up,
         std::cmp::Ordering::Equal if !current.build.is_empty() || !current.pre.is_empty() => Move::Up,
         std::cmp::Ordering::Equal => Move::Stay,
+    }
+}
+
+/// Whether rolling RC build `candidate` replaces `current`.
+/// Rolling RC builds share `X.Y.0-dev` and differ only by `+g<sha8>` build metadata:
+/// exact equality stays, an explicit `--rc <TAG>` always opts in, and an implicit `--rc`
+/// moves onto newer or same-minor RC commits while refusing downgrades.
+fn rc_moves(candidate: &str, current: &str, explicit_tag: bool) -> Move {
+    if candidate == current {
+        return Move::Stay;
+    }
+    if explicit_tag {
+        return Move::Up;
+    }
+    let (Ok(cand), Ok(curr)) = (
+        semver::Version::parse(candidate.trim_start_matches('v')),
+        semver::Version::parse(current.trim_start_matches('v')),
+    ) else {
+        return Move::Up;
+    };
+    match cand.cmp_precedence(&curr) {
+        std::cmp::Ordering::Less => Move::Down,
+        std::cmp::Ordering::Greater | std::cmp::Ordering::Equal => Move::Up,
     }
 }
 
@@ -423,6 +578,22 @@ fn up_to_date_document(current: &str, latest: &str, binary: &Path) -> serde_json
         "from": current,
         "to": latest,
         "binary": binary,
+    })
+}
+
+fn rc_up_to_date_document(
+    current: &str,
+    latest: &str,
+    binary: &Path,
+    channel: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "status": "up_to_date",
+        "changed": false,
+        "from": current,
+        "to": latest,
+        "binary": binary,
+        "channel": channel,
     })
 }
 
@@ -488,6 +659,131 @@ mod tests {
         assert_eq!(doc["status"], "installed");
         assert_eq!(doc["changed"], true);
         assert_eq!(doc["release_tag"], "strassen-v0.1.0");
+    }
+
+    #[test]
+    fn rc_moves_handles_rolling_commits_same_commit_and_downgrade_guard() {
+        // Exact same RC commit is a no-op whether explicit or implicit.
+        assert_eq!(
+            rc_moves("0.29.0-dev+g11111111", "0.29.0-dev+g11111111", false),
+            Move::Stay
+        );
+        assert_eq!(
+            rc_moves("0.29.0-dev+g11111111", "0.29.0-dev+g11111111", true),
+            Move::Stay
+        );
+
+        // Different commit on the same RC minor moves forward.
+        assert_eq!(
+            rc_moves("0.29.0-dev+g22222222", "0.29.0-dev+g11111111", false),
+            Move::Up
+        );
+
+        // Upgrading from a promoted release onto the open RC moves forward.
+        assert_eq!(rc_moves("0.29.0-dev+g22222222", "0.28.0", false), Move::Up);
+        assert_eq!(rc_moves("0.29.0-dev+g22222222", "0.28.3", false), Move::Up);
+
+        // Implicit --rc refuses a downgrade; explicit --rc <TAG> allows switching.
+        assert_eq!(
+            rc_moves("0.28.0-dev+g22222222", "0.29.0-dev+g11111111", false),
+            Move::Down
+        );
+        assert_eq!(
+            rc_moves("0.29.0-dev+g22222222", "0.29.0", false),
+            Move::Down
+        );
+        assert_eq!(
+            rc_moves("0.28.0-dev+g22222222", "0.29.0-dev+g11111111", true),
+            Move::Up
+        );
+        assert_eq!(rc_moves("0.29.0-dev+g22222222", "0.29.0", true), Move::Up);
+    }
+
+    #[test]
+    fn moves_upgrades_rc_build_to_promoted_release_and_blocks_downgrade() {
+        assert_eq!(moves("0.29.0", "0.29.0-dev+g11111111"), Move::Up);
+        assert_eq!(moves("0.28.0", "0.29.0-dev+g11111111"), Move::Down);
+        assert_eq!(moves("0.29.0", "0.29.0"), Move::Stay);
+    }
+
+    #[test]
+    fn rc_up_to_date_json_includes_channel() {
+        let doc = rc_up_to_date_document(
+            "0.29.0-dev+gdeadbeef",
+            "0.29.0-dev+gdeadbeef",
+            Path::new("/home/u/.local/bin/cozy"),
+            "rc-0.29.0",
+        );
+        assert_eq!(doc["status"], "up_to_date");
+        assert_eq!(doc["changed"], false);
+        assert_eq!(doc["from"], "0.29.0-dev+gdeadbeef");
+        assert_eq!(doc["to"], "0.29.0-dev+gdeadbeef");
+        assert_eq!(doc["binary"], "/home/u/.local/bin/cozy");
+        assert_eq!(doc["channel"], "rc-0.29.0");
+    }
+
+    #[test]
+    fn update_rc_cli_parsing_supports_optional_tag_and_rejects_conflicts() {
+        use clap::Parser as _;
+
+        let open_rc = crate::Cli::try_parse_from(["cozy", "update", "--rc"]).unwrap();
+        let Some(crate::Command::Update(open_args)) = open_rc.command else {
+            panic!("expected update command");
+        };
+        assert_eq!(open_args.rc.as_deref(), Some(""));
+        assert!(!open_args.sidecars);
+        assert!(open_args.version.is_none());
+
+        let tagged = crate::Cli::try_parse_from(["cozy", "update", "--rc", "rc-0.29.0"]).unwrap();
+        let Some(crate::Command::Update(tagged_args)) = tagged.command else {
+            panic!("expected update command");
+        };
+        assert_eq!(tagged_args.rc.as_deref(), Some("rc-0.29.0"));
+
+        let eq_tagged = crate::Cli::try_parse_from(["cozy", "update", "--rc=rc-0.29.0"]).unwrap();
+        let Some(crate::Command::Update(eq_args)) = eq_tagged.command else {
+            panic!("expected update command");
+        };
+        assert_eq!(eq_args.rc.as_deref(), Some("rc-0.29.0"));
+
+        let with_json = crate::Cli::try_parse_from(["cozy", "update", "--rc", "--json"]).unwrap();
+        assert!(with_json.json);
+        let Some(crate::Command::Update(json_args)) = with_json.command else {
+            panic!("expected update command");
+        };
+        assert_eq!(json_args.rc.as_deref(), Some(""));
+
+        assert!(crate::Cli::try_parse_from(["cozy", "update", "--rc", "--sidecars"]).is_err());
+        assert!(
+            crate::Cli::try_parse_from(["cozy", "update", "--rc", "rc-0.29.0", "0.28.0"]).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn update_rc_refuses_when_dev_is_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = api::config::Loaded {
+            config: api::config::Config {
+                dev: false,
+                ..Default::default()
+            },
+            home: platform::paths::Home::under(dir.path()),
+            user_home: dir.path().to_path_buf(),
+            warnings: vec![],
+        };
+        let ctx = Context::new(false, false, false, loaded, crate::output::Term::detect());
+        let err = exec(
+            &ctx,
+            Args {
+                version: None,
+                sidecars: false,
+                rc: Some(String::new()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, Kind::Usage);
+        assert_eq!(err.code, "dev_only");
     }
 }
 

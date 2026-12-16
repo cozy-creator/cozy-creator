@@ -555,7 +555,14 @@ mod tests {
             assert_eq!(found.commands[0].path, format!("cozy model {verb}"));
         }
 
-        // Hidden / dev-only subcommands are not exposed.
+        // Hidden / dev-only subcommands and flags are not exposed.
+        let update = build(&["update".into()]).unwrap();
+        assert_eq!(update.commands[0].path, "cozy update");
+        assert!(
+            !update.commands[0].args.iter().any(|arg| arg.name == "rc"),
+            "dev-only `--rc` flag must stay hidden from `cozy schema update`"
+        );
+
         let hidden = build(&["package".into(), "publish".into()]).unwrap_err();
         assert_eq!(hidden.kind, Kind::NotFound);
         assert_eq!(hidden.exit_code(), exit_code::NOT_FOUND);
