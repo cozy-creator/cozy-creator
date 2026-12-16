@@ -1809,6 +1809,32 @@ impl LlmGenerateQuery {
         }
     }
 
+    /// Build an LTX-2.5 Gemma-4 prompt enhancement generation query matching verbatim
+    /// `Lightricks/LTX-2` `LTXGemmaTextEncoder.enhance_t2v` / `enhance_i2v`
+    /// (`GEMMA4_ENHANCE_GENERATION_KWARGS`: greedy decoding, `max_new_tokens=600`).
+    pub fn ltx25_gemma_enhancer(
+        prompt: &str,
+        first_frame: Option<LlmRgbImage>,
+        seed: u64,
+    ) -> Self {
+        let is_i2v = first_frame.is_some();
+        Self {
+            prompt: ltx_2_5::format_ltx25_gemma4_enhancer_prompt(prompt, is_i2v),
+            max_tokens: ltx_2_5::LTX25_GEMMA4_ENHANCE_MAX_TOKENS,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: Some(1),
+            presence_penalty: None,
+            seed: (seed & 0xFFFF_FFFF) as u32,
+            stop: ltx_2_5::LTX25_GEMMA4_ENHANCE_STOP_TOKENS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            images: first_frame.into_iter().collect(),
+            n_ctx: None,
+        }
+    }
+
     pub fn to_prepare_payload(&self) -> Value {
         let mut obj = serde_json::Map::new();
         obj.insert("mode".into(), json!("generate"));
@@ -6595,6 +6621,47 @@ pub fn resolve_fibo2_upsampler_caption(
     let query = LlmGenerateQuery::fibo2_upsampler(prompt, edit_image, seed);
     let raw_text = generate_caption_cached(&eff, client_cache, &query)?;
     fibo_2::clean_upsampler_caption_with_fallback(&raw_text, is_edit, Some(prompt))
+}
+
+/// Optionally invoke LTX-2.5's loaded Gemma-4 text encoder via `cozy-llama`'s `generate` endpoint
+/// to expand a short user prompt into a full training-style audio-visual caption matching
+/// verbatim `Lightricks/LTX-2` `generate_enhanced_prompt` (`base_encoder.py` + `helpers.py`).
+///
+/// When `first_frame` is supplied and the loaded Gemma checkpoint lacks a vision projector,
+/// falls back cleanly to the T2V Gemma-4 prompt enhancer rather than failing the request.
+pub fn resolve_ltx25_enhanced_prompt(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    prompt: &str,
+    first_frame: Option<LlmRgbImage>,
+    seed: u64,
+) -> Result<String> {
+    let eff = config.with_env_defaults();
+    if eff.endpoint.is_none() && !eff.auto_spawn {
+        return Err(Error::Config(format!(
+            "LTX-2.5 prompt upsampler requires a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`)"
+        )));
+    }
+    let had_image = first_frame.is_some();
+    let query = LlmGenerateQuery::ltx25_gemma_enhancer(prompt, first_frame, seed);
+    let raw_text = match generate_caption_cached(&eff, client_cache, &query) {
+        Ok(text) => text,
+        Err(err) if had_image => {
+            tracing::warn!(
+                error = %err,
+                "LTX-2.5 I2V multimodal prompt enhancement unavailable on loaded Gemma checkpoint; retrying text-only Gemma-4 enhancer"
+            );
+            let t2v_query = LlmGenerateQuery::ltx25_gemma_enhancer(prompt, None, seed);
+            generate_caption_cached(&eff, client_cache, &t2v_query)?
+        }
+        Err(err) => return Err(err),
+    };
+    let cleaned = ltx_2_5::clean_ltx25_enhanced_prompt(&raw_text);
+    if cleaned.is_empty() {
+        Ok(prompt.to_owned())
+    } else {
+        Ok(cleaned)
+    }
 }
 
 /// Invoke Ideogram 4.6 dev's Magic Prompt LoRA (`ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0`

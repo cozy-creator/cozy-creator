@@ -11,15 +11,23 @@ use std::f64::consts::TAU;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::model::RunCallbacks;
 use strassen::tensor::{DType, Tensor};
 use strassen_components::fixture::splitmix64;
+use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 
 use crate::audio_vae::AutoencoderKLLTX2Audio;
+use crate::conditioning::{
+    DFR_ANCESTRAL_STAGE2_SEED_OFFSET, DFR_EPILOGUE_ANCESTRAL_SEED_OFFSET,
+    DFR_EPILOGUE_KEYFRAME_STRENGTH, Ltx25ConditioningSet, Ltx25ExtendedVideoState,
+    Ltx25GeneratedKeyframeSlots, Ltx25KeyframeConditioning, Ltx25ReferenceVideoConditioning,
+    Ltx25SpatialTilingPlan, dfr_conditioning_fps, dfr_resolve_canvas, dfr_trim_video_latents_5d,
+};
 use crate::connectors::Ltx25TextConnectors;
 use crate::edits::{EditPiece, LTX25_CANVAS_MAX_FRAMES};
+use crate::mel::{Ltx25MelConfig, waveform_to_log_mel_tensor};
 use crate::runner::Ltx25Pipeline;
 use crate::upsampler::LTX2LatentUpsamplerModel;
 use crate::video_vae::AutoencoderKLLTX2Video;
@@ -433,6 +441,32 @@ impl TemporalRegionMask {
         }
     }
 
+    /// Audio-to-Video (`A2Vid`) mask: all audio tokens are hard-locked (`0.0`, forcing
+    /// `audio_sigma = 0.0` verbatim per upstream `A2VidPipelineTwoStage`), while video is editable
+    /// (optionally locking frame `0` when paired with `first_frame`).
+    pub fn a2vid(grid: Ltx25LatentGrid, lock_first_frame: bool) -> Self {
+        let base = if lock_first_frame {
+            Self::i2v(grid)
+        } else {
+            Self::t2v(grid)
+        };
+        base.with_frozen_audio()
+    }
+
+    /// Freeze the entire audio modality (`audio_token_mask = 0.0`, `audio_span = None`).
+    pub fn with_frozen_audio(mut self) -> Self {
+        self.audio_token_mask.fill(0.0);
+        self.audio_span = None;
+        self
+    }
+
+    /// Mark latent frame `0` with `keyframes_abs_pos_embedding` unconditionally (matching upstream
+    /// `VideoLatentTools._first_frame_keyframes_mask` used by DFR and multi-keyframe runs).
+    pub fn with_first_frame_keyframe_marker(mut self, marked: bool) -> Self {
+        self.mark_first_frame_keyframe = marked;
+        self
+    }
+
     /// Retake window mask over `[start_s, end_s)` for video and/or audio using LTX-2.5's exact
     /// causal fractional RoPE bounds (`t1 > start + 1e-4 && t0 < end - 1e-4`).
     ///
@@ -673,27 +707,39 @@ impl TemporalRegionMask {
 // 2-Stage Resolution Grid & Orchestration (`Ltx25TwoStagePlan`)
 // ============================================================================
 
-/// Standard LTX-2.5 target resolution presets matching `packages/ltx-2.5/ltx_2_5/__init__.py`.
+/// Standard LTX-2.5 target resolution presets matching `packages/ltx-2.5/ltx_2_5/__init__.py`
+/// plus official 4K UHD DFR (`3840×2176`, aligned to 128 px for 2-spatial-upscaling DFR).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Ltx25Resolution {
     P720,
     P1080,
+    P4K,
 }
 
 impl Ltx25Resolution {
-    /// Native 16:9 canvas `(width, height)` on LTX-2.5's 64-pixel two-stage grid.
+    /// Native 16:9 canvas `(width, height)` (`64`-px grid for 720p/1080p, `128`-px grid for 4K DFR).
     #[inline]
     pub const fn native_wh(self) -> (u32, u32) {
         match self {
             Self::P720 => (1280, 704),
             Self::P1080 => (1920, 1088),
+            Self::P4K => (3840, 2176),
+        }
+    }
+
+    /// Required spatial alignment divisor in pixels (`64` for 2-stage, `128` for 4K 2-upscale DFR).
+    #[inline]
+    pub const fn spatial_align(self) -> u32 {
+        match self {
+            Self::P720 | Self::P1080 => LTX25_TWO_STAGE_SPATIAL_ALIGN,
+            Self::P4K => LTX25_TWO_STAGE_SPATIAL_ALIGN * 2,
         }
     }
 }
 
-/// Resolve `(width, height)` on LTX-2.5's 64-pixel two-stage grid (exact port of
-/// `packages/ltx-2.5/ltx_2_5/__init__.py::canvas`).
+/// Resolve `(width, height)` on LTX-2.5's spatial alignment grid (`64` px for 720p/1080p, `128` px
+/// for 4K DFR — exact port of `packages/ltx-2.5/ltx_2_5/__init__.py::canvas`).
 pub fn resolve_canvas_dimensions(
     resolution: Ltx25Resolution,
     aspect_ratio: Option<(f64, f64)>,
@@ -720,8 +766,10 @@ pub fn resolve_canvas_dimensions(
     };
     let r = ratio.clamp(0.5, 2.0);
     let area = f64::from(native.0) * f64::from(native.1);
-    let snap64 = |v: f64| -> u32 { (((v / 64.0).round() as u32).saturating_mul(64)).max(64) };
-    (snap64((area * r).sqrt()), snap64((area / r).sqrt()))
+    let align = resolution.spatial_align();
+    let align_f = f64::from(align);
+    let snap = |v: f64| -> u32 { (((v / align_f).round() as u32).saturating_mul(align)).max(align) };
+    (snap((area * r).sqrt()), snap((area / r).sqrt()))
 }
 
 /// Snap a take's `(width, height)` onto the VAE's 32-pixel grid capped at 1080p area
@@ -1434,6 +1482,1589 @@ pub fn run_two_stage_av(
         decoded_audio_shape,
         decoded_audio_waveform_f32,
         audio_output_sample_rate: vocoder.config().output_sampling_rate,
+        stage1_step_ms,
+        stage2_step_ms,
+    })
+}
+
+// ============================================================================
+// Extended Multi-Keyframe / A2Vid / IC-LoRA / DFR 4K Orchestration
+// ============================================================================
+
+/// One image keyframe conditioning input (`last_frame`, `first_frame`, or arbitrary
+/// `(frame_idx, image, strength)`), matching upstream `ImageConditioningInput` (`ImageReplace` vs
+/// `ImageGuide`).
+#[derive(Debug)]
+pub struct Ltx25KeyframePixelInput<'a> {
+    /// Zero-based pixel-frame index on the decoded video timeline.
+    pub frame_idx: i32,
+    /// Conditioning strength in `[0.0, 1.0]` (`1.0` = clean/locked).
+    pub strength: f32,
+    /// When `true` (`ImageReplace`), injects into the target latent slot at `frame_idx == 0` or
+    /// `1 + 8*k`. When `false` (`ImageGuide` / `VideoConditionByKeyframeIndex`, e.g. `last_frame`),
+    /// appends clean keyframe tokens to the sequence.
+    pub replace_in_place: bool,
+    /// Stage-1 resolution pixel tensor `[1, 3, 1, H_s1, W_s1]` in `[-1, 1]`.
+    pub pixels_stage1: &'a Tensor,
+    /// Optional Stage-2 resolution pixel tensor `[1, 3, 1, H_s2, W_s2]` in `[-1, 1]`.
+    pub pixels_stage2: Option<&'a Tensor>,
+    /// Optional 4K DFR spatial-epilogue pixel tensor `[1, 3, 1, H_epi, W_epi]` in `[-1, 1]`.
+    pub pixels_epilogue: Option<&'a Tensor>,
+}
+
+/// Source audio conditioning for `A2Vid` (`A2VidPipelineTwoStage`).
+#[derive(Debug)]
+pub struct Ltx25AudioInput<'a> {
+    /// Planar F32 waveform `[channels * samples]` in `[-1.0, 1.0]`.
+    pub waveform_planar: &'a [f32],
+    pub channels: usize,
+    pub sample_rate: u32,
+    /// When `true` (verbatim `A2VidPipelineTwoStage`), audio remains frozen in Stage 2 and the
+    /// output ships the original source waveform rather than a lossy VAE decode.
+    pub freeze_in_stage2: bool,
+}
+
+/// Reference / control video conditioning for IC-LoRA (`ICLoraPipeline`).
+#[derive(Debug)]
+pub struct Ltx25ReferenceVideoInput<'a> {
+    /// Stage-1 reference pixel tensor `[1, 3, F_ref, H_ref1, W_ref1]` in `[-1, 1]`.
+    pub pixels_stage1: &'a Tensor,
+    /// Optional Stage-2 reference pixel tensor `[1, 3, F_ref, H_ref2, W_ref2]` in `[-1, 1]`.
+    pub pixels_stage2: Option<&'a Tensor>,
+    /// Spatial target/reference ratio (`reference_downscale_factor`, default `1`).
+    pub downscale_factor: u32,
+    /// Temporal target/reference ratio (`reference_temporal_scale_factor`, default `1`).
+    pub temporal_scale_factor: u32,
+    /// Conditioning strength in `[0.0, 1.0]` (default `1.0`).
+    pub strength: f32,
+    /// Self-attention cross weight in `[0.0, 1.0]` (default `1.0`).
+    pub attention_strength: f32,
+    /// Whether Stage 2 also attaches the reference video and keeps IC-LoRA active (default `false`
+    /// per verbatim `DEFAULT_IC_LORA_STAGES`).
+    pub apply_stage2_ic_lora: bool,
+    /// Optional LoRA set to swap onto the transformer for Stage 2 (e.g. bare user LoRAs without
+    /// the Stage-1 IC-LoRA when `apply_stage2_ic_lora == false`).
+    pub stage2_loras: Option<Arc<LoraSet>>,
+}
+
+/// Extended conditioning inputs for [`run_two_stage_av_extended`] and [`run_dfr_av`].
+#[derive(Debug, Default)]
+pub struct Ltx25ExtendedInputs<'a> {
+    pub first_frame_low_res: Option<&'a Tensor>,
+    pub first_frame_full_res: Option<&'a Tensor>,
+    /// Optional 4K DFR spatial-epilogue first-frame tensor `[1, 3, 1, H_4k, W_4k]` in `[-1, 1]`.
+    pub first_frame_epilogue: Option<&'a Tensor>,
+    pub keyframes: Vec<Ltx25KeyframePixelInput<'a>>,
+    pub audio_input: Option<Ltx25AudioInput<'a>>,
+    pub reference_video: Option<Ltx25ReferenceVideoInput<'a>>,
+}
+
+fn encode_audio_input_packed(
+    ctx: &StepCtx,
+    audio_vae: &AutoencoderKLLTX2Audio,
+    audio_in: &Ltx25AudioInput<'_>,
+    target_audio_frames: usize,
+    a_c_packed: usize,
+) -> Result<Vec<f32>> {
+    let (enc_frames, enc_host) = ctx.scope(|s| -> strassen::Result<Result<(usize, Vec<f32>)>> {
+        let mel_t = match waveform_to_log_mel_tensor(
+            s,
+            audio_in.waveform_planar,
+            audio_in.channels,
+            audio_in.sample_rate,
+            &Ltx25MelConfig::ltx25(),
+        ) {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        };
+        let enc = match audio_vae.encode_mode_normalized(s, &mel_t) {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        };
+        let frames = enc.dim(1)?;
+        let cols = enc.dim(2)?;
+        if cols != a_c_packed {
+            return Ok(Err(Ltx25Error::Config(format!(
+                "encoded audio packed dim ({cols}) != transformer audio_in_channels ({a_c_packed})"
+            ))));
+        }
+        Ok(Ok((frames, s.to_host_f32(&enc)?)))
+    })??;
+    // Conform to `target_audio_frames` (truncate or zero-pad, matching `_conform_latent_length`).
+    let mut out = vec![0.0_f32; target_audio_frames * a_c_packed];
+    let copy_frames = enc_frames.min(target_audio_frames);
+    let copy_elems = copy_frames * a_c_packed;
+    out[..copy_elems].copy_from_slice(&enc_host[..copy_elems]);
+    Ok(out)
+}
+
+fn trim_source_audio_stereo_f32(
+    audio_in: &Ltx25AudioInput<'_>,
+    num_frames: u32,
+    fps: f64,
+) -> (Vec<f32>, [usize; 3], u32) {
+    let in_ch = audio_in.channels.max(1);
+    let total_samples = audio_in.waveform_planar.len() / in_ch;
+    let video_secs = f64::from(num_frames) / fps.max(1.0);
+    let target_samples = ((video_secs * f64::from(audio_in.sample_rate)).round() as usize)
+        .min(total_samples)
+        .max(1);
+    let copy_len = target_samples.min(total_samples);
+    let mut stereo = vec![0.0_f32; 2 * target_samples];
+    let ch0 = &audio_in.waveform_planar[..copy_len];
+    stereo[..copy_len].copy_from_slice(ch0);
+    if in_ch >= 2 && total_samples + copy_len <= audio_in.waveform_planar.len() {
+        let ch1 = &audio_in.waveform_planar[total_samples..total_samples + copy_len];
+        stereo[target_samples..target_samples + copy_len].copy_from_slice(ch1);
+    } else {
+        stereo[target_samples..target_samples + copy_len].copy_from_slice(ch0);
+    }
+    (stereo, [1, 2, target_samples], audio_in.sample_rate)
+}
+
+fn trim_decoded_audio_stereo_f32(
+    wav: &[f32],
+    shape: [usize; 3],
+    sample_rate: u32,
+    num_frames: u32,
+    fps: f64,
+) -> (Vec<f32>, [usize; 3]) {
+    let channels = shape[1].max(1);
+    let samples = shape[2];
+    let max_samples = ((f64::from(num_frames) / fps.max(1.0)) * f64::from(sample_rate)).round() as usize;
+    if max_samples == 0 || max_samples >= samples {
+        return (wav.to_vec(), shape);
+    }
+    let mut out = vec![0.0_f32; channels * max_samples];
+    for c in 0..channels {
+        let src = c * samples;
+        let dst = c * max_samples;
+        if src + max_samples <= wav.len() {
+            out[dst..dst + max_samples].copy_from_slice(&wav[src..src + max_samples]);
+        }
+    }
+    (out, [shape[0], channels, max_samples])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_and_apply_keyframes(
+    ctx: &StepCtx,
+    video_vae: &AutoencoderKLLTX2Video,
+    grid: Ltx25LatentGrid,
+    v_c: usize,
+    mask: &mut TemporalRegionMask,
+    clean_v_packed: &mut [f32],
+    cond: &mut Ltx25ConditioningSet,
+    keyframes: &[Ltx25KeyframePixelInput<'_>],
+    stage_selector: u8, // 1 = stage1, 2 = stage2, 3 = epilogue
+) -> Result<()> {
+    let tpf_elems = grid.tokens_per_frame() * v_c;
+    let expected_shape = [1, v_c, 1, grid.latent_height, grid.latent_width];
+    for kf in keyframes {
+        let pixels = match stage_selector {
+            1 => Some(kf.pixels_stage1),
+            2 => kf.pixels_stage2,
+            _ => kf.pixels_epilogue,
+        };
+        let Some(px) = pixels else {
+            continue;
+        };
+        let enc_f32 = ctx.scope(|s| -> strassen::Result<Result<Vec<f32>>> {
+            let encoded = match video_vae.encode(s, px, None) {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            if encoded.shape() != expected_shape {
+                return Ok(Err(Ltx25Error::Config(format!(
+                    "keyframe frame_idx={} encoded shape {:?} != expected {expected_shape:?}",
+                    kf.frame_idx,
+                    encoded.shape()
+                ))));
+            }
+            Ok(Ok(s.to_host_f32(&encoded)?))
+        })??;
+
+        if kf.replace_in_place {
+            if kf.frame_idx < 0
+                || (kf.frame_idx > 0
+                    && !((kf.frame_idx - 1) as u32).is_multiple_of(LTX25_VAE_TEMPORAL_STRIDE))
+            {
+                return Err(Ltx25Error::Config(format!(
+                    "ImageReplace frame_idx={} must be 0 or 1 + {}*k",
+                    kf.frame_idx, LTX25_VAE_TEMPORAL_STRIDE
+                )));
+            }
+            let latent_idx = if kf.frame_idx == 0 {
+                0usize
+            } else {
+                1 + ((kf.frame_idx - 1) as usize) / (LTX25_VAE_TEMPORAL_STRIDE as usize)
+            };
+            if latent_idx >= grid.latent_frames {
+                return Err(Ltx25Error::Grid(format!(
+                    "ImageReplace frame_idx={} (latent {latent_idx}) exceeds latent_frames {}",
+                    kf.frame_idx, grid.latent_frames
+                )));
+            }
+            let packed = pack_video_latents_5d_to_2d_f32(
+                &enc_f32,
+                v_c,
+                1,
+                grid.latent_height,
+                grid.latent_width,
+            )?;
+            let start = latent_idx * tpf_elems;
+            clean_v_packed[start..start + tpf_elems].copy_from_slice(&packed);
+            mask.video_frame_mask[latent_idx] = (1.0 - kf.strength).clamp(0.0, 1.0);
+            if latent_idx == 0 {
+                mask.mark_first_frame_keyframe = true;
+            }
+        } else {
+            cond.keyframes.push(Ltx25KeyframeConditioning::single_frame(
+                enc_f32,
+                grid.latent_height,
+                grid.latent_width,
+                kf.frame_idx,
+                kf.strength,
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn encode_reference_video_conditioning(
+    ctx: &StepCtx,
+    video_vae: &AutoencoderKLLTX2Video,
+    pixels: &Tensor,
+    rv: &Ltx25ReferenceVideoInput<'_>,
+) -> Result<Ltx25ReferenceVideoConditioning> {
+    type RefVideoEncoded = (usize, usize, usize, Vec<f32>);
+    let (f_lat, h_lat, w_lat, enc_f32) =
+        ctx.scope(|s| -> strassen::Result<Result<RefVideoEncoded>> {
+            let encoded = match video_vae.encode(s, pixels, None) {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            let f = encoded.dim(2)?;
+            let h = encoded.dim(3)?;
+            let w = encoded.dim(4)?;
+            Ok(Ok((f, h, w, s.to_host_f32(&encoded)?)))
+        })??;
+    Ltx25ReferenceVideoConditioning::new(
+        enc_f32,
+        f_lat,
+        h_lat,
+        w_lat,
+        rv.downscale_factor,
+        rv.temporal_scale_factor,
+        rv.strength,
+        rv.attention_strength,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsample_video_5d_normalized(
+    ctx: &StepCtx,
+    upsampler: &LTX2LatentUpsamplerModel,
+    video_vae: &AutoencoderKLLTX2Video,
+    norm_5d: &[f32],
+    channels: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    type UpsampledTriple = (Vec<f32>, Vec<f32>, Vec<f32>);
+    ctx.scope(|s| -> strassen::Result<Result<UpsampledTriple>> {
+        let in_t = s.from_host_f32_as_bf16(norm_5d, [1, channels, frames, height, width])?;
+        let denorm_t = match video_vae.denormalize_latents(s, &in_t) {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        };
+        let in_denorm = s.to_host_f32(&denorm_t)?;
+        let up_denorm_t = match upsampler.upsample_latents(s, &denorm_t, false, None) {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        };
+        let up_denorm = s.to_host_f32(&up_denorm_t)?;
+        let up_norm_t = match video_vae.normalize_latents(s, &up_denorm_t) {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        };
+        let up_norm = s.to_host_f32(&up_norm_t)?;
+        Ok(Ok((in_denorm, up_denorm, up_norm)))
+    })?
+}
+
+fn rebuild_dfr_carry_plane_lanczos_x2(
+    ctx: &StepCtx,
+    video_vae: &AutoencoderKLLTX2Video,
+    plane_norm_5d: &[f32],
+    channels: usize,
+    h_lat: usize,
+    w_lat: usize,
+) -> Result<Vec<f32>> {
+    // Verbatim `dfr_stages.py:753-793`: decode single-frame plane, quantize to RGB8, stretch 2x
+    // with Lanczos-3 (TiesToEven matching Pillow LANCZOS), convert to [-1, 1], and re-encode.
+    let (px_shape, px_f32) = {
+        let denorm_host = ctx.scope(|s| -> strassen::Result<Result<Vec<f32>>> {
+            let norm_t = s.from_host_f32_as_bf16(plane_norm_5d, [1, channels, 1, h_lat, w_lat])?;
+            let denorm_t = match video_vae.denormalize_latents(s, &norm_t) {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(s.to_host_f32(&denorm_t)?))
+        })??;
+        video_vae.decode_denormalized_host_f32_adaptive(
+            ctx,
+            &denorm_host,
+            [1, channels, 1, h_lat, w_lat],
+            DType::Bf16,
+            None,
+        )?
+    };
+    let h_px = px_shape[3];
+    let w_px = px_shape[4];
+
+    let hw = h_px * w_px;
+    let mut rgb8 = Vec::with_capacity(hw * 3);
+    for idx in 0..hw {
+        for ch in 0..3 {
+            let v = px_f32[ch * hw + idx];
+            let u = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgb8.push(u);
+        }
+    }
+    let dst_w = w_px * 2;
+    let dst_h = h_px * 2;
+    let rgb2x = resize_lanczos3_rgb8(&rgb8, w_px, h_px, dst_w, dst_h, RoundingMode::TiesToEven)?;
+    let dst_hw = dst_w * dst_h;
+    let mut ncthw = vec![0.0_f32; 3 * dst_hw];
+    for idx in 0..dst_hw {
+        let src = idx * 3;
+        ncthw[idx] = f32::from(rgb2x[src]) / 127.5 - 1.0;
+        ncthw[dst_hw + idx] = f32::from(rgb2x[src + 1]) / 127.5 - 1.0;
+        ncthw[2 * dst_hw + idx] = f32::from(rgb2x[src + 2]) / 127.5 - 1.0;
+    }
+
+    ctx.scope(|s| -> strassen::Result<Result<Vec<f32>>> {
+        let px_t = if s.engine().is_cuda() {
+            s.from_host_f32_as_bf16(&ncthw, [1, 3, 1, dst_h, dst_w])?
+        } else {
+            s.from_host_f32(&ncthw, [1, 3, 1, dst_h, dst_w])?
+        };
+        let enc = match video_vae.encode(s, &px_t, None) {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(Ok(s.to_host_f32(&enc)?))
+    })?
+}
+
+fn slice_5d_single_frame(
+    latents_5d: &[f32],
+    channels: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+    frame_idx: usize,
+) -> Vec<f32> {
+    let hw = height * width;
+    let mut out = vec![0.0_f32; channels * hw];
+    for c in 0..channels {
+        let src = (c * frames + frame_idx) * hw;
+        let dst = c * hw;
+        out[dst..dst + hw].copy_from_slice(&latents_5d[src..src + hw]);
+    }
+    out
+}
+
+/// Extended 2-stage LTX-2.5 Audio+Video pipeline supporting `first_frame`, `last_frame` +
+/// arbitrary multi-keyframe conditioning, `A2Vid` (Audio-to-Video with frozen source audio),
+/// and `IC-LoRA` reference video conditioning.
+#[allow(clippy::too_many_arguments)]
+pub fn run_two_stage_av_extended(
+    connectors: &mut Ltx25TextConnectors,
+    pipeline: &mut Ltx25Pipeline,
+    upsampler: &LTX2LatentUpsamplerModel,
+    video_vae: &AutoencoderKLLTX2Video,
+    audio_vae: &AutoencoderKLLTX2Audio,
+    vocoder: &LTX2VocoderWithBWE,
+    text_encoder_hidden_states: &Tensor,
+    text_attention_mask: &[bool],
+    inputs: &Ltx25ExtendedInputs<'_>,
+    req: &Ltx25TwoStageRequest,
+    cb: &mut dyn RunCallbacks,
+) -> Result<Ltx25TwoStageOutput> {
+    // Fast path: when no extended conditioning is present, delegate directly to `run_two_stage_av`.
+    if inputs.keyframes.is_empty()
+        && inputs.audio_input.is_none()
+        && inputs.reference_video.is_none()
+    {
+        return run_two_stage_av(
+            connectors,
+            pipeline,
+            upsampler,
+            video_vae,
+            audio_vae,
+            vocoder,
+            text_encoder_hidden_states,
+            text_attention_mask,
+            inputs.first_frame_low_res,
+            inputs.first_frame_full_res,
+            req,
+            cb,
+        );
+    }
+
+    req.plan.validate()?;
+    let engine = Arc::clone(pipeline.engine());
+    let mut ctx = StepCtx::with_engine(engine, req.scratch_bytes)?
+        .with_quant_policy(req.quant_policy.clone())
+        .with_attn_policy(req.attn_policy.clone())
+        .with_cancel(cb.cancel_token());
+
+    let (text_tokens, text_v_f32, text_a_f32) = ctx.scope_mut(|s| {
+        let conn_out = connectors
+            .forward(s, text_encoder_hidden_states, text_attention_mask)
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        let tokens = conn_out.video_embeds.dim(1)?;
+        let tv = s.to_host_f32(&conn_out.video_embeds)?;
+        let ta = s.to_host_f32(&conn_out.audio_embeds)?;
+        Ok((tokens, tv, ta))
+    })?;
+
+    let cfg = pipeline.config().clone();
+    let v_c = cfg.in_channels as usize;
+    let a_c_packed = cfg.audio_in_channels as usize;
+    let a_c = audio_vae.config().latent_channels;
+    let a_m = audio_vae.config().mel_bins / crate::audio_vae::LTX25_AUDIO_VAE_LATENT_DOWNSAMPLE_FACTOR;
+    if a_c * a_m != a_c_packed {
+        return Err(Ltx25Error::Config(format!(
+            "audio VAE packed channels ({a_c} * {a_m}) != transformer audio_in_channels ({a_c_packed})"
+        )));
+    }
+
+    let s1_grid = req.plan.stage1_grid;
+    let s2_grid = req.plan.stage2_grid;
+    let has_a2vid = inputs.audio_input.is_some();
+    let freeze_stage2_audio = inputs
+        .audio_input
+        .as_ref()
+        .is_some_and(|a| a.freeze_in_stage2);
+    let mut s1_mask = if req.i2v {
+        TemporalRegionMask::i2v(s1_grid)
+    } else {
+        TemporalRegionMask::t2v(s1_grid).with_first_frame_keyframe_marker(true)
+    };
+    let mut s2_mask = if req.i2v {
+        TemporalRegionMask::i2v(s2_grid)
+    } else {
+        TemporalRegionMask::t2v(s2_grid).with_first_frame_keyframe_marker(true)
+    };
+    if has_a2vid {
+        s1_mask = s1_mask.with_frozen_audio();
+    }
+    if freeze_stage2_audio {
+        s2_mask = s2_mask.with_frozen_audio();
+    }
+
+    // Encode optional A2Vid source audio once (shared across Stage 1 and Stage 2).
+    let s1_clean_a = if let Some(ref audio_in) = inputs.audio_input {
+        encode_audio_input_packed(&ctx, audio_vae, audio_in, s1_grid.audio_tokens(), a_c_packed)?
+    } else {
+        vec![0.0_f32; s1_grid.audio_tokens() * a_c_packed]
+    };
+
+    // Prepare Stage 1 video clean latent + first_frame + keyframes + IC-LoRA reference video.
+    let mut s1_clean_v = vec![0.0_f32; s1_grid.video_tokens() * v_c];
+    if req.i2v
+        && let Some(ff_low) = inputs.first_frame_low_res
+    {
+        let expected_s1_shape = [1, v_c, 1, s1_grid.latent_height, s1_grid.latent_width];
+        let enc_f32 = ctx.scope(|s| -> strassen::Result<Result<Vec<f32>>> {
+            let encoded = match video_vae.encode(s, ff_low, None) {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            if encoded.shape() != expected_s1_shape {
+                return Ok(Err(Ltx25Error::Config(format!(
+                    "first_frame_low_res encoded shape {:?} != {expected_s1_shape:?}",
+                    encoded.shape()
+                ))));
+            }
+            Ok(Ok(s.to_host_f32(&encoded)?))
+        })??;
+        let packed_f0 = pack_video_latents_5d_to_2d_f32(
+            &enc_f32,
+            v_c,
+            1,
+            s1_grid.latent_height,
+            s1_grid.latent_width,
+        )?;
+        let tpf_elems = s1_grid.tokens_per_frame() * v_c;
+        s1_clean_v[..tpf_elems].copy_from_slice(&packed_f0);
+    }
+
+    let mut s1_cond = Ltx25ConditioningSet::default();
+    encode_and_apply_keyframes(
+        &ctx,
+        video_vae,
+        s1_grid,
+        v_c,
+        &mut s1_mask,
+        &mut s1_clean_v,
+        &mut s1_cond,
+        &inputs.keyframes,
+        1,
+    )?;
+    if let Some(ref rv) = inputs.reference_video {
+        s1_cond.reference_videos.push(encode_reference_video_conditioning(
+            &ctx,
+            video_vae,
+            rv.pixels_stage1,
+            rv,
+        )?);
+    }
+
+    let s1_video_state = Ltx25ExtendedVideoState::build(
+        &cfg,
+        &s1_mask,
+        &s1_clean_v,
+        None,
+        &s1_cond,
+        1.0,
+        req.seed,
+        0,
+        s1_grid.fps,
+    )?;
+    let s1_a_ch_mask = s1_mask.audio_channel_mask(a_c_packed);
+    let s1_init_a = noised_masked_f32(
+        &s1_clean_a,
+        &s1_a_ch_mask,
+        if has_a2vid { 0.0 } else { 1.0 },
+        Ltx25NoiseDraw::new(req.seed, 0, LTX25_AUDIO_NOISE_STREAM),
+    )?;
+
+    // Stage 1 denoising.
+    let (s1_out_v_packed, s1_out_a_packed, _, stage1_step_ms, _) = pipeline.denoise_conditioned(
+        &s1_video_state,
+        &s1_mask.audio_token_mask,
+        &s1_clean_a,
+        &s1_init_a,
+        &text_v_f32,
+        &text_a_f32,
+        text_tokens,
+        &req.plan.stage1_sigmas,
+        req.plan.stage1_eta,
+        req.seed,
+        0,
+        LTX25_ANCESTRAL_SEED_OFFSET,
+        None,
+        req.quant_policy.clone(),
+        req.attn_policy.clone(),
+        cb,
+    )?;
+
+    // 2x spatial latent upsample Stage 1 -> Stage 2.
+    let s1_v_5d_norm = unpack_video_latents_2d_to_5d_f32(
+        &s1_out_v_packed,
+        v_c,
+        s1_grid.latent_frames,
+        s1_grid.latent_height,
+        s1_grid.latent_width,
+    )?;
+    let (stage1_video_latents_5d, upscaled_video_latents_5d, up_norm_5d) =
+        upsample_video_5d_normalized(
+            &ctx,
+            upsampler,
+            video_vae,
+            &s1_v_5d_norm,
+            v_c,
+            s1_grid.latent_frames,
+            s1_grid.latent_height,
+            s1_grid.latent_width,
+        )?;
+    let mut s2_clean_v = pack_video_latents_5d_to_2d_f32(
+        &up_norm_5d,
+        v_c,
+        s2_grid.latent_frames,
+        s2_grid.latent_height,
+        s2_grid.latent_width,
+    )?;
+
+    if req.i2v
+        && let Some(ff_full) = inputs.first_frame_full_res
+    {
+        let expected_s2_shape = [1, v_c, 1, s2_grid.latent_height, s2_grid.latent_width];
+        let enc_f32 = ctx.scope(|s| -> strassen::Result<Result<Vec<f32>>> {
+            let encoded = match video_vae.encode(s, ff_full, None) {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            if encoded.shape() != expected_s2_shape {
+                return Ok(Err(Ltx25Error::Config(format!(
+                    "first_frame_full_res encoded shape {:?} != {expected_s2_shape:?}",
+                    encoded.shape()
+                ))));
+            }
+            Ok(Ok(s.to_host_f32(&encoded)?))
+        })??;
+        let packed_f0 = pack_video_latents_5d_to_2d_f32(
+            &enc_f32,
+            v_c,
+            1,
+            s2_grid.latent_height,
+            s2_grid.latent_width,
+        )?;
+        let tpf_elems = s2_grid.tokens_per_frame() * v_c;
+        s2_clean_v[..tpf_elems].copy_from_slice(&packed_f0);
+    }
+
+    let mut s2_cond = Ltx25ConditioningSet::default();
+    encode_and_apply_keyframes(
+        &ctx,
+        video_vae,
+        s2_grid,
+        v_c,
+        &mut s2_mask,
+        &mut s2_clean_v,
+        &mut s2_cond,
+        &inputs.keyframes,
+        2,
+    )?;
+    let saved_loras = Arc::clone(pipeline.loras());
+    if let Some(ref rv) = inputs.reference_video {
+        if rv.apply_stage2_ic_lora
+            && let Some(px2) = rv.pixels_stage2
+        {
+            s2_cond
+                .reference_videos
+                .push(encode_reference_video_conditioning(&ctx, video_vae, px2, rv)?);
+        }
+        if let Some(ref s2_loras) = rv.stage2_loras {
+            pipeline.set_loras(Arc::clone(s2_loras));
+        }
+    }
+
+    let s2_video_state = Ltx25ExtendedVideoState::build(
+        &cfg,
+        &s2_mask,
+        &s2_clean_v,
+        None,
+        &s2_cond,
+        req.plan.stage2_noise_scale,
+        req.seed,
+        1,
+        s2_grid.fps,
+    )?;
+    let s2_a_ch_mask = s2_mask.audio_channel_mask(a_c_packed);
+    let s2_init_a = noised_masked_f32(
+        &s1_out_a_packed,
+        &s2_a_ch_mask,
+        if freeze_stage2_audio {
+            0.0
+        } else {
+            req.plan.stage2_noise_scale
+        },
+        Ltx25NoiseDraw::new(req.seed, 1, LTX25_AUDIO_NOISE_STREAM),
+    )?;
+
+    let s2_res = pipeline.denoise_conditioned(
+        &s2_video_state,
+        &s2_mask.audio_token_mask,
+        &s1_out_a_packed,
+        &s2_init_a,
+        &text_v_f32,
+        &text_a_f32,
+        text_tokens,
+        &req.plan.stage2_sigmas,
+        req.plan.stage2_eta,
+        req.seed,
+        req.plan.stage1_steps(),
+        LTX25_ANCESTRAL_SEED_OFFSET,
+        None,
+        req.quant_policy.clone(),
+        req.attn_policy.clone(),
+        cb,
+    );
+    pipeline.set_loras(saved_loras);
+    let (s2_out_v_packed, s2_out_a_packed, _, stage2_step_ms, _) = s2_res?;
+
+    // Release DiT streamed residency before reactive adaptive 3D causal Video VAE decode.
+    pipeline.release_streamed_residency();
+
+    let final_v_5d_norm = unpack_video_latents_2d_to_5d_f32(
+        &s2_out_v_packed,
+        v_c,
+        s2_grid.latent_frames,
+        s2_grid.latent_height,
+        s2_grid.latent_width,
+    )?;
+
+    let v_shape = [
+        1,
+        v_c,
+        s2_grid.latent_frames,
+        s2_grid.latent_height,
+        s2_grid.latent_width,
+    ];
+    let final_video_latents_5d = ctx.scope(|s| {
+        let v_norm_t = s.from_host_f32_as_bf16(&final_v_5d_norm, v_shape)?;
+        let v_denorm_t = video_vae
+            .denormalize_latents(s, &v_norm_t)
+            .map_err(|e| match e {
+                Ltx25Error::Dit(se) => se,
+                other => strassen::Error::Config(other.to_string()),
+            })?;
+        s.to_host_f32(&v_denorm_t)
+    })?;
+    let (decoded_video_shape, decoded_video_f32) = video_vae
+        .decode_denormalized_host_f32_adaptive(
+            &ctx,
+            &final_video_latents_5d,
+            v_shape,
+            DType::Bf16,
+            None,
+        )?;
+
+    let keep_source_audio = inputs.audio_input.as_ref().is_some_and(|a| a.freeze_in_stage2);
+    let (
+        final_audio_latents_4d,
+        decoded_audio_shape,
+        decoded_audio_waveform_f32,
+        audio_output_sample_rate,
+    ) = ctx.scope(|s| {
+        let a_packed_t =
+            s.from_host_f32(&s2_out_a_packed, [1, s2_grid.audio_tokens(), a_c_packed])?;
+        let a_denorm_packed = audio_vae
+            .denormalize_packed(s, &a_packed_t)
+            .map_err(|e| match e {
+                Ltx25Error::Dit(se) => se,
+                other => strassen::Error::Config(other.to_string()),
+            })?;
+        let a_denorm_packed_host = s.to_host_f32(&a_denorm_packed)?;
+        let a_denorm_4d_host = unpack_audio_latents_2d_to_4d_f32(
+            &a_denorm_packed_host,
+            a_c,
+            s2_grid.audio_tokens(),
+            a_m,
+        )
+        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+
+        let (audio_shape, audio_wav, out_sr) = if !req.decode_audio {
+            (None, None, vocoder.config().output_sampling_rate)
+        } else if keep_source_audio
+            && let Some(ref audio_in) = inputs.audio_input
+        {
+            // Verbatim `A2VidPipelineTwoStage` line 497: ship original source waveform!
+            let (wav, shp, sr) =
+                trim_source_audio_stereo_f32(audio_in, s2_grid.pixel_frames, s2_grid.fps);
+            (Some(shp), Some(wav), sr)
+        } else {
+            let a_4d_t = s.from_host_f32(&a_denorm_4d_host, [1, a_c, s2_grid.audio_tokens(), a_m])?;
+            let mel_t = audio_vae.decode(s, &a_4d_t).map_err(|e| match e {
+                Ltx25Error::Dit(se) => se,
+                other => strassen::Error::Config(other.to_string()),
+            })?;
+            let wav_t = vocoder.forward(s, &mel_t).map_err(|e| match e {
+                Ltx25Error::Dit(se) => se,
+                other => strassen::Error::Config(other.to_string()),
+            })?;
+            let w_shape = [wav_t.dim(0)?, wav_t.dim(1)?, wav_t.dim(2)?];
+            let w_host = s.to_host_f32(&wav_t)?;
+            (Some(w_shape), Some(w_host), vocoder.config().output_sampling_rate)
+        };
+
+        Ok((a_denorm_4d_host, audio_shape, audio_wav, out_sr))
+    })?;
+
+    Ok(Ltx25TwoStageOutput {
+        stage1_video_latents_5d,
+        upscaled_video_latents_5d,
+        final_video_latents_5d,
+        final_audio_latents_4d,
+        decoded_video_shape,
+        decoded_video_f32,
+        decoded_audio_shape,
+        decoded_audio_waveform_f32,
+        audio_output_sample_rate,
+        stage1_step_ms,
+        stage2_step_ms,
+    })
+}
+
+/// Request parameters for verbatim upstream [`run_dfr_av`] (`DFRPipeline`).
+#[derive(Debug, Clone)]
+pub struct Ltx25DfrRequest {
+    pub requested_frames: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    /// `1` = Stage 1 at `H/2` + Stage 2 detailing at `H`;
+    /// `2` = Stage 1 at `H/4` + Stage 2 detailing at `H/2` + 4K UHD spatial epilogue at `H`.
+    pub spatial_upscalings: u32,
+    pub seed: u64,
+    pub i2v: bool,
+    pub decode_audio: bool,
+    pub stage1_sigmas: Vec<f64>,
+    pub stage2_sigmas: Vec<f64>,
+    /// `reference_downscale_factor` declared by the detailing IC-LoRA (default `2`).
+    pub detailing_downscale_factor: u32,
+    /// Stage-2 / epilogue LoRA set (`user_loras + detailing_lora @ strength 0.5`).
+    /// When `None`, reuses the pipeline's current LoRA set.
+    pub detailing_loras: Option<Arc<LoraSet>>,
+    pub quant_policy: QuantPolicy,
+    pub attn_policy: AttentionPolicy,
+    pub scratch_bytes: usize,
+}
+
+impl Ltx25DfrRequest {
+    pub fn new(requested_frames: u32, width: u32, height: u32, fps: f64, seed: u64) -> Self {
+        let spatial_upscalings = if width > 1920 || height > 1088 { 2 } else { 1 };
+        Self {
+            requested_frames,
+            width,
+            height,
+            fps,
+            spatial_upscalings,
+            seed,
+            i2v: false,
+            decode_audio: true,
+            stage1_sigmas: build_ltx25_schedule(&Ltx25ScheduleKind::DistilledStage1),
+            stage2_sigmas: build_ltx25_schedule(&Ltx25ScheduleKind::DistilledRefine),
+            detailing_downscale_factor: 2,
+            detailing_loras: None,
+            quant_policy: QuantPolicy::default(),
+            attn_policy: AttentionPolicy::default(),
+            scratch_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// Execute verbatim upstream `DFRPipeline` (`dfr_pipeline.py` + `dfr_stages.py`):
+/// 1. Resolve padded DFR canvas & segment keyframe positions `[S, 2S, ..., N' - 1]` (`S ∈ {24, 32}`).
+/// 2. Stage 1 (`H / 2^spatial_upscalings`, user LoRAs): denoise video + `VideoGeneratedKeyframeSlots`
+///    + audio (or frozen A2Vid audio). Save Stage-1 audio as shipped audio.
+/// 3. Stage 2 (`H / 2^(spatial_upscalings - 1)`, `user_loras + detailing_lora @ 0.5`): 2× upsample
+///    Stage-1 video & keyframe slots, attach seeded `VideoGeneratedKeyframeSlots` + Stage-1 video as
+///    IC-LoRA reference (`downscale_factor = detailing_downscale_factor`), denoise with `stage2_sigmas`.
+/// 4. Spatial Epilogue (when `spatial_upscalings == 2`, e.g. 4K UHD `3840×2176`): rebuild each Stage-2
+///    carry keyframe plane (plus opening frame 0 if no user image conditions frame 0) via single-frame
+///    VAE decode -> Lanczos-3 2× RGB stretch -> VAE encode, 2× upsample Stage-2 video, attach Stage-2
+///    video as IC-LoRA guide + rebuilt keyframes (`strength = 1.0`) + frozen Stage-1 audio, and run
+///    coarse/fine spatially-tiled denoising (`32×32` latent tiles, `2`-cell trapezoidal overlap).
+/// 5. Trim tail padding back to `requested_frames`, release DiT residency, decode final video &
+///    Stage-1 audio (trimmed to video duration).
+#[allow(clippy::too_many_arguments)]
+pub fn run_dfr_av(
+    connectors: &mut Ltx25TextConnectors,
+    pipeline: &mut Ltx25Pipeline,
+    upsampler: &LTX2LatentUpsamplerModel,
+    video_vae: &AutoencoderKLLTX2Video,
+    audio_vae: &AutoencoderKLLTX2Audio,
+    vocoder: &LTX2VocoderWithBWE,
+    text_encoder_hidden_states: &Tensor,
+    text_attention_mask: &[bool],
+    inputs: &Ltx25ExtendedInputs<'_>,
+    req: &Ltx25DfrRequest,
+    cb: &mut dyn RunCallbacks,
+) -> Result<Ltx25TwoStageOutput> {
+    if !matches!(req.spatial_upscalings, 1 | 2) {
+        return Err(Ltx25Error::Config(format!(
+            "DFR spatial_upscalings must be 1 or 2, got {}",
+            req.spatial_upscalings
+        )));
+    }
+    let divisor = if req.spatial_upscalings == 1 { 64 } else { 128 };
+    if req.width == 0
+        || req.height == 0
+        || !req.width.is_multiple_of(divisor)
+        || !req.height.is_multiple_of(divisor)
+    {
+        return Err(Ltx25Error::Grid(format!(
+            "DFR resolution ({}x{}) with spatial_upscalings={} must be multiples of {divisor}",
+            req.width, req.height, req.spatial_upscalings
+        )));
+    }
+    if req.stage1_sigmas.len() < 2 || req.stage2_sigmas.len() < 2 {
+        return Err(Ltx25Error::Config(
+            "DFR stage1_sigmas and stage2_sigmas must each have at least 2 entries".into(),
+        ));
+    }
+
+    let (canvas_frames, _segment, keyframe_positions) = dfr_resolve_canvas(req.requested_frames)?;
+    let spatial_div = 1u32 << req.spatial_upscalings;
+    let s1_w = req.width / spatial_div;
+    let s1_h = req.height / spatial_div;
+    let s2_w = req.width / (spatial_div / 2);
+    let s2_h = req.height / (spatial_div / 2);
+    let cond_fps = dfr_conditioning_fps(req.fps);
+
+    let s1_grid = Ltx25LatentGrid::from_pixels(canvas_frames, s1_h, s1_w, req.fps)?;
+    let s2_grid = Ltx25LatentGrid::from_pixels(canvas_frames, s2_h, s2_w, req.fps)?;
+    let final_grid = Ltx25LatentGrid::from_pixels(canvas_frames, req.height, req.width, req.fps)?;
+
+    let engine = Arc::clone(pipeline.engine());
+    let mut ctx = StepCtx::with_engine(engine, req.scratch_bytes)?
+        .with_quant_policy(req.quant_policy.clone())
+        .with_attn_policy(req.attn_policy.clone())
+        .with_cancel(cb.cancel_token());
+
+    let (text_tokens, text_v_f32, text_a_f32) = ctx.scope_mut(|s| {
+        let conn_out = connectors
+            .forward(s, text_encoder_hidden_states, text_attention_mask)
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        let tokens = conn_out.video_embeds.dim(1)?;
+        let tv = s.to_host_f32(&conn_out.video_embeds)?;
+        let ta = s.to_host_f32(&conn_out.audio_embeds)?;
+        Ok((tokens, tv, ta))
+    })?;
+
+    let cfg = pipeline.config().clone();
+    let v_c = cfg.in_channels as usize;
+    let a_c_packed = cfg.audio_in_channels as usize;
+    let a_c = audio_vae.config().latent_channels;
+    let a_m = audio_vae.config().mel_bins / crate::audio_vae::LTX25_AUDIO_VAE_LATENT_DOWNSAMPLE_FACTOR;
+    if a_c * a_m != a_c_packed {
+        return Err(Ltx25Error::Config(format!(
+            "audio VAE packed channels ({a_c} * {a_m}) != transformer audio_in_channels ({a_c_packed})"
+        )));
+    }
+
+    let has_a2vid = inputs.audio_input.is_some();
+    let s1_clean_a = if let Some(ref audio_in) = inputs.audio_input {
+        encode_audio_input_packed(&ctx, audio_vae, audio_in, s1_grid.audio_tokens(), a_c_packed)?
+    } else {
+        vec![0.0_f32; s1_grid.audio_tokens() * a_c_packed]
+    };
+
+    // --- Stage 1: quarter-res (4K) or half-res (1080p) base + generated keyframe slots ---
+    let mut s1_mask = if req.i2v {
+        TemporalRegionMask::i2v(s1_grid)
+    } else {
+        TemporalRegionMask::t2v(s1_grid).with_first_frame_keyframe_marker(true)
+    };
+    if has_a2vid {
+        s1_mask = s1_mask.with_frozen_audio();
+    }
+    let mut s1_clean_v = vec![0.0_f32; s1_grid.video_tokens() * v_c];
+    if req.i2v
+        && let Some(ff_low) = inputs.first_frame_low_res
+    {
+        let enc_f32 = ctx.scope(|s| -> strassen::Result<Result<Vec<f32>>> {
+            let encoded = match video_vae.encode(s, ff_low, None) {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(s.to_host_f32(&encoded)?))
+        })??;
+        let packed_f0 = pack_video_latents_5d_to_2d_f32(
+            &enc_f32,
+            v_c,
+            1,
+            s1_grid.latent_height,
+            s1_grid.latent_width,
+        )?;
+        let tpf_elems = s1_grid.tokens_per_frame() * v_c;
+        s1_clean_v[..tpf_elems].copy_from_slice(&packed_f0);
+    }
+    let mut s1_cond = Ltx25ConditioningSet {
+        generated_slots: Some(Ltx25GeneratedKeyframeSlots::new(
+            keyframe_positions.clone(),
+            None,
+        )?),
+        ..Default::default()
+    };
+    encode_and_apply_keyframes(
+        &ctx,
+        video_vae,
+        s1_grid,
+        v_c,
+        &mut s1_mask,
+        &mut s1_clean_v,
+        &mut s1_cond,
+        &inputs.keyframes,
+        1,
+    )?;
+
+    let s1_video_state = Ltx25ExtendedVideoState::build(
+        &cfg,
+        &s1_mask,
+        &s1_clean_v,
+        None,
+        &s1_cond,
+        1.0,
+        req.seed,
+        0,
+        cond_fps,
+    )?;
+    let s1_a_ch_mask = s1_mask.audio_channel_mask(a_c_packed);
+    let s1_init_a = noised_masked_f32(
+        &s1_clean_a,
+        &s1_a_ch_mask,
+        if has_a2vid { 0.0 } else { 1.0 },
+        Ltx25NoiseDraw::new(req.seed, 0, LTX25_AUDIO_NOISE_STREAM),
+    )?;
+
+    let (s1_out_v_packed, s1_out_a_packed, s1_gen_kf_opt, stage1_step_ms, _) = pipeline
+        .denoise_conditioned(
+            &s1_video_state,
+            &s1_mask.audio_token_mask,
+            &s1_clean_a,
+            &s1_init_a,
+            &text_v_f32,
+            &text_a_f32,
+            text_tokens,
+            &req.stage1_sigmas,
+            1.0,
+            req.seed,
+            0,
+            LTX25_ANCESTRAL_SEED_OFFSET,
+            None,
+            req.quant_policy.clone(),
+            req.attn_policy.clone(),
+            cb,
+        )?;
+    let s1_gen_kf_5d = s1_gen_kf_opt.ok_or_else(|| {
+        Ltx25Error::Runtime("DFR Stage 1 produced no generated keyframe slots".into())
+    })?;
+    let s1_v_5d_norm = unpack_video_latents_2d_to_5d_f32(
+        &s1_out_v_packed,
+        v_c,
+        s1_grid.latent_frames,
+        s1_grid.latent_height,
+        s1_grid.latent_width,
+    )?;
+
+    // --- Stage 2: spatial 2x upsample + detailing IC-LoRA + seeded slots ---
+    let (stage1_video_latents_5d, upscaled_video_latents_5d, s2_up_norm_5d) =
+        upsample_video_5d_normalized(
+            &ctx,
+            upsampler,
+            video_vae,
+            &s1_v_5d_norm,
+            v_c,
+            s1_grid.latent_frames,
+            s1_grid.latent_height,
+            s1_grid.latent_width,
+        )?;
+    let (_, _, s2_up_kf_norm_5d) = upsample_video_5d_normalized(
+        &ctx,
+        upsampler,
+        video_vae,
+        &s1_gen_kf_5d,
+        v_c,
+        keyframe_positions.len(),
+        s1_grid.latent_height,
+        s1_grid.latent_width,
+    )?;
+
+    let mut s2_mask = if req.i2v {
+        TemporalRegionMask::i2v(s2_grid)
+    } else {
+        TemporalRegionMask::t2v(s2_grid).with_first_frame_keyframe_marker(true)
+    };
+    if has_a2vid {
+        s2_mask = s2_mask.with_frozen_audio();
+    }
+    let mut s2_clean_v = pack_video_latents_5d_to_2d_f32(
+        &s2_up_norm_5d,
+        v_c,
+        s2_grid.latent_frames,
+        s2_grid.latent_height,
+        s2_grid.latent_width,
+    )?;
+    if req.i2v
+        && let Some(ff_s2) = inputs.first_frame_full_res
+    {
+        let enc_f32 = ctx.scope(|s| -> strassen::Result<Result<Vec<f32>>> {
+            let encoded = match video_vae.encode(s, ff_s2, None) {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(s.to_host_f32(&encoded)?))
+        })??;
+        let packed_f0 = pack_video_latents_5d_to_2d_f32(
+            &enc_f32,
+            v_c,
+            1,
+            s2_grid.latent_height,
+            s2_grid.latent_width,
+        )?;
+        let tpf_elems = s2_grid.tokens_per_frame() * v_c;
+        s2_clean_v[..tpf_elems].copy_from_slice(&packed_f0);
+    }
+
+    let mut s2_cond = Ltx25ConditioningSet {
+        generated_slots: Some(Ltx25GeneratedKeyframeSlots::new(
+            keyframe_positions.clone(),
+            Some(s2_up_kf_norm_5d),
+        )?),
+        reference_videos: vec![Ltx25ReferenceVideoConditioning::new(
+            s1_v_5d_norm,
+            s1_grid.latent_frames,
+            s1_grid.latent_height,
+            s1_grid.latent_width,
+            req.detailing_downscale_factor,
+            1,
+            1.0,
+            1.0,
+        )?],
+        ..Default::default()
+    };
+    encode_and_apply_keyframes(
+        &ctx,
+        video_vae,
+        s2_grid,
+        v_c,
+        &mut s2_mask,
+        &mut s2_clean_v,
+        &mut s2_cond,
+        &inputs.keyframes,
+        2,
+    )?;
+
+    let s2_noise_scale = req.stage2_sigmas[0];
+    let s2_video_state = Ltx25ExtendedVideoState::build(
+        &cfg,
+        &s2_mask,
+        &s2_clean_v,
+        None,
+        &s2_cond,
+        s2_noise_scale,
+        req.seed,
+        1,
+        cond_fps,
+    )?;
+    let s2_a_ch_mask = s2_mask.audio_channel_mask(a_c_packed);
+    let s2_init_a = noised_masked_f32(
+        &s1_out_a_packed,
+        &s2_a_ch_mask,
+        if has_a2vid { 0.0 } else { s2_noise_scale },
+        Ltx25NoiseDraw::new(req.seed, 1, LTX25_AUDIO_NOISE_STREAM),
+    )?;
+
+    // Swap detailing IC-LoRA in-place onto the shared transformer (0 base weight reload!).
+    let saved_loras = Arc::clone(pipeline.loras());
+    if let Some(ref det_loras) = req.detailing_loras {
+        pipeline.set_loras(Arc::clone(det_loras));
+    }
+
+    let s1_steps = req.stage1_sigmas.len().saturating_sub(1);
+    let s2_res = pipeline.denoise_conditioned(
+        &s2_video_state,
+        &s2_mask.audio_token_mask,
+        &s1_out_a_packed,
+        &s2_init_a,
+        &text_v_f32,
+        &text_a_f32,
+        text_tokens,
+        &req.stage2_sigmas,
+        1.0,
+        req.seed,
+        s1_steps,
+        DFR_ANCESTRAL_STAGE2_SEED_OFFSET,
+        None,
+        req.quant_policy.clone(),
+        req.attn_policy.clone(),
+        cb,
+    );
+    let (s2_out_v_packed, _s2_out_a_discarded, s2_gen_kf_opt, mut stage2_step_ms) = match s2_res {
+        Ok((v, a, kf, ms, _)) => (v, a, kf, ms),
+        Err(e) => {
+            pipeline.set_loras(saved_loras);
+            return Err(e);
+        }
+    };
+    let s2_v_5d_norm = unpack_video_latents_2d_to_5d_f32(
+        &s2_out_v_packed,
+        v_c,
+        s2_grid.latent_frames,
+        s2_grid.latent_height,
+        s2_grid.latent_width,
+    )?;
+
+    // --- Optional Spatial Epilogue (`spatial_upscalings == 2`, e.g. 4K UHD 3840x2176) ---
+    let final_canvas_norm_5d = if req.spatial_upscalings == 2 {
+        let s2_kf_5d = match s2_gen_kf_opt {
+            Some(kf) => kf,
+            None => {
+                pipeline.set_loras(saved_loras);
+                return Err(Ltx25Error::Runtime(
+                    "DFR Stage 2 produced no carry keyframes for 4K spatial epilogue".into(),
+                ));
+            }
+        };
+
+        // Rebuild each carry keyframe plane at 4K via single-frame VAE decode -> Lanczos-x2 -> encode.
+        let mut epi_cond = Ltx25ConditioningSet::default();
+        let num_k = keyframe_positions.len();
+        for (k_idx, &pos) in keyframe_positions.iter().enumerate() {
+            let plane = slice_5d_single_frame(
+                &s2_kf_5d,
+                v_c,
+                num_k,
+                s2_grid.latent_height,
+                s2_grid.latent_width,
+                k_idx,
+            );
+            let rebuilt = match rebuild_dfr_carry_plane_lanczos_x2(
+                &ctx,
+                video_vae,
+                &plane,
+                v_c,
+                s2_grid.latent_height,
+                s2_grid.latent_width,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    pipeline.set_loras(saved_loras);
+                    return Err(e);
+                }
+            };
+            epi_cond
+                .keyframes
+                .push(Ltx25KeyframeConditioning::single_frame(
+                    rebuilt,
+                    final_grid.latent_height,
+                    final_grid.latent_width,
+                    pos as i32,
+                    DFR_EPILOGUE_KEYFRAME_STRENGTH,
+                )?);
+        }
+        // Verbatim `dfr_stages.py:812-818`: anchor frame 0 on generated opening plane if no user
+        // image conditions frame 0 at epilogue resolution.
+        let has_user_epi_frame0 = (req.i2v && inputs.first_frame_epilogue.is_some())
+            || inputs
+                .keyframes
+                .iter()
+                .any(|k| k.frame_idx == 0 && k.pixels_epilogue.is_some());
+        if !has_user_epi_frame0 {
+            let open_plane = slice_5d_single_frame(
+                &s2_v_5d_norm,
+                v_c,
+                s2_grid.latent_frames,
+                s2_grid.latent_height,
+                s2_grid.latent_width,
+                0,
+            );
+            let rebuilt_open = match rebuild_dfr_carry_plane_lanczos_x2(
+                &ctx,
+                video_vae,
+                &open_plane,
+                v_c,
+                s2_grid.latent_height,
+                s2_grid.latent_width,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    pipeline.set_loras(saved_loras);
+                    return Err(e);
+                }
+            };
+            epi_cond
+                .keyframes
+                .push(Ltx25KeyframeConditioning::single_frame(
+                    rebuilt_open,
+                    final_grid.latent_height,
+                    final_grid.latent_width,
+                    0,
+                    DFR_EPILOGUE_KEYFRAME_STRENGTH,
+                )?);
+        }
+
+        // Upsample Stage-2 video latent 2x to 4K; keep Stage-2 latent as IC-LoRA guide.
+        let (_, _, epi_up_norm_5d) = match upsample_video_5d_normalized(
+            &ctx,
+            upsampler,
+            video_vae,
+            &s2_v_5d_norm,
+            v_c,
+            s2_grid.latent_frames,
+            s2_grid.latent_height,
+            s2_grid.latent_width,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                pipeline.set_loras(saved_loras);
+                return Err(e);
+            }
+        };
+        epi_cond
+            .reference_videos
+            .push(Ltx25ReferenceVideoConditioning::new(
+                s2_v_5d_norm,
+                s2_grid.latent_frames,
+                s2_grid.latent_height,
+                s2_grid.latent_width,
+                req.detailing_downscale_factor,
+                1,
+                1.0,
+                1.0,
+            )?);
+
+        let mut epi_mask = if req.i2v && inputs.first_frame_epilogue.is_some() {
+            TemporalRegionMask::i2v(final_grid).with_frozen_audio()
+        } else {
+            TemporalRegionMask::t2v(final_grid)
+                .with_first_frame_keyframe_marker(true)
+                .with_frozen_audio()
+        };
+        let mut epi_clean_v = pack_video_latents_5d_to_2d_f32(
+            &epi_up_norm_5d,
+            v_c,
+            final_grid.latent_frames,
+            final_grid.latent_height,
+            final_grid.latent_width,
+        )?;
+        if req.i2v
+            && let Some(ff_epi) = inputs.first_frame_epilogue
+        {
+            let enc_f32 = match ctx.scope(|s| -> strassen::Result<Result<Vec<f32>>> {
+                let encoded = match video_vae.encode(s, ff_epi, None) {
+                    Ok(t) => t,
+                    Err(e) => return Ok(Err(e)),
+                };
+                Ok(Ok(s.to_host_f32(&encoded)?))
+            }) {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    pipeline.set_loras(saved_loras);
+                    return Err(e);
+                }
+                Err(e) => {
+                    pipeline.set_loras(saved_loras);
+                    return Err(Ltx25Error::Dit(e));
+                }
+            };
+            let packed_f0 = pack_video_latents_5d_to_2d_f32(
+                &enc_f32,
+                v_c,
+                1,
+                final_grid.latent_height,
+                final_grid.latent_width,
+            )?;
+            let tpf_elems = final_grid.tokens_per_frame() * v_c;
+            epi_clean_v[..tpf_elems].copy_from_slice(&packed_f0);
+        }
+        if let Err(e) = encode_and_apply_keyframes(
+            &ctx,
+            video_vae,
+            final_grid,
+            v_c,
+            &mut epi_mask,
+            &mut epi_clean_v,
+            &mut epi_cond,
+            &inputs.keyframes,
+            3,
+        ) {
+            pipeline.set_loras(saved_loras);
+            return Err(e);
+        }
+
+        // Split detailing sigmas into coarse `[s0, s1]` + fine `[s1, ..., 0]` (verbatim `dfr_stages.py:1007-1110`).
+        let (coarse_sigmas, fine_sigmas) = if req.stage2_sigmas.len() == 2 {
+            (&req.stage2_sigmas[..], None)
+        } else {
+            (&req.stage2_sigmas[..2], Some(&req.stage2_sigmas[1..]))
+        };
+
+        let coarse_state = Ltx25ExtendedVideoState::build(
+            &cfg,
+            &epi_mask,
+            &epi_clean_v,
+            None,
+            &epi_cond,
+            coarse_sigmas[0],
+            req.seed.wrapping_add(2000),
+            0,
+            cond_fps,
+        )?;
+        let tiling_plan = Ltx25SpatialTilingPlan::for_dfr_epilogue(&coarse_state);
+        let step_base = s1_steps + req.stage2_sigmas.len().saturating_sub(1);
+        let coarse_res = pipeline.denoise_conditioned(
+            &coarse_state,
+            &epi_mask.audio_token_mask,
+            &s1_out_a_packed,
+            &s1_out_a_packed,
+            &text_v_f32,
+            &text_a_f32,
+            text_tokens,
+            coarse_sigmas,
+            1.0,
+            req.seed,
+            step_base,
+            DFR_EPILOGUE_ANCESTRAL_SEED_OFFSET,
+            tiling_plan.as_ref(),
+            req.quant_policy.clone(),
+            req.attn_policy.clone(),
+            cb,
+        );
+        let (mut epi_v_packed, coarse_ms) = match coarse_res {
+            Ok((v, _, _, ms, _)) => (v, ms),
+            Err(e) => {
+                pipeline.set_loras(saved_loras);
+                return Err(e);
+            }
+        };
+        stage2_step_ms.extend(coarse_ms);
+
+        if let Some(fine_s) = fine_sigmas {
+            let fine_state = Ltx25ExtendedVideoState::build(
+                &cfg,
+                &epi_mask,
+                &epi_v_packed,
+                None,
+                &epi_cond,
+                0.0,
+                req.seed.wrapping_add(2000),
+                1,
+                cond_fps,
+            )?;
+            let fine_tiling = Ltx25SpatialTilingPlan::for_dfr_epilogue(&fine_state);
+            let fine_res = pipeline.denoise_conditioned(
+                &fine_state,
+                &epi_mask.audio_token_mask,
+                &s1_out_a_packed,
+                &s1_out_a_packed,
+                &text_v_f32,
+                &text_a_f32,
+                text_tokens,
+                fine_s,
+                1.0,
+                req.seed,
+                step_base + coarse_sigmas.len().saturating_sub(1),
+                DFR_EPILOGUE_ANCESTRAL_SEED_OFFSET,
+                fine_tiling.as_ref(),
+                req.quant_policy.clone(),
+                req.attn_policy.clone(),
+                cb,
+            );
+            match fine_res {
+                Ok((v, _, _, ms, _)) => {
+                    epi_v_packed = v;
+                    stage2_step_ms.extend(ms);
+                }
+                Err(e) => {
+                    pipeline.set_loras(saved_loras);
+                    return Err(e);
+                }
+            }
+        }
+
+        unpack_video_latents_2d_to_5d_f32(
+            &epi_v_packed,
+            v_c,
+            final_grid.latent_frames,
+            final_grid.latent_height,
+            final_grid.latent_width,
+        )?
+    } else {
+        s2_v_5d_norm
+    };
+
+    // Always restore user LoRAs on the warm transformer!
+    pipeline.set_loras(saved_loras);
+
+    // Trim padded canvas tail back to `req.requested_frames` (verbatim `dfr_helpers/ops.py:320-335`).
+    let (trimmed_norm_5d, keep_latents) = dfr_trim_video_latents_5d(
+        &final_canvas_norm_5d,
+        v_c,
+        final_grid.latent_frames,
+        final_grid.latent_height,
+        final_grid.latent_width,
+        req.requested_frames,
+    )?;
+
+    // Release DiT streamed residency before reactive adaptive Video VAE decode (4K UHD safe).
+    pipeline.release_streamed_residency();
+
+    let v_shape = [
+        1,
+        v_c,
+        keep_latents,
+        final_grid.latent_height,
+        final_grid.latent_width,
+    ];
+    let final_video_latents_5d = ctx.scope(|s| {
+        let v_norm_t = s.from_host_f32_as_bf16(&trimmed_norm_5d, v_shape)?;
+        let v_denorm_t = video_vae
+            .denormalize_latents(s, &v_norm_t)
+            .map_err(|e| match e {
+                Ltx25Error::Dit(se) => se,
+                other => strassen::Error::Config(other.to_string()),
+            })?;
+        s.to_host_f32(&v_denorm_t)
+    })?;
+    let (decoded_video_shape, decoded_video_f32) = video_vae
+        .decode_denormalized_host_f32_adaptive(
+            &ctx,
+            &final_video_latents_5d,
+            v_shape,
+            DType::Bf16,
+            None,
+        )?;
+
+    let (
+        final_audio_latents_4d,
+        decoded_audio_shape,
+        decoded_audio_waveform_f32,
+        audio_output_sample_rate,
+    ) = ctx.scope(|s| {
+        // Shipped audio always comes from Stage 1 (verbatim `dfr_pipeline.py:94-98,477-481`).
+        let a_packed_t =
+            s.from_host_f32(&s1_out_a_packed, [1, s1_grid.audio_tokens(), a_c_packed])?;
+        let a_denorm_packed = audio_vae
+            .denormalize_packed(s, &a_packed_t)
+            .map_err(|e| match e {
+                Ltx25Error::Dit(se) => se,
+                other => strassen::Error::Config(other.to_string()),
+            })?;
+        let a_denorm_packed_host = s.to_host_f32(&a_denorm_packed)?;
+        let a_denorm_4d_host = unpack_audio_latents_2d_to_4d_f32(
+            &a_denorm_packed_host,
+            a_c,
+            s1_grid.audio_tokens(),
+            a_m,
+        )
+        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+
+        let (audio_shape, audio_wav, out_sr) = if !req.decode_audio {
+            (None, None, vocoder.config().output_sampling_rate)
+        } else if let Some(ref audio_in) = inputs.audio_input {
+            let (wav, shp, sr) =
+                trim_source_audio_stereo_f32(audio_in, req.requested_frames, req.fps);
+            (Some(shp), Some(wav), sr)
+        } else {
+            let a_4d_t = s.from_host_f32(&a_denorm_4d_host, [1, a_c, s1_grid.audio_tokens(), a_m])?;
+            let mel_t = audio_vae.decode(s, &a_4d_t).map_err(|e| match e {
+                Ltx25Error::Dit(se) => se,
+                other => strassen::Error::Config(other.to_string()),
+            })?;
+            let wav_t = vocoder.forward(s, &mel_t).map_err(|e| match e {
+                Ltx25Error::Dit(se) => se,
+                other => strassen::Error::Config(other.to_string()),
+            })?;
+            let w_shape = [wav_t.dim(0)?, wav_t.dim(1)?, wav_t.dim(2)?];
+            let w_host = s.to_host_f32(&wav_t)?;
+            let sr = vocoder.config().output_sampling_rate;
+            let (trimmed_wav, trimmed_shape) =
+                trim_decoded_audio_stereo_f32(&w_host, w_shape, sr, req.requested_frames, req.fps);
+            (Some(trimmed_shape), Some(trimmed_wav), sr)
+        };
+
+        Ok((a_denorm_4d_host, audio_shape, audio_wav, out_sr))
+    })?;
+
+    Ok(Ltx25TwoStageOutput {
+        stage1_video_latents_5d,
+        upscaled_video_latents_5d,
+        final_video_latents_5d,
+        final_audio_latents_4d,
+        decoded_video_shape,
+        decoded_video_f32,
+        decoded_audio_shape,
+        decoded_audio_waveform_f32,
+        audio_output_sample_rate,
         stage1_step_ms,
         stage2_step_ms,
     })

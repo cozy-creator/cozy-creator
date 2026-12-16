@@ -4432,9 +4432,13 @@ impl ExecutorSession {
                 Ok(r) => r,
                 Err(detail) => return make_prepare_err(prep.request_id, detail),
             };
+            let ref_count = u32::from(ltx_req.first_frame.is_some())
+                + u32::from(ltx_req.last_frame.is_some())
+                + (ltx_req.keyframes.len() as u32)
+                + u32::from(ltx_req.video_input.is_some());
             let geometry =
                 DenoiseGeometry::video(ltx_req.width, ltx_req.height, ltx_req.num_frames)
-                    .with_reference_tokens(u32::from(ltx_req.first_frame.is_some()));
+                    .with_reference_tokens(ref_count);
             let timesteps = loaded
                 .model
                 .as_dit()
@@ -10410,6 +10414,32 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
         target_arch_explicit,
         sidecar_override,
     )?;
+    let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+        &loaded.primary_checkpoint,
+        loaded
+            .slots
+            .iter()
+            .filter(|(k, _)| {
+                !is_slot_unbound(invoke, k)
+                    && !matches!(slot_leaf_name(k), "full" | "model")
+            })
+            .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+    );
+    let detailing_lora = loaded
+        .slots
+        .iter()
+        .find(|(k, _)| {
+            !is_slot_unbound(invoke, k)
+                && matches!(
+                    slot_leaf_name(k)
+                        .trim()
+                        .to_ascii_lowercase()
+                        .replace('-', "_")
+                        .as_str(),
+                    "detailing_lora" | "dfr_lora" | "pixel_spatial_upscaler"
+                )
+        })
+        .map(|(_, s)| Arc::clone(&s.checkpoint));
     let checkpoints = crate::ltx25_app::Ltx25Checkpoints {
         primary: Arc::clone(&loaded.primary_checkpoint),
         connectors: loaded.connectors_checkpoint.clone(),
@@ -10417,11 +10447,13 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
         video_vae: loaded.vae_checkpoint.clone(),
         audio_vae: loaded.audio_vae_checkpoint.clone(),
         vocoder: loaded.vocoder_checkpoint.clone(),
+        detailing_lora,
     };
     crate::ltx25_app::run_ltx25_real_gpu_pipeline(
         &invoke.request_id,
         req,
         &checkpoints,
+        &lora_slots,
         &loaded.warm_runner,
         device_ordinal,
         vram_budget_bytes,
@@ -13530,6 +13562,10 @@ pub(crate) fn is_optional_companion_slot(slot_name: &str) -> bool {
             | "edit_model"
             | "edit_turbo_lora"
             | "magic_prompt_lora"
+            | "detailing_lora"
+            | "dfr_lora"
+            | "pixel_spatial_upscaler"
+            | "temporal_upsampler"
             | "refiner"
     ) || leaf.starts_with("ip_adapter")
         || leaf.starts_with("control_")

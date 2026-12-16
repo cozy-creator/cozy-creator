@@ -1416,4 +1416,68 @@ mod tests {
         assert_eq!(ar["extra"]["ratios"]["min"], serde_json::json!(0.25));
         assert_eq!(ar["extra"]["ratios"]["max"], serde_json::json!(4));
     }
+
+    #[test]
+    fn ltx25_builtin_exposes_loras_keyframes_a2vid_ic_lora_4k_dfr_and_prompt_upsampling() {
+        let builtin = find("ltx-2.5").expect("ltx-2.5 builtin");
+        let parsed: serde_json::Value =
+            serde_json::from_str(builtin.interface_json).expect("valid ltx-2.5.json");
+        let entrypoints = parsed["entrypoints"].as_array().expect("entrypoints array");
+
+        for ep_name in ["generate", "retake"] {
+            let ep = entrypoints
+                .iter()
+                .find(|e| e["name"] == ep_name)
+                .unwrap_or_else(|| panic!("missing entrypoint {ep_name}"));
+            let models = ep["models"].as_array().unwrap();
+            let model = models
+                .iter()
+                .find(|m| m["class"] == "Ltx25")
+                .unwrap_or_else(|| panic!("{ep_name} missing Ltx25 model slot"));
+            assert_eq!(model["loras"], serde_json::json!(["transformer"]));
+            for companion in ["face_detector", "face_embedder", "face_swapper"] {
+                let expected_path = format!("{ep_name}.models.{companion}");
+                assert!(
+                    models.iter().any(|m| m["path"] == expected_path),
+                    "{ep_name} missing preserved face_identity slot {expected_path}"
+                );
+            }
+        }
+
+        let generate_ep = entrypoints
+            .iter()
+            .find(|e| e["name"] == "generate")
+            .expect("generate entrypoint");
+        let fields = generate_ep["request"]["fields"]
+            .as_array()
+            .expect("fields array");
+        for name in [
+            "last_frame",
+            "audio_input",
+            "video_input",
+            "dfr",
+            "prompt_upsampling",
+        ] {
+            assert!(
+                fields.iter().any(|f| f["name"] == name),
+                "ltx-2.5 generate missing field {name}"
+            );
+        }
+        let res_field = fields
+            .iter()
+            .find(|f| f["name"] == "resolution")
+            .expect("resolution field");
+        assert_eq!(
+            res_field["type"]["literal"],
+            serde_json::json!(["720p", "1080p", "4k"])
+        );
+        assert_eq!(generate_ep["invocable"]["defaults"]["request/dfr"], false);
+        assert_eq!(
+            generate_ep["invocable"]["defaults"]["request/prompt_upsampling"],
+            false
+        );
+        // Ensure full `Interface` parser accepts the updated builtin cleanly.
+        let iface = builtin.interface();
+        assert!(iface.callables.iter().any(|c| c.name == "generate"));
+    }
 }
