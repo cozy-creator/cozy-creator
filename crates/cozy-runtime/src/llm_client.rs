@@ -11400,6 +11400,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(precomputed_stages, vec!["encoding prompt"]);
+        let mut client = warm_cache.slot.lock().unwrap().take().unwrap();
         assert!(!should_restore_loaded_on_load_cancel(
             false, false, true, "llm-pe"
         ));
