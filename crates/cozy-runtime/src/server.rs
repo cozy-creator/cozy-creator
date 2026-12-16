@@ -12221,9 +12221,20 @@ fn resolve_and_validate_invoke_devices(
                 "multi-GPU execution on devices {devs:?} is not supported for {target_label}: supported degrees are [1]"
             )));
         }
+        // Format `spec` using the matching `CUDA_VISIBLE_DEVICES` token for each logical ordinal
+        // so downstream `resolve_cuda_device_ordinal(&spec, cvd)` never double-remaps under
+        // partitioned or reordered masks (e.g. `CVD="1,2"` + logical `[1]` -> `"2"` -> `1`).
+        let visible: Vec<&str> = cuda_visible_devices
+            .map(|cvd| cvd.split(',').map(str::trim).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
         let spec = devs
             .iter()
-            .map(|d| d.to_string())
+            .map(|&d| {
+                visible
+                    .get(d as usize)
+                    .map(|&tok| tok.to_owned())
+                    .unwrap_or_else(|| d.to_string())
+            })
             .collect::<Vec<_>>()
             .join(",");
         return Ok((spec, devs));
@@ -23606,15 +23617,29 @@ mod tests {
         .unwrap_err();
         assert!(matches!(uuid_err, InvokeDeviceError::UnsupportedMultiGpu(_)));
 
-        // Single-device `Start.devices` under partitioned `CUDA_VISIBLE_DEVICES` resolves cleanly.
+        // Single-device `Start.devices` and logical `Invoke.target_devices` under partitioned,
+        // reordered, or UUID `CUDA_VISIBLE_DEVICES` masks must round-trip without double-remapping.
         assert_eq!(
             resolve_and_validate_invoke_devices("1", &[], Some("1"), "flux2/generate").unwrap(),
             ("1".to_owned(), vec![0])
         );
-        assert_eq!(
-            resolve_and_validate_invoke_devices("", &[0], Some("1"), "flux2/generate").unwrap(),
-            ("0".to_owned(), vec![0])
-        );
+        for (cvd, logical, expected_spec) in [
+            (Some("1"), 0, "1"),
+            (Some("1,2"), 1, "2"),
+            (Some("1,0"), 0, "1"),
+            (Some("GPU-aaaa,GPU-bbbb"), 1, "GPU-bbbb"),
+            (None, 1, "1"),
+        ] {
+            let (devices, target_devs) =
+                resolve_and_validate_invoke_devices("", &[logical], cvd, "flux2/generate").unwrap();
+            assert_eq!(devices, expected_spec);
+            assert_eq!(target_devs, vec![logical]);
+            assert_eq!(
+                resolve_cuda_device_ordinal(&devices, cvd),
+                target_devs[0],
+                "downstream resolve_cuda_device_ordinal must preserve logical ordinal {logical} under CVD={cvd:?}"
+            );
+        }
         assert_eq!(
             resolve_and_validate_invoke_devices("", &[], None, "quantize").unwrap(),
             (String::new(), Vec::new())
