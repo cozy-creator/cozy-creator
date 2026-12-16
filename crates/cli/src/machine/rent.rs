@@ -164,25 +164,29 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
 
 /// The OpenSSH public key `--ssh` names (none: the user's own), as one line; which file it is, said.
 fn ssh_key(ctx: &Context, file: Option<&std::path::Path>) -> Result<String, Error> {
-    let file = match file {
-        Some(file) => file.to_path_buf(),
-        None => ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"]
-            .iter()
-            .map(|name| ctx.user_home.join(".ssh").join(name))
-            .find(|path| path.is_file())
-            .ok_or_else(|| {
+    let (file, key) = match file {
+        Some(file) => {
+            let key = api::config::read_ssh_public_key_file(file).map_err(|err| {
+                if err.code == "ssh_key_invalid" {
+                    err.remedy("Provide the .pub file with --ssh <file>")
+                } else {
+                    err
+                }
+            })?;
+            (file.to_path_buf(), key)
+        }
+        None => api::config::read_default_ssh_public_key(&ctx.user_home).map_err(|err| {
+            if err.code == "ssh_key_missing" {
                 Error::new(Kind::Usage, "ssh_key_missing", "no SSH public key in ~/.ssh")
                     .remedy("Create a key with `ssh-keygen -t ed25519`, or provide an existing .pub file with --ssh <file>")
                     .next("cozy machine rent <sku> --ssh <file>")
-            })?,
+            } else if err.code == "ssh_key_invalid" {
+                err.remedy("Provide the .pub file with --ssh <file>")
+            } else {
+                err
+            }
+        })?,
     };
-    let key = api::config::read_ssh_public_key_file(&file).map_err(|err| {
-        if err.code == "ssh_key_invalid" {
-            err.remedy("Provide the .pub file with --ssh <file>")
-        } else {
-            err
-        }
-    })?;
     output::say(ctx, &format!("root logs in with {}", file.display()));
     Ok(key)
 }

@@ -47,7 +47,7 @@ use crate::face_identity_app::{
 };
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
-    resolve_hidden_states_cached, resolve_ideogram46_magic_prompt_caption,
+    resolve_ideogram46_magic_prompt_caption,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, encode_rgb_with_format, maybe_preserve_edit_rgb8,
@@ -822,20 +822,15 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
 
     // 2. Encode prompt via unmodified Qwen3-VL-8B-Instruct 13-layer `GemmaInterleaved` extraction
     //    (`add_generation_prompt = !has_references`).
-    crate::llm_client::prepare_prompt_encoding_stage(
-        llm_cache,
-        llm_cfg,
-        extras.hidden_states_path.as_deref(),
-        |stage| {
-            let _ = send_stage_frame(writer, request_id, stage);
-        },
-    )?;
-    let hs = resolve_hidden_states_cached(
+    let hs = crate::llm_client::resolve_hidden_states_cached_with_stage(
         llm_cfg,
         llm_cache,
         extras.hidden_states_path.as_deref(),
         &LlmHiddenStateQuery::ideogram_4_6(effective_prompt, has_references, Some(llm_dim)),
         "Ideogram 4.6 Qwen3-VL-8B hidden states",
+        |stage| {
+            let _ = send_stage_frame(writer, request_id, stage);
+        },
     )?;
 
     if cancel_flag.load(Ordering::Acquire) {

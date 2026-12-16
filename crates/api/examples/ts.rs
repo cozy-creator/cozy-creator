@@ -141,6 +141,6 @@ fn main() {
         for line in decl.lines() { println!("{}", line.trim_end()); }
     }
     let ratios = serde_json::to_string(&tool::STANDARD_RATIOS).expect("strings");
-    println!("\n/** Film and media's own ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */");
+    println!("\n/** Clean whole-number standard ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */");
     println!("export const STANDARD_RATIOS: readonly string[] = {ratios}");
 }

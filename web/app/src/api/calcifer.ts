@@ -4039,5 +4039,5 @@ export type Warning = { code: string, message: string, };
  */
 export type When = { field: string, values?: Array<JsonValue>, };
 
-/** Film and media's own ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
+/** Clean whole-number standard ratios, the more common first: what a shape is said as (`tool::STANDARD_RATIOS`). */
 export const STANDARD_RATIOS: readonly string[] = ["16:9","9:16","1:1","4:3","3:4","4:5","5:4","3:2","2:3","21:9","9:21","2:1","1:2"]

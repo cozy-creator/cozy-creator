@@ -735,30 +735,6 @@ fn normalize_llm_component_tag(component: Option<&str>) -> Option<String> {
         .filter(|c| !c.is_empty())
 }
 
-/// Emit `"loading text encoder"` and eagerly load `cozy-llama` weights when `config` requires a
-/// cold load or model switch, then emit `"encoding prompt"`. When the text encoder is already
-/// resident (or bypassed via `precomputed`), emits only `"encoding prompt"` with zero extra IPC.
-pub fn prepare_prompt_encoding_stage(
-    cache: Option<&SharedLlmClientCache>,
-    config: &LlmClientConfig,
-    precomputed: Option<&Path>,
-    mut emit: impl FnMut(&str),
-) -> Result<()> {
-    let effective = config.with_env_defaults();
-    if precomputed.is_none()
-        && (effective.endpoint.is_some() || effective.auto_spawn)
-        && let Some(cache) = cache
-        && cache.needs_load_for(&effective)
-    {
-        emit("loading text encoder");
-        cache.with_checked_out_routed(&effective, |slot, routed_cfg| {
-            CozyLlamaClient::ensure_loaded_cached(slot, routed_cfg)
-        })?;
-    }
-    emit("encoding prompt");
-    Ok(())
-}
-
 /// Canonical DiT-family-agnostic `cozy-llama` construction key derived from a component's
 /// weight-tensor SHA-256 fingerprint (`tensorfs::store::component_weights_fingerprint`).
 ///
@@ -4140,13 +4116,6 @@ impl SharedLlmClientCache {
         Self::unload_detached_shared_daemon_with_snapshot(shared_daemon, device_spec).0
     }
 
-    /// Returns `true` when `config` requires `cozy-llama` to load model weights onto GPU (cold
-    /// start or model/adapter switch) rather than reusing an already-resident model.
-    pub fn needs_load_for(&self, config: &LlmClientConfig) -> bool {
-        let guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        client_needs_gpu_load(guard.as_ref(), config).0
-    }
-
     /// Run `f` with exclusive RAII checkout of the cached [`CozyLlamaClient`]. Sets `in_flight`
     /// strictly for the duration of `f`, restoring the client and clearing `in_flight` on every
     /// exit path (including errors and panics).
@@ -4292,6 +4261,19 @@ impl SharedLlmClientCache {
         config: &LlmClientConfig,
         query: &LlmHiddenStateQuery,
     ) -> Result<ExtractedHiddenStates> {
+        self.extract_hidden_states_routed_with_stage(config, query, |_| {})
+    }
+
+    /// Extract BF16 hidden states via `PreEncodeCache` or a single routed `with_checked_out_routed`
+    /// checkout, emitting `"loading text encoder"` before any cold/switched `Command::Load` and
+    /// `"encoding prompt"` before encoding so `LlmClientCheckout::drop` never reclaims the loaded
+    /// text encoder before encoding runs.
+    pub fn extract_hidden_states_routed_with_stage(
+        &self,
+        config: &LlmClientConfig,
+        query: &LlmHiddenStateQuery,
+        mut emit: impl FnMut(&str),
+    ) -> Result<ExtractedHiddenStates> {
         if let Some(cache) = self.pre_encode_cache()
             && !cache.is_empty()
         {
@@ -4313,6 +4295,7 @@ impl SharedLlmClientCache {
                         bytes = hs.hidden_states_bf16.len(),
                         "PreEncodeCache hit: 0 ms hidden-state reuse; skipping TE RPC"
                     );
+                    emit("encoding prompt");
                     return Ok(hs);
                 }
                 crate::pre_encode::PreEncodeTakeOutcome::Cancelled => {
@@ -4322,6 +4305,11 @@ impl SharedLlmClientCache {
             }
         }
         self.with_checked_out_routed(config, |c, cfg| {
+            if client_needs_gpu_load(c.as_ref(), cfg).0 {
+                emit("loading text encoder");
+                CozyLlamaClient::ensure_loaded_cached(c, cfg)?;
+            }
+            emit("encoding prompt");
             CozyLlamaClient::extract_reusing(c, cfg, query)
         })
     }
@@ -5838,6 +5826,46 @@ pub fn resolve_hidden_states_cached(
     query: &LlmHiddenStateQuery,
     label: &str,
 ) -> Result<ExtractedHiddenStates> {
+    resolve_hidden_states_cached_with_stage(
+        config,
+        client_cache,
+        precomputed_override,
+        query,
+        label,
+        |_| {},
+    )
+}
+
+/// Same as [`resolve_hidden_states_cached`], invoking `emit` with `"loading text encoder"` before
+/// any cold/switched `cozy-llama` load and `"encoding prompt"` before prompt encoding within the
+/// same routed client checkout (preventing premature post-TE reclaim between load and encode).
+pub fn resolve_hidden_states_cached_with_stage(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+    query: &LlmHiddenStateQuery,
+    label: &str,
+    mut emit: impl FnMut(&str),
+) -> Result<ExtractedHiddenStates> {
+    let eff = config.with_env_defaults();
+    if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        emit("encoding prompt");
+        return load_precomputed_hidden_states(path, query.expected_hidden_dim);
+    }
+    if eff.endpoint.is_some() || eff.auto_spawn {
+        return match client_cache {
+            Some(slot) => slot.extract_hidden_states_routed_with_stage(&eff, query, emit),
+            None => {
+                if client_needs_gpu_load(None, &eff).0 {
+                    emit("loading text encoder");
+                }
+                let mut client = CozyLlamaClient::connect(&eff)?;
+                emit("encoding prompt");
+                client.extract_hidden_states(query)
+            }
+        };
+    }
+    emit("encoding prompt");
     resolve_hidden_states_inner(
         config,
         ExtractBackend::Cached(client_cache),
@@ -6378,9 +6406,33 @@ pub fn resolve_fibo2_bundles_cached(
     images: Vec<LlmRgbImage>,
     layer_dim: usize,
 ) -> Result<fibo_2::Fibo2TextBundles> {
+    resolve_fibo2_bundles_cached_with_stage(
+        config,
+        client_cache,
+        precomputed_override,
+        prompt,
+        images,
+        layer_dim,
+        |_| {},
+    )
+}
+
+/// Same as [`resolve_fibo2_bundles_cached`], invoking `emit` with `"loading text encoder"` before
+/// any cold/switched `cozy-llama` load and `"encoding prompt"` before encoding inside one checkout.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_fibo2_bundles_cached_with_stage(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    precomputed_override: Option<&Path>,
+    prompt: &str,
+    images: Vec<LlmRgbImage>,
+    layer_dim: usize,
+    mut emit: impl FnMut(&str),
+) -> Result<fibo_2::Fibo2TextBundles> {
     let expected_15_dim = fibo_2::FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES.len() * layer_dim;
     let eff = config.with_env_defaults();
     if let Some(path) = precomputed_override.or(eff.precomputed_safetensors.as_deref()) {
+        emit("encoding prompt");
         let bytes = fs::read(path).map_err(|e| {
             Error::Config(format!(
                 "failed to read precomputed Fibo 2.0 hidden states {}: {e}",
@@ -6394,15 +6446,25 @@ pub fn resolve_fibo2_bundles_cached(
         let query = LlmHiddenStateQuery::fibo2(prompt, images, Some(expected_15_dim));
         let raw = match client_cache {
             Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+                if client_needs_gpu_load(c.as_ref(), cfg).0 {
+                    emit("loading text encoder");
+                    CozyLlamaClient::ensure_loaded_cached(c, cfg)?;
+                }
+                emit("encoding prompt");
                 CozyLlamaClient::extract_f32_reusing(c, cfg, &query)
             })?,
             None => {
+                if client_needs_gpu_load(None, &eff).0 {
+                    emit("loading text encoder");
+                }
                 let mut client = CozyLlamaClient::connect(&eff)?;
+                emit("encoding prompt");
                 client.extract_hidden_states_f32(&query)?
             }
         };
         return assemble_fibo2_bundles_from_15_layers_f32(&raw, layer_dim);
     }
+    emit("encoding prompt");
     if eff.allow_synthetic_fallback {
         let seq_len = 16usize;
         let mut data_f32 = Vec::with_capacity(seq_len * expected_15_dim);
@@ -11380,27 +11442,56 @@ pub(crate) mod tests {
             false, true, true, "llm-pe"
         ));
 
-        // `prepare_prompt_encoding_stage` skips `"loading text encoder"` when already warm or
-        // when precomputed hidden states bypass `cozy-llama`.
-        let warm_cache = SharedLlmClientCache::new();
-        *warm_cache.slot.lock().unwrap() = Some(client);
-        let mut warm_stages = Vec::new();
-        prepare_prompt_encoding_stage(Some(&warm_cache), &same_cfg, None, |s| {
-            warm_stages.push(s.to_owned());
-        })
-        .unwrap();
-        assert_eq!(warm_stages, vec!["encoding prompt"]);
-
-        let mut precomputed_stages = Vec::new();
-        prepare_prompt_encoding_stage(
-            Some(&warm_cache),
-            &diff_cfg,
-            Some(Path::new("/tmp/precomputed.safetensors")),
-            |s| precomputed_stages.push(s.to_owned()),
+        // `resolve_hidden_states_cached_with_stage` emits ONLY `"encoding prompt"` when
+        // precomputed hidden states (explicit override OR `config.precomputed_safetensors`) or
+        // synthetic fallback bypass `cozy-llama`.
+        let synth_cfg = LlmClientConfig {
+            allow_synthetic_fallback: true,
+            ..Default::default()
+        };
+        let synth_query = LlmHiddenStateQuery::ideogram_4_6("a teapot", false, Some(64));
+        let mut synth_stages = Vec::new();
+        let _ = resolve_hidden_states_cached_with_stage(
+            &synth_cfg,
+            None,
+            None,
+            &synth_query,
+            "test",
+            |s| synth_stages.push(s.to_owned()),
         )
         .unwrap();
-        assert_eq!(precomputed_stages, vec!["encoding prompt"]);
-        let mut client = warm_cache.slot.lock().unwrap().take().unwrap();
+        assert_eq!(synth_stages, vec!["encoding prompt"]);
+
+        let precomp_dir = tempfile::tempdir().unwrap();
+        let precomp_path = precomp_dir.path().join("hs.safetensors");
+        let hs_sample = ExtractedHiddenStates {
+            hidden_states_bf16: vec![0u8; 4 * 64 * 2],
+            seq_len: 4,
+            hidden_dim: 64,
+            token_tags: vec![1u8; 4],
+            attention_mask: None,
+            image_pad_mask: None,
+            captured_layers: vec!["l_out-0".into()],
+        };
+        std::fs::write(&precomp_path, encode_hidden_states_safetensors(&hs_sample).unwrap())
+            .unwrap();
+        let precomp_cfg = LlmClientConfig {
+            model_snapshot: Some(PathBuf::from("sha256:3333")),
+            precomputed_safetensors: Some(precomp_path.clone()),
+            auto_spawn: true,
+            ..Default::default()
+        };
+        let mut precomp_stages = Vec::new();
+        let _ = resolve_hidden_states_cached_with_stage(
+            &precomp_cfg,
+            None,
+            None,
+            &synth_query,
+            "test",
+            |s| precomp_stages.push(s.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(precomp_stages, vec!["encoding prompt"]);
         assert!(!should_restore_loaded_on_load_cancel(
             false, false, true, "llm-pe"
         ));

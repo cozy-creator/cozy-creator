@@ -471,7 +471,7 @@ pub struct ToolField {
 
 /// An Edit's frame rate when its box sets none: what its points count in.
 pub const EDIT_FPS: u64 = 24;
-/// What an Edit's film may be: its rate, its shape (film and media's own ratios, Paul 11-13) and its short edge. Unset, its shape and size
+/// What an Edit's film may be: its rate, its shape (clean whole-number standard ratios) and its short edge. Unset, its shape and size
 /// are its first clip's.
 const EDIT_RATES: [u64; 6] = [EDIT_FPS, 25, 30, 48, 50, 60];
 /// NTSC's rates, each kept exactly (24000/1001, 30000/1001, 60000/1001), and said as people say them.

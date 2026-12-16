@@ -1335,12 +1335,16 @@ mod tests {
                         assert!(ans.unneeded.contains(slot), "{pkg}/{ep_name} must not need {slot} for {req}");
                     }
                 }
-                for mode in ["refine", "lock"] {
-                    let ans = answers(entry, &json!({"face_identity": mode}));
-                    assert!(ans.unanswered.is_empty(), "{pkg}/{ep_name} unanswered for {mode}: {:?}", ans.unanswered);
-                    for slot in face_slots {
-                        assert!(ans.needed.contains(slot), "{pkg}/{ep_name} must need {slot} for face_identity={mode}");
-                    }
+                let refine = answers(entry, &json!({"face_identity": "refine"}));
+                assert!(refine.unanswered.is_empty(), "{pkg}/{ep_name} unanswered for refine: {:?}", refine.unanswered);
+                assert!(refine.needed.contains("face_detector"), "{pkg}/{ep_name} must need face_detector for refine");
+                assert!(refine.needed.contains("face_embedder"), "{pkg}/{ep_name} must need face_embedder for refine");
+                assert!(refine.unneeded.contains("face_swapper"), "{pkg}/{ep_name} must not need face_swapper for refine");
+
+                let lock = answers(entry, &json!({"face_identity": "lock"}));
+                assert!(lock.unanswered.is_empty(), "{pkg}/{ep_name} unanswered for lock: {:?}", lock.unanswered);
+                for slot in face_slots {
+                    assert!(lock.needed.contains(slot), "{pkg}/{ep_name} must need {slot} for face_identity=lock");
                 }
             }
         }
