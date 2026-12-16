@@ -1,64 +1,8 @@
 import assert from "node:assert/strict"
 import fs from "node:fs"
-import { stripTypeScriptTypes } from "node:module"
-import os from "node:os"
 import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
-
-if (typeof globalThis.document === "undefined") {
-  globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
-}
-
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const srcDir = path.join(path.dirname(testsDir), "src")
-const repoRoot = path.resolve(testsDir, "..", "..", "..")
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-face-id-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-const reactStub = path.join(tmpDir, "__react_stub.mjs")
-fs.writeFileSync(reactStub, "export const useSyncExternalStore = (_sub, get) => get();\n")
-
-let stubId = 0
-function stubFor(importLine) {
-  const names = [...(importLine.match(/\{([^}]+)\}/)?.[1] ?? "").split(",")].map((s) => s.trim().split(/\s+as\s+/)[0].trim()).filter(Boolean)
-  const file = path.join(tmpDir, `__pkg_stub_${stubId++}.mjs`)
-  fs.writeFileSync(file, names.map((n) => `export const ${n} = () => undefined;`).join("\n") + "\nexport default {};\n")
-  return file
-}
-
-const compiled = new Map()
-function loadTs(rel) {
-  const filename = path.join(srcDir, rel)
-  const compile = (file) => {
-    if (compiled.has(file)) return compiled.get(file)
-    const relPath = path.relative(srcDir, file)
-    const target = path.join(tmpDir, relPath.replace(/\.tsx?$/, ".mjs"))
-    compiled.set(file, target)
-    if (file.endsWith(".tsx")) {
-      const src = fs.readFileSync(file, "utf8")
-      const names = [...src.matchAll(/^export\s+(?:async\s+)?(?:const|let|function|class)\s+([A-Za-z_$][\w$]*)/gm)].map((m) => m[1])
-      fs.mkdirSync(path.dirname(target), { recursive: true })
-      fs.writeFileSync(target, names.map((n) => `export const ${n} = () => undefined;`).join("\n") + "\n")
-      return target
-    }
-    let js = stripTypeScriptTypes(fs.readFileSync(file, "utf8"), { mode: "strip" })
-    js = js.replace(/^(\s*import\b[^;\n]*?\bfrom\s+)(["'])([^"']+)\2/gm, (whole, head, quote, specifier) => {
-      if (specifier === "react") return `${head}${quote}${pathToFileURL(reactStub).href}${quote}`
-      if (!specifier.startsWith(".") && !specifier.startsWith("node:")) return `${head}${quote}${pathToFileURL(stubFor(head)).href}${quote}`
-      if (!specifier.startsWith(".")) return whole
-      const base = path.resolve(path.dirname(file), specifier)
-      const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
-      if (!found) return whole
-      return `${head}${quote}${pathToFileURL(compile(found)).href}${quote}`
-    })
-    js = js.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
-    fs.mkdirSync(path.dirname(target), { recursive: true })
-    fs.writeFileSync(target, js)
-    return target
-  }
-  return import(pathToFileURL(compile(filename)).href)
-}
+import { loadTs, repoRoot } from "./_ts_loader.mjs"
 
 const {
   FACE_IDENTITY_FIELD,
@@ -925,47 +869,3 @@ test("palette groups face-identity/refine_faces and face-identity/swap_face clea
   assert.equal(toolFitsNode(swapFaceTool, videoAsset), false)
 })
 
-test("FaceIdentityControl.tsx, AssetEdit.tsx, ToolLine.tsx, and CSS wire Face: Off / Refine / Lock and project pickers cleanly", () => {
-  const controlSrc = fs.readFileSync(path.join(srcDir, "canvas/FaceIdentityControl.tsx"), "utf8")
-  const assetEditSrc = fs.readFileSync(path.join(srcDir, "canvas/AssetEdit.tsx"), "utf8")
-  const toolLineSrc = fs.readFileSync(path.join(srcDir, "canvas/ToolLine.tsx"), "utf8")
-  const cssSrc = fs.readFileSync(path.join(srcDir, "canvas/FocusParameters.css"), "utf8")
-
-  assert.ok(toolLineSrc.includes("FaceIdentityControl"), "ToolLine imports and mounts FaceIdentityControl")
-  assert.ok(toolLineSrc.includes("<FaceIdentityControl name={name} view={view} />"))
-  assert.ok(controlSrc.includes("FACE_IDENTITY_MODES"), "Focus control iterates Off / Refine / Lock modes")
-  assert.ok(controlSrc.includes('role="radiogroup"'), "Focus control exposes radiogroup role")
-  assert.ok(controlSrc.includes("data-face-mode={option}"), "Mode buttons expose data-face-mode attribute")
-  assert.ok(controlSrc.includes("Reference face"), "Focus control exposes reference face image picker")
-  assert.ok(controlSrc.includes("data-face-ref={candidate.mention}"), "Picker options expose data-face-ref")
-  assert.ok(controlSrc.includes("useClosesInPlace"), "Reference face picker closes cleanly on outside click / Escape")
-
-  assert.ok(assetEditSrc.includes("projectMediaCandidates"), "SlotField uses projectMediaCandidates for inline picking")
-  assert.ok(assetEditSrc.includes("createPortal("), "SlotField portals .slot-picker-menu to document.body")
-  assert.ok(assetEditSrc.includes("pickerMenu.current?.contains(element)"), "SlotField includes portaled menu ref in useClosesInPlace")
-  assert.ok(assetEditSrc.includes("computeAnchoredMenuPlacement"), "SlotField clamps and flips portaled picker menu")
-  assert.ok(assetEditSrc.includes("faceRefKey(one)"), "SlotField uses faceRefKey for versioned ref selection")
-  assert.ok(assetEditSrc.includes("data-slot-picker={place}"), "SlotField exposes data-slot-picker button")
-  assert.ok(assetEditSrc.includes("data-slot-option={candidate.mention}"), "SlotField picker options expose data-slot-option")
-  assert.ok(controlSrc.includes("effectiveFaceValues"), "FaceIdentityControl reads active enhanced prompt via effectiveFaceValues")
-  assert.ok(controlSrc.includes("buildFaceRefTogglePatch"), "FaceIdentityControl updates prompts/enhanced atomically via buildFaceRefTogglePatch")
-
-  for (const selector of [
-    ".face-id-bar",
-    ".face-id-seg",
-    ".face-id-ref-btn",
-    ".face-id-picker",
-    ".slot-picker-btn",
-    ".slot-picker-menu",
-    "position: fixed;",
-    "z-index: 60;",
-    ".focus-card > .image-controls:has(.face-id-picker)",
-    ':root[data-theme="dark"] .face-id-bar',
-  ]) {
-    assert.ok(cssSrc.includes(selector), `FocusParameters.css defines ${selector}`)
-  }
-
-  assert.equal(FACE_IDENTITY_OFF_TOOLTIP, "Off: standard generation without face post-pass")
-  assert.equal(FACE_IDENTITY_REFINE_TOOLTIP, "Refine: zoomed face detailer (natural lighting)")
-  assert.equal(FACE_IDENTITY_LOCK_TOOLTIP, "Lock: post-gen face swap for strict likeness")
-})

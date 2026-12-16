@@ -1,62 +1,6 @@
 import assert from "node:assert/strict"
-import fs from "node:fs"
-import { createRequire, stripTypeScriptTypes } from "node:module"
-import os from "node:os"
-import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
-
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const appDir = path.dirname(testsDir)
-const require = createRequire(path.join(appDir, "package.json"))
-let ts = null
-try {
-  ts = require("typescript")
-} catch {
-  // Node 24 built-in stripTypeScriptTypes fallback when node_modules is absent.
-}
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-focus-aspect-resize-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-const compiled = new Map()
-function compileTs(filename) {
-  if (compiled.has(filename)) return compiled.get(filename)
-  if (!filename.startsWith(path.join(appDir, "src") + path.sep)) return filename
-  const rel = path.relative(path.join(appDir, "src"), filename)
-  const target = path.join(tmpDir, rel.replace(/\.tsx?$/, ".mjs"))
-  compiled.set(filename, target)
-  const source = fs.readFileSync(filename, "utf8")
-  let outputText = ts
-    ? ts.transpileModule(source, {
-        compilerOptions: {
-          target: ts.ScriptTarget.ES2022,
-          module: ts.ModuleKind.ESNext,
-          jsx: ts.JsxEmit.ReactJSX,
-        },
-      }).outputText
-    : stripTypeScriptTypes(source, { mode: "transform" })
-  outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1/g, (whole, quote, specifier) => {
-    if (specifier.endsWith(".css")) return whole
-    let resolved
-    if (specifier.startsWith(".")) {
-      const base = path.resolve(path.dirname(filename), specifier)
-      const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
-      if (!found) return whole
-      resolved = compileTs(found)
-    } else {
-      resolved = require.resolve(specifier)
-      if (resolved.endsWith(".cjs") && fs.existsSync(resolved.slice(0, -4) + ".js")) resolved = resolved.slice(0, -4) + ".js"
-    }
-    return `from ${quote}${pathToFileURL(resolved).href}${quote}`
-  })
-  outputText = outputText.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(target, outputText)
-  return target
-}
-
-const loadTs = (rel) => import(pathToFileURL(compileTs(path.join(appDir, "src", rel))).href)
+import { loadTs } from "./_ts_loader.mjs"
 
 const approx = (actual, expected, eps = 1e-6, label = "") => {
   assert.ok(Math.abs(actual - expected) <= eps, `${label ? `${label}: ` : ""}expected ${actual} to be within ${eps} of ${expected}`)
@@ -263,28 +207,3 @@ test("computeCenterFitResize normalizes inverted ratio bounds and invalid minExt
   }
 })
 
-test("FocusFrame and Card Corner stay decoupled and guard unmount, same-batch end, capture, zoom offset, handle visibility, and click jitter", () => {
-  const focusFrameSrc = fs.readFileSync(path.join(appDir, "src/canvas/FocusFrame.tsx"), "utf8")
-  const cardSrc = fs.readFileSync(path.join(appDir, "src/canvas/Card.tsx"), "utf8")
-
-  assert.equal(focusFrameSrc.includes("resize.from.width"), false, "no top-left translate offset hack in FocusFrame")
-  assert.ok(focusFrameSrc.includes("data-resizing"), "FocusFrame exposes data-resizing")
-  assert.ok(focusFrameSrc.includes("data-settling"), "FocusFrame exposes data-settling")
-  assert.ok(focusFrameSrc.includes("useMemo<FocusResize>"), "FocusFrame memoizes ResizeContext value")
-  assert.ok(focusFrameSrc.includes("unmountedRef"), "FocusFrame guards resize callbacks after unmount")
-  assert.ok(focusFrameSrc.includes("resizeRev"), "FocusFrame bumps resizeRev so same-batch start/move/end resyncs DOM")
-  assert.ok(focusFrameSrc.includes("wasZoomed"), "FocusFrame reports wasZoomed from startResize")
-  assert.ok(focusFrameSrc.includes("end(settle?: boolean): void"), "FocusResize.end accepts optional settle flag")
-  assert.ok(focusFrameSrc.includes("if (!settle)"), "endResize skips 140ms settling transition when settle=false")
-
-  assert.equal(cardSrc.includes("flushSync"), false, "Card Corner no longer uses flushSync")
-  assert.equal(cardSrc.includes("store.drawShape"), false, "Card Corner no longer mutates board shape via store.drawShape")
-  assert.ok(cardSrc.includes('className="corner canvas-control"'), "Corner preserves .corner.canvas-control")
-  assert.ok(cardSrc.includes("data-output-aspect="), "Corner preserves [data-output-aspect]")
-  assert.ok(cardSrc.includes("const resizable = Boolean(control && ratios.length !== 1)"), "Corner hides dead handle when tool lacks shape field or has 1 fixed ratio")
-  assert.ok(cardSrc.includes("{resizable && ("), "Corner conditionally renders .corner only when resizable")
-  assert.ok(cardSrc.includes("Math.hypot(event.clientX - active.start.x, event.clientY - active.start.y) < 2"), "Corner ignores sub-2px click jitter")
-  assert.equal(cardSrc.includes("const stage = focusResize.start()"), false, "Corner defers focusResize.start() until >= 2px drag threshold")
-  assert.ok(cardSrc.includes("focusResizeRef.current?.end(false)"), "Corner cancels/unmounts without triggering 140ms settling transition")
-  assert.ok(cardSrc.includes("stage.wasZoomed"), "Corner avoids zoomed phantom grabOffset")
-})

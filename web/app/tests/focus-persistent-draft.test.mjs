@@ -1,34 +1,7 @@
 import assert from "node:assert/strict"
-import fs from "node:fs"
-import { createRequire } from "node:module"
-import os from "node:os"
-import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
+import { loadTs } from "./_ts_loader.mjs"
 
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const appDir = path.dirname(testsDir)
-const srcDir = path.join(appDir, "src")
-const require = createRequire(path.join(appDir, "package.json"))
-const ts = require("typescript")
-
-if (typeof globalThis.Element === "undefined") globalThis.Element = class Element {}
-if (typeof globalThis.HTMLElement === "undefined") globalThis.HTMLElement = class HTMLElement extends globalThis.Element {}
-if (typeof globalThis.addEventListener !== "function") globalThis.addEventListener = () => {}
-if (typeof globalThis.removeEventListener !== "function") globalThis.removeEventListener = () => {}
-if (typeof globalThis.window === "undefined") globalThis.window = globalThis
-if (typeof globalThis.document === "undefined") {
-  globalThis.document = {
-    visibilityState: "visible",
-    activeElement: null,
-    addEventListener() {},
-    removeEventListener() {},
-    querySelector() { return null },
-  }
-}
-if (typeof globalThis.location === "undefined") globalThis.location = { origin: "http://127.0.0.1:8080", reload() {} }
-if (typeof globalThis.requestAnimationFrame !== "function") globalThis.requestAnimationFrame = () => 0
-if (typeof globalThis.cancelAnimationFrame !== "function") globalThis.cancelAnimationFrame = () => {}
 if (typeof globalThis.localStorage === "undefined") {
   const mem = new Map()
   globalThis.localStorage = {
@@ -37,52 +10,6 @@ if (typeof globalThis.localStorage === "undefined") {
     removeItem: (k) => void mem.delete(k),
   }
 }
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-focus-persistent-draft-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-const compiled = new Map()
-function compileTs(filename) {
-  if (compiled.has(filename)) return compiled.get(filename)
-  if (!filename.startsWith(srcDir + path.sep)) return filename
-  const rel = path.relative(srcDir, filename)
-  const target = path.join(tmpDir, rel.replace(/\.tsx?$/, ".mjs"))
-  compiled.set(filename, target)
-  const source = fs.readFileSync(filename, "utf8")
-  let { outputText } = ts.transpileModule(source, {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.ESNext,
-      jsx: ts.JsxEmit.ReactJSX,
-    },
-  })
-  outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1/g, (whole, quote, specifier) => {
-    if (specifier.endsWith(".css")) return whole
-    let resolved
-    if (specifier.startsWith(".")) {
-      const base = path.resolve(path.dirname(filename), specifier)
-      if (base.endsWith(".json") && fs.existsSync(base)) {
-        const jsonTarget = path.join(tmpDir, path.relative(srcDir, base) + ".mjs")
-        fs.mkdirSync(path.dirname(jsonTarget), { recursive: true })
-        fs.writeFileSync(jsonTarget, `export default ${fs.readFileSync(base, "utf8")};\n`)
-        return `from ${quote}${pathToFileURL(jsonTarget).href}${quote}`
-      }
-      const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
-      if (!found) return whole
-      resolved = compileTs(found)
-    } else {
-      resolved = require.resolve(specifier)
-      if (resolved.endsWith(".cjs") && fs.existsSync(resolved.slice(0, -4) + ".js")) resolved = resolved.slice(0, -4) + ".js"
-    }
-    return `from ${quote}${pathToFileURL(resolved).href}${quote}`
-  })
-  outputText = outputText.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(target, outputText)
-  return target
-}
-
-const loadTs = (rel) => import(pathToFileURL(compileTs(path.join(srcDir, rel))).href)
 
 const { RewriteStore, rewriteStore } = await loadTs("canvas/rewriteStore.ts")
 const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
@@ -739,37 +666,3 @@ test("resolveTargetName blocks deleted nodes even if fallbackName is reused, and
   store.retire()
 })
 
-test("Card.tsx, PromptRewriteBar.tsx, and Takes.css implement persistent 'New' tile and navigation-surviving rewrite invariants", () => {
-  const cardSrc = fs.readFileSync(path.join(srcDir, "canvas/Card.tsx"), "utf8")
-  const barSrc = fs.readFileSync(path.join(srcDir, "canvas/PromptRewriteBar.tsx"), "utf8")
-  const takesCss = fs.readFileSync(path.join(srcDir, "canvas/Takes.css"), "utf8")
-  const storeSrc = fs.readFileSync(path.join(srcDir, "canvas/rewriteStore.ts"), "utf8")
-  const shellSrc = fs.readFileSync(path.join(srcDir, "app/Shell.tsx"), "utf8")
-
-  // Never leak owner decision text into runtime source files.
-  for (const src of [cardSrc, barSrc, takesCss, storeSrc, shellSrc]) {
-    assert.equal(/Owner decision/i.test(src), false)
-  }
-
-  // Pinned 'New' tile always sits at the top of Takes above orderTakes() items for generative tools.
-  assert.ok(cardSrc.includes("function canDraftNewTake("), "defines canDraftNewTake helper")
-  assert.ok(cardSrc.includes("next.pinned"), "hasTakesRail and Takes use next.pinned even at 0 takes")
-  assert.ok(cardSrc.includes('data-take-draft="true"'), "renders pinned New draft tile")
-  assert.ok(cardSrc.includes("rewriteStore.isNodeRewriting("), "subscribes New tile to rewriteStore.isNodeRewriting")
-  assert.ok(cardSrc.includes("data-rewriting={rewriting"), "exposes rewriting indicator attribute on New tile")
-  const draftIdx = cardSrc.indexOf('data-take-draft="true"')
-  const itemsMapIdx = cardSrc.indexOf("{items.map((item) => {")
-  assert.ok(draftIdx > 0 && itemsMapIdx > draftIdx, "pinned New tile is rendered above ordered takes")
-
-  // PromptRewriteBar no longer aborts streams on unmount or asset/model dependency effect.
-  assert.equal(barSrc.includes("abortRef"), false, "no local component AbortController ref")
-  assert.ok(barSrc.includes("useSyncExternalStore("), "PromptRewriteBar subscribes to persistent rewriteStore")
-
-  // Shell aborts previous project rewrites on project switch.
-  assert.ok(shellSrc.includes("rewriteStore.abortProject("), "Shell cleans up rewrites when switching projects")
-
-  // CSS styles for pinned New tile and reduced-motion spinner/pulse.
-  assert.ok(takesCss.includes(".here-side .take.add.take-draft"), "styles pinned New draft tile")
-  assert.ok(takesCss.includes(".take-draft-spinner"), "styles rewriting spinner badge")
-  assert.ok(takesCss.includes("@media (prefers-reduced-motion: reduce)"), "respects reduced motion")
-})

@@ -1,33 +1,7 @@
 import assert from "node:assert/strict"
-import fs from "node:fs"
-import { stripTypeScriptTypes } from "node:module"
-import os from "node:os"
-import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
+import { loadTs } from "./_ts_loader.mjs"
 
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const appDir = path.dirname(testsDir)
-const srcDir = path.join(appDir, "src")
-
-// Minimal browser globals needed by CanvasStore under Node.
-if (typeof globalThis.Element === "undefined") globalThis.Element = class Element {}
-if (typeof globalThis.HTMLElement === "undefined") globalThis.HTMLElement = class HTMLElement extends globalThis.Element {}
-if (typeof globalThis.addEventListener !== "function") globalThis.addEventListener = () => {}
-if (typeof globalThis.removeEventListener !== "function") globalThis.removeEventListener = () => {}
-if (typeof globalThis.window === "undefined") globalThis.window = globalThis
-if (typeof globalThis.document === "undefined") {
-  globalThis.document = {
-    visibilityState: "visible",
-    activeElement: null,
-    addEventListener() {},
-    removeEventListener() {},
-    querySelector() { return null },
-  }
-}
-if (typeof globalThis.location === "undefined") globalThis.location = { origin: "http://127.0.0.1:8080", reload() {} }
-if (typeof globalThis.requestAnimationFrame !== "function") globalThis.requestAnimationFrame = () => 0
-if (typeof globalThis.cancelAnimationFrame !== "function") globalThis.cancelAnimationFrame = () => {}
 if (typeof globalThis.localStorage === "undefined") {
   const mem = new Map()
   globalThis.localStorage = {
@@ -46,83 +20,6 @@ if (typeof globalThis.sessionStorage === "undefined") {
     clear: () => mem.clear(),
   }
 }
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-rename-reuse-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-// Lightweight stubs for React/JSX-only modules transitively imported by CanvasStore.ts so this test
-// runs cleanly under pure Node 24 without requiring npm install or a bundler.
-const stubs = new Map([
-  [
-    path.join(srcDir, "canvas/timeline/Player.tsx"),
-    "export class VideoPlayback { constructor(fps = 24) { this.fps = fps } attach() {} }\n",
-  ],
-  [
-    path.join(srcDir, "canvas/Orbit.tsx"),
-    "export const orbitOf = () => null\n",
-  ],
-  [
-    path.join(srcDir, "app/Connection.tsx"),
-    "export const useConnection = () => ({ client: {} })\n",
-  ],
-  [
-    path.join(srcDir, "ui/CopyError.tsx"),
-    "export const bodyDiagnostics = () => ''; export const bodyText = (b) => b?.message ?? ''; export const errorText = (e) => String(e ?? '')\n",
-  ],
-  [
-    path.join(srcDir, "ui/Tags.tsx"),
-    "export const isNsfw = () => false; export const NSFW = 'nsfw'; export const useShowNsfw = () => [false, () => {}]\n",
-  ],
-  [
-    path.join(srcDir, "canvas/ModelPicker.tsx"),
-    "export const slotsOf = () => []; export const chooseModel = () => ({}); export const fitsSlot = () => false; export const withTriggers = () => ({})\n",
-  ],
-])
-
-const bareStubs = new Map([
-  ["@tanstack/react-query", "export const useQueries = () => []\n"],
-  ["react", "export const useSyncExternalStore = (_sub, get) => get()\n"],
-])
-
-const compiled = new Map()
-function compileTs(filename) {
-  if (compiled.has(filename)) return compiled.get(filename)
-  const rel = path.relative(srcDir, filename)
-  const target = path.join(tmpDir, rel.replace(/\.tsx?$/, ".mjs"))
-  compiled.set(filename, target)
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  if (stubs.has(filename)) {
-    fs.writeFileSync(target, stubs.get(filename))
-    return target
-  }
-  const source = fs.readFileSync(filename, "utf8")
-  let js = stripTypeScriptTypes(source, { mode: "transform" })
-  js = js.replace(/\b(import|export)\b([^;]*?)\bfrom\s+(["'])([^"']+)\3/g, (whole, kw, mid, quote, specifier) => {
-    if (specifier.endsWith(".css")) return whole
-    if (bareStubs.has(specifier)) {
-      const stubPath = path.join(tmpDir, "__bare__", specifier.replace(/[^a-z0-9_-]/gi, "_") + ".mjs")
-      fs.mkdirSync(path.dirname(stubPath), { recursive: true })
-      fs.writeFileSync(stubPath, bareStubs.get(specifier))
-      return `${kw}${mid}from ${quote}${pathToFileURL(stubPath).href}${quote}`
-    }
-    if (!specifier.startsWith(".")) return whole
-    const base = path.resolve(path.dirname(filename), specifier)
-    if (base.endsWith(".json") && fs.existsSync(base)) {
-      const jsonTarget = path.join(tmpDir, path.relative(srcDir, base) + ".mjs")
-      fs.mkdirSync(path.dirname(jsonTarget), { recursive: true })
-      fs.writeFileSync(jsonTarget, `export default ${fs.readFileSync(base, "utf8")};\n`)
-      return `${kw}${mid}from ${quote}${pathToFileURL(jsonTarget).href}${quote}`
-    }
-    const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
-    if (!found) return whole
-    return `${kw}${mid}from ${quote}${pathToFileURL(compileTs(found)).href}${quote}`
-  })
-  js = js.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
-  fs.writeFileSync(target, js)
-  return target
-}
-
-const loadTs = (rel) => import(pathToFileURL(compileTs(path.join(srcDir, rel))).href)
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
 

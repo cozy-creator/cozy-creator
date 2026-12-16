@@ -1,79 +1,18 @@
 import assert from "node:assert/strict"
-import fs from "node:fs"
-import { stripTypeScriptTypes } from "node:module"
-import os from "node:os"
-import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
+import { createTsLoader } from "./_ts_loader.mjs"
 
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const appDir = path.dirname(testsDir)
-
-// Minimal browser globals needed by pure-TS modules in Node test runs.
-if (typeof globalThis.addEventListener !== "function") globalThis.addEventListener = () => {}
-if (typeof globalThis.removeEventListener !== "function") globalThis.removeEventListener = () => {}
-if (typeof globalThis.window === "undefined") globalThis.window = globalThis
-if (typeof globalThis.document === "undefined") {
-  globalThis.document = {
-    visibilityState: "visible",
-    addEventListener() {},
-    removeEventListener() {},
-    createElement() {
-      return createMockVideo()
-    },
-  }
-}
-if (typeof globalThis.requestAnimationFrame !== "function") {
-  globalThis.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 0)
-}
-if (typeof globalThis.cancelAnimationFrame !== "function") {
-  globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
-}
+globalThis.document.createElement = () => createMockVideo()
+globalThis.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 0)
+globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
 if (typeof globalThis.HTMLMediaElement === "undefined") {
   globalThis.HTMLMediaElement = { HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2 }
 }
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-video-volume-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-const reactStubPath = path.join(tmpDir, "__react_stub__.mjs")
-fs.writeFileSync(
-  reactStubPath,
-  "export function useSyncExternalStore(_sub, getSnapshot) { return getSnapshot() }\n",
-)
-
-function compileIsolated(caseName, filename, compiled) {
-  if (compiled.has(filename)) return compiled.get(filename)
-  const rel = path.relative(path.join(appDir, "src"), filename)
-  const target = path.join(tmpDir, caseName, rel.replace(/\.ts$/, ".mjs"))
-  compiled.set(filename, target)
-  const source = fs.readFileSync(filename, "utf8")
-  let outputText = stripTypeScriptTypes(source, { mode: "transform" })
-  outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1/g, (whole, quote, specifier) => {
-    if (specifier === "react") {
-      return `from ${quote}${pathToFileURL(reactStubPath).href}${quote}`
-    }
-    if (!specifier.startsWith(".")) return whole
-    const base = path.resolve(path.dirname(filename), specifier)
-    const found = [base, `${base}.ts`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
-    if (!found) return whole
-    const resolved = compileIsolated(caseName, found, compiled)
-    return `from ${quote}${pathToFileURL(resolved).href}${quote}`
-  })
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(target, outputText)
-  return target
-}
-
-let caseCounter = 0
 async function loadFresh(relPaths) {
-  const caseName = `case-${++caseCounter}`
-  const compiled = new Map()
+  const { loadTs } = createTsLoader()
   const out = {}
-  for (const rel of relPaths) {
-    const entry = compileIsolated(caseName, path.join(appDir, "src", rel), compiled)
-    out[rel] = await import(pathToFileURL(entry).href)
-  }
+  for (const rel of relPaths) out[rel] = await loadTs(rel)
   return out
 }
 

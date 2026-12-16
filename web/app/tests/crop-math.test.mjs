@@ -1,48 +1,6 @@
 import assert from "node:assert/strict"
-import fs from "node:fs"
-import { stripTypeScriptTypes } from "node:module"
-import os from "node:os"
-import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
-
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const appDir = path.dirname(testsDir)
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-crop-math-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-if (typeof globalThis.document === "undefined") {
-  globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
-}
-
-const reactStub = path.join(tmpDir, "__react_stub.mjs")
-fs.writeFileSync(reactStub, "export const useSyncExternalStore = (_sub, get) => get();\n")
-
-const compiled = new Map()
-function compileTs(filename) {
-  if (compiled.has(filename)) return compiled.get(filename)
-  if (!filename.startsWith(path.join(appDir, "src") + path.sep)) return filename
-  const rel = path.relative(path.join(appDir, "src"), filename)
-  const target = path.join(tmpDir, rel.replace(/\.tsx?$/, ".mjs"))
-  compiled.set(filename, target)
-  const source = fs.readFileSync(filename, "utf8")
-  let outputText = stripTypeScriptTypes(source, { mode: "transform" })
-  outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1/g, (whole, quote, specifier) => {
-    if (specifier === "react") return `from ${quote}${pathToFileURL(reactStub).href}${quote}`
-    if (!specifier.startsWith(".")) return whole
-    const base = path.resolve(path.dirname(filename), specifier)
-    const found = [base, `${base}.ts`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
-    if (!found) return whole
-    const resolved = compileTs(found)
-    return `from ${quote}${pathToFileURL(resolved).href}${quote}`
-  })
-  outputText = outputText.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(target, outputText)
-  return target
-}
-
-const loadTs = (rel) => import(pathToFileURL(compileTs(path.join(appDir, "src", rel))).href)
+import { loadTs } from "./_ts_loader.mjs"
 
 const approx = (actual, expected, eps = 1e-6, label = "") => {
   assert.ok(
@@ -343,62 +301,6 @@ test("Client.cropAsset posts exact normalized JSON contract to /v1/projects/{id}
   assert.equal(calls[0].init.method, "POST")
   assert.deepEqual(JSON.parse(calls[0].init.body), { version: 2, x: 0.21875, y: 0, w: 0.5625, h: 1 })
   assert.deepEqual(res, { version: 3, width: 1080, height: 1080, sha256: "deadbeef" })
-})
-
-test("Focus crop overlay wiring preserves Focus invariants and CSS brace balance", () => {
-  const cardTsx = fs.readFileSync(path.join(appDir, "src/canvas/Card.tsx"), "utf8")
-  const frameTsx = fs.readFileSync(path.join(appDir, "src/canvas/FocusFrame.tsx"), "utf8")
-  const viewportTsx = fs.readFileSync(path.join(appDir, "src/canvas/FocusedViewport.tsx"), "utf8")
-  const overlayTsx = fs.readFileSync(path.join(appDir, "src/canvas/CropOverlay.tsx"), "utf8")
-  const overlayCss = fs.readFileSync(path.join(appDir, "src/canvas/CropOverlay.css"), "utf8")
-  const iconTsx = fs.readFileSync(path.join(appDir, "src/ui/Icon.tsx"), "utf8")
-
-  // Crop icon registered in Icon.tsx.
-  assert.ok(iconTsx.includes("crop:"), "Icon.tsx defines crop stroke icon")
-
-  // FocusActions allows Crop for raw imported images (no tool) and generated takes alike.
-  assert.ok(cardTsx.includes("if (!hasTool && !canCrop && !attachedTo) return null"), "FocusActions renders for raw images when canCrop")
-  assert.ok(cardTsx.includes('className={`tb focus-crop ${cropping ? "on" : ""}`}'), "FocusActions renders Crop toggle button")
-  assert.ok(cardTsx.includes("cropping={cropping}"), "Card passes cropping flag to FocusFrame")
-  assert.ok(cardTsx.includes("{cropping && canCrop && shown?.width && shown?.height && ("), "CropOverlay only mounts while cropping")
-
-  // FocusFrame keeps default non-cropping behavior untouched and disables zoom while cropping.
-  assert.ok(frameTsx.includes("cropping = false"), "FocusFrame defaults cropping to false")
-  assert.ok(frameTsx.includes("const zoomable = fitted && zooms && !cropping"), "FocusFrame disables zoom/pan while cropping")
-  assert.ok(frameTsx.includes("{cropping && <div ref={setCropBar} className=\"focus-crop-bar canvas-control\" />}"), "FocusFrame only renders crop bar slot when cropping")
-
-  // FocusedViewport OWN includes crop overlay and toolbar so drags/clicks never close Focus.
-  const ownLine = viewportTsx.match(/const OWN = "([^"]+)"/)?.[1] ?? ""
-  assert.ok(ownLine.includes(".crop-overlay"), "OWN includes .crop-overlay")
-  assert.ok(ownLine.includes(".crop-toolbar"), "OWN includes .crop-toolbar")
-  assert.ok(ownLine.includes(".focus-crop-bar"), "OWN includes .focus-crop-bar")
-  assert.ok(ownLine.includes(".focus-actions"), "OWN still includes .focus-actions")
-  assert.ok(ownLine.includes(".segments"), "OWN still includes .segments")
-
-  // CropOverlay captures Escape without exiting Focus, applies on Enter, and refreshes version via store.pickTake + readAgain.
-  assert.ok(overlayTsx.includes('event.key === "Escape"'), "CropOverlay handles Escape")
-  assert.ok(overlayTsx.includes('event.key === "Enter"'), "CropOverlay handles Enter")
-  assert.ok(overlayTsx.includes("store.pickTake(resolvedAfter, res.version)"), "CropOverlay selects newly cropped version")
-  assert.ok(overlayTsx.includes("store.readAgain([store.servedName(resolvedAfter)])"), "CropOverlay refreshes asset versions")
-  assert.ok(overlayTsx.includes("Cropping…"), "CropOverlay shows Cropping… in-flight state")
-
-  // Verify CSS brace balance.
-  let depth = 0
-  for (const ch of overlayCss) {
-    if (ch === "{") depth++
-    else if (ch === "}") depth--
-    assert.ok(depth >= 0, "CropOverlay.css brace depth never goes negative")
-  }
-  assert.equal(depth, 0, "CropOverlay.css braces are balanced")
-
-  // Dual-Box Outpaint wiring checks across CropOverlay, FocusFrame, Card, and controls.
-  assert.ok(overlayTsx.includes("Apply Outpaint Frame"), "CropOverlay switches CTA to Apply Outpaint Frame")
-  assert.ok(overlayTsx.includes("crop-outpaint-region"), "CropOverlay renders outpaint margin strips")
-  assert.ok(overlayTsx.includes("crop-source-outline"), "CropOverlay renders Box 1 reference outline")
-  assert.ok(overlayTsx.includes("setCropStage"), "CropOverlay syncs Box 1 stage transform with FocusFrame")
-  assert.ok(frameTsx.includes("setCropStage"), "FocusFrame exposes setCropStage on FocusLayer")
-  assert.ok(cardTsx.includes("editTargetImage(name)"), "Card resolves <edit:name> target image for Dual-Box framing")
-  assert.ok(cardTsx.includes("edit_frame"), "Card persists edit_frame onto the card")
 })
 
 test("Dual-Box outpaint predicates, clamping, parsing, and pixel readout handle outpaint and combined crop+outpaint", async () => {

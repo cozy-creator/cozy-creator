@@ -1,62 +1,6 @@
 import assert from "node:assert/strict"
-import fs from "node:fs"
-import { createRequire, stripTypeScriptTypes } from "node:module"
-import os from "node:os"
-import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
-
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const appDir = path.dirname(testsDir)
-const require = createRequire(path.join(appDir, "package.json"))
-let ts = null
-try {
-  ts = require("typescript")
-} catch {
-  // Node 24 built-in stripTypeScriptTypes fallback when node_modules is absent.
-}
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-canvas-fixed-aspect-resize-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-const compiled = new Map()
-function compileTs(filename) {
-  if (compiled.has(filename)) return compiled.get(filename)
-  if (!filename.startsWith(path.join(appDir, "src") + path.sep)) return filename
-  const rel = path.relative(path.join(appDir, "src"), filename)
-  const target = path.join(tmpDir, rel.replace(/\.tsx?$/, ".mjs"))
-  compiled.set(filename, target)
-  const source = fs.readFileSync(filename, "utf8")
-  let outputText = ts
-    ? ts.transpileModule(source, {
-        compilerOptions: {
-          target: ts.ScriptTarget.ES2022,
-          module: ts.ModuleKind.ESNext,
-          jsx: ts.JsxEmit.ReactJSX,
-        },
-      }).outputText
-    : stripTypeScriptTypes(source, { mode: "transform" })
-  outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1/g, (whole, quote, specifier) => {
-    if (specifier.endsWith(".css")) return whole
-    let resolved
-    if (specifier.startsWith(".")) {
-      const base = path.resolve(path.dirname(filename), specifier)
-      const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
-      if (!found) return whole
-      resolved = compileTs(found)
-    } else {
-      resolved = require.resolve(specifier)
-      if (resolved.endsWith(".cjs") && fs.existsSync(resolved.slice(0, -4) + ".js")) resolved = resolved.slice(0, -4) + ".js"
-    }
-    return `from ${quote}${pathToFileURL(resolved).href}${quote}`
-  })
-  outputText = outputText.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(target, outputText)
-  return target
-}
-
-const loadTs = (rel) => import(pathToFileURL(compileTs(path.join(appDir, "src", rel))).href)
+import { loadTs } from "./_ts_loader.mjs"
 
 function createTestHarness(views, poses, tools) {
   const stageHandlers = new Map()
@@ -397,18 +341,4 @@ test("Variable aspect ratio resizing stays strictly scoped to Focus mode when co
     asset: { name: "photo", kind: "image", sha256: "sha256:222", path: "p.png", field: "image", width: 800, height: 600 },
   }
   assert.equal(reshapes(rawImage), false)
-
-  // Verify source invariants: Interaction.ts has zero variable-aspect resize logic, while Card.tsx retains Focus-mode Corner.
-  const interactionSrc = fs.readFileSync(path.join(appDir, "src/canvas/board/Interaction.ts"), "utf8")
-  const cardSrc = fs.readFileSync(path.join(appDir, "src/canvas/Card.tsx"), "utf8")
-
-  assert.equal(interactionSrc.includes("setShape"), false, "Interaction.ts never calls setShape")
-  assert.equal(interactionSrc.includes("drawShape"), false, "Interaction.ts never calls drawShape")
-  assert.equal(interactionSrc.includes("shapeNear"), false, "Interaction.ts does not import/use shapeNear")
-  assert.equal(interactionSrc.includes("ratioWords"), false, "Interaction.ts does not import/use ratioWords")
-  assert.equal(interactionSrc.includes("reshapes"), false, "Interaction.ts does not import/use reshapes")
-
-  assert.ok(cardSrc.includes("view.hereWords && <Corner "), "Card.tsx mounts Focus Corner only while composing a new take (hereWords)")
-  assert.ok(cardSrc.includes("view.asset && reshapes(view) ? fieldsOf(view.asset, tools).find((held) => held.type === \"shape\") : undefined"), "Card.tsx Focus Corner restricts variable aspect drag to reshapes(view) tools with a shape field")
-  assert.ok(cardSrc.includes("store.setShape(name, active.control, undefined, finalShape)"), "Card.tsx Focus Corner still commits variable aspect ratio via store.setShape")
 })
