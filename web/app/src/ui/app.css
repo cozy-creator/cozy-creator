@@ -3614,8 +3614,24 @@ a.tab:hover {
   border-color: transparent;
   background: none;
 }
-.main-menu nav .tb:hover {
+.main-menu nav .tb:hover:not(:disabled) {
   background: var(--tint);
+}
+.main-menu nav hr {
+  height: 1px;
+  margin: 3px 4px;
+  border: 0;
+  background: var(--line);
+}
+.main-menu nav .tb.danger {
+  border: 0;
+  color: var(--bad);
+}
+.main-menu nav .tb.danger:hover:not(:disabled),
+.main-menu nav .tb.danger:focus-visible {
+  border: 0;
+  background: color-mix(in srgb, var(--bad) 14%, transparent);
+  color: var(--bad);
 }
 
 /* Its controls: what it asks for. */

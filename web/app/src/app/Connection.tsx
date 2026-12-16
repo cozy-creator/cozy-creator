@@ -11,6 +11,7 @@ import type { Machine, MachineList, Run, RunList, StreamEvent, CalciferStatus, P
 import type { Project } from "../types"
 import { revokeProjectMedia } from "../canvas/Media"
 import { clearSteady } from "../canvas/RunFace"
+import { rewriteStore } from "../canvas/rewriteStore"
 import type { CanvasStore } from "../canvas/CanvasStore"
 import { signal } from "../ui/signal"
 import { forgetProjectView, protectProjectView } from "./view"
@@ -420,6 +421,18 @@ export interface Connection {
 
 export type Boot = { connection: Connection } | { failed: "signed_out" | "unreachable" }
 
+/** Whether a React Query cache key holds private plaintext data belonging to project `id` that must be purged on lock/retirement. */
+export function isPrivateProjectQuery(id: string, queryKey: readonly unknown[]): boolean {
+  const [kind, project, tools] = queryKey
+  return (
+    (project === id &&
+      kind !== "project-vault" &&
+      kind !== "project-reference" &&
+      (["canvas", "history", "asset-versions"].includes(String(kind)) || String(kind).startsWith("project"))) ||
+    (kind === "tools" && tools === id)
+  )
+}
+
 export async function connect(): Promise<Boot> {
   const attempt = signal(0)
   const signedOut = signal(false)
@@ -441,6 +454,7 @@ export async function connect(): Promise<Boot> {
   const canvases = new Map<string, CanvasStore>()
   const privateViewEpoch = signal(0)
   const retireProject = (id: string) => {
+    rewriteStore.abortProject(id)
     bridge.forgetProject(id)
     outbox.discardProject(id)
     canvases.get(id)?.retire()
@@ -452,9 +466,7 @@ export async function connect(): Promise<Boot> {
     // they answer retires the project again, and again (a locked project opened from the list reloaded for ever, Paul 11-16).
     // Its tools too (`["tools", q, project]`), as they can list its own code; another project's, or none's, are no business of its lock
     // (cl-1110: a lock elsewhere cancelled a tab's tool read mid-retry).
-    const privateData = ({ queryKey: [kind, project, tools] }: { queryKey: readonly unknown[] }) =>
-      (project === id && kind !== "project-vault" && kind !== "project-reference" && (["canvas", "history"].includes(String(kind)) || String(kind).startsWith("project")))
-      || (kind === "tools" && tools === id)
+    const privateData = ({ queryKey }: { queryKey: readonly unknown[] }) => isPrivateProjectQuery(id, queryKey)
     void queries.cancelQueries({ predicate: privateData })
     void queries.resetQueries({ predicate: privateData })
     queries.removeQueries({ predicate: privateData })
