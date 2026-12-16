@@ -738,50 +738,26 @@ fn ssim_ms_ssim_and_verbatim_copy_detector_catch_collapse_and_allow_genuine_scen
         ..CopyPasteConfig::default()
     };
 
-    // Scene-change prompt + exact copy -> MUST flag verbatim copy!
-    let cp_exact = compute_copy_paste_report(
-        &ref_img,
-        &same,
-        EvalTrack::ReferenceIdentity,
-        true,
-        &cfg,
-    )
-    .unwrap();
-    assert!(cp_exact.verbatim_copy_suspected);
-    assert!(cp_exact.reason.is_some());
+    // Exact copy -> SSIM ~1.0, frac_changed == 0.0
+    let cp_exact = compute_copy_paste_report(&ref_img, &same, &cfg).unwrap();
+    assert!(cp_exact.ssim_luma > 0.999);
+    assert_eq!(cp_exact.frac_changed, 0.0);
 
-    // Scene-change prompt + slightly shifted brightness copy -> MUST still flag verbatim copy!
+    // Slightly shifted brightness copy -> still very high SSIM, small norm_l1
     let mut slight = ref_img.clone();
     for px in &mut slight.data {
         *px = px.saturating_add(4);
     }
-    let cp_slight = compute_copy_paste_report(
-        &ref_img,
-        &slight,
-        EvalTrack::ReferenceIdentity,
-        true,
-        &cfg,
-    )
-    .unwrap();
-    assert!(cp_slight.verbatim_copy_suspected);
+    let cp_slight = compute_copy_paste_report(&ref_img, &slight, &cfg).unwrap();
+    assert!(cp_slight.ssim_luma > 0.95);
+    assert!(cp_slight.norm_l1 < 0.03);
 
-    // Scene-change prompt + genuinely new scene -> MUST NOT flag verbatim copy!
-    let cp_distinct = compute_copy_paste_report(
-        &ref_img,
-        &distinct,
-        EvalTrack::ReferenceIdentity,
-        true,
-        &cfg,
-    )
-    .unwrap();
-    assert!(!cp_distinct.verbatim_copy_suspected);
+    // Genuinely new scene -> low SSIM, high frac_changed
+    let cp_distinct = compute_copy_paste_report(&ref_img, &distinct, &cfg).unwrap();
+    assert!(cp_distinct.ssim_luma < 0.35);
+    assert!(cp_distinct.frac_changed > 0.50);
 
-    // Local edit prompt + unchanged image -> MUST flag ignored edit!
-    let edit_unchanged =
-        compute_copy_paste_report(&ref_img, &same, EvalTrack::ImageEdit, false, &cfg).unwrap();
-    assert!(edit_unchanged.verbatim_copy_suspected);
-
-    // Local edit prompt + modified top-left patch (15% pixels changed) -> MUST NOT flag!
+    // Local edit prompt + modified top-left patch (~15% pixels changed)
     let mut edited = ref_img.clone();
     for y in 0..50 {
         for x in 0..50 {
@@ -791,9 +767,8 @@ fn ssim_ms_ssim_and_verbatim_copy_detector_catch_collapse_and_allow_genuine_scen
             edited.data[i + 2] = 20;
         }
     }
-    let edit_ok =
-        compute_copy_paste_report(&ref_img, &edited, EvalTrack::ImageEdit, false, &cfg).unwrap();
-    assert!(!edit_ok.verbatim_copy_suspected);
+    let edit_ok = compute_copy_paste_report(&ref_img, &edited, &cfg).unwrap();
+    assert!(edit_ok.frac_changed > 0.05 && edit_ok.frac_changed < 0.30);
 
     // Degenerate blank frame detection
     let blank = solid_image(64, 64, [0, 0, 0]);
@@ -980,8 +955,8 @@ fn viescore_rubrics_think_stripping_json_parsing_and_mock_backend() {
     assert!(!strip_think_blocks(raw_think).contains("<think>"));
     let parsed = parse_viescore_response(raw_think).unwrap();
     assert_eq!(parsed.sc, 9.0);
-    assert_eq!(parsed.pq, 8.5);
-    assert!((parsed.overall - (9.0_f64 * 8.5).sqrt()).abs() < 0.02);
+    assert_eq!(parsed.pq, Some(8.5));
+    assert_eq!(parsed.overall, 9.0);
     assert!(!parsed.copy_paste_detected);
     assert_eq!(parsed.rationale, "Exact match.");
 
@@ -991,8 +966,8 @@ fn viescore_rubrics_think_stripping_json_parsing_and_mock_backend() {
     )
     .unwrap();
     assert_eq!(clamped.sc, 10.0);
-    assert_eq!(clamped.pq, 0.0);
-    assert_eq!(clamped.overall, 0.0);
+    assert_eq!(clamped.pq, Some(0.0));
+    assert_eq!(clamped.overall, 10.0);
     assert!(clamped.copy_paste_detected);
 
     // 4. Invalid payload returns error; preamble with `{ref1}` before valid JSON succeeds!
@@ -1000,7 +975,7 @@ fn viescore_rubrics_think_stripping_json_parsing_and_mock_backend() {
     let preamble = r#"Evaluating subject {ref1} against target prompt: {"SC": 7.5, "PQ": 8.0, "copy_paste_detected": false, "rationale": "Good subject match."}"#;
     let parsed_preamble = parse_viescore_response(preamble).unwrap();
     assert_eq!(parsed_preamble.sc, 7.5);
-    assert_eq!(parsed_preamble.pq, 8.0);
+    assert_eq!(parsed_preamble.pq, Some(8.0));
     assert_eq!(parsed_preamble.rationale, "Good subject match.");
 
     // 4b. `read_reply` fails immediately on `{"reply":"","ok":false}` error frame instead of hanging
@@ -1023,7 +998,7 @@ fn viescore_rubrics_think_stripping_json_parsing_and_mock_backend() {
     let img2 = gradient_image(64, 64, 50);
     let score = judge.judge_item(ref_item, &img2, Some(&img1)).unwrap();
     assert_eq!(score.sc, 8.5);
-    assert_eq!(score.pq, 9.0);
+    assert_eq!(score.pq, Some(9.0));
 }
 
 #[cfg(unix)]
@@ -1144,7 +1119,7 @@ fn cozy_llama_ipc_judge_speaks_executor_api_multimodal_protocol() {
     server.join().unwrap();
 
     assert_eq!(score.sc, 8.0);
-    assert_eq!(score.pq, 9.0);
+    assert_eq!(score.pq, Some(9.0));
     assert_eq!(score.rationale, "IPC ok");
 }
 
@@ -1298,7 +1273,7 @@ fn vlm_judge_ipc_loads_snapshot_accepts_reused_and_reads_result_document() {
     // Attempt 1: Load (`reused: false`) + `result.canonical` fallback succeeds.
     let score = judge.judge_item(t2i_item, &img, None).unwrap();
     assert_eq!(score.sc, 9.5);
-    assert_eq!(score.pq, 8.5);
+    assert_eq!(score.pq, Some(8.5));
     assert_eq!(score.rationale, "from result.canonical");
 
     // Attempt 2: Load (`reused: true`) succeeds, and invoke `outcome` error details surface cleanly.
@@ -1400,7 +1375,7 @@ fn make_scored_item(
         }),
         vlm: Some(VieScore {
             sc,
-            pq,
+            pq: Some(pq),
             overall: ((sc * pq).sqrt() * 100.0).round() / 100.0,
             copy_paste_detected: copy_paste,
             rationale: "test".to_owned(),
@@ -1409,8 +1384,6 @@ fn make_scored_item(
         subject_sim: Some(0.82),
         image_text_sim: Some(0.31),
         clip_i_sim: None,
-        clip_t_sim: None,
-        pick_score: None,
         dinov2_i: None,
         dinov2_subject_consistency: None,
         dpg: None,
@@ -1552,7 +1525,6 @@ fn validity_gating_null_controls_regression_compare_and_training_trajectory() {
                 step: 0,
                 identity_score: Some(0.55),
                 adherence_sc: Some(8.6),
-                quality_pq: Some(8.7),
                 overall_o: Some(8.65),
                 diversity_score: Some(0.48),
                 copy_paste_flags: 0,
@@ -1563,7 +1535,6 @@ fn validity_gating_null_controls_regression_compare_and_training_trajectory() {
                 step: 500,
                 identity_score: Some(0.76),
                 adherence_sc: Some(8.4),
-                quality_pq: Some(8.7),
                 overall_o: Some(8.55),
                 diversity_score: Some(0.44),
                 copy_paste_flags: 0,
@@ -1574,7 +1545,6 @@ fn validity_gating_null_controls_regression_compare_and_training_trajectory() {
                 step: 1000,
                 identity_score: Some(0.86),
                 adherence_sc: Some(8.3),
-                quality_pq: Some(8.8),
                 overall_o: Some(8.55),
                 diversity_score: Some(0.41),
                 copy_paste_flags: 0,
@@ -1585,7 +1555,6 @@ fn validity_gating_null_controls_regression_compare_and_training_trajectory() {
                 step: 2000,
                 identity_score: Some(0.92),
                 adherence_sc: Some(6.2),
-                quality_pq: Some(8.1),
                 overall_o: Some(7.09),
                 diversity_score: Some(0.09),
                 copy_paste_flags: 2,
@@ -1710,6 +1679,7 @@ fn pure_rust_contact_sheet_generator_writes_valid_decodable_pngs() {
 fn markdown_table_escapes_pipes_and_newlines_cleanly() {
     let proto = EvalProtocol::new("suite_v1", EvalLane::QualityBenchmark, vec![ChangeKind::NewWeights], 42);
     let mut row = make_scored_item("mod|pipe\nname", EvalTrack::ReferenceIdentity, "item|1\nid", 1.0, 8.0, Some(0.5), true);
+    row.vlm.as_mut().unwrap().rationale = "bad | reason\nline2".to_owned();
     row.copy_paste = Some(crate::metrics::ssim::CopyPasteReport {
         ssim_luma: 0.99,
         ssim_rgb: 0.99,
@@ -1720,8 +1690,6 @@ fn markdown_table_escapes_pipes_and_newlines_cleanly() {
         frac_changed: 0.0,
         edge_diff: 0.0,
         hist_sim: 1.0,
-        verbatim_copy_suspected: true,
-        reason: Some("bad | reason\nline2".to_owned()),
     });
     let models = vec!["mod|pipe\nname".to_owned()];
     let agg = aggregate_report(&[row.clone()], &models, &BTreeMap::new());
@@ -2624,8 +2592,8 @@ fn filmstrip_rendering_vlm_judge_and_video_contact_sheet() {
     let judge = VieScoreJudge::new(mock);
     let score = judge.judge_video_frames(video_item, &frames, None).unwrap();
     assert_eq!(score.sc, 8.5);
-    assert_eq!(score.pq, 8.0);
-    assert!((score.overall - (8.5_f64 * 8.0).sqrt()).abs() < 0.02);
+    assert_eq!(score.pq, Some(8.0));
+    assert_eq!(score.overall, 8.5);
 
     // Contact sheet generator renders video track & comparison sheets from cached filmstrip
     let video_metrics =
@@ -2651,8 +2619,6 @@ fn filmstrip_rendering_vlm_judge_and_video_contact_sheet() {
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
-        clip_t_sim: None,
-        pick_score: None,
         dinov2_i: None,
         dinov2_subject_consistency: None,
         dpg: None,
@@ -2951,8 +2917,8 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
         face_id: None,
         vlm: Some(VieScore {
             sc: 8.5,
-            pq: 8.0,
-            overall: 8.25,
+            pq: Some(8.0),
+            overall: 8.5,
             copy_paste_detected: false,
             rationale: "Good motion and audio.".to_owned(),
             raw_response: String::new(),
@@ -2960,8 +2926,6 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
-        clip_t_sim: None,
-        pick_score: None,
         dinov2_i: None,
         dinov2_subject_consistency: None,
         dpg: None,
@@ -3330,8 +3294,6 @@ fn fade_in_video_with_black_first_frame_is_not_flagged_degenerate() {
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
-        clip_t_sim: None,
-        pick_score: None,
         dinov2_i: None,
         dinov2_subject_consistency: None,
         dpg: None,
@@ -3445,7 +3407,7 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
             face_id: None,
             vlm: Some(VieScore {
                 sc: 8.5,
-                pq: 8.5,
+                pq: Some(8.5),
                 overall: 8.5,
                 copy_paste_detected: false,
                 rationale: "ok".to_owned(),
@@ -3454,8 +3416,6 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
             subject_sim: None,
             image_text_sim: None,
             clip_i_sim: None,
-            clip_t_sim: None,
-            pick_score: None,
             dinov2_i: None,
             dinov2_subject_consistency: None,
             dpg: None,
@@ -3623,13 +3583,13 @@ fn cozy_run_vlm_ndjson_parsing_and_reasoning_alias() {
 
     let v0 = parse_viescore_response(&texts[0]).unwrap();
     assert_eq!(v0.sc, 9.0);
-    assert_eq!(v0.pq, 8.5);
+    assert_eq!(v0.pq, Some(8.5));
     assert_eq!(v0.rationale, "crisp match");
     assert!(!v0.copy_paste_detected);
 
     let v1 = parse_viescore_response(&texts[1]).unwrap();
     assert_eq!(v1.sc, 4.0);
-    assert_eq!(v1.pq, 9.0);
+    assert_eq!(v1.pq, Some(9.0));
     assert!(v1.copy_paste_detected);
     assert_eq!(v1.rationale, "copied input");
 
@@ -3740,35 +3700,35 @@ printf '{{"type":"run.completed","sequence_number":2,"run":{{"status":"completed
         VlmBatchItem {
             item: t2i_item,
             media: VlmBatchMedia::Image(&img_a),
-            reference: None,
+            references: vec![],
         },
         VlmBatchItem {
             item: ref_item,
             media: VlmBatchMedia::Image(&img_b),
-            reference: Some(&img_a),
+            references: vec![&img_a],
         },
         VlmBatchItem {
             item: t2i_item,
             media: VlmBatchMedia::Image(&img_b),
-            reference: None,
+            references: vec![],
         },
         VlmBatchItem {
             item: ref_item,
             media: VlmBatchMedia::Image(&img_a),
-            reference: Some(&img_b),
+            references: vec![&img_b],
         },
         VlmBatchItem {
             item: vid_item,
             media: VlmBatchMedia::VideoFile(&fake_mp4),
-            reference: None,
+            references: vec![],
         },
     ];
     let scores = judge.judge_batch(&batch).unwrap();
     assert_eq!(scores.len(), 5);
     for s in &scores {
         assert_eq!(s.sc, 8.5);
-        assert_eq!(s.pq, 9.0);
-        assert!((s.overall - (8.5_f64 * 9.0).sqrt()).abs() < 0.02);
+        assert_eq!(s.pq, Some(9.0));
+        assert_eq!(s.overall, 8.5);
     }
 
     let log_text = std::fs::read_to_string(&call_log).unwrap();
@@ -3782,7 +3742,7 @@ printf '{{"type":"run.completed","sequence_number":2,"run":{{"status":"completed
     let single_vid = judge.judge_video_file(vid_item, &fake_mp4, None).unwrap();
     assert_eq!(single_vid.sc, 8.5);
     let single_img = judge.judge_image(t2i_item, &img_a, None).unwrap();
-    assert_eq!(single_img.pq, 9.0);
+    assert_eq!(single_img.pq, Some(9.0));
 }
 
 // ============================================================================
@@ -4093,7 +4053,7 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
     assert!((vision_only.clip_image_similarity(&img_grad, &img_grad).unwrap() - 1.0).abs() < 1e-4);
     assert!(vision_only.clip_text_similarity("red fox", &img_grad).is_err());
 
-    // Aggregate & scorecard rendering include CLIP-I and CLIP-T columns
+    // Aggregate & scorecard rendering include CLIP-I (and omit retired CLIP-T/PickScore)
     let mut row = ItemEvalScore {
         model: "flux-3".to_owned(),
         track: EvalTrack::ReferenceIdentity,
@@ -4112,8 +4072,8 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
         face_id: None,
         vlm: Some(VieScore {
             sc: 8.5,
-            pq: 9.0,
-            overall: 8.75,
+            pq: Some(9.0),
+            overall: 8.5,
             copy_paste_detected: false,
             rationale: "good".to_owned(),
             raw_response: String::new(),
@@ -4121,8 +4081,6 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
         subject_sim: Some(0.81),
         image_text_sim: Some(t_sim_1),
         clip_i_sim: Some(diff_sim),
-        clip_t_sim: Some(t_sim_1),
-        pick_score: None,
         dinov2_i: None,
         dinov2_subject_consistency: None,
         dpg: None,
@@ -4135,7 +4093,6 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
     let models = vec!["flux-3".to_owned()];
     let agg = aggregate_report(&[row.clone()], &models, &BTreeMap::new());
     assert_eq!(agg["flux-3"].clip_i_sim.as_ref().unwrap().mean, diff_sim);
-    assert_eq!(agg["flux-3"].clip_t_sim.as_ref().unwrap().mean, t_sim_1);
     assert_eq!(
         agg["flux-3"].tracks[&EvalTrack::ReferenceIdentity]
             .clip_i_sim
@@ -4164,7 +4121,7 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
     .unwrap();
     let md = render_markdown_scorecard(&report);
     assert!(md.contains("CLIP-I"), "expected CLIP-I column in scorecard:\n{md}");
-    assert!(md.contains("CLIP-T"), "expected CLIP-T column in scorecard:\n{md}");
+    assert!(!md.contains("CLIP-T"), "CLIP-T must be omitted from primary scorecard:\n{md}");
     assert!(md.contains("**CLIP:** `strassen:clip-i+t"), "expected CLIP backend header:\n{md}");
 
     // Verify CLIP-I matches projected image embeddings
@@ -4257,9 +4214,9 @@ fn judge_batch_results_isolates_per_item_parse_failures_with_item_context() {
     let suite = sample_image_suite();
     let img = gradient_image(16, 16, 0);
     let batch = vec![
-        VlmBatchItem { item: &suite.items[0], media: VlmBatchMedia::Image(&img), reference: None },
-        VlmBatchItem { item: &suite.items[1], media: VlmBatchMedia::Image(&img), reference: None },
-        VlmBatchItem { item: &suite.items[2], media: VlmBatchMedia::Image(&img), reference: None },
+        VlmBatchItem { item: &suite.items[0], media: VlmBatchMedia::Image(&img), references: vec![] },
+        VlmBatchItem { item: &suite.items[1], media: VlmBatchMedia::Image(&img), references: vec![] },
+        VlmBatchItem { item: &suite.items[2], media: VlmBatchMedia::Image(&img), references: vec![] },
     ];
 
     let results = judge.judge_batch_results(&batch).unwrap();
@@ -4356,7 +4313,7 @@ fn compare_reports_tracks_clip_backend_drift_deltas_and_video_clip_columns() {
             face_id: None,
             vlm: Some(VieScore {
                 sc: 8.5,
-                pq: 8.5,
+                pq: Some(8.5),
                 overall: 8.5,
                 copy_paste_detected: false,
                 rationale: "good".to_owned(),
@@ -4365,8 +4322,6 @@ fn compare_reports_tracks_clip_backend_drift_deltas_and_video_clip_columns() {
             subject_sim: Some(0.80),
             image_text_sim: Some(clip_t),
             clip_i_sim: Some(clip_i),
-            clip_t_sim: Some(clip_t),
-            pick_score: None,
             dinov2_i: None,
             dinov2_subject_consistency: None,
             dpg: None,
@@ -4393,11 +4348,15 @@ fn compare_reports_tracks_clip_backend_drift_deltas_and_video_clip_columns() {
     let base = make_report("strassen:clip-i+t(vit-p14-h1024)", 0.85, 0.32);
     let cand = make_report("strassen:clip-i+t(vit-p32-h768)", 0.88, 0.35);
 
-    // VideoGeneration scorecard includes CLIP-I & CLIP-T columns
+    // VideoGeneration scorecard includes VLM SC & CLIP-I (and omits retired PQ/O/CLIP-T)
     let sc_md = render_markdown_scorecard(&base);
-    assert!(sc_md.contains("| Model | Pass | SC | PQ | O | CLIP-I | CLIP-T | Motion |"), "missing video CLIP columns:\n{sc_md}");
+    assert!(
+        sc_md.contains("| Model | Pass | VLM SC | CLIP-I | Motion |"),
+        "missing video CLIP-I columns:\n{sc_md}"
+    );
+    assert!(!sc_md.contains("CLIP-T"), "retired CLIP-T must be omitted:\n{sc_md}");
 
-    // Comparison warns on CLIP backend drift and reports CLIP-I / CLIP-T deltas
+    // Comparison warns on CLIP backend drift and reports CLIP-I delta
     let cmp = compare_reports(&base, &cand, &ComparisonConfig::default()).unwrap();
     assert!(
         cmp.warnings.iter().any(|w| w.contains("CLIP backend drift")),
@@ -4406,11 +4365,10 @@ fn compare_reports_tracks_clip_backend_drift_deltas_and_video_clip_columns() {
     );
     let m = &cmp.models[0];
     assert_eq!(m.clip_i_sim.as_ref().unwrap().delta, 0.03);
-    assert_eq!(m.clip_t_sim.as_ref().unwrap().delta, 0.03);
 
     let cmp_md = render_comparison_markdown(&cmp);
     assert!(cmp_md.contains("CLIP-I Δ"), "missing CLIP-I Δ column:\n{cmp_md}");
-    assert!(cmp_md.contains("CLIP-T Δ"), "missing CLIP-T Δ column:\n{cmp_md}");
+    assert!(!cmp_md.contains("CLIP-T Δ"), "retired CLIP-T Δ must be omitted:\n{cmp_md}");
 }
 
 
@@ -4661,7 +4619,7 @@ fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
     let (ur_vie, ur_comps) =
         parse_rubric_response_with_components(ur_raw, VlmRubricPreset::UnifiedReward).unwrap();
     assert_eq!(ur_vie.sc, 9.0);
-    assert_eq!(ur_vie.pq, 8.25);
+    assert_eq!(ur_vie.pq, Some(8.25));
     assert_eq!(ur_vie.overall, 8.6);
     assert_eq!(ur_comps["unified_reward.style"], 8.0);
 
@@ -4676,7 +4634,7 @@ fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
         parse_rubric_response_with_components(hps_raw, VlmRubricPreset::HpsV3).unwrap();
     assert_eq!(hps_vie.overall, 8.8);
     assert_eq!(hps_vie.sc, 8.5);
-    assert_eq!(hps_vie.pq, 9.25);
+    assert_eq!(hps_vie.pq, Some(9.25));
     assert_eq!(hps_comps["hpsv3.preference_score"], 8.8);
 
     // Pairwise verdict parsing
@@ -4701,39 +4659,26 @@ fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
         PairwiseChoice::Tie
     );
 
-    // PickScore logit-scale calculation
+    // PickScore math helper remains valid, while primary scoreboards omit PickScore/CLIP-T/VLM PQ
     assert_eq!(DEFAULT_PICKSCORE_LOGIT_SCALE, 100.0);
     assert!((compute_pick_score(0.225, 100.0).unwrap() - 22.5).abs() < 1e-4);
     assert!((compute_pick_score(0.21, 95.5).unwrap() - 20.055).abs() < 1e-4);
     assert!(compute_pick_score(f64::NAN, 100.0).is_err());
     assert!(compute_pick_score(0.2, 0.0).is_err());
 
-    // PickScore aggregation in ItemEvalScore / TrackAggregate / ModelAggregate / scorecard.md / compare_reports
-    let mut row_base = make_scored_item("flux-3", EvalTrack::TextToImage, "t1", 8.5, 8.5, None, false);
-    row_base.pick_score = Some(21.4);
-    let mut row_cand = make_scored_item("flux-3", EvalTrack::TextToImage, "t1", 8.7, 8.6, None, false);
-    row_cand.pick_score = Some(22.9);
+    let row_base = make_scored_item("flux-3", EvalTrack::TextToImage, "t1", 8.5, 8.5, None, false);
+    let row_cand = make_scored_item("flux-3", EvalTrack::TextToImage, "t1", 8.7, 8.6, None, false);
 
     let models = vec!["flux-3".to_owned()];
     let agg_b = aggregate_report(&[row_base.clone()], &models, &BTreeMap::new());
     let agg_c = aggregate_report(&[row_cand.clone()], &models, &BTreeMap::new());
-    assert_eq!(agg_b["flux-3"].pick_score.as_ref().unwrap().mean, 21.4);
-    assert_eq!(
-        agg_b["flux-3"].tracks[&EvalTrack::TextToImage]
-            .pick_score
-            .as_ref()
-            .unwrap()
-            .mean,
-        21.4
-    );
 
-    let mut proto = EvalProtocol::new(
-        "pickscore_suite",
+    let proto = EvalProtocol::new(
+        "clean_signal_suite",
         EvalLane::QualityBenchmark,
         vec![ChangeKind::NewWeights],
         42,
     );
-    proto.pickscore_backend = "strassen:pickscore(vit-p14-h1280)".to_owned();
     let gate_b = evaluate_gate(&proto, &agg_b, &GateThresholds::default(), None).unwrap();
     let gate_c = evaluate_gate(&proto, &agg_c, &GateThresholds::default(), None).unwrap();
     let rep_b = EvalReport::build(
@@ -4756,13 +4701,16 @@ fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
     .unwrap();
 
     let sc_md = render_markdown_scorecard(&rep_b);
-    assert!(sc_md.contains("PickScore"), "missing PickScore column:\n{sc_md}");
-    assert!(sc_md.contains("21.40"), "missing PickScore value:\n{sc_md}");
+    assert!(sc_md.contains("VLM SC"), "expected VLM SC column:\n{sc_md}");
+    assert!(!sc_md.contains("PickScore"), "PickScore must be omitted:\n{sc_md}");
+    assert!(!sc_md.contains("CLIP-T"), "CLIP-T must be omitted:\n{sc_md}");
+    assert!(!sc_md.contains("VLM PQ"), "VLM PQ must be omitted:\n{sc_md}");
 
     let cmp = compare_reports(&rep_b, &rep_c, &ComparisonConfig::default()).unwrap();
-    assert_eq!(cmp.models[0].pick_score.as_ref().unwrap().delta, 1.5);
+    assert!((cmp.models[0].vlm_sc.as_ref().unwrap().delta - 0.2).abs() < 1e-6);
     let cmp_md = render_comparison_markdown(&cmp);
-    assert!(cmp_md.contains("PickScore Δ"), "missing PickScore Δ column:\n{cmp_md}");
+    assert!(cmp_md.contains("VLM SC Δ"), "expected VLM SC Δ column:\n{cmp_md}");
+    assert!(!cmp_md.contains("PickScore Δ"), "PickScore Δ must be omitted:\n{cmp_md}");
 }
 
 #[test]
@@ -4964,7 +4912,6 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
 
     // 3. VBench-2.0 video item with native video + audio + FaceID + VLM
     let mut r_vid = make_scored_item("m1", EvalTrack::VideoGeneration, "v1", 8.0, 8.0, Some(0.85), false);
-    r_vid.clip_t_sim = Some(0.30);
     r_vid.video = Some(crate::metrics::video::VideoQualityMetrics {
         frame_count: 8,
         video_duration_s: Some(5.0),
@@ -6279,4 +6226,623 @@ fn arena_bootstrap_elo_ci_pairwise_wr_ci_and_binomial_p_value_invariants() {
     let (b_lo, b_hi) = ci1["arm_b"];
     assert!(a_lo > 1000.0 && a_hi >= a_lo);
     assert!(b_hi < 1000.0 && b_hi >= b_lo);
+}
+
+#[test]
+fn multi_ref_vlm_judge_scene_reference_rule_and_sc_only_parsing() {
+    use std::sync::Mutex;
+
+    use crate::metrics::vlm_judge::{
+        build_pairwise_prompt_with_refs, build_viescore_prompt_with_refs, is_scene_reference_item,
+    };
+
+    struct CaptureVlmBackend {
+        captured: Mutex<Vec<VlmRequest>>,
+        response: String,
+    }
+    impl VlmJudgeBackend for CaptureVlmBackend {
+        fn name(&self) -> &str {
+            "capture-vlm"
+        }
+        fn complete(&self, req: &VlmRequest) -> crate::Result<String> {
+            self.captured.lock().unwrap().push(req.clone());
+            Ok(self.response.clone())
+        }
+    }
+
+    // 1. Multi-ref scene-reference item (OmniContext pattern) triggers SCENE-REFERENCE RULE
+    let mut scene_ref_item = sample_image_suite().items[1].clone();
+    scene_ref_item.id = "oc_scene_character_0251".to_owned();
+    scene_ref_item.category = "scene_character".to_owned();
+    scene_ref_item.expect_scene_change = true;
+    scene_ref_item.extra_references = vec![
+        ReferenceAsset {
+            path: Some("refs/scene_kitchen.png".to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        },
+        ReferenceAsset {
+            path: Some("refs/mug.png".to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        },
+    ];
+    assert!(is_scene_reference_item(&scene_ref_item));
+
+    // Single-ref human_scene_action_paul_diag MUST NOT trigger scene-reference exemption
+    let mut non_scene_ref = sample_image_suite().items[1].clone();
+    non_scene_ref.id = "human_scene_action_paul_diag".to_owned();
+    non_scene_ref.category = "human_scene_action".to_owned();
+    non_scene_ref.expect_scene_change = true;
+    non_scene_ref.extra_references.clear();
+    assert!(!is_scene_reference_item(&non_scene_ref));
+
+    // Explicit !expect_scene_change on Ref track DOES trigger scene-reference exemption
+    let mut static_scene_ref = non_scene_ref.clone();
+    static_scene_ref.expect_scene_change = false;
+    assert!(is_scene_reference_item(&static_scene_ref));
+
+    // 2. Multi-ref prompt clearly labels Image 1..3 INPUT REFERENCES + Image 4 GENERATED OUTPUT,
+    //    applies SCENE-REFERENCE RULE, and drops pointwise PQ from the JSON schema.
+    let multi_prompt = build_viescore_prompt_with_refs(&scene_ref_item, 3);
+    assert!(multi_prompt.contains("Image 1..Image 3: INPUT REFERENCES"));
+    assert!(multi_prompt.contains("Image 4: The GENERATED OUTPUT"));
+    assert!(multi_prompt.contains("SCENE-REFERENCE RULE"));
+    assert!(!multi_prompt.contains("\"PQ\""));
+
+    let normal_prompt = build_viescore_prompt_with_refs(&non_scene_ref, 1);
+    assert!(normal_prompt.contains("CRITICAL FAILURE RULE"));
+    assert!(!normal_prompt.contains("SCENE-REFERENCE RULE"));
+
+    // 3. Pairwise prompt for 3 references labels Images 1..3 INPUT REFERENCES, Image 4 Candidate A, Image 5 Candidate B
+    let pw_multi = build_pairwise_prompt_with_refs(&scene_ref_item, VlmRubricPreset::VieScore, 3, false);
+    assert!(pw_multi.contains("Images 1..3: INPUT REFERENCES"));
+    assert!(pw_multi.contains("Image 4 (CANDIDATE A"));
+    assert!(pw_multi.contains("Image 5 (CANDIDATE B"));
+    assert!(pw_multi.contains("ANTI-BIAS PROTOCOL"));
+
+    // 4. VieScoreJudge::judge_item_with_refs forwards ALL 3 references + 1 output = 4 images
+    //    and parses SC-only JSON (pq = None, overall = sc)
+    let backend = CaptureVlmBackend {
+        captured: Mutex::new(Vec::new()),
+        response: r#"{"SC": 8.5, "copy_paste_detected": false, "rationale": "All 3 refs integrated cleanly."}"#.to_owned(),
+    };
+    let judge = VieScoreJudge::new(backend);
+    let r1 = gradient_image(32, 32, 1);
+    let r2 = gradient_image(32, 32, 20);
+    let r3 = gradient_image(32, 32, 40);
+    let out = gradient_image(32, 32, 80);
+    let score = judge
+        .judge_item_with_refs(&scene_ref_item, &out, &[&r1, &r2, &r3])
+        .unwrap();
+    assert_eq!(score.sc, 8.5);
+    assert_eq!(score.pq, None);
+    assert_eq!(score.overall, 8.5);
+    let reqs = judge.backend().captured.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].images.len(), 4);
+    assert_eq!(reqs[0].images[0].id, "ref_1");
+    assert_eq!(reqs[0].images[1].id, "ref_2");
+    assert_eq!(reqs[0].images[2].id, "ref_3");
+    assert_eq!(reqs[0].images[3].id, "output");
+}
+
+#[test]
+fn dpg_geneval2_counting_nodes_rewrite_and_parse_counts_and_parent_ids() {
+    use crate::protocols::{
+        build_dpg_vqa_prompt, dpg_expected_count, evaluate_dpg_dependency_graph,
+        format_dpg_question_for_vqa, is_counting_dpg_question, parse_dpg_vqa_response,
+    };
+
+    let q_count1 = DpgQuestion {
+        id: "q1".to_owned(),
+        question: "How many backpacks are in the image?".to_owned(),
+        parent_ids: vec![],
+        expected: Some("one".to_owned()),
+    };
+    let q_count7 = DpgQuestion {
+        id: "q2".to_owned(),
+        question: "How many croissants are in the image?".to_owned(),
+        parent_ids: vec!["1".to_owned()],
+        expected: Some("seven".to_owned()),
+    };
+    let q_count0 = DpgQuestion {
+        id: "q3".to_owned(),
+        question: "How many bicycles are in the image?".to_owned(),
+        parent_ids: vec![],
+        expected: Some("0".to_owned()),
+    };
+    let q_bool = DpgQuestion {
+        id: "q4".to_owned(),
+        question: "Is the backpack red?".to_owned(),
+        parent_ids: vec!["q1".to_owned()],
+        expected: Some("Yes".to_owned()),
+    };
+
+    assert!(is_counting_dpg_question(&q_count1));
+    assert_eq!(dpg_expected_count(&q_count1), Some(1));
+    assert_eq!(dpg_expected_count(&q_count7), Some(7));
+    assert_eq!(dpg_expected_count(&q_count0), Some(0));
+    assert!(!is_counting_dpg_question(&q_bool));
+
+    // Rewrites open-ended counting question to explicit yes/no exact-count check
+    assert_eq!(
+        format_dpg_question_for_vqa(&q_count1),
+        "Are there exactly 1 backpacks in the image?"
+    );
+    assert_eq!(
+        format_dpg_question_for_vqa(&q_count7),
+        "Are there exactly 7 croissants in the image?"
+    );
+    assert_eq!(
+        format_dpg_question_for_vqa(&q_count0),
+        "Are there exactly 0 bicycles in the image?"
+    );
+    assert_eq!(format_dpg_question_for_vqa(&q_bool), "Is the backpack red?");
+
+    // Prompt builder emits rewritten yes/no count questions
+    let item = &sample_image_suite().items[0];
+    let questions = vec![q_count1.clone(), q_count7.clone(), q_count0.clone(), q_bool.clone()];
+    let prompt = build_dpg_vqa_prompt(item, &questions);
+    assert!(prompt.contains("Are there exactly 1 backpacks in the image?"));
+    assert!(prompt.contains("Are there exactly 7 croissants in the image?"));
+
+    // Parser accepts both booleans AND integer / number-word counts on counting nodes
+    let raw_mixed = r#"{"answers": {"q1": true, "q2": 7, "q3": "zero", "q4": "yes"}}"#;
+    let parsed = parse_dpg_vqa_response(raw_mixed, &questions).unwrap();
+    assert_eq!(parsed["q1"], true);
+    assert_eq!(parsed["q2"], true);
+    assert_eq!(parsed["q3"], true);
+    assert_eq!(parsed["q4"], true);
+
+    // Count mismatch evaluates to false, and parent "1" <-> "q1" zeroing propagates to child q2 & q4
+    let raw_mismatch = r#"{"answers": {"q1": 2, "q2": "seven", "q3": true, "q4": true}}"#;
+    let parsed_bad = parse_dpg_vqa_response(raw_mismatch, &questions).unwrap();
+    assert_eq!(parsed_bad["q1"], false);
+    assert_eq!(parsed_bad["q2"], true);
+    let eval = evaluate_dpg_dependency_graph(&questions, &parsed_bad);
+    assert_eq!(eval.nodes[0].effective_score, 0.0); // q1 failed (2 != 1)
+    assert!(eval.nodes[1].zeroed_by_parent); // q2 had parent_ids: ["1"] -> matched "q1"
+    assert_eq!(eval.nodes[1].effective_score, 0.0);
+    assert_eq!(eval.nodes[2].effective_score, 1.0); // q3 independent
+    assert!(eval.nodes[3].zeroed_by_parent); // q4 had parent_ids: ["q1"]
+    assert_eq!(eval.nodes[3].effective_score, 0.0);
+
+    // Non-counting boolean node still rejects numeric values strictly
+    let raw_bad_bool = r#"{"answers": {"q1": true, "q2": true, "q3": true, "q4": 3}}"#;
+    assert!(parse_dpg_vqa_response(raw_bad_bool, &questions).is_err());
+}
+
+#[test]
+fn preservation_and_identity_gating_excludes_noops_copypastes_and_non_humans() {
+    use crate::validity::{PRESERVATION_GATE_MIN_VLM_SC, passes_preservation_gate};
+
+    assert_eq!(PRESERVATION_GATE_MIN_VLM_SC, 8.0);
+    assert!(passes_preservation_gate(None, false));
+    assert!(!passes_preservation_gate(None, true));
+
+    // Item 1: succeeded human Ref (SC=8.5, !cp, is_human=true) -> INCLUDED in FaceID, DINOv2-I, SSIM
+    let mut ok_human = make_scored_item("m1", EvalTrack::ReferenceIdentity, "ref_ok", 8.5, 9.0, Some(0.72), false);
+    ok_human.is_human = true;
+    ok_human.dinov2_i = Some(0.80);
+    ok_human.copy_paste = Some(crate::metrics::ssim::CopyPasteReport {
+        ssim_luma: 0.70,
+        ssim_rgb: 0.70,
+        ms_ssim: 0.70,
+        norm_l1: 0.10,
+        mse: 0.02,
+        psnr_db: 17.0,
+        frac_changed: 0.40,
+        edge_diff: 0.15,
+        hist_sim: 0.80,
+    });
+
+    // Item 2: ignored no-op Edit (SC=2.0, !cp) with SSIM=0.99, DINOv2=0.99 -> MUST BE EXCLUDED!
+    let mut noop_edit = make_scored_item("m1", EvalTrack::ImageEdit, "edit_noop", 2.0, 9.0, None, false);
+    noop_edit.dinov2_i = Some(0.99);
+    noop_edit.copy_paste = Some(crate::metrics::ssim::CopyPasteReport {
+        ssim_luma: 0.99,
+        ssim_rgb: 0.99,
+        ms_ssim: 0.99,
+        norm_l1: 0.001,
+        mse: 0.0001,
+        psnr_db: 40.0,
+        frac_changed: 0.01,
+        edge_diff: 0.01,
+        hist_sim: 0.99,
+    });
+
+    // Item 3: copy-paste Ref (SC=9.0, cp=true, is_human=true) with FaceID=0.99 -> MUST BE EXCLUDED!
+    let mut cp_human = make_scored_item("m1", EvalTrack::ReferenceIdentity, "ref_cp", 9.0, 9.0, Some(0.99), true);
+    cp_human.is_human = true;
+    cp_human.dinov2_i = Some(0.99);
+
+    // Item 4: non-human object with accidental face_id populated (is_human=false, SC=9.0) -> FaceID EXCLUDED!
+    let mut lego_obj = make_scored_item("m1", EvalTrack::ReferenceIdentity, "ref_lego", 9.0, 9.0, Some(0.15), false);
+    lego_obj.is_human = false;
+    lego_obj.dinov2_i = Some(0.90);
+
+    let models = vec!["m1".to_owned()];
+    let agg = aggregate_report(&[ok_human, noop_edit, cp_human, lego_obj], &models, &BTreeMap::new());
+    let m1 = &agg["m1"];
+
+    // FaceID only includes ok_human (0.72), excluding cp_human (0.99) and lego_obj (is_human=false)
+    assert_eq!(m1.face_id.as_ref().unwrap().count, 1);
+    assert!((m1.face_id.as_ref().unwrap().mean - 0.72).abs() < 1e-6);
+
+    // DINOv2-I only includes ok_human (0.80) and lego_obj (0.90) -> mean 0.85 (excludes noop 0.99 & cp 0.99)
+    assert_eq!(m1.dinov2_i.as_ref().unwrap().count, 2);
+    assert!((m1.dinov2_i.as_ref().unwrap().mean - 0.85).abs() < 1e-6);
+
+    // Track-level SSIM only includes ok_human (0.70), excluding noop_edit (0.99)
+    let ref_ssim = m1.tracks[&EvalTrack::ReferenceIdentity].ssim_luma.as_ref().unwrap();
+    assert_eq!(ref_ssim.count, 1);
+    assert!((ref_ssim.mean - 0.70).abs() < 1e-6);
+    assert!(m1.tracks[&EvalTrack::ImageEdit].ssim_luma.is_none());
+}
+
+#[test]
+fn arena_resolution_normalization_multi_ref_bias_diagnostics_and_per_track_best_arm() {
+    use std::sync::Mutex;
+
+    use crate::arena::{
+        ArenaConfig, ArenaMatchRecord, ArenaOutcome, compute_arena_bias_diagnostics,
+        render_arena_markdown, run_arena,
+    };
+    use crate::metrics::vlm_judge::{PairwiseChoice, normalize_pair_for_arena};
+    use crate::prompt_expander::{
+        ArmOutcome, ArmRunStatus, BlindSlotMapping, ItemComparisonRecord, PromptExpanderArm,
+        build_prompt_expander_report, render_prompt_expander_markdown,
+    };
+
+    // 1. Resolution normalization equalizes asymmetric candidates (2048x2048 vs 1024x1024 -> both 1024x1024)
+    let hi_res = gradient_image(2048, 2048, 5);
+    let lo_res = gradient_image(1024, 1024, 25);
+    let (norm_a, norm_b) = normalize_pair_for_arena(&hi_res, &lo_res, 1024).unwrap();
+    assert_eq!((norm_a.width, norm_a.height), (1024, 1024));
+    assert_eq!((norm_b.width, norm_b.height), (1024, 1024));
+
+    // Also caps both symmetrically when max_side < min candidate edge
+    let (cap_a, cap_b) = normalize_pair_for_arena(&hi_res, &lo_res, 512).unwrap();
+    assert_eq!((cap_a.width, cap_a.height), (512, 512));
+    assert_eq!((cap_b.width, cap_b.height), (512, 512));
+
+    // 2. Multi-ref Arena forwards ALL reference images + normalizes candidate resolutions
+    let dir = tempfile::tempdir().unwrap();
+    let ds_dir = dir.path().join("datasets");
+    let res_dir = dir.path().join("results");
+    let mut multi_item = sample_image_suite().items[1].clone();
+    multi_item.id = "oc_scene_multi_01".to_owned();
+    multi_item.category = "scene_character".to_owned();
+    multi_item.extra_references = vec![ReferenceAsset {
+        path: Some("refs/scene_bg.png".to_owned()),
+        url: None,
+        sha256: None,
+        width: None,
+        height: None,
+    }];
+    let ref1_path = ds_dir.join(multi_item.reference_path().unwrap());
+    let ref2_path = ds_dir.join("refs/scene_bg.png");
+    std::fs::create_dir_all(ref1_path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(ref2_path.parent().unwrap()).unwrap();
+    let ref_img = gradient_image(64, 64, 10);
+    write_image_rgb(&ref1_path, &ref_img.data, 64, 64).unwrap();
+    write_image_rgb(&ref2_path, &ref_img.data, 64, 64).unwrap();
+
+    // Model A renders at 256x256, Model B renders at 128x128
+    let out_a_path = res_dir.join("model-a/ref/oc_scene_multi_01.png");
+    let out_b_path = res_dir.join("model-b/ref/oc_scene_multi_01.png");
+    std::fs::create_dir_all(out_a_path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(out_b_path.parent().unwrap()).unwrap();
+    let img_256 = gradient_image(256, 256, 30);
+    let img_128 = gradient_image(128, 128, 60);
+    write_image_rgb(&out_a_path, &img_256.data, 256, 256).unwrap();
+    write_image_rgb(&out_b_path, &img_128.data, 128, 128).unwrap();
+
+    struct ArenaCaptureBackend(Mutex<Vec<VlmRequest>>);
+    impl VlmJudgeBackend for ArenaCaptureBackend {
+        fn name(&self) -> &str {
+            "arena-capture"
+        }
+        fn complete(&self, req: &VlmRequest) -> crate::Result<String> {
+            let mut guard = self.0.lock().unwrap();
+            let idx = guard.len();
+            guard.push(req.clone());
+            // Forward chooses 1, swapped chooses 2 -> consistent WinA
+            if idx % 2 == 0 {
+                Ok(r#"{"winner": 1, "rationale": "Candidate A cleaner"}"#.to_owned())
+            } else {
+                Ok(r#"{"winner": 2, "rationale": "Candidate B cleaner"}"#.to_owned())
+            }
+        }
+    }
+
+    let capture = ArenaCaptureBackend(Mutex::new(Vec::new()));
+    let models = vec!["model-a".to_owned(), "model-b".to_owned()];
+    let report = run_arena(
+        &capture,
+        &models,
+        &[&multi_item],
+        &res_dir,
+        &ds_dir,
+        None,
+        &ArenaConfig::default(),
+    )
+    .unwrap();
+    let captured_reqs = capture.0.lock().unwrap();
+    assert_eq!(captured_reqs.len(), 2); // forward + swapped
+    for req in captured_reqs.iter() {
+        // 2 references + 2 candidates = 4 images
+        assert_eq!(req.images.len(), 4);
+        assert_eq!(req.images[0].id, "ref_1");
+        assert_eq!(req.images[1].id, "ref_2");
+        assert_eq!(req.images[2].id, "cand_1");
+        assert_eq!(req.images[3].id, "cand_2");
+        assert!(req.prompt.contains("Images 1..2: INPUT REFERENCES"));
+        // Both candidate images normalized to matching 128x128 dimensions
+        assert_eq!((req.images[2].image.width, req.images[2].image.height), (128, 128));
+        assert_eq!((req.images[3].image.width, req.images[3].image.height), (128, 128));
+    }
+    assert_eq!(report.bias_diagnostics.swap_evaluated_matches, 1);
+    assert_eq!(report.bias_diagnostics.swap_agreed_matches, 1);
+    assert_eq!(report.bias_diagnostics.swap_agreement_rate, 1.0);
+    let arena_md = render_arena_markdown(&report);
+    assert!(arena_md.contains("Swap-Agreement & Bias Diagnostics:"));
+
+    // 3. Bias diagnostics count pos1 bias, pos2 bias, and one-sided ties accurately
+    let diag = compute_arena_bias_diagnostics(&[
+        ArenaMatchRecord {
+            item_id: "i1".to_owned(),
+            track: EvalTrack::ImageEdit,
+            model_a: "a".to_owned(),
+            model_b: "b".to_owned(),
+            forward_choice: PairwiseChoice::Second,
+            swapped_choice: Some(PairwiseChoice::Second),
+            outcome: ArenaOutcome::PositionBiasTie,
+            forward_rationale: String::new(),
+            swapped_rationale: String::new(),
+            strip_path: None,
+        },
+        ArenaMatchRecord {
+            item_id: "i2".to_owned(),
+            track: EvalTrack::ImageEdit,
+            model_a: "a".to_owned(),
+            model_b: "b".to_owned(),
+            forward_choice: PairwiseChoice::First,
+            swapped_choice: Some(PairwiseChoice::First),
+            outcome: ArenaOutcome::PositionBiasTie,
+            forward_rationale: String::new(),
+            swapped_rationale: String::new(),
+            strip_path: None,
+        },
+        ArenaMatchRecord {
+            item_id: "i3".to_owned(),
+            track: EvalTrack::ImageEdit,
+            model_a: "a".to_owned(),
+            model_b: "b".to_owned(),
+            forward_choice: PairwiseChoice::First,
+            swapped_choice: Some(PairwiseChoice::Tie),
+            outcome: ArenaOutcome::PositionBiasTie,
+            forward_rationale: String::new(),
+            swapped_rationale: String::new(),
+            strip_path: None,
+        },
+        ArenaMatchRecord {
+            item_id: "i4".to_owned(),
+            track: EvalTrack::ImageEdit,
+            model_a: "a".to_owned(),
+            model_b: "b".to_owned(),
+            forward_choice: PairwiseChoice::First,
+            swapped_choice: Some(PairwiseChoice::Second),
+            outcome: ArenaOutcome::WinA,
+            forward_rationale: String::new(),
+            swapped_rationale: String::new(),
+            strip_path: None,
+        },
+    ]);
+    assert_eq!(diag.swap_evaluated_matches, 4);
+    assert_eq!(diag.swap_agreed_matches, 1);
+    assert_eq!(diag.pos1_bias_count, 1);
+    assert_eq!(diag.pos2_bias_count, 1);
+    assert_eq!(diag.one_sided_tie_count, 1);
+    assert!((diag.swap_agreement_rate - 0.25).abs() < 1e-6);
+
+    // 4. Per-(model, track) BEST_ARM selects independently on T2I vs ImageEdit
+    let make_pe_arm = |arm: PromptExpanderArm, sc: f64, ssim: Option<f64>| ArmOutcome {
+        arm,
+        status: ArmRunStatus::Ok,
+        prompt_sent: "p".to_owned(),
+        negative_prompt_sent: None,
+        expanded_prompt: Some("p".to_owned()),
+        expander_label: Some(arm.short_label().to_owned()),
+        rewrite_latency_ms: Some(100),
+        render_elapsed_s: Some(2.0),
+        output_image: Some("out.png".to_owned()),
+        output_video: None,
+        output_size: Some([1024, 1024]),
+        contracts: None,
+        signal: None,
+        copy_paste: ssim.map(|s| crate::metrics::ssim::CopyPasteReport {
+            ssim_luma: s,
+            ssim_rgb: s,
+            ms_ssim: s,
+            norm_l1: 0.05,
+            mse: 0.01,
+            psnr_db: 20.0,
+            frac_changed: 0.2,
+            edge_diff: 0.1,
+            hist_sim: 0.9,
+        }),
+        video: None,
+        vlm: Some(VieScore {
+            sc,
+            pq: None,
+            overall: sc,
+            copy_paste_detected: false,
+            rationale: "ok".to_owned(),
+            raw_response: String::new(),
+        }),
+        vlm_components: BTreeMap::new(),
+        ocr: None,
+        geneval: None,
+        dpg: None,
+        absence: None,
+        dinov2_i: None,
+        error: String::new(),
+    };
+
+    // On T2I, UniversalQwen4 wins (SC=9.2 vs Raw 6.5); on ImageEdit, Raw wins (SC=9.0 vs UniversalQwen4 5.0).
+    let t2i_rec = ItemComparisonRecord {
+        model: "flux-2-klein-9b".to_owned(),
+        target: "flux-2-klein-9b/generate".to_owned(),
+        item_id: "t2i_1".to_owned(),
+        track: EvalTrack::TextToImage,
+        category: "terse".to_owned(),
+        seed: 1,
+        raw_draft: "fox".to_owned(),
+        intent_plain: "fox".to_owned(),
+        reference_image: None,
+        extra_reference_images: vec![],
+        has_official_pe: false,
+        arm1_raw: make_pe_arm(PromptExpanderArm::Raw, 6.5, None),
+        arm2_official_pe: make_pe_arm(PromptExpanderArm::OfficialPe, 0.0, None),
+        arm3_universal_qwen4: make_pe_arm(PromptExpanderArm::UniversalQwen4, 9.2, None),
+        blind_mapping: BlindSlotMapping {
+            slot_a: PromptExpanderArm::Raw,
+            slot_b: PromptExpanderArm::UniversalQwen4,
+            slot_c: None,
+        },
+        blind_strip_path: None,
+        pairwise_matches: vec![ArenaMatchRecord {
+            item_id: "t2i_1".to_owned(),
+            track: EvalTrack::TextToImage,
+            model_a: PromptExpanderArm::UniversalQwen4.as_str().to_owned(),
+            model_b: PromptExpanderArm::Raw.as_str().to_owned(),
+            forward_choice: PairwiseChoice::First,
+            swapped_choice: Some(PairwiseChoice::Second),
+            outcome: ArenaOutcome::WinA,
+            forward_rationale: String::new(),
+            swapped_rationale: String::new(),
+            strip_path: None,
+        }],
+    };
+    let edit_rec = ItemComparisonRecord {
+        model: "flux-2-klein-9b".to_owned(),
+        target: "flux-2-klein-9b/generate".to_owned(),
+        item_id: "edit_1".to_owned(),
+        track: EvalTrack::ImageEdit,
+        category: "edit".to_owned(),
+        seed: 2,
+        raw_draft: "change hat to red".to_owned(),
+        intent_plain: "change hat to red".to_owned(),
+        reference_image: Some("ref.png".to_owned()),
+        extra_reference_images: vec![],
+        has_official_pe: false,
+        arm1_raw: make_pe_arm(PromptExpanderArm::Raw, 9.0, Some(0.84)),
+        arm2_official_pe: make_pe_arm(PromptExpanderArm::OfficialPe, 0.0, None),
+        // Failed edit with SC=5.0 and SSIM=0.99 must be gated out of mean_edit_ssim!
+        arm3_universal_qwen4: make_pe_arm(PromptExpanderArm::UniversalQwen4, 5.0, Some(0.99)),
+        blind_mapping: BlindSlotMapping {
+            slot_a: PromptExpanderArm::Raw,
+            slot_b: PromptExpanderArm::UniversalQwen4,
+            slot_c: None,
+        },
+        blind_strip_path: None,
+        pairwise_matches: vec![ArenaMatchRecord {
+            item_id: "edit_1".to_owned(),
+            track: EvalTrack::ImageEdit,
+            model_a: PromptExpanderArm::UniversalQwen4.as_str().to_owned(),
+            model_b: PromptExpanderArm::Raw.as_str().to_owned(),
+            forward_choice: PairwiseChoice::Second,
+            swapped_choice: Some(PairwiseChoice::First),
+            outcome: ArenaOutcome::WinB,
+            forward_rationale: String::new(),
+            swapped_rationale: String::new(),
+            strip_path: None,
+        }],
+    };
+    let pe_report = build_prompt_expander_report(
+        "track-test",
+        "sha",
+        "pod",
+        "H100",
+        "rewriter",
+        "judge",
+        VlmRubricPreset::VieScore,
+        true,
+        vec![t2i_rec, edit_rec],
+    )
+    .unwrap();
+    let best_by_track = &pe_report.models[0].best_arm_by_track;
+    assert_eq!(best_by_track.get("t2i").map(String::as_str), Some("arm3_universal_qwen4"));
+    assert_eq!(best_by_track.get("edit").map(String::as_str), Some("arm1_raw"));
+    // Gated Edit SSIM: arm1_raw (SC=9.0) has Some(0.84); arm3_universal_qwen4 (SC=5.0) is gated out -> None!
+    assert_eq!(pe_report.models[0].arm_stats["arm1_raw"].mean_edit_ssim, Some(0.84));
+    assert_eq!(pe_report.models[0].arm_stats["arm3_universal_qwen4"].mean_edit_ssim, None);
+    let pe_md = render_prompt_expander_markdown(&pe_report);
+    assert!(pe_md.contains("Best Arm"));
+    assert!(!pe_md.contains("PickScore"));
+    assert!(!pe_md.contains("CLIP-T"));
+}
+
+#[test]
+fn ocr_exact_match_handles_outer_sentence_punctuation_and_fullwidth_chars() {
+    use crate::protocols::{normalize_ocr_text, score_ocr_targets};
+
+    // Trailing period inside American-style quote matches clean rendered sign
+    let res1 = score_ocr_targets(
+        &["WHISPERING PINES RETREAT.".to_owned()],
+        "whispering pines retreat",
+    );
+    assert_eq!(res1.exact_match_accuracy, 1.0);
+    assert_eq!(res1.word_accuracy, 1.0);
+
+    // Trailing comma / exclamation / quotes stripped on outer boundary
+    let res2 = score_ocr_targets(
+        &["SILENCE BEYOND THIS POINT,".to_owned()],
+        "SILENCE BEYOND THIS POINT",
+    );
+    assert_eq!(res2.exact_match_accuracy, 1.0);
+
+    // Fullwidth CJK punctuation + optional spacing/newlines around punctuation normalized to ASCII
+    assert_eq!(normalize_ocr_text("Hello，world！"), "hello, world!");
+    let res3 = score_ocr_targets(
+        &["你好，世界！".to_owned()],
+        "你好,世界",
+    );
+    assert_eq!(res3.exact_match_accuracy, 1.0);
+    assert_eq!(res3.word_accuracy, 1.0);
+    let res4 = score_ocr_targets(
+        &["OPEN， 24 HOURS！".to_owned()],
+        "OPEN, 24 HOURS",
+    );
+    assert_eq!(res4.exact_match_accuracy, 1.0);
+    assert_eq!(res4.word_accuracy, 1.0);
+    let res5 = score_ocr_targets(
+        &["OPEN，24 HOURS！".to_owned()],
+        "OPEN, 24 HOURS",
+    );
+    assert_eq!(res5.exact_match_accuracy, 1.0);
+    assert_eq!(res5.word_accuracy, 1.0);
+
+    // Real sota_hard_bench Chinese fullwidth-comma + space/newline OCR regression
+    let cn_expected = vec!["人生靠自己，三分天注定七分靠打拼".to_owned()];
+    let cn_ascii_space = score_ocr_targets(&cn_expected, "人生靠自己, 三分天注定七分靠打拼");
+    assert_eq!(cn_ascii_space.exact_match_accuracy, 1.0);
+    assert_eq!(cn_ascii_space.word_accuracy, 1.0);
+    assert_eq!(cn_ascii_space.normalized_levenshtein, 1.0);
+
+    let cn_newline = score_ocr_targets(&cn_expected, "人生靠自己，\n三分天注定七分靠打拼");
+    assert_eq!(cn_newline.exact_match_accuracy, 1.0);
+    assert_eq!(cn_newline.word_accuracy, 1.0);
+    assert_eq!(cn_newline.normalized_levenshtein, 1.0);
+
+    // Still rejects genuinely different words & substrings (no false positive on CAT vs SCATTERED)
+    let res_neg = score_ocr_targets(&["CAT".to_owned()], "SCATTERED");
+    assert_eq!(res_neg.exact_match_accuracy, 0.0);
+    assert_eq!(res_neg.word_accuracy, 0.0);
 }

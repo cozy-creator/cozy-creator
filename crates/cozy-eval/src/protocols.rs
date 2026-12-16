@@ -165,7 +165,7 @@ fn parse_bool_like(val: &Value) -> Option<bool> {
         },
         Value::String(s) => match s
             .trim()
-            .trim_end_matches(|c: char| matches!(c, '.' | '!' | ','))
+            .trim_end_matches(['.', '!', ','])
             .trim()
             .to_ascii_lowercase()
             .as_str()
@@ -257,9 +257,112 @@ pub fn resolve_dpg_questions(item: &EvalItem) -> Vec<DpgQuestion> {
         .collect()
 }
 
+/// Parse a non-negative integer count from digits (`"0"`..`"100"`) or English number words
+/// (`"zero"`, `"none"`, `"one"`..`"twenty"`, `"single"`, `"pair"`, `"couple"`, `"dozen"`).
+///
+/// Intentionally excludes `"no"` so boolean `"No"` answers are never misread as count `0`.
+pub fn parse_expected_count(s: &str) -> Option<u32> {
+    let cleaned = s
+        .trim()
+        .trim_end_matches(['.', ',', '!', '?'])
+        .trim()
+        .to_ascii_lowercase();
+    if let Ok(n) = cleaned.parse::<u32>() {
+        return Some(n);
+    }
+    match cleaned.as_str() {
+        "zero" | "none" => Some(0),
+        "one" | "a" | "an" | "single" => Some(1),
+        "two" | "pair" | "couple" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        "eleven" => Some(11),
+        "twelve" | "dozen" => Some(12),
+        "thirteen" => Some(13),
+        "fourteen" => Some(14),
+        "fifteen" => Some(15),
+        "sixteen" => Some(16),
+        "seventeen" => Some(17),
+        "eighteen" => Some(18),
+        "nineteen" => Some(19),
+        "twenty" => Some(20),
+        _ => None,
+    }
+}
+
+/// Return `true` when `q` is an open-ended counting question (`"How many ..."`).
+pub fn is_counting_dpg_question(q: &DpgQuestion) -> bool {
+    let lower = q.question.trim().to_ascii_lowercase();
+    lower.starts_with("how many ") || lower.contains(" how many ")
+}
+
+/// Return the expected integer count for a counting [`DpgQuestion`], if present.
+pub fn dpg_expected_count(q: &DpgQuestion) -> Option<u32> {
+    if !is_counting_dpg_question(q) {
+        return None;
+    }
+    q.expected.as_deref().and_then(parse_expected_count)
+}
+
+/// Rewrite open-ended `"How many <X> are in the image?"` GenEval2/DPG counting questions into
+/// explicit boolean count checks (`"Are there exactly {N} <X> in the image?"`) whenever an
+/// expected count is present, leaving binary Yes/No questions unchanged.
+pub fn format_dpg_question_for_vqa(q: &DpgQuestion) -> String {
+    let Some(expected_n) = dpg_expected_count(q) else {
+        return q.question.clone();
+    };
+    let trimmed = q.question.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find("how many ") {
+        let after = trimmed[pos + "how many ".len()..].trim();
+        let body = after.trim_end_matches('?').trim();
+        let body_lower = body.to_ascii_lowercase();
+        if let Some(are_pos) = body_lower.find(" are ") {
+            let subj = body[..are_pos].trim();
+            let tail = body[are_pos + " are ".len()..].trim();
+            if tail.eq_ignore_ascii_case("there") {
+                return format!("Are there exactly {expected_n} {subj}?");
+            }
+            return format!("Are there exactly {expected_n} {subj} {tail}?");
+        }
+        return format!("Are there exactly {expected_n} {body}?");
+    }
+    format!("Are there exactly {expected_n} ({trimmed})?")
+}
+
+fn parse_dpg_answer_for_question(val: &Value, q: &DpgQuestion) -> Option<bool> {
+    if let Some(expected_n) = dpg_expected_count(q) {
+        return match val {
+            Value::Bool(b) => Some(*b),
+            Value::Number(n) => n.as_u64().map(|c| c == u64::from(expected_n)),
+            Value::String(s) => {
+                if let Some(c) = parse_expected_count(s) {
+                    Some(c == expected_n)
+                } else {
+                    parse_bool_like(val)
+                }
+            }
+            _ => None,
+        };
+    }
+    parse_bool_like(val)
+}
+
 /// Return whether a [`DpgQuestion`] expects a `Yes` (`true`, default) or `No` (`false`,
 /// absence/negative-constraint check when `expected` is `"no"`, `"false"`, `"absent"`, or `"0"`).
+///
+/// Counting nodes (`dpg_expected_count(q).is_some()`) always expect `true` because the rewritten
+/// count check already evaluates exact equality against the expected count (including `0`).
 pub fn dpg_expected_yes(q: &DpgQuestion) -> bool {
+    if dpg_expected_count(q).is_some() {
+        return true;
+    }
     !matches!(
         q.expected
             .as_deref()
@@ -304,11 +407,28 @@ pub fn evaluate_dpg_dependency_graph(
         })
         .collect();
 
-    let id_to_idx: BTreeMap<&str, usize> = ids
+    let id_to_idx: BTreeMap<String, usize> = ids
         .iter()
         .enumerate()
-        .map(|(i, id)| (id.as_str(), i))
+        .map(|(i, id)| (id.to_ascii_lowercase(), i))
         .collect();
+    let resolve_parent_idx = |pid: &str| -> Option<usize> {
+        let trimmed = pid.trim().to_ascii_lowercase();
+        if let Some(&idx) = id_to_idx.get(&trimmed) {
+            return Some(idx);
+        }
+        if let Some(stripped) = trimmed.strip_prefix('q') {
+            if let Some(&idx) = id_to_idx.get(stripped) {
+                return Some(idx);
+            }
+        } else {
+            let with_q = format!("q{trimmed}");
+            if let Some(&idx) = id_to_idx.get(&with_q) {
+                return Some(idx);
+            }
+        }
+        None
+    };
 
     let raw_flags: Vec<bool> = ids
         .iter()
@@ -336,11 +456,10 @@ pub fn evaluate_dpg_dependency_graph(
             if !effective[i] {
                 continue;
             }
-            let parent_failed = q.parent_ids.iter().any(|pid| {
-                id_to_idx
-                    .get(pid.trim())
-                    .is_some_and(|&p_idx| !effective[p_idx])
-            });
+            let parent_failed = q
+                .parent_ids
+                .iter()
+                .any(|pid| resolve_parent_idx(pid).is_some_and(|p_idx| !effective[p_idx]));
             if parent_failed {
                 effective[i] = false;
                 changed = true;
@@ -396,12 +515,13 @@ pub fn build_dpg_vqa_prompt(item: &EvalItem, questions: &[DpgQuestion]) -> Strin
         } else {
             q.id.trim().to_owned()
         };
-        list.push_str(&format!("  - \"{id}\": {}\n", q.question));
+        let formatted_q = format_dpg_question_for_vqa(q);
+        list.push_str(&format!("  - \"{id}\": {formatted_q}\n"));
     }
     format!(
         "You are an exact visual question answering (VQA) grader for DPG-Bench.\n\
          Inspect the generated image carefully against the prompt and answer EVERY binary Yes/No question below.\n\
-         Every answer value MUST be a strict JSON boolean (`true` or `false`) — NEVER a count, number, or text string (even for counting questions, answer `true` if the stated count holds and `false` otherwise).\n\
+         Every answer value MUST be a strict JSON boolean (`true` or `false`) — NEVER a count, number, or text string (for exact-count questions, answer `true` only if the exact stated count holds and `false` otherwise).\n\
          Prompt: {}\n\n\
          Questions:\n{list}\n\
          Respond ONLY with a valid JSON object mapping every question id to true (Yes) or false (No):\n\
@@ -451,12 +571,12 @@ pub fn parse_dpg_vqa_response(raw: &str, questions: &[DpgQuestion]) -> Result<BT
             .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
             .collect();
         let mut parsed = BTreeMap::new();
-        for id in &ids {
+        for (id, q) in ids.iter().zip(questions.iter()) {
             let val_opt = ans_map
                 .get(id)
                 .or_else(|| lower_map.get(&id.to_ascii_lowercase()).copied());
             if let Some(v) = val_opt
-                && let Some(b) = parse_bool_like(v)
+                && let Some(b) = parse_dpg_answer_for_question(v, q)
             {
                 parsed.insert(id.clone(), b);
             }
@@ -470,8 +590,8 @@ pub fn parse_dpg_vqa_response(raw: &str, questions: &[DpgQuestion]) -> Result<BT
             && arr.len() == ids.len()
         {
             parsed.clear();
-            for (id, v) in ids.iter().zip(arr.iter()) {
-                if let Some(b) = parse_bool_like(v) {
+            for ((id, q), v) in ids.iter().zip(questions.iter()).zip(arr.iter()) {
+                if let Some(b) = parse_dpg_answer_for_question(v, q) {
                     parsed.insert(id.clone(), b);
                 }
             }
@@ -598,13 +718,86 @@ pub struct OcrProtocolSummary {
     pub mean_word_accuracy: f64,
 }
 
-/// Normalize text for OCR comparison: Unicode lowercase and collapse whitespace runs to single
-/// ASCII space.
+fn normalize_ocr_punctuation(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let mapped = match ch {
+            '\u{FF0C}' | '\u{3001}' => ',',
+            '\u{FF0E}' | '\u{3002}' => '.',
+            '\u{FF1B}' => ';',
+            '\u{FF1A}' => ':',
+            '\u{FF01}' => '!',
+            '\u{FF1F}' => '?',
+            '\u{201C}' | '\u{201D}' | '\u{FF02}' => '"',
+            '\u{2018}' | '\u{2019}' | '\u{FF07}' => '\'',
+            '\u{FF08}' => '(',
+            '\u{FF09}' => ')',
+            '\u{FF0D}' | '\u{2013}' | '\u{2014}' => '-',
+            '\u{3000}' => ' ',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn is_outer_sentence_punct(c: char) -> bool {
+    matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'')
+}
+
+fn strip_outer_sentence_punct(s: &str) -> &str {
+    let trimmed = s
+        .trim()
+        .trim_matches(is_outer_sentence_punct)
+        .trim();
+    if trimmed.is_empty() {
+        s.trim()
+    } else {
+        trimmed
+    }
+}
+
+/// Normalize text for OCR comparison:
+/// 1. Map fullwidth/typographic punctuation (e.g. `，`, `！`, `。`, curly quotes) to ASCII.
+/// 2. Unicode lowercase and collapse whitespace runs to a single ASCII space.
+/// 3. Canonicalize optional whitespace around clause punctuation (`,`, `;`, `:`, `!`, `?`, and
+///    non-ASCII-adjacent `.`): drop stray space immediately before clause punctuation and insert a
+///    single space after it when followed by an alphanumeric character (preserving numeric
+///    literals like `1,000`, `12:30`, `3.14` and ASCII domains like `cozy.ai`).
 pub fn normalize_ocr_text(s: &str) -> String {
-    s.split_whitespace()
+    let punct_norm = normalize_ocr_punctuation(s);
+    let collapsed = punct_norm
+        .split_whitespace()
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    let mut out = String::with_capacity(collapsed.len() + 8);
+    for (idx, &ch) in chars.iter().enumerate() {
+        let prev = idx.checked_sub(1).map(|i| chars[i]);
+        let next = chars.get(idx + 1).copied();
+        let is_clause_punct = match ch {
+            ',' | ':' => !(prev.is_some_and(|p| p.is_ascii_digit())
+                && next.is_some_and(|n| n.is_ascii_digit())),
+            ';' | '!' | '?' => true,
+            '.' => {
+                out.trim_end()
+                    .chars()
+                    .next_back()
+                    .is_some_and(|p| !p.is_ascii())
+                    || next.is_some_and(|n| !n.is_ascii())
+            }
+            _ => false,
+        };
+        if is_clause_punct && out.ends_with(' ') {
+            out.pop();
+        }
+        out.push(ch);
+        if is_clause_punct && next.is_some_and(char::is_alphanumeric) {
+            out.push(' ');
+        }
+    }
+    out
 }
 
 /// Compute exact Unicode scalar (`char`) Levenshtein edit distance between `a` and `b`
@@ -794,8 +987,13 @@ fn ocr_token_matches(obs_tok: &str, exp_tok: &str) -> bool {
     if obs_tok == exp_tok {
         return true;
     }
-    if !token_has_punct(exp_tok) {
-        return strip_outer_punct(obs_tok) == exp_tok;
+    let obs_s = strip_outer_sentence_punct(obs_tok);
+    let exp_s = strip_outer_sentence_punct(exp_tok);
+    if obs_s == exp_s {
+        return true;
+    }
+    if !token_has_punct(exp_s) {
+        return strip_outer_punct(obs_tok) == exp_s;
     }
     false
 }
@@ -834,30 +1032,27 @@ pub fn score_ocr_targets(expected_targets: &[String], extracted_text: &str) -> O
     let mut matched_expected_words = 0usize;
 
     for target in expected_targets {
-        let exp_norm_full = normalize_ocr_text(target);
-        let exp_norm: String = exp_norm_full.chars().take(MAX_OCR_CHARS).collect();
+        let exp_norm_raw = normalize_ocr_text(target);
+        let exp_norm_stripped = strip_outer_sentence_punct(&exp_norm_raw).to_owned();
+        let exp_norm: String = exp_norm_stripped.chars().take(MAX_OCR_CHARS).collect();
         let exp_norm_len = exp_norm.chars().count();
         let exp_words: Vec<&str> = exp_norm.split_whitespace().take(MAX_OCR_WORDS).collect();
 
         for &w in &exp_words {
             total_expected_words += 1;
-            // Prefer exact raw token match; fall back to punctuation-stripped match when target
-            // token contains no punctuation (e.g. `"hello"` matches `"hello,"`).
+            // Prefer exact raw token match; fall back to outer sentence-punctuation-stripped match
+            // so `'WHISPERING PINES RETREAT.'` matches `'whispering pines retreat'`.
             let exact_idx = obs_words
                 .iter()
                 .enumerate()
                 .find(|(idx, obs)| !obs_word_used[*idx] && **obs == w)
                 .map(|(idx, _)| idx);
             let matched_idx = exact_idx.or_else(|| {
-                if token_has_punct(w) {
-                    None
-                } else {
-                    obs_words
-                        .iter()
-                        .enumerate()
-                        .find(|(idx, obs)| !obs_word_used[*idx] && strip_outer_punct(obs) == w)
-                        .map(|(idx, _)| idx)
-                }
+                obs_words
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, obs)| !obs_word_used[*idx] && ocr_token_matches(obs, w))
+                    .map(|(idx, _)| idx)
             });
             if let Some(idx) = matched_idx {
                 obs_word_used[idx] = true;
@@ -879,7 +1074,9 @@ pub fn score_ocr_targets(expected_targets: &[String], extracted_text: &str) -> O
         }
 
         // Exact match on word/token boundaries (contiguous token subsequence), so `"cat"` does
-        // NOT falsely match `"scattered"` while `"hello"` DOES match `"hello, world!"`.
+        // NOT falsely match `"scattered"` while `"hello"` DOES match `"hello, world!"` and
+        // `"WHISPERING PINES RETREAT."` matches `"whispering pines retreat"`.
+        let obs_norm_stripped = strip_outer_sentence_punct(&obs_norm);
         let word_boundary_match = !exp_words.is_empty()
             && obs_words.len() >= exp_words.len()
             && obs_words.windows(exp_words.len()).any(|win| {
@@ -887,7 +1084,7 @@ pub fn score_ocr_targets(expected_targets: &[String], extracted_text: &str) -> O
                     .zip(exp_words.iter())
                     .all(|(&o, &e)| ocr_token_matches(o, e))
             });
-        if obs_norm == exp_norm || word_boundary_match {
+        if obs_norm == exp_norm || obs_norm_stripped == exp_norm || word_boundary_match {
             per_target.push(OcrTargetScore {
                 expected: target.clone(),
                 best_match: exp_norm.clone(),
@@ -1444,7 +1641,7 @@ pub fn aggregate_gedit_protocol(
                     && r.status == "ok"
                     && r.vlm
                         .as_ref()
-                        .is_some_and(|v| v.sc.is_finite() && v.pq.is_finite())
+                        .is_some_and(|v| v.sc.is_finite() && v.pq.is_none_or(f64::is_finite))
             })
             .collect();
         if edit_rows.is_empty() {
@@ -1468,7 +1665,7 @@ pub fn aggregate_gedit_protocol(
             );
             let g_pq = round2(
                 rows.iter()
-                    .filter_map(|r| r.vlm.as_ref().map(|v| v.pq))
+                    .filter_map(|r| r.vlm.as_ref().map(|v| v.pq.unwrap_or(v.sc)))
                     .sum::<f64>()
                     / n,
             );
@@ -1478,7 +1675,7 @@ pub fn aggregate_gedit_protocol(
                     .filter_map(|r| {
                         r.vlm
                             .as_ref()
-                            .map(|v| (v.sc.max(0.0) * v.pq.max(0.0)).sqrt())
+                            .map(|v| (v.sc.max(0.0) * v.pq.unwrap_or(v.sc).max(0.0)).sqrt())
                     })
                     .sum::<f64>()
                     / n,
@@ -1511,7 +1708,7 @@ pub fn aggregate_gedit_protocol(
         let overall_g_pq = round2(
             edit_rows
                 .iter()
-                .filter_map(|r| r.vlm.as_ref().map(|v| v.pq))
+                .filter_map(|r| r.vlm.as_ref().map(|v| v.pq.unwrap_or(v.sc)))
                 .sum::<f64>()
                 / n_all,
         );
@@ -1521,7 +1718,7 @@ pub fn aggregate_gedit_protocol(
                 .filter_map(|r| {
                     r.vlm
                         .as_ref()
-                        .map(|v| (v.sc.max(0.0) * v.pq.max(0.0)).sqrt())
+                        .map(|v| (v.sc.max(0.0) * v.pq.unwrap_or(v.sc).max(0.0)).sqrt())
                 })
                 .sum::<f64>()
                 / n_all,
@@ -1618,7 +1815,7 @@ pub fn aggregate_vbench2_protocol(
             if r.is_human
                 && let Some(ref vlm) = r.vlm
             {
-                h_parts.push((vlm.pq / 10.0).clamp(0.0, 1.0));
+                h_parts.push((vlm.pq.unwrap_or(vlm.sc) / 10.0).clamp(0.0, 1.0));
             }
             if let Some(m) = mean_opt(&h_parts) {
                 human_signals.push(m);
@@ -1628,9 +1825,6 @@ pub fn aggregate_vbench2_protocol(
             let mut c_parts = Vec::new();
             if let Some(ref vlm) = r.vlm {
                 c_parts.push((vlm.sc / 10.0).clamp(0.0, 1.0));
-            }
-            if let Some(ct) = r.clip_t_sim {
-                c_parts.push(((ct.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0));
             }
             if let Some(ref v) = r.video
                 && let Some(ref aud) = v.audio
@@ -1668,7 +1862,7 @@ pub fn aggregate_vbench2_protocol(
                 p_parts.push((1.0 - v.blank_frame_ratio).clamp(0.0, 1.0));
             }
             if let Some(ref vlm) = r.vlm {
-                p_parts.push((vlm.pq / 10.0).clamp(0.0, 1.0));
+                p_parts.push((vlm.pq.unwrap_or(vlm.sc) / 10.0).clamp(0.0, 1.0));
             }
             if let Some(m) = mean_opt(&p_parts) {
                 physics_signals.push(m);
@@ -1677,7 +1871,7 @@ pub fn aggregate_vbench2_protocol(
             // 5. Commonsense
             let mut cs_parts = Vec::new();
             if let Some(ref vlm) = r.vlm {
-                cs_parts.push(((vlm.sc + vlm.pq) / 20.0).clamp(0.0, 1.0));
+                cs_parts.push(((vlm.sc + vlm.pq.unwrap_or(vlm.sc)) / 20.0).clamp(0.0, 1.0));
             }
             let compliance = if r.failure_flags.contains(&FailureFlag::DegenerateOutput)
                 || r.failure_flags.contains(&FailureFlag::VerbatimCopy)

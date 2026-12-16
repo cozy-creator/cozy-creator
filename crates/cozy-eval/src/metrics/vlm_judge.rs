@@ -1,4 +1,4 @@
-//! Native Rust **VIEScore (`SC` 0–10, `PQ` 0–10, `O = sqrt(SC * PQ)`)** VLM-as-Judge client.
+//! Native Rust **VIEScore (`SC` 0–10)** & frontier VLM-as-Judge client.
 //!
 //! Provides:
 //! - Exact VIEScore track-specific rubrics for `TextToImage` (with DPG-Bench checklist support),
@@ -58,7 +58,7 @@ pub const DEFAULT_COZY_VLM_TARGET: &str = "qwen3.6/ask";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VlmRubricPreset {
-    /// Track-specific VIEScore (`SC` 0–10, `PQ` 0–10, `O = sqrt(SC * PQ)`).
+    /// Track-specific VIEScore Semantic Consistency (`SC` 0–10 + scene-aware `copy_paste_detected`).
     #[default]
     VieScore,
     /// `UnifiedReward-2.0-qwen` pointwise (`alignment`, `coherence`, `style`, `overall`) &
@@ -117,12 +117,12 @@ pub struct UnifiedRewardScore {
 }
 
 impl UnifiedRewardScore {
-    /// Convert to canonical [`VieScore`] (`sc = alignment`, `pq = mean(coherence, style)`,
+    /// Convert to canonical [`VieScore`] (`sc = alignment`, `pq = Some(mean(coherence, style))`,
     /// `overall = overall`).
     pub fn to_viescore(&self) -> VieScore {
         VieScore {
             sc: self.alignment,
-            pq: round2((self.coherence + self.style) * 0.5),
+            pq: Some(round2((self.coherence + self.style) * 0.5)),
             overall: self.overall,
             copy_paste_detected: self.copy_paste_detected,
             rationale: self.rationale.clone(),
@@ -155,12 +155,12 @@ pub struct HpsV3Score {
 }
 
 impl HpsV3Score {
-    /// Convert to canonical [`VieScore`] (`sc = alignment`, `pq = mean(aesthetic, artifact_free)`,
+    /// Convert to canonical [`VieScore`] (`sc = alignment`, `pq = Some(mean(aesthetic, artifact_free))`,
     /// `overall = preference_score`).
     pub fn to_viescore(&self) -> VieScore {
         VieScore {
             sc: self.alignment,
-            pq: round2((self.aesthetic + self.artifact_free) * 0.5),
+            pq: Some(round2((self.aesthetic + self.artifact_free) * 0.5)),
             overall: self.preference_score,
             copy_paste_detected: self.copy_paste_detected,
             rationale: self.rationale.clone(),
@@ -209,14 +209,15 @@ pub const DEFAULT_COZY_VLM_BATCH_SIZE: usize = 8;
 /// Default max output tokens per VIEScore JSON verdict.
 pub const DEFAULT_VLM_MAX_TOKENS: u32 = 512;
 
-/// Structured VIEScore output (`SC` 0–10, `PQ` 0–10, `O = sqrt(SC * PQ)`).
+/// Structured VLM judge score (`SC` 0–10 primary adherence score; optional preset `pq`/`overall`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VieScore {
     /// Semantic Consistency (prompt following / identity + scene / edit accuracy) in `[0.0, 10.0]`.
     pub sc: f64,
-    /// Perceptual Quality (sharpness, realism, anatomy, absence of artifacts) in `[0.0, 10.0]`.
-    pub pq: f64,
-    /// Composite VIEScore `O = sqrt(SC * PQ)` in `[0.0, 10.0]`.
+    /// Optional legacy or preset-specific Perceptual Quality sub-score (`None` for SC-only VIEScore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<f64>,
+    /// Primary summary score (`sc` for VIEScore; `preference_score` for HPSv3; `overall` for UnifiedReward).
     pub overall: f64,
     /// Whether the VLM judge explicitly flagged verbatim-copy or ignored-edit collapse.
     pub copy_paste_detected: bool,
@@ -269,8 +270,57 @@ pub trait VlmJudgeBackend: Send + Sync {
     }
 }
 
-/// Build the track-specific VIEScore rubric prompt for `item`.
-pub fn build_viescore_prompt(item: &EvalItem) -> String {
+/// Return `true` when `item` is a Reference-Identity item where one of the input reference images
+/// IS the requested target scene/background (e.g. `omnicontext_scene_*`, `oc_scene_*`,
+/// `scene_character`, `scene_object`, or `!item.expect_scene_change`).
+///
+/// On scene-reference items, matching the reference scene/background is expected and MUST NOT be
+/// penalized as `copy_paste_detected`; instead, copy-paste applies only if the output returned an
+/// unedited copy of a reference image without integrating the requested subject(s) or action.
+pub fn is_scene_reference_item(item: &EvalItem) -> bool {
+    if item.track != EvalTrack::ReferenceIdentity {
+        return false;
+    }
+    if !item.expect_scene_change {
+        return true;
+    }
+    let id_lower = item.id.to_ascii_lowercase();
+    let cat_lower = item.category.to_ascii_lowercase();
+    if cat_lower.starts_with("scene_")
+        || cat_lower.contains("omnicontext_scene")
+        || cat_lower.contains("scene_ref")
+        || id_lower.starts_with("scene_")
+        || id_lower.contains("omnicontext_scene")
+        || id_lower.contains("oc_scene_")
+    {
+        return true;
+    }
+    !item.extra_references.is_empty()
+        && (id_lower.contains("scene_") || cat_lower.contains("scene_"))
+}
+
+fn format_ref_image_list(ref_count: usize, output_label: &str, single_ref_desc: &str) -> String {
+    let n = ref_count.max(1);
+    if n == 1 {
+        format!(
+            "You are given TWO images:\n\
+               - Image 1: {single_ref_desc}\n\
+               - Image 2: {output_label}."
+        )
+    } else {
+        let out_idx = n + 1;
+        format!(
+            "You are given {} images in order:\n\
+               - Image 1..Image {n}: INPUT REFERENCES (Ref 1 through Ref {n}; inspect EVERY reference image, NOT only Image 1).\n\
+               - Image {out_idx}: {output_label}.",
+            out_idx
+        )
+    }
+}
+
+/// Build the track-specific VIEScore Semantic Consistency (`SC`) rubric prompt for `item` with
+/// explicit `ref_count` (`Refs 1..N`).
+pub fn build_viescore_prompt_with_refs(item: &EvalItem, ref_count: usize) -> String {
     let prompt_plain = item.effective_prompt_plain();
 
     match item.track {
@@ -280,7 +330,7 @@ pub fn build_viescore_prompt(item: &EvalItem) -> String {
                 extra.push_str("\nChecklist of key prompt propositions to verify:\n");
                 for q in item.dpg_questions.iter().take(15) {
                     extra.push_str("  - ");
-                    extra.push_str(&q.question);
+                    extra.push_str(&crate::protocols::format_dpg_question_for_vqa(q));
                     extra.push('\n');
                 }
             } else if !item.expected_checks.is_empty() {
@@ -296,51 +346,87 @@ pub fn build_viescore_prompt(item: &EvalItem) -> String {
                  You are given ONE generated image and its text prompt.\n\
                  Prompt: {prompt_plain}\n\
                  {extra}\n\
-                 Score TWO dimensions on a 0 to 10 scale (integers or 0.5 increments):\n\
-                 1. SC (Semantic Consistency / Prompt Following, 0-10): How accurately does the image satisfy EVERY detail \
+                 Score Semantic Consistency (`SC`) on a 0 to 10 scale (integers or 0.5 increments):\n\
+                 - SC (Semantic Consistency / Prompt Following, 0-10): How accurately does the image satisfy EVERY detail \
                  in the prompt (objects, exact counts, spatial positions, colors/attributes, text spelling if requested, style)? \
-                 0 = completely unrelated; 5 = partial match with notable missing/wrong elements; 10 = exact match.\n\
-                 2. PQ (Perceptual Quality, 0-10): Visual realism/aesthetics, sharpness, lighting coherence, absence of \
-                 anatomical distortions, melted text, or AI artifacts. 0 = severely broken; 10 = publication-grade.\n\n\
+                 0 = completely unrelated; 5 = partial match with notable missing/wrong elements; 10 = exact match.\n\n\
                  Respond ONLY with a valid JSON object:\n\
-                 {{\"SC\": <number 0-10>, \"PQ\": <number 0-10>, \"copy_paste_detected\": false, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
+                 {{\"SC\": <number 0-10>, \"copy_paste_detected\": false, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
             )
         }
         EvalTrack::ReferenceIdentity => {
+            let n = ref_count.max(1);
+            let out_idx = n + 1;
+            let media_header = format_ref_image_list(
+                n,
+                "The GENERATED OUTPUT",
+                "The INPUT REFERENCE subject (person, animal, or object)",
+            );
+            let identity_rule = if n >= 2 {
+                format!(
+                    "- Does Image {out_idx} preserve the exact identity/appearance of EVERY requested subject, object, or scene across ALL input references (Image 1..Image {n})?"
+                )
+            } else {
+                "- Does Image 2 preserve the exact identity (facial features, hair, markings, or object design) of Image 1?".to_owned()
+            };
+            let copy_paste_rule = if is_scene_reference_item(item) {
+                format!(
+                    "- SCENE-REFERENCE RULE: One of the input references IS the requested target scene/background — matching that scene/background is EXPECTED and MUST NOT be penalized as copy_paste_detected.\n\
+                    - Set copy_paste_detected=true and SC <= 1 ONLY if Image {out_idx} returned an unedited copy of one of the reference images without placing/integrating the requested subject(s) or action."
+                )
+            } else {
+                format!(
+                    "- AND did Image {out_idx} genuinely place the subject(s) in the requested NEW scene, pose, lighting, or outfit?\n\
+                    - CRITICAL FAILURE RULE: If Image {out_idx} simply copies/pastes an input reference with almost the same background/pose \
+                 (ignoring the requested new scene), set copy_paste_detected=true and SC <= 1."
+                )
+            };
             format!(
                 "You are an expert image-generation evaluator following the VIEScore subject-driven rubric.\n\
-                 You are given TWO images:\n\
-                   - Image 1: The INPUT REFERENCE subject (person, animal, or object).\n\
-                   - Image 2: The GENERATED OUTPUT.\n\
-                 Requested new scene / pose / outfit: {prompt_plain}\n\n\
-                 Score TWO dimensions on a 0 to 10 scale:\n\
-                 1. SC (Semantic Consistency: Identity Preservation + New Scene Following, 0-10):\n\
-                    - Does Image 2 preserve the exact identity (facial features, hair, markings, or object design) of Image 1?\n\
-                    - AND did Image 2 genuinely place the subject in the requested NEW scene, pose, lighting, or outfit?\n\
-                    - CRITICAL FAILURE RULE: If Image 2 simply copies/pastes Image 1 with almost the same background/pose \
-                 (ignoring the requested new scene), set copy_paste_detected=true and SC <= 1.\n\
-                    - If Image 2 follows the scene but loses the person/subject identity, cap SC <= 4.\n\
-                 2. PQ (Perceptual Quality, 0-10): Natural lighting integration, sharpness, anatomy, zero paste seams or artifacts.\n\n\
+                 {media_header}\n\
+                 Requested composition / scene / pose / outfit: {prompt_plain}\n\n\
+                 Score Semantic Consistency (`SC`) on a 0 to 10 scale (integers or 0.5 increments):\n\
+                 - SC (Semantic Consistency: Reference Fidelity + Prompt Following, 0-10):\n\
+                    {identity_rule}\n\
+                    {copy_paste_rule}\n\
+                    - If Image {out_idx} follows the scene/action but loses the person/subject identity or omits a referenced element, cap SC <= 4.\n\n\
                  Respond ONLY with a valid JSON object:\n\
-                 {{\"SC\": <number 0-10>, \"PQ\": <number 0-10>, \"copy_paste_detected\": <true|false>, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
+                 {{\"SC\": <number 0-10>, \"copy_paste_detected\": <true|false>, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
             )
         }
         EvalTrack::ImageEdit => {
+            let n = ref_count.max(1);
+            let out_idx = n + 1;
+            let media_header = if n >= 2 {
+                format!(
+                    "You are given {out_idx} images in order:\n\
+                       - Image 1: The ORIGINAL input image to edit.\n\
+                       - Image 2..Image {n}: Additional INPUT REFERENCES referenced by the edit instruction (inspect ALL of them).\n\
+                       - Image {out_idx}: The EDITED output image."
+                )
+            } else {
+                "You are given TWO images:\n\
+                   - Image 1: The ORIGINAL input image.\n\
+                   - Image 2: The EDITED output image."
+                    .to_owned()
+            };
+            let multi_ref_note = if n >= 2 {
+                format!("\n                    - Were elements drawn from Image 2..Image {n} incorporated faithfully as instructed?")
+            } else {
+                String::new()
+            };
             format!(
                 "You are an expert image-editing evaluator following the VIEScore editing rubric.\n\
-                 You are given TWO images:\n\
-                   - Image 1: The ORIGINAL input image.\n\
-                   - Image 2: The EDITED output image.\n\
+                 {media_header}\n\
                  Edit instruction: {prompt_plain}\n\n\
-                 Score TWO dimensions on a 0 to 10 scale:\n\
-                 1. SC (Semantic Consistency: Edit Accuracy + Unedited Preservation, 0-10):\n\
-                    - Was the requested edit executed accurately and completely?\n\
+                 Score Semantic Consistency (`SC`) on a 0 to 10 scale (integers or 0.5 increments):\n\
+                 - SC (Semantic Consistency: Edit Accuracy + Unedited Preservation, 0-10):\n\
+                    - Was the requested edit executed accurately and completely?{multi_ref_note}\n\
                     - Were regions NOT supposed to change kept faithful to Image 1?\n\
-                    - CRITICAL FAILURE RULE: If Image 2 returned Image 1 virtually unchanged (ignoring the edit), \
-                 set copy_paste_detected=true and SC <= 1.\n\
-                 2. PQ (Perceptual Quality, 0-10): Clean blending, realistic lighting/shadows, crisp texture, no artifacts.\n\n\
+                    - CRITICAL FAILURE RULE: If Image {out_idx} returned Image 1 virtually unchanged (ignoring the edit), \
+                 set copy_paste_detected=true and SC <= 1.\n\n\
                  Respond ONLY with a valid JSON object:\n\
-                 {{\"SC\": <number 0-10>, \"PQ\": <number 0-10>, \"copy_paste_detected\": <true|false>, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
+                 {{\"SC\": <number 0-10>, \"copy_paste_detected\": <true|false>, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
             )
         }
         EvalTrack::VideoGeneration => {
@@ -348,16 +434,19 @@ pub fn build_viescore_prompt(item: &EvalItem) -> String {
                 "You are an expert video-generation evaluator following the VIEScore rubric.\n\
                  You are given ordered frames or a keyframe strip from a generated video and its prompt.\n\
                  Prompt: {prompt_plain}\n\n\
-                 Score TWO dimensions on a 0 to 10 scale:\n\
-                 1. SC (Semantic Consistency & Motion Adherence, 0-10): Does the clip faithfully depict all requested subjects, \
-                 actions, camera movement, and hold them consistently from start to end without dropping content?\n\
-                 2. PQ (Perceptual & Temporal Quality, 0-10): Sharpness, physical plausibility, object coherence across frames, \
-                 absence of warble, flicker, or melted anatomy.\n\n\
+                 Score Semantic Consistency (`SC`) on a 0 to 10 scale (integers or 0.5 increments):\n\
+                 - SC (Semantic Consistency & Motion Adherence, 0-10): Does the clip faithfully depict all requested subjects, \
+                 actions, camera movement, and hold them consistently from start to end without dropping content?\n\n\
                  Respond ONLY with a valid JSON object:\n\
-                 {{\"SC\": <number 0-10>, \"PQ\": <number 0-10>, \"copy_paste_detected\": false, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
+                 {{\"SC\": <number 0-10>, \"copy_paste_detected\": false, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
             )
         }
     }
+}
+
+/// Build the track-specific VIEScore rubric prompt for `item`.
+pub fn build_viescore_prompt(item: &EvalItem) -> String {
+    build_viescore_prompt_with_refs(item, item.all_reference_paths().len())
 }
 
 /// Format a VLM rubric prompt into Qwen3.5 / Qwen-VL ChatML with 1:1 `<__media__>` image markers
@@ -473,8 +562,10 @@ fn collect_balanced_braces<'a>(s: &'a str, out: &mut Vec<&'a str>) {
     }
 }
 
-/// Strictly parse a VIEScore JSON response (after stripping `<think>` blocks and Markdown fences)
-/// and compute `O = sqrt(SC * PQ)`.
+/// Strictly parse a VIEScore JSON response (after stripping `<think>` blocks and Markdown fences).
+///
+/// Requires numeric `SC` (`0..=10`); optional `PQ` is parsed when present for backwards
+/// compatibility, while `overall` equals `sc` directly.
 pub fn parse_viescore_response(raw: &str) -> Result<VieScore> {
     let cleaned = strip_think_blocks(raw);
     let candidates = collect_json_candidates(&cleaned);
@@ -505,20 +596,17 @@ pub fn parse_viescore_response(raw: &str) -> Result<VieScore> {
             last_err = Some("VIEScore JSON missing numeric `SC` field".to_owned());
             continue;
         };
-        let Some(pq_raw) = extract_numeric_field(obj, &["PQ", "pq", "perceptual_quality"]) else {
-            last_err = Some("VIEScore JSON missing numeric `PQ` field".to_owned());
-            continue;
-        };
+        let pq_raw_opt = extract_numeric_field(obj, &["PQ", "pq", "perceptual_quality"]);
 
-        if !sc_raw.is_finite() || !pq_raw.is_finite() {
+        if !sc_raw.is_finite() || pq_raw_opt.is_some_and(|p| !p.is_finite()) {
             return Err(EvalError::Judge(
                 "VIEScore SC/PQ must be finite numbers".into(),
             ));
         }
 
         let sc = round2(sc_raw.clamp(0.0, 10.0));
-        let pq = round2(pq_raw.clamp(0.0, 10.0));
-        let overall = round2((sc * pq).sqrt());
+        let pq = pq_raw_opt.map(|p| round2(p.clamp(0.0, 10.0)));
+        let overall = sc;
         let copy_paste_detected = obj
             .get("copy_paste_detected")
             .and_then(Value::as_bool)
@@ -550,19 +638,37 @@ pub fn parse_viescore_response(raw: &str) -> Result<VieScore> {
     })))
 }
 
-/// Build the `UnifiedReward-2.0-qwen` pointwise evaluation prompt for `item` across T2I, Ref-ID,
-/// ImageEdit, and Video tracks.
-pub fn build_unified_reward_prompt(item: &EvalItem) -> String {
+/// Build the `UnifiedReward-2.0-qwen` pointwise evaluation prompt for `item` with `ref_count` references.
+pub fn build_unified_reward_prompt_with_refs(item: &EvalItem, ref_count: usize) -> String {
     let prompt_plain = item.effective_prompt_plain();
+    let n = ref_count.max(1);
+    let out_idx = n + 1;
     let media_intro = match item.track {
         EvalTrack::TextToImage => {
             "You are given ONE generated image and its text prompt.".to_owned()
         }
         EvalTrack::ReferenceIdentity => {
-            "You are given TWO images: Image 1 is the INPUT REFERENCE subject; Image 2 is the GENERATED OUTPUT placing that subject into a new scene. If Image 2 merely copies Image 1 without following the new scene, set copy_paste_detected=true and alignment <= 1.".to_owned()
+            let header = format_ref_image_list(
+                n,
+                "GENERATED OUTPUT",
+                "INPUT REFERENCE subject",
+            );
+            let cp_note = if is_scene_reference_item(item) {
+                format!(
+                    "One of the input references IS the target scene/background — do NOT penalize matching that scene; set copy_paste_detected=true and alignment <= 1 ONLY if Image {out_idx} returned an unedited copy of a reference without integrating the requested subject(s)."
+                )
+            } else {
+                format!(
+                    "If Image {out_idx} merely copies an input reference without following the new scene, set copy_paste_detected=true and alignment <= 1."
+                )
+            };
+            format!("{header}\n{cp_note}")
         }
         EvalTrack::ImageEdit => {
-            "You are given TWO images: Image 1 is the ORIGINAL image; Image 2 is the EDITED image. Verify edit compliance and preservation of unedited regions. If Image 2 returned Image 1 virtually unchanged, set copy_paste_detected=true and alignment <= 1.".to_owned()
+            let header = format_ref_image_list(n, "EDITED output image", "ORIGINAL input image");
+            format!(
+                "{header}\nVerify edit compliance across all references and preservation of unedited regions. If Image {out_idx} returned Image 1 virtually unchanged, set copy_paste_detected=true and alignment <= 1."
+            )
         }
         EvalTrack::VideoGeneration => {
             "You are given a generated video (or ordered keyframe strip) and its prompt. Evaluate prompt alignment, spatio-temporal coherence across frames, and visual style/aesthetics.".to_owned()
@@ -573,7 +679,7 @@ pub fn build_unified_reward_prompt(item: &EvalItem) -> String {
          {media_intro}\n\
          Prompt: {prompt_plain}\n\n\
          Score FOUR dimensions on a 0 to 10 scale (integers or 0.5 increments):\n\
-         1. alignment (0-10): Fidelity to the text prompt (and reference identity / edit instruction when applicable).\n\
+         1. alignment (0-10): Fidelity to the text prompt (and ALL reference inputs / edit instructions when applicable).\n\
          2. coherence (0-10): Physical, anatomical, spatial, and (for video) temporal coherence without artifacts.\n\
          3. style (0-10): Visual aesthetics, lighting, composition, texture, and stylistic fidelity.\n\
          4. overall (0-10): Holistic human-preference quality score combining alignment, coherence, and style.\n\n\
@@ -582,19 +688,42 @@ pub fn build_unified_reward_prompt(item: &EvalItem) -> String {
     )
 }
 
-/// Build the `HPSv3` / `HPSv3++` wide-spectrum human-preference rubric prompt for `item`.
-pub fn build_hpsv3_prompt(item: &EvalItem) -> String {
+/// Build the `UnifiedReward-2.0-qwen` pointwise evaluation prompt for `item` across T2I, Ref-ID,
+/// ImageEdit, and Video tracks.
+pub fn build_unified_reward_prompt(item: &EvalItem) -> String {
+    build_unified_reward_prompt_with_refs(item, item.all_reference_paths().len())
+}
+
+/// Build the `HPSv3` / `HPSv3++` wide-spectrum human-preference rubric prompt for `item` with `ref_count` references.
+pub fn build_hpsv3_prompt_with_refs(item: &EvalItem, ref_count: usize) -> String {
     let prompt_plain = item.effective_prompt_plain();
+    let n = ref_count.max(1);
+    let out_idx = n + 1;
     let task_note = match item.track {
-        EvalTrack::TextToImage => "Evaluate the single generated image against the prompt.",
+        EvalTrack::TextToImage => {
+            "Evaluate the single generated image against the prompt.".to_owned()
+        }
         EvalTrack::ReferenceIdentity => {
-            "Image 1 is the reference subject; Image 2 is the generated output. Penalize identity loss or verbatim copy-paste (set copy_paste_detected=true)."
+            let header = format_ref_image_list(n, "GENERATED OUTPUT", "INPUT REFERENCE subject");
+            let cp_note = if is_scene_reference_item(item) {
+                format!(
+                    "One reference IS the target scene/background — do NOT penalize matching that scene; penalize identity loss or an unedited copy of a reference (copy_paste_detected=true) where Image {out_idx} omits the requested subject(s)."
+                )
+            } else {
+                format!(
+                    "Penalize identity loss or verbatim copy-paste of an input reference (set copy_paste_detected=true) in Image {out_idx}."
+                )
+            };
+            format!("{header}\n{cp_note}")
         }
         EvalTrack::ImageEdit => {
-            "Image 1 is the original image; Image 2 is the edited output. Penalize ignored edits (set copy_paste_detected=true) or collateral distortion."
+            let header = format_ref_image_list(n, "EDITED output image", "ORIGINAL input image");
+            format!(
+                "{header}\nPenalize ignored edits in Image {out_idx} (set copy_paste_detected=true) or collateral distortion."
+            )
         }
         EvalTrack::VideoGeneration => {
-            "Evaluate the generated video (or ordered keyframe strip) for human visual preference, motion/temporal fidelity, and prompt alignment."
+            "Evaluate the generated video (or ordered keyframe strip) for human visual preference, motion/temporal fidelity, and prompt alignment.".to_owned()
         }
     };
     format!(
@@ -604,61 +733,89 @@ pub fn build_hpsv3_prompt(item: &EvalItem) -> String {
          Score FOUR dimensions on a 0 to 10 scale (integers or 0.5 increments):\n\
          1. preference_score (0-10): Overall human preference score reflecting whether a discerning viewer would choose this output.\n\
          2. aesthetic (0-10): Composition, color harmony, lighting, detail, and artistic appeal.\n\
-         3. alignment (0-10): Exact adherence to every entity, attribute, count, spatial relation, and text element in the prompt.\n\
+         3. alignment (0-10): Exact adherence to every entity, attribute, count, spatial relation, reference input, and text element in the prompt.\n\
          4. artifact_free (0-10): Absence of anatomical glitches, extra limbs, warped text, flicker, banding, or AI artifacts.\n\n\
          Respond ONLY with a valid JSON object:\n\
          {{\"preference_score\": <number 0-10>, \"aesthetic\": <number 0-10>, \"alignment\": <number 0-10>, \"artifact_free\": <number 0-10>, \"copy_paste_detected\": <true|false>, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
     )
 }
 
-/// Build the pointwise prompt for `item` under the selected [`VlmRubricPreset`].
-pub fn build_rubric_prompt(item: &EvalItem, preset: VlmRubricPreset) -> String {
+/// Build the `HPSv3` / `HPSv3++` wide-spectrum human-preference rubric prompt for `item`.
+pub fn build_hpsv3_prompt(item: &EvalItem) -> String {
+    build_hpsv3_prompt_with_refs(item, item.all_reference_paths().len())
+}
+
+/// Build the pointwise prompt for `item` under the selected [`VlmRubricPreset`] and `ref_count`.
+pub fn build_rubric_prompt_with_refs(
+    item: &EvalItem,
+    preset: VlmRubricPreset,
+    ref_count: usize,
+) -> String {
     match preset {
-        VlmRubricPreset::VieScore => build_viescore_prompt(item),
-        VlmRubricPreset::UnifiedReward => build_unified_reward_prompt(item),
-        VlmRubricPreset::HpsV3 => build_hpsv3_prompt(item),
+        VlmRubricPreset::VieScore => build_viescore_prompt_with_refs(item, ref_count),
+        VlmRubricPreset::UnifiedReward => build_unified_reward_prompt_with_refs(item, ref_count),
+        VlmRubricPreset::HpsV3 => build_hpsv3_prompt_with_refs(item, ref_count),
     }
 }
 
-/// Build a strictly blind pairwise comparison prompt labeling the two candidates ONLY as
-/// "Image 1" / "Image 2" (or "Video 1" / "Video 2"), never exposing model or checkpoint names.
-pub fn build_pairwise_prompt(
+/// Build the pointwise prompt for `item` under the selected [`VlmRubricPreset`].
+pub fn build_rubric_prompt(item: &EvalItem, preset: VlmRubricPreset) -> String {
+    build_rubric_prompt_with_refs(item, preset, item.all_reference_paths().len())
+}
+
+/// Build a strictly blind pairwise comparison prompt supporting `0..=N` input references (`Images 1..N`)
+/// followed by `CANDIDATE A` (`1`) and `CANDIDATE B` (`2`), never exposing model or checkpoint names.
+pub fn build_pairwise_prompt_with_refs(
     item: &EvalItem,
     preset: VlmRubricPreset,
-    has_reference: bool,
+    ref_count: usize,
     is_video: bool,
 ) -> String {
     let prompt_plain = item.effective_prompt_plain();
     let kind = if is_video { "Video" } else { "Image" };
-    let media_order = if has_reference {
+    let media_order = if ref_count >= 2 {
+        let a_idx = ref_count + 1;
+        let b_idx = ref_count + 2;
+        format!(
+            "You are given {} media inputs in order:\n\
+               - Images 1..{ref_count}: INPUT REFERENCES (Ref 1 through Ref {ref_count}; inspect ALL references, NOT only Image 1).\n\
+               - {kind} {a_idx} (CANDIDATE A, winner = 1): Candidate output 1.\n\
+               - {kind} {b_idx} (CANDIDATE B, winner = 2): Candidate output 2.",
+            b_idx
+        )
+    } else if ref_count == 1 {
         format!(
             "You are given THREE media inputs in order:\n\
-               - Reference Image: The original / subject reference input.\n\
-               - {kind} 1: Candidate output 1.\n\
-               - {kind} 2: Candidate output 2."
+               - Image 1: INPUT REFERENCE (original / subject reference image).\n\
+               - {kind} 2 (CANDIDATE A, winner = 1): Candidate output 1.\n\
+               - {kind} 3 (CANDIDATE B, winner = 2): Candidate output 2."
         )
     } else {
         format!(
             "You are given TWO candidate outputs in order:\n\
-               - {kind} 1: Candidate output 1.\n\
-               - {kind} 2: Candidate output 2."
+               - {kind} 1 (CANDIDATE A, winner = 1): Candidate output 1.\n\
+               - {kind} 2 (CANDIDATE B, winner = 2): Candidate output 2."
         )
     };
     let criteria = match preset {
         VlmRubricPreset::VieScore => {
-            "Compare them on VIEScore criteria: Semantic Consistency (prompt/identity/edit fidelity, no verbatim copy-paste) AND Perceptual Quality (realism, sharpness, anatomy, absence of artifacts)."
+            "Compare Candidate A (1) and Candidate B (2) on Semantic Consistency (prompt/reference/edit fidelity, no verbatim copy-paste) AND overall visual realism, sharpness, anatomy, and absence of artifacts."
         }
         VlmRubricPreset::UnifiedReward => {
-            "Compare them on UnifiedReward-2.0 criteria: prompt/instruction alignment, visual/temporal coherence, aesthetic style, and overall human preference."
+            "Compare Candidate A (1) and Candidate B (2) on UnifiedReward-2.0 criteria: prompt/instruction alignment, visual/temporal coherence, aesthetic style, and overall human preference."
         }
         VlmRubricPreset::HpsV3 => {
-            "Compare them on HPSv3 wide-spectrum human preference criteria: overall human preference, aesthetic appeal, prompt alignment, and freedom from AI artifacts."
+            "Compare Candidate A (1) and Candidate B (2) on HPSv3 wide-spectrum human preference criteria: overall human preference, aesthetic appeal, prompt alignment, and freedom from AI artifacts."
         }
     };
     let track_hint = match item.track {
         EvalTrack::TextToImage => "Task: Text-to-Image generation.",
         EvalTrack::ReferenceIdentity => {
-            "Task: Reference Subject Identity Preservation in a new scene (penalize copy-paste or lost identity)."
+            if is_scene_reference_item(item) {
+                "Task: Multi-Reference Subject-in-Scene Composition (one reference IS the target scene/background — do NOT penalize matching that scene; verify ALL requested subjects/objects are faithfully preserved and naturally integrated rather than returning an unedited reference)."
+            } else {
+                "Task: Reference Subject Identity Preservation in a new scene (check ALL input references; penalize copy-paste or lost identity)."
+            }
         }
         EvalTrack::ImageEdit => {
             "Task: Instruction-Based Image Editing (penalize ignored edits or distorted unedited regions)."
@@ -673,11 +830,28 @@ pub fn build_pairwise_prompt(
          {media_order}\n\
          Prompt: {prompt_plain}\n\n\
          {criteria}\n\
-         Judge purely on quality — do NOT favor position 1 or position 2.\n\
-         Choose `1` if {kind} 1 is clearly better, `2` if {kind} 2 is clearly better, or `\"tie\"` if they are essentially equal.\n\n\
+         ANTI-BIAS PROTOCOL: Evaluate Candidate A (1) and Candidate B (2) INDEPENDENTLY against the prompt and ALL input references BEFORE comparing them.\n\
+         Do NOT favor Candidate B (2) / the later image due to recency, and do NOT favor minor sharpness or resolution differences.\n\
+         Choose `1` if Candidate A is clearly better, `2` if Candidate B is clearly better, or `\"tie\"` if they are essentially equal.\n\n\
          Respond ONLY with a valid JSON object:\n\
          {{\"winner\": <1 | 2 | \"tie\">, \"rationale\": \"<concise 1-2 sentence explanation>\"}}"
     )
+}
+
+/// Build a strictly blind pairwise comparison prompt labeling the two candidates as
+/// Candidate A (`1`) and Candidate B (`2`), never exposing model or checkpoint names.
+pub fn build_pairwise_prompt(
+    item: &EvalItem,
+    preset: VlmRubricPreset,
+    has_reference: bool,
+    is_video: bool,
+) -> String {
+    let ref_count = if has_reference {
+        item.all_reference_paths().len().max(1)
+    } else {
+        0
+    };
+    build_pairwise_prompt_with_refs(item, preset, ref_count, is_video)
 }
 
 /// Strictly parse a `UnifiedReward-2.0-qwen` pointwise JSON response.
@@ -931,10 +1105,10 @@ pub fn parse_pairwise_verdict(raw: &str) -> Result<PairwiseVerdict> {
                 }
             },
             Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "1" | "image 1" | "video 1" | "first" | "a" | "candidate 1" => {
+                "1" | "image 1" | "video 1" | "first" | "a" | "candidate 1" | "candidate a" => {
                     PairwiseChoice::First
                 }
-                "2" | "image 2" | "video 2" | "second" | "b" | "candidate 2" => {
+                "2" | "image 2" | "video 2" | "second" | "b" | "candidate 2" | "candidate b" => {
                     PairwiseChoice::Second
                 }
                 "tie" | "draw" | "equal" | "both" | "0" => PairwiseChoice::Tie,
@@ -1019,6 +1193,30 @@ pub(crate) fn resize_for_vlm(img: &RgbImage, max_side: usize) -> Result<RgbImage
     Ok(RgbImage::new(nw, nh, data)?)
 }
 
+/// Normalize two pairwise Arena candidate images to a shared maximum edge before VLM judging
+/// so a higher-resolution render (e.g. 4 MP) never enjoys a resolution/sharpness advantage over
+/// a lower-resolution render (e.g. 1 MP) on tied semantic quality.
+pub fn normalize_pair_for_arena(
+    first: &RgbImage,
+    second: &RgbImage,
+    max_side: usize,
+) -> Result<(RgbImage, RgbImage)> {
+    first.validate()?;
+    second.validate()?;
+    let edge_a = first.width.max(first.height);
+    let edge_b = second.width.max(second.height);
+    let common_edge = edge_a.min(edge_b);
+    let target_edge = if max_side > 0 {
+        common_edge.min(max_side)
+    } else {
+        common_edge
+    };
+    Ok((
+        resize_for_vlm(first, target_edge)?,
+        resize_for_vlm(second, target_edge)?,
+    ))
+}
+
 /// Media payload for one item queued in [`VieScoreJudge::judge_batch`].
 #[derive(Debug, Clone)]
 pub enum VlmBatchMedia<'a> {
@@ -1038,7 +1236,8 @@ pub enum VlmBatchMedia<'a> {
 pub struct VlmBatchItem<'a> {
     pub item: &'a EvalItem,
     pub media: VlmBatchMedia<'a>,
-    pub reference: Option<&'a RgbImage>,
+    /// All input reference images in binding order (`ref1`, `ref2`, ..., `refN`).
+    pub references: Vec<&'a RgbImage>,
 }
 
 /// High-level VIEScore / UnifiedReward / HPSv3 judge wrapping any [`VlmJudgeBackend`].
@@ -1102,12 +1301,17 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
         &self,
         item: &EvalItem,
         output: &RgbImage,
-        reference: Option<&RgbImage>,
+        references: &[&RgbImage],
     ) -> Result<VlmRequest> {
-        let mut images = Vec::new();
-        if let Some(ref_img) = reference {
+        let mut images = Vec::with_capacity(references.len() + 1);
+        for (idx, &ref_img) in references.iter().enumerate() {
+            let id = if references.len() == 1 {
+                "ref".to_owned()
+            } else {
+                format!("ref_{}", idx + 1)
+            };
             images.push(VlmImage {
-                id: "ref".to_owned(),
+                id,
                 image: resize_for_vlm(ref_img, self.max_side)?,
             });
         }
@@ -1124,7 +1328,7 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
         });
 
         Ok(VlmRequest {
-            prompt: build_rubric_prompt(item, self.preset),
+            prompt: build_rubric_prompt_with_refs(item, self.preset, references.len()),
             images,
             videos: Vec::new(),
             max_tokens: self.max_tokens,
@@ -1137,7 +1341,7 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
         &self,
         item: &EvalItem,
         video_path: &Path,
-        reference: Option<&RgbImage>,
+        references: &[&RgbImage],
     ) -> Result<VlmRequest> {
         if !video_path.is_file() {
             return Err(EvalError::Judge(format!(
@@ -1146,10 +1350,15 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
             )));
         }
         if self.backend.supports_native_video() {
-            let mut images = Vec::new();
-            if let Some(ref_img) = reference {
+            let mut images = Vec::with_capacity(references.len());
+            for (idx, &ref_img) in references.iter().enumerate() {
+                let id = if references.len() == 1 {
+                    "ref".to_owned()
+                } else {
+                    format!("ref_{}", idx + 1)
+                };
                 images.push(VlmImage {
-                    id: "ref".to_owned(),
+                    id,
                     image: resize_for_vlm(ref_img, self.max_side)?,
                 });
             }
@@ -1157,7 +1366,7 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
                 .canonicalize()
                 .or_else(|_| std::path::absolute(video_path))?;
             Ok(VlmRequest {
-                prompt: build_rubric_prompt(item, self.preset),
+                prompt: build_rubric_prompt_with_refs(item, self.preset, references.len()),
                 images,
                 videos: vec![abs_video],
                 max_tokens: self.max_tokens,
@@ -1168,7 +1377,7 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
             match extract_video_data(video_path, &VideoEvalConfig::default())? {
                 VideoExtractionOutcome::Extracted(data) => {
                     let filmstrip = render_filmstrip(&data.keyframes, 192, 0, 4)?;
-                    self.build_image_request(item, &filmstrip, reference)
+                    self.build_image_request(item, &filmstrip, references)
                 }
                 VideoExtractionOutcome::ToolUnavailable(reason) => Err(EvalError::Judge(format!(
                     "VLM backend `{}` does not support native video files and video decoding is unavailable ({reason}) for {}",
@@ -1181,27 +1390,38 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
 
     fn build_batch_request(&self, entry: &VlmBatchItem<'_>) -> Result<VlmRequest> {
         match entry.media {
-            VlmBatchMedia::Image(img) => self.build_image_request(entry.item, img, entry.reference),
+            VlmBatchMedia::Image(img) => self.build_image_request(entry.item, img, &entry.references),
             VlmBatchMedia::VideoFrames(frames) => {
                 let filmstrip = render_filmstrip(frames, 192, 0, 4)?;
-                self.build_image_request(entry.item, &filmstrip, entry.reference)
+                self.build_image_request(entry.item, &filmstrip, &entry.references)
             }
             VlmBatchMedia::VideoFile(path) => {
-                self.build_video_file_request(entry.item, path, entry.reference)
+                self.build_video_file_request(entry.item, path, &entry.references)
             }
         }
     }
 
-    /// Judge an item using `output` (and optional `reference` for Ref-ID / Edit / I2V tracks).
+    /// Judge an item using `output` and all input `references` (`Refs 1..N`).
+    pub fn judge_item_with_refs(
+        &self,
+        item: &EvalItem,
+        output: &RgbImage,
+        references: &[&RgbImage],
+    ) -> Result<VieScore> {
+        let request = self.build_image_request(item, output, references)?;
+        let raw = self.backend.complete(&request)?;
+        parse_rubric_response(&raw, self.preset)
+    }
+
+    /// Judge an item using `output` (and optional single `reference` for Ref-ID / Edit / I2V tracks).
     pub fn judge_item(
         &self,
         item: &EvalItem,
         output: &RgbImage,
         reference: Option<&RgbImage>,
     ) -> Result<VieScore> {
-        let request = self.build_image_request(item, output, reference)?;
-        let raw = self.backend.complete(&request)?;
-        parse_rubric_response(&raw, self.preset)
+        let refs: Vec<&RgbImage> = reference.into_iter().collect();
+        self.judge_item_with_refs(item, output, &refs)
     }
 
     /// Judge an item and return both [`VieScore`] and any preset-specific component scores.
@@ -1211,7 +1431,8 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
         output: &RgbImage,
         reference: Option<&RgbImage>,
     ) -> Result<ScoredWithComponents> {
-        let request = self.build_image_request(item, output, reference)?;
+        let refs: Vec<&RgbImage> = reference.into_iter().collect();
+        let request = self.build_image_request(item, output, &refs)?;
         let raw = self.backend.complete(&request)?;
         parse_rubric_response_with_components(&raw, self.preset)
     }
@@ -1249,7 +1470,8 @@ impl<B: VlmJudgeBackend> VieScoreJudge<B> {
         video_path: &Path,
         reference: Option<&RgbImage>,
     ) -> Result<VieScore> {
-        let request = self.build_video_file_request(item, video_path, reference)?;
+        let refs: Vec<&RgbImage> = reference.into_iter().collect();
+        let request = self.build_video_file_request(item, video_path, &refs)?;
         let raw = self.backend.complete(&request)?;
         parse_rubric_response(&raw, self.preset)
     }

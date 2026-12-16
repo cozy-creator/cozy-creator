@@ -75,14 +75,11 @@ impl SheetTileScore {
         }
 
         let is_copy_paste = score.failure_flags.contains(&FailureFlag::VerbatimCopy)
-            || score
-                .copy_paste
-                .as_ref()
-                .is_some_and(|c| c.verbatim_copy_suspected);
+            || score.vlm.as_ref().is_some_and(|v| v.copy_paste_detected);
 
         let mut p1 = Vec::new();
         if let Some(ref vlm) = score.vlm {
-            p1.push(format!("O={:.1} SC={:.1} PQ={:.1}", vlm.overall, vlm.sc, vlm.pq));
+            p1.push(format!("SC={:.1}", vlm.sc));
         }
         if let Some(sim) = score.face_id.as_ref().and_then(|f| f.similarity) {
             p1.push(format!("Face={sim:.2}"));

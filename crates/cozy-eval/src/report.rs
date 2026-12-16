@@ -106,8 +106,8 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
     models_sorted.sort_by(|a, b| {
         let sa = &report.aggregates[*a];
         let sb = &report.aggregates[*b];
-        let oa = sa.vlm_overall.as_ref().map_or(-1.0, |m| m.mean);
-        let ob = sb.vlm_overall.as_ref().map_or(-1.0, |m| m.mean);
+        let sca = sa.vlm_sc.as_ref().map_or(-1.0, |m| m.mean);
+        let scb = sb.vlm_sc.as_ref().map_or(-1.0, |m| m.mean);
         let cpa = sa
             .flag_counts
             .get(&FailureFlag::VerbatimCopy)
@@ -118,7 +118,7 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
             .get(&FailureFlag::VerbatimCopy)
             .copied()
             .unwrap_or(0);
-        ob.total_cmp(&oa)
+        scb.total_cmp(&sca)
             .then_with(|| cpa.cmp(&cpb))
             .then_with(|| sb.pass_rate.total_cmp(&sa.pass_rate))
     });
@@ -137,7 +137,7 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
             p.git_sha, p.runtime_version, p.machine, p.gpu_model
         ),
         format!(
-            "- **VLM Judge:** `{}`{} | **FaceID:** `{}` | **CLIP:** `{}`{}{} | **Protocol Digest:** `{}`",
+            "- **VLM Judge:** `{}`{} | **FaceID:** `{}` | **CLIP:** `{}`{} | **Protocol Digest:** `{}`",
             p.vlm_judge,
             if p.vlm_preset.is_empty() {
                 String::new()
@@ -149,11 +149,6 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                 "disabled"
             } else {
                 p.clip_backend.as_str()
-            },
-            if p.pickscore_backend.is_empty() {
-                String::new()
-            } else {
-                format!(" | **PickScore:** `{}`", p.pickscore_backend)
             },
             if p.dinov2_backend.is_empty() {
                 String::new()
@@ -180,14 +175,10 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
             .aggregates
             .values()
             .any(|a| a.tracks.contains_key(&EvalTrack::VideoGeneration));
-    let has_clip = report
+    let has_clip_i = report
         .aggregates
         .values()
-        .any(|a| a.clip_i_sim.is_some() || a.clip_t_sim.is_some());
-    let has_pickscore = report
-        .aggregates
-        .values()
-        .any(|a| a.pick_score.is_some());
+        .any(|a| a.clip_i_sim.is_some());
     let has_dinov2_i = report.aggregates.values().any(|a| a.dinov2_i.is_some());
     let has_dinov2_cons = report
         .aggregates
@@ -200,24 +191,20 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         let mut cols = vec![
             "Model",
             "Pass",
-            "VIEScore O",
-            "T2I O",
-            "Ref O",
-            "Edit O",
+            "VLM SC",
+            "T2I SC",
+            "Ref SC",
+            "Edit SC",
         ];
         if has_video {
-            cols.push("Video O");
+            cols.push("Video SC");
         }
-        cols.push("FaceID");
-        if has_clip {
+        cols.push("FaceID (human, SC>=8)");
+        if has_clip_i {
             cols.push("CLIP-I");
-            cols.push("CLIP-T");
-        }
-        if has_pickscore {
-            cols.push("PickScore");
         }
         if has_dinov2_i {
-            cols.push("DINOv2-I");
+            cols.push("DINOv2-I (SC>=8)");
         }
         if has_dinov2_cons {
             cols.push("DINOv2 Cons.");
@@ -250,42 +237,38 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         } else {
             "0".to_owned()
         };
-        let t2i_o = s
+        let t2i_sc = s
             .tracks
             .get(&EvalTrack::TextToImage)
-            .and_then(|t| t.vlm_overall.as_ref().map(|x| x.mean));
-        let ref_o = s
+            .and_then(|t| t.vlm_sc.as_ref().map(|x| x.mean));
+        let ref_sc = s
             .tracks
             .get(&EvalTrack::ReferenceIdentity)
-            .and_then(|t| t.vlm_overall.as_ref().map(|x| x.mean));
-        let edit_o = s
+            .and_then(|t| t.vlm_sc.as_ref().map(|x| x.mean));
+        let edit_sc = s
             .tracks
             .get(&EvalTrack::ImageEdit)
-            .and_then(|t| t.vlm_overall.as_ref().map(|x| x.mean));
-        let video_o = s
+            .and_then(|t| t.vlm_sc.as_ref().map(|x| x.mean));
+        let video_sc = s
             .tracks
             .get(&EvalTrack::VideoGeneration)
-            .and_then(|t| t.vlm_overall.as_ref().map(|x| x.mean));
+            .and_then(|t| t.vlm_sc.as_ref().map(|x| x.mean));
         let div = s.diversity.as_ref().map(|d| d.diversity_score);
 
         let mut cells = vec![
             format!("`{}`", md_cell(m)),
             format!("{}/{} ({:.0}%)", s.passed, s.total, s.pass_rate * 100.0),
-            format!("**{}**", fmt_stat(&s.vlm_overall, 2)),
-            fmt_opt(t2i_o, 2),
-            fmt_opt(ref_o, 2),
-            fmt_opt(edit_o, 2),
+            format!("**{}**", fmt_stat(&s.vlm_sc, 2)),
+            fmt_opt(t2i_sc, 2),
+            fmt_opt(ref_sc, 2),
+            fmt_opt(edit_sc, 2),
         ];
         if has_video {
-            cells.push(fmt_opt(video_o, 2));
+            cells.push(fmt_opt(video_sc, 2));
         }
         cells.push(fmt_stat(&s.face_id, 3));
-        if has_clip {
+        if has_clip_i {
             cells.push(fmt_stat(&s.clip_i_sim, 3));
-            cells.push(fmt_stat(&s.clip_t_sim, 3));
-        }
-        if has_pickscore {
-            cells.push(fmt_stat(&s.pick_score, 2));
         }
         if has_dinov2_i {
             cells.push(fmt_stat(&s.dinov2_i, 3));
@@ -311,26 +294,19 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         lines.push(format!("## {}", track.display_title()));
         lines.push(String::new());
         if track == EvalTrack::TextToImage {
-            lines.push("| Model | Pass | SC (mean/p10) | PQ (mean/p10) | O | CLIP-T | Text Sim | Avg Time (s) |".to_owned());
-            lines.push("|---|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+            lines.push("| Model | Pass | VLM SC (mean/p10) | Avg Time (s) |".to_owned());
+            lines.push("|---|---:|---:|---:|".to_owned());
             for m in &models_sorted {
                 if let Some(t) = report.aggregates[*m].tracks.get(&track) {
                     let sc = t
                         .vlm_sc
                         .as_ref()
-                        .map_or("—".to_owned(), |x| format!("{:.2} / {:.2}", x.mean, x.p10));
-                    let pq = t
-                        .vlm_pq
-                        .as_ref()
-                        .map_or("—".to_owned(), |x| format!("{:.2} / {:.2}", x.mean, x.p10));
+                        .map_or("—".to_owned(), |x| format!("**{:.2}** / {:.2}", x.mean, x.p10));
                     lines.push(format!(
-                        "| `{}` | {}/{} | {sc} | {pq} | **{}** | {} | {} | {} |",
+                        "| `{}` | {}/{} | {sc} | {} |",
                         md_cell(m),
                         t.passed,
                         t.total,
-                        fmt_stat(&t.vlm_overall, 2),
-                        fmt_stat(&t.clip_t_sim, 3),
-                        fmt_stat(&t.image_text_sim, 3),
                         fmt_stat(&t.elapsed_s, 1),
                     ));
                 }
@@ -340,17 +316,16 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                 .aggregates
                 .values()
                 .filter_map(|a| a.tracks.get(&track))
-                .any(|t| t.clip_i_sim.is_some() || t.clip_t_sim.is_some());
+                .any(|t| t.clip_i_sim.is_some());
             let track_has_dinov2 = report
                 .aggregates
                 .values()
                 .filter_map(|a| a.tracks.get(&track))
                 .any(|t| t.dinov2_i.is_some() || t.dinov2_subject_consistency.is_some());
             {
-                let mut cols = vec!["Model", "Pass", "SC", "PQ", "O"];
+                let mut cols = vec!["Model", "Pass", "VLM SC"];
                 if track_has_clip {
                     cols.push("CLIP-I");
-                    cols.push("CLIP-T");
                 }
                 if track_has_dinov2 {
                     cols.push("DINOv2-I");
@@ -382,13 +357,10 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                     let mut cells = vec![
                         format!("`{}`", md_cell(m)),
                         format!("{}/{}", t.passed, t.total),
-                        fmt_stat(&t.vlm_sc, 2),
-                        fmt_stat(&t.vlm_pq, 2),
-                        format!("**{}**", fmt_stat(&t.vlm_overall, 2)),
+                        format!("**{}**", fmt_stat(&t.vlm_sc, 2)),
                     ];
                     if track_has_clip {
                         cells.push(fmt_stat(&t.clip_i_sim, 3));
-                        cells.push(fmt_stat(&t.clip_t_sim, 3));
                     }
                     if track_has_dinov2 {
                         cells.push(fmt_stat(&t.dinov2_i, 3));
@@ -420,11 +392,11 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                 .filter_map(|a| a.tracks.get(&track))
                 .any(|t| t.dinov2_i.is_some());
             if track_has_dinov2 {
-                lines.push("| Model | Pass | SC | PQ | O | FaceID | CLIP-I | CLIP-T | DINOv2-I | Subject Sim | Mean SSIM | Mean PSNR (dB) | Copy-Paste |".to_owned());
-                lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+                lines.push("| Model | Pass | VLM SC | FaceID (human, SC>=8) | CLIP-I | DINOv2-I (SC>=8) | Subject Sim | Gated SSIM | Mean PSNR (dB) | Copy-Paste |".to_owned());
+                lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
             } else {
-                lines.push("| Model | Pass | SC | PQ | O | FaceID | CLIP-I | CLIP-T | Subject Sim | Mean SSIM | Mean PSNR (dB) | Copy-Paste |".to_owned());
-                lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
+                lines.push("| Model | Pass | VLM SC | FaceID (human, SC>=8) | CLIP-I | Subject Sim | Gated SSIM | Mean PSNR (dB) | Copy-Paste |".to_owned());
+                lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned());
             }
             for m in &models_sorted {
                 if let Some(t) = report.aggregates[*m].tracks.get(&track) {
@@ -440,16 +412,13 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                     };
                     if track_has_dinov2 {
                         lines.push(format!(
-                            "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} | {} |",
+                            "| `{}` | {}/{} | **{}** | {} | {} | {} | {} | {} | {} | {} |",
                             md_cell(m),
                             t.passed,
                             t.total,
                             fmt_stat(&t.vlm_sc, 2),
-                            fmt_stat(&t.vlm_pq, 2),
-                            fmt_stat(&t.vlm_overall, 2),
                             fmt_stat(&t.face_id, 3),
                             fmt_stat(&t.clip_i_sim, 3),
-                            fmt_stat(&t.clip_t_sim, 3),
                             fmt_stat(&t.dinov2_i, 3),
                             fmt_stat(&t.subject_sim, 3),
                             fmt_stat(&t.ssim_luma, 3),
@@ -458,16 +427,13 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
                         ));
                     } else {
                         lines.push(format!(
-                            "| `{}` | {}/{} | {} | {} | **{}** | {} | {} | {} | {} | {} | {} | {} |",
+                            "| `{}` | {}/{} | **{}** | {} | {} | {} | {} | {} | {} |",
                             md_cell(m),
                             t.passed,
                             t.total,
                             fmt_stat(&t.vlm_sc, 2),
-                            fmt_stat(&t.vlm_pq, 2),
-                            fmt_stat(&t.vlm_overall, 2),
                             fmt_stat(&t.face_id, 3),
                             fmt_stat(&t.clip_i_sim, 3),
-                            fmt_stat(&t.clip_t_sim, 3),
                             fmt_stat(&t.subject_sim, 3),
                             fmt_stat(&t.ssim_luma, 3),
                             fmt_stat(&t.psnr_db, 2),
@@ -501,9 +467,10 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
             let l1 = r.copy_paste.as_ref().map(|c| c.norm_l1);
             let edge = r.copy_paste.as_ref().map(|c| c.edge_diff);
             let reason = r
-                .copy_paste
+                .vlm
                 .as_ref()
-                .and_then(|c| c.reason.as_deref())
+                .map(|v| v.rationale.as_str())
+                .filter(|s| !s.is_empty())
                 .unwrap_or("vlm_copy_paste_detected");
             lines.push(format!(
                 "| `{}` | `{}` | `{}` | {} | {} | {} | {} |",
@@ -712,11 +679,7 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
             || m.audio_rms_dbfs.is_some()
             || m.face_id_consistency.is_some()
     });
-    let has_clip_deltas = cmp
-        .models
-        .iter()
-        .any(|m| m.clip_i_sim.is_some() || m.clip_t_sim.is_some());
-    let has_pick_deltas = cmp.models.iter().any(|m| m.pick_score.is_some());
+    let has_clip_deltas = cmp.models.iter().any(|m| m.clip_i_sim.is_some());
     let has_dinov2_deltas = cmp
         .models
         .iter()
@@ -737,17 +700,11 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
         let mut cols = vec![
             "Model",
             "Pass Rate Δ",
-            "VIEScore O Δ",
-            "SC Δ",
-            "PQ Δ",
+            "VLM SC Δ",
             "FaceID Δ",
         ];
         if has_clip_deltas {
             cols.push("CLIP-I Δ");
-            cols.push("CLIP-T Δ");
-        }
-        if has_pick_deltas {
-            cols.push("PickScore Δ");
         }
         if has_dinov2_deltas {
             cols.push("DINOv2-I Δ");
@@ -782,17 +739,11 @@ pub fn render_comparison_markdown(cmp: &ComparisonReport) -> String {
                 "{:.2} -> {:.2} ({:+.2})",
                 m.pass_rate.baseline, m.pass_rate.candidate, m.pass_rate.delta
             ),
-            fmt_d(&m.vlm_overall, 2),
             fmt_d(&m.vlm_sc, 2),
-            fmt_d(&m.vlm_pq, 2),
             fmt_d(&m.face_id, 3),
         ];
         if has_clip_deltas {
             cells.push(fmt_d(&m.clip_i_sim, 3));
-            cells.push(fmt_d(&m.clip_t_sim, 3));
-        }
-        if has_pick_deltas {
-            cells.push(fmt_d(&m.pick_score, 2));
         }
         if has_dinov2_deltas {
             cells.push(fmt_d(&m.dinov2_i, 3));
@@ -851,8 +802,8 @@ pub fn render_trajectory_markdown(traj: &TrajectoryReport) -> String {
         ),
         format!("- **Pareto Frontier:** `{}`", traj.pareto_frontier.join(", ")),
         String::new(),
-        "| Step | Checkpoint | Pareto | Identity | SC | PQ | O | Diversity | Copy-Paste | Pass Rate |".to_owned(),
-        "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|".to_owned(),
+        "| Step | Checkpoint | Pareto | Identity | VLM SC | Diversity | Copy-Paste | Pass Rate |".to_owned(),
+        "|---:|---|---|---:|---:|---:|---:|---:|".to_owned(),
     ];
 
     for c in &traj.checkpoints {
@@ -862,14 +813,12 @@ pub fn render_trajectory_markdown(traj: &TrajectoryReport) -> String {
             ""
         };
         lines.push(format!(
-            "| {} | `{}` | {} | {} | {} | {} | {} | {} | {} | {:.1}% |",
+            "| {} | `{}` | {} | {} | {} | {} | {} | {:.1}% |",
             c.step,
             md_cell(&c.label),
             on_pareto,
             fmt_opt(c.identity_score, 3),
             fmt_opt(c.adherence_sc, 2),
-            fmt_opt(c.quality_pq, 2),
-            fmt_opt(c.overall_o, 2),
             fmt_opt(c.diversity_score, 3),
             c.copy_paste_flags,
             c.pass_rate * 100.0,

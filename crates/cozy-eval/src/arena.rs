@@ -28,7 +28,8 @@ use crate::metrics::video::{
 };
 use crate::metrics::vlm_judge::{
     DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS, PairwiseChoice, VlmImage, VlmJudgeBackend,
-    VlmRequest, VlmRubricPreset, build_pairwise_prompt, parse_pairwise_verdict, resize_for_vlm,
+    VlmRequest, VlmRubricPreset, build_pairwise_prompt_with_refs, normalize_pair_for_arena,
+    parse_pairwise_verdict, resize_for_vlm,
 };
 use crate::runner::{is_valid_video_file, validate_target_label};
 use crate::{EvalError, Result};
@@ -165,6 +166,56 @@ pub struct ArenaModelRating {
     pub win_rate: f64,
 }
 
+/// Swap-agreement and directional position-bias diagnostics over pairwise Arena matches.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ArenaBiasDiagnostics {
+    /// Number of matches evaluated in both `(A, B)` and `(B, A)` orders.
+    pub swap_evaluated_matches: usize,
+    /// Number of swap-evaluated matches where forward and swapped choices agreed (win or tie).
+    pub swap_agreed_matches: usize,
+    /// Fraction of swap-evaluated matches where forward and swapped verdicts agreed (`0.0..=1.0`).
+    pub swap_agreement_rate: f64,
+    /// Swap-evaluated matches where the judge chose Candidate A (position 1) in BOTH orders.
+    pub pos1_bias_count: usize,
+    /// Swap-evaluated matches where the judge chose Candidate B (position 2) in BOTH orders.
+    pub pos2_bias_count: usize,
+    /// Swap-evaluated matches with a one-sided tie (e.g. `First` forward, `Tie` swapped).
+    pub one_sided_tie_count: usize,
+}
+
+/// Compute swap-agreement and directional position-1 / position-2 bias diagnostics from match records.
+pub fn compute_arena_bias_diagnostics(matches: &[ArenaMatchRecord]) -> ArenaBiasDiagnostics {
+    let mut diag = ArenaBiasDiagnostics::default();
+    for rec in matches {
+        let Some(swapped) = rec.swapped_choice else {
+            continue;
+        };
+        diag.swap_evaluated_matches += 1;
+        match (rec.forward_choice, swapped) {
+            (PairwiseChoice::First, PairwiseChoice::Second)
+            | (PairwiseChoice::Second, PairwiseChoice::First)
+            | (PairwiseChoice::Tie, PairwiseChoice::Tie) => {
+                diag.swap_agreed_matches += 1;
+            }
+            (PairwiseChoice::First, PairwiseChoice::First) => {
+                diag.pos1_bias_count += 1;
+            }
+            (PairwiseChoice::Second, PairwiseChoice::Second) => {
+                diag.pos2_bias_count += 1;
+            }
+            _ => {
+                diag.one_sided_tie_count += 1;
+            }
+        }
+    }
+    if diag.swap_evaluated_matches > 0 {
+        diag.swap_agreement_rate = round4(
+            (diag.swap_agreed_matches as f64) / (diag.swap_evaluated_matches as f64),
+        );
+    }
+    diag
+}
+
 /// Complete Arena tournament report written to `arena.json` and rendered to `arena.md`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArenaReport {
@@ -180,6 +231,8 @@ pub struct ArenaReport {
     pub position_bias_ties: usize,
     /// Fraction of matches that resolved to `PositionBiasTie` (`0.0` when `total_matches == 0`).
     pub position_bias_rate: f64,
+    #[serde(default)]
+    pub bias_diagnostics: ArenaBiasDiagnostics,
     pub ratings: Vec<ArenaModelRating>,
     pub pairwise_matrix: BTreeMap<String, BTreeMap<String, PairwiseStats>>,
     pub matches: Vec<ArenaMatchRecord>,
@@ -691,6 +744,7 @@ pub fn build_arena_report(
     } else {
         0.0
     };
+    let bias_diagnostics = compute_arena_bias_diagnostics(&valid_matches);
 
     Ok(ArenaReport {
         suite_name: suite_name.into(),
@@ -704,6 +758,7 @@ pub fn build_arena_report(
         explicit_ties,
         position_bias_ties,
         position_bias_rate,
+        bias_diagnostics,
         ratings,
         pairwise_matrix: matrix,
         matches: valid_matches,
@@ -792,7 +847,7 @@ fn stage_anonymous_video(
 #[allow(clippy::too_many_arguments)]
 fn build_pair_vlm_request(
     item: &EvalItem,
-    reference: Option<&RgbImage>,
+    references: &[RgbImage],
     first: &LoadedCandidateMedia,
     second: &LoadedCandidateMedia,
     supports_native_video: bool,
@@ -801,60 +856,79 @@ fn build_pair_vlm_request(
     cfg: &ArenaConfig,
 ) -> Result<VlmRequest> {
     let is_video = item.track == EvalTrack::VideoGeneration;
-    let prompt = build_pairwise_prompt(item, cfg.preset, reference.is_some(), is_video);
+    let prompt = build_pairwise_prompt_with_refs(item, cfg.preset, references.len(), is_video);
 
     let mut images = Vec::new();
     let mut videos = Vec::new();
 
-    if let Some(ref_img) = reference {
+    for (idx, ref_img) in references.iter().enumerate() {
+        let id = if references.len() == 1 {
+            "ref".to_owned()
+        } else {
+            format!("ref_{}", idx + 1)
+        };
         images.push(VlmImage {
-            id: "ref".to_owned(),
+            id,
             image: resize_for_vlm(ref_img, cfg.max_side)?,
         });
     }
 
-    let mut push_candidate = |slot_id: &str,
-                              media: &LoadedCandidateMedia,
-                              images: &mut Vec<VlmImage>,
-                              videos: &mut Vec<PathBuf>|
-     -> Result<()> {
-        match media {
-            LoadedCandidateMedia::Image(img) => {
-                images.push(VlmImage {
-                    id: slot_id.to_owned(),
-                    image: resize_for_vlm(img, cfg.max_side)?,
-                });
-            }
-            LoadedCandidateMedia::VideoFile { path, filmstrip } => {
-                if supports_native_video {
-                    let dir = match anon_video_dir {
-                        Some(d) => d,
-                        None => anon_video_dir.insert(
-                            tempfile::Builder::new()
-                                .prefix("cozy_eval_arena_vid_")
-                                .tempdir()?,
-                        ),
-                    };
-                    let anon_path = stage_anonymous_video(path, dir.path(), req_seq, slot_id)?;
-                    videos.push(anon_path);
-                } else if let Some(strip) = filmstrip {
+    if let (LoadedCandidateMedia::Image(img_a), LoadedCandidateMedia::Image(img_b)) =
+        (first, second)
+    {
+        let (norm_a, norm_b) = normalize_pair_for_arena(img_a, img_b, cfg.max_side)?;
+        images.push(VlmImage {
+            id: "cand_1".to_owned(),
+            image: norm_a,
+        });
+        images.push(VlmImage {
+            id: "cand_2".to_owned(),
+            image: norm_b,
+        });
+    } else {
+        let mut push_candidate = |slot_id: &str,
+                                  media: &LoadedCandidateMedia,
+                                  images: &mut Vec<VlmImage>,
+                                  videos: &mut Vec<PathBuf>|
+         -> Result<()> {
+            match media {
+                LoadedCandidateMedia::Image(img) => {
                     images.push(VlmImage {
                         id: slot_id.to_owned(),
-                        image: resize_for_vlm(strip, cfg.max_side.max(1536))?,
+                        image: resize_for_vlm(img, cfg.max_side)?,
                     });
-                } else {
-                    return Err(EvalError::Judge(format!(
-                        "missing filmstrip fallback for video `{}`",
-                        path.display()
-                    )));
+                }
+                LoadedCandidateMedia::VideoFile { path, filmstrip } => {
+                    if supports_native_video {
+                        let dir = match anon_video_dir {
+                            Some(d) => d,
+                            None => anon_video_dir.insert(
+                                tempfile::Builder::new()
+                                    .prefix("cozy_eval_arena_vid_")
+                                    .tempdir()?,
+                            ),
+                        };
+                        let anon_path = stage_anonymous_video(path, dir.path(), req_seq, slot_id)?;
+                        videos.push(anon_path);
+                    } else if let Some(strip) = filmstrip {
+                        images.push(VlmImage {
+                            id: slot_id.to_owned(),
+                            image: resize_for_vlm(strip, cfg.max_side.max(1536))?,
+                        });
+                    } else {
+                        return Err(EvalError::Judge(format!(
+                            "missing filmstrip fallback for video `{}`",
+                            path.display()
+                        )));
+                    }
                 }
             }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
-    push_candidate("cand_1", first, &mut images, &mut videos)?;
-    push_candidate("cand_2", second, &mut images, &mut videos)?;
+        push_candidate("cand_1", first, &mut images, &mut videos)?;
+        push_candidate("cand_2", second, &mut images, &mut videos)?;
+    }
 
     Ok(VlmRequest {
         prompt,
@@ -971,18 +1045,19 @@ pub fn run_arena<B: VlmJudgeBackend>(
 
     for &item in items {
         validate_target_label(&item.id)?;
-        let ref_img = match item.reference_path() {
-            Some(rel) => {
-                let p = datasets_dir.join(rel);
-                if p.is_file() {
-                    let (rw, rh, rdata) = decode_image_file_rgb(&p)?;
-                    Some(RgbImage::new(rw as usize, rh as usize, rdata)?)
-                } else {
-                    None
-                }
+        let mut ref_imgs = Vec::new();
+        for rel in item.all_reference_paths() {
+            let p = Path::new(rel);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                datasets_dir.join(p)
+            };
+            if full.is_file() {
+                let (rw, rh, rdata) = decode_image_file_rgb(&full)?;
+                ref_imgs.push(RgbImage::new(rw as usize, rh as usize, rdata)?);
             }
-            None => None,
-        };
+        }
 
         let mut loaded: BTreeMap<&str, LoadedCandidateMedia> = BTreeMap::new();
         for m in &unique_models {
@@ -1012,7 +1087,7 @@ pub fn run_arena<B: VlmJudgeBackend>(
                     let filename = format!("blind_{}_{}_vs_{}.png", item.id, i + 1, j + 1);
                     let out_p = sdir.join(&filename);
                     render_blind_comparison_strip(
-                        ref_img.as_ref(),
+                        ref_imgs.first(),
                         img_a,
                         img_b,
                         cfg.strip_tile_size,
@@ -1028,7 +1103,7 @@ pub fn run_arena<B: VlmJudgeBackend>(
                 let req_fwd_seq = requests.len();
                 let req_fwd = build_pair_vlm_request(
                     item,
-                    ref_img.as_ref(),
+                    &ref_imgs,
                     med_a,
                     med_b,
                     supports_video,
@@ -1042,7 +1117,7 @@ pub fn run_arena<B: VlmJudgeBackend>(
                     let req_swap_seq = requests.len();
                     let req_swap = build_pair_vlm_request(
                         item,
-                        ref_img.as_ref(),
+                        &ref_imgs,
                         med_b,
                         med_a,
                         supports_video,
@@ -1188,6 +1263,15 @@ pub fn render_arena_markdown(report: &ArenaReport) -> String {
             report.explicit_ties,
             report.position_bias_ties,
             report.position_bias_rate * 100.0
+        ),
+        format!(
+            "- **Swap-Agreement & Bias Diagnostics:** agreement=`{:.1}%` (`{}/{}`) | pos1-bias=`{}` | pos2-bias=`{}` | one-sided-ties=`{}`",
+            report.bias_diagnostics.swap_agreement_rate * 100.0,
+            report.bias_diagnostics.swap_agreed_matches,
+            report.bias_diagnostics.swap_evaluated_matches,
+            report.bias_diagnostics.pos1_bias_count,
+            report.bias_diagnostics.pos2_bias_count,
+            report.bias_diagnostics.one_sided_tie_count,
         ),
         format!("- **Timestamp (UTC):** `{}`", report.timestamp_utc),
         String::new(),

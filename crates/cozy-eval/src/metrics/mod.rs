@@ -123,12 +123,10 @@ impl MetricRegistry {
     }
 
     /// Create a registry pre-populated with all built-in zero-weight CPU metrics:
-    /// `ssim_parity`, `verbatim_copy`, `image_signal`, and `color_histogram`.
+    /// `ssim_parity`, `image_signal`, and `color_histogram`.
     pub fn with_builtin_cpu_metrics() -> Self {
         let mut reg = Self::new();
         reg.register(Box::new(ssim::SsimMetric::default()))
-            .expect("unique built-in metric");
-        reg.register(Box::new(ssim::VerbatimCopyMetric::default()))
             .expect("unique built-in metric");
         reg.register(Box::new(ssim::ImageSignalMetric))
             .expect("unique built-in metric");
