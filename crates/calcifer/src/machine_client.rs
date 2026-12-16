@@ -352,6 +352,15 @@ impl Machine {
             .await
     }
 
+    pub(crate) async fn rotate_vault(
+        &self,
+        vault_id: &str,
+        rotation: &api::machine::VaultRotation,
+    ) -> Result<api::machine::VaultLogAppendAnswer, Error> {
+        json(send(self.request(Method::POST, path::VAULT_ROTATE, &[vault_id]).json(rotation)).await?)
+            .await
+    }
+
     /// Replays sequenced encrypted CRDT log envelopes after `after` (`GET /v1/vaults/{vault_id}/log`).
     pub(crate) async fn get_vault_log(
         &self,

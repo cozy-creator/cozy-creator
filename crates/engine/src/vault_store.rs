@@ -15,7 +15,8 @@ use api::{
     error::Error,
     machine::{
         VaultBlobPutAnswer, VaultGenerationPurgeAnswer, VaultKeybagAck, VaultList,
-        VaultLogAppendAnswer, VaultLogBatch, VaultLogEntry, VaultLogEnvelope, VaultSummary,
+        VaultLogAppendAnswer, VaultLogBatch, VaultLogEntry, VaultLogEnvelope, VaultRotation,
+        VaultSummary,
     },
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -60,6 +61,11 @@ impl VaultStore {
                  keybag_bytes INTEGER NOT NULL DEFAULT 0,
                  next_seq INTEGER NOT NULL DEFAULT 1,
                  updated_at_ms INTEGER NOT NULL DEFAULT 0
+             );
+
+             CREATE TABLE IF NOT EXISTS active_keybags (
+                 vault_id TEXT PRIMARY KEY REFERENCES vaults(vault_id) ON DELETE CASCADE,
+                 raw BLOB NOT NULL
              );
 
              CREATE TABLE IF NOT EXISTS log_envelopes (
@@ -129,6 +135,7 @@ impl VaultStore {
                 Ok(VaultSummary {
                     vault_id,
                     generation,
+                    atomic_rotation: true,
                     latest_seq: next_seq.saturating_sub(1),
                     bytes,
                     updated_at_ms,
@@ -149,35 +156,15 @@ impl VaultStore {
         })
     }
 
-    /// Stores `raw_json` at `<root>/<vault_id>/keybag.json`, enforcing monotonic `generation`
-    /// (refuses any downgrade) and the configured ciphertext storage quota.
+    /// Initial keybag or rewrap. A non-empty log needs an atomic replacement snapshot
+    /// to rotate, including when the request comes from an older controller.
     pub(crate) fn put_keybag(
         &self,
         vault_id: &str,
         raw_json: &[u8],
     ) -> Result<VaultKeybagAck, Error> {
         validate_hex64("vault_id", vault_id)?;
-        if raw_json.is_empty() || raw_json.len() > MAX_KEYBAG_BYTES {
-            return Err(Error::validation(
-                "vault_keybag_invalid",
-                format!("keybag must be between 1 and {MAX_KEYBAG_BYTES} bytes"),
-            ));
-        }
-        let doc: serde_json::Value = serde_json::from_slice(raw_json).map_err(|_| {
-            Error::validation("vault_keybag_invalid", "keybag body must be valid JSON")
-        })?;
-        let obj = doc.as_object().ok_or_else(|| {
-            Error::validation("vault_keybag_invalid", "keybag body must be a JSON object")
-        })?;
-        let generation = obj
-            .get("generation")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| {
-                Error::validation(
-                    "vault_invalid_generation",
-                    "keybag must contain a positive integer generation",
-                )
-            })?;
+        let generation = keybag_generation(raw_json)?;
         let gen_i64 = validate_generation(generation)?;
         let new_bytes = raw_json.len() as u64;
         let new_bytes_i64 = u64_to_i64(new_bytes)?;
@@ -187,17 +174,23 @@ impl VaultStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        let existing: Option<(i64, i64)> = tx
+        let existing: Option<(i64, i64, i64)> = tx
             .query_row(
-                "SELECT generation, keybag_bytes FROM vaults WHERE vault_id = ?1",
+                "SELECT generation, keybag_bytes, next_seq FROM vaults WHERE vault_id = ?1",
                 [vault_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
 
         let old_bytes = match existing {
-            Some((current_gen, old_keybag_bytes)) => {
+            Some((current_gen, old_keybag_bytes, next_seq)) => {
+                if current_gen > 0 && gen_i64 > current_gen && next_seq > 1 {
+                    return Err(Error::conflict(
+                        "vault_snapshot_required",
+                        "Publish a complete snapshot when rotating an existing backup. Update Cozy on the sending machine.",
+                    ));
+                }
                 if gen_i64 < current_gen {
                     return Err(Error::conflict(
                         "vault_generation_downgrade",
@@ -214,10 +207,6 @@ impl VaultStore {
         let used = total_used_bytes(&tx)?;
         check_quota(used, old_bytes, new_bytes, self.quota_bytes)?;
 
-        let vault_dir = self.vault_dir(vault_id);
-        durable::private_dir(&vault_dir).map_err(io_err)?;
-        durable::replace(&vault_dir.join("keybag.json"), raw_json, 0o600).map_err(io_err)?;
-
         let now = now_ms();
         tx.execute(
             "INSERT INTO vaults(vault_id, generation, keybag_bytes, next_seq, updated_at_ms)
@@ -227,6 +216,11 @@ impl VaultStore {
                  keybag_bytes = excluded.keybag_bytes,
                  updated_at_ms = excluded.updated_at_ms",
             params![vault_id, gen_i64, new_bytes_i64, now],
+        )
+        .map_err(sqlite_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO active_keybags(vault_id, raw) VALUES(?1, ?2)",
+            params![vault_id, raw_json],
         )
         .map_err(sqlite_err)?;
         tx.commit().map_err(sqlite_err)?;
@@ -243,6 +237,19 @@ impl VaultStore {
         validate_hex64("vault_id", vault_id)?;
         let path = self.vault_dir(vault_id).join("keybag.json");
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Prior stores kept the keybag in a file. Keep it readable until the first
+        // transactional write. New keybags and generation pointers share one WAL.
+        if let Some(raw) = conn
+            .query_row(
+                "SELECT raw FROM active_keybags WHERE vault_id = ?1",
+                [vault_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+        {
+            return Ok(raw);
+        }
         let has_keybag: Option<i64> = conn
             .query_row(
                 "SELECT keybag_bytes FROM vaults WHERE vault_id = ?1",
@@ -273,6 +280,31 @@ impl VaultStore {
         &self,
         vault_id: &str,
         env: &VaultLogEnvelope,
+    ) -> Result<VaultLogAppendAnswer, Error> {
+        self.append(vault_id, env, None)
+    }
+
+    pub(crate) fn rotate(
+        &self,
+        vault_id: &str,
+        rotation: &VaultRotation,
+    ) -> Result<VaultLogAppendAnswer, Error> {
+        if rotation.snapshot.kind != "snapshot"
+            || keybag_generation(rotation.keybag.as_bytes())? != rotation.snapshot.generation
+        {
+            return Err(Error::validation(
+                "vault_snapshot_required",
+                "A rotation requires a snapshot sealed for the new keybag generation.",
+            ));
+        }
+        self.append(vault_id, &rotation.snapshot, Some(rotation))
+    }
+
+    fn append(
+        &self,
+        vault_id: &str,
+        env: &VaultLogEnvelope,
+        rotation: Option<&VaultRotation>,
     ) -> Result<VaultLogAppendAnswer, Error> {
         validate_hex64("vault_id", vault_id)?;
         validate_hex64("envelope_id", &env.envelope_id)?;
@@ -312,6 +344,62 @@ impl VaultStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
+
+        let (active, next_seq) = tx
+            .query_row(
+                "SELECT generation, next_seq FROM vaults WHERE vault_id = ?1",
+                [vault_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+            .unwrap_or((0, 1));
+        if let Some(request) = rotation {
+            if active == 0 || active >= gen_i64 || i64_to_u64(next_seq - 1) != request.expected_seq
+            {
+                return Err(Error::conflict(
+                    "vault_rotation_conflict",
+                    "The backup changed before rotation. Resolve pending changes before rotating.",
+                ));
+            }
+            let mut blob_size = tx.prepare(
+                "SELECT size_bytes FROM blobs WHERE vault_id = ?1 AND generation = ?2 AND blob_id = ?3"
+            ).map_err(sqlite_err)?;
+            for blob_id in &request.blob_ids {
+                validate_hex64("blob_id", blob_id)?;
+                let size = blob_size
+                    .query_row(params![vault_id, gen_i64, blob_id], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .optional()
+                    .map_err(sqlite_err)?;
+                if !size.is_some_and(|n| {
+                    self.blob_path(vault_id, blob_id)
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == i64_to_u64(n))
+                }) {
+                    return Err(Error::conflict(
+                        "vault_rotation_incomplete",
+                        "Upload all snapshot media before rotating.",
+                    ));
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO active_keybags(vault_id, raw) VALUES(?1, ?2)",
+                params![vault_id, request.keybag.as_bytes()],
+            )
+            .map_err(sqlite_err)?;
+            tx.execute(
+                "UPDATE vaults SET generation = ?2, keybag_bytes = ?3 WHERE vault_id = ?1",
+                params![vault_id, gen_i64, request.keybag.len() as i64],
+            )
+            .map_err(sqlite_err)?;
+        } else if active > 0 && active != gen_i64 {
+            return Err(Error::conflict(
+                "vault_generation_mismatch",
+                "This envelope is not for the active backup generation.",
+            ));
+        }
 
         let existing: Option<(i64, i64, String, String, String)> = tx
             .query_row(
@@ -421,27 +509,28 @@ impl VaultStore {
         let fetch_limit = i64::from(clamped) + 1;
 
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let next_seq: Option<i64> = conn
+        let (next_seq, active) = conn
             .query_row(
-                "SELECT next_seq FROM vaults WHERE vault_id = ?1",
+                "SELECT next_seq, generation FROM vaults WHERE vault_id = ?1",
                 [vault_id],
-                |row| row.get(0),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .optional()
-            .map_err(sqlite_err)?;
-        let latest_seq = next_seq.map(i64_to_u64).unwrap_or(0).saturating_sub(1);
+            .map_err(sqlite_err)?
+            .unwrap_or((1, 0));
+        let latest_seq = i64_to_u64(next_seq).saturating_sub(1);
 
         let mut stmt = conn
             .prepare(
                 "SELECT seq, envelope_id, generation, kind, nonce, ciphertext, received_at_ms
                  FROM log_envelopes
-                 WHERE vault_id = ?1 AND seq > ?2
+                 WHERE vault_id = ?1 AND seq > ?2 AND (?3 = 0 OR generation = ?3)
                  ORDER BY seq ASC
-                 LIMIT ?3",
+                 LIMIT ?4",
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![vault_id, after_i64, fetch_limit], |row| {
+            .query_map(params![vault_id, after_i64, active, fetch_limit], |row| {
                 Ok(VaultLogEntry {
                     seq: i64_to_u64(row.get::<_, i64>(0)?),
                     envelope: VaultLogEnvelope {
@@ -918,6 +1007,30 @@ fn sweep_stale_tmp_blobs(root: &Path) {
     }
 }
 
+fn keybag_generation(raw_json: &[u8]) -> Result<u64, Error> {
+    if raw_json.is_empty() || raw_json.len() > MAX_KEYBAG_BYTES {
+        return Err(Error::validation(
+            "vault_keybag_invalid",
+            format!("keybag must be between 1 and {MAX_KEYBAG_BYTES} bytes"),
+        ));
+    }
+    let doc: serde_json::Value = serde_json::from_slice(raw_json)
+        .map_err(|_| Error::validation("vault_keybag_invalid", "keybag body must be valid JSON"))?;
+    let obj = doc.as_object().ok_or_else(|| {
+        Error::validation("vault_keybag_invalid", "keybag body must be a JSON object")
+    })?;
+    let generation = obj
+        .get("generation")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            Error::validation(
+                "vault_invalid_generation",
+                "keybag must contain a positive integer generation",
+            )
+        })?;
+    Ok(generation)
+}
+
 fn total_used_bytes(conn: &Connection) -> Result<u64, Error> {
     let total: i64 = conn
         .query_row(
@@ -1160,15 +1273,36 @@ mod tests {
         assert_eq!(active_err.code, "vault_generation_active");
         assert_eq!(active_err.http_status(), 409);
 
-        // Rotate to generation 2 and store gen 2 envelope & blob.
-        store.put_keybag(&vault_id, &keybag_json(2, "g2")).unwrap();
-        let g2_env = store
-            .append_log(&vault_id, &test_envelope(0x20, 2, &[2u8; 24]))
-            .unwrap();
-        assert_eq!(g2_env.seq, 2);
+        // A bare keybag switch must not invalidate a published backup.
+        assert_eq!(
+            store
+                .put_keybag(&vault_id, &keybag_json(2, "g2"))
+                .unwrap_err()
+                .code,
+            "vault_snapshot_required"
+        );
+        let rotation = VaultRotation {
+            keybag: String::from_utf8(keybag_json(2, "g2")).unwrap(),
+            expected_seq: 1,
+            snapshot: VaultLogEnvelope {
+                kind: "snapshot".into(),
+                ..test_envelope(0x20, 2, &[2u8; 24])
+            },
+            blob_ids: vec![b2.clone()],
+        };
+        assert_eq!(
+            store.rotate(&vault_id, &rotation).unwrap_err().code,
+            "vault_rotation_incomplete"
+        );
+        assert_eq!(store.get_keybag(&vault_id).unwrap(), keybag_json(1, "g1"));
         store
             .put_blob(&vault_id, &b2, Some(2), b"CZVB1-gen2-blob-bytes")
             .unwrap();
+        let g2_env = store.rotate(&vault_id, &rotation).unwrap();
+        let log = store.read_log(&vault_id, 0, 10).unwrap();
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.entries[0].envelope, rotation.snapshot);
+        assert_eq!(g2_env.seq, 2);
 
         // Purge retired generation 1.
         let purged = store.delete_generation(&vault_id, 1).unwrap();
@@ -1200,6 +1334,57 @@ mod tests {
             .append_log(&vault_id, &test_envelope(0x30, 2, &[3u8; 24]))
             .unwrap();
         assert_eq!(next.seq, 3);
+    }
+
+    #[test]
+    fn rotation_from_legacy_file_resists_racing_appends_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vaults");
+        let store = VaultStore::open(&root, DEFAULT_QUOTA_BYTES).unwrap();
+        let id = hex_id(0x49);
+        let legacy = keybag_json(1, "old");
+        // Reconstruct the previous on-disk format, with no active_keybags row.
+        fs::create_dir(root.join(&id)).unwrap();
+        fs::write(root.join(&id).join("keybag.json"), &legacy).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO vaults (vault_id,generation,keybag_bytes) VALUES (?1,1,?2)",
+                params![&id, legacy.len() as i64],
+            )
+            .unwrap();
+        let mut rotation = VaultRotation {
+            expected_seq: 0,
+            keybag: String::from_utf8(keybag_json(2, "new")).unwrap(),
+            snapshot: VaultLogEnvelope {
+                kind: "snapshot".into(),
+                ..test_envelope(0x20, 2, &[2u8; 24])
+            },
+            blob_ids: vec![],
+        };
+        store
+            .append_log(&id, &test_envelope(0x10, 1, &[1u8; 24]))
+            .unwrap();
+        assert_eq!(
+            store.rotate(&id, &rotation).unwrap_err().code,
+            "vault_rotation_conflict"
+        );
+        assert_eq!(store.get_keybag(&id).unwrap(), legacy);
+        rotation.expected_seq = 1;
+        store.rotate(&id, &rotation).unwrap();
+        drop(store);
+        let store = VaultStore::open(&root, DEFAULT_QUOTA_BYTES).unwrap();
+        assert_eq!(store.get_keybag(&id).unwrap(), rotation.keybag.as_bytes());
+        let stale = store
+            .append_log(&id, &test_envelope(0x11, 1, &[1u8; 24]))
+            .unwrap_err();
+        assert_eq!(stale.code, "vault_generation_mismatch");
+        let page = store.read_log(&id, 0, 1).unwrap();
+        assert!(!page.has_more);
+        assert_eq!(page.latest_seq, 2);
+        assert_eq!(page.entries[0].envelope, rotation.snapshot);
     }
 
     #[test]

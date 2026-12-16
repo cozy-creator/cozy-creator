@@ -1298,8 +1298,8 @@ pub(super) fn apply_synced_merge(
     remote_files: &BTreeMap<String, File>,
     project_code: Option<&str>,
     project_key: Option<&str>,
-    sync_meta_json: Option<&str>,
-) -> Result<SyncDbSnapshot, Error> {
+    cursor: &super::vault_sync::PeerSyncCursor,
+) -> Result<(SyncDbSnapshot, bool, bool), Error> {
     let e = |error: rusqlite::Error| sql(path, error);
     let mut conn = open(path)?;
     let tx = conn
@@ -1311,6 +1311,15 @@ pub(super) fn apply_synced_merge(
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
 
+    // Read these under the same write lock as the merge. Any edit committed while
+    // the peer log or media was in flight must still be sent, even on a pull-only sync.
+    let heads_changed = cursor.heads_changed(&doc);
+    let takes = take_states(&before_lock);
+    let local_changes: BTreeMap<_, _> = takes.iter()
+        .filter(|(id, state)| cursor.synced_takes.get(*id) != Some(*state))
+        .map(|(id, state)| (id.clone(), *state))
+        .collect();
+    let takes_changed = takes != cursor.synced_takes;
     let crdt_changed = doc.merge_incremental(automerge_chunks)?;
     let mut after_lock = before_lock.clone();
     let mut lock_changed = false;
@@ -1325,21 +1334,11 @@ pub(super) fn apply_synced_merge(
             lock_changed = true;
         }
     }
-    for (key, remote_asset) in remote_assets {
-        match after_lock.assets.get_mut(key) {
-            None => {
-                after_lock.assets.insert(key.clone(), remote_asset.clone());
-                lock_changed = true;
-            }
-            Some(local_asset) => {
-                if merge_asset(local_asset, remote_asset) {
-                    lock_changed = true;
-                }
-            }
-        }
-    }
+    merge_assets(&mut after_lock.assets, remote_assets, &local_changes)?;
+    let moved_pin = doc.reconcile_take_pins(&mut after_lock)?;
+    lock_changed |= before_lock.assets != after_lock.assets;
 
-    if crdt_changed {
+    if crdt_changed || moved_pin {
         let next_seq = seq + 1;
         save_document(&tx, path, &mut doc, next_seq, None)?;
         if let Some((id, name)) = doc.identity() {
@@ -1385,56 +1384,95 @@ pub(super) fn apply_synced_merge(
         )
         .map_err(e)?;
     }
-    if let Some(sync_meta) = sync_meta_json {
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('vault_sync:v1', ?1)",
-            [sync_meta],
-        )
-        .map_err(e)?;
-    }
-
     let local_deltas = doc.change_count();
     let project_code = meta(&tx, "code");
     let project_key = keys(&tx).last().cloned();
     let sync_meta = meta(&tx, "vault_sync:v1");
     tx.commit().map_err(e)?;
-    Ok(SyncDbSnapshot {
+    Ok((SyncDbSnapshot {
         doc,
         lock: after_lock,
         project_code,
         project_key,
         sync_meta,
         local_deltas,
-    })
+    }, heads_changed || moved_pin, takes_changed))
 }
 
-fn merge_asset(local: &mut Asset, remote: &Asset) -> bool {
-    let mut changed = false;
-    if remote.numbered > local.numbered {
-        local.numbered = remote.numbered;
-        changed = true;
+/// Discard and restore can be lock-only edits with neither new media nor CRDT heads.
+pub(super) fn take_states(lock: &Lock) -> BTreeMap<String, bool> {
+    lock.assets.values().flat_map(|asset| {
+        asset.versions.iter().map(|v| (v.id.clone(), false))
+            .chain(asset.discarded.iter().map(|v| (v.id.clone(), true)))
+    }).collect()
+}
+
+/// One replay rule for live sync, multi-envelope pulls and clean clones. Names and
+/// numbers are display labels. A conflicting ID must never replace a different take.
+pub(super) fn merge_assets(
+    local: &mut BTreeMap<String, Asset>,
+    incoming: &BTreeMap<String, Asset>,
+    pending: &BTreeMap<String, bool>,
+) -> Result<(), Error> {
+    let mut names: HashMap<_, _> = local.iter().map(|(key, asset)| (asset.id.clone(), key.clone())).collect();
+    for (key, remote) in incoming {
+        if remote.id.is_empty() {
+            return Err(Error::conflict("vault_asset_identity", "A synced asset has no permanent ID."));
+        }
+        let name = names.entry(remote.id.clone()).or_insert_with(|| key.clone());
+        let held = local.entry(name.clone()).or_insert_with(|| Asset {
+            versions: Vec::new(),
+            discarded: Vec::new(),
+            ..remote.clone()
+        });
+        if held.id != remote.id {
+            return Err(Error::conflict("vault_asset_identity", format!("Different synced assets both use {key}.")));
+        }
+        merge_asset(held, remote, pending)?;
     }
-    for version in &remote.versions {
-        let seen = local.versions.iter().any(|v| v.number == version.number)
-            || local.discarded.iter().any(|v| v.number == version.number);
-        if !seen {
-            local.versions.push(version.clone());
-            changed = true;
+    Ok(())
+}
+
+fn merge_asset(local: &mut Asset, remote: &Asset, pending: &BTreeMap<String, bool>) -> Result<(), Error> {
+    let mut by_id = BTreeMap::new();
+    for asset in [&*local, remote] {
+        let mut versions: Vec<_> = asset.versions.iter().map(|v| (v, false))
+            .chain(asset.discarded.iter().map(|v| (v, true))).collect();
+        versions.sort_by_key(|(v, _)| v.number);
+        let mut text = None;
+        for (version, discarded) in versions {
+            if version.id.is_empty() || version.number == 0 {
+                return Err(Error::conflict("vault_take_identity", "A synced take lacks an ID or display number."));
+            }
+            if version.text.is_some() { text.clone_from(&version.text); }
+            let mut take = version.clone();
+            take.text.clone_from(&text);
+            let state = pending.get(&take.id).copied().unwrap_or(discarded);
+            if let Some((old, _)) = by_id.insert(take.id.clone(), (take, state))
+                && old.files != version.files {
+                return Err(Error::conflict("vault_take_identity", "Different media claim the same synced take ID."));
+            }
         }
     }
-    for version in &remote.discarded {
-        let seen = local.versions.iter().any(|v| v.number == version.number)
-            || local.discarded.iter().any(|v| v.number == version.number);
-        if !seen {
-            local.discarded.push(version.clone());
-            changed = true;
-        }
+    let mut ordered = by_id.into_values().collect::<Vec<_>>();
+    ordered.sort_by(|(a, _), (b, _)| (a.original_number.unwrap_or(a.number), &a.id)
+        .cmp(&(b.original_number.unwrap_or(b.number), &b.id)));
+    local.versions.clear();
+    local.discarded.clear();
+    let mut previous = 0u32;
+    let mut text = None;
+    for (mut take, discarded) in ordered {
+        let claimed = take.original_number.unwrap_or(take.number);
+        take.number = if claimed > previous { claimed } else {
+            previous.checked_add(1).ok_or_else(|| Error::conflict("vault_take_number", "No free take number."))?
+        };
+        take.original_number = (claimed != take.number).then_some(claimed);
+        previous = take.number;
+        if take.text == text { take.text = None; } else { text.clone_from(&take.text); }
+        if discarded { local.discarded.push(take); } else { local.versions.push(take); }
     }
-    if changed {
-        local.versions.sort_by_key(|v| v.number);
-        local.discarded.sort_by_key(|v| v.number);
-    }
-    changed
+    local.numbered = local.numbered.max(remote.numbered).max(previous);
+    Ok(())
 }
 
 /// Exclusively creates a fresh `project.db` from a synced/cloned Automerge document and lock metadata.

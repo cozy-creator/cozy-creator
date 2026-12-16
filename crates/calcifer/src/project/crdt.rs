@@ -309,6 +309,43 @@ impl Document {
         Ok(true)
     }
 
+    /// A selected take is also pinned by content hash. If merging offline histories
+    /// moved its display number, persist the corrected selection in the document too.
+    pub(super) fn reconcile_take_pins(&mut self, lock: &mut super::folder::Lock) -> Result<bool, Error> {
+        let mut next = (*self.projection).clone();
+        let boxes = records_mut(&mut next, "boxes");
+        let mut changed = false;
+        // A rename keeps the same asset ID. Let the merged document determine its
+        // visible name even if we replayed a snapshot under its old name first.
+        for (mut key, mut asset) in std::mem::take(&mut lock.assets) {
+            if let Some(row) = boxes.get(&asset.id).filter(|row| present(row)) {
+                asset.name = text(row, "name");
+                key = name_key(&asset.name);
+            }
+            if lock.assets.insert(key, asset).is_some() {
+                return Err(Error::conflict("vault_asset_identity", "Different assets claim the same synced name."));
+            }
+        }
+        for asset in lock.assets.values() {
+            let Some(row) = boxes.get_mut(&asset.id).filter(|row| present(row)) else { continue };
+            let fields = &row["fields"];
+            let Some(number) = fields["selected_version"].as_u64() else { continue };
+            let Some(pin) = fields["approved"].as_str().filter(|p| !p.is_empty()) else { continue };
+            let matching: Vec<_> = asset.on_record()
+                .filter(|v| v.main().is_some_and(|sha| super::folder::hex_of(sha).starts_with(pin)))
+                .collect();
+            let Some(take) = matching.first() else { continue };
+            if matching.iter().any(|other| u64::from(other.number) == number) { continue; }
+            if matching.len() > 1 {
+                return Err(Error::conflict("vault_take_pin", "Several synced takes match a moved approval. Select the intended take before syncing."));
+            }
+            Arc::make_mut(row)["fields"]["selected_version"] = json!(take.number);
+            changed = true;
+        }
+        if changed { self.update_projection(next)?; }
+        Ok(changed)
+    }
+
     /// Total number of Automerge changes in this document's causal history.
     pub(super) fn change_count(&mut self) -> u64 {
         self.doc.get_changes_meta(&[]).len() as u64

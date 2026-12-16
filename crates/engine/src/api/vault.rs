@@ -141,6 +141,7 @@ fn router_with_state(state: VaultApi) -> Router {
     Router::new()
         .route(path::VAULTS, get(list_vaults))
         .route(path::VAULT_KEYBAG, put(put_keybag).get(get_keybag))
+        .route(path::VAULT_ROTATE, post(rotate).layer(DefaultBodyLimit::max(2 * MAX_ENVELOPE_BYTES)))
         .route(path::VAULT_LOG, post(post_log).layer(log_limit).get(get_log))
         .route(path::VAULT_BLOBS_HELD, post(blobs_held))
         .route(path::VAULT_BLOB, put(put_blob).get(get_blob))
@@ -206,6 +207,20 @@ async fn get_keybag(
         raw,
     )
         .into_response())
+}
+
+/// Commit a key rotation without exposing an incomplete generation to readers.
+async fn rotate(
+    State(api): State<VaultApi>,
+    Path(vault_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Answer {
+    let (store, _) = api.authorize(&headers)?;
+    let rotation: v1::VaultRotation = serde_json::from_slice(&body)
+        .map_err(|_| Error::validation("invalid_request", "invalid vault rotation"))?;
+    let answer = run_blocking(move || store.rotate(&vault_id, &rotation)).await?;
+    Ok((StatusCode::OK, Json(answer)).into_response())
 }
 
 /// `POST /v1/vaults/{vault_id}/log`
@@ -687,6 +702,11 @@ mod tests {
             (Method::GET, format!("/v1/vaults/{vault_id}/keybag"), vec![]),
             (
                 Method::POST,
+                format!("/v1/vaults/{vault_id}/rotate"),
+                vec![],
+            ),
+            (
+                Method::POST,
                 format!("/v1/vaults/{vault_id}/log"),
                 serde_json::to_vec(&sample_envelope(0x01, 1)).unwrap(),
             ),
@@ -853,6 +873,24 @@ mod tests {
             &format!("/v1/vaults/{vault_id}/keybag"),
             Some(&vault_auth),
             br#"{"format_version":1,"generation":2,"slot":"enc-g2"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let rotation = v1::VaultRotation {
+            expected_seq: 1,
+            keybag: r#"{"format_version":1,"generation":2,"slot":"enc-g2"}"#.into(),
+            snapshot: v1::VaultLogEnvelope {
+                kind: "snapshot".into(),
+                ..sample_envelope(0x98, 2)
+            },
+            blob_ids: vec![],
+        };
+        let (status, _) = send(
+            &mut app,
+            Method::POST,
+            &format!("/v1/vaults/{vault_id}/rotate"),
+            Some(&vault_auth),
+            serde_json::to_vec(&rotation).unwrap(),
         )
         .await;
         assert_eq!(status, StatusCode::OK);

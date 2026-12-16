@@ -265,15 +265,12 @@ fn edit(dir: &FsPath, update: impl FnOnce(&mut folder::Lock, &mut written::Writt
     .unwrap();
 }
 
-fn import(dir: &FsPath, media: &[u8], select: bool) -> (String, String) {
-    let hash = write_media(dir, "png", media);
+fn import(dir: &FsPath, media: &[u8]) -> (String, String) {
+    let hash = format!("sha256:{}", write_media(dir, "png", media));
     let mut id = String::new();
-    edit(dir, |lock, written| {
+    edit(dir, |lock, _| {
         let (num, _) = lock.joined_import("one", "image", [("image".into(), hash.clone())].into());
         id = lock.asset("one").unwrap().version(num).unwrap().id.clone();
-        if select {
-            written.selected("one", num, &hash).unwrap();
-        }
     });
     (id, hash)
 }
@@ -282,10 +279,10 @@ fn import(dir: &FsPath, media: &[u8], select: bool) -> (String, String) {
 async fn offline_take_collisions_keep_ids_pins_discard_and_restore() {
     for reverse in [false, true] {
         let f = Fixture::new().await;
-        let shared = import(&f.a, MEDIA, false);
+        let shared = import(&f.a, MEDIA);
         f.replicas().await;
-        let left = import(&f.a, b"take A", false);
-        let right = import(&f.b, b"take B", false);
+        let left = import(&f.a, b"take A");
+        let right = import(&f.b, b"take B");
         // Pin the larger ID, which moves when two takes claim the same display number.
         let (pin, other, pinned) = if left.0 > right.0 {
             (&f.a, &f.b, &left)
@@ -386,5 +383,178 @@ async fn rotation_restores_from_a_complete_snapshot_with_or_without_media() {
                 .pushed_deltas,
             0
         );
+    }
+}
+
+impl Fixture {
+    async fn restore_current(&self, destination: &str, generation: u64, sha: &str) {
+        let (_, _, keys) = fetch_and_unlock_keybag(
+            &self.client,
+            "nas",
+            &self.keys().vault_id(),
+            Credential::Passphrase(password()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(keys.generation(), generation);
+        let dest = self.home.path().join(destination);
+        fs::create_dir(&dest).unwrap();
+        materialize_cloned_view(&dest, &dest, Arc::new(keys), "nas", &self.client, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(dest.join(folder::FILES).join(format!("{sha}.png"))).unwrap(),
+            MEDIA
+        );
+        let prompts = box_prompts(&dest);
+        assert_eq!(prompts["one"], "original");
+        assert_eq!(prompts.contains_key("two"), generation == 3);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_rotation_restores_the_last_durable_generation() {
+    let f = Fixture::new().await;
+    let (_, digest) = import(&f.a, MEDIA);
+    let hash = folder::hex_of(&digest);
+    f.sync(&f.a).await;
+    let second = f.created.keybag.new_generation(password()).unwrap();
+    let keys = Arc::new(SyncKeys::derive(&second.secret).unwrap());
+    sync_project_dir(
+        &f.a,
+        keys,
+        &second.keybag.to_bytes().unwrap(),
+        "nas",
+        &f.client,
+    )
+    .await
+    .unwrap();
+
+    let third = second.keybag.new_generation(password()).unwrap();
+    let keys = Arc::new(SyncKeys::derive(&third.secret).unwrap());
+    let keybag = third.keybag.to_bytes().unwrap();
+    let rotate = || sync_project_dir(&f.a, keys.clone(), &keybag, "nas", &f.client);
+    add_box(&f.a, "two", "new");
+    let media = f.a.join(folder::FILES).join(format!("{hash}.png"));
+
+    // A local file is missing before staging.
+    fs::remove_file(&media).unwrap();
+    assert_eq!(rotate().await.unwrap_err().code, "vault_rotation_media");
+    f.restore_current("missing", 2, hash).await;
+
+    // A ciphertext upload succeeds, but its decrypted content fails CAS verification.
+    fs::write(&media, b"broken content").unwrap();
+    assert_eq!(
+        rotate().await.unwrap_err().code,
+        "vault_blob_digest_mismatch"
+    );
+    f.restore_current("verification", 2, hash).await;
+    fs::write(&media, MEDIA).unwrap();
+
+    // Abort the snapshot insertion after the keybag update inside Engine's transaction.
+    let peer_db = rusqlite::Connection::open(f.peer.vaults_dir().join("vaults.sqlite3")).unwrap();
+    peer_db
+        .execute_batch(
+            "CREATE TRIGGER interrupt_snapshot BEFORE INSERT ON log_envelopes
+        BEGIN SELECT RAISE(ABORT, 'interrupted publication'); END;",
+        )
+        .unwrap();
+    assert_eq!(rotate().await.unwrap_err().code, "vault_store_failed");
+    f.restore_current("aborted", 2, hash).await;
+    peer_db
+        .execute_batch("DROP TRIGGER interrupt_snapshot")
+        .unwrap();
+
+    // The peer commits, but the controller is interrupted before its cursor is durable.
+    let local = db::open(&f.a.join(db::DB)).unwrap();
+    local
+        .execute_batch(
+            "CREATE TRIGGER interrupt_ack BEFORE INSERT ON meta WHEN NEW.key = 'vault_sync:v1'
+        BEGIN SELECT RAISE(ABORT, 'interrupted acknowledgement'); END;",
+        )
+        .unwrap();
+    assert!(rotate().await.is_err());
+    f.restore_current("committed", 3, hash).await;
+    local.execute_batch("DROP TRIGGER interrupt_ack").unwrap();
+    rotate().await.unwrap();
+    f.restore_current("retried", 3, hash).await;
+    assert_eq!(rotate().await.unwrap().pushed_deltas, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_replays_a_skipped_entry_and_republishes_falsely_acknowledged_heads() {
+    let f = Fixture::new().await;
+    f.replicas().await;
+    add_box(&f.a, "two", "A");
+    f.sync(&f.a).await;
+    add_box(&f.b, "three", "B");
+    let at = f.b.join(db::DB);
+    let heads = db::read_sync_snapshot(&at).unwrap().doc.heads();
+    db::update_sync_meta(&at, |raw| {
+        let mut meta: serde_json::Value = serde_json::from_str(raw.unwrap()).unwrap();
+        let peer = &mut meta["peers"]["nas"];
+        peer.as_object_mut().unwrap().remove("generation");
+        peer["last_synced_seq"] = serde_json::json!(2);
+        peer["synced_heads"] = serde_json::json!(heads);
+        Ok(meta.to_string())
+    })
+    .unwrap();
+    let result = f.sync(&f.b).await;
+    assert_eq!((result.pulled_deltas, result.pushed_deltas), (2, 1));
+    f.verify_edits().await;
+    let steady = f.sync(&f.b).await;
+    assert_eq!((steady.pulled_deltas, steady.pushed_deltas), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotation_refuses_to_hide_a_concurrent_old_generation_edit() {
+    let f = Fixture::new().await;
+    f.replicas().await;
+    let next = f.created.keybag.new_generation(password()).unwrap();
+    let keys = Arc::new(SyncKeys::derive(&next.secret).unwrap());
+    let bag = next.keybag.to_bytes().unwrap();
+    let hold = pause(&f.a, Step::Listed);
+    let (result, ()) = tokio::join!(
+        sync_project_dir(&f.a, keys, &bag, "nas", &f.client),
+        async {
+            hold.arrived.notified().await;
+            add_box(&f.b, "two", "published after list");
+            f.sync(&f.b).await;
+            hold.resume.notify_one();
+        }
+    );
+    assert_eq!(result.unwrap_err().code, "vault_rotation_conflict");
+    let restored = f.home.path().join("restored");
+    f.clone_to(&restored).await;
+    assert_eq!(box_prompts(&restored), box_prompts(&f.b));
+}
+
+#[test]
+fn take_numbering_is_stable_across_partial_merges() {
+    use std::collections::BTreeMap;
+    let branch = |id: &str| {
+        let mut lock = folder::Lock::default();
+        let asset = lock.asset_mut("one", "image");
+        asset.id = "asset".into();
+        asset.list(folder::Version {
+            id: id.into(),
+            number: 2,
+            text: Some(id.into()),
+            ..Default::default()
+        });
+        lock.assets
+    };
+    for order in [["a", "b", "c"], ["c", "b", "a"], ["b", "c", "a"]] {
+        let mut assets = BTreeMap::new();
+        for id in order {
+            db::merge_assets(&mut assets, &branch(id), &BTreeMap::new()).unwrap();
+        }
+        let asset = &assets["one"];
+        for (index, id) in ["a", "b", "c"].into_iter().enumerate() {
+            let num = index as u32 + 2;
+            assert_eq!(asset.version(num).unwrap().id, id);
+            assert_eq!(asset.text_of(num), Some(id));
+        }
+        assert_eq!(asset.numbered, 4);
     }
 }

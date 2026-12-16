@@ -102,12 +102,17 @@ struct SyncMetaStore {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct PeerSyncCursor {
+pub(super) struct PeerSyncCursor {
+    #[serde(default)]
+    generation: u64,
     #[serde(default)]
     last_synced_seq: u64,
     #[serde(default)]
     synced_heads: Vec<String>,
     #[serde(default)]
+    pub(super) synced_takes: BTreeMap<String, bool>,
+    #[serde(default)]
+    // Only our own acknowledged appends beyond a gap need separate tracking.
     applied_envelopes: BTreeSet<String>,
     #[serde(default)]
     pushed_media_digest: String,
@@ -117,6 +122,33 @@ struct PeerSyncCursor {
     last_remote_bytes: Option<u64>,
     #[serde(default)]
     last_remote_quota_bytes: Option<u64>,
+}
+
+impl PeerSyncCursor {
+    pub(super) fn heads_changed(&self, doc: &crdt::Document) -> bool {
+        let local: BTreeSet<_> = doc.heads().into_iter().collect();
+        local != self.synced_heads.iter().cloned().collect()
+    }
+}
+
+/// Within one generation, only a contiguous log may advance the cursor. After
+/// rotation its first entry is a complete snapshot at a globally monotonic seq.
+fn check_sequence(after: u64, entry: &v1::VaultLogEntry, generation: u64) -> Result<(), Error> {
+    if entry.envelope.generation != generation {
+        return Err(Error::conflict(
+            "vault_generation_mismatch",
+            "The backup changed generation. Reopen it with the current keys.",
+        ));
+    }
+    let first_snapshot =
+        after == 0 && generation > 1 && entry.envelope.kind == "snapshot" && entry.seq > 0;
+    if !first_snapshot && after.checked_add(1) != Some(entry.seq) {
+        return Err(Error::conflict(
+            "vault_log_gap",
+            "The peer returned a non-contiguous log. Retry sync before making further changes.",
+        ));
+    }
+    Ok(())
 }
 
 /// Plaintext payload sealed inside an AES-256-GCM [`SealedEnvelope`] under `K_doc`.
@@ -376,79 +408,31 @@ pub(super) async fn clone_vault(
         .map_err(Refusal)?;
     let keys = Arc::new(keys);
 
-    // Create and canonicalize the destination folder only after remote auth + keybag unlock succeed.
-    let (dest_dir, created_dir) = {
-        let _making = api.projects.making.lock().expect("making lock");
-        super::refuse_own_folder(&raw_dest).map_err(Refusal)?;
-        super::refuse_encrypted_parent(&raw_dest).map_err(Refusal)?;
-        ensure_empty_dest(&raw_dest).map_err(Refusal)?;
-        let created_dir = !raw_dest.exists();
-        fs::create_dir_all(&raw_dest)
-            .map_err(|e| Refusal(Error::unavailable("project_io", e.to_string())))?;
-        if created_dir && let Err(e) = platform::durable::make_private_dir(&raw_dest) {
-            let _ = fs::remove_dir(&raw_dest);
-            return Err(Refusal(Error::internal(
-                "project_folder_private",
-                e.to_string(),
-            )));
-        }
-        let dest_dir = match platform::durable::canonical(&raw_dest) {
-            Ok(path) => path,
-            Err(e) => {
-                if created_dir {
-                    let _ = fs::remove_dir(&raw_dest);
-                }
-                return Err(Refusal(Error::unavailable("project_io", e.to_string())));
-            }
-        };
-        if let Err(err) = super::refuse_own_folder(&dest_dir)
-            .and_then(|()| super::refuse_encrypted_parent(&dest_dir))
-        {
-            if created_dir {
-                let _ = fs::remove_dir(&dest_dir);
-            }
-            return Err(Refusal(err));
-        }
-        (dest_dir, created_dir)
-    };
-
+    // A clone owns only its private sibling until publication. In particular, no error
+    // handler may unlink anything under a user-supplied path shared with another request.
+    let (dest_dir, stage) = stage_clone(&raw_dest).map_err(Refusal)?;
     let mut result = if let Some(engine) = engine {
-        let api_for_mount = api.clone();
-        let dest_for_mount = dest_dir.clone();
-        let view_dir = match tokio::task::spawn_blocking(move || {
-            vault::prepare_cloned_mount(&api_for_mount, &dest_for_mount, keybag, secret, &engine)
+        let mounted = tokio::task::block_in_place(|| {
+            vault::stage_cloned_mount(stage.path(), &keybag, &secret, &engine)
         })
-        .await
-        .map_err(|_| Error::internal("vault_clone_join", "vault clone mount stopped"))
-        .and_then(|res| res)
-        {
-            Ok(view_dir) => view_dir,
-            Err(err) => {
-                cleanup_failed_clone(&dest_dir, created_dir);
-                return Err(Refusal(err));
-            }
-        };
-        match materialize_cloned_view(&dest_dir, &view_dir, keys, &row.name, &client, true).await {
-            Ok(res) => res,
-            Err(err) => {
-                let api_abort = api.clone();
-                let dest_abort = dest_dir.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    vault::abort_cloned_mount(&api_abort, &dest_abort);
-                })
+        .map_err(Refusal)?;
+        let result =
+            materialize_cloned_view(&dest_dir, mounted.view(), keys, &row.name, &client, true)
                 .await;
-                cleanup_failed_clone(&dest_dir, created_dir);
-                return Err(Refusal(err));
-            }
-        }
+        tokio::task::block_in_place(|| mounted.close()).map_err(Refusal)?;
+        let result = result.map_err(Refusal)?;
+        publish_clone(&api, stage, &dest_dir).map_err(Refusal)?;
+        // No runtime paths or mount registrations point at the stage after the rename.
+        tokio::task::block_in_place(|| vault::open_cloned_mount(&api, &dest_dir, keybag, secret))
+            .map_err(Refusal)?;
+        result
     } else {
-        match materialize_cloned_view(&dest_dir, &dest_dir, keys, &row.name, &client, false).await {
-            Ok(res) => res,
-            Err(err) => {
-                cleanup_failed_clone(&dest_dir, created_dir);
-                return Err(Refusal(err));
-            }
-        }
+        let result =
+            materialize_cloned_view(&dest_dir, stage.path(), keys, &row.name, &client, false)
+                .await
+                .map_err(Refusal)?;
+        publish_clone(&api, stage, &dest_dir).map_err(Refusal)?;
+        result
     };
 
     // Register the cloned project in Calcifer's index so `cozy open` and `cozy status` see it immediately.
@@ -462,16 +446,49 @@ pub(super) async fn clone_vault(
     ))
 }
 
-fn cleanup_failed_clone(dest_dir: &FsPath, created_dir: bool) {
-    let _ = fs::remove_dir_all(dest_dir.join(vault::BACKING));
-    let _ = fs::remove_file(dest_dir.join(KEYBAG_FILE));
-    let _ = fs::remove_file(dest_dir.join(db::DB));
-    let _ = fs::remove_file(dest_dir.join(db::WAL));
-    let _ = fs::remove_file(dest_dir.join("project.db-shm"));
-    let _ = fs::remove_dir_all(dest_dir.join(folder::FILES));
-    if created_dir {
-        let _ = fs::remove_dir(dest_dir);
+fn stage_clone(raw: &FsPath) -> Result<(PathBuf, tempfile::TempDir), Error> {
+    let (Some(parent), Some(name)) = (raw.parent(), raw.file_name()) else {
+        return Err(Error::validation(
+            "project_path",
+            "Choose a project directory.",
+        ));
+    };
+    fs::create_dir_all(parent).map_err(clone_io)?;
+    let parent = platform::durable::canonical(parent).map_err(clone_io)?;
+    let dest = parent.join(name);
+    super::refuse_own_folder(&dest)?;
+    super::refuse_encrypted_parent(&dest)?;
+    ensure_empty_dest(&dest)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".cozy-clone-")
+        .tempdir_in(parent)
+        .map_err(clone_io)?;
+    platform::durable::make_private_dir(stage.path()).map_err(clone_io)?;
+    Ok((dest, stage))
+}
+
+fn clone_io(err: impl std::fmt::Display) -> Error {
+    Error::unavailable("project_io", err.to_string())
+}
+
+fn publish_clone(api: &Api, stage: tempfile::TempDir, dest: &FsPath) -> Result<(), Error> {
+    let _making = api.projects.making.lock().expect("making lock");
+    super::refuse_own_folder(dest)?;
+    super::refuse_encrypted_parent(dest)?;
+    ensure_empty_dest(dest)?;
+    platform::durable::sync_dir(stage.path()).map_err(clone_io)?;
+    // POSIX directory rename atomically refuses a nonempty target. Windows refuses
+    // even empty directories, so remove just the empty directory there.
+    #[cfg(windows)]
+    if dest.exists() {
+        fs::remove_dir(dest).map_err(clone_io)?;
     }
+    if let Err(err) = fs::rename(stage.path(), dest) {
+        ensure_empty_dest(dest)?;
+        return Err(clone_io(err));
+    }
+    let _ = stage.keep();
+    platform::durable::sync_dir(dest.parent().expect("clone parent")).map_err(clone_io)
 }
 
 async fn admit_opt(root: Option<&FsPath>) -> Result<Option<vault::Read>, Error> {
@@ -523,6 +540,25 @@ async fn sync_project_dir_with_gate(
         .cloned();
     let remote_latest_seq = remote_summary.as_ref().map_or(0, |v| v.latest_seq);
     let remote_gen = remote_summary.as_ref().map_or(0, |v| v.generation);
+    if remote_gen > generation {
+        return Err(Error::conflict(
+            "vault_generation_mismatch",
+            "The backup has newer project keys. Restore the current generation before syncing.",
+        ));
+    }
+    let rotating = remote_gen > 0 && generation > remote_gen;
+    if rotating
+        && remote_summary
+            .as_ref()
+            .is_some_and(|peer| !peer.atomic_rotation)
+    {
+        return Err(Error::conflict(
+            "vault_rotation_unsupported",
+            format!(
+                "Update Cozy on {machine_name} to publish a rotated backup. The previous generation is still active."
+            ),
+        ));
+    }
 
     // 2. Snapshot local project state before pulling (bounded local admission).
     let (mut snapshot, pre_pull_media) = {
@@ -545,18 +581,22 @@ async fn sync_project_dir_with_gate(
         .cloned()
         .unwrap_or_default();
 
-    // If the peer's log sequence moved backwards (e.g. peer store was recreated), reset cursor.
-    if remote_latest_seq < cursor.last_synced_seq {
-        cursor.last_synced_seq = 0;
-        cursor.synced_heads.clear();
-        cursor.applied_envelopes.clear();
-        cursor.pushed_media_digest.clear();
+    // Legacy cursors could have skipped a concurrent push or acknowledged unsent
+    // local edits. Replay and publish a full snapshot once on upgrade. Also reset
+    // for a recreated store or a committed rotation whose local ack was interrupted.
+    if remote_latest_seq < cursor.last_synced_seq || (!rotating && cursor.generation != generation)
+    {
+        cursor = PeerSyncCursor::default();
     }
 
-    let local_heads_before_pull: BTreeSet<String> = snapshot.doc.heads().into_iter().collect();
-    let cursor_heads_set: BTreeSet<String> = cursor.synced_heads.iter().cloned().collect();
-    let had_local_crdt_changes =
-        remote_latest_seq == 0 || local_heads_before_pull != cursor_heads_set;
+    if rotating && cursor.last_synced_seq != remote_latest_seq {
+        return Err(Error::conflict(
+            "vault_rotation_pending",
+            "This backup has unread edits under the previous keys. Restore and reconcile that generation before rotating.",
+        ));
+    }
+    let mut had_local_crdt_changes = cursor.heads_changed(&snapshot.doc);
+    let mut had_local_take_changes = cursor.synced_takes != db::take_states(&snapshot.lock);
     let pre_pull_media_digest = media_inventory_digest(&pre_pull_media);
     let had_local_media_changes =
         remote_latest_seq == 0 || pre_pull_media_digest != cursor.pushed_media_digest;
@@ -564,97 +604,17 @@ async fn sync_project_dir_with_gate(
     #[cfg(test)]
     tests::checkpoint(view_dir, tests::Step::Listed).await;
     // 3. Pull any newer encrypted envelopes from the peer (network only, no local gate held).
-    let mut pulled_deltas = 0u64;
-    let mut pulled_automerge_chunks: Vec<Vec<u8>> = Vec::new();
-    let mut pulled_media_files: BTreeMap<String, String> = BTreeMap::new();
-    let mut pulled_assets: BTreeMap<String, folder::Asset> = BTreeMap::new();
-    let mut pulled_files: BTreeMap<String, folder::File> = BTreeMap::new();
-    let mut pulled_code: Option<String> = None;
-    let mut pulled_key: Option<String> = None;
-
-    if remote_latest_seq > cursor.last_synced_seq {
-        let mut after = cursor.last_synced_seq;
-        loop {
-            let batch = client
-                .get_vault_log(&vault_id, after, LOG_PAGE_LIMIT)
-                .await
-                .map_err(|err| translate_peer_error(machine_name, err))?;
-            for entry in &batch.entries {
-                cursor.last_synced_seq = cursor.last_synced_seq.max(entry.seq);
-                after = after.max(entry.seq);
-                if cursor
-                    .applied_envelopes
-                    .contains(&entry.envelope.envelope_id)
-                {
-                    continue;
-                }
-                let sealed = wire_to_sealed(&entry.envelope)?;
-                let plaintext = keys.open_envelope(&sealed).map_err(|e| {
-                    Error::new(
-                        Kind::Credential,
-                        "vault_decrypt_failed",
-                        format!("could not authenticate remote vault envelope: {e}"),
-                    )
-                })?;
-                let payload: SyncEnvelopePayload =
-                    serde_json::from_slice(&plaintext).map_err(|e| {
-                        Error::validation(
-                            "vault_envelope_invalid",
-                            format!("corrupt decrypted sync envelope payload: {e}"),
-                        )
-                    })?;
-                if payload.version != SYNC_PAYLOAD_VERSION {
-                    return Err(Error::validation(
-                        "vault_sync_version",
-                        format!(
-                            "unsupported vault sync payload version {}; update cozy",
-                            payload.version
-                        ),
-                    ));
-                }
-                let am_bytes = STANDARD.decode(&payload.automerge_b64).map_err(|e| {
-                    Error::validation(
-                        "vault_envelope_invalid",
-                        format!("invalid Automerge base64 in sync envelope: {e}"),
-                    )
-                })?;
-                if !am_bytes.is_empty() {
-                    pulled_automerge_chunks.push(am_bytes);
-                }
-                for (sha, ext) in payload.media_files {
-                    pulled_media_files.insert(sha, ext);
-                }
-                if let Some(assets) = payload.lock_assets {
-                    for (k, v) in assets {
-                        pulled_assets.insert(k, v);
-                    }
-                }
-                if let Some(files) = payload.lock_files {
-                    for (k, v) in files {
-                        pulled_files.insert(k, v);
-                    }
-                }
-                if payload.project_code.is_some() {
-                    pulled_code = payload.project_code;
-                }
-                if payload.project_key.is_some() {
-                    pulled_key = payload.project_key;
-                }
-                cursor
-                    .applied_envelopes
-                    .insert(entry.envelope.envelope_id.clone());
-                pulled_deltas += 1;
-            }
-            if !batch.has_more || batch.entries.is_empty() {
-                break;
-            }
-        }
-    }
+    let pulled = if remote_latest_seq > cursor.last_synced_seq {
+        pull_log(client, machine_name, &keys, &mut cursor).await?
+    } else {
+        PulledLog::default()
+    };
+    let pulled_deltas = pulled.deltas_applied;
 
     // 4. Download and stream-decrypt any missing or corrupt media blobs referenced by pulled envelopes.
     let mut downloaded_blobs = 0u64;
     let mut downloaded_bytes = 0u64;
-    for (sha256, ext) in &pulled_media_files {
+    for (sha256, ext) in &pulled.media_files {
         if !valid_hex_64(sha256) || !valid_bare_ext(ext) {
             continue;
         }
@@ -674,7 +634,7 @@ async fn sync_project_dir_with_gate(
             &vault_id,
             &blob_id,
             sha256,
-            &dest,
+            Some(&dest),
             Arc::clone(&keys),
         )
         .await?;
@@ -688,23 +648,26 @@ async fn sync_project_dir_with_gate(
     if pulled_deltas > 0 {
         let _read = admit_opt(gate_root).await?;
         let db_for_merge = db_path.clone();
-        snapshot = tokio::task::spawn_blocking(move || {
-            db::apply_synced_merge(
-                &db_for_merge,
-                &pulled_automerge_chunks,
-                &pulled_assets,
-                &pulled_files,
-                pulled_code.as_deref(),
-                pulled_key.as_deref(),
-                None,
-            )
-        })
-        .await
-        .map_err(|_| Error::internal("vault_sync_join", "vault sync merge task stopped"))??;
+        let merge_cursor = cursor.clone();
+        (snapshot, had_local_crdt_changes, had_local_take_changes) =
+            tokio::task::spawn_blocking(move || {
+                db::apply_synced_merge(
+                    &db_for_merge,
+                    &pulled.am_chunks,
+                    &pulled.lock.assets,
+                    &pulled.lock.files,
+                    pulled.project_code.as_deref(),
+                    pulled.project_key.as_deref(),
+                    &merge_cursor,
+                )
+            })
+            .await
+            .map_err(|_| Error::internal("vault_sync_join", "vault sync merge task stopped"))??;
     }
 
-    // 6. Ensure the peer holds the current generation's ciphertext-only portable keybag.
-    if remote_summary.is_none() || remote_gen < generation {
+    // 6. Only an initial upload can publish its keybag separately. During rotation
+    // the old keybag and log remain active until every upload has been verified.
+    if remote_gen == 0 {
         client
             .put_vault_keybag(&vault_id, keybag_bytes.to_vec())
             .await
@@ -720,6 +683,22 @@ async fn sync_project_dir_with_gate(
             .map_err(|_| Error::internal("vault_sync_join", "vault media scan stopped"))??
     };
     let local_blobs = local_media.len() as u64;
+    if rotating
+        && (pre_pull_media
+            .keys()
+            .any(|sha| !local_media.contains_key(sha))
+            || snapshot
+                .lock
+                .assets
+                .values()
+                .flat_map(folder::Asset::files)
+                .any(|sha| !local_media.contains_key(folder::hex_of(sha))))
+    {
+        return Err(Error::conflict(
+            "vault_rotation_media",
+            "Restore missing project media before rotating the backup.",
+        ));
+    }
 
     let mut media_with_ids: Vec<(String, String, String, PathBuf)> =
         Vec::with_capacity(local_media.len());
@@ -731,10 +710,10 @@ async fn sync_project_dir_with_gate(
 
     let mut remote_held = HashSet::new();
     for chunk in media_with_ids.chunks(HELD_BATCH_LIMIT) {
-        let ids: Vec<String> = chunk.iter().map(|(_, _, id, _)| id.clone()).collect();
-        if ids.is_empty() {
-            continue;
+        if rotating {
+            break;
         }
+        let ids: Vec<String> = chunk.iter().map(|(_, _, id, _)| id.clone()).collect();
         let ans = client
             .vault_blobs_held(&vault_id, &ids)
             .await
@@ -746,7 +725,7 @@ async fn sync_project_dir_with_gate(
 
     let mut uploaded_blobs = 0u64;
     let mut uploaded_bytes = 0u64;
-    for (_, _, blob_id, plain_path) in &media_with_ids {
+    for (sha, _, blob_id, plain_path) in &media_with_ids {
         if remote_held.contains(blob_id) {
             continue;
         }
@@ -761,6 +740,21 @@ async fn sync_project_dir_with_gate(
             Arc::clone(&keys),
         )
         .await?;
+        if rotating {
+            // Authenticate the durable peer copy, including the plaintext CAS hash.
+            // No unencrypted copy is written during this verification.
+            download_and_decrypt_blob(
+                None,
+                client,
+                machine_name,
+                &vault_id,
+                blob_id,
+                sha,
+                None,
+                Arc::clone(&keys),
+            )
+            .await?;
+        }
         if ans.created {
             uploaded_blobs += 1;
             uploaded_bytes += ans.bytes;
@@ -770,25 +764,28 @@ async fn sync_project_dir_with_gate(
     // 8. Push a new encrypted Automerge snapshot or delta envelope if local state advanced.
     let mut pushed_deltas = 0u64;
     let need_push = remote_latest_seq == 0
+        || rotating
+        || had_local_take_changes
         || had_local_crdt_changes
         || had_local_media_changes
         || uploaded_blobs > 0;
     if need_push {
-        let (kind, am_bytes) = if remote_latest_seq == 0 || cursor.synced_heads.is_empty() {
-            (EnvelopeKind::Snapshot, snapshot.doc.doc.save())
-        } else if had_local_crdt_changes {
-            let base_heads = parse_change_hashes(&cursor.synced_heads);
-            if base_heads.is_empty() {
+        let (kind, am_bytes) =
+            if rotating || remote_latest_seq == 0 || cursor.synced_heads.is_empty() {
                 (EnvelopeKind::Snapshot, snapshot.doc.doc.save())
+            } else if had_local_crdt_changes {
+                let base_heads = parse_change_hashes(&cursor.synced_heads);
+                if base_heads.is_empty() {
+                    (EnvelopeKind::Snapshot, snapshot.doc.doc.save())
+                } else {
+                    (
+                        EnvelopeKind::Delta,
+                        snapshot.doc.doc.save_after(&base_heads),
+                    )
+                }
             } else {
-                (
-                    EnvelopeKind::Delta,
-                    snapshot.doc.doc.save_after(&base_heads),
-                )
-            }
-        } else {
-            (EnvelopeKind::Delta, Vec::new())
-        };
+                (EnvelopeKind::Delta, Vec::new())
+            };
 
         let payload = SyncEnvelopePayload {
             version: SYNC_PAYLOAD_VERSION,
@@ -804,13 +801,49 @@ async fn sync_project_dir_with_gate(
         let sealed = keys
             .seal_envelope(kind, &payload_bytes)
             .map_err(|e| Error::internal("vault_encrypt_failed", e.to_string()))?;
+        if rotating {
+            // Verify this is an independently loadable snapshot before publication.
+            let restored = keys
+                .open_envelope(&sealed)
+                .map_err(|e| Error::internal("vault_rotation_snapshot", e.to_string()))?;
+            let mut reloaded = AutoCommit::load(&am_bytes)
+                .map_err(|e| Error::internal("vault_rotation_snapshot", e.to_string()))?;
+            if restored != payload_bytes || reloaded.get_heads() != snapshot.doc.doc.get_heads() {
+                return Err(Error::conflict(
+                    "vault_rotation_snapshot",
+                    "The new backup snapshot failed verification.",
+                ));
+            }
+        }
         let wire_env = sealed_to_wire(sealed);
-        let ans = client
-            .post_vault_log(&vault_id, &wire_env)
-            .await
-            .map_err(|err| translate_peer_error(machine_name, err))?;
-        cursor.last_synced_seq = cursor.last_synced_seq.max(ans.seq);
-        cursor.applied_envelopes.insert(ans.envelope_id);
+        let expected_id = wire_env.envelope_id.clone();
+        let ans = if rotating {
+            let rotation = v1::VaultRotation {
+                expected_seq: remote_latest_seq,
+                keybag: String::from_utf8(keybag_bytes.to_vec()).map_err(|_| {
+                    Error::validation("vault_keybag_invalid", "Invalid portable keybag.")
+                })?,
+                snapshot: wire_env,
+                blob_ids: media_with_ids.into_iter().map(|(_, _, id, _)| id).collect(),
+            };
+            client.rotate_vault(&vault_id, &rotation).await
+        } else {
+            client.post_vault_log(&vault_id, &wire_env).await
+        }
+        .map_err(|err| translate_peer_error(machine_name, err))?;
+        if ans.envelope_id != expected_id || ans.seq == 0 {
+            return Err(Error::conflict(
+                "vault_ack_invalid",
+                "The peer did not acknowledge the uploaded envelope.",
+            ));
+        }
+        // Another replica may have appended between our read and our write. Remember
+        // our own envelope, but leave the cursor before the unseen entries for retry.
+        if cursor.last_synced_seq.checked_add(1) == Some(ans.seq) {
+            cursor.last_synced_seq = ans.seq;
+        } else if ans.seq > cursor.last_synced_seq {
+            cursor.applied_envelopes.insert(ans.envelope_id);
+        }
         if ans.created {
             pushed_deltas += 1;
         }
@@ -827,7 +860,9 @@ async fn sync_project_dir_with_gate(
     let remote_quota_bytes = final_list.quota_bytes;
     let synced_at_ms = now_ms();
 
+    cursor.generation = generation;
     cursor.synced_heads = snapshot.doc.heads();
+    cursor.synced_takes = db::take_states(&snapshot.lock);
     cursor.pushed_media_digest = media_inventory_digest(&local_media);
     cursor.last_sync_at_ms = synced_at_ms;
     cursor.last_remote_bytes = Some(remote_bytes);
@@ -909,38 +944,43 @@ pub(crate) async fn fetch_and_unlock_keybag(
     .map_err(|_| Error::internal("vault_clone_join", "vault keybag unlock task stopped"))?
 }
 
-/// Pulls all encrypted log envelopes and referenced media blobs from `client`, decrypts them
-/// strictly on the client using `keys`, and materializes a working local Cozy project in `view_dir`.
-pub(crate) async fn materialize_cloned_view(
-    logical_root: &FsPath,
-    view_dir: &FsPath,
-    keys: Arc<SyncKeys>,
-    machine_name: &str,
+#[derive(Default)]
+struct PulledLog {
+    deltas_applied: u64,
+    am_chunks: Vec<Vec<u8>>,
+    media_files: BTreeMap<String, String>,
+    lock: folder::Lock,
+    project_code: Option<String>,
+    project_key: Option<String>,
+}
+
+/// Replay in peer sequence order for both sync and clone. The caller persists
+/// this provisional cursor only after the document and media have been applied.
+async fn pull_log(
     client: &Machine,
-    encrypted: bool,
-) -> Result<VaultCloneResult, Error> {
+    machine_name: &str,
+    keys: &SyncKeys,
+    cursor: &mut PeerSyncCursor,
+) -> Result<PulledLog, Error> {
     let vault_id = keys.vault_id();
-    let generation = keys.generation();
-    let project_id = keys.project_id().to_owned();
-
-    #[cfg(test)]
-    tests::checkpoint(logical_root, tests::Step::CloneLog).await;
-    let mut after = 0u64;
-    let mut deltas_applied = 0u64;
-    let mut am_chunks: Vec<Vec<u8>> = Vec::new();
-    let mut media_files: BTreeMap<String, String> = BTreeMap::new();
+    let mut after = cursor.last_synced_seq;
+    let mut deltas_applied = 0;
+    let mut am_chunks = Vec::new();
+    let mut media_files = BTreeMap::new();
     let mut lock = folder::Lock::default();
-    let mut project_code: Option<String> = None;
-    let mut project_key: Option<String> = None;
-    let mut applied_envelopes: BTreeSet<String> = BTreeSet::new();
-
+    let mut project_code = None;
+    let mut project_key = None;
     loop {
         let batch = client
             .get_vault_log(&vault_id, after, LOG_PAGE_LIMIT)
             .await
             .map_err(|err| translate_peer_error(machine_name, err))?;
         for entry in &batch.entries {
-            after = after.max(entry.seq);
+            check_sequence(after, entry, keys.generation())?;
+            after = entry.seq;
+            if cursor.applied_envelopes.remove(&entry.envelope.envelope_id) {
+                continue;
+            }
             let sealed = wire_to_sealed(&entry.envelope)?;
             let plaintext = keys.open_envelope(&sealed).map_err(|e| {
                 Error::new(
@@ -977,9 +1017,7 @@ pub(crate) async fn materialize_cloned_view(
                 media_files.insert(sha, ext);
             }
             if let Some(assets) = payload.lock_assets {
-                for (k, v) in assets {
-                    lock.assets.insert(k, v);
-                }
+                db::merge_assets(&mut lock.assets, &assets, &BTreeMap::new())?;
             }
             if let Some(files) = payload.lock_files {
                 for (k, v) in files {
@@ -994,14 +1032,55 @@ pub(crate) async fn materialize_cloned_view(
             if payload.project_key.is_some() {
                 project_key = payload.project_key;
             }
-            applied_envelopes.insert(entry.envelope.envelope_id.clone());
             deltas_applied += 1;
         }
         if !batch.has_more || batch.entries.is_empty() {
+            if after < batch.latest_seq || batch.has_more {
+                return Err(Error::conflict(
+                    "vault_log_gap",
+                    "The peer log ended before its advertised sequence.",
+                ));
+            }
             break;
         }
     }
 
+    cursor.last_synced_seq = after;
+    Ok(PulledLog {
+        deltas_applied,
+        am_chunks,
+        media_files,
+        lock,
+        project_code,
+        project_key,
+    })
+}
+
+/// Pulls all encrypted log envelopes and referenced media blobs from `client`, decrypts them
+/// strictly on the client using `keys`, and materializes a working local Cozy project in `view_dir`.
+pub(crate) async fn materialize_cloned_view(
+    logical_root: &FsPath,
+    view_dir: &FsPath,
+    keys: Arc<SyncKeys>,
+    machine_name: &str,
+    client: &Machine,
+    encrypted: bool,
+) -> Result<VaultCloneResult, Error> {
+    let vault_id = keys.vault_id();
+    let generation = keys.generation();
+    let project_id = keys.project_id().to_owned();
+
+    #[cfg(test)]
+    tests::checkpoint(logical_root, tests::Step::CloneLog).await;
+    let mut cursor = PeerSyncCursor::default();
+    let PulledLog {
+        deltas_applied,
+        am_chunks,
+        media_files,
+        mut lock,
+        project_code,
+        project_key,
+    } = pull_log(client, machine_name, &keys, &mut cursor).await?;
     if deltas_applied == 0 {
         return Err(Error::new(
             Kind::NotFound,
@@ -1026,7 +1105,7 @@ pub(crate) async fn materialize_cloned_view(
             &vault_id,
             &blob_id,
             sha256,
-            &dest,
+            Some(&dest),
             Arc::clone(&keys),
         )
         .await?;
@@ -1052,16 +1131,19 @@ pub(crate) async fn materialize_cloned_view(
             am.load_incremental(chunk)
                 .map_err(|e| Error::validation("project_crdt", e.to_string()))?;
         }
-        let doc = crdt::Document::from_automerge(am, &db_path)?;
+        let mut doc = crdt::Document::from_automerge(am, &db_path)?;
         let heads = doc.heads();
+        doc.reconcile_take_pins(&mut lock)?;
         let synced_at_ms = now_ms();
         let mut peers = BTreeMap::new();
         peers.insert(
             machine_owned.clone(),
             PeerSyncCursor {
-                last_synced_seq: after,
+                generation,
+                last_synced_seq: cursor.last_synced_seq,
                 synced_heads: heads,
-                applied_envelopes,
+                synced_takes: db::take_states(&lock),
+                applied_envelopes: cursor.applied_envelopes,
                 pushed_media_digest: media_digest,
                 last_sync_at_ms: synced_at_ms,
                 last_remote_bytes: remote_bytes,
@@ -1185,7 +1267,7 @@ async fn download_and_decrypt_blob(
     vault_id: &str,
     blob_id: &str,
     expected_sha256: &str,
-    dest_path: &FsPath,
+    dest_path: Option<&FsPath>,
     keys: Arc<SyncKeys>,
 ) -> Result<u64, Error> {
     let mut stream = client
@@ -1214,22 +1296,27 @@ async fn download_and_decrypt_blob(
     }
 
     let _read = admit_opt(gate_root).await?;
-    let dest = dest_path.to_path_buf();
+    let dest = dest_path.map(FsPath::to_path_buf);
     let blob_id_owned = blob_id.to_owned();
     let expected = expected_sha256.to_owned();
     let plain_len = tokio::task::spawn_blocking(move || -> Result<u64, Error> {
-        let parent = dest
-            .parent()
-            .ok_or_else(|| Error::internal("vault_sync_io", "blob path has no parent directory"))?;
-        fs::create_dir_all(parent)
-            .map_err(|e| Error::unavailable("vault_sync_io", e.to_string()))?;
+        let mut tmp_plain = if let Some(path) = dest.as_ref() {
+            let parent = path.parent().ok_or_else(|| Error::internal("vault_sync_io", "blob path has no parent directory"))?;
+            fs::create_dir_all(parent).map_err(|e| Error::unavailable("vault_sync_io", e.to_string()))?;
+            Some(tempfile::NamedTempFile::new_in(parent).map_err(|e| Error::unavailable("vault_sync_io", e.to_string()))?)
+        } else {
+            None
+        };
         let ct_file = File::open(tmp_ct.path())
             .map_err(|e| Error::unavailable("vault_sync_io", e.to_string()))?;
-        let mut tmp_plain = tempfile::NamedTempFile::new_in(parent)
-            .map_err(|e| Error::unavailable("vault_sync_io", e.to_string()))?;
         let (plain_len, actual_sha256) = {
+            let mut sink = io::sink();
+            let output: &mut dyn io::Write = match tmp_plain.as_mut() {
+                Some(file) => file.as_file_mut(),
+                None => &mut sink,
+            };
             let mut hw = HashingWriter {
-                inner: BufWriter::new(tmp_plain.as_file_mut()),
+                inner: BufWriter::new(output),
                 hasher: Sha256::new(),
             };
             let plain_len = keys
@@ -1253,6 +1340,7 @@ async fn download_and_decrypt_blob(
                 ),
             ));
         }
+        if let (Some(tmp_plain), Some(dest)) = (tmp_plain, dest) {
         tmp_plain
             .as_file()
             .sync_all()
@@ -1260,6 +1348,7 @@ async fn download_and_decrypt_blob(
         tmp_plain
             .persist(&dest)
             .map_err(|e| Error::unavailable("vault_sync_io", e.error.to_string()))?;
+        }
         drop(tmp_ct);
         Ok(plain_len)
     })
@@ -1384,6 +1473,12 @@ fn credential_from_clone(ask: &mut ScrubCloneRequest) -> Result<Credential, Erro
 }
 
 fn ensure_empty_dest(dest: &FsPath) -> Result<(), Error> {
+    if dest.is_symlink() {
+        return Err(Error::conflict(
+            "project_path",
+            "Choose a project directory that is not a symbolic link.",
+        ));
+    }
     if dest.join(db::DB).exists() || dest.join(KEYBAG_FILE).exists() {
         return Err(Error::new(
             Kind::Conflict,

@@ -263,6 +263,10 @@ pub(crate) struct Version {
     /// 1 first, never reused.
     #[serde(default)]
     pub number: u32,
+    /// Original display number when concurrent offline takes collided. Retaining the
+    /// claim makes allocation independent of which subset a replica merged first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_number: Option<u32>,
     /// Its key, 16 hex digits: what made it, blind to names. Empty for one whose inputs can't be known.
     #[serde(default)]
     pub inputs: String,
