@@ -659,15 +659,14 @@ pub fn affine_modulate(
         // slab growth cannot invalidate previously resolved device pointers.
         let sh_c = contiguous(ctx, shift)?;
         let sc_c = contiguous(ctx, scale)?;
-        let cuda = ctx.engine().cuda_inner()?;
-        let x_va = cuda.resolve_va(&x_c)?;
-        let sh_va = cuda.resolve_va(&sh_c)?;
-        let sc_va = cuda.resolve_va(&sc_c)?;
-        let out_va = cuda.resolve_va(&out)?;
-        let stream = cuda.compute_stream();
         let rpf_sh = if shift_rows == 1 { 0 } else { rows_per_shift };
         let rpf_sc = if scale_rows == 1 { 0 } else { rows_per_scale };
         if rpf_sh == rpf_sc {
+            let cuda = ctx.engine().cuda_inner()?;
+            let x_va = cuda.resolve_va(&x_c)?;
+            let sh_va = cuda.resolve_va(&sh_c)?;
+            let sc_va = cuda.resolve_va(&sc_c)?;
+            let out_va = cuda.resolve_va(&out)?;
             cuda.ops().affine_modulate_bf16(
                 x_va,
                 Some(sh_va),
@@ -676,29 +675,41 @@ pub fn affine_modulate(
                 rows as i64,
                 dim_i32,
                 rpf_sh,
-                stream,
+                cuda.compute_stream(),
             )?;
         } else {
-            cuda.ops().affine_modulate_bf16(
-                x_va,
-                None,
-                Some(sc_va),
-                out_va,
-                rows as i64,
-                dim_i32,
-                rpf_sc,
-                stream,
-            )?;
-            cuda.ops().affine_modulate_bf16(
-                out_va,
-                Some(sh_va),
-                None,
-                out_va,
-                rows as i64,
-                dim_i32,
-                rpf_sh,
-                stream,
-            )?;
+            // Use a non-aliasing temporary buffer so `affine_modulate_kernel`'s `__restrict__`
+            // `x` and `out` pointers never alias across the two passes.
+            ctx.scope(|s| {
+                let tmp = s.alloc_like(&x_c)?;
+                let cuda = s.engine().cuda_inner()?;
+                let x_va = cuda.resolve_va(&x_c)?;
+                let sh_va = cuda.resolve_va(&sh_c)?;
+                let sc_va = cuda.resolve_va(&sc_c)?;
+                let tmp_va = cuda.resolve_va(&tmp)?;
+                let out_va = cuda.resolve_va(&out)?;
+                let stream = cuda.compute_stream();
+                cuda.ops().affine_modulate_bf16(
+                    x_va,
+                    None,
+                    Some(sc_va),
+                    tmp_va,
+                    rows as i64,
+                    dim_i32,
+                    rpf_sc,
+                    stream,
+                )?;
+                cuda.ops().affine_modulate_bf16(
+                    tmp_va,
+                    Some(sh_va),
+                    None,
+                    out_va,
+                    rows as i64,
+                    dim_i32,
+                    rpf_sh,
+                    stream,
+                )
+            })?;
         }
         return Ok(out);
     }

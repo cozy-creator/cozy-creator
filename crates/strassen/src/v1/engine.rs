@@ -3310,6 +3310,16 @@ impl CudaEngineInner {
 
     /// Query the stored shape of a named encoded part (e.g. SVDQ `"down"` `[rank, K]`) on a bound weight.
     pub(crate) fn resolve_weight_part_shape(&self, w: &WeightTensor, role: &str) -> Result<Vec<u64>> {
+        let (_, shape, _) = self.resolve_weight_part_meta(w, role)?;
+        Ok(shape)
+    }
+
+    /// Query the stored `(dtype, shape, byte_length)` of a named encoded part on a bound weight.
+    pub(crate) fn resolve_weight_part_meta(
+        &self,
+        w: &WeightTensor,
+        role: &str,
+    ) -> Result<(String, Vec<u64>, u64)> {
         let map = self.weight_regions.lock().unwrap_or_else(|e| e.into_inner());
         let region = map.get(&w.group).ok_or_else(|| {
             Error::Weights(format!(
@@ -3338,7 +3348,7 @@ impl CudaEngineInner {
                     w.key, w.group
                 ))
             })?;
-        Ok(part.shape.clone())
+        Ok((part.dtype.clone(), part.shape.clone(), part.length))
     }
 
     fn ensure_conv_slab(

@@ -54,6 +54,60 @@ fn lane_needs_per_row_scale(lane: QuantLane) -> bool {
     )
 }
 
+/// Validate bound encoded parts for `QuantLane::Fp8Tensorwise`:
+/// - stored weight lane MUST be `QuantLane::Fp8Tensorwise` (rejects forcing tensorwise FP8 on
+///   BF16 or rowwise FP8 weights);
+/// - `"weight"` part MUST be E4M3 (`F8_E4M3` / `fp8_e4m3`, failing loudly on `F8_E5M2`) with
+///   shape `[n, k]` and byte length `n * k`;
+/// - `"scale"` part MUST be 1-element `F32` (4 B, failing loudly on `BF16`/`F16` or `[N]` scales).
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn validate_fp8_tensorwise_parts(
+    name: &str,
+    stored_lane: QuantLane,
+    n: usize,
+    k: usize,
+    w_dtype: &str,
+    w_shape: &[u64],
+    w_len: u64,
+    s_dtype: &str,
+    s_shape: &[u64],
+    s_len: u64,
+) -> Result<()> {
+    if stored_lane != QuantLane::Fp8Tensorwise {
+        return Err(Error::Config(format!(
+            "CUDA Linear {name:?} Fp8Tensorwise execution requires weight stored in QuantLane::Fp8Tensorwise (got {stored_lane:?})"
+        )));
+    }
+    if !(w_dtype.eq_ignore_ascii_case("f8_e4m3") || w_dtype.eq_ignore_ascii_case("fp8_e4m3")) {
+        return Err(Error::Unsupported(format!(
+            "CUDA Linear {name:?} Fp8Tensorwise requires E4M3 weight dtype (F8_E4M3/fp8_e4m3), got {w_dtype:?}"
+        )));
+    }
+    let expected_w_len = (n as u64).checked_mul(k as u64).ok_or_else(|| {
+        Error::Config(format!(
+            "Linear {name:?} Fp8Tensorwise weight size overflow"
+        ))
+    })?;
+    if w_shape != [n as u64, k as u64] || w_len != expected_w_len {
+        return Err(Error::Weights(format!(
+            "CUDA Linear {name:?} Fp8Tensorwise weight part mismatch: expected shape [{n}, {k}] ({expected_w_len} B), got shape {w_shape:?} ({w_len} B)"
+        )));
+    }
+    if !s_dtype.eq_ignore_ascii_case("f32") {
+        return Err(Error::Unsupported(format!(
+            "CUDA Linear {name:?} Fp8Tensorwise requires F32 scalar scale dtype, got {s_dtype:?}"
+        )));
+    }
+    let scale_numel = s_shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d));
+    if scale_numel != Some(1) || s_len != 4 {
+        return Err(Error::Weights(format!(
+            "CUDA Linear {name:?} Fp8Tensorwise requires 1-element F32 scalar scale (4 B), got shape {s_shape:?} ({s_len} B)"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `QuantLane::Fp8Tensorwise` can execute directly via single-row GPU per-tensor
 /// activation quantization (`strassen_fp8_quantize` with `m = 1, k = M * K <= 32768`) +
 /// `CublasLt::linear_fp8_e4m3` (`SCALAR_32F`), versus broadcasting the scalar weight scale
@@ -1360,6 +1414,22 @@ impl Linear {
                             self.name()
                         )));
                     }
+                    let (w_dtype, w_shape, w_len) =
+                        cuda.resolve_weight_part_meta(&self.weight, "weight")?;
+                    let (s_dtype, s_shape, s_len) =
+                        cuda.resolve_weight_part_meta(&self.weight, "scale")?;
+                    validate_fp8_tensorwise_parts(
+                        self.name(),
+                        self.weight.lane,
+                        n,
+                        k,
+                        &w_dtype,
+                        &w_shape,
+                        w_len,
+                        &s_dtype,
+                        &s_shape,
+                        s_len,
+                    )?;
                     let use_scalar_cublas = fp8_tensorwise_uses_scalar_cublas(
                         m,
                         n,
@@ -2868,5 +2938,98 @@ mod tests {
         assert!(!super::fp8_tensorwise_uses_scalar_cublas(
             4, 1024, 1024, true, true, false
         ));
+
+        // Part validation: accepts E4M3 [n, k] + 1-element F32 scalar ([1] or []),
+        // fails loudly on wrong stored lane, E5M2 weights, BF16/F16 scales, or rowwise [N] scales.
+        assert!(
+            super::validate_fp8_tensorwise_parts(
+                "proj",
+                QuantLane::Fp8Tensorwise,
+                64,
+                32,
+                "F8_E4M3",
+                &[64, 32],
+                64 * 32,
+                "F32",
+                &[1],
+                4,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_fp8_tensorwise_parts(
+                "proj",
+                QuantLane::Fp8Tensorwise,
+                64,
+                32,
+                "fp8_e4m3",
+                &[64, 32],
+                64 * 32,
+                "f32",
+                &[],
+                4,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_fp8_tensorwise_parts(
+                "proj",
+                QuantLane::Fp8Rowwise,
+                64,
+                32,
+                "F8_E4M3",
+                &[64, 32],
+                64 * 32,
+                "F32",
+                &[1],
+                4,
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_fp8_tensorwise_parts(
+                "proj",
+                QuantLane::Fp8Tensorwise,
+                64,
+                32,
+                "F8_E5M2",
+                &[64, 32],
+                64 * 32,
+                "F32",
+                &[1],
+                4,
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_fp8_tensorwise_parts(
+                "proj",
+                QuantLane::Fp8Tensorwise,
+                64,
+                32,
+                "F8_E4M3",
+                &[64, 32],
+                64 * 32,
+                "BF16",
+                &[1],
+                2,
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_fp8_tensorwise_parts(
+                "proj",
+                QuantLane::Fp8Tensorwise,
+                64,
+                32,
+                "F8_E4M3",
+                &[64, 32],
+                64 * 32,
+                "F32",
+                &[64],
+                64 * 4,
+            )
+            .is_err()
+        );
     }
 }
