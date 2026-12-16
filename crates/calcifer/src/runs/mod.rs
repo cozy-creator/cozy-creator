@@ -1515,6 +1515,19 @@ pub(crate) fn merge_builtin_callable_fields(
             }
         }
     }
+    if let (Some(dst_tool), Some(src_tool)) =
+        (callable.tool.as_mut(), builtin_callable.tool.as_ref())
+    {
+        for tag in &src_tool.reserved {
+            if !dst_tool
+                .reserved
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(tag))
+            {
+                dst_tool.reserved.push(tag.clone());
+            }
+        }
+    }
 }
 
 /// Merge missing request fields from a newer embedded built-in interface across every matching
@@ -1538,6 +1551,19 @@ pub(crate) fn merge_builtin_interface_fields(
                         .defaults
                         .entry(default_key)
                         .or_insert_with(|| default_val.clone());
+                }
+            }
+        }
+        if let (Some(dst_tool), Some(src_tool)) =
+            (callable.tool.as_mut(), builtin_callable.tool.as_ref())
+        {
+            for tag in &src_tool.reserved {
+                if !dst_tool
+                    .reserved
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(tag))
+                {
+                    dst_tool.reserved.push(tag.clone());
                 }
             }
         }

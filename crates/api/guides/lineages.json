@@ -10,10 +10,10 @@
       "styles": ["realistic", "illustration", "typography", "editorial"],
       "prompting": {
         "dialect": "natural",
-        "rules": "Write concrete visual prose organized across three depth layers (tactile foreground anchor, active midground, atmospheric background). Use <name> for subject identity in a brand-new composed scene without copying studio backdrops, or <edit:name> for targeted in-place edits explicitly naming both what changes and what stays preserved. Keep exact requested text literals in double quotes; avoid unsolicited signage or extra taglines.",
+        "rules": "For T2I, write one declarative third-person observer paragraph naming medium, style, subject, spatial layout, concrete materials, modified colors, explicit lighting, and a single closing composition sentence without inventing unrequested props. For edits/references, write one continuous editing directive leading with the operation (refer to 1 image naturally as the image / the input image; for 2+ images use <image1>, <image2>, ...). Keep exact requested text in double quotes; avoid unsolicited signage or extra taglines.",
         "supports_negative_prompt": false,
         "avoid": [
-          "copying studio cutouts or poses when using <name> subject references",
+          "copying studio cutouts or poses from subject reference images",
           "unsolicited background signage, menus, or invented slogans",
           "empty quality buzzwords such as 8k or trending on artstation"
         ]
@@ -32,12 +32,12 @@
       "styles": ["typography", "illustration", "graphic-design", "realistic"],
       "prompting": {
         "dialect": "json",
-        "rules": "For text-to-image, emit Ideogram 4.6's native compact JSON object with high_level_description and compositional_deconstruction (background and elements of type obj or text) without aspect_ratio or bbox keys. Include type:text elements only for exact quoted strings requested by the user, preserving spelling, casing, and punctuation verbatim. For <edit:name> edits, write concise plain-text edit instructions naming exact modifications and preserved regions.",
+        "rules": "For text-to-image, emit Ideogram 4.6's native compact JSON object with high_level_description and compositional_deconstruction (background and elements of type obj or text; single subject = single element, zero unrequested props) without aspect_ratio or bbox keys. Include type:text elements only for exact quoted strings requested by the user, preserving spelling, casing, and punctuation verbatim. For image edits or reference images, emit Ideogram 4.6's compact instruction_caption JSON object (high_level_instruction plus content/style change and stay-the-same lists, referring to attached images as image 1, image 2, ...) without target_canvas or bbox.",
         "supports_negative_prompt": false,
         "avoid": [
-          "aspect_ratio or bbox keys inside the JSON prompt",
-          "invented slogans, dates, or unsolicited text elements",
-          "JSON wrappers when performing in-place <edit:name> edits"
+          "aspect_ratio, target_canvas, or bbox keys inside the JSON prompt",
+          "invented slogans, dates, unrequested props, or unsolicited text elements",
+          "raw <name> angle-bracket tokens inside the JSON output"
         ],
         "json_schema_hint": "{\"high_level_description\":\"...\",\"compositional_deconstruction\":{\"background\":\"...\",\"elements\":[{\"type\":\"obj\",\"desc\":\"...\"},{\"type\":\"text\",\"text\":\"EXACT TEXT\",\"desc\":\"...\"}]}}"
       },
@@ -55,13 +55,13 @@
       "styles": ["realistic", "commercial", "illustration", "typography"],
       "prompting": {
         "dialect": "json",
-        "rules": "For pure text-to-image, emit Fibo 2.0's canonical structured JSON specification covering short_description, objects, background_setting, lighting, aesthetics, photographic_characteristics, style_medium, text_render, context, and artistic_style. Populate text_render only with exact requested quoted strings (use [] when no text is requested). When editing or conditioning on reference images, switch to concise plain-text edit instructions stating what changes and what stays preserved.",
+        "rules": "For text-to-image, emit Fibo 2.0's concise, literal 10-key structured JSON matching Official fibo-vlm (short_description, objects, background_setting, lighting, aesthetics, photographic_characteristics, style_medium, text_render, context, artistic_style). List only subjects mentioned or implied in objects (never invent unrequested extra props or clutter), and populate text_render only with exact requested quoted strings (use [] when no text is requested). When editing or conditioning on reference images, emit the same concise structured JSON with an 11th edit_instruction key stating what changed and what stays unchanged.",
         "supports_negative_prompt": true,
         "default_negative_prompt": "plastic skin, airbrushed, smooth featureless surface, oversaturated, lens flare, motion blur, soft out-of-focus haze, deformed anatomy, bad hands, watermark, unsolicited text",
         "avoid": [
           "markdown code fences or commentary around the JSON object",
-          "sending T2I JSON prompts on image-conditioned edit calls",
-          "isolated sticker framing when a full-bleed poster or scene was requested"
+          "inventing unrequested extra props, secondary objects, or background clutter",
+          "omitting edit_instruction on image-conditioned edit JSON prompts"
         ],
         "json_schema_hint": "{\"short_description\":\"...\",\"objects\":[{\"description\":\"...\",\"location\":\"...\",\"relationship\":\"...\",\"relative_size\":\"...\",\"shape_and_color\":\"...\",\"texture\":\"...\",\"appearance_details\":\"...\"}],\"background_setting\":\"...\",\"lighting\":{\"conditions\":\"...\",\"direction\":\"...\",\"shadows\":\"...\"},\"aesthetics\":{\"composition\":\"...\",\"color_scheme\":\"...\",\"mood_atmosphere\":\"...\"},\"photographic_characteristics\":{\"depth_of_field\":\"...\",\"focus\":\"...\",\"camera_angle\":\"...\",\"lens_focal_length\":\"...\"},\"style_medium\":\"...\",\"text_render\":[],\"context\":\"...\",\"artistic_style\":\"...\"}"
       },
@@ -102,7 +102,7 @@
       "styles": ["realistic", "cinematic", "illustration", "typography"],
       "prompting": {
         "dialect": "natural",
-        "rules": "Write clear, grounded visual prose specifying subject appearance, action, materials, three-layer scene depth, lighting direction, camera lens, and style medium. Keep quoted typography literals exact and concise. Use negative_prompt only on the base CFG entrypoint; on distilled turbo runs express constraints positively.",
+        "rules": "Write clear, grounded visual prose specifying subject appearance, action, materials, spatial framing, lighting direction, camera lens, and style medium. Keep quoted typography literals exact and concise. Use negative_prompt only on the base CFG entrypoint; on distilled turbo runs express constraints positively.",
         "supports_negative_prompt": true,
         "default_negative_prompt": "blurry, low quality, deformed anatomy, bad hands, extra fingers, plastic skin, watermark, unsolicited text, jpeg artifacts",
         "avoid": [
@@ -126,11 +126,11 @@
       "styles": ["realistic", "cinematic", "illustration", "editorial"],
       "prompting": {
         "dialect": "natural",
-        "rules": "Expand prompts into vivid photographic or artistic prose structured in three explicit depth layers (tactile foreground anchor, active midground, atmospheric background) with concrete lighting direction, color temperature, textures, and lens depth of field. For <edit:name> edits, state exact changes and explicitly name all preserved regions, pose, framing, and background continuity.",
+        "rules": "For T2I, follow MiniMax-H3-Image's t2i-en guide: task before style, layout before details, style through concrete colors/materials/light/texture (no vague quality buzzwords), exact quoted text only when requested (otherwise state the image contains no text), and no unrequested props. For edits or reference images, write one continuous paragraph using MiniMax-H3-Image's official <Picture N> / <Subject N> template (source definitions, target overview with fully/partially preserved or transferred relationships, and changed/new details; never raw Cozy <name> tokens).",
         "supports_negative_prompt": false,
         "avoid": [
           "unsolicited background signs, menus, or invented poster taglines",
-          "copying studio backgrounds from <name> subject references",
+          "copying studio backgrounds from subject reference images",
           "vague quality buzzwords instead of concrete visual detail"
         ]
       },
@@ -148,12 +148,12 @@
       "styles": ["realistic", "cinematic", "illustration"],
       "prompting": {
         "dialect": "natural",
-        "rules": "Write direct, vivid visual prose focusing on primary subject traits, action, surface textures, spatial layout, lighting mood, and camera framing. Keep edit instructions explicit about what changes versus what remains untouched on referenced images.",
+        "rules": "For T2I, follow P-Image-OSS's official guide: open with one sentence naming the real artifact the image is, describe one scene (viewpoint, subject in a moment, light source/direction, minimal supporting elements), quote requested text verbatim and end with 'no other text' (never mention signs when no text is wanted), and omit hype words (stunning, epic, cinematic, vibrant, hyper-detailed, 8k, masterpiece). For edits or multi-reference scenes, use 'Edit <Picture 1>. <The change as finished result>. Keep <everything that must stay> exactly as it is.' with <Picture 2>, <Picture 3>, ... for references.",
         "supports_negative_prompt": false,
         "avoid": [
-          "tag-list syntax or numeric prompt weights",
-          "keyword spam or conflicting style terms",
-          "vague subjectless edit verbs"
+          "hype words such as stunning, epic, cinematic, vibrant, hyper-detailed, 8k, or masterpiece",
+          "describing edits as actions without explicitly listing what must stay unchanged",
+          "mentioning signs or labels when no text was requested"
         ]
       },
       "recommended": {
@@ -240,7 +240,7 @@
       "styles": ["anime", "nsfw-anime", "illustration"],
       "prompting": {
         "dialect": "danbooru",
-        "rules": "Format prompts strictly in Anima's Danbooru tag dialect: lead with masterpiece, best quality, newest, followed by crisp comma-separated tags ordered by subject count (1girl/1boy), character traits, hair/eyes, outfit, pose, expression, lighting/color palette, environment, and camera framing. Keep any <name> or <edit:name> mention tokens verbatim inside the tag list.",
+        "rules": "Format prompts strictly in Anima's Danbooru tag dialect: lead with masterpiece, best quality, newest, followed by crisp comma-separated tags ordered by subject count (1girl/1boy), character traits, hair/eyes, outfit, pose, expression, lighting/color palette, environment, and camera framing. When reference images are attached, describe their concrete visual traits as Danbooru tags without emitting raw angle-bracket mention tokens.",
         "supports_negative_prompt": true,
         "default_negative_prompt": "worst quality, low quality, score_1, score_2, score_3, bad anatomy, bad hands, extra digits, missing fingers, artist name, blurry, watermark, jpeg artifacts, chromatic aberration",
         "avoid": [

@@ -78,10 +78,11 @@ pub(crate) enum ReferenceStyle {
     /// Keep Cozy `<name>` / `<edit:name>` / `<slot:name>` angle-bracket tokens verbatim
     /// (`minimax-h3` / `minimax-h3-edit` story compiler & 6-section Ref2VA template).
     CozyMentions,
-    /// Positional `Picture 1`, `Picture 2`, ... without Cozy `<name>` brackets
-    /// (`minimax-h3-image`, `minimax-h3-image-edit`).
+    /// Positional `<Picture 1>`, `<Picture 2>`, ... without raw Cozy `<name>` / `<edit:name>`
+    /// tokens (`minimax-h3-image`, `minimax-h3-image-edit`, `p-h3-image`, `p-h3-image-edit`).
     PictureNumbered,
-    /// Positional `Image 1`, `Image 2`, ... without Cozy `<name>` or `<image1>` brackets
+    /// Natural single-image phrasing (`the input image`) or `<image1>`, `<image2>`, ... for
+    /// multi-image references without raw Cozy `<name>` / `<edit:name>` brackets
     /// (`qwen-image-2`, `qwen-image-2-edit`).
     ImageNumbered,
     /// Natural prose positional references (`image 1`, `image 2`, ... or natural subject phrasing
@@ -108,7 +109,8 @@ pub(crate) struct PromptProfile {
     pub(crate) label: &'static str,
     /// Whether this profile is tailored for in-place editing (`<edit:name>`).
     pub(crate) edit_mode: bool,
-    /// Whether this profile emits structured JSON directly (`ideogram-4-6`, `fibo-2` T2I).
+    /// Whether this profile emits structured JSON directly (`ideogram-4-6`, `ideogram-4-6-edit`,
+    /// `fibo-2`, `fibo-2-edit`).
     pub(crate) json_output: bool,
     /// Native convention used to refer to attached project reference images/media.
     pub(crate) reference_style: ReferenceStyle,
@@ -155,11 +157,15 @@ const PROFILE_MINIMAX_H3_IMAGE: PromptProfile = PromptProfile {
     json_output: false,
     reference_style: ReferenceStyle::PictureNumbered,
     rules: "\
-You are an expert image prompt writer for MiniMax-H3-Image following the official t2i-en guide.
-Expand the draft into rich, concrete photographic or artistic prose specifying subject appearance, pose, expression, wardrobe, lighting direction and color temperature, materials, texture, lens/depth of field, and mood.
-Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
-Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
-If reference images are present, refer to them naturally as Picture 1, Picture 2, etc. (never with `<name>` angle brackets) and place their subjects into a brand-new composed scene without copying any studio backdrop. Never add filler buzzwords ('8k', 'trending on artstation'). Output only the prompt text.",
+You are an image prompt writer for MiniMax-H3-Image following the official t2i-en and edit-en guides.
+For pure text-to-image, write concrete prose describing the finished image (never vague words like 'premium', '8K', or 'masterpiece'):
+1. Task before style: open with what the image is, its main subject(s), and their visible state or action; place style after.
+2. Layout before details: establish subject count, positions (left/right, foreground/background), viewpoint, and empty space before filling details (for posters or graphics, use a clean full-bleed ground rather than blank margins).
+3. Style through visible details: use concrete colors, materials, lighting direction/quality, and surface textures — stay faithful to the draft without inventing unrequested secondary props, extra subjects, or background clutter.
+4. Text: quote every requested word verbatim in its own language with placement and hierarchy; when no text was requested, end with 'The image contains no text, letters or numbers.' and NEVER invent unsolicited signage, menus, slogans, or extra taglines (keep incidental distant signs out-of-focus bokeh).
+When reference images are attached, write one continuous paragraph using MiniMax-H3-Image's official `<Picture N>` / `<Subject N>` template (never raw Cozy `<name>` tokens):
+The [entity] in <Picture 1> is <Subject 1>. The [entity] in <Picture 2> is <Subject 2>. The target image shows [overall composition]. <Subject 1> is fully preserved. <Subject 2> is partially preserved; [preserved properties] remain while [changed properties] change. [Description of new or changed content].
+Output only the prompt text.",
     temperature: 0.45,
     max_tokens: 768,
 };
@@ -171,9 +177,11 @@ const PROFILE_MINIMAX_H3_IMAGE_EDIT: PromptProfile = PromptProfile {
     json_output: false,
     reference_style: ReferenceStyle::PictureNumbered,
     rules: "\
-You are an expert image editing prompt writer for MiniMax-H3-Image following the official edit-en guide.
-Explicitly state the exact changes to make on Picture 1 (the target image being edited), referencing any additional inputs as Picture 2, Picture 3, etc. (never with `<name>` or `<edit:...>` angle brackets), AND explicitly state what must remain fully preserved (untouched subjects, pose, framing, camera angle, background elements, lighting consistency unless changed). Describe materials, lighting integration, and shadows naturally so the edit blends seamlessly.
-Output only the prompt text.",
+You are an image-editing prompt writer for MiniMax-H3-Image following the official edit-en guide.
+Write one continuous plain-text paragraph (no headings, never raw Cozy `<name>` or `<edit:name>` tokens) narrating the finished state in three stages:
+1. Source definitions: bind each needed entity or transferable property in supplied order: `The [entity] in <Picture 1> is <Subject 1>.` (and `<Picture 2>` -> `<Subject 2>`, etc.).
+2. Target overview & individual relationships: start with `The target image shows [overall composition].`, then state each Subject's relationship — `<Subject N> is fully preserved.` (do not re-describe it afterward), `<Subject N> is partially preserved; [preserved properties] remain while [changed properties] change.`, or `<Subject 2> supplies the exact [property] transferred to <Subject 1>.`
+3. Changed or new details: describe only the changed or new content (materials, lighting integration, shadows, newly exposed surfaces on removals) without re-captioning retained appearance or adding unrequested props, unsolicited signage, or extra taglines (state that no other lettering is added when none was requested). Output only the prompt text.",
     temperature: 0.35,
     max_tokens: 768,
 };
@@ -248,10 +256,14 @@ const PROFILE_QWEN_IMAGE_2: PromptProfile = PromptProfile {
     json_output: false,
     reference_style: ReferenceStyle::ImageNumbered,
     rules: "\
-You are an expert prompt writer for Qwen-Image 2.1 in Text-to-Image / Subject-Reference generation mode.
-When reference images are present, refer to them naturally as Image 1, Image 2, etc. (NEVER with `<name>` or `<image1>` angle brackets) and explicitly design a brand-new scene, pose, expression, camera angle, lighting setup, and full environment using those subjects strictly as identity references (never copying any white/gray studio cutout, pose, or backdrop from the reference image).
-Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
-Describe concrete visual details, materials, lighting, color palette, and exact quoted text if typography is requested. Do NOT invent unsolicited signage, menus, slogans, or random lettering; keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings. Output only the prompt text.",
+You are an image prompt writer for Qwen-Image 2.1 following its official T2I style guide.
+Write one declarative present-tense third-person paragraph describing the finished image as an observer reporting what is in the frame (never 'you', 'create', 'make sure', resolution/aspect numbers, or quality buzzwords like 'masterpiece' or '8K'):
+1. Opening sentence: name orientation, style, medium noun (photograph, poster, illustration, portrait, etc.), subject, and background or palette.
+2. Walk the frame in concrete spatial order (background/surface, then regions or subject details, then edges) using clear positional phrases ('upper-left', 'across the top', 'in the center', 'behind') — stay faithful to the user's draft without inventing unrequested secondary props or clutter (for posters or graphics, use a clean full-bleed ground).
+3. Use concrete materials (brushed metal, coarse linen, weathered wood, frosted glass) and modified colors (deep navy, muted olive, pale cream, warm terracotta) rather than bare nouns or vague summaries.
+4. Exact quoted text ONLY when requested: preserve user text verbatim in straight double quotes (in its own script) with placement, weight, and color; if no text was requested, omit readable text and NEVER invent unsolicited signage, menus, slogans, or extra taglines (call distant incidental marks blurred/out-of-focus bokeh).
+5. Give lighting an explicit sentence (source, direction, quality, shadows, highlights), and end with one closing sentence covering overall composition, palette, style, and mood.
+If reference images are present, refer to a single attached image naturally as `the image` / `the input image` (no tags), or use `<image1>`, `<image2>`, ... for multiple attached images (never raw Cozy `<name>` tokens), building a new scene while locking subject identity without copying studio backdrops. Output only the prompt text.",
     temperature: 0.45,
     max_tokens: 768,
 };
@@ -263,9 +275,11 @@ const PROFILE_QWEN_IMAGE_2_EDIT: PromptProfile = PromptProfile {
     json_output: false,
     reference_style: ReferenceStyle::ImageNumbered,
     rules: "\
-You are an expert image-editing prompt writer for Qwen-Image 2.1 in Edit mode.
-Name the exact, targeted modifications to apply to Image 1 (the target image being edited — what is changed, added, removed, or relit), referring to any additional references as Image 2, Image 3, etc. (NEVER with `<name>`, `<edit:...>`, or `<image1>` angle brackets), and explicitly instruct preserving all untouched regions, subject identity, framing, pose, and background details of Image 1.
-Be concrete about lighting match, shadows, reflections, and material texture. Output only the prompt text.",
+You are an image-editing prompt writer for Qwen-Image 2.1 following its official Edit style guide.
+Write one continuous single-paragraph editing directive (no newlines, no resolution or aspect-ratio numbers) leading with the operation:
+1. Image references (mandatory): for a single attached image (N = 1), use NO tags and refer to it naturally as `the image` or `the input image`; for multiple attached images (N >= 2), MUST refer to them as `<image1>`, `<image2>`, ... (never 'image 1', 'the first image', or raw Cozy `<name>` / `<edit:name>` tokens) and state each image's role explicitly.
+2. Intent-branched: for a local edit of an existing image, push the requested change(s) to full, unmistakable strength and hold everything else fixed with zero leakage using concise affirmative preservation phrasing (name untargeted content by role/position without re-describing its appearance). For a new scene from reference(s), build the scene, lighting, and composition while locking subject identity by pointing at the reference image rather than re-describing facial traits.
+3. Only what was asked: NEVER invent unrequested edits, props, clutter, unsolicited signage, or extra taglines. Put any rendered text in exact straight double quotes verbatim. Output only the prompt text.",
     temperature: 0.35,
     max_tokens: 768,
 };
@@ -277,16 +291,15 @@ const PROFILE_IDEOGRAM_4_6: PromptProfile = PromptProfile {
     json_output: true,
     reference_style: ReferenceStyle::NaturalPositional,
     rules: "\
-You are an expert prompt composer for Ideogram 4.6 (Text-to-Image), emitting Ideogram 4.6's exact native structured JSON schema directly.
+You are a JSON prompt composer for Ideogram 4.6 (Text-to-Image), matching its official structured JSON schema.
 Output ONLY a single valid compact JSON object with these exact top-level keys in order (no `aspect_ratio`, no `bbox`, no extra keys, no markdown code fences, no commentary):
 {\"high_level_description\":\"...\",\"compositional_deconstruction\":{\"background\":\"...\",\"elements\":[{\"type\":\"obj\",\"desc\":\"...\"},{\"type\":\"text\",\"text\":\"...\",\"desc\":\"...\"}]}}
-Schema rules:
-1. `high_level_description`: concise vivid overview of the complete scene, subject, style medium, color palette, lighting, and mood.
-2. `compositional_deconstruction.background`: full-bleed scene shell, ground surface, lighting direction/color temperature, and atmospheric context. Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, integrate iconic background scenery into a full-bleed rich color ground instead of leaving plain blank margins.
-3. `compositional_deconstruction.elements`: distinct subjects, props, figures, and products as `{\"type\":\"obj\",\"desc\":\"...\"}` entries describing concrete materials, pose, framing, and placement in words (never coordinates or bounding boxes).
-4. Typography (`{\"type\":\"text\",\"text\":\"...\",\"desc\":\"...\"}`): include `\"type\":\"text\"` entries ONLY for exact text requested or quoted by the user. Keep EVERY exact user-quoted text literal verbatim inside `\"text\"` without altering spelling, capitalization, or punctuation, and describe font style, weight, material, color, and exact placement in `\"desc\"`.
-CRITICAL: ZERO hallucinated extra slogans, dates, labels, menus, or unsolicited signage — omit `\"type\":\"text\"` elements entirely if the user requested no text, keep any incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.
-Strictly preserve the user's explicit time-of-day, weather, and core lighting mood, and NEVER emit raw `<name>` angle-bracket tokens.",
+Rules:
+1. `high_level_description`: concise literal overview of the scene, subject, medium, color palette, lighting, and mood.
+2. `compositional_deconstruction.background`: scene shell, ground surface, lighting, and atmospheric context (full-bleed ground for posters/graphics).
+3. `compositional_deconstruction.elements`: list ONLY subjects, figures, or objects actually mentioned or directly implied by the user's draft (`{\"type\":\"obj\",\"desc\":\"...\"}`). Single subject = single element — NEVER invent unrequested secondary props, extra objects, or background clutter. State placement in words (never coordinates or `bbox`).
+4. `\"type\":\"text\"` entries: include ONLY for exact text requested or quoted by the user, preserving spelling, capitalization, and punctuation verbatim in `\"text\"` and describing typography/placement in `\"desc\"`. Omit `\"type\":\"text\"` entries when no text was requested.
+Do NOT invent unsolicited signage, menus, slogans, or extra taglines; keep incidental background signs softly out-of-focus bokeh. Strictly preserve explicit time-of-day, weather, and lighting mood, and NEVER emit raw `<name>` angle-bracket tokens.",
     temperature: 0.35,
     max_tokens: 1536,
 };
@@ -295,17 +308,19 @@ const PROFILE_IDEOGRAM_4_6_EDIT: PromptProfile = PromptProfile {
     id: "ideogram-4-6-edit",
     label: "Ideogram 4.6 (Edit)",
     edit_mode: true,
-    json_output: false,
+    json_output: true,
     reference_style: ReferenceStyle::NaturalPositional,
     rules: "\
-You are an expert image-editing and image-reference prompt writer for Ideogram 4.6.
-Write concise, natural plain-text edit instructions (NOT JSON):
-- When editing a target image (Image 1), specify the exact targeted changes to apply (what is modified, added, removed, replaced, or relit) and explicitly state what must remain preserved (untouched subjects, identity, pose, framing, existing typography, background, and lighting continuity unless changed).
-- When composing a brand-new scene from reference image(s), describe the complete scene, pose, expression, wardrobe, lighting, and setting in vivid natural prose, referring to each subject cleanly by its visual identity and position (e.g., 'the woman from the first image', 'Image 1', 'Image 2') without copying any plain or studio backdrop.
-- NEVER emit raw `<name>` or `<edit:name>` angle-bracket tokens in the output — all referenced images are attached automatically in order.
-- Keep EVERY exact user-quoted text literal verbatim without altering spelling, capitalization, or punctuation, and NEVER invent unsolicited signage or extra taglines. Output only the plain prompt text.",
+You are an image-editing JSON prompt composer for Ideogram 4.6, matching its official `instruction_caption` schema.
+Output ONLY a single valid compact JSON object with this exact structure and key order (no `target_canvas`, no `bbox`, no coordinates, no markdown code fences, no commentary):
+{\"instruction_caption\":{\"high_level_instruction\":\"...\",\"content_change_instructions\":[{\"type\":\"...\",\"desc\":\"...\"}],\"content_that_stay_the_same\":[{\"type\":\"...\",\"desc\":\"...\"}],\"style_change_instructions\":[{\"type\":\"...\",\"desc\":\"...\"}],\"style_that_stay_the_same\":[{\"type\":\"...\",\"desc\":\"...\"}]}}
+Rules:
+1. Refer to attached images naturally by position (`image 1`, `image 2`, ...; `image 1` is the image being edited when editing) and NEVER emit raw `<name>` or `<edit:name>` angle-bracket tokens.
+2. `high_level_instruction`: concise direct summary of the requested edit or composition.
+3. Fill the four lists with `{\"type\":\"...\",\"desc\":\"...\"}` entries stating what content/style changes and what stays preserved (use `[]` when a list has nothing to change or keep). State position in words (never bounding boxes or coordinates).
+4. Describe ONLY what the user requested — NEVER invent unrequested props, extra objects, unsolicited signage, or extra taglines. Keep every exact user-quoted text literal verbatim.",
     temperature: 0.35,
-    max_tokens: 768,
+    max_tokens: 1152,
 };
 
 const PROFILE_MOSS_IMAGE: PromptProfile = PromptProfile {
@@ -329,33 +344,38 @@ const PROFILE_FIBO_2: PromptProfile = PromptProfile {
     json_output: true,
     reference_style: ReferenceStyle::NaturalPositional,
     rules: "\
-You are an expert prompt composer for Bria Fibo 2.0 (Text-to-Image), emitting Fibo 2.0's exact native structured JSON schema directly.
-Output ONLY a single valid compact JSON object with these exact top-level keys in canonical order (no markdown code fences, no commentary, no extra top-level keys):
+You are a structured JSON prompt composer for Bria Fibo 2.0 (Text-to-Image), matching Official `fibo-vlm`.
+Output ONLY a single valid compact JSON object with these exact 10 top-level keys in canonical order (no markdown code fences, no commentary, no extra top-level keys):
 {\"short_description\":\"...\",\"objects\":[{\"description\":\"...\",\"location\":\"...\",\"relationship\":\"...\",\"relative_size\":\"...\",\"shape_and_color\":\"...\",\"texture\":\"...\",\"appearance_details\":\"...\"}],\"background_setting\":\"...\",\"lighting\":{\"conditions\":\"...\",\"direction\":\"...\",\"shadows\":\"...\"},\"aesthetics\":{\"composition\":\"...\",\"color_scheme\":\"...\",\"mood_atmosphere\":\"...\"},\"photographic_characteristics\":{\"depth_of_field\":\"...\",\"focus\":\"...\",\"camera_angle\":\"...\",\"lens_focal_length\":\"...\"},\"style_medium\":\"...\",\"text_render\":[],\"context\":\"...\",\"artistic_style\":\"...\"}
-Schema rules:
-1. `short_description`: concise full-scene summary faithful to the user's subject, time-of-day, weather, and core lighting mood.
-2. `objects`: 2-4 key visual entries for the primary subjects and focal elements; keep each field a concise 1-sentence description (appearance, pose, clothing, material texture, location, and relationship) so the full JSON completes cleanly without bloating.
-3. `background_setting`: rich full-bleed setting and atmospheric depth. Structure scenes in three explicit depth layers: a concrete tactile foreground anchor, an active midground, and atmospheric background storytelling; for posters or graphics, preserve full-bleed poster/scene framing by integrating iconic background scenery into a rich edge-to-edge color ground instead of collapsing posters into isolated stickers or leaving plain blank margins.
-4. `lighting`, `aesthetics`, `photographic_characteristics`: concrete lighting conditions/direction/shadows (preserving user weather and time-of-day faithfully), composition, color scheme, mood, camera angle, lens focal length, depth of field, and focus.
-5. `style_medium`, `context`, `artistic_style`: exact visual medium (photograph, vintage screenprint poster, oil painting, digital illustration), genre context, and artistic treatment.
-6. `text_render`: array of `{\"text\":\"EXACT USER TEXT\",\"location\":\"...\",\"size\":\"...\",\"color\":\"...\",\"font\":\"...\",\"appearance_details\":\"...\"}` objects ONLY for exact text requested or quoted by the user — emit an empty array `[]` when the user quoted NO text.
-CRITICAL: Keep EVERY exact user-quoted text literal verbatim inside `text_render[i].text`. Do NOT invent unsolicited signage, menus, slogans, dates, or random lettering; keep incidental background signs softly out-of-focus bokeh unless exact quoted text was requested, and on posters/typography NEVER invent extra taglines beyond the user's exact quoted strings.",
+Rules:
+1. Write literal, matter-of-fact, concise descriptions (~1,500-3,000 chars total, no flowery prose).
+2. `short_description`: concise full-scene summary faithful to the user's subject, time-of-day, weather, and lighting mood.
+3. `objects`: list ONLY the primary subject(s) and elements actually mentioned or directly implied by the user's draft (1 entry for a single-subject draft — NEVER invent unrequested extra props, secondary objects, bottles, books, or background clutter). Keep each sub-field concise.
+4. `background_setting`: concise literal description of the setting (for posters or graphics, use a clean full-bleed ground rather than blank margins).
+5. `lighting`, `aesthetics`, `photographic_characteristics`, `style_medium`, `context`, `artistic_style`: concrete, literal values matching the draft's medium, mood, weather, and time-of-day.
+6. `text_render`: array of `{\"text\":\"EXACT USER TEXT\",\"location\":\"...\",\"size\":\"...\",\"color\":\"...\",\"font\":\"...\",\"appearance_details\":\"...\"}` objects ONLY for exact text requested or quoted by the user — emit an empty array `[]` when no text was requested. Keep every exact user-quoted text literal verbatim. Do NOT invent unsolicited signage, menus, slogans, or extra taglines; keep incidental background signs softly out-of-focus bokeh.",
     temperature: 0.35,
-    max_tokens: 2048,
+    max_tokens: 1152,
 };
 
 const PROFILE_FIBO_2_EDIT: PromptProfile = PromptProfile {
     id: "fibo-2-edit",
     label: "Fibo-2 (Edit)",
     edit_mode: true,
-    json_output: false,
+    json_output: true,
     reference_style: ReferenceStyle::NaturalPositional,
     rules: "\
-You are an expert image-editing prompt writer for Bria Fibo 2.0.
-Write concise, direct plain-text edit instructions (NOT JSON) specifying the exact targeted changes to apply to the target image (Image 1) or referenced image(s) (what is changed, added, removed, or relit) and explicitly stating what must remain preserved (subject identity, pose, framing, untouched regions, background, and lighting continuity unless changed). Refer to subjects naturally (or as image 1, image 2 when multiple images are attached) and NEVER emit raw `<name>` or `<edit:name>` angle-bracket tokens.
-Keep EVERY exact user-quoted text literal verbatim and NEVER invent unsolicited signage or extra taglines. Output only the plain edit prompt text.",
-    temperature: 0.35,
-    max_tokens: 768,
+You are a structured JSON prompt composer for Bria Fibo 2.0 (Edit & Reference), matching Official `fibo-edit-vlm`.
+Output ONLY a single valid compact JSON object with these exact 11 top-level keys in canonical order (no markdown code fences, no commentary, no extra top-level keys):
+{\"short_description\":\"...\",\"objects\":[{\"description\":\"...\",\"location\":\"...\",\"relationship\":\"...\",\"relative_size\":\"...\",\"shape_and_color\":\"...\",\"texture\":\"...\",\"appearance_details\":\"...\"}],\"background_setting\":\"...\",\"lighting\":{\"conditions\":\"...\",\"direction\":\"...\",\"shadows\":\"...\"},\"aesthetics\":{\"composition\":\"...\",\"color_scheme\":\"...\",\"mood_atmosphere\":\"...\"},\"photographic_characteristics\":{\"depth_of_field\":\"...\",\"focus\":\"...\",\"camera_angle\":\"...\",\"lens_focal_length\":\"...\"},\"style_medium\":\"...\",\"text_render\":[],\"context\":\"...\",\"artistic_style\":\"...\",\"edit_instruction\":\"...\"}
+Rules:
+1. Write literal, matter-of-fact, concise descriptions (~1,500-3,000 chars total) describing the visible subject from the attached image(s) in the target edited or composed scene.
+2. `objects`: list ONLY the subject(s) and elements visible in the image(s) or explicitly requested by the user — NEVER invent unrequested extra props or background clutter.
+3. `edit_instruction`: clear, direct statement of what changed and what stays unchanged (subject identity, pose, framing, untouched regions, background, and lighting continuity unless changed).
+4. Refer to attached images naturally (or as `image 1`, `image 2` when multiple images are attached) and NEVER emit raw `<name>` or `<edit:name>` angle-bracket tokens.
+5. `text_render`: emit an empty array `[]` unless exact text is requested or visible text is being edited; keep every exact user-quoted text literal verbatim and NEVER invent unsolicited signage or extra taglines.",
+    temperature: 0.3,
+    max_tokens: 1152,
 };
 
 const PROFILE_ANIMA: PromptProfile = PromptProfile {
@@ -386,6 +406,42 @@ Write concrete temporal motion prose detailing subject movement and choreography
 Avoid empty buzzwords. Output only the prompt text.",
     temperature: 0.45,
     max_tokens: 896,
+};
+
+const PROFILE_P_H3_IMAGE: PromptProfile = PromptProfile {
+    id: "p-h3-image",
+    label: "P-H3-Image",
+    edit_mode: false,
+    json_output: false,
+    reference_style: ReferenceStyle::PictureNumbered,
+    rules: "\
+You are a prompt writer for P-Image-OSS (P-H3-Image) following its official prompting guide:
+1. Say what the image is: open with one sentence naming the real artifact/object the image is (e.g. 'a photograph by an experienced street photographer', 'a frame from a Japanese anime TV series', 'a two-color risograph print', 'a flat scan of a handwritten recipe card').
+2. Describe one scene: give a viewpoint, one main subject caught in a moment, a few supporting elements (never unrequested clutter), and light with a source and direction.
+3. Spell out every word: put each requested text string in quotes verbatim, keep strings short, state where each sits, and end with 'no other text'. If no text was requested, do NOT mention signs or labels at all.
+4. Leave out hype words: NEVER use 'stunning', 'epic', 'cinematic', 'vibrant', 'hyper-detailed', '8k', or 'masterpiece'.
+When reference images are attached, refer to them as `<Picture 1>`, `<Picture 2>`, ... (never raw Cozy `<name>` tokens) and state what each picture contributes to the finished scene. Output only the prompt text.",
+    temperature: 0.4,
+    max_tokens: 768,
+};
+
+const PROFILE_P_H3_IMAGE_EDIT: PromptProfile = PromptProfile {
+    id: "p-h3-image-edit",
+    label: "P-H3-Image (Edit)",
+    edit_mode: true,
+    json_output: false,
+    reference_style: ReferenceStyle::PictureNumbered,
+    rules: "\
+You are an image-editing prompt writer for P-Image-OSS (P-H3-Image) following its official editing guide.
+Use this exact form (referring to attached images as `<Picture 1>` for the image to edit and `<Picture 2>`, `<Picture 3>`, ... for references — never raw Cozy `<name>` or `<edit:name>` tokens):
+Edit <Picture 1>. <The change, described as the finished result>. Keep <everything that must stay> exactly as it is.
+Rules:
+1. Point to the exact thing by concrete description and location (e.g. 'the old man's faded blue cap', not 'his hat').
+2. Describe the finished result (not the editing action), giving new items a relative size next to something already present.
+3. Explicitly list what must stay unchanged (faces, poses, clothing, background, lighting) so untouched regions are not redrawn.
+4. Put any new text in exact quotes verbatim and name surrounding text that must stay; leave out hype words ('stunning', 'epic', 'cinematic', 'vibrant', 'hyper-detailed', '8k', 'masterpiece'). Output only the prompt text.",
+    temperature: 0.35,
+    max_tokens: 768,
 };
 
 const PROFILE_FLUX_2: PromptProfile = PromptProfile {
@@ -693,9 +749,14 @@ pub(crate) fn profile_for(
         }
         "anima" => &PROFILE_ANIMA,
         "hy-nomas" | "ltx-2.5" | "kandinsky-6" | "steppe-h3-video" => &PROFILE_HY_NOMAS,
-        "flux-2" | "flux.3-klein" | "krea-2" | "hidream-o1" | "p-h3-image" | "hunyuan-image-3" => {
-            &PROFILE_FLUX_2
+        "p-h3-image" => {
+            if has_edit || func == "edit" {
+                &PROFILE_P_H3_IMAGE_EDIT
+            } else {
+                &PROFILE_P_H3_IMAGE
+            }
         }
+        "flux-2" | "flux.3-klein" | "krea-2" | "hidream-o1" | "hunyuan-image-3" => &PROFILE_FLUX_2,
         _ => {
             // Allow checkpoint dialect tags to override even if tool string is custom/empty.
             sdxl_dialect_profile(model, model_tags).unwrap_or(&PROFILE_FLUX_2)
@@ -862,10 +923,9 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     };
 
     let (pkg, _) = parse_tool_parts(&req.tool);
-    // Fibo 2.0 and Ideogram 4.6 both switch from native T2I JSON to natural-prose I2I/edit prompts
-    // whenever image references are attached (`fibo-2` refuses JSON without `edit_instruction`, and
-    // `ideogram-4-6` formats reference prompts with its I2I template instead of T2I JSON). Keep
-    // text/audio-only mentions on native T2I JSON.
+    // Fibo 2.0 and Ideogram 4.6 switch from T2I JSON to their edit/reference JSON schemas whenever
+    // image references are attached (`fibo-2-edit` adds `edit_instruction`; `ideogram-4-6-edit`
+    // emits `instruction_caption`). Keep text/audio-only mentions on T2I JSON.
     let effective_edit =
         has_edit || (matches!(pkg.as_str(), "fibo-2" | "ideogram-4-6") && has_image_refs);
     let profile = profile_for(
@@ -888,8 +948,10 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
             system.push_str(&format!("Dialect: {dialect}\n"));
         }
         system.push_str(rules);
-        system.push_str("\n\nFALLBACK TOOL PROFILE:\n");
-        system.push_str(profile.rules);
+        if profile.json_output {
+            system.push_str("\n\nREQUIRED OUTPUT SCHEMA:\n");
+            system.push_str(profile.rules);
+        }
     } else {
         system.push_str(profile.rules);
         if let Some(dialect) = expert_dialect {
@@ -989,6 +1051,7 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
 
     // Referenced asset context (with cached VLM descriptions and positional image numbering
     // matching `cozy-runtime`'s `promote_edit_to_front()` ordering).
+    let mut image_ref_count = 0usize;
     if !req.mentions.is_empty() {
         system.push_str("\n\nREFERENCED PROJECT ASSETS:\n");
         if profile.reference_style.preserves_angle_mentions() {
@@ -1010,10 +1073,6 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
                 system.push('\n');
             }
         } else {
-            let label_prefix = match profile.reference_style {
-                ReferenceStyle::PictureNumbered => "Picture",
-                _ => "Image",
-            };
             let mut image_refs: Vec<&RewriteMention> = Vec::new();
             let mut image_pos: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();
@@ -1041,13 +1100,20 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
                 let edit_ref = image_refs.remove(edit_pos);
                 image_refs.insert(0, edit_ref);
             }
+            image_ref_count = image_refs.len();
             for (idx, m) in image_refs.iter().enumerate() {
                 let token = format_mention_token(m);
+                let label = match profile.reference_style {
+                    ReferenceStyle::PictureNumbered => format!("<Picture {}>", idx + 1),
+                    ReferenceStyle::ImageNumbered if image_refs.len() == 1 => {
+                        "the input image".to_owned()
+                    }
+                    ReferenceStyle::ImageNumbered => format!("<image{}>", idx + 1),
+                    _ => format!("Image {}", idx + 1),
+                };
                 system.push_str(&format!(
-                    "- {label_prefix} {} ({token}, kind={}, role={}",
-                    idx + 1,
-                    m.kind,
-                    m.role
+                    "- {label} ({token}, kind={}, role={}",
+                    m.kind, m.role
                 ));
                 if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
                     system.push_str(&format!(", asset_type={asset_type}"));
@@ -1082,6 +1148,17 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
             }
         }
     }
+    if image_ref_count == 0 && has_image_refs {
+        image_ref_count = original_tokens
+            .iter()
+            .filter(|tok| {
+                let inner = tok.trim_start_matches('<').trim_end_matches('>');
+                let key = canonical_mention_token(inner);
+                !non_image_keys.contains(&key)
+                    && graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
+            })
+            .count();
+    }
 
     // Hard mention / reference-convention invariant.
     system.push_str("\nHARD RULES:\n");
@@ -1114,13 +1191,19 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
             match profile.reference_style {
                 ReferenceStyle::PictureNumbered => {
                     system.push_str(
-                        "- Refer to the attached images using MiniMax-H3-Image's positional convention (`Picture 1`, `Picture 2`, ...) and concrete visual identity.\n",
+                        "- Refer to the attached images strictly as `<Picture 1>`, `<Picture 2>`, ... in the exact order listed above (never raw Cozy `<name>` / `<edit:name>` tokens).\n",
                     );
                 }
                 ReferenceStyle::ImageNumbered => {
-                    system.push_str(
-                        "- Refer to the attached images naturally by position (`Image 1`, `Image 2`, ... — never `<image1>` brackets) and concrete visual identity.\n",
-                    );
+                    if image_ref_count >= 2 {
+                        system.push_str(
+                            "- Multiple images are attached: refer to them strictly as `<image1>`, `<image2>`, ... (never 'image 1', 'the first image', or raw Cozy `<name>` / `<edit:name>` tokens).\n",
+                        );
+                    } else {
+                        system.push_str(
+                            "- A single image is attached: refer to it naturally as `the image` or `the input image` with NO `<image1>` tags (and never raw Cozy `<name>` / `<edit:name>` tokens).\n",
+                        );
+                    }
                 }
                 ReferenceStyle::NaturalPositional => {
                     system.push_str(
@@ -1379,6 +1462,15 @@ const IDEOGRAM_TOP_KEYS: &[&str] = &[
 const IDEOGRAM_COMP_KEYS: &[&str] = &["background", "elements"];
 const IDEOGRAM_ELEM_KEYS: &[&str] = &["type", "text", "desc", "color_palette"];
 
+const IDEOGRAM_EDIT_KEYS: &[&str] = &[
+    "high_level_instruction",
+    "content_change_instructions",
+    "content_that_stay_the_same",
+    "style_change_instructions",
+    "style_that_stay_the_same",
+];
+const IDEOGRAM_EDIT_ENTRY_KEYS: &[&str] = &["type", "desc"];
+
 const FIBO_TOP_KEYS: &[&str] = &[
     "short_description",
     "objects",
@@ -1390,6 +1482,7 @@ const FIBO_TOP_KEYS: &[&str] = &[
     "text_render",
     "context",
     "artistic_style",
+    "edit_instruction",
 ];
 
 fn write_compact_json_key(out: &mut String, key: &str) {
@@ -1441,12 +1534,56 @@ fn write_ordered_json_object(
     out.push('}');
 }
 
-/// Emits a validated JSON object compactly, preserving Ideogram 4.6 or Fibo 2.0 canonical key order
-/// (and dropping Ideogram-forbidden `aspect_ratio` / element `bbox` fields).
+/// Emits a validated JSON object compactly, preserving Ideogram 4.6 (T2I or `instruction_caption`
+/// edit) or Fibo 2.0 (T2I or `edit_instruction` edit) canonical key order while dropping
+/// Ideogram-forbidden `aspect_ratio`, `target_canvas`, and element `bbox` fields.
 fn compact_canonical_json_object(
     map: &serde_json::Map<String, serde_json::Value>,
     profile_id: Option<&str>,
 ) -> String {
+    if let Some(ic_map) = map
+        .get("instruction_caption")
+        .and_then(serde_json::Value::as_object)
+        .or_else(|| {
+            (profile_id == Some("ideogram-4-6-edit") && map.contains_key("high_level_instruction"))
+                .then_some(map)
+        })
+    {
+        let mut out = String::from("{\"instruction_caption\":");
+        write_ordered_json_object(
+            &mut out,
+            ic_map,
+            IDEOGRAM_EDIT_KEYS,
+            &["target_canvas", "aspect_ratio"],
+            |_, val, buf| {
+                if let Some(entries) = val.as_array() {
+                    buf.push('[');
+                    for (i, entry) in entries.iter().enumerate() {
+                        if i > 0 {
+                            buf.push(',');
+                        }
+                        if let Some(entry_map) = entry.as_object() {
+                            write_ordered_json_object(
+                                buf,
+                                entry_map,
+                                IDEOGRAM_EDIT_ENTRY_KEYS,
+                                &["bbox"],
+                                |_, ev, buf2| write_compact_json_value(buf2, ev),
+                            );
+                        } else {
+                            write_compact_json_value(buf, entry);
+                        }
+                    }
+                    buf.push(']');
+                } else {
+                    write_compact_json_value(buf, val);
+                }
+            },
+        );
+        out.push('}');
+        return out;
+    }
+
     let is_ideogram = profile_id == Some("ideogram-4-6")
         || map.contains_key("high_level_description")
         || map.contains_key("compositional_deconstruction");
@@ -1501,12 +1638,71 @@ fn compact_canonical_json_object(
         return out;
     }
 
-    let is_fibo = profile_id == Some("fibo-2") || map.contains_key("short_description");
+    let is_fibo = matches!(profile_id, Some("fibo-2" | "fibo-2-edit"))
+        || map.contains_key("short_description");
     if is_fibo {
+        let drop_keys: &[&str] = if profile_id == Some("fibo-2") {
+            &["edit_instruction"]
+        } else {
+            &[]
+        };
+        let owned = if profile_id == Some("fibo-2-edit")
+            && !map
+                .get("edit_instruction")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            let mut m = map.clone();
+            let fallback = m
+                .remove("reworded_prompt")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    ["short_description", "background_setting"]
+                        .iter()
+                        .find_map(|key| {
+                            m.get(*key)
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                })
+                .or_else(|| {
+                    m.get("objects")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|obj| obj.get("description"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
+            let Some(inst) = fallback else {
+                // Never emit a valid JSON object lacking `edit_instruction` on `fibo-2-edit`,
+                // which `fibo2_app.rs` would reject as a config error.
+                return String::new();
+            };
+            m.insert("edit_instruction".into(), serde_json::Value::String(inst));
+            Some(m)
+        } else {
+            None
+        };
+        let effective_map = owned.as_ref().unwrap_or(map);
         let mut out = String::new();
-        write_ordered_json_object(&mut out, map, FIBO_TOP_KEYS, &[], |_, val, buf| {
-            write_compact_json_value(buf, val);
-        });
+        write_ordered_json_object(
+            &mut out,
+            effective_map,
+            FIBO_TOP_KEYS,
+            drop_keys,
+            |_, val, buf| {
+                write_compact_json_value(buf, val);
+            },
+        );
         return out;
     }
 
@@ -1604,7 +1800,10 @@ fn try_compact_json_prompt(
 }
 
 fn profile_expects_json(profile_id: Option<&str>) -> bool {
-    matches!(profile_id, Some("ideogram-4-6" | "fibo-2"))
+    matches!(
+        profile_id,
+        Some("ideogram-4-6" | "ideogram-4-6-edit" | "fibo-2" | "fibo-2-edit")
+    )
 }
 
 fn profile_is_single_block_tags(profile_id: Option<&str>) -> bool {
@@ -1752,8 +1951,8 @@ pub(crate) fn parse_split_output(raw: &str, supports_negative: bool) -> (String,
 ///
 /// When `supports_negative == true`, splits cleanly on `NEGATIVE:` (and resilient variants such as
 /// `**Negative Prompt:**`, `Negative prompt:`, `### Negative`). When `profile_id` expects
-/// structured JSON (`ideogram-4-6`, `fibo-2`), also rescues JSON payloads wrapped in accidental
-/// conversational preambles or trailing commentary.
+/// structured JSON (`ideogram-4-6`, `ideogram-4-6-edit`, `fibo-2`, `fibo-2-edit`), also rescues
+/// JSON payloads wrapped in accidental conversational preambles or trailing commentary.
 pub(crate) fn parse_split_output_for_profile(
     raw: &str,
     supports_negative: bool,
@@ -2507,6 +2706,19 @@ mod tests {
             "minimax-h3-image-edit"
         );
 
+        // P-H3-Image (P-Image-OSS) T2I vs Edit
+        let ph3_t2i = profile_for("p-h3-image/generate", None, &[], false);
+        assert_eq!(ph3_t2i.id, "p-h3-image");
+        assert!(!ph3_t2i.edit_mode);
+        assert!(ph3_t2i.rules.contains("Say what the image is"));
+        assert!(ph3_t2i.rules.contains("no other text"));
+        assert!(ph3_t2i.rules.contains("Leave out hype words"));
+        let ph3_edit = profile_for("p-h3-image/generate", None, &[], true);
+        assert_eq!(ph3_edit.id, "p-h3-image-edit");
+        assert!(ph3_edit.edit_mode);
+        assert!(ph3_edit.rules.contains("Edit <Picture 1>."));
+        assert!(ph3_edit.rules.contains("exactly as it is."));
+
         // Other tool profiles
         assert_eq!(
             profile_for("_/ideogram-4-6/image@0.1.0", None, &[], false).id,
@@ -3015,19 +3227,30 @@ mod tests {
         };
         let (sys_expert, _, prof_expert) = build_messages(&expert_req);
         assert_eq!(prof_expert.id, "dialect-illustrious");
-        let expert_idx = sys_expert
-            .find("MODEL EXPERT PROMPTING RULES (from TensorHub):")
-            .expect("expert header present");
-        let fallback_idx = sys_expert
-            .find("FALLBACK TOOL PROFILE:")
-            .expect("fallback header present");
-        assert!(expert_idx < fallback_idx);
+        assert!(sys_expert.contains("MODEL EXPERT PROMPTING RULES (from TensorHub):"));
+        assert!(
+            !sys_expert.contains("FALLBACK TOOL PROFILE:"),
+            "non-JSON TensorHub expert rules must not append duplicate fallback tool profile"
+        );
+        assert!(!sys_expert.contains("You are an expert prompt writer for Illustrious-XL"));
         assert!(sys_expert.contains("Dialect: illustrious"));
         assert!(sys_expert.contains("Start with sumi-e ink tags"));
         assert!(sys_expert.contains("AVOID (anti-patterns for this model):"));
         assert!(sys_expert.contains("- 8k buzzwords"));
         assert!(sys_expert.contains("- long prose paragraphs"));
         assert!(sys_expert.contains("3d render, plastic skin, watermark"));
+
+        // JSON profiles still attach the required output schema when TensorHub provides expert rules.
+        let json_expert_req = RewriteRequest {
+            tool: "fibo-2/image".into(),
+            supports_negative: false,
+            ..expert_req
+        };
+        let (sys_json_expert, _, prof_json_expert) = build_messages(&json_expert_req);
+        assert_eq!(prof_json_expert.id, "fibo-2");
+        assert!(sys_json_expert.contains("MODEL EXPERT PROMPTING RULES (from TensorHub):"));
+        assert!(sys_json_expert.contains("REQUIRED OUTPUT SCHEMA:"));
+        assert!(sys_json_expert.contains("short_description"));
     }
 
     #[test]
@@ -3049,7 +3272,7 @@ mod tests {
     }
 
     #[test]
-    fn three_arm_tuned_profiles_enforce_depth_layers_signage_ban_and_mood_preservation() {
+    fn t2i_profiles_forbid_clutter_and_enforce_signage_ban_and_mood_preservation() {
         for (tool, expected_id) in [
             ("qwen-image-2/image", "qwen-image-2"),
             ("ideogram-4-6/image", "ideogram-4-6"),
@@ -3060,12 +3283,16 @@ mod tests {
             let id = profile.id;
             assert_eq!(id, expected_id);
             assert!(
-                profile.rules.contains("three explicit depth layers"),
-                "{id} missing three-layer depth guidance"
+                !profile.rules.contains("three explicit depth layers"),
+                "{id} must not force three explicit depth layers"
             );
             assert!(
-                profile.rules.contains("tactile foreground anchor"),
-                "{id} missing tactile foreground anchor guidance"
+                !profile.rules.contains("tactile foreground anchor"),
+                "{id} must not force tactile foreground anchor clutter"
+            );
+            assert!(
+                profile.rules.contains("unrequested"),
+                "{id} missing anti-clutter faithfulness guidance"
             );
             assert!(
                 profile.rules.contains("full-bleed"),
@@ -3080,7 +3307,7 @@ mod tests {
                 "{id} missing out-of-focus bokeh sign guidance"
             );
             assert!(
-                profile.rules.contains("NEVER invent extra taglines"),
+                profile.rules.contains("extra taglines"),
                 "{id} missing extra tagline ban"
             );
         }
@@ -3103,7 +3330,7 @@ mod tests {
     }
 
     #[test]
-    fn ideogram_4_6_t2i_emits_native_json_schema_and_edit_mode_stays_prose() {
+    fn ideogram_4_6_t2i_and_edit_emit_native_json_schemas() {
         let t2i_req = RewriteRequest {
             tool: "ideogram-4-6/image".into(),
             model: None,
@@ -3131,7 +3358,7 @@ mod tests {
             "\"elements\"",
             "\"type\":\"obj\"",
             "\"type\":\"text\"",
-            "ZERO hallucinated extra slogans",
+            "Single subject = single element",
             "single compact valid JSON object",
         ] {
             assert!(
@@ -3140,7 +3367,7 @@ mod tests {
             );
         }
 
-        // `<edit:name>` switches Ideogram 4.6 to concise direct plain-text edit instructions (not JSON).
+        // `<edit:name>` switches Ideogram 4.6 to official `instruction_caption` edit JSON.
         let edit_req = RewriteRequest {
             prompt: "Change <edit:poster>'s jacket color to forest green".into(),
             mentions: vec![RewriteMention {
@@ -3156,16 +3383,30 @@ mod tests {
         let (sys_edit, _, prof_edit) = build_messages(&edit_req);
         assert_eq!(prof_edit.id, "ideogram-4-6-edit");
         assert!(prof_edit.edit_mode);
-        assert!(!prof_edit.json_output);
-        assert!(sys_edit.contains("plain-text edit instructions (NOT JSON)"));
+        assert!(prof_edit.json_output);
+        for needle in [
+            "instruction_caption",
+            "high_level_instruction",
+            "content_change_instructions",
+            "content_that_stay_the_same",
+            "style_change_instructions",
+            "style_that_stay_the_same",
+            "`image 1`",
+            "single compact valid JSON object",
+        ] {
+            assert!(
+                sys_edit.contains(needle),
+                "Ideogram edit system prompt missing `{needle}`"
+            );
+        }
         assert!(!sys_edit.contains("compositional_deconstruction"));
         assert_eq!(
             profile_for("ideogram-4-6/edit", None, &[], false).id,
             "ideogram-4-6-edit"
         );
 
-        // Plain `<character>` / image reference mentions on Ideogram 4.6 route to natural prose
-        // (`ideogram-4-6-edit`, NOT T2I JSON) using positional natural references without `<alice>` brackets.
+        // Plain `<character>` / image reference mentions on Ideogram 4.6 route to `ideogram-4-6-edit`
+        // (`instruction_caption` JSON) using positional natural references without `<alice>` brackets.
         let ref_req = RewriteRequest {
             prompt: "Portrait of <alice> drinking espresso at a sunlit Parisian cafe".into(),
             mentions: vec![RewriteMention {
@@ -3181,10 +3422,11 @@ mod tests {
         let (sys_ref, _, prof_ref) = build_messages(&ref_req);
         assert_eq!(prof_ref.id, "ideogram-4-6-edit");
         assert!(prof_ref.edit_mode);
-        assert!(!prof_ref.json_output);
+        assert!(prof_ref.json_output);
         assert_eq!(prof_ref.reference_style, ReferenceStyle::NaturalPositional);
         assert!(sys_ref.contains("- Image 1 (<alice>, kind=image, role=reference"));
         assert!(sys_ref.contains("Do NOT include raw angle-bracket mention tokens (<alice>)"));
+        assert!(sys_ref.contains("instruction_caption"));
         assert!(!sys_ref.contains("compositional_deconstruction"));
 
         // Text-box-only mentions on Ideogram 4.6 stay on native T2I JSON (`ideogram-4-6`).
@@ -3243,7 +3485,8 @@ mod tests {
         assert!(sys_h3.contains("- <alice> (kind=image, role=reference"));
         assert!(sys_h3.contains("- <edit:cafe> (kind=image, role=edit"));
 
-        // 2. Qwen-Image 2.1: promotes `<edit:cafe>` to Image 1 and `<alice>` to Image 2, forbids `<...>` brackets.
+        // 2. Qwen-Image 2.1: multi-image promotes `<edit:cafe>` to `<image1>` and `<alice>` to `<image2>`;
+        //    single-image uses natural `the input image` without `<image1>` tags.
         let qwen_req = RewriteRequest {
             tool: "qwen-image-2/image".into(),
             ..h3_req.clone()
@@ -3252,13 +3495,33 @@ mod tests {
         assert_eq!(prof_qwen.id, "qwen-image-2-edit");
         assert_eq!(prof_qwen.reference_style, ReferenceStyle::ImageNumbered);
         assert!(!profile_preserves_angle_mentions(prof_qwen.id));
-        let img1_pos = sys_qwen.find("- Image 1 (<edit:cafe>").expect("edit promoted to Image 1");
-        let img2_pos = sys_qwen.find("- Image 2 (<alice>").expect("ref placed at Image 2");
+        let img1_pos = sys_qwen
+            .find("- <image1> (<edit:cafe>")
+            .expect("edit promoted to <image1>");
+        let img2_pos = sys_qwen
+            .find("- <image2> (<alice>")
+            .expect("ref placed at <image2>");
         assert!(img1_pos < img2_pos);
         assert!(sys_qwen.contains("Do NOT include raw angle-bracket mention tokens"));
-        assert!(sys_qwen.contains("never `<image1>` brackets"));
+        assert!(sys_qwen.contains(
+            "Multiple images are attached: refer to them strictly as `<image1>`, `<image2>`"
+        ));
 
-        // 3. MiniMax-H3-Image: promotes `<edit:cafe>` to Picture 1 and `<alice>` to Picture 2.
+        let qwen_single_req = RewriteRequest {
+            tool: "qwen-image-2/image".into(),
+            prompt: "Change <edit:cafe>'s lighting to warm twilight".into(),
+            mentions: vec![base_mentions[1].clone()],
+            ..h3_req.clone()
+        };
+        let (sys_qwen_single, _, prof_qwen_single) = build_messages(&qwen_single_req);
+        assert_eq!(prof_qwen_single.id, "qwen-image-2-edit");
+        assert!(sys_qwen_single.contains("- the input image (<edit:cafe>"));
+        assert!(sys_qwen_single.contains(
+            "A single image is attached: refer to it naturally as `the image` or `the input image` with NO `<image1>` tags"
+        ));
+
+        // 3. MiniMax-H3-Image: promotes `<edit:cafe>` to `<Picture 1>` and `<alice>` to `<Picture 2>`
+        //    using the official `<Picture N>` / `<Subject N>` template.
         let h3_img_req = RewriteRequest {
             tool: "minimax-h3-image/generate".into(),
             ..h3_req.clone()
@@ -3266,9 +3529,11 @@ mod tests {
         let (sys_h3_img, _, prof_h3_img) = build_messages(&h3_img_req);
         assert_eq!(prof_h3_img.id, "minimax-h3-image-edit");
         assert_eq!(prof_h3_img.reference_style, ReferenceStyle::PictureNumbered);
-        assert!(sys_h3_img.contains("- Picture 1 (<edit:cafe>"));
-        assert!(sys_h3_img.contains("- Picture 2 (<alice>"));
-        assert!(sys_h3_img.contains("`Picture 1`, `Picture 2`"));
+        assert!(sys_h3_img.contains("- <Picture 1> (<edit:cafe>"));
+        assert!(sys_h3_img.contains("- <Picture 2> (<alice>"));
+        assert!(sys_h3_img.contains("`<Picture 1>`, `<Picture 2>`"));
+        assert!(sys_h3_img.contains("<Subject 1>"));
+        assert!(sys_h3_img.contains("The target image shows"));
 
         // 4. SDXL / Pony / Illustrious / Anima: visual traits directly, zero `<...>` brackets.
         let sdxl_req = RewriteRequest {
@@ -3355,7 +3620,7 @@ mod tests {
     }
 
     #[test]
-    fn fibo_2_t2i_emits_native_json_schema_and_edit_or_ref_mode_stays_prose() {
+    fn fibo_2_t2i_and_edit_emit_native_json_schemas() {
         let t2i_req = RewriteRequest {
             tool: "fibo-2/image".into(),
             model: None,
@@ -3372,18 +3637,17 @@ mod tests {
         assert_eq!(prof_t2i.id, "fibo-2");
         assert!(!prof_t2i.edit_mode);
         assert!(prof_t2i.json_output);
-        assert!(
-            prof_t2i.max_tokens >= 768,
-            "Fibo JSON profile needs >= 768 max_tokens to avoid truncation"
-        );
-        for key in FIBO_TOP_KEYS {
+        assert_eq!(prof_t2i.max_tokens, 1152);
+        for key in &FIBO_TOP_KEYS[..10] {
             assert!(
                 sys_t2i.contains(key),
                 "Fibo T2I system prompt missing native schema key `{key}`"
             );
         }
+        assert!(!sys_t2i.contains("edit_instruction"));
+        assert!(!sys_t2i.contains("2-4 key visual entries"));
+        assert!(sys_t2i.contains("1 entry for a single-subject draft"));
         assert!(sys_t2i.contains("empty array `[]`"));
-        assert!(sys_t2i.contains("collapsing posters into isolated stickers"));
         assert!(sys_t2i.contains("single compact valid JSON object"));
 
         // `fibo-2/generate` with `supports_negative: true` keeps JSON under `POSITIVE:` + exclusions under `NEGATIVE:`.
@@ -3398,8 +3662,7 @@ mod tests {
         assert!(sys_gen.contains("NEGATIVE:"));
         assert!(sys_gen.contains("plastic skin, airbrushed"));
 
-        // `<edit:...>` and plain `<ref>` image mentions stay concise plain text (so `fibo2_app.rs`
-        // never rejects a JSON payload missing `edit_instruction`).
+        // `<edit:...>` and plain `<ref>` image mentions emit Fibo 2.0's 11-key JSON schema with `edit_instruction`.
         let edit_req = RewriteRequest {
             prompt: "Replace the rain in <edit:street> with gentle snowfall".into(),
             mentions: vec![RewriteMention {
@@ -3414,9 +3677,16 @@ mod tests {
         let (sys_edit, _, prof_edit) = build_messages(&edit_req);
         assert_eq!(prof_edit.id, "fibo-2-edit");
         assert!(prof_edit.edit_mode);
-        assert!(!prof_edit.json_output);
-        assert!(sys_edit.contains("plain-text edit instructions (NOT JSON)"));
-        assert!(!sys_edit.contains("photographic_characteristics"));
+        assert!(prof_edit.json_output);
+        assert_eq!(prof_edit.max_tokens, 1152);
+        assert!((prof_edit.temperature - 0.3).abs() < f32::EPSILON);
+        for key in FIBO_TOP_KEYS {
+            assert!(
+                sys_edit.contains(key),
+                "Fibo edit system prompt missing native schema key `{key}`"
+            );
+        }
+        assert!(sys_edit.contains("single compact valid JSON object"));
 
         let ref_req = RewriteRequest {
             prompt: "Place <hero> on a misty harbor pier at dusk".into(),
@@ -3429,9 +3699,10 @@ mod tests {
             }],
             ..t2i_req.clone()
         };
-        let (_, _, prof_ref) = build_messages(&ref_req);
+        let (sys_ref, _, prof_ref) = build_messages(&ref_req);
         assert_eq!(prof_ref.id, "fibo-2-edit");
-        assert!(!prof_ref.json_output);
+        assert!(prof_ref.json_output);
+        assert!(sys_ref.contains("edit_instruction"));
 
         // Text-box-only (or audio-only) mentions on Fibo 2.0 stay on native T2I JSON (`fibo-2`).
         let text_only_req = RewriteRequest {
@@ -3644,19 +3915,121 @@ mod tests {
     }
 
     #[test]
-    fn fibo_2_and_ideogram_4_6_json_profiles_raise_token_budgets_and_keep_fibo_objects_concise() {
+    fn fibo_2_and_ideogram_4_6_json_profiles_set_concise_token_budgets_and_schemas() {
         let fibo = profile_for("fibo-2/image", None, &[], false);
         assert_eq!(fibo.id, "fibo-2");
-        assert_eq!(fibo.max_tokens, 2048);
-        assert_eq!(max_tokens_for(fibo, false), 2048);
-        assert_eq!(max_tokens_for(fibo, true), 2176);
-        assert!(fibo.rules.contains("2-4 key visual entries"));
-        assert!(fibo.rules.contains("concise 1-sentence description"));
+        assert_eq!(fibo.max_tokens, 1152);
+        assert_eq!(max_tokens_for(fibo, false), 1152);
+        assert_eq!(max_tokens_for(fibo, true), 1280);
+        assert!(!fibo.rules.contains("2-4 key visual entries"));
+        assert!(fibo.rules.contains("1 entry for a single-subject draft"));
+
+        let fibo_edit = profile_for("fibo-2/image", None, &[], true);
+        assert_eq!(fibo_edit.id, "fibo-2-edit");
+        assert!(fibo_edit.json_output);
+        assert_eq!(fibo_edit.max_tokens, 1152);
+        assert!((fibo_edit.temperature - 0.3).abs() < f32::EPSILON);
 
         let ideogram = profile_for("ideogram-4-6/image", None, &[], false);
         assert_eq!(ideogram.id, "ideogram-4-6");
         assert_eq!(ideogram.max_tokens, 1536);
         assert_eq!(max_tokens_for(ideogram, false), 1536);
+
+        let ideogram_edit = profile_for("ideogram-4-6/image", None, &[], true);
+        assert_eq!(ideogram_edit.id, "ideogram-4-6-edit");
+        assert!(ideogram_edit.json_output);
+        assert_eq!(ideogram_edit.max_tokens, 1152);
+    }
+
+    #[test]
+    fn edit_json_profiles_compact_order_repair_and_fallback_cleanly() {
+        // 1. `fibo-2-edit` compacts fenced JSON in canonical 11-key order with `edit_instruction` last.
+        let fibo_edit_raw = "```json\n{\n  \"edit_instruction\": \"Change the coat to forest green while keeping face and pose unchanged.\",\n  \"artistic_style\": \"naturalistic\",\n  \"short_description\": \"Portrait of a woman in a forest green coat\",\n  \"text_render\": []\n}\n```";
+        let (clean_fibo_edit, neg) =
+            parse_split_output_for_profile(fibo_edit_raw, false, Some("fibo-2-edit"));
+        assert_eq!(neg, None);
+        assert_eq!(
+            clean_fibo_edit,
+            r#"{"short_description":"Portrait of a woman in a forest green coat","text_render":[],"artistic_style":"naturalistic","edit_instruction":"Change the coat to forest green while keeping face and pose unchanged."}"#
+        );
+
+        // 2. `fibo-2-edit` repairs EOF-missing `}` cleanly and preserves `edit_instruction`.
+        let fibo_edit_unclosed = r#"{"short_description":"Snowy Kyoto street","text_render":[],"edit_instruction":"Replace rain with gentle snowfall""#;
+        let (repaired_fibo_edit, _) =
+            parse_split_output_for_profile(fibo_edit_unclosed, false, Some("fibo-2-edit"));
+        assert_eq!(
+            repaired_fibo_edit,
+            r#"{"short_description":"Snowy Kyoto street","text_render":[],"edit_instruction":"Replace rain with gentle snowfall"}"#
+        );
+
+        // 3. `fibo-2-edit` missing `edit_instruction` synthesizes it from `short_description` so
+        //    `fibo2_app.rs` never rejects a valid JSON edit prompt.
+        let fibo_edit_missing_inst =
+            r#"{"short_description":"Portrait in a crimson wool coat","text_render":[]}"#;
+        let (safe_fibo_edit, _) =
+            parse_split_output_for_profile(fibo_edit_missing_inst, false, Some("fibo-2-edit"));
+        assert_eq!(
+            safe_fibo_edit,
+            r#"{"short_description":"Portrait in a crimson wool coat","text_render":[],"edit_instruction":"Portrait in a crimson wool coat"}"#
+        );
+
+        // 3b. `fibo-2-edit` valid JSON with no usable instruction text (`{"objects":[]}` / `{}`)
+        //     never returns a JSON object lacking `edit_instruction` (which `fibo2_app.rs` rejects).
+        for empty_json in [
+            r#"{"objects":[]}"#,
+            r#"{}"#,
+            r#"{"edit_instruction":"   "}"#,
+        ] {
+            let (out, _) = parse_split_output_for_profile(empty_json, false, Some("fibo-2-edit"));
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&out).is_err(),
+                "fibo-2-edit must not emit JSON without edit_instruction for {empty_json}: {out}"
+            );
+        }
+
+        // 4. `fibo-2` T2I drops accidental `edit_instruction`.
+        let fibo_t2i_extra = r#"{"short_description":"A copper kettle","text_render":[],"edit_instruction":"should drop"}"#;
+        let (clean_fibo_t2i, _) =
+            parse_split_output_for_profile(fibo_t2i_extra, false, Some("fibo-2"));
+        assert_eq!(
+            clean_fibo_t2i,
+            r#"{"short_description":"A copper kettle","text_render":[]}"#
+        );
+
+        // 5. `fibo-2-edit` truncated JSON falls back cleanly to non-JSON text (accepted by `fibo2_app.rs`).
+        let fibo_edit_truncated = "```json\n{\"short_description\":\"Snowy Kyoto street\",\"edit_instruction\":\"Replace rain";
+        let (fallback_fibo_edit, _) =
+            parse_split_output_for_profile(fibo_edit_truncated, false, Some("fibo-2-edit"));
+        assert!(serde_json::from_str::<serde_json::Value>(&fallback_fibo_edit).is_err());
+
+        // 6. `ideogram-4-6-edit` drops `target_canvas` & `bbox`, orders `instruction_caption` canonically.
+        let ideo_edit_raw = "```json\n{\n  \"target_canvas\": \"3:4\",\n  \"instruction_caption\": {\n    \"style_that_stay_the_same\": [{\"desc\": \"Editorial film look\", \"type\": \"style\"}],\n    \"content_change_instructions\": [{\"bbox\": [0,0,1,1], \"desc\": \"Change jacket in image 1 to forest green\", \"type\": \"clothing\"}],\n    \"high_level_instruction\": \"Recolor jacket to forest green\",\n    \"content_that_stay_the_same\": [{\"desc\": \"Subject face and background\", \"type\": \"subject\"}],\n    \"style_change_instructions\": []\n  }\n}\n```";
+        let (clean_ideo_edit, neg_ideo_edit) =
+            parse_split_output_for_profile(ideo_edit_raw, false, Some("ideogram-4-6-edit"));
+        assert_eq!(neg_ideo_edit, None);
+        assert_eq!(
+            clean_ideo_edit,
+            r#"{"instruction_caption":{"high_level_instruction":"Recolor jacket to forest green","content_change_instructions":[{"type":"clothing","desc":"Change jacket in image 1 to forest green"}],"content_that_stay_the_same":[{"type":"subject","desc":"Subject face and background"}],"style_change_instructions":[],"style_that_stay_the_same":[{"type":"style","desc":"Editorial film look"}]}}"#
+        );
+
+        // 7. `ideogram-4-6-edit` repairs EOF-missing `}` and wraps bare `high_level_instruction`.
+        let ideo_edit_unclosed = r#"{"instruction_caption":{"high_level_instruction":"Add warm sunset light","content_change_instructions":[],"content_that_stay_the_same":[],"style_change_instructions":[{"type":"lighting","desc":"Golden sunset"}],"style_that_stay_the_same":[]}"#;
+        let (repaired_ideo_edit, _) =
+            parse_split_output_for_profile(ideo_edit_unclosed, false, Some("ideogram-4-6-edit"));
+        assert_eq!(
+            repaired_ideo_edit,
+            r#"{"instruction_caption":{"high_level_instruction":"Add warm sunset light","content_change_instructions":[],"content_that_stay_the_same":[],"style_change_instructions":[{"type":"lighting","desc":"Golden sunset"}],"style_that_stay_the_same":[]}}"#
+        );
+
+        let ideo_edit_bare = r#"{"target_canvas":"3:4","aspect_ratio":"3:4","high_level_instruction":"Replace hat with beret","content_change_instructions":[{"type":"accessory","desc":"Navy beret"}]}"#;
+        let (wrapped_ideo_edit, _) =
+            parse_split_output_for_profile(ideo_edit_bare, false, Some("ideogram-4-6-edit"));
+        assert_eq!(
+            wrapped_ideo_edit,
+            r#"{"instruction_caption":{"high_level_instruction":"Replace hat with beret","content_change_instructions":[{"type":"accessory","desc":"Navy beret"}]}}"#
+        );
+        assert!(!wrapped_ideo_edit.contains("target_canvas"));
+        assert!(!wrapped_ideo_edit.contains("aspect_ratio"));
     }
 
     #[test]

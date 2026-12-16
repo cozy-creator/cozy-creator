@@ -877,7 +877,25 @@ impl Holding {
         let stand = doc.stand(&lock);
         drop(_access);
         let mut fields = written;
-        let reserved = callable.tool.as_ref().map(|tool| tool.reserved.clone()).unwrap_or_default();
+        let mut reserved = callable
+            .tool
+            .as_ref()
+            .map(|tool| tool.reserved.clone())
+            .unwrap_or_default();
+        if reserved.is_empty()
+            && let Some(builtin) = api::builtins::find(package)
+        {
+            reserved = builtin
+                .interface()
+                .callables
+                .into_iter()
+                .find_map(|c| {
+                    c.tool
+                        .filter(|t| !t.reserved.is_empty())
+                        .map(|t| t.reserved)
+                })
+                .unwrap_or_default();
+        }
         doc.worded(&mut fields, &reserved);
         let own: Vec<binder::Inline> = inline.iter().map(|(named, _)| named.clone()).collect();
         // Its pickup is written (`pickup.take=…`), which the binder reads as a run's own gesture.

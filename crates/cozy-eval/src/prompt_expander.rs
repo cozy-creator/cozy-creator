@@ -387,6 +387,13 @@ pub fn infer_dry_run_profile_id(
                 "minimax-h3-image".to_owned()
             }
         }
+        Some("p-h3-image") => {
+            if edit {
+                "p-h3-image-edit".to_owned()
+            } else {
+                "p-h3-image".to_owned()
+            }
+        }
         Some("qwen-image-2") => {
             if edit {
                 "qwen-image-2-edit".to_owned()
@@ -649,8 +656,8 @@ pub fn clean_rewritten_prompt(raw: &str) -> String {
 }
 
 /// Profile-aware sanitizer mirroring `crates/calcifer/src/rewrite.rs` (`#4546`, `#4561`):
-/// compacts & repairs JSON objects on `ideogram-4-6`/`fibo-2` T2I and clips post-EOS drift on
-/// tag-dialect/SDXL positive prompts.
+/// compacts & repairs JSON objects on `ideogram-4-6`/`ideogram-4-6-edit`/`fibo-2`/`fibo-2-edit`
+/// and clips post-EOS drift on tag-dialect/SDXL positive prompts.
 pub fn clean_rewritten_prompt_for_profile(raw: &str, profile_id: Option<&str>) -> String {
     const POS_HEADERS: &[&str] = &[
         "positive prompt",
@@ -661,7 +668,10 @@ pub fn clean_rewritten_prompt_for_profile(raw: &str, profile_id: Option<&str>) -
     ];
     let stripped = strip_think_blocks(raw);
     let mut s = stripped.trim();
-    let expects_json = matches!(profile_id, Some("ideogram-4-6" | "fibo-2"));
+    let expects_json = matches!(
+        profile_id,
+        Some("ideogram-4-6" | "ideogram-4-6-edit" | "fibo-2" | "fibo-2-edit")
+    );
     let is_single_block = matches!(
         profile_id,
         Some("dialect-pony" | "dialect-illustrious" | "dialect-noobai" | "sdxl" | "anima")
@@ -916,6 +926,17 @@ pub fn check_prompt_contracts(
                 Vec::new()
             } else {
                 extract_mention_tokens(rewritten_prompt)
+                    .into_iter()
+                    .filter(|tok| {
+                        !(matches!(profile_id, "qwen-image-2" | "qwen-image-2-edit")
+                            && tok
+                                .strip_prefix("<image")
+                                .and_then(|s| s.strip_suffix('>'))
+                                .is_some_and(|n| {
+                                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                                }))
+                    })
+                    .collect()
             };
             let ok = leaked.is_empty();
             (Vec::new(), leaked, ok)
@@ -976,6 +997,14 @@ pub fn check_prompt_contracts(
                 .and_then(|v| v.as_object().cloned())
                 .is_some_and(|obj| obj.contains_key("short_description")),
         ),
+        "fibo-2-edit" => Some(
+            serde_json::from_str::<Value>(rewritten_prompt.trim())
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .is_some_and(|obj| {
+                    obj.contains_key("short_description") && obj.contains_key("edit_instruction")
+                }),
+        ),
         "ideogram-4-6" if !has_refs => Some(
             serde_json::from_str::<Value>(rewritten_prompt.trim())
                 .ok()
@@ -983,6 +1012,16 @@ pub fn check_prompt_contracts(
                 .is_some_and(|obj| {
                     obj.contains_key("high_level_description")
                         && obj.contains_key("compositional_deconstruction")
+                }),
+        ),
+        "ideogram-4-6-edit" => Some(
+            serde_json::from_str::<Value>(rewritten_prompt.trim())
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .is_some_and(|obj| {
+                    obj.get("instruction_caption")
+                        .and_then(Value::as_object)
+                        .is_some_and(|ic| ic.contains_key("high_level_instruction"))
                 }),
         ),
         _ => None,
