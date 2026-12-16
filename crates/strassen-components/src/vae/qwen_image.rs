@@ -1810,14 +1810,64 @@ impl QwenImage21ResidualBlock {
     }
 }
 
-/// Maximum `head_dim` supported directly by CUDA `strassen_flash_sdpa_hd512_bf16`.
-/// Above this threshold (`768` in Qwen-Image 2.1 encoder mid-block, `1152` in decoder mid-block),
-/// CUDA falls back to [`single_head_sdpa_large_dim`] so mid-block attention never returns
-/// `cudaErrorInvalidValue`.
+/// Maximum `head_dim` accelerated by Tensor Core flash SDPA backends (`Cudnn9Flash` <= 256,
+/// `StrassenFlashMma` == 128). Above `256` (notably `384` in Krea-2's 8× `QwenImageRgb` VAE,
+/// `768` in Qwen-Image 2.1 encoder, and `1152` in decoder), `select_sdpa_backend` falls back to
+/// slow scalar `StrassenFlashScalar` (or errors above [`CUDA_FLASH_SDPA_MAX_HEAD_DIM`]), so CUDA
+/// BF16 routes to [`single_head_sdpa_large_dim`] (`cuBLASLt` tiled GEMM + `row_softmax_bf16`).
+const CUDA_FAST_FLASH_SDPA_MAX_HEAD_DIM: usize = 256;
+
+/// Hard maximum `head_dim` accepted by CUDA `strassen_flash_sdpa_bf16_scalar`. Above this limit
+/// (`768` / `1152`), CUDA MUST route to [`single_head_sdpa_large_dim`] regardless of dtype or
+/// sidecar capabilities so mid-block attention never returns `cudaErrorInvalidValue`.
 const CUDA_FLASH_SDPA_MAX_HEAD_DIM: usize = 512;
 
 /// Default query tile size (`Bq`) for GPU tiled cuBLASLt + row-softmax single-head SDPA.
 const LARGE_DIM_SDPA_TILE_Q: usize = 2048;
+
+#[inline]
+fn should_use_tiled_single_head_sdpa(
+    is_cuda: bool,
+    has_row_softmax: bool,
+    dtype: DType,
+    head_dim: usize,
+) -> bool {
+    is_cuda
+        && (head_dim > CUDA_FLASH_SDPA_MAX_HEAD_DIM
+            || (head_dim > CUDA_FAST_FLASH_SDPA_MAX_HEAD_DIM
+                && has_row_softmax
+                && dtype == DType::Bf16))
+}
+
+fn single_head_attention(
+    attn: &Attention,
+    s: &StepCtx,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    n: usize,
+    seq: usize,
+    c: usize,
+) -> strassen::Result<Tensor> {
+    if should_use_tiled_single_head_sdpa(
+        s.engine().is_cuda(),
+        s.engine().has_row_softmax_bf16(),
+        q.dtype(),
+        c,
+    ) {
+        let mut ao_buf = s.alloc([n, seq, 1, c], q.dtype())?;
+        single_head_sdpa_large_dim(s, q, k, v, &mut ao_buf)?;
+        Ok(ao_buf)
+    } else {
+        attn.forward(
+            s,
+            q,
+            k,
+            v,
+            AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+        )
+    }
+}
 
 /// Single-head SDPA for `[N, S, 1, D]` when `D > 512` (`768` encoder / `1152` decoder).
 ///
@@ -1938,19 +1988,7 @@ impl QwenImage21AttentionBlock {
                 .narrow(1, 2 * c, c)?
                 .contiguous(s)?
                 .view([n, seq, 1, c])?;
-            let ao_bshd = if s.engine().is_cuda() && c > CUDA_FLASH_SDPA_MAX_HEAD_DIM {
-                let mut ao_buf = s.alloc([n, seq, 1, c], x_nchw.dtype())?;
-                single_head_sdpa_large_dim(s, &q, &k, &v, &mut ao_buf)?;
-                ao_buf
-            } else {
-                self.attn.forward(
-                    s,
-                    &q,
-                    &k,
-                    &v,
-                    AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
-                )?
-            };
+            let ao_bshd = single_head_attention(&self.attn, s, &q, &k, &v, n, seq, c)?;
             let ao = ao_bshd.view([n, h, w, c])?.with_layout(Layout::Nhwc);
             let ao_nchw = nn::to_layout(s, &ao, Layout::Nchw)?;
             let mut proj_nchw = self.proj.forward(s, &ao_nchw)?;
@@ -1973,19 +2011,7 @@ impl QwenImage21AttentionBlock {
                 .narrow(1, 2 * c, c)?
                 .contiguous(s)?
                 .view([n, seq, 1, c])?;
-            let ao_bshd = if s.engine().is_cuda() && c > CUDA_FLASH_SDPA_MAX_HEAD_DIM {
-                let mut ao_buf = s.alloc([n, seq, 1, c], x_nhwc.dtype())?;
-                single_head_sdpa_large_dim(s, &q, &k, &v, &mut ao_buf)?;
-                ao_buf
-            } else {
-                self.attn.forward(
-                    s,
-                    &q,
-                    &k,
-                    &v,
-                    AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
-                )?
-            };
+            let ao_bshd = single_head_attention(&self.attn, s, &q, &k, &v, n, seq, c)?;
             let ao = ao_bshd.view([n, h, w, c])?.with_layout(Layout::Nhwc);
             let mut proj_nhwc = self.proj.forward(s, &ao)?;
             nn::add_in_place(s, &mut proj_nhwc, x_nhwc)?;
@@ -3908,6 +3934,65 @@ mod tests {
             diff_rgb < 1e-4,
             "non-residual 5D-causal RGB untiled vs row-strip max_diff={diff_rgb}"
         );
+    }
+
+    #[test]
+    fn krea2_rgb_mid_attn_dim_384_routes_to_tiled_gemm_sdpa_on_cuda() {
+        // Krea-2's 8× QwenImageRgb VAE has c = head_dim = 384 (> 256 cuDNN/MMA limit, <= 512),
+        // which previously fell back to `StrassenFlashScalar`. Verify CUDA BF16 routes c=384
+        // (and 768/1152) to `single_head_sdpa_large_dim` (tiled cuBLASLt + row_softmax_bf16),
+        // while keeping d <= 256 on fast flash attention and CPU on reference `Attention`.
+        for (is_cuda, has_row_softmax, dtype, dim, expected) in [
+            (true, true, DType::Bf16, 384, true),
+            (true, true, DType::Bf16, 512, true),
+            (true, true, DType::Bf16, 768, true),
+            (true, false, DType::Bf16, 768, true),
+            (true, false, DType::Bf16, 384, false),
+            (true, true, DType::Bf16, 256, false),
+            (true, true, DType::Bf16, 128, false),
+            (false, true, DType::Bf16, 384, false),
+        ] {
+            assert_eq!(
+                should_use_tiled_single_head_sdpa(is_cuda, has_row_softmax, dtype, dim),
+                expected,
+                "is_cuda={is_cuda}, has_row_softmax={has_row_softmax}, dtype={dtype}, dim={dim}"
+            );
+        }
+
+        // Numerical BF16 parity at Krea-2's exact c = 384 head_dim.
+        let ctx = StepCtx::new(16 * 1024 * 1024);
+        let (n, seq, dim) = (1usize, 9usize, 384usize);
+        let q_v: Vec<f32> = (0..n * seq * dim)
+            .map(|i| ((i as f32 * 0.017).sin()) * 0.5)
+            .collect();
+        let k_v: Vec<f32> = (0..n * seq * dim)
+            .map(|i| ((i as f32 * 0.023 + 0.4).cos()) * 0.5)
+            .collect();
+        let v_v: Vec<f32> = (0..n * seq * dim)
+            .map(|i| ((i as f32 * 0.011 - 0.2).sin()) * 0.8)
+            .collect();
+        let q = ctx.from_host_f32_as_bf16(&q_v, [n, seq, 1, dim]).unwrap();
+        let k = ctx.from_host_f32_as_bf16(&k_v, [n, seq, 1, dim]).unwrap();
+        let v = ctx.from_host_f32_as_bf16(&v_v, [n, seq, 1, dim]).unwrap();
+        let ref_bf16 = Attention::new(1, dim)
+            .forward(
+                &ctx,
+                &q,
+                &k,
+                &v,
+                AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+            )
+            .unwrap();
+        let mut got_bf16 = ctx.alloc([n, seq, 1, dim], DType::Bf16).unwrap();
+        single_head_sdpa_large_dim(&ctx, &q, &k, &v, &mut got_bf16).unwrap();
+        let max_diff = ctx
+            .to_host_f32(&ref_bf16)
+            .unwrap()
+            .into_iter()
+            .zip(ctx.to_host_f32(&got_bf16).unwrap())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-2, "dim=384 BF16 SDPA max_diff={max_diff}");
     }
 
     #[test]

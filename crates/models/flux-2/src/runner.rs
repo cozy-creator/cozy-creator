@@ -1138,12 +1138,16 @@ mod tests {
         assert_eq!(AttnBackend::parse("fa2").unwrap(), AttnBackend::Fa2);
         assert_eq!(AttnBackend::parse("cudnn").unwrap(), AttnBackend::Cudnn);
         assert_eq!(AttnBackend::parse("scalar").unwrap(), AttnBackend::Scalar);
-        for sm in [90, 100, 103] {
+        // Ada (sm_89), Hopper (sm_90), and Blackwell (sm_100/103/120/121) prefer cuDNN 9 Flash
+        // SDPA in auto mode when available (live RTX 5090 / 4090 / PRO 6000 benchmark proof vs
+        // ComfyUI HEAD), falling back cleanly to SM80 PTX MMA FA2 if cuDNN 9 is unavailable.
+        for sm in [89, 90, 100, 103, 120, 121] {
             assert_eq!(AttnBackend::Auto.resolve(sm, true), AttnBackend::Cudnn);
             assert_eq!(AttnBackend::Auto.resolve(sm, false), AttnBackend::Fa2);
         }
-        for sm in [80, 86, 89, 120] {
+        for sm in [80, 86] {
             assert_eq!(AttnBackend::Auto.resolve(sm, true), AttnBackend::Fa2);
+            assert_eq!(AttnBackend::Auto.resolve(sm, false), AttnBackend::Fa2);
         }
         assert_eq!(AttnBackend::Cudnn.resolve(120, true), AttnBackend::Cudnn);
         assert_eq!(AttnBackend::Cudnn.resolve(120, false), AttnBackend::Fa2);
