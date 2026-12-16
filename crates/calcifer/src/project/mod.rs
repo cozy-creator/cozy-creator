@@ -91,6 +91,7 @@ use tokio::sync::{Notify, broadcast};
 use tracing::{info, warn};
 
 use crate::{
+    store::RunJournal,
     api::{Api, Refusal, parse},
     placement::{self, Offer},
     plan,
@@ -280,7 +281,6 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/rewrite", post(vlm_routes::rewrite_prompt))
-        .route("/v1/projects/{id}/route", post(vlm_routes::route_prompt))
         .route("/v1/projects/{id}/read", post(assets::read_many))
         .route("/v1/projects/{id}/assets/{name}/versions", post(assets::join))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))

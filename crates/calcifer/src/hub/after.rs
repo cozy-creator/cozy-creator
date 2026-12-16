@@ -16,7 +16,7 @@ use api::{
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::Calcifer;
+use crate::{Calcifer, store::RunJournal};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]

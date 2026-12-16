@@ -24,7 +24,7 @@ use api::{
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use crate::{api::{Api, IdempotencyKey, Refusal, parse}, hub::jobs::Job, project::vault};
+use crate::{api::{Api, IdempotencyKey, Refusal, parse}, hub::jobs::Job, project::vault, store::RunJournal};
 
 pub(crate) mod bind;
 pub(crate) mod clip;

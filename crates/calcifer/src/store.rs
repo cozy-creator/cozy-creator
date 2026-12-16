@@ -824,27 +824,37 @@ pub(crate) fn key_digest(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
-macro_rules! journal_methods {
-    () => {
+/// Shared run-journal operations across maintenance (`Store`), project (`ProjectStore`),
+/// routed (`RunStore`), and vault-transition (`SealingStore`) journals.
+pub(crate) trait RunJournal {
+    fn journal_owner_id(&self) -> Option<&str>;
+    fn journal_read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T>;
+    fn journal_write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T>;
+    fn journal_admit_submission(&self, new: &NewRun) -> Result<()>;
+    fn journal_require_machine(&self, name: &str) -> Result<()>;
+    fn journal_keep_machine(&self, machine: &MachineRow) -> Result<()>;
+    fn journal_rental(&self, tx: &Transaction<'_>, name: &str) -> Result<bool>;
+    fn journal_served(&self, tx: &Transaction<'_>, name: &str) -> Result<bool>;
+
     /// Unsettled function runs by machine, how busy its GPUs are (Paul 11-11, cl-889): how many it accepted, and how many wait to
     /// be sent or accepted. An install, a download, an update or a removal is no job; neither is a copied run.
-    pub(crate) fn machine_load(&self) -> Result<std::collections::HashMap<String, (u32, u32)>> {
-        self.read(|conn| {
+    fn machine_load(&self) -> Result<std::collections::HashMap<String, (u32, u32)>> {
+        self.journal_read(|conn| {
             let mut statement = conn.prepare(
                 "SELECT machine, SUM(state = 'accepted'), SUM(state <> 'accepted') FROM runs
                  WHERE state <> 'settled' AND machine IS NOT NULL AND kind = 'call' AND (?1 IS NULL OR owner=?1) GROUP BY machine",
             )?;
-            let rows = statement.query_map([self.owner_id()], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+            let rows = statement.query_map([self.journal_owner_id()], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
     /// How many runs `machine` has been sent and hasn't settled, an update's aside: its work going.
-    pub(crate) fn working(&self, machine: &str) -> Result<u32> {
-        self.read(|conn| {
+    fn working(&self, machine: &str) -> Result<u32> {
+        self.journal_read(|conn| {
             let going = conn.query_row(
                 // `state <> 'settled'` reads `runs_owed`, not every run.
                 "SELECT COUNT(*) FROM runs WHERE machine = ?1 AND state <> 'settled' AND kind <> 'update' AND state IN ('sent', 'accepted') AND (?2 IS NULL OR owner=?2)",
-                params![machine,self.owner_id()],
+                params![machine,self.journal_owner_id()],
                 |r| r.get(0),
             )?;
             Ok(going)
@@ -852,11 +862,11 @@ macro_rules! journal_methods {
     }
 
     /// How many runs wait for `machine`, are being sent or go there, an update's aside: whether it is idle (cl-1201).
-    pub(crate) fn busy(&self, machine: &str) -> Result<u32> {
-        self.read(|conn| {
+    fn busy(&self, machine: &str) -> Result<u32> {
+        self.journal_read(|conn| {
             let busy = conn.query_row(
                 "SELECT COUNT(*) FROM runs WHERE machine = ?1 AND state <> 'settled' AND kind <> 'update' AND (?2 IS NULL OR owner=?2)",
-                params![machine, self.owner_id()],
+                params![machine, self.journal_owner_id()],
                 |r| r.get(0),
             )?;
             Ok(busy)
@@ -865,14 +875,14 @@ macro_rules! journal_methods {
 
     /// Whether this journal is at rest: no run going or waiting but an update, and none ended in the last `quiet_ms` (xs-195:
     /// `local` moves to the RC only then, never between a render's steps).
-    pub(crate) fn at_rest(&self, quiet_ms: i64) -> Result<bool> {
+    fn at_rest(&self, quiet_ms: i64) -> Result<bool> {
         if now_ms() - LAST_ENDED_MS.load(Ordering::Relaxed).max(*STARTED_MS) < quiet_ms {
             return Ok(false);
         }
-        self.read(|conn| {
+        self.journal_read(|conn| {
             let busy: bool = conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM runs WHERE state <> 'settled' AND kind <> 'update' AND (?1 IS NULL OR owner=?1))",
-                params![self.owner_id()],
+                params![self.journal_owner_id()],
                 |r| r.get(0),
             )?;
             Ok(!busy)
@@ -880,59 +890,45 @@ macro_rules! journal_methods {
     }
 
     /// Where the plan sent run `id`, and its offer there (cl-967): the first said stands.
-    pub(crate) fn record_placement(&self, id: &RunId, placed: &::api::calcifer::Placed) -> Result<()> {
+    fn record_placement(&self, id: &RunId, placed: &::api::calcifer::Placed) -> Result<()> {
         let record = serde_json::to_string(placed).expect("a placement serializes");
-        self.write(|tx| { tx.execute("INSERT OR IGNORE INTO run_placements(run,placed) VALUES(?1,?2)", params![id.as_str(), record])?; Ok(()) })
+        self.journal_write(|tx| { tx.execute("INSERT OR IGNORE INTO run_placements(run,placed) VALUES(?1,?2)", params![id.as_str(), record])?; Ok(()) })
     }
     /// Persists Qwen4 auto-routing provenance (`AutoRouteProvenance`) for run `id`, sealed via
     /// `seal_run_text` so prompts and rationale are never stored as plaintext in encrypted projects.
-    pub(crate) fn record_route(&self, id: &RunId, routed: &::api::calcifer::project::AutoRouteProvenance) -> Result<()> {
+    fn record_route(&self, id: &RunId, routed: &::api::calcifer::project::AutoRouteProvenance) -> Result<()> {
         let record = serde_json::to_string(routed).expect("a route provenance serializes");
-        self.write(|tx| {
+        self.journal_write(|tx| {
             let sealed = seal_run_text(tx, id.as_str(), &run_context(id.as_str(), "routed"), &record)?;
             tx.execute("INSERT OR IGNORE INTO run_routes(run,routed) VALUES(?1,?2)", params![id.as_str(), sealed])?;
             Ok(())
         })
     }
-    pub(crate) fn plan_after(&self, key: &str, step: &str) -> Result<()> {
-        self.write(|tx| { tx.execute("INSERT OR REPLACE INTO after_steps(key_sha256,step) VALUES(?1,?2)", params![key_digest(key),step])?; Ok(()) })
+    fn plan_after(&self, key: &str, step: &str) -> Result<()> {
+        self.journal_write(|tx| { tx.execute("INSERT OR REPLACE INTO after_steps(key_sha256,step) VALUES(?1,?2)", params![key_digest(key),step])?; Ok(()) })
     }
-    pub(crate) fn after_step(&self, key: &str) -> Result<Option<String>> {
-        self.read(|conn| Ok(conn.query_row("SELECT step FROM after_steps WHERE key_sha256=?1", [key_digest(key)], |row| row.get(0)).optional()?))
+    fn after_step(&self, key: &str) -> Result<Option<String>> {
+        self.journal_read(|conn| Ok(conn.query_row("SELECT step FROM after_steps WHERE key_sha256=?1", [key_digest(key)], |row| row.get(0)).optional()?))
     }
-    pub(crate) fn forget_after(&self, key: &str) -> Result<()> {
-        self.write(|tx| { tx.execute("DELETE FROM after_steps WHERE key_sha256=?1", [key_digest(key)])?; Ok(()) })
-    }
-    /// `machine`'s settled updates that completed, newest first, each with the key it was asked under (cl-922).
-    pub(crate) fn updates(&self, machine: &str, limit: u32) -> Result<Vec<(RunRow, String)>> {
-        self.read(|conn| {
-            let mut statement = conn.prepare(&format!(
-                "SELECT {RUN_COLUMNS}, idempotency_key FROM runs WHERE machine = ?1 AND kind = 'update' AND state = 'settled'
-                     AND status = 'completed' AND (?3 IS NULL OR owner=?3) ORDER BY number DESC LIMIT ?2"
-            ))?;
-            let rows = statement.query_map(params![machine, limit, self.owner_id()], |r| {
-                let key: String = r.get(r.as_ref().column_count() - 1)?;
-                run_row(r).map(|row| row.map(|row| (row, key)))
-            })?;
-            rows.map(|row| row?).collect()
-        })
+    fn forget_after(&self, key: &str) -> Result<()> {
+        self.journal_write(|tx| { tx.execute("DELETE FROM after_steps WHERE key_sha256=?1", [key_digest(key)])?; Ok(()) })
     }
 
     /// Unsettled runs no machine was chosen for, oldest first, with where each may go.
-    pub(crate) fn unplaced(&self) -> Result<Vec<RunRow>> {
-        self.read(|conn| {
+    fn unplaced(&self) -> Result<Vec<RunRow>> {
+        self.journal_read(|conn| {
             let mut statement = conn.prepare(&format!(
                 "SELECT {RUN_COLUMNS} FROM runs WHERE state = 'queued' AND machine IS NULL AND (?1 IS NULL OR owner=?1) ORDER BY number"
             ))?;
-            let rows = statement.query_map([self.owner_id()], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let rows = statement.query_map([self.journal_owner_id()], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
             unlocked_rows(rows)
         })
     }
 
     /// Records an ask of a Hub under its key before it is made; the same key again answers the
     /// recorded ask (`false`), and with another intent (`digest`) is a conflict.
-    pub(crate) fn begin_ask(&self, ask: &Ask) -> Result<(Ask, bool)> {
-        self.write(|tx| {
+    fn begin_ask(&self, ask: &Ask) -> Result<(Ask, bool)> {
+        self.journal_write(|tx| {
             if let Some(recorded) = ask_in(tx, &ask.key)? {
                 return if recorded.digest == ask.digest {
                     Ok((recorded, false))
@@ -963,8 +959,8 @@ macro_rules! journal_methods {
     }
 
     /// The rent ask that made the machine.
-    pub(crate) fn rent_ask(&self, machine: &str) -> Result<Option<Ask>> {
-        self.read(|conn| {
+    fn rent_ask(&self, machine: &str) -> Result<Option<Ask>> {
+        self.journal_read(|conn| {
             conn.query_row(
                 &format!("SELECT {ASK_COLUMNS} FROM asks WHERE machine = ?1 AND kind = 'rent' AND state = 'done'"),
                 [machine],
@@ -977,16 +973,16 @@ macro_rules! journal_methods {
 
     /// Asks a failed ask again.
     /// Notes why a pending ask is not done yet, without settling it: `reason` while it stays pending.
-    pub(crate) fn note_ask(&self, key: &str, reason: &str) -> Result<()> {
-        self.write(|tx| {
+    fn note_ask(&self, key: &str, reason: &str) -> Result<()> {
+        self.journal_write(|tx| {
             tx.execute("UPDATE asks SET reason = ?2 WHERE key = ?1 AND state = 'pending'", params![key, reason])?;
             Ok(())
         })
     }
 
     /// The end asks that failed: Calcifer asks each again, paced, while its machine stands (cl-977).
-    pub(crate) fn failed_end_asks(&self) -> Result<Vec<Ask>> {
-        self.read(|conn| {
+    fn failed_end_asks(&self) -> Result<Vec<Ask>> {
+        self.journal_read(|conn| {
             let mut statement = conn.prepare(&format!(
                 "SELECT {ASK_COLUMNS} FROM asks WHERE state = 'failed' AND kind = 'end' ORDER BY created_at"
             ))?;
@@ -995,8 +991,8 @@ macro_rules! journal_methods {
         })
     }
 
-    pub(crate) fn reopen_ask(&self, key: &str) -> Result<()> {
-        self.write(|tx| {
+    fn reopen_ask(&self, key: &str) -> Result<()> {
+        self.journal_write(|tx| {
             tx.execute(
                 "UPDATE asks SET state = 'pending', reason = NULL WHERE key = ?1 AND state = 'failed'",
                 [key],
@@ -1005,13 +1001,13 @@ macro_rules! journal_methods {
         })
     }
 
-    pub(crate) fn ask(&self, key: &str) -> Result<Option<Ask>> {
-        self.read(|conn| ask_in(conn, key))
+    fn ask(&self, key: &str) -> Result<Option<Ask>> {
+        self.journal_read(|conn| ask_in(conn, key))
     }
 
     /// When the ask under `key` was first made.
-    pub(crate) fn ask_made_at(&self, key: &str) -> Result<Option<i64>> {
-        self.read(|conn| {
+    fn ask_made_at(&self, key: &str) -> Result<Option<i64>> {
+        self.journal_read(|conn| {
             Ok(conn
                 .query_row("SELECT created_at FROM asks WHERE key = ?1", [key], |r| r.get(0))
                 .optional()?)
@@ -1019,8 +1015,8 @@ macro_rules! journal_methods {
     }
 
     /// Replaces a pending ask's body: what it is to do, changed by its asker while it waits.
-    pub(crate) fn rewrite_ask(&self, key: &str, body: &[u8]) -> Result<()> {
-        self.write(|tx| {
+    fn rewrite_ask(&self, key: &str, body: &[u8]) -> Result<()> {
+        self.journal_write(|tx| {
             let run: Option<String> = tx
                 .query_row("SELECT run FROM asks WHERE key = ?1", [key], |row| row.get(0))
                 .optional()?
@@ -1035,8 +1031,8 @@ macro_rules! journal_methods {
     }
 
     /// Asks not yet answered: what a starting Calcifer asks again.
-    pub(crate) fn pending_asks(&self) -> Result<Vec<Ask>> {
-        self.read(|conn| {
+    fn pending_asks(&self) -> Result<Vec<Ask>> {
+        self.journal_read(|conn| {
             let mut statement = conn.prepare(&format!(
                 "SELECT {ASK_COLUMNS} FROM asks WHERE state = 'pending' ORDER BY created_at"
             ))?;
@@ -1047,9 +1043,9 @@ macro_rules! journal_methods {
 
     /// Ends an ask: `done` with the machine it made, or `failed` with why. A rent ask that is
     /// done records its machine in the same transaction.
-    pub(crate) fn settle_ask(&self, key: &str, outcome: std::result::Result<Option<&MachineRow>, &str>) -> Result<()> {
-        if let Ok(Some(machine)) = outcome { self.keep_machine(machine)?; }
-        self.write(|tx| {
+    fn settle_ask(&self, key: &str, outcome: std::result::Result<Option<&MachineRow>, &str>) -> Result<()> {
+        if let Ok(Some(machine)) = outcome { self.journal_keep_machine(machine)?; }
+        self.journal_write(|tx| {
             match outcome {
                 Ok(machine) => {
                     tx.execute(
@@ -1073,8 +1069,8 @@ macro_rules! journal_methods {
     /// Records `new` under `key`, once: the same key again answers the recorded run (`false`), and
     /// with another submission (`digest`) is a conflict.
     /// The run recorded under `key`, if one is.
-    pub(crate) fn keyed(&self, key: &str) -> Result<Option<RunRow>> {
-        self.read(|db| {
+    fn keyed(&self, key: &str) -> Result<Option<RunRow>> {
+        self.journal_read(|db| {
             let id = db.query_row("SELECT id FROM runs WHERE idempotency_key = ?1", [key], |r| r.get::<_, String>(0));
             id.optional()?.map_or(Ok(None), |id| run_in(db, &id))
         })
@@ -1082,8 +1078,8 @@ macro_rules! journal_methods {
 
     /// How many runs wait ahead of run `number` for `machine` (none: for any machine to be chosen):
     /// in the outbox, or in that machine's line.
-    pub(crate) fn queued_ahead(&self, machine: Option<&str>, number: u64) -> Result<u32> {
-        self.read(|db| {
+    fn queued_ahead(&self, machine: Option<&str>, number: u64) -> Result<u32> {
+        self.journal_read(|db| {
             Ok(db.query_row(
                 "SELECT COUNT(*) FROM runs WHERE machine IS ?1 AND state <> 'settled' AND number < ?2
                      AND (state = 'queued' OR (state = 'accepted' AND machine_state = 'queued'))",
@@ -1094,8 +1090,8 @@ macro_rules! journal_methods {
     }
 
     /// The run recorded under `key`, and the digest of what it asked.
-    pub(crate) fn recorded(&self, key: &str) -> Result<Option<(RunRow, String)>> {
-        self.read(|db| {
+    fn recorded(&self, key: &str) -> Result<Option<(RunRow, String)>> {
+        self.journal_read(|db| {
             let found = db
                 .query_row("SELECT id, digest FROM runs WHERE idempotency_key = ?1", [key], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -1107,25 +1103,25 @@ macro_rules! journal_methods {
     }
 
     /// The job's ask Calcifer's own run `id` carries out, when it kept one.
-    pub(crate) fn job(&self, id: &str) -> Result<Option<Vec<u8>>> {
-        self.read(|db| {
+    fn job(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        self.journal_read(|db| {
             let job: Option<Vec<u8>> = db.query_row("SELECT job FROM runs WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
             job.map(|job| open_bytes(&run_context(id, "job"), &job)).transpose()
         })
     }
 
     /// The idempotency key run `id` was submitted under.
-    pub(crate) fn key(&self, id: &str) -> Result<Option<String>> {
-        self.read(|db| {
+    fn key(&self, id: &str) -> Result<Option<String>> {
+        self.journal_read(|db| {
             let key = db.query_row("SELECT idempotency_key FROM runs WHERE id = ?1", [id], |r| r.get(0));
             Ok(key.optional()?)
         })
     }
 
-    pub(crate) fn submit(&self, key: &str, digest: &str, new: NewRun) -> Result<(RunRow, bool)> {
-        self.admit_submission(&new)?;
-        if let Some(machine) = &new.machine { self.require_machine(machine)?; }
-        let (id, fresh) = self.write(|tx| {
+    fn submit(&self, key: &str, digest: &str, new: NewRun) -> Result<(RunRow, bool)> {
+        self.journal_admit_submission(&new)?;
+        if let Some(machine) = &new.machine { self.journal_require_machine(machine)?; }
+        let (id, fresh) = self.journal_write(|tx| {
             let recorded: Option<(String, String)> = tx
                 .query_row("SELECT id, digest FROM runs WHERE idempotency_key = ?1", [key], |r| {
                     Ok((r.get(0)?, r.get(1)?))
@@ -1185,7 +1181,7 @@ macro_rules! journal_methods {
                     new.project.as_deref().unwrap_or_default(),
                 ],
             )?;
-            if self.owner_id().is_none() && new.task != Task::None {
+            if self.journal_owner_id().is_none() && new.task != Task::None {
                 tx.execute("UPDATE runs SET task = ?2 WHERE id = ?1", params![new.id.as_str(), new.task.as_str()])?;
             }
             Ok((new.id.to_string(), true))
@@ -1194,13 +1190,13 @@ macro_rules! journal_methods {
         Ok((row, fresh))
     }
 
-    pub(crate) fn run(&self, id: &str) -> Result<Option<RunRow>> {
-        self.read(|conn| run_in(conn, id))
+    fn run(&self, id: &str) -> Result<Option<RunRow>> {
+        self.journal_read(|conn| run_in(conn, id))
     }
 
     /// Run `id` and the others of its batch its machine hasn't accepted (queued or sent there), in their order.
-    pub(crate) fn batched(&self, id: &str) -> Result<Vec<RunRow>> {
-        self.read(|conn| {
+    fn batched(&self, id: &str) -> Result<Vec<RunRow>> {
+        self.journal_read(|conn| {
             let mut statement = conn.prepare(&format!(
                 // The rest by `runs_owed`, never every run.
                 "SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1 OR (state <> 'settled' AND machine = (SELECT machine FROM runs WHERE id = ?1)
@@ -1211,8 +1207,8 @@ macro_rules! journal_methods {
         })
     }
 
-    pub(crate) fn run_by_number(&self, number: u64) -> Result<Option<RunRow>> {
-        self.read(|conn| {
+    fn run_by_number(&self, number: u64) -> Result<Option<RunRow>> {
+        self.journal_read(|conn| {
             conn.query_row(
                 &format!("SELECT {RUN_COLUMNS} FROM runs WHERE number = ?1"),
                 [number as i64],
@@ -1225,7 +1221,7 @@ macro_rules! journal_methods {
 
     /// The runs `filter` names, newest first; how many more match beyond its limit; and each
     /// matching run it cannot read, as `run N: why`, left out.
-    pub(crate) fn runs(&self, filter: &RunFilter) -> Result<(Vec<RunRow>, u64, Vec<String>)> {
+    fn runs(&self, filter: &RunFilter) -> Result<(Vec<RunRow>, u64, Vec<String>)> {
         // A run of a project adapter, from when there were any, is no one's to read in a list, though `run watch` has it.
         const MATCHING: &str = "FROM runs WHERE number < ?1
             AND target NOT LIKE '%/project-adapter-%'
@@ -1234,7 +1230,7 @@ macro_rules! journal_methods {
             AND (?3 IS NULL OR substr(target, 1, length(?3)) = ?3)
             AND (?4 IS NULL OR machine = ?4)
             AND (?5 IS NULL OR out_dir = ?5)";
-        self.read(|conn| {
+        self.journal_read(|conn| {
             // Keep classification, counts and the combined page on one read snapshot.
             let snapshot = conn.unchecked_transaction()?;
             let conn = &snapshot;
@@ -1277,12 +1273,12 @@ macro_rules! journal_methods {
     }
 
     /// The machines' runs not yet settled, oldest first: what a starting Calcifer drives.
-    pub(crate) fn unsettled(&self) -> Result<Vec<RunId>> {
-        self.read(|conn| {
+    fn unsettled(&self) -> Result<Vec<RunId>> {
+        self.journal_read(|conn| {
             // `+number`: ordered after reading `runs_owed`, never by walking every run in number order.
             let mut statement = conn.prepare("SELECT id FROM runs WHERE state <> 'settled' AND kind <> 'here' AND (?1 IS NULL OR owner=?1) ORDER BY +number")?;
             let ids = statement
-                .query_map([self.owner_id()], |r| r.get::<_, String>(0))?
+                .query_map([self.journal_owner_id()], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             ids.into_iter()
                 .map(|id| RunId::try_from(id).map_err(|e| StoreError::Corrupt(e.into())))
@@ -1291,12 +1287,12 @@ macro_rules! journal_methods {
     }
 
     /// The machines' runs not yet settled that their machines haven't begun (cl-1082): a vault's maximum doesn't wait for them.
-    pub(crate) fn unsettled_unstarted(&self) -> Result<Vec<RunId>> {
-        self.read(|conn| {
+    fn unsettled_unstarted(&self) -> Result<Vec<RunId>> {
+        self.journal_read(|conn| {
             // A retried attempt (re-queued with `started_at` cleared) counts as begun: its earlier attempt may have.
             let mut statement = conn.prepare("SELECT id FROM runs WHERE state <> 'settled' AND kind <> 'here' AND started_at IS NULL AND attempt <= 1 AND (?1 IS NULL OR owner=?1) ORDER BY +number")?;
             let ids = statement
-                .query_map([self.owner_id()], |r| r.get::<_, String>(0))?
+                .query_map([self.journal_owner_id()], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             ids.into_iter()
                 .map(|id| RunId::try_from(id).map_err(|e| StoreError::Corrupt(e.into())))
@@ -1305,11 +1301,11 @@ macro_rules! journal_methods {
     }
 
     /// Calcifer's own runs not yet settled: those an earlier Calcifer stopped under, or that are going now.
-    pub(crate) fn unsettled_here(&self) -> Result<Vec<RunId>> {
-        self.read(|conn| {
+    fn unsettled_here(&self) -> Result<Vec<RunId>> {
+        self.journal_read(|conn| {
             let mut statement = conn.prepare("SELECT id FROM runs WHERE state <> 'settled' AND kind = 'here' AND (?1 IS NULL OR owner=?1) ORDER BY +number")?;
             let ids = statement
-                .query_map([self.owner_id()], |r| r.get::<_, String>(0))?
+                .query_map([self.journal_owner_id()], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             ids.into_iter()
                 .map(|id| RunId::try_from(id).map_err(|e| StoreError::Corrupt(e.into())))
@@ -1318,8 +1314,8 @@ macro_rules! journal_methods {
     }
 
     /// Whether any unsettled run is written the staged object `digest`.
-    pub(crate) fn input_in_use(&self, digest: &Digest) -> Result<bool> {
-        self.read(|conn| {
+    fn input_in_use(&self, digest: &Digest) -> Result<bool> {
+        self.journal_read(|conn| {
             let mut statement = conn.prepare("SELECT id, inputs FROM runs WHERE state <> 'settled'")?;
             let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
             for row in rows {
@@ -1339,8 +1335,8 @@ macro_rules! journal_methods {
     }
 
     /// The run with what `?detail=full` adds: its measurements and its settled calls.
-    pub(crate) fn detail(&self, row: &RunRow) -> Result<Run> {
-        self.read(|conn| {
+    fn detail(&self, row: &RunRow) -> Result<Run> {
+        self.journal_read(|conn| {
             let mut run = record(conn, row)?;
             run.measurements = row
                 .outcome
@@ -1360,8 +1356,8 @@ macro_rules! journal_methods {
 
 
     /// Places an unplaced run on `machine`.
-    pub(crate) fn place(&self, id: &str, machine: &str) -> Result<bool> {
-        self.write(|tx| {
+    fn place(&self, id: &str, machine: &str) -> Result<bool> {
+        self.journal_write(|tx| {
             Ok(tx.execute(
                 "UPDATE runs SET machine = ?2 WHERE id = ?1 AND machine IS NULL AND state = 'queued'",
                 params![id, machine],
@@ -1370,8 +1366,8 @@ macro_rules! journal_methods {
     }
 
     /// The send boundary: the run may reach `machine` only if this wins against a cancel.
-    pub(crate) fn mark_sent(&self, id: &str, machine: &str) -> Result<bool> {
-        self.write(|tx| {
+    fn mark_sent(&self, id: &str, machine: &str) -> Result<bool> {
+        self.journal_write(|tx| {
             Ok(tx.execute(
                 "UPDATE runs SET state = 'sent'
                  WHERE id = ?1 AND state = 'queued' AND machine = ?2 AND cancel_requested = 0",
@@ -1381,8 +1377,8 @@ macro_rules! journal_methods {
     }
 
     /// Records `machine`'s first `RunState` of the run.
-    pub(crate) fn accept(&self, id: &str, machine: &str, state: &v1::RunState) -> Result<Acceptance> {
-        self.write(|tx| {
+    fn accept(&self, id: &str, machine: &str, state: &v1::RunState) -> Result<Acceptance> {
+        self.journal_write(|tx| {
             let row = run_in(tx, id)?.ok_or_else(|| StoreError::Corrupt(format!("no run {id}")))?;
             if row.machine.as_deref() != Some(machine) || row.state == State::Queued {
                 return Ok(Acceptance::Stale);
@@ -1410,8 +1406,8 @@ macro_rules! journal_methods {
     }
 
     /// Records a batch of an accepted run's frames and moves its cursor past them.
-    pub(crate) fn observe(&self, id: &str, batch: Batch) -> Result<Vec<Event>> {
-        self.write(|tx| {
+    fn observe(&self, id: &str, batch: Batch) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
             let Some(row) = run_in(tx, id)?.filter(|row| row.state == State::Accepted) else {
                 return Ok(vec![]);
             };
@@ -1460,8 +1456,8 @@ macro_rules! journal_methods {
 
     /// A line of Calcifer's own in the run's log, whatever its machine has said yet (the inputs it
     /// reused); none once it settled.
-    pub(crate) fn note(&self, id: &str, level: &str, text: &str) -> Result<Vec<Event>> {
-        self.write(|tx| {
+    fn note(&self, id: &str, level: &str, text: &str) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
             if run_in(tx, id)?.is_none_or(|row| row.state == State::Settled) {
                 return Ok(vec![]);
             }
@@ -1476,13 +1472,13 @@ macro_rules! journal_methods {
 
     /// Ends an accepted run with its machine's outcome; one its machine's GPU failed under goes
     /// back to the outbox instead, to be sent again (`machine_failure`).
-    pub(crate) fn settle(&self, id: &str, outcome: &v1::Outcome, cursor: u64) -> Result<Vec<Event>> {
-        self.write(|tx| {
+    fn settle(&self, id: &str, outcome: &v1::Outcome, cursor: u64) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
             let Some(row) = run_in(tx, id)?.filter(|row| row.state == State::Accepted) else {
                 return Ok(vec![]);
             };
             if machine_failure(outcome) && !row.cancel_requested && row.attempt < ATTEMPTS {
-                let rental = match row.machine.as_deref() { Some(name) => self.rental(tx, name)?, None => false };
+                let rental = match row.machine.as_deref() { Some(name) => self.journal_rental(tx, name)?, None => false };
                 let reason = outcome.reason.clone().unwrap_or_default();
                 let machine = row.machine.clone().unwrap_or_default();
                 // A run asked on its machine (`--on`) is sent again there only, never placed elsewhere (cl-1316).
@@ -1518,7 +1514,7 @@ macro_rules! journal_methods {
                 ],
             )?;
             events.extend(end(tx, id, status, reason)?);
-            if self.owner_id().is_none() && status == Status::Completed {
+            if self.journal_owner_id().is_none() && status == Status::Completed {
                 keep_warm_set(tx, &row)?;
             }
             Ok(events)
@@ -1526,28 +1522,19 @@ macro_rules! journal_methods {
     }
 
     /// Points the unsettled run `id`, recorded under `from`, at `to`: its machine's name now (cl-1089, `Calcifer::machine_now`).
-    pub(crate) fn repoint(&self, id: &str, from: &str, to: &str) -> Result<Vec<Event>> {
-        self.write(|tx| {
+    fn repoint(&self, id: &str, from: &str, to: &str) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
             let moved = tx.execute("UPDATE runs SET machine = ?3 WHERE id = ?1 AND machine = ?2 AND state <> 'settled'", params![id, from, to])?;
             Ok(if moved == 1 { vec![lifecycle(tx, id)?] } else { vec![] })
         })
     }
 
-    /// Returns an accepted run its machine refused for its Runtime to the outbox (cl-1069, `Machines::refloored`), saying `said`:
-    /// to its machine once that moved, or (`elsewhere`) an `any` run to be placed again. Nothing past its attempts or once canceled:
-    /// it settles as refused.
-    pub(crate) fn resend(&self, id: &str, elsewhere: bool, said: &str, why: &str) -> Result<Vec<Event>> {
-        self.write(|tx| match run_in(tx, id)?.filter(|row| row.state == State::Accepted && !row.cancel_requested && row.attempt < ATTEMPTS) {
-            Some(row) => again(tx, &row, elsewhere, said, why),
-            None => Ok(vec![]),
-        })
-    }
 
     /// Sends run `id` to `machine`, which finishes it sooner (cl-1073): one not sent yet goes there; one accepted, once the machine that
     /// held it canceled it, is sent again there, the same run, its next attempt (one that started as it was told is sent again whole).
     /// None: it can't go (sent meanwhile, no longer accepted, or canceled by its asker), and settles as its machine said.
-    pub(crate) fn moved(&self, id: &str, machine: &str) -> Result<Option<Vec<Event>>> {
-        self.write(|tx| {
+    fn moved(&self, id: &str, machine: &str) -> Result<Option<Vec<Event>>> {
+        self.journal_write(|tx| {
             let Some(row) = run_in(tx, id)?.filter(|row| matches!(row.state, State::Queued | State::Accepted) && !row.cancel_requested) else {
                 return Ok(None);
             };
@@ -1574,10 +1561,10 @@ macro_rules! journal_methods {
 
     /// Returns run `id` to Calcifer's queue, its machine lost, saying `why` (`requeue_in`, cl-1132). `unsent`: only one never sent,
     /// as a machine that doesn't answer may hold one it was sent.
-    pub(crate) fn requeue(&self, id: &str, why: &str, unsent: bool) -> Result<Vec<Event>> {
-        self.write(|tx| match run_in(tx, id)? {
+    fn requeue(&self, id: &str, why: &str, unsent: bool) -> Result<Vec<Event>> {
+        self.journal_write(|tx| match run_in(tx, id)? {
             Some(row) if row.state != State::Settled && (!unsent || row.state == State::Queued) => {
-                let served = match (row.pinned, row.machine.as_deref()) { (true, Some(name)) => self.served(tx, name)?, _ => false };
+                let served = match (row.pinned, row.machine.as_deref()) { (true, Some(name)) => self.journal_served(tx, name)?, _ => false };
                 requeue_in(tx, &row, why, served)
             }
             _ => Ok(vec![]),
@@ -1586,8 +1573,8 @@ macro_rules! journal_methods {
 
     /// Settles a canceled run its machine keeps answering an internal failure about. Anything else stays unsettled: only its
     /// machine's outcome settles it.
-    pub(crate) fn cancel_unanswered(&self, id: &str, machine: &str, code: &str, message: &str) -> Result<Vec<Event>> {
-        self.write(|tx| match run_in(tx, id)? {
+    fn cancel_unanswered(&self, id: &str, machine: &str, code: &str, message: &str) -> Result<Vec<Event>> {
+        self.journal_write(|tx| match run_in(tx, id)? {
             Some(row) if row.state != State::Settled && row.cancel_requested => {
                 let message = format!("canceled, though {machine} wouldn't answer: {code}: {message}");
                 end(
@@ -1606,8 +1593,8 @@ macro_rules! journal_methods {
     }
 
     /// Settles a `Sent` (or `Queued`) run that was canceled and whose machine confirmed it never received it.
-    pub(crate) fn cancel_unsent(&self, id: &str) -> Result<Vec<Event>> {
-        self.write(|tx| match run_in(tx, id)? {
+    fn cancel_unsent(&self, id: &str) -> Result<Vec<Event>> {
+        self.journal_write(|tx| match run_in(tx, id)? {
             Some(row) if matches!(row.state, State::Queued | State::Sent) && row.cancel_requested => end(
                 tx,
                 id,
@@ -1623,43 +1610,29 @@ macro_rules! journal_methods {
     }
 
     /// Ends a run its machine never accepted, with `reason`.
-    pub(crate) fn fail(&self, id: &str, reason: Reason) -> Result<Vec<Event>> {
-        self.write(|tx| match run_in(tx, id)? {
+    fn fail(&self, id: &str, reason: Reason) -> Result<Vec<Event>> {
+        self.journal_write(|tx| match run_in(tx, id)? {
             Some(row) if matches!(row.state, State::Queued | State::Sent) => end(tx, id, Status::Failed, Some(reason)),
             _ => Ok(vec![]),
         })
     }
 
     /// Adds a warning to an unsettled run, answered as its lifecycle event.
-    pub(crate) fn warn(&self, id: &str, warning: &Warning) -> Result<Vec<Event>> {
-        self.warning(id, warning, false)
+    fn warn(&self, id: &str, warning: &Warning) -> Result<Vec<Event>> {
+        record_warning(self, id, warning, false)
     }
 
     /// `warn`, of a run that may have ended: what comes of its outputs lands after it does.
-    pub(crate) fn warned(&self, id: &str, warning: &Warning) -> Result<Vec<Event>> {
-        self.warning(id, warning, true)
+    fn warned(&self, id: &str, warning: &Warning) -> Result<Vec<Event>> {
+        record_warning(self, id, warning, true)
     }
 
-    fn warning(&self, id: &str, warning: &Warning, settled_too: bool) -> Result<Vec<Event>> {
-        self.write(|tx| {
-            let Some(mut row) = run_in(tx, id)?.filter(|row| settled_too || row.state != State::Settled) else {
-                return Ok(vec![]);
-            };
-            row.warnings.push(warning.clone());
-            let warnings = serde_json::to_string(&row.warnings).expect("serializes");
-            tx.execute(
-                "UPDATE runs SET warnings = ?2 WHERE id = ?1",
-                params![id, seal_run_text(tx, id, &run_context(id, "warnings"), &warnings)?],
-            )?;
-            Ok(vec![lifecycle(tx, id)?])
-        })
-    }
 
     /// Ends run `id` as its vault locks past its deadline (cl-1082), only if no attempt of it has begun and no cancel is asked: one never
     /// sent fails `vault_locked`; one sent or accepted is asked to cancel, through its machine as an explicit lock does, so none runs on
     /// there orphaned. Each a guarded statement in this one transaction: a run its machine began meanwhile is left alone.
-    pub(crate) fn end_unstarted(&self, id: &str) -> Result<Vec<Event>> {
-        self.write(|tx| {
+    fn end_unstarted(&self, id: &str) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
             const UNBEGUN: &str = "started_at IS NULL AND attempt <= 1 AND cancel_requested = 0";
             if tx.execute(&format!("UPDATE runs SET cancel_requested = 1 WHERE id = ?1 AND state = 'queued' AND {UNBEGUN}"), [id])? == 1 {
                 let reason = Reason {
@@ -1678,22 +1651,22 @@ macro_rules! journal_methods {
     }
 
     /// Records the intent to cancel (`cancel_in`).
-    pub(crate) fn request_cancel(&self, id: &str) -> Result<Vec<Event>> {
-        self.write(|tx| cancel_in(tx, id))
+    fn request_cancel(&self, id: &str) -> Result<Vec<Event>> {
+        self.journal_write(|tx| cancel_in(tx, id))
     }
 
     /// Returns every unsettled run on `machine` to Calcifer's queue, saying `why` (`requeue_in`, cl-1132): it ended, or is no machine
     /// here. Answers the events, by run.
-    pub(crate) fn requeue_machine(&self, machine: &str, why: &str) -> Result<Vec<(RunId, Event)>> {
-        self.write(|tx| {
+    fn requeue_machine(&self, machine: &str, why: &str) -> Result<Vec<(RunId, Event)>> {
+        self.journal_write(|tx| {
             let mut statement = tx.prepare(&format!(
                 "SELECT {RUN_COLUMNS} FROM runs WHERE machine = ?1 AND state <> 'settled' AND (?2 IS NULL OR owner=?2) ORDER BY number"
             ))?;
-            let rows = statement.query_map(params![machine,self.owner_id()], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let rows = statement.query_map(params![machine,self.journal_owner_id()], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
             let mut events = vec![];
             for row in rows {
                 let row = row?;
-                let served = match (row.pinned, row.machine.as_deref()) { (true, Some(name)) => self.served(tx, name)?, _ => false };
+                let served = match (row.pinned, row.machine.as_deref()) { (true, Some(name)) => self.journal_served(tx, name)?, _ => false };
                 events.extend(requeue_in(tx, &row, why, served)?.into_iter().map(|event| (row.id.clone(), event)));
             }
             Ok(events)
@@ -1701,14 +1674,14 @@ macro_rules! journal_methods {
     }
 
     /// The run as the API answers it.
-    pub(crate) fn record(&self, row: &RunRow) -> Result<Run> {
-        self.read(|conn| record(conn, row))
+    fn record(&self, row: &RunRow) -> Result<Run> {
+        self.journal_read(|conn| record(conn, row))
     }
 
     /// The run's durable events after `after`, as a reconnecting stream gets them: its current
     /// lifecycle event, each output item changed since at its newest revision, and its log lines.
-    pub(crate) fn events_after(&self, id: &str, after: u64) -> Result<Vec<Event>> {
-        self.read(|conn| {
+    fn events_after(&self, id: &str, after: u64) -> Result<Vec<Event>> {
+        self.journal_read(|conn| {
             let Some(row) = run_in(conn, id)? else { return Ok(vec![]) };
             let run = record(conn, &row)?;
             let mut events = vec![];
@@ -1774,15 +1747,15 @@ macro_rules! journal_methods {
 
     /// The runs, by id and number, with an output whose file lacks its newest revision that
     /// Calcifer has not given up.
-    pub(crate) fn exports_owed(&self) -> Result<Vec<(RunId, u64)>> {
-        self.read(|conn| {
+    fn exports_owed(&self) -> Result<Vec<(RunId, u64)>> {
+        self.journal_read(|conn| {
             let mut statement = conn.prepare(&format!(
                 // From `outputs_unexported`: a run's row is read only when it owes one (cl-1010).
                 "SELECT runs.id, runs.number FROM runs WHERE runs.id IN (SELECT outputs.run FROM outputs WHERE {OWED})
                  AND (?1 IS NULL OR runs.owner=?1) ORDER BY runs.number"
             ))?;
             let rows = statement
-                .query_map([self.owner_id()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?
+                .query_map([self.journal_owner_id()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows.into_iter()
                 .map(|(id, number)| Ok((RunId::try_from(id).map_err(|e| StoreError::Corrupt(e.into()))?, number)))
@@ -1792,8 +1765,8 @@ macro_rules! journal_methods {
 
     /// The outputs of runs on `machine` whose file lacks its newest revision and that Calcifer has
     /// not given up, by run and appearance.
-    pub(crate) fn exports_owed_on(&self, machine: &str) -> Result<Vec<OwedExport>> {
-        self.read(|conn| {
+    fn exports_owed_on(&self, machine: &str) -> Result<Vec<OwedExport>> {
+        self.journal_read(|conn| {
             let mut statement = conn.prepare(&format!(
                 "SELECT runs.id, runs.number, outputs.name, outputs.idx, outputs.length
                  FROM outputs CROSS JOIN runs ON runs.id = outputs.run
@@ -1801,7 +1774,7 @@ macro_rules! journal_methods {
                  ORDER BY runs.number, outputs.created_seq"
             ))?;
             let rows = statement
-                .query_map(params![machine,self.owner_id()], |r| {
+                .query_map(params![machine,self.journal_owner_id()], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)? as u64,
@@ -1827,8 +1800,8 @@ macro_rules! journal_methods {
     }
 
     /// The run's outputs to export, in the order they first appeared.
-    pub(crate) fn outputs_to_export(&self, run: &str) -> Result<Vec<OutputRow>> {
-        self.read(|conn| {
+    fn outputs_to_export(&self, run: &str) -> Result<Vec<OutputRow>> {
+        self.journal_read(|conn| {
             let mut statement = conn.prepare(&format!(
                 "SELECT {OUTPUT_COLUMNS} FROM outputs WHERE run = ?1 AND {OWED} ORDER BY created_seq"
             ))?;
@@ -1837,8 +1810,8 @@ macro_rules! journal_methods {
     }
 
     /// The newest run on `machine` that made these bytes, with its output: what can read them from there.
-    pub(crate) fn making(&self, digest: &str, machine: &str) -> Result<Option<(RunRow, OutputRow)>> {
-        let found: Option<(String, String, i64)> = self.read(|conn| {
+    fn making(&self, digest: &str, machine: &str) -> Result<Option<(RunRow, OutputRow)>> {
+        let found: Option<(String, String, i64)> = self.journal_read(|conn| {
             Ok(conn
                 .query_row(
                     "SELECT outputs.run, outputs.name, outputs.idx FROM outputs JOIN runs ON runs.id = outputs.run
@@ -1853,8 +1826,8 @@ macro_rules! journal_methods {
     }
 
     /// The newest completed output matching `digest` (`sha256:<hex>`) on any machine.
-    pub(crate) fn find_output_by_digest(&self, digest: &str) -> Result<Option<(RunRow, OutputRow)>> {
-        let found: Option<(String, String, i64)> = self.read(|conn| {
+    fn find_output_by_digest(&self, digest: &str) -> Result<Option<(RunRow, OutputRow)>> {
+        let found: Option<(String, String, i64)> = self.journal_read(|conn| {
             Ok(conn
                 .query_row(
                     "SELECT outputs.run, outputs.name, outputs.idx FROM outputs JOIN runs ON runs.id = outputs.run
@@ -1870,7 +1843,7 @@ macro_rules! journal_methods {
 
     /// Finds an output of a run identified by its ID, its own project's `KEY-N` handle (only when
     /// `project_key` matches `KEY`), or a bare numeric run number in this store.
-    pub(crate) fn find_run_output(
+    fn find_run_output(
         &self,
         run_ref: &str,
         project_key: Option<&str>,
@@ -1901,21 +1874,21 @@ macro_rules! journal_methods {
     }
 
     /// Whether a run here owes Calcifer a file of these bytes: their output's file neither landed nor given up (cl-1108).
-    pub(crate) fn owes_file(&self, digest: &str) -> Result<bool> {
-        self.read(|conn| {
+    fn owes_file(&self, digest: &str) -> Result<bool> {
+        self.journal_read(|conn| {
             Ok(conn.query_row(
                 &format!(
                     "SELECT EXISTS (SELECT 1 FROM outputs WHERE outputs.digest = ?1 AND {OWED}
                      AND outputs.run IN (SELECT id FROM runs WHERE ?2 IS NULL OR owner = ?2))"
                 ),
-                params![digest, self.owner_id()],
+                params![digest, self.journal_owner_id()],
                 |r| r.get(0),
             )?)
         })
     }
 
-    pub(crate) fn output(&self, run: &str, name: &str, index: u32) -> Result<Option<OutputRow>> {
-        self.read(|conn| {
+    fn output(&self, run: &str, name: &str, index: u32) -> Result<Option<OutputRow>> {
+        self.journal_read(|conn| {
             Ok(conn
                 .query_row(
                     &format!("SELECT {OUTPUT_COLUMNS} FROM outputs WHERE run = ?1 AND name = ?2 AND idx = ?3"),
@@ -1928,8 +1901,8 @@ macro_rules! journal_methods {
 
     /// Records the output's file at `path` as holding revision `rev`, and what was measured of it; while that is its current
     /// revision, the run's next event says it landed.
-    pub(crate) fn exported(&self, run: &str, name: &str, index: u32, rev: u64, path: &Path, measured: Measured) -> Result<Vec<Event>> {
-        self.write(|tx| {
+    fn exported(&self, run: &str, name: &str, index: u32, rev: u64, path: &Path, measured: Measured) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
             tx.execute(
                 "UPDATE outputs SET exported_rev = ?4, path = ?5, width = ?6, height = ?7, measured_ms = ?8 WHERE run = ?1 AND name = ?2 AND idx = ?3",
                 params![run, name, index, rev as i64, seal_run_text(tx, run, &output_context(run, name, index, rev, "path"), &stored_output_path(tx,path)?)?, measured.width, measured.height, measured.duration_ms as i64],
@@ -1942,8 +1915,8 @@ macro_rules! journal_methods {
     /// revision, the run's next event is the item done again, carrying why.
     /// A settled run with an output that wasn't saved (cl-1060): a lock cut its save, or its export failed for good. It reads failed
     /// with `reason`, typed by why, never completed with no file; its items keep their own export errors.
-    pub(crate) fn outputs_not_saved(&self, run: &str, reason: &Reason) -> Result<Vec<Event>> {
-        self.write(|tx| {
+    fn outputs_not_saved(&self, run: &str, reason: &Reason) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
             let changed = tx.execute(
                 "UPDATE runs SET status = 'failed', reason_code = ?2, reason = ?3 WHERE id = ?1 AND state = 'settled' AND status = 'completed'",
                 params![
@@ -1956,8 +1929,8 @@ macro_rules! journal_methods {
         })
     }
 
-    pub(crate) fn export_failed(&self, run: &str, name: &str, index: u32, rev: u64, reason: &str) -> Result<Vec<Event>> {
-        self.write(|tx| {
+    fn export_failed(&self, run: &str, name: &str, index: u32, rev: u64, reason: &str) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
             tx.execute(
                 "UPDATE outputs SET failed_rev = ?4, export_error = ?5 WHERE run = ?1 AND name = ?2 AND idx = ?3",
                 params![
@@ -1971,13 +1944,34 @@ macro_rules! journal_methods {
             export_settled(tx, run, name, index, rev, false)
         })
     }
-    };
+}
+
+fn record_warning<J: RunJournal + ?Sized>(
+    journal: &J,
+    id: &str,
+    warning: &Warning,
+    settled_too: bool,
+) -> Result<Vec<Event>> {
+    journal.journal_write(|tx| {
+        let Some(mut row) =
+            run_in(tx, id)?.filter(|row| settled_too || row.state != State::Settled)
+        else {
+            return Ok(vec![]);
+        };
+        row.warnings.push(warning.clone());
+        let warnings = serde_json::to_string(&row.warnings).expect("serializes");
+        tx.execute(
+            "UPDATE runs SET warnings = ?2 WHERE id = ?1",
+            params![
+                id,
+                seal_run_text(tx, id, &run_context(id, "warnings"), &warnings)?
+            ],
+        )?;
+        Ok(vec![lifecycle(tx, id)?])
+    })
 }
 
 impl Store {
-    journal_methods!();
-
-    fn owner_id(&self)->Option<&str> { None }
 
     /// Calcifer's own journal only: its table is in state.db. Drops the measurements of the next runs that settled before `before_ms`,
     /// past the last one done (kept, so a start never reads the old ones again: cl-1010), in one short write. False: none past it is
@@ -2050,20 +2044,6 @@ impl Store {
             tx.execute("INSERT INTO measurements_dropped (through) VALUES (?1)", [through])?;
             Ok(true)
         })
-    }
-    fn admit_submission(&self, new: &NewRun) -> Result<()> {
-        if new.project.is_some() { return Err(StoreError::Protected("project_store_required".into())); }
-        Ok(())
-    }
-    fn require_machine(&self, name: &str) -> Result<()> {
-        self.machine(name)?.ok_or_else(|| StoreError::UnknownMachine(name.into())).map(drop)
-    }
-    fn keep_machine(&self, machine: &MachineRow) -> Result<()> { self.put_machine(machine) }
-    fn rental(&self, tx: &Transaction, name: &str) -> Result<bool> {
-        Ok(tx.query_row("SELECT kind FROM machines WHERE name = ?1", [name], |r| r.get::<_, String>(0)).optional()?.is_some_and(|kind| kind == "rental"))
-    }
-    fn served(&self, tx: &Transaction, name: &str) -> Result<bool> {
-        Ok(tx.query_row("SELECT served FROM machines WHERE name = ?1", [name], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false))
     }
 
     pub(crate) fn machine_ended(&self, machine: &str, reason: &str) -> Result<Vec<(RunId, Event)>> {
@@ -2456,7 +2436,7 @@ impl Store {
                     "SELECT id, idempotency_key FROM runs WHERE machine = ?1 AND kind = 'update' AND state <> 'settled'
                          AND (?2 IS NULL OR owner = ?2) ORDER BY number",
                 )?
-                .query_map(params![machine, self.owner_id()], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map(params![machine, self.journal_owner_id()], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             let mut ended = vec![];
             for (id, _) in ids.into_iter().filter(|(_, key)| superseded(key)) {
@@ -2477,7 +2457,7 @@ impl Store {
                     "SELECT id FROM runs WHERE machine = ?1 AND kind = 'update' AND state = 'queued' AND cancel_requested = 0
                          AND idempotency_key LIKE ?2 AND (?3 IS NULL OR owner = ?3) ORDER BY number",
                 )?
-                .query_map(params![machine, format!("{}%", crate::rc::MOVE), self.owner_id()], |r| r.get(0))?
+                .query_map(params![machine, format!("{}%", crate::rc::MOVE), self.journal_owner_id()], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             let mut ended = vec![];
             for id in ids {
@@ -3730,40 +3710,154 @@ pub(crate) fn now_ms() -> i64 {
 #[path = "store_tests.rs"]
 mod tests;
 
-impl crate::project::ProjectStore {
-    journal_methods!();
+impl RunJournal for Store {
+    fn journal_owner_id(&self) -> Option<&str> {
+        None
+    }
+    fn journal_read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.read(f)
+    }
+    fn journal_write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.write(f)
+    }
+    fn journal_admit_submission(&self, new: &NewRun) -> Result<()> {
+        if new.project.is_some() {
+            return Err(StoreError::Protected("project_store_required".into()));
+        }
+        Ok(())
+    }
+    fn journal_require_machine(&self, name: &str) -> Result<()> {
+        self.machine(name)?
+            .ok_or_else(|| StoreError::UnknownMachine(name.into()))
+            .map(drop)
+    }
+    fn journal_keep_machine(&self, machine: &MachineRow) -> Result<()> {
+        self.put_machine(machine)
+    }
+    fn journal_rental(&self, tx: &Transaction<'_>, name: &str) -> Result<bool> {
+        Ok(tx
+            .query_row("SELECT kind FROM machines WHERE name = ?1", [name], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .is_some_and(|kind| kind == "rental"))
+    }
+    fn journal_served(&self, tx: &Transaction<'_>, name: &str) -> Result<bool> {
+        Ok(tx
+            .query_row("SELECT served FROM machines WHERE name = ?1", [name], |r| {
+                r.get::<_, bool>(0)
+            })
+            .optional()?
+            .unwrap_or(false))
+    }
+}
+
+impl RunJournal for crate::project::ProjectStore {
+    fn journal_owner_id(&self) -> Option<&str> {
+        self.owner_id()
+    }
+    fn journal_read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.read(f)
+    }
+    fn journal_write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.write(f)
+    }
+    fn journal_admit_submission(&self, new: &NewRun) -> Result<()> {
+        self.admit_submission(new)
+    }
+    fn journal_require_machine(&self, name: &str) -> Result<()> {
+        self.require_machine(name)
+    }
+    fn journal_keep_machine(&self, machine: &MachineRow) -> Result<()> {
+        self.keep_machine(machine)
+    }
+    fn journal_rental(&self, tx: &Transaction<'_>, name: &str) -> Result<bool> {
+        self.rental(tx, name)
+    }
+    fn journal_served(&self, tx: &Transaction<'_>, name: &str) -> Result<bool> {
+        self.served(tx, name)
+    }
 }
 
 pub(crate) enum RunStore<'a> {
     Maintenance(&'a Store),
     Project(crate::project::ProjectStore),
 }
-impl RunStore<'_> {
-    journal_methods!();
-    fn owner_id(&self)->Option<&str> { match self {Self::Maintenance(_)=>None,Self::Project(store)=>Some(store.project_id())} }
-    fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        match self { Self::Maintenance(store) => store.read(f), Self::Project(store) => store.read(f) }
+
+impl RunJournal for RunStore<'_> {
+    fn journal_owner_id(&self) -> Option<&str> {
+        match self {
+            Self::Maintenance(_) => None,
+            Self::Project(store) => Some(store.project_id()),
+        }
     }
-    fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        match self { Self::Maintenance(store) => store.write(f), Self::Project(store) => store.write(f) }
+    fn journal_read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        match self {
+            Self::Maintenance(store) => store.journal_read(f),
+            Self::Project(store) => store.journal_read(f),
+        }
     }
-    fn admit_submission(&self, new: &NewRun) -> Result<()> {
-        match self { Self::Maintenance(store) => store.admit_submission(new), Self::Project(store) => store.admit_submission(new) }
+    fn journal_write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        match self {
+            Self::Maintenance(store) => store.journal_write(f),
+            Self::Project(store) => store.journal_write(f),
+        }
     }
-    fn require_machine(&self, name: &str) -> Result<()> {
-        match self { Self::Maintenance(store) => store.require_machine(name), Self::Project(store) => store.require_machine(name) }
+    fn journal_admit_submission(&self, new: &NewRun) -> Result<()> {
+        match self {
+            Self::Maintenance(store) => store.journal_admit_submission(new),
+            Self::Project(store) => store.journal_admit_submission(new),
+        }
     }
-    fn keep_machine(&self, machine: &MachineRow) -> Result<()> {
-        match self { Self::Maintenance(store) => store.keep_machine(machine), Self::Project(store) => store.keep_machine(machine) }
+    fn journal_require_machine(&self, name: &str) -> Result<()> {
+        match self {
+            Self::Maintenance(store) => store.journal_require_machine(name),
+            Self::Project(store) => store.journal_require_machine(name),
+        }
     }
-    fn rental(&self, tx: &Transaction, name: &str) -> Result<bool> {
-        match self { Self::Maintenance(store) => store.rental(tx, name), Self::Project(store) => store.rental(tx, name) }
+    fn journal_keep_machine(&self, machine: &MachineRow) -> Result<()> {
+        match self {
+            Self::Maintenance(store) => store.journal_keep_machine(machine),
+            Self::Project(store) => store.journal_keep_machine(machine),
+        }
     }
-    fn served(&self, tx: &Transaction, name: &str) -> Result<bool> {
-        match self { Self::Maintenance(store) => store.served(tx, name), Self::Project(store) => store.served(tx, name) }
+    fn journal_rental(&self, tx: &Transaction<'_>, name: &str) -> Result<bool> {
+        match self {
+            Self::Maintenance(store) => store.journal_rental(tx, name),
+            Self::Project(store) => store.journal_rental(tx, name),
+        }
+    }
+    fn journal_served(&self, tx: &Transaction<'_>, name: &str) -> Result<bool> {
+        match self {
+            Self::Maintenance(store) => store.journal_served(tx, name),
+            Self::Project(store) => store.journal_served(tx, name),
+        }
     }
 }
 
-impl crate::project::journal::SealingStore<'_> {
-    journal_methods!();
+impl RunJournal for crate::project::journal::SealingStore<'_> {
+    fn journal_owner_id(&self) -> Option<&str> {
+        self.owner_id()
+    }
+    fn journal_read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.read(f)
+    }
+    fn journal_write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.write(f)
+    }
+    fn journal_admit_submission(&self, new: &NewRun) -> Result<()> {
+        self.admit_submission(new)
+    }
+    fn journal_require_machine(&self, name: &str) -> Result<()> {
+        self.require_machine(name)
+    }
+    fn journal_keep_machine(&self, machine: &MachineRow) -> Result<()> {
+        self.keep_machine(machine)
+    }
+    fn journal_rental(&self, tx: &Transaction<'_>, name: &str) -> Result<bool> {
+        self.rental(tx, name)
+    }
+    fn journal_served(&self, tx: &Transaction<'_>, name: &str) -> Result<bool> {
+        self.served(tx, name)
+    }
 }

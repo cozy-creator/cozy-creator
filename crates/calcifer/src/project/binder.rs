@@ -390,6 +390,16 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
         return Err(Error::new(Kind::Validation, "multiple_edit_targets", msg)
             .remedy("Keep `<edit:name>` on the single asset you are editing and change the others to `<name>`."));
     }
+    if binder.edit_target.is_some()
+        && !api::calcifer::tool::supports_instruction_edit(call.package)
+    {
+        let msg = format!(
+            "{}: {} does not support instruction-based image editing (`<edit:name>`).",
+            call.name, call.title
+        );
+        return Err(Error::new(Kind::Validation, "edit_unsupported", msg)
+            .remedy(api::calcifer::tool::INSTRUCTION_EDIT_UNSUPPORTED_REMEDY));
+    }
     if let Some(first) = binder.nothing.first() {
         let said: Vec<String> = binder.nothing.iter().map(|mention| call.doc.not_there(mention, call.reserved, call.lock)).collect();
         let refused = Error::new(Kind::Validation, "input_missing", format!("{}: {}", call.name, said.join("; ")));
@@ -3387,8 +3397,8 @@ mod tests {
             Standing::default(),
         ];
 
-        // 1. Model with `negative_prompt` (e.g., SDXL): both positive and negative override Original.
-        let sdxl_callable: Callable = serde_json::from_value(json!({
+        // 1. Model with `negative_prompt` and edit support (e.g., Fibo 2): both positive and negative override Original.
+        let cfg_edit_callable: Callable = serde_json::from_value(json!({
             "name": "image",
             "request": {
                 "fields": [
@@ -3411,10 +3421,10 @@ mod tests {
         };
         let call = Call {
             name: "shot",
-            tool: "sdxl/image",
-            package: "_/sdxl",
-            title: "SDXL",
-            callable: &sdxl_callable,
+            tool: "fibo-2/image",
+            package: "_/fibo-2",
+            title: "Fibo 2",
+            callable: &cfg_edit_callable,
             fields: &fields,
             reserved: &[],
             doc: &doc,
@@ -4005,5 +4015,135 @@ mod tests {
         assert_eq!(refs[1]["key"], json!("scene"));
         assert_eq!(refs[1]["role"], json!("edit"));
         assert_eq!(refs[1]["file"], json!(scene_orig));
+    }
+
+    #[test]
+    fn sdxl_refuses_instruction_edit_while_allowing_references_img2img_and_inpaint() {
+        let dir = tempfile::tempdir().unwrap();
+        let hero_sha = format!("sha256:{}", "1".repeat(64));
+        let mask_sha = format!("sha256:{}", "2".repeat(64));
+        let mut lock = Lock::default();
+        for digest in [&hero_sha, &mask_sha] {
+            lock.files.insert(
+                digest.clone(),
+                folder::File {
+                    sha256: digest.clone(),
+                    path: format!("files/{}.png", digest.trim_start_matches("sha256:")),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "hero-id".into(),
+                    name: "hero".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "mask-id".into(),
+                    name: "mask".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "shot-id".into(),
+                    name: "shot".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+            ],
+        };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = vec![
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), hero_sha.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), mask_sha.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing::default(),
+        ];
+        let sdxl_builtin = api::builtins::find("sdxl").expect("sdxl builtin");
+        let sdxl_interface = sdxl_builtin.interface();
+        let sdxl_callable = sdxl_interface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .expect("sdxl/image callable");
+        let gone = BTreeSet::new();
+
+        // 1. `<edit:hero>` on SDXL is refused cleanly with `edit_unsupported`.
+        let edit_fields: Map<String, Value> = serde_json::from_value(json!({
+            "instructions": "Change <edit:hero>'s jacket to crimson leather"
+        }))
+        .unwrap();
+        for (tool, package) in [("sdxl/image", "_/sdxl"), ("sdxl/generate", "sdxl")] {
+            let err = bind(&Call {
+                name: "shot",
+                tool,
+                package,
+                title: "SDXL",
+                callable: sdxl_callable,
+                fields: &edit_fields,
+                reserved: &[],
+                doc: &doc,
+                own: Some(2),
+                lock: &lock,
+                stand: &stand,
+                gone: &gone,
+                pickup: None,
+                inline: &[],
+                prefer_cleaned: false,
+                enhanced: None,
+            })
+            .unwrap_err();
+            assert_eq!(err.kind, Kind::Validation);
+            assert_eq!(err.code, "edit_unsupported");
+            assert!(err.message.contains("does not support instruction-based image editing"));
+            let remedy = err.remedy.as_deref().unwrap_or_default();
+            assert!(remedy.contains("Qwen-Image 2.1"));
+            assert!(remedy.contains("Fibo-2"));
+        }
+
+        // 2. Plain `<hero>` references, explicit `image` img2img, and ControlNet `inpaint` still bind cleanly.
+        let ref_and_inpaint_fields: Map<String, Value> = serde_json::from_value(json!({
+            "instructions": "Portrait styled like <hero> under golden hour light",
+            "image": "<hero>",
+            "control": [{"image": "<mask>", "kind": "inpaint", "strength": 1.0}]
+        }))
+        .unwrap();
+        let bound = bind(&Call {
+            name: "shot",
+            tool: "sdxl/image",
+            package: "_/sdxl",
+            title: "SDXL",
+            callable: sdxl_callable,
+            fields: &ref_and_inpaint_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(2),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            prefer_cleaned: false,
+            enhanced: None,
+        })
+        .expect("SDXL reference, img2img, and ControlNet inpaint must continue to bind cleanly");
+        assert_eq!(bound.payload["image"], json!(hero_sha));
+        assert_eq!(bound.payload["control"][0]["kind"], json!("inpaint"));
+        assert_eq!(bound.payload["control"][0]["image"], json!(mask_sha));
+        assert_eq!(bound.payload["instructions"]["references"][0]["role"], json!("reference"));
     }
 }

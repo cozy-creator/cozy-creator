@@ -284,7 +284,7 @@
       "lineage": "sdxl:base",
       "family": "sdxl",
       "summary": "General-purpose Stable Diffusion XL base and artistic fine-tune checkpoints (CLIP 77-token window, CFG + LoRAs).",
-      "capabilities": ["t2i", "edit", "ref"],
+      "capabilities": ["t2i", "ref"],
       "styles": ["illustration", "realistic", "artistic"],
       "prompting": {
         "dialect": "natural",
@@ -308,7 +308,7 @@
       "lineage": "sdxl:photoreal",
       "family": "sdxl",
       "summary": "Photorealistic SDXL checkpoints (Juggernaut XL, RealVisXL, epiCRealism XL, CyberRealistic XL) tuned for lifelike photography.",
-      "capabilities": ["t2i", "edit", "ref"],
+      "capabilities": ["t2i", "ref"],
       "styles": ["realistic", "nsfw-realistic", "cinematic", "editorial"],
       "prompting": {
         "dialect": "natural",
@@ -332,7 +332,7 @@
       "lineage": "sdxl:illustrious",
       "family": "sdxl",
       "summary": "Illustrious-XL community checkpoints (WAI-Illustrious, Hassaku XL, Nova Anime XL, Realism Illustrious) using Danbooru tag dialect.",
-      "capabilities": ["t2i", "edit", "ref"],
+      "capabilities": ["t2i", "ref"],
       "styles": ["anime", "nsfw-anime", "illustration", "nsfw-realistic"],
       "prompting": {
         "dialect": "danbooru",
@@ -356,7 +356,7 @@
       "lineage": "sdxl:pony-v6",
       "family": "sdxl",
       "summary": "Pony Diffusion V6 XL checkpoints and community mixes (Pony V6, CyberRealistic Pony) using score-tag Booru syntax.",
-      "capabilities": ["t2i", "edit", "ref"],
+      "capabilities": ["t2i", "ref"],
       "styles": ["anime", "nsfw-anime", "nsfw-realistic", "illustration"],
       "prompting": {
         "dialect": "pony",
@@ -380,7 +380,7 @@
       "lineage": "sdxl:noobai",
       "family": "sdxl",
       "summary": "NoobAI-XL (v-pred / eps) anime and illustration checkpoints using structured Danbooru tag dialect.",
-      "capabilities": ["t2i", "edit", "ref"],
+      "capabilities": ["t2i", "ref"],
       "styles": ["anime", "nsfw-anime", "illustration"],
       "prompting": {
         "dialect": "danbooru",

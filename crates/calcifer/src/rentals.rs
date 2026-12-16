@@ -30,7 +30,7 @@ use tracing::warn;
 
 use crate::{
     machines::{Machines, internal, lock, not_found, pin_of, write_key},
-    store::{Ask, AskKind, AskState, Endpoint, MachineRow, RunRow, State},
+    store::{Ask, AskKind, AskState, Endpoint, MachineRow, RunJournal, RunRow, State},
 };
 
 /// The Hubs Calcifer rents from, and what each last listed.
@@ -468,7 +468,7 @@ impl Machines {
     ) -> Result<(Ask, bool), Error> {
         let origin = config::Origin::parse(hub)?;
         let mut shape = shape;
-        shape.image = resolve_rental_image(shape.image, std::env::var(ENV_RENTAL_IMAGE).ok().as_deref());
+        shape.image = resolve_rental_image(shape.image, config::rental_image().as_deref());
         let mut intent = serde_json::json!({"hub": origin, "sku": sku, "gpus": shape.gpus,
             "disk_gb": shape.disk_gb});
         // Its SSH key, provider and image are part of what it asks: a rent with another key or
@@ -2408,10 +2408,6 @@ pub(crate) struct RenderOrder {
 /// Whether the render a rental is ordered for is over (cl-1066): its walk's answer, read as the order is asked.
 pub(crate) type Over = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// Environment variable providing a default worker container image override for rentals when
-/// `--image` / `NewMachine::Rent::image` is omitted.
-pub(crate) const ENV_RENTAL_IMAGE: &str = "COZY_RENTAL_IMAGE";
-
 /// Resolve the effective rental image override: explicit `requested` value wins over `env_val`;
 /// empty or whitespace-only values normalize to `None`.
 fn resolve_rental_image(requested: Option<String>, env_val: Option<&str>) -> Option<String> {
@@ -2453,7 +2449,7 @@ const HANDLE: &str = "rent-";
 
 /// The Hub's request for renting `sku` in `shape`, under a fresh alias and signing key.
 fn request(sku: &str, shape: Shape) -> (types::RentalRequest, String, SigningKey) {
-    request_with_env(sku, shape, std::env::var(ENV_RENTAL_IMAGE).ok().as_deref())
+    request_with_env(sku, shape, config::rental_image().as_deref())
 }
 
 fn request_with_env(sku: &str, shape: Shape, env_image: Option<&str>) -> (types::RentalRequest, String, SigningKey) {

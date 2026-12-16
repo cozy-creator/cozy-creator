@@ -1700,6 +1700,32 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
+fn refs_array_has_edit_role(refs: &Value) -> bool {
+    refs.as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|role| role.trim().eq_ignore_ascii_case("edit"))
+        })
+    })
+}
+
+fn document_has_edit_role(document: &Map<String, Value>) -> bool {
+    for (name, value) in document {
+        if matches!(name.as_str(), "references" | "reference_images" | "pictures")
+            && refs_array_has_edit_role(value)
+        {
+            return true;
+        }
+        if let Some(refs) = value.as_object().and_then(|obj| obj.get("references"))
+            && refs_array_has_edit_role(refs)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validates the payload against the request, dropping undeclared fields at any depth. Answers
 /// the dropped paths; refuses with each problem at its path (five, then how many more), the
 /// release it was checked against, and the dropped paths as a warning.
@@ -1715,6 +1741,14 @@ fn validate(
     let package = target
         .rsplit_once('/')
         .map_or(target, |(package, _)| package);
+    if !api::calcifer::tool::supports_instruction_edit(package) && document_has_edit_role(document) {
+        return Err(Error::new(
+            Kind::Validation,
+            "edit_unsupported",
+            format!("{target}: base SDXL models do not support instruction-based image editing."),
+        )
+        .remedy(api::calcifer::tool::INSTRUCTION_EDIT_UNSUPPORTED_REMEDY));
+    }
     for name in document.keys() {
         if let Some(reason) = crate::project::binder::retired_option_reason(package, name) {
             return Err(

@@ -1,7 +1,6 @@
 //! Project HTTP endpoints backed by the shared fast VLM client (`crate::vlm`):
 //! - `GET /v1/projects/{id}/assets/{name}/prompt-context` (saved rewrite inputs, no VLM)
 //! - `POST /v1/projects/{id}/rewrite` (SSE streaming Universal Live Prompt Rewriter, `#4406` Phase 1)
-//! - `POST /v1/projects/{id}/route` (Qwen4-35B `cozy/auto` Expert Router preview/dry-run, `#4504` PR 3)
 //! - `POST /v1/projects/{id}/assets/{name}/caption` (per-asset VLM auto-description, `#4408` Phase 3)
 use std::{
     collections::{HashMap, VecDeque},
@@ -26,7 +25,7 @@ use axum::{
     },
 };
 use futures_util::{StreamExt as _, stream};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
@@ -982,164 +981,6 @@ pub(super) fn user_params_of(inputs: &Map<String, Value>) -> Map<String, Value> 
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
-}
-
-#[derive(Default, Deserialize)]
-struct RouteHttpRequest {
-    /// Optional asset name in the project to infer `kind`, `prompt`, and user-set `params`.
-    #[serde(default)]
-    asset: Option<String>,
-    /// Target media kind (`"image"`, `"video"`, or `"audio"`). Optional when `asset` is supplied.
-    #[serde(default)]
-    kind: Option<String>,
-    /// Raw Original prompt intent. Optional when `asset` is supplied.
-    #[serde(default)]
-    prompt: Option<String>,
-    /// Optional explicit user-set parameters (`aspect_ratio`, `megapixels`, `duration`, `face_identity`).
-    #[serde(default)]
-    params: Map<String, Value>,
-    /// Whether to attach referenced image assets as VLM vision context (default: true).
-    #[serde(default = "default_true")]
-    include_images: bool,
-    /// Force a fresh TensorHub expert catalog sync before routing (default: false; uses short TTL cache).
-    #[serde(default)]
-    refresh_catalog: bool,
-    /// When true (default), dry-runs without persisting `enhanced[model_key]` onto the asset.
-    #[serde(default = "default_true")]
-    dry_run: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub(super) struct RouteHttpResponse {
-    model_key: String,
-    #[serde(flatten)]
-    provenance: ::api::calcifer::project::AutoRouteProvenance,
-}
-
-/// `POST /v1/projects/{id}/route`: runs the Qwen4-35B `cozy/auto` expert router against a project
-/// node or draft prompt and returns the validated `AutoRouteProvenance` + `model_key`.
-pub(super) async fn route_prompt(
-    State(api): State<Arc<Api>>,
-    Path(id): Path<String>,
-    body: Result<Bytes, BytesRejection>,
-) -> Result<Json<RouteHttpResponse>, Refusal> {
-    let asked: RouteHttpRequest = parse(&body?)?;
-    let project = api.projects.get(&api, &id)?;
-    let backend = VlmBackend::resolve(Some((&api, &project.id))).map_err(Refusal)?;
-    let doc = Doc::load(&project.folder).map_err(Refusal)?;
-    let lock = project.folder.lock().map_err(Refusal)?;
-    let stand = doc.stand(&lock);
-
-    let asset_idx = match asked.asset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => Some(doc.find(name).ok_or_else(|| {
-            Refusal(Error::new(
-                Kind::NotFound,
-                "asset_unknown",
-                format!("There's no box called {name} in this project."),
-            ))
-        })?),
-        None => None,
-    };
-
-    let node_kind = asked
-        .kind
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .or_else(|| asset_idx.map(|i| doc.assets[i].kind.clone()))
-        .unwrap_or_else(|| "image".to_owned());
-    if !format::KINDS.contains(&node_kind.as_str()) {
-        return Err(Refusal(Error::new(
-            Kind::Validation,
-            "auto_kind_invalid",
-            "Auto routing supports image, video, or audio boxes.",
-        )));
-    }
-
-    let prompt = asked
-        .prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| asset_idx.and_then(|i| original_prompt_of(&doc.inputs_of(i))))
-        .ok_or_else(|| {
-            Refusal(Error::new(
-                Kind::Validation,
-                "auto_prompt_empty",
-                "Write a prompt before routing with cozy/auto.",
-            ))
-        })?;
-    if prompt.len() > MAX_REWRITE_PROMPT_BYTES {
-        return Err(Refusal(Error::new(
-            Kind::Validation,
-            "auto_prompt_too_long",
-            format!("Prompt exceeds the {MAX_REWRITE_PROMPT_BYTES}-byte limit for Auto routing."),
-        )));
-    }
-
-    let mut user_params = asset_idx
-        .map(|i| user_params_of(&doc.inputs_of(i)))
-        .unwrap_or_default();
-    for (k, v) in asked.params {
-        if v.is_null() {
-            user_params.remove(&k);
-        } else {
-            user_params.insert(k, v);
-        }
-    }
-
-    let (mentions, image_targets) = collect_rewrite_context(
-        &project.folder,
-        &doc,
-        &lock,
-        &stand,
-        &prompt,
-        asked.include_images,
-    );
-    let images = load_vlm_images(&backend, image_targets)
-        .await
-        .map_err(Refusal)?;
-
-    let route_input = crate::router::RouteInput {
-        node_kind,
-        original_prompt: prompt,
-        mentions,
-        user_params,
-        images,
-    };
-    let cancel = Some(project_cancel_signal(&api, &project.root));
-    let plan = crate::router::route_with_api(
-        &api,
-        &backend,
-        &project.id,
-        "",
-        route_input,
-        asked.refresh_catalog,
-        cancel,
-    )
-    .await
-    .map_err(Refusal)?;
-
-    if !asked.dry_run
-        && let Some(i) = asset_idx
-    {
-        let canonical_name = doc.assets[i].name.clone();
-        persist_enhanced_prompt(
-            &project.folder,
-            &canonical_name,
-            &plan.model_key,
-            &plan.prompt,
-            plan.negative_prompt.as_deref(),
-        )
-        .map_err(Refusal)?;
-    }
-
-    Ok(Json(RouteHttpResponse {
-        model_key: plan.model_key,
-        provenance: plan.provenance,
-    }))
 }
 
 #[cfg(test)]

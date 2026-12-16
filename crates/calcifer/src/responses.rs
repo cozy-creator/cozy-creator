@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
 
-use crate::api::{Api, Refusal};
+use crate::{api::{Api, Refusal}, store::RunJournal};
 
 /// `GET /v1/openai/models` (xs-209): the tools that write words, as OpenAI's model list says them, each by the name `cozy run` and
 /// `POST /v1/openai/responses` take it (`qwen3/write`), so a program that lists models first finds them.

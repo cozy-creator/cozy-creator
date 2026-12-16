@@ -6,6 +6,7 @@ use project_mount::{AdoptedMount, MountOptions, Mounted, Provider, SessionContro
 use project_vault::{Credential, Hold, Keybag, ProjectSecret, SecretString, SessionPolicy, SessionTimer, KEYBAG_FILE};
 use sha2::{Digest as _, Sha256};
 use crate::api::{Api, Refusal, parse};
+use crate::store::RunJournal;
 use super::vault_operation::{self, Progress};
 
 #[cfg(test)]

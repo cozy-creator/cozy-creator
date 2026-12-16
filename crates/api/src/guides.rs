@@ -542,6 +542,13 @@ mod tests {
                 "{} missing capabilities",
                 guide.lineage
             );
+            if guide.family == "sdxl" {
+                assert!(
+                    !guide.capabilities.iter().any(|c| c == "edit"),
+                    "{} must not advertise instruction-based edit capability",
+                    guide.lineage
+                );
+            }
             assert!(!guide.styles.is_empty(), "{} missing styles", guide.lineage);
             assert!(
                 !guide.prompting.dialect.is_empty(),

@@ -689,16 +689,32 @@ pub fn reads_kind<'a>(fields: &'a [ToolField], kind: &str, able: bool) -> Option
     slot.or_else(|| fields.iter().filter(|field| field.ty == FieldType::Prompt).find(takes))
 }
 
-/// Retired per-model pixel-preservation toggle keys that are no longer exposed or accepted
-/// (smart pixel preservation is driven automatically by `<edit:name>` in the prompt).
-pub fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<String> {
+fn canonical_package_name(package_or_tool: &str) -> &str {
     let trimmed = package_or_tool.trim();
     let without_version = trimmed.split('@').next().unwrap_or(trimmed);
     let without_scope = without_version
         .strip_prefix("_/")
         .or_else(|| without_version.strip_prefix("local/"))
         .unwrap_or(without_version);
-    let pkg = without_scope.split('/').next().unwrap_or(without_scope);
+    without_scope.split('/').next().unwrap_or(without_scope)
+}
+
+/// Actionable user-facing remedy when instruction-based editing (`<edit:name>`) is requested on a
+/// model family that does not support it (such as base SDXL / Pony / Illustrious checkpoints).
+pub const INSTRUCTION_EDIT_UNSUPPORTED_REMEDY: &str = "Use an instruction-editing model such as Qwen-Image 2.1, Fibo-2, MiniMax H3 Image, or P-Image instead, or pass a reference with `<name>` or an explicit `image` / ControlNet `inpaint` input on SDXL.";
+
+/// Whether `package_or_tool` supports instruction-based image editing (`<edit:name>` / `role: "edit"`).
+/// Base SDXL checkpoints (including Pony, Illustrious, and NoobAI) do not support instruction-based
+/// editing and only accept plain `<name>` references, explicit `image` img2img inputs, or ControlNet
+/// `inpaint` masks.
+pub fn supports_instruction_edit(package_or_tool: &str) -> bool {
+    !canonical_package_name(package_or_tool).eq_ignore_ascii_case("sdxl")
+}
+
+/// Retired per-model pixel-preservation toggle keys that are no longer exposed or accepted
+/// (smart pixel preservation is driven automatically by `<edit:name>` in the prompt).
+pub fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<String> {
+    let pkg = canonical_package_name(package_or_tool);
     if matches!(
         pkg.to_ascii_lowercase().as_str(),
         "qwen-image-2" | "qwen_image_2" | "qwen-image-2-turbo" | "qwen_image_2_turbo"

@@ -32,7 +32,7 @@ use tokio::{
 use tracing::warn;
 use serde::Deserialize;
 
-use crate::{api::Api, machines::Machines, project};
+use crate::{api::Api, machines::Machines, project, store::RunJournal};
 
 /// What projects say to every stream. Process-wide, as `folder::WRITING` is: one process holds one
 /// Calcifer, and a `Folder` that writes may be no more than a path.

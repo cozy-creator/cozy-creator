@@ -1399,10 +1399,7 @@ mod provision {
         preferred_minor: Option<&str>,
         allow_rc: bool,
     ) -> Result<String, Error> {
-        let env_tag = std::env::var(ENV_STRASSEN_RELEASE_TAG)
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let env_tag = crate::config::env_non_empty(ENV_STRASSEN_RELEASE_TAG);
         if let Some(raw) = opts.target_tag.as_deref().or(env_tag.as_deref()) {
             return normalize_hub_strassen_tag(raw).ok_or_else(|| {
                 Error::new(

@@ -10,7 +10,7 @@ use ::api::{
 };
 use serde_json::{Map, Value};
 
-use crate::{Calcifer, RunId, eta, lock, project::fit, store};
+use crate::{Calcifer, RunId, eta, lock, project::fit, store::{self, RunJournal}};
 
 pub(crate) const SLOW_RUN: &str = "slow_run";
 const SLOWER: f64 = 1.4;

@@ -25,7 +25,7 @@ use crate::{
     local_code,
     rentals::Placing,
     runs::target::{self, Resolved},
-    store::State,
+    store::{RunJournal, State},
 };
 
 /// A package as the Hub has it (the release its machine holds, else its newest, or the one `@release` names), or local code on this computer (`with: ./dir`,
