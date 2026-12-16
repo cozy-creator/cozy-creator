@@ -102,6 +102,9 @@ impl BenchWeightLane {
 
     /// Whether `int8.convrot` execution should be enabled for `(sm_code, sidecar_has_int8)`.
     pub fn resolve_allow_int8(self, sm_code: u32, sidecar_has_int8: bool) -> bool {
+        if sm_code == 103 {
+            return false;
+        }
         match self {
             Self::Bf16 => false,
             Self::Int8 => sidecar_has_int8,
@@ -172,9 +175,7 @@ pub fn select_linear_backend(
         QuantLane::Int8ConvRot if has_cozy_int8 && !matches!(arch, SmArch::Sm103) => {
             LinearBackend::CozyInt8ConvRot
         }
-        QuantLane::Fp8Rowwise if select_fp8_gemm_family(arch, true).is_some() => {
-            LinearBackend::Fp8Rowwise
-        }
+        QuantLane::Fp8Rowwise if arch.supports_fp8() => LinearBackend::Fp8Rowwise,
         QuantLane::SvdqNvfp4 if arch.supports_blackwell_fp4() => LinearBackend::SvdqNvfp4,
         QuantLane::Nvfp4 if arch.supports_blackwell_fp4() => LinearBackend::Nvfp4,
         QuantLane::W4A8ConvRot if has_cozy_int8 && !matches!(arch, SmArch::Sm103) => {
@@ -196,20 +197,28 @@ pub fn recommended_auto_lane(arch: SmArch, has_cozy_int8: bool) -> QuantLane {
 }
 
 /// Choose the optimal BF16 SDPA backend for `(arch, head_dim, has_cudnn_sdpa)`.
+///
+/// - For `head_dim == 128`: Ada/Hopper/Blackwell (`prefers_cudnn_sdpa()`) prefer cuDNN 9 Flash
+///   SDPA when available, while Ampere (`sm_80`/`sm_86`) uses Strassen's portable SM80 PTX MMA
+///   FlashAttention-2 kernel (`StrassenFlashMma`).
+/// - For all other cuDNN-supported head dimensions (`0 < head_dim <= 256` and divisible by 8,
+///   including `40`, `64`, `72`, `80`, `96`, `160`, `192`, `256`): routes to `Cudnn9Flash` on
+///   all SM architectures (including Ampere `sm_80`/`sm_86`) whenever cuDNN 9 is available,
+///   avoiding scalar warp-dot fallback on SigLIP2 (`72`) and SDXL ControlNet (`40`).
+/// - Above `256`, non-multiple-of-8 head dims, or when cuDNN 9 is unavailable for non-128 dims:
+///   `StrassenFlashScalar`.
 pub fn select_sdpa_backend(
     arch: SmArch,
     head_dim: usize,
     has_cudnn_sdpa: bool,
 ) -> SdpaBackend {
-    if has_cudnn_sdpa
-        && head_dim <= 256
-        && (arch.prefers_cudnn_sdpa() || (head_dim == 64 && arch != SmArch::Sm86))
-    {
-        return SdpaBackend::Cudnn9Flash;
-    }
     if head_dim == 128 {
-        SdpaBackend::StrassenFlashMma
-    } else if has_cudnn_sdpa && matches!(head_dim, 64 | 80 | 96 | 160 | 192 | 256) {
+        if has_cudnn_sdpa && arch.prefers_cudnn_sdpa() {
+            return SdpaBackend::Cudnn9Flash;
+        }
+        return SdpaBackend::StrassenFlashMma;
+    }
+    if has_cudnn_sdpa && head_dim > 0 && head_dim <= 256 && head_dim.is_multiple_of(8) {
         SdpaBackend::Cudnn9Flash
     } else {
         SdpaBackend::StrassenFlashScalar
@@ -343,7 +352,9 @@ pub fn select_fp8_gemm_family(arch: SmArch, has_fp8_gemm: bool) -> Option<Fp8Gem
 /// - Ada (`Sm89`, RTX 4090 / L40S): dispatches to [`Fp8GemmFamily::CublasLtRowwise`] (sidecar
 ///   exports `strassen_fp8_quantize` without `gemm_fp8.cu`).
 /// - Datacenter Blackwell (`Sm100`/`Sm103`) and consumer Blackwell (`Sm120`/`Sm121`): uses
-///   [`Fp8GemmFamily::Tcgen05`] / [`Fp8GemmFamily::MmaSyncSm120`] when `has_fp8_gemm` is true.
+///   [`Fp8GemmFamily::Tcgen05`] / [`Fp8GemmFamily::MmaSyncSm120`] when `has_fp8_gemm` is true,
+///   falling back cleanly to [`Fp8GemmFamily::CublasLtRowwise`] when the sidecar omits
+///   `gemm_fp8.cu` (e.g. Windows MSVC builds).
 /// - Ampere (`Sm80`/`Sm86`): `None` (no hardware FP8 Tensor Cores).
 pub fn select_fp8_gemm_family_for_shape(
     arch: SmArch,
@@ -362,9 +373,21 @@ pub fn select_fp8_gemm_family_for_shape(
                 Some(Fp8GemmFamily::CublasLtRowwise)
             }
         }
-        SmArch::Sm100 | SmArch::Sm103 if has_fp8_gemm => Some(Fp8GemmFamily::Tcgen05),
-        SmArch::Sm120 | SmArch::Sm121 if has_fp8_gemm => Some(Fp8GemmFamily::MmaSyncSm120),
-        _ => None,
+        SmArch::Sm100 | SmArch::Sm103 => {
+            if has_fp8_gemm {
+                Some(Fp8GemmFamily::Tcgen05)
+            } else {
+                Some(Fp8GemmFamily::CublasLtRowwise)
+            }
+        }
+        SmArch::Sm120 | SmArch::Sm121 => {
+            if has_fp8_gemm {
+                Some(Fp8GemmFamily::MmaSyncSm120)
+            } else {
+                Some(Fp8GemmFamily::CublasLtRowwise)
+            }
+        }
+        SmArch::Sm80 | SmArch::Sm86 => None,
     }
 }
 
@@ -483,7 +506,9 @@ pub fn select_quant_linear_backend(
         {
             LinearBackend::CozyInt8ConvRot
         }
-        QuantLane::Fp8Rowwise if select_fp8_gemm_family(arch, caps.has_fp8_gemm).is_some() => {
+        QuantLane::Fp8Rowwise
+            if select_fp8_gemm_family_for_shape(arch, caps.has_fp8_gemm, 1, 1).is_some() =>
+        {
             LinearBackend::Fp8Rowwise
         }
         QuantLane::SvdqNvfp4 if arch.supports_blackwell_fp4() && caps.has_svdq => {
@@ -1213,6 +1238,70 @@ pub mod gpu {
             }
         } else {
             cublas.linear_bf16(x.ptr(), w.ptr(), out.ptr(), m, n, k, workspace, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Execute dense FP16 linear projection `y[m, n] = x[m, k] @ w[n, k]^T (+ bias[n])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp16(
+        cublas: &CublasLt,
+        x: &TensorView,
+        w: &TensorView,
+        bias: Option<&TensorView>,
+        out: &TensorView,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if x.dtype() != DType::Fp16 || w.dtype() != DType::Fp16 || out.dtype() != DType::Fp16 {
+            return Err(Error::Config(format!(
+                "linear_fp16 requires FP16 tensors (got x={}, w={}, out={})",
+                x.dtype(),
+                w.dtype(),
+                out.dtype()
+            )));
+        }
+        if x.dims().len() != 2 || w.dims().len() != 2 || out.dims().len() != 2 {
+            return Err(Error::Config(format!(
+                "linear_fp16 expects 2D tensors (got x={:?}, w={:?}, out={:?})",
+                x.dims(),
+                w.dims(),
+                out.dims()
+            )));
+        }
+        let (m, k) = (x.dims()[0], x.dims()[1]);
+        let (n, wk) = (w.dims()[0], w.dims()[1]);
+        if wk != k || out.dims() != [m, n] {
+            return Err(Error::Config(format!(
+                "linear_fp16 shape mismatch: x=[{m},{k}], w=[{n},{wk}], out={:?}",
+                out.dims()
+            )));
+        }
+        if let Some(b) = bias {
+            if b.dtype() != DType::Fp16 || b.numel() != n {
+                return Err(Error::Config(format!(
+                    "linear_fp16 bias mismatch: expected {n} FP16 elements, got {:?} ({})",
+                    b.dims(),
+                    b.dtype()
+                )));
+            }
+            if !cublas.try_linear_fp16_with_bias(
+                x.ptr(),
+                w.ptr(),
+                b.ptr(),
+                out.ptr(),
+                m,
+                n,
+                k,
+                workspace,
+                stream,
+            )? {
+                return Err(Error::Unsupported(format!(
+                    "linear_fp16 bias epilogue unsupported by cuBLASLt for [{m},{k}]->[{m},{n}] (requires 16-byte aligned FP16 bias)"
+                )));
+            }
+        } else {
+            cublas.linear_fp16(x.ptr(), w.ptr(), out.ptr(), m, n, k, workspace, stream)?;
         }
         Ok(())
     }
@@ -4481,7 +4570,7 @@ mod tests {
                 LinearBackend::CublasLtBf16,
                 "Fp8Tensorwise must not conflate with Fp8Rowwise on {sm:?}"
             );
-            let expected_fp8_rowwise = if select_fp8_gemm_family(sm, true).is_some() {
+            let expected_fp8_rowwise = if sm.supports_fp8() {
                 LinearBackend::Fp8Rowwise
             } else {
                 LinearBackend::CublasLtBf16
@@ -4565,10 +4654,15 @@ mod tests {
             select_fp8_gemm_family_for_shape(SmArch::Sm121, true, 8192, 4096),
             Some(Fp8GemmFamily::MmaSyncSm120)
         );
-        assert_eq!(
-            select_fp8_gemm_family_for_shape(SmArch::Sm100, false, 8192, 4096),
-            None
-        );
+        // Without sidecar gemm_fp8.cu (e.g. Windows MSVC builds), all FP8-capable Blackwell
+        // architectures fall back cleanly to cuBLASLt rowwise OUTER_VEC_32F.
+        for sm in [SmArch::Sm100, SmArch::Sm103, SmArch::Sm120, SmArch::Sm121] {
+            assert_eq!(
+                select_fp8_gemm_family_for_shape(sm, false, 8192, 4096),
+                Some(Fp8GemmFamily::CublasLtRowwise),
+                "expected CublasLtRowwise fallback on {sm:?} when has_fp8_gemm=false"
+            );
+        }
 
         // Ampere lacks hardware FP8 tensor cores.
         assert_eq!(
@@ -4685,6 +4779,206 @@ mod tests {
         }
         for sm in [SmArch::Sm80, SmArch::Sm86, SmArch::Sm89, SmArch::Sm90] {
             assert!(!sm.supports_blackwell_fp4(), "{sm:?} must not support FP4");
+        }
+    }
+
+    #[test]
+    fn exhaustive_op_x_sm_dispatch_matrix() {
+        use crate::kernels::KernelRegistry;
+        use crate::v1::adapter::{AttentionPolicy, InferenceProfile, QuantPolicy};
+
+        let reg = KernelRegistry::native_inventory();
+        let all_caps = QuantKernelCapabilities {
+            has_int8_convrot: true,
+            has_int8_tma_gemm: true,
+            has_int8_gemv: true,
+            has_fp8_gemm: true,
+            has_svdq: true,
+            has_w4a8: true,
+            has_nvfp4: true,
+            has_conv8: true,
+            has_rotate_prologue: true,
+            has_rms_rope: true,
+        };
+        let win_no_fp8_caps = QuantKernelCapabilities {
+            has_fp8_gemm: false,
+            ..all_caps
+        };
+        let all_lanes = [
+            QuantLane::Bf16,
+            QuantLane::Fp16,
+            QuantLane::Int8ConvRot,
+            QuantLane::Fp8Rowwise,
+            QuantLane::Fp8Tensorwise,
+            QuantLane::SvdqNvfp4,
+            QuantLane::Nvfp4,
+            QuantLane::W4A8ConvRot,
+        ];
+        let all_profiles = [
+            InferenceProfile::Exact,
+            InferenceProfile::Quality,
+            InferenceProfile::Fast,
+            InferenceProfile::Aggressive,
+        ];
+
+        assert_eq!(SmArch::ALL.len(), 8);
+        for &arch in SmArch::ALL {
+            // 1. Linear backend parity across every QuantLane & sidecar capability profile.
+            for lane in all_lanes {
+                assert_eq!(
+                    select_linear_backend(arch, lane, true),
+                    select_quant_linear_backend(arch, lane, all_caps),
+                    "select_linear_backend vs select_quant_linear_backend mismatch on ({arch:?}, {lane:?})"
+                );
+            }
+
+            // 2. FP8 rowwise dispatch (with and without sidecar gemm_fp8.cu, e.g. Windows sm_120).
+            if arch.supports_fp8() {
+                assert_eq!(
+                    select_linear_backend(arch, QuantLane::Fp8Rowwise, true),
+                    LinearBackend::Fp8Rowwise,
+                    "{arch:?} supports FP8 and must select LinearBackend::Fp8Rowwise"
+                );
+                assert_eq!(
+                    select_quant_linear_backend(arch, QuantLane::Fp8Rowwise, win_no_fp8_caps),
+                    LinearBackend::Fp8Rowwise,
+                    "{arch:?} without sidecar gemm_fp8 must still select LinearBackend::Fp8Rowwise via cuBLASLt"
+                );
+                assert_eq!(
+                    select_fp8_gemm_family_for_shape(arch, false, 1024, 3072),
+                    Some(Fp8GemmFamily::CublasLtRowwise),
+                    "{arch:?} with has_fp8_gemm=false must fall back to CublasLtRowwise"
+                );
+                assert!(
+                    select_fp8_gemm_family_for_shape(arch, true, 1024, 3072).is_some(),
+                    "{arch:?} with has_fp8_gemm=true must select an FP8 GEMM family"
+                );
+            } else {
+                assert_eq!(
+                    select_linear_backend(arch, QuantLane::Fp8Rowwise, true),
+                    LinearBackend::CublasLtBf16
+                );
+                assert_eq!(select_fp8_gemm_family_for_shape(arch, true, 1024, 3072), None);
+                assert_eq!(select_fp8_gemm_family_for_shape(arch, false, 1024, 3072), None);
+            }
+
+            // 3. INT8 & Sm100 / Sm103 consistency across ops, adapter, and catalog.
+            let auto_qp = QuantPolicy::auto();
+            let resolved_int8 = auto_qp.resolve_lane("blk.0.attn_q", QuantLane::Int8ConvRot, arch);
+            let catalog_int8 = reg.select_linear(arch, QuantLane::Int8ConvRot).unwrap();
+            if arch == SmArch::Sm103 {
+                assert_eq!(resolved_int8, QuantLane::Bf16);
+                assert_eq!(catalog_int8.id, "gemm.cublaslt_dense");
+                assert_eq!(select_int8_gemm_backend(arch, 1024, 3072, false, true, all_caps), None);
+                assert_eq!(select_w4a8_exec_path(arch, 1024, 3072, -1, true, all_caps), None);
+                assert!(!BenchWeightLane::Auto.resolve_allow_int8(arch.sm_code(), true));
+                assert!(!BenchWeightLane::Int8.resolve_allow_int8(arch.sm_code(), true));
+            } else {
+                assert_eq!(resolved_int8, QuantLane::Int8ConvRot);
+                assert_eq!(
+                    select_linear_backend(arch, QuantLane::Int8ConvRot, true),
+                    LinearBackend::CozyInt8ConvRot
+                );
+                let expected_int8_backend = match arch {
+                    SmArch::Sm90 => Int8GemmBackend::TmaWgmma,
+                    SmArch::Sm100 => Int8GemmBackend::TmaTcgen05,
+                    _ => Int8GemmBackend::MmaSyncSm80,
+                };
+                let expected_catalog_id = match arch {
+                    SmArch::Sm90 | SmArch::Sm100 => "gemm.int8_convrot_tma",
+                    _ => "gemm.int8_convrot_mma_sync",
+                };
+                assert_eq!(
+                    select_int8_gemm_backend(arch, 1024, 3072, false, true, all_caps),
+                    Some(expected_int8_backend),
+                    "INT8 backend mismatch on {arch:?}"
+                );
+                assert_eq!(
+                    catalog_int8.id, expected_catalog_id,
+                    "KernelRegistry::select_linear({arch:?}, Int8ConvRot) must match runtime dispatch"
+                );
+            }
+
+            // 4. SDPA head_dim dispatch matrix (incl. Ampere head_dim=40 SDXL ControlNet & 72 SigLIP2).
+            for head_dim in [40usize, 64, 72, 80, 96, 160, 192, 256] {
+                assert_eq!(
+                    select_sdpa_backend(arch, head_dim, true),
+                    SdpaBackend::Cudnn9Flash,
+                    "({arch:?}, head_dim={head_dim}, cudnn=true) must use Cudnn9Flash, never scalar"
+                );
+                assert_eq!(
+                    select_sdpa_backend(arch, head_dim, false),
+                    SdpaBackend::StrassenFlashScalar,
+                    "({arch:?}, head_dim={head_dim}, cudnn=false)"
+                );
+            }
+            assert_eq!(
+                select_sdpa_backend(arch, 128, true),
+                if arch.prefers_cudnn_sdpa() {
+                    SdpaBackend::Cudnn9Flash
+                } else {
+                    SdpaBackend::StrassenFlashMma
+                },
+                "({arch:?}, head_dim=128, cudnn=true)"
+            );
+            assert_eq!(
+                select_sdpa_backend(arch, 128, false),
+                SdpaBackend::StrassenFlashMma,
+                "({arch:?}, head_dim=128, cudnn=false)"
+            );
+            for scalar_dim in [0usize, 36, 384, 512] {
+                assert_eq!(
+                    select_sdpa_backend(arch, scalar_dim, true),
+                    SdpaBackend::StrassenFlashScalar,
+                    "({arch:?}, head_dim={scalar_dim}, cudnn=true)"
+                );
+            }
+
+            // 5. Conv8 dispatch agrees 100% with NATIVE_KERNEL_INVENTORY `conv.vae_conv8`.
+            let conv8_desc = reg
+                .descriptors()
+                .iter()
+                .find(|d| d.id == "conv.vae_conv8")
+                .expect("conv.vae_conv8 descriptor");
+            assert_eq!(
+                select_conv8_config(arch, true).is_some(),
+                conv8_desc.supports_arch(arch),
+                "select_conv8_config vs catalog conv.vae_conv8 mismatch on {arch:?}"
+            );
+
+            // 6. Catalog attention selection is always valid and hardware-faithful across all lanes.
+            for lane in all_lanes {
+                let attn_desc = reg
+                    .select_attention(arch, lane)
+                    .unwrap_or_else(|e| panic!("select_attention({arch:?}, {lane:?}) failed: {e}"));
+                assert!(attn_desc.supports_arch(arch));
+                assert!(attn_desc.supports_lane(lane));
+                if arch.supports_tcgen05() {
+                    assert_eq!(
+                        attn_desc.id, "attn.fa2_cudnn_sdpa",
+                        "datacenter Blackwell ({arch:?}, {lane:?}) must resolve to cuDNN SDPA"
+                    );
+                }
+            }
+
+            // 7. AttentionPolicy constructors validate cleanly across every InferenceProfile x SM.
+            for profile in all_profiles {
+                for pol in [
+                    AttentionPolicy::for_h3_turbo(profile, arch),
+                    AttentionPolicy::for_h3_regular(profile, arch),
+                    AttentionPolicy::for_h3_regenerate(profile, arch),
+                    AttentionPolicy::for_image_model(profile, arch),
+                ] {
+                    let eff = pol
+                        .effective_backend(arch, 5, 6, 8, 16_384, 512, false)
+                        .unwrap_or_else(|e| {
+                            panic!("effective_backend failed for ({arch:?}, {profile:?}): {e}")
+                        });
+                    eff.validate_for_arch(arch).unwrap_or_else(|e| {
+                        panic!("validate_for_arch failed for ({arch:?}, {profile:?}, {eff:?}): {e}")
+                    });
+                }
+            }
         }
     }
 }

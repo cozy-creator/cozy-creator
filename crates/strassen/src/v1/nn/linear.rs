@@ -14,7 +14,7 @@ use crate::v1::nn::norm::{LayerNorm, RMSNorm};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::v1::nn::ops::{cat, copy_into};
 use crate::v1::nn::ops::{contiguous, gelu_tanh, silu, situ, swiglu, swiglu_split};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::v1::tensor::DType;
 use crate::v1::tensor::Tensor;
 #[cfg(feature = "cuda")]
@@ -920,6 +920,14 @@ impl Linear {
                 x_eff.dtype()
             )));
         }
+        if out.dtype() != x_eff.dtype() {
+            return Err(Error::Config(format!(
+                "Metal Linear {:?} output dtype {} != input dtype {}",
+                self.name(),
+                out.dtype(),
+                x_eff.dtype()
+            )));
+        }
 
         let m = x_eff.numel() / self.in_features;
         let k = self.in_features;
@@ -931,18 +939,35 @@ impl Linear {
             Some(ctx.alloc(out.dim_vec(), out.dtype())?)
         };
         let out_target = out_scratch.as_ref().unwrap_or(out);
+        // Cast mismatched bias dtype (e.g. F32 bias on an F16 linear) to `x_eff.dtype()` for
+        // MPS-eligible F16/F32 GEMMs so `MPSMatrixMultiplication` stays engaged instead of
+        // falling back to scalar `gemm_tiled`.
+        let bias_cast = match &self.bias {
+            Some(b)
+                if b.dtype != x_eff.dtype()
+                    && matches!(x_eff.dtype(), DType::Fp16 | DType::F32) =>
+            {
+                Some(to_dtype(ctx, b.as_tensor(), x_eff.dtype())?)
+            }
+            _ => None,
+        };
 
         let metal = ctx.engine().metal_inner()?;
         let (x_buf, x_off) = metal.resolve_tensor(&x_eff)?;
         let (w_buf, w_off) = metal.resolve_tensor(self.weight.as_tensor())?;
         let (o_buf, o_off) = metal.resolve_tensor_mut(out_target)?;
-        let bias_resolved = match &self.bias {
-            Some(b) => {
+        let bias_resolved = match (&self.bias, &bias_cast) {
+            (_, Some(casted)) => {
+                let b_dt = MetalDType::from_dtype(casted.dtype())?;
+                let (b_buf, b_off) = metal.resolve_tensor(casted)?;
+                Some((b_buf, b_off, b_dt))
+            }
+            (Some(b), None) => {
                 let b_dt = MetalDType::from_dtype(b.dtype)?;
                 let (b_buf, b_off) = metal.resolve_tensor(b.as_tensor())?;
                 Some((b_buf, b_off, b_dt))
             }
-            None => None,
+            (None, None) => None,
         };
         let bias_arg = bias_resolved
             .as_ref()
@@ -1478,6 +1503,19 @@ impl Linear {
                         gpu_ops::linear_f32(
                             cuda.cublas(),
                             cuda.conv_vae_ops(),
+                            &x_view,
+                            &w_view,
+                            bias_view.as_ref(),
+                            &out_view,
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )?;
+                    } else if x_for_gemm.dtype() == DType::Fp16
+                        && self.weight.dtype == DType::Fp16
+                        && out.dtype() == DType::Fp16
+                    {
+                        gpu_ops::linear_fp16(
+                            cuda.cublas(),
                             &x_view,
                             &w_view,
                             bias_view.as_ref(),

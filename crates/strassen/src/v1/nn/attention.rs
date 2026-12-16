@@ -209,6 +209,35 @@ fn handle_missing_attn_sidecar_symbol(
     Ok(())
 }
 
+/// Emit a loud one-time warning when an attention backend has no compiled/wired CUDA kernel path
+/// on `arch`, and return an actionable [`Error::Unsupported`] when the caller explicitly pinned
+/// `backend` (`explicit_backend == true`) so explicit pins never degrade silently into BF16/INT8.
+#[cfg(any(feature = "cuda", test))]
+fn handle_unimplemented_attn_backend(
+    backend: AttentionBackend,
+    reason: &'static str,
+    arch: crate::kernels::SmArch,
+    explicit_backend: bool,
+    warn_once: &'static Once,
+) -> Result<()> {
+    let sm = arch.sm_code();
+    let msg = format!(
+        "attention backend {backend:?} on sm_{sm} is unavailable ({reason}); use a supported backend or lossless auto"
+    );
+    if explicit_backend {
+        return Err(Error::Unsupported(msg));
+    }
+    warn_once.call_once(|| {
+        tracing::warn!(
+            backend = ?backend,
+            reason,
+            sm,
+            "{msg}; falling back cleanly"
+        );
+    });
+    Ok(())
+}
+
 /// Multi-Head / Grouped-Query / Cross-Attention module (`[B, S_q, H, D]` × `[B, S_k, H_kv, D]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Attention {
@@ -1042,11 +1071,17 @@ impl Attention {
                                 )?;
                             }
                         }
-                        AttentionBackend::Sol | AttentionBackend::SolInt8 | AttentionBackend::SolFp8 => {
-                            if b == 1
-                                && s_q == s_k
-                                && ctx.engine().arch() != crate::kernels::SmArch::Sm103
-                            {
+                        AttentionBackend::Sol | AttentionBackend::SolInt8 => {
+                            if ctx.engine().arch() == crate::kernels::SmArch::Sm103 {
+                                static WARN_SOL_SM103: Once = Once::new();
+                                handle_unimplemented_attn_backend(
+                                    resolved_backend,
+                                    "Sol INT8 MMA attention is unsupported on sm_103 (no hardware INT8 Tensor Cores)",
+                                    ctx.engine().arch(),
+                                    policy.explicit_backend,
+                                    &WARN_SOL_SM103,
+                                )?;
+                            } else if b == 1 && s_q == s_k {
                                 if cuda.ops().has_sol_attn() {
                                     let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
                                         b as i32,
@@ -1156,6 +1191,16 @@ impl Attention {
                                 }
                             }
                         }
+                        AttentionBackend::SolFp8 => {
+                            static WARN_UNAVAILABLE_SOL_FP8: Once = Once::new();
+                            handle_unimplemented_attn_backend(
+                                resolved_backend,
+                                "FP8 block-sparse Sol attention kernel is not yet exported by the CUDA sidecar",
+                                ctx.engine().arch(),
+                                policy.explicit_backend,
+                                &WARN_UNAVAILABLE_SOL_FP8,
+                            )?;
+                        }
                         AttentionBackend::Attn4 => {
                             if cuda.ops().has_attn4() {
                                 const CTA_K: usize = 64;
@@ -1255,7 +1300,8 @@ impl Attention {
                         }
                         AttentionBackend::Sage3 => {
                             // Sage3 per_block_mean=false was already validated by `effective_backend`.
-                            // Warn/refuse when sidecar lacks sage3, else fall back to INT8/lossless dense.
+                            // Refuse explicit pins loudly (whether sidecar lacks sage3 or the launch
+                            // path is unwired), and warn once on profile-auto fallback to INT8/dense.
                             if !cuda.ops().has_sage3() {
                                 static WARN_MISSING_SAGE3: Once = Once::new();
                                 handle_missing_attn_sidecar_symbol(
@@ -1264,6 +1310,15 @@ impl Attention {
                                     ctx.engine().arch(),
                                     policy.explicit_backend,
                                     &WARN_MISSING_SAGE3,
+                                )?;
+                            } else {
+                                static WARN_UNWIRED_SAGE3: Once = Once::new();
+                                handle_unimplemented_attn_backend(
+                                    resolved_backend,
+                                    "Sage3 FP4 attention launch path is not yet wired",
+                                    ctx.engine().arch(),
+                                    policy.explicit_backend,
+                                    &WARN_UNWIRED_SAGE3,
                                 )?;
                             }
                             if cuda.ops().has_int8_attn() {
@@ -1306,8 +1361,17 @@ impl Attention {
                                 dispatched_cat_b = true;
                             }
                         }
-                        AttentionBackend::Fp8Dense
-                        | AttentionBackend::Auto
+                        AttentionBackend::Fp8Dense => {
+                            static WARN_UNAVAILABLE_FP8_DENSE: Once = Once::new();
+                            handle_unimplemented_attn_backend(
+                                resolved_backend,
+                                "dense FP8 attention kernel is not yet exported by the CUDA sidecar",
+                                ctx.engine().arch(),
+                                policy.explicit_backend,
+                                &WARN_UNAVAILABLE_FP8_DENSE,
+                            )?;
+                        }
+                        AttentionBackend::Auto
                         | AttentionBackend::Cudnn9
                         | AttentionBackend::Fa2 => {}
                     }
@@ -2051,6 +2115,85 @@ mod gqa_tests {
             msg.contains("libstrassen_kernels_sm89.so") && msg.contains("strassen_attn_sol_bf16"),
             "explicit pin missing sidecar symbol must return actionable error, got: {msg}"
         );
+    }
+
+    #[test]
+    fn unimplemented_attn_backends_warn_on_auto_and_error_on_explicit_pin() {
+        use crate::kernels::SmArch;
+        use crate::v1::adapter::{AttentionPolicy, InferenceProfile};
+
+        static TEST_ONCE_FP8: Once = Once::new();
+        static TEST_ONCE_SOL_FP8: Once = Once::new();
+        static TEST_ONCE_SAGE3: Once = Once::new();
+
+        // Profile-auto Fp8Dense / SolFp8 / Sage3 warn once and fall back cleanly.
+        let b300_img = AttentionPolicy::for_image_model(InferenceProfile::Fast, SmArch::Sm103);
+        assert_eq!(b300_img.backend, AttentionBackend::Fp8Dense);
+        assert!(!b300_img.explicit_backend);
+        assert!(
+            handle_unimplemented_attn_backend(
+                AttentionBackend::Fp8Dense,
+                "dense FP8 attention kernel is not yet exported by the CUDA sidecar",
+                SmArch::Sm103,
+                b300_img.explicit_backend,
+                &TEST_ONCE_FP8,
+            )
+            .is_ok()
+        );
+
+        let b300_sol = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm103);
+        assert_eq!(b300_sol.backend, AttentionBackend::SolFp8);
+        assert!(!b300_sol.explicit_backend);
+        assert!(
+            handle_unimplemented_attn_backend(
+                AttentionBackend::SolFp8,
+                "FP8 block-sparse Sol attention kernel is not yet exported by the CUDA sidecar",
+                SmArch::Sm103,
+                b300_sol.explicit_backend,
+                &TEST_ONCE_SOL_FP8,
+            )
+            .is_ok()
+        );
+
+        let rtx5090_agg =
+            AttentionPolicy::for_image_model(InferenceProfile::Aggressive, SmArch::Sm120);
+        assert_eq!(rtx5090_agg.backend, AttentionBackend::Sage3);
+        assert!(!rtx5090_agg.explicit_backend);
+        assert!(
+            handle_unimplemented_attn_backend(
+                AttentionBackend::Sage3,
+                "Sage3 FP4 attention launch path is not yet wired",
+                SmArch::Sm120,
+                rtx5090_agg.explicit_backend,
+                &TEST_ONCE_SAGE3,
+            )
+            .is_ok()
+        );
+
+        // Explicit pins MUST fail loudly with Error::Unsupported rather than silently running BF16/INT8.
+        for (backend, arch, once) in [
+            (AttentionBackend::Fp8Dense, SmArch::Sm103, &TEST_ONCE_FP8),
+            (AttentionBackend::SolFp8, SmArch::Sm103, &TEST_ONCE_SOL_FP8),
+            (AttentionBackend::SolFp8, SmArch::Sm120, &TEST_ONCE_SOL_FP8),
+            (AttentionBackend::Sage3, SmArch::Sm120, &TEST_ONCE_SAGE3),
+        ] {
+            let pinned = AttentionPolicy::auto()
+                .with_validated_backend(backend, arch)
+                .unwrap();
+            assert!(pinned.explicit_backend);
+            let err = handle_unimplemented_attn_backend(
+                backend,
+                "not yet wired",
+                arch,
+                pinned.explicit_backend,
+                once,
+            )
+            .expect_err("explicitly pinned unimplemented attention backend must fail loudly");
+            assert!(
+                matches!(err, Error::Unsupported(_)),
+                "expected Error::Unsupported for explicit {backend:?} pin on {arch:?}, got {err:?}"
+            );
+        }
     }
 
     #[test]

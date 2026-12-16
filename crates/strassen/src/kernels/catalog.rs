@@ -51,6 +51,18 @@ pub enum SmArch {
 }
 
 impl SmArch {
+    /// All supported NVIDIA SM architectures in canonical order.
+    pub const ALL: &'static [Self] = &[
+        Self::Sm80,
+        Self::Sm86,
+        Self::Sm89,
+        Self::Sm90,
+        Self::Sm100,
+        Self::Sm103,
+        Self::Sm120,
+        Self::Sm121,
+    ];
+
     /// Numeric compute capability (`major * 10 + minor`).
     pub fn sm_code(self) -> u32 {
         match self {
@@ -559,16 +571,19 @@ impl KernelDescriptor {
     }
 }
 
-const ALL_ARCHES: &[SmArch] = &[
+const ALL_ARCHES: &[SmArch] = SmArch::ALL;
+
+const INT8_CAPABLE_ARCHES: &[SmArch] = &[
     SmArch::Sm80,
     SmArch::Sm86,
     SmArch::Sm89,
     SmArch::Sm90,
     SmArch::Sm100,
-    SmArch::Sm103,
     SmArch::Sm120,
     SmArch::Sm121,
 ];
+
+const AMPERE_ADA_ARCHES: &[SmArch] = &[SmArch::Sm80, SmArch::Sm86, SmArch::Sm89];
 
 const MMA_SYNC_INT8_ARCHES: &[SmArch] = &[
     SmArch::Sm80,
@@ -625,11 +640,11 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
             "cozy_int8_wgmma_gemm",
             "cozy_int8_tcgen05_gemm",
         ],
-        supported_arches: &[SmArch::Sm90, SmArch::Sm100, SmArch::Sm103],
+        supported_arches: &[SmArch::Sm90, SmArch::Sm100],
         lanes: &[QuantLane::Int8ConvRot],
         estimated_fatbin_mib: 38,
         estimated_per_sm_mib: 12,
-        notes: "Hopper WGMMA & datacenter Blackwell tcgen05 TMA int8.convrot GEMM with GDC launch overlap",
+        notes: "Hopper WGMMA & B200 tcgen05 TMA int8.convrot GEMM with GDC launch overlap (not Sm103)",
     },
     KernelDescriptor {
         id: "gemm.fp8_rowwise",
@@ -662,11 +677,11 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
         category: KernelCategory::LinearGemm,
         csrc_files: &["kernels/csrc/gemm/w4a8.cu", "kernels/csrc/gemm/int8.h"],
         entrypoints: &["cozy_int8_rotate_quantize", "cozy_w4a8_gemm"],
-        supported_arches: ALL_ARCHES,
+        supported_arches: INT8_CAPABLE_ARCHES,
         lanes: &[QuantLane::W4A8ConvRot, QuantLane::Nvfp4],
         estimated_fatbin_mib: 14,
         estimated_per_sm_mib: 4,
-        notes: "Group-16 W4A8 ConvRot-256 mma.sync GEMM on all SM80–SM121 GPUs",
+        notes: "Group-16 W4A8 ConvRot-256 mma.sync GEMM on INT8-capable SM80–SM121 GPUs (excluding Sm103)",
     },
     KernelDescriptor {
         id: "gemm.cublaslt_dense",
@@ -733,6 +748,9 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
             QuantLane::Fp8Rowwise,
             QuantLane::Fp8Tensorwise,
             QuantLane::Int8ConvRot,
+            QuantLane::Nvfp4,
+            QuantLane::SvdqNvfp4,
+            QuantLane::W4A8ConvRot,
         ],
         estimated_fatbin_mib: 12,
         estimated_per_sm_mib: 4,
@@ -747,7 +765,7 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
             "kernels/csrc/attn4/attn4.h",
         ],
         entrypoints: &["cozy_attn4_quantize_qk", "cozy_attn4_fwd"],
-        supported_arches: ALL_ARCHES,
+        supported_arches: AMPERE_ADA_ARCHES,
         lanes: &[
             QuantLane::Bf16,
             QuantLane::Fp16,
@@ -759,7 +777,7 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
         ],
         estimated_fatbin_mib: 16,
         estimated_per_sm_mib: 6,
-        notes: "INT4 Q/K + INT8 V quantized attention across SM80–SM121 (head_dim 128, Kitchen/Sage compatible)",
+        notes: "INT4 Q/K + INT8 V quantized attention on Ampere/Ada SM80–SM89 (head_dim 128, Kitchen/Sage compatible)",
     },
     KernelDescriptor {
         id: "norm.rms_rope_fused",
@@ -799,11 +817,11 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
             "cozy_conv8_temporal",
             "cozy_norm_pad",
         ],
-        supported_arches: ALL_ARCHES,
+        supported_arches: MMA_SYNC_INT8_ARCHES,
         lanes: &[QuantLane::Bf16, QuantLane::Fp16, QuantLane::Int8ConvRot],
         estimated_fatbin_mib: 10,
         estimated_per_sm_mib: 5,
-        notes: "2D/3D VAE GroupNorm+SiLU+Pad, Conv2d/3d, and INT8 ConvRot-256 VAE convolutions",
+        notes: "2D/3D VAE GroupNorm+SiLU+Pad, Conv2d/3d, and INT8 ConvRot-256 VAE convolutions (SM80/86/89/120/121)",
     },
 ];
 
@@ -845,11 +863,13 @@ impl KernelRegistry {
 
     /// Select the fastest supported linear GEMM kernel for `(arch, lane)`.
     ///
-    /// Real-silicon policy: on datacenter Blackwell (`Sm100`/`Sm103`, `tcgen05` UMMA),
-    /// dense BF16 cuBLASLt (`gemm.cublaslt_dense`) is preferred over legacy SM80 `int8.convrot`
-    /// (which measured 1.73x slower on B200), whereas `Sm89`/`Sm120` prefer `int8.convrot` / NVFP4.
+    /// Matches runtime `Linear` dispatch:
+    /// - `Sm103` (B300, no hardware INT8 Tensor Cores): falls back from `Int8ConvRot` to dense
+    ///   `gemm.cublaslt_dense`.
+    /// - `Sm90` / `Sm100`: `Int8ConvRot` selects TMA WGMMA / `tcgen05` (`gemm.int8_convrot_tma`).
+    /// - `Sm80`/`Sm86`/`Sm89`/`Sm120`/`Sm121`: `Int8ConvRot` selects `gemm.int8_convrot_mma_sync`.
     pub fn select_linear(&self, arch: SmArch, lane: QuantLane) -> Result<&'static KernelDescriptor> {
-        if arch.supports_tcgen05()
+        if arch == SmArch::Sm103
             && lane == QuantLane::Int8ConvRot
             && let Some(desc) = self
                 .descriptors
@@ -860,7 +880,7 @@ impl KernelRegistry {
         }
         let preferred_ids: &[&str] = match lane {
             QuantLane::Int8ConvRot => {
-                if arch.supports_wgmma() {
+                if arch.supports_wgmma() || arch == SmArch::Sm100 {
                     &["gemm.int8_convrot_tma", "gemm.int8_convrot_mma_sync"]
                 } else {
                     &["gemm.int8_convrot_mma_sync", "gemm.int8_convrot_tma"]
@@ -1075,16 +1095,22 @@ mod tests {
         let reg = KernelRegistry::native_inventory();
 
         // B200 / B300 (tcgen05 UMMA): avoid legacy SM80 int8.convrot and prefer cuDNN 9 tcgen05
-        // UMMA SDPA. Auto-lane selects Fp8Rowwise on B300 (no hardware INT8 Tensor Cores) and
-        // Int8ConvRot on B200 (tcgen05 TMA INT8) when INT8 kernels are available.
+        // UMMA SDPA. B200 (Sm100) uses native tcgen05 TMA INT8 (`gemm.int8_convrot_tma`), while
+        // B300 (Sm103) lacks hardware INT8 Tensor Cores and falls back to `gemm.cublaslt_dense`
+        // (with auto-lane selecting `Fp8Rowwise`).
         for arch in [SmArch::Sm100, SmArch::Sm103] {
             assert!(!arch.prefers_sm80_int8_convrot());
             assert!(arch.supports_blackwell_fp4());
             assert!(arch.supports_fp8());
             assert!(arch.prefers_cudnn_sdpa());
+            let expected_int8_linear = if arch == SmArch::Sm100 {
+                "gemm.int8_convrot_tma"
+            } else {
+                "gemm.cublaslt_dense"
+            };
             assert_eq!(
                 reg.select_linear(arch, QuantLane::Int8ConvRot).unwrap().id,
-                "gemm.cublaslt_dense"
+                expected_int8_linear
             );
             assert_eq!(
                 reg.select_linear(arch, QuantLane::Fp8Rowwise).unwrap().id,
@@ -1395,12 +1421,12 @@ mod tests {
             assert!(reg.select_attention(arch, QuantLane::Bf16).is_ok());
         }
 
-        // Datacenter Blackwell must resolve attention to cuDNN tcgen05 (never Sage3 SM120).
+        // Datacenter Blackwell must resolve attention to cuDNN tcgen05 (never Sage3 SM120 or attn4).
         assert_eq!(
             reg.select_attention(SmArch::Sm100, QuantLane::Nvfp4)
                 .unwrap()
                 .id,
-            "attn.attn4_int4"
+            "attn.fa2_cudnn_sdpa"
         );
         assert_eq!(
             reg.select_attention(SmArch::Sm103, QuantLane::Bf16)
