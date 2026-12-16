@@ -47,11 +47,10 @@ use cozy_eval::metrics::vlm_judge::{
 use cozy_eval::metrics::MetricRegistry;
 use cozy_eval::pe_corpus::{apply_item_shard, parse_shard_spec, resolve_corpus_preset};
 use cozy_eval::prompt_expander::{
-    CalciferRewriteHttpClient, CozyRunRewriter, DEFAULT_REWRITER_MODEL, DEFAULT_REWRITER_TARGET,
-    OpenAiHttpRewriter, PromptExpanderConfig, PromptExpanderCorpus, PromptExpanderScorers,
-    PromptRewriterBackend, prompt_expander_model_catalog, render_prompt_expander_html,
-    render_prompt_expander_markdown, resolve_prompt_expander_models,
-    run_prompt_expander_benchmark_with_scorers, save_prompt_expander_json,
+    CalciferRewriteHttpClient, PromptExpanderConfig, PromptExpanderCorpus, PromptExpanderScorers,
+    prompt_expander_model_catalog, render_prompt_expander_html, render_prompt_expander_markdown,
+    resolve_prompt_expander_models, run_prompt_expander_benchmark_with_scorers,
+    save_prompt_expander_json,
 };
 use cozy_eval::protocols::{
     EvalProtocolMode, compute_protocol_reports, grade_dpg_item, grade_geneval_item, grade_ocr_item,
@@ -535,7 +534,7 @@ enum Commands {
         /// Per-invocation timeout in seconds.
         #[arg(long, default_value_t = 600)]
         timeout: u64,
-        /// Isolated scratch Cozy project directory (defaults to `<temp_dir>/cozy_eval_pe_proj`).
+        /// Isolated scratch Cozy project directory (defaults to a unique temporary directory removed on exit).
         #[arg(long)]
         project_dir: Option<PathBuf>,
         /// Base directory for resolving relative dataset reference paths.
@@ -553,32 +552,35 @@ enum Commands {
         /// Path to the `cozy` binary.
         #[arg(long, default_value = "cozy")]
         cozy_bin: String,
-        /// Target Cozy machine for Arm 3 universal rewriter (defaults to `--machine`).
+        /// Live Calcifer HTTP base URL (e.g. `http://127.0.0.1:8881`; auto-discovered from `calcifer.lock` when omitted).
         #[arg(long)]
-        rewriter_machine: Option<String>,
-        /// Cozy tool target for Arm 3 universal rewriter (default `qwen4/ask`).
-        #[arg(long, default_value = DEFAULT_REWRITER_TARGET)]
-        rewriter_target: String,
-        /// Model checkpoint override for Arm 3 universal rewriter (default 4-bit `openuncensored/qwen4-35b-a3b-uncensored@0.2.0`).
-        #[arg(long, default_value = DEFAULT_REWRITER_MODEL)]
-        rewriter_model: String,
-        /// Optional precision lane forwarded to Arm 3 rewriter (e.g. `q4_k_m`).
-        #[arg(long)]
-        rewriter_lane: Option<String>,
-        /// Optional OpenAI-compatible HTTP base URL for Arm 3 rewriter (overrides `cozy run` rewriter).
-        #[arg(long, conflicts_with = "calcifer_url")]
-        rewriter_url: Option<String>,
-        /// Optional API key for `--rewriter-url` (falls back to `COZY_EVAL_VLM_API_KEY`).
-        #[arg(long)]
-        rewriter_api_key: Option<String>,
-        /// Optional live Calcifer HTTP base URL (e.g. `http://127.0.0.1:8881`) to call `POST /v1/projects/{id}/rewrite`.
-        #[arg(long, requires = "calcifer_project")]
         calcifer_url: Option<String>,
-        /// Project ID paired with `--calcifer-url` for live Calcifer `/rewrite` benchmarking.
-        #[arg(long, requires = "calcifer_url")]
-        calcifer_project: Option<String>,
-        /// Optional JSON file mapping `profile_id -> custom_rules` to test tuned `rewrite.rs` instructions live on a GPU pod.
+        /// Optional Calcifer project ID, code, or name (defaults to resolving/opening `--project-dir` on Calcifer).
         #[arg(long)]
+        calcifer_project: Option<String>,
+        /// Optional Calcifer loopback bearer token (auto-matched from `calcifer.lock.holder` or `COZY_CALCIFER_TOKEN` when omitted).
+        #[arg(long)]
+        calcifer_token: Option<String>,
+        /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+        #[arg(long, hide = true)]
+        rewriter_machine: Option<String>,
+        /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+        #[arg(long, hide = true)]
+        rewriter_target: Option<String>,
+        /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+        #[arg(long, hide = true)]
+        rewriter_model: Option<String>,
+        /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+        #[arg(long, hide = true)]
+        rewriter_lane: Option<String>,
+        /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+        #[arg(long, hide = true)]
+        rewriter_url: Option<String>,
+        /// Retired bypass flag (fails loudly: Arm 3 now runs exclusively via Calcifer `/rewrite` + project-box runs).
+        #[arg(long, hide = true)]
+        rewriter_api_key: Option<String>,
+        /// Retired bypass flag (fails loudly: prompt rules live exclusively in Calcifer `crates/calcifer/src/rewrite.rs`).
+        #[arg(long, hide = true)]
         profile_overrides: Option<PathBuf>,
         /// Target Cozy machine for VLM judging (defaults to `--machine` unless `--skip-judge`, `--vlm-url`, or `--vlm-socket` is set).
         #[arg(long)]
@@ -1113,7 +1115,26 @@ fn discover_models(results_dir: &Path) -> Vec<String> {
 }
 
 fn run_cli() -> Result<ExitCode> {
-    let cli = Cli::parse();
+    run_cli_with(Cli::parse())
+}
+
+fn create_unique_temp_project_dir(shard: Option<&str>) -> Result<tempfile::TempDir> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let shard_tag = shard
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("_s{}", s.replace('/', "of")))
+        .unwrap_or_default();
+    let prefix = format!("cozy_eval_pe_{ts}_p{}{shard_tag}_", std::process::id());
+    tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempdir()
+        .map_err(EvalError::Io)
+}
+
+fn run_cli_with(cli: Cli) -> Result<ExitCode> {
 
     match cli.command {
         Commands::ListModels {
@@ -2274,14 +2295,15 @@ fn run_cli() -> Result<ExitCode> {
             results_dir,
             out_dir,
             cozy_bin,
+            calcifer_url,
+            calcifer_project,
+            calcifer_token,
             rewriter_machine,
             rewriter_target,
             rewriter_model,
             rewriter_lane,
             rewriter_url,
             rewriter_api_key,
-            calcifer_url,
-            calcifer_project,
             profile_overrides,
             vlm_machine,
             vlm_target,
@@ -2326,6 +2348,22 @@ fn run_cli() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
 
+            for (flag, is_set) in [
+                ("--rewriter-url", rewriter_url.is_some()),
+                ("--rewriter-api-key", rewriter_api_key.is_some()),
+                ("--rewriter-machine", rewriter_machine.is_some()),
+                ("--rewriter-target", rewriter_target.is_some()),
+                ("--rewriter-model", rewriter_model.is_some()),
+                ("--rewriter-lane", rewriter_lane.is_some()),
+                ("--profile-overrides", profile_overrides.is_some()),
+            ] {
+                if is_set {
+                    return Err(EvalError::Config(format!(
+                        "`{flag}` has been retired: `cozy-eval prompt-expander` Arm 3 now exercises Calcifer's real `POST /v1/projects/{{id}}/rewrite` and project-box pipeline (`--calcifer-url` / `--calcifer-project` / `--calcifer-token` or local `calcifer.lock`) instead of bypassing Calcifer."
+                    )));
+                }
+            }
+
             let loaded_corpus = match corpus.as_deref() {
                 Some(path) => PromptExpanderCorpus::load_from_path(path)?,
                 None => resolve_corpus_preset(&corpus_preset)?,
@@ -2367,48 +2405,29 @@ fn run_cli() -> Result<ExitCode> {
                 ));
             }
 
-            let parsed_profile_overrides: BTreeMap<String, String> = match profile_overrides {
-                Some(ref path) => {
-                    let raw = fs::read_to_string(path).map_err(|e| {
-                        EvalError::Config(format!(
-                            "failed to read --profile-overrides {}: {e}",
-                            path.display()
-                        ))
-                    })?;
-                    serde_json::from_str(&raw).map_err(|e| {
-                        EvalError::Config(format!(
-                            "invalid JSON in --profile-overrides {}: {e}",
-                            path.display()
-                        ))
-                    })?
+            let (_tmp_proj_guard, proj_dir) = match project_dir {
+                Some(dir) => (None, dir),
+                None => {
+                    let guard = create_unique_temp_project_dir(shard.as_deref())?;
+                    let path = guard.path().to_path_buf();
+                    (Some(guard), path)
                 }
-                None => BTreeMap::new(),
             };
-
-            let proj_dir =
-                project_dir.unwrap_or_else(|| std::env::temp_dir().join("cozy_eval_pe_proj"));
             let parsed_vlm_preset: VlmRubricPreset = vlm_preset.parse()?;
 
-            // Build Arm 3 universal rewriter backend (skipped in `--dry-run` or `--score-only`).
-            let rewriter_box: Option<Box<dyn PromptRewriterBackend>> = if dry_run || score_only {
+            // Connect to live Calcifer (`--calcifer-url` or local `calcifer.lock.holder`) and resolve/open
+            // the project before any Arm 1 / Arm 2 GPU renders run.
+            let calcifer_client: Option<CalciferRewriteHttpClient> = if dry_run || score_only {
                 None
-            } else if let (Some(curl), Some(cproj)) = (calcifer_url, calcifer_project) {
-                Some(Box::new(CalciferRewriteHttpClient::new(curl, cproj)))
-            } else if let Some(rurl) = rewriter_url {
-                let key = rewriter_api_key.or_else(|| std::env::var("COZY_EVAL_VLM_API_KEY").ok());
-                Some(Box::new(OpenAiHttpRewriter::new(rurl, rewriter_model, key)))
             } else {
-                let rw_machine = rewriter_machine
-                    .or_else(|| machine.clone())
-                    .unwrap_or_else(|| "local".to_owned());
-                Some(Box::new(CozyRunRewriter::new(
-                    cozy_bin.as_str(),
-                    rw_machine,
-                    rewriter_target,
-                    rewriter_model,
-                    rewriter_lane,
-                    proj_dir.as_path(),
-                )))
+                Some(CalciferRewriteHttpClient::connect(
+                    calcifer_url.as_deref(),
+                    calcifer_project.as_deref(),
+                    calcifer_token.as_deref(),
+                    &proj_dir,
+                    &cozy_bin,
+                    timeout,
+                )?)
             };
 
             // Build optional VLM judge backend (defaults to `--machine` unless `--skip-judge` or `--dry-run`).
@@ -2492,7 +2511,7 @@ fn run_cli() -> Result<ExitCode> {
                     keyframe_count: video_keyframes.clamp(1, 32),
                     ..VideoEvalConfig::default()
                 },
-                profile_overrides: parsed_profile_overrides,
+                calcifer_client: calcifer_client.clone(),
                 git_sha,
                 gpu_model: gpu,
             };
@@ -2501,7 +2520,7 @@ fn run_cli() -> Result<ExitCode> {
                 &selected_models,
                 &filtered_items,
                 &loaded_corpus.corpus_name,
-                rewriter_box.as_deref(),
+                calcifer_client.as_ref(),
                 vlm_backend.as_ref(),
                 &scorers,
                 &pe_cfg,
@@ -2540,5 +2559,91 @@ fn run_cli() -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_expander_retired_bypass_flags_fail_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        let results = dir.path().join("results");
+        let out = dir.path().join("out");
+        let override_file = dir.path().join("profiles.json");
+        fs::write(&override_file, "{}").unwrap();
+        let override_str = override_file.to_string_lossy().into_owned();
+
+        let retired_cases = [
+            ("--rewriter-url", "http://127.0.0.1:9999"),
+            ("--rewriter-api-key", "secret"),
+            ("--rewriter-machine", "gpu-pod"),
+            ("--rewriter-target", "qwen4/ask"),
+            ("--rewriter-model", "some/model@0.1.0"),
+            ("--rewriter-lane", "q4_k_m"),
+            ("--profile-overrides", override_str.as_str()),
+        ];
+
+        for (flag, val) in retired_cases {
+            let cli = Cli::try_parse_from([
+                "cozy-eval",
+                "prompt-expander",
+                "--dry-run",
+                "--models",
+                "qwen-image-2",
+                "--results-dir",
+                results.to_str().unwrap(),
+                "--out-dir",
+                out.to_str().unwrap(),
+                flag,
+                val,
+            ])
+            .unwrap_or_else(|e| panic!("expected retired flag {flag} to parse: {e}"));
+
+            let Err(err) = run_cli_with(cli) else {
+                panic!("{flag} must fail loudly");
+            };
+            let msg = err.to_string();
+            assert!(
+                msg.contains(flag) && msg.contains("retired"),
+                "unexpected error for {flag}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_expander_omitted_project_dir_uses_unique_temp_dir_with_raii_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let results = dir.path().join("results");
+        let out = dir.path().join("out");
+
+        let g1 = create_unique_temp_project_dir(Some("1/4")).unwrap();
+        let p1 = g1.path().to_path_buf();
+        assert!(p1.is_dir());
+        assert!(p1.file_name().unwrap().to_string_lossy().contains("_s1of4_"));
+        let g2 = create_unique_temp_project_dir(Some("2/4")).unwrap();
+        assert_ne!(p1, g2.path());
+        drop(g1);
+        drop(g2);
+        assert!(!p1.exists(), "TempDir guard must clean up scratch dir on drop");
+
+        let cli = Cli::try_parse_from([
+            "cozy-eval",
+            "prompt-expander",
+            "--dry-run",
+            "--skip-judge",
+            "--models",
+            "qwen-image-2",
+            "--items",
+            "pe_terse_01_ramen_shop",
+            "--results-dir",
+            results.to_str().unwrap(),
+            "--out-dir",
+            out.to_str().unwrap(),
+        ])
+        .unwrap();
+        run_cli_with(cli).unwrap();
+        assert!(out.join("prompt_expander_report.json").is_file());
     }
 }

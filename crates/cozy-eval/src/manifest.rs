@@ -1009,14 +1009,16 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
         .to_owned();
 
     let mut hidream = ModelSpec::standard("hidream-o1", "hidream-o1/generate");
+    hidream.reference_style = ReferenceStyle::Pictures;
     hidream.notes =
-        "HiDream-O1-Image 50-step UniPC CFG 5.0; inline `<ref1>` via `references`".to_owned();
+        "HiDream-O1-Image 50-step UniPC CFG 5.0; binds reference images via `pictures`".to_owned();
 
     // Image variant & 80 GB class aliases (primary = false)
     let mut hidream_turbo = ModelSpec::standard("hidream-o1-turbo", "hidream-o1/generate_turbo");
     hidream_turbo.primary = false;
+    hidream_turbo.reference_style = ReferenceStyle::Pictures;
     hidream_turbo.notes =
-        "HiDream-O1-Image-Dev 28-step distilled CFG-free; inline `<ref1>` via `references`"
+        "HiDream-O1-Image-Dev 28-step distilled CFG-free; binds reference images via `pictures`"
             .to_owned();
 
     let mut hunyuan3 = ModelSpec::standard("hunyuan-image-3", "hunyuan-image-3/generate_turbo");
