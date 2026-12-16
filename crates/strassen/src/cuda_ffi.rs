@@ -2180,9 +2180,14 @@ impl CudaBlockGraphRuntime {
         self.block_graphs.get(block).copied().flatten()
     }
 
-    /// Allocate a RAII device buffer bound to this runtime's CUDA driver.
+    /// Allocate a RAII device buffer bound to this runtime's device and compute stream.
     pub fn alloc_buf(&self, bytes: usize) -> Result<DeviceBuf> {
-        DeviceBuf::alloc(Arc::clone(&self.driver), bytes)
+        DeviceBuf::alloc_on_stream(
+            Arc::clone(&self.driver),
+            self.device,
+            bytes,
+            self.compute_stream_handle(),
+        )
     }
 
     /// Allocate a RAII page-locked host buffer bound to this runtime's CUDA driver.
@@ -4407,36 +4412,67 @@ impl Drop for TransientCudnnScratch {
     }
 }
 
-fn cudnn_current_device() -> i32 {
+fn cudnn_driver() -> Option<&'static CudaDriver> {
     static DRIVER: OnceLock<Option<CudaDriver>> = OnceLock::new();
-    DRIVER
-        .get_or_init(|| CudaDriver::load().ok())
-        .as_ref()
+    DRIVER.get_or_init(|| CudaDriver::load().ok()).as_ref()
+}
+
+fn cudnn_current_device() -> i32 {
+    cudnn_driver()
         .and_then(CudaDriver::current_device)
         .unwrap_or(0)
 }
 
-fn free_cudnn_varena_scratch_for_device(device: i32) {
-    let target_dev = if device >= 0 {
-        device
-    } else {
-        cudnn_current_device()
+/// Synchronize the target device's CUDA context outside `CUDNN_VARENA_SCRATCH` before freeing
+/// replaced or released cuDNN scratch pointers that may still be read by in-flight kernels on
+/// any stream (preserving the legacy `DeferredDeviceFrees` `cudaDeviceSynchronize()` guarantee).
+fn synchronize_cudnn_device_context(device: i32) {
+    let Some(driver) = cudnn_driver() else {
+        return;
     };
-    let removed = {
-        let mut map = CUDNN_VARENA_SCRATCH
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.remove(&target_dev)
-    };
-    if let Some(entry) = removed {
-        if entry.workspace_ptr != 0 {
-            let _ = varena::working::free(target_dev, entry.workspace_ptr, 0);
+    if let Ok(retained) = driver.device_primary_ctx_retain(device) {
+        // SAFETY: `retained` is a freshly retained primary context for `device`.
+        if let Ok(_push_guard) = unsafe { driver.ctx_push_current(retained) } {
+            // SAFETY: Target device primary context is current on this thread; synchronizes all
+            // streams on `device` before returning replaced/released cuDNN scratch to `varena`.
+            let _ = unsafe { driver.ctx_synchronize() };
         }
-        if entry.conv_scratch_ptr != 0 {
-            let _ = varena::working::free(target_dev, entry.conv_scratch_ptr, 0);
-        }
-        let _ = varena::trim_working(target_dev);
+        // SAFETY: Balances `device_primary_ctx_retain(device)` above after `_push_guard` popped.
+        let _ = unsafe { driver.device_primary_ctx_release(device) };
+    } else if driver.current_context().is_some() {
+        // SAFETY: Fallback when a valid CUDA context is already active on this thread.
+        let _ = unsafe { driver.ctx_synchronize() };
     }
+}
+
+fn sync_and_free_cudnn_varena_ptrs(device: i32, ptrs: &[u64], trim: bool) {
+    if !ptrs.iter().any(|&p| p != 0) {
+        return;
+    }
+    synchronize_cudnn_device_context(device);
+    for &ptr in ptrs {
+        if ptr != 0 {
+            let _ = varena::working::free(device, ptr, 0);
+        }
+    }
+    if trim {
+        let _ = varena::trim_working(device);
+    }
+}
+
+fn collect_live_cudnn_sidecars() -> Vec<Arc<KernelSidecarBundle>> {
+    let mut list = LOADED_CUDNN_SIDECARS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut upgraded = Vec::new();
+    list.retain(|w| match w.upgrade() {
+        Some(arc) => {
+            upgraded.push(arc);
+            true
+        }
+        None => false,
+    });
+    upgraded
 }
 
 /// Ensure per-device `varena::working`-backed cuDNN workspace and (up to 256 MiB) persistent NHWC
@@ -4458,28 +4494,18 @@ fn ensure_cudnn_varena_buffers(
         0
     };
 
-    let mut map = CUDNN_VARENA_SCRATCH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let entry = map.entry(dev).or_default();
-
-    let mut old_ws = 0u64;
-    let mut old_conv = 0u64;
-
-    if needed_ws > entry.workspace_cap {
-        let new_ptr = varena::working::alloc(dev, needed_ws, stream, None)
-            .map_err(varena_bridge::map_varena_err)?;
-        old_ws = entry.workspace_ptr;
-        entry.workspace_ptr = new_ptr;
-        entry.workspace_cap = needed_ws;
-    }
-    if persistent_conv > entry.conv_scratch_cap {
-        let new_ptr = match varena::working::alloc(dev, persistent_conv, stream, None) {
-            Ok(ptr) => ptr,
-            Err(err) => {
-                // Still bind any newly grown workspace and free its replaced buffer cleanly.
-                // SAFETY: `sidecar` is live; pointers are valid `varena::working` allocations.
-                let _ = unsafe {
+    loop {
+        // Fast path: check current capacities under lock; if already sufficient, re-bind atomically.
+        let (need_ws_alloc, need_conv_alloc) = {
+            let mut map = CUDNN_VARENA_SCRATCH
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(dev).or_default();
+            let need_ws = needed_ws > entry.workspace_cap;
+            let need_conv = persistent_conv > entry.conv_scratch_cap;
+            if !need_ws && !need_conv {
+                // SAFETY: `sidecar` keeps the loaded library alive; pointers remain live while locked.
+                let rc = unsafe {
                     set_ext(
                         dev,
                         entry.workspace_ptr as *mut c_void,
@@ -4488,38 +4514,92 @@ fn ensure_cudnn_varena_buffers(
                         entry.conv_scratch_cap,
                     )
                 };
-                if old_ws != 0 {
-                    let _ = varena::working::free(dev, old_ws, stream);
-                }
-                return Err(varena_bridge::map_varena_err(err));
+                drop(map);
+                check_cu("strassen_cudnn_set_external_workspace", rc)?;
+                return Ok(true);
             }
+            (need_ws, need_conv)
         };
-        old_conv = entry.conv_scratch_ptr;
-        entry.conv_scratch_ptr = new_ptr;
-        entry.conv_scratch_cap = persistent_conv;
-    }
 
-    // SAFETY: `sidecar` keeps the loaded library alive; `workspace_ptr` / `conv_scratch_ptr` are
-    // owned `varena::working` device allocations (or 0/null) valid for the recorded capacities.
-    let rc = unsafe {
-        set_ext(
-            dev,
-            entry.workspace_ptr as *mut c_void,
-            entry.workspace_cap,
-            entry.conv_scratch_ptr as *mut c_void,
-            entry.conv_scratch_cap,
-        )
-    };
-    drop(map);
+        // Allocate OUTSIDE `CUDNN_VARENA_SCRATCH` so `varena::working::alloc` can invoke
+        // `CacheOwner` reclaim callbacks (`release_loaded_cudnn_scratch`) without deadlocking.
+        let new_ws = if need_ws_alloc {
+            Some(
+                varena::working::alloc(dev, needed_ws, stream, None)
+                    .map_err(varena_bridge::map_varena_err)?,
+            )
+        } else {
+            None
+        };
+        let new_conv = if need_conv_alloc {
+            match varena::working::alloc(dev, persistent_conv, stream, None) {
+                Ok(ptr) => Some(ptr),
+                Err(err) => {
+                    if let Some(ws_ptr) = new_ws {
+                        let _ = varena::working::free(dev, ws_ptr, stream);
+                    }
+                    return Err(varena_bridge::map_varena_err(err));
+                }
+            }
+        } else {
+            None
+        };
 
-    if old_ws != 0 {
-        let _ = varena::working::free(dev, old_ws, stream);
+        // Install and bind under `CUDNN_VARENA_SCRATCH` so release paths cannot race with `set_ext`.
+        let mut old_bound_ptrs = [0u64; 2];
+        let mut unused_ptrs = [0u64; 2];
+        let (satisfied, rc) = {
+            let mut map = CUDNN_VARENA_SCRATCH
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(dev).or_default();
+            if let Some(ws_ptr) = new_ws {
+                if needed_ws > entry.workspace_cap {
+                    old_bound_ptrs[0] = entry.workspace_ptr;
+                    entry.workspace_ptr = ws_ptr;
+                    entry.workspace_cap = needed_ws;
+                } else {
+                    unused_ptrs[0] = ws_ptr;
+                }
+            }
+            if let Some(conv_ptr) = new_conv {
+                if persistent_conv > entry.conv_scratch_cap {
+                    old_bound_ptrs[1] = entry.conv_scratch_ptr;
+                    entry.conv_scratch_ptr = conv_ptr;
+                    entry.conv_scratch_cap = persistent_conv;
+                } else {
+                    unused_ptrs[1] = conv_ptr;
+                }
+            }
+            // SAFETY: `sidecar` keeps the loaded library alive; `workspace_ptr` / `conv_scratch_ptr`
+            // are owned `varena::working` device allocations (or 0/null) valid for recorded capacities.
+            let rc = unsafe {
+                set_ext(
+                    dev,
+                    entry.workspace_ptr as *mut c_void,
+                    entry.workspace_cap,
+                    entry.conv_scratch_ptr as *mut c_void,
+                    entry.conv_scratch_cap,
+                )
+            };
+            let ok = entry.workspace_cap >= needed_ws && entry.conv_scratch_cap >= persistent_conv;
+            (ok, rc)
+        };
+
+        // Unused allocations were never exposed to the GPU and can be returned immediately.
+        for ptr in unused_ptrs {
+            if ptr != 0 {
+                let _ = varena::working::free(dev, ptr, stream);
+            }
+        }
+        // Previously bound buffers require a device context sync outside the mutex before free.
+        sync_and_free_cudnn_varena_ptrs(dev, &old_bound_ptrs, false);
+
+        check_cu("strassen_cudnn_set_external_workspace", rc)?;
+        if satisfied {
+            return Ok(true);
+        }
     }
-    if old_conv != 0 {
-        let _ = varena::working::free(dev, old_conv, stream);
-    }
-    check_cu("strassen_cudnn_set_external_workspace", rc)?;
-    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4616,30 +4696,35 @@ fn prepare_cudnn_conv2d_with_varena(
 }
 
 /// Release persistent cuDNN workspace and NHWC scratch across any live loaded sidecars for
-/// `device` and return their `varena::working` backing buffers immediately.
+/// `device` and return their `varena::working` backing buffers after synchronizing the device.
 pub fn release_loaded_cudnn_scratch(device: i32) {
-    let live: Vec<Arc<KernelSidecarBundle>> = {
-        let mut list = LOADED_CUDNN_SIDECARS
+    let target_dev = if device >= 0 {
+        device
+    } else {
+        cudnn_current_device()
+    };
+    let live = collect_live_cudnn_sidecars();
+    let removed = {
+        let mut map = CUDNN_VARENA_SCRATCH
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut upgraded = Vec::new();
-        list.retain(|w| match w.upgrade() {
-            Some(arc) => {
-                upgraded.push(arc);
-                true
+        for sidecar in &live {
+            if let Some(f) = sidecar.cudnn().and_then(|c| c.release_scratch) {
+                // SAFETY: `sidecar` holds the `Library` alive for the full duration of this call;
+                // `strassen_cudnn_release_scratch` clears external pointers and bumps generation
+                // atomically with `map.remove(&target_dev)` under `CUDNN_VARENA_SCRATCH`.
+                let _ = unsafe { f(target_dev) };
             }
-            None => false,
-        });
-        upgraded
-    };
-    for sidecar in live {
-        if let Some(f) = sidecar.cudnn().and_then(|c| c.release_scratch) {
-            // SAFETY: `sidecar` holds the `Library` alive for the full duration of this call;
-            // `strassen_cudnn_release_scratch` clears external pointers and bumps generation.
-            let _ = unsafe { f(device) };
         }
+        map.remove(&target_dev)
+    };
+    if let Some(entry) = removed {
+        sync_and_free_cudnn_varena_ptrs(
+            target_dev,
+            &[entry.workspace_ptr, entry.conv_scratch_ptr],
+            true,
+        );
     }
-    free_cudnn_varena_scratch_for_device(device);
 }
 
 /// Safe Rust handle around a loaded `libstrassen_kernels_sm{arch}.so` sidecar for BF16 & INT8 DiT ops.
@@ -4790,10 +4875,37 @@ impl StrassenKernelOps {
         let Some(f) = self.sidecar.cudnn().and_then(|c| c.release_scratch) else {
             return false;
         };
-        // SAFETY: `self.sidecar` keeps the loaded sidecar `Library` alive; `f` clears external
-        // pointers and bumps `scratch_generation` under its internal mutex.
-        let ok = unsafe { f(device) == 0 };
-        free_cudnn_varena_scratch_for_device(device);
+        let target_dev = if device >= 0 {
+            device
+        } else {
+            cudnn_current_device()
+        };
+        let live = collect_live_cudnn_sidecars();
+        let (ok, removed) = {
+            let mut map = CUDNN_VARENA_SCRATCH
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // SAFETY: `self.sidecar` keeps the loaded sidecar `Library` alive; `f` clears external
+            // pointers and bumps `scratch_generation` atomically with `map.remove(&target_dev)`.
+            let ok = unsafe { f(target_dev) == 0 };
+            for sidecar in &live {
+                if !Arc::ptr_eq(sidecar, &self.sidecar)
+                    && let Some(other_f) = sidecar.cudnn().and_then(|c| c.release_scratch)
+                {
+                    // SAFETY: `sidecar` holds the `Library` alive; prevents any sibling sidecar
+                    // handle from retaining dangling pointers after `map.remove(&target_dev)`.
+                    let _ = unsafe { other_f(target_dev) };
+                }
+            }
+            (ok, map.remove(&target_dev))
+        };
+        if let Some(entry) = removed {
+            sync_and_free_cudnn_varena_ptrs(
+                target_dev,
+                &[entry.workspace_ptr, entry.conv_scratch_ptr],
+                true,
+            );
+        }
         ok
     }
 

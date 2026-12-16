@@ -1561,6 +1561,7 @@ impl Engine {
                                     "reactive OOM step-down via varena::run_adaptive; releasing partial scratch and retrying"
                                 );
                                 self.engine.release_ephemeral_buffers();
+                                let _ = self.engine.release_cudnn_scratch();
                             }
                             self.last_oom_err = Some(err);
                             Err(varena::Error::OutOfMemory { requested_bytes: 0 })
@@ -1621,6 +1622,7 @@ impl Engine {
                         "reactive OOM step-down; releasing partial scratch and retrying"
                     );
                     self.release_ephemeral_buffers();
+                    let _ = self.release_cudnn_scratch();
                     level = next;
                 }
                 Err(err) => return Err(err),

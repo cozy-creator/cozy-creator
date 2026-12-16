@@ -1657,7 +1657,7 @@ impl Ltx25VideoDownsampler3d {
             // Residual path: space-to-depth -> channel group mean (`[B, out_c, T_o, H_o, W_o]`).
             let residual = s.scoped_out([b, self.out_channels, to, ho, wo], dtype, |rs, res_out| {
                 let s2d = space_to_depth_3d(rs, &prepended, self.stride)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    .map_err(ltx_err_to_strassen)?;
                 if self.group_size == 1 {
                     return copy_into(rs, &s2d, res_out);
                 }
@@ -1679,7 +1679,7 @@ impl Ltx25VideoDownsampler3d {
             // Main conv path: causal conv3d -> space-to-depth -> add residual.
             let conv_out = self.conv.forward(s, &prepended, causal)?;
             let mut main = space_to_depth_3d(s, &conv_out, self.stride)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                .map_err(ltx_err_to_strassen)?;
             add_in_place(s, &mut main, &residual)?;
             copy_into(s, &main, out)
         })?)
@@ -1738,7 +1738,7 @@ impl Ltx25VideoUpsampler3d {
             // Main path: causal conv3d -> depth-to-space -> trim leading `st - 1` frames.
             let conv_out = self.conv.forward(s, x, causal)?;
             let d2s = depth_to_space_3d(s, &conv_out, self.stride)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                .map_err(ltx_err_to_strassen)?;
             let mut main = if st > 1 {
                 d2s.narrow(2, st - 1, to)?.contiguous(s)?
             } else {
@@ -1747,7 +1747,7 @@ impl Ltx25VideoUpsampler3d {
 
             if self.residual {
                 let res_d2s = depth_to_space_3d(s, x, self.stride)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    .map_err(ltx_err_to_strassen)?;
                 let res_trim = if st > 1 {
                     res_d2s.narrow(2, st - 1, to)?.contiguous(s)?
                 } else {
@@ -1788,7 +1788,7 @@ fn run_resnet_chain_constant_scratch(
             stage_ctx.scope(|s| {
                 let next = resnet
                     .forward_inner(s, &h, causal)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    .map_err(ltx_err_to_strassen)?;
                 copy_into(s, &next, &mut h)
             })?;
         }
@@ -2194,17 +2194,17 @@ impl AutoencoderKLLTX2Video {
             ctx.scoped_out([b, 2 * z_ch, f_lat, h_lat, w_lat], dtype, |s, out| {
                 let patched =
                     patchify_3d(s, pixels, self.config.patch_size, self.config.patch_size_t)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                        .map_err(ltx_err_to_strassen)?;
                 let mut h_t = enc.conv_in.forward(s, &patched, use_causal)?;
                 for block in &enc.down_blocks {
                     h_t = block
                         .forward(s, &h_t, use_causal)
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                        .map_err(ltx_err_to_strassen)?;
                 }
                 h_t = run_resnet_chain_constant_scratch(s, &enc.mid_resnets, &h_t, use_causal)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    .map_err(ltx_err_to_strassen)?;
                 h_t = per_channel_rms_norm_3d(s, &h_t, self.config.rms_norm_eps, true)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                    .map_err(ltx_err_to_strassen)?;
                 let raw = enc.conv_out.forward(s, &h_t, use_causal)?; // [B, z_ch + 1, f, h, w]
 
                 // Diffusers: repeat the single logvar channel `z_ch - 1` more times so total channels = `2 * z_ch`.
@@ -2328,15 +2328,15 @@ impl AutoencoderKLLTX2Video {
                                 .narrow(4, j, tile_px_w)?;
                             let mut tile = self
                                 .encode_moments_untiled(ts, &tile_in, causal)
-                                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                                .map_err(ltx_err_to_strassen)?;
 
                             if !above_strips.is_empty() {
                                 tile = blend_v(ts, &above_strips[col], &tile, blend_rows)
-                                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                                    .map_err(ltx_err_to_strassen)?;
                             }
                             if let Some(ref left) = left_strip {
                                 tile = blend_h(ts, left, &tile, blend_cols)
-                                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                                    .map_err(ltx_err_to_strassen)?;
                             }
 
                             if let Some(ref mut dst) = below_strip {
@@ -2426,7 +2426,7 @@ impl AutoencoderKLLTX2Video {
         Ok(ctx.scoped_out(out_shape, pixels.dtype(), |s, out| {
             let moments = self
                 .encode_moments(s, pixels, causal)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                .map_err(ltx_err_to_strassen)?;
             let mean = moments.narrow(1, 0, z_ch)?;
             copy_into(s, &mean, out)
         })?)
@@ -2464,9 +2464,9 @@ impl AutoencoderKLLTX2Video {
         Ok(ctx.scoped_out(out_shape, pixels.dtype(), |s, out| {
             let unnorm = self
                 .encode_unnormalized(s, pixels, causal)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                .map_err(ltx_err_to_strassen)?;
             let norm = normalize_latents_5d(s, &unnorm, &mean, &std, self.config.scaling_factor)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                .map_err(ltx_err_to_strassen)?;
             copy_into(s, &norm, out)
         })?)
     }
@@ -2954,11 +2954,12 @@ impl AutoencoderKLLTX2Video {
             })?;
 
             let chunk_out_t = (chunk_f - 1) * t_ratio + 1;
-            let eff_t = if t_idx > 0 {
-                chunk_out_t.saturating_sub(1)
-            } else {
-                chunk_out_t
-            };
+            // `Ltx25VideoUpsampler3d` trims leading `st - 1` frames, so for `t_idx > 0`,
+            // `chunk_px[0]` is global frame `t_idx * t_ratio` (the duplicate causal anchor already
+            // emitted by the previous chunk), and `chunk_px[1..chunk_out_t]` are global frames
+            // `t_idx * t_ratio + 1 ..= (t_end - 1) * t_ratio`.
+            let frame_offset = usize::from(t_idx > 0);
+            let eff_t = chunk_out_t.saturating_sub(frame_offset);
             if eff_t == 0 {
                 break;
             }
@@ -2967,7 +2968,7 @@ impl AutoencoderKLLTX2Video {
             // matching Diffusers `_temporal_tiled_decode` (`row[i - 1][:, :, -blend_num_frames:]`).
             let next_tail = if blend_num_frames > 0 {
                 let tail_len = eff_t.min(blend_num_frames);
-                let tail_start = eff_t - tail_len;
+                let tail_start = frame_offset + eff_t - tail_len;
                 let mut tail = vec![0.0_f32; b * out_c * tail_len * px_hw];
                 for bi in 0..b {
                     for ci in 0..out_c {
@@ -2994,7 +2995,7 @@ impl AutoencoderKLLTX2Video {
                     for bi in 0..b {
                         for ci in 0..out_c {
                             let a_off = ((bi * out_c + ci) * prev_t + prev_f) * px_hw;
-                            let b_off = ((bi * out_c + ci) * chunk_out_t + x) * px_hw;
+                            let b_off = ((bi * out_c + ci) * chunk_out_t + frame_offset + x) * px_hw;
                             for p in 0..px_hw {
                                 chunk_px_host[b_off + p] =
                                     prev[a_off + p] * w_a + chunk_px_host[b_off + p] * w_b;
@@ -3012,7 +3013,7 @@ impl AutoencoderKLLTX2Video {
             let emit_t = target_emit.min(eff_t).min(out_t - written_t);
             for bi in 0..b {
                 for ci in 0..out_c {
-                    let src_off = ((bi * out_c + ci) * chunk_out_t) * px_hw;
+                    let src_off = ((bi * out_c + ci) * chunk_out_t + frame_offset) * px_hw;
                     let dst_off = ((bi * out_c + ci) * out_t + written_t) * px_hw;
                     out_host[dst_off..dst_off + emit_t * px_hw]
                         .copy_from_slice(&chunk_px_host[src_off..src_off + emit_t * px_hw]);
@@ -3832,5 +3833,70 @@ mod tests {
         assert_eq!(chunk_shape, full_shape);
         assert_eq!(chunk_px.len(), full_px.len());
         assert!(chunk_px.iter().all(|v| v.is_finite()));
+
+        // Causal frame alignment check:
+        // 1. Frames 0..3 from chunk 0 (stride=1, t_ratio=2 -> tile_sample_stride_f + 1 = 3)
+        //    must match untiled decode within tight tolerance (exact causal context).
+        let out_c = full_shape[1];
+        let out_t = full_shape[2];
+        let px_hw = full_shape[3] * full_shape[4];
+        let frame_max_diff = |a: &[f32], b: &[f32], t: usize| -> f32 {
+            let mut max_d = 0.0_f32;
+            for ci in 0..out_c {
+                let off = (ci * out_t + t) * px_hw;
+                for p in 0..px_hw {
+                    max_d = max_d.max((a[off + p] - b[off + p]).abs());
+                }
+            }
+            max_d
+        };
+        for t in 0..3 {
+            let diff = frame_max_diff(&full_px, &chunk_px, t);
+            assert!(
+                diff < 1e-4,
+                "leading causal frame {t} diverged between untiled and chunked decode: {diff}"
+            );
+        }
+
+        // 2. Causal impulse test on latent frame `f - 1` (= 4): adding a spike ONLY at the final
+        //    latent frame must leave pixel frames `0..7` untouched and shift pixel frames `7` and `8`
+        //    in BOTH untiled and temporal-chunked decode (catches any 1-frame shift or dropped tail).
+        let mut z_spike = z_host.clone();
+        for ci in 0..4 {
+            let base = (ci * 5 + 4) * 4;
+            for p in 0..4 {
+                z_spike[base + p] += 4.0;
+            }
+        }
+        let (_, full_spike_px) = vae
+            .decode_denormalized_host_f32_adaptive(&ctx, &z_spike, shape, DType::F32, None)
+            .unwrap();
+        let (_, chunk_spike_px) = vae
+            .decode_denormalized_host_f32_once(
+                &ctx,
+                &z_spike,
+                shape,
+                DType::F32,
+                None,
+                Some((2, 1)),
+                untiled_spatial,
+            )
+            .unwrap();
+        for t in 0..7 {
+            let full_delta = frame_max_diff(&full_spike_px, &full_px, t);
+            let chunk_delta = frame_max_diff(&chunk_spike_px, &chunk_px, t);
+            assert!(
+                full_delta < 1e-4 && chunk_delta < 1e-4,
+                "causal frame {t} leaked future latent 4: full={full_delta}, chunk={chunk_delta}"
+            );
+        }
+        for t in 7..9 {
+            let full_delta = frame_max_diff(&full_spike_px, &full_px, t);
+            let chunk_delta = frame_max_diff(&chunk_spike_px, &chunk_px, t);
+            assert!(
+                full_delta > 1e-3 && chunk_delta > 1e-3,
+                "final latent 4 impulse missing at aligned frame {t}: full={full_delta}, chunk={chunk_delta}"
+            );
+        }
     }
 }

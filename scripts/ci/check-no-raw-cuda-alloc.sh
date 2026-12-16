@@ -37,16 +37,18 @@ check_pattern() {
   fi
 }
 
+RAW_CUDA_ALLOC_NAMES='cudaMalloc|cudaMallocAsync|cudaMallocPitch|cudaMalloc3D|cudaMallocManaged|cudaMallocFromPoolAsync|cuMemAlloc|cuMemAlloc_v2|cuMemAllocPitch|cuMemAllocManaged|cuMemAllocAsync|cuMemAllocFromPoolAsync|cuMemCreate'
+
 # 1. Direct C/CUDA/Rust calls to raw CUDA allocation APIs (ignoring quoted test strings).
 check_pattern \
   "raw CUDA allocation call outside crates/varena/src/cuda_vmm" \
-  '(^|[^"'"'"'A-Za-z0-9_])(cudaMalloc|cudaMallocAsync|cuMemAlloc|cuMemAlloc_v2|cuMemCreate)\s*\('
+  "(^|[^\"'A-Za-z0-9_])(${RAW_CUDA_ALLOC_NAMES})\\s*\\("
 
 # 2. Dynamic symbol resolution (`libloading` byte literals, `dlsym`, `symbol!`, `GetProcAddress`)
 #    for raw CUDA allocation entrypoints.
 check_pattern \
   "dynamic symbol load of raw CUDA allocator outside crates/varena/src/cuda_vmm" \
-  'b"(cudaMalloc|cudaMallocAsync|cuMemAlloc|cuMemAlloc_v2|cuMemCreate)(\\0)?"|(\.get\b|dlsym|symbol!|GetProcAddress)[^;]*(cudaMalloc|cudaMallocAsync|cuMemAlloc|cuMemAlloc_v2|cuMemCreate)'
+  "b\"(${RAW_CUDA_ALLOC_NAMES})(\\\\0)?\"|(\\.get\\b|dlsym|symbol!|GetProcAddress)[^;]*(${RAW_CUDA_ALLOC_NAMES})"
 
 # 3. Deleted `with_vmm_streaming` non-VMM engine escape hatch.
 check_pattern \

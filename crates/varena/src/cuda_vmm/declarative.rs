@@ -337,6 +337,8 @@ impl StableScratch {
             .ok_or(Error::Invalid("StableScratch reserve_bytes overflow"))?
             / granularity
             * granularity;
+        let _gate = super::gate(device.ordinal())?;
+        _gate.not_capturing()?;
         let driver = device.driver();
         let _ctx = driver.enter()?;
         let base = driver.reserve(reserved_bytes)?;
@@ -386,7 +388,8 @@ impl StableScratch {
             reclaim::Wait::Yes,
             reclaim::Protect::default(),
             || {
-                super::gate(ordinal)?.not_capturing()?;
+                let _gate = super::gate(ordinal)?;
+                _gate.not_capturing()?;
                 let driver = device.driver();
                 let _ctx = driver.enter()?;
                 device.admit(delta)?;
