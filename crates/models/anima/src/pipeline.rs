@@ -654,9 +654,33 @@ impl AnimaPipeline {
             )?;
             let z_f32 = ctx.from_host_f32(&denorm_f32, [1, lat_c, lat_h, lat_w])?;
             let z_vae = nn::to_dtype(&ctx, &z_f32, vae_dtype)?.with_layout(Layout::Nchw);
-            let decoded_nchw = vae
-                .decode_nchw_row_strips(&ctx, &z_vae, &RowStripConfig::default())
-                .map_err(|e| Error::Kernel(format!("Anima VAE decode failed: {e}")))?;
+            let free_vram = ctx
+                .engine()
+                .mem_info()
+                .map(|(used, total)| total.saturating_sub(used));
+            let initial_strip = QwenImage21Vae::select_row_strip_config_for_free_vram(
+                params.width,
+                params.height,
+                free_vram,
+            );
+            let decoded_nchw = if let Some(ref strip_cfg) = initial_strip {
+                vae.decode_nchw_row_strips(&ctx, &z_vae, strip_cfg)
+            } else {
+                match vae.decode_nchw(&ctx, &z_vae) {
+                    Ok(t) => Ok(t),
+                    Err(Error::OutOfMemory(_)) => {
+                        ctx.engine().release_ephemeral_buffers();
+                        ctx.begin_step();
+                        let z_f32_retry =
+                            ctx.from_host_f32(&denorm_f32, [1, lat_c, lat_h, lat_w])?;
+                        let z_vae_retry =
+                            nn::to_dtype(&ctx, &z_f32_retry, vae_dtype)?.with_layout(Layout::Nchw);
+                        vae.decode_nchw_row_strips(&ctx, &z_vae_retry, &RowStripConfig::default())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            .map_err(|e| Error::Kernel(format!("Anima VAE decode failed: {e}")))?;
             let decoded_f32 = ctx.to_host_f32(&decoded_nchw)?;
             check_finite_rgb(&decoded_f32)
                 .map_err(|e| Error::Kernel(format!("Anima VAE decode non-finite pixels: {e}")))?;

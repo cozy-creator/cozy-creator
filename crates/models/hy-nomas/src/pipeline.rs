@@ -230,12 +230,16 @@ impl HyNomasPipeline {
             DType::F32
         };
         let enable_graphs = engine.is_cuda();
+        let tile_config = engine
+            .mem_info()
+            .map(|(_, total)| DcaeVTileConfig::for_vram(total))
+            .unwrap_or_default();
         Self {
             engine,
             dit,
             dcae_encoder,
             decoder,
-            tile_config: DcaeVTileConfig::default(),
+            tile_config,
             kv_storage: KvStorageDtype::Float,
             compute_dtype,
             quant_policy: QuantPolicy::default(),

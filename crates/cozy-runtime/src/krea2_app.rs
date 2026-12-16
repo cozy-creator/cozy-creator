@@ -49,7 +49,8 @@ use crate::llm_client::{
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, encode_rgb_with_format, encode_rgba_with_format,
-    maybe_preserve_edit_rgb8, parse_reference_role_field, record_edit_reference_index,
+    is_vram_oom_error, maybe_preserve_edit_rgb8, parse_reference_role_field,
+    query_engine_free_vram, record_edit_reference_index, release_engine_ephemera_only,
 };
 use crate::minimax_h3_app::resize_rgb8;
 use crate::sdxl_app::deterministic_gaussian_f32;
@@ -1775,7 +1776,6 @@ fn execute_krea2_with_ctx<W: Write + Send>(
 
         let mut last_step_at = Instant::now();
         let mut io_err: Option<std::io::Error> = None;
-        let strip_cfg = qwen_image_2::vae::RowStripConfig::default();
 
         let final_latents = if let Some(ref sigmas) = img2img_sigmas {
             denoise_ctx.begin_step();
@@ -1939,14 +1939,41 @@ fn execute_krea2_with_ctx<W: Write + Send>(
             )?;
         }
         let decode_t0 = Instant::now();
+        let free_vram = query_engine_free_vram(&engine);
+        let initial_strip = qwen_image_2::QwenImage21Vae::select_row_strip_config_for_free_vram(
+            krea_params.width,
+            krea_params.height,
+            free_vram,
+        );
         vae_ctx.begin_step();
-        let decoded = pipeline.decode_latents_image(
+        let decoded = match pipeline.decode_latents_image(
             &vae_ctx,
             &final_latents,
             krea_params.width,
             krea_params.height,
-            Some(&strip_cfg),
-        )?;
+            initial_strip.as_ref(),
+        ) {
+            Ok(d) => d,
+            Err(err) if initial_strip.is_none() && is_vram_oom_error(&err) => {
+                tracing::warn!(
+                    error = %err,
+                    width = krea_params.width,
+                    height = krea_params.height,
+                    "krea-2 untiled VAE decode hit VRAM OOM; releasing ephemera and retrying with row-strip tiling"
+                );
+                release_engine_ephemera_only(&engine);
+                vae_ctx.begin_step();
+                let fallback_strip = qwen_image_2::vae::RowStripConfig::default();
+                pipeline.decode_latents_image(
+                    &vae_ctx,
+                    &final_latents,
+                    krea_params.width,
+                    krea_params.height,
+                    Some(&fallback_strip),
+                )?
+            }
+            Err(err) => return Err(err),
+        };
         let encoded = match decoded.format {
             qwen_image_2::PixelFormat::Rgb8 => {
                 let rgb = maybe_preserve_edit_rgb8(

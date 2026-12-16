@@ -32,6 +32,8 @@ use minimax_h3::p_h3_image::{
 };
 use minimax_h3::ref2va::{DeterministicNormalRng, Ref2VaPackedPlan};
 use minimax_h3::runner::MinimaxH3Pipeline;
+use minimax_h3::video_vae::decoder::select_h3_video_decode_tiling;
+use minimax_h3::video_vae::tiling::H3SpatialDecodePlan;
 use minimax_h3::{H3DualSchedule, MinimaxH3Scheduler};
 use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
@@ -49,7 +51,8 @@ use crate::llm_client::{
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, encode_rgb_with_format,
-    maybe_preserve_edit_rgb8, parse_reference_role_field, record_edit_reference_index,
+    is_vram_oom_error, maybe_preserve_edit_rgb8, parse_reference_role_field,
+    query_engine_free_vram, reclaim_vram_for_vae_decode, record_edit_reference_index,
 };
 use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
@@ -987,17 +990,66 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
             )?;
         }
         let decode_t0 = Instant::now();
-        vae_ctx.begin_step();
-        let z_5d = unpatchify_h3_image_rows_tensor(
-            &vae_ctx,
-            &denoise_out.target_video,
-            target_lat_h,
-            target_lat_w,
-        )
-        .map_err(|e| Error::Kernel(e.to_string()))?;
-        let chunk = vae_bridge
-            .decode_image_rgb8(&mut vae_ctx, &z_5d, true)
-            .map_err(|e| Error::Kernel(format!("p-h3-image VAE decode: {e}")))?;
+        let canonical_plan = H3SpatialDecodePlan::Tiled {
+            tile_size: vae_bridge.decoder_config().tile_size,
+            min_overlap: vae_bridge.decoder_config().min_overlap,
+        };
+        let free_vram = query_engine_free_vram(&engine).unwrap_or(0);
+        let initial_plan = select_h3_video_decode_tiling(
+            vae_bridge.decoder_config(),
+            target_height as usize,
+            target_width as usize,
+            free_vram,
+        );
+        let map_ph3_vae_err = |e: minimax_h3::MinimaxH3Error| match e {
+            minimax_h3::MinimaxH3Error::Strassen(Error::OutOfMemory(msg)) => {
+                Error::OutOfMemory(format!("p-h3-image VAE decode: {msg}"))
+            }
+            other => Error::Kernel(format!("p-h3-image VAE decode: {other}")),
+        };
+        let chunk = {
+            vae_ctx.begin_step();
+            let z_5d = unpatchify_h3_image_rows_tensor(
+                &vae_ctx,
+                &denoise_out.target_video,
+                target_lat_h,
+                target_lat_w,
+            )
+            .map_err(|e| Error::Kernel(e.to_string()))?;
+            match vae_bridge
+                .decode_image_rgb8_with_plan(&mut vae_ctx, &z_5d, initial_plan)
+                .map_err(map_ph3_vae_err)
+            {
+                Ok(c) => c,
+                Err(err) if is_vram_oom_error(&err) && initial_plan != canonical_plan => {
+                    tracing::warn!(
+                        error = %err,
+                        initial_plan = ?initial_plan,
+                        fallback_plan = ?canonical_plan,
+                        "p-h3-image VAE decode hit VRAM OOM; reclaiming VRAM and retrying with canonical tiling"
+                    );
+                    vae_bridge.clear_graph_state();
+                    reclaim_vram_for_vae_decode(
+                        &engine,
+                        ph3_vae_decode_headroom_bytes(target_width, target_height),
+                        llm_cache,
+                        true,
+                    );
+                    vae_ctx.begin_step();
+                    let z_5d_retry = unpatchify_h3_image_rows_tensor(
+                        &vae_ctx,
+                        &denoise_out.target_video,
+                        target_lat_h,
+                        target_lat_w,
+                    )
+                    .map_err(|e| Error::Kernel(e.to_string()))?;
+                    vae_bridge
+                        .decode_image_rgb8_with_plan(&mut vae_ctx, &z_5d_retry, canonical_plan)
+                        .map_err(map_ph3_vae_err)?
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let rgb = maybe_preserve_edit_rgb8(
             raw_edit_source.as_ref(),
             chunk.data,

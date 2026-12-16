@@ -3429,8 +3429,9 @@ pub fn row_softmax_in_place(ctx: &StepCtx, x: &mut Tensor) -> Result<()> {
 /// 2. `P_chunk = row_softmax(S_chunk)` via `strassen_row_softmax_bf16`
 /// 3. `O_chunk = P_chunk @ V` via `cuBLASLt`
 ///
-/// Writes directly into `out` (`[N, S, 1, D]`) without materializing the full `[S, S]` score
-/// matrix or round-tripping activations to host memory on CUDA.
+/// Writes directly into `out` (`[N, S_q, 1, D]`) without materializing the full `[S_q, S_kv]`
+/// score matrix or round-tripping activations to host memory on CUDA. Supports both self-attention
+/// (`S_q == S_kv`) and rectangular cross/frame-causal attention (`S_q != S_kv`).
 pub fn tiled_single_head_sdpa_bf16(
     ctx: &StepCtx,
     q: &Tensor,
@@ -3452,7 +3453,12 @@ pub fn tiled_single_head_sdpa_bf16(
             out.shape()
         )));
     }
-    if q.shape() != k.shape() || q.shape() != v.shape() || q.shape() != out.shape() {
+    if q.shape() != out.shape()
+        || k.shape() != v.shape()
+        || q.dim(0)? != k.dim(0)?
+        || q.dim(2)? != k.dim(2)?
+        || q.dim(3)? != k.dim(3)?
+    {
         return Err(Error::Config(format!(
             "tiled_single_head_sdpa_bf16 shape mismatch: q={:?}, k={:?}, v={:?}, out={:?}",
             q.shape(),
@@ -3470,16 +3476,22 @@ pub fn tiled_single_head_sdpa_bf16(
             out.dtype()
         )));
     }
-    let (n, seq, heads, d) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
+    let (n, seq_q, heads, d) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
+    let seq_kv = k.dim(1)?;
     if heads != 1 {
         return Err(Error::Config(format!(
             "tiled_single_head_sdpa_bf16 requires single-head [N, S, 1, D], got heads={heads}"
         )));
     }
-    if n == 0 || seq == 0 || d == 0 {
+    if n == 0 || seq_q == 0 || d == 0 {
         return Ok(());
     }
-    let bq = if tile_q == 0 { 2048 } else { tile_q }.min(seq);
+    if seq_kv == 0 {
+        return Err(Error::Config(
+            "tiled_single_head_sdpa_bf16 requires seq_kv > 0 when seq_q > 0".into(),
+        ));
+    }
+    let bq = if tile_q == 0 { 2048 } else { tile_q }.min(seq_q);
     let scale = 1.0_f32 / (d as f32).sqrt();
 
     #[cfg(feature = "cuda")]
@@ -3490,10 +3502,11 @@ pub fn tiled_single_head_sdpa_bf16(
                 q.dtype()
             )));
         }
-        let seq_i32 = i32::try_from(seq)
-            .map_err(|_| Error::Config(format!("tiled_single_head_sdpa seq {seq} overflows i32")))?;
+        let seq_kv_i32 = i32::try_from(seq_kv).map_err(|_| {
+            Error::Config(format!("tiled_single_head_sdpa seq_kv {seq_kv} overflows i32"))
+        })?;
         return ctx.scope(|s| {
-            // Allocate all contiguous inputs/outputs and reusable `[bq, seq]` score tile BEFORE
+            // Allocate all contiguous inputs/outputs and reusable `[bq, seq_kv]` score tile BEFORE
             // resolving any CUDA VAs so scratch slab growth cannot invalidate resolved pointers.
             let q_c = contiguous(s, q)?;
             let k_c = contiguous(s, k)?;
@@ -3501,9 +3514,9 @@ pub fn tiled_single_head_sdpa_bf16(
             let (out_target, needs_copy_back) = if out.is_contiguous() {
                 (out.clone(), false)
             } else {
-                (s.alloc([n, seq, 1, d], DType::Bf16)?, true)
+                (s.alloc([n, seq_q, 1, d], DType::Bf16)?, true)
             };
-            let scores = s.alloc([bq, seq], DType::Bf16)?;
+            let scores = s.alloc([bq, seq_kv], DType::Bf16)?;
 
             let cuda = s.engine().cuda_inner()?;
             let q_va = cuda.resolve_va(&q_c)?;
@@ -3513,29 +3526,31 @@ pub fn tiled_single_head_sdpa_bf16(
             let scores_va = cuda.resolve_va(&scores)?;
             let ws = cuda.cublas_workspace();
             let stream = cuda.compute_stream();
-            let batch_bytes = (seq * d * 2) as u64;
+            let q_batch_bytes = (seq_q * d * 2) as u64;
+            let kv_batch_bytes = (seq_kv * d * 2) as u64;
 
             for bi in 0..n {
-                let batch_off = (bi as u64) * batch_bytes;
-                let q_b = q_va + batch_off;
-                let k_b = k_va + batch_off;
-                let v_b = v_va + batch_off;
-                let o_b = o_va + batch_off;
+                let q_off = (bi as u64) * q_batch_bytes;
+                let kv_off = (bi as u64) * kv_batch_bytes;
+                let q_b = q_va + q_off;
+                let k_b = k_va + kv_off;
+                let v_b = v_va + kv_off;
+                let o_b = o_va + q_off;
 
                 let mut q_start = 0usize;
-                while q_start < seq {
-                    let chunk = (seq - q_start).min(bq);
+                while q_start < seq_q {
+                    let chunk = (seq_q - q_start).min(bq);
                     let chunk_off = (q_start * d * 2) as u64;
                     let q_chunk = q_b + chunk_off;
                     let o_chunk = o_b + chunk_off;
 
                     cuda.cublas().linear_bf16_scaled(
-                        q_chunk, k_b, scores_va, chunk, seq, d, scale, ws, stream,
+                        q_chunk, k_b, scores_va, chunk, seq_kv, d, scale, ws, stream,
                     )?;
                     cuda.ops()
-                        .row_softmax_bf16(scores_va, chunk as i64, seq_i32, stream)?;
+                        .row_softmax_bf16(scores_va, chunk as i64, seq_kv_i32, stream)?;
                     cuda.cublas()
-                        .matmul_nn_bf16(scores_va, v_b, o_chunk, chunk, d, seq, ws, stream)?;
+                        .matmul_nn_bf16(scores_va, v_b, o_chunk, chunk, d, seq_kv, ws, stream)?;
 
                     q_start += chunk;
                 }
@@ -3548,24 +3563,26 @@ pub fn tiled_single_head_sdpa_bf16(
         });
     }
 
-    // Exact FP32 tiled reference on CPU mirroring the GPU `[bq, seq]` chunk schedule.
+    // Exact FP32 tiled reference on CPU mirroring the GPU `[bq, seq_kv]` chunk schedule.
     let q_vals = ctx.engine().read_tensor_f32_cpu(q)?;
     let k_vals = ctx.engine().read_tensor_f32_cpu(k)?;
     let v_vals = ctx.engine().read_tensor_f32_cpu(v)?;
-    let mut out_vals = vec![0.0_f32; n * seq * d];
-    let mut scores = vec![0.0_f32; bq * seq];
+    let mut out_vals = vec![0.0_f32; n * seq_q * d];
+    let mut scores = vec![0.0_f32; bq * seq_kv];
 
     for bi in 0..n {
-        let batch_base = bi * seq * d;
+        let q_batch_base = bi * seq_q * d;
+        let kv_batch_base = bi * seq_kv * d;
         let mut q_start = 0usize;
-        while q_start < seq {
-            let chunk = (seq - q_start).min(bq);
+        while q_start < seq_q {
+            let chunk = (seq_q - q_start).min(bq);
             // 1. S_chunk = (Q_chunk @ K^T) * scale
             for r in 0..chunk {
-                let q_row = &q_vals[batch_base + (q_start + r) * d..batch_base + (q_start + r + 1) * d];
-                let s_row = &mut scores[r * seq..(r + 1) * seq];
-                for ki in 0..seq {
-                    let k_row = &k_vals[batch_base + ki * d..batch_base + (ki + 1) * d];
+                let q_row =
+                    &q_vals[q_batch_base + (q_start + r) * d..q_batch_base + (q_start + r + 1) * d];
+                let s_row = &mut scores[r * seq_kv..(r + 1) * seq_kv];
+                for ki in 0..seq_kv {
+                    let k_row = &k_vals[kv_batch_base + ki * d..kv_batch_base + (ki + 1) * d];
                     let mut dot = 0.0_f32;
                     for di in 0..d {
                         dot += q_row[di] * k_row[di];
@@ -3573,9 +3590,9 @@ pub fn tiled_single_head_sdpa_bf16(
                     s_row[ki] = dot * scale;
                 }
             }
-            // 2. Row softmax in-place over `scores[0..chunk, 0..seq]`
+            // 2. Row softmax in-place over `scores[0..chunk, 0..seq_kv]`
             for r in 0..chunk {
-                let s_row = &mut scores[r * seq..(r + 1) * seq];
+                let s_row = &mut scores[r * seq_kv..(r + 1) * seq_kv];
                 let mut max_v = f32::NEG_INFINITY;
                 for &v in s_row.iter() {
                     if v > max_v {
@@ -3599,10 +3616,11 @@ pub fn tiled_single_head_sdpa_bf16(
             }
             // 3. O_chunk = P_chunk @ V
             for r in 0..chunk {
-                let p_row = &scores[r * seq..(r + 1) * seq];
-                let o_row = &mut out_vals[batch_base + (q_start + r) * d..batch_base + (q_start + r + 1) * d];
+                let p_row = &scores[r * seq_kv..(r + 1) * seq_kv];
+                let o_row = &mut out_vals
+                    [q_batch_base + (q_start + r) * d..q_batch_base + (q_start + r + 1) * d];
                 for (ki, &p) in p_row.iter().enumerate() {
-                    let v_row = &v_vals[batch_base + ki * d..batch_base + (ki + 1) * d];
+                    let v_row = &v_vals[kv_batch_base + ki * d..kv_batch_base + (ki + 1) * d];
                     for di in 0..d {
                         o_row[di] += p * v_row[di];
                     }

@@ -880,18 +880,21 @@ pub fn build_joint_layout(
     }
     debug_assert_eq!(ref_cursor, reference_tokens);
 
-    let key_valid = encoder_hidden_states_mask.map(|text_mask| {
+    let key_valid = encoder_hidden_states_mask.and_then(|text_mask| {
         let mut kv = vec![true; total_len];
+        let mut any_masked = false;
         let mut exp_pos = 0usize;
         for (slot_idx, &is_img) in slots.iter().enumerate() {
             if is_img {
                 exp_pos += QWEN2_IMG_TOKENS_PER_SLOT;
             } else {
-                kv[exp_pos] = text_mask[slot_idx];
+                let valid = text_mask[slot_idx];
+                kv[exp_pos] = valid;
+                any_masked |= !valid;
                 exp_pos += 1;
             }
         }
-        kv
+        any_masked.then_some(kv)
     });
 
     let coords = build_qwen2_rope_ids(&img_shapes, &expanded)?;
@@ -1740,5 +1743,44 @@ mod tests {
         assert!((out[0] - 2.0).abs() < 0.02);
         assert!((out[1] - (-3.0)).abs() < 0.02);
         assert!(out[2] > 50.0);
+    }
+
+    #[test]
+    fn build_joint_layout_normalizes_all_true_mask_to_none() {
+        let axes = [16, 56, 56];
+        let all_true = [true; 6];
+        let img_pad = [false, false, true, false, false, false];
+        let layout_unmasked = build_joint_layout(
+            6,
+            (2, 2),
+            &[(2, 2)],
+            Some(&img_pad),
+            Some(&all_true),
+            axes,
+        )
+        .unwrap();
+        assert!(
+            layout_unmasked.key_valid.is_none(),
+            "all-true encoder_hidden_states_mask must normalize to None so GPU KV-cache/SDPA stays active"
+        );
+
+        let with_pad = [true, true, true, true, true, false];
+        let layout_masked = build_joint_layout(
+            6,
+            (2, 2),
+            &[(2, 2)],
+            Some(&img_pad),
+            Some(&with_pad),
+            axes,
+        )
+        .unwrap();
+        let kv = layout_masked
+            .key_valid
+            .expect("mask containing a false entry must preserve key_valid");
+        assert_eq!(kv.len(), layout_masked.total_len);
+        // Slot 2 expands to 4 image tokens (indices 2..6), so text slots 3, 4, 5 land at 6, 7, 8.
+        assert!(!kv[8]);
+        assert!(kv[..8].iter().all(|&v| v));
+        assert!(kv[9..].iter().all(|&v| v));
     }
 }

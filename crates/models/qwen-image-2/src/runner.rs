@@ -614,6 +614,10 @@ pub struct Qwen2DenoiseOptions<'a> {
     pub loras: Option<Arc<LoraSet>>,
     /// Force host-offloaded prefix KV-cache even on high-VRAM GPUs (useful for testing/low-VRAM).
     pub force_host_kv_offload: bool,
+    /// Synchronize the compute stream at the end of every denoising step for exact per-step GPU
+    /// timing telemetry (used by `bench_qwen2`; production defaults to `false` to avoid per-step
+    /// host-device pipeline stalls, syncing once at the end of the denoising loop instead).
+    pub sync_per_step: bool,
 }
 
 impl Default for Qwen2DenoiseOptions<'_> {
@@ -628,6 +632,7 @@ impl Default for Qwen2DenoiseOptions<'_> {
             pdd_heads: None,
             loras: None,
             force_host_kv_offload: false,
+            sync_per_step: false,
         }
     }
 }
@@ -1088,7 +1093,6 @@ impl QwenImage2Pipeline {
         };
 
         let mut h_target = ctx.alloc_persistent([img_tokens, d], DType::Bf16)?;
-        let mut t_sin = ctx.alloc_persistent([2, t_c], DType::Bf16)?;
         let mut mod_buf = ctx.alloc_persistent([2, 4 * d], DType::Bf16)?;
         let mut norm_out_all = ctx.alloc_persistent([2, d], DType::Bf16)?;
 
@@ -1137,6 +1141,18 @@ impl QwenImage2Pipeline {
         let _plan_guard = self.engine.denoise_plan_guard();
         let gh = geometry_hash(&[1, img_tokens, prefix_len, d]);
         let num_steps = active_sigmas.len().saturating_sub(1);
+        let t_sin_table = if num_steps > 0 {
+            let mut all_t_sin = Vec::with_capacity(num_steps * 2 * t_c * 2);
+            for win in active_sigmas.windows(2) {
+                let t_model = qwen2_model_timestep(win[0]);
+                all_t_sin.extend_from_slice(&timestep_sinusoidal_bf16(&[t_model, 0.0], t_c));
+            }
+            let mut table = ctx.alloc_persistent([num_steps, 2, t_c], DType::Bf16)?;
+            ctx.upload_bf16_into(&mut table, &all_t_sin)?;
+            Some(table)
+        } else {
+            None
+        };
         let mut per_step_ms = Vec::with_capacity(num_steps);
         let prefix_segments = &layout.token_metadata.prefix_segments;
 
@@ -1146,7 +1162,6 @@ impl QwenImage2Pipeline {
             ctx.begin_step();
 
             let (sigma, sigma_next) = (win[0], win[1]);
-            let t_model = qwen2_model_timestep(sigma);
             let dt = (sigma_next - sigma) as f32;
 
             // Step prefix: timestep MLP -> persistent `mod_buf` & `norm_out_all` (stable VAs).
@@ -1154,8 +1169,11 @@ impl QwenImage2Pipeline {
                 #[cfg(feature = "cuda")]
                 let _pin = self.weights.pinned.acquire_pin(&ctx)?;
 
-                let t_sin_bytes = timestep_sinusoidal_bf16(&[t_model, 0.0], t_c);
-                ctx.upload_bf16_into(&mut t_sin, &t_sin_bytes)?;
+                let t_sin = t_sin_table
+                    .as_ref()
+                    .expect("t_sin_table allocated for num_steps > 0")
+                    .narrow(0, step_idx, 1)?
+                    .squeeze(0)?;
                 ctx.scope(|s| {
                     let t1 = silu(s, &self.weights.pinned.t_linear_1.forward(s, &t_sin)?)?;
                     let t2 = silu(s, &self.weights.pinned.t_linear_2.forward(s, &t1)?)?;
@@ -1323,7 +1341,9 @@ impl QwenImage2Pipeline {
                 })?;
             }
 
-            self.engine.sync_compute()?;
+            if opts.sync_per_step {
+                self.engine.sync_compute()?;
+            }
             if ctx.scratch().cursor() != 0 {
                 return Err(strassen::Error::Schedule(format!(
                     "Qwen-Image-2 scratch arena leaked {} bytes at end of step {step_idx}",
@@ -1332,6 +1352,9 @@ impl QwenImage2Pipeline {
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
             cb.on_progress(step_idx, num_steps, sigma);
+        }
+        if !opts.sync_per_step && num_steps > 0 {
+            self.engine.sync_compute()?;
         }
 
         Ok((latents, per_step_ms, ctx.telemetry(), kv_spec))
@@ -1764,7 +1787,11 @@ pub fn run_cuda_benchmark(cfg: &Qwen2BenchConfig) -> Result<Qwen2BenchReport> {
 
     let mut pipe = QwenImage2Pipeline::new(Arc::clone(&engine), weights, cfg.use_graphs);
     let mut cb = NoopCallbacks::new();
-    let (final_lat, per_step_ms, telemetry, kv_spec) = pipe.denoise(
+    let bench_opts = Qwen2DenoiseOptions {
+        sync_per_step: true,
+        ..Qwen2DenoiseOptions::default()
+    };
+    let (final_lat, per_step_ms, telemetry, kv_spec) = pipe.denoise_with_options(
         &latents_bf16,
         &prompt_bf16,
         cfg.width,
@@ -1773,6 +1800,7 @@ pub fn run_cuda_benchmark(cfg: &Qwen2BenchConfig) -> Result<Qwen2BenchReport> {
         &sigmas,
         quant_policy,
         attn_policy,
+        &bench_opts,
         &mut cb,
     )?;
 

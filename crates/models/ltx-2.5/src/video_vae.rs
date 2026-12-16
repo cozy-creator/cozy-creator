@@ -2462,8 +2462,9 @@ impl AutoencoderKLLTX2Video {
 
     /// Select an [`Ltx25VideoTileConfig`] given live free GPU VRAM (`free_vram_bytes`).
     ///
-    /// - Preserves `self.config.tiling` when `free_vram_bytes` is `None` (CPU) or comfortably
-    ///   exceeds the untiled decode requirement.
+    /// - Preserves `self.config.tiling` when `free_vram_bytes` is `None` (CPU).
+    /// - Disables spatial tiling (`enabled = false`) when `free_vram_bytes` comfortably fits the
+    ///   untiled decode requirement.
     /// - Automatically enables spatial tiling when `free_vram_bytes` is below the untiled decode
     ///   requirement, and tightens tile size (`384×384` stride `320`, then `256×256` stride `192`
     ///   when divisible by `spatial_compression_ratio()`) if free VRAM is still tight.
@@ -2481,6 +2482,7 @@ impl AutoencoderKLLTX2Video {
         };
         let untiled_need = self.estimate_untiled_decode_vram_bytes(f, h, w, dtype) as u64;
         if free >= untiled_need {
+            tc.enabled = false;
             return tc;
         }
         tc.enabled = true;
@@ -3333,5 +3335,39 @@ mod tests {
             ctx.to_host_f32(&dec_forced).unwrap(),
             ctx.to_host_f32(&dec_tiled).unwrap()
         );
+    }
+
+    #[test]
+    fn select_tiling_for_free_vram_disables_default_tiling_when_untiled_fits() {
+        // Canonical `Ltx25VideoVaeConfig::ltx25()` ships with `tiling.enabled = true`.
+        let cfg = Ltx25VideoVaeConfig::ltx25();
+        assert!(cfg.tiling.enabled);
+        let loader = WeightLoader::manifest();
+        let vae = AutoencoderKLLTX2Video::load(cfg, &loader).unwrap();
+
+        let (f, h, w) = (16, 22, 40);
+        // CPU (`None`) preserves configured `tiling.enabled = true`.
+        assert!(vae.select_tiling_for_free_vram(f, h, w, DType::Bf16, None).enabled);
+        // Abundant VRAM (`80 GiB` H100) MUST disable tiling so decode runs untiled.
+        assert!(
+            !vae.select_tiling_for_free_vram(
+                f,
+                h,
+                w,
+                DType::Bf16,
+                Some(80 * 1024 * 1024 * 1024)
+            )
+            .enabled
+        );
+        // Tight VRAM still keeps tiling enabled and tightens tile dimensions.
+        let tc_tight = vae.select_tiling_for_free_vram(
+            f,
+            h,
+            w,
+            DType::Bf16,
+            Some(2 * 1024 * 1024 * 1024),
+        );
+        assert!(tc_tight.enabled);
+        assert_eq!(tc_tight.tile_sample_min_height, 256);
     }
 }

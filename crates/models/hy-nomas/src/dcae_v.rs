@@ -140,6 +140,41 @@ impl Default for DcaeVTileConfig {
     }
 }
 
+impl DcaeVTileConfig {
+    /// Select a VRAM-appropriate temporal & spatial tiling configuration for `DC-AE-V` (`f32t4c32`):
+    /// - `>= 64 GiB` VRAM (H100 / H200 / B200): canonical `10`-latent-frame (40-frame) chunks with
+    ///   no spatial tiling (`spatial_tile_latents = None`).
+    /// - `>= 32 GiB` VRAM (RTX 5090 / L40S / A6000): `4`-latent-frame (16-frame) chunks with no
+    ///   spatial tiling (`spatial_tile_latents = None`).
+    /// - `>= 20 GiB` VRAM (24 GB RTX 4090 / 3090): `2`-latent-frame chunks with `16×16` latent
+    ///   (`512×512` px) spatial tiles (`4×` fewer tiles than `256×256`).
+    /// - `< 20 GiB` VRAM (12–16 GB GPUs / CPU `0`): conservative [`Self::default`] (`256×256` px).
+    pub fn for_vram(vram_bytes: u64) -> Self {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        if vram_bytes >= 64 * GIB {
+            Self {
+                temporal_tile_latents: 10,
+                spatial_tile_latents: None,
+                spatial_overlap_latents: 0,
+            }
+        } else if vram_bytes >= 32 * GIB {
+            Self {
+                temporal_tile_latents: 4,
+                spatial_tile_latents: None,
+                spatial_overlap_latents: 0,
+            }
+        } else if vram_bytes >= 20 * GIB {
+            Self {
+                temporal_tile_latents: 2,
+                spatial_tile_latents: Some(16),
+                spatial_overlap_latents: 2,
+            }
+        } else {
+            Self::default()
+        }
+    }
+}
+
 /// Channel-wise 3D RMSNorm with affine `weight` and `bias` (`RMSNorm3d` in `autoencoder_dcae_v.py`).
 #[derive(Debug, Clone)]
 pub struct RmsNorm3d {
@@ -1031,5 +1066,29 @@ fn upload_5d_f32(
             let t = ctx.from_host_f32(vals, shape)?;
             nn::to_dtype(ctx, &t, other)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dcae_v_tile_config_for_vram_scales_tiers() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(DcaeVTileConfig::for_vram(0), DcaeVTileConfig::default());
+        assert_eq!(DcaeVTileConfig::for_vram(16 * GIB), DcaeVTileConfig::default());
+
+        let t24 = DcaeVTileConfig::for_vram(24 * GIB);
+        assert_eq!(t24.temporal_tile_latents, 2);
+        assert_eq!(t24.spatial_tile_latents, Some(16));
+
+        let t32 = DcaeVTileConfig::for_vram(32 * GIB);
+        assert_eq!(t32.temporal_tile_latents, 4);
+        assert_eq!(t32.spatial_tile_latents, None);
+
+        let t80 = DcaeVTileConfig::for_vram(80 * GIB);
+        assert_eq!(t80.temporal_tile_latents, 10);
+        assert_eq!(t80.spatial_tile_latents, None);
     }
 }
