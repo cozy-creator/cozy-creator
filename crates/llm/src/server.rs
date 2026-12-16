@@ -7432,7 +7432,7 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.used_bytes(), 800);
 
-        // 3. `trim_to_admission_floor` preserves entries when >= 6 GiB, trims LRU when below.
+        // 3. `trim_to_admission_floor` preserves entries at/above the safety floor, trims LRU when below.
         assert_eq!(
             cache.trim_to_admission_floor(LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64),
             0
@@ -7493,7 +7493,7 @@ mod tests {
         let fp = rep1["weights_fingerprint"].as_str().unwrap().to_owned();
 
         // Populate pinned host cache entry (simulating CUDA cold-load capture into PinnedHostBuf)
-        // on a roomy host (32 GiB live admission > 6 GiB safety floor).
+        // on a roomy host (32 GiB live admission > host safety floor).
         let roomy = 32i64 * 1024 * 1024 * 1024;
         server
             .pinned_host_cache_mut()
@@ -7571,8 +7571,9 @@ mod tests {
         );
         assert_eq!(server.pinned_host_cache().used_bytes(), 0);
 
-        // 5. If host admission drops below the 6 GiB safety floor during `Map(Level::Ram)`, the
-        //    pinned host cache entry MUST be trimmed automatically to protect the host from OOM!
+        // 5. If host admission drops below `LLM_PINNED_HOST_SAFETY_FLOOR_BYTES` during
+        //    `Map(Level::Ram)`, the pinned host cache entry MUST be trimmed automatically to
+        //    protect the host from OOM!
         let rep3 = server
             .handle(make_load("te-flux2", &snap_a), &mut sink)
             .unwrap()
@@ -7587,9 +7588,11 @@ mod tests {
                 .pinned_host_cache_mut()
                 .insert(fp.clone(), Arc::new(PinnedModelWeights::from_parts(buf2, tensors2)))
         );
+        // Negative admission = below `LLM_PINNED_HOST_SAFETY_FLOOR_BYTES` (0 B on top of
+        // `host_ram_budget_and_admission`'s live OS/cgroup safety reserve).
         server
             .pinned_host_cache_mut()
-            .set_admission_override(Some(2 * 1024 * 1024 * 1024)); // 2 GiB < 6 GiB floor
+            .set_admission_override(Some((LLM_PINNED_HOST_SAFETY_FLOOR_BYTES as i64) - 1));
         let _ = server
             .handle(
                 Command::Map(Map {
@@ -7604,7 +7607,7 @@ mod tests {
             .unwrap();
         assert!(
             !server.pinned_host_cache().contains(&fp),
-            "Map(Level::Ram) must trim pinned host cache when host admission drops below 6 GiB floor"
+            "Map(Level::Ram) must trim pinned host cache when host admission drops below host safety floor"
         );
     }
 
