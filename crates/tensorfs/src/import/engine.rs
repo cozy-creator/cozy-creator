@@ -23,7 +23,7 @@ macro_rules! table {
 }
 
 /// The built-in tables.
-pub(crate) const TABLES: [&str; 29] = [
+pub(crate) const TABLES: [&str; 23] = [
     table!("sdxl.single_file"),
     table!("anima.single_file"),
     table!("anima.diffusion_model"),
@@ -31,8 +31,6 @@ pub(crate) const TABLES: [&str; 29] = [
     table!("krea2.native"),
     table!("krea2.comfy"),
     table!("qwen3vl.comfy"),
-    table!("pan2.comfy"),
-    table!("pan2.curve"),
     table!("h3.native"),
     table!("h3.comfy"),
     table!("h3.lora"),
@@ -44,15 +42,11 @@ pub(crate) const TABLES: [&str; 29] = [
     table!("fibo2.lora"),
     table!("moss.lora"),
     table!("anima.lora"),
-    table!("qwenimage.lora"),
     table!("ltx2.lora"),
-    table!("seedvr2"),
     table!("h3.latent_upscaler"),
     table!("ipadapter.sdxl"),
     table!("relayvsr"),
-    table!("ideogram4.fp8"),
     table!("moss.text_encoder"),
-    table!("pan2.text_encoder"),
 ];
 
 #[derive(Debug, Deserialize)]
@@ -70,7 +64,7 @@ pub(crate) struct Table {
     pub producers: Option<Vec<Producer>>,
     /// Converts only a source that names it (`--source-format`): its key set is a model's own Transformers
     /// layout, which recognition keeps as it is, re-laid for one family's component (Qwen3.5-9B as MOSS-Image's
-    /// `Qwen3_5Model` or PAN2's `Qwen3_5TextModel`).
+    /// `Qwen3_5Model`).
     #[serde(default)]
     pub named: bool,
     /// A LoRA table: rows are modules, any non-empty subset may be present. It claims a file most

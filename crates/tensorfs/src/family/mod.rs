@@ -28,21 +28,17 @@ pub(crate) const FAMILIES: &[&str] = &[
     family!("minimax-h3"),
     family!("sdxl"),
     family!("anima"),
-    family!("qwen-image"),
     family!("qwen-image-2"),
     family!("krea-2"),
     family!("moss"),
-    family!("ideogram-4"),
     family!("ideogram-4-6"),
     family!("hy-nomas"),
-    family!("seedvr2"),
     family!("flux-2"),
     family!("flux-3-klein"),
     family!("fibo-2"),
     family!("hunyuan-image-3"),
     family!("hidream-o1"),
     family!("ltx-2-5"),
-    family!("pan2"),
     family!("kandinsky-6"),
     family!("steppe-h3-video"),
 ];
@@ -888,7 +884,6 @@ mod tests {
         assert!(flux2.forms.contains_key("klein-9b"));
         assert!(flux2.forms.contains_key("klein-4b"));
         assert!(named("minimax-h3").expect("minimax-h3").forms.contains_key("curve"));
-        assert!(named("pan2").expect("pan2").forms.contains_key("curve"));
         assert!(named("ideogram-4-6").expect("ideogram-4-6").forms.contains_key("fused"));
         let k6 = named("kandinsky-6").expect("kandinsky-6 family");
         assert!(k6.forms.contains_key("pro"));
