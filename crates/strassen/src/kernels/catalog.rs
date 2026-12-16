@@ -1846,18 +1846,15 @@ mod tests {
             assert!(!win_syms.contains(&"strassen_fp8_gemm"));
         }
 
-        // Verify sm_103 & sm_121 are explicitly covered in the Linux packaging contract.
-        assert!(SmArch::Sm103.spec().ship_linux_x86_64);
-        assert!(SmArch::Sm103.spec().ship_linux_aarch64);
-        assert!(SmArch::Sm121.spec().ship_linux_x86_64);
-        assert!(SmArch::Sm121.spec().ship_linux_aarch64);
-        // Verify Windows ships sm_86, sm_89, sm_120.
-        let win_arches: Vec<SmArch> = ARCH_SPECS
-            .iter()
-            .filter(|s| s.ship_windows_x86_64)
-            .map(|s| s.arch)
-            .collect();
-        assert_eq!(win_arches, vec![SmArch::Sm86, SmArch::Sm89, SmArch::Sm120]);
+        // The publish workflow and installer consume these exact lists.
+        let expected = |csv: &str| csv.trim().split(',')
+            .map(|s| s.parse::<u32>().unwrap()).collect::<Vec<_>>();
+        let shipped = |ship: fn(&ArchSpec) -> bool| ARCH_SPECS.iter()
+            .filter(|s| ship(s)).map(|s| s.sm_code).collect::<Vec<_>>();
+        let linux = expected(include_str!("../../linux-sm.txt"));
+        assert_eq!(shipped(|s| s.ship_linux_x86_64), linux);
+        assert_eq!(shipped(|s| s.ship_linux_aarch64), linux);
+        assert_eq!(shipped(|s| s.ship_windows_x86_64), expected(include_str!("../../windows-sm.txt")));
     }
 
     #[test]
