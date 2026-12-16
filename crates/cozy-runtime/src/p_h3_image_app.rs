@@ -25,10 +25,11 @@ use minimax_h3::p_h3_image::{
     PH3_IMAGE_DEFAULT_UPSCALE_MEGAPIXELS, PH3_IMAGE_GRID, PH3_IMAGE_MAX_PICTURES,
     PH3_IMAGE_MAX_SIDE, PH3_IMAGE_MIN_SIDE, PH3_IMAGE_PATCH_SIZE, PH3_IMAGE_PICTURE_MAX_PIXELS,
     PH3_IMAGE_PICTURE_MIN_PIXELS, PH3_IMAGE_SHIFT, PH3_IMAGE_STEPS, PH3_IMAGE_UPSCALE_PROMPT,
-    PH3_IMAGE_VISION_PIXELS, PH3ImageConfig, PH3ImageVaeBridge, TextConnector,
-    build_ph3_image_packed_layout, draw_ph3_image_rng, pack_ph3_image_latents,
-    ph3_image_sigmas_f32, ph3_image_step_timesteps, ph3_image_timesteps, ph3_upscale_first_step,
-    size_at_area, size_in_range, unpatchify_h3_image_rows_tensor,
+    PH3_IMAGE_VISION_PIXELS, PH3_UPSAMPLER_IMAGE_PIXELS, PH3ImageConfig, PH3ImageVaeBridge,
+    TextConnector, build_ph3_image_packed_layout, draw_ph3_image_rng, format_ph3_upsampler_prompt,
+    is_ph3_edit_prompt, pack_ph3_image_latents, ph3_image_sigmas_f32, ph3_image_step_timesteps,
+    ph3_image_timesteps, ph3_upscale_first_step, size_at_area, size_in_range,
+    unpatchify_h3_image_rows_tensor,
 };
 use minimax_h3::ref2va::{DeterministicNormalRng, Ref2VaPackedPlan};
 use minimax_h3::runner::MinimaxH3Pipeline;
@@ -39,21 +40,25 @@ use strassen::ctx::StepCtx;
 use crate::dispatch::ModelFamily;
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::{Error, Result};
+use tensorfs::store::Checkpoint;
 
+use crate::edit_frame::{
+    EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
+};
 use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
 };
 use crate::llm_client::{
-    SharedLlmClientCache, LlmClientConfig, LlmRefMedia, LlmRgbImage,
-    resolve_p_h3_image_hidden_states_cached,
+    LlmClientConfig, LlmRefMedia, LlmRgbImage, SharedLlmClientCache,
+    resolve_p_h3_image_hidden_states_cached, resolve_p_h3_image_upsampler_caption,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, encode_rgb_with_format,
-    is_vram_oom_error, maybe_preserve_edit_rgb8, parse_reference_role_field,
+    is_vram_oom_error, maybe_preserve_edit_rgb8_masked, parse_reference_role_field,
     reclaim_vram_for_vae_decode, record_edit_reference_index,
 };
 use crate::minimax_h3_app::resize_rgb8;
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
@@ -72,8 +77,6 @@ use minimax_h3::{MinimaxH3Config, MinimaxH3Modulation};
 use strassen::engine::{Engine, EngineConfig};
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
-#[cfg(feature = "cuda")]
-use tensorfs::store::Checkpoint;
 
 /// Validated `p-h3-image` request parsed during `PrepareRequest` / `Invoke`.
 #[derive(Debug, Clone)]
@@ -88,6 +91,10 @@ pub struct PH3ImageRequest {
     /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present on a
     /// non-`upscale` run.
     pub has_edit_target: bool,
+    /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
+    pub edit_frame: Option<EditFrame>,
+    /// Opt-in official `PrunaAI/P-Image-OSS` Qwen3.5-9B prompt upsampler (`prompt_upsampler`).
+    pub prompt_upsampling: bool,
     pub upscale: bool,
     pub denoise: f64,
     pub seed: u64,
@@ -96,6 +103,49 @@ pub struct PH3ImageRequest {
     pub hidden_states_path: Option<PathBuf>,
     /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
     pub face_identity: FaceIdentityMode,
+}
+
+/// Optional lazy `PrunaAI/P-Image-OSS` Qwen3.5-9B `prompt_upsampler` (`generate.models.expander`
+/// or embedded `prompt_upsampler` component on the primary checkpoint).
+#[derive(Debug, Clone)]
+pub struct PH3ImageExpanderSlot {
+    pub snapshot: PathBuf,
+    pub store: Option<PathBuf>,
+    pub component: String,
+    pub estimated_weight_bytes: u64,
+}
+
+impl PH3ImageExpanderSlot {
+    pub fn from_checkpoint(
+        snapshot: PathBuf,
+        store: Option<PathBuf>,
+        component: String,
+        checkpoint: &Checkpoint,
+    ) -> Self {
+        let estimated_weight_bytes =
+            crate::llm_client::estimate_llm_component_stored_bytes(checkpoint, Some(&component));
+        Self {
+            snapshot,
+            store,
+            component,
+            estimated_weight_bytes,
+        }
+    }
+}
+
+pub(crate) fn ph3_expander_llm_config(
+    base: &LlmClientConfig,
+    slot: &PH3ImageExpanderSlot,
+) -> LlmClientConfig {
+    let mut cfg = base.clone();
+    cfg.model_snapshot = Some(slot.snapshot.clone());
+    cfg.model_store = slot.store.clone();
+    cfg.model_component = Some(slot.component.clone());
+    cfg.weights_fingerprint = None;
+    cfg.estimated_weight_bytes =
+        (slot.estimated_weight_bytes > 0).then_some(slot.estimated_weight_bytes);
+    cfg.construction = "p-h3-image-prompt-upsampler".to_owned();
+    cfg
 }
 
 /// Rewrite `<key>` prompt mentions into 1-based `<Picture N>` tags in a single pass so Qwen3-VL
@@ -158,6 +208,12 @@ pub fn resolve_ph3_target_canvas(
         && rw > 0
         && rh > 0
     {
+        if let Some(frame) = req.edit_frame {
+            let (fw, fh) = frame.framed_dimensions(rw, rh);
+            return PH3ImageConfig::canonical()
+                .snap_canvas(f64::from(fw), f64::from(fh), req.megapixels)
+                .map_err(|e| Error::Config(e.to_string()));
+        }
         return PH3ImageConfig::canonical()
             .snap_canvas(f64::from(rw), f64::from(rh), req.megapixels)
             .map_err(|e| Error::Config(e.to_string()));
@@ -388,17 +444,17 @@ impl PH3ImageRequest {
             None => ImageFormat::Webp,
         };
 
-        if let Some(pu_val) = obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
-            let enabled = pu_val
+        let prompt_upsampling = match obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => v
                 .as_bool()
-                .ok_or_else(|| "p-h3-image `prompt_upsampling` must be a boolean".to_owned())?;
-            if enabled {
-                return Err(
-                    "p-h3-image does not support built-in `prompt_upsampling: true`; \
-                     use the universal prompt enhancer or omit `prompt_upsampling` (or pass `false`)"
-                        .to_owned(),
-                );
-            }
+                .ok_or_else(|| "p-h3-image `prompt_upsampling` must be a boolean".to_owned())?,
+        };
+        if upscale && prompt_upsampling {
+            return Err(
+                "p-h3-image `upscale` does not support `prompt_upsampling: true`; omit it or pass `false`"
+                    .to_owned(),
+            );
         }
 
         let hidden_states_path = obj
@@ -407,6 +463,7 @@ impl PH3ImageRequest {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
+        let edit_frame = EditFrame::parse_field(obj)?;
         let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         Ok(Self {
@@ -418,6 +475,8 @@ impl PH3ImageRequest {
             aspect_ratio,
             references,
             has_edit_target,
+            edit_frame,
+            prompt_upsampling,
             upscale,
             denoise,
             seed,
@@ -472,6 +531,10 @@ impl PH3ImageRequest {
         if self.has_edit_target {
             f.insert("edit_preserve".into(), Value::from(true));
         }
+        f.insert(
+            "prompt_upsampling".into(),
+            Value::from(self.prompt_upsampling),
+        );
         f.insert("output_format".into(), Value::from(self.output_format.as_str()));
         if let Some(ref ar) = self.aspect_ratio {
             f.insert("aspect_ratio".into(), Value::from(ar.as_str()));
@@ -691,8 +754,103 @@ pub(crate) fn relieve_ph3_vae_headroom_with(
     3
 }
 
+/// Optionally expand `req.prompt` through `PrunaAI/P-Image-OSS` Qwen3.5-9B `prompt_upsampler`
+/// matching `diffusers/modular_pipelines/p_image_oss/prompt_upsampler.py`.
+/// Propagates `Err(Error::Cancelled)` immediately while gracefully falling back to `Ok(None)` on
+/// non-cancellation expander failures.
+#[allow(clippy::too_many_arguments)]
+fn maybe_expand_p_h3_image_prompt(
+    req: &PH3ImageRequest,
+    target_width: u32,
+    target_height: u32,
+    ref_decoded: &[(u32, u32, Vec<u8>)],
+    llm_cfg: &LlmClientConfig,
+    expander_slot: Option<&PH3ImageExpanderSlot>,
+    llm_cache: Option<&SharedLlmClientCache>,
+) -> Result<Option<String>> {
+    if !req.prompt_upsampling
+        || req.upscale
+        || req.prompt.trim().is_empty()
+        || req.hidden_states_path.is_some()
+        || is_ph3_edit_prompt(&req.prompt)
+    {
+        return Ok(None);
+    }
+    let Some(slot) = expander_slot else {
+        tracing::warn!(
+            "p-h3-image prompt_upsampling=true requested but no expander slot was bound; rendering prompt as written"
+        );
+        return Ok(None);
+    };
+    let chat_prompt =
+        format_ph3_upsampler_prompt(&req.prompt, target_width, target_height, ref_decoded.len());
+    let mut pup_images = Vec::with_capacity(ref_decoded.len());
+    for (w, h, rgb) in ref_decoded {
+        let (pw, ph) = if *w >= PH3_IMAGE_GRID && *h >= PH3_IMAGE_GRID {
+            match size_at_area(*w, *h, PH3_UPSAMPLER_IMAGE_PIXELS) {
+                Ok(dims) => dims,
+                Err(err) => {
+                    tracing::warn!(
+                        "p-h3-image prompt upsampler image sizing failed ({err}); rendering prompt as written"
+                    );
+                    return Ok(None);
+                }
+            }
+        } else {
+            (*w, *h)
+        };
+        let resized = if pw == *w && ph == *h {
+            rgb.clone()
+        } else {
+            match prepare_edit_frame(rgb, *w, *h, &EditFrame::identity(), pw, ph) {
+                Ok(prepared) => prepared.rgb,
+                Err(err) => {
+                    tracing::warn!(
+                        "p-h3-image prompt upsampler image resize failed ({err}); rendering prompt as written"
+                    );
+                    return Ok(None);
+                }
+            }
+        };
+        match LlmRgbImage::new(pw, ph, resized) {
+            Ok(img) => pup_images.push(img),
+            Err(err) => {
+                tracing::warn!(
+                    "p-h3-image prompt upsampler image prep failed ({err}); rendering prompt as written"
+                );
+                return Ok(None);
+            }
+        }
+    }
+    let exp_cfg = ph3_expander_llm_config(llm_cfg, slot);
+    match resolve_p_h3_image_upsampler_caption(
+        &exp_cfg,
+        llm_cache,
+        &chat_prompt,
+        &pup_images,
+        req.seed,
+    ) {
+        Ok(Some(expanded)) => Ok(Some(expanded)),
+        Ok(None) => {
+            tracing::warn!(
+                "p-h3-image prompt upsampler returned an unparseable or truncated answer; rendering prompt as written"
+            );
+            Ok(None)
+        }
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        Err(err) => {
+            tracing::warn!(
+                "p-h3-image prompt upsampler failed ({err}); rendering prompt as written"
+            );
+            Ok(None)
+        }
+    }
+}
+
 /// Execute `p-h3-image` end-to-end against pre-built [`MinimaxH3Pipeline`], [`TextConnector`], and
 /// [`PH3ImageVaeBridge`] (works identically on both CPU and CUDA engines!).
+///
+/// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
     request_id: &str,
@@ -702,10 +860,11 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
     vae_bridge: &mut PH3ImageVaeBridge,
     face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
+    expander_slot: Option<&PH3ImageExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
     let dit_cfg = pipeline.config().clone();
     if connector.config.out_channels != dit_cfg.text_dim as usize {
         return Err(Error::Config(format!(
@@ -721,13 +880,41 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
     }
 
     // 1. Decode optional reference pictures FIRST so when `aspect_ratio` is `None` (and explicit
-    //    `width`/`height` were not set), we inherit Picture 1's aspect ratio before sizing!
+    //    `width`/`height` were not set), we inherit Picture 1's aspect ratio (and `edit_frame`)
+    //    before sizing and zero-stretch edit framing!
     let ratio = vae_bridge.spatial_compression_ratio() as u32;
     let vae_grid = ratio * 2;
     let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
     for src in &req.references {
         ref_decoded.push(src.decode_rgb()?);
     }
+
+    let (target_width, target_height) = resolve_ph3_target_canvas(
+        req,
+        ref_decoded.first().map(|&(w, h, _)| (w, h)),
+        vae_grid,
+    )?;
+
+    let mut outpaint_mask: Option<Vec<u8>> = None;
+    if !req.upscale
+        && (req.has_edit_target || req.edit_frame.is_some())
+        && let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
+    {
+        let effective_frame =
+            resolve_effective_edit_frame(req.edit_frame, *w0, *h0, target_width, target_height);
+        if !effective_frame.is_identity()
+            || aspect_ratio_mismatches(*w0, *h0, target_width, target_height)
+        {
+            let prepared =
+                prepare_edit_frame(rgb0, *w0, *h0, &effective_frame, target_width, target_height)
+                    .map_err(Error::Config)?;
+            outpaint_mask = prepared.mask_gray;
+            *w0 = prepared.width;
+            *h0 = prepared.height;
+            *rgb0 = prepared.rgb;
+        }
+    }
+
     let raw_edit_source = if req.has_edit_target && !req.upscale {
         ref_decoded
             .first()
@@ -740,11 +927,31 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         None
     };
 
-    let (target_width, target_height) = resolve_ph3_target_canvas(
+    // 1b. Optionally expand `req.prompt` via PrunaAI/P-Image-OSS Qwen3.5-9B `prompt_upsampler`.
+    if req.prompt_upsampling
+        && !req.upscale
+        && !req.prompt.trim().is_empty()
+        && req.hidden_states_path.is_none()
+        && expander_slot.is_some()
+    {
+        let _ = send_stage_frame(writer, request_id, "expanding prompt");
+    }
+    let rewritten_prompt = maybe_expand_p_h3_image_prompt(
         req,
-        ref_decoded.first().map(|&(w, h, _)| (w, h)),
-        vae_grid,
+        target_width,
+        target_height,
+        &ref_decoded,
+        llm_cfg,
+        expander_slot,
+        llm_cache,
     )?;
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok((Vec::new(), rewritten_prompt, true, 0));
+    }
+    let effective_prompt = rewritten_prompt
+        .as_deref()
+        .unwrap_or(req.prompt.as_str());
+
     let target_lat_h = target_height / ratio;
     let target_lat_w = target_width / ratio;
     if target_lat_h == 0
@@ -785,7 +992,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
     // 2. Extract Qwen3-VL-4B decoder layers [12, 18, 24, 30] + post-final-norm layer 35 and
     //    project through strict-FP32 TextConnector (GPU cuBLASLt FP32 on CUDA!).
     let (projected_prompt_bf16, text_tags, _seq_len) = prepare_p_h3_image_conditioning_inner(
-        &req.prompt,
+        effective_prompt,
         &ref_decoded,
         connector,
         Some(&vae_ctx),
@@ -861,7 +1068,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
 
     for img_idx in 0..num_images {
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
         }
         let img_seed = req.seed.wrapping_add(u64::from(img_idx));
         let mut rng = DeterministicNormalRng::new(img_seed);
@@ -940,7 +1147,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
             return Err(Error::Io(io_err));
         }
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
         }
         let denoise_out = denoise_res?;
         peak_vram_bytes = peak_vram_bytes.max(denoise_out.telemetry.scratch_high_water_bytes as u64);
@@ -949,7 +1156,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         }
 
         if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), true, peak_vram_bytes));
+            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
         }
 
         // 7. Discard the 4 dummy stereo audio rows (`denoise_out.target_audio`), unpatchify target
@@ -1031,8 +1238,9 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
             }
             Err(err) => return Err(err),
         };
-        let rgb = maybe_preserve_edit_rgb8(
+        let rgb = maybe_preserve_edit_rgb8_masked(
             raw_edit_source.as_ref(),
+            outpaint_mask.as_deref(),
             chunk.data,
             chunk.width as u32,
             chunk.height as u32,
@@ -1072,7 +1280,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         });
     }
 
-    Ok((images, false, peak_vram_bytes))
+    Ok((images, rewritten_prompt, false, peak_vram_bytes))
 }
 
 /// Build the exact [`WarmRunnerKey`] for `p-h3-image` (`TextConnector` + `MinimaxH3Pipeline` +
@@ -1142,10 +1350,11 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
     sidecar_path: &Path,
     face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
+    expander_slot: Option<&PH3ImageExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, bool, u64)> {
+) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
     let find_text_connector = |ck: &Arc<Checkpoint>| -> Option<String> {
         if let Some(c) = ck.header().component("text_connector")
             && looks_like_ph3_text_connector_component(c)
@@ -1335,6 +1544,7 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
         &mut warm.vae_bridge,
         face_identity_bindings,
         llm_cfg,
+        expander_slot,
         llm_cache,
         cancel_flag,
         writer,
@@ -1531,6 +1741,8 @@ mod tests {
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
             has_edit_target: false,
+            edit_frame: None,
+            prompt_upsampling: false,
             upscale: false,
             denoise: PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
             seed: 11,
@@ -1540,7 +1752,7 @@ mod tests {
             face_identity: FaceIdentityMode::Off,
         };
         let mut sink = Vec::new();
-        let (images, cancelled, _peak) = execute_p_h3_image_with_components(
+        let (images, rewritten, cancelled, _peak) = execute_p_h3_image_with_components(
             "req-ph3-1",
             &req,
             &mut pipeline,
@@ -1549,10 +1761,12 @@ mod tests {
             &FaceIdentityBindings::default(),
             &llm_cfg,
             None,
+            None,
             Arc::new(AtomicBool::new(false)),
             &mut sink,
         )
         .unwrap();
+        assert!(rewritten.is_none());
         srv.join().unwrap();
 
         assert!(!cancelled);
@@ -1761,6 +1975,8 @@ mod tests {
             aspect_ratio: Some("1:1".into()),
             references: vec![ImageInputSource::Path(src_webp_path)],
             has_edit_target: false,
+            edit_frame: None,
+            prompt_upsampling: false,
             upscale: true,
             denoise: PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
             seed: 19,
@@ -1770,7 +1986,7 @@ mod tests {
             face_identity: FaceIdentityMode::Off,
         };
         let mut sink = Vec::new();
-        let (images, cancelled, _peak) = execute_p_h3_image_with_components(
+        let (images, rewritten, cancelled, _peak) = execute_p_h3_image_with_components(
             "req-ph3-upscale-1",
             &req,
             &mut pipeline,
@@ -1779,10 +1995,12 @@ mod tests {
             &FaceIdentityBindings::default(),
             &llm_cfg,
             None,
+            None,
             Arc::new(AtomicBool::new(false)),
             &mut sink,
         )
         .unwrap();
+        assert!(rewritten.is_none());
         srv.join().unwrap();
 
         assert!(!cancelled);
@@ -1904,6 +2122,8 @@ mod tests {
             aspect_ratio: Some("1:1".into()),
             references: Vec::new(),
             has_edit_target: false,
+            edit_frame: None,
+            prompt_upsampling: false,
             upscale: false,
             denoise: PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
             seed: 23,
@@ -1913,7 +2133,7 @@ mod tests {
             face_identity: FaceIdentityMode::Off,
         };
         let mut sink = Vec::new();
-        let (images, cancelled, _peak) = execute_p_h3_image_with_components(
+        let (images, rewritten, cancelled, _peak) = execute_p_h3_image_with_components(
             "req-ph3-t2i-decoder-only",
             &t2i_req,
             &mut pipeline,
@@ -1922,10 +2142,12 @@ mod tests {
             &FaceIdentityBindings::default(),
             &llm_cfg,
             None,
+            None,
             Arc::new(AtomicBool::new(false)),
             &mut sink,
         )
         .unwrap();
+        assert!(rewritten.is_none());
         assert!(!cancelled);
         assert_eq!(images.len(), 1);
         assert_eq!(&images[0].png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -2185,39 +2407,46 @@ mod tests {
     }
 
     #[test]
-    fn ph3_image_rejects_prompt_upsampling_true_and_allows_false_or_null() {
+    fn ph3_image_prompt_upsampling_edit_frame_and_verbatim_prompt_formatting() {
+        use minimax_h3::p_h3_image::{
+            parse_ph3_upsampler_answer, ph3_upsampler_aspect_ratio_label,
+        };
         use serde_json::json;
 
-        assert!(
-            PH3ImageRequest::from_payload(&json!({"prompt": "a lantern"}), "generate", &BTreeMap::new())
-                .is_ok()
-        );
-        assert!(
-            PH3ImageRequest::from_payload(
-                &json!({"prompt": "a lantern", "prompt_upsampling": null}),
-                "generate",
-                &BTreeMap::new(),
-            )
-            .is_ok()
-        );
-        assert!(
-            PH3ImageRequest::from_payload(
-                &json!({"prompt": "a lantern", "prompt_upsampling": false}),
-                "generate",
-                &BTreeMap::new(),
-            )
-            .is_ok()
-        );
-        let err = PH3ImageRequest::from_payload(
+        let def = PH3ImageRequest::from_payload(
+            &json!({"prompt": "a lantern"}),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!def.prompt_upsampling);
+        assert!(def.edit_frame.is_none());
+
+        let null_val = PH3ImageRequest::from_payload(
+            &json!({"prompt": "a lantern", "prompt_upsampling": null}),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!null_val.prompt_upsampling);
+
+        let off = PH3ImageRequest::from_payload(
+            &json!({"prompt": "a lantern", "prompt_upsampling": false}),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!off.prompt_upsampling);
+
+        let on = PH3ImageRequest::from_payload(
             &json!({"prompt": "a lantern", "prompt_upsampling": true}),
             "generate",
             &BTreeMap::new(),
         )
-        .unwrap_err();
-        assert!(
-            err.contains("prompt_upsampling"),
-            "expected explicit prompt_upsampling refusal, got: {err}"
-        );
+        .unwrap();
+        assert!(on.prompt_upsampling);
+
+        // Non-boolean and upscale + prompt_upsampling: true must be refused.
         assert!(
             PH3ImageRequest::from_payload(
                 &json!({"prompt": "a lantern", "prompt_upsampling": "on"}),
@@ -2226,6 +2455,69 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            PH3ImageRequest::from_payload(
+                &json!({"image": "a.png", "prompt_upsampling": true}),
+                "upscale",
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+
+        // `edit_frame` parsing and framed canvas resolution.
+        let framed = PH3ImageRequest::from_payload(
+            &json!({
+                "prompt": "extend sky",
+                "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
+            }),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            framed.edit_frame,
+            Some(EditFrame {
+                x: -0.5,
+                y: 0.0,
+                w: 2.0,
+                h: 1.0,
+            })
+        );
+        let (fw, fh) = resolve_ph3_target_canvas(&framed, Some((1024, 1024)), PH3_IMAGE_GRID)
+            .unwrap();
+        assert!(fw > fh, "2x wide edit_frame on square source must produce landscape canvas, got {fw}x{fh}");
+
+        // Verbatim PrunaAI/P-Image-OSS prompt upsampler chat format & parser.
+        assert_eq!(ph3_upsampler_aspect_ratio_label(2912, 2912), "1:1");
+        assert_eq!(ph3_upsampler_aspect_ratio_label(3840, 2160), "16:9");
+        let t2i_chat = format_ph3_upsampler_prompt("a brass lantern", 3840, 2160, 0);
+        assert_eq!(
+            t2i_chat,
+            "<|im_start|>user\nAspect ratio: 16:9\nRequest: a brass lantern<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        let edit_chat = format_ph3_upsampler_prompt("make the sky sunset", 2048, 2048, 2);
+        assert_eq!(
+            edit_chat,
+            "<|im_start|>user\n<Picture 1>: <__media__><Picture 2>: <__media__>Edit <Picture 1>. make the sky sunset<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        let already_prefixed =
+            format_ph3_upsampler_prompt("Edit <Picture 1>. make the sky sunset", 2048, 2048, 2);
+        assert_eq!(already_prefixed, edit_chat);
+        assert_eq!(
+            parse_ph3_upsampler_answer(
+                "thinking...\n</think>\nA warmly lit studio photograph of a brass lantern on oak wood.",
+                false,
+            ),
+            Some("A warmly lit studio photograph of a brass lantern on oak wood.".to_owned())
+        );
+        assert_eq!(
+            parse_ph3_upsampler_answer(
+                "thinking...\n</think>\nEdit <Picture 1>. Replace the overcast sky with warm sunset clouds. Keep the foreground architecture unchanged.",
+                true,
+            ),
+            Some("Edit <Picture 1>. Replace the overcast sky with warm sunset clouds. Keep the foreground architecture unchanged.".to_owned())
+        );
+        assert!(parse_ph3_upsampler_answer("truncated without closing think tag", false).is_none());
     }
 
     #[test]

@@ -902,6 +902,7 @@ mod tests {
             ("ideogram-4-6", &["generate", "image"][..]),
             ("flux-2", &["generate", "generate_turbo", "image"][..]),
             ("minimax-h3-image", &["generate"][..]),
+            ("p-h3-image", &["generate"][..]),
             ("sdxl", &["generate", "image"][..]),
             ("fibo-2", &["generate", "generate_turbo", "image"][..]),
         ] {
@@ -1169,6 +1170,72 @@ mod tests {
         let ph3 = find("p-h3-image").expect("p-h3-image builtin");
         let ph3_doc: serde_json::Value =
             serde_json::from_str(ph3.interface_json).expect("valid p-h3-image.json");
+        let ph3_gen = ph3_doc["entrypoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "generate")
+            .expect("p-h3-image/generate");
+        let ph3_exp = ph3_gen["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["path"] == "generate.models.expander")
+            .expect("p-h3-image/generate missing expander slot");
+        assert_eq!(ph3_exp["on_demand"], true);
+        assert_eq!(ph3_exp["needs"], "request.prompt_upsampling == true");
+        assert_eq!(ph3_exp["components"], serde_json::json!(["prompt_upsampler"]));
+
+        let f3 = find("flux.3-klein").expect("flux.3-klein builtin");
+        let f3_doc: serde_json::Value =
+            serde_json::from_str(f3.interface_json).expect("valid flux.3-klein.json");
+        for ep_name in ["generate", "generate_turbo", "image"] {
+            let ep = f3_doc["entrypoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["name"] == ep_name)
+                .unwrap_or_else(|| panic!("flux.3-klein missing {ep_name}"));
+            let exp_path = format!("{ep_name}.models.expander");
+            let slot = ep["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["path"] == exp_path)
+                .unwrap_or_else(|| panic!("flux.3-klein/{ep_name} missing expander slot"));
+            assert_eq!(slot["on_demand"], true);
+            assert_eq!(slot["needs"], "request.prompt_upsampling == true");
+            assert_eq!(
+                slot["default"],
+                "black-forest-labs/flux-3-klein-upsampler@0.2.0"
+            );
+        }
+
+        let k6 = find("kandinsky-6").expect("kandinsky-6 builtin");
+        let k6_doc: serde_json::Value =
+            serde_json::from_str(k6.interface_json).expect("valid kandinsky-6.json");
+        let k6_gen = k6_doc["entrypoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "generate")
+            .expect("kandinsky-6/generate");
+        assert_eq!(k6_gen["models"][0]["loras"], serde_json::json!(["transformer"]));
+        assert_eq!(k6_gen["invocable"]["defaults"]["request/expand_prompts"], false);
+        let k6_up = k6_doc["entrypoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "upscale")
+            .expect("kandinsky-6/upscale");
+        assert_eq!(
+            k6_up["models"][0]["default"],
+            "kandinskylab/kandinsky-6.0-vsr-2.0-distilled2steps@0.1.0"
+        );
+        assert_eq!(
+            k6_up["invocable"]["defaults"]["request/resolution_scale"],
+            2.25
+        );
         for recipe in ph3_doc["recipes"].as_array().expect("recipes array") {
             let comps = recipe["plan"]["components"]
                 .as_array()

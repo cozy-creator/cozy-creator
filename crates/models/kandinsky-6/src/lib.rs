@@ -17,6 +17,7 @@ pub mod config;
 pub mod dit;
 pub mod pipeline;
 pub mod scheduler;
+pub mod sr;
 pub mod video_vae;
 
 use thiserror::Error;
@@ -68,14 +69,29 @@ pub use dit::{
     sinusoidal_time_embedding_f32,
 };
 pub use pipeline::{
-    KANDINSKY6_QWEN_SYSTEM_PROMPT, Kandinsky6ConditioningMedia, Kandinsky6GenerateParams,
-    Kandinsky6Mode, Kandinsky6Output, Kandinsky6Pipeline, Kandinsky6TextConditioning,
-    build_visual_cond_input, format_kandinsky6_qwen_prompt, restore_tail_references_in_place,
-    seeded_gaussian_f32, video_ncthw_f32_to_rgb8,
+    KANDINSKY6_EXPAND_MAX_TOKENS, KANDINSKY6_EXPAND_MEDIA_MARKER, KANDINSKY6_EXPAND_STOP_TOKENS,
+    KANDINSKY6_QWEN_SYSTEM_PROMPT, Kandinsky6ConditioningMedia, Kandinsky6ExpandMode,
+    Kandinsky6GenerateParams, Kandinsky6Mode, Kandinsky6Output, Kandinsky6Pipeline,
+    Kandinsky6TextConditioning, build_visual_cond_input, format_kandinsky6_expand_prompt,
+    format_kandinsky6_qwen_prompt, kandinsky6_expand_instruction_i2va,
+    kandinsky6_expand_instruction_t2v, kandinsky6_expand_instruction_t2va,
+    restore_tail_references_in_place, seeded_gaussian_f32, video_ncthw_f32_to_rgb8,
 };
 pub use scheduler::{
     DxPolicy, FlowMatchEulerScheduler, PiflowScheduler, PiflowSegment, shift_timestep,
     unwarp_timestep,
+};
+pub use sr::{
+    KANDINSKY6_SR_DEFAULT_LQ_NOISE_SCALE, KANDINSKY6_SR_DEFAULT_MIN_OVERLAP,
+    KANDINSKY6_SR_DEFAULT_SCALE, KANDINSKY6_SR_DEFAULT_SHIFT, KANDINSKY6_SR_DEFAULT_STEPS,
+    KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT, KANDINSKY6_SR_TRANSFORMER_TENSOR_COUNT,
+    KANDINSKY6_SR_VAE_SCALING_FACTOR, KANDINSKY6_SR_VAE_SEGMENT_FRAMES,
+    KANDINSKY6_SR_VAE_SPATIAL_STRIDE, KANDINSKY6_SR_VAE_TEMPORAL_STRIDE,
+    KANDINSKY6_SR_VAE_TENSOR_COUNT, KANDINSKY6_VSR_DEFAULT_REF, Kandinsky6SRBlock,
+    Kandinsky6SRConfig, Kandinsky6SRLatentUpscalerBank, Kandinsky6SRLatentUpscalerConfig,
+    Kandinsky6SRModel, Kandinsky6SROutput, Kandinsky6SRParams, Kandinsky6SRPipeline,
+    Kandinsky6SRTransformer3DModel, Kandinsky6SRVAE, Kandinsky6SRVaeConfig,
+    looks_like_kandinsky6_sr_component, select_sr_tile_size, sr_hann_window_2d, sr_tile_positions,
 };
 pub use video_vae::{
     AutoencoderKLHunyuanVideo, HUNYUAN_VIDEO_VAE_TENSOR_COUNT, HunyuanVideoVaeConfig,

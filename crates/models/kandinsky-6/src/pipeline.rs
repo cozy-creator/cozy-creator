@@ -10,7 +10,10 @@
 //! `CLIP ViT-L/14` (`pooler_output` `[B, 768]`), supporting both Base SFT (50-step FlowMatch Euler
 //! with CFG) and PiFlow Distill (10-step CFG-free `PiflowScheduler`).
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
+use strassen::adapter::LoraSet;
 use strassen::ctx::StepCtx;
 use strassen::graph::StepGraph;
 use strassen::tensor::Tensor;
@@ -48,6 +51,96 @@ pub const KANDINSKY6_QWEN_SYSTEM_PROMPT: &str = concat!(
 /// Format a user prompt with Kandinsky 6.0's exact Qwen2.5-VL chat template (`crop_start = 129`).
 pub fn format_kandinsky6_qwen_prompt(prompt: &str) -> String {
     format!("{KANDINSKY6_QWEN_SYSTEM_PROMPT}{prompt}<|im_end|>")
+}
+
+/// Prompt expansion mode for Kandinsky 6.0's built-in Qwen2.5-VL beautifier
+/// (`kandinsky/core/components/beautifier/qwen25.py`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kandinsky6ExpandMode {
+    T2v,
+    T2va,
+    I2va,
+}
+
+/// Multimodal placeholder marker consumed by `cozy-llama` (`mtmd`).
+pub const KANDINSKY6_EXPAND_MEDIA_MARKER: &str = "<__media__>";
+/// Default max new tokens for Qwen2.5-VL prompt expansion (`text_embedder.max_length = 1024`).
+pub const KANDINSKY6_EXPAND_MAX_TOKENS: u32 = 1024;
+/// Stop tokens for Qwen2.5-VL prompt expansion.
+pub const KANDINSKY6_EXPAND_STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
+
+/// Exact verbatim `_t2v_instruction` from `kandinsky/core/components/beautifier/qwen25.py`.
+pub fn kandinsky6_expand_instruction_t2v(prompt: &str) -> String {
+    format!(
+        concat!(
+            "You are a prompt beautifier that transforms short user video descriptions into rich, detailed English prompts specifically optimized for video generation models.\n",
+            "        Here are some example descriptions from the dataset that the model was trained:\n",
+            "        1. \"In a dimly lit room with a cluttered background, papers are pinned to the wall and various objects rest on a desk. Three men stand present: one wearing a red sweater, another in a black sweater, and the third in a gray shirt. The man in the gray shirt speaks and makes hand gestures, while the other two men look forward. The camera remains stationary, focusing on the three men throughout the sequence. A gritty and realistic visual style prevails, marked by a greenish tint that contributes to a moody atmosphere. Low lighting casts shadows, enhancing the tense mood of the scene.\"\n",
+            "        2. \"In an office setting, a man sits at a desk wearing a gray sweater and seated in a black office chair. A wooden cabinet with framed pictures stands beside him, alongside a small plant and a lit desk lamp. Engaged in a conversation, he makes various hand gestures to emphasize his points. His hands move in different positions, indicating different ideas or points. The camera remains stationary, focusing on the man throughout. Warm lighting creates a cozy atmosphere. The man appears to be explaining something. The overall visual style is professional and polished, suitable for a business or educational context.\"\n",
+            "        3. \"A person works on a wooden object resembling a sunburst pattern, holding it in their left hand while using their right hand to insert a thin wire into the gaps between the wooden pieces. The background features a natural outdoor setting with greenery and a tree trunk visible. The camera stays focused on the hands and the wooden object throughout, capturing the detailed process of assembling the wooden structure. The person carefully threads the wire through the gaps, ensuring the wooden pieces are securely fastened together. The scene unfolds with a naturalistic and instructional style, emphasizing the craftsmanship and the methodical steps taken to complete the task.\"\n",
+            "        IImportantly! These are just examples from a large training dataset of 200 million videos.\n",
+            "        Rewrite Prompt: \"{prompt}\" to get high-quality video generation. Answer only with expanded prompt."
+        ),
+        prompt = prompt
+    )
+}
+
+/// Exact verbatim `_t2va_instruction` from `kandinsky/core/components/beautifier/qwen25.py`.
+pub fn kandinsky6_expand_instruction_t2va(prompt: &str) -> String {
+    format!(
+        concat!(
+            "You are a prompt beautifier that transforms short user video+audio descriptions into rich, detailed English prompt specifically optimized for video+audio generation models.\n",
+            "    Here are some example descriptions from the dataset that the model was trained:\n",
+            "    1. \"An extreme close-up of dark, out-of-focus tree branches fills the frame. The shallow depth of field renders them as soft, indistinct shapes against a blurred background of muted greens and grays. As the camera performs a slow pedestal-down movement, more of the surrounding foliage comes into view, revealing the dense forest setting. The focus remains intentionally soft throughout. The camera then executes another pedestal-down motion combined with a smooth tracking shot forward, bringing into clearer view a person partially obscured behind the trees. They are wearing a light-colored jacket or shirt and appear to be crouching low to the ground. Their head is slightly bowed, and their posture suggests they might be hiding or cautiously observing something off-screen. The ambient lighting is dim and diffused, consistent with being deep within a wooded area during overcast conditions or twilight hours. <AUDCAP>The gentle, melancholic melody of a solo piano plays softly in the background, its notes echoing faintly as if in a large, empty space. The music creates a somber and reflective mood that complements the mysterious atmosphere of the forest.<ENDAUDCAP>\"\n",
+            "    2. \"A woman with short brown hair styled into a neat updo sits facing slightly right of the camera. She wears a dark red sleeveless top, small dangling earrings featuring clear stones, and a thin silver necklace. Her makeup includes defined eyebrows, eyeliner, and neutral-toned lipstick. The background consists of out-of-focus wooden bookshelves filled with books and decorative items, suggesting an indoor setting like a study or library. The lighting is soft and warm, illuminating her face evenly from the front-left. Initially, she smiles gently as she speaks, her expression shifting subtly as she talks. Her head turns slightly toward the camera before returning to its previous angle. A man\u{2019}s voice responds briefly after her initial statement. The shot remains static throughout, maintaining focus on her upper body and facial expressions. <S>I'm glad we've found common ground.<E> The woman speaks calmly and warmly, her voice carrying a gentle, inviting tone. <S>Maybe some tea, or coffee?<E> She repeats the phrase more slowly, her intonation light and suggestive, accompanied by a faint smile. <S>I'm glad we've found common ground.<E> Her voice returns, now softer and reflective, delivered with sincerity. <AUDCAP> Soft instrumental music plays in the background, creating a cozy ambiance. Gentle piano notes are audible beneath the dialogue, adding warmth to the intimate exchange.<ENDAUDCAP>\"\n",
+            "    3. \"A paraglider soars through the air above a vast landscape of rolling hills and forests during golden hour. The pilot, wearing a black jacket, tan pants, and a red helmet with goggles pushed up, sits securely within a blue circular harness suspended beneath a large, vibrant orange-red canopy. The canopy features subtle yellow and dark blue accents near its trailing edge and displays white lettering reading \"\"OZONE\"\" along its upper surface. The pilot holds control toggles in both hands and gestures upward with their right hand as they fly. Below, the terrain consists of brown fields, clusters of trees, scattered buildings including two long white-roofed structures, and a winding river visible in the distance under a pale sky streaked with soft clouds. <AUDCAP> A low, continuous rushing sound of wind fills the background, suggesting high altitude flight. There are no other discernible environmental noises or music.<ENDAUDCAP>\"\"\n",
+            "    Importantly! These are just examples from a large training dataset of 20 mln videos.\n",
+            "    Rewrite Prompt: \"{prompt}\" to get high-quality text to video+audio generation. Make general audio part between <AUDCAP> <ENDAUDCAP>. Direct speech between <S> <E>.If initial prompt contains direct speech between <S> and <E>, then don't change it. If initial prompt contain request for speaking in some language without concrete direct speech,\n",
+            "    then add concrete direct speech between tags <S> and <E>. \n",
+            "    Make prompt dynamic. Answer only with expanded prompt."
+        ),
+        prompt = prompt
+    )
+}
+
+/// Exact verbatim `_i2va_instruction` from `kandinsky/core/components/beautifier/qwen25.py`.
+pub fn kandinsky6_expand_instruction_i2va(prompt: &str) -> String {
+    format!(
+        concat!(
+            "You are a prompt beautifier that transforms a short user video+audio description and a provided reference image into a rich, detailed English prompt optimized for video+audio generation.\n",
+            "    Rewrite Prompt: \"{prompt}\" to get high-quality image to video+audio generation.\n",
+            "    The reference image is the ground truth for the initial scene. Keep every visible fact that you mention consistent with it. Do not mainly describe the image: focus on the requested actions, motion, interactions, camera changes, speech, and audio, explaining the changes relative to the initial image. Add only details that are compatible with the reference image; never invent conflicting objects, identities, colors, locations, or actions.\n",
+            "    Preserve any direct speech between <S> and <E> exactly as written. If the prompt requests speech without exact words, add suitable direct speech between those tags. Put general audio descriptions between <AUDCAP> and <ENDAUDCAP>. Make the prompt dynamic and describe how the scene evolves from the provided image. Answer only with the expanded prompt."
+        ),
+        prompt = prompt
+    )
+}
+
+/// Format a Qwen2.5-VL chat prompt for Kandinsky 6.0 `expand_prompts=True`, matching
+/// `kandinsky/core/components/beautifier/qwen25.py::build_expand_messages` + `apply_chat_template`.
+pub fn format_kandinsky6_expand_prompt(
+    prompt: &str,
+    mode: Kandinsky6ExpandMode,
+    has_image: bool,
+) -> String {
+    let instruction = match mode {
+        Kandinsky6ExpandMode::T2v => kandinsky6_expand_instruction_t2v(prompt),
+        Kandinsky6ExpandMode::T2va => kandinsky6_expand_instruction_t2va(prompt),
+        Kandinsky6ExpandMode::I2va => kandinsky6_expand_instruction_i2va(prompt),
+    };
+    let media_prefix = if has_image {
+        KANDINSKY6_EXPAND_MEDIA_MARKER
+    } else {
+        ""
+    };
+    // Qwen2.5-VL default chat template (no explicit system message -> default system preamble
+    // omitted or included; single user turn + assistant generation prompt).
+    format!(
+        "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n\
+         <|im_start|>user\n{media_prefix}{instruction}<|im_end|>\n\
+         <|im_start|>assistant\n"
+    )
 }
 
 /// Conditioning mode for Kandinsky 6.0 generation.
@@ -301,6 +394,7 @@ pub struct Kandinsky6Pipeline {
     pub vocoder: Option<MmaudioBigVganVocoder>,
     pub mel_converter: Option<MelConverter44k>,
     pub use_graphs: bool,
+    loras: Arc<LoraSet>,
 }
 
 impl Kandinsky6Pipeline {
@@ -319,7 +413,19 @@ impl Kandinsky6Pipeline {
             vocoder,
             mel_converter,
             use_graphs: enable_step_graph,
+            loras: LoraSet::empty_arc(),
         }
+    }
+
+    /// Attach a runtime [`LoraSet`] applied to `transformer` during denoising.
+    pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self {
+        self.loras = loras;
+        self
+    }
+
+    /// Hot-swap the active runtime [`LoraSet`] in-place without reloading base DiT weights.
+    pub fn set_loras(&mut self, loras: Arc<LoraSet>) {
+        self.loras = loras;
     }
 
     /// Run end-to-end Kandinsky 6.0 generation (T2AV / T2V / I2AV / FLF2AV / A2V / V2A) with
@@ -484,6 +590,12 @@ impl Kandinsky6Pipeline {
         let s_txt = cond_q_compact.dim(1)?;
         let text_rope_v = build_text_1d_rope(ctx, s_txt, cfg.head_dim())?;
         let text_rope_a = build_text_1d_rope(ctx, s_txt, cfg.head_dim_a())?;
+
+        // Apply active transformer LoRAs strictly across CrossDiT text projection & denoising,
+        // restoring the caller's previous LoRA set before VAE / audio decoding.
+        let prev_loras = Arc::clone(ctx.loras());
+        ctx.set_loras(Arc::clone(&self.loras));
+        let denoise_res: Result<()> = (|| {
         let proj_cond = self.dit.project_text(ctx, &cond_q_compact, &text.clip_pooled)?;
 
         let v_tokens = (t_total / cfg.patch_size[0]) * hp * wp;
@@ -689,6 +801,10 @@ impl Kandinsky6Pipeline {
             }
         }
         drop(_plan_guard);
+        Ok(())
+        })();
+        ctx.set_loras(prev_loras);
+        denoise_res?;
 
         // 6. Crop tail reference frames before VAE decode (`[:, :T_gen]`).
         let gen_elems = t_gen * h_lat * w_lat * c_v;

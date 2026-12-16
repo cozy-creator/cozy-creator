@@ -258,6 +258,11 @@ fn try_resolve_dit_component(
             ltx_2_5::Ltx25Model::from_component(comp).map_err(|e| Error::Config(e.to_string()))?;
         return Ok(Some(Box::new(model)));
     }
+    if kandinsky_6::looks_like_kandinsky6_sr_component(comp) {
+        let model = kandinsky_6::Kandinsky6SRModel::from_component(comp)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        return Ok(Some(Box::new(model)));
+    }
     if kandinsky_6::looks_like_kandinsky6_component(comp) {
         let model = kandinsky_6::Kandinsky6Model::from_component(comp)
             .map_err(|e| Error::Config(e.to_string()))?;

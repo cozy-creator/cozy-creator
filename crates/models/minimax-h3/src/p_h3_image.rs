@@ -1526,6 +1526,183 @@ impl PH3ImageVaeBridge {
     }
 }
 
+// ============================================================================
+// Official P-Image-OSS Prompt Upsampler (Qwen3.5-9B, Diffusers `p_image_oss/prompt_upsampler.py`)
+// ============================================================================
+
+/// Prompt upsampler vision image area target (`~1_000_000` pixels, sides multiples of 32).
+pub const PH3_UPSAMPLER_IMAGE_PIXELS: u64 = 1_000_000;
+/// Prompt upsampler max generation tokens (reasoning included): `1024` T2I, `1536` Edit.
+pub const PH3_UPSAMPLER_T2I_MAX_TOKENS: u32 = 1024;
+pub const PH3_UPSAMPLER_EDIT_MAX_TOKENS: u32 = 1536;
+/// Prompt upsampler greedy decoding (`do_sample=False`).
+pub const PH3_UPSAMPLER_TEMPERATURE: f32 = 0.0;
+pub const PH3_UPSAMPLER_TOP_P: f32 = 1.0;
+pub const PH3_UPSAMPLER_STOP_TOKENS: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
+/// Multimodal placeholder marker consumed by `cozy-llama` (`mtmd`).
+pub const PH3_UPSAMPLER_MEDIA_MARKER: &str = "<__media__>";
+
+const PH3_UPSAMPLER_ASPECT_RATIOS: [(&str, f64); 7] = [
+    ("1:1", 1.0),
+    ("4:3", 4.0 / 3.0),
+    ("3:4", 3.0 / 4.0),
+    ("3:2", 3.0 / 2.0),
+    ("2:3", 2.0 / 3.0),
+    ("16:9", 16.0 / 9.0),
+    ("9:16", 9.0 / 16.0),
+];
+
+const PH3_UPSAMPLER_EDIT_SECTIONS: [&str; 6] = [
+    "subject_definitions",
+    "summary",
+    "retention_analysis",
+    "detailed_description",
+    "overall_soundscape",
+    "non_diegetic_music",
+];
+
+/// Closest aspect ratio label known to the P-Image-OSS prompt upsampler
+/// (`diffusers/modular_pipelines/p_image_oss/prompt_upsampler.py::aspect_ratio_label`).
+pub fn ph3_upsampler_aspect_ratio_label(width: u32, height: u32) -> &'static str {
+    let w = f64::from(width.max(1));
+    let h = f64::from(height.max(1));
+    let target = w / h;
+    let mut best_label = "1:1";
+    let mut best_dist = f64::INFINITY;
+    for &(label, ratio) in &PH3_UPSAMPLER_ASPECT_RATIOS {
+        let dist = (target / ratio).ln().abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_label = label;
+        }
+    }
+    best_label
+}
+
+/// Format the exact Qwen3.5 (`enable_thinking=True`) chat prompt for `PrunaAI/P-Image-OSS`
+/// `prompt_upsampler` (`diffusers/modular_pipelines/p_image_oss/prompt_upsampler.py::upsample_prompt`
+/// + `prompt_upsampler_processor/chat_template.jinja`).
+pub fn format_ph3_upsampler_prompt(
+    request: &str,
+    width: u32,
+    height: u32,
+    num_images: usize,
+) -> String {
+    let trimmed = request.trim();
+    let user_content = if num_images > 0 {
+        let mut out = String::new();
+        for idx in 0..num_images {
+            out.push_str(&format!(
+                "<Picture {}>: {PH3_UPSAMPLER_MEDIA_MARKER}",
+                idx + 1
+            ));
+        }
+        if trimmed.starts_with("Edit <Picture 1>.") {
+            out.push_str(trimmed);
+        } else {
+            out.push_str(&format!("Edit <Picture 1>. {trimmed}"));
+        }
+        out
+    } else {
+        let ar = ph3_upsampler_aspect_ratio_label(width, height);
+        format!("Aspect ratio: {ar}\nRequest: {trimmed}")
+    };
+    format!(
+        "<|im_start|>user\n{user_content}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    )
+}
+
+fn is_valid_ph3_retention_line(line: &str) -> bool {
+    let rest = if let Some(r) = line.strip_prefix("<Picture ") {
+        r
+    } else if let Some(r) = line.strip_prefix("<Subject ") {
+        r
+    } else {
+        return false;
+    };
+    let Some((digits, after_gt)) = rest.split_once('>') else {
+        return false;
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let after_opt_paren = if let Some(p) = after_gt.strip_prefix(" (") {
+        let Some((_, after_close)) = p.split_once(')') else {
+            return false;
+        };
+        after_close
+    } else {
+        after_gt
+    };
+    let Some(after_colon) = after_opt_paren.strip_prefix(':') else {
+        return false;
+    };
+    let body = after_colon.trim_start();
+    let Some(after_kind) = [
+        "fully_preserved",
+        "partially_preserved",
+        "attribute_transfer",
+        "weak_reference",
+    ]
+    .iter()
+    .find_map(|k| body.strip_prefix(k)) else {
+        return false;
+    };
+    let after_ws = after_kind.trim_start();
+    after_ws.starts_with('-') || after_ws.starts_with('–') || after_ws.starts_with('—')
+}
+
+/// Exact port of `diffusers/modular_pipelines/p_image_oss/prompt_upsampler.py::is_edit_prompt`.
+pub fn is_ph3_edit_prompt(prompt: &str) -> bool {
+    let text = prompt.trim();
+    let mut found_sections: Vec<&str> = Vec::new();
+    let mut retention_lines: Vec<&str> = Vec::new();
+    let mut in_retention = false;
+    for raw_line in text.lines() {
+        let trimmed_end = raw_line.trim_end_matches([' ', '\t']);
+        if let Some(name) = trimmed_end.strip_suffix(':')
+            && PH3_UPSAMPLER_EDIT_SECTIONS.contains(&name)
+        {
+            found_sections.push(name);
+            in_retention = name == "retention_analysis";
+            continue;
+        }
+        if in_retention {
+            let trimmed = raw_line.trim();
+            if !trimmed.is_empty() {
+                retention_lines.push(trimmed);
+            }
+        }
+    }
+    if !found_sections.is_empty() {
+        return found_sections.as_slice() == PH3_UPSAMPLER_EDIT_SECTIONS
+            && text.matches("[keyframe completion]").count() == 1
+            && !retention_lines.is_empty()
+            && retention_lines
+                .iter()
+                .all(|line| is_valid_ph3_retention_line(line));
+    }
+    text.starts_with("Edit <Picture 1>.") && text.contains("Keep") && !text.contains('\n')
+}
+
+/// Parse and validate raw `PrunaAI/P-Image-OSS` `prompt_upsampler` output (prompt opens `<think>\n`,
+/// so valid output contains exactly one `</think>` followed by >= 5 words, plus `is_ph3_edit_prompt`
+/// validation for edits).
+pub fn parse_ph3_upsampler_answer(raw_output: &str, is_edit: bool) -> Option<String> {
+    if raw_output.matches("</think>").count() != 1 {
+        return None;
+    }
+    let (_, after) = raw_output.split_once("</think>")?;
+    let prompt = after.trim();
+    if prompt.split_whitespace().count() < 5 {
+        return None;
+    }
+    if is_edit && !is_ph3_edit_prompt(prompt) {
+        return None;
+    }
+    Some(prompt.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
