@@ -38,8 +38,8 @@ use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
 };
 use crate::llm_client::{
-    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, SharedLlmClientCache,
-    resolve_moss_image_hidden_states_cached, resolve_moss_image_hidden_states_with_client,
+    CozyLlamaClient, ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery,
+    SharedLlmClientCache, resolve_hidden_states_cached, resolve_hidden_states_with_client,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
@@ -554,12 +554,12 @@ fn prepare_moss_image_conditioning_with_client(
     client: &mut Option<CozyLlamaClient>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
-    let hs = resolve_moss_image_hidden_states_with_client(
+    let hs = resolve_hidden_states_with_client(
         llm_cfg,
         client,
         precomputed_override,
-        prompt,
-        expected_hidden_dim,
+        &LlmHiddenStateQuery::moss_image_qwen35(prompt, Some(expected_hidden_dim)),
+        "MOSS-Image Qwen3.5-9B hidden states",
     )?;
     if hs.hidden_dim != expected_hidden_dim {
         return Err(Error::Config(format!(
@@ -577,12 +577,12 @@ pub fn prepare_moss_image_conditioning_cached(
     llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
-    let hs = resolve_moss_image_hidden_states_cached(
+    let hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
         precomputed_override,
-        prompt,
-        expected_hidden_dim,
+        &LlmHiddenStateQuery::moss_image_qwen35(prompt, Some(expected_hidden_dim)),
+        "MOSS-Image Qwen3.5-9B hidden states",
     )?;
     if hs.hidden_dim != expected_hidden_dim {
         return Err(Error::Config(format!(

@@ -13111,12 +13111,14 @@ pub fn serve_stream<R: Read, W: Write + Send>(
     Ok(())
 }
 
-/// Run the `executor-api` frame loop with a dedicated IPC reader thread so out-of-band
-/// `Command::Cancel` frames interrupt an active `Invoke` immediately at the next step boundary.
-pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
+/// Shared split-stream IPC reader/writer loop powering both [`serve_stream_split`] and
+/// [`serve_stream_split_owned`]. Keeps `Command::Cancel` and `Command::Prewarm` out-of-band
+/// and wakes `lane_scheduler` on cancel/EOF/IO-error so blocked lanes unwind immediately.
+fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     mut reader: R,
     writer: &mut W,
     session: &mut ExecutorSession,
+    demux: Arc<AnswerDemux>,
 ) -> Result<()> {
     enum ReaderMsg {
         Command(Command),
@@ -13127,69 +13129,75 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
     }
 
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
-    let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
-    session.set_answer_receiver(answer_rx);
     let cancel_reg = session.cancel_registry();
     let prewarm_coord = session.prewarm_coordinator();
+    let lane_scheduler = session.lane_scheduler();
     let reader_node_state = session.node_state();
+    let reader_demux = Arc::clone(&demux);
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
-        .spawn(move || loop {
-            match read_frame(&mut reader) {
-                Ok(None) => {
-                    cancel_all_active(&cancel_reg);
-                    let _ = tx.send(ReaderMsg::Eof);
-                    break;
-                }
-                Ok(Some(raw)) => {
-                    if let Ok(val) = serde_json::from_slice::<Value>(&raw)
-                        && val.get("event").and_then(Value::as_str) == Some("answer")
-                        && let Ok(answer) = serde_json::from_value::<Answer>(val)
-                    {
-                        if answer_tx.send(answer).is_err() {
-                            break;
-                        }
-                        continue;
+        .spawn(move || {
+            loop {
+                match read_frame(&mut reader) {
+                    Ok(None) => {
+                        cancel_all_active(&cancel_reg);
+                        lane_scheduler.notify_all();
+                        reader_demux.close();
+                        let _ = tx.send(ReaderMsg::Eof);
+                        break;
                     }
-                    match Command::decode(&raw) {
-                        Ok(Command::Cancel(cancel)) => {
-                            mark_cancelled(&cancel_reg, &cancel.request_id);
-                            reader_node_state
-                                .pre_encode_cache()
-                                .cancel_request(&cancel.request_id);
-                            // Send cleanup-only message so the main thread drops any queued
-                            // preparation without re-inserting a stale flag after `on_invoke`
-                            // has already observed cancellation and cleared the registry entry.
-                            if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
-                                break;
-                            }
+                    Ok(Some(raw)) => {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&raw)
+                            && val.get("event").and_then(Value::as_str) == Some("answer")
+                            && let Ok(answer) = serde_json::from_value::<Answer>(val)
+                        {
+                            reader_demux.deliver(answer);
+                            continue;
                         }
-                        Ok(Command::Prewarm(prewarm)) => {
-                            // Execute out-of-band immediately while active Model A is denoising so
-                            // background CPU weight pre-packing + secondary-stream H2D overlap
-                            // without waiting for `on_invoke` to return — unless poisoned!
-                            if !reader_node_state.is_cuda_poisoned() {
-                                prewarm_coord.submit(*prewarm);
+                        match Command::decode(&raw) {
+                            Ok(Command::Cancel(cancel)) => {
+                                mark_cancelled(&cancel_reg, &cancel.request_id);
+                                reader_node_state
+                                    .pre_encode_cache()
+                                    .cancel_request(&cancel.request_id);
+                                lane_scheduler.notify_all();
+                                // Send cleanup-only message so the main thread drops any queued
+                                // preparation without re-inserting a stale flag after `on_invoke`
+                                // has already observed cancellation and cleared the registry entry.
+                                if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
+                                    break;
+                                }
                             }
-                        }
-                        Ok(cmd) => {
-                            if tx.send(ReaderMsg::Command(cmd)).is_err() {
-                                break;
+                            Ok(Command::Prewarm(prewarm)) => {
+                                // Execute out-of-band immediately while active Model A is denoising
+                                // so background CPU weight pre-packing + secondary-stream H2D
+                                // overlap without waiting for `on_invoke` to return — unless poisoned!
+                                if !reader_node_state.is_cuda_poisoned() {
+                                    prewarm_coord.submit(*prewarm);
+                                }
                             }
-                        }
-                        Err(err) => {
-                            if tx.send(ReaderMsg::DecodeError(err)).is_err() {
-                                break;
+                            Ok(cmd) => {
+                                if tx.send(ReaderMsg::Command(cmd)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                if tx.send(ReaderMsg::DecodeError(err)).is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                Err(err) => {
-                    cancel_all_active(&cancel_reg);
-                    let _ = tx.send(ReaderMsg::IoError(err));
-                    break;
+                    Err(err) => {
+                        cancel_all_active(&cancel_reg);
+                        lane_scheduler.notify_all();
+                        reader_demux.close();
+                        let _ = tx.send(ReaderMsg::IoError(err));
+                        break;
+                    }
                 }
             }
+            reader_demux.close();
         })?;
 
     let mut result = Ok(());
@@ -13230,6 +13238,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
             }
         }
     }
+    demux.close();
     drop(rx);
     if result.is_ok() && !session.is_cuda_poisoned() {
         let _ = reader_handle.join();
@@ -13237,25 +13246,29 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
     result
 }
 
+/// Run the `executor-api` frame loop with a dedicated IPC reader thread so out-of-band
+/// `Command::Cancel` frames interrupt an active `Invoke` immediately at the next step boundary.
+pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
+    reader: R,
+    writer: &mut W,
+    session: &mut ExecutorSession,
+) -> Result<()> {
+    let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
+    session.set_answer_receiver(answer_rx);
+    let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
+    serve_stream_split_impl(reader, writer, session, demux)
+}
+
 /// Run the `executor-api` frame loop with an owned writer and dedicated IPC reader thread,
 /// enabling full-duplex `Request::ModelNeed` read-through fetch-on-miss on every loaded
 /// `Checkpoint` (and relayed from companion `cozy-llama`) while keeping `Command::Cancel` and
 /// `Command::Prewarm` responsive out-of-band.
 pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'static>(
-    mut reader: R,
+    reader: R,
     writer: W,
     session: &mut ExecutorSession,
 ) -> Result<()> {
-    enum ReaderMsg {
-        Command(Command),
-        CancelCleanup(String),
-        DecodeError(String),
-        Eof,
-        IoError(io::Error),
-    }
-
     let mut shared_writer = SharedWriter::new(writer);
-    let (tx, rx) = mpsc::channel::<ReaderMsg>();
     let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
     session.set_answer_receiver(answer_rx);
     let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
@@ -13265,119 +13278,7 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
         Arc::clone(&session.request_seq),
     ));
     let _fetcher_guard = session.active_fetcher.scoped(ipc_fetcher);
-
-    let cancel_reg = session.cancel_registry();
-    let prewarm_coord = session.prewarm_coordinator();
-    let lane_scheduler = session.lane_scheduler();
-    let reader_node_state = session.node_state();
-    let reader_demux = Arc::clone(&demux);
-    let reader_handle = std::thread::Builder::new()
-        .name("cozy-runtime-ipc-reader".into())
-        .spawn(move || {
-            loop {
-                match read_frame(&mut reader) {
-                    Ok(None) => {
-                        cancel_all_active(&cancel_reg);
-                        lane_scheduler.notify_all();
-                        reader_demux.close();
-                        let _ = tx.send(ReaderMsg::Eof);
-                        break;
-                    }
-                    Ok(Some(raw)) => {
-                        if let Ok(val) = serde_json::from_slice::<Value>(&raw)
-                            && val.get("event").and_then(Value::as_str) == Some("answer")
-                            && let Ok(answer) = serde_json::from_value::<Answer>(val)
-                        {
-                            reader_demux.deliver(answer);
-                            continue;
-                        }
-                        match Command::decode(&raw) {
-                            Ok(Command::Cancel(cancel)) => {
-                                mark_cancelled(&cancel_reg, &cancel.request_id);
-                                reader_node_state
-                                    .pre_encode_cache()
-                                    .cancel_request(&cancel.request_id);
-                                lane_scheduler.notify_all();
-                                if tx.send(ReaderMsg::CancelCleanup(cancel.request_id)).is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(Command::Prewarm(prewarm)) => {
-                                if !reader_node_state.is_cuda_poisoned() {
-                                    prewarm_coord.submit(*prewarm);
-                                }
-                            }
-                            Ok(cmd) => {
-                                if tx.send(ReaderMsg::Command(cmd)).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                if tx.send(ReaderMsg::DecodeError(err)).is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        cancel_all_active(&cancel_reg);
-                        lane_scheduler.notify_all();
-                        reader_demux.close();
-                        let _ = tx.send(ReaderMsg::IoError(err));
-                        break;
-                    }
-                }
-            }
-            reader_demux.close();
-        })?;
-
-    let mut result = Ok(());
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            ReaderMsg::Command(cmd) => {
-                match session.handle_command_with_writer(cmd, &mut shared_writer) {
-                    Ok(Some(frame)) => {
-                        if let Err(err) = write_frame(&mut shared_writer, &frame) {
-                            result = Err(Error::Io(err));
-                            break;
-                        }
-                        let _ = shared_writer.flush();
-                        if session.is_cuda_poisoned() {
-                            break;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        result = Err(Error::Io(err));
-                        break;
-                    }
-                }
-            }
-            ReaderMsg::CancelCleanup(request_id) => {
-                session.on_cancel_cleanup(&request_id);
-            }
-            ReaderMsg::DecodeError(err) => {
-                if let Err(io_err) = write_frame(
-                    &mut shared_writer,
-                    &refusal("unknown", "decode_error", &err),
-                ) {
-                    result = Err(Error::Io(io_err));
-                    break;
-                }
-            }
-            ReaderMsg::Eof => break,
-            ReaderMsg::IoError(err) => {
-                result = Err(Error::Io(err));
-                break;
-            }
-        }
-    }
-    demux.close();
-    drop(rx);
-    if result.is_ok() && !session.is_cuda_poisoned() {
-        let _ = reader_handle.join();
-    }
-    result
+    serve_stream_split_impl(reader, &mut shared_writer, session, demux)
 }
 
 /// Serve `executor-api` commands over an already-connected cross-platform `platform::ipc::LocalStream`

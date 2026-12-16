@@ -40,8 +40,8 @@ use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
 };
 use crate::llm_client::{
-    ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage, SharedLlmClientCache,
-    resolve_minimax_h3_image_expander_caption, resolve_minimax_h3_image_hidden_states_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
+    SharedLlmClientCache, resolve_hidden_states_cached, resolve_minimax_h3_image_expander_caption,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, decode_with_vram_guard_and_retry,
@@ -551,13 +551,16 @@ pub fn prepare_minimax_h3_image_conditioning_cached(
         };
         llm_refs.push(LlmRefMedia::Image(LlmRgbImage::new(vw, vh, resized)?));
     }
-    let hs = resolve_minimax_h3_image_hidden_states_cached(
+    let hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
         precomputed_override,
-        prompt,
-        llm_refs,
-        expected_hidden_dim,
+        &LlmHiddenStateQuery::minimax_h3_image_qwen3_vl(
+            prompt,
+            llm_refs,
+            Some(expected_hidden_dim),
+        ),
+        "MiniMax-H3-Image Qwen3-VL hidden states",
     )?;
     if hs.hidden_dim != expected_hidden_dim {
         return Err(Error::Config(format!(

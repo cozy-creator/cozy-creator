@@ -2,7 +2,7 @@
 //!
 //! Wires `cozy-runtime`'s `ModelFamily::HyNomas` execution (`generate` canvas tool) to:
 //! - Live `cozy-llama` IPC `Qwen2.5-VL-7B` (`hidden_states[-3]` = `l_out-25`, 3584-dim, NO final
-//!   norm, `PROMPT_TEMPLATE_ENCODE_VIDEO_JSON`) via [`crate::llm_client::resolve_hy_nomas_hidden_states_cached`].
+//!   norm, `PROMPT_TEMPLATE_ENCODE_VIDEO_JSON`) via [`crate::llm_client::resolve_hidden_states_cached`].
 //! - [`hy_nomas::HyNomasPipeline`]: 8.553B 54-layer `MMDoubleStreamBlock` + 54 `ActionModule`
 //!   DiT, 8-step distilled Euler (`shift = 5.0, CFG = 1.0`), post-segment noised KV write
 //!   (`cache_noise_sigma = 0.206897, t = 206.897`), persistent per-`session_id` multi-turn
@@ -43,7 +43,7 @@ use strassen::Result;
 use tensorfs::sha256::hex_digest;
 
 use crate::llm_client::{
-    LlmClientConfig, SharedLlmClientCache, resolve_hy_nomas_hidden_states_cached,
+    LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache, resolve_hidden_states_cached,
 };
 use crate::media_io::ImageInputSource;
 #[cfg(feature = "cuda")]
@@ -481,13 +481,12 @@ pub fn run_hy_nomas_synthetic_pipeline<W: Write + Send>(
     }
 
     // Exercise the Qwen2.5-VL-7B hidden-state resolution path (or synthetic fallback when allowed).
-    let _hs = resolve_hy_nomas_hidden_states_cached(
+    let _hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
         req.hidden_states_path.as_deref(),
-        &req.prompt,
-        0,
-        HY_NOMAS_TEXT_EMBED_DIM,
+        &LlmHiddenStateQuery::hy_nomas(&req.prompt, 0, Some(HY_NOMAS_TEXT_EMBED_DIM)),
+        "Hy-Nomas Qwen2.5-VL-7B hidden states",
     )?;
 
     let w = req.width.min(128).max(32);
@@ -789,13 +788,16 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
         llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
 
     let turn_idx = session.committed_turns();
-    let text_hs = resolve_hy_nomas_hidden_states_cached(
+    let text_hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
         req.hidden_states_path.as_deref(),
-        &req.prompt,
-        turn_idx,
-        warm.pipeline.dit.config.text_embed_dim,
+        &LlmHiddenStateQuery::hy_nomas(
+            &req.prompt,
+            turn_idx,
+            Some(warm.pipeline.dit.config.text_embed_dim),
+        ),
+        "Hy-Nomas Qwen2.5-VL-7B hidden states",
     )?;
     let hs_f32: Vec<f32> = text_hs
         .hidden_states_bf16
@@ -971,7 +973,6 @@ pub fn write_hy_nomas_spool_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm_client::LlmHiddenStateQuery;
 
     #[test]
     fn hy_nomas_request_defaults_to_clean_dcae_v_and_parses_camera_and_optin_pixelumm() {

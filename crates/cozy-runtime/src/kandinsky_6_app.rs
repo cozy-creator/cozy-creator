@@ -2,7 +2,7 @@
 //!
 //! Wires `cozy-runtime`'s `ModelFamily::Kandinsky6` execution to:
 //! - Live `cozy-llama` IPC `Qwen2.5-VL-7B` `FinalNorm` (`hidden_states[-1][:, 129:]`, `[1, S, 3584]`)
-//!   extraction via [`crate::llm_client::resolve_kandinsky6_qwen25vl_hidden_states_cached`]
+//!   extraction via [`crate::llm_client::resolve_hidden_states_cached`]
 //!   (reusing [`crate::llm_client::SharedLlmClientCache`]) or precomputed `.safetensors` override
 //!   (refusing silent fallback!).
 //! - In-process [`kandinsky_6::ClipTextEncoder`] (`CLIP ViT-L/14`, `pooler_output` `[1, 768]`)
@@ -36,8 +36,8 @@ use strassen_media::mux::{Mp4AudioConfig, Mp4StreamWriter, Mp4StreamWriterConfig
 use tensorfs::sha256::hex_digest;
 
 use crate::llm_client::{
-    ExtractedHiddenStates, LlmClientConfig, SharedLlmClientCache,
-    resolve_kandinsky6_qwen25vl_hidden_states_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
+    resolve_hidden_states_cached,
 };
 use crate::media_io::ImageInputSource;
 use crate::server::{
@@ -454,12 +454,12 @@ pub fn prepare_kandinsky6_qwen_conditioning_cached(
     llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
-    resolve_kandinsky6_qwen25vl_hidden_states_cached(
+    resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
         precomputed_override,
-        prompt,
-        expected_hidden_dim,
+        &LlmHiddenStateQuery::kandinsky6_qwen25vl(prompt, Some(expected_hidden_dim)),
+        "Kandinsky 6.0 Qwen2.5-VL hidden states",
     )
 }
 
@@ -1391,7 +1391,6 @@ pub fn write_kandinsky6_spool_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm_client::LlmHiddenStateQuery;
 
     #[test]
     fn kandinsky6_request_parsing_modes_and_qwen25vl_query() {

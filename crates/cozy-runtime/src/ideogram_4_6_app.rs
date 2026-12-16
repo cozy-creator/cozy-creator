@@ -3,7 +3,7 @@
 //! Wires `cozy-runtime`'s `ModelFamily::Ideogram46` execution (`generate`, `image` canvas box) to:
 //! - Live `cozy-llama` IPC Qwen3-VL-8B-Instruct 13-layer raw interleaved extraction
 //!   (`l_out-{0,3,6,9,12,15,18,21,24,27,30,33,35}`, `packing = "gemma_interleaved"`, `[S, 53248]`
-//!   BF16) via [`crate::llm_client::resolve_ideogram46_hidden_states_cached`], with
+//!   BF16) via [`crate::llm_client::resolve_hidden_states_cached`], with
 //!   `add_generation_prompt = !has_references`, or precomputed `.safetensors` override.
 //! - [`ideogram_4_6::Ideogram46Pipeline`] (529-tensor Diffusers split or 461-tensor Comfy fused
 //!   34-layer single-stream DiT, 12-step CFG-free `V4_6_TURBO_12` logit-normal Euler loop,
@@ -46,8 +46,8 @@ use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgb_images,
 };
 use crate::llm_client::{
-    ExtractedHiddenStates, LlmClientConfig, SharedLlmClientCache,
-    resolve_ideogram46_hidden_states_cached, resolve_ideogram46_magic_prompt_caption,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
+    resolve_hidden_states_cached, resolve_ideogram46_magic_prompt_caption,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, encode_rgb_with_format, maybe_preserve_edit_rgb8,
@@ -714,13 +714,12 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
     // 2. Encode prompt via unmodified Qwen3-VL-8B-Instruct 13-layer `GemmaInterleaved` extraction
     //    (`add_generation_prompt = !has_references`).
     let _ = send_stage_frame(writer, request_id, "encoding prompt");
-    let hs = resolve_ideogram46_hidden_states_cached(
+    let hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
         extras.hidden_states_path.as_deref(),
-        effective_prompt,
-        has_references,
-        llm_dim,
+        &LlmHiddenStateQuery::ideogram_4_6(effective_prompt, has_references, Some(llm_dim)),
+        "Ideogram 4.6 Qwen3-VL-8B hidden states",
     )?;
 
     if cancel_flag.load(Ordering::Acquire) {
@@ -1253,7 +1252,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::llm_client::LlmHiddenStateQuery;
 
     #[test]
     fn ideogram46_extras_parses_structured_prompt_edit_role_and_refuses_retired_snapback() {

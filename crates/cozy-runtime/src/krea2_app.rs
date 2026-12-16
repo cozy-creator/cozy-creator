@@ -44,8 +44,8 @@ use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
 };
 use crate::llm_client::{
-    ExtractedHiddenStates, LlmClientConfig, LlmRgbImage, SharedLlmClientCache,
-    resolve_krea2_hidden_states_cached, resolve_krea2_hidden_states_with_pictures_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
+    resolve_hidden_states_cached,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, encode_rgb_with_format, encode_rgba_with_format,
@@ -1009,14 +1009,17 @@ pub fn prepare_krea2_conditioning_with_pictures_cached(
     llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
-    let hs = resolve_krea2_hidden_states_with_pictures_cached(
+    let hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
         precomputed_override,
-        prompt,
-        images,
-        labels,
-        expected_concat_dim,
+        &LlmHiddenStateQuery::krea2_qwen3_vl_with_pictures(
+            prompt,
+            images,
+            labels,
+            Some(expected_concat_dim),
+        ),
+        "Krea 2 Qwen3-VL-4B hidden states",
     )?;
     if hs.hidden_dim != expected_concat_dim {
         return Err(Error::Config(format!(
@@ -1036,20 +1039,15 @@ pub fn prepare_krea2_conditioning_cached(
     llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
-    let hs = resolve_krea2_hidden_states_cached(
+    prepare_krea2_conditioning_with_pictures_cached(
+        prompt,
+        Vec::new(),
+        false,
+        expected_concat_dim,
         llm_cfg,
         llm_cache,
         precomputed_override,
-        prompt,
-        expected_concat_dim,
-    )?;
-    if hs.hidden_dim != expected_concat_dim {
-        return Err(Error::Config(format!(
-            "Krea 2 Qwen3-VL concatenated hidden_dim ({}) != expected ({expected_concat_dim})",
-            hs.hidden_dim
-        )));
-    }
-    Ok(hs)
+    )
 }
 
 /// Validate Krea 2 control/reference/mask inputs loudly (refusing silent drops or unconditioned
