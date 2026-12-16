@@ -417,7 +417,6 @@ pub fn metallib_search_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     }
     if let Some(home) = std::env::home_dir() {
         for cand in [
-            home.join(".cozy").join("bin").join(DEFAULT_METALLIB_FILENAME),
             home.join(".cozy")
                 .join("sidecars")
                 .join(format!("v{}", env!("CARGO_PKG_VERSION")))

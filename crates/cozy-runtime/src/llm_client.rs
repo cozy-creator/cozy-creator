@@ -1998,8 +1998,7 @@ pub struct LlmMemorySnapshot {
 
 impl LlmMemorySnapshot {
     /// Decode an [`LlmMemorySnapshot`] from an optional `executor_api::Frame::memory` JSON map.
-    /// Returns `None` when `memory` is absent or carries neither allocator nor residency fields
-    /// (e.g. legacy `cozy-llama` binaries).
+    /// Returns `None` when `memory` is absent or carries neither allocator nor residency fields.
     pub fn from_frame_memory(memory: Option<&serde_json::Map<String, Value>>) -> Option<Self> {
         let map = memory?;
         if map.is_empty() {
@@ -2019,8 +2018,7 @@ impl LlmMemorySnapshot {
     }
 
     /// Authoritative live GPU VRAM bytes held by `cozy-llama` according to its own allocator
-    /// bridge and residency table (`None` only when connected to a legacy binary that omitted
-    /// allocator, `vram_live_bytes`, and GPU residency fields).
+    /// bridge and residency table.
     ///
     /// On Metal / non-`varena` builds where `AllocatorBridge::live_bytes` may be `0` while GPU
     /// weights remain resident (`loaded_constructions > 0` and `device` is not CPU-only `< 0`),
@@ -2259,9 +2257,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
     /// Unlike `Command::Release` (which permanently drops both GPU weights AND
     /// `PinnedGgufHostCache`), `Map(Level::Ram)` frees 100% of GPU VRAM while preserving
     /// `cozy-llama`'s page-locked host-RAM weight cache so PE<->TE swaps reload over PCIe in
-    /// ~2–3 s instead of hitting disk mmap or cold CPU transcoding. Falls back to fire-and-forget
-    /// `Command::Release` only if a legacy `cozy-llama` binary rejects `Map(Level::Ram)` with a
-    /// refusal other than `construction_not_loaded`.
+    /// ~2–3 s instead of hitting disk mmap or cold CPU transcoding.
     fn demote_construction_to_ram(&mut self, construction: &str) -> Result<()> {
         let reply = self.send_and_recv(&Command::Map(Map {
             construction: construction.to_owned(),
@@ -2269,13 +2265,10 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             ..Default::default()
         }))?;
         if !reply.ok && reply.code != "construction_not_loaded" {
-            write_frame(
-                &mut self.stream,
-                &Command::Release(Release {
-                    constructions: vec![construction.to_owned()],
-                }),
-            )
-            .map_err(Error::Io)?;
+            return Err(Error::TextEncoder(format!(
+                "cozy-llama Map(Level::Ram) refused for `{construction}`: {} ({})",
+                reply.code, reply.detail
+            )));
         }
         Ok(())
     }
@@ -2778,56 +2771,24 @@ impl CozyLlamaClient<LocalStream> {
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) const SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES: u64 = 1536 * 1024 * 1024;
 
-/// Minimum GPU-wide free-VRAM increase required to trust `unload_to_ram()` for legacy `cozy-llama`
-/// binaries (without RPC `LlmMemorySnapshot`) inside containers where NVML per-PID queries return
-/// `None` (nested Docker PID namespaces on RunPod/Vast).
-#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-pub(crate) const DOCKER_SOFT_UNLOAD_MIN_FREED_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Returns `true` when `unload_to_ram()` is verified to have returned VRAM to CUDA (either per-PID
-/// NVML confirms residual `<= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES`, or — inside container PID
-/// namespaces where per-PID NVML returns `None` — GPU-wide free memory jumped by at least 512 MiB).
-#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-pub(crate) fn soft_unload_verified_freed(
-    after_nvml: Option<u64>,
-    free_before: Option<u64>,
-    free_after: Option<u64>,
-) -> bool {
-    match after_nvml {
-        Some(after) => after <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
-        None => match (free_before, free_after) {
-            (Some(b), Some(a)) => a.saturating_sub(b) >= DOCKER_SOFT_UNLOAD_MIN_FREED_BYTES,
-            _ => false,
-        },
-    }
-}
-
 /// Authoritative 1:1 soft-unload verifier:
 /// - On bare-metal where per-PID NVML observes `after_nvml > SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES`,
 ///   immediately returns `false` so un-tracked CUDA/ggml leaks outside `AllocatorBridge` are never
 ///   masked.
-/// - Otherwise prefers `cozy-llama`'s direct RPC [`LlmMemorySnapshot`] (`AllocatorBridge::snapshot()`
-///   + `loaded_constructions == 0`), which is 100% accurate inside Docker PID namespaces (where
-///   `after_nvml` is `None`), WSL2, Windows, macOS Metal, and Linux — eliminating false-negative
-///   SIGKILL loops when `< 512 MiB` is freed.
-/// - Falls back to [`soft_unload_verified_freed`] only for legacy `cozy-llama` binaries that omit
-///   `Frame.memory`.
+/// - Otherwise relies strictly on `cozy-llama`'s direct RPC [`LlmMemorySnapshot`]
+///   (`AllocatorBridge::snapshot()` + `loaded_constructions == 0`), which is 100% accurate inside
+///   Docker PID namespaces (where `after_nvml` is `None`), WSL2, Windows, macOS Metal, and Linux.
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) fn soft_unload_verified_freed_with_rpc(
     rpc_snapshot: Option<&LlmMemorySnapshot>,
     after_nvml: Option<u64>,
-    free_before: Option<u64>,
-    free_after: Option<u64>,
 ) -> bool {
     if after_nvml.is_some_and(|after| after > SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES) {
         return false;
     }
-    if let Some(verified) =
-        rpc_snapshot.and_then(|snap| snap.verified_unloaded(SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES))
-    {
-        return verified;
-    }
-    soft_unload_verified_freed(after_nvml, free_before, free_after)
+    rpc_snapshot
+        .and_then(|snap| snap.verified_unloaded(SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES))
+        .unwrap_or(false)
 }
 
 /// Resolve `cozy-llama`'s own VRAM footprint using authoritative RPC memory snapshots, per-PID
@@ -2847,7 +2808,7 @@ pub(crate) fn effective_llm_reclaim_bytes_with_rpc(
     if let Some(live) = rpc_snapshot.and_then(LlmMemorySnapshot::authoritative_vram_bytes) {
         return live.max(nvml_pid_bytes.unwrap_or(0)).max(tracked_if_loaded);
     }
-    effective_llm_reclaim_bytes(nvml_pid_bytes, tracked_te_bytes)
+    nvml_pid_bytes.unwrap_or(tracked_if_loaded)
 }
 
 /// Compute freed VRAM bytes after reclaiming a detached shared `cozy-llama` daemon.
@@ -2877,15 +2838,6 @@ pub(crate) fn compute_detached_reclaim_freed_bytes(
             _ => before_shared_bytes,
         },
     }
-}
-
-/// Resolve `cozy-llama`'s own VRAM footprint for legacy callers without an RPC snapshot.
-#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-pub(crate) fn effective_llm_reclaim_bytes(
-    nvml_pid_bytes: Option<u64>,
-    tracked_te_bytes: u64,
-) -> u64 {
-    nvml_pid_bytes.unwrap_or(tracked_te_bytes)
 }
 
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
@@ -3765,8 +3717,6 @@ impl SharedLlmClientCache {
                     || soft_unload_verified_freed_with_rpc(
                         after_rpc.as_ref(),
                         after_nvml,
-                        free_before,
-                        free_after,
                     ))
             {
                 let mut restore = self.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -3843,7 +3793,6 @@ impl SharedLlmClientCache {
             }
         }
         let after_nvml = varena::nvml_process_used_bytes(device, shared_pid);
-        let free_after = varena::device_free_bytes(device);
         let already_empty_in_container = tracked_te_bytes == 0 && after_nvml.is_none();
         let mut terminated = false;
         if (!soft_ok
@@ -3851,8 +3800,6 @@ impl SharedLlmClientCache {
                 && !soft_unload_verified_freed_with_rpc(
                     after_rpc.as_ref(),
                     after_nvml,
-                    free_before,
-                    free_after,
                 )))
             && self.in_flight.load(Ordering::Acquire) == 0
         {
@@ -7687,15 +7634,12 @@ fn discover_companion_llama_binary_with_cozy_home(
     let version_dir = format!("v{}", env!("CARGO_PKG_VERSION"));
     for root in search_roots {
         let sidecars_dir = root.join("sidecars").join(&version_dir);
-        let legacy_bin_dir = root.join("bin");
-        for bin_dir in [sidecars_dir, legacy_bin_dir] {
-            for &name in bin_names {
-                let candidate = bin_dir.join(name);
-                if is_executable_file(&candidate) {
-                    return Ok(candidate);
-                }
-                searched.push(candidate);
+        for &name in bin_names {
+            let candidate = sidecars_dir.join(name);
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
             }
+            searched.push(candidate);
         }
     }
 
@@ -9643,8 +9587,12 @@ pub(crate) mod tests {
         assert!(msg.contains("cozy-llm"), "msg={msg}");
         assert!(msg.contains("refusing silent fallback"), "msg={msg}");
 
-        // 2. ~/.cozy/bin/cozy-llm found when it is the only binary.
-        let home_llm = home_dir.join(".cozy").join("bin").join("cozy-llm");
+        // 2. ~/.cozy/sidecars/v<ver>/cozy-llm found when it is the only binary.
+        let sidecars = home_dir
+            .join(".cozy")
+            .join("sidecars")
+            .join(format!("v{}", env!("CARGO_PKG_VERSION")));
+        let home_llm = sidecars.join("cozy-llm");
         make_fake_exec(&home_llm, "#!/bin/sh\n");
         assert_eq!(
             discover_companion_llama_binary_with(
@@ -9658,8 +9606,8 @@ pub(crate) mod tests {
             home_llm
         );
 
-        // 3. ~/.cozy/bin/cozy-llama takes precedence over ~/.cozy/bin/cozy-llm.
-        let home_llama = home_dir.join(".cozy").join("bin").join("cozy-llama");
+        // 3. ~/.cozy/sidecars/v<ver>/cozy-llama takes precedence over cozy-llm.
+        let home_llama = sidecars.join("cozy-llama");
         make_fake_exec(&home_llama, "#!/bin/sh\n");
         assert_eq!(
             discover_companion_llama_binary_with(
@@ -10493,43 +10441,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn soft_unload_verified_freed_handles_docker_pid_namespace_nvml_none() {
-        // Native NVML PID match: honors residual limit directly.
-        assert!(soft_unload_verified_freed(Some(300 << 20), None, None));
-        assert!(!soft_unload_verified_freed(Some(4 << 30), None, None));
-        // Docker nested PID namespace (`after_nvml == None`): must NOT trust soft unload when
-        // GPU-wide free VRAM barely moved (e.g. +66 MiB while varena held 16 GiB).
-        assert!(!soft_unload_verified_freed(
-            None,
-            Some(10 << 30),
-            Some((10 << 30) + (66 << 20))
-        ));
-        // Docker nested PID namespace: trusts soft unload when GPU-wide free VRAM jumped >= 512 MiB.
-        assert!(soft_unload_verified_freed(
-            None,
-            Some(10 << 30),
-            Some(25 << 30)
-        ));
-        // Missing telemetry on both channels: fails safe (false -> escalate to terminate).
-        assert!(!soft_unload_verified_freed(None, None, None));
-    }
-
-    #[test]
-    fn effective_llm_reclaim_bytes_does_not_misattribute_dit_vram_in_docker() {
-        let gib = 1024u64 * 1024 * 1024;
-        // Native NVML per-PID match: always uses exact process VRAM.
-        assert_eq!(effective_llm_reclaim_bytes(Some(5 * gib), 9 * gib), 5 * gib);
-        // Docker PID namespace (`nvml_pid_bytes == None`): uses the TE's own tracked VRAM
-        // (NOT GPU-wide `total - free`), so 5.3–11 GiB TEs stay below the 12 GiB auto-reclaim
-        // threshold even when a 10–14 GiB DiT is co-resident in `cozy-runtime`, while a 20 GiB
-        // TE still triggers proactive reclaim and an unloaded daemon reports 0 B.
-        assert_eq!(effective_llm_reclaim_bytes(None, 5 * gib), 5 * gib);
-        assert_eq!(effective_llm_reclaim_bytes(None, 10 * gib), 10 * gib);
-        assert_eq!(effective_llm_reclaim_bytes(None, 20 * gib), 20 * gib);
-        assert_eq!(effective_llm_reclaim_bytes(None, 0), 0);
-    }
-
-    #[test]
     fn generate_query_serializes_optional_n_ctx() {
         let default_q = LlmGenerateQuery::fibo2_upsampler("red barn", None, 42);
         let default_payload = default_q.to_prepare_payload();
@@ -11189,8 +11100,6 @@ pub(crate) mod tests {
             soft_unload_verified_freed_with_rpc(
                 Some(&unloaded_snap),
                 None,
-                Some(20 * gib),
-                Some(20 * gib + 100 * mib), // < 512 MiB delta would false-negative under NVML heuristic!
             ),
             "authoritative RPC snapshot must prevent Docker PID-namespace false-negative SIGKILL"
         );
@@ -11208,9 +11117,9 @@ pub(crate) mod tests {
         assert!(!soft_unload_verified_freed_with_rpc(
             Some(&leaked_snap),
             None,
-            Some(10 * gib),
-            Some(20 * gib),
         ));
+        // Missing RPC snapshot fails closed (escalates to terminate).
+        assert!(!soft_unload_verified_freed_with_rpc(None, None));
 
         // 3. Full IPC round-trip over an in-memory bidirectional stream:
         //    Hello -> Start -> Load (8 GiB live) -> query_memory_snapshot() -> Map(Level::Ram) (0 B live).
@@ -11340,8 +11249,6 @@ pub(crate) mod tests {
             !soft_unload_verified_freed_with_rpc(
                 Some(&after_unload),
                 Some(4 * gib),
-                Some(20 * gib),
-                Some(20 * gib),
             ),
             "bare-metal NVML leak (> 1.5 GiB) must fail soft-unload verification even if RPC reports 0"
         );
@@ -12204,7 +12111,7 @@ pub(crate) mod tests {
             peer.join().unwrap();
         }
 
-        // 3. Legacy server refusing `Map` with `"unsupported"`: falls back to `Command::Release`.
+        // 3. Server refusing `Map` with `"unsupported"` returns an error (no legacy Release fallback).
         {
             let (a, mut b) = platform::ipc::pair().unwrap();
             let mut client = CozyLlamaClient::from_stream_with_devices(
@@ -12221,14 +12128,12 @@ pub(crate) mod tests {
                     &json!({"reply": "map", "ok": false, "code": "unsupported"}),
                 )
                 .unwrap();
-                let fallback_raw = read_frame(&mut b).unwrap().unwrap();
-                let fallback = Command::decode(&fallback_raw).unwrap();
-                assert!(matches!(
-                    fallback,
-                    Command::Release(ref r) if r.constructions == vec!["h3-pe"]
-                ));
+                assert!(
+                    read_frame(&mut b).unwrap().is_none(),
+                    "must NOT send legacy Command::Release fallback"
+                );
             });
-            client.demote_construction_to_ram("h3-pe").unwrap();
+            assert!(client.demote_construction_to_ram("h3-pe").is_err());
             drop(client);
             peer.join().unwrap();
         }

@@ -1566,17 +1566,11 @@ fn valid_record_paths(record: &MountRecord) -> bool {
     }
 }
 
-/// Adopts live detached vault supervisors from `<runtime_dir>/vault-mounts/*.json` (plus legacy
-/// `<home>/calcifer/vault-mounts/*.json` during upgrade) at startup (before Calcifer publishes
-/// readiness), reaps dead records/sockets, and performs `cl-984` index scrubbing for any encrypted
-/// project in `state.db` that was NOT adopted.
+/// Adopts live detached vault supervisors from `<runtime_dir>/vault-mounts/*.json` at startup
+/// (before Calcifer publishes readiness), reaps dead records/sockets, and performs `cl-984`
+/// index scrubbing for any encrypted project in `state.db` that was NOT adopted.
 pub(crate) fn adopt_live(api: &Arc<Api>) {
-    let primary = api.machines.hubs.home().vault_mounts();
-    let legacy = api.machines.hubs.home().legacy_vault_mounts();
-    let mut dirs = vec![primary.clone()];
-    if legacy != primary && legacy.is_dir() {
-        dirs.push(legacy);
-    }
+    let dirs = [api.machines.hubs.home().vault_mounts()];
     let mut adopted_roots = BTreeSet::new();
     for mounts_dir in dirs {
         let mut live_nonces = BTreeSet::new();
@@ -3179,7 +3173,6 @@ impl Drop for Converting { fn drop(&mut self) { CONVERTING.lock().expect("vault 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Conversion {
     root: PathBuf, staged: PathBuf, saved: PathBuf, key_id: String,
-    #[serde(default = "remove_legacy_source")]
     remove_source: bool,
     #[serde(default)]
     source_id: Option<[u64; 2]>,
@@ -3198,8 +3191,6 @@ struct Conversion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plain: Option<PlainConversion>,
 }
-
-fn remove_legacy_source() -> bool { true }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct PlainConversion {
@@ -3223,19 +3214,12 @@ fn directory_id(path: &FsPath) -> Result<[u64; 2], Error> {
 }
 
 fn save_conversion(record: &Conversion) -> Result<(), Error> {
-    let path = if record.internal { record.root.join(TRANSITION_RECEIPT) } else { legacy_receipt_path(&record.root) };
+    let path = receipt_path(&record.root);
     platform::durable::replace(&path, &serde_json::to_vec(record).map_err(|e| error("vault_recovery", e))?, 0o600).map_err(provider)
 }
 
 fn receipt_path(root: &FsPath) -> PathBuf {
-    let contained = root.join(TRANSITION_RECEIPT);
-    if contained.exists() { return contained; }
-    legacy_receipt_path(root)
-}
-
-fn legacy_receipt_path(root: &FsPath) -> PathBuf {
-    let name = hex::encode(Sha256::digest(root.to_string_lossy().as_bytes()));
-    root.parent().unwrap_or(root).join(format!(".cozy-vault-{name}.transaction.json"))
+    root.join(TRANSITION_RECEIPT)
 }
 
 /// An opaque transition receipt is public control metadata; filenames and file

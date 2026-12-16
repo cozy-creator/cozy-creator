@@ -90,8 +90,7 @@ pub(crate) fn forget(store: &crate::store::Store, id: &str) {
 /// loaded it again for a purge).
 pub(crate) fn opened(id: &str, folder: &Folder) {
     let set_aside = folder.reading_lock(|lock| lock.assets.keys().any(|key| key.contains(TOMBSTONE)));
-    // Its loose rows of a take's run not swept yet (cl-1093): one pass, once.
-    if !matches!(set_aside, Ok(false)) || !folder.late_rows_swept().unwrap_or(true) {
+    if !matches!(set_aside, Ok(false)) {
         due(id, now_ms());
     }
 }
@@ -231,11 +230,10 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
     let set_aside = |key: &str| key.contains(TOMBSTONE);
     let ended = |held: &super::folder::Asset| held.files().next().is_some() && held.lapsed(now);
     let emptied = |held: &super::folder::Asset| held.files().next().is_none() && held.deleted_ms.is_some();
-    let late_swept = folder.late_rows_swept()?;
 
     // Compute live set and commit lock mutations atomically inside `folder.act()`.
     // All disk unlinks happen strictly *after* SQLite commits.
-    let (next, sweep, freed, paths, films) = folder.act(|| {
+    let (next, freed, paths, films) = folder.act(|| {
         let lock = folder.lock()?;
         // A render asked for may still read what's set aside, as it was asked (a pickup from a take deleted since, a mention of a box deleted
         // since): while renders wait or go, nothing set aside goes, and the walk's end looks again (`opened`), so no purge fails a render.
@@ -257,18 +255,14 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
         };
         let forgotten = |held: &super::folder::Asset| emptied(held) && held.deleted_ms.is_some_and(|at| at < oldest);
         let stubs = lock.assets.iter().any(|(key, held)| set_aside(key) && forgotten(held));
-        // Run rows that keep nothing (cl-1093): a file of a take's run landed after its run arrived was listed as a loose row, which kept
-        // it past its take's purge. Such a row of a purged version's run goes with it; and once a project, every loose row of a take's run
-        // goes (one a version still lists stays that version's), as the takes purged before the fix left them with nothing else to.
+        // Run rows that keep nothing: a file of a take's run landed after its run arrived was listed as a loose row,
+        // which goes when its purged version's run goes.
         let gone_versions: Vec<&super::folder::Version> = gone.iter().flat_map(|key| lock.assets[key].on_record()).collect();
         let late = |row: &RunFile| gone_versions.iter().any(|version| row.of(version) && version.files.values().any(|file| *file == row.sha256));
-        // Not while a run is being sent: the walk can't say yet whose a row of it is.
-        let sweep = !late_swept && !lock.pending.values().any(|pending| pending.run == 0);
-        let take_rows = |row: &RunFile| sweep && row.run_id.as_ref().is_some_and(|id| folder.take_run(id));
         let on_its_way = |row: &RunFile| lock.walk.runs.contains_key(&row.run) || lock.pending.values().any(|pending| pending.run == row.run);
-        let stray: BTreeSet<RowKey> = lock.runs.iter().filter(|row| !on_its_way(row) && (late(row) || take_rows(row))).map(row_key).collect();
+        let stray: BTreeSet<RowKey> = lock.runs.iter().filter(|row| !on_its_way(row) && late(row)).map(row_key).collect();
         if gone.is_empty() && !stubs && stray.is_empty() {
-            return Ok((after_renders(next_due(&lock, window)), sweep, BTreeSet::new(), vec![], vec![]));
+            return Ok((after_renders(next_due(&lock, window)), BTreeSet::new(), vec![], vec![]));
         }
         let doc = Doc::load(folder)?;
         let kept = kept(&doc, &lock, &gone, &stray, now);
@@ -300,11 +294,8 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
             lock.files.retain(|sha256, _| !freed.contains(sha256));
             next.set(after_renders(next_due(lock, window)));
         })?;
-        Ok((next.get(), sweep, freed, paths, films))
+        Ok((next.get(), freed, paths, films))
     })?;
-    if sweep {
-        folder.late_rows_swept_now()?;
-    }
     if freed.is_empty() && paths.is_empty() && films.is_empty() {
         return Ok(next);
     }

@@ -150,14 +150,33 @@ fn staged(root: &FsPath, name: &str, bag: &Keybag) -> Conversion {
     // original encrypted provider has closed, identified by its real keybag.
     fs::create_dir(directory.join(BACKING)).unwrap();
     let suffix = fresh();
-    let stage = root.join(format!(".cozy-vault-stage-{suffix}"));
+    let stage = directory.join(format!(".cozy-vault-stage-{suffix}"));
+    let saved = directory.join(format!(".cozy-project-source-{suffix}"));
+    fs::create_dir(&saved).unwrap();
     native_project(&stage, &bag.info().project_id);
     fs::write(stage.join("retained.txt"), b"unchanged retained bytes").unwrap();
+    save_snapshot(&stage).unwrap();
     Conversion {
-        root: directory.clone(), staged: stage.clone(), saved: root.join(format!(".cozy-project-source-{suffix}")),
-        key_id: bag.info().key_id, remove_source: true, source_id: None, root_id: None, staged_id: None, ready: false, internal: false, source_key: None, backing_id: None,
-        plain: Some(PlainConversion { project_id: bag.info().project_id, generation: bag.info().generation,
-            ready: false, source_id: directory_id(&directory).unwrap(), staged_id: directory_id(&stage).unwrap(), cleanup_started: false }),
+        root: directory.clone(),
+        staged: stage.clone(),
+        saved: saved.clone(),
+        key_id: bag.info().key_id,
+        remove_source: true,
+        source_id: Some(directory_id(&saved).unwrap()),
+        root_id: Some(directory_id(&directory).unwrap()),
+        staged_id: Some(directory_id(&stage).unwrap()),
+        ready: false,
+        internal: true,
+        source_key: None,
+        backing_id: None,
+        plain: Some(PlainConversion {
+            project_id: bag.info().project_id,
+            generation: bag.info().generation,
+            ready: false,
+            source_id: directory_id(&directory).unwrap(),
+            staged_id: directory_id(&stage).unwrap(),
+            cleanup_started: false,
+        }),
     }
 }
 
@@ -181,12 +200,12 @@ async fn native_plain_recovery_fixture() {
     // Replacing an owned stage or redirecting its receipt must never delete
     // either that replacement or another directory.
     let mut changed = staged(&root, "replaced", &created.keybag);
-    let actual = changed.plain.as_ref().unwrap().staged_id;
-    changed.plain.as_mut().unwrap().staged_id[1] ^= 1;
+    let actual = changed.staged_id;
+    changed.staged_id.as_mut().unwrap()[1] ^= 1;
     save_conversion(&changed).unwrap();
     assert!(recover_conversion(&changed.root).is_err());
     assert!(changed.root.join(KEYBAG_FILE).is_file() && changed.staged.join("retained.txt").is_file());
-    changed.plain.as_mut().unwrap().staged_id = actual;
+    changed.staged_id = actual;
     let true_stage = changed.staged.clone();
     let elsewhere = root.join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
@@ -200,8 +219,8 @@ async fn native_plain_recovery_fixture() {
     save_conversion(&changed).unwrap();
     recover_conversion(&changed.root).unwrap();
 
-    // Crash after the first directory rename, before installation. The native
-    // database, immutable bytes and generation survive the real second rename.
+    // Crash after moving the encrypted backing aside, before moving the staged plaintext in.
+    // The native database, immutable bytes and generation survive recovery.
     let mut ready = staged(&root, "current", &created.keybag);
     let readonly = ready.staged.join("readonly.txt");
     fs::write(&readonly, b"retained readonly bytes").unwrap();
@@ -217,11 +236,13 @@ async fn native_plain_recovery_fixture() {
     fs::write(ready.staged.join(".vault-machine/objects/source"), b"original immutable source").unwrap();
     fs::create_dir_all(ready.staged.join(".vault-machine/generations")).unwrap();
     fs::write(ready.staged.join(".vault-machine/generations/rebuildable"), b"old physical environment").unwrap();
+    save_snapshot(&ready.staged).unwrap();
     sync_tree(&ready.staged).unwrap();
     ready.plain.as_mut().unwrap().ready = true;
     save_conversion(&ready).unwrap();
-    fs::rename(&ready.root, &ready.saved).unwrap();
-    assert!(keeps_index(&ready.root), "the durable receipt must retain a temporarily missing project after interruption");
+    fs::rename(ready.root.join(BACKING), ready.saved.join(BACKING)).unwrap();
+    fs::rename(ready.root.join(KEYBAG_FILE), ready.saved.join(KEYBAG_FILE)).unwrap();
+    assert!(keeps_index(&ready.root), "the durable receipt must retain a project mid-transition");
     recover_conversion(&ready.root).unwrap();
     assert!(!ready.saved.exists() && !ready.staged.exists() && !receipt_path(&ready.root).exists());
     assert_eq!(plain_project_id(&ready.root).as_deref(), Some(id.as_str()));
@@ -238,18 +259,19 @@ async fn native_plain_recovery_fixture() {
     assert!(!next.join(".vault-machine/generations").exists());
     assert!(!next.join(api::machine::LOCAL_PRIVATE_MARKER).exists());
 
-    // Crash after the second rename, with the source still retained, is also
+    // Crash after moving staged files in, with the source still retained, is also
     // recoverable; tampering with its FileId refuses cleanup first.
     let mut installed = staged(&root, "installed", &created.keybag);
     installed.plain.as_mut().unwrap().ready = true;
     save_conversion(&installed).unwrap();
-    fs::rename(&installed.root, &installed.saved).unwrap();
-    fs::rename(&installed.staged, &installed.root).unwrap();
-    installed.plain.as_mut().unwrap().source_id[1] ^= 1;
+    fs::rename(installed.root.join(BACKING), installed.saved.join(BACKING)).unwrap();
+    fs::rename(installed.root.join(KEYBAG_FILE), installed.saved.join(KEYBAG_FILE)).unwrap();
+    move_children(&installed.staged, &installed.root, &[]).unwrap();
+    installed.source_id.as_mut().unwrap()[1] ^= 1;
     save_conversion(&installed).unwrap();
     assert!(recover_conversion(&installed.root).is_err());
     assert!(installed.saved.join(KEYBAG_FILE).is_file() && installed.root.join("retained.txt").is_file());
-    installed.plain.as_mut().unwrap().source_id[1] ^= 1;
+    installed.source_id.as_mut().unwrap()[1] ^= 1;
     save_conversion(&installed).unwrap(); recover_conversion(&installed.root).unwrap();
 
     // Deletion may have removed the old keybag before a crash. Its durable
@@ -257,8 +279,9 @@ async fn native_plain_recovery_fixture() {
     let mut cleanup = staged(&root, "partial-cleanup", &created.keybag);
     cleanup.plain.as_mut().unwrap().ready = true;
     save_conversion(&cleanup).unwrap();
-    fs::rename(&cleanup.root, &cleanup.saved).unwrap();
-    fs::rename(&cleanup.staged, &cleanup.root).unwrap();
+    fs::rename(cleanup.root.join(BACKING), cleanup.saved.join(BACKING)).unwrap();
+    fs::rename(cleanup.root.join(KEYBAG_FILE), cleanup.saved.join(KEYBAG_FILE)).unwrap();
+    move_children(&cleanup.staged, &cleanup.root, &[]).unwrap();
     cleanup.plain.as_mut().unwrap().cleanup_started = true;
     save_conversion(&cleanup).unwrap();
     fs::remove_file(cleanup.saved.join(KEYBAG_FILE)).unwrap();
@@ -281,9 +304,12 @@ async fn native_plain_recovery_fixture() {
     recover_under_guards(&serial.root).unwrap();
     assert!(!receipt_path(&serial.root).exists());
     let mut next_intent = serial.clone(); let suffix = fresh();
-    next_intent.staged = root.join(format!(".cozy-vault-stage-{suffix}"));
-    next_intent.saved = root.join(format!(".cozy-project-source-{suffix}"));
+    next_intent.staged = serial.root.join(format!(".cozy-vault-stage-{suffix}"));
+    next_intent.saved = serial.root.join(format!(".cozy-project-source-{suffix}"));
     fs::create_dir(&next_intent.staged).unwrap();
+    fs::create_dir(&next_intent.saved).unwrap();
+    next_intent.staged_id = Some(directory_id(&next_intent.staged).unwrap());
+    next_intent.source_id = Some(directory_id(&next_intent.saved).unwrap());
     next_intent.plain.as_mut().unwrap().staged_id = directory_id(&next_intent.staged).unwrap();
     save_conversion(&next_intent).unwrap();
     let next_bytes = fs::read(receipt_path(&serial.root)).unwrap();
@@ -299,8 +325,9 @@ async fn native_plain_recovery_fixture() {
     // an ordinary fallback, including when the receipt path is a directory.
     let mut read_held = staged(&root, "read-held", &created.keybag);
     read_held.plain.as_mut().unwrap().ready = true; save_conversion(&read_held).unwrap();
-    fs::rename(&read_held.root, &read_held.saved).unwrap();
-    fs::rename(&read_held.staged, &read_held.root).unwrap();
+    fs::rename(read_held.root.join(BACKING), read_held.saved.join(BACKING)).unwrap();
+    fs::rename(read_held.root.join(KEYBAG_FILE), read_held.saved.join(KEYBAG_FILE)).unwrap();
+    move_children(&read_held.staged, &read_held.root, &[]).unwrap();
     let reader = read_gate(&read_held.root).await.unwrap();
     recover_conversion(&read_held.root).unwrap();
     assert!(receipt_path(&read_held.root).is_file());
@@ -318,7 +345,10 @@ async fn native_plain_recovery_fixture() {
     // An installed encrypted transaction still awaits unlock's journal/source
     // cleanup. A new storage action cannot overwrite that durable intent.
     let mut unfinished = staged(&root, "unfinished-encrypted", &created.keybag);
-    unfinished.plain = None; save_conversion(&unfinished).unwrap();
+    unfinished.plain = None;
+    unfinished.ready = true;
+    unfinished.backing_id = Some(directory_id(&unfinished.root.join(BACKING)).unwrap());
+    save_conversion(&unfinished).unwrap();
     let operation_guard = operating(&unfinished.root);
     let custody = try_transition(&unfinished.root).unwrap();
     recover_under_guards(&unfinished.root).unwrap();

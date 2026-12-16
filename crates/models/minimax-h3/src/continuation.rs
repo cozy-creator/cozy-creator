@@ -1,4 +1,4 @@
-//! Zero-roundtrip MiniMax-H3 motion continuation (`AVContext` schema v3, safetensors codec,
+//! Zero-roundtrip MiniMax-H3 motion continuation (`AVContext` schema v1, safetensors codec,
 //! `ContinuationPlan`, double-form `align_context_rows` + `unprotect_carried`) and range redo
 //! (`RetakePlan` + shot-change detector).
 //!
@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// Safetensors schema identifier for MiniMax-H3 zero-roundtrip AV continuation contexts.
-pub const CONTEXT_SCHEMA: &str = "cozy.minimax-h3.av-context/3";
+pub const CONTEXT_SCHEMA: &str = "cozy.minimax-h3.av-context/1";
 /// Allowed carried picture windows (whole VAE cycles `17k + 5` -> `7, 12, 17` latents).
 pub const CONTEXT_FRAMES: [u32; 3] = [22, 39, 56];
 /// Allowed carried video latent frame counts corresponding to [`CONTEXT_FRAMES`].
@@ -331,7 +331,7 @@ pub struct AVContextAudio {
     pub data: Vec<f32>,
 }
 
-/// Zero-roundtrip carried AV latents (`cozy.minimax-h3.av-context/3`, ≤16 MiB safetensors).
+/// Zero-roundtrip carried AV latents (`cozy.minimax-h3.av-context/1`, ≤16 MiB safetensors).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AVContext {
     pub video: Option<AVContextVideo>,
@@ -462,7 +462,7 @@ impl AVContext {
         Ok(())
     }
 
-    /// Encode this `AVContext` to standard HuggingFace Safetensors bytes (`cozy.minimax-h3.av-context/3`, ≤16 MiB).
+    /// Encode this `AVContext` to standard HuggingFace Safetensors bytes (`cozy.minimax-h3.av-context/1`, ≤16 MiB).
     pub fn encode_safetensors(&self) -> Result<Vec<u8>> {
         self.validate()?;
 
@@ -1236,7 +1236,7 @@ mod tests {
         let hdr_len = u64::from_le_bytes(wrong_schema[..8].try_into().unwrap()) as usize;
         let hdr_str = std::str::from_utf8(&wrong_schema[8..8 + hdr_len])
             .unwrap()
-            .replace("av-context/3", "av-context/2");
+            .replace("av-context/1", "av-context/2");
         let mut patched = Vec::new();
         patched.extend_from_slice(&(hdr_str.len() as u64).to_le_bytes());
         patched.extend_from_slice(hdr_str.as_bytes());

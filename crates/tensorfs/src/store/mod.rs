@@ -50,7 +50,7 @@ use crate::sha256::{hex, Sha256};
 
 /// [`crate::STORE_FORMAT`] as the store's `format` record.
 /// The store format this TensorFS reads and writes (its `format` record).
-pub(crate) const FORMAT: &str = "tensorfs.store/3";
+pub(crate) const FORMAT: &str = "tensorfs.store/1";
 const LAYOUT: [&str; 6] = ["blobs", "refs", "holds", "files", "uses", "tmp"];
 
 /// How long an unreferenced object outlives its last write or reuse.
@@ -170,12 +170,6 @@ pub(crate) fn same_major(tag: &str, want: &str) -> bool {
     split(tag).is_some() && split(tag) == split(want)
 }
 
-/// Whether a store format's major is below this TensorFS's.
-fn older(tag: &str) -> bool {
-    let major = |tag: &str| tag.split_once('/')?.1.split('.').next()?.parse::<u32>().ok();
-    major(tag).zip(major(FORMAT)).is_some_and(|(found, ours)| found < ours)
-}
-
 pub(crate) fn same_family(tag: &str, want: &str) -> bool {
     tag.split_once('/').map(|t| t.0) == want.split_once('/').map(|w| w.0)
 }
@@ -220,18 +214,6 @@ impl Store {
                 }
                 match serde_json::from_slice::<Record>(&bytes) {
                     Ok(found) if same_major(&found.format, FORMAT) => {}
-                    // An older store this one cannot read: moved aside, never deleted (it may hold
-                    // a model made here), and this store starts empty.
-                    Ok(found) if same_family(&found.format, FORMAT) && older(&found.format) => {
-                        let aside = root.with_file_name(format!(
-                            "{}.{}",
-                            root.file_name().unwrap_or_default().to_string_lossy(),
-                            found.format.replace('/', "-")
-                        ));
-                        fs::rename(&root, &aside).map_err(fail("move aside", &root))?;
-                        tracing::warn!("{} was a {} store from an older TensorFS, which this one cannot read: moved to {}, and models are pulled again", root.display(), found.format, aside.display());
-                        return Store::open(root);
-                    }
                     _ => {
                         let found = String::from_utf8_lossy(&bytes);
                         return Err(invalid(&record, format!("is {found:?}, not {FORMAT}")));

@@ -723,7 +723,7 @@ mod tests {
         }
 
         // VaultPeer succeeds across the full lifecycle.
-        let keybag_g1 = br#"{"format_version":3,"generation":1,"slot":"enc-g1"}"#.to_vec();
+        let keybag_g1 = br#"{"format_version":1,"generation":1,"slot":"enc-g1"}"#.to_vec();
         let (status, raw) = send(
             &mut app,
             Method::PUT,
@@ -852,7 +852,7 @@ mod tests {
             Method::PUT,
             &format!("/v1/vaults/{vault_id}/keybag"),
             Some(&vault_auth),
-            br#"{"format_version":3,"generation":2,"slot":"enc-g2"}"#.to_vec(),
+            br#"{"format_version":1,"generation":2,"slot":"enc-g2"}"#.to_vec(),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -1023,7 +1023,7 @@ mod tests {
             Method::PUT,
             &format!("/v1/vaults/{vault_id}/keybag"),
             Some(&vault_auth),
-            br#"{"format_version":3,"generation":1,"passphrase_envelope":"ciphertext"}"#.to_vec(),
+            br#"{"format_version":1,"generation":1,"passphrase_envelope":"ciphertext"}"#.to_vec(),
         )
         .await;
         assert_eq!(status, StatusCode::OK);

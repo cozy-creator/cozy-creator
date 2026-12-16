@@ -43,7 +43,7 @@ pub(crate) const RUNS: &str = ".runs";
 /// What marks a row whose name the project has lost: no name can hold it.
 pub(super) const TOMBSTONE: char = '#';
 /// The lock's format.
-pub(super) const FORMAT: u32 = 3;
+pub(super) const FORMAT: u32 = 1;
 
 /// The most a URL may give: far past any picture, and a shared project can't fill a disk with it.
 const URL_MOST: usize = 64 << 20;
@@ -589,9 +589,6 @@ impl RunFile {
         }
     }
 }
-
-/// project.db's `meta` key saying a purge swept the loose rows a take's run left before cl-1093.
-const LATE_ROWS_SWEPT: &str = "late_rows_swept";
 
 impl Default for Lock {
     fn default() -> Self {
@@ -1921,16 +1918,6 @@ impl Folder {
             held.seen = self.version();
         }
         done
-    }
-
-    /// Whether a purge swept the loose rows a take's run left before cl-1093 (`purge::sweep_late`).
-    pub(super) fn late_rows_swept(&self) -> Result<bool, Error> {
-        self.reading_db(|conn| db::meta(conn, LATE_ROWS_SWEPT).is_some())
-    }
-
-    /// A purge swept them.
-    pub(super) fn late_rows_swept_now(&self) -> Result<(), Error> {
-        self.write_past(|conn| db::set_meta(conn, &self.db(), LATE_ROWS_SWEPT, Some("1")))
     }
 
     /// Whether run `id` is a take's: sent by the project's walk, under its key (`walker::owed_key`). Not one when its journal can't say.

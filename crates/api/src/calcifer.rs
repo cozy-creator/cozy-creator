@@ -1404,7 +1404,6 @@ pub enum MachineKind {
     /// A machine rented through a Hub.
     Rental,
     /// Another computer's machine, paired or added by address.
-    #[serde(alias = "added")]
     Peer,
     /// A machine kind this reader does not know.
     #[serde(other)]
@@ -2744,31 +2743,6 @@ pub struct CalciferStatus {
     pub controller_key: String,
 }
 
-/// `GET /v1/cut`: what the legacy cut (cl-1003) still keeps for projects on this computer, for `cozy doctor`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CutFiles {
-    /// Each project whose files left on a machine were gone from it before the cut could copy them in.
-    pub lost: Vec<LostFiles>,
-    /// How many projects' old files are held on this computer until each opens again at the folder it had at the cut (moved,
-    /// deleted, or still locked), and their bytes.
-    pub held_projects: u64,
-    pub held_bytes: u64,
-    /// Where the holds are: deleting it lets those files go.
-    pub kept: PathBuf,
-    /// How many projects the old landing folder, set aside, waits for (cl-1036), and where it is: deleting it lets it go.
-    #[serde(default)]
-    pub old_outputs_waiting: u64,
-    #[serde(default)]
-    pub old_outputs: PathBuf,
-}
-
-/// A project's files left on a machine that were gone from it before the legacy cut could copy them in: its folder, and how many.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LostFiles {
-    pub path: PathBuf,
-    pub files: u64,
-}
-
 /// The header each request of a `cozy` process carries: its pid, so Calcifer tells its requests from everyone else's (cl-962).
 pub const PROCESS_HEADER: &str = "cozy-process";
 
@@ -3078,14 +3052,14 @@ mod tests {
     }
 
     #[test]
-    fn machine_kind_peer_accepts_peer_and_legacy_added_and_serializes_peer() {
+    fn machine_kind_peer_roundtrips_and_rejects_legacy_added_alias() {
         assert_eq!(
             serde_json::from_str::<MachineKind>(r#""peer""#).unwrap(),
             MachineKind::Peer
         );
         assert_eq!(
             serde_json::from_str::<MachineKind>(r#""added""#).unwrap(),
-            MachineKind::Peer
+            MachineKind::Unknown
         );
         assert_eq!(
             serde_json::to_string(&MachineKind::Peer).unwrap(),
@@ -3094,7 +3068,7 @@ mod tests {
 
         let peer_machine: Machine = serde_json::from_value(serde_json::json!({
             "name": "desktop-5090",
-            "kind": "added",
+            "kind": "peer",
             "state": "ready",
             "address": "192.168.1.50:8443",
             "addresses": ["192.168.1.50:8443", "100.64.12.34:8443"],

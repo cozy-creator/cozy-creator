@@ -256,7 +256,7 @@ impl Table {
 
     fn open_named(name: &str) -> io::Result<Self> {
         // The layout version is in the name: peers of another layout simply do not meet.
-        let path = directory()?.join(format!("v7-{name}"));
+        let path = directory()?.join(format!("v1-{name}"));
         let open = || OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW).open(&path);
         // The mapping gets its own description: a mapping keeps its description alive, in a forked

@@ -200,7 +200,6 @@ pub(crate) enum NativeExecutor {
     ///   with its own dedicated CUDA/Metal context and hard `SIGKILL` execution watchdog (`#4591`).
     StrassenWasm {
         binary: PathBuf,
-        #[serde(default, skip_serializing_if = "is_false")]
         multi_call: bool,
         wasm_module: PathBuf,
         wasm_sha256: String,
@@ -865,14 +864,11 @@ fn locate_binary_candidates_with_cozy_home(
     let version_dir = format!("v{}", env!("CARGO_PKG_VERSION"));
     for root in search_roots {
         let sidecars_dir = root.join("sidecars").join(&version_dir);
-        let legacy_bin_dir = root.join("bin");
-        for dir in [sidecars_dir, legacy_bin_dir] {
-            for &bin_name in bin_names {
-                let installed = dir.join(bin_name);
-                if is_executable_file(&installed) {
-                    if let Ok(canonical) = fs::canonicalize(&installed) {
-                        return Ok(Some(canonical));
-                    }
+        for &bin_name in bin_names {
+            let installed = sidecars_dir.join(bin_name);
+            if is_executable_file(&installed) {
+                if let Ok(canonical) = fs::canonicalize(&installed) {
+                    return Ok(Some(canonical));
                 }
             }
         }
@@ -1253,7 +1249,11 @@ mod tests {
         let exe_dir = dir.path().join("exe");
         let sibling_bin = exe_dir.join(RUNTIME_BIN_NAME);
         let home_dir = dir.path().join("home");
-        let home_bin = home_dir.join(".cozy").join("bin").join(RUNTIME_BIN_NAME);
+        let home_bin = home_dir
+            .join(".cozy")
+            .join("sidecars")
+            .join(format!("v{}", env!("CARGO_PKG_VERSION")))
+            .join(RUNTIME_BIN_NAME);
 
         // Nothing installed -> Ok(None).
         assert_eq!(
@@ -1400,8 +1400,12 @@ mod tests {
         let home_dir = dir.path().join("home");
         let exe_llama = exe_dir.join(LLM_BIN_NAME);
         let exe_llm = exe_dir.join(LLM_COMPAT_BIN_NAME);
-        let home_llama = home_dir.join(".cozy").join("bin").join(LLM_BIN_NAME);
-        let home_llm = home_dir.join(".cozy").join("bin").join(LLM_COMPAT_BIN_NAME);
+        let sidecars = home_dir
+            .join(".cozy")
+            .join("sidecars")
+            .join(format!("v{}", env!("CARGO_PKG_VERSION")));
+        let home_llama = sidecars.join(LLM_BIN_NAME);
+        let home_llm = sidecars.join(LLM_COMPAT_BIN_NAME);
 
         // 1. Neither installed -> None.
         assert_eq!(
@@ -1490,7 +1494,11 @@ mod tests {
         let fake_cozy = exe_dir.join("cozy");
         let sibling_rt = exe_dir.join(RUNTIME_BIN_NAME);
         let home_dir = dir.path().join("home");
-        let home_rt = home_dir.join(".cozy").join("bin").join(RUNTIME_BIN_NAME);
+        let home_rt = home_dir
+            .join(".cozy")
+            .join("sidecars")
+            .join(format!("v{}", env!("CARGO_PKG_VERSION")))
+            .join(RUNTIME_BIN_NAME);
         let hotswap_rt = dir.path().join("hotswap").join(RUNTIME_BIN_NAME);
         let override_rt = dir.path().join("override").join(RUNTIME_BIN_NAME);
         let socket = Path::new("/tmp/cozy-test/executor.sock");
@@ -1688,27 +1696,31 @@ mod tests {
             ]
         );
 
-        // 7. Serde round-trip & backwards compatibility with legacy `StrassenWasm` JSON lacking `multi_call`.
+        // 7. Serde round-trip requires explicit `multi_call` on `StrassenWasm`.
         let unified_json = serde_json::to_string(&exec).unwrap();
         let decoded_unified: NativeExecutor = serde_json::from_str(&unified_json).unwrap();
         assert_eq!(decoded_unified, exec);
 
         let legacy_wasm_json = r#"{"kind":"strassen_wasm","binary":{"binary":"/opt/cozy-runtime","wasm_module":"/tmp/m.wasm","wasm_sha256":"abcd"}}"#;
-        let decoded_wasm: NativeExecutor = serde_json::from_str(legacy_wasm_json).unwrap();
-        assert_eq!(
-            decoded_wasm,
-            NativeExecutor::StrassenWasm {
-                binary: PathBuf::from("/opt/cozy-runtime"),
-                multi_call: false,
-                wasm_module: PathBuf::from("/tmp/m.wasm"),
-                wasm_sha256: "abcd".into(),
-                uses_custom_gpu_kernels: false,
-            }
-        );
-        let reencoded = serde_json::to_string(&decoded_wasm).unwrap();
         assert!(
-            !reencoded.contains("multi_call"),
-            "standalone StrassenWasm should omit false multi_call for schema stability"
+            serde_json::from_str::<NativeExecutor>(legacy_wasm_json).is_err(),
+            "StrassenWasm JSON missing multi_call must be rejected"
+        );
+        let wasm_exec = NativeExecutor::StrassenWasm {
+            binary: PathBuf::from("/opt/cozy-runtime"),
+            multi_call: false,
+            wasm_module: PathBuf::from("/tmp/m.wasm"),
+            wasm_sha256: "abcd".into(),
+            uses_custom_gpu_kernels: false,
+        };
+        let reencoded = serde_json::to_string(&wasm_exec).unwrap();
+        assert!(
+            reencoded.contains("\"multi_call\":false"),
+            "StrassenWasm must serialize multi_call explicitly"
+        );
+        assert_eq!(
+            serde_json::from_str::<NativeExecutor>(&reencoded).unwrap(),
+            wasm_exec
         );
         assert!(
             !reencoded.contains("uses_custom_gpu_kernels"),

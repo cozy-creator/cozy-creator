@@ -20,10 +20,6 @@ use tensorfs::store::{Checkpoint, Store};
 use crate::storage;
 
 pub(crate) const FORMAT: &str = "cozy.model.lora/1";
-/// A graph with a DoRA layer: a Runtime that reads only [`FORMAT`] refuses it, never applies it as a LoRA.
-pub(crate) const DORA_FORMAT: &str = "cozy.model.lora/2";
-/// A graph with a LoKr layer (`Kron`), DoRAs or not: a Runtime before it refuses it.
-pub(crate) const KRON_FORMAT: &str = "cozy.model.lora/3";
 /// A LoKr's factor roles (LyCORIS' Kronecker adapter, `ΔW = kron(W1, W2)`, each factor whole or an `_a @ _b` pair),
 /// grafted as `<path>.lokr_<role>.<adapter>.weight`.
 const KRON: [&str; 6] = ["w1", "w2", "w1_a", "w1_b", "w2_a", "w2_b"];
@@ -623,7 +619,7 @@ pub(crate) fn compose(store: &Store, base: &ObjectRef, selections: &[Selection])
     let base_ref = base;
     let base = checkpoint(base)?;
     let adapters = selections.iter().map(|s| Ok((s.clone(), checkpoint(&s.checkpoint)?))).collect::<io::Result<Vec<_>>>()?;
-    let (takes, mut graph, extra_assets, warnings, layers) = plan(&base, &adapters)?;
+    let (takes, graph, extra_assets, warnings, layers) = plan(&base, &adapters)?;
     let each = (selections.iter())
         .map(|s| {
             let id = s.checkpoint.id();
@@ -639,12 +635,6 @@ pub(crate) fn compose(store: &Store, base: &ObjectRef, selections: &[Selection])
     );
     let id = format!("view-{}", &identity[..40]);
     let adapted: BTreeSet<&str> = graph.adapters.iter().map(|a| a.component.as_str()).collect();
-    if graph.layers.iter().any(|l| l.dora) {
-        graph.format = DORA_FORMAT;
-    }
-    if graph.layers.iter().any(|l| l.kron.is_some()) {
-        graph.format = KRON_FORMAT;
-    }
     let graph = serde_json_canonicalizer::to_vec(&graph).map_err(io::Error::other)?;
     let sources: Vec<&Header> = std::iter::once(base.header()).chain(adapters.iter().map(|(_, a)| a.header())).collect();
     let header = by_reference(&sources, &takes, &adapted, ObjectRef::of(&graph), &extra_assets)?.to_cbor().map_err(io::Error::other)?;

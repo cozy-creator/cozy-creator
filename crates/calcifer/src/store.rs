@@ -26,11 +26,11 @@ mod listing_tests;
 
 /// The store's version (`PRAGMA user_version`), and the schema a new store is made with. A store
 /// at another version is not read.
-pub(crate) const VERSION: i64 = 9;
+pub(crate) const VERSION: i64 = 1;
 const SCHEMA: &str = "
     CREATE TABLE machines (
         name TEXT PRIMARY KEY,
-        kind TEXT NOT NULL CHECK (kind IN ('local', 'rental', 'added', 'peer')),
+        kind TEXT NOT NULL CHECK (kind IN ('local', 'rental', 'peer')),
         hub TEXT NOT NULL DEFAULT '',
         rental_id TEXT,
         worker_id TEXT,
@@ -133,36 +133,7 @@ const SCHEMA: &str = "
         run TEXT REFERENCES runs (id)
     ) STRICT;";
 
-/// A job's type (cl-1028): a store from before has none on its rows, which no job's end reads.
-fn task_column(writer: &mut Connection) -> Result<()> {
-    let has: bool = writer.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('runs') WHERE name = 'task')", [], |r| r.get(0))?;
-    if !has {
-        writer.execute_batch("ALTER TABLE runs ADD COLUMN task TEXT NOT NULL DEFAULT ''")?;
-    }
-    Ok(())
-}
-
-/// Multi-address peer endpoints and trust tiers (Issue #4559): additive columns on `machines` so
-/// existing `state.db` files upgrade cleanly with zero data loss.
-fn machine_columns(writer: &mut Connection) -> Result<()> {
-    let has = |column: &str| -> rusqlite::Result<bool> {
-        writer.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('machines') WHERE name = ?1)",
-            [column],
-            |r| r.get(0),
-        )
-    };
-    if !has("addresses")? {
-        writer.execute_batch("ALTER TABLE machines ADD COLUMN addresses TEXT NOT NULL DEFAULT '[]'")?;
-    }
-    if !has("tier")? {
-        writer.execute_batch("ALTER TABLE machines ADD COLUMN tier TEXT")?;
-    }
-    Ok(())
-}
-
-/// What each project write's `Idempotency-Key` answered (cl-812), kept a day: a store made before it gains the table, at the same
-/// version, which a Calcifer that predates it never reads.
+/// What each project write's `Idempotency-Key` answered (cl-812), kept a day.
 const ANSWERS: &str = "
     CREATE TABLE IF NOT EXISTS answers (
         key TEXT PRIMARY KEY,
@@ -188,9 +159,6 @@ const MEASUREMENTS_DROPPED: &str = "CREATE TABLE IF NOT EXISTS measurements_drop
 /// another host is named again.
 const MACHINE_NAMES: &str =
     "CREATE TABLE IF NOT EXISTS machine_names (name TEXT NOT NULL, rental_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (name, rental_id)) STRICT, WITHOUT ROWID;";
-/// Projects whose files left on a machine were gone before the legacy cut could copy them in (cl-1003), said by `cozy doctor`
-/// and the project's page.
-pub(crate) const LOST: &str = "CREATE TABLE IF NOT EXISTS lost_before_upgrade (path TEXT PRIMARY KEY, files INTEGER NOT NULL) STRICT;";
 /// How long an answer is kept for its write's retries.
 const ANSWER_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -2173,11 +2141,14 @@ impl Store {
                 tx.pragma_update(None, "user_version", VERSION)?;
                 tx.commit()?;
             }
-            // One an RC build cut before cl-1028 has no job type on its runs; stores from before #4559
-            // gain `addresses` and `tier` on `machines` additively with zero data loss.
             VERSION => {
-                task_column(&mut writer)?;
-                machine_columns(&mut writer)?;
+                let has_col = |table: &str, col: &str| -> rusqlite::Result<bool> {
+                    let sql = format!("SELECT EXISTS (SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)");
+                    writer.query_row(&sql, [col], |r| r.get(0))
+                };
+                if !has_col("runs", "task")? || !has_col("machines", "addresses")? || !has_col("machines", "tier")? {
+                    return Err(StoreError::Older(VERSION));
+                }
             }
             older if older < VERSION => return Err(StoreError::Older(older)),
             newer => return Err(StoreError::Version(newer)),
@@ -2185,7 +2156,6 @@ impl Store {
         run_list_indexes(&writer)?;
         writer.execute_batch("CREATE INDEX IF NOT EXISTS machines_live ON machines (name) WHERE state <> 'ended';")?;
         writer.execute_batch(ANSWERS)?;
-        writer.execute_batch(LOST)?;
         writer.execute_batch(MEASUREMENTS_DROPPED)?;
         writer.execute_batch(MACHINE_NAMES)?;
         writer.execute_batch(crate::project::journal::PLACEMENTS)?;
@@ -2199,9 +2169,6 @@ impl Store {
         let said = |part: &'static str, since: std::time::Instant| tracing::info!(target: "cozy.service_health", step = part, ms = since.elapsed().as_millis() as u64, "started");
         said("store_schema", began);
         let rest = std::time::Instant::now();
-        crate::state::project_names(&writer)?;
-        crate::state::project_codes(&writer)?;
-        crate::state::project_used(&writer)?;
         writer.pragma_update(None,"synchronous",if wal {"NORMAL"} else {"FULL"})?;
         private(path);
         let readers = Readers::open(path)?;
@@ -2287,18 +2254,6 @@ impl Store {
             Ok(())
         })
     }
-    /// Projects whose files left on a machine were gone before the legacy cut could copy them in, and how many (cl-1003).
-    pub(crate) fn lost_before_upgrade(&self) -> Result<Vec<(PathBuf, u64)>> {
-        self.read(|conn| {
-            let mut stmt = conn.prepare("SELECT path, files FROM lost_before_upgrade ORDER BY path")?;
-            Ok(stmt.query_map([], |row| Ok((PathBuf::from(row.get::<_, String>(0)?), row.get::<_, i64>(1)?.max(0) as u64)))?.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-
-    pub(crate) fn note_lost(&self, root: &Path, files: u64) -> Result<()> {
-        self.write(|tx| { tx.execute("INSERT OR REPLACE INTO lost_before_upgrade (path, files) VALUES (?1, ?2)", params![root.to_string_lossy(), files as i64])?; Ok(()) })
-    }
-
     /// Waiting for a reader, loading rows and opening private records may block on I/O.
     /// Hand the async worker back before taking one, as writes do before their commit.
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -2889,13 +2844,11 @@ const RUN_COLUMNS: &str = "id, number, kind, target, hub, machine, pinned, spec,
 const RUN_LIST_SCOPE: &str = "FROM runs WHERE number < ?1
     AND (?2 IS NULL OR CASE state WHEN 'accepted' THEN 'in_progress' WHEN 'settled' THEN status ELSE 'queued' END = ?2)
     AND (?3 IS NULL OR machine = ?3) AND (?4 IS NULL OR out_dir = ?4)";
-// Spec also classifies the old sealed-spec/plaintext-target representation. Otherwise a
-// locked legacy row could reveal its target through prefix-filter membership.
 // Literals let SQLite match the expression and partial indexes; bind parameters cannot.
 fn private_run_target() -> String {
     let length = vault::PAYLOAD_PREFIX.len();
     let prefix = hex::encode(vault::PAYLOAD_PREFIX);
-    format!("(substr(CAST(target AS BLOB),1,{length})=X'{prefix}' OR substr(spec,1,{length})=X'{prefix}')")
+    format!("substr(CAST(target AS BLOB),1,{length})=X'{prefix}'")
 }
 
 fn run_list_indexes(conn: &Connection) -> Result<()> {
@@ -2914,11 +2867,7 @@ fn run_list_indexes(conn: &Connection) -> Result<()> {
 /// Only private target slots need opening to choose a page. Ordinary history keeps its
 /// SQL prefix/count/limit path; full specs are decoded only for the requested merged page.
 fn runs_with_private_targets(conn: &Connection, filter: &RunFilter, before: i64, status: Option<&str>, private_target: &str) -> Result<(Vec<RunRow>, u64, Vec<String>)> {
-    let prefix = vault::PAYLOAD_PREFIX;
-    let length = prefix.len() as i64;
     let limit = filter.limit.min(i64::MAX as u64) as i64;
-    // = 0 preserves NOT's NULL result for an empty legacy spec, while SQLite can read
-    // the indexed OR expression instead of rewriting NOT into two blob reads.
     let public = format!("{RUN_LIST_SCOPE} AND {private_target} = 0
         AND target NOT LIKE '%/project-adapter-%' AND (?5 IS NULL OR substr(target, 1, length(?5)) = ?5)");
     let public_count: u64 = conn.query_row(
@@ -2935,22 +2884,15 @@ fn runs_with_private_targets(conn: &Connection, filter: &RunFilter, before: i64,
     let mut private_count = 0u64;
     let mut private_page = 0i64;
     let mut statement = conn.prepare(&format!(
-        "SELECT number, id, target, CASE WHEN substr(CAST(target AS BLOB), 1, ?5) = ?6 THEN NULL ELSE spec END
+        "SELECT number, id, target
          {RUN_LIST_SCOPE} AND {private_target} ORDER BY number DESC"
     ))?;
-    let targets = statement.query_map(params![before, status, filter.machine, filter.out_dir, length, prefix], |row| {
-        Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<Vec<u8>>>(3)?))
+    let targets = statement.query_map(params![before, status, filter.machine, filter.out_dir], |row| {
+        Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
     })?;
     for target in targets {
-        let (number, id, target, legacy_spec) = target?;
-        let opened = (|| {
-            if let Some(spec) = legacy_spec {
-                // A legacy target is plaintext, but it still belongs to the protected spec.
-                // Do not use its bytes for matching unless that journal is accessible.
-                open_bytes(&run_context(&id, "spec"), &spec)?;
-            }
-            open_text(&run_context(&id, "target"), &target)
-        })();
+        let (number, id, target) = target?;
+        let opened = open_text(&run_context(&id, "target"), &target);
         let matching = match opened {
             Ok(target) => !target.to_ascii_lowercase().contains("/project-adapter-") && filter.target.as_ref().is_none_or(|prefix| target.starts_with(prefix)),
             // An unfiltered list may report opaque unreadable run numbers, as before. A
@@ -3129,7 +3071,7 @@ fn machine_row(r: &Row) -> rusqlite::Result<Result<MachineRow>> {
         kind: match kind.as_str() {
             "local" => MachineKind::Local,
             "rental" => MachineKind::Rental,
-            "peer" | "added" => MachineKind::Peer,
+            "peer" => MachineKind::Peer,
             _ => MachineKind::Peer,
         },
         hub: r.get(2)?,
@@ -3261,9 +3203,7 @@ fn machine_kind(kind: MachineKind) -> &'static str {
     match kind {
         MachineKind::Local => "local",
         MachineKind::Rental => "rental",
-        // Stored as 'added' in SQLite so existing v9 stores whose `machines` table has
-        // `CHECK (kind IN ('local', 'rental', 'added'))` accept peer rows without a table rebuild.
-        MachineKind::Peer => "added",
+        MachineKind::Peer => "peer",
         MachineKind::Unknown => "unknown",
     }
 }

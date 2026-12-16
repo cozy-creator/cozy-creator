@@ -298,8 +298,7 @@ impl Plan {
     }
     /// Whether two journaled `Preparation` records describe identical authored plan semantics,
     /// ignoring runtime-resolved executor pool binding (`executor`, `executor_binary`) which may
-    /// legitimately change across in-place engine upgrades (`#4307`) or `cozy machine update --strassen`
-    /// binary swaps.
+    /// legitimately change across `cozy machine update --strassen` binary swaps.
     pub(crate) fn same_authored_semantics(prior: &Preparation, record: &Preparation) -> bool {
         if prior.actor != record.actor
             || prior.id != record.id
@@ -310,6 +309,9 @@ impl Plan {
         let (Ok(mut a), Ok(mut b)) = (Plan::of(prior), Plan::of(record)) else {
             return false;
         };
+        if a.executor_binary.is_some() != b.executor_binary.is_some() {
+            return false;
+        }
         a.executor.clear();
         b.executor.clear();
         a.executor_binary = None;
@@ -1406,8 +1408,8 @@ impl Drop for ServingHold {
 ///
 /// Negotiates capability strictly via `Hello::multi_lane`:
 /// - `multi_lane > 0` -> keeps one persistent `cozy-runtime` process alive and opens concurrent
-///   per-GPU and multi-GPU Ulysses gang lanes via `Command::OpenLane` (restarting cleanly on crash),
-/// - `multi_lane == 0` -> caches `LegacySingleLane` and falls back seamlessly to per-GPU spawning.
+///   per-GPU and multi-GPU Ulysses gang lanes via `Command::OpenLane` (restarting cleanly on crash).
+/// - `multi_lane == 0` -> refused cleanly (all v0.1 `cozy-runtime` binaries support multi-lane).
 #[derive(Default)]
 struct NodeDaemonEntry {
     state: Mutex<Option<NodeDaemonState>>,
@@ -1429,7 +1431,6 @@ enum NodeDaemonState {
     /// retired or reaped; read-only/cached dispatch checks stay multi-GPU until hot-swap
     /// (`retire_native_executors`) clears `node_daemons`.
     MultiLaneKnown,
-    LegacySingleLane,
     /// A speculative cold capability probe failed to spawn or complete `Hello`; suppresses
     /// repeated spawn storms during [`NODE_DAEMON_PROBE_COOLDOWN`].
     ProbeFailed {
@@ -3559,12 +3560,6 @@ impl Pool {
             if map_reply.ok {
                 if let Some(snapshot) = map_reply.resident_models.as_deref() {
                     self.reconcile_resident_models(&mut session, snapshot);
-                } else {
-                    // An unready program leaves its models loaded, and memory is the core's to give back.
-                    session.loaded.insert(
-                        plan.construction.clone(),
-                        if member.payload.is_none() || ready { level } else { Level::Host },
-                    );
                 }
                 session.built.extend(build.iter().map(|parameter| format!("{}#{parameter}", plan.construction)));
             }
@@ -4109,9 +4104,8 @@ impl Pool {
     /// When `allow_probe` is `true`, a fresh multi-GPU pool before Run #1 has spawned any lane
     /// (or after a daemon was retired/exited) lazily ensures/probes the node daemon once (`Hello`
     /// handshake only, zero GPU memory) so Run #1 immediately unlocks multi-GPU Ulysses gang
-    /// scheduling (`degree > 1`), while legacy single-lane binaries (`Hello::multi_lane == 0`)
-    /// are cached as `LegacySingleLane` and safely fall back to `degree = 1`. When `allow_probe`
-    /// is `false`, returns cached capability only without spawning any subprocess.
+    /// scheduling (`degree > 1`). When `allow_probe` is `false`, returns cached capability only
+    /// without spawning any subprocess.
     pub(crate) fn node_daemon_supports_multi_lane(
         &self,
         binary: &Path,
@@ -4136,7 +4130,6 @@ impl Pool {
                 {
                     return true;
                 }
-                Some(NodeDaemonState::LegacySingleLane) => return false,
                 Some(NodeDaemonState::ProbeFailed { at })
                     if !allow_probe || at.elapsed() < NODE_DAEMON_PROBE_COOLDOWN =>
                 {
@@ -6464,12 +6457,7 @@ impl Pool {
     }
 
     /// Ensure the single node-wide `cozy-runtime` daemon owning all envelope GPUs `0..N-1` is
-    /// running for `binary`, negotiating `Hello::multi_lane` cleanly:
-    /// - Returns `Ok(Some(entry))` when the live daemon advertises `multi_lane > 0` (restarting
-    ///   cleanly if a previous daemon crashed unexpectedly).
-    /// - Returns `Ok(None)` when the binary is an older `cozy-runtime` (`multi_lane == 0`),
-    ///   caching `LegacySingleLane` so subsequent calls fall back to legacy per-GPU spawning
-    ///   with zero extra probes.
+    /// running for `binary`, requiring `Hello::multi_lane > 0`.
     fn ensure_node_daemon(
         &self,
         engine: &Arc<Engine>,
@@ -6530,7 +6518,6 @@ impl Pool {
             return Ok(None);
         }
         match guard.as_mut() {
-            Some(NodeDaemonState::LegacySingleLane) => return Ok(None),
             Some(NodeDaemonState::ProbeFailed { at })
                 if is_probe && at.elapsed() < NODE_DAEMON_PROBE_COOLDOWN =>
             {
@@ -6652,17 +6639,21 @@ impl Pool {
             }
         };
         if control.hello.multi_lane == 0 {
-            tracing::info!(
+            tracing::warn!(
                 pid = control.birth.pid,
                 binary = %binary,
                 runtime = %control.hello.runtime_version,
-                "cozy-runtime does not advertise multi_lane in Hello; falling back to legacy per-GPU process spawning"
+                "cozy-runtime does not advertise multi_lane in Hello; refusing legacy single-lane binary"
             );
             let _ = control.terminate();
             drop(dir);
             let _ = fs::remove_dir_all(&root);
-            *guard = Some(NodeDaemonState::LegacySingleLane);
-            return Ok(None);
+            if is_probe {
+                *guard = Some(NodeDaemonState::ProbeFailed { at: Instant::now() });
+            }
+            return Err(io::Error::other(format!(
+                "cozy-runtime ({binary}) does not advertise multi_lane in Hello"
+            )));
         }
 
         if self.stopped.load(Ordering::Acquire) {
@@ -6737,7 +6728,6 @@ impl Pool {
                     Some(held.retention()),
                     &on_birth,
                 ),
-                Some(NodeDaemonState::LegacySingleLane) => return Ok(None),
                 Some(NodeDaemonState::MultiLaneKnown)
                 | Some(NodeDaemonState::ProbeFailed { .. })
                 | None => Err(io::Error::new(
@@ -7450,8 +7440,6 @@ impl Pool {
         dispatched.record(&reply, &self.config.inventory);
         if let Some(snapshot) = reply.resident_models.as_deref() {
             self.reconcile_resident_models(session, snapshot);
-        } else {
-            session.loaded.insert(construction.clone(), Level::Gpu);
         }
         self.note_decisions(id, session.executor.birth.pid, &lane, &reply);
         let used = driver.map(platform::gpu::Peak::end).unwrap_or_default();
@@ -9944,9 +9932,9 @@ def serve_conn(sock):
             elif name == "start":
                 write_frame(sock, {{"reply": "start", "ok": True, "quiescent": True}})
             elif name == "load":
-                write_frame(sock, {{"reply": "load", "ok": True, "quiescent": True}})
+                write_frame(sock, {{"reply": "load", "ok": True, "quiescent": True, "resident_models": []}})
             elif name == "map":
-                write_frame(sock, {{"reply": "map", "ok": True, "quiescent": True}})
+                write_frame(sock, {{"reply": "map", "ok": True, "quiescent": True, "resident_models": []}})
             elif name in ("cancel", "release", "preview", "prewarm"):
                 pass
             else:
@@ -9965,7 +9953,7 @@ def main():
     endpoint = None
     args = sys.argv[1:]
     for i, a in enumerate(args):
-        if a == "--connect" and i + 1 < len(args):
+        if a in ("--connect", "--socket") and i + 1 < len(args):
             endpoint = args[i + 1]
     if not endpoint:
         sys.exit(2)
@@ -10184,9 +10172,9 @@ if __name__ == "__main__":
     }
 
     #[test]
-    fn node_daemon_capability_negotiation_falls_back_cleanly_for_legacy_cozy_runtime() {
+    fn node_daemon_refuses_legacy_single_lane_cozy_runtime() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Simulate an older `cozy-runtime` binary that does NOT advertise `multi_lane` in `Hello`.
+        // Simulate a legacy `cozy-runtime` binary that does NOT advertise `multi_lane` in `Hello`.
         let legacy_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-legacy", 0);
         let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
         let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
@@ -10194,58 +10182,18 @@ if __name__ == "__main__":
         let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
         let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
         let held = make_held_strassen_gen(dir.path(), legacy_bin.clone());
-        let upscale_entry =
-            api::interface::entrypoint(&held.record.interface, "upscale").unwrap();
         let plan_1gpu = make_strassen_plan(&held, &legacy_bin, 1);
 
-        // First launch probes `Hello`, sees `multi_lane == 0`, caches `LegacySingleLane`, and
-        // seamlessly falls back to legacy per-GPU spawning!
-        let mut lane0 = pool
+        let err = pool
             .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
-            .expect("legacy lane 0 spawn");
-        let mut lane1 = pool
-            .new_session(&engine, &held, &plan_1gpu, 1, |_, _| Ok(()))
-            .expect("legacy lane 1 spawn");
-
-        assert_eq!(lane0.launch.mode, "native");
-        assert_eq!(lane1.launch.mode, "native");
-        assert!(!lane0.executor.is_lane_attached());
-        assert!(!lane1.executor.is_lane_attached());
-        assert_ne!(
-            lane0.executor.birth.pid, lane1.executor.birth.pid,
-            "legacy single-lane fallback spawns independent per-GPU processes"
+            .err()
+            .expect("multi_lane == 0 must be refused without legacy single-lane fallback");
+        assert!(
+            err.to_string().contains("multi_lane"),
+            "expected multi_lane refusal error, got: {err}"
         );
         assert!(pool.node_daemon_pid_for(&legacy_bin).is_none());
         assert!(!pool.supports_multi_gpu_for(&held.record));
-        assert_eq!(pool.degree_for(upscale_entry, Some(&held.record), 0), 1);
-
-        let start0 = lane0
-            .executor
-            .command(
-                &Command::Start(Start {
-                    devices: "0".into(),
-                    application: held.record.application.clone(),
-                    sequence_parallel_degree: 1,
-                    ..Start::default()
-                }),
-                &mut device_executor::Baseline,
-            )
-            .expect("legacy lane 0 start");
-        let start1 = lane1
-            .executor
-            .command(
-                &Command::Start(Start {
-                    devices: "1".into(),
-                    application: held.record.application.clone(),
-                    sequence_parallel_degree: 1,
-                    ..Start::default()
-                }),
-                &mut device_executor::Baseline,
-            )
-            .expect("legacy lane 1 start");
-        assert!(start0.ok && start1.ok);
-
-        drop((lane0, lane1));
         pool.stop().expect("stop pool cleanly");
     }
 
@@ -10823,8 +10771,10 @@ def serve_conn(sock):
                 t = threading.Thread(target=serve_conn, args=(lane_sock,), daemon=True)
                 t.start()
                 write_frame(sock, {{"reply": "open_lane", "ok": True, "quiescent": True}})
-            elif name in ("start", "load", "map"):
-                write_frame(sock, {{"reply": name, "ok": True, "quiescent": True}})
+            elif name == "start":
+                write_frame(sock, {{"reply": "start", "ok": True, "quiescent": True}})
+            elif name in ("load", "map"):
+                write_frame(sock, {{"reply": name, "ok": True, "quiescent": True, "resident_models": []}})
             elif name == "prepare_request":
                 if MODE == "prepare_poison_on_second":
                     n = next_invoke_count()
@@ -10854,6 +10804,7 @@ def serve_conn(sock):
                     write_frame(sock, {{
                         "reply": "invoke", "ok": True, "request_id": req_id,
                         "quiescent": True,
+                        "resident_models": [],
                         "outcome": {{
                             "terminal": "failed",
                             "origin": "runtime",
@@ -10865,6 +10816,7 @@ def serve_conn(sock):
                     write_frame(sock, {{
                         "reply": "invoke", "ok": True, "request_id": req_id,
                         "quiescent": True,
+                        "resident_models": [],
                         "outcome": {{
                             "terminal": "failed",
                             "origin": "runtime",
@@ -10876,6 +10828,7 @@ def serve_conn(sock):
                     write_frame(sock, {{
                         "reply": "invoke", "ok": True, "request_id": req_id,
                         "quiescent": True,
+                        "resident_models": [],
                         "outcome": {{
                             "terminal": "failed",
                             "origin": "runtime",
@@ -10887,6 +10840,7 @@ def serve_conn(sock):
                     write_frame(sock, {{
                         "reply": "invoke", "ok": True, "request_id": req_id,
                         "quiescent": True,
+                        "resident_models": [],
                         "outcome": {{"terminal": "succeeded", "origin": "", "code": "", "message": ""}},
                     }})
             elif name in ("cancel", "release", "preview", "prewarm"):
@@ -10905,7 +10859,7 @@ def main():
     endpoint = None
     args = sys.argv[1:]
     for i, a in enumerate(args):
-        if a == "--connect" and i + 1 < len(args):
+        if a in ("--connect", "--socket") and i + 1 < len(args):
             endpoint = args[i + 1]
     if not endpoint:
         sys.exit(2)
@@ -11058,8 +11012,9 @@ if __name__ == "__main__":
             pool.stop().expect("stop pool cleanly");
         }
 
-        // 2. Standalone (legacy single-lane) executor returning raw `CUDA_ERROR_ILLEGAL_ADDRESS`:
-        //    must be retired/killed (NOT kept idle), and run 2 spawns a fresh PID and succeeds!
+        // 2. Standalone (non-daemon `NativeExecutor::Llm`) executor returning raw
+        //    `CUDA_ERROR_ILLEGAL_ADDRESS`: must be retired/killed (NOT kept idle), and run 2
+        //    spawns a fresh PID and succeeds!
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let counter = dir.path().join("counter");
@@ -11075,8 +11030,26 @@ if __name__ == "__main__":
                 .expect("gpu config");
             let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
             let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
-            let held = make_held_strassen_gen(dir.path(), mock_bin.clone());
-            let plan = make_strassen_plan(&held, &mock_bin, 1);
+            let gens_dir = dir.path().join("gens");
+            fs::create_dir_all(&gens_dir).unwrap();
+            let gen_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let h3_builtin =
+                api::builtins::find_by_application("h3:app").expect("minimax-h3 builtin present");
+            crate::published::publish_native_generation(
+                &gens_dir,
+                gen_id,
+                "_/minimax-h3",
+                "0.29.0",
+                &h3_builtin.interface_value(),
+                "sha256:h3-phase3",
+                &crate::native_executor::NativeExecutor::Llm(mock_bin.clone()),
+            )
+            .expect("publish standalone native generation");
+            let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+            let held = catalog.resolve(gen_id).expect("resolve generation");
+            let mut plan = make_strassen_plan(&held, &mock_bin, 1);
+            plan.executor = "env-llm-standalone".into();
+            plan.executor_binary = None;
 
             let id1 = accept_claimed_test_run(&engine, &held, "run-standalone-1", &"c".repeat(64));
             let mut disp1 = Disposition::Cached;
@@ -11360,8 +11333,7 @@ if __name__ == "__main__":
         }
 
         // 2. Fresh cold 2-GPU pool with a legacy single-lane `cozy-runtime` (`Hello::multi_lane == 0`):
-        //    MUST safely probe once, cache `LegacySingleLane`, cap Run #1 to `degree == 1`, and
-        //    never leave a lingering daemon process.
+        //    MUST refuse multi-GPU scheduling, refuse session launch, and never leave a lingering daemon.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             let legacy_bin = write_mock_cozy_runtime(dir.path(), "mock-cozy-runtime-cold-legacy", 0);
@@ -11390,14 +11362,11 @@ if __name__ == "__main__":
             assert!(!pool.supports_multi_gpu_for(&held.record));
             assert!(pool.node_daemon_pid_for(&legacy_bin).is_none());
 
-            // Run #1 still launches cleanly in legacy per-GPU native mode (`degree == 1`).
             let plan_1gpu = make_strassen_plan(&held, &legacy_bin, 1);
-            let lane0 = pool
-                .new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
-                .expect("legacy Run #1 spawn");
-            assert_eq!(lane0.launch.mode, "native");
-            assert!(!lane0.executor.is_lane_attached());
-            drop(lane0);
+            assert!(
+                pool.new_session(&engine, &held, &plan_1gpu, 0, |_, _| Ok(()))
+                    .is_err()
+            );
             pool.stop().expect("stop legacy pool cleanly");
         }
     }

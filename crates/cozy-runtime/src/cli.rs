@@ -56,10 +56,6 @@ struct Cli {
     #[arg(long = "devices", value_name = "DEVICES")]
     devices: Option<String>,
 
-    /// Explicit legacy single-lane compatibility mode (disables advertising `Hello::multi_lane`).
-    #[arg(long = "legacy-single-lane", hide = true)]
-    legacy_single_lane: bool,
-
     /// Run as a process-isolated `.wasm` custom-GPU-kernel worker with a dedicated CUDA/Metal
     /// context and zero shared daemon / LLM sidecar state (`#4591`).
     #[arg(long = "isolated-custom-gpu-worker", hide = true)]
@@ -202,13 +198,11 @@ fn run_check_sidecar_abi(path: &std::path::Path, json: bool) -> strassen::Result
             "path": path,
             "abi_version": detected,
             "expected_abi_version": expected,
-            "status": if detected.is_some() { "ok" } else { "legacy" },
+            "status": "ok",
         });
         println!("{}", serde_json::to_string(&payload)?);
-    } else if let Some(version) = detected {
-        println!("abi_version={version}");
     } else {
-        println!("abi_version=legacy expected={expected}");
+        println!("abi_version={detected}");
     }
     Ok(())
 }
@@ -370,7 +364,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             llm_client,
             wasm_module: cli.wasm,
             wasm_sha256: cli.wasm_sha256,
-            disable_multi_lane: cli.legacy_single_lane || cli.isolated_custom_gpu_worker,
+            disable_multi_lane: cli.isolated_custom_gpu_worker,
             isolated_custom_gpu_kernel_worker: cli.isolated_custom_gpu_worker,
             ..ServerConfig::default()
         };
@@ -391,7 +385,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             llm_client,
             wasm_module: cli.wasm,
             wasm_sha256: cli.wasm_sha256,
-            disable_multi_lane: cli.legacy_single_lane || cli.isolated_custom_gpu_worker,
+            disable_multi_lane: cli.isolated_custom_gpu_worker,
             isolated_custom_gpu_kernel_worker: cli.isolated_custom_gpu_worker,
             ..ServerConfig::default()
         };

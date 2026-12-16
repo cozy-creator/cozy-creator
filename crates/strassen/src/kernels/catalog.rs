@@ -461,7 +461,6 @@ pub fn sidecar_search_candidates_with(
     }
 
     if let Some(home) = home_dir {
-        push_unique(home.join(".cozy").join("bin").join(&filename));
         push_unique(
             home.join(".cozy")
                 .join("sidecars")
@@ -1258,10 +1257,6 @@ mod tests {
                 PathBuf::from("/usr/local/lib/cozy/strassen/libstrassen_kernels_sm90.so"),
                 linux_home
                     .join(".cozy")
-                    .join("bin")
-                    .join("libstrassen_kernels_sm90.so"),
-                linux_home
-                    .join(".cozy")
                     .join("sidecars")
                     .join(format!("v{}", env!("CARGO_PKG_VERSION")))
                     .join("libstrassen_kernels_sm90.so"),
@@ -1277,8 +1272,8 @@ mod tests {
             ]
         );
 
-        // Standalone binary (exe_dir outside ~/.cozy) still discovers ~/.cozy/bin and
-        // ~/.cozy/sidecars/v<version> without requiring STRASSEN_SIDECAR_PATH.
+        // Standalone binary (exe_dir outside ~/.cozy) discovers ~/.cozy/sidecars/v<version>
+        // without requiring STRASSEN_SIDECAR_PATH.
         let standalone_paths = sidecar_search_candidates_with(
             SmArch::Sm120,
             false,
@@ -1286,7 +1281,7 @@ mod tests {
             Some(Path::new("/tmp/my-rust-app/target/release")),
             Some(linux_home),
         );
-        assert!(standalone_paths.contains(&linux_home.join(".cozy/bin/libstrassen_kernels_sm120.so")));
+        assert!(!standalone_paths.contains(&linux_home.join(".cozy/bin/libstrassen_kernels_sm120.so")));
         assert!(standalone_paths.contains(
             &linux_home
                 .join(".cozy")

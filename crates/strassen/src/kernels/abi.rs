@@ -2516,40 +2516,31 @@ pub struct KernelSidecarBundle {
     quant: StrassenQuantOpsBundle,
 }
 
-/// Validate the optional `cozy_kernels_abi_version` symbol reported by a loaded sidecar.
+/// Validate the required `cozy_kernels_abi_version` symbol reported by a loaded sidecar.
 ///
 /// - Present and matching [`SIDECAR_ABI_VERSION`]: succeeds.
-/// - Present and mismatched: fails closed with [`Error::Kernel`].
-/// - Absent (legacy `strassen-v0.29.15` sidecars before the `strassen-v0.1.0` rebuild): logs a
-///   one-time warning and allows loading for transitional compatibility.
+/// - Present and mismatched, or absent: fails closed with [`Error::Kernel`].
 #[cfg(any(feature = "cuda", test))]
-fn validate_sidecar_abi_version(version: Option<u32>, path: &Path) -> Result<()> {
+fn validate_sidecar_abi_version(version: Option<u32>, path: &Path) -> Result<u32> {
     match version {
-        Some(v) if v == SIDECAR_ABI_VERSION => Ok(()),
+        Some(v) if v == SIDECAR_ABI_VERSION => Ok(v),
         Some(v) => Err(Error::Kernel(format!(
             "sidecar ABI mismatch for {}: expected v{SIDECAR_ABI_VERSION}, got v{v}",
             path.display()
         ))),
-        None => {
-            static WARNED_MISSING_ABI: std::sync::Once = std::sync::Once::new();
-            WARNED_MISSING_ABI.call_once(|| {
-                tracing::warn!(
-                    path = %path.display(),
-                    expected_abi = SIDECAR_ABI_VERSION,
-                    "loaded legacy Strassen kernel sidecar without `cozy_kernels_abi_version`; rebuild sidecars for strassen v0.1.0"
-                );
-            });
-            Ok(())
-        }
+        None => Err(Error::Kernel(format!(
+            "sidecar {} is missing required `cozy_kernels_abi_version` export (expected v{SIDECAR_ABI_VERSION})",
+            path.display()
+        ))),
     }
 }
 
 /// Dynamically open a Strassen kernel sidecar library at `path` and validate its
 /// `cozy_kernels_abi_version()` export against [`SIDECAR_ABI_VERSION`].
 ///
-/// Fails closed if the library cannot be loaded or reports a mismatched ABI version.
+/// Fails closed if the library cannot be loaded, lacks the export, or reports a mismatched ABI version.
 #[cfg(feature = "cuda")]
-pub fn probe_sidecar_abi_version(path: &Path) -> Result<Option<u32>> {
+pub fn probe_sidecar_abi_version(path: &Path) -> Result<u32> {
     // SAFETY: Loading a staged/installed native Strassen kernel sidecar to probe its
     // no-argument `cozy_kernels_abi_version() -> u32` export.
     let lib = unsafe { Library::new(path) }.map_err(|e| {
@@ -2564,8 +2555,7 @@ pub fn probe_sidecar_abi_version(path: &Path) -> Result<Option<u32>> {
             .ok()
             .map(|f| (*f)())
     };
-    validate_sidecar_abi_version(abi_version, path)?;
-    Ok(abi_version)
+    validate_sidecar_abi_version(abi_version, path)
 }
 
 #[cfg(feature = "cuda")]
@@ -3479,7 +3469,11 @@ mod tests {
     fn sidecar_abi_version_validation_fails_closed_on_mismatch() {
         let p = Path::new("/tmp/libstrassen_kernels_sm120.so");
         validate_sidecar_abi_version(Some(SIDECAR_ABI_VERSION), p).unwrap();
-        validate_sidecar_abi_version(None, p).unwrap();
+        let missing = validate_sidecar_abi_version(None, p).unwrap_err();
+        assert!(
+            missing.to_string().contains("cozy_kernels_abi_version"),
+            "unexpected error: {missing}"
+        );
         let err = validate_sidecar_abi_version(Some(SIDECAR_ABI_VERSION + 1), p).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("sidecar ABI mismatch"), "unexpected error: {msg}");

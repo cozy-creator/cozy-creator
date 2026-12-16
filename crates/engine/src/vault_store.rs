@@ -1038,7 +1038,7 @@ mod tests {
 
     fn keybag_json(generation: u64, tag: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
-            "format_version": 3,
+            "format_version": 1,
             "generation": generation,
             "ciphertext_slot": tag,
         }))
