@@ -66,6 +66,10 @@ __global__ void __launch_bounds__(kThreads) sol_route_128_kernel(
 
     __shared__ float s_warp_red0[kWarps];
     __shared__ float s_warp_red1[kWarps];
+    // Warps finish reading the means at different times. Keep both sets of
+    // partials alive until barrier 2 so no warp can overwrite another's input.
+    __shared__ float s_warp_sq0[kWarps];
+    __shared__ float s_warp_sq1[kWarps];
     __shared__ int32_t s_warp_cnt[kWarps];
 
     // ------------------------------------------------------------------------
@@ -160,8 +164,8 @@ __global__ void __launch_bounds__(kThreads) sol_route_128_kernel(
         }
     }
     if (lane == 0) {
-        s_warp_red0[warp] = w_sq0;
-        s_warp_red1[warp] = w_sq1;
+        s_warp_sq0[warp] = w_sq0;
+        s_warp_sq1[warp] = w_sq1;
     }
     __syncthreads();  // Barrier 2: warp variance sums visible.
 
@@ -169,8 +173,8 @@ __global__ void __launch_bounds__(kThreads) sol_route_128_kernel(
     float sq1 = 0.0f;
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) {
-        sq0 += s_warp_red0[w];
-        sq1 += s_warp_red1[w];
+        sq0 += s_warp_sq0[w];
+        sq1 += s_warp_sq1[w];
     }
     const float var0 = fmaxf(sq0 * inv_nk, 0.0f);
     const float var1 = fmaxf(sq1 * inv_nk, 0.0f);

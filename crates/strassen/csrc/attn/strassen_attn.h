@@ -71,7 +71,7 @@ STRASSEN_EXPORT int strassen_attn_sol_workspace_bytes(
     int seq_k,
     int head_dim,
     int sparse_mode,
-    int int8_pv,
+    int reserved_int8_pv,  // ABI slot, pass 1. Class A uses INT8 PV.
     int return_lse,
     size_t* out_bytes);
 
@@ -93,7 +93,7 @@ STRASSEN_EXPORT int strassen_attn_int8_dense_bf16(
     int64_t v_seq_stride,
     int64_t o_seq_stride,
     float scale,
-    int int8_pv,
+    int reserved_int8_pv,  // ABI slot, pass 1. Class A uses INT8 PV.
     const float* prev_k_mean,
     float* next_k_mean,
     cudaStream_t stream);
@@ -119,7 +119,7 @@ STRASSEN_EXPORT int strassen_attn_sol_bf16(
     float tau,
     int sink_q_tokens,
     int sink_k_tokens,
-    int int8_pv,
+    int reserved_int8_pv,  // ABI slot, pass 1. Class A uses INT8 PV.
     const float* prev_k_mean,
     float* next_k_mean,
     cudaStream_t stream);

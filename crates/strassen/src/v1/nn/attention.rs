@@ -1089,7 +1089,6 @@ impl Attention {
                                     s_k as i32,
                                     d as i32,
                                     false,
-                                    true,
                                     false,
                                 )?;
                                 ctx.scope(|ws_ctx| {
@@ -1112,7 +1111,6 @@ impl Attention {
                                         v_stride,
                                         o_stride,
                                         scale,
-                                        true,
                                         None,
                                         None,
                                         cuda.compute_stream(),
@@ -1371,7 +1369,6 @@ impl Attention {
                                         s_k as i32,
                                         d as i32,
                                         true,
-                                        true,
                                         false,
                                     )?;
                                     ctx.scope(|ws_ctx| {
@@ -1397,7 +1394,6 @@ impl Attention {
                                             policy.tau,
                                             0,
                                             prefix_clamped as i32,
-                                            true,
                                             None,
                                             None,
                                             cuda.compute_stream(),
