@@ -139,13 +139,23 @@ try {
 
     $AttnDir = Join-Path $CsrcDir "attn"
     if (Test-Path -LiteralPath $AttnDir -PathType Container) {
-        Write-Host "[strassen-kernels] compiling attn\{quant_prep,sol_route,attn_int8_sm80}.cu for sm_$NormArch (Class-A INT8 dense & Sol block-sparse attention, exact IEEE fp32)..."
-        foreach ($AttnUnit in @("quant_prep", "sol_route", "attn_int8_sm80")) {
+        Write-Host "[strassen-kernels] compiling attn\{quant_prep,sol_route,sol_approx_merge_tc,attn_int8_sm80,attn_wgmma_sm90,attn_tcgen05_sm100}.cu for sm_$NormArch (Class-A/B/C quantized & Sol block-sparse attention, exact IEEE fp32)..."
+        foreach ($AttnUnit in @("quant_prep", "sol_route", "sol_approx_merge_tc", "attn_int8_sm80")) {
             $AttnSrc = Join-Path $AttnDir "$AttnUnit.cu"
             $ObjAttn = Join-Path $BuildTmp "attn_$AttnUnit.obj"
             Invoke-Nvcc ($CommonFlags + @("-I$AttnDir", "-c", $AttnSrc, "-o", $ObjAttn))
             $Objs.Add($ObjAttn)
         }
+
+        $ObjAttnSm90 = Join-Path $BuildTmp "attn_wgmma_sm90.obj"
+        $Sm90Flags = if ($NormArch -eq "90") { $CommonAFlags } else { $CommonFlags }
+        Invoke-Nvcc ($Sm90Flags + @("-I$AttnDir", "-c", (Join-Path $AttnDir "attn_wgmma_sm90.cu"), "-o", $ObjAttnSm90))
+        $Objs.Add($ObjAttnSm90)
+
+        $ObjAttnSm100 = Join-Path $BuildTmp "attn_tcgen05_sm100.obj"
+        $Sm100Flags = if (@("100", "103") -contains $NormArch) { $CommonAFlags } else { $CommonFlags }
+        Invoke-Nvcc ($Sm100Flags + @("-I$AttnDir", "-c", (Join-Path $AttnDir "attn_tcgen05_sm100.cu"), "-o", $ObjAttnSm100))
+        $Objs.Add($ObjAttnSm100)
     }
 
     $EnableCozyKernels = if ($env:STRASSEN_INCLUDE_COZY_KERNELS) { $env:STRASSEN_INCLUDE_COZY_KERNELS } else { "auto" }

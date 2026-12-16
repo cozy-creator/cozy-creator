@@ -132,7 +132,11 @@ pub fn resolve_image_attention_policy(
     explicit_backend: Option<strassen::adapter::AttentionBackend>,
     arch: strassen::SmArch,
 ) -> strassen::Result<strassen::adapter::AttentionPolicy> {
-    let policy = strassen::adapter::AttentionPolicy::for_image_model(profile, arch);
+    let policy = strassen::adapter::AttentionPolicy::from_table(
+        strassen::adapter::ModelWorkload::ImageDit,
+        profile,
+        arch,
+    );
     match explicit_backend {
         Some(backend) => policy.with_validated_backend(backend, arch),
         None => Ok(policy),

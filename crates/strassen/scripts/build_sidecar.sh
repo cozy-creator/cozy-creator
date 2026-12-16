@@ -152,14 +152,40 @@ echo "[strassen-kernels] compiling strassen_audio_f32.cu for sm_${ARCH} (strict-
 OBJS+=("${BUILD_TMP}/strassen_audio_f32.o")
 
 if [[ -d "${CSRC_DIR}/attn" ]]; then
-    echo "[strassen-kernels] compiling attn/{quant_prep,sol_route,attn_int8_sm80}.cu for sm_${ARCH} (Class-A INT8 dense & Sol block-sparse attention, exact IEEE fp32 — NO --use_fast_math)..."
-    for attn_unit in quant_prep sol_route attn_int8_sm80; do
+    echo "[strassen-kernels] compiling attn/{quant_prep,sol_route,sol_approx_merge_tc,attn_int8_sm80,attn_wgmma_sm90,attn_tcgen05_sm100}.cu for sm_${ARCH} (Class-A/B/C quantized & Sol block-sparse attention, exact IEEE fp32 — NO --use_fast_math)..."
+    for attn_unit in quant_prep sol_route sol_approx_merge_tc attn_int8_sm80; do
         "${NVCC}" "${COMMON_FLAGS[@]}" \
             -I"${CSRC_DIR}/attn" \
             -c "${CSRC_DIR}/attn/${attn_unit}.cu" \
             -o "${BUILD_TMP}/attn_${attn_unit}.o"
         OBJS+=("${BUILD_TMP}/attn_${attn_unit}.o")
     done
+
+    if [[ "${ARCH}" == "90" ]]; then
+        "${NVCC}" "${COMMON_A_FLAGS[@]}" \
+            -I"${CSRC_DIR}/attn" \
+            -c "${CSRC_DIR}/attn/attn_wgmma_sm90.cu" \
+            -o "${BUILD_TMP}/attn_wgmma_sm90.o"
+    else
+        "${NVCC}" "${COMMON_FLAGS[@]}" \
+            -I"${CSRC_DIR}/attn" \
+            -c "${CSRC_DIR}/attn/attn_wgmma_sm90.cu" \
+            -o "${BUILD_TMP}/attn_wgmma_sm90.o"
+    fi
+    OBJS+=("${BUILD_TMP}/attn_wgmma_sm90.o")
+
+    if [[ "${ARCH}" == "100" || "${ARCH}" == "103" ]]; then
+        "${NVCC}" "${COMMON_A_FLAGS[@]}" \
+            -I"${CSRC_DIR}/attn" \
+            -c "${CSRC_DIR}/attn/attn_tcgen05_sm100.cu" \
+            -o "${BUILD_TMP}/attn_tcgen05_sm100.o"
+    else
+        "${NVCC}" "${COMMON_FLAGS[@]}" \
+            -I"${CSRC_DIR}/attn" \
+            -c "${CSRC_DIR}/attn/attn_tcgen05_sm100.cu" \
+            -o "${BUILD_TMP}/attn_tcgen05_sm100.o"
+    fi
+    OBJS+=("${BUILD_TMP}/attn_tcgen05_sm100.o")
 fi
 
 resolve_cozy_csrc() {

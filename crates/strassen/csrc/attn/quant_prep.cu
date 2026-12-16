@@ -559,6 +559,209 @@ __global__ void __launch_bounds__(kThreads) attn_fp8_hadamard_quant_kernel(
     }
 }
 
+// ============================================================================
+// 6. Warp-Tiled 2-Pass Pre-Transposed FP8 E4M3fn V Quantizer (`amax / 440.0f`)
+//    Shared by Hopper `sm_90a` Sage2Fp8/SolWgmma and Blackwell `sm_100a/103a` Fp8Dense/SolFp8
+// ============================================================================
+
+__global__ void __launch_bounds__(kHeadDim) attn_quant_v_fp8_reduce_scale_kernel(
+    const float* __restrict__ v_amax_partial,
+    float* __restrict__ v_scale,
+    int heads,
+    int num_v_chunks) {
+    const int head = blockIdx.x;
+    const int b = blockIdx.y;
+    const int d = threadIdx.x;  // 0..127
+    const int64_t bh = static_cast<int64_t>(b) * heads + head;
+
+    const float* src = v_amax_partial + bh * num_v_chunks * kHeadDim + d;
+    float amax = 0.0f;
+    for (int c = 0; c < num_v_chunks; ++c) {
+        amax = fmaxf(amax, src[static_cast<int64_t>(c) * kHeadDim]);
+    }
+    // Always current-call per-channel E4M3fn V-scales (never cached across steps).
+    v_scale[bh * kHeadDim + d] = fmaxf(amax / kFp8E4m3Max, kMinScale);
+}
+
+template <bool kEmitVm>
+__global__ void __launch_bounds__(kThreads) attn_quant_v_fp8_pass2_transpose_kernel(
+    const __nv_bfloat16* __restrict__ v,
+    const float* __restrict__ v_scale,
+    uint8_t* __restrict__ v_f8_t,
+    __nv_bfloat16* __restrict__ v_m,
+    int heads,
+    int seq_k,
+    int num_k_blk,
+    int seq_k_pad,
+    int64_t v_seq_stride) {
+    const int blk = blockIdx.x;
+    const int head = blockIdx.y;
+    const int b = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int64_t bh = static_cast<int64_t>(b) * heads + head;
+
+    __shared__ float s_inv_scale[kHeadDim];
+    __shared__ __align__(16) uint8_t s_tile[kSolBlockK][kHeadDim + 4];
+
+    if (tid < kHeadDim) {
+        s_inv_scale[tid] = 1.0f / v_scale[bh * kHeadDim + tid];
+    }
+    __syncthreads();
+
+    float inv_s[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        inv_s[c] = s_inv_scale[lane * 4 + c];
+    }
+
+    const __nv_bfloat16* v_head =
+        v + static_cast<int64_t>(b) * seq_k * v_seq_stride + static_cast<int64_t>(head) * kHeadDim;
+    const int k_block_start = blk * kSolBlockK;
+    const int r_base = warp * 8;
+
+    float v_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int dr = 0; dr < 8; ++dr) {
+        const int r_local = r_base + dr;
+        const int g_row = k_block_start + r_local;
+        uint32_t* smem32 = reinterpret_cast<uint32_t*>(&s_tile[r_local][lane * 4]);
+        if (g_row < seq_k) {
+            float vals[4];
+            load_bf16x4(v_head + static_cast<int64_t>(g_row) * v_seq_stride + lane * 4, vals);
+            *smem32 = float4_to_fp8_e4m3fn_x4(
+                vals[0] * inv_s[0],
+                vals[1] * inv_s[1],
+                vals[2] * inv_s[2],
+                vals[3] * inv_s[3]);
+            if (kEmitVm && blk < num_k_blk) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    v_sum[c] += vals[c];
+                }
+            }
+        } else {
+            *smem32 = 0u;
+        }
+    }
+    __syncthreads();
+
+    // Coalesced 8-byte (`uint2`) transposed stores into `v_f8_t[B, H, D=128, seq_k_pad]`.
+    uint8_t* v_t_head = v_f8_t + bh * static_cast<int64_t>(kHeadDim) * static_cast<int64_t>(seq_k_pad);
+    const int k_group = tid & 7;
+    const int k_off = k_group * 8;
+    const int d_base = tid >> 3;
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int d = d_base + it * 32;
+        uint2 packed;
+        packed.x = pack_u8x4(
+            s_tile[k_off + 0][d], s_tile[k_off + 1][d], s_tile[k_off + 2][d], s_tile[k_off + 3][d]);
+        packed.y = pack_u8x4(
+            s_tile[k_off + 4][d], s_tile[k_off + 5][d], s_tile[k_off + 6][d], s_tile[k_off + 7][d]);
+        *reinterpret_cast<uint2*>(
+            v_t_head + static_cast<int64_t>(d) * seq_k_pad + k_block_start + k_off) = packed;
+    }
+
+    if (kEmitVm && blk < num_k_blk) {
+        __shared__ float s_vm[kWarps][kHeadDim];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            s_vm[warp][lane * 4 + c] = v_sum[c];
+        }
+        __syncthreads();
+
+        if (tid < kHeadDim) {
+            float total = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) {
+                total += s_vm[w][tid];
+            }
+            const int len = min(kSolBlockK, seq_k - k_block_start);
+            const float inv = (len > 0) ? (1.0f / static_cast<float>(len)) : 0.0f;
+            v_m[(bh * num_k_blk + blk) * kHeadDim + tid] = f32_to_bf16(total * inv);
+        }
+    }
+}
+
+// ============================================================================
+// 7. Head-Major Padded FP8 Hadamard-128 Quantizer (+ Optional Unrotated Sol x_c)
+// ============================================================================
+
+template <bool kEmitXc>
+__global__ void __launch_bounds__(kThreads) attn_fp8_hadamard_quant_bhsd_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ head_descale,
+    uint8_t* __restrict__ out_fp8_bhsd,
+    __nv_bfloat16* __restrict__ x_c,
+    int heads,
+    int seq_len,
+    int seq_pad,
+    int num_blk,
+    int64_t x_seq_stride) {
+    const int blk = blockIdx.x;  // 64-token block covering [0..seq_pad)
+    const int head = blockIdx.y;
+    const int b = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int64_t bh = static_cast<int64_t>(b) * heads + head;
+
+    const float inv_scale = 1.0f / head_descale[bh];
+    const __nv_bfloat16* x_head =
+        x + static_cast<int64_t>(b) * seq_len * x_seq_stride + static_cast<int64_t>(head) * kHeadDim + lane * 4;
+    uint8_t* dst_head = out_fp8_bhsd + bh * static_cast<int64_t>(seq_pad) * kHeadDim + lane * 4;
+
+    const int blk_start = blk * kSolBlockQ;
+    const int r0 = blk_start + warp * 8;
+    float x_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+    for (int dr = 0; dr < 8; ++dr) {
+        const int row = r0 + dr;
+        uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst_head + static_cast<int64_t>(row) * kHeadDim);
+        if (row < seq_len) {
+            float v[4];
+            load_bf16x4(x_head + static_cast<int64_t>(row) * x_seq_stride, v);
+            if (kEmitXc && blk < num_blk) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    x_sum[c] += v[c];
+                }
+            }
+            hadamard_rotate_128(v, lane);
+            *dst32 = float4_to_fp8_e4m3fn_x4(
+                v[0] * inv_scale,
+                v[1] * inv_scale,
+                v[2] * inv_scale,
+                v[3] * inv_scale);
+        } else {
+            *dst32 = 0u;
+        }
+    }
+
+    if (kEmitXc && blk < num_blk) {
+        __shared__ float s_xsum[kWarps][kHeadDim];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            s_xsum[warp][lane * 4 + c] = x_sum[c];
+        }
+        __syncthreads();
+
+        if (tid < kHeadDim) {
+            float total = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) {
+                total += s_xsum[w][tid];
+            }
+            const int len = min(kSolBlockQ, seq_len - blk_start);
+            const float inv = (len > 0) ? (1.0f / static_cast<float>(len)) : 0.0f;
+            x_c[(bh * num_blk + blk) * kHeadDim + tid] = f32_to_bf16(total * inv);
+        }
+    }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -719,6 +922,94 @@ cudaError_t launch_fp8_hadamard_quant(
     const dim3 quant_grid(ceil_div(seq_len, kWarps), heads, batch);
     attn_fp8_hadamard_quant_kernel<<<quant_grid, kThreads, 0, stream>>>(
         x, out_descale, out_fp8, heads, seq_len, x_seq_stride);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_quant_v_fp8_transposed(
+    const __nv_bfloat16* v,
+    float* v_amax_partial,
+    uint8_t* v_f8_t,
+    float* v_scale,
+    __nv_bfloat16* v_m,
+    int batch,
+    int heads,
+    int seq_k,
+    int num_k_blk,
+    int num_v_chunks,
+    int seq_k_pad,
+    int64_t v_seq_stride,
+    cudaStream_t stream) {
+    const dim3 amax_grid(num_v_chunks, heads, batch);
+    attn_quant_v_pass1_amax_kernel<<<amax_grid, kThreads, 0, stream>>>(
+        v, v_amax_partial, heads, seq_k, num_v_chunks, v_seq_stride);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return err;
+    }
+
+    const dim3 red_grid(heads, batch, 1);
+    attn_quant_v_fp8_reduce_scale_kernel<<<red_grid, kHeadDim, 0, stream>>>(
+        v_amax_partial, v_scale, heads, num_v_chunks);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return err;
+    }
+
+    const int pad_blks = seq_k_pad / kSolBlockK;
+    const dim3 quant_grid(pad_blks, heads, batch);
+    if (v_m != nullptr) {
+        attn_quant_v_fp8_pass2_transpose_kernel<true><<<quant_grid, kThreads, 0, stream>>>(
+            v, v_scale, v_f8_t, v_m, heads, seq_k, num_k_blk, seq_k_pad, v_seq_stride);
+    } else {
+        attn_quant_v_fp8_pass2_transpose_kernel<false><<<quant_grid, kThreads, 0, stream>>>(
+            v, v_scale, v_f8_t, nullptr, heads, seq_k, num_k_blk, seq_k_pad, v_seq_stride);
+    }
+    return cudaGetLastError();
+}
+
+cudaError_t launch_fp8_hadamard_quant_bhsd(
+    const __nv_bfloat16* x,
+    uint8_t* out_fp8_bhsd,
+    float* out_descale,
+    __nv_bfloat16* x_c,
+    int batch,
+    int heads,
+    int seq_len,
+    int seq_pad,
+    int num_blk,
+    int64_t x_seq_stride,
+    cudaStream_t stream) {
+    const int total_bh = batch * heads;
+    cudaError_t err = cudaMemsetAsync(
+        out_descale, 0, static_cast<size_t>(total_bh) * sizeof(float), stream);
+    if (err != cudaSuccess) {
+        return err;
+    }
+
+    const dim3 amax_grid(ceil_div(seq_len, kFp8AmaxChunkRows), heads, batch);
+    attn_fp8_hadamard_amax_chunk_kernel<<<amax_grid, kThreads, 0, stream>>>(
+        x, out_descale, heads, seq_len, x_seq_stride);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return err;
+    }
+
+    attn_fp8_hadamard_finalize_descale_kernel<<<ceil_div(total_bh, 128), 128, 0, stream>>>(
+        out_descale, total_bh);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return err;
+    }
+
+    const int pad_blks = seq_pad / kSolBlockQ;
+    const dim3 quant_grid(pad_blks, heads, batch);
+    if (x_c != nullptr) {
+        attn_fp8_hadamard_quant_bhsd_kernel<true><<<quant_grid, kThreads, 0, stream>>>(
+            x, out_descale, out_fp8_bhsd, x_c, heads, seq_len, seq_pad, num_blk, x_seq_stride);
+    } else {
+        attn_fp8_hadamard_quant_bhsd_kernel<false><<<quant_grid, kThreads, 0, stream>>>(
+            x, out_descale, out_fp8_bhsd, nullptr, heads, seq_len, seq_pad, num_blk, x_seq_stride);
+    }
     return cudaGetLastError();
 }
 

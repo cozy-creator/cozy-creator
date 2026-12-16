@@ -126,8 +126,7 @@ function snapped(ratio: number, shapes: string[]): string {
   return shapes.reduce((best, shape) => (off(shape) < off(best) ? shape : best))
 }
 
-/** The shape a pulled corner sets: the nearest its tool lists; else, within its bounds, a standard one within about 2%, and past that what
- *  was pulled (cl-936; Paul, 11-13: "users can resize to arbitrary ratios, but you should probably round to more commonly used ratios"). */
+/** The shape a pulled corner sets: the nearest its tool lists; else, within its bounds, the nearest clean standard ratio. */
 export function shapeNear(field: ToolField, ratio: number): string {
   const ratios = ratiosOf(field)
   if (ratios.length) return snapped(ratio, ratios)

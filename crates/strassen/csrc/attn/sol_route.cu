@@ -8,7 +8,7 @@
 // - Caches coarse FP32 scores in dynamic shared memory for `num_k_blk <= 4096` (up to 262k tokens),
 //   eliminating the 2nd and 3rd HBM scans of `K_c`.
 // - 100% 8-warp cooperative thresholding & deterministic sorted compaction with 3 total
-//   `__syncthreads()` barriers (down from 49-55) and zero `if (warp == 0)` serialization.
+//   `__syncthreads()` barriers (down from 49-55) and zero warp-0 serialization.
 // - Compiled WITHOUT `--use_fast_math` for exact IEEE-754 `mu + tau * sqrtf(var)`.
 
 #include "common.cuh"
@@ -313,6 +313,124 @@ __global__ void __launch_bounds__(kThreads) sol_route_128_kernel(
     }
 }
 
+// ============================================================================
+// 4x2 Super-Tile Pooling (`64x64` Sol bitmask -> `256x128` Blackwell FA4-FP8 super-tiles)
+// Guarantees pooled[q_tile, k_tile] is strictly a superset of 64x64 exact decisions.
+// ============================================================================
+
+__global__ void __launch_bounds__(kThreads) sol_pool_4x2_kernel(
+    const uint32_t* __restrict__ exact_bitmask,
+    int8_t* __restrict__ pooled_mask,
+    int32_t* __restrict__ pooled_counts,
+    int32_t* __restrict__ pooled_indices,
+    int heads,
+    int num_q_cta,
+    int num_k_blk,
+    int num_k_words,
+    int q_tiles_256,
+    int k_tiles_128,
+    int q_tile_start,
+    int sink_q_end_tile,
+    int sink_k_end_tile) {
+    const int q_tile = blockIdx.x + q_tile_start;
+    const int head = blockIdx.y;
+    const int b = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int64_t bh = static_cast<int64_t>(b) * heads + head;
+
+    const int cta0 = q_tile * 2;
+    const int cta1 = cta0 + 1;
+    const uint32_t* mask0 = exact_bitmask + (bh * num_q_cta + cta0) * num_k_words;
+    const uint32_t* mask1 =
+        (cta1 < num_q_cta) ? (exact_bitmask + (bh * num_q_cta + cta1) * num_k_words) : nullptr;
+
+    int8_t* out_mask = pooled_mask + (bh * q_tiles_256 + q_tile) * k_tiles_128;
+    int32_t* out_idx = pooled_indices + (bh * q_tiles_256 + q_tile) * k_tiles_128;
+
+    const bool q_is_sink = (q_tile < sink_q_end_tile);
+    const int num_kt_words = ceil_div(k_tiles_128, 32);
+    const int words_per_warp = ceil_div(num_kt_words, kWarps);
+    const int w_begin = warp * words_per_warp;
+    const int w_end = min(num_kt_words, w_begin + words_per_warp);
+
+    __shared__ int32_t s_warp_cnt[kWarps];
+
+    // Pass 1: compute pooled_mask[kt] and per-warp exact super-tile count.
+    int warp_cnt = 0;
+    for (int w = w_begin; w < w_end; ++w) {
+        const int kt = w * 32 + lane;
+        bool exact = false;
+        if (kt < k_tiles_128) {
+            if (q_is_sink || kt < sink_k_end_tile) {
+                exact = true;
+            } else {
+                const int j0 = kt * 2;
+                const int j1 = j0 + 1;
+                const int w0 = j0 >> 5;
+                const int b0 = j0 & 31;
+                uint32_t m = mask0[w0];
+                if (mask1 != nullptr) {
+                    m |= mask1[w0];
+                }
+                if ((m >> b0) & 1u) {
+                    exact = true;
+                } else if (j1 < num_k_blk) {
+                    const int w1 = j1 >> 5;
+                    const int b1 = j1 & 31;
+                    uint32_t m1 = mask0[w1];
+                    if (mask1 != nullptr) {
+                        m1 |= mask1[w1];
+                    }
+                    if ((m1 >> b1) & 1u) {
+                        exact = true;
+                    }
+                }
+            }
+            out_mask[kt] = exact ? int8_t{1} : int8_t{0};
+        }
+        const uint32_t wm = __ballot_sync(0xffffffffu, exact);
+        warp_cnt += __popc(wm);
+    }
+
+    if (lane == 0) {
+        s_warp_cnt[warp] = warp_cnt;
+    }
+    __syncthreads();
+
+    int write_pos = 0;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+        if (w < warp) {
+            write_pos += s_warp_cnt[w];
+        }
+    }
+    if (tid == 0) {
+        int total = 0;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            total += s_warp_cnt[w];
+        }
+        pooled_counts[bh * q_tiles_256 + q_tile] = total;
+    }
+
+    // Pass 2: deterministic ascending compaction of exact super-tile indices.
+    const uint32_t lane_prefix_mask = (1u << lane) - 1u;
+    for (int w = w_begin; w < w_end; ++w) {
+        const int kt = w * 32 + lane;
+        const bool exact = (kt < k_tiles_128) && (out_mask[kt] != 0);
+        const uint32_t wm = __ballot_sync(0xffffffffu, exact);
+        if (wm != 0u) {
+            if (exact) {
+                const int lane_off = __popc(wm & lane_prefix_mask);
+                out_idx[write_pos + lane_off] = kt;
+            }
+            write_pos += __popc(wm);
+        }
+    }
+}
+
 }  // namespace
 
 cudaError_t launch_sol_route(
@@ -352,6 +470,34 @@ cudaError_t launch_sol_route(
             heads, q_start_row, q_cta_start, num_q_cta, num_q_blk, num_k_blk, num_k_words,
             sink_q_end_blk, sink_k_end_blk, scale_log2, tau);
     }
+    return cudaGetLastError();
+}
+
+cudaError_t launch_sol_pool_4x2(
+    const uint32_t* exact_bitmask,
+    int8_t* pooled_mask,
+    int32_t* pooled_counts,
+    int32_t* pooled_indices,
+    int batch,
+    int heads,
+    int num_q_cta,
+    int num_k_blk,
+    int num_k_words,
+    int q_tiles_256,
+    int k_tiles_128,
+    int q_tile_start,
+    int sink_q_end_tile,
+    int sink_k_end_tile,
+    cudaStream_t stream) {
+    const int active_tiles = q_tiles_256 - q_tile_start;
+    if (active_tiles <= 0) {
+        return cudaSuccess;
+    }
+    const dim3 grid(active_tiles, heads, batch);
+    sol_pool_4x2_kernel<<<grid, kThreads, 0, stream>>>(
+        exact_bitmask, pooled_mask, pooled_counts, pooled_indices,
+        heads, num_q_cta, num_k_blk, num_k_words, q_tiles_256, k_tiles_128,
+        q_tile_start, sink_q_end_tile, sink_k_end_tile);
     return cudaGetLastError();
 }
 

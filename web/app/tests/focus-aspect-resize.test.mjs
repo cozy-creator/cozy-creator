@@ -207,3 +207,29 @@ test("computeCenterFitResize normalizes inverted ratio bounds and invalid minExt
   }
 })
 
+test("STANDARD_RATIOS omits obscure cinema decimals and ratioWords snaps cleanly to nearest standard ratio", async () => {
+  const { STANDARD_RATIOS } = await loadTs("api/calcifer.ts")
+  const { ratioWords } = await loadTs("canvas/ratios.ts")
+
+  assert.deepEqual(STANDARD_RATIOS, [
+    "16:9", "9:16", "1:1", "4:3", "3:4", "4:5", "5:4", "3:2", "2:3", "21:9", "9:21", "2:1", "1:2",
+  ])
+  for (const dropped of ["2.39:1", "1.85:1", "1.90:1", "1.43:1", "1.37:1", "1.66:1"]) {
+    assert.equal(STANDARD_RATIOS.includes(dropped), false, `${dropped} must not be in STANDARD_RATIOS`)
+  }
+
+  // Arbitrary decimals and non-standard fractions snap to nearest standard whole ratio.
+  assert.equal(ratioWords("1.43:1"), "3:2")
+  assert.equal(ratioWords("2.39:1"), "21:9")
+  assert.equal(ratioWords("1.85:1"), "16:9")
+  assert.equal(ratioWords("1.37:1"), "4:3")
+  assert.equal(ratioWords("7:5"), "4:3")
+  assert.equal(ratioWords("9:7"), "5:4")
+  assert.equal(ratioWords(1344 / 768), "16:9")
+  assert.equal(ratioWords("auto"), "auto")
+
+  // Respects `fits` bounds and only falls back to simplest whole ratio when no standard ratio fits.
+  assert.equal(ratioWords("1.43:1", (r) => r >= 0.75 && r <= 1.35), "4:3")
+  assert.equal(ratioWords("3:1", (r) => r >= 2.5 && r <= 4.0), "3:1")
+})
+

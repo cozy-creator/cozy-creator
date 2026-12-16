@@ -88,7 +88,9 @@ use steppe_h3_video::{
 use steppe_h3_video::{
     SteppeH3VideoConfig, SteppeH3VideoTransformer, looks_like_steppe_h3_video_component,
 };
-use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy};
+use strassen::adapter::{
+    AttentionBackend, AttentionPolicy, InferenceProfile, LoraSet, ModelWorkload, QuantPolicy,
+};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 #[cfg(feature = "cuda")]
@@ -1088,19 +1090,20 @@ impl MinimaxH3Request {
         })
     }
 
-    /// Resolve the effective MiniMax-H3 [`AttentionPolicy`] for `arch` from `profile` + optional
-    /// explicit `attention_backend` override.
+    /// Resolve the effective MiniMax-H3 [`AttentionPolicy`] for `arch` from the declarative
+    /// [`strassen::adapter::AttentionTable`] (`profile` + optional explicit `attention_backend`
+    /// override).
     ///
-    /// **Owner decision (2026-12-11):** Defaults to [`InferenceProfile::Fast`] (`4+4` Hybrid Sol
-    /// on Turbo, `10+20` on Regular; `sm_90` stays on Hopper WGMMA FA3 across all lengths unless
-    /// explicitly Sol-pinned via `attention_backend`, per live H100 15s `37.0s` FA3 vs `70.2s` Sol).
-    /// Callers can opt into 100% lossless dense via `profile = "quality"` or `"exact"`.
+    /// Defaults to [`InferenceProfile::Fast`] (`4+4` Hybrid Sol on Turbo, `10+20` on Regular;
+    /// `SolInt8` on SM80–89/120–121, native Hopper `SolWgmma` on SM90, native Blackwell `SolFp8`
+    /// on SM100/103). Callers can opt into 100% lossless dense via `profile = "quality"` or `"exact"`.
     pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        let base = if self.turbo {
-            AttentionPolicy::for_h3_turbo(self.profile, arch)
+        let workload = if self.turbo {
+            ModelWorkload::H3Turbo
         } else {
-            AttentionPolicy::for_h3_regular(self.profile, arch)
+            ModelWorkload::H3Regular
         };
+        let base = AttentionPolicy::from_table(workload, self.profile, arch);
         match self.attention_backend {
             Some(backend) => base.with_validated_backend(backend, arch),
             None => Ok(base),
@@ -2359,8 +2362,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         }
     }
 
-    let _ = send_stage_frame(writer, request_id, "encoding prompt");
-    let hs: ExtractedHiddenStates = resolve_hidden_states_cached(
+    let hs: ExtractedHiddenStates = crate::llm_client::resolve_hidden_states_cached_with_stage(
         llm_cfg,
         llm_cache,
         req.precomputed_hidden_states.as_deref(),
@@ -2371,6 +2373,9 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
             Some(text_dim),
         ),
         "MiniMax-H3 Qwen3-VL hidden states",
+        |stage| {
+            let _ = send_stage_frame(writer, request_id, stage);
+        },
     )?;
 
     if cancel_flag.load(Ordering::Acquire) {
@@ -5364,7 +5369,7 @@ impl MinimaxH3UpscaleRequest {
     /// Resolve the Regenerate-2K [`AttentionPolicy`] for `arch` (`1+rest` under default `Fast`,
     /// `0+all tau=1.75` under `Aggressive`, 100% lossless under `Quality`/`Exact`).
     pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
-        let base = AttentionPolicy::for_h3_regenerate(self.profile, arch);
+        let base = AttentionPolicy::from_table(ModelWorkload::H3Regenerate, self.profile, arch);
         match self.attention_backend {
             Some(backend) => base.with_validated_backend(backend, arch),
             None => Ok(base),
@@ -9298,7 +9303,7 @@ mod tests {
         let default_pol_4090 = default_req.resolve_attention_policy(SmArch::Sm89).unwrap();
         assert_eq!(default_pol_4090.backend, AttentionBackend::SolInt8);
         assert_eq!(default_pol_4090.dense_first_steps, 4);
-        assert_eq!(default_pol_4090.min_sol_seq_len, 0);
+        assert_eq!(default_pol_4090.min_seq_len, 0);
 
         let regular_req = MinimaxH3Request::from_payload(
             &json!({"prompt": "cinematic neon", "turbo": false}),
@@ -9310,7 +9315,7 @@ mod tests {
         let regular_pol_4090 = regular_req.resolve_attention_policy(SmArch::Sm89).unwrap();
         assert_eq!(regular_pol_4090.backend, AttentionBackend::SolInt8);
         assert_eq!(regular_pol_4090.dense_first_steps, 10);
-        assert_eq!(regular_pol_4090.min_sol_seq_len, 0);
+        assert_eq!(regular_pol_4090.min_seq_len, 0);
         let default_turbo_req = MinimaxH3Request::from_payload(
             &json!({"prompt": "cinematic neon"}),
             "generate_turbo",
@@ -9321,25 +9326,33 @@ mod tests {
         let default_turbo_4090 = default_turbo_req.resolve_attention_policy(SmArch::Sm89).unwrap();
         assert_eq!(default_turbo_4090.backend, AttentionBackend::SolInt8);
         assert_eq!(default_turbo_4090.dense_first_steps, 4);
-        assert_eq!(default_turbo_4090.min_sol_seq_len, 0);
+        assert_eq!(default_turbo_4090.min_seq_len, 0);
         let default_pol_h100 = default_turbo_req.resolve_attention_policy(SmArch::Sm90).unwrap();
-        assert_eq!(default_pol_h100.backend, AttentionBackend::SolInt8);
+        assert_eq!(default_pol_h100.backend, AttentionBackend::SolWgmma);
+        assert_eq!(default_pol_h100.dense_step_backend, AttentionBackend::Sage2Fp8);
         assert_eq!(
-            default_pol_h100.min_sol_seq_len,
-            strassen::adapter::H3_SM90_MIN_SOL_SEQ_LEN
+            default_pol_h100.min_seq_len,
+            strassen::adapter::H3_DATACENTER_MIN_SOL_SEQ_LEN
         );
-        // Live 1× H100 SXM 15s measurement (~99k tokens): 37.0 s/step FA3 vs 70.2 s/step Sol, so
-        // default H100 policy stays on Auto across both 5s (33k) and 15s (99k).
+        // Hopper H100 uses native WGMMA Sage2Fp8 on dense warmup / short sequences (< 16k),
+        // and native WGMMA SolWgmma on long 5s/15s clips (33k–99k tokens).
+        assert_eq!(
+            default_pol_h100
+                .effective_backend(SmArch::Sm90, 5, 4, 8, 8_192, 512, false)
+                .unwrap(),
+            AttentionBackend::Sage2Fp8
+        );
         for seq_len in [33_000usize, 99_000] {
             assert_eq!(
                 default_pol_h100
                     .effective_backend(SmArch::Sm90, 5, 4, 8, seq_len, 1000, false)
                     .unwrap(),
-                AttentionBackend::Auto
+                AttentionBackend::SolWgmma
             );
         }
         let default_pol_b300 = default_turbo_req.resolve_attention_policy(SmArch::Sm103).unwrap();
         assert_eq!(default_pol_b300.backend, AttentionBackend::SolFp8);
+        assert_eq!(default_pol_b300.dense_step_backend, AttentionBackend::Fp8Dense);
 
         // Explicit `profile: "quality"` and `"exact"` opt into 100% lossless dense attention.
         for lossless in ["quality", "exact"] {
@@ -9366,7 +9379,7 @@ mod tests {
         assert_eq!(up_pol_5090.dense_first_steps, 1);
 
         // 2. Explicit `profile: "fast"` on turbo resolves Sol 4+4 on SM89 and SolFp8 on SM103,
-        //    and explicit `attention_backend: "sol-int8"` on SM90 clears `min_sol_seq_len` to 0.
+        //    and explicit `attention_backend: "sol-int8"` on SM90 clears `min_seq_len` to 0.
         let fast_turbo = MinimaxH3Request::from_payload(
             &json!({"prompt": "neon", "turbo": true, "profile": "fast"}),
             "generate_turbo",
@@ -9387,7 +9400,7 @@ mod tests {
         .unwrap()
         .resolve_attention_policy(SmArch::Sm90)
         .unwrap();
-        assert_eq!(pinned_sol_h100.min_sol_seq_len, 0);
+        assert_eq!(pinned_sol_h100.min_seq_len, 0);
         assert_eq!(
             pinned_sol_h100
                 .effective_backend(SmArch::Sm90, 5, 10, 30, 99_000, 1000, false)
@@ -9478,6 +9491,7 @@ mod tests {
             "flash-attn3-fp8",
             "sageattention-fp16pv",
             "flashinfer-bf16-fp8",
+            "sol-bf16-pv",
         ] {
             let err = MinimaxH3Request::from_payload(
                 &json!({"prompt": "neon", "attention_backend": retired}),
@@ -9532,7 +9546,11 @@ mod tests {
             SmArch::Sm89,
         )
         .unwrap();
-        assert_eq!(img_pol.backend, AttentionBackend::Attn4);
+        assert_eq!(img_pol.backend, AttentionBackend::Int8Dense);
+        assert_eq!(
+            img_pol.min_seq_len,
+            strassen::adapter::IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN
+        );
         assert_eq!(img_pol.outlier_layers, vec![0]);
     }
 

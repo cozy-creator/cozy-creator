@@ -74,10 +74,10 @@ test("progress formatting NEVER prints 'time left unknown' or '0s left' and show
     assert.equal(secondsLeft(overdue), undefined)
     assert.equal(eta(overdue), null)
     const overdueWork = workWords(overdue, now)
-    assert.equal(overdueWork, "Rendering, step 8 of 8 · 14s")
+    assert.equal(overdueWork, "Denoising, step 8 of 8 · 14s")
     assert.doesNotMatch(overdueWork, /0s left|time left unknown/i)
     const overdueProgress = progressWords(overdue, { now })
-    assert.equal(overdueProgress, "Rendering · step 8 of 8 · 14s")
+    assert.equal(overdueProgress, "Denoising · step 8 of 8 · 14s")
     assert.doesNotMatch(overdueProgress, /0s left|time left unknown/i)
   }
 
@@ -96,11 +96,11 @@ test("progress formatting NEVER prints 'time left unknown' or '0s left' and show
       eta_basis: "steps",
     },
   })
-  assert.equal(stageLine(stepping.progress), "Rendering, step 3 of 8")
+  assert.equal(stageLine(stepping.progress), "Denoising, step 3 of 8")
   assert.equal(secondsLeft(stepping), 4)
   assert.equal(eta(stepping), "4s left")
-  assert.equal(workWords(stepping, now), "Rendering, step 3 of 8 · 4s left")
-  assert.equal(progressWords(stepping, { now }), "Rendering · step 3 of 8 · 4s left")
+  assert.equal(workWords(stepping, now), "Denoising, step 3 of 8 · 4s left")
+  assert.equal(progressWords(stepping, { now }), "Denoising · step 3 of 8 · 4s left")
 })
 
 test("cancel_requested and canceled status immediately override stale stage, queue position, and ETA", async () => {

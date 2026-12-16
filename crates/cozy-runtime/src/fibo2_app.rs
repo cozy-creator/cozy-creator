@@ -677,15 +677,18 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         prompt_llm_images.push(to_llm_rgb(strip)?);
     }
 
-    let _ = send_stage_frame(writer, request_id, "encoding prompt");
-    let prompt_bundles: Fibo2TextBundles = resolve_fibo2_bundles_cached(
-        llm_cfg,
-        llm_cache,
-        extras.hidden_states_path.as_deref(),
-        &formatted_prompt,
-        prompt_llm_images,
-        layer_dim,
-    )?;
+    let prompt_bundles: Fibo2TextBundles =
+        crate::llm_client::resolve_fibo2_bundles_cached_with_stage(
+            llm_cfg,
+            llm_cache,
+            extras.hidden_states_path.as_deref(),
+            &formatted_prompt,
+            prompt_llm_images,
+            layer_dim,
+            |stage| {
+                let _ = send_stage_frame(writer, request_id, stage);
+            },
+        )?;
 
     let base_bundles = if has_text_images && te_edit_images.is_empty() {
         let base_prompt = prepare_t2i_prompt(&caption, Some(""));
