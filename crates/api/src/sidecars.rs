@@ -1686,6 +1686,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn published_cuda_targets_are_installable_on_their_platforms() {
+        for (cap, tag) in [
+            ("8.0", "sm80"), ("8.6", "sm86"), ("8.9", "sm89"), ("9.0", "sm90"),
+            ("10.0", "sm100"), ("10.3a", "sm103"), ("12.0", "sm120"), ("12.1", "sm121"),
+        ] {
+            let gpu = parse_nvidia_smi_output(&format!("{cap}, device"));
+            let supported = (Some(GpuBackend::Cuda(vec![tag.to_owned()])), vec![]);
+            assert_eq!(detect_gpu_backend_from_gpus(&gpu, "linux"), supported, "{cap}");
+            for arch in ["x86_64", "aarch64"] {
+                let target = format!("{arch}-unknown-linux-gnu");
+                let (asset, local) = sidecar_asset_and_local_name(&target, tag).unwrap();
+                assert_eq!(asset, format!("libstrassen_kernels_{tag}-linux-{arch}.so"));
+                assert_eq!(local, format!("libstrassen_kernels_{tag}.so"));
+            }
+            let windows = detect_gpu_backend_from_gpus(&gpu, "windows");
+            if matches!(tag, "sm86" | "sm89" | "sm120") {
+                assert_eq!(windows, supported);
+            } else {
+                assert_eq!(windows, (None, vec![tag.to_owned()]));
+            }
+        }
+        let mixed = parse_nvidia_smi_output("10.3, first\n12.1, second\n10.3, duplicate\n8.9, third");
+        assert_eq!(
+            detect_gpu_backend_from_gpus(&mixed, "linux"),
+            (Some(GpuBackend::Cuda(vec!["sm103".into(), "sm121".into(), "sm89".into()])), vec![])
+        );
+        assert_eq!(
+            detect_gpu_backend_from_gpus(&mixed, "windows"),
+            (Some(GpuBackend::Cuda(vec!["sm89".into()])), vec!["sm103".into(), "sm121".into()])
+        );
+    }
+
+    #[test]
     fn parse_sm_arch_maps_nvidia_compute_capabilities_and_rejects_non_cuda() {
         assert_eq!(parse_sm_arch("8.0").as_deref(), Some("sm80"));
         assert_eq!(parse_sm_arch("8.6").as_deref(), Some("sm86"));
