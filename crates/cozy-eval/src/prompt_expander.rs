@@ -7969,6 +7969,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn all_arms_check_score_only_provenance_and_keep_the_rendered_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = prompt_expander_model_catalog().into_iter()
+            .find(|spec| spec.name == "qwen-image-2").unwrap();
+        let mut item = test_prompt_expander_corpus().items.into_iter()
+            .find(|item| item.id == "test_edit_01").unwrap();
+        item.reference.as_mut().unwrap().path = Some("ref.png".into());
+        let media = dir.path().join("candidate.png");
+        let meta = dir.path().join("candidate.meta.json");
+        let reference = dir.path().join("ref.png");
+        write_image_rgb(&media, &vec![127; 32 * 32 * 3], 32, 32).unwrap();
+        let cfg = PromptExpanderConfig {
+            datasets_dir: dir.path().to_owned(),
+            score_only: true,
+            ..Default::default()
+        };
+        for &arm in PromptExpanderArm::all() {
+            fs::write(&reference, b"original").unwrap();
+            let key = arm_key(&model, &item, arm, item.seed, &cfg).unwrap();
+            let record = empty_arm_outcome(arm, ArmRunStatus::Ok,
+                "prompt used for this render".into(), None, None, None, None, None, String::new());
+            crate::render_cache::save(&meta, &media, key.clone(), &record, true).unwrap();
+            let hit = cached_arm(&media, &meta, &key, false, &cfg).unwrap().unwrap();
+            assert_eq!(hit.prompt_sent, record.prompt_sent);
+            assert_eq!(hit.arm, arm);
+            assert_eq!(hit.status, ArmRunStatus::SkippedExisting);
+            let other = arm_key(&model, &item, arm, item.seed + 1, &cfg).unwrap();
+            assert!(cached_arm(&media, &meta, &other, false, &cfg).is_err());
+            fs::write(&reference, b"changed").unwrap();
+            let other = arm_key(&model, &item, arm, item.seed, &cfg).unwrap();
+            assert!(cached_arm(&media, &meta, &other, false, &cfg).is_err());
+            let live = PromptExpanderConfig { score_only: false, ..cfg.clone() };
+            assert!(cached_arm(&media, &meta, &other, false, &live).unwrap().is_none());
+        }
+    }
+
     fn seed_control_arms(cfg: &PromptExpanderConfig, model: &ModelSpec, items: &[&PromptExpanderItem], png: &[u8]) {
         for item in items {
             for arm in [PromptExpanderArm::Raw, PromptExpanderArm::OfficialPe] {
