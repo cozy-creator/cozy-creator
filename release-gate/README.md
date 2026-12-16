@@ -102,5 +102,3 @@ name the rental (the account's rentals are one pool, cl-1224).
   `group-formation`, `install-share`, `io-fault`, `lane-floor`, `llm-stream`, `llm-tools`,
   `llm-two-gpus`, `lm-construct`, `ltx-images`, `one-pool`, `orbit`, `user-flow` (xs-203: Paul's flow through
   the page on real rentals). `bundle` runs several on one rental; `gpu-reader` is `ab`'s helper.
-- **Local ad-hoc GPU checks:** `scripts/gpu-check.py` (manual-only local CLI using `~/.cozy` with `$0` pre-flight,
-  `--cap` budget guard, clean terminal summary table, and strict `rentals.count == 0` teardown verification).
