@@ -4,6 +4,7 @@ import { hashFile, inLine, sendFile } from "../api/upload"
 import { say } from "../ui/notes"
 import type { Asset, Imported, Card, Tool, Opened } from "../api/calcifer"
 import { CARD_WIDTH, type CanvasStore, type CarriedFile, type MediaKind, type Pushes, type Stage } from "./CanvasStore"
+import { clampCardBox, clampWorldPoint } from "./board/Camera"
 import { startingFields, TEXT_TOOL } from "./controls"
 import { type CopiedBox, copyOf } from "./copy"
 import { asName, nameKey, stemName } from "./names"
@@ -88,10 +89,10 @@ export class Placer {
     })
     for (let row = 0; row * columns < placing.length; row++) {
       const boxes = placing.slice(row * columns, (row + 1) * columns)
-      boxes.forEach(({ file, view }, column) => {
+      boxes.forEach(({ file, view, tall }, column) => {
         const i = row * columns + column
         const key = `placing:${++this.nextKey}`
-        const at = { x: Math.round(left + column * (CARD_WIDTH + GAP)), y: Math.round(top), w: CARD_WIDTH }
+        const at = clampCardBox({ x: Math.round(left + column * (CARD_WIDTH + GAP)), y: Math.round(top), w: CARD_WIDTH }, tall)
         // Its step is made when it's sent; what it pushes aside as it's dropped is part of it already.
         const by = edit ?? crypto.randomUUID()
         this.store.addPlacing(key, view.name, view.placing, at, { naming: files.length === 1 && !then, preview: pictures[i]?.url, aspect: view.aspect }, by)
@@ -104,7 +105,8 @@ export class Placer {
   /** A tool dropped at a point: an asset of it, there at once, as wide as what it makes and called what its tool says, `fields` with what it starts with
    *  (a checkpoint dropped is on it). Dropping keeps the current canvas interaction mode. The name it's placed under. */
   addTool(tool: Tool, point: { x: number; y: number }, fields?: Record<string, unknown>): string {
-    const at = { x: Math.round(point.x - CARD_WIDTH / 2), y: Math.round(point.y - 16) }
+    const bounded = clampCardBox({ x: Math.round(point.x - CARD_WIDTH / 2), y: Math.round(point.y - 16), w: CARD_WIDTH })
+    const at = { x: bounded.x, y: bounded.y }
     const text = tool.id === TEXT_TOOL.id
     const timeline = tool.fields.some((field) => field.type === "timeline") ? { fps: 24, tracks: [{ clips: [] }] } : undefined
     const initial = startingFields(tool)
@@ -131,10 +133,10 @@ export class Placer {
     const top = Math.min(...boxes.map(({ at }) => at.y))
     const w = Math.max(...boxes.map(({ at }) => at.x + at.w)) - left
     const h = Math.max(...boxes.map(({ at }) => at.y + at.h)) - top
-    const middle = point ?? { x: left + w * 1.5 + GAP, y: top + h / 2 }
+    const middle = clampWorldPoint(point ?? { x: left + w * 1.5 + GAP, y: top + h / 2 })
     const edit = this.store.newStep(`${verb} ${boxes.length === 1 ? "a box" : `${boxes.length} boxes`}`)
-    const spot = this.store.clearFor({ x: Math.round(middle.x - w / 2), y: Math.round(middle.y - h / 2), w, h }, edit)
-    const at = (box: CopiedBox) => ({ x: Math.round(spot.x + box.at.x - left), y: Math.round(spot.y + box.at.y - top), w: Math.round(box.at.w) })
+    const spot = this.store.clearFor(clampCardBox({ x: Math.round(middle.x - w / 2), y: Math.round(middle.y - h / 2), w, h }, h), edit)
+    const at = (box: CopiedBox) => clampCardBox({ x: Math.round(spot.x + box.at.x - left), y: Math.round(spot.y + box.at.y - top), w: Math.round(box.at.w) }, box.at.h)
     const here = boxes.flatMap((box) => ("made" in box && box.from && this.store.get(box.from)?.asset ? [{ from: box.from, at: at(box) }] : []))
     const names = here.length ? this.copies(here, edit) : []
     for (const box of boxes) {
@@ -223,7 +225,7 @@ export class Placer {
   /** A take or version dragged out: its own asset with the same file and what it says it is, there at once, and no new bytes. */
   /** A take carried out of its box onto the canvas moves there (`movedOut`), once its new box is made. */
   addFile(file: CarriedFile, point: { x: number; y: number }) {
-    this.file(file, { x: Math.round(point.x - CARD_WIDTH / 2), y: Math.round(point.y - 16), w: CARD_WIDTH })
+    this.file(file, clampCardBox({ x: Math.round(point.x - CARD_WIDTH / 2), y: Math.round(point.y - 16), w: CARD_WIDTH }))
   }
 
   private file(file: CarriedFile, at: Card, edit?: string): string {

@@ -1,9 +1,9 @@
 import { hashKey, type Query, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Board } from "./board/Board"
-import type { Viewport } from "./board/Camera"
+import { countVisibleBounds, shouldRecoverViewport, type Viewport } from "./board/Camera"
 import { BoardProvider, useBoard, useCameraValue, useNodesValue } from "./board/context"
 import { Stage } from "./board/Stage"
-import { type ChangeEvent, type DragEvent, type MouseEvent as ReactMouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { type ChangeEvent, type DragEvent, type MouseEvent as ReactMouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
 import { createPortal } from "react-dom"
 import { useMatch, useNavigate, useSearchParams } from "react-router-dom"
 import { ApiError } from "../api/client"
@@ -201,6 +201,39 @@ function Zoom({ zoomBy, items }: { zoomBy: (by: 1 | -1) => void; items: () => Zo
   return <ZoomControl zoom={zoom} zoomIn={() => zoomBy(1)} zoomOut={() => zoomBy(-1)} items={items} />
 }
 
+/** Floating pill shown only when the project has cards and none intersect the visible canvas. */
+function BackToContent({ onFit }: { onFit: () => void }) {
+  const board = useBoard()
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const stopCam = board.camera.subscribeCamera(listener)
+      const stopDrawn = board.camera.subscribeDrawn(listener)
+      const stopNodes = board.subscribeNodes(() => listener())
+      addEventListener("resize", listener)
+      return () => {
+        stopCam()
+        stopDrawn()
+        stopNodes()
+        removeEventListener("resize", listener)
+      }
+    },
+    [board],
+  )
+  const offscreen = useSyncExternalStore(subscribe, () => {
+    const nodes = board.getNodes()
+    if (!nodes.length) return false
+    const rect = board.camera.getRect()
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false
+    return countVisibleBounds(board.camera.getViewport(), nodes.map((node) => node.bounds), rect.width, rect.height, fitOver().padding) === 0
+  })
+  if (!offscreen) return null
+  return (
+    <button type="button" className="back-to-content" onClick={onFit}>
+      Back to content
+    </button>
+  )
+}
+
 /** One line, and it does what it says when clicked too. At `/`, with no project open, what to do instead (cl-980). */
 function Empty({ choose }: { choose: () => void }) {
   const store = useCanvasStore()
@@ -394,7 +427,7 @@ function Canvas({
       clearTimeout(focusFallback.current)
       focusFallback.current = undefined
       if (transition.current !== token || focusTravel.current !== travel || store.inPlace !== travel.owner) return
-      if (!sameView(flow.getViewport(), viewport)) void flow.setViewport(viewport)
+      if (!sameView(flow.getViewport(), viewport)) void flow.setViewport(viewport, { clamp: false })
       store.focusEntering.set(false)
     }
     // Focus shows as the move ends, landed or cut short on the way (a wheel, a key, another move): the Camera says either. The other boxes
@@ -403,7 +436,7 @@ function Canvas({
     others(ms)
     clearTimeout(focusFallback.current)
     focusFallback.current = setTimeout(arrived, ms + 150)
-    glide(flow.setViewport(viewport, { duration: ms }), arrived)
+    glide(flow.setViewport(viewport, { duration: ms, clamp: false }), arrived)
   }
   /** Focus one asset while preserving Wander's camera and palette state. */
   const writeHere = useCallback(
@@ -532,9 +565,28 @@ function Canvas({
   useEffect(() => {
     // A project opened here for the first time is fitted, once. Either way the viewport is kept, so a reload finds it.
     // A project with no rows has nothing to fit at its first read: its first placing is what to look at.
-    let fitted = Boolean(saved)
+    let fitted = false
     const fitOnce = async () => {
       if (fitted || !store.projectId || store.focusedName.get() || openedNow.current) return
+      const nodes = flow.getNodes()
+      if (saved) {
+        if (!nodes.length) {
+          if (store.hasRead) fitted = true
+          return
+        }
+        const rect = flow.getRect()
+        if (!rect || rect.width <= 0 || rect.height <= 0) return
+        if (!shouldRecoverViewport({
+          viewport: flow.getViewport(),
+          bounds: nodes.map((node) => node.bounds),
+          rectWidth: rect.width,
+          rectHeight: rect.height,
+          padding: fitOver().padding,
+        })) {
+          fitted = true
+          return
+        }
+      }
       if (openedOn && !await flow.fitView(fitOver())) return
       fitted = true
       keepViewport(store.projectId, flow.getViewport())
@@ -615,7 +667,7 @@ function Canvas({
     const nodes = flow.getNodes().filter((node) => node.selected)
     if (!nodes.length) return fit()
     aim.current = null
-    glide(flow.fitView({ ...fitOver(), maxZoom: 2.5, bounds: nodes.map((node) => node.bounds), duration: HERE_MS }))
+    glide(flow.fitView({ ...fitOver(), maxZoom: 2.5, pruneOutliers: false, bounds: nodes.map((node) => node.bounds), duration: HERE_MS }))
   }, [flow, store, fit, glide])
   const zoomItems = useCallback(
     (): ZoomItem[] => [
@@ -1074,6 +1126,7 @@ function Canvas({
           {unread ? <Unread {...unread} /> : active && <Empty choose={choose} />}
         </Stage>
         <Zoom zoomBy={zoomBy} items={zoomItems} />
+        {active && !focusedName && !comparing && !unread && <BackToContent onFit={fit} />}
         {veil && <div className="dropveil" />}
       </div>
       {active && focusedName && <FocusedViewport name={focusedName} onClose={leaveHere} onCopyVersion={(file, x, y) => {

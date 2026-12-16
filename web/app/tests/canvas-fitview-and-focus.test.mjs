@@ -275,3 +275,144 @@ test("CanvasHost.tsx and FocusedViewport.tsx guard focus/homing hotkeys and open
     "FocusedViewport retries focus on next animation frame if editable element is not yet focused",
   )
 })
+
+test("computeFitViewport frames Paul's 27-card nexus at comfortable zoom instead of 5% when 4 outliers sit at -238,671..-30,887", async () => {
+  const { computeFitViewport, MIN_ZOOM } = await loadTs("canvas/board/Camera.ts")
+  // Reproduce the live `first` project layout: 27 clustered cards in x ∈ [-1853, 1312], y ∈ [-1400, 1328]
+  const cluster = []
+  for (let i = 0; i < 27; i++) {
+    const col = i % 6
+    const row = Math.floor(i / 6)
+    const x = Math.round(-1853 + (col * (1312 - 240 - (-1853))) / 5)
+    const y = Math.round(-1400 + (row * (1328 - 220 - (-1400))) / 4)
+    cluster.push({ x, y, w: 240, h: 220 })
+  }
+  const fourOutliers = [
+    { x: -238_671, y: -420, w: 240, h: 220 },
+    { x: -120_400, y: 1200, w: 240, h: 220 },
+    { x: -64_200, y: -15_000, w: 240, h: 220 },
+    { x: -30_887, y: 800, w: 240, h: 220 },
+  ]
+  for (const [label, rectWidth, rectHeight, padding] of [
+    ["1920x1080", 1920, 1080, { left: 260, top: 64, right: 24, bottom: 72 }],
+    ["1440x900", 1440, 900, { left: 260, top: 64, right: 24, bottom: 72 }],
+  ]) {
+    const view = computeFitViewport({ bounds: [...cluster, ...fourOutliers], rectWidth, rectHeight, padding, maxZoom: 1 })
+    assert.ok(view, `${label}: viewport returned`)
+    assert.ok(view.zoom >= 0.25 && view.zoom <= 1, `${label}: expected readable nexus zoom >= 0.25, got ${view.zoom}`)
+    assert.ok(view.zoom > MIN_ZOOM * 5, `${label}: zoom must never collapse near MIN_ZOOM (0.05), got ${view.zoom}`)
+    for (const box of cluster) {
+      assert.equal(isVisibleInViewport(box, view, rectWidth, rectHeight), true, `${label}: cluster box (${box.x}, ${box.y}) visible`)
+    }
+    // Single -30,887 outlier alone must also be pruned rather than pulling zoom down to 0.05
+    const singleOutlierView = computeFitViewport({ bounds: [...cluster, fourOutliers[3]], rectWidth, rectHeight, padding, maxZoom: 1 })
+    assert.ok(singleOutlierView && singleOutlierView.zoom >= 0.25, `${label}: single -30,887 outlier still frames nexus, got ${singleOutlierView?.zoom}`)
+  }
+})
+
+test("shouldRecoverViewport auto-recovers 0.05 outlier views and empty void views while preserving intentional zoomed views", async () => {
+  const { computeFitViewport, countVisibleBounds, shouldRecoverViewport } = await loadTs("canvas/board/Camera.ts")
+  const cluster = Array.from({ length: 27 }, (_, i) => ({
+    x: -1853 + (i % 6) * 580,
+    y: -1400 + Math.floor(i / 6) * 620,
+    w: 240,
+    h: 220,
+  }))
+  const withOutliers = [...cluster, { x: -238_671, y: 0, w: 240, h: 220 }, { x: -30_887, y: 0, w: 240, h: 220 }]
+  const padding = { left: 260, top: 64, right: 24, bottom: 72 }
+
+  assert.equal(shouldRecoverViewport({ viewport: null, bounds: cluster, rectWidth: 1920, rectHeight: 1080, padding }), true)
+  assert.equal(
+    shouldRecoverViewport({ viewport: { x: 1830.39, y: 549.02, zoom: 0.05 }, bounds: withOutliers, rectWidth: 1920, rectHeight: 1080, padding }),
+    true,
+    "broken saved 5% outlier view recovers",
+  )
+  assert.equal(
+    shouldRecoverViewport({ viewport: { x: 18_000, y: 18_000, zoom: 1 }, bounds: cluster, rectWidth: 1920, rectHeight: 1080, padding }),
+    true,
+    "empty void viewport with zero visible boxes recovers",
+  )
+  const nexus = computeFitViewport({ bounds: withOutliers, rectWidth: 1920, rectHeight: 1080, padding, maxZoom: 1 })
+  assert.ok(nexus)
+  assert.equal(shouldRecoverViewport({ viewport: nexus, bounds: withOutliers, rectWidth: 1920, rectHeight: 1080, padding }), false)
+
+  // Healthy zoomed-out uniform grid where all cards already fit cleanly in viewport is preserved
+  const denseGrid = Array.from({ length: 300 }, (_, i) => ({ x: (i % 18) * 280, y: Math.floor(i / 18) * 320, w: 240, h: 220 }))
+  const farView = { x: 400, y: 200, zoom: 0.05 }
+  assert.equal(countVisibleBounds(farView, denseGrid, 1920, 1080), denseGrid.length)
+  assert.equal(shouldRecoverViewport({ viewport: farView, bounds: denseGrid, rectWidth: 1920, rectHeight: 1080, padding }), false)
+
+  // Normal 10-card outlier-free board intentionally zoomed out to 0.05 must NOT snap back
+  const tenCards = Array.from({ length: 10 }, (_, i) => ({ x: (i % 5) * 320, y: Math.floor(i / 5) * 300, w: 240, h: 220 }))
+  const zoom5View = { x: 800, y: 500, zoom: 0.05 }
+  assert.equal(countVisibleBounds(zoom5View, tenCards, 1920, 1080, padding), 10)
+  assert.equal(shouldRecoverViewport({ viewport: zoom5View, bounds: tenCards, rectWidth: 1920, rectHeight: 1080, padding }), false)
+})
+
+test("computeFitViewport preserves pruneOutliers=false (Shift+2 selection) and whole horizontal storyboards (~0.16 zoom)", async () => {
+  const { computeFitViewport } = await loadTs("canvas/board/Camera.ts")
+  const padding = { left: 260, top: 64, right: 24, bottom: 72 }
+
+  // 15 clustered refs on left + 6 horizontal storyboard shots spanning ~9,740px -> union zoom ≈ 0.168
+  const refs = Array.from({ length: 15 }, (_, i) => ({
+    x: (i % 3) * 300,
+    y: Math.floor(i / 3) * 300,
+    w: 240,
+    h: 220,
+  }))
+  const shots = Array.from({ length: 6 }, (_, i) => ({
+    x: 1500 + i * 1600,
+    y: 300,
+    w: 240,
+    h: 220,
+  }))
+  const storyboard = [...refs, ...shots]
+  const storyView = computeFitViewport({ bounds: storyboard, rectWidth: 1920, rectHeight: 1080, padding, maxZoom: 1 })
+  assert.ok(storyView)
+  assert.ok(storyView.zoom >= 0.12 && storyView.zoom < 0.25, `storyboard should fit whole around ~0.16 zoom, got ${storyView.zoom}`)
+  for (const box of storyboard) {
+    assert.equal(isVisibleInViewport(box, storyView, 1920, 1080), true, `storyboard box at x=${box.x} must stay visible`)
+  }
+
+  // Shift+2 explicit selection fit (pruneOutliers: false) must always frame 100% of selected cards
+  const selected = [
+    ...refs.slice(0, 4),
+    { x: 24_000, y: 0, w: 240, h: 220 },
+  ]
+  const selView = computeFitViewport({ bounds: selected, rectWidth: 1920, rectHeight: 1080, padding, maxZoom: 2.5, pruneOutliers: false })
+  assert.ok(selView)
+  for (const box of selected) {
+    assert.equal(isVisibleInViewport(box, selView, 1920, 1080), true, `selected card at x=${box.x} must be framed`)
+  }
+})
+
+test("bounded world helpers clamp points, card boxes, and camera viewports inside [-25_000, +25_000], while Camera.fitView reaches legacy out-of-bounds boards", async () => {
+  const { Camera, WORLD_MAX, WORLD_MIN, clampWorldPoint, clampCardBox, clampViewport } = await loadTs("canvas/board/Camera.ts")
+  assert.equal(WORLD_MIN, -25_000)
+  assert.equal(WORLD_MAX, 25_000)
+
+  assert.deepEqual(clampWorldPoint({ x: -238_671, y: 99_999 }), { x: -25_000, y: 25_000 })
+  assert.deepEqual(clampWorldPoint({ x: Number.NaN, y: Number.POSITIVE_INFINITY }), { x: 0, y: 0 })
+
+  assert.deepEqual(clampCardBox({ x: -238_671, y: 30_000, w: 240 }, 300), { x: -25_000, y: 24_700, w: 240 })
+  assert.deepEqual(clampCardBox({ x: 100, y: -200, w: 240 }, 220), { x: 100, y: -200, w: 240 })
+
+  // Camera viewports attempting to pan outside [-25_000, +25_000] clamp to the world edge
+  const tooLeft = clampViewport({ x: 50_000, y: 50_000, zoom: 1 }, 1920, 1080)
+  assert.equal(tooLeft.x, 25_000)
+  assert.equal(tooLeft.y, 25_000)
+  const tooRight = clampViewport({ x: -50_000, y: -50_000, zoom: 1 }, 1920, 1080)
+  assert.equal(tooRight.x, 1920 - 25_000)
+  assert.equal(tooRight.y, 1080 - 25_000)
+
+  // Legacy board whose every card sits outside [-25_000, +25_000] must not be stranded at world edge
+  const camera = new Camera()
+  camera.bind({ getBoundingClientRect: () => ({ left: 0, top: 0, width: 1440, height: 900 }) }, null)
+  const legacyOnly = Array.from({ length: 4 }, (_, i) => ({ x: 120_000 + i * 300, y: 0, w: 240, h: 220 }))
+  const ok = await camera.fitView({ bounds: legacyOnly, maxZoom: 1 })
+  assert.equal(ok, true)
+  const landed = camera.getViewport()
+  for (const box of legacyOnly) {
+    assert.equal(isVisibleInViewport(box, landed, 1440, 900), true, `legacy box at x=${box.x} must remain reachable`)
+  }
+})

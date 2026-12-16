@@ -15,7 +15,7 @@ import { NameField } from "../NameField"
 import { HEAD, watched } from "../shown"
 import { SAID, unseenSaid, viewState } from "../StateDot"
 import type { Viewport } from "./Camera"
-import { MAX_ZOOM, MIN_ZOOM } from "./Camera"
+import { MAX_ZOOM, MIN_ZOOM, WORLD_MAX, WORLD_MIN } from "./Camera"
 import { hitOf } from "./CardView"
 import { useBoard } from "./context"
 import { inspection } from "./inspect"
@@ -299,7 +299,7 @@ export function Stage(props: StageProps) {
       viewport.forceHitArea = { contains: () => true }
       viewport.enableRenderGroup()
       viewport.cursor = "grab"
-      viewport.drag({ wheel: true }).pinch().wheel({ wheelZoom: false, trackpadPinch: true, smooth: false }).decelerate({ friction: 0.93 }).clampZoom({ minScale: MIN_ZOOM, maxScale: MAX_ZOOM })
+      viewport.drag({ wheel: true }).pinch().wheel({ wheelZoom: false, trackpadPinch: true, smooth: false }).decelerate({ friction: 0.93 }).clampZoom({ minScale: MIN_ZOOM, maxScale: MAX_ZOOM }).clamp({ left: WORLD_MIN, right: WORLD_MAX, top: WORLD_MIN, bottom: WORLD_MAX, underflow: "center" })
       // A gesture moves the viewport between ticks; it starts one.
       viewport.on("moved", invalidate).on("zoomed", invalidate)
       stage.hitArea = new Rectangle(0, 0, width, height)

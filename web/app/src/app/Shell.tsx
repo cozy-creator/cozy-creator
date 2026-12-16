@@ -585,6 +585,11 @@ export function Shell() {
     }
   }, [open, navigate, to])
   const reserveHistory = !revoked && (!id || heldCanvas || Boolean(between) || waiting)
+  const host = between
+    ? { key: between.key, projectId: between.id, active: false, hidden: false, inert: true, history: null as HTMLElement | null }
+    : heldCanvas
+      ? { key: hostKey, projectId: id, active: readable, hidden: !readable, inert: !readable || making?.by === "drop", history: readable ? history : null }
+      : null
   return (
     <ProjectReadableProvider value={readable}>
     <div className="shell" data-drawer={handle?.drawer ?? "none"}>
@@ -606,9 +611,12 @@ export function Shell() {
         <MachineTabs to={to} projectId={id} readable={readable} locked={revoked} />
         <MainMenu id={id} readable={readable} />
       </header>
-      {between ? <div inert style={{ display: "contents" }}><CanvasHost key={between.key} projectId={between.id} active={false} history={null} onAdopt={adopt} /></div>
+      {host && (
         // A first drop waiting on its project holds the canvas still: its box keeps its name field for when the project is made.
-        : heldCanvas && <div hidden={!readable} inert={!readable || making?.by === "drop"} style={{ display: readable ? "contents" : "none" }}><CanvasHost key={hostKey} projectId={id} active={readable} history={readable ? history : null} onAdopt={adopt} /></div>}
+        <div hidden={host.hidden} inert={host.inert} style={{ display: host.hidden ? "none" : "contents" }}>
+          <CanvasHost key={host.key} projectId={host.projectId} active={host.active} history={host.history} onAdopt={adopt} />
+        </div>
+      )}
       <AnimatePresence>{making && !id && <NewProject key="new-project" />}</AnimatePresence>
       {!readable && id && !between && (checking || !checked || uncertain ? <main className="gate">{vault.isError && <><p>Couldn't check whether this project is locked.</p><button className="tb" type="button" onClick={() => void vault.refetch()}>Try again</button></>}</main> : location.pathname.endsWith("/project-settings") ? <main className="gate"><p>This project is locked.</p></main> : <ProjectLocked id={id} />)}
       <AnimatePresence>

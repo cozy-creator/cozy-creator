@@ -149,7 +149,8 @@ export class Board {
 
   // The camera, for the page's existing callers.
   getViewport = () => this.camera.getViewport()
-  setViewport = (view: Viewport, move?: { duration?: number }) => this.camera.setViewport(view, move)
+  getRect = () => this.camera.getRect()
+  setViewport = (view: Viewport, move?: { duration?: number; clamp?: boolean }) => this.camera.setViewport(view, move)
   fitView = (fit: Partial<Fit> = {}) => this.camera.fitView({ ...fit, bounds: fit.bounds ?? this.nodes.map((node) => node.bounds) })
   screenToWorld = (point: Point) => this.camera.screenToWorld(point)
   worldToScreen = (point: Point) => this.camera.worldToScreen(point)

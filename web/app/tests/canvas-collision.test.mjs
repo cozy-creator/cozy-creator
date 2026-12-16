@@ -671,3 +671,85 @@ test("stale applyCanvas preserves local move masks instead of clearing them prem
   assert.equal(moveCount, callsAfterDrag)
   store.retire()
 })
+
+test("Project switch A -> B -> A rehydrates cached Board nodes and clamps runaway placements to [-25_000, +25_000]", async () => {
+  const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+  const { Board } = await loadTs("canvas/board/Board.ts")
+  const { WORLD_MIN, WORLD_MAX } = await loadTs("canvas/board/Camera.ts")
+
+  const client = {
+    async newAsset(_project, _key, body) {
+      return { name: body.name, etag: `etag-${body.name}`, kept: {} }
+    },
+    async moveCards() {
+      return { seq: 1, kept: {} }
+    },
+    async canvas() {
+      return { seq: 1, cards: {} }
+    },
+  }
+  const outbox = {
+    add(action) {
+      Promise.resolve()
+        .then(() => action.send(new AbortController().signal, "act-1"))
+        .then((res) => action.done?.(res), (err) => action.refused?.(err))
+    },
+    owing: () => () => {},
+    wait: () => Promise.resolve(),
+  }
+
+  const storeA = new CanvasStore(client, outbox, "proj-a", ["alpha"])
+  const boardA1 = new Board()
+  storeA.attach(boardA1)
+  storeA.applyCanvas(
+    {
+      alpha: { x: 100, y: 120, w: 240 },
+      beta: { x: 500, y: 120, w: 240 },
+    },
+    0,
+    1,
+  )
+  storeA.applyState({
+    id: "proj-a",
+    assets: [
+      { name: "alpha", standing: "current", kind: "image", noun: "version", versions: 0, status: "", fields: {}, chosen: [] },
+      { name: "beta", standing: "current", kind: "text", noun: "version", versions: 0, status: "", fields: { text: "hi" }, chosen: [] },
+    ],
+    entities: [],
+    began: 1,
+    wholeBegan: 1,
+  })
+  assert.deepEqual(
+    boardA1.getNodes().map((n) => ({ name: n.data.name, selected: Boolean(n.selected), pos: n.position })),
+    [
+      { name: "alpha", selected: true, pos: { x: 100, y: 120 } },
+      { name: "beta", selected: false, pos: { x: 500, y: 120 } },
+    ],
+  )
+
+  // Unmount Project A (switching to Project B)
+  storeA.detach()
+
+  // Return to Project A with a brand-new empty Board (A -> B -> A)
+  const boardA2 = new Board()
+  assert.equal(boardA2.getNodes().length, 0)
+  storeA.attach(boardA2)
+  assert.equal(boardA2.getNodes().length, 2, "cached CanvasStore must rehydrate every node onto the fresh Board")
+  assert.equal(boardA2.byName("alpha")?.selected, true, "selection survives A -> B -> A")
+  assert.deepEqual(boardA2.byName("beta")?.position, { x: 500, y: 120 })
+
+  // Placing far outside [-25_000, +25_000] clamps cleanly into bounded world coordinates
+  const dropped = storeA.place(
+    "gamma",
+    { asset: { name: "", standing: "missing", kind: "text", noun: "version", versions: 0, status: "", fields: {}, chosen: [] } },
+    { x: -238_671, y: 99_999, w: 240 },
+    async (at) => client.newAsset("proj-a", "k-gamma", { name: "gamma", at }),
+    () => {},
+  )
+  await new Promise((r) => setTimeout(r, 15))
+  const placedNode = boardA2.byName(dropped)
+  assert.ok(placedNode)
+  assert.ok(placedNode.position.x >= WORLD_MIN && placedNode.position.x <= WORLD_MAX)
+  assert.ok(placedNode.position.y >= WORLD_MIN && placedNode.position.y <= WORLD_MAX)
+  storeA.retire()
+})

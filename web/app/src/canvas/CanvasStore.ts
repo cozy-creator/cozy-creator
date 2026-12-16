@@ -1,5 +1,5 @@
 import type { Board, CanvasNode } from "./board/Board"
-import type { Viewport } from "./board/Camera"
+import { clampCardBox, type Viewport } from "./board/Camera"
 import { ApiError, type Client, type Write } from "../api/client"
 import { type Action, keepLastWord, type LastWord, lastWordsOf, lost, type OutboxPort } from "../api/outbox"
 import { nextProjectOrder } from "../api/projectOrder"
@@ -523,7 +523,24 @@ export class CanvasStore {
   attach(viewport: Board) {
     if (this.retired) return
     this.viewport = viewport
+    this.rehydrateViewport()
     if (this.state && this.rows) this.reconcile()
+  }
+
+  /** Rebuilds all active cards into a newly mounted Board when returning to a cached project store. */
+  private rehydrateViewport() {
+    const viewport = this.viewport
+    if (!viewport || !this.views.size) return
+    const nodes: ElementNode[] = []
+    for (const [name, view] of this.views) {
+      if (this.deleting.has(name)) continue
+      const row = this.position(name)
+      if (!row) continue
+      const id = this.ids.get(name)
+      nodes.push(this.node(name, row, this.selected.has(name), id))
+      if (view.placing) this.rows?.set(name, this.position(name) ?? row)
+    }
+    viewport.replaceNodes(nodes)
   }
 
   /** Its canvas goes, and the store stays for when it's drawn again: nothing is open or held in a drag by then. */
@@ -536,6 +553,9 @@ export class CanvasStore {
     this.focusedName.set(null)
     this.dragging.clear()
     this.dragFrom.clear()
+    this.pulling = null
+    for (const timer of this.gliding.values()) clearTimeout(timer)
+    this.gliding.clear()
     this.snapPreview.set(null)
     this.setHot(null)
     this.menu.set(null)
@@ -934,7 +954,11 @@ export class CanvasStore {
   /** Position is the canonical anchor; bounds hold the displayed body's offset. */
   private draggedRow(node: ElementNode): Card {
     const row = this.position(node.data.name)
-    return this.withMeta({ x: Math.round(node.position.x), y: Math.round(node.position.y), w: row?.w ?? this.poseOf(node.data.name)?.w ?? CARD_WIDTH }, row)
+    const view = this.get(node.data.name)
+    const w = row?.w ?? this.poseOf(node.data.name)?.w ?? CARD_WIDTH
+    const h = node.bounds.h > 0 ? node.bounds.h : (view ? heightFor(view, w) : undefined)
+    const bounded = clampCardBox({ x: Math.round(node.position.x), y: Math.round(node.position.y), w }, h)
+    return this.withMeta(bounded, row)
   }
 
   private paintPose(name: string) {
@@ -1406,7 +1430,8 @@ export class CanvasStore {
     return new Map([...placed].map(([name, row]) => {
       const view = views.get(name)!
       const box = canvasBox(view, { x: row.x, y: row.y, w: row.w ?? sizes.get(name)!.w, h: sizes.get(name)!.h })
-      return [name, { x: box.x, y: box.y, w: box.w }]
+      const bounded = clampCardBox({ x: box.x, y: box.y, w: box.w }, box.h)
+      return [name, { x: bounded.x, y: bounded.y, w: bounded.w }]
     }))
   }
 
@@ -1533,11 +1558,11 @@ export class CanvasStore {
   /** Where a block of boxes goes to lie on nothing: there, with what it lies on pushed aside under `edit`, unless something that can't be is in the way. */
   clearFor(box: Box, edit: string): { x: number; y: number } {
     const field = this.field()
-    const fitted = fit(box, field, { pushes: this.pushable(new Set()) })
+    const fitted = fit(clampCardBox(box, box.h), field, { pushes: this.pushable(new Set()) })
     this.gesture = edit
     this.push(field, fitted.pushed)
     this.gesture = null
-    return fitted
+    return clampCardBox({ x: fitted.x, y: fitted.y, w: fitted.w }, box.h)
   }
 
   /** Its place and size, from what every tab holds alike, and the room it keeps under it unless `bare`. */
@@ -1605,8 +1630,9 @@ export class CanvasStore {
     if (!id) return
     const view = this.get(name)
     const canonical = view ? canvasBox(view, to) : to
+    const bounded = clampCardBox({ x: Math.round(canonical.x), y: Math.round(canonical.y), w: Math.round(canonical.w) }, to.h)
     const before = this.position(name)
-    const row = this.withMeta({ x: Math.round(canonical.x), y: Math.round(canonical.y), w: Math.round(canonical.w) }, before)
+    const row = this.withMeta(bounded, before)
     const resized = this.poseOf(name)?.w !== row.w
     this.glide(name, resized ? row : { x: row.x, y: row.y })
     if (resized) this.reshape(name, true)
@@ -2314,7 +2340,8 @@ export class CanvasStore {
     const fields = { ...starting, ...linked }
     // Made here, it holds none of what its tool's rules choose yet: they're brought in (cl-1281).
     const row: Asset = { name: "", standing: "missing", kind: tool.makes, noun: tool.makes === "video" ? "take" : "version", tool: tool.id, versions: 0, status: "", fields, chosen: [] }
-    const at = { x: Math.round(pose.x + pose.w + GAP_BESIDE), y: Math.round(pose.y) }
+    const bounded = clampCardBox({ x: Math.round(pose.x + pose.w + GAP_BESIDE), y: Math.round(pose.y), w: widthFor({ name: "", asset: row }) })
+    const at = { x: bounded.x, y: bounded.y }
     const once = `asset-${crypto.randomUUID()}`
     const name = this.place(asName(tool.name || tool.label), { asset: row }, at, (clear, write, pushes) =>
       this.client.newAsset(project, once, { tool: tool.id, name: asName(tool.name || tool.label), fields, kind: tool.makes, reads: from, at: clear, moves: pushes.moves, placed: pushes.placed }, write),
@@ -3909,13 +3936,15 @@ export class CanvasStore {
     const view = this.views.get(key)
     if (!view) return at
     const w = at.w ?? widthFor(view)
+    const h = heightFor(view, w)
+    const start = clampCardBox({ x: at.x, y: at.y, w }, h + underOf(view))
     const field = this.field()
-    const { pushed, ...fitted } = fit(this.laid(key, { x: at.x, y: at.y, w, h: heightFor(view, w) }), field, { tall: this.tallOf(key), pushes: this.pushable(new Set([key])) })
+    const { pushed, ...fitted } = fit(this.laid(key, { x: start.x, y: start.y, w, h }), field, { tall: this.tallOf(key), pushes: this.pushable(new Set([key])) })
     this.gesture = edit
     this.push(field, pushed)
     this.gesture = null
     const canonical = canvasBox(view, fitted)
-    return { x: Math.round(canonical.x), y: Math.round(canonical.y), w: Math.round(canonical.w) }
+    return clampCardBox({ x: Math.round(canonical.x), y: Math.round(canonical.y), w: Math.round(canonical.w) }, fitted.h)
   }
 
   /** The name it will get, as far as this page can tell: placing elements take theirs in the order they were dropped. */
@@ -4201,7 +4230,8 @@ export class CanvasStore {
     if (!before) return
     const affected = [...new Set([note, ...(oldHost ? this.attachedTo(oldHost) : [])])]
     const edit = this.step(`Detached ${note}`, affected)
-    const nextRow = this.withMeta({ x: Math.round(before.x + DETACH_NUDGE_X), y: Math.round(before.y), w: before.w }, { attached_to: null, collapsed: before.collapsed })
+    const bounded = clampCardBox({ x: Math.round(before.x + DETACH_NUDGE_X), y: Math.round(before.y), w: before.w }, heightFor(view, before.w ?? widthFor(view)))
+    const nextRow = this.withMeta(bounded, { attached_to: null, collapsed: before.collapsed })
     this.glide(note, nextRow)
     this.move(note, nextRow, undefined, edit)
     if (oldHost) this.syncAttached(oldHost, { edit })
@@ -4681,6 +4711,7 @@ export class CanvasStore {
   /** Its row, written in its turn, with whatever else this turn moves. `from`: the page's own doing, worked out from that row (null: none), which
    * it's written over only if Calcifer still has it. A person's move, with none, is written whatever, and one pending makes what follows it so too. */
   private move(name: string, row: Card, from?: Card | null, edit = this.gesture, since?: number) {
+    if (!Number.isFinite(row.x) || !Number.isFinite(row.y)) return
     const key = this.resolveName(name)
     const id = this.ids.get(key)
     if (!id) return
