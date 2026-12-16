@@ -16,6 +16,8 @@ use tensorfs::format::{Body, Component, Dtype};
 use tensorfs::sha256::{Sha256, hex as sha256_hex};
 use tensorfs::store::{Checkpoint, component_weights_fingerprint};
 
+use crate::engine::f16_to_f32;
+
 /// Error produced while loading or baking a PEFT LoRA overlay.
 #[derive(Debug)]
 pub enum LoraError {
@@ -248,32 +250,6 @@ fn decode_f32_bytes(dtype: &Dtype, raw: &[u8], tensor_name: &str) -> Result<Vec<
             dtype: other.clone(),
         }),
     }
-}
-
-/// IEEE 754 binary16 -> binary32 conversion.
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let mant = u32::from(bits & 0x03FF);
-    let f32_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e = 127i32 - 14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | ((e as u32) << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
-    };
-    f32::from_bits(f32_bits)
 }
 
 fn read_scalar_f32(ck: &Checkpoint, comp: &str, key: &str, dtype: &Dtype) -> Result<f32> {

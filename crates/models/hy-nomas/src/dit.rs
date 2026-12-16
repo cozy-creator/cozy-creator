@@ -901,7 +901,7 @@ impl HyNomasDiT {
             });
         let kv_gen_lo = (kv_gen & 0xFFFF_FFFF) as usize;
         let kv_gen_hi = (kv_gen >> 32) as usize;
-        let lora_fp = lora_set_fingerprint(ctx);
+        let lora_fp = ctx.loras().fingerprint() as usize;
         let geom_hash = geometry_hash(&[
             b,
             t_lat,
@@ -958,32 +958,6 @@ impl HyNomasDiT {
             })
         })
     }
-}
-
-fn lora_set_fingerprint(ctx: &StepCtx) -> usize {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = OFFSET_BASIS;
-    let adapters = ctx.loras().adapters();
-    for b in (adapters.len() as u64).to_le_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(PRIME);
-    }
-    for ad in adapters {
-        for &b in ad.name.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
-        }
-        for b in ad.strength.to_bits().to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
-        }
-        for b in (ad.len() as u64).to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
-        }
-    }
-    h as usize
 }
 
 // ============================================================================

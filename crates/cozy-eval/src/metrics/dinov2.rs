@@ -24,6 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use strassen::adapter::f16_bits_to_f32;
 use strassen::ctx::StepCtx;
 use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, LayerNorm, LayerScale, Linear, UlyssesMode,
@@ -299,33 +300,6 @@ pub fn interpolate_dinov2_pos_embeddings(
 // ============================================================================
 // Tensor Dtype Conversion Helpers
 // ============================================================================
-
-#[inline]
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let frac = u32::from(bits & 0x03FF);
-    let f32_bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            let mut m = frac;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            let biased = ((e + 127) as u32) << 23;
-            sign | biased | (m << 13)
-        }
-    } else if exp == 0x1F {
-        sign | (0xFF << 23) | (frac << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (frac << 13)
-    };
-    f32::from_bits(f32_bits)
-}
 
 fn decode_tensor_bytes_to_f32(bytes: &[u8], dtype: DType) -> Result<Vec<f32>> {
     match dtype {

@@ -181,33 +181,6 @@ pub fn moss_cfg_geometry_hash(
     geometry_hash(&dims)
 }
 
-/// Deterministic fingerprint of active runtime `LoraSet` adapters for `StepGraph` invalidation.
-fn lora_set_fingerprint(loras: &LoraSet) -> usize {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = OFFSET_BASIS;
-    let adapters = loras.adapters();
-    for b in (adapters.len() as u64).to_le_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(PRIME);
-    }
-    for ad in adapters {
-        for &b in ad.name.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
-        }
-        for b in ad.strength.to_bits().to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
-        }
-        for b in (ad.len() as u64).to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
-        }
-    }
-    h as usize
-}
-
 /// Mix `StepCtx` scratch arena identity and active `LoraSet` into a MOSS geometry hash so
 /// cached `StepGraph`s never alias across arenas or LoRA sets.
 fn moss_effective_geometry_hash(base_geom: u64, ctx: &StepCtx) -> u64 {
@@ -218,7 +191,7 @@ fn moss_effective_geometry_hash(base_geom: u64, ctx: &StepCtx) -> u64 {
         (arena_id & 0xffff_ffff) as usize,
         (arena_id >> 32) as usize,
         ctx.loras().len(),
-        lora_set_fingerprint(ctx.loras()),
+        ctx.loras().fingerprint() as usize,
     ])
 }
 
@@ -1930,7 +1903,7 @@ impl Pipeline for MossImagePipeline {
 
         let effective_loras = self.build_effective_loras(req)?;
         let lora_count = effective_loras.len();
-        let lora_fingerprint = lora_set_fingerprint(&effective_loras);
+        let lora_fingerprint = effective_loras.fingerprint() as usize;
 
         // Keep VAE encode/decode strictly on a dedicated persistent `vae_ctx` so VAE scratch
         // growth never reallocates the warm denoising `StepCtx` scratch slab (preserving captured

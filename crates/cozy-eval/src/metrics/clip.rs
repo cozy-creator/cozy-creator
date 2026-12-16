@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use strassen::adapter::f16_bits_to_f32;
 use strassen::ctx::StepCtx;
 use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, LayerNorm, Linear, UlyssesMode,
@@ -241,34 +242,6 @@ fn apply_clip_activation(
         let host = f32_slice_to_host_tensor(&activated, shape, dtype)?;
         nn::copy_into(s, &host, out)
     })
-}
-
-/// Convert IEEE 754 binary16 bits to `f32` in pure safe Rust.
-#[inline]
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let frac = u32::from(bits & 0x03FF);
-    let f32_bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            let mut m = frac;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            let biased = ((e + 127) as u32) << 23;
-            sign | biased | (m << 13)
-        }
-    } else if exp == 0x1F {
-        sign | (0xFF << 23) | (frac << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (frac << 13)
-    };
-    f32::from_bits(f32_bits)
 }
 
 /// Convert F32 and FP16 weight tensors in `map` to little-endian BF16 so HuggingFace F32/FP16

@@ -437,6 +437,138 @@ impl WeightManifest {
             .max_by_key(|&(_, bytes)| bytes)
             .map_or(QuantLane::Bf16, |(lane, _)| lane)
     }
+
+    /// Verify an exact 1-to-1 bijection (unique keys AND exact shapes) between this manifest
+    /// and a canonical `(key, shape)` reference iterable (e.g., from a TensorFS family JSON).
+    /// Returns the number of verified tensors on success.
+    pub fn verify_bijection<'a>(
+        &self,
+        label: &str,
+        canonical: impl IntoIterator<Item = (&'a str, &'a [u64])>,
+    ) -> Result<usize> {
+        verify_manifest_bijection(label, &self.to_expected_tensors(), canonical)
+    }
+}
+
+/// Verify an exact 1-to-1 bijection (unique keys AND exact shapes) between `expected` tensors
+/// (from [`DitArchitecture::expected_tensors`](crate::DitArchitecture::expected_tensors) or
+/// [`WeightManifest::to_expected_tensors`]) and a canonical `(key, shape)` reference iterable.
+/// Returns the number of verified tensors on success.
+pub fn verify_manifest_bijection<'a>(
+    label: &str,
+    expected: &[ExpectedTensor],
+    canonical: impl IntoIterator<Item = (&'a str, &'a [u64])>,
+) -> Result<usize> {
+    let mut expected_map: BTreeMap<&str, &[u64]> = BTreeMap::new();
+    for t in expected {
+        if expected_map
+            .insert(t.key.as_str(), t.shape.as_slice())
+            .is_some()
+        {
+            return Err(Error::Weights(format!(
+                "{label} manifest has duplicate expected tensor key: {:?}",
+                t.key
+            )));
+        }
+    }
+
+    let mut canonical_map: BTreeMap<&str, &[u64]> = BTreeMap::new();
+    for (k, shape) in canonical {
+        if canonical_map.insert(k, shape).is_some() {
+            return Err(Error::Weights(format!(
+                "{label} canonical manifest has duplicate tensor key: {k:?}"
+            )));
+        }
+    }
+
+    let missing: Vec<&str> = canonical_map
+        .keys()
+        .copied()
+        .filter(|k| !expected_map.contains_key(k))
+        .collect();
+    let extra: Vec<&str> = expected_map
+        .keys()
+        .copied()
+        .filter(|k| !canonical_map.contains_key(k))
+        .collect();
+    let mismatched: Vec<String> = canonical_map
+        .iter()
+        .filter_map(|(k, c_shape)| {
+            expected_map
+                .get(k)
+                .filter(|e_shape| *e_shape != c_shape)
+                .map(|e_shape| format!("{k}: expected={e_shape:?} != canonical={c_shape:?}"))
+        })
+        .collect();
+
+    if !missing.is_empty() || !extra.is_empty() || !mismatched.is_empty() {
+        return Err(Error::Weights(format!(
+            "{label} manifest bijection failed (expected={}, canonical={}): missing={} ({:?}), extra={} ({:?}), mismatched={} ({:?})",
+            expected_map.len(),
+            canonical_map.len(),
+            missing.len(),
+            &missing[..missing.len().min(5)],
+            extra.len(),
+            &extra[..extra.len().min(5)],
+            mismatched.len(),
+            &mismatched[..mismatched.len().min(5)],
+        )));
+    }
+    Ok(expected_map.len())
+}
+
+/// Parse `components.<component>.keys` (`[[key, [dim, ...]], ...]`) from a TensorFS family
+/// manifest JSON string into a sorted `(key -> shape)` map.
+pub fn parse_family_component_keys(
+    family_json: &str,
+    component: &str,
+) -> Result<BTreeMap<String, Vec<u64>>> {
+    let parsed: serde_json::Value = serde_json::from_str(family_json)
+        .map_err(|e| Error::Config(format!("parse family JSON: {e}")))?;
+    let keys_arr = parsed
+        .get("components")
+        .and_then(|c| c.get(component))
+        .and_then(|t| t.get("keys"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "family JSON missing components.{component}.keys array"
+            ))
+        })?;
+    let mut map = BTreeMap::new();
+    for entry in keys_arr {
+        let arr = entry.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+            Error::Config(format!("invalid [key, shape] entry in components.{component}.keys"))
+        })?;
+        let key = arr[0]
+            .as_str()
+            .ok_or_else(|| {
+                Error::Config(format!("non-string key in components.{component}.keys"))
+            })?
+            .to_owned();
+        let shape: Vec<u64> = arr[1]
+            .as_array()
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "non-array shape for {key} in components.{component}.keys"
+                ))
+            })?
+            .iter()
+            .map(|v| {
+                v.as_u64().ok_or_else(|| {
+                    Error::Config(format!(
+                        "non-u64 dim for {key} in components.{component}.keys"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if map.insert(key.clone(), shape).is_some() {
+            return Err(Error::Config(format!(
+                "duplicate tensor key {key:?} in components.{component}.keys"
+            )));
+        }
+    }
+    Ok(map)
 }
 
 /// Whether `lane` supports load-time zero-copy contiguous row-concatenation of `[weight; scale?]`
@@ -5469,5 +5601,61 @@ mod tests {
             .linear("absent", 4, 2)
             .expect_err("missing required key must fail");
         assert!(matches!(missing_err, Error::Weights(_)));
+    }
+
+    #[test]
+    fn verify_manifest_bijection_and_family_json_parsing_cover_exact_missing_extra_and_shape() {
+        let loader = WeightLoader::manifest();
+        let _w = loader.linear("proj", 4, 8).unwrap();
+        let _b = loader.tensor("proj.bias", [8]).unwrap();
+        let manifest = loader.finish_manifest();
+
+        let json = r#"{
+            "components": {
+                "transformer": {
+                    "keys": [
+                        ["proj.weight", [8, 4]],
+                        ["proj.bias", [8]]
+                    ]
+                }
+            }
+        }"#;
+        let parsed = parse_family_component_keys(json, "transformer").unwrap();
+        assert_eq!(parsed.len(), 2);
+        let matched = manifest
+            .verify_bijection("test", parsed.iter().map(|(k, s)| (k.as_str(), s.as_slice())))
+            .unwrap();
+        assert_eq!(matched, 2);
+
+        // Missing canonical key fails
+        assert!(
+            manifest
+                .verify_bijection("test", [("proj.weight", [8u64, 4].as_slice())])
+                .is_err()
+        );
+        // Shape mismatch fails
+        assert!(
+            manifest
+                .verify_bijection(
+                    "test",
+                    [
+                        ("proj.weight", [4u64, 8].as_slice()),
+                        ("proj.bias", [8u64].as_slice()),
+                    ],
+                )
+                .is_err()
+        );
+        // Duplicate canonical key fails
+        assert!(
+            manifest
+                .verify_bijection(
+                    "test",
+                    [
+                        ("proj.weight", [8u64, 4].as_slice()),
+                        ("proj.weight", [8u64, 4].as_slice()),
+                    ],
+                )
+                .is_err()
+        );
     }
 }

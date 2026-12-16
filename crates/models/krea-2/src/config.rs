@@ -1,8 +1,6 @@
 //! Krea 2 architecture configuration, checkpoint inspection, manifest bijection helper,
 //! built-in LoRA / control adapter descriptors, and [`DitArchitecture`] implementation.
 
-use std::collections::BTreeMap;
-
 use strassen_components::vae::qwen_image::QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS;
 use serde::{Deserialize, Serialize};
 use strassen::internal::graph::BlockGraphSpec;
@@ -632,51 +630,11 @@ pub fn verify_manifest_bijection(
     expected: &[ExpectedTensor],
     family_keys: &[(String, Vec<u64>)],
 ) -> Result<()> {
-    let mut exp_map: BTreeMap<&str, &[u64]> = BTreeMap::new();
-    for t in expected {
-        if exp_map.insert(t.key.as_str(), t.shape.as_slice()).is_some() {
-            return Err(Error::Config(format!(
-                "duplicate expected tensor key in Krea 2 manifest: {:?}",
-                t.key
-            )));
-        }
-    }
-    let mut fam_map: BTreeMap<&str, &[u64]> = BTreeMap::new();
-    for (k, shape) in family_keys {
-        if fam_map.insert(k.as_str(), shape.as_slice()).is_some() {
-            return Err(Error::Config(format!(
-                "duplicate family tensor key in reference manifest: {k:?}"
-            )));
-        }
-    }
-
-    let missing: Vec<&str> = fam_map
-        .keys()
-        .copied()
-        .filter(|k| !exp_map.contains_key(k))
-        .collect();
-    let extra: Vec<&str> = exp_map
-        .keys()
-        .copied()
-        .filter(|k| !fam_map.contains_key(k))
-        .collect();
-    if !missing.is_empty() || !extra.is_empty() {
-        return Err(Error::Config(format!(
-            "Krea 2 manifest key mismatch: missing {} ({:?}), extra {} ({:?})",
-            missing.len(),
-            &missing[..missing.len().min(5)],
-            extra.len(),
-            &extra[..extra.len().min(5)],
-        )));
-    }
-    for (k, fam_shape) in &fam_map {
-        let exp_shape = exp_map[k];
-        if exp_shape != *fam_shape {
-            return Err(Error::Config(format!(
-                "Krea 2 manifest shape mismatch for {k:?}: expected {exp_shape:?}, family has {fam_shape:?}"
-            )));
-        }
-    }
+    strassen::weights::verify_manifest_bijection(
+        "Krea 2",
+        expected,
+        family_keys.iter().map(|(k, s)| (k.as_str(), s.as_slice())),
+    )?;
     Ok(())
 }
 

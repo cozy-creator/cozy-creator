@@ -2,8 +2,6 @@
 //! component detection (`looks_like_moss_image_component`), quantization policy, and
 //! exact 463/463 checkpoint manifest bijection verification against `moss.json`.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use serde::{Deserialize, Serialize};
 use strassen::internal::graph::BlockGraphSpec;
 use strassen::internal::kernels::{BlockKernelOp, QuantLane};
@@ -386,53 +384,7 @@ impl MossImageModel {
         actual_keys: impl IntoIterator<Item = (&'a str, &'a [u64])>,
     ) -> strassen::Result<ManifestBijectionReport> {
         let manifest = self.weight_manifest();
-        let expected_list = manifest.to_expected_tensors();
-        let expected: BTreeMap<String, Vec<u64>> = expected_list
-            .iter()
-            .map(|t| (t.key.clone(), t.shape.clone()))
-            .collect();
-        if expected.len() != expected_list.len() {
-            return Err(strassen::Error::Weights(format!(
-                "duplicate tensor keys in MOSS-Image manifest ({} unique vs {} total)",
-                expected.len(),
-                expected_list.len()
-            )));
-        }
-
-        let mut actual: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        let mut duplicates: Vec<String> = Vec::new();
-        for (k, shape) in actual_keys {
-            if actual.insert(k.to_owned(), shape.to_vec()).is_some() {
-                duplicates.push(k.to_owned());
-            }
-        }
-        if !duplicates.is_empty() {
-            return Err(strassen::Error::Weights(format!(
-                "duplicate keys in actual manifest: {duplicates:?}"
-            )));
-        }
-
-        let expected_set: BTreeSet<&str> = expected.keys().map(String::as_str).collect();
-        let actual_set: BTreeSet<&str> = actual.keys().map(String::as_str).collect();
-
-        let missing: Vec<&str> = expected_set.difference(&actual_set).copied().collect();
-        let extra: Vec<&str> = actual_set.difference(&expected_set).copied().collect();
-        let mut shape_mismatches: Vec<String> = Vec::new();
-        for (k, exp_shape) in &expected {
-            if let Some(act_shape) = actual.get(k)
-                && act_shape != exp_shape
-            {
-                shape_mismatches.push(format!("{k}: expected {exp_shape:?}, actual {act_shape:?}"));
-            }
-        }
-
-        if !missing.is_empty() || !extra.is_empty() || !shape_mismatches.is_empty() {
-            return Err(strassen::Error::Weights(format!(
-                "MOSS-Image manifest bijection failed (expected={}, actual={}): missing={missing:?}, extra={extra:?}, shape_mismatches={shape_mismatches:?}",
-                expected.len(),
-                actual.len()
-            )));
-        }
+        let count = manifest.verify_bijection("MOSS-Image", actual_keys)?;
 
         let groups = manifest.to_block_group_specs();
         let pinned_count = groups
@@ -451,8 +403,8 @@ impl MossImageModel {
             .sum();
 
         Ok(ManifestBijectionReport {
-            expected_count: expected.len(),
-            actual_count: actual.len(),
+            expected_count: count,
+            actual_count: count,
             pinned_count,
             streamed_block_count,
             streamed_tensor_count,
@@ -461,44 +413,7 @@ impl MossImageModel {
 
     /// Parse and verify exact 463/463 bijection directly from `moss.json` JSON text.
     pub fn verify_moss_family_json(&self, json_str: &str) -> strassen::Result<ManifestBijectionReport> {
-        let root: serde_json::Value = serde_json::from_str(json_str)?;
-        let keys_arr = root
-            .get("components")
-            .and_then(|c| c.get("transformer"))
-            .and_then(|t| t.get("keys"))
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| {
-                strassen::Error::Config(
-                    "moss.json missing components.transformer.keys array".into(),
-                )
-            })?;
-
-        let mut parsed: Vec<(String, Vec<u64>)> = Vec::with_capacity(keys_arr.len());
-        for entry in keys_arr {
-            let pair = entry.as_array().ok_or_else(|| {
-                strassen::Error::Config("expected [key, shape] pair in moss.json".into())
-            })?;
-            if pair.len() != 2 {
-                return Err(strassen::Error::Config(format!(
-                    "expected 2-element [key, shape] pair, got {} elements",
-                    pair.len()
-                )));
-            }
-            let key = pair[0].as_str().ok_or_else(|| {
-                strassen::Error::Config("tensor key in moss.json must be string".into())
-            })?;
-            let shape_arr = pair[1].as_array().ok_or_else(|| {
-                strassen::Error::Config(format!("tensor shape for {key:?} must be array"))
-            })?;
-            let mut shape = Vec::with_capacity(shape_arr.len());
-            for d in shape_arr {
-                shape.push(d.as_u64().ok_or_else(|| {
-                    strassen::Error::Config(format!("non-u64 dim in shape for {key:?}"))
-                })?);
-            }
-            parsed.push((key.to_owned(), shape));
-        }
-
+        let parsed = strassen::weights::parse_family_component_keys(json_str, "transformer")?;
         self.verify_manifest_bijection(parsed.iter().map(|(k, s)| (k.as_str(), s.as_slice())))
     }
 }

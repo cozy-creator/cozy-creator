@@ -1190,33 +1190,6 @@ pub struct Fibo2PrecomputedText {
     pub injection_bundles: Vec<Tensor>,
 }
 
-/// Deterministic fingerprint of active runtime `LoraSet` adapters for `StepGraph` invalidation.
-pub(crate) fn lora_set_fingerprint(ctx: &StepCtx) -> usize {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = OFFSET_BASIS;
-    let adapters = ctx.loras().adapters();
-    for b in (adapters.len() as u64).to_le_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(PRIME);
-    }
-    for ad in adapters {
-        for &b in ad.name.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
-        }
-        for b in ad.strength.to_bits().to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
-        }
-        for b in (ad.len() as u64).to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
-        }
-    }
-    h as usize
-}
-
 /// Deterministic fingerprint of active `AttentionPolicy` for `StepGraph` invalidation.
 fn attn_policy_fingerprint(ctx: &StepCtx) -> usize {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1372,7 +1345,7 @@ impl BriaFibo2Transformer2DModel {
             usize::from(do_cfg),
             self.config.dim,
             ctx.loras().len(),
-            lora_set_fingerprint(ctx),
+            ctx.loras().fingerprint() as usize,
             attn_policy_fingerprint(ctx),
         ])
     }

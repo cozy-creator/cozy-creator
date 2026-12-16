@@ -1388,33 +1388,6 @@ pub(crate) fn build_branch_bias_segments(
     Ok(merged)
 }
 
-/// Deterministic fingerprint of active runtime `LoraSet` adapters for `StepGraph` invalidation.
-fn lora_set_fingerprint(ctx: &StepCtx) -> usize {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = OFFSET_BASIS;
-    let adapters = ctx.loras().adapters();
-    for b in (adapters.len() as u64).to_le_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(PRIME);
-    }
-    for ad in adapters {
-        for &b in ad.name.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
-        }
-        for b in ad.strength.to_bits().to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
-        }
-        for b in (ad.len() as u64).to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
-        }
-    }
-    h as usize
-}
-
 /// Complete 430-tensor `Krea2Transformer2DModel` (`1` pinned shared group + `28` streamed blocks
 /// + optional `img_in.modules_to_save` control override).
 pub struct Krea2Transformer2DModel {
@@ -1553,7 +1526,7 @@ impl Krea2Transformer2DModel {
             ov_channels,
             ov_adapter,
             ctx.loras().len(),
-            lora_set_fingerprint(ctx),
+            ctx.loras().fingerprint() as usize,
             resolved_specs.len(),
         ]);
         for spec in &resolved_specs {
