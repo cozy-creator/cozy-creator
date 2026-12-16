@@ -79,6 +79,7 @@ pub const MOSS_TEXT_ENCODER_NORM_KEY: &str = "language_model.norm.weight";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayoutRegion {
     /// Normalized `[x0, y0, x1, y1]` box in `[0.0, 1.0]` from top-left canvas origin.
+    #[serde(alias = "box")]
     pub box_norm: [f64; 4],
     /// Caption describing what appears inside the region.
     pub prompt: String,

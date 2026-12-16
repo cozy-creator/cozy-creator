@@ -18,9 +18,10 @@ use std::time::Instant;
 
 use flux_3_klein::{
     FLUX3_BASE_DEFAULT_GUIDANCE, FLUX3_BASE_DEFAULT_STEPS, FLUX3_MAX_REFERENCES,
-    FLUX3_TURBO_DEFAULT_STEPS, FLUX3_UPSCALE_DEFAULT_DENOISE, Flux3KleinPipeline,
+    FLUX3_TURBO_DEFAULT_STEPS, FLUX3_UPSCALE_DEFAULT_DENOISE, Flux3KleinPipeline, canvas_box,
+    detect_layout_table, reconcile_layout_table, valid_box, with_layout_table,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use strassen::adapter::{AttentionBackend, InferenceProfile, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -57,12 +58,32 @@ use strassen::weights::WeightLoader;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
+/// Structured layout region placed on FLUX.3 Klein's 0-1000 layout canvas
+/// (matching `packages/flux-3-klein/flux_3_klein/__init__.py::Region`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Flux3KleinRegion {
+    /// Normalized `[x0, y0, x1, y1]` corners in `[0.0, 1.0]` with `x0 < x1` and `y0 < y1`.
+    pub box_xyxy: [f64; 4],
+    /// Description of what goes in the box.
+    pub prompt: String,
+    /// Optional literal text to render inside the box.
+    pub text: Option<String>,
+}
+
 /// FLUX.3 Klein request extensions parsed alongside [`GenerationParams`].
 #[derive(Debug, Clone)]
 pub struct Flux3KleinRequestExtras {
     pub references: Vec<ImageInputSource>,
     /// Ordered reference mention keys matching `references` (`<key>` / `<edit:key>` -> `image N`).
     pub reference_keys: Vec<String>,
+    /// Per-reference placement boxes `[x0, y0, x1, y1]` in `[0, 1]`, aligned with `references`.
+    pub reference_boxes: Vec<Option<[f64; 4]>>,
+    /// Raw normalized placement map parsed from `boxes: { "<ref_key>": [x0, y0, x1, y1] }`.
+    pub boxes: BTreeMap<String, [f64; 4]>,
+    /// Structured elements and rendered text regions placed by normalized `[x0, y0, x1, y1]` box.
+    pub regions: Vec<Flux3KleinRegion>,
+    /// Speculative MTP prompt-drafting toggle declared on `generate`/`generate_turbo` (default `true`).
+    pub prompt_drafting: bool,
     /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present on a
     /// non-`upscale` run.
     pub has_edit_target: bool,
@@ -87,6 +108,10 @@ impl Default for Flux3KleinRequestExtras {
         Self {
             references: Vec::new(),
             reference_keys: Vec::new(),
+            reference_boxes: Vec::new(),
+            boxes: BTreeMap::new(),
+            regions: Vec::new(),
+            prompt_drafting: true,
             has_edit_target: false,
             init_image: None,
             denoise: 1.0,
@@ -101,6 +126,58 @@ impl Default for Flux3KleinRequestExtras {
             face_identity: FaceIdentityMode::Off,
         }
     }
+}
+
+/// Validate a normalized `[x0, y0, x1, y1]` box in `[0.0, 1.0]` with non-zero area, sorting
+/// corners ascending matching `cozy_runtime.author._image::corners`.
+fn parse_flux3_normalized_box(val: &Value, field: &str) -> std::result::Result<[f64; 4], String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("FLUX.3 Klein `{field}` must be a 4-element array [x0, y0, x1, y1]"))?;
+    if arr.len() != 4 {
+        return Err(format!(
+            "FLUX.3 Klein `{field}` must have exactly 4 coordinates (got {})",
+            arr.len()
+        ));
+    }
+    let mut coords = [0.0_f64; 4];
+    for (i, item) in arr.iter().enumerate() {
+        if item.is_boolean() {
+            return Err(format!("FLUX.3 Klein `{field}[{i}]` must be a number in [0.0, 1.0]"));
+        }
+        let v = item
+            .as_f64()
+            .ok_or_else(|| format!("FLUX.3 Klein `{field}[{i}]` must be a number in [0.0, 1.0]"))?;
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(format!(
+                "FLUX.3 Klein `{field}[{i}]` ({v}) must be finite and in [0.0, 1.0]"
+            ));
+        }
+        coords[i] = v;
+    }
+    let (x0, x1) = if coords[0] <= coords[2] {
+        (coords[0], coords[2])
+    } else {
+        (coords[2], coords[0])
+    };
+    let (y0, y1) = if coords[1] <= coords[3] {
+        (coords[1], coords[3])
+    } else {
+        (coords[3], coords[1])
+    };
+    if x0 == x1 || y0 == y1 {
+        return Err(format!(
+            "FLUX.3 Klein `{field}` must have non-zero width and height, got {coords:?}"
+        ));
+    }
+    let grid = canvas_box([x0, y0, x1, y1]);
+    let grid_val = Value::Array(grid.into_iter().map(Value::from).collect());
+    if valid_box(&grid_val).is_none() {
+        return Err(format!(
+            "FLUX.3 Klein `{field}` collapses to a degenerate 0-1000 canvas box {grid:?}"
+        ));
+    }
+    Ok([x0, y0, x1, y1])
 }
 
 /// Mirror `packages/flux-3-klein/flux_3_klein/klein.py::reference_canvas` (lines 139-148):
@@ -184,7 +261,7 @@ pub fn resolve_flux3_klein_canvas_dimensions(
     first_media_dims: Option<(u32, u32)>,
     total_media_count: usize,
 ) -> std::result::Result<(u32, u32), String> {
-    if extras.explicit_dimensions {
+    if extras.explicit_dimensions || extras.has_placed_references() {
         return Ok((params_w, params_h));
     }
     let Some((ref_w, ref_h)) = first_media_dims else {
@@ -206,50 +283,68 @@ pub fn resolve_flux3_klein_canvas_dimensions(
     }
 }
 
-/// Rewrite `<key>` and `<edit:key>` mentions into 1-based `image N` labels before Qwen3-VL-4B
-/// prompt encoding (matching `flux2_app.rs`).
+/// Rewrite `<key>` / `<edit:key>` mentions and compile any `boxes`/`regions` layout rows into
+/// FLUX.3 Klein's 0-1000 JSON layout caption format (matching verbatim upstream
+/// `packages/flux-3-klein/flux_3_klein/__init__.py` and `upsampler.py`).
 pub fn resolve_flux3_klein_effective_prompt(
     prompt: &str,
     extras: &Flux3KleinRequestExtras,
 ) -> String {
-    if extras.reference_keys.is_empty() || !prompt.contains('<') {
-        return prompt.to_owned();
-    }
-    let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
-    for (idx, key) in extras.reference_keys.iter().enumerate() {
-        let trimmed = key.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        replacements
-            .entry(trimmed)
-            .or_insert_with(|| format!("image {}", idx + 1));
-    }
-    if replacements.is_empty() {
-        return prompt.to_owned();
-    }
-    let mut out = String::with_capacity(prompt.len());
-    let mut rest = prompt;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('>') {
-            let candidate = after_open[..close].trim();
-            let lookup = candidate
-                .get(..5)
-                .filter(|head| head.eq_ignore_ascii_case("edit:"))
-                .map_or(candidate, |_| candidate[5..].trim());
-            if let Some(replacement) = replacements.get(lookup) {
-                out.push_str(replacement);
-                rest = &after_open[close + 1..];
+    let layout_rows = extras.build_layout_rows();
+    let has_layout = !layout_rows.is_empty();
+
+    let rewritten = if extras.reference_keys.is_empty() || !prompt.contains('<') {
+        prompt.to_owned()
+    } else {
+        let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
+        for (idx, key) in extras.reference_keys.iter().enumerate() {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
                 continue;
             }
+            let replacement = if has_layout {
+                format!("<ref_image_{idx}>")
+            } else {
+                format!("image {}", idx + 1)
+            };
+            replacements.entry(trimmed).or_insert(replacement);
         }
-        out.push('<');
-        rest = after_open;
+        if replacements.is_empty() {
+            prompt.to_owned()
+        } else {
+            let mut out = String::with_capacity(prompt.len());
+            let mut rest = prompt;
+            while let Some(open) = rest.find('<') {
+                out.push_str(&rest[..open]);
+                let after_open = &rest[open + 1..];
+                if let Some(close) = after_open.find('>') {
+                    let candidate = after_open[..close].trim();
+                    let lookup = candidate
+                        .get(..5)
+                        .filter(|head| head.eq_ignore_ascii_case("edit:"))
+                        .map_or(candidate, |_| candidate[5..].trim());
+                    if let Some(replacement) = replacements.get(lookup) {
+                        out.push_str(replacement);
+                        rest = &after_open[close + 1..];
+                        continue;
+                    }
+                }
+                out.push('<');
+                rest = after_open;
+            }
+            out.push_str(rest);
+            out
+        }
+    };
+
+    if !has_layout {
+        return rewritten;
     }
-    out.push_str(rest);
-    out
+    if detect_layout_table(&rewritten).is_some() {
+        reconcile_layout_table(&rewritten, &layout_rows)
+    } else {
+        with_layout_table(&rewritten, &layout_rows)
+    }
 }
 
 impl Flux3KleinRequestExtras {
@@ -281,6 +376,7 @@ impl Flux3KleinRequestExtras {
 
         let mut references = Vec::new();
         let mut reference_keys = Vec::new();
+        let mut reference_boxes: Vec<Option<[f64; 4]>> = Vec::new();
         let mut edit_ref_index: Option<usize> = None;
         if let Some(arr_val) = obj
             .get("references")
@@ -308,6 +404,12 @@ impl Flux3KleinRequestExtras {
                     })
                     .unwrap_or("")
                     .to_owned();
+                let inline_box = item
+                    .as_object()
+                    .and_then(|m| m.get("box"))
+                    .filter(|v| !v.is_null())
+                    .map(|v| parse_flux3_normalized_box(v, &format!("references[{i}].box")))
+                    .transpose()?;
                 let idx = references.len();
                 record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                 references.push(ImageInputSource::from_json(
@@ -316,14 +418,17 @@ impl Flux3KleinRequestExtras {
                     &format!("references[{i}]"),
                 )?);
                 reference_keys.push(ref_key);
+                reference_boxes.push(inline_box);
             }
             if let Some(idx) = edit_ref_index
                 && idx > 0
             {
                 let img = references.remove(idx);
                 let key = reference_keys.remove(idx);
+                let b = reference_boxes.remove(idx);
                 references.insert(0, img);
                 reference_keys.insert(0, key);
+                reference_boxes.insert(0, b);
                 edit_ref_index = Some(0);
             }
         }
@@ -341,9 +446,93 @@ impl Flux3KleinRequestExtras {
             for (key, src) in extracted.image_references {
                 reference_keys.push(key);
                 references.push(src);
+                reference_boxes.push(None);
             }
         }
         let has_edit_target = !upscale && edit_ref_index.is_some();
+
+        let mut boxes: BTreeMap<String, [f64; 4]> = BTreeMap::new();
+        if let Some(boxes_val) = obj.get("boxes").filter(|v| !v.is_null()) {
+            let map = boxes_val
+                .as_object()
+                .ok_or_else(|| "FLUX.3 Klein `boxes` must be a JSON object mapping reference keys to [x0, y0, x1, y1]".to_owned())?;
+            for (k, v) in map {
+                let norm_box = parse_flux3_normalized_box(v, &format!("boxes.{k}"))?;
+                let matched_idx = reference_keys
+                    .iter()
+                    .position(|rk| !rk.is_empty() && rk == k)
+                    .or_else(|| {
+                        k.strip_prefix("ref_image_")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .filter(|&i| i < references.len())
+                    })
+                    .or_else(|| {
+                        k.strip_prefix("image_")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .and_then(|n| n.checked_sub(1))
+                            .filter(|&i| i < references.len())
+                    });
+                let idx = matched_idx.ok_or_else(|| {
+                    format!("FLUX.3 Klein `boxes` key {k:?} does not match any reference image")
+                })?;
+                reference_boxes[idx] = Some(norm_box);
+                boxes.insert(k.clone(), norm_box);
+            }
+        }
+
+        let mut regions: Vec<Flux3KleinRegion> = Vec::new();
+        if let Some(regions_val) = obj.get("regions").filter(|v| !v.is_null()) {
+            let arr = regions_val
+                .as_array()
+                .ok_or_else(|| "FLUX.3 Klein `regions` must be a JSON array".to_owned())?;
+            for (i, item) in arr.iter().enumerate() {
+                let robj = item
+                    .as_object()
+                    .ok_or_else(|| format!("FLUX.3 Klein `regions[{i}]` must be a JSON object"))?;
+                let box_val = robj
+                    .get("box")
+                    .ok_or_else(|| format!("FLUX.3 Klein `regions[{i}]` is missing required `box`"))?;
+                let box_xyxy = parse_flux3_normalized_box(box_val, &format!("regions[{i}].box"))?;
+                let prompt_str = robj
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!("FLUX.3 Klein `regions[{i}].prompt` must be a non-empty string")
+                    })?
+                    .to_owned();
+                let text = match robj.get("text") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            return Err(format!(
+                                "FLUX.3 Klein `regions[{i}].text` must be a non-empty string or null"
+                            ));
+                        }
+                        Some(trimmed.to_owned())
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "FLUX.3 Klein `regions[{i}].text` must be a string or null"
+                        ));
+                    }
+                };
+                regions.push(Flux3KleinRegion {
+                    box_xyxy,
+                    prompt: prompt_str,
+                    text,
+                });
+            }
+        }
+
+        let prompt_drafting = match obj.get("prompt_drafting").filter(|v| !v.is_null()) {
+            None => true,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| "FLUX.3 Klein `prompt_drafting` must be a boolean".to_owned())?,
+        };
 
         let init_image = obj
             .get("init_image")
@@ -431,6 +620,10 @@ impl Flux3KleinRequestExtras {
         Ok(Self {
             references,
             reference_keys,
+            reference_boxes,
+            boxes,
+            regions,
+            prompt_drafting,
             has_edit_target,
             init_image,
             denoise,
@@ -444,6 +637,64 @@ impl Flux3KleinRequestExtras {
             explicit_dimensions,
             face_identity,
         })
+    }
+
+    /// Returns `true` when at least one reference image is placed on the canvas via `boxes` or
+    /// inline `references[i].box`.
+    pub fn has_placed_references(&self) -> bool {
+        self.reference_boxes.iter().any(Option::is_some)
+    }
+
+    /// Build FLUX.3 Klein's 0-1000 layout table rows matching verbatim upstream
+    /// `packages/flux-3-klein/flux_3_klein/__init__.py::layout_rows`:
+    /// - Each placed reference picture becomes `{"id": "obj_N", "from": "ref_image_i", "src_bbox": null, "tgt_bbox": [y0, x0, y1, x1], "desc": ""}`.
+    /// - Each region becomes `{"id": "obj_N", "bbox": [y0, x0, y1, x1], "desc": ...}` in T2I mode,
+    ///   or `{"id": "obj_N", "from": "target", "src_bbox": null, "tgt_bbox": [y0, x0, y1, x1], "desc": ...}`
+    ///   when reference pictures are present.
+    pub fn build_layout_rows(&self) -> Vec<Map<String, Value>> {
+        let mut rows = Vec::new();
+        for (i, maybe_box) in self.reference_boxes.iter().enumerate() {
+            if let Some(box_xyxy) = maybe_box {
+                let grid = canvas_box(*box_xyxy);
+                let mut row = Map::new();
+                row.insert("id".into(), Value::String(format!("obj_{}", rows.len() + 1)));
+                row.insert("from".into(), Value::String(format!("ref_image_{i}")));
+                row.insert("src_bbox".into(), Value::Null);
+                row.insert(
+                    "tgt_bbox".into(),
+                    Value::Array(grid.into_iter().map(Value::from).collect()),
+                );
+                row.insert("desc".into(), Value::String(String::new()));
+                rows.push(row);
+            }
+        }
+        let has_pictures = !self.references.is_empty();
+        for region in &self.regions {
+            let grid = canvas_box(region.box_xyxy);
+            let desc = match region.text.as_deref() {
+                Some(text) if !text.is_empty() => format!("{} \"{text}\"", region.prompt.trim()),
+                _ => region.prompt.trim().to_owned(),
+            };
+            let mut row = Map::new();
+            row.insert("id".into(), Value::String(format!("obj_{}", rows.len() + 1)));
+            if has_pictures {
+                row.insert("from".into(), Value::String("target".to_owned()));
+                row.insert("src_bbox".into(), Value::Null);
+                row.insert(
+                    "tgt_bbox".into(),
+                    Value::Array(grid.into_iter().map(Value::from).collect()),
+                );
+                row.insert("desc".into(), Value::String(desc));
+            } else {
+                row.insert(
+                    "bbox".into(),
+                    Value::Array(grid.into_iter().map(Value::from).collect()),
+                );
+                row.insert("desc".into(), Value::String(desc));
+            }
+            rows.push(row);
+        }
+        rows
     }
 
     pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
@@ -620,7 +871,7 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
             params.steps.max(1),
         );
         gen_req.task = task;
-        gen_req.prompt = Some(params.prompt.clone());
+        gen_req.prompt = Some(effective_prompt.clone());
         gen_req.neg_prompt = (!params.negative_prompt.is_empty())
             .then(|| params.negative_prompt.clone());
         gen_req.guidance = params.guidance_scale;
@@ -1206,6 +1457,127 @@ mod tests {
         assert_eq!(
             resolve_flux3_klein_effective_prompt("Place <hat> on <edit:hero> in the park", &extras),
             "Place image 2 on image 1 in the park"
+        );
+    }
+
+    #[test]
+    fn flux3_klein_wires_boxes_regions_prompt_drafting_and_layout_reconciliation() {
+        // 1. T2I `regions` with and without rendered `text` emit `bbox` rows on the 0..=1000 canvas.
+        let t2i_payload = json!({
+            "prompt": "A minimalist poster",
+            "regions": [
+                {"box": [0.1, 0.2, 0.9, 0.4], "prompt": "bold sans-serif headline", "text": "OPEN"},
+                {"box": [0.25, 0.5, 0.75, 0.9], "prompt": "ceramic vase"}
+            ],
+            "prompt_drafting": false
+        });
+        let t2i = Flux3KleinRequestExtras::from_payload(&t2i_payload, "generate", &BTreeMap::new())
+            .unwrap();
+        assert!(!t2i.prompt_drafting);
+        assert_eq!(t2i.regions.len(), 2);
+        let eff_t2i = resolve_flux3_klein_effective_prompt("A minimalist poster", &t2i);
+        let (cap, rows) = detect_layout_table(&eff_t2i).expect("must emit valid layout table");
+        assert_eq!(cap, "A minimalist poster");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], "obj_1");
+        assert_eq!(rows[0]["bbox"], json!([200, 100, 400, 900]));
+        assert_eq!(rows[0]["desc"], "bold sans-serif headline \"OPEN\"");
+        assert_eq!(rows[1]["id"], "obj_2");
+        assert_eq!(rows[1]["bbox"], json!([500, 250, 900, 750]));
+        assert_eq!(rows[1]["desc"], "ceramic vase");
+
+        // 2. Placed reference via `boxes` + new `regions` in edit mode emit `from`/`src_bbox`/`tgt_bbox`
+        //    rows and keep default canvas instead of snapping to the placed element's dimensions.
+        let edit_payload = json!({
+            "prompt": {
+                "text": "Place <mug> on the table with a title",
+                "references": [
+                    {"key": "mug", "type": "image", "file": {"path": "/tmp/mug.png"}}
+                ]
+            },
+            "boxes": {
+                "mug": [0.1, 0.3, 0.4, 0.8]
+            },
+            "regions": [
+                {"box": [0.5, 0.1, 0.9, 0.3], "prompt": "neon sign", "text": "CAFE"}
+            ]
+        });
+        let edit =
+            Flux3KleinRequestExtras::from_payload(&edit_payload, "generate_turbo", &BTreeMap::new())
+                .unwrap();
+        assert!(edit.prompt_drafting);
+        assert!(edit.has_placed_references());
+        assert_eq!(
+            resolve_flux3_klein_canvas_dimensions(1024, 1024, &edit, Some((1920, 1080)), 1)
+                .unwrap(),
+            (1024, 1024),
+            "placed reference elements must not override the output canvas size"
+        );
+        let eff_edit =
+            resolve_flux3_klein_effective_prompt("Place <mug> on the table with a title", &edit);
+        let (edit_cap, edit_rows) =
+            detect_layout_table(&eff_edit).expect("edit layout table must parse");
+        assert_eq!(edit_cap, "Place <ref_image_0> on the table with a title");
+        assert_eq!(edit_rows.len(), 2);
+        assert_eq!(edit_rows[0]["id"], "obj_1");
+        assert_eq!(edit_rows[0]["from"], "ref_image_0");
+        assert!(edit_rows[0]["src_bbox"].is_null());
+        assert_eq!(edit_rows[0]["tgt_bbox"], json!([300, 100, 800, 400]));
+        assert_eq!(edit_rows[1]["id"], "obj_2");
+        assert_eq!(edit_rows[1]["from"], "target");
+        assert!(edit_rows[1]["src_bbox"].is_null());
+        assert_eq!(edit_rows[1]["tgt_bbox"], json!([100, 500, 300, 900]));
+        assert_eq!(edit_rows[1]["desc"], "neon sign \"CAFE\"");
+
+        // 3. Reconciles locked `regions` over a prompt that already contains a layout table.
+        let pre_table_prompt =
+            r#"A poster with <item_a> [{"id":"item_a","bbox":[200,100,400,900],"desc":"updated desc"}]"#;
+        let single_region = Flux3KleinRequestExtras::from_payload(
+            &json!({"regions": [{"box": [0.1, 0.2, 0.9, 0.4], "prompt": "headline"}]}),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let reconciled = resolve_flux3_klein_effective_prompt(pre_table_prompt, &single_region);
+        let (rec_cap, rec_rows) = detect_layout_table(&reconciled).expect("reconciled table");
+        assert!(rec_cap.contains("<obj_1>"));
+        assert_eq!(rec_rows.len(), 1);
+        assert_eq!(rec_rows[0]["id"], "obj_1");
+        assert_eq!(rec_rows[0]["desc"], "updated desc");
+
+        // 4. Rejects unknown box key, degenerate zero-area box, and non-bool prompt_drafting.
+        assert!(
+            Flux3KleinRequestExtras::from_payload(
+                &json!({"boxes": {"ghost": [0.1, 0.1, 0.5, 0.5]}}),
+                "generate",
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            Flux3KleinRequestExtras::from_payload(
+                &json!({"regions": [{"box": [0.5, 0.2, 0.5, 0.8], "prompt": "flat"}]}),
+                "generate",
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+        // Sub-grid box collapsing to `[0, 0, 0, 0]` on the 0..=1000 canvas must be rejected.
+        assert!(
+            Flux3KleinRequestExtras::from_payload(
+                &json!({"regions": [{"box": [0.0, 0.0, 0.0004, 0.0004], "prompt": "subgrid"}]}),
+                "generate",
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            Flux3KleinRequestExtras::from_payload(
+                &json!({"prompt_drafting": "yes"}),
+                "generate",
+                &BTreeMap::new(),
+            )
+            .is_err()
         );
     }
 }

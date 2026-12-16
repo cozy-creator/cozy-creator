@@ -53,7 +53,7 @@ use crate::server::{
 };
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
+use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
@@ -402,6 +402,7 @@ impl<V> BoundedSessionPool<V> {
 pub(crate) struct WarmHyNomasRunner {
     sessions: BoundedSessionPool<HyNomasSession>,
     pipeline: HyNomasPipeline,
+    active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
 
@@ -565,6 +566,7 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
     dit_checkpoint: Arc<Checkpoint>,
     vae_checkpoint: Option<Arc<Checkpoint>>,
     decoder_checkpoint: Option<Arc<Checkpoint>>,
+    lora_slots: &[(String, Arc<Checkpoint>, f32)],
     warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
@@ -598,6 +600,7 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
     }
 
     let quant_policy = QuantPolicy::auto();
+    let requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
     let codec_sha = match req.decoder {
         DecoderKind::DcAeV => vae_checkpoint
             .as_ref()
@@ -623,7 +626,23 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
     }
 
     let mut warm = match cached {
-        Some(WarmRunner::HyNomas(runner)) => *runner,
+        Some(WarmRunner::HyNomas(mut runner)) => {
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set =
+                    crate::lora_slots::load_transformer_lora_set("hy-nomas", lora_slots)?;
+                runner
+                    .pipeline
+                    .set_loras((!lora_set.is_empty()).then_some(lora_set));
+                runner.active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "hy-nomas hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+            *runner
+        }
         _ => {
             let engine = Engine::cuda(
                 EngineConfig::new()
@@ -752,6 +771,7 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
                 }
             };
 
+            let lora_set = crate::lora_slots::load_transformer_lora_set("hy-nomas", lora_slots)?;
             let pipeline = HyNomasPipeline::new(
                 Arc::clone(&engine),
                 dit,
@@ -759,11 +779,13 @@ pub(crate) fn run_hy_nomas_real_gpu_pipeline<W: Write + Send>(
                 dcae_encoder,
             )
             .with_kv_storage(req.kv_storage)
-            .with_quant_policy(quant_policy);
+            .with_quant_policy(quant_policy)
+            .with_loras((!lora_set.is_empty()).then_some(lora_set));
 
             WarmHyNomasRunner {
                 sessions: BoundedSessionPool::new(HY_NOMAS_MAX_WARM_SESSIONS),
                 pipeline,
+                active_adapters: requested_adapters,
                 engine,
             }
         }
@@ -1052,5 +1074,128 @@ mod tests {
         assert!(pool.contains_key("s1"));
         assert!(pool.contains_key("s3"));
         assert!(!pool.contains_key("s2"));
+    }
+
+    #[test]
+    fn hy_nomas_parses_camera_extrinsics_camera_wasd_and_transformer_loras() {
+        let ext_req = HyNomasRequest::from_payload(
+            &json!({
+                "prompt": "Walking through a sunlit courtyard",
+                "camera_extrinsics": [
+                    {"m": [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]},
+                    {"m": [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.2, 0.0, 0.0, 0.0, 1.0]}
+                ]
+            }),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        match &ext_req.camera {
+            CameraTrajectory::Extrinsics { poses } => assert_eq!(poses.len(), 2),
+            other => panic!("expected CameraTrajectory::Extrinsics, got {other:?}"),
+        }
+
+        let wasd_req = HyNomasRequest::from_payload(
+            &json!({
+                "prompt": "Gliding forward over a reef",
+                "camera_wasd": {
+                    "forward": 1.0,
+                    "right": -0.25,
+                    "up": 0.0,
+                    "yaw_deg_per_sec": 15.0,
+                    "pitch_deg_per_sec": -5.0
+                }
+            }),
+            "generate",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        match &wasd_req.camera {
+            CameraTrajectory::Wasd { input } => {
+                assert_eq!(input.forward, 1.0);
+                assert_eq!(input.right, -0.25);
+                assert_eq!(input.yaw_deg_per_sec, 15.0);
+                assert_eq!(input.pitch_deg_per_sec, -5.0);
+            }
+            other => panic!("expected CameraTrajectory::Wasd, got {other:?}"),
+        }
+
+        // Verify shared transformer LoRA extraction + loading works on Hy-Nomas double_blocks keys.
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
+            Tensor as TfTensor,
+        };
+        use tensorfs::store::Store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let d = 8usize;
+        let r = 2usize;
+        let mut chunk = Vec::new();
+        let mut push_f32 = |vals: &[f32]| -> (u64, u64) {
+            let rem = chunk.len() % 4096;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (4096 - rem), 0);
+            }
+            let off = chunk.len() as u64;
+            for &v in vals {
+                chunk.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, (vals.len() * 4) as u64)
+        };
+        let (base_off, base_len) = push_f32(&vec![0.1f32; d * d]);
+        let (a_off, a_len) = push_f32(&vec![0.25f32; r * d]);
+        let (b_off, b_len) = push_f32(&vec![0.5f32; d * r]);
+        let obj = store.put_bytes(&chunk).unwrap();
+        let loc = |offset, length| Body::Data(Location { chunk: 0, offset, length });
+        let make_ck = |comp: Component| {
+            let hdr = Header::new(vec![obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let r_ref = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&r_ref.sha256).unwrap())
+        };
+        let base_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("hy_nomas", "1", "HyNomasDiT"),
+            config: Config::default(),
+            tensors: vec![TfTensor {
+                key: "double_blocks.0.attn.img_attn_proj.weight".into(),
+                dtype: TfDtype::F32,
+                shape: vec![d as u64, d as u64],
+                body: loc(base_off, base_len),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+        let lora_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("hy_nomas.lora", "1", "HyNomasStyleLora"),
+            config: Config::default(),
+            tensors: vec![
+                TfTensor {
+                    key: "double_blocks.0.attn.img_attn_proj.lora_A.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![r as u64, d as u64],
+                    body: loc(a_off, a_len),
+                },
+                TfTensor {
+                    key: "double_blocks.0.attn.img_attn_proj.lora_B.weight".into(),
+                    dtype: TfDtype::F32,
+                    shape: vec![d as u64, r as u64],
+                    body: loc(b_off, b_len),
+                },
+            ],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+
+        let slots = crate::lora_slots::extract_transformer_lora_slots(
+            &base_ck,
+            [("generate.models.style_lora", &lora_ck)],
+        );
+        assert_eq!(slots.len(), 1);
+        let keys = crate::lora_slots::transformer_adapter_keys(&slots);
+        assert_eq!(keys.len(), 1);
+        let set = crate::lora_slots::load_transformer_lora_set("hy-nomas", &slots).unwrap();
+        assert_eq!(set.len(), 1);
     }
 }

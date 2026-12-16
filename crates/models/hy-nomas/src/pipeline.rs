@@ -274,6 +274,13 @@ impl HyNomasPipeline {
         self
     }
 
+    /// Replace or clear the active runtime [`LoraSet`] on this pipeline, invalidating any
+    /// captured CUDA graphs so hot-swapped LoRA adapters take effect immediately.
+    pub fn set_loras(&mut self, loras: Option<Arc<LoraSet>>) {
+        self.graph.invalidate_all();
+        self.loras = loras;
+    }
+
     /// Create a fresh multi-turn interactive session matching this pipeline's DiT & KV settings.
     pub fn new_session(&self) -> Result<HyNomasSession> {
         let mut kv_cfg = KvCacheConfig::canonical(

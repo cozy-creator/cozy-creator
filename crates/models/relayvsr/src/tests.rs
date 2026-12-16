@@ -672,6 +672,20 @@ fn output_sizes_padding_finishing_and_bypass_match_relayvsr_presets() {
         output_sizes(512, 512, Resolution::Hd1080p, Some(AspectRatio::Ratio16x9)).unwrap(),
         ((1080, 1080), (1920, 1080))
     );
+    // Portrait 9:16 source preserves vertical 1080x1920 without forced 16:9 letterboxing.
+    assert_eq!(
+        output_sizes(360, 640, Resolution::Hd1080p, None).unwrap(),
+        ((1080, 1920), (1080, 1920))
+    );
+    // Explicit non-16:9 target aspect ratios letterbox/pillarbox without distortion.
+    assert_eq!(
+        output_sizes(512, 512, Resolution::Hd1080p, Some(AspectRatio::Custom(9, 16))).unwrap(),
+        ((1080, 1080), (1080, 1920))
+    );
+    assert_eq!(
+        output_sizes(512, 512, Resolution::Hd1080p, Some(AspectRatio::Custom(4, 3))).unwrap(),
+        ((1080, 1080), (1440, 1080))
+    );
 
     // Replicate padding to multiple of FRAME_STRIDE (8) + bilinear 4x + finish_frame_to_rgb8.
     let ctx = StepCtx::new(32 * 1024 * 1024);

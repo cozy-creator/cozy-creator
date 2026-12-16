@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
-use strassen_media::mux::{Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig};
+use strassen_media::mux::{
+    DecodedAudioStereoF32, Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig,
+};
 use relayvsr::{
     AspectRatio, DEFAULT_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE, RelayVsrPipeline,
     Resolution, RgbFrame, UpscaleOptions, output_sizes,
@@ -159,6 +161,15 @@ impl VideoInputSource {
     }
 
     pub fn decode_frames(&self) -> Result<(Vec<RgbFrame>, f64)> {
+        let (frames, fps, _audio) = self.decode_frames_and_audio()?;
+        Ok((frames, fps))
+    }
+
+    /// Decode RGB8 video frames, source FPS, and (when the input container carries an audio
+    /// track) planar stereo F32 PCM ready for remuxing into the upscaled MP4.
+    pub fn decode_frames_and_audio(
+        &self,
+    ) -> Result<(Vec<RgbFrame>, f64, Option<DecodedAudioStereoF32>)> {
         match self {
             Self::InlineFrames {
                 width,
@@ -170,7 +181,7 @@ impl VideoInputSource {
                 for rgb in frames_rgb {
                     frames.push(RgbFrame::new(*width as usize, *height as usize, rgb.clone())?);
                 }
-                Ok((frames, *fps))
+                Ok((frames, *fps, None))
             }
             Self::Path(path) => {
                 let resolved = crate::media_io::resolve_media_input_path(path, None, None);
@@ -194,9 +205,75 @@ impl VideoInputSource {
                 } else {
                     24.0
                 };
-                Ok((frames, fps))
+                let audio = if probe.has_audio {
+                    let sr = select_aac_sample_rate(probe.audio_sample_rate);
+                    let decoded_audio =
+                        Mp4Reader::read_audio_stereo_f32(&resolved, sr, None, None).map_err(
+                            |e| {
+                                Error::Config(format!(
+                                    "failed to decode relayvsr input audio {:?}: {e}",
+                                    resolved
+                                ))
+                            },
+                        )?;
+                    (!decoded_audio.left.is_empty()).then_some(decoded_audio)
+                } else {
+                    None
+                };
+                Ok((frames, fps, audio))
             }
         }
+    }
+}
+
+fn select_aac_sample_rate(src_sr: Option<u32>) -> u32 {
+    const AAC_RATES: [u32; 9] = [
+        8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000,
+    ];
+    match src_sr {
+        Some(sr) if AAC_RATES.contains(&sr) => sr,
+        _ => 48_000,
+    }
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn parse_relayvsr_aspect_ratio(raw: &str) -> std::result::Result<AspectRatio, String> {
+    let trimmed = raw.trim();
+    if trimmed == "16:9" {
+        return Ok(AspectRatio::Ratio16x9);
+    }
+    let (aw, ah) = strassen_media::aspect::parse_aspect_pair(trimmed)
+        .map_err(|e| format!("invalid relayvsr `aspect_ratio` {raw:?}: {e}"))?;
+    let ratio = aw / ah;
+    if !ratio.is_finite() || !(0.25..=4.0).contains(&ratio) {
+        return Err(format!(
+            "unsupported relayvsr `aspect_ratio` {raw:?} (ratio {ratio:.3} must be in 1:4..=4:1)"
+        ));
+    }
+    let (norm_w, norm_h) = if aw <= 10_000.0 && ah <= 10_000.0 {
+        (aw, ah)
+    } else {
+        (ratio, 1.0)
+    };
+    let w_scaled = (norm_w * 1000.0).round() as u64;
+    let h_scaled = (norm_h * 1000.0).round() as u64;
+    let g = gcd_u64(w_scaled.max(1), h_scaled.max(1));
+    let w_u32 = u32::try_from((w_scaled / g).max(1))
+        .map_err(|_| format!("relayvsr `aspect_ratio` {raw:?} width overflows u32"))?;
+    let h_u32 = u32::try_from((h_scaled / g).max(1))
+        .map_err(|_| format!("relayvsr `aspect_ratio` {raw:?} height overflows u32"))?;
+    if w_u32 == 16 && h_u32 == 9 {
+        Ok(AspectRatio::Ratio16x9)
+    } else {
+        Ok(AspectRatio::Custom(w_u32, h_u32))
     }
 }
 
@@ -241,14 +318,13 @@ impl RelayVsrRequest {
 
         let aspect_ratio = match obj.get("aspect_ratio") {
             None | Some(Value::Null) => None,
-            Some(Value::String(s)) if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("preserve") => None,
-            Some(Value::String(s)) if s.trim() == "16:9" => Some(AspectRatio::Ratio16x9),
-            Some(Value::String(other)) => {
-                return Err(format!(
-                    "unsupported relayvsr `aspect_ratio` {other:?} (expected `16:9` or omit)"
-                ));
+            Some(Value::String(s))
+                if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("preserve") =>
+            {
+                None
             }
-            Some(_) => return Err("`aspect_ratio` must be a string (\"16:9\")".into()),
+            Some(Value::String(s)) => Some(parse_relayvsr_aspect_ratio(s)?),
+            Some(_) => return Err("`aspect_ratio` must be a string like \"16:9\" or \"9:16\"".into()),
         };
 
         let window_size = match obj.get("window_size").filter(|v| !v.is_null()) {
@@ -314,8 +390,12 @@ impl RelayVsrRequest {
         f.insert("resolution".into(), Value::from(self.resolution.as_str()));
         f.insert("window_size".into(), Value::from(self.window_size));
         f.insert("seed".into(), Value::from(self.seed));
-        if self.aspect_ratio.is_some() {
-            f.insert("aspect_ratio".into(), Value::from("16:9"));
+        if let Some(ar) = self.aspect_ratio {
+            let label = match ar {
+                AspectRatio::Ratio16x9 => "16:9".to_owned(),
+                AspectRatio::Custom(w, h) => format!("{w}:{h}"),
+            };
+            f.insert("aspect_ratio".into(), Value::from(label));
         }
         f
     }
@@ -340,6 +420,7 @@ fn mux_relayvsr_mp4(
     work_dir: &Path,
     frames: &[RgbFrame],
     fps: f64,
+    audio: Option<&DecodedAudioStereoF32>,
 ) -> Result<(Vec<u8>, u32, u32)> {
     let first = frames
         .first()
@@ -347,16 +428,39 @@ fn mux_relayvsr_mp4(
     let w = first.width as u32;
     let h = first.height as u32;
     let mp4_path = work_dir.join("relayvsr_out.mp4");
-    let mut cfg = Mp4StreamWriterConfig::new(&mp4_path, w, h)
-        .with_preset("ultrafast")
-        .with_silent();
-    cfg.fps = fps.round().max(1.0) as u32;
+    let video_fps = fps.round().max(1.0) as u32;
+    let max_audio_samples = |sample_rate: u32| -> usize {
+        ((frames.len() as f64 / f64::from(video_fps)) * f64::from(sample_rate))
+            .round()
+            .max(0.0) as usize
+    };
+    let active_audio = audio.filter(|a| {
+        !a.left.is_empty()
+            && a.left.len() == a.right.len()
+            && max_audio_samples(a.sample_rate) > 0
+    });
+    let mut cfg = Mp4StreamWriterConfig::new(&mp4_path, w, h).with_preset("ultrafast");
+    cfg.fps = video_fps;
+    cfg = match active_audio {
+        Some(a) => cfg.with_audio(Some(Mp4AudioConfig {
+            sample_rate: a.sample_rate,
+            channels: 2,
+            bitrate_kbps: 192,
+        })),
+        None => cfg.with_silent(),
+    };
     let mut writer =
         Mp4StreamWriter::start(cfg).map_err(|e| Error::Kernel(format!("MP4 mux start: {e}")))?;
     for frame in frames {
         writer
             .push_rgb8_chunk(&frame.rgb, 1)
             .map_err(|e| Error::Kernel(format!("MP4 mux push: {e}")))?;
+    }
+    if let Some(a) = active_audio {
+        let clamped_len = a.left.len().min(max_audio_samples(a.sample_rate));
+        writer
+            .push_audio_stereo_f32(&a.left[..clamped_len], &a.right[..clamped_len])
+            .map_err(|e| Error::Kernel(format!("MP4 mux audio push: {e}")))?;
     }
     let _summary = writer
         .finish()
@@ -391,7 +495,7 @@ pub fn execute_relayvsr_with_pipeline<W: Write>(
         });
     }
 
-    let (frames, src_fps) = req.video.decode_frames()?;
+    let (frames, src_fps, src_audio) = req.video.decode_frames_and_audio()?;
     let fps = req.fps_override.unwrap_or(src_fps);
     let options = req.options();
 
@@ -420,7 +524,7 @@ pub fn execute_relayvsr_with_pipeline<W: Write>(
     // Emit `"muxing"` BEFORE `mux_relayvsr_mp4` so stage telemetry separates upscaling from MP4 muxing.
     send_progress_frame(writer, request_id, "muxing", 1, 2, 0.0, 1)?;
     let mux_t0 = Instant::now();
-    let (mp4_bytes, width, height) = mux_relayvsr_mp4(work_dir, &up.frames, fps)?;
+    let (mp4_bytes, width, height) = mux_relayvsr_mp4(work_dir, &up.frames, fps, src_audio.as_ref())?;
     let mux_ms = mux_t0.elapsed().as_secs_f64() * 1000.0;
     send_progress_frame(writer, request_id, "muxing", 2, 2, mux_ms, 2)?;
     let peak_vram_bytes = ctx.engine().mem_info().map_or(0, |(used, _)| used);
@@ -649,7 +753,7 @@ pub fn run_relayvsr_synthetic_pipeline<W: Write>(
         });
     }
 
-    let (frames, src_fps) = req.video.decode_frames()?;
+    let (frames, src_fps, src_audio) = req.video.decode_frames_and_audio()?;
     let fps = req.fps_override.unwrap_or(src_fps);
     let first = frames
         .first()
@@ -666,7 +770,7 @@ pub fn run_relayvsr_synthetic_pipeline<W: Write>(
     }
     send_progress_frame(writer, request_id, "upscaling", 1, 2, 0.5, 1)?;
     send_progress_frame(writer, request_id, "muxing", 1, 2, 0.0, 1)?;
-    let (mp4_bytes, width, height) = mux_relayvsr_mp4(work_dir, &up_frames, fps)?;
+    let (mp4_bytes, width, height) = mux_relayvsr_mp4(work_dir, &up_frames, fps, src_audio.as_ref())?;
     send_progress_frame(writer, request_id, "muxing", 2, 2, 0.5, 2)?;
 
     Ok(RelayVsrOutput {
@@ -881,6 +985,146 @@ mod tests {
                 ("muxing".to_owned(), Some(1), Some(2)),
                 ("muxing".to_owned(), Some(2), Some(2)),
             ]
+        );
+    }
+
+    #[test]
+    fn relayvsr_accepts_non_16x9_aspect_ratios_and_preserves_source_audio() {
+        use strassen_media::mux::ffprobe_available;
+
+        // 1. Non-16:9 aspect ratios parse cleanly without forced 16:9 lock.
+        let r916 = RelayVsrRequest::from_payload(
+            &json!({"video": "in.mp4", "aspect_ratio": "9:16"}),
+            "upscale",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(r916.aspect_ratio, Some(AspectRatio::Custom(9, 16)));
+        assert_eq!(
+            r916.summary_features().get("aspect_ratio").and_then(Value::as_str),
+            Some("9:16")
+        );
+
+        let r11 = RelayVsrRequest::from_payload(
+            &json!({"video": "in.mp4", "aspect_ratio": "1:1"}),
+            "upscale",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(r11.aspect_ratio, Some(AspectRatio::Custom(1, 1)));
+
+        let r_pres = RelayVsrRequest::from_payload(
+            &json!({"video": "in.mp4", "aspect_ratio": "preserve"}),
+            "upscale",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(r_pres.aspect_ratio, None);
+
+        // Huge finite ratio pairs normalize cleanly via `ratio` without u64 saturation.
+        let r_huge = RelayVsrRequest::from_payload(
+            &json!({"video": "in.mp4", "aspect_ratio": "1e20:2e20"}),
+            "upscale",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(r_huge.aspect_ratio, Some(AspectRatio::Custom(1, 2)));
+
+        assert!(
+            RelayVsrRequest::from_payload(
+                &json!({"video": "in.mp4", "aspect_ratio": "10:1"}),
+                "upscale",
+                &BTreeMap::new(),
+            )
+            .is_err()
+        );
+
+        // 2. Live MP4 audio passthrough (preserved when input has audio, bounded to video
+        //    duration so audio never freezes the last frame; silent when input is silent).
+        if !ffmpeg_available() || !ffprobe_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src_av = dir.path().join("src_with_audio.mp4");
+        let (w, h) = (16u32, 16u32);
+        let frame_bytes = (w * h * 3) as usize;
+        let mut sw = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&src_av, w, h)
+                .with_preset("ultrafast")
+                .with_audio(Some(Mp4AudioConfig {
+                    sample_rate: 32_000,
+                    channels: 2,
+                    bitrate_kbps: 192,
+                })),
+        )
+        .unwrap();
+        sw.push_rgb8_chunk(&vec![100u8; 4 * frame_bytes], 4).unwrap();
+        // Deliberately write 1.0 s of audio for a 4-frame (~0.167 s) clip to verify duration clamping.
+        let tone = vec![0.15f32; 32_000];
+        sw.push_audio_stereo_f32(&tone, &tone).unwrap();
+        sw.finish().unwrap();
+
+        let av_req = RelayVsrRequest::from_payload(
+            &json!({"video": src_av.to_string_lossy(), "resolution": "1080p"}),
+            "upscale",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let mut sink = Vec::new();
+        let av_out = run_relayvsr_synthetic_pipeline(
+            "req-rvsr-av",
+            &av_req,
+            dir.path(),
+            &AtomicBool::new(false),
+            &mut sink,
+        )
+        .unwrap();
+        let av_out_path = dir.path().join("verified_av.mp4");
+        fs::write(&av_out_path, &av_out.mp4_bytes).unwrap();
+        let out_probe = Mp4Reader::probe(&av_out_path).unwrap();
+        assert!(
+            out_probe.has_audio,
+            "relayvsr must preserve the input video's audio track"
+        );
+        let out_audio = Mp4Reader::read_audio_stereo_f32(&av_out_path, 32_000, None, None).unwrap();
+        assert!(!out_audio.left.is_empty());
+        assert!(
+            out_audio.left.len() < 16_000,
+            "relayvsr must clamp remuxed audio to video duration (got {} samples)",
+            out_audio.left.len()
+        );
+
+        // Silent input MP4 stays silent.
+        let src_silent = dir.path().join("src_silent.mp4");
+        let mut ssw = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&src_silent, w, h)
+                .with_preset("ultrafast")
+                .with_silent(),
+        )
+        .unwrap();
+        ssw.push_rgb8_chunk(&vec![120u8; 4 * frame_bytes], 4).unwrap();
+        ssw.finish().unwrap();
+
+        let silent_req = RelayVsrRequest::from_payload(
+            &json!({"video": src_silent.to_string_lossy(), "resolution": "1080p"}),
+            "upscale",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let silent_out = run_relayvsr_synthetic_pipeline(
+            "req-rvsr-silent",
+            &silent_req,
+            dir.path(),
+            &AtomicBool::new(false),
+            &mut sink,
+        )
+        .unwrap();
+        let silent_out_path = dir.path().join("verified_silent.mp4");
+        fs::write(&silent_out_path, &silent_out.mp4_bytes).unwrap();
+        let silent_probe = Mp4Reader::probe(&silent_out_path).unwrap();
+        assert!(
+            !silent_probe.has_audio,
+            "relayvsr must remain silent when source video has no audio track"
         );
     }
 }
