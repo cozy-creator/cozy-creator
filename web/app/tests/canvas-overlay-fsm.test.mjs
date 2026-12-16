@@ -11,6 +11,7 @@ const {
   QUIET_RENDER,
   transitionOverlay,
   reconcileSnapshot,
+  serverLookupName,
   createIdleRecord,
   startDragPose,
   cancelDragPose,
@@ -700,4 +701,379 @@ test("PoseOverlay: synced -> dragging -> moving(queued -> in_flight -> acked) ->
   const failed = failMovePose(inFlight, c1, c0)
   assert.equal(failed.kind, "synced")
   assert.deepEqual(failed.card, c0)
+})
+
+// ─── 4. Adversarial Review P0 & P1 Regression Tests ─────────────────────────
+
+test("P0-1: failed deleteAsset purges tombstone and restores node onto Board (shifting colliding reused name)", async () => {
+  const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+  const { Board } = await loadTs("canvas/board/Board.ts")
+  const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
+
+  let rejectDelete
+  const serverNames = new Set(["hero"])
+  const client = {
+    deleteAsset: () => new Promise((_, rej) => { rejectDelete = rej }),
+    newAsset: async (_p, _o, body) => {
+      const assigned = serverNames.has(body.name) ? `${body.name}_2` : body.name
+      serverNames.add(assigned)
+      return { name: assigned, etag: "etag-new", kept: {} }
+    },
+    moveCards: async () => ({ seq: 2, kept: {} }),
+  }
+  const queue = []
+  let busy = false
+  const pump = () => {
+    if (busy || !queue.length) return
+    busy = true
+    const act = queue.shift()
+    Promise.resolve()
+      .then(() => act.send(new AbortController().signal, "a1"))
+      .then((res) => { act.done?.(res); busy = false; pump() }, (err) => { act.refused?.(err); busy = false; pump() })
+  }
+  const outbox = { add: (a) => { queue.push(a); pump() }, owing: () => () => {}, wait: () => Promise.resolve() }
+
+  const store = new CanvasStore(client, outbox, "proj-p01", [])
+  const board = new Board()
+  store.attach(board)
+  store.applyCanvas({ hero: { x: 100, y: 120, w: 300 } }, 1, 1)
+  const b0 = nextProjectOrder()
+  store.applyState({
+    id: "proj-p01",
+    assets: [makeAsset("hero", { etag: "e-hero", fields: { instructions: "original hero" } })],
+    entities: [],
+    began: b0,
+    wholeBegan: b0,
+  })
+
+  // Delete hero -> hidden from Board & byLocalName
+  store.remove(["hero"])
+  assert.equal(store.get("hero"), undefined)
+  assert.equal(board.byName("hero"), undefined)
+
+  // Another node reuses "hero" while delete is still in flight!
+  store.place("hero", { asset: makeAsset("", { fields: { instructions: "fresh" } }) }, { x: 500, y: 120, w: 300 }, (at) => client.newAsset("proj-p01", "o1", { name: "hero", at }), () => {})
+  assert.ok(board.byName("hero"))
+  await new Promise((r) => setTimeout(r, 10))
+
+  // Server refuses DELETE -> original hero MUST be visibly restored on Board AND new node shifted cleanly (neither hidden nor orphaned)!
+  rejectDelete(new Error("delete refused"))
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.ok(store.get("hero"), "restored hero exists in store")
+  assert.ok(board.byName("hero"), "restored hero is visible on Board")
+  assert.equal(store.valueOf("hero", "instructions"), "original hero")
+  assert.ok(store.get("hero_2"), "colliding new node shifted to hero_2")
+  assert.ok(board.byName("hero_2"), "shifted colliding node remains visible on Board")
+  assert.equal(store.valueOf("hero_2", "instructions"), "fresh")
+  store.retire()
+})
+
+test("P0-2: renaming a creating(submitting) node tracks pendingRename and transitions cleanly into renaming on create ack", () => {
+  const id = asNodeId("c-ren")
+  let overlay = transitionOverlay(id, { kind: "idle" }, {
+    type: "user_create",
+    tempId: id,
+    initialAsset: makeAsset("image_1", { tool: "flux-2/image" }),
+  }).overlay
+  assert.equal(overlay.kind, "creating")
+  assert.equal(overlay.stage, "submitting")
+
+  // User renames before create ack arrives
+  overlay = transitionOverlay(id, overlay, {
+    type: "user_rename",
+    fromName: "image_1",
+    toName: "portrait",
+    currentServerName: null,
+    baseRev: null,
+  }).overlay
+  assert.equal(overlay.kind, "creating")
+  assert.equal(overlay.pendingRename?.draftName, "portrait")
+  assert.equal(overlay.pendingRename?.inFlightCount, 1)
+
+  // Create ack arrives -> transitions directly into `renaming(in_flight)` targeting `portrait`!
+  const acked = transitionOverlay(id, overlay, {
+    type: "server_ack",
+    op: "create",
+    ackSeq: 20,
+    serverName: "image_1",
+    etag: "etag-c1",
+  })
+  assert.equal(acked.overlay.kind, "renaming")
+  assert.equal(acked.overlay.fromServerName, "image_1")
+  assert.equal(acked.overlay.draftName, "portrait")
+  assert.equal(acked.overlay.stage, "in_flight")
+  assert.equal(acked.overlay.inFlightCount, 1)
+
+  // Rename ack arrives -> transitions to `renaming(acked)` cleanly
+  const renAck = transitionOverlay(id, acked.overlay, {
+    type: "server_ack",
+    op: "rename",
+    ackSeq: 25,
+    serverName: "portrait",
+  })
+  assert.equal(renAck.overlay.kind, "renaming")
+  assert.equal(renAck.overlay.stage, "acked")
+  assert.equal(renAck.overlay.seq, 25)
+})
+
+test("P0-3: chained rename A -> B -> C where A -> B fails keeps draftName/localName as C while B -> C executes against A", async () => {
+  const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+  const { Board } = await loadTs("canvas/board/Board.ts")
+  const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
+
+  const sentRenames = []
+  let rejectFirst
+  let resolveSecond
+  const client = {
+    rename(_p, from, to) {
+      sentRenames.push({ from, to })
+      if (sentRenames.length === 1) return new Promise((_, rej) => { rejectFirst = rej })
+      return new Promise((res) => { resolveSecond = res })
+    },
+  }
+  const queue = []
+  let busy = false
+  const pump = () => {
+    if (busy || !queue.length) return
+    busy = true
+    const act = queue.shift()
+    Promise.resolve()
+      .then(() => act.send(new AbortController().signal, `a-${sentRenames.length}`))
+      .then((res) => { act.done?.(res); busy = false; pump() }, (err) => { act.refused?.(err); busy = false; pump() })
+  }
+  const outbox = { add: (a) => { queue.push(a); pump() }, owing: () => () => {}, wait: () => Promise.resolve() }
+
+  const store = new CanvasStore(client, outbox, "proj-p03", [])
+  const board = new Board()
+  store.attach(board)
+  store.applyCanvas({ A: { x: 0, y: 0, w: 240 } }, 1, 1)
+  const b0 = nextProjectOrder()
+  store.applyState({ id: "proj-p03", assets: [makeAsset("A")], entities: [], began: b0, wholeBegan: b0 })
+
+  store.openName("A"); store.acceptName("A", "B")
+  store.openName("B"); store.acceptName("B", "C")
+  await new Promise((r) => setTimeout(r, 10))
+  assert.deepEqual(sentRenames, [{ from: "A", to: "B" }])
+
+  // First rename A -> B fails! Must keep localName="C" and draftName="C", and send second rename A -> C!
+  rejectFirst(new Error("B taken"))
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(store.get("C")?.localName, "C")
+  assert.equal(store.get("C")?.overlay.kind, "renaming")
+  assert.equal(store.get("C")?.overlay.draftName, "C")
+  assert.deepEqual(sentRenames, [{ from: "A", to: "B" }, { from: "A", to: "C" }])
+
+  resolveSecond({ from: "A", to: "C", versions: 0 })
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(store.get("C")?.serverName, "C")
+  assert.equal(store.get("C")?.overlay.stage, "acked")
+  store.retire()
+})
+
+test("P0-4: serverLookupName never steals reused fromServerName/intermediateNames and never falls back after acked whole snapshot", () => {
+  const id1 = asNodeId("ren-1")
+  const id2 = asNodeId("new-2")
+  const r1 = {
+    ...createIdleRecord(id1, makeAsset("image_3", { making: [42] }), { x: 0, y: 0, w: 240 }),
+    localName: "person_1",
+    serverName: "image_3",
+    overlay: {
+      kind: "renaming",
+      fromServerName: "image_3",
+      intermediateNames: new Set(["mid_name"]),
+      draftName: "person_1",
+      baseRev: "e1",
+      stage: "in_flight",
+      inFlightCount: 1,
+      seq: NOT_YET,
+    },
+  }
+  const r2 = createIdleRecord(id2, makeAsset("image_3", { making: [99] }), { x: 400, y: 0, w: 240 })
+  const records = new Map([[id1, r1], [id2, r2]])
+  const snap = makeSnapshot([makeAsset("image_3", { making: [99] })], { began: 30, wholeBegan: 30 })
+
+  // r1 must NOT steal r2's `image_3` asset or run #99!
+  assert.equal(serverLookupName(r1, snap, records), "person_1")
+  const res = reconcileSnapshot(records, snap)
+  assert.equal(res.activeRunOwners.get(99), id2, "run #99 belongs strictly to r2, never stolen by r1")
+
+  // Once r1 is acked at seq 20 and wholeBegan=30 > 20 omits person_1 (deleted on server), must NOT fall back to fromServerName even if unowned!
+  const r1Acked = { ...r1, serverName: "person_1", overlay: { ...r1.overlay, stage: "acked", inFlightCount: 0, seq: 20 } }
+  const soloRecords = new Map([[id1, r1Acked]])
+  assert.equal(serverLookupName(r1Acked, snap, soloRecords), "person_1")
+  const resDeleted = reconcileSnapshot(soloRecords, snap)
+  assert.equal(resDeleted.nextRecords.has(id1), false, "acked rename absent from newer whole snapshot drops cleanly")
+})
+
+test("P0-5: reconcilePoseFromCanvas & reconcilePoseFromRow retire acked move masks on strictly newer remote moves", () => {
+  const c0 = { x: 0, y: 0, w: 240 }
+  const c1 = { x: 100, y: 100, w: 240 }
+  const cRemote = { x: 500, y: 400, w: 240 }
+
+  const acked = ackMovePose(queueMovePose({ kind: "synced", card: c0 }, c1, { baseCanvasSeq: 1 }), {
+    sentTarget: c1,
+    sentEdits: EMPTY_SET,
+    ackSeq: 10,
+    ackAt: 1000,
+    ackCanvasSeq: 5,
+  }).pose
+  assert.equal(acked.kind, "moving")
+  assert.equal(acked.stage, "acked")
+
+  // Stale applyCanvas (began <= ackAt) keeps mask
+  const staleCanvas = reconcilePoseFromCanvas(acked, c0, 999)
+  assert.equal(staleCanvas.pose.kind, "moving")
+  assert.equal(staleCanvas.applyCard, undefined)
+
+  // Fresh applyCanvas (began > ackAt) retires mask and adopts remote position!
+  const freshCanvas = reconcilePoseFromCanvas(acked, cRemote, 1050)
+  assert.equal(freshCanvas.pose.kind, "synced")
+  assert.deepEqual(freshCanvas.pose.card, cRemote)
+  assert.deepEqual(freshCanvas.applyCard, cRemote)
+
+  // Stale applyRows (rowSeq <= ackCanvasSeq) keeps mask
+  const staleRow = reconcilePoseFromRow(acked, c0, 5)
+  assert.equal(staleRow.pose.kind, "moving")
+  assert.equal(staleRow.masked, true)
+
+  // Newer applyRows (rowSeq > ackCanvasSeq) retires mask and adopts remote row!
+  const freshRow = reconcilePoseFromRow(acked, cRemote, 6)
+  assert.equal(freshRow.pose.kind, "synced")
+  assert.deepEqual(freshRow.pose.card, cRemote)
+  assert.deepEqual(freshRow.applyCard, cRemote)
+  assert.equal(freshRow.masked, false)
+})
+
+test("P1-1 & P1-2: delete tracks in-flight rename ack; landedFile creating drops after newer whole snapshot; writing ownEtags retires cleanly", () => {
+  const id = asNodeId("p1-del")
+  const snap = makeGoneSnapshot(id, "old_name")
+  const deleting = transitionOverlay(id, { kind: "idle" }, {
+    type: "user_delete",
+    serverName: "old_name",
+    snapshot: snap,
+    startedSeq: 10,
+    baseRev: "e1",
+  }).overlay
+  const afterRenAck = transitionOverlay(id, deleting, { type: "server_ack", op: "rename", ackSeq: 11, serverName: "new_name" })
+  assert.equal(afterRenAck.overlay.kind, "deleting")
+  assert.equal(afterRenAck.overlay.serverName, "new_name")
+
+  // P1-2a: creating(acked) with landedFile drops once wholeSnapshotSeq > seq and !present
+  const idLand = asNodeId("p1-land")
+  const landed = {
+    kind: "creating",
+    tempId: idLand,
+    stage: "acked",
+    seq: 20,
+    landedFile: { sha256: "a".repeat(64), field: "image" },
+  }
+  const partialAbsent = transitionOverlay(idLand, landed, {
+    type: "server_snapshot",
+    present: false,
+    snapshotSeq: 25,
+    wholeSnapshotSeq: 15,
+  })
+  assert.equal(partialAbsent.dropRecord, undefined, "partial snapshot preserves landedFile creating record")
+  const wholeAbsent = transitionOverlay(idLand, landed, {
+    type: "server_snapshot",
+    present: false,
+    snapshotSeq: 25,
+    wholeSnapshotSeq: 25,
+  })
+  assert.equal(wholeAbsent.dropRecord, true, "newer whole snapshot drops absent landedFile creating record")
+
+  // P1-2b: writing overlay with patch ownEtag retires cleanly to idle once snapshotSeq > maxPatchSeq
+  const idPatch = asNodeId("p1-patch")
+  let w = transitionOverlay(idPatch, { kind: "idle" }, {
+    type: "user_overlay_patch",
+    patchId: 1,
+    row: { pinned: true },
+    baseRev: "e0",
+  }).overlay
+  w = transitionOverlay(idPatch, w, { type: "server_ack", op: "patch", patchId: 1, ackSeq: 30, etag: "e-patch-1" }).overlay
+  assert.equal(w.kind, "writing")
+  // Stale snapshot (seq 29 <= 30) keeps patch + ownEtag
+  const wStale = transitionOverlay(idPatch, w, {
+    type: "server_snapshot",
+    present: true,
+    asset: makeAsset("p", { etag: "e0" }),
+    prevAssetEtag: "e0",
+    snapshotSeq: 29,
+    wholeSnapshotSeq: 29,
+  })
+  assert.equal(wStale.overlay.kind, "writing")
+  assert.equal(wStale.overlay.ownEtags.has("e-patch-1"), true)
+  // Fresh snapshot (seq 31 > 30) retires patch & ownEtags back to idle
+  const wFresh = transitionOverlay(idPatch, wStale.overlay, {
+    type: "server_snapshot",
+    present: true,
+    asset: makeAsset("p", { etag: "e-patch-1", pinned: true }),
+    prevAssetEtag: "e0",
+    snapshotSeq: 31,
+    wholeSnapshotSeq: 31,
+  })
+  assert.equal(wFresh.overlay.kind, "idle")
+})
+
+test("P1-4 & P1-5: write()/patchInTurn() settle on deleted node; external rename preserves unsaved writing drafts", async () => {
+  const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+  const { Board } = await loadTs("canvas/board/Board.ts")
+  const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
+
+  // Manual-step outbox so we can delete the node before its queued write/patch runs!
+  const pendingActions = []
+  const manualOutbox = {
+    add: (act) => { pendingActions.push(act) },
+    owing: () => () => {},
+    wait: () => Promise.resolve(),
+  }
+  const client = {
+    patchAsset: async () => ({ etag: "e1", fields: {}, heads: [] }),
+    deleteAsset: async (_p, name) => ({ name }),
+  }
+  const store = new CanvasStore(client, manualOutbox, "proj-p14", [])
+  const board = new Board()
+  store.attach(board)
+  store.applyCanvas({ a: { x: 100, y: 100, w: 240 }, b: { x: 500, y: 100, w: 240 } }, 1, 1)
+  const b0 = nextProjectOrder()
+  store.applyState({
+    id: "proj-p14",
+    assets: [
+      makeAsset("a", { fields: { instructions: "init" } }),
+      makeAsset("b", { fields: { instructions: "draft base" } }),
+    ],
+    entities: [],
+    began: b0,
+    wholeBegan: b0,
+  })
+
+  // Queue write & patchInTurn on "a", then delete "a" before outbox drains!
+  const writeP = store.setField("a", "instructions", "never lands")
+  const patchP = store.patchInTurn("a", { instructions: "also never lands" })
+  store.remove(["a"])
+
+  // Drain queued actions -> both Promises MUST settle (never hang!)
+  for (const act of pendingActions.splice(0)) {
+    const res = await act.send(new AbortController().signal, "a1")
+    act.done?.(res)
+  }
+  assert.equal(await writeP, true, "write() resolves cleanly when node is gone")
+  await assert.rejects(patchP, /was deleted/, "patchInTurn() rejects cleanly when node is gone")
+
+  // P1-5: External rename of "b" -> "b_ext" while user has unsaved typing draft preserves draft!
+  store.setDraft("b", "instructions", "unsaved typing draft")
+  assert.equal(store.get("b")?.overlay.kind, "writing")
+  store.applyRows({ b_ext: { x: 500, y: 100, w: 240 } }, 5)
+  const b1 = nextProjectOrder()
+  store.applyState({
+    id: "proj-p14",
+    assets: [makeAsset("b_ext", { etag: "e-ext", fields: { instructions: "draft base" } })],
+    entities: [],
+    began: b1,
+    wholeBegan: b1,
+  })
+  assert.equal(store.get("b"), undefined)
+  assert.equal(store.valueOf("b_ext", "instructions"), "unsaved typing draft", "external rename preserves writing draft")
+  store.retire()
 })

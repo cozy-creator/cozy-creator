@@ -555,7 +555,11 @@ export class CanvasStore {
     }
     // Preserve initial optimistic asset if transitioning out of `creating` (e.g. rename/write before first snapshot).
     if (prev.overlay.kind === "creating" && res.overlay.kind !== "creating" && !nextServerAsset) {
-      nextServerAsset = prev.overlay.initialAsset ?? prev.asset
+      const seed = prev.overlay.initialAsset ?? prev.asset
+      nextServerAsset =
+        seed && event.type === "server_ack" && "etag" in event && event.etag
+          ? { ...seed, etag: event.etag }
+          : seed
     }
     const nextAsset = deriveEffectiveAsset(nextServerAsset, res.overlay, prev.localName)
     const nextRecord: NodeRecord = {
@@ -1261,7 +1265,7 @@ export class CanvasStore {
       if (row) {
         const mapped = this.remapIncomingRow(row)
         this.serverRows.set(target.localName, mapped)
-        const { pose, applyCard, masked } = reconcilePoseFromRow(target.pose, mapped)
+        const { pose, applyCard, masked } = reconcilePoseFromRow(target.pose, mapped, seq)
         this.commitRecord({ ...target, serverCard: mapped, pose })
         if (applyCard) {
           this.applyRowById(target.id, applyCard)
@@ -1402,14 +1406,14 @@ export class CanvasStore {
     }
   }
 
-  /** Detects an external writer's rename when a new server asset sits on the exact spot of a vanished idle box. */
+  /** Detects an external writer's rename when a new server asset sits on the exact spot of a vanished idle or writing box. */
   private detectExternalRenames(snapshot: ProjectSnapshot, rows: Map<string, Card>) {
     for (const asset of snapshot.assets) {
       const row = rows.get(asset.name)
       if (this.byLocalName.has(asset.name) || this.byServerName.has(asset.name) || !row) continue
       const match = [...this.activeRecords()].find(
         (rec) =>
-          rec.overlay.kind === "idle" &&
+          (rec.overlay.kind === "idle" || rec.overlay.kind === "writing") &&
           !snapshot.presentNames.has(rec.localName) &&
           samePlace(cardOfPose(rec.pose), row),
       )
@@ -3249,14 +3253,20 @@ export class CanvasStore {
   private renameLocalRecord(id: NodeId, to: string, ours = false) {
     const rec = this.getById(id)
     if (!rec || rec.localName === to) return
-    const from = rec.localName
-    const nextServerName = ours ? rec.serverName : to
+    const collidingId = this.byLocalName.get(to)
+    if (collidingId && collidingId !== id) {
+      this.renameLocalRecord(collidingId, this.nameFor(to), true)
+    }
+    const freshRec = this.getById(id)
+    if (!freshRec || freshRec.localName === to) return
+    const from = freshRec.localName
+    const nextServerName = ours ? freshRec.serverName : to
     const nextRecord: NodeRecord = {
-      ...rec,
+      ...freshRec,
       localName: to,
       serverName: nextServerName,
-      asset: deriveEffectiveAsset(rec.serverAsset, rec.overlay, to),
-      entity: deriveEffectiveEntity(rec.serverEntity, to),
+      asset: deriveEffectiveAsset(freshRec.serverAsset, freshRec.overlay, to),
+      entity: deriveEffectiveEntity(freshRec.serverEntity, to),
     }
     this.commitRecord(nextRecord)
 
@@ -3593,6 +3603,10 @@ export class CanvasStore {
           this.history.forget(edit)
           settledPromise(false)
         },
+        gone: () => {
+          this.history.forget(edit)
+          settledPromise(true)
+        },
       })
     })
   }
@@ -3611,6 +3625,7 @@ export class CanvasStore {
         edit,
         done,
         refused,
+        gone: () => refused(new Error(`Box ${name} was deleted`)),
       }),
     )
   }
@@ -4121,19 +4136,25 @@ export class CanvasStore {
       this.removeRecord(id, rec, true)
       this.ports.forget([serverName])
 
+      const currentServerName = () => {
+        const cur = this.records.get(id)
+        return (cur?.overlay.kind === "deleting" ? cur.overlay.serverName : cur?.serverName) ?? serverName
+      }
       this.outbox.add<AssetDeleted>({
-        send: (once, action) => this.client.deleteAsset(this.projectId!, serverName, { once, edit, action }),
+        send: (once, action) => this.client.deleteAsset(this.projectId!, currentServerName(), { once, edit, action }),
         done: () => {
+          const targetName = currentServerName()
           const effects = this.applyOverlayEvent(id, {
             type: "server_ack",
             op: "delete",
             ackSeq: nextProjectOrder(),
           })
-          this.ports.forgotten([serverName])
+          this.ports.forgotten([targetName])
           if (effects.some((e) => e.type === "read_whole_project")) this.ports.readWhole()
         },
-        landed: (error) => (error.status === 404 ? { name: serverName } : undefined),
+        landed: (error) => (error.status === 404 ? { name: currentServerName() } : undefined),
         refused: (error) => {
+          const targetName = currentServerName()
           const effects = this.applyOverlayEvent(id, {
             type: "server_error",
             op: "delete",
@@ -4142,7 +4163,7 @@ export class CanvasStore {
           for (const eff of effects) {
             if (eff.type === "restore_node") this.restoreSnapshot(eff.snapshot)
           }
-          this.ports.readAgain([serverName], true)
+          this.ports.readAgain([targetName], true)
           this.history.forget(edit)
           dismiss(note)
           say(`Couldn't delete ${name}`, error)
@@ -4158,28 +4179,30 @@ export class CanvasStore {
   private restoreSnapshot(snapshot: GoneSnapshot, asCreating = false) {
     const { record, localName, serverName, detachedNotes } = snapshot
     const row = cardOfPose(record.pose)
-    if (!this.byLocalName.has(localName)) {
-      const overlay: NodeOverlay = asCreating
-        ? {
-            kind: "creating",
-            tempId: record.id,
-            stage: "submitting",
-            seq: NOT_YET,
-            initialAsset: record.serverAsset ?? record.asset,
-          }
-        : { kind: "idle" }
-      const restored: NodeRecord = {
-        ...record,
-        localName,
-        serverName,
-        overlay,
-        pose: { kind: "synced", card: row },
-      }
-      this.serverRows?.set(localName, row)
-      this.commitRecord(restored)
-      this.viewport?.upsertNodes(this.buildBoardNode(restored, row))
-      this.notify(localName)
+    const collidingId = this.byLocalName.get(localName)
+    if (collidingId && collidingId !== record.id) {
+      this.renameLocalRecord(collidingId, this.nameFor(localName), true)
     }
+    const overlay: NodeOverlay = asCreating
+      ? {
+          kind: "creating",
+          tempId: record.id,
+          stage: "submitting",
+          seq: NOT_YET,
+          initialAsset: record.serverAsset ?? record.asset,
+        }
+      : { kind: "idle" }
+    const restored: NodeRecord = {
+      ...record,
+      localName,
+      serverName,
+      overlay,
+      pose: { kind: "synced", card: row },
+    }
+    this.serverRows?.set(localName, row)
+    this.commitRecord(restored)
+    this.viewport?.upsertNodes(this.buildBoardNode(restored, row))
+    this.notify(localName)
     for (const { noteId, prevCard } of detachedNotes) {
       const noteRec = this.getById(noteId)
       if (!noteRec) continue
@@ -5309,7 +5332,13 @@ export class CanvasStore {
           })
           // If server assigned a different name (e.g. another writer took it or rename refusal shifted it), adopt it unless user renamed it!
           const updated = this.getById(id)
-          if (updated && made.name && made.name !== updated.localName && updated.overlay.kind !== "renaming") {
+          if (
+            updated &&
+            made.name &&
+            made.name !== updated.localName &&
+            updated.overlay.kind !== "renaming" &&
+            !(updated.overlay.kind === "creating" && updated.overlay.pendingRename)
+          ) {
             this.renameLocalRecord(id, made.name, false)
           }
           const final = this.getById(id)
@@ -5499,7 +5528,14 @@ export class CanvasStore {
           if (!rec) continue
           const serverName = rec.serverName ?? rec.localName
           const keptRow = serverName in kept ? kept[serverName] : undefined
-          const { pose } = ackMovePose(rec.pose, { sentTarget: target, sentEdits: edits, ackSeq, ackAt, keptRow })
+          const { pose } = ackMovePose(rec.pose, {
+            sentTarget: target,
+            sentEdits: edits,
+            ackSeq,
+            ackAt,
+            ackCanvasSeq: answer?.seq ?? this.canvasSeq,
+            keptRow,
+          })
           this.commitRecord({ ...rec, pose })
         }
         for (const [served, row] of Object.entries(kept)) {
@@ -5598,21 +5634,19 @@ export class CanvasStore {
         say(`Couldn't rename ${from}`, error)
         const cur = this.getById(id)
         const revertTo = cur?.serverName ?? from
-        this.applyOverlayEvent(id, {
+        const effects = this.applyOverlayEvent(id, {
           type: "server_error",
           op: "rename",
           error,
           revertedToServerName: revertTo,
           fallbackSeq: nextProjectOrder(),
         })
+        const revertEffect = effects.find(
+          (eff): eff is Extract<OverlayEffect, { type: "revert_local_name" }> => eff.type === "revert_local_name",
+        )
         const after = this.getById(id)
-        if (after && after.localName !== revertTo) {
-          // If a new optimistic box reused `revertTo` while this rename was in flight, shift that new box aside cleanly via its distinct NodeId!
-          const collidingId = this.byLocalName.get(revertTo)
-          if (collidingId && collidingId !== id) {
-            this.renameLocalRecord(collidingId, this.nameFor(revertTo), true)
-          }
-          this.renameLocalRecord(id, revertTo, true)
+        if (revertEffect && after && after.localName !== revertEffect.toName) {
+          this.renameLocalRecord(id, revertEffect.toName, true)
         }
         if (this.state && this.serverRows && this.viewport) this.reconcile()
       },

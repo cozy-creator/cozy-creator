@@ -96,6 +96,11 @@ export type NodeOverlay =
       readonly landedFile?: { readonly sha256: string; readonly field: string }
       readonly placing?: Placing
       readonly pendingWrite?: PendingWriteState
+      readonly pendingRename?: {
+        readonly draftName: string
+        readonly inFlightCount: number
+        readonly intermediateNames: ReadonlySet<string>
+      }
     }
   | {
       readonly kind: "renaming"
@@ -137,6 +142,7 @@ export type PoseOverlay =
       readonly stage: "queued" | "in_flight" | "acked"
       readonly ackSeq: MutationSeq | null
       readonly ackAt?: number
+      readonly ackCanvasSeq?: number
     }
 
 /** Orthogonal 4-state render/take/glimpse FSM. Replaces `asked`, `taking`, `gone`, `watch`, `glimpse`, `canceling`. */

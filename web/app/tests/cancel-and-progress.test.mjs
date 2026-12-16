@@ -521,11 +521,12 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
   })
   store6.run("hero", { take: "take-early" })
   await flushMicrotasks()
+  readAfterCalls = 0
   store6.cancelRender("hero")
   assert.equal(isRenderCanceling(store6.get("hero")), true)
   await flushMicrotasks()
   assert.equal(isRenderCanceling(store6.get("hero")), false, "cancelRender with no live canceled runs must clear canceling")
-  assert.ok(readAfterCalls >= 1, "cancelRender done must trigger readAgain/readAfter")
+  assert.equal(readAfterCalls, 1, "cancelRender done must trigger readAgain/readAfter")
 
   // Clicking Undo / re-rendering via store.run() clears any lingering canceling flag immediately.
   let neverResolveCancel

@@ -79,7 +79,14 @@ export function markMoveInFlightPose(pose: PoseOverlay): PoseOverlay {
 
 export function ackMovePose(
   pose: PoseOverlay,
-  opts: { sentTarget: Card; sentEdits: ReadonlySet<string>; ackSeq: MutationSeq; ackAt: number; keptRow?: Card | null },
+  opts: {
+    sentTarget: Card
+    sentEdits: ReadonlySet<string>
+    ackSeq: MutationSeq
+    ackAt: number
+    ackCanvasSeq?: number
+    keptRow?: Card | null
+  },
 ): { pose: PoseOverlay; adoptedKept?: Card } {
   if (opts.keptRow !== undefined) {
     const nextCard = opts.keptRow ?? cardOfPose(pose)
@@ -94,6 +101,7 @@ export function ackMovePose(
         edits: new Set(),
         ackSeq: opts.ackSeq,
         ackAt: opts.ackAt,
+        ackCanvasSeq: opts.ackCanvasSeq,
       },
     }
   }
@@ -127,10 +135,13 @@ export function reconcilePoseFromCanvas(
       if (pose.stage === "acked") return { pose: { kind: "synced", card: incoming } }
       return { pose }
     }
-    // Keep mask active while queued/in-flight or while the read predates ack (or hasn't echoed target).
+    // Keep mask active while queued/in-flight or while the read predates ack.
     if (pose.stage !== "acked") return { pose }
-    if (pose.ackAt !== undefined && pose.ackAt >= began) return { pose }
-    return { pose }
+    if (began <= 0 || pose.ackAt === undefined || began <= pose.ackAt) return { pose }
+    // Read began strictly after ack: retire the mask and adopt incoming (or keep target if absent).
+    return incoming
+      ? { pose: { kind: "synced", card: incoming }, applyCard: incoming }
+      : { pose: { kind: "synced", card: pose.target } }
   }
   if (!incoming) return { pose }
   if (sameCard(pose.card, incoming)) return { pose }
@@ -140,6 +151,7 @@ export function reconcilePoseFromCanvas(
 export function reconcilePoseFromRow(
   pose: PoseOverlay,
   incoming: Card | null,
+  rowSeq?: number,
 ): { pose: PoseOverlay; applyCard?: Card; masked: boolean } {
   if (pose.kind === "dragging") return { pose, masked: true }
   if (pose.kind === "moving") {
@@ -148,6 +160,16 @@ export function reconcilePoseFromRow(
         pose: pose.stage === "acked" ? { kind: "synced", card: incoming } : pose,
         masked: true,
       }
+    }
+    if (
+      pose.stage === "acked" &&
+      rowSeq !== undefined &&
+      pose.ackCanvasSeq !== undefined &&
+      rowSeq > pose.ackCanvasSeq
+    ) {
+      return incoming
+        ? { pose: { kind: "synced", card: incoming }, applyCard: incoming, masked: false }
+        : { pose: { kind: "synced", card: pose.target }, masked: false }
     }
     return { pose, masked: true }
   }

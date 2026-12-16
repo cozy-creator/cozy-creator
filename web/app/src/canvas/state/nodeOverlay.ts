@@ -300,22 +300,26 @@ function reconcileWriteSnapshot(
   }
   const asset = event.asset
   const patches = w.patches.filter((p) => p.seq >= event.snapshotSeq)
-  const stale = w.seq >= 0 && event.snapshotSeq <= w.seq
+  const maxPatchSeq = w.patches.reduce((max, p) => Math.max(max, p.seq), -1)
+  const effectiveSeq = Math.max(w.seq, maxPatchSeq)
+  const stale = effectiveSeq >= 0 && event.snapshotSeq <= effectiveSeq
   const between = Boolean(asset.etag && asset.etag !== w.lastOwnEtag && w.ownEtags.has(asset.etag))
   const mine =
     forceMine ||
     w.inFlightCount > 0 ||
     Boolean(asset.etag && (asset.etag === w.lastOwnEtag || w.ownEtags.has(asset.etag)))
 
-  const shouldClearSent = !stale && !between && (asset.etag !== event.prevAssetEtag || w.seq >= 0)
+  const settledOwnEtags =
+    !stale && !between && patches.length === 0 && w.inFlightCount === 0 && !hasKeys(w.sentFields)
+  const shouldClearSent = !stale && !between && (asset.etag !== event.prevAssetEtag || w.seq >= 0 || settledOwnEtags)
   const nextWrite: PendingWriteState = shouldClearSent
     ? {
         ...w,
         patches,
         sentFields: w.inFlightCount > 0 ? w.sentFields : {},
         seq: w.inFlightCount > 0 ? w.seq : -1,
-        ownEtags: EMPTY_SET,
-        lastOwnEtag: null,
+        ownEtags: w.inFlightCount > 0 ? w.ownEtags : EMPTY_SET,
+        lastOwnEtag: w.inFlightCount > 0 ? w.lastOwnEtag : null,
       }
     : { ...w, patches }
 
@@ -428,7 +432,23 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
               effects: [],
             }
           }
-          return { overlay, effects: [] }
+          // Renamed while create is still submitting/placing: track pending rename intent so create ack transitions cleanly to `renaming`.
+          const prev = overlay.pendingRename
+          const intermediates =
+            prev && prev.draftName !== event.toName
+              ? addToSet(prev.intermediateNames, prev.draftName)
+              : (prev?.intermediateNames ?? EMPTY_SET)
+          return {
+            overlay: {
+              ...overlay,
+              pendingRename: {
+                draftName: event.toName,
+                inFlightCount: (prev?.inFlightCount ?? 0) + 1,
+                intermediateNames: intermediates,
+              },
+            },
+            effects: [],
+          }
         }
         case "user_draft":
         case "user_discard_draft":
@@ -465,6 +485,25 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
             const effects: OverlayEffect[] = event.serverName
               ? [{ type: "commit_server_name", id, serverName: event.serverName }]
               : []
+            if (overlay.pendingRename) {
+              const pr = overlay.pendingRename
+              const fromServerName = event.serverName ?? pr.draftName
+              return {
+                overlay: {
+                  kind: "renaming",
+                  fromServerName,
+                  intermediateNames: pr.intermediateNames,
+                  draftName: pr.draftName,
+                  baseRev: event.etag ?? overlay.ackEtag ?? null,
+                  stage: pr.inFlightCount > 0 ? "in_flight" : "acked",
+                  inFlightCount: pr.inFlightCount,
+                  seq: pr.inFlightCount > 0 ? NOT_YET : event.ackSeq,
+                  priorAckSeq: event.ackSeq,
+                  pendingWrite: toPendingWrite(overlay),
+                },
+                effects,
+              }
+            }
             return {
               overlay: {
                 ...overlay,
@@ -473,6 +512,19 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
                 ackEtag: event.etag ?? overlay.ackEtag,
                 landedFile: event.landedFile ?? overlay.landedFile,
                 placing: undefined,
+              },
+              effects,
+            }
+          }
+          if (event.op === "rename" && overlay.pendingRename) {
+            const remaining = Math.max(0, overlay.pendingRename.inFlightCount - 1)
+            const effects: OverlayEffect[] = event.serverName
+              ? [{ type: "commit_server_name", id, serverName: event.serverName }]
+              : []
+            return {
+              overlay: {
+                ...overlay,
+                pendingRename: { ...overlay.pendingRename, inFlightCount: remaining },
               },
               effects,
             }
@@ -492,7 +544,7 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
             return { overlay, effects: [] }
           }
           if (!event.present || !event.asset) {
-            if (overlay.landedFile) return { overlay, effects: [] }
+            if (overlay.landedFile && event.wholeSnapshotSeq <= overlay.seq) return { overlay, effects: [] }
             return { overlay: { kind: "idle" }, effects: [{ type: "remove_node", id }], dropRecord: true }
           }
           const carried = toPendingWrite(overlay)
@@ -509,6 +561,27 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
             const effects: OverlayEffect[] = [{ type: "remove_node", id }]
             if (event.message) effects.push({ type: "notify_error", message: event.message, error: event.error })
             return { overlay: { kind: "idle" }, effects, dropRecord: true }
+          }
+          if (event.op === "rename" && overlay.pendingRename) {
+            const remaining = Math.max(0, overlay.pendingRename.inFlightCount - 1)
+            const effects: OverlayEffect[] = []
+            if (event.message) effects.push({ type: "notify_error", message: event.message, error: event.error })
+            if (remaining > 0) {
+              return {
+                overlay: {
+                  ...overlay,
+                  pendingRename: { ...overlay.pendingRename, inFlightCount: remaining },
+                },
+                effects,
+              }
+            }
+            if (event.revertedToServerName) {
+              effects.unshift({ type: "revert_local_name", id, toName: event.revertedToServerName })
+            }
+            return {
+              overlay: { ...overlay, pendingRename: undefined },
+              effects,
+            }
           }
           if (event.op === "write" || event.op === "patch") {
             const nextPending = applyWriteMutation(toPendingWrite(overlay) ?? EMPTY_WRITE, event)
@@ -657,11 +730,27 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
         case "server_error": {
           if (event.op === "rename") {
             const remaining = Math.max(0, overlay.inFlightCount - 1)
-            const revertTo = event.revertedToServerName ?? overlay.fromServerName
-            const effects: OverlayEffect[] = [{ type: "revert_local_name", id, toName: revertTo }]
+            const effects: OverlayEffect[] = []
             if (event.message) effects.push({ type: "notify_error", message: event.message, error: event.error })
 
-            if (remaining === 0 && revertTo === overlay.fromServerName) {
+            // If a newer rename is still in flight behind this failed one (e.g. A->B failed while B->C is queued),
+            // preserve `draftName` / localName so the queued rename executes cleanly against the server name.
+            if (remaining > 0) {
+              return {
+                overlay: {
+                  ...overlay,
+                  stage: "in_flight",
+                  inFlightCount: remaining,
+                  seq: NOT_YET,
+                },
+                effects,
+              }
+            }
+
+            const revertTo = event.revertedToServerName ?? overlay.fromServerName
+            effects.unshift({ type: "revert_local_name", id, toName: revertTo })
+
+            if (revertTo === overlay.fromServerName) {
               const nextOverlay = overlay.pendingWrite ? overlayFromWrite(overlay.pendingWrite) : ({ kind: "idle" } as const)
               return { overlay: nextOverlay, effects }
             }
@@ -671,9 +760,9 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
               overlay: {
                 ...overlay,
                 draftName: revertTo,
-                stage: remaining === 0 ? "acked" : "in_flight",
-                inFlightCount: remaining,
-                seq: remaining === 0 ? (overlay.priorAckSeq ?? event.fallbackSeq ?? 0) : NOT_YET,
+                stage: "acked",
+                inFlightCount: 0,
+                seq: overlay.priorAckSeq ?? event.fallbackSeq ?? 0,
               },
               effects,
             }
@@ -771,6 +860,12 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
         case "user_delete":
           return { overlay, effects: [] }
         case "server_ack": {
+          if (event.op === "rename" && event.serverName) {
+            return {
+              overlay: { ...overlay, serverName: event.serverName },
+              effects: [{ type: "commit_server_name", id, serverName: event.serverName }],
+            }
+          }
           if (event.op !== "delete") return { overlay, effects: [] }
           // e2e 43722005881: concurrent recreate seen before DELETE ack -> force read_whole_project.
           const effects: OverlayEffect[] = overlay.sawConcurrentRecreate ? [{ type: "read_whole_project" }] : []
@@ -796,7 +891,7 @@ export function transitionOverlay(id: NodeId, overlay: NodeOverlay, event: Overl
           if (event.op !== "delete") return { overlay, effects: [] }
           const effects: OverlayEffect[] = [{ type: "restore_node", snapshot: overlay.snapshot }]
           if (event.message) effects.push({ type: "notify_error", message: event.message, error: event.error })
-          return { overlay: { kind: "idle" }, effects }
+          return { overlay: { kind: "idle" }, effects, dropRecord: true }
         }
       }
       return assertNever(event)

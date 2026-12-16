@@ -186,19 +186,32 @@ function Unread({ error, gone }: { error?: unknown; gone?: string }) {
 }
 
 /** The box the address names is the one worked on, however the page got there. Gone from under it, by anyone, there's nothing to look at. */
-function Addressed({ name, enter, leave }: { name: string; enter: (name: string) => void; leave: () => void }) {
+function Addressed({
+  name,
+  enter,
+  leave,
+  pendingRenameTo,
+}: {
+  name: string
+  enter: (name: string) => void
+  leave: () => void
+  pendingRenameTo: { current: string | null }
+}) {
   const store = useCanvasStore()
   const there = Boolean(useElement(name))
   const names = useSignal(store.names)
   // biome-ignore lint/correctness/useExhaustiveDependencies: names tells it the project has been read
   useEffect(() => {
-    if (there) enter(name)
-    else if (store.hasRead) {
-      // During an in-Focus rename, `focusedName` already holds the new name while React Router commits `hereRenamed`.
-      const focused = store.focusedName.get()
-      if (focused === null || focused === name) leave()
+    if (there) {
+      if (pendingRenameTo.current === name) pendingRenameTo.current = null
+      enter(name)
+    } else if (store.hasRead) {
+      // Wait only while an active in-Focus rename just navigated to `pendingRenameTo.current`.
+      const pendingTo = pendingRenameTo.current
+      if (pendingTo && store.focusedName.get() === pendingTo && Boolean(store.get(pendingTo))) return
+      leave()
     }
-  }, [there, name, names, store, enter, leave])
+  }, [there, name, names, store, enter, leave, pendingRenameTo])
   return null
 }
 
@@ -403,10 +416,9 @@ function Canvas({
     void move.then(ended, ended)
   }, [showMotion])
   const closingAddress = useRef<string | null>(null)
-  // Once arrived, Focus fits and moves its own image camera.
-  store.bindPorts({
-    fitHere: () => {},
-    enterFocus: (room) => {
+  const pendingRenameTo = useRef<string | null>(null)
+  const enterFocus = useCallback(
+    (room: { x: number; y: number; width: number; height: number } | null) => {
       const travel = focusTravel.current
       if (!travel || travel.started || store.inPlace !== travel.owner || !store.focusEntering.get()) return
       const pane = stage.current?.querySelector(".canvas-root")?.getBoundingClientRect()
@@ -446,7 +458,8 @@ function Canvas({
       focusFallback.current = setTimeout(arrived, ms + 150)
       glide(flow.setViewport(viewport, { duration: ms, clamp: false }), arrived)
     },
-  })
+    [store, flow, glide],
+  )
   /** Focus one asset while preserving Wander's camera and palette state. */
   const writeHere = useCallback(
     (name: string, options?: { immediate?: boolean }) => {
@@ -486,14 +499,15 @@ function Canvas({
     },
     [store, flow, setHoming],
   )
-  store.bindPorts({
-    openHere: (name: string) => {
+  const openHere = useCallback(
+    (name: string) => {
       const view = store.get(name)
       if (!view?.asset || placingOf(view) || view.ui.draftName !== undefined) return
       writeHere(name)
       navigate(to(`assets/${encodeURIComponent(name)}`))
     },
-  })
+    [store, writeHere, navigate, to],
+  )
   const stopWriting = useCallback(() => {
     const held = store.inPlace
     const palette = toolsBeforeFocus.current
@@ -538,13 +552,17 @@ function Canvas({
     const name = store.inPlace?.name ?? store.focusedName.get()
     if (!name) return
     closingAddress.current = name
+    pendingRenameTo.current = null
     stopWriting()
     navigate(to())
   }, [store, navigate, stopWriting, to])
-  store.bindPorts({
-    leaveHere,
-    hereRenamed: (name) => navigate(to(focusedAssetPath(name)), { replace: true }),
-  })
+  const hereRenamed = useCallback(
+    (name: string) => {
+      pendingRenameTo.current = name
+      navigate(to(focusedAssetPath(name)), { replace: true })
+    },
+    [navigate, to],
+  )
   useEffect(() => {
     if (store.focusedName.get() === null && toolsBeforeFocus.current !== null) stopWriting()
   }, [store, focusedName, stopWriting])
@@ -810,13 +828,22 @@ function Canvas({
     },
     [flow],
   )
-  store.bindPorts({
-    duplicate: (names) => selectOnly(placer.duplicate(names)),
-    placeFiles: (files, then, near) => {
-      const by = near ? store.position(near) : null
-      placer.add(files, by ? { x: by.x + (by.w ?? CARD_WIDTH) + CARD_WIDTH, y: by.y } : visibleCentre(), then)
-    },
-  })
+  useLayoutEffect(
+    () =>
+      store.bindPorts({
+        fitHere: () => {},
+        enterFocus,
+        openHere,
+        leaveHere,
+        hereRenamed,
+        duplicate: (names) => selectOnly(placer.duplicate(names)),
+        placeFiles: (files, then, near) => {
+          const by = near ? store.position(near) : null
+          placer.add(files, by ? { x: by.x + (by.w ?? CARD_WIDTH) + CARD_WIDTH, y: by.y } : visibleCentre(), then)
+        },
+      }),
+    [store, enterFocus, openHere, leaveHere, hereRenamed, selectOnly, placer, visibleCentre],
+  )
 
   const draggedEls = (nodes: ElementNode[]) => {
     const ids = new Set(nodes.map(node => node.id))
@@ -1146,7 +1173,7 @@ function Canvas({
         leaveHere()
         requestAnimationFrame(() => placer.addFile({ ...file, copy: true }, flow.screenToWorld({ x, y })))
       }} />}
-      {opened && <Addressed name={opened} enter={enterAddressed} leave={leaveHere} />}
+      {opened && <Addressed name={opened} enter={enterAddressed} leave={leaveHere} pendingRenameTo={pendingRenameTo} />}
       {active && <AssetMenu />}
       {active && <Viewer />}
       {comparing && readable && read && <CompareTakes project={readable} assets={read.assets} />}

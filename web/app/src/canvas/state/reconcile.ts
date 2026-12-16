@@ -51,8 +51,33 @@ function hasActiveLocalNode(
   return false
 }
 
+/** Whether another settled active (non-deleting) record already owns `name` on the server as of `snapshotSeq`. */
+function isOwnedByOtherActive(
+  records: ReadonlyMap<NodeId, NodeRecord> | undefined,
+  name: string,
+  excludingId: NodeId,
+  snapshotSeq: MutationSeq,
+): boolean {
+  if (!records) return false
+  for (const [id, rec] of records) {
+    if (id === excludingId || rec.overlay.kind === "deleting") continue
+    // A newly created node not yet acked before `snapshotSeq` cannot own the server's pre-existing `name` entry.
+    if (rec.overlay.kind === "creating" && (rec.overlay.stage !== "acked" || rec.overlay.seq >= snapshotSeq)) {
+      continue
+    }
+    if (rec.localName === name || rec.serverName === name) return true
+    if (rec.overlay.kind === "renaming" && rec.overlay.draftName === name) return true
+    if (rec.overlay.kind === "creating" && rec.overlay.pendingRename?.draftName === name) return true
+  }
+  return false
+}
+
 /** Resolves which server name in `snapshot` belongs to `record` (pure, zero side effects). */
-export function serverLookupName(record: NodeRecord, snapshot: ProjectSnapshot): string | null {
+export function serverLookupName(
+  record: NodeRecord,
+  snapshot: ProjectSnapshot,
+  records?: ReadonlyMap<NodeId, NodeRecord>,
+): string | null {
   switch (record.overlay.kind) {
     case "deleting":
       return record.overlay.serverName
@@ -60,10 +85,28 @@ export function serverLookupName(record: NodeRecord, snapshot: ProjectSnapshot):
       return record.overlay.stage === "acked" ? (record.serverName ?? record.localName) : null
     case "renaming": {
       if (snapshot.presentNames.has(record.overlay.draftName)) return record.overlay.draftName
-      if (record.serverName && snapshot.presentNames.has(record.serverName)) return record.serverName
-      if (snapshot.presentNames.has(record.overlay.fromServerName)) return record.overlay.fromServerName
+      // Once acked and superseded by a strictly newer whole snapshot, never fall back to old/intermediate names.
+      if (record.overlay.stage === "acked" && snapshot.wholeBegan > record.overlay.seq) {
+        return record.overlay.draftName
+      }
+      if (
+        record.serverName &&
+        record.serverName !== record.overlay.draftName &&
+        snapshot.presentNames.has(record.serverName) &&
+        !isOwnedByOtherActive(records, record.serverName, record.id, snapshot.began)
+      ) {
+        return record.serverName
+      }
+      if (
+        snapshot.presentNames.has(record.overlay.fromServerName) &&
+        !isOwnedByOtherActive(records, record.overlay.fromServerName, record.id, snapshot.began)
+      ) {
+        return record.overlay.fromServerName
+      }
       for (const mid of record.overlay.intermediateNames) {
-        if (snapshot.presentNames.has(mid)) return mid
+        if (snapshot.presentNames.has(mid) && !isOwnedByOtherActive(records, mid, record.id, snapshot.began)) {
+          return mid
+        }
       }
       return record.overlay.draftName
     }
@@ -84,7 +127,15 @@ function isClaimedByOverlay(records: ReadonlyMap<NodeId, NodeRecord>, serverName
     ) {
       return true
     }
-    if (o.kind === "creating" && (rec.localName === serverName || rec.serverName === serverName)) return true
+    if (
+      o.kind === "creating" &&
+      (rec.localName === serverName ||
+        rec.serverName === serverName ||
+        o.pendingRename?.draftName === serverName ||
+        o.pendingRename?.intermediateNames.has(serverName))
+    ) {
+      return true
+    }
   }
   return false
 }
@@ -143,7 +194,7 @@ export function reconcileSnapshot(
       continue
     }
 
-    const lookupName = serverLookupName(record, snapshot)
+    const lookupName = serverLookupName(record, snapshot, records)
     const incoming = lookupName ? snapshot.assetsByName.get(lookupName) : undefined
     if (lookupName && incoming && record.overlay.kind !== "deleting") {
       // Only claim the server name as matched when it actually belongs to this node (not a stale name reused by another).
