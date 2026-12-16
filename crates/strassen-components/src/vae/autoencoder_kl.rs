@@ -471,6 +471,7 @@ impl VaeTileConfig {
 /// Ordered strictly from smallest (minimum atomic tile) to largest (fastest untiled pass)
 /// so `Ord` satisfies `varena::AdaptiveOp::step_down`'s strict-decrease invariant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(usize)]
 pub enum VaeTileLevel {
     Tile32 = 32,
     Tile64 = 64,
