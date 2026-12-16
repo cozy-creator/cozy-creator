@@ -151,12 +151,15 @@ echo "[strassen-kernels] compiling strassen_audio_f32.cu for sm_${ARCH} (strict-
     -o "${BUILD_TMP}/strassen_audio_f32.o"
 OBJS+=("${BUILD_TMP}/strassen_audio_f32.o")
 
-if [[ -f "${CSRC_DIR}/strassen_attn_sol.cu" ]]; then
-    echo "[strassen-kernels] compiling strassen_attn_sol.cu for sm_${ARCH} (Category B Sol/INT8/FP8 attention, exact IEEE fp32 — NO --use_fast_math)..."
-    "${NVCC}" "${COMMON_FLAGS[@]}" \
-        -c "${CSRC_DIR}/strassen_attn_sol.cu" \
-        -o "${BUILD_TMP}/strassen_attn_sol.o"
-    OBJS+=("${BUILD_TMP}/strassen_attn_sol.o")
+if [[ -d "${CSRC_DIR}/attn" ]]; then
+    echo "[strassen-kernels] compiling attn/{quant_prep,sol_route,attn_int8_sm80}.cu for sm_${ARCH} (Class-A INT8 dense & Sol block-sparse attention, exact IEEE fp32 — NO --use_fast_math)..."
+    for attn_unit in quant_prep sol_route attn_int8_sm80; do
+        "${NVCC}" "${COMMON_FLAGS[@]}" \
+            -I"${CSRC_DIR}/attn" \
+            -c "${CSRC_DIR}/attn/${attn_unit}.cu" \
+            -o "${BUILD_TMP}/attn_${attn_unit}.o"
+        OBJS+=("${BUILD_TMP}/attn_${attn_unit}.o")
+    done
 fi
 
 resolve_cozy_csrc() {
@@ -425,6 +428,24 @@ echo "[strassen-kernels] linking ${OUT_PATH}..."
     "${OBJS[@]}" \
     -ldl \
     -o "${OUT_PATH}"
+
+if [[ -d "${CSRC_DIR}/attn" ]] && command -v nm >/dev/null 2>&1; then
+    EXPORTED_ATTN_SYMS="$(nm -D --defined-only "${OUT_PATH}" | awk '$2 == "T" { print $3 }')"
+    for sym in \
+        strassen_attn_workspace_bytes \
+        strassen_attn_fwd \
+        strassen_attn_sol_workspace_bytes \
+        strassen_attn_int8_dense_bf16 \
+        strassen_attn_sol_bf16 \
+        strassen_sol_merge_prefix_keys_bf16 \
+        strassen_sol_approx_merge_bf16 \
+        strassen_attn_fp8_hadamard_quant_bf16; do
+        if ! printf '%s\n' "${EXPORTED_ATTN_SYMS}" | grep -qx "${sym}"; then
+            echo "error: ${OUT_PATH} missing expected attention C-ABI symbol '${sym}'" >&2
+            exit 1
+        fi
+    done
+fi
 
 ls -lh "${OUT_PATH}"
 echo "[strassen-kernels] built sidecar successfully: ${OUT_PATH}"

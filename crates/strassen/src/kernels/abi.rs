@@ -383,7 +383,53 @@ pub type FnStrassenRmsRope = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-/// Category B: Deterministic workspace byte sizing for `strassen_attn_sol.cu` (`ScratchArena` / CUDA Graph safe).
+/// Unified C-ABI descriptor matching `StrassenAttnDesc` in `crates/strassen/csrc/attn/strassen_attn.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct StrassenAttnDesc {
+    pub q: *const c_void,
+    pub k: *const c_void,
+    pub v: *const c_void,
+    pub out: *mut c_void,
+    pub lse_out: *mut f32,
+    pub prev_k_mean: *const f32,
+    pub next_k_mean: *mut f32,
+    pub batch: i32,
+    pub heads: i32,
+    pub seq_q: i32,
+    pub seq_k: i32,
+    pub head_dim: i32,
+    /// `0 = STRASSEN_ATTN_INT8_DENSE`, `1 = STRASSEN_ATTN_SOL_INT8`.
+    pub mode: i32,
+    pub q_start_row: i32,
+    pub sink_q_tokens: i32,
+    pub sink_k_tokens: i32,
+    pub q_seq_stride: i64,
+    pub k_seq_stride: i64,
+    pub v_seq_stride: i64,
+    pub o_seq_stride: i64,
+    pub scale: f32,
+    pub tau: f32,
+}
+
+impl StrassenAttnDesc {
+    pub const MODE_INT8_DENSE: i32 = 0;
+    pub const MODE_SOL_INT8: i32 = 1;
+}
+
+/// Unified deterministic workspace byte sizing (`crates/strassen/csrc/attn/attn_int8_sm80.cu`).
+pub type FnStrassenAttnWorkspaceBytes =
+    unsafe extern "C" fn(desc: *const StrassenAttnDesc, out_bytes: *mut usize) -> CuResult;
+
+/// Unified Class-A INT8 dense & Sol block-sparse attention forward (`crates/strassen/csrc/attn/attn_int8_sm80.cu`).
+pub type FnStrassenAttnFwd = unsafe extern "C" fn(
+    desc: *const StrassenAttnDesc,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    stream: CuStream,
+) -> CuResult;
+
+/// Category B: Deterministic workspace byte sizing for `crates/strassen/csrc/attn/` (`ScratchArena` / CUDA Graph safe).
 pub type FnStrassenAttnSolWorkspaceBytes = unsafe extern "C" fn(
     batch: c_int,
     heads: c_int,
@@ -2174,7 +2220,7 @@ pub(crate) struct StrassenQuantOpsBundle {
 }
 
 /// Optional Category B Sol / INT8 / FP8-Hadamard attention function table resolved from
-/// `crates/strassen/csrc/strassen_attn_sol.cu`. All symbols are optional so older sidecars
+/// `crates/strassen/csrc/attn/`. All symbols are optional so older sidecars
 /// continue loading cleanly.
 #[cfg(feature = "cuda")]
 pub(crate) struct StrassenAttnSolBundle {
@@ -3208,8 +3254,14 @@ mod tests {
             );
         }
 
-        let sol_src = include_str!("../../csrc/strassen_attn_sol.cu");
+        let attn_hdr = include_str!("../../csrc/attn/strassen_attn.h");
+        let attn_common = include_str!("../../csrc/attn/common.cuh");
+        let attn_quant = include_str!("../../csrc/attn/quant_prep.cu");
+        let attn_route = include_str!("../../csrc/attn/sol_route.cu");
+        let attn_sm80 = include_str!("../../csrc/attn/attn_int8_sm80.cu");
         for sym in [
+            "STRASSEN_EXPORT int strassen_attn_workspace_bytes(",
+            "STRASSEN_EXPORT int strassen_attn_fwd(",
             "STRASSEN_EXPORT int strassen_attn_sol_workspace_bytes(",
             "STRASSEN_EXPORT int strassen_attn_int8_dense_bf16(",
             "STRASSEN_EXPORT int strassen_attn_sol_bf16(",
@@ -3218,20 +3270,36 @@ mod tests {
             "STRASSEN_EXPORT int strassen_attn_fp8_hadamard_quant_bf16(",
         ] {
             assert!(
-                sol_src.contains(sym),
-                "strassen_attn_sol.cu is missing expected STRASSEN_EXPORT C-ABI entrypoint `{sym}`"
+                attn_sm80.contains(sym),
+                "attn/attn_int8_sm80.cu is missing expected STRASSEN_EXPORT C-ABI entrypoint `{sym}`"
+            );
+            assert!(
+                attn_hdr.contains(sym),
+                "attn/strassen_attn.h is missing expected C-ABI declaration `{sym}`"
             );
         }
         assert!(
-            sol_src.contains("__CUDA_ARCH__ != 1030"),
-            "strassen_attn_sol.cu must guard INT8 MMA against sm_103 (B300)"
+            attn_common.contains("__CUDA_ARCH__ != 1030")
+                && attn_sm80.contains("__CUDA_ARCH__ != 1030"),
+            "attn/common.cuh and attn/attn_int8_sm80.cu must guard INT8 MMA against sm_103 (B300)"
+        );
+        assert!(
+            attn_quant.contains("attn_quant_v_pass1_amax_kernel")
+                && attn_quant.contains("attn_quant_v_pass2_transpose_kernel"),
+            "attn/quant_prep.cu must implement 2-pass pre-transposed V-quantizer"
+        );
+        assert!(
+            attn_route.contains("sol_route_128_kernel") && !attn_route.contains("if (warp == 0)"),
+            "attn/sol_route.cu must be warp-cooperative without warp-0 serialization"
         );
 
         let build_sh = include_str!("../../scripts/build_sidecar.sh");
         for token in [
             "strassen_vae_3d.cu",
             "strassen_audio_f32.cu",
-            "strassen_attn_sol.cu",
+            "quant_prep",
+            "sol_route",
+            "attn_int8_sm80",
             "gemm_fp8.cu",
             "gemm_tma.cu",
             "svdq.cu",
@@ -3257,7 +3325,9 @@ mod tests {
         for token in [
             "strassen_vae_3d.cu",
             "strassen_audio_f32.cu",
-            "strassen_attn_sol.cu",
+            "quant_prep",
+            "sol_route",
+            "attn_int8_sm80",
             "svdq.cu",
             "w4a8.cu",
             "conv8.cu",
@@ -3284,7 +3354,7 @@ mod tests {
             ("strassen_conv_vae.cu", include_str!("../../csrc/strassen_conv_vae.cu")),
             ("strassen_vae_3d.cu", include_str!("../../csrc/strassen_vae_3d.cu")),
             ("strassen_audio_f32.cu", include_str!("../../csrc/strassen_audio_f32.cu")),
-            ("strassen_attn_sol.cu", include_str!("../../csrc/strassen_attn_sol.cu")),
+            ("attn/strassen_attn.h", include_str!("../../csrc/attn/strassen_attn.h")),
             ("strassen_cozy_shim.cu", include_str!("../../csrc/strassen_cozy_shim.cu")),
         ];
         for (name, src) in files {
@@ -3314,6 +3384,23 @@ mod tests {
                 "{name} extern \"C\" block has no STRASSEN_EXPORT entrypoints"
             );
         }
+        let attn_sm80 = include_str!("../../csrc/attn/attn_int8_sm80.cu");
+        let attn_extern_c = attn_sm80
+            .split("extern \"C\" {")
+            .nth(1)
+            .expect("attn/attn_int8_sm80.cu missing extern \"C\" block");
+        for line in attn_extern_c.lines() {
+            let trimmed = line.trim_start();
+            if (trimmed.starts_with("int strassen_") || trimmed.starts_with("int cozy_"))
+                && trimmed.contains('(')
+            {
+                panic!("attn/attn_int8_sm80.cu has unexported C-ABI entrypoint: {trimmed}");
+            }
+        }
+        assert!(
+            attn_extern_c.contains("STRASSEN_EXPORT int "),
+            "attn/attn_int8_sm80.cu extern \"C\" block has no STRASSEN_EXPORT entrypoints"
+        );
 
         let cudnn_src = include_str!("../../csrc/strassen_cudnn.cu");
         for required in [
