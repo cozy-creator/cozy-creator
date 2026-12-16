@@ -142,13 +142,14 @@ impl HunyuanImage3RequestExtras {
             }
         }
         if pictures.is_empty() {
-            let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
             if extracted.image_references.len() > HUNYUAN_MAX_PICTURES {
                 return Err(format!(
                     "Hunyuan-Image-3 supports at most {HUNYUAN_MAX_PICTURES} pictures (got {})",
                     extracted.image_references.len()
                 ));
             }
+            extracted.promote_edit_to_front();
             for (name, src) in extracted.image_references {
                 pictures.push((name, src));
             }
@@ -1201,5 +1202,25 @@ mod tests {
             resolve_hunyuan_image_3_size(Some("9:16"), Some(4.0)).unwrap(),
             (1536, 2736)
         );
+    }
+
+    #[test]
+    fn hunyuan_request_extras_promotes_edit_reference_to_picture_1() {
+        let mut inputs = BTreeMap::new();
+        inputs.insert("in_alice".to_owned(), PathBuf::from("/tmp/alice.png"));
+        inputs.insert("in_cafe".to_owned(), PathBuf::from("/tmp/cafe.png"));
+        let payload = json!({
+            "instructions": {
+                "text": "Place the woman from image 2 inside image 1",
+                "references": [
+                    { "key": "alice", "type": "image", "file": "in_alice", "role": "reference" },
+                    { "key": "cafe", "type": "image", "file": "in_cafe", "role": "edit" }
+                ]
+            }
+        });
+        let extras = HunyuanImage3RequestExtras::from_payload(&payload, &inputs).unwrap();
+        assert_eq!(extras.pictures.len(), 2);
+        assert_eq!(extras.pictures[0].0, "cafe");
+        assert_eq!(extras.pictures[1].0, "alice");
     }
 }

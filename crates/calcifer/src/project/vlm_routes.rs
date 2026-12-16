@@ -4,7 +4,7 @@
 //! - `POST /v1/projects/{id}/route` (Qwen4-35B `cozy/auto` Expert Router preview/dry-run, `#4504` PR 3)
 //! - `POST /v1/projects/{id}/assets/{name}/caption` (per-asset VLM auto-description, `#4408` Phase 3)
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
@@ -253,77 +253,141 @@ pub(super) fn collect_rewrite_context(
     prompt: &str,
     include_images: bool,
 ) -> (Vec<RewriteMention>, Vec<(String, PathBuf)>) {
-    let mut mentions = Vec::new();
-    let mut image_targets = Vec::new();
-    let mut seen_keys = HashSet::new();
-    let mut seen_images = HashSet::new();
+    collect_rewrite_context_from_prompts(folder, doc, lock, stand, &[prompt], include_images)
+}
 
-    for inner in graph::mentions(prompt) {
-        let Some(parsed) = graph::mention(inner) else {
-            continue;
-        };
-        let role = if parsed.is_edit() {
-            "edit".to_owned()
-        } else if let Some(slot) = parsed.slot_key() {
-            slot
-        } else {
-            "reference".to_owned()
-        };
-        // Include role, name, version, part, AND span so e.g. `<clip:0-48>` and `<clip:48-96>` stay distinct.
-        let dedup = (
-            role.clone(),
-            parsed
+fn collect_rewrite_context_from_prompts(
+    folder: &folder::Folder,
+    doc: &Doc,
+    lock: &folder::Lock,
+    stand: &[format::Standing],
+    prompts: &[&str],
+    include_images: bool,
+) -> (Vec<RewriteMention>, Vec<(String, PathBuf)>) {
+    let mut mentions: Vec<RewriteMention> = Vec::new();
+    let mut image_targets: Vec<(String, PathBuf)> = Vec::new();
+    let mut edit_image_pos: Option<usize> = None;
+    let mut seen_mentions: HashMap<(String, String), usize> = HashMap::new();
+    let mut image_key_to_idx: HashMap<String, usize> = HashMap::new();
+
+    for prompt in prompts {
+        for inner in graph::mentions(prompt) {
+            let Some(parsed) = graph::mention(inner) else {
+                continue;
+            };
+            let role = if parsed.is_edit() {
+                "edit".to_owned()
+            } else if let Some(slot) = parsed.slot_key() {
+                slot
+            } else {
+                "reference".to_owned()
+            };
+            let spelled_key = parsed
                 .spelled(&graph::name_key(parsed.name))
-                .to_ascii_lowercase(),
-        );
-        if !seen_keys.insert(dedup) {
-            continue;
-        }
-        let found_idx = doc
-            .find(parsed.name)
-            .or_else(|| doc.dotted_box(parsed.name));
-        match found_idx {
-            Some(j) => {
-                let asset = &doc.assets[j];
-                let description =
-                    (!asset.description.trim().is_empty()).then(|| asset.description.clone());
-                mentions.push(RewriteMention {
-                    key: parsed.spelled(&asset.name),
-                    role: role.clone(),
-                    kind: asset.kind.clone(),
-                    asset_type: asset.asset_type.clone(),
-                    description,
-                });
-                if include_images
-                    && image_targets.len() < MAX_REWRITE_IMAGES
-                    && asset.kind == "image"
-                {
-                    let prefer_cleaned =
-                        parsed.role.is_reference() && asset.asset_type.as_deref() != Some("environment");
-                    if let Some((sha, path)) = asset_image_file(
-                        folder,
-                        doc,
-                        lock,
-                        stand,
-                        j,
-                        parsed.version,
-                        prefer_cleaned,
-                    ) && seen_images.insert(sha.clone())
-                    {
-                        image_targets.push((sha, path));
+                .to_ascii_lowercase();
+            // Collapse `"reference"` and `"edit"` for the same underlying asset key into ONE entry
+            // (promoting `"edit"` over `"reference"`, matching `binder.rs`), while keeping distinct
+            // slot roles (`first_frame`, `last_frame`, ...) and distinct spans (`:0-48` vs `:48-96`)
+            // separate.
+            let dedup_bucket = if parsed.is_edit() || parsed.role.is_reference() {
+                "media".to_owned()
+            } else {
+                role.clone()
+            };
+            let dedup_key = (dedup_bucket, spelled_key.clone());
+            let found_idx = doc
+                .find(parsed.name)
+                .or_else(|| doc.dotted_box(parsed.name));
+
+            if let Some(&existing_idx) = seen_mentions.get(&dedup_key) {
+                if parsed.is_edit() && !mentions[existing_idx].role.eq_ignore_ascii_case("edit") {
+                    mentions[existing_idx].role = "edit".to_owned();
+                } else {
+                    continue;
+                }
+            } else {
+                let mention_idx = mentions.len();
+                seen_mentions.insert(dedup_key, mention_idx);
+                match found_idx {
+                    Some(j) => {
+                        let asset = &doc.assets[j];
+                        let description = (!asset.description.trim().is_empty())
+                            .then(|| asset.description.clone());
+                        mentions.push(RewriteMention {
+                            key: parsed.spelled(&asset.name),
+                            role: role.clone(),
+                            kind: asset.kind.clone(),
+                            asset_type: asset.asset_type.clone(),
+                            description,
+                        });
+                    }
+                    None => {
+                        mentions.push(RewriteMention {
+                            key: parsed.spelled(parsed.name),
+                            role: role.clone(),
+                            kind: "unknown".to_owned(),
+                            asset_type: None,
+                            description: None,
+                        });
                     }
                 }
             }
-            None => {
-                mentions.push(RewriteMention {
-                    key: parsed.spelled(parsed.name),
-                    role: role.to_owned(),
-                    kind: "unknown".to_owned(),
-                    asset_type: None,
-                    description: None,
-                });
+
+            if include_images
+                && let Some(j) = found_idx
+                && doc.assets[j].kind == "image"
+            {
+                let asset = &doc.assets[j];
+                let prefer_cleaned = parsed.role.is_reference()
+                    && asset.asset_type.as_deref() != Some("environment");
+                let needs_edit_slot = parsed.is_edit() && edit_image_pos.is_none();
+                if let Some((sha, path)) = asset_image_file(
+                    folder,
+                    doc,
+                    lock,
+                    stand,
+                    j,
+                    parsed.version,
+                    prefer_cleaned,
+                ) {
+                    if let Some(&existing_pos) = image_key_to_idx.get(&spelled_key) {
+                        if needs_edit_slot {
+                            image_targets[existing_pos] = (sha, path);
+                            edit_image_pos = Some(existing_pos);
+                        }
+                    } else if let Some(existing_pos) = image_targets
+                        .iter()
+                        .position(|(held_sha, _)| *held_sha == sha)
+                    {
+                        if needs_edit_slot {
+                            edit_image_pos = Some(existing_pos);
+                        }
+                    } else if image_targets.len() < MAX_REWRITE_IMAGES || needs_edit_slot {
+                        if needs_edit_slot && image_targets.len() == MAX_REWRITE_IMAGES {
+                            image_targets.pop();
+                            image_key_to_idx.retain(|_, idx| *idx < image_targets.len());
+                        }
+                        let pos = image_targets.len();
+                        if needs_edit_slot {
+                            edit_image_pos = Some(pos);
+                        }
+                        image_targets.push((sha, path));
+                        if parsed.is_edit() || parsed.role.is_reference() {
+                            image_key_to_idx.insert(spelled_key, pos);
+                        }
+                    }
+                }
             }
         }
+    }
+
+    // Match `cozy-runtime`'s `promote_edit_to_front()` so Image 1 / Picture 1 seen by the VLM
+    // aligns 1-to-1 with the edit target image received by the diffusion model.
+    if let Some(pos) = edit_image_pos
+        && pos > 0
+    {
+        let edit_img = image_targets.remove(pos);
+        image_targets.insert(0, edit_img);
     }
 
     (mentions, image_targets)
@@ -340,6 +404,7 @@ struct RewriteProject<'a> {
 
 struct PreparedRewrite {
     request: RewriteRequest,
+    preserve_prompt: String,
     model_key: String,
     profile: &'static rewrite::PromptProfile,
     system: String,
@@ -412,12 +477,32 @@ impl<'a> RewriteProject<'a> {
                 })
             });
 
-        let (mentions, image_targets) = collect_rewrite_context(
+        let is_primary_field = asked.field.trim().is_empty()
+            || matches!(
+                asked.field.trim(),
+                format::INSTRUCTIONS | "prompt" | "summary"
+            );
+        let original_for_refs = is_primary_field
+            .then_some(asset_idx)
+            .flatten()
+            .and_then(|i| {
+                let raw = original_prompt_of(&doc.inputs_of(i))?;
+                let tags = doc.tags(i).map_or(&[][..], Vec::as_slice);
+                Some(doc.expand_text_mentions(&raw, tags))
+            })
+            .filter(|orig| orig != asked.prompt.trim());
+        let mut prompt_sources: Vec<&str> = Vec::with_capacity(2);
+        if let Some(orig) = original_for_refs.as_deref() {
+            prompt_sources.push(orig);
+        }
+        prompt_sources.push(&asked.prompt);
+        let preserve_prompt = prompt_sources.join("\n");
+        let (mentions, image_targets) = collect_rewrite_context_from_prompts(
             self.folder,
             doc,
             self.lock,
             &doc.stand(self.lock),
-            &asked.prompt,
+            &prompt_sources,
             asked.include_images,
         );
 
@@ -450,6 +535,7 @@ impl<'a> RewriteProject<'a> {
 
         PreparedRewrite {
             request: rewrite_req,
+            preserve_prompt,
             model_key,
             profile,
             system,
@@ -497,6 +583,7 @@ pub(super) async fn rewrite_prompt(
         .ok();
     let PreparedRewrite {
         request,
+        preserve_prompt,
         model_key,
         profile,
         system,
@@ -527,7 +614,7 @@ pub(super) async fn rewrite_prompt(
 
     Ok(rewrite_sse_response(
         vlm_stream,
-        request.prompt,
+        preserve_prompt,
         profile,
         model_key,
         supports_negative,
@@ -646,14 +733,19 @@ fn rewrite_done_payload(
 ) -> Value {
     let (pos, neg) =
         rewrite::parse_split_output_for_profile(accumulated, supports_negative, Some(profile_id));
-    let missing = rewrite::verify_preserved_mentions(original_prompt, &pos);
-    let warnings: Vec<String> = if missing.is_empty() {
-        Vec::new()
+    let (pos, warnings) = if rewrite::profile_preserves_angle_mentions(profile_id) {
+        let (restored, missing) = rewrite::restore_missing_mentions(original_prompt, &pos);
+        let warnings = if missing.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!(
+                "Restored omitted mention(s): {}",
+                missing.join(", ")
+            )]
+        };
+        (restored, warnings)
     } else {
-        vec![format!(
-            "Rewriter omitted original mention(s): {}",
-            missing.join(", ")
-        )]
+        (pos, Vec::new())
     };
     json!({
         "text": pos,
@@ -1192,6 +1284,57 @@ mod tests {
         assert_eq!(span_mentions.len(), 2);
         assert_eq!(span_mentions[0].key, "clip:0-48");
         assert_eq!(span_mentions[1].key, "clip:48-96");
+
+        // When `<edit:...>` appears AFTER a plain `<ref>`, the edit image is promoted to index 0
+        // (matching `cozy-runtime`'s `promote_edit_to_front()` and Image 1 / Picture 1 numbering).
+        let (_mentions_promoted, images_promoted) = collect_rewrite_context(
+            &folder,
+            &doc,
+            &lock,
+            &stand,
+            "Place <hero> on <edit:coast>",
+            true,
+        );
+        assert_eq!(images_promoted.len(), 2);
+        assert_eq!(images_promoted[0].0, coast_sha);
+        assert_eq!(images_promoted[1].0, hero_clean_sha);
+
+        // Same asset mentioned as BOTH `<hero>` (reference) and `<edit:hero>` (edit) collapses into
+        // ONE `edit` mention AND replaces the earlier `.cleaned` cutout with the un-cleaned original
+        // image promoted to index 0 (matching `binder.rs` and `cozy-runtime`).
+        let (same_asset_mentions, same_asset_images) = collect_rewrite_context(
+            &folder,
+            &doc,
+            &lock,
+            &stand,
+            "Beside <coast>, use <hero> and repaint <edit:hero>'s cloak",
+            true,
+        );
+        assert_eq!(same_asset_mentions.len(), 2);
+        assert_eq!(same_asset_mentions[0].key, "coast");
+        assert_eq!(same_asset_mentions[0].role, "reference");
+        assert_eq!(same_asset_mentions[1].key, "hero");
+        assert_eq!(same_asset_mentions[1].role, "edit");
+        assert_eq!(same_asset_images.len(), 2);
+        assert_eq!(same_asset_images[0].0, hero_sha);
+        assert_eq!(same_asset_images[1].0, coast_sha);
+
+        // Same asset without a `.cleaned` file (`<coast>` then `<edit:coast>`) also deduplicates
+        // and promotes `<edit:coast>` to index 0 instead of leaving it behind `<hero>`.
+        let (same_uncleaned_mentions, same_uncleaned_images) = collect_rewrite_context(
+            &folder,
+            &doc,
+            &lock,
+            &stand,
+            "<hero> stands on <coast>; darken the sky in <edit:coast>",
+            true,
+        );
+        assert_eq!(same_uncleaned_mentions.len(), 2);
+        assert_eq!(same_uncleaned_mentions[1].key, "coast");
+        assert_eq!(same_uncleaned_mentions[1].role, "edit");
+        assert_eq!(same_uncleaned_images.len(), 2);
+        assert_eq!(same_uncleaned_images[0].0, coast_sha);
+        assert_eq!(same_uncleaned_images[1].0, hero_clean_sha);
     }
 
     #[test]
@@ -1435,6 +1578,42 @@ mod tests {
         assert_eq!(
             with_checkpoint.model.as_deref(),
             Some("cyberdelia/cyberrealistic-pony")
+        );
+
+        // Non-bracket models (Ideogram 4.6, Qwen-Image 2.1, FLUX.2, SDXL) never inject `<...>`
+        // brackets or emit false "omitted mention" warnings when the rewritten prompt uses native
+        // positional/natural references instead of Cozy angle-bracket tokens.
+        let done_ideogram_ref = rewrite_done_payload(
+            "Portrait of <alice> drinking espresso at a cafe",
+            "Warm natural-light portrait of the woman from the first image sipping espresso at a Parisian cafe.",
+            "ideogram-4-6-edit",
+            "Ideogram 4.6 (Edit)",
+            "ideogram-4-6/image",
+            false,
+        );
+        assert_eq!(
+            done_ideogram_ref["prompt"],
+            json!("Warm natural-light portrait of the woman from the first image sipping espresso at a Parisian cafe.")
+        );
+        assert_eq!(done_ideogram_ref["warnings"], json!([]));
+
+        // Native-bracket models (`minimax-h3`, `minimax-h3-edit`) still restore any omitted `<...>`
+        // mention tokens cleanly and surface a transparent warning.
+        let done_h3_omitted = rewrite_done_payload(
+            "<hero> runs across <coast>",
+            "[Shot 1] Wide tracking shot across basalt cliffs.",
+            "minimax-h3",
+            "MiniMax-H3 Video",
+            "minimax-h3/generate",
+            false,
+        );
+        assert_eq!(
+            done_h3_omitted["prompt"],
+            json!("Featuring <hero>, <coast>: [Shot 1] Wide tracking shot across basalt cliffs.")
+        );
+        assert_eq!(
+            done_h3_omitted["warnings"],
+            json!(["Restored omitted mention(s): <hero>, <coast>"])
         );
     }
 

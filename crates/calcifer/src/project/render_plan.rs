@@ -370,7 +370,7 @@ fn describe(asking: &Asking, folder: &Folder, i: usize, selected: &BTreeSet<usiz
     if asset.hollow {
         out.blockers.push(doc.nothing_to_make(i));
     }
-    let mentions = asset.effective_mentions();
+    let mentions = doc.effective_mentions_of(i);
     let gone = doc.versions_missing(i, lock);
     for read in &asset.reads {
         let j = read.asset;

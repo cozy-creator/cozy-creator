@@ -998,14 +998,19 @@ export function InFrame({ name, view }: { name: string; view: ElementView }) {
   const mentionsOf = (texts: string[]) => [...new Set(texts.flatMap(mentionsIn))]
   const modelKey = enhancedModelKey(view.asset?.tool, store.valueOf(name, "models")) ?? ""
   const enhancedRaw = store.valueOf(name, "enhanced")
+  const firstOriginal = first && first.type !== "slot" ? said(values(first)) : ""
   const firstEffective =
     first && first.type !== "slot"
-      ? effectivePromptText(said(values(first)), enhancedRaw, modelKey)
+      ? effectivePromptText(firstOriginal, enhancedRaw, modelKey)
       : values(first)
-  // What it's made from: what the words being written mention (using active Enhanced positive prompt when non-empty),
+  // What it's made from: Original prompt mentions carried forward alongside active Enhanced prompt,
   // and its pictures given as inputs (cl-949: every one, never one picked).
   const inputs = view.asset ? fieldsOf(view.asset, tools).filter((field) => field.type === "slot").flatMap((field) => textsIn(values(field))) : []
-  const written = writing === "first" ? textsIn(firstEffective) : typeof writing === "number" ? textsIn(rows[writing]) : [...textsIn(firstEffective), ...rows.flatMap(textsIn)]
+  const firstTexts =
+    first && first.type !== "slot"
+      ? [...textsIn(firstOriginal), ...(firstEffective !== firstOriginal ? textsIn(firstEffective) : [])]
+      : textsIn(firstEffective)
+  const written = writing === "first" ? firstTexts : typeof writing === "number" ? textsIn(rows[writing]) : [...firstTexts, ...rows.flatMap(textsIn)]
   const mentions = mentionsOf([...written, ...inputs])
   if (!list) {
     return (

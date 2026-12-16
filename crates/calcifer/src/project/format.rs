@@ -316,31 +316,6 @@ impl Asset {
     pub(crate) fn active_enhanced_effective(&self) -> Option<&EnhancedPrompt> {
         self.active_enhanced_inlined.as_ref().or_else(|| self.active_enhanced())
     }
-
-    /// What graph resolution and preflight read, including the active prompt's reference roles.
-    pub(super) fn effective_mentions(&self) -> Vec<String> {
-        let active_enh = self.active_enhanced_effective();
-        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
-        let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
-        let mut effective_mentions = vec![];
-        for (field, value) in &self.inputs {
-            if (override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str()))
-                || (override_neg && field == NEGATIVE_PROMPT_FIELD)
-            {
-                continue;
-            }
-            effective_mentions.extend(mentions_in(value));
-        }
-        if let Some(ep) = active_enh {
-            if let Some(prompt) = ep.prompt_non_empty() {
-                effective_mentions.extend(mentions(prompt).into_iter().map(str::to_owned));
-            }
-            if let Some(neg) = ep.negative_non_empty() {
-                effective_mentions.extend(mentions(neg).into_iter().map(str::to_owned));
-            }
-        }
-        effective_mentions
-    }
 }
 
 /// One thing a text reads.
@@ -678,6 +653,92 @@ impl Doc {
         })
     }
 
+    /// Expands plain `<text_box>` mentions inside `text` (cycle-safe, matching `Doc::inline`)
+    /// without mutating `Doc` or emitting warnings, so carried-over Original prompts expose any
+    /// nested media references, `<edit:...>` targets, and `<slot:...>` attachments wrapped inside
+    /// text boxes even when `Doc::inline` skipped `PRIMARY_PROMPT_FIELDS` for an active Enhanced prompt.
+    pub(crate) fn expand_text_mentions(&self, text: &str, tags: &[String]) -> String {
+        let mut inside = Vec::new();
+        self.expand_text_mentions_inner(text, tags, &mut inside)
+    }
+
+    fn expand_text_mentions_inner(
+        &self,
+        text: &str,
+        tags: &[String],
+        inside: &mut Vec<usize>,
+    ) -> String {
+        mentions_replaced(text, &mut |mention| {
+            if is_tag(tags, mention) {
+                return None;
+            }
+            let parsed = graph::mention(mention)?;
+            if !parsed.role.is_reference()
+                || parsed.version.is_some()
+                || parsed.part.is_some()
+                || parsed.span.is_some()
+            {
+                return None;
+            }
+            let j = self.find(parsed.name)?;
+            let words = self.assets[j].text.as_deref()?;
+            if inside.contains(&j) {
+                return None;
+            }
+            inside.push(j);
+            let expanded = self.expand_text_mentions_inner(words, tags, inside);
+            inside.pop();
+            Some(expanded)
+        })
+    }
+
+    fn expand_text_mentions_in(&self, value: &Value, tags: &[String]) -> Value {
+        match value {
+            Value::String(text) => Value::String(self.expand_text_mentions(text, tags)),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| self.expand_text_mentions_in(item, tags)).collect())
+            }
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), self.expand_text_mentions_in(v, tags)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// What graph resolution and preflight read for asset `i`, including Original primary-prompt
+    /// mentions (with any `<text_box>` wrappers expanded cycle-safely) alongside active Enhanced mentions.
+    pub(super) fn effective_mentions_of(&self, i: usize) -> Vec<String> {
+        let asset = &self.assets[i];
+        let active_enh = asset.active_enhanced_effective();
+        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
+        let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
+        let tags = self.tags(i).map_or(&[][..], Vec::as_slice);
+        let mut effective_mentions = vec![];
+        for (field, value) in &asset.inputs {
+            if override_neg && field == NEGATIVE_PROMPT_FIELD {
+                continue;
+            }
+            if override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str()) {
+                let expanded = self.expand_text_mentions_in(value, tags);
+                effective_mentions.extend(mentions_in(&expanded));
+            } else {
+                effective_mentions.extend(mentions_in(value));
+            }
+        }
+        if let Some(ep) = active_enh {
+            if let Some(prompt) = ep.prompt_non_empty() {
+                effective_mentions.extend(mentions(prompt).into_iter().map(str::to_owned));
+            }
+            if let Some(neg) = ep.negative_non_empty() {
+                effective_mentions.extend(mentions(neg).into_iter().map(str::to_owned));
+            }
+        }
+        effective_mentions
+    }
+
     /// Each asset's reads, and the order. A mention of nothing stays text; one that closes a cycle too.
     fn resolve(&mut self) {
         let n = self.assets.len();
@@ -698,7 +759,7 @@ impl Doc {
                     said.push(line);
                 }
             }
-            for mention in asset.effective_mentions() {
+            for mention in self.effective_mentions_of(i) {
                 // A tag of its package, in any case, stays text as written, whatever the project names.
                 if tags.is_some_and(|tags| is_tag(tags, &mention)) {
                     continue;
@@ -826,13 +887,17 @@ impl Doc {
         let active_enh_raw = asset.active_enhanced();
         let override_pos = active_enh_eff.is_some_and(|ep| ep.prompt_non_empty().is_some());
         let override_neg = active_enh_eff.is_some_and(|ep| ep.negative_non_empty().is_some());
+        let tags = self.tags(i).map_or(&[][..], Vec::as_slice);
         for (field, value) in asset.inputs.iter().chain(asset.written.iter().flatten()) {
-            if (override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str()))
-                || (override_neg && field == NEGATIVE_PROMPT_FIELD)
-            {
+            if override_neg && field == NEGATIVE_PROMPT_FIELD {
                 continue;
             }
-            said_in(value, field.clone(), &mut said);
+            if override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str()) {
+                let expanded = self.expand_text_mentions_in(value, tags);
+                said_in(&expanded, field.clone(), &mut said);
+            } else {
+                said_in(value, field.clone(), &mut said);
+            }
         }
         if let Some(model_key) = asset.active_model_key() {
             for ep in active_enh_eff.into_iter().chain(active_enh_raw) {
@@ -1132,6 +1197,32 @@ impl Doc {
         let mut order = vec![];
         self.numbered(i, &mut inputs, &mut order);
         own.insert("inputs".into(), inputs);
+        if override_pos {
+            let tags = self.tags(i).cloned().unwrap_or_default();
+            let mut carried_refs: Vec<Value> = Vec::new();
+            for (field, value) in asset.written.as_ref().unwrap_or(&asset.inputs) {
+                if !PRIMARY_PROMPT_FIELDS.contains(&field.as_str()) {
+                    continue;
+                }
+                let expanded = self.expand_text_mentions_in(value, &tags);
+                for raw in mentions_in(&expanded) {
+                    if is_tag(&tags, &raw) {
+                        continue;
+                    }
+                    if let Some((j, None)) = self.mentioned(i, &raw)
+                        && self.assets[j].text.is_some()
+                    {
+                        continue;
+                    }
+                    carried_refs.push(Value::String(format!("<{raw}>")));
+                }
+            }
+            if !carried_refs.is_empty() {
+                let mut carried_val = Value::Array(carried_refs);
+                self.numbered(i, &mut carried_val, &mut order);
+                own.insert("original_refs".into(), carried_val);
+            }
+        }
         if let Some(ep) = active_enh {
             let mut enhanced_val = ep.to_value();
             self.numbered(i, &mut enhanced_val, &mut order);
@@ -1843,13 +1934,87 @@ mod tests {
         assert!(!doc1.inputs_of(shot1).contains_key(ENHANCED));
         assert!(doc1.flat_fields(shot1).contains_key(ENHANCED));
         assert!(doc1.authoring_fields(shot1).contains_key(ENHANCED));
-        // Active enhanced resolves `<edit:hero>` (not overridden Original `<other>`), and inlines `<style>`.
+        // Original's `<other>` is carried forward alongside active Enhanced's `<edit:hero>`, and `<style>` is inlined.
         let hero_idx = doc1.find("hero").unwrap();
+        let other_idx = doc1.find("other").unwrap();
         let style_idx = doc1.find("style").unwrap();
-        assert_eq!(doc1.upstream[shot1], vec![hero_idx]);
+        assert_eq!(doc1.upstream[shot1], vec![other_idx, hero_idx]);
         assert_eq!(doc1.assets[shot1].inlined, vec![style_idx]);
         assert!(doc1.text(shot1).unwrap().contains("score_9, cinematic 35mm grain"));
         assert!(!doc1.text(shot1).unwrap().contains("Original intent"));
+
+        // Non-bracket Enhanced prompt still preserves Original's `<hero>` in `upstream`, `reads`,
+        // and the memo key so regenerating `<hero>` marks the shot stale.
+        let doc_no_brackets = build(
+            "ideogram-4-6/image",
+            None,
+            json!({
+                "ideogram-4-6/image": {
+                    "prompt": "Portrait of the woman from Image 1 in warm afternoon sunlight"
+                }
+            }),
+            "<hero> in warm afternoon sunlight",
+        );
+        let shot_nb = doc_no_brackets.find("shot").unwrap();
+        let hero_nb = doc_no_brackets.find("hero").unwrap();
+        assert_eq!(doc_no_brackets.upstream[shot_nb], vec![hero_nb]);
+        let stand_nb_before = doc_no_brackets.stand(&lock);
+        let mut lock_updated = lock.clone();
+        lock_updated.asset_mut("hero", "image").versions.push(Version {
+            number: 2,
+            files: Files::from([("image".to_owned(), format!("sha256:{}", "c".repeat(64)))]),
+            ..Default::default()
+        });
+        let stand_nb_after = doc_no_brackets.stand(&lock_updated);
+        assert_ne!(stand_nb_before[shot_nb].inputs, stand_nb_after[shot_nb].inputs);
+
+        // Text box in Original wrapping media/edit mentions (`<cast>` -> `"<hero> beside <edit:other>"`)
+        // still exposes `<hero>` and `<other>` in `upstream`, `reads_of`, and memo keys when Enhanced
+        // is active with zero `<...>` brackets (and cyclic text boxes terminate cleanly).
+        let cast_written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "cast-id".into(),
+                    name: "cast".into(),
+                    fields: vec![("text".into(), json!("<hero> in a blue coat beside <edit:other> and <cycle>"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "cycle-id".into(),
+                    name: "cycle".into(),
+                    fields: vec![("text".into(), json!("loop <cast>"))],
+                    at: None,
+                },
+                Boxed { id: "hero-id".into(), name: "hero".into(), fields: vec![("node_kind".into(), json!("image"))], at: None },
+                Boxed { id: "other-id".into(), name: "other".into(), fields: vec![("node_kind".into(), json!("image"))], at: None },
+                Boxed {
+                    id: "shot-id".into(),
+                    name: "shot".into(),
+                    fields: vec![
+                        ("tool".into(), json!("ideogram-4-6/image")),
+                        ("instructions".into(), json!("<cast> at sunset")),
+                        (
+                            "enhanced".into(),
+                            json!({
+                                "ideogram-4-6/image": {
+                                    "prompt": "Warm sunset edit of Image 1 placing the person from Image 2 on the terrace"
+                                }
+                            }),
+                        ),
+                    ],
+                    at: None,
+                },
+            ],
+        };
+        let doc_cast = Doc::of(&Folder::at(dir.path()), &cast_written, &lock).unwrap();
+        let shot_cast = doc_cast.find("shot").unwrap();
+        let hero_cast = doc_cast.find("hero").unwrap();
+        let other_cast = doc_cast.find("other").unwrap();
+        assert_eq!(doc_cast.upstream[shot_cast], vec![hero_cast, other_cast]);
+        let stand_cast_before = doc_cast.stand(&lock);
+        let stand_cast_after = doc_cast.stand(&lock_updated);
+        assert_ne!(stand_cast_before[shot_cast].inputs, stand_cast_after[shot_cast].inputs);
 
         // Editing an INACTIVE model slot (`flux.3-klein/image`) must NOT bust the active memo key!
         let doc2 = build(
