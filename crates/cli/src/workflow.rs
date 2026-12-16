@@ -233,9 +233,33 @@ fn parse_inputs(raw_inputs: &[String]) -> Result<BTreeMap<String, String>, Error
     let mut map = BTreeMap::new();
     for entry in raw_inputs {
         let (k, v) = parse_kv(entry, "--input")?;
+        if !is_machine_ref(&v) && !Path::new(&v).is_file() {
+            return Err(Error::validation(
+                "workflow_input_unreadable",
+                format!("--input {k} requires a readable file or machine reference, got {v:?}"),
+            ));
+        }
         map.insert(k, v);
     }
     Ok(map)
+}
+
+fn is_machine_ref(value: &str) -> bool {
+    ["artifact:", "run:", "attempt:"].iter().any(|prefix| value.starts_with(prefix))
+}
+
+// Stage through the same file store and project-scope checks as ordinary run inputs.
+// The client is the only process that ever opens a user-supplied path.
+async fn stage_inputs(ctx: &Context, raw: &[String]) -> Result<BTreeMap<String, String>, Error> {
+    let mut inputs = parse_inputs(raw)?;
+    if inputs.values().any(|v| !is_machine_ref(v)) {
+        let sender = crate::send::Sender::new(ctx).await?.quiet();
+        for value in inputs.values_mut().filter(|v| !is_machine_ref(v)) {
+            let digest = sender.file(Path::new(value.as_str())).await?;
+            *value = format!("{}{digest}", api::workflow::STAGED_INPUT_PREFIX);
+        }
+    }
+    Ok(inputs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -252,7 +276,7 @@ async fn run(
 ) -> Result<ExitCode, Error> {
     let (bytes, sha256) = read_wasm_file_validated(file)?;
     let params = parse_params(raw_params)?;
-    let inputs = parse_inputs(raw_inputs)?;
+    let inputs = stage_inputs(ctx, raw_inputs).await?;
     let label = name.unwrap_or_else(|| {
         file.file_name()
             .and_then(|s| s.to_str())
@@ -597,6 +621,20 @@ mod tests {
     use super::*;
     use crate::Cli;
     use clap::Parser as _;
+
+    #[test]
+    fn validate_local_files_before_any_upload_and_keep_machine_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("img=a.png");
+        let input = format!("hero={}", file.display());
+        assert!(parse_inputs(std::slice::from_ref(&input)).is_err());
+        assert!(parse_inputs(&[format!("hero={}", tmp.path().display())]).is_err());
+        fs::write(&file, b"hero").unwrap();
+        let reference = format!("artifact:{}", api::ids::Digest::of(b"remote"));
+        let inputs = parse_inputs(&[input, format!("other={reference}")]).unwrap();
+        assert_eq!(inputs["hero"], file.to_string_lossy());
+        assert_eq!(inputs["other"], reference);
+    }
 
     #[test]
     fn cli_parses_all_workflow_subcommands() {

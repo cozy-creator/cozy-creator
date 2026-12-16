@@ -181,6 +181,56 @@ async fn resolve_workflow_machine(
     ))
 }
 
+// Only inputs explicitly staged by a client are transferred. A machine's existing
+// artifact references need no local copy and are passed through unchanged.
+fn bind_inputs(
+    inputs: &mut std::collections::BTreeMap<String, String>,
+) -> Result<Vec<api::ids::Digest>, Error> {
+    let mut staged = std::collections::BTreeSet::new();
+    for (name, value) in inputs {
+        let Some(raw) = value.strip_prefix(api::workflow::STAGED_INPUT_PREFIX) else {
+            continue;
+        };
+        let digest = raw.parse::<api::ids::Digest>().map_err(|why| {
+            Error::validation("workflow_input_invalid", format!("Input {name}: {why}"))
+        })?;
+        staged.insert(digest);
+        *value = format!("artifact:{digest}");
+    }
+    Ok(staged.into_iter().collect())
+}
+
+async fn transfer_inputs(
+    api: &Api,
+    machine: &str,
+    link: &Link,
+    inputs: &mut std::collections::BTreeMap<String, String>,
+) -> Result<(), Error> {
+    let digests = bind_inputs(inputs)?;
+    if digests.is_empty() {
+        return Ok(());
+    }
+    let held = link.held_many(&digests).await.map_err(|e| map_link_error(machine, e))?;
+    let missing = tokio::task::spawn_blocking(move || {
+        let mut missing = Vec::new();
+        for (digest, held) in digests.into_iter().zip(held) {
+            let path = crate::runs::files::held(&digest).ok_or_else(|| {
+                Error::validation("workflow_input_missing", format!("Re-upload workflow input {digest}"))
+            })?;
+            let length = std::fs::metadata(&path).map_err(|e| {
+                Error::validation("workflow_input_unreadable", format!("{digest}: {e}"))
+            })?.len();
+            if !crate::whole(&held, length) {
+                missing.push(crate::Lacking { digest, length, path, name: digest.to_string(), held });
+            }
+        }
+        Ok::<_, Error>(missing)
+    })
+    .await.map_err(|e| Error::internal("workflow_input_transfer", e.to_string()))??;
+    api.calcifer.lacking_to(link, machine, missing, 0, crate::RUN, &|_| {})
+        .await.map_err(|e| map_link_error(machine, e))
+}
+
 /// `POST /v1/workflows`: validate `.wasm` magic header and launch on the target machine.
 pub(crate) async fn create(
     State(api): State<Arc<Api>>,
@@ -205,6 +255,7 @@ pub(crate) async fn create(
     let (machine_name, link) = resolve_target_machine(&api, requested_machine.as_deref())
         .await
         .map_err(Refusal)?;
+    transfer_inputs(&api, &machine_name, &link, &mut req.inputs).await.map_err(Refusal)?;
     let mut state = link
         .create_workflow(&req)
         .await
@@ -548,6 +599,23 @@ pub(crate) async fn output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_only_staged_digests_once_before_admission() {
+        let digest = api::ids::Digest::of(b"input");
+        let mut inputs = std::collections::BTreeMap::from([
+            ("a".to_owned(), format!("staged:{digest}")),
+            ("b".to_owned(), format!("staged:{digest}")),
+            ("c".to_owned(), "run:child/outputs/image".into()),
+        ]);
+        assert_eq!(bind_inputs(&mut inputs).unwrap(), vec![digest]);
+        assert_eq!(inputs["a"], format!("artifact:{digest}"));
+        assert_eq!(inputs["b"], inputs["a"]);
+        assert_eq!(inputs["c"], "run:child/outputs/image");
+        assert!(bind_inputs(&mut inputs).unwrap().is_empty());
+        inputs.insert("d".to_owned(), "staged:./file.png".into());
+        assert!(bind_inputs(&mut inputs).is_err());
+    }
 
     #[tokio::test]
     async fn workflow_output_response_sanitizes_media_type_and_supports_partial_range() {
