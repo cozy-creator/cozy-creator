@@ -421,6 +421,17 @@ pub fn infer_dry_run_profile_id(
         {
             "hy-nomas".to_owned()
         }
+        _ if matches!(
+            pkg.as_str(),
+            "flux-2" | "flux.3-klein" | "krea-2" | "hidream-o1" | "hunyuan-image-3"
+        ) =>
+        {
+            if edit {
+                "flux-2-edit".to_owned()
+            } else {
+                "flux-2".to_owned()
+            }
+        }
         _ => "flux-2".to_owned(),
     }
 }
@@ -1732,6 +1743,42 @@ pub fn resolve_prompt_field_for_box(spec: &ModelSpec) -> &str {
     }
 }
 
+/// Deterministic 8-hex-character item scope suffix derived from `item_id` via SHA-256.
+pub fn scoped_item_hash(item_id: &str) -> String {
+    let digest = Sha256::digest(item_id.as_bytes());
+    hex::encode(&digest[..4])
+}
+
+/// Deterministic Calcifer project asset name for 1-based reference slot `slot_index` of `item_id`
+/// (e.g. `"ref1_a1b2c3d4"`). Uses only Calcifer-valid box name characters (`[a-z0-9_]`) so
+/// concurrent `--shard` workers sharing `--project-dir` never race on a shared `"ref1"` asset.
+pub fn scoped_ref_asset_name(item_id: &str, slot_index: usize) -> String {
+    format!("ref{slot_index}_{}", scoped_item_hash(item_id))
+}
+
+/// Deterministic Calcifer Arm 3 box name scoped per `item_id` (e.g. `"pe_arm3_a1b2c3d4"`),
+/// preventing concurrent `--shard` runs sharing `--project-dir` from colliding on `"pe_arm3"`.
+pub fn scoped_arm3_box_name(item_id: &str) -> String {
+    format!("pe_arm3_{}", scoped_item_hash(item_id))
+}
+
+/// Rewrite `<refN>` and `<edit:refN>` mention tokens (for `1..=ref_count`) in `prompt` to
+/// `item_id`'s scoped Calcifer project asset names (`<refN_<8hex>>` / `<edit:refN_<8hex>>`).
+pub fn scope_prompt_ref_mentions(prompt: &str, item_id: &str, ref_count: usize) -> String {
+    if ref_count == 0 {
+        return prompt.to_owned();
+    }
+    let suffix = scoped_item_hash(item_id);
+    let mut out = prompt.to_owned();
+    for slot in 1..=ref_count {
+        let scoped = format!("ref{slot}_{suffix}");
+        out = out
+            .replace(&format!("<edit:ref{slot}>"), &format!("<edit:{scoped}>"))
+            .replace(&format!("<ref{slot}>"), &format!("<{scoped}>"));
+    }
+    out
+}
+
 /// Normalize `item.draft_prompt` for `spec` so Calcifer's project context and `binder.rs` handle
 /// both `<edit:ref1>` tools (`Type::Prompt`) and `pictures`-based tools (`hidream-o1`,
 /// `hunyuan-image-3`, `Type::Str`), binding all reference images (`ref1`, `ref2`, `ref3`, ...)
@@ -1804,6 +1851,34 @@ pub fn build_calcifer_arm3_box_fields(
     model_key: &str,
     seed: u64,
     megapixels_override: Option<f32>,
+) -> Result<Map<String, Value>> {
+    build_calcifer_arm3_box_fields_with_ref_names(
+        spec,
+        item,
+        raw_prompt_for_box,
+        rewritten_prompt,
+        negative_prompt,
+        model_key,
+        seed,
+        megapixels_override,
+        None,
+    )
+}
+
+/// Construct `NewAsset::fields` for an Arm 3 Calcifer project box using explicit staged project
+/// reference asset names (e.g. `["ref1_a1b2c3d4", "ref2_a1b2c3d4"]`) when provided, falling back
+/// to `"ref1"`, `"ref2"`, ... when `ref_slot_names` is `None`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_calcifer_arm3_box_fields_with_ref_names(
+    spec: &ModelSpec,
+    item: &PromptExpanderItem,
+    raw_prompt_for_box: &str,
+    rewritten_prompt: &str,
+    negative_prompt: Option<&str>,
+    model_key: &str,
+    seed: u64,
+    megapixels_override: Option<f32>,
+    ref_slot_names: Option<&[String]>,
 ) -> Result<Map<String, Value>> {
     let mut fields = Map::new();
     let effective_duration = item.duration_s.or(spec.default_duration_s).unwrap_or(5);
@@ -1948,22 +2023,29 @@ pub fn build_calcifer_arm3_box_fields(
 
     let ref_paths = item.all_reference_paths();
     if !ref_paths.is_empty() {
+        let slot_name_at = |idx: usize| -> String {
+            ref_slot_names
+                .and_then(|slots| slots.get(idx))
+                .cloned()
+                .unwrap_or_else(|| format!("ref{}", idx + 1))
+        };
+        let slot1 = slot_name_at(0);
         match spec.reference_style {
             ReferenceStyle::Pictures => {
                 let pics: Vec<Value> = (0..ref_paths.len())
                     .map(|idx| {
-                        let slot = format!("ref{}", idx + 1);
+                        let slot = slot_name_at(idx);
                         json!({ "name": slot, "image": format!("<{slot}>") })
                     })
                     .collect();
                 fields.insert("pictures".to_owned(), Value::Array(pics));
             }
             ReferenceStyle::FirstFrame => {
-                fields.insert("first_frame".to_owned(), json!("<ref1>"));
+                fields.insert("first_frame".to_owned(), json!(format!("<{slot1}>")));
             }
             ReferenceStyle::InlineReferences => {
                 if item.track == EvalTrack::ImageEdit && spec.edit_use_img2img {
-                    fields.insert("image".to_owned(), json!("<ref1>"));
+                    fields.insert("image".to_owned(), json!(format!("<{slot1}>")));
                     fields.insert("strength".to_owned(), json!(spec.edit_strength));
                 }
             }
@@ -2760,9 +2842,46 @@ impl CalciferRewriteHttpClient {
         model_key: &str,
         expander_label: Option<String>,
         rewrite_latency_ms: Option<u64>,
+        contracts: Option<PromptContractChecks>,
+        seed: u64,
+        cfg: &PromptExpanderConfig,
+    ) -> Result<ArmOutcome> {
+        self.render_arm3_box_scoped(
+            spec,
+            item,
+            raw_prompt_for_box,
+            rewritten_prompt,
+            negative_prompt,
+            model_key,
+            expander_label,
+            rewrite_latency_ms,
+            contracts,
+            seed,
+            cfg,
+            "pe_arm3",
+            None,
+        )
+    }
+
+    /// Create and render an Arm 3 project box under an explicit `box_name` (e.g. `"pe_arm3_<hash>"`)
+    /// referencing item-scoped staged reference assets (`ref_slot_names`) so concurrent `--shard`
+    /// runs sharing `--project-dir` never collide on project box or reference asset names.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_arm3_box_scoped(
+        &self,
+        spec: &ModelSpec,
+        item: &PromptExpanderItem,
+        raw_prompt_for_box: &str,
+        rewritten_prompt: &str,
+        negative_prompt: Option<&str>,
+        model_key: &str,
+        expander_label: Option<String>,
+        rewrite_latency_ms: Option<u64>,
         mut contracts: Option<PromptContractChecks>,
         seed: u64,
         cfg: &PromptExpanderConfig,
+        requested_box_name: &str,
+        ref_slot_names: Option<&[String]>,
     ) -> Result<ArmOutcome> {
         let is_video = spec.modality == ModelModality::Video;
         let ext = spec.output_extension();
@@ -2780,7 +2899,7 @@ impl CalciferRewriteHttpClient {
             .filter(|s| !s.is_empty() && supports_negative_for_tool(&spec.target))
             .map(str::to_owned);
 
-        let fields = build_calcifer_arm3_box_fields(
+        let fields = build_calcifer_arm3_box_fields_with_ref_names(
             spec,
             item,
             raw_prompt_for_box,
@@ -2789,11 +2908,14 @@ impl CalciferRewriteHttpClient {
             model_key,
             seed,
             cfg.megapixels_override,
+            ref_slot_names,
         )?;
+        let req_box_name = requested_box_name.to_owned();
+        let encoded_req_box = percent_encode_path_segment(&req_box_name);
         let new_asset = CalciferNewAsset {
             tool: spec.target.clone(),
             at: None,
-            name: Some("pe_arm3".to_owned()),
+            name: Some(req_box_name.clone()),
             fields,
             exact: false,
             kind: Some(if is_video { "video" } else { "image" }.to_owned()),
@@ -2830,8 +2952,8 @@ impl CalciferRewriteHttpClient {
             let http = build_calcifer_http_client(Duration::from_secs(timeout_secs.clamp(30, 180)))?;
             let mut binder_ref_bound: Option<bool> = None;
 
-            let del_url = format!("{base_url}/v1/projects/{proj}/assets/pe_arm3");
-            let del_key = next_idempotency_key("del-arm3");
+            let del_url = format!("{base_url}/v1/projects/{proj}/assets/{encoded_req_box}");
+            let del_key = next_idempotency_key(&format!("del-{req_box_name}"));
             let del_resp =
                 apply_calcifer_headers(http.delete(&del_url), token.as_deref(), Some(&del_key))
                     .send()
@@ -5694,23 +5816,25 @@ where
     let mut eval_metas: Vec<RecordEvalMeta<'_>> = Vec::new();
     let sheets_dir = cfg.out_dir.join("blind_sheets");
 
-    // Purge any stale staged `ref1..refN` project assets left over from an interrupted run
-    // BEFORE Arm 1 / Arm 2 execute `cozy run` in `cfg.project_dir` (Calcifer's binder resolves
-    // project boxes before inline `references`).
+    // Purge any stale item-scoped project assets (`pe_arm3_<hash>`, `refN_<hash>`) belonging ONLY
+    // to this shard's items (left over from an interrupted prior run) without touching assets owned
+    // by concurrent `--shard` workers sharing `cfg.project_dir`.
     if !cfg.dry_run
         && !cfg.score_only
         && let Some(ref calcifer) = cfg.calcifer_client
     {
-        let max_ref_slots = items
-            .iter()
-            .map(|item| item.all_reference_paths().len())
-            .max()
-            .unwrap_or(0);
-        for slot_idx in 1..=max_ref_slots {
-            let slot_name = format!("ref{slot_idx}");
-            if let Err(err) = calcifer.delete_reference_asset(&slot_name) {
+        let mut stale_assets = BTreeSet::new();
+        for item in items {
+            stale_assets.insert(scoped_arm3_box_name(&item.id));
+            let ref_count = item.all_reference_paths().len();
+            for slot_idx in 1..=ref_count {
+                stale_assets.insert(scoped_ref_asset_name(&item.id, slot_idx));
+            }
+        }
+        for asset_name in stale_assets {
+            if let Err(err) = calcifer.delete_reference_asset(&asset_name) {
                 eprintln!(
-                    "warning: failed purging pre-existing project reference asset `{slot_name}`: {err}"
+                    "warning: failed purging pre-existing project asset `{asset_name}`: {err}"
                 );
             }
         }
@@ -5744,7 +5868,7 @@ where
                     } else {
                         cfg.datasets_dir.join(p)
                     };
-                    (format!("ref{}", idx + 1), full)
+                    (scoped_ref_asset_name(&item.id, idx + 1), full)
                 })
                 .collect();
             let ref_path_resolved = all_refs_resolved.first().map(|(_, p)| p.clone());
@@ -5905,6 +6029,12 @@ where
                     cfg,
                 )?
             } else if let Some(ref calcifer) = cfg.calcifer_client {
+                let scoped_prompt_for_calcifer = scope_prompt_ref_mentions(
+                    &raw_prompt_for_calcifer,
+                    &item.id,
+                    all_refs_resolved.len(),
+                );
+                let arm3_box_name = scoped_arm3_box_name(&item.id);
                 let mut staged_ok: Result<()> = Ok(());
                 let mut staged_slots: Vec<String> = Vec::with_capacity(all_refs_resolved.len());
                 for (slot_name, rp) in &all_refs_resolved {
@@ -5922,6 +6052,7 @@ where
                     }
                 }
 
+                let mut box_attempted = false;
                 let arm3_outcome = if let Err(e) = staged_ok {
                     empty_arm_outcome(
                         PromptExpanderArm::UniversalQwen4,
@@ -5941,7 +6072,7 @@ where
                         model_override: model_override.clone(),
                         model_tags,
                         prompt_field: resolve_prompt_field_for_box(spec).to_owned(),
-                        raw_prompt: raw_prompt_for_calcifer.clone(),
+                        raw_prompt: scoped_prompt_for_calcifer.clone(),
                         aspect_ratio: item.aspect_ratio.clone(),
                         reference_image: ref_path_resolved.clone(),
                         seed,
@@ -5953,7 +6084,7 @@ where
                     match rw_result {
                         Ok(out) => {
                             let contracts = check_prompt_contracts(
-                                &raw_prompt_for_calcifer,
+                                &scoped_prompt_for_calcifer,
                                 &out.rewritten_prompt,
                                 &out.profile_id,
                                 has_refs,
@@ -5964,10 +6095,11 @@ where
                                 out.model_key.clone()
                             };
                             let expander_label = Some(format!("calcifer:{}", out.profile_id));
-                            match calcifer.render_arm3_box(
+                            box_attempted = true;
+                            match calcifer.render_arm3_box_scoped(
                                 spec,
                                 item,
-                                &raw_prompt_for_calcifer,
+                                &scoped_prompt_for_calcifer,
                                 &out.rewritten_prompt,
                                 out.negative_prompt.as_deref(),
                                 &model_key,
@@ -5976,6 +6108,8 @@ where
                                 Some(contracts.clone()),
                                 seed,
                                 cfg,
+                                &arm3_box_name,
+                                Some(&staged_slots),
                             ) {
                                 Ok(outcome) => outcome,
                                 Err(e) => empty_arm_outcome(
@@ -6005,10 +6139,16 @@ where
                     }
                 };
 
-                // Unstage every `refN` project asset immediately after Arm 3 finishes so:
-                // 1. Subsequent items' Arm 1 / Arm 2 inline `cozy run` references (`<edit:ref1>`,
-                //    `<ref1>`) never collide with a persistent project box left by Arm 3.
-                // 2. Subsequent items with fewer refs never inherit stale `ref2`/`ref3` boxes.
+                // Unstage the item-scoped Arm 3 box and every `refN_<hash>` project asset
+                // unconditionally after Arm 3 finishes so concurrent `--shard` runs and subsequent
+                // items stay completely isolated with zero lingering project boxes.
+                if box_attempted
+                    && let Err(err) = calcifer.delete_reference_asset(&arm3_box_name)
+                {
+                    eprintln!(
+                        "warning: failed unstaging Arm 3 project box `{arm3_box_name}` after Arm 3: {err}"
+                    );
+                }
                 for slot_name in staged_slots.iter().rev() {
                     if let Err(err) = calcifer.delete_reference_asset(slot_name) {
                         eprintln!(
@@ -7281,6 +7421,14 @@ mod tests {
             infer_dry_run_profile_id("fibo-2/generate", None, &[], true),
             "fibo-2-edit"
         );
+        assert_eq!(
+            infer_dry_run_profile_id("flux-2/generate", None, &[], false),
+            "flux-2"
+        );
+        assert_eq!(
+            infer_dry_run_profile_id("flux-2/generate", None, &[], true),
+            "flux-2-edit"
+        );
         let repaired = clean_rewritten_prompt_for_profile(
             r#"{"short_description":"red mug on table","objects":[{"description":"mug"}]"#,
             Some(&fibo_profile),
@@ -7869,12 +8017,83 @@ mod tests {
                 .unwrap()
                 .push(format!("{} {}", req.method, req.target));
 
-            match (req.method.as_str(), req.target.as_str()) {
-                ("GET", "/v1/projects/proj_1/assets/ref1") => (
+            if req.method == "GET"
+                && let Some(asset) = req.target.strip_prefix("/v1/projects/proj_1/assets/")
+            {
+                if asset == "ref1" || asset.starts_with("ref1_") {
+                    return (
+                        404,
+                        "application/json",
+                        br#"{"code":"asset_unknown","message":"not staged"}"#.to_vec(),
+                    );
+                }
+                if let Some(box_name) = asset.strip_suffix("?call=true")
+                    && (box_name == "pe_arm3" || box_name.starts_with("pe_arm3_"))
+                {
+                    let role = if bad_binder_srv.load(AtomicOrdering::Acquire) {
+                        "reference"
+                    } else {
+                        "edit"
+                    };
+                    let ref_key = box_name
+                        .strip_prefix("pe_arm3_")
+                        .map_or_else(|| "ref1".to_owned(), |h| format!("ref1_{h}"));
+                    let av = json!({
+                        "asset": {
+                            "name": box_name,
+                            "standing": "missing",
+                            "kind": "image",
+                            "noun": "version",
+                            "versions": 0,
+                            "status": "no version yet"
+                        },
+                        "versions": [],
+                        "call": {
+                            "prompt": {
+                                "text": "Keep subject in Image 1 intact and replace the backdrop with a glowing sunset beach.",
+                                "references": [{
+                                    "key": ref_key,
+                                    "type": "image",
+                                    "file": ref_sha_srv,
+                                    "role": role
+                                }]
+                            },
+                            "prompt_upsampling": false
+                        }
+                    });
+                    return (200, "application/json", av.to_string().into_bytes());
+                }
+                if asset == "pe_arm3" || asset.starts_with("pe_arm3_") {
+                    let av = json!({
+                        "asset": {
+                            "name": asset,
+                            "standing": "current",
+                            "kind": "image",
+                            "noun": "version",
+                            "versions": 1,
+                            "path": "files/rendered.png",
+                            "status": "version 1"
+                        },
+                        "versions": []
+                    });
+                    return (200, "application/json", av.to_string().into_bytes());
+                }
+            }
+            if req.method == "DELETE"
+                && let Some(asset) = req.target.strip_prefix("/v1/projects/proj_1/assets/")
+                && (asset == "ref1"
+                    || asset.starts_with("ref1_")
+                    || asset == "pe_arm3"
+                    || asset.starts_with("pe_arm3_"))
+            {
+                return (
                     404,
                     "application/json",
-                    br#"{"code":"asset_unknown","message":"not staged"}"#.to_vec(),
-                ),
+                    br#"{"code":"asset_unknown","message":"not found"}"#.to_vec(),
+                );
+            }
+
+            match (req.method.as_str(), req.target.as_str()) {
                 ("PUT", p)
                     if p == format!("/v1/project-files/{ref_sha_srv}?project=proj_1").as_str() =>
                 {
@@ -7889,11 +8108,6 @@ mod tests {
                         .into_bytes(),
                     )
                 }
-                ("DELETE", "/v1/projects/proj_1/assets/ref1") => (
-                    404,
-                    "application/json",
-                    br#"{"code":"asset_unknown","message":"not found"}"#.to_vec(),
-                ),
                 ("POST", "/v1/projects/proj_1/imports") => {
                     if fail_import_srv.swap(false, AtomicOrdering::AcqRel) {
                         return (
@@ -7904,14 +8118,18 @@ mod tests {
                         );
                     }
                     let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    let name = body["name"].as_str().unwrap();
                     assert_eq!(body["source"], json!(ref_sha_srv));
-                    assert_eq!(body["name"], json!("ref1"));
+                    assert!(
+                        name == "ref1" || name.starts_with("ref1_"),
+                        "unexpected staged ref name: {name}"
+                    );
                     assert_eq!(body["exact"], json!(true));
                     (
                         201,
                         "application/json",
                         format!(
-                            "{{\"name\":\"ref1\",\"sha256\":\"{ref_sha_srv}\",\"field\":\"image\",\"path\":\"files/ref1.png\"}}"
+                            "{{\"name\":\"{name}\",\"sha256\":\"{ref_sha_srv}\",\"field\":\"image\",\"path\":\"files/{name}.png\"}}"
                         )
                         .into_bytes(),
                     )
@@ -7925,19 +8143,23 @@ mod tests {
                                event: done\ndata: {\"prompt\":\"Keep subject in Image 1 intact and replace the backdrop with a glowing sunset beach.\",\"profile\":\"qwen-image-2-edit\",\"profile_label\":\"Qwen-Image 2.1 (Edit)\",\"model_key\":\"qwen-image-2/generate\",\"supports_negative\":false,\"warnings\":[]}\n\n";
                     (200, "text/event-stream", sse.as_bytes().to_vec())
                 }
-                ("DELETE", "/v1/projects/proj_1/assets/pe_arm3") => (
-                    404,
-                    "application/json",
-                    br#"{"code":"asset_unknown","message":"absent"}"#.to_vec(),
-                ),
                 ("POST", "/v1/projects/proj_1/assets") => {
                     let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    assert_eq!(body["name"], json!("pe_arm3"));
+                    let box_name = body["name"].as_str().unwrap();
+                    assert!(
+                        box_name == "pe_arm3" || box_name.starts_with("pe_arm3_"),
+                        "unexpected arm3 box name: {box_name}"
+                    );
+                    let expected_ref = box_name
+                        .strip_prefix("pe_arm3_")
+                        .map_or_else(|| "<edit:ref1>".to_owned(), |h| format!("<edit:ref1_{h}>"));
                     assert!(
                         body["fields"]["prompt"]
                             .as_str()
                             .unwrap()
-                            .contains("<edit:ref1>")
+                            .contains(&expected_ref),
+                        "expected `{expected_ref}` in prompt, got: {}",
+                        body["fields"]["prompt"]
                     );
                     assert_eq!(
                         body["fields"]["enhanced"]["qwen-image-2/generate"]["prompt"],
@@ -7946,39 +8168,8 @@ mod tests {
                     (
                         201,
                         "application/json",
-                        br#"{"name":"pe_arm3","etag":"etag-1"}"#.to_vec(),
+                        format!("{{\"name\":\"{box_name}\",\"etag\":\"etag-1\"}}").into_bytes(),
                     )
-                }
-                ("GET", "/v1/projects/proj_1/assets/pe_arm3?call=true") => {
-                    let role = if bad_binder_srv.load(AtomicOrdering::Acquire) {
-                        "reference"
-                    } else {
-                        "edit"
-                    };
-                    let av = json!({
-                        "asset": {
-                            "name": "pe_arm3",
-                            "standing": "missing",
-                            "kind": "image",
-                            "noun": "version",
-                            "versions": 0,
-                            "status": "no version yet"
-                        },
-                        "versions": [],
-                        "call": {
-                            "prompt": {
-                                "text": "Keep subject in Image 1 intact and replace the backdrop with a glowing sunset beach.",
-                                "references": [{
-                                    "key": "ref1",
-                                    "type": "image",
-                                    "file": ref_sha_srv,
-                                    "role": role
-                                }]
-                            },
-                            "prompt_upsampling": false
-                        }
-                    });
-                    (200, "application/json", av.to_string().into_bytes())
                 }
                 ("POST", "/v1/projects/proj_1/runs") => {
                     let asked = json!({
@@ -7987,21 +8178,6 @@ mod tests {
                         "board": { "seq": 1, "began_at_ms": 0 }
                     });
                     (200, "application/json", asked.to_string().into_bytes())
-                }
-                ("GET", "/v1/projects/proj_1/assets/pe_arm3") => {
-                    let av = json!({
-                        "asset": {
-                            "name": "pe_arm3",
-                            "standing": "current",
-                            "kind": "image",
-                            "noun": "version",
-                            "versions": 1,
-                            "path": "files/rendered.png",
-                            "status": "version 1"
-                        },
-                        "versions": []
-                    });
-                    (200, "application/json", av.to_string().into_bytes())
                 }
                 ("GET", "/v1/projects/proj_1/files/rendered.png") => {
                     (200, "image/png", ref_bytes_srv.clone())
@@ -8224,7 +8400,7 @@ mod tests {
             height: None,
         };
 
-        // Item 1: 3 refs (`ref1`, `ref2`, `ref3`).
+        // Item 1: 3 refs (`ref1_<h1>`, `ref2_<h1>`, `ref3_<h1>`).
         let mut item1 = base_edit.clone();
         item1.id = "collision_item_1".to_owned();
         item1.draft_prompt =
@@ -8232,31 +8408,94 @@ mod tests {
         item1.reference = Some(mk_ref(&img_a_rel));
         item1.extra_references = vec![mk_ref(&img_b_rel), mk_ref(&img_c_rel)];
 
-        // Item 2: 1 ref (`ref1` = img_d, DIFFERENT SHA from item1's `ref1`!).
+        // Item 2: 1 ref (`ref1_<h2>` = img_d, DIFFERENT SHA and DIFFERENT scoped name from item1!).
         let mut item2 = base_edit.clone();
         item2.id = "collision_item_2".to_owned();
         item2.draft_prompt = "replace background of <edit:ref1> with snowy mountains".to_owned();
         item2.reference = Some(mk_ref(&img_d_rel));
         item2.extra_references = Vec::new();
 
-        // Item 3: 2 refs where `ref2` import fails (partial staging must still unstage `ref1`).
+        // Item 3: 2 refs where `ref2_<h3>` import fails (partial staging must still unstage `ref1_<h3>`).
         let mut item3 = base_edit.clone();
         item3.id = "collision_item_3".to_owned();
         item3.draft_prompt = "blend <edit:ref1> with <ref2>".to_owned();
         item3.reference = Some(mk_ref(&img_e_rel));
         item3.extra_references = vec![mk_ref(&img_f_rel)];
 
-        // Pre-populate stale `ref1`/`ref2`/`ref3` boxes from a simulated prior crashed run.
+        let r1_1 = scoped_ref_asset_name(&item1.id, 1);
+        let r2_1 = scoped_ref_asset_name(&item1.id, 2);
+        let r3_1 = scoped_ref_asset_name(&item1.id, 3);
+        let box_1 = scoped_arm3_box_name(&item1.id);
+        let r1_2 = scoped_ref_asset_name(&item2.id, 1);
+        let box_2 = scoped_arm3_box_name(&item2.id);
+        let r1_3 = scoped_ref_asset_name(&item3.id, 1);
+        let box_3 = scoped_arm3_box_name(&item3.id);
+
+        // Distinct items must produce disjoint Calcifer-valid (`[a-z0-9_]`) asset & box names.
+        for name in [&r1_1, &r2_1, &r3_1, &box_1, &r1_2, &box_2, &r1_3, &box_3] {
+            assert!(
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "scoped Calcifer asset name `{name}` must use only [a-z0-9_]"
+            );
+        }
+        assert_ne!(r1_1, r1_2);
+        assert_ne!(r1_2, r1_3);
+        assert_ne!(r1_1, r1_3);
+        assert_ne!(box_1, box_2);
+
+        // Scoped box field construction binds `pictures` & `first_frame` to the scoped asset names.
+        let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
+        let scoped_slots_1 = vec![r1_1.clone(), r2_1.clone(), r3_1.clone()];
+        let hidream_scoped_fields = build_calcifer_arm3_box_fields_with_ref_names(
+            hidream,
+            &item1,
+            &scope_prompt_ref_mentions(
+                &normalize_raw_prompt_for_model(hidream, &item1),
+                &item1.id,
+                3,
+            ),
+            "Expanded prompt",
+            None,
+            "hidream-o1/generate",
+            42,
+            None,
+            Some(&scoped_slots_1),
+        )
+        .unwrap();
+        assert_eq!(
+            hidream_scoped_fields["pictures"],
+            json!([
+                { "name": r1_1, "image": format!("<{r1_1}>") },
+                { "name": r2_1, "image": format!("<{r2_1}>") },
+                { "name": r3_1, "image": format!("<{r3_1}>") },
+            ])
+        );
+
+        // Pre-populate:
+        // - Stale boxes belonging to THIS shard's items (from a simulated prior crashed run), AND
+        // - Active boxes belonging to a CONCURRENT sibling `--shard` worker (must NEVER be touched!).
+        let other_shard_ref = "ref1_other999".to_owned();
+        let other_shard_box = "pe_arm3_other999".to_owned();
         let mut initial_assets = BTreeMap::new();
-        initial_assets.insert("ref1".to_owned(), "sha256:stale_prior_1".to_owned());
-        initial_assets.insert("ref2".to_owned(), "sha256:stale_prior_2".to_owned());
-        initial_assets.insert("ref3".to_owned(), "sha256:stale_prior_3".to_owned());
+        initial_assets.insert(r1_1.clone(), "sha256:stale_prior_1".to_owned());
+        initial_assets.insert(r2_1.clone(), "sha256:stale_prior_2".to_owned());
+        initial_assets.insert(r3_1.clone(), "sha256:stale_prior_3".to_owned());
+        initial_assets.insert(box_1.clone(), "box:stale_arm3_1".to_owned());
+        initial_assets.insert(other_shard_ref.clone(), "sha256:concurrent_shard_ref".to_owned());
+        initial_assets.insert(other_shard_box.clone(), "box:concurrent_shard_arm3".to_owned());
         let live_assets = Arc::new(Mutex::new(initial_assets));
         let rewrite_snapshots = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+        let rewrite_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let asset_prompts = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let assets_at_first_import = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
 
         let live_srv = Arc::clone(&live_assets);
         let rw_snaps_srv = Arc::clone(&rewrite_snapshots);
+        let rw_prompts_srv = Arc::clone(&rewrite_prompts);
+        let asset_prompts_srv = Arc::clone(&asset_prompts);
         let import_snaps_srv = Arc::clone(&assets_at_first_import);
         let rendered_png_srv = img_a_bytes.clone();
         let sha_f_srv = sha_f.clone();
@@ -8264,36 +8503,81 @@ mod tests {
         let srv = LoopbackMockServer::start(Arc::new(move |req: &MockHttpReq| {
             let mut assets = live_srv.lock().unwrap();
             if req.method == "GET"
-                && let Some(slot) = req.target.strip_prefix("/v1/projects/proj_iso/assets/ref")
+                && let Some(asset) = req.target.strip_prefix("/v1/projects/proj_iso/assets/")
             {
-                let name = format!("ref{slot}");
-                if let Some(sha) = assets.get(&name) {
+                if asset.starts_with("ref") {
+                    if let Some(sha) = assets.get(asset) {
+                        let av = json!({
+                            "asset": {
+                                "name": asset,
+                                "standing": "current",
+                                "kind": "image",
+                                "noun": "version",
+                                "versions": 1,
+                                "sha256": sha,
+                                "absent": false,
+                                "status": "version 1"
+                            },
+                            "versions": []
+                        });
+                        return (200, "application/json", av.to_string().into_bytes());
+                    }
+                    return (
+                        404,
+                        "application/json",
+                        br#"{"code":"asset_unknown","message":"not found"}"#.to_vec(),
+                    );
+                }
+                if let Some(box_name) = asset.strip_suffix("?call=true")
+                    && let Some(suffix) = box_name.strip_prefix("pe_arm3_")
+                {
+                    let ref1_key = format!("ref1_{suffix}");
+                    let ref1_sha = assets.get(&ref1_key).cloned().unwrap_or_default();
                     let av = json!({
                         "asset": {
-                            "name": name,
+                            "name": box_name,
+                            "standing": "missing",
+                            "kind": "image",
+                            "noun": "version",
+                            "versions": 0,
+                            "status": "no version yet"
+                        },
+                        "versions": [],
+                        "call": {
+                            "prompt": {
+                                "text": "Keep subject in Image 1 intact and apply requested edit.",
+                                "references": [{
+                                    "key": ref1_key,
+                                    "type": "image",
+                                    "file": ref1_sha,
+                                    "role": "edit"
+                                }]
+                            },
+                            "prompt_upsampling": false
+                        }
+                    });
+                    return (200, "application/json", av.to_string().into_bytes());
+                }
+                if asset.starts_with("pe_arm3_") {
+                    let av = json!({
+                        "asset": {
+                            "name": asset,
                             "standing": "current",
                             "kind": "image",
                             "noun": "version",
                             "versions": 1,
-                            "sha256": sha,
-                            "absent": false,
+                            "path": "files/rendered.png",
                             "status": "version 1"
                         },
                         "versions": []
                     });
                     return (200, "application/json", av.to_string().into_bytes());
                 }
-                return (
-                    404,
-                    "application/json",
-                    br#"{"code":"asset_unknown","message":"not found"}"#.to_vec(),
-                );
             }
             if req.method == "DELETE"
-                && let Some(slot) = req.target.strip_prefix("/v1/projects/proj_iso/assets/ref")
+                && let Some(name) = req.target.strip_prefix("/v1/projects/proj_iso/assets/")
             {
-                let name = format!("ref{slot}");
-                return if assets.remove(&name).is_some() {
+                return if assets.remove(name).is_some() {
                     (200, "application/json", br#"{"deleted":true}"#.to_vec())
                 } else {
                     (
@@ -8327,7 +8611,7 @@ mod tests {
                     let body: Value = serde_json::from_slice(&req.body).unwrap();
                     let name = body["name"].as_str().unwrap().to_owned();
                     let source = body["source"].as_str().unwrap().to_owned();
-                    if name == "ref1" {
+                    if name.starts_with("ref1_") {
                         import_snaps_srv.lock().unwrap().push(assets.clone());
                     }
                     if source == sha_f_srv {
@@ -8349,46 +8633,29 @@ mod tests {
                     )
                 }
                 ("POST", "/v1/projects/proj_iso/rewrite") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    rw_prompts_srv
+                        .lock()
+                        .unwrap()
+                        .push(body["prompt"].as_str().unwrap().to_owned());
                     rw_snaps_srv.lock().unwrap().push(assets.clone());
                     let sse = "event: done\ndata: {\"prompt\":\"Keep subject in Image 1 intact and apply requested edit.\",\"profile\":\"qwen-image-2-edit\",\"profile_label\":\"Qwen-Image 2.1 (Edit)\",\"model_key\":\"qwen-image-2/generate\",\"supports_negative\":false,\"warnings\":[]}\n\n";
                     (200, "text/event-stream", sse.as_bytes().to_vec())
                 }
-                ("DELETE", "/v1/projects/proj_iso/assets/pe_arm3") => (
-                    404,
-                    "application/json",
-                    br#"{"code":"asset_unknown","message":"absent"}"#.to_vec(),
-                ),
-                ("POST", "/v1/projects/proj_iso/assets") => (
-                    201,
-                    "application/json",
-                    br#"{"name":"pe_arm3","etag":"etag-1"}"#.to_vec(),
-                ),
-                ("GET", "/v1/projects/proj_iso/assets/pe_arm3?call=true") => {
-                    let ref1_sha = assets.get("ref1").cloned().unwrap_or_default();
-                    let av = json!({
-                        "asset": {
-                            "name": "pe_arm3",
-                            "standing": "missing",
-                            "kind": "image",
-                            "noun": "version",
-                            "versions": 0,
-                            "status": "no version yet"
-                        },
-                        "versions": [],
-                        "call": {
-                            "prompt": {
-                                "text": "Keep subject in Image 1 intact and apply requested edit.",
-                                "references": [{
-                                    "key": "ref1",
-                                    "type": "image",
-                                    "file": ref1_sha,
-                                    "role": "edit"
-                                }]
-                            },
-                            "prompt_upsampling": false
-                        }
-                    });
-                    (200, "application/json", av.to_string().into_bytes())
+                ("POST", "/v1/projects/proj_iso/assets") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    let box_name = body["name"].as_str().unwrap().to_owned();
+                    let box_prompt = body["fields"]["prompt"].as_str().unwrap().to_owned();
+                    asset_prompts_srv
+                        .lock()
+                        .unwrap()
+                        .push((box_name.clone(), box_prompt));
+                    assets.insert(box_name.clone(), "box:active".to_owned());
+                    (
+                        201,
+                        "application/json",
+                        format!("{{\"name\":\"{box_name}\",\"etag\":\"etag-1\"}}").into_bytes(),
+                    )
                 }
                 ("POST", "/v1/projects/proj_iso/runs") => (
                     200,
@@ -8397,24 +8664,6 @@ mod tests {
                         "id": "proj_iso",
                         "path": "/tmp/proj_iso",
                         "board": { "seq": 1, "began_at_ms": 0 }
-                    })
-                    .to_string()
-                    .into_bytes(),
-                ),
-                ("GET", "/v1/projects/proj_iso/assets/pe_arm3") => (
-                    200,
-                    "application/json",
-                    json!({
-                        "asset": {
-                            "name": "pe_arm3",
-                            "standing": "current",
-                            "kind": "image",
-                            "noun": "version",
-                            "versions": 1,
-                            "path": "files/rendered.png",
-                            "status": "version 1"
-                        },
-                        "versions": []
                     })
                     .to_string()
                     .into_bytes(),
@@ -8484,39 +8733,62 @@ mod tests {
             ArmRunStatus::RewriteFailed
         );
 
-        // 1. Before every single item's `ref1` import (including item 1 after pre-loop purge,
+        let untouched_other_shard = BTreeMap::from([
+            (other_shard_ref.clone(), "sha256:concurrent_shard_ref".to_owned()),
+            (other_shard_box.clone(), "box:concurrent_shard_arm3".to_owned()),
+        ]);
+
+        // 1. Before every single item's `ref1_<h>` import (including item 1 after pre-loop purge,
         //    item 2 after item 1's 3-ref Arm 3, and item 3 after item 2's Arm 3), the project
-        //    MUST contain ZERO lingering `refN` boxes (so Arm 1 / Arm 2 inline refs cannot collide!).
+        //    MUST contain ZERO lingering assets from THIS shard while leaving the concurrent
+        //    sibling shard's assets completely untouched.
         let import_snaps = assets_at_first_import.lock().unwrap();
         assert_eq!(import_snaps.len(), 3);
         for (idx, snap) in import_snaps.iter().enumerate() {
-            assert!(
-                snap.is_empty(),
-                "item {} saw stale staged project assets before ref1 import: {snap:?}",
+            assert_eq!(
+                *snap,
+                untouched_other_shard,
+                "item {} saw unexpected project assets before scoped ref1 import: {snap:?}",
                 idx + 1
             );
         }
 
-        // 2. During rewrite: item 1 saw exactly `{ref1: sha_a, ref2: sha_b, ref3: sha_c}`;
-        //    item 2 saw ONLY `{ref1: sha_d}` (zero stale `ref2`/`ref3` and zero stale `sha_a`!).
+        // 2. During rewrite: item 1 saw disjoint `{r1_1: sha_a, r2_1: sha_b, r3_1: sha_c}` and
+        //    item 2 saw ONLY `{r1_2: sha_d}` (plus the untouched sibling shard's assets).
         let rw_snaps = rewrite_snapshots.lock().unwrap();
         assert_eq!(rw_snaps.len(), 2);
-        assert_eq!(
-            rw_snaps[0],
-            BTreeMap::from([
-                ("ref1".to_owned(), sha_a),
-                ("ref2".to_owned(), sha_b),
-                ("ref3".to_owned(), sha_c),
-            ])
-        );
-        assert_eq!(rw_snaps[1], BTreeMap::from([("ref1".to_owned(), sha_d)]));
+        let mut expected_snap_0 = untouched_other_shard.clone();
+        expected_snap_0.insert(r1_1.clone(), sha_a);
+        expected_snap_0.insert(r2_1.clone(), sha_b);
+        expected_snap_0.insert(r3_1.clone(), sha_c);
+        assert_eq!(rw_snaps[0], expected_snap_0);
 
-        // 3. Even after item 3's partial staging failure (`ref1` ok, `ref2` failed), `ref1`
-        //    (`sha_e`) was unstaged cleanly so zero `refN` project assets remain.
-        assert!(
-            live_assets.lock().unwrap().is_empty(),
-            "stale ref assets remained after benchmark completion: {:?} (expected empty, sha_e={sha_e})",
-            *live_assets.lock().unwrap()
+        let mut expected_snap_1 = untouched_other_shard.clone();
+        expected_snap_1.insert(r1_2.clone(), sha_d);
+        assert_eq!(rw_snaps[1], expected_snap_1);
+
+        // 3. Prompts sent to BOTH `/rewrite` and `/assets` carried the exact item-scoped tokens.
+        let rw_prompts = rewrite_prompts.lock().unwrap();
+        assert_eq!(rw_prompts.len(), 2);
+        assert!(rw_prompts[0].contains(&format!("<edit:{r1_1}>")));
+        assert!(rw_prompts[0].contains(&format!("<{r2_1}>")));
+        assert!(rw_prompts[0].contains(&format!("<{r3_1}>")));
+        assert!(rw_prompts[1].contains(&format!("<edit:{r1_2}>")));
+
+        let box_prompts = asset_prompts.lock().unwrap();
+        assert_eq!(box_prompts.len(), 2);
+        assert_eq!(box_prompts[0].0, box_1);
+        assert!(box_prompts[0].1.contains(&format!("<edit:{r1_1}>")));
+        assert_eq!(box_prompts[1].0, box_2);
+        assert!(box_prompts[1].1.contains(&format!("<edit:{r1_2}>")));
+
+        // 4. Even after item 3's partial staging failure (`ref1_<h3>` ok, `ref2_<h3>` failed),
+        //    all of THIS shard's assets (`ref1_<h3>`, `pe_arm3_<h>`) were unstaged cleanly and
+        //    ONLY the sibling shard's untouched assets remain.
+        assert_eq!(
+            *live_assets.lock().unwrap(),
+            untouched_other_shard,
+            "stale assets from this shard remained after completion (sha_e={sha_e}, r1_3={r1_3})"
         );
     }
 
