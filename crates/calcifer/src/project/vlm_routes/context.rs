@@ -698,7 +698,9 @@ mod tests {
         assert_eq!(saved["expert"]["prompting"]["dialect"], "illustrious");
         assert_eq!(saved["request"]["expert"], saved["expert"]);
         let system = saved["messages"]["system"].as_str().unwrap();
-        assert!(system.contains("MODEL EXPERT PROMPTING RULES (from TensorHub):"));
+        assert!(system.contains(
+            "CHECKPOINT NOTES (from TensorHub — do not override the model's required template or reference syntax above):"
+        ));
         assert!(system.contains("Use concise Danbooru tags."));
         assert!(system.contains("blurry filler"));
         assert!(system.contains("NEGATIVE:"));

@@ -942,21 +942,21 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         .and_then(|p| p.rules.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // Always lead with the authoritative mode-specific `profile.rules` (T2I vs Edit and exact
+    // official templates/reference syntax for `minimax-h3-image`, `p-h3-image`, `qwen-image-2`,
+    // `fibo-2`, `ideogram-4-6`, etc.) so a generic 1-sentence TensorHub blurb never overwrites
+    // a model's required prompt template.
+    system.push_str(profile.rules);
     if let Some(rules) = expert_rules {
-        system.push_str("MODEL EXPERT PROMPTING RULES (from TensorHub):\n");
+        system.push_str(
+            "\n\nCHECKPOINT NOTES (from TensorHub — do not override the model's required template or reference syntax above):\n",
+        );
         if let Some(dialect) = expert_dialect {
             system.push_str(&format!("Dialect: {dialect}\n"));
         }
         system.push_str(rules);
-        if profile.json_output {
-            system.push_str("\n\nREQUIRED OUTPUT SCHEMA:\n");
-            system.push_str(profile.rules);
-        }
-    } else {
-        system.push_str(profile.rules);
-        if let Some(dialect) = expert_dialect {
-            system.push_str(&format!("\n\nPROMPTING DIALECT: {dialect}"));
-        }
+    } else if let Some(dialect) = expert_dialect {
+        system.push_str(&format!("\n\nPROMPTING DIALECT: {dialect}"));
     }
     if let Some(avoid) = expert_prompting
         .map(|p| {
@@ -1179,7 +1179,7 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     } else {
         if !original_tokens.is_empty() {
             system.push_str(&format!(
-                "- Do NOT include raw angle-bracket mention tokens ({}) in your output — all referenced images/assets are attached automatically in the exact order listed above.\n",
+                "- Do NOT include raw Cozy box tokens ({}) in your output — all referenced images/assets are attached automatically in the exact order listed above.\n",
                 original_tokens.join(", ")
             ));
         } else if !has_image_refs
@@ -3054,7 +3054,7 @@ mod tests {
         assert!(system.contains("NEGATIVE:"));
         assert!(system.contains("score_6, score_5, score_4"));
         assert!(system.contains("NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`"));
-        assert!(system.contains("Do NOT include raw angle-bracket mention tokens (<hero>)"));
+        assert!(system.contains("Do NOT include raw Cozy box tokens (<hero>)"));
 
         let no_neg = RewriteRequest {
             tool: "flux-2/image".into(),
@@ -3221,10 +3221,11 @@ mod tests {
         // Without TensorHub expert metadata, uses bundled SDXL fallback profile cleanly.
         let (sys_fallback, _, prof_fallback) = build_messages(&base_req);
         assert_eq!(prof_fallback.id, "sdxl");
-        assert!(!sys_fallback.contains("MODEL EXPERT PROMPTING RULES"));
+        assert!(!sys_fallback.contains("CHECKPOINT NOTES (from TensorHub"));
         assert!(sys_fallback.contains("cgi, 3d render, plastic skin, airbrushed"));
 
-        // With TensorHub expert metadata, prefers expert rules, dialect, default negative, and avoid list.
+        // With TensorHub expert metadata, always leads with authoritative profile rules and
+        // appends TensorHub rules, dialect, default negative, and avoid list as secondary notes.
         let expert_req = RewriteRequest {
             expert: Some(::api::hub::ModelExpert {
                 summary: Some("Ink-wash Illustrious fine-tune".into()),
@@ -3245,12 +3246,13 @@ mod tests {
         };
         let (sys_expert, _, prof_expert) = build_messages(&expert_req);
         assert_eq!(prof_expert.id, "dialect-illustrious");
-        assert!(sys_expert.contains("MODEL EXPERT PROMPTING RULES (from TensorHub):"));
-        assert!(
-            !sys_expert.contains("FALLBACK TOOL PROFILE:"),
-            "non-JSON TensorHub expert rules must not append duplicate fallback tool profile"
-        );
-        assert!(!sys_expert.contains("You are an expert prompt writer for Illustrious-XL"));
+        let prof_pos = sys_expert
+            .find("You are an expert prompt writer for Illustrious-XL")
+            .expect("authoritative profile rules must lead");
+        let hub_pos = sys_expert
+            .find("CHECKPOINT NOTES (from TensorHub — do not override the model's required template or reference syntax above):")
+            .expect("TensorHub expert rules must be appended as secondary checkpoint notes");
+        assert!(prof_pos < hub_pos);
         assert!(sys_expert.contains("Dialect: illustrious"));
         assert!(sys_expert.contains("Start with sumi-e ink tags"));
         assert!(sys_expert.contains("AVOID (anti-patterns for this model):"));
@@ -3258,7 +3260,7 @@ mod tests {
         assert!(sys_expert.contains("- long prose paragraphs"));
         assert!(sys_expert.contains("3d render, plastic skin, watermark"));
 
-        // JSON profiles still attach the required output schema when TensorHub provides expert rules.
+        // JSON profiles also lead with their required output schema before TensorHub checkpoint notes.
         let json_expert_req = RewriteRequest {
             tool: "fibo-2/image".into(),
             supports_negative: false,
@@ -3266,9 +3268,13 @@ mod tests {
         };
         let (sys_json_expert, _, prof_json_expert) = build_messages(&json_expert_req);
         assert_eq!(prof_json_expert.id, "fibo-2");
-        assert!(sys_json_expert.contains("MODEL EXPERT PROMPTING RULES (from TensorHub):"));
-        assert!(sys_json_expert.contains("REQUIRED OUTPUT SCHEMA:"));
-        assert!(sys_json_expert.contains("short_description"));
+        let schema_pos = sys_json_expert
+            .find("short_description")
+            .expect("JSON schema must lead");
+        let notes_pos = sys_json_expert
+            .find("CHECKPOINT NOTES (from TensorHub")
+            .expect("TensorHub checkpoint notes must follow schema");
+        assert!(schema_pos < notes_pos);
     }
 
     #[test]
@@ -3443,7 +3449,7 @@ mod tests {
         assert!(prof_ref.json_output);
         assert_eq!(prof_ref.reference_style, ReferenceStyle::NaturalPositional);
         assert!(sys_ref.contains("- Image 1 (<alice>, kind=image, role=reference"));
-        assert!(sys_ref.contains("Do NOT include raw angle-bracket mention tokens (<alice>)"));
+        assert!(sys_ref.contains("Do NOT include raw Cozy box tokens (<alice>)"));
         assert!(sys_ref.contains("instruction_caption"));
         assert!(!sys_ref.contains("compositional_deconstruction"));
 
@@ -3520,7 +3526,7 @@ mod tests {
             .find("- <image2> (<alice>")
             .expect("ref placed at <image2>");
         assert!(img1_pos < img2_pos);
-        assert!(sys_qwen.contains("Do NOT include raw angle-bracket mention tokens"));
+        assert!(sys_qwen.contains("Do NOT include raw Cozy box tokens"));
         assert!(sys_qwen.contains(
             "Multiple images are attached: refer to them strictly as `<image1>`, `<image2>`"
         ));
@@ -3728,6 +3734,111 @@ mod tests {
         assert!(sys_qwen_single.contains(
             "NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`"
         ));
+    }
+
+    #[test]
+    fn tensorhub_expert_rules_never_overwrite_official_model_templates() {
+        let stale_hub_expert = |rules: &str| {
+            Some(::api::hub::ModelExpert {
+                summary: Some("Hub catalog entry".into()),
+                capabilities: vec!["t2i".into(), "edit".into()],
+                styles: vec![],
+                prompting: Some(::api::hub::ModelExpertPrompting {
+                    dialect: None,
+                    rules: Some(rules.to_owned()),
+                    supports_negative_prompt: Some(false),
+                    default_negative_prompt: None,
+                    avoid: vec![],
+                }),
+                recommended: None,
+            })
+        };
+        let two_refs = vec![
+            RewriteMention {
+                key: "ref1".into(),
+                role: "edit".into(),
+                kind: "image".into(),
+                asset_type: Some("environment".into()),
+                description: Some("Warm corner cafe.".into()),
+            },
+            RewriteMention {
+                key: "ref2".into(),
+                role: "reference".into(),
+                kind: "image".into(),
+                asset_type: Some("character".into()),
+                description: Some("Woman in crimson coat.".into()),
+            },
+        ];
+
+        // 1. `minimax-h3-image/generate` with stale 1-sentence TensorHub rules and 2 image refs
+        //    must STILL lead with official `<Picture 1>` / `<Subject 1>` template rules.
+        let h3_req = RewriteRequest {
+            tool: "minimax-h3-image/generate".into(),
+            model: Some("minimaxai/minimax-h3-image".into()),
+            model_tags: vec![],
+            expert: stale_hub_expert("Write detailed cinematic prose describing the image."),
+            field: "prompt".into(),
+            prompt: "Place <ref2> inside <edit:ref1> at twilight".into(),
+            mentions: two_refs.clone(),
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: false,
+        };
+        let (sys_h3, _, prof_h3) = build_messages(&h3_req);
+        assert_eq!(prof_h3.id, "minimax-h3-image-edit");
+        assert!(sys_h3.contains("<Picture 1>"));
+        assert!(sys_h3.contains("<Subject 1>"));
+        assert!(sys_h3.contains("The target image shows"));
+        let h3_tpl_pos = sys_h3.find("<Subject 1>").unwrap();
+        let h3_notes_pos = sys_h3.find("CHECKPOINT NOTES (from TensorHub").unwrap();
+        assert!(h3_tpl_pos < h3_notes_pos);
+        assert!(sys_h3.contains("Write detailed cinematic prose describing the image."));
+        assert!(sys_h3.contains("Do NOT include raw Cozy box tokens"));
+
+        // 2. `p-h3-image/generate` with stale TensorHub rules and `<edit:ref1>` must STILL
+        //    lead with `Edit <Picture 1>.` template rules.
+        let ph3_req = RewriteRequest {
+            tool: "p-h3-image/generate".into(),
+            model: Some("prunaai/p-h3-image".into()),
+            model_tags: vec![],
+            expert: stale_hub_expert("Write clear, specific natural-language scene descriptions."),
+            field: "prompt".into(),
+            prompt: "Change the jacket on <edit:ref1> to emerald velvet".into(),
+            mentions: vec![two_refs[0].clone()],
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: false,
+        };
+        let (sys_ph3, _, prof_ph3) = build_messages(&ph3_req);
+        assert_eq!(prof_ph3.id, "p-h3-image-edit");
+        assert!(sys_ph3.contains("Edit <Picture 1>."));
+        let ph3_tpl_pos = sys_ph3.find("Edit <Picture 1>.").unwrap();
+        let ph3_notes_pos = sys_ph3.find("CHECKPOINT NOTES (from TensorHub").unwrap();
+        assert!(ph3_tpl_pos < ph3_notes_pos);
+        assert!(sys_ph3.contains("Write clear, specific natural-language scene descriptions."));
+
+        // 3. `qwen-image-2/generate` with stale TensorHub rules and 2 image refs must STILL
+        //    lead with official multi-image `<image1>` / `<image2>` edit template rules.
+        let qwen_req = RewriteRequest {
+            tool: "qwen-image-2/generate".into(),
+            model: Some("qwen/qwen-image-2.1".into()),
+            model_tags: vec![],
+            expert: stale_hub_expert("Write rich, concrete natural-language descriptions."),
+            field: "prompt".into(),
+            prompt: "Place <ref2> inside <edit:ref1> at twilight".into(),
+            mentions: two_refs,
+            mode: RewriteMode::Auto,
+            aspect_ratio: Some("3:4".into()),
+            supports_negative: false,
+        };
+        let (sys_qwen, _, prof_qwen) = build_messages(&qwen_req);
+        assert_eq!(prof_qwen.id, "qwen-image-2-edit");
+        assert!(sys_qwen.contains("<image1>"));
+        assert!(sys_qwen.contains("<image2>"));
+        let qwen_tpl_pos = sys_qwen.find("<image1>").unwrap();
+        let qwen_notes_pos = sys_qwen.find("CHECKPOINT NOTES (from TensorHub").unwrap();
+        assert!(qwen_tpl_pos < qwen_notes_pos);
+        assert!(sys_qwen.contains("Write rich, concrete natural-language descriptions."));
     }
 
     #[test]
