@@ -1,5 +1,5 @@
 // Standalone test of the actual Class A kernels. From crates/strassen:
-// nvcc -std=c++17 -arch=sm_89 -O3 -I csrc/attn tests/sol_attention.cu csrc/attn/{quant_prep,sol_route,attn_int8_sm80}.cu -o sol_attention
+// nvcc -std=c++17 -arch=sm_89 -O3 -I csrc/attn tests/sol_attention.cu csrc/attn/*.cu -o sol_attention
 // compute-sanitizer --tool racecheck --error-exitcode 1 ./sol_attention
 #include "common.cuh"
 #include "strassen_attn.h"

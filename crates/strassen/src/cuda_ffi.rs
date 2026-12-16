@@ -8503,7 +8503,6 @@ impl StrassenKernelOps {
         seq_k: i32,
         head_dim: i32,
         sparse_mode: bool,
-        int8_pv: bool,
         return_lse: bool,
     ) -> Result<usize> {
         let Some(func) = self.sidecar.attn_sol().workspace_bytes else {
@@ -8522,7 +8521,7 @@ impl StrassenKernelOps {
                 seq_k,
                 head_dim,
                 i32::from(sparse_mode),
-                i32::from(int8_pv),
+                1, // Reserved ABI slot. Class A always uses INT8 PV.
                 i32::from(return_lse),
                 &mut out_bytes,
             )
@@ -8530,7 +8529,7 @@ impl StrassenKernelOps {
         Ok(out_bytes)
     }
 
-    /// Execute Category B dense INT8 QK^T (+ BF16 or INT8 current-call V*1.1 PV) attention.
+    /// Execute Category B dense INT8 QK^T and INT8 PV attention.
     #[allow(clippy::too_many_arguments)]
     pub fn attn_int8_dense_bf16(
         &self,
@@ -8551,7 +8550,6 @@ impl StrassenKernelOps {
         v_seq_stride: i64,
         o_seq_stride: i64,
         scale: f32,
-        int8_pv: bool,
         prev_k_mean: Option<CuDevicePtr>,
         next_k_mean: Option<CuDevicePtr>,
         stream: StreamHandle,
@@ -8585,7 +8583,7 @@ impl StrassenKernelOps {
                 v_seq_stride,
                 o_seq_stride,
                 scale,
-                i32::from(int8_pv),
+                1, // Reserved ABI slot. Class A always uses INT8 PV.
                 prev_ptr,
                 next_ptr,
                 stream.raw(),
@@ -8617,7 +8615,6 @@ impl StrassenKernelOps {
         tau: f32,
         sink_q_tokens: i32,
         sink_k_tokens: i32,
-        int8_pv: bool,
         prev_k_mean: Option<CuDevicePtr>,
         next_k_mean: Option<CuDevicePtr>,
         stream: StreamHandle,
@@ -8654,7 +8651,7 @@ impl StrassenKernelOps {
                 tau,
                 sink_q_tokens,
                 sink_k_tokens,
-                i32::from(int8_pv),
+                1, // Reserved ABI slot. Class A always uses INT8 PV.
                 prev_ptr,
                 next_ptr,
                 stream.raw(),

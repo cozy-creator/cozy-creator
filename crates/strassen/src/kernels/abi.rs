@@ -442,12 +442,12 @@ pub type FnStrassenAttnSolWorkspaceBytes = unsafe extern "C" fn(
     seq_k: c_int,
     head_dim: c_int,
     sparse_mode: c_int,
-    int8_pv: c_int,
+    reserved_int8_pv: c_int,
     return_lse: c_int,
     out_bytes: *mut usize,
 ) -> CuResult;
 
-/// Category B: Dense INT8 QK^T (+ BF16 or INT8 current-call V*1.1 PV) MMA attention (`strassen_attn_sol.cu`).
+/// Category B: Dense INT8 QK^T and INT8 PV MMA attention (`strassen_attn_sol.cu`).
 pub type FnStrassenAttnInt8DenseBf16 = unsafe extern "C" fn(
     q: *const c_void,
     k: *const c_void,
@@ -466,7 +466,7 @@ pub type FnStrassenAttnInt8DenseBf16 = unsafe extern "C" fn(
     v_seq_stride: i64,
     o_seq_stride: i64,
     scale: f32,
-    int8_pv: c_int,
+    reserved_int8_pv: c_int,
     prev_k_mean: *const f32,
     next_k_mean: *mut f32,
     stream: CuStream,
@@ -494,7 +494,7 @@ pub type FnStrassenAttnSolBf16 = unsafe extern "C" fn(
     tau: f32,
     sink_q_tokens: c_int,
     sink_k_tokens: c_int,
-    int8_pv: c_int,
+    reserved_int8_pv: c_int,
     prev_k_mean: *const f32,
     next_k_mean: *mut f32,
     stream: CuStream,
