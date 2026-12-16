@@ -126,7 +126,29 @@ impl Package {
 
     /// The tags of the function its tool names (`@app.tool(reserved=…)`): in a text they are text.
     pub(crate) fn reserved(&self) -> Vec<String> {
-        let mut tags = self.named.as_deref().and_then(|function| self.callable(function)?.tool).map(|tool| tool.reserved).unwrap_or_default();
+        let mut tags = self
+            .named
+            .as_deref()
+            .and_then(|function| self.callable(function)?.tool)
+            .map(|tool| tool.reserved)
+            .unwrap_or_default();
+        if tags.is_empty()
+            && let Some(builtin) = self
+                .builtin_override
+                .or(self.builtin_card)
+                .or_else(|| api::builtins::find(&self.name))
+        {
+            tags = builtin
+                .interface()
+                .callables
+                .into_iter()
+                .find_map(|c| {
+                    c.tool
+                        .filter(|t| !t.reserved.is_empty())
+                        .map(|t| t.reserved)
+                })
+                .unwrap_or_default();
+        }
         tags.sort_unstable();
         tags
     }

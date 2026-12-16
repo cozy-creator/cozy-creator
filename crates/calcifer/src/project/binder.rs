@@ -3838,4 +3838,172 @@ mod tests {
         assert_eq!(cast_refs[1]["role"], json!("edit"));
         assert_eq!(cast_refs[1]["file"], json!(scene_orig));
     }
+
+    #[test]
+    fn qwen_image_2_reserved_image_tags_bind_enhanced_prompt_without_input_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let (alice_orig, alice_clean, scene_orig) = (sha('a'), sha('b'), sha('c'));
+        let mut lock = Lock::default();
+        for (digest, ext) in [
+            (&alice_orig, "png"),
+            (&alice_clean, "webp"),
+            (&scene_orig, "png"),
+        ] {
+            lock.files.insert(
+                digest.clone(),
+                folder::File {
+                    sha256: digest.clone(),
+                    path: format!("files/{}.{ext}", digest.trim_start_matches("sha256:")),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Pull reserved tags directly from the embedded `qwen-image-2` builtin manifest.
+        let qwen_builtin = api::builtins::find("qwen-image-2").expect("qwen-image-2 builtin");
+        let qwen_iface = qwen_builtin.interface();
+        let image_callable = qwen_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .expect("qwen-image-2/image callable");
+        let reserved = image_callable
+            .tool
+            .as_ref()
+            .expect("image tool decl")
+            .reserved
+            .clone();
+        for idx in 1..=10 {
+            let tag = format!("image{idx}");
+            assert!(
+                reserved.iter().any(|r| r == &tag),
+                "qwen-image-2/image must reserve `{tag}`"
+            );
+        }
+        let upscale_callable = qwen_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "upscale")
+            .expect("qwen-image-2/upscale callable");
+        assert_eq!(
+            upscale_callable
+                .tool
+                .as_ref()
+                .expect("upscale tool decl")
+                .reserved,
+            reserved
+        );
+
+        let enhanced_text = "Place the woman from <image2> inside <image1>, matching the warm lighting and keeping <image1>'s background fixed.";
+        lock.reserved
+            .insert("qwen-image-2/image".into(), reserved.clone());
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "alice-id".into(),
+                    name: "alice".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("asset_type".into(), json!("character")),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "scene-id".into(),
+                    name: "scene".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("asset_type".into(), json!("environment")),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "shot-id".into(),
+                    name: "shot".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        ("tool".into(), json!("qwen-image-2/image")),
+                        (
+                            "instructions".into(),
+                            json!("Place <alice> inside <edit:scene>"),
+                        ),
+                        (
+                            "enhanced".into(),
+                            json!({
+                                "qwen-image-2/image": {
+                                    "prompt": enhanced_text
+                                }
+                            }),
+                        ),
+                    ],
+                    at: None,
+                },
+            ],
+        };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        // With `qwen-image-2`'s reserved tags, `<image1>` / `<image2>` are never flagged as missing boxes.
+        assert_eq!(doc.missing_inputs(2, &reserved, &lock), None);
+
+        let stand = vec![
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([
+                    ("image".into(), alice_orig.clone()),
+                    ("cleaned".into(), alice_clean.clone()),
+                ])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing {
+                state: AssetState::Current(1),
+                files: Some(Files::from([("image".into(), scene_orig.clone())])),
+                inputs: None,
+                reads: vec![],
+            },
+            Standing::default(),
+        ];
+        let fields: Map<String, Value> = serde_json::from_value(json!({
+            "instructions": "Place <alice> inside <edit:scene>"
+        }))
+        .unwrap();
+        let gone = BTreeSet::new();
+        let enhanced = EnhancedPrompt {
+            prompt: Some(enhanced_text.into()),
+            negative_prompt: None,
+        };
+        let call = Call {
+            name: "shot",
+            tool: "qwen-image-2/image",
+            package: "_/qwen-image-2",
+            title: "Qwen Image 2.1",
+            callable: image_callable,
+            fields: &fields,
+            reserved: &reserved,
+            doc: &doc,
+            own: Some(2),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            prefer_cleaned: true,
+            enhanced: Some(&enhanced),
+        };
+        let bound = bind(&call)
+            .expect("qwen-image-2 enhanced prompt with <image1>/<image2> must bind cleanly");
+        assert_eq!(bound.payload["instructions"]["text"], json!(enhanced_text));
+        let refs = bound.payload["instructions"]["references"]
+            .as_array()
+            .unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0]["key"], json!("alice"));
+        assert_eq!(refs[0]["role"], json!("reference"));
+        assert_eq!(refs[0]["file"], json!(alice_clean));
+        assert_eq!(refs[1]["key"], json!("scene"));
+        assert_eq!(refs[1]["role"], json!("edit"));
+        assert_eq!(refs[1]["file"], json!(scene_orig));
+    }
 }

@@ -1550,30 +1550,36 @@ fn compact_canonical_json_object(
         })
     {
         let mut out = String::from("{\"instruction_caption\":");
-        write_ordered_json_object(&mut out, ic_map, IDEOGRAM_EDIT_KEYS, &[], |_, val, buf| {
-            if let Some(entries) = val.as_array() {
-                buf.push('[');
-                for (i, entry) in entries.iter().enumerate() {
-                    if i > 0 {
-                        buf.push(',');
+        write_ordered_json_object(
+            &mut out,
+            ic_map,
+            IDEOGRAM_EDIT_KEYS,
+            &["target_canvas", "aspect_ratio"],
+            |_, val, buf| {
+                if let Some(entries) = val.as_array() {
+                    buf.push('[');
+                    for (i, entry) in entries.iter().enumerate() {
+                        if i > 0 {
+                            buf.push(',');
+                        }
+                        if let Some(entry_map) = entry.as_object() {
+                            write_ordered_json_object(
+                                buf,
+                                entry_map,
+                                IDEOGRAM_EDIT_ENTRY_KEYS,
+                                &["bbox"],
+                                |_, ev, buf2| write_compact_json_value(buf2, ev),
+                            );
+                        } else {
+                            write_compact_json_value(buf, entry);
+                        }
                     }
-                    if let Some(entry_map) = entry.as_object() {
-                        write_ordered_json_object(
-                            buf,
-                            entry_map,
-                            IDEOGRAM_EDIT_ENTRY_KEYS,
-                            &["bbox"],
-                            |_, ev, buf2| write_compact_json_value(buf2, ev),
-                        );
-                    } else {
-                        write_compact_json_value(buf, entry);
-                    }
+                    buf.push(']');
+                } else {
+                    write_compact_json_value(buf, val);
                 }
-                buf.push(']');
-            } else {
-                write_compact_json_value(buf, val);
-            }
-        });
+            },
+        );
         out.push('}');
         return out;
     }
@@ -1656,15 +1662,32 @@ fn compact_canonical_json_object(
                         .map(str::to_owned)
                 })
                 .or_else(|| {
-                    m.get("short_description")
+                    ["short_description", "background_setting"]
+                        .iter()
+                        .find_map(|key| {
+                            m.get(*key)
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                })
+                .or_else(|| {
+                    m.get("objects")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|obj| obj.get("description"))
                         .and_then(serde_json::Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                 });
-            if let Some(inst) = fallback {
-                m.insert("edit_instruction".into(), serde_json::Value::String(inst));
-            }
+            let Some(inst) = fallback else {
+                // Never emit a valid JSON object lacking `edit_instruction` on `fibo-2-edit`,
+                // which `fibo2_app.rs` would reject as a config error.
+                return String::new();
+            };
+            m.insert("edit_instruction".into(), serde_json::Value::String(inst));
             Some(m)
         } else {
             None
@@ -3950,6 +3973,20 @@ mod tests {
             r#"{"short_description":"Portrait in a crimson wool coat","text_render":[],"edit_instruction":"Portrait in a crimson wool coat"}"#
         );
 
+        // 3b. `fibo-2-edit` valid JSON with no usable instruction text (`{"objects":[]}` / `{}`)
+        //     never returns a JSON object lacking `edit_instruction` (which `fibo2_app.rs` rejects).
+        for empty_json in [
+            r#"{"objects":[]}"#,
+            r#"{}"#,
+            r#"{"edit_instruction":"   "}"#,
+        ] {
+            let (out, _) = parse_split_output_for_profile(empty_json, false, Some("fibo-2-edit"));
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&out).is_err(),
+                "fibo-2-edit must not emit JSON without edit_instruction for {empty_json}: {out}"
+            );
+        }
+
         // 4. `fibo-2` T2I drops accidental `edit_instruction`.
         let fibo_t2i_extra = r#"{"short_description":"A copper kettle","text_render":[],"edit_instruction":"should drop"}"#;
         let (clean_fibo_t2i, _) =
@@ -3984,13 +4021,15 @@ mod tests {
             r#"{"instruction_caption":{"high_level_instruction":"Add warm sunset light","content_change_instructions":[],"content_that_stay_the_same":[],"style_change_instructions":[{"type":"lighting","desc":"Golden sunset"}],"style_that_stay_the_same":[]}}"#
         );
 
-        let ideo_edit_bare = r#"{"high_level_instruction":"Replace hat with beret","content_change_instructions":[{"type":"accessory","desc":"Navy beret"}]}"#;
+        let ideo_edit_bare = r#"{"target_canvas":"3:4","aspect_ratio":"3:4","high_level_instruction":"Replace hat with beret","content_change_instructions":[{"type":"accessory","desc":"Navy beret"}]}"#;
         let (wrapped_ideo_edit, _) =
             parse_split_output_for_profile(ideo_edit_bare, false, Some("ideogram-4-6-edit"));
         assert_eq!(
             wrapped_ideo_edit,
             r#"{"instruction_caption":{"high_level_instruction":"Replace hat with beret","content_change_instructions":[{"type":"accessory","desc":"Navy beret"}]}}"#
         );
+        assert!(!wrapped_ideo_edit.contains("target_canvas"));
+        assert!(!wrapped_ideo_edit.contains("aspect_ratio"));
     }
 
     #[test]
