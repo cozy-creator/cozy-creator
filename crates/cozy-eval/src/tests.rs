@@ -13,8 +13,7 @@ use strassen_media::{RgbImage, decode_image_file_rgb, write_image_rgb};
 
 use crate::manifest::{
     BenchmarkSuite, ChangeKind, DpgQuestion, EvalItem, EvalLane, EvalTrack, ModelModality,
-    PromptStyle, ReferenceStyle, default_benchmark_suite, default_full_benchmark_suite,
-    default_model_catalog, default_video_benchmark_suite, primary_image_model_names,
+    PromptStyle, ReferenceAsset, ReferenceStyle, default_model_catalog, primary_image_model_names,
     primary_model_names, primary_video_model_names, resolve_models, verify_file_sha256,
 };
 use crate::metrics::clip::{
@@ -175,6 +174,244 @@ impl VlmJudgeBackend for MockVlmBackend {
 }
 
 // ============================================================================
+// Minimal Inline Test Fixtures (No Baked-In Production Corpora)
+// ============================================================================
+
+fn sample_image_suite() -> BenchmarkSuite {
+    BenchmarkSuite {
+        schema_version: 1,
+        suite_name: "test_image_suite_v1".to_owned(),
+        description: "Minimal inline unit-test image fixture (1 t2i + 1 ref + 1 edit)".to_owned(),
+        sources: vec!["test/inline".to_owned()],
+        models: Vec::new(),
+        items: vec![
+            EvalItem {
+                id: "test_t2i_01".to_owned(),
+                track: EvalTrack::TextToImage,
+                category: "counting".to_owned(),
+                prompt: "A large blue box with three small yellow boxes on top.".to_owned(),
+                prompt_plain: "A large blue box with three small yellow boxes on top.".to_owned(),
+                reference: None,
+                extra_references: Vec::new(),
+                input_image: None,
+                input_video: None,
+                aspect_ratio: Some("1:1".to_owned()),
+                duration_s: None,
+                expect_audio: false,
+                audio_prompt: None,
+                seed: None,
+                is_human: false,
+                expect_scene_change: false,
+                diagnostic_priority: false,
+                expected_checks: vec!["1 blue box".to_owned(), "3 yellow boxes".to_owned()],
+                dpg_questions: Vec::new(),
+                vqa_questions: Vec::new(),
+                expected_text: Vec::new(),
+                geneval_constraints: Vec::new(),
+                source_dataset: "test/inline".to_owned(),
+                source_id: "t2i_1".to_owned(),
+            },
+            EvalItem {
+                id: "test_ref_01".to_owned(),
+                track: EvalTrack::ReferenceIdentity,
+                category: "human_scene".to_owned(),
+                prompt: "<ref1> standing in a sunlit desert canyon at golden hour".to_owned(),
+                prompt_plain: "The reference person standing in a sunlit desert canyon.".to_owned(),
+                reference: Some(ReferenceAsset {
+                    path: Some("images/ref/sample_ref.png".to_owned()),
+                    url: None,
+                    sha256: None,
+                    width: None,
+                    height: None,
+                }),
+                extra_references: Vec::new(),
+                input_image: Some("images/ref/sample_ref.png".to_owned()),
+                input_video: None,
+                aspect_ratio: Some("3:4".to_owned()),
+                duration_s: None,
+                expect_audio: false,
+                audio_prompt: None,
+                seed: None,
+                is_human: true,
+                expect_scene_change: true,
+                diagnostic_priority: false,
+                expected_checks: vec!["sunlit canyon".to_owned()],
+                dpg_questions: Vec::new(),
+                vqa_questions: Vec::new(),
+                expected_text: Vec::new(),
+                geneval_constraints: Vec::new(),
+                source_dataset: "test/inline".to_owned(),
+                source_id: "ref_1".to_owned(),
+            },
+            EvalItem {
+                id: "test_edit_01".to_owned(),
+                track: EvalTrack::ImageEdit,
+                category: "object_add".to_owned(),
+                prompt: "Add a small red hat on <ref1> while keeping everything else unchanged."
+                    .to_owned(),
+                prompt_plain: "Add a small red hat on the subject without changing the background."
+                    .to_owned(),
+                reference: Some(ReferenceAsset {
+                    path: Some("images/ref/sample_ref.png".to_owned()),
+                    url: None,
+                    sha256: None,
+                    width: None,
+                    height: None,
+                }),
+                extra_references: Vec::new(),
+                input_image: Some("images/ref/sample_ref.png".to_owned()),
+                input_video: None,
+                aspect_ratio: Some("1:1".to_owned()),
+                duration_s: None,
+                expect_audio: false,
+                audio_prompt: None,
+                seed: None,
+                is_human: false,
+                expect_scene_change: false,
+                diagnostic_priority: false,
+                expected_checks: vec!["red hat added".to_owned()],
+                dpg_questions: Vec::new(),
+                vqa_questions: Vec::new(),
+                expected_text: Vec::new(),
+                geneval_constraints: Vec::new(),
+                source_dataset: "test/inline".to_owned(),
+                source_id: "edit_1".to_owned(),
+            },
+        ],
+    }
+}
+
+fn sample_video_suite() -> BenchmarkSuite {
+    BenchmarkSuite {
+        schema_version: 1,
+        suite_name: "test_video_suite_v1".to_owned(),
+        description: "Minimal inline unit-test video fixture (AV + I2V + VSR)".to_owned(),
+        sources: vec!["test/inline".to_owned()],
+        models: Vec::new(),
+        items: vec![
+            EvalItem {
+                id: "test_video_av_01".to_owned(),
+                track: EvalTrack::VideoGeneration,
+                category: "video_av".to_owned(),
+                prompt: "A clear glass pitcher pours sparkling water on a wooden table.".to_owned(),
+                prompt_plain: "Sparkling water pouring from a glass pitcher onto a wooden table."
+                    .to_owned(),
+                reference: None,
+                extra_references: Vec::new(),
+                input_image: None,
+                input_video: None,
+                aspect_ratio: Some("16:9".to_owned()),
+                duration_s: Some(5),
+                expect_audio: true,
+                audio_prompt: Some("Crisp liquid pouring and fizzy bubbles.".to_owned()),
+                seed: None,
+                is_human: false,
+                expect_scene_change: false,
+                diagnostic_priority: false,
+                expected_checks: vec!["pouring physics".to_owned()],
+                dpg_questions: Vec::new(),
+                vqa_questions: Vec::new(),
+                expected_text: Vec::new(),
+                geneval_constraints: Vec::new(),
+                source_dataset: "test/inline".to_owned(),
+                source_id: "vid_av_1".to_owned(),
+            },
+            EvalItem {
+                id: "test_video_i2v_notag".to_owned(),
+                track: EvalTrack::VideoGeneration,
+                category: "video_i2v".to_owned(),
+                prompt: "Gentle desert wind blowing across the foreground.".to_owned(),
+                prompt_plain: "Gentle desert wind blowing across the scene.".to_owned(),
+                reference: Some(ReferenceAsset {
+                    path: Some("images/ref/sample_ref.png".to_owned()),
+                    url: None,
+                    sha256: None,
+                    width: None,
+                    height: None,
+                }),
+                extra_references: Vec::new(),
+                input_image: Some("images/ref/sample_ref.png".to_owned()),
+                input_video: None,
+                aspect_ratio: Some("16:9".to_owned()),
+                duration_s: Some(5),
+                expect_audio: false,
+                audio_prompt: None,
+                seed: None,
+                is_human: true,
+                expect_scene_change: false,
+                diagnostic_priority: false,
+                expected_checks: vec!["wind motion".to_owned()],
+                dpg_questions: Vec::new(),
+                vqa_questions: Vec::new(),
+                expected_text: Vec::new(),
+                geneval_constraints: Vec::new(),
+                source_dataset: "test/inline".to_owned(),
+                source_id: "vid_i2v_1".to_owned(),
+            },
+            EvalItem {
+                id: "test_video_i2v_tag".to_owned(),
+                track: EvalTrack::VideoGeneration,
+                category: "video_i2v".to_owned(),
+                prompt: "Smooth 360-degree camera orbit around <ref1> on a wooden bench."
+                    .to_owned(),
+                prompt_plain: "Smooth 360-degree camera orbit around the subject.".to_owned(),
+                reference: Some(ReferenceAsset {
+                    path: Some("images/ref/sample_ref.png".to_owned()),
+                    url: None,
+                    sha256: None,
+                    width: None,
+                    height: None,
+                }),
+                extra_references: Vec::new(),
+                input_image: Some("images/ref/sample_ref.png".to_owned()),
+                input_video: None,
+                aspect_ratio: Some("16:9".to_owned()),
+                duration_s: Some(5),
+                expect_audio: false,
+                audio_prompt: None,
+                seed: None,
+                is_human: false,
+                expect_scene_change: false,
+                diagnostic_priority: false,
+                expected_checks: vec!["360 orbit".to_owned()],
+                dpg_questions: Vec::new(),
+                vqa_questions: Vec::new(),
+                expected_text: Vec::new(),
+                geneval_constraints: Vec::new(),
+                source_dataset: "test/inline".to_owned(),
+                source_id: "vid_i2v_2".to_owned(),
+            },
+            EvalItem {
+                id: "test_video_vsr_01".to_owned(),
+                track: EvalTrack::VideoGeneration,
+                category: "video_vsr".to_owned(),
+                prompt: "Upscale street clip.".to_owned(),
+                prompt_plain: "Upscale street clip cleanly.".to_owned(),
+                reference: None,
+                extra_references: Vec::new(),
+                input_image: None,
+                input_video: Some("videos/sample_lr.mp4".to_owned()),
+                aspect_ratio: Some("16:9".to_owned()),
+                duration_s: Some(3),
+                expect_audio: false,
+                audio_prompt: None,
+                seed: None,
+                is_human: false,
+                expect_scene_change: false,
+                diagnostic_priority: false,
+                expected_checks: vec!["crisp upscale".to_owned()],
+                dpg_questions: Vec::new(),
+                vqa_questions: Vec::new(),
+                expected_text: Vec::new(),
+                geneval_constraints: Vec::new(),
+                source_dataset: "test/inline".to_owned(),
+                source_id: "vid_vsr_1".to_owned(),
+            },
+        ],
+    }
+}
+
+// ============================================================================
 // 1. Manifest & Catalog Tests
 // ============================================================================
 
@@ -232,28 +469,27 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
         );
     }
 
-    let suite = default_benchmark_suite();
-    suite.validate().expect("built-in suite validates cleanly");
-    assert_eq!(suite.items.len(), 32);
+    let suite = sample_image_suite();
+    suite.validate().expect("sample suite validates cleanly");
+    assert_eq!(suite.items.len(), 3);
     let counts = suite.counts_by_track();
-    assert_eq!(counts[&EvalTrack::TextToImage], 12);
-    assert_eq!(counts[&EvalTrack::ReferenceIdentity], 10);
-    assert_eq!(counts[&EvalTrack::ImageEdit], 10);
+    assert_eq!(counts[&EvalTrack::TextToImage], 1);
+    assert_eq!(counts[&EvalTrack::ReferenceIdentity], 1);
+    assert_eq!(counts[&EvalTrack::ImageEdit], 1);
 
-    let video_suite = default_video_benchmark_suite();
-    video_suite.validate().expect("built-in video suite validates cleanly");
-    assert_eq!(video_suite.items.len(), 10);
-    assert_eq!(video_suite.counts_by_track()[&EvalTrack::VideoGeneration], 10);
-    let full_suite = default_full_benchmark_suite();
-    full_suite.validate().expect("full suite validates cleanly");
-    assert_eq!(full_suite.items.len(), 42);
+    let video_suite = sample_video_suite();
+    video_suite
+        .validate()
+        .expect("sample video suite validates cleanly");
+    assert_eq!(video_suite.items.len(), 4);
+    assert_eq!(video_suite.counts_by_track()[&EvalTrack::VideoGeneration], 4);
 
     // Round-trip save/load and SHA-256 verification
     let dir = tempfile::tempdir().unwrap();
     let manifest_path = dir.path().join("suite.json");
     suite.save_to_path(&manifest_path).unwrap();
     let loaded = BenchmarkSuite::load_from_path(&manifest_path).unwrap();
-    assert_eq!(loaded.items.len(), 32);
+    assert_eq!(loaded.items.len(), 3);
 
     let raw_bytes = std::fs::read(&manifest_path).unwrap();
     let expected_hex = hex::encode(Sha256::digest(&raw_bytes));
@@ -286,21 +522,21 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(matches!(bad_err, EvalError::ProtectedProjectPath(_)));
 
     let dir = tempfile::tempdir().unwrap();
-    let ref_img_path = dir.path().join("images/ref/ref_01_human_woman_desert_sword.png");
+    let ref_img_path = dir.path().join("images/ref/sample_ref.png");
     std::fs::create_dir_all(ref_img_path.parent().unwrap()).unwrap();
     let ref_img = gradient_image(64, 64, 10);
     write_image_rgb(&ref_img_path, &ref_img.data, 64, 64).unwrap();
 
-    let suite = default_benchmark_suite();
+    let suite = sample_image_suite();
     let ref_item = suite
         .items
         .iter()
-        .find(|i| i.id == "ref_01_human_woman_desert_sword")
+        .find(|i| i.track == EvalTrack::ReferenceIdentity)
         .unwrap();
     let edit_item = suite
         .items
         .iter()
-        .find(|i| i.id == "edit_03_add_tophat")
+        .find(|i| i.track == EvalTrack::ImageEdit)
         .unwrap();
     let catalog = default_model_catalog();
 
@@ -327,13 +563,42 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(qwen_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
     assert_eq!(qwen_edit["references"][0]["role"], json!("edit"));
 
-    // SDXL edit adds img2img `image` + `strength` and emits `<edit:ref1>` + `"role": "edit"`
-    let sdxl = catalog.iter().find(|m| m.name == "sdxl").unwrap();
-    let edit_payload = build_request_payload(sdxl, edit_item, dir.path(), 99, None).unwrap();
+    // Img2img edit models (`anima`) add img2img `image` + `strength` and emit `<edit:ref1>` + `"role": "edit"`
+    let anima = catalog.iter().find(|m| m.name == "anima").unwrap();
+    let edit_payload = build_request_payload(anima, edit_item, dir.path(), 99, None).unwrap();
     assert!(edit_payload.get("image").is_some());
     assert_eq!(edit_payload["strength"], json!(0.75));
     assert!(edit_payload["prompt"].as_str().unwrap().contains("<edit:ref1>"));
     assert_eq!(edit_payload["references"][0]["role"], json!("edit"));
+
+    // Base SDXL does not support instruction-based ImageEdit, while still supporting T2I and Ref
+    let sdxl = catalog.iter().find(|m| m.name == "sdxl").unwrap();
+    assert!(!sdxl.supports_edit);
+    assert!(sdxl.supports_item(&suite.items[0]));
+    assert!(sdxl.supports_item(ref_item));
+    assert!(!sdxl.supports_item(edit_item));
+    let sdxl_dry_cfg = RunnerConfig {
+        project_dir: dir.path().join("scratch_sdxl"),
+        datasets_dir: dir.path().to_path_buf(),
+        results_dir: dir.path().join("sdxl_results"),
+        dry_run: true,
+        ..RunnerConfig::default()
+    };
+    let all_items: Vec<&EvalItem> = suite.items.iter().collect();
+    let sdxl_log = run_suite(
+        &[CheckpointTarget::from_model(sdxl.clone())],
+        &all_items,
+        &sdxl_dry_cfg,
+    )
+    .unwrap();
+    assert_eq!(sdxl_log.total, 2);
+    assert!(
+        sdxl_log
+            .records
+            .iter()
+            .all(|r| r.track != EvalTrack::ImageEdit),
+        "sdxl must skip ImageEdit items cleanly"
+    );
 
     // Plain `Type::Str` models (`hunyuan-image-3`, `hidream-o1`) do NOT parse `<edit:...>` or
     // `"role": "edit"`, so Track 3 ImageEdit must leave `<ref1>` intact without injecting `role`.
@@ -539,8 +804,8 @@ fn ssim_ms_ssim_and_verbatim_copy_detector_catch_collapse_and_allow_genuine_scen
 
     // MetricRegistry lane enforcement: ssim_parity allowed in PairedParity, refused in QualityBenchmark!
     let reg = MetricRegistry::with_builtin_cpu_metrics();
-    let suite = default_benchmark_suite();
-    let item = &suite.items[12]; // ref_01
+    let suite = sample_image_suite();
+    let item = &suite.items[1]; // ref_01
     let parity_in = MetricInput {
         item,
         output: &same,
@@ -682,7 +947,8 @@ fn native_face_id_pipeline_detect_align_embed_cosine_end_to_end() {
 #[test]
 fn viescore_rubrics_think_stripping_json_parsing_and_mock_backend() {
     // 1. Prompt rubrics across all 4 tracks
-    let mut t2i = default_benchmark_suite().items[0].clone();
+    let suite = sample_image_suite();
+    let mut t2i = suite.items[0].clone();
     t2i.dpg_questions.push(DpgQuestion {
         id: "q1".to_owned(),
         question: "Are there three small yellow boxes?".to_owned(),
@@ -693,12 +959,12 @@ fn viescore_rubrics_think_stripping_json_parsing_and_mock_backend() {
     assert!(p_t2i.contains("Are there three small yellow boxes?"));
     assert!(p_t2i.contains("VIEScore rubric"));
 
-    let ref_item = &default_benchmark_suite().items[12];
+    let ref_item = &suite.items[1];
     let p_ref = build_viescore_prompt(ref_item);
     assert!(p_ref.contains("CRITICAL FAILURE RULE"));
     assert!(p_ref.contains("Image 1: The INPUT REFERENCE"));
 
-    let edit_item = &default_benchmark_suite().items[22];
+    let edit_item = &suite.items[2];
     let p_edit = build_viescore_prompt(edit_item);
     assert!(p_edit.contains("Image 2: The EDITED output"));
 
@@ -872,7 +1138,7 @@ fn cozy_llama_ipc_judge_speaks_executor_api_multimodal_protocol() {
     });
 
     let judge = VieScoreJudge::new(CozyLlamaJudge::from_ipc(&sock_path, "cpu"));
-    let ref_item = &default_benchmark_suite().items[12];
+    let ref_item = &sample_image_suite().items[1];
     let img = gradient_image(32, 32, 7);
     let score = judge.judge_item(ref_item, &img, Some(&img)).unwrap();
     server.join().unwrap();
@@ -1026,7 +1292,7 @@ fn vlm_judge_ipc_loads_snapshot_accepts_reused_and_reads_result_document() {
         Some(PathBuf::from(expected_store)),
         Some(expected_component.to_owned()),
     ));
-    let t2i_item = &default_benchmark_suite().items[0];
+    let t2i_item = &sample_image_suite().items[0];
     let img = gradient_image(32, 32, 3);
 
     // Attempt 1: Load (`reused: false`) + `result.canonical` fallback succeeds.
@@ -1355,8 +1621,8 @@ fn pure_rust_contact_sheet_generator_writes_valid_decodable_pngs() {
     let res_dir = dir.path().join("results");
     let out_dir = dir.path().join("sheets");
 
-    let suite = default_benchmark_suite();
-    let items = vec![suite.items[0].clone(), suite.items[12].clone()]; // 1 t2i + 1 ref
+    let suite = sample_image_suite();
+    let items = vec![suite.items[0].clone(), suite.items[1].clone()]; // 1 t2i + 1 ref
 
     // Write reference image & two model outputs
     let ref_rel = items[1].reference_path().unwrap();
@@ -1472,7 +1738,7 @@ fn markdown_table_escapes_pipes_and_newlines_cleanly() {
 
 #[tokio::test]
 async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
-    use crate::{ReferenceAsset, resolve_hub_dataset_with, verify_suite_references};
+    use crate::{resolve_hub_dataset_with, verify_suite_references};
     use api::hub::datasets::{DatasetTree, DatasetTreeFile, LocalDatasetCas};
     use api::hub::{Client, Credential};
     use sha2::{Digest as _, Sha256};
@@ -1500,6 +1766,7 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
                 width: Some(64),
                 height: Some(64),
             }),
+            extra_references: Vec::new(),
             input_image: None,
             input_video: None,
             aspect_ratio: Some("1:1".to_owned()),
@@ -1684,6 +1951,441 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
             "expected unsafe legacy input_image refusal for {bad_path:?}, got: {err2}"
         );
     }
+}
+
+#[tokio::test]
+async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing_manifest_refusal() {
+    use crate::prompt_expander::{
+        PROMPT_EXPANDER_SCHEMA_VERSION, PromptExpanderCorpus, PromptExpanderItem,
+        resolve_hub_prompt_expander_corpus_with, verify_corpus_references,
+    };
+    use crate::resolve_hub_dataset_with;
+    use api::hub::datasets::{DatasetTree, DatasetTreeFile, LocalDatasetCas};
+    use api::hub::{Client, Credential};
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::net::TcpListener;
+
+    fn spawn_mock_hub(
+        dataset: &str,
+        release: &str,
+        entries: Vec<(&str, Vec<u8>)>,
+    ) -> (String, String) {
+        let mut files = BTreeMap::new();
+        let mut blobs = BTreeMap::new();
+        for (rel, bytes) in entries {
+            let sha = hex::encode(Sha256::digest(&bytes));
+            files.insert(
+                rel.to_owned(),
+                DatasetTreeFile {
+                    sha256: sha.clone(),
+                    length: bytes.len() as i64,
+                    media_type: Some(if rel.ends_with(".json") {
+                        "application/json".to_owned()
+                    } else {
+                        "image/png".to_owned()
+                    }),
+                },
+            );
+            blobs.insert(sha, bytes);
+        }
+        let tree = DatasetTree::new(files);
+        let (tree_sha, tree_bytes) = tree.digest_and_bytes().unwrap();
+        let tree_len = tree_bytes.len();
+        blobs.insert(tree_sha.clone(), tree_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let origin_srv = origin.clone();
+        let tree_sha_srv = tree_sha.clone();
+        let ds_owned = dataset.to_owned();
+        let rel_owned = release.to_owned();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut discard = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut discard);
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                if path == "/v1/datasets/grants" {
+                    let objects: Vec<serde_json::Value> = blobs
+                        .iter()
+                        .map(|(sha, data)| {
+                            json!({
+                                "digest": format!("sha256:{sha}"),
+                                "size": data.len(),
+                                "kind": if sha == &tree_sha_srv { "tree" } else { "file" },
+                                "url": format!("{origin_srv}/blob/{sha}"),
+                            })
+                        })
+                        .collect();
+                    let body = json!({
+                        "expires_at": "2026-12-31T00:00:00Z",
+                        "max_objects": 10000,
+                        "objects": objects,
+                        "resolved": [{
+                            "want": 0,
+                            "dataset": ds_owned,
+                            "release": rel_owned,
+                            "snapshot": {"sha256": tree_sha_srv, "length": tree_len}
+                        }],
+                        "refused": [],
+                        "next": null
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if let Some(sha) = path.strip_prefix("/blob/") {
+                    if let Some(data) = blobs.get(sha) {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(data);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+        (origin, tree_sha)
+    }
+
+    let r1_bytes = b"SYNTHETIC-REF-1-BYTES".to_vec();
+    let r2_bytes = b"SYNTHETIC-REF-2-BYTES".to_vec();
+    let r1_sha = hex::encode(Sha256::digest(&r1_bytes));
+    let r2_sha = hex::encode(Sha256::digest(&r2_bytes));
+
+    // (a) Dataset with `corpus.json` + reference + extra_references SHA-256 verification
+    let pe_corpus = PromptExpanderCorpus {
+        schema_version: PROMPT_EXPANDER_SCHEMA_VERSION,
+        corpus_name: "acme/omnicontext-mini".to_owned(),
+        description: "Multi-image test corpus".to_owned(),
+        items: vec![PromptExpanderItem {
+            id: "omni_01".to_owned(),
+            track: EvalTrack::ReferenceIdentity,
+            category: "multi_subject".to_owned(),
+            draft_prompt: "Place <ref1> holding <ref2> on a wooden bench".to_owned(),
+            intent_plain: "Subject 1 holding subject 2 on a wooden bench.".to_owned(),
+            reference: Some(ReferenceAsset {
+                path: Some("images/ref/r1.png".to_owned()),
+                url: None,
+                sha256: Some(r1_sha.clone()),
+                width: Some(64),
+                height: Some(64),
+            }),
+            extra_references: vec![ReferenceAsset {
+                path: Some("images/ref/r2.png".to_owned()),
+                url: None,
+                sha256: Some(r2_sha.clone()),
+                width: Some(64),
+                height: Some(64),
+            }],
+            aspect_ratio: Some("1:1".to_owned()),
+            duration_s: None,
+            expect_audio: false,
+            seed: 4201,
+            is_human: true,
+            expect_scene_change: true,
+            expected_text: Vec::new(),
+            expected_checks: Vec::new(),
+            dialect_tags: Vec::new(),
+            dpg_questions: Vec::new(),
+            geneval_constraints: Vec::new(),
+            absence_checks: Vec::new(),
+            forbid_unsolicited_text: false,
+        }],
+    };
+    let (origin_a, _) = spawn_mock_hub(
+        "acme/pe-corpus",
+        "1.0.0",
+        vec![
+            ("corpus.json", serde_json::to_vec_pretty(&pe_corpus).unwrap()),
+            ("images/ref/r1.png", r1_bytes.clone()),
+            ("images/ref/r2.png", r2_bytes.clone()),
+        ],
+    );
+    let cache_a = tempfile::tempdir().unwrap();
+    let cas_a = LocalDatasetCas::new(cache_a.path());
+    let client_a = Client::connect(&origin_a, reqwest::Client::new(), Credential::Anonymous);
+    let (loaded_corpus, mat_a, _) =
+        resolve_hub_prompt_expander_corpus_with(&client_a, &cas_a, "acme/pe-corpus@1.0.0", None)
+            .await
+            .unwrap();
+    assert_eq!(loaded_corpus.corpus_name, "acme/omnicontext-mini");
+    assert_eq!(loaded_corpus.items[0].all_reference_paths().len(), 2);
+    assert_eq!(verify_corpus_references(&loaded_corpus, &mat_a).unwrap(), 2);
+
+    // Tampered sha256 on extra_references must fail verify_corpus_references loudly
+    let mut bad_sha = loaded_corpus.clone();
+    bad_sha.items[0].extra_references[0].sha256 = Some("0".repeat(64));
+    assert!(
+        verify_corpus_references(&bad_sha, &mat_a)
+            .unwrap_err()
+            .to_string()
+            .contains("SHA-256 mismatch")
+    );
+
+    // Traversal path in reference or extra_references must fail verify_corpus_references loudly
+    let mut bad_path = loaded_corpus.clone();
+    bad_path.items[0].extra_references[0].path = Some("../../../etc/passwd".to_owned());
+    bad_path.items[0].extra_references[0].sha256 = None;
+    assert!(
+        verify_corpus_references(&bad_path, &mat_a)
+            .unwrap_err()
+            .to_string()
+            .contains("unsafe reference path")
+    );
+
+    // (b) Dataset with only `manifest.json` falls back via PromptExpanderCorpus::from_benchmark_suite
+    let mut suite = sample_image_suite();
+    suite.suite_name = "acme/manifest-only-suite".to_owned();
+    suite.items.truncate(2);
+    suite.items[1].reference = Some(ReferenceAsset {
+        path: Some("images/ref/r1.png".to_owned()),
+        url: None,
+        sha256: Some(r1_sha),
+        width: None,
+        height: None,
+    });
+    suite.items[1].input_image = None;
+    suite.items[1].extra_references = vec![ReferenceAsset {
+        path: Some("images/ref/r2.png".to_owned()),
+        url: None,
+        sha256: Some(r2_sha),
+        width: None,
+        height: None,
+    }];
+    let (origin_b, _) = spawn_mock_hub(
+        "acme/manifest-only",
+        "1.0.0",
+        vec![
+            ("manifest.json", serde_json::to_vec_pretty(&suite).unwrap()),
+            ("images/ref/r1.png", r1_bytes.clone()),
+            ("images/ref/r2.png", r2_bytes),
+        ],
+    );
+    let cache_b = tempfile::tempdir().unwrap();
+    let cas_b = LocalDatasetCas::new(cache_b.path());
+    let client_b = Client::connect(&origin_b, reqwest::Client::new(), Credential::Anonymous);
+    let (converted_corpus, mat_b, _) =
+        resolve_hub_prompt_expander_corpus_with(&client_b, &cas_b, "acme/manifest-only@1.0.0", None)
+            .await
+            .unwrap();
+    assert_eq!(converted_corpus.corpus_name, "acme/manifest-only-suite");
+    assert_eq!(converted_corpus.items.len(), 2);
+    assert_eq!(converted_corpus.items[1].extra_references.len(), 1);
+    assert_eq!(
+        verify_corpus_references(&converted_corpus, &mat_b).unwrap(),
+        2
+    );
+
+    // (c) Dataset missing both `corpus.json` and `manifest.json` must fail loudly in both loaders
+    let (origin_c, _) = spawn_mock_hub(
+        "acme/no-manifest",
+        "1.0.0",
+        vec![("images/ref/r1.png", r1_bytes)],
+    );
+    let cache_c = tempfile::tempdir().unwrap();
+    let cas_c = LocalDatasetCas::new(cache_c.path());
+    let client_c = Client::connect(&origin_c, reqwest::Client::new(), Credential::Anonymous);
+    let suite_err = resolve_hub_dataset_with(&client_c, &cas_c, "acme/no-manifest@1.0.0", None)
+        .await
+        .unwrap_err();
+    assert!(
+        suite_err.to_string().contains("manifest.json"),
+        "expected missing manifest.json refusal, got: {suite_err}"
+    );
+    let pe_err =
+        resolve_hub_prompt_expander_corpus_with(&client_c, &cas_c, "acme/no-manifest@1.0.0", None)
+            .await
+            .unwrap_err();
+    assert!(
+        pe_err.to_string().contains("corpus.json") && pe_err.to_string().contains("manifest.json"),
+        "expected missing corpus.json/manifest.json refusal, got: {pe_err}"
+    );
+}
+
+#[test]
+fn multi_image_extra_references_bind_ref2_and_ref3_in_payloads_and_calcifer_boxes() {
+    use crate::prompt_expander::{
+        PromptExpanderConfig, PromptExpanderCorpus, PromptExpanderScorers,
+        build_calcifer_arm3_box_fields, normalize_raw_prompt_for_model,
+        run_prompt_expander_benchmark_with_scorers,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut suite = sample_image_suite();
+    let mut multi = suite.items.remove(1);
+    multi.prompt = "Combine <ref1> with <ref2> inside <ref3>".to_owned();
+    multi.reference = Some(ReferenceAsset {
+        path: Some("images/r1.png".to_owned()),
+        url: None,
+        sha256: None,
+        width: None,
+        height: None,
+    });
+    multi.input_image = None;
+    multi.extra_references = vec![
+        ReferenceAsset {
+            path: Some("images/r2.png".to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        },
+        ReferenceAsset {
+            path: Some("images/r3.png".to_owned()),
+            url: None,
+            sha256: None,
+            width: None,
+            height: None,
+        },
+    ];
+    assert_eq!(
+        multi.all_reference_paths(),
+        vec!["images/r1.png", "images/r2.png", "images/r3.png"]
+    );
+
+    let catalog = default_model_catalog();
+    let qwen = catalog.iter().find(|m| m.name == "qwen-image-2").unwrap();
+    let qwen_payload = build_request_payload(qwen, &multi, dir.path(), 42, Some(1.0)).unwrap();
+    let refs = qwen_payload["references"].as_array().unwrap();
+    assert_eq!(refs.len(), 3);
+    assert_eq!(refs[0]["name"], json!("ref1"));
+    assert_eq!(refs[1]["name"], json!("ref2"));
+    assert_eq!(refs[2]["name"], json!("ref3"));
+    assert_eq!(
+        qwen_payload["prompt"],
+        json!("Combine <ref1> with <ref2> inside <ref3>")
+    );
+
+    let hidream = catalog.iter().find(|m| m.name == "hidream-o1").unwrap();
+    let hidream_payload =
+        build_request_payload(hidream, &multi, dir.path(), 42, Some(1.0)).unwrap();
+    let pics = hidream_payload["pictures"].as_array().unwrap();
+    assert_eq!(pics.len(), 3);
+    assert_eq!(pics[0]["name"], json!("ref1"));
+    assert_eq!(pics[1]["name"], json!("ref2"));
+    assert_eq!(pics[2]["name"], json!("ref3"));
+
+    // Tagless 3-image OmniContext prompt (`"They go shopping together."`) must prepend
+    // `<ref1> <ref2> <ref3>` in both runner payloads and Calcifer Arm 3 normalization.
+    let mut tagless = multi.clone();
+    tagless.prompt = "They go shopping together.".to_owned();
+    let qwen_tagless = build_request_payload(qwen, &tagless, dir.path(), 42, Some(1.0)).unwrap();
+    assert_eq!(
+        qwen_tagless["prompt"],
+        json!("<ref1> <ref2> <ref3> They go shopping together.")
+    );
+    let hidream_tagless =
+        build_request_payload(hidream, &tagless, dir.path(), 42, Some(1.0)).unwrap();
+    assert_eq!(
+        hidream_tagless["prompt"],
+        json!("<ref1> <ref2> <ref3> They go shopping together.")
+    );
+
+    // Tagless 2-image ImageEdit prompt prepends `<edit:ref1> <ref2>` on InlineReferences models.
+    let mut tagless_edit = tagless.clone();
+    tagless_edit.track = EvalTrack::ImageEdit;
+    tagless_edit.extra_references.truncate(1);
+    tagless_edit.prompt = "Put the hat on the person.".to_owned();
+    let qwen_edit_tagless =
+        build_request_payload(qwen, &tagless_edit, dir.path(), 42, Some(1.0)).unwrap();
+    assert_eq!(
+        qwen_edit_tagless["prompt"],
+        json!("<edit:ref1> <ref2> Put the hat on the person.")
+    );
+    assert_eq!(qwen_edit_tagless["references"][0]["role"], json!("edit"));
+    assert!(qwen_edit_tagless["references"][1].get("role").is_none());
+
+    suite.items = vec![tagless];
+    let pe_corpus = PromptExpanderCorpus::from_benchmark_suite(&suite);
+    let pe_item = &pe_corpus.items[0];
+    assert_eq!(
+        normalize_raw_prompt_for_model(qwen, pe_item),
+        "<ref1> <ref2> <ref3> They go shopping together."
+    );
+    assert_eq!(
+        normalize_raw_prompt_for_model(hidream, pe_item),
+        "<ref1> <ref2> <ref3> They go shopping together."
+    );
+    let box_fields = build_calcifer_arm3_box_fields(
+        hidream,
+        pe_item,
+        &normalize_raw_prompt_for_model(hidream, pe_item),
+        "Expanded prompt with <ref1>, <ref2>, and <ref3>",
+        None,
+        "hidream-o1/generate",
+        42,
+        Some(1.0),
+    )
+    .unwrap();
+    assert_eq!(
+        box_fields["pictures"],
+        json!([
+            { "name": "ref1", "image": "<ref1>" },
+            { "name": "ref2", "image": "<ref2>" },
+            { "name": "ref3", "image": "<ref3>" }
+        ])
+    );
+
+    // `--strict-refs` must fail loudly when `ref1` exists but `ref2` (`extra_references[0]`) is missing.
+    let r1_disk = dir.path().join("images/r1.png");
+    std::fs::create_dir_all(r1_disk.parent().unwrap()).unwrap();
+    let img = gradient_image(16, 16, 0);
+    write_image_rgb(&r1_disk, &img.data, 16, 16).unwrap();
+    let strict_cfg = PromptExpanderConfig {
+        datasets_dir: dir.path().to_path_buf(),
+        results_dir: dir.path().join("res"),
+        out_dir: dir.path().join("out"),
+        score_only: true,
+        strict_refs: true,
+        skip_pairwise: true,
+        ..PromptExpanderConfig::default()
+    };
+    let strict_err = run_prompt_expander_benchmark_with_scorers::<
+        crate::prompt_expander::CalciferRewriteHttpClient,
+        CozyLlamaJudge,
+    >(
+        std::slice::from_ref(qwen),
+        &[pe_item],
+        &pe_corpus.corpus_name,
+        None,
+        None,
+        &PromptExpanderScorers::default(),
+        &strict_cfg,
+    )
+    .unwrap_err();
+    assert!(
+        strict_err.to_string().contains("ref2"),
+        "expected strict-refs refusal naming missing ref2, got: {strict_err}"
+    );
 }
 
 // ============================================================================
@@ -1905,17 +2607,17 @@ fn filmstrip_rendering_vlm_judge_and_video_contact_sheet() {
 
     // Save PNG round-trip
     let dir = tempfile::tempdir().unwrap();
+    let video_suite = sample_video_suite();
+    let video_item = &video_suite.items[0];
     let strip_png = dir
         .path()
-        .join("results/ltx-2.5/video/video_t2v_01_motion_physics_pour.filmstrip.png");
+        .join(format!("results/ltx-2.5/video/{}.filmstrip.png", video_item.id));
     save_filmstrip_png(&frames, 128, 0, 4, &strip_png).unwrap();
     let (dw, dh, _) = decode_image_file_rgb(&strip_png).unwrap();
     assert_eq!(dw as usize, auto_strip.width);
     assert_eq!(dh as usize, auto_strip.height);
 
     // VieScoreJudge::judge_video_frames sends the filmstrip to the VLM backend
-    let video_suite = default_video_benchmark_suite();
-    let video_item = &video_suite.items[0];
     let mock = MockVlmBackend::new(
         r#"{"SC": 8.5, "PQ": 8.0, "copy_paste_detected": false, "rationale": "Smooth liquid pouring physics across all frames."}"#,
     );
@@ -1992,8 +2694,8 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
     );
 
     let catalog = default_model_catalog();
-    let image_suite = default_benchmark_suite();
-    let video_suite = default_video_benchmark_suite();
+    let image_suite = sample_image_suite();
+    let video_suite = sample_video_suite();
     let ref_img_item = image_suite
         .items
         .iter()
@@ -2012,7 +2714,7 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
     let i2v_item = video_suite
         .items
         .iter()
-        .find(|i| i.id == "video_i2v_02_orbit_aviator_bear")
+        .find(|i| i.id == "test_video_i2v_tag")
         .unwrap();
     let vsr_item = video_suite
         .items
@@ -2091,7 +2793,10 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
 
         // 3. Pick representative benchmark items and verify every emitted payload key & required field
         let sample_items: Vec<&EvalItem> = match spec.modality {
-            ModelModality::Image => vec![ref_img_item, edit_img_item],
+            ModelModality::Image => [ref_img_item, edit_img_item]
+                .into_iter()
+                .filter(|item| spec.supports_item(item))
+                .collect(),
             ModelModality::Video => match spec.reference_style {
                 ReferenceStyle::VideoInput => vec![vsr_item],
                 _ if spec.requires_reference => vec![i2v_item],
@@ -2178,7 +2883,7 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
     mp4_bytes[8..12].copy_from_slice(b"isom");
 
     let results_dir = dir.path().join("results");
-    let video_suite = default_video_benchmark_suite();
+    let video_suite = sample_video_suite();
     let item = &video_suite.items[0];
     let existing_mp4 = results_dir
         .join("ltx-2.5")
@@ -2426,10 +3131,10 @@ fn real_ffmpeg_mp4_extraction_and_av_scoring_roundtrip() {
 
 #[test]
 fn path_traversal_and_symlink_escape_rejected_across_manifest_and_sheets() {
-    use crate::manifest::{ReferenceAsset, verify_suite_references};
+    use crate::manifest::verify_suite_references;
 
     // 1. BenchmarkSuite::validate rejects path-traversal item IDs
-    let mut bad_suite = default_video_benchmark_suite();
+    let mut bad_suite = sample_video_suite();
     bad_suite.items[0].id = "../../etc/passwd".to_owned();
     let err = bad_suite.validate().unwrap_err();
     assert!(
@@ -2439,7 +3144,7 @@ fn path_traversal_and_symlink_escape_rejected_across_manifest_and_sheets() {
 
     // 2. Contact sheet generator rejects path-traversal model labels
     let dir = tempfile::tempdir().unwrap();
-    let valid_suite = default_video_benchmark_suite();
+    let valid_suite = sample_video_suite();
     let sheet_err = generate_all_contact_sheets(
         &valid_suite.items[..1],
         &["../escape".to_owned()],
@@ -2465,7 +3170,7 @@ fn path_traversal_and_symlink_escape_rejected_across_manifest_and_sheets() {
         let link = ds_dir.join("images/leak.png");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
 
-        let mut sym_suite = default_video_benchmark_suite();
+        let mut sym_suite = sample_video_suite();
         sym_suite.items.truncate(1);
         sym_suite.items[0].reference = Some(ReferenceAsset {
             path: Some("images/leak.png".to_owned()),
@@ -2562,13 +3267,13 @@ fn orbit_payload_always_binds_ref1_and_references() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = default_model_catalog();
     let orbit = catalog.iter().find(|m| m.name == "orbit").unwrap();
-    let video_suite = default_video_benchmark_suite();
+    let video_suite = sample_video_suite();
 
     // Item whose prompt does NOT contain `<ref1>` must have `<ref1> ` automatically prepended
     let i2v_no_tag = video_suite
         .items
         .iter()
-        .find(|i| i.id == "video_i2v_01_desert_sword_wind")
+        .find(|i| i.id == "test_video_i2v_notag")
         .unwrap();
     assert!(!i2v_no_tag.prompt.contains("<ref1>"));
     let p1 = build_request_payload(orbit, i2v_no_tag, dir.path(), 42, None).unwrap();
@@ -2585,7 +3290,7 @@ fn orbit_payload_always_binds_ref1_and_references() {
     let i2v_with_tag = video_suite
         .items
         .iter()
-        .find(|i| i.id == "video_i2v_02_orbit_aviator_bear")
+        .find(|i| i.id == "test_video_i2v_tag")
         .unwrap();
     let p2 = build_request_payload(orbit, i2v_with_tag, dir.path(), 42, None).unwrap();
     assert!(p2["instructions"].as_str().unwrap().contains("<ref1>"));
@@ -2939,7 +3644,7 @@ fn cozy_run_vlm_ndjson_parsing_and_reasoning_alias() {
 
 #[test]
 fn cozy_run_vlm_rejects_forbidden_project_dirs() {
-    for bad in ["/tmp/luluka_vlm", "/tmp/Desktop/vlm_proj", "/tmp/Documents/eval"] {
+    for bad in ["/tmp/Desktop/vlm_proj", "/tmp/Documents/eval", "/tmp/my_documents/run"] {
         let judge = CozyLlamaJudge::from_cozy_run(
             "cozy",
             "local",
@@ -3020,14 +3725,14 @@ printf '{{"type":"run.completed","sequence_number":2,"run":{{"status":"completed
     mp4_bytes[4..8].copy_from_slice(b"ftyp");
     std::fs::write(&fake_mp4, &mp4_bytes).unwrap();
 
-    let suite = default_benchmark_suite();
+    let suite = sample_image_suite();
     let t2i_item = &suite.items[0];
     let ref_item = suite
         .items
         .iter()
         .find(|it| it.track == EvalTrack::ReferenceIdentity)
         .unwrap();
-    let vid_suite = default_video_benchmark_suite();
+    let vid_suite = sample_video_suite();
     let vid_item = &vid_suite.items[0];
 
     // 5 items with batch_size=2 -> 3 cozy run calls (2 + 2 + 1)
@@ -3381,40 +4086,6 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
     let ps = pick_scorer.pick_score("red fox", &img_grad).unwrap();
     assert!((ps - t_sim_1 * 80.0).abs() < 0.05, "ps={ps}, t_sim_1={t_sim_1}");
 
-    // RewardScorer adapters for CLIP-I, CLIP-T, and PickScore
-    let img_grad_path = tmp.path().join("grad.png");
-    let png_grad = strassen_media::encode_png_rgb(&img_grad.data, 24, 24).unwrap();
-    std::fs::write(&img_grad_path, png_grad).unwrap();
-    let pick_arc = StdArc::new(pick_scorer);
-    let mut clip_item = default_benchmark_suite().items[0].clone();
-    clip_item.prompt_plain = "red fox".to_owned();
-    let clip_media = crate::metrics::reward::MediaOutput::Image(img_grad_path);
-    let ci_bd = crate::metrics::reward::RewardScorer::score(
-        &crate::metrics::reward::ClipImageRewardScorer::new(pick_arc.clone()),
-        &clip_item,
-        &clip_media,
-        Some(&img_grad),
-    )
-    .unwrap();
-    assert!((ci_bd.scalar - 1.0).abs() < 1e-4);
-    let ct_bd = crate::metrics::reward::RewardScorer::score(
-        &crate::metrics::reward::ClipTextRewardScorer::new(pick_arc.clone()),
-        &clip_item,
-        &clip_media,
-        None,
-    )
-    .unwrap();
-    assert!((0.0..=1.0).contains(&ct_bd.scalar));
-    let ps_bd = crate::metrics::reward::RewardScorer::score(
-        &crate::metrics::reward::PickScoreRewardScorer::new(pick_arc),
-        &clip_item,
-        &clip_media,
-        None,
-    )
-    .unwrap();
-    assert!((0.0..=1.0).contains(&ps_bd.scalar));
-    assert!((ps_bd.components["pick_score"] - ps).abs() < 1e-4);
-
     // Vision-only mode (no tokenizer) scores CLIP-I cleanly and refuses CLIP-T
     let vision_only =
         NativeClipScorer::from_safetensors_files(&weights_path, None, None, engine).unwrap();
@@ -3583,7 +4254,7 @@ fn judge_batch_results_isolates_per_item_parse_failures_with_item_context() {
         "NOT VALID JSON AT ALL".to_owned(),
         r#"{"SC": 7.5, "PQ": 8.5, "reasoning": "ok 2"}"#.to_owned(),
     ]));
-    let suite = default_benchmark_suite();
+    let suite = sample_image_suite();
     let img = gradient_image(16, 16, 0);
     let batch = vec![
         VlmBatchItem { item: &suite.items[0], media: VlmBatchMedia::Image(&img), reference: None },
@@ -3744,35 +4415,12 @@ fn compare_reports_tracks_clip_backend_drift_deltas_and_video_clip_columns() {
 
 
 // ============================================================================
-// cozy-eval v2 Core Tests: RewardScorer, Arena, Frontier Presets & PickScore,
+// cozy-eval v2 Core Tests: Arena, Frontier Presets & PickScore,
 // Official Canonical Benchmark Protocol Graders (DPG, OCR, GenEval, GEdit, VBench2)
 // ============================================================================
 
-use std::sync::Arc as StdArc;
 use crate::manifest::GenEvalConstraint;
 use crate::metrics::vlm_judge::VlmRubricPreset;
-
-struct ConstantRewardScorer {
-    name: String,
-    value: f64,
-}
-
-impl crate::metrics::reward::RewardScorer for ConstantRewardScorer {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn score(
-        &self,
-        _item: &EvalItem,
-        _output: &crate::metrics::reward::MediaOutput,
-        _reference: Option<&RgbImage>,
-    ) -> crate::Result<crate::metrics::reward::ScoreBreakdown> {
-        let mut comps = BTreeMap::new();
-        comps.insert("raw".to_owned(), self.value);
-        crate::metrics::reward::ScoreBreakdown::checked(self.value, comps, None)
-    }
-}
 
 struct SequenceMockVlm {
     responses: std::sync::Mutex<std::collections::VecDeque<String>>,
@@ -3805,177 +4453,6 @@ impl VlmJudgeBackend for SequenceMockVlm {
             .pop_front()
             .ok_or_else(|| EvalError::Judge("mock VLM exhausted".into()))
     }
-}
-
-#[test]
-fn reward_scorer_composite_weighting_bounds_and_adapters() {
-    use crate::metrics::reward::{
-        CompositeRewardScorer, DpgRewardScorer, GenEvalRewardScorer, MediaOutput, OcrRewardScorer,
-        RewardScorer, ScoreBreakdown, VerbatimCopyPenaltyScorer, VideoQualityRewardScorer,
-        VlmRewardScorer,
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let img_path = dir.path().join("out.png");
-    let img = gradient_image(32, 32, 10);
-    let png = strassen_media::encode_png_rgb(&img.data, 32, 32).unwrap();
-    std::fs::write(&img_path, png).unwrap();
-
-    let mut item = default_benchmark_suite().items[0].clone();
-    item.expect_scene_change = true;
-    item.expected_text = vec!["HELLO WORLD".to_owned()];
-    item.dpg_questions = vec![
-        DpgQuestion {
-            id: "q1".to_owned(),
-            question: "Is there a blue box?".to_owned(),
-            parent_ids: vec![],
-            expected: None,
-        },
-        DpgQuestion {
-            id: "q2".to_owned(),
-            question: "Are there three yellow boxes on it?".to_owned(),
-            parent_ids: vec!["q1".to_owned()],
-            expected: None,
-        },
-    ];
-    item.geneval_constraints = vec![
-        GenEvalConstraint::SingleObject {
-            object: "box".to_owned(),
-        },
-        GenEvalConstraint::Counting {
-            object: "yellow box".to_owned(),
-            count: 3,
-        },
-    ];
-    let media = MediaOutput::Image(img_path.clone());
-
-    // 1. ScoreBreakdown clamps strictly into [0, 1] and rejects NaN/Inf
-    let high = ScoreBreakdown::scalar_only(1.75).unwrap();
-    assert_eq!(high.scalar, 1.0);
-    let low = ScoreBreakdown::scalar_only(-0.5).unwrap();
-    assert_eq!(low.scalar, 0.0);
-    assert!(ScoreBreakdown::scalar_only(f64::NAN).is_err());
-    assert!(ScoreBreakdown::scalar_only(f64::INFINITY).is_err());
-
-    // 2. CompositeRewardScorer rejects invalid weights and empty scoring
-    let mut empty = CompositeRewardScorer::new("empty");
-    assert!(empty.score(&item, &media, None).is_err());
-    assert!(
-        empty
-            .add(
-                0.0,
-                ConstantRewardScorer {
-                    name: "z".to_owned(),
-                    value: 0.5
-                }
-            )
-            .is_err()
-    );
-    assert!(
-        empty
-            .add(
-                -1.0,
-                ConstantRewardScorer {
-                    name: "neg".to_owned(),
-                    value: 0.5
-                }
-            )
-            .is_err()
-    );
-    assert!(
-        empty
-            .add(
-                f64::NAN,
-                ConstantRewardScorer {
-                    name: "nan".to_owned(),
-                    value: 0.5
-                }
-            )
-            .is_err()
-    );
-
-    // 3. Normalized weighted sum: (3 * 0.8 + 1 * 0.4) / 4 = 0.70
-    let comp = CompositeRewardScorer::new("grpo_mix")
-        .with_scorer(
-            3.0,
-            ConstantRewardScorer {
-                name: "quality".to_owned(),
-                value: 0.8,
-            },
-        )
-        .unwrap()
-        .with_scorer(
-            1.0,
-            ConstantRewardScorer {
-                name: "align".to_owned(),
-                value: 0.4,
-            },
-        )
-        .unwrap();
-    assert_eq!(comp.len(), 2);
-    let bd = comp.score(&item, &media, None).unwrap();
-    assert!((bd.scalar - 0.7).abs() < 1e-4, "got {}", bd.scalar);
-    assert_eq!(bd.components["quality"], 0.8);
-    assert_eq!(bd.components["align"], 0.4);
-
-    // Rollout group scoring returns 1:1 scores in [0, 1]
-    let group = comp
-        .score_group(&item, &[media.clone(), media.clone()], None)
-        .unwrap();
-    assert_eq!(group.len(), 2);
-    assert!(group.iter().all(|g| (g.scalar - 0.7).abs() < 1e-4));
-
-    // 4. VerbatimCopyPenaltyScorer penalizes identical copy when scene change expected
-    let copy_scorer = VerbatimCopyPenaltyScorer::default();
-    let ref_item = &default_benchmark_suite().items[12];
-    let identical_bd = copy_scorer.score(ref_item, &media, Some(&img)).unwrap();
-    assert_eq!(identical_bd.scalar, 0.0);
-    let diff_img = gradient_image(32, 32, 180);
-    let diff_bd = copy_scorer.score(ref_item, &media, Some(&diff_img)).unwrap();
-    assert_eq!(diff_bd.scalar, 1.0);
-
-    // 5. VlmRewardScorer, OcrRewardScorer, DpgRewardScorer, GenEvalRewardScorer
-    let vlm_scorer = VlmRewardScorer::new(StdArc::new(VieScoreJudge::new(SequenceMockVlm::new(vec![
-        r#"{"SC": 9.0, "PQ": 9.0, "copy_paste_detected": false, "rationale": "great"}"#,
-    ]))));
-    let vlm_bd = vlm_scorer.score(&item, &media, None).unwrap();
-    assert!((vlm_bd.scalar - 0.9).abs() < 1e-4);
-
-    let ocr_scorer = OcrRewardScorer::new(StdArc::new(SequenceMockVlm::new(vec![
-        r#"{"text": "HELLO WORLD"}"#,
-    ])));
-    let ocr_bd = ocr_scorer.score(&item, &media, None).unwrap();
-    assert_eq!(ocr_bd.scalar, 1.0);
-
-    let dpg_scorer = DpgRewardScorer::new(StdArc::new(SequenceMockVlm::new(vec![
-        r#"{"answers": {"q1": false, "q2": true}}"#,
-    ])));
-    let dpg_bd = dpg_scorer.score(&item, &media, None).unwrap();
-    assert_eq!(dpg_bd.scalar, 0.0, "parent q1=false must zero child q2");
-
-    let ge_scorer = GenEvalRewardScorer::new(StdArc::new(SequenceMockVlm::new(vec![
-        r#"{"results": [{"index": 0, "passed": true}, {"index": 1, "passed": false}]}"#,
-    ])));
-    let ge_bd = ge_scorer.score(&item, &media, None).unwrap();
-    assert_eq!(ge_bd.scalar, 0.0, "GenEval strict-AND must be 0.0 when 1 of 2 fails");
-    assert_eq!(ge_bd.components["constraint_pass_rate"], 0.5);
-
-    // 6. VideoQualityRewardScorer on synthetic keyframes
-    let frames = vec![
-        gradient_image(32, 32, 0),
-        gradient_image(32, 32, 8),
-        gradient_image(32, 32, 16),
-        gradient_image(32, 32, 24),
-    ];
-    let vid_media = MediaOutput::Video {
-        path: dir.path().join("nonexistent.mp4"),
-        keyframes: frames,
-    };
-    let vid_bd = VideoQualityRewardScorer::default()
-        .score(&item, &vid_media, None)
-        .unwrap();
-    assert!((0.0..=1.0).contains(&vid_bd.scalar));
-    assert!(vid_bd.scalar > 0.5);
 }
 
 #[test]
@@ -4095,7 +4572,7 @@ fn arena_position_swap_bias_detection_bradley_terry_elo_and_security() {
     let dir = tempfile::tempdir().unwrap();
     let results_dir = dir.path().join("results");
     let strips_dir = dir.path().join("strips");
-    let suite = default_benchmark_suite();
+    let suite = sample_image_suite();
     let item = &suite.items[0];
     for (m, shift) in [("secret_alpha", 10u8), ("secret_beta", 120u8)] {
         let p = results_dir.join(m).join("t2i").join(format!("{}.png", item.id));
@@ -4167,7 +4644,7 @@ fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
     assert_eq!("hpsv3".parse::<VlmRubricPreset>().unwrap(), VlmRubricPreset::HpsV3);
     assert!("invalid-preset".parse::<VlmRubricPreset>().is_err());
 
-    let item = &default_benchmark_suite().items[0];
+    let item = &sample_image_suite().items[0];
     let ur_prompt = build_unified_reward_prompt(item);
     assert!(ur_prompt.contains("UnifiedReward-2.0"));
     assert!(ur_prompt.contains("alignment") && ur_prompt.contains("coherence") && ur_prompt.contains("style"));
@@ -4370,7 +4847,7 @@ fn dpg_bench_dependency_graph_propagation_cycle_safety_and_vqa_fallback() {
     assert_eq!(cyc_res.nodes[2].effective_score, 1.0);
 
     // 3. Flat `vqa_questions` fallback when `dpg_questions` is empty
-    let mut item = default_benchmark_suite().items[0].clone();
+    let mut item = sample_image_suite().items[0].clone();
     item.dpg_questions.clear();
     item.vqa_questions = vec!["Is it daytime?".to_owned(), "Are boxes visible?".to_owned()];
     let resolved = resolve_dpg_questions(&item);
@@ -4413,7 +4890,7 @@ fn ocr_levenshtein_unicode_quoted_extraction_and_word_accuracy() {
     assert_eq!(extracted, vec!["OPEN 24 HOURS".to_owned(), "FRESH COFFEE".to_owned()]);
 
     // Auto-extract for text_rendering items when expected_text is omitted
-    let mut text_item = default_benchmark_suite().items[0].clone();
+    let mut text_item = sample_image_suite().items[0].clone();
     text_item.category = "text_rendering".to_owned();
     text_item.prompt_plain = "A brass plaque reading \"COZY STUDIO\" in serif letters.".to_owned();
     assert_eq!(
@@ -4574,30 +5051,6 @@ fn geneval_gedit_vbench2_aggregators_and_scorecard_protocol_sections() {
     assert!(md.contains("## VBench-2.0 5-Pillar Rollup"), "missing VBench-2.0 section:\n{md}");
 }
 
-struct RawScalarScorer {
-    name: String,
-    scalar: f64,
-}
-
-impl crate::metrics::reward::RewardScorer for RawScalarScorer {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn score(
-        &self,
-        _item: &EvalItem,
-        _output: &crate::metrics::reward::MediaOutput,
-        _reference: Option<&RgbImage>,
-    ) -> crate::Result<crate::metrics::reward::ScoreBreakdown> {
-        Ok(crate::metrics::reward::ScoreBreakdown {
-            scalar: self.scalar,
-            components: BTreeMap::new(),
-            notes: None,
-        })
-    }
-}
-
 struct NativeVideoMockVlm {
     seen_video_paths: std::sync::Mutex<Vec<PathBuf>>,
     responses: std::sync::Mutex<std::collections::VecDeque<String>>,
@@ -4626,12 +5079,11 @@ impl VlmJudgeBackend for NativeVideoMockVlm {
 }
 
 #[test]
-fn v2_adversarial_fixes_dpg_ocr_gedit_reward_arena_and_preset_drift() {
+fn v2_adversarial_fixes_dpg_ocr_gedit_arena_and_preset_drift() {
     use crate::arena::{
         ArenaConfig, ArenaMatchRecord, ArenaOutcome, build_arena_report, compute_bradley_terry_elo,
         run_arena,
     };
-    use crate::metrics::reward::{CompositeRewardScorer, MediaOutput, RewardScorer};
     use crate::metrics::vlm_judge::PairwiseChoice;
     use crate::protocols::{
         MAX_OCR_CHARS, aggregate_dpg_protocol, aggregate_gedit_protocol, aggregate_ocr_protocol,
@@ -4732,26 +5184,7 @@ fn v2_adversarial_fixes_dpg_ocr_gedit_reward_arena_and_preset_drift() {
     });
     assert!(aggregate_ocr_protocol(&[ocr_inf], &["m1".to_owned()]).is_empty());
 
-    // 4. CompositeRewardScorer rejects ±Inf / NaN scalar BEFORE clamping
-    let item = &default_benchmark_suite().items[0];
-    let dummy_media = MediaOutput::Image(PathBuf::from("unused.png"));
-    for bad_scalar in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
-        let comp = CompositeRewardScorer::new("bad_mix")
-            .with_scorer(
-                1.0,
-                RawScalarScorer {
-                    name: "broken".to_owned(),
-                    scalar: bad_scalar,
-                },
-            )
-            .unwrap();
-        assert!(
-            comp.score(item, &dummy_media, None).is_err(),
-            "CompositeRewardScorer must reject non-finite scalar {bad_scalar} before clamping"
-        );
-    }
-
-    // 5. Arena deduplicates models in compute_bradley_terry_elo, filters invalid/self matches in
+    // 4. Arena deduplicates models in compute_bradley_terry_elo, filters invalid/self matches in
     //    build_arena_report, and anonymizes native video paths in run_arena.
     let dup_elos = compute_bradley_terry_elo(
         &["m_a".to_owned(), "m_a".to_owned(), "m_b".to_owned()],
@@ -4819,7 +5252,7 @@ fn v2_adversarial_fixes_dpg_ocr_gedit_reward_arena_and_preset_drift() {
     // Anonymized native video paths in run_arena
     let dir = tempfile::tempdir().unwrap();
     let res_dir = dir.path().join("results");
-    let vid_suite = default_video_benchmark_suite();
+    let vid_suite = sample_video_suite();
     let vid_item = &vid_suite.items[0];
     let mut mp4_bytes = vec![0u8; 256];
     mp4_bytes[4..8].copy_from_slice(b"ftyp");
@@ -5193,7 +5626,6 @@ fn native_strassen_dinov2_safetensors_standard_registers_swiglu_and_interp_round
 
     use crate::metrics::dinov2::{Dinov2Config, NativeDinov2Scorer};
     use crate::metrics::fid::Dinov2DistributionScorer;
-    use crate::metrics::reward::{Dinov2RewardScorer, MediaOutput, RewardScorer};
     use crate::metrics::similarity::DistributionScorer;
     use crate::report::render_distribution_markdown;
 
@@ -5294,35 +5726,8 @@ fn native_strassen_dinov2_safetensors_standard_registers_swiglu_and_interp_round
         .sqrt();
     assert!((sw_norm - 1.0).abs() < 1e-4);
 
-    // 4. RewardScorer (Image + Video) and Dinov2DistributionScorer
-    let img_grad_path = tmp.path().join("grad.png");
-    std::fs::write(
-        &img_grad_path,
-        strassen_media::encode_png_rgb(&img_grad.data, 24, 24).unwrap(),
-    )
-    .unwrap();
+    // 4. Dinov2DistributionScorer (identical sets -> FID ~ 0; shifted sets -> FID > 0)
     let std_arc = StdArc::new(std_scorer);
-    let reward = Dinov2RewardScorer::new(std_arc.clone());
-    assert_eq!(reward.name(), "dinov2");
-    let item = default_benchmark_suite().items[0].clone();
-    let img_media = MediaOutput::Image(img_grad_path.clone());
-    let bd_no_ref = reward.score(&item, &img_media, None).unwrap();
-    assert_eq!(bd_no_ref.scalar, 0.0);
-    assert!(bd_no_ref.notes.is_some());
-    let bd_with_ref = reward.score(&item, &img_media, Some(&img_grad)).unwrap();
-    assert!((bd_with_ref.scalar - 1.0).abs() < 1e-4);
-    assert!((bd_with_ref.components["dinov2_i"] - 1.0).abs() < 1e-4);
-
-    let vid_media = MediaOutput::Video {
-        path: tmp.path().join("unused.mp4"),
-        keyframes: mixed_frames.clone(),
-    };
-    let bd_vid = reward.score(&item, &vid_media, Some(&img_grad)).unwrap();
-    assert!((0.0..=1.0).contains(&bd_vid.scalar));
-    assert!(bd_vid.components.contains_key("dinov2_i"));
-    assert!(bd_vid.components.contains_key("dinov2_video_consistency"));
-
-    // Dinov2DistributionScorer (identical sets -> FID ~ 0; shifted sets -> FID > 0)
     let dist_scorer = Dinov2DistributionScorer::new(std_arc.clone()).with_kid_params(4, 3);
     let set_a = [&img_grad, &img_grad2, &img_checker];
     let set_b = [

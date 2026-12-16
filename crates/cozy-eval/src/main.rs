@@ -20,8 +20,7 @@ use strassen_media::{RgbImage, decode_image_file_rgb};
 use cozy_eval::arena::{ArenaConfig, render_arena_markdown, run_arena, save_arena_report};
 use cozy_eval::manifest::{
     BenchmarkSuite, ChangeKind, EvalItem, EvalLane, EvalTrack, ModelModality, ModelSpec,
-    default_benchmark_suite, default_full_benchmark_suite, default_model_catalog,
-    default_video_benchmark_suite, resolve_hub_dataset, resolve_models,
+    default_model_catalog, resolve_hub_dataset, resolve_models,
 };
 use cozy_eval::metrics::clip::NativeClipScorer;
 use cozy_eval::metrics::dinov2::NativeDinov2Scorer;
@@ -45,10 +44,10 @@ use cozy_eval::metrics::vlm_judge::{
     validate_vlm_machine, validate_vlm_target,
 };
 use cozy_eval::metrics::MetricRegistry;
-use cozy_eval::pe_corpus::{apply_item_shard, parse_shard_spec, resolve_corpus_preset};
 use cozy_eval::prompt_expander::{
     CalciferRewriteHttpClient, PromptExpanderConfig, PromptExpanderCorpus, PromptExpanderScorers,
-    prompt_expander_model_catalog, render_prompt_expander_html, render_prompt_expander_markdown,
+    apply_item_shard, parse_shard_spec, prompt_expander_model_catalog, render_prompt_expander_html,
+    render_prompt_expander_markdown, resolve_hub_prompt_expander_corpus,
     resolve_prompt_expander_models, run_prompt_expander_benchmark_with_scorers,
     save_prompt_expander_json,
 };
@@ -101,16 +100,13 @@ enum Commands {
     },
     /// Execute real `cozy run` jobs across models/checkpoints and benchmark tracks.
     Run {
-        /// Optional path to a benchmark manifest JSON (overrides built-in suite).
+        /// Path to a local benchmark manifest JSON (for local development; prefer `--dataset <org/name[@rev]>` from TensorHub).
         #[arg(long)]
         manifest: Option<PathBuf>,
-        /// Built-in benchmark suite selector (`image`, `video`, or `all`).
-        #[arg(long)]
-        suite: Option<String>,
         /// Comma-separated model names, `all` (primary for selected tracks), `all-image`, `all-video`, or `all-variants`.
         #[arg(long, default_value = "all")]
         models: String,
-        /// Comma-separated tracks (`t2i,ref,edit,video`). Defaults to `video` when `--suite video`, else `t2i,ref,edit`.
+        /// Optional comma-separated tracks (`t2i,ref,edit,video`). Defaults to all tracks present in the loaded dataset.
         #[arg(long)]
         tracks: Option<String>,
         /// Optional comma-separated item IDs to run.
@@ -169,12 +165,9 @@ enum Commands {
     /// quality, optional native FaceID, optional VLM judge) and emit JSON + Markdown scorecard +
     /// optional PNG contact sheets.
     Score {
-        /// Optional path to a benchmark manifest JSON (overrides built-in suite).
+        /// Path to a local benchmark manifest JSON (for local development; prefer `--dataset <org/name[@rev]>` from TensorHub).
         #[arg(long)]
         manifest: Option<PathBuf>,
-        /// Built-in benchmark suite selector (`image`, `video`, or `all`).
-        #[arg(long)]
-        suite: Option<String>,
         /// Base directory for resolving relative dataset reference paths.
         #[arg(long, conflicts_with = "dataset")]
         datasets_dir: Option<PathBuf>,
@@ -193,7 +186,7 @@ enum Commands {
         /// Optional comma-separated models to score (defaults to all subdirs in `--results-dir`).
         #[arg(long)]
         models: Option<String>,
-        /// Comma-separated tracks to score (`t2i,ref,edit,video`). Defaults to `video` when `--suite video`, else `t2i,ref,edit`.
+        /// Optional comma-separated tracks to score (`t2i,ref,edit,video`). Defaults to all tracks present in the loaded dataset.
         #[arg(long)]
         tracks: Option<String>,
         /// Target Cozy machine for native batched `cozy run qwen3.6/ask` VLM judging (e.g. `kakeru`, `local`).
@@ -293,12 +286,9 @@ enum Commands {
     /// Generate paired PNG contact sheets (and video filmstrip sheets) from a results directory
     /// and optional `scores.json`.
     Sheet {
-        /// Optional path to a benchmark manifest JSON (overrides built-in suite).
+        /// Path to a local benchmark manifest JSON (for local development; prefer `--dataset <org/name[@rev]>` from TensorHub).
         #[arg(long)]
         manifest: Option<PathBuf>,
-        /// Built-in benchmark suite selector (`image`, `video`, or `all`).
-        #[arg(long)]
-        suite: Option<String>,
         /// Base directory for resolving relative dataset reference paths.
         #[arg(long, conflicts_with = "dataset")]
         datasets_dir: Option<PathBuf>,
@@ -395,19 +385,16 @@ enum Commands {
         /// Output directory for `arena.json`, `arena.md`, and optional `strips/`.
         #[arg(long, default_value = "eval_arena")]
         out_dir: PathBuf,
-        /// Optional path to a benchmark manifest JSON (overrides built-in suite).
+        /// Path to a local benchmark manifest JSON (for local development; prefer `--dataset <org/name[@rev]>` from TensorHub).
         #[arg(long)]
         manifest: Option<PathBuf>,
-        /// Built-in benchmark suite selector (`image`, `video`, or `all`).
-        #[arg(long)]
-        suite: Option<String>,
         /// Base directory for resolving relative dataset reference paths.
         #[arg(long, conflicts_with = "dataset")]
         datasets_dir: Option<PathBuf>,
         /// TensorHub dataset reference (`<org>/<name>[@<release|sha256:...>]`).
         #[arg(long, value_name = "ORG/NAME[@REV]", conflicts_with = "datasets_dir")]
         dataset: Option<String>,
-        /// Comma-separated tracks to compare (`t2i,ref,edit,video`).
+        /// Optional comma-separated tracks to compare (`t2i,ref,edit,video`). Defaults to all tracks present in the loaded dataset.
         #[arg(long)]
         tracks: Option<String>,
         /// Optional comma-separated item IDs to compare.
@@ -501,15 +488,9 @@ enum Commands {
         /// Comma-separated model names or presets (`pe-core`, `pe-large-n`, `pe-models`, `all-pe`).
         #[arg(long, default_value = "pe-core")]
         models: String,
-        /// Built-in corpus preset (`default` = 21 curated items; `large-n` = 144 real-benchmark items across t2i/edit/ref).
-        #[arg(long, default_value = "default")]
-        corpus_preset: String,
-        /// Optional path to a custom `PromptExpanderCorpus` JSON manifest (overrides `--corpus-preset`).
-        #[arg(long)]
-        corpus: Option<PathBuf>,
-        /// Export the selected `--corpus-preset` corpus to JSON and exit without running.
-        #[arg(long)]
-        dump_corpus: Option<PathBuf>,
+        /// Path to a local `PromptExpanderCorpus` JSON file (for local development; prefer `--dataset <org/name[@rev]>` from TensorHub).
+        #[arg(long = "corpus-file", visible_alias = "corpus", value_name = "PATH")]
+        corpus_file: Option<PathBuf>,
         /// Optional comma-separated category filter (e.g. `geneval,dpg_presence_absence,ocr_typography,aesthetic_sdxl_dialect,image_edit,reference_identity`).
         #[arg(long)]
         categories: Option<String>,
@@ -687,8 +668,6 @@ fn main() -> ExitCode {
 
 fn load_suite_and_datasets_dir(
     manifest: Option<&Path>,
-    suite_selector: Option<&str>,
-    tracks_hint: Option<&[EvalTrack]>,
     datasets_dir: Option<&Path>,
     dataset: Option<&str>,
 ) -> Result<(BenchmarkSuite, PathBuf)> {
@@ -715,51 +694,33 @@ fn load_suite_and_datasets_dir(
             let suite = BenchmarkSuite::load_from_path(path)?;
             let dir = datasets_dir.map(Path::to_path_buf).unwrap_or_else(|| {
                 path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| PathBuf::from("."))
             });
             Ok((suite, dir))
         }
-        None => {
-            let suite = match suite_selector.map(|s| s.trim().to_ascii_lowercase()) {
-                Some(ref s) if s == "video" => default_video_benchmark_suite(),
-                Some(ref s) if s == "all" || s == "full" => default_full_benchmark_suite(),
-                Some(ref s) if s == "image" || s.is_empty() => default_benchmark_suite(),
-                Some(other) => {
-                    return Err(EvalError::Config(format!(
-                        "unknown --suite `{other}` (expected: image, video, all)"
-                    )));
-                }
-                None => match tracks_hint {
-                    Some(ts) => {
-                        let has_video = ts.contains(&EvalTrack::VideoGeneration);
-                        let has_image = ts.iter().any(|t| *t != EvalTrack::VideoGeneration);
-                        if has_video && has_image {
-                            default_full_benchmark_suite()
-                        } else if has_video {
-                            default_video_benchmark_suite()
-                        } else {
-                            default_benchmark_suite()
-                        }
-                    }
-                    None => default_benchmark_suite(),
-                },
-            };
-            Ok((
-                suite,
-                datasets_dir
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from(".")),
-            ))
-        }
+        None => Err(EvalError::Config(
+            "a benchmark dataset is required: pass `--dataset <org/name[@rev]>` from TensorHub (e.g. `--dataset fidika/dpg-bench@1.0.0` or `--dataset fidika/kontext-bench@1.0.0`), or `--manifest <path.json>` for local development"
+                .into(),
+        )),
     }
 }
 
-fn default_tracks_for_suite(suite_selector: Option<&str>) -> &'static str {
-    match suite_selector.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("video") => "video",
-        Some("all" | "full") => "t2i,ref,edit,video",
-        _ => "t2i,ref,edit",
+fn resolve_tracks_for_suite(
+    tracks: Option<&str>,
+    suite: &BenchmarkSuite,
+) -> Result<Vec<EvalTrack>> {
+    match tracks {
+        Some(csv) => parse_tracks(csv),
+        None => {
+            let present: Vec<EvalTrack> = suite.counts_by_track().keys().copied().collect();
+            if present.is_empty() {
+                Ok(EvalTrack::image_tracks().to_vec())
+            } else {
+                Ok(present)
+            }
+        }
     }
 }
 
@@ -1182,7 +1143,6 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
 
         Commands::Run {
             manifest,
-            suite: suite_selector,
             models,
             tracks,
             items,
@@ -1203,17 +1163,12 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
             overwrite,
             dry_run,
         } => {
-            let tracks_csv = tracks
-                .as_deref()
-                .unwrap_or_else(|| default_tracks_for_suite(suite_selector.as_deref()));
-            let parsed_tracks = parse_tracks(tracks_csv)?;
             let (suite, ds_dir) = load_suite_and_datasets_dir(
                 manifest.as_deref(),
-                suite_selector.as_deref(),
-                Some(&parsed_tracks),
                 datasets_dir.as_deref(),
                 dataset.as_deref(),
             )?;
+            let parsed_tracks = resolve_tracks_for_suite(tracks.as_deref(), &suite)?;
             let catalog = suite.model_catalog();
             let mut selected_models = resolve_models(&models, &catalog)?;
             if models.trim().eq_ignore_ascii_case("all") {
@@ -1284,7 +1239,6 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
 
         Commands::Score {
             manifest,
-            suite: suite_selector,
             datasets_dir,
             dataset,
             results_dir,
@@ -1329,6 +1283,11 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
                 Some(csv) => parse_protocol_modes(csv)?,
                 None => Vec::new(),
             };
+            if let Some(ref csv) = models {
+                for model in parse_csv_list(csv) {
+                    validate_target_label(&model)?;
+                }
+            }
             let vlm_backend = build_optional_vlm_backend(
                 vlm_machine,
                 vlm_target,
@@ -1347,17 +1306,12 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
             let clamped_vlm_batch = vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
             let vlm_judge =
                 vlm_backend.map(|b| VieScoreJudge::new(b).with_preset(parsed_vlm_preset));
-            let tracks_csv = tracks
-                .as_deref()
-                .unwrap_or_else(|| default_tracks_for_suite(suite_selector.as_deref()));
-            let parsed_tracks = parse_tracks(tracks_csv)?;
             let (suite, ds_dir) = load_suite_and_datasets_dir(
                 manifest.as_deref(),
-                suite_selector.as_deref(),
-                Some(&parsed_tracks),
                 datasets_dir.as_deref(),
                 dataset.as_deref(),
             )?;
+            let parsed_tracks = resolve_tracks_for_suite(tracks.as_deref(), &suite)?;
             let lane: EvalLane = eval_lane.parse()?;
             let filtered = suite.filter_items(Some(&parsed_tracks), None);
             let selected_models = match models {
@@ -1841,7 +1795,6 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
 
         Commands::Sheet {
             manifest,
-            suite: suite_selector,
             datasets_dir,
             dataset,
             results_dir,
@@ -1851,8 +1804,6 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
         } => {
             let (suite, ds_dir) = load_suite_and_datasets_dir(
                 manifest.as_deref(),
-                suite_selector.as_deref(),
-                None,
                 datasets_dir.as_deref(),
                 dataset.as_deref(),
             )?;
@@ -2052,7 +2003,6 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
             results_dir,
             out_dir,
             manifest,
-            suite: suite_selector,
             datasets_dir,
             dataset,
             tracks,
@@ -2076,6 +2026,11 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
             video_keyframes,
         } => {
             let parsed_vlm_preset: VlmRubricPreset = vlm_preset.parse()?;
+            if let Some(ref csv) = models {
+                for model in parse_csv_list(csv) {
+                    validate_target_label(&model)?;
+                }
+            }
             let vlm_backend = build_optional_vlm_backend(
                 vlm_machine,
                 vlm_target,
@@ -2098,17 +2053,12 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
                 )
             })?;
 
-            let tracks_csv = tracks
-                .as_deref()
-                .unwrap_or_else(|| default_tracks_for_suite(suite_selector.as_deref()));
-            let parsed_tracks = parse_tracks(tracks_csv)?;
             let (suite, ds_dir) = load_suite_and_datasets_dir(
                 manifest.as_deref(),
-                suite_selector.as_deref(),
-                Some(&parsed_tracks),
                 datasets_dir.as_deref(),
                 dataset.as_deref(),
             )?;
+            let parsed_tracks = resolve_tracks_for_suite(tracks.as_deref(), &suite)?;
             let item_ids = items.as_deref().map(parse_csv_list);
             let filtered = suite.filter_items(Some(&parsed_tracks), item_ids.as_deref());
             if filtered.is_empty() {
@@ -2278,9 +2228,7 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
 
         Commands::PromptExpander {
             models,
-            corpus_preset,
-            corpus,
-            dump_corpus,
+            corpus_file,
             categories,
             items,
             shard,
@@ -2336,18 +2284,6 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
             git_sha,
             gpu,
         } => {
-            if let Some(ref dump_path) = dump_corpus {
-                let preset_corpus = resolve_corpus_preset(&corpus_preset)?;
-                preset_corpus.save_to_path(dump_path)?;
-                println!(
-                    "Exported {} prompt-expander items ({}) to {}",
-                    preset_corpus.items.len(),
-                    preset_corpus.corpus_name,
-                    dump_path.display()
-                );
-                return Ok(ExitCode::SUCCESS);
-            }
-
             for (flag, is_set) in [
                 ("--rewriter-url", rewriter_url.is_some()),
                 ("--rewriter-api-key", rewriter_api_key.is_some()),
@@ -2364,29 +2300,38 @@ fn run_cli_with(cli: Cli) -> Result<ExitCode> {
                 }
             }
 
-            let loaded_corpus = match corpus.as_deref() {
-                Some(path) => PromptExpanderCorpus::load_from_path(path)?,
-                None => resolve_corpus_preset(&corpus_preset)?,
-            };
-
-            let ds_dir = if let Some(ref spec) = dataset {
-                let (_suite, dir, pulled) = resolve_hub_dataset(spec, None)?;
+            let (loaded_corpus, ds_dir) = if let Some(ref spec) = dataset {
+                let (corpus, dir, pulled) =
+                    resolve_hub_prompt_expander_corpus(spec, corpus_file.as_deref())?;
                 eprintln!(
-                    "Dataset {} ({}) materialized at {}",
+                    "Dataset {}{} ({}) materialized at {} ({} files, {} downloaded, {} cached)",
                     pulled.dataset,
-                    pulled.snapshot,
-                    dir.display()
-                );
-                dir
-            } else {
-                datasets_dir.unwrap_or_else(|| {
-                    corpus
+                    pulled
+                        .release
                         .as_deref()
-                        .and_then(Path::parent)
+                        .map(|r| format!("@{r}"))
+                        .unwrap_or_default(),
+                    pulled.snapshot,
+                    dir.display(),
+                    pulled.total_files,
+                    pulled.downloaded_objects,
+                    pulled.cached_objects,
+                );
+                (corpus, dir)
+            } else if let Some(path) = corpus_file.as_deref() {
+                let corpus = PromptExpanderCorpus::load_from_path(path)?;
+                let dir = datasets_dir.unwrap_or_else(|| {
+                    path.parent()
                         .filter(|p| !p.as_os_str().is_empty())
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| PathBuf::from("."))
-                })
+                });
+                (corpus, dir)
+            } else {
+                return Err(EvalError::Config(
+                    "a prompt-expander dataset is required: pass `--dataset <org/name[@rev]>` from TensorHub (e.g. `--dataset fidika/kontext-bench@1.0.0` or `--dataset fidika/dpg-bench@1.0.0`), or `--corpus-file <path.json>` for local development"
+                        .into(),
+                ));
             };
 
             let catalog = prompt_expander_model_catalog();
@@ -2628,15 +2573,47 @@ mod tests {
         drop(g2);
         assert!(!p1.exists(), "TempDir guard must clean up scratch dir on drop");
 
+        let corpus_path = dir.path().join("corpus.json");
+        let fixture_corpus = cozy_eval::prompt_expander::PromptExpanderCorpus {
+            schema_version: cozy_eval::prompt_expander::PROMPT_EXPANDER_SCHEMA_VERSION,
+            corpus_name: "main-temp-dir-smoke".to_owned(),
+            description: "Minimal inline CLI unit-test fixture".to_owned(),
+            items: vec![cozy_eval::prompt_expander::PromptExpanderItem {
+                id: "pe_temp_dir_smoke".to_owned(),
+                track: EvalTrack::TextToImage,
+                category: "terse_draft".to_owned(),
+                draft_prompt: "rainy neon ramen alley".to_owned(),
+                intent_plain: "A rainy neon ramen alley.".to_owned(),
+                reference: None,
+                extra_references: Vec::new(),
+                aspect_ratio: Some("1:1".to_owned()),
+                duration_s: None,
+                expect_audio: false,
+                seed: 4201,
+                is_human: false,
+                expect_scene_change: false,
+                expected_text: Vec::new(),
+                expected_checks: Vec::new(),
+                dialect_tags: Vec::new(),
+                dpg_questions: Vec::new(),
+                geneval_constraints: Vec::new(),
+                absence_checks: Vec::new(),
+                forbid_unsolicited_text: false,
+            }],
+        };
+        fixture_corpus.save_to_path(&corpus_path).unwrap();
+
         let cli = Cli::try_parse_from([
             "cozy-eval",
             "prompt-expander",
+            "--corpus-file",
+            corpus_path.to_str().unwrap(),
             "--dry-run",
             "--skip-judge",
             "--models",
             "qwen-image-2",
             "--items",
-            "pe_terse_01_ramen_shop",
+            "pe_temp_dir_smoke",
             "--results-dir",
             results.to_str().unwrap(),
             "--out-dir",

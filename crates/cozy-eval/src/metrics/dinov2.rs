@@ -17,9 +17,7 @@
 //!   VBench-2.0 DINOv2 temporal subject consistency across sampled video keyframes.
 //! - **Raw Features** ([`NativeDinov2Scorer::extract_features`]): unnormalized post-`layernorm`
 //!   CLS feature vectors for DINOv2-FID / DINOv2-KID distribution metrics.
-//! - Implements [`SubjectSimilarityScorer`] and [`RewardScorer`] so it plugs directly into
-//!   evaluation pipelines, [`crate::metrics::reward::CompositeRewardScorer`], and future
-//!   `strassen-train` RL loops.
+//! - Implements [`SubjectSimilarityScorer`] so it plugs directly into evaluation pipelines.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -36,12 +34,9 @@ use strassen::tensor::{DType, DimVec, Layout, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 use strassen_media::RgbImage;
 
-use crate::manifest::EvalItem;
 use crate::metrics::clip::{clip_cosine_similarity, l2_normalize_f64};
 use crate::metrics::face_id::{TensorMap, parse_safetensors_file_with_limit};
-use crate::metrics::reward::{MediaOutput, RewardScorer, ScoreBreakdown};
 use crate::metrics::similarity::SubjectSimilarityScorer;
-use crate::metrics::video::{VideoEvalConfig, VideoExtractionOutcome, extract_video_data};
 use crate::{EvalError, Result};
 
 /// Standard ImageNet RGB channel mean used by DINOv2 (`BitImageProcessor` default).
@@ -1349,105 +1344,6 @@ impl SubjectSimilarityScorer for NativeDinov2Scorer {
 
     fn score_subject_pair(&self, reference: &RgbImage, candidate: &RgbImage) -> Result<f64> {
         self.dinov2_i(reference, candidate)
-    }
-}
-
-impl RewardScorer for NativeDinov2Scorer {
-    fn name(&self) -> &str {
-        "dinov2"
-    }
-
-    fn score(
-        &self,
-        _item: &EvalItem,
-        output: &MediaOutput,
-        reference: Option<&RgbImage>,
-    ) -> Result<ScoreBreakdown> {
-        match output {
-            MediaOutput::Image(_) => {
-                let Some(ref_img) = reference else {
-                    return ScoreBreakdown::checked(
-                        0.0,
-                        BTreeMap::new(),
-                        Some("no reference image provided for DINOv2-I".to_owned()),
-                    );
-                };
-                let out_img = output.load_primary_rgb()?;
-                let cos = self.dinov2_i(ref_img, &out_img)?;
-                let scalar = ((cos.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0);
-                let mut comps = BTreeMap::new();
-                comps.insert("dinov2_i".to_owned(), cos);
-                ScoreBreakdown::checked(scalar, comps, None)
-            }
-            MediaOutput::Video { path, keyframes } => {
-                let owned_frames: Vec<RgbImage> = if !keyframes.is_empty() {
-                    keyframes.clone()
-                } else {
-                    match extract_video_data(path, &VideoEvalConfig::default())? {
-                        VideoExtractionOutcome::Extracted(data) if !data.keyframes.is_empty() => {
-                            data.keyframes
-                        }
-                        VideoExtractionOutcome::Extracted(_) => {
-                            return Err(EvalError::Metric(format!(
-                                "video `{}` yielded 0 keyframes for DINOv2 scoring",
-                                path.display()
-                            )));
-                        }
-                        VideoExtractionOutcome::ToolUnavailable(reason) => {
-                            return Err(EvalError::Metric(format!(
-                                "cannot decode video `{}` without pre-extracted keyframes ({reason})",
-                                path.display()
-                            )));
-                        }
-                    }
-                };
-                let mut comps = BTreeMap::new();
-                let mut parts = Vec::new();
-                if reference.is_none() && owned_frames.len() < 2 {
-                    return ScoreBreakdown::checked(
-                        0.0,
-                        comps,
-                        Some(
-                            "insufficient frames or reference for DINOv2 video scoring".to_owned(),
-                        ),
-                    );
-                }
-                let ctx = self.new_step_ctx()?;
-                let encode_frames = if owned_frames.len() >= 2 {
-                    owned_frames.as_slice()
-                } else {
-                    &owned_frames[..1]
-                };
-                let mut frame_embs: Vec<Vec<f64>> = Vec::with_capacity(encode_frames.len());
-                for frame in encode_frames {
-                    let raw: Vec<f64> = self
-                        .extract_features_with_ctx(&ctx, frame)?
-                        .into_iter()
-                        .map(f64::from)
-                        .collect();
-                    frame_embs.push(l2_normalize_f64(&raw)?);
-                }
-                if let Some(ref_img) = reference
-                    && let Some(first_emb) = frame_embs.first()
-                {
-                    let ref_raw: Vec<f64> = self
-                        .extract_features_with_ctx(&ctx, ref_img)?
-                        .into_iter()
-                        .map(f64::from)
-                        .collect();
-                    let dinov2_i = clip_cosine_similarity(&ref_raw, first_emb)?;
-                    comps.insert("dinov2_i".to_owned(), dinov2_i);
-                    parts.push(((dinov2_i.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0));
-                }
-                if frame_embs.len() >= 2 {
-                    let cons = dinov2_video_consistency_from_unit_embs(&frame_embs);
-                    comps.insert("dinov2_video_consistency".to_owned(), cons);
-                    parts.push(((cons.clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0));
-                }
-                let scalar = parts.iter().sum::<f64>() / (parts.len() as f64);
-                ScoreBreakdown::checked(scalar, comps, None)
-            }
-        }
     }
 }
 

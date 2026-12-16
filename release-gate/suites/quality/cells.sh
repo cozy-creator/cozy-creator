@@ -21,17 +21,31 @@ done
 
 COZY_EVAL_BIN=${COZY_EVAL_BIN:-$(command -v cozy-eval 2>/dev/null || true)}
 if [ -n "$COZY_EVAL_BIN" ] && [ -x "$COZY_EVAL_BIN" ]; then
+  cozy_eval_dataset=${COZY_EVAL_DATASET:-}
   cozy_eval_manifest=${COZY_EVAL_MANIFEST:-}
   cozy_eval_tracks=${COZY_EVAL_TRACKS:-t2i}
-  manifest_ok=1
-  manifest_args=(--suite image)
-  if [ -n "$cozy_eval_manifest" ]; then
+  manifest_ok=0
+  manifest_args=()
+  if [ -n "$cozy_eval_dataset" ]; then
+    manifest_args=(--dataset "$cozy_eval_dataset")
+    manifest_ok=1
+    if [ -n "$cozy_eval_manifest" ]; then
+      if [ -f "$cozy_eval_manifest" ]; then
+        manifest_args+=(--manifest "$cozy_eval_manifest")
+      else
+        manifest_ok=0
+        expect quality-cozy-eval FAIL "COZY_EVAL_MANIFEST not found: $cozy_eval_manifest"
+      fi
+    fi
+  elif [ -n "$cozy_eval_manifest" ]; then
     if [ -f "$cozy_eval_manifest" ]; then
       manifest_args=(--manifest "$cozy_eval_manifest")
+      manifest_ok=1
     else
-      manifest_ok=0
       expect quality-cozy-eval FAIL "COZY_EVAL_MANIFEST not found: $cozy_eval_manifest"
     fi
+  elif [ "${QUALITY_COZY_EVAL:-0}" = 1 ]; then
+    expect quality-cozy-eval FAIL "QUALITY_COZY_EVAL=1 requires COZY_EVAL_DATASET (e.g. fidika/dpg-bench@1.0.0) or COZY_EVAL_MANIFEST"
   fi
   if [ "$manifest_ok" = 1 ] && [ "${QUALITY_COZY_EVAL:-0}" = 1 ]; then
     cozy_eval_models=${COZY_EVAL_MODELS:-sdxl,flux-3-klein,qwen-image-2-turbo}

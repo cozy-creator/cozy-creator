@@ -130,7 +130,7 @@ impl UnifiedRewardScore {
         }
     }
 
-    /// Export named sub-component scores for `ItemEvalScore::extra_metrics` / `ScoreBreakdown`.
+    /// Export named sub-component scores for `ItemEvalScore::extra_metrics`.
     pub fn to_components(&self) -> BTreeMap<String, f64> {
         let mut map = BTreeMap::new();
         map.insert("unified_reward.alignment".to_owned(), self.alignment);
@@ -168,7 +168,7 @@ impl HpsV3Score {
         }
     }
 
-    /// Export named sub-component scores for `ItemEvalScore::extra_metrics` / `ScoreBreakdown`.
+    /// Export named sub-component scores for `ItemEvalScore::extra_metrics`.
     pub fn to_components(&self) -> BTreeMap<String, f64> {
         let mut map = BTreeMap::new();
         map.insert(

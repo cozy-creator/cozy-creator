@@ -11,7 +11,6 @@ pub mod clip;
 pub mod dinov2;
 pub mod face_id;
 pub mod fid;
-pub mod reward;
 pub mod similarity;
 pub mod ssim;
 pub mod video;

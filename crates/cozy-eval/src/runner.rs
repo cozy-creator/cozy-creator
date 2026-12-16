@@ -26,7 +26,7 @@ use crate::metrics::video::probe_video_file;
 use crate::{EvalError, Result};
 
 /// Protected substrings refused for benchmark scratch project paths.
-const FORBIDDEN_PROJECT_SUBSTRINGS: &[&str] = &["luluka", "documents", "desktop"];
+const FORBIDDEN_PROJECT_SUBSTRINGS: &[&str] = &["documents", "desktop"];
 
 /// Named model or fine-tune/training checkpoint to execute across a suite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -365,23 +365,23 @@ pub fn build_request_payload(
             payload.insert("video".to_owned(), Value::String(abs_str));
         }
         ReferenceStyle::Pictures => {
-            if let Some(ref_rel) = item.reference_path() {
+            let ref_paths = item.all_reference_paths();
+            if !ref_paths.is_empty() {
                 // `hidream-o1` and `hunyuan-image-3` declare `prompt` as plain `Type::Str` and use
-                // `pictures` without `<edit:...>` or `"role": "edit"` parsing; keep `<ref1>` intact
-                // and normalize any `<edit:ref1>` token back to `<ref1>`.
-                let abs_str = resolve_media_path(ref_rel, datasets_dir);
-                payload.insert(
-                    "pictures".to_owned(),
-                    json!([{ "name": "ref1", "image": abs_str }]),
-                );
+                // `pictures` without `<edit:...>` or `"role": "edit"` parsing; normalize any
+                // `<edit:refN>` tokens back to `<refN>` and bind all missing `<ref1>`..`<refN>`.
+                let pics: Vec<Value> = ref_paths
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, rel)| {
+                        let abs_str = resolve_media_path(rel, datasets_dir);
+                        json!({ "name": format!("ref{}", idx + 1), "image": abs_str })
+                    })
+                    .collect();
+                payload.insert("pictures".to_owned(), Value::Array(pics));
                 if spec.prompt_style == PromptStyle::Field && !spec.prompt_field.is_empty() {
-                    let bound_prompt = if item.prompt.contains("<edit:ref1>") {
-                        item.prompt.replace("<edit:ref1>", "<ref1>")
-                    } else if item.prompt.contains("<ref1>") {
-                        item.prompt.clone()
-                    } else {
-                        format!("<ref1> {}", item.prompt)
-                    };
+                    let bound_prompt =
+                        bind_reference_tags(&item.prompt, ref_paths.len(), false, true);
                     payload.insert(spec.prompt_field.clone(), Value::String(bound_prompt));
                 }
             }
@@ -399,32 +399,35 @@ pub fn build_request_payload(
             }
         }
         ReferenceStyle::InlineReferences => {
-            if let Some(ref_rel) = item.reference_path() {
-                let abs_str = resolve_media_path(ref_rel, datasets_dir);
+            let ref_paths = item.all_reference_paths();
+            if let Some(&first_rel) = ref_paths.first() {
+                let first_abs = resolve_media_path(first_rel, datasets_dir);
                 let is_edit_track = item.track == EvalTrack::ImageEdit;
                 if spec.prompt_style == PromptStyle::Field && !spec.prompt_field.is_empty() {
-                    if is_edit_track {
-                        let bound_prompt = if item.prompt.contains("<edit:ref1>") {
-                            item.prompt.clone()
-                        } else if item.prompt.contains("<ref1>") {
-                            item.prompt.replace("<ref1>", "<edit:ref1>")
-                        } else {
-                            format!("<edit:ref1> {}", item.prompt)
-                        };
-                        payload.insert(spec.prompt_field.clone(), Value::String(bound_prompt));
-                    } else if !item.prompt.contains("<ref1>") {
-                        let bound_prompt = format!("<ref1> {}", item.prompt);
-                        payload.insert(spec.prompt_field.clone(), Value::String(bound_prompt));
-                    }
+                    let bound_prompt =
+                        bind_reference_tags(&item.prompt, ref_paths.len(), is_edit_track, false);
+                    payload.insert(spec.prompt_field.clone(), Value::String(bound_prompt));
                 }
-                let ref_entry = if is_edit_track {
-                    json!([{ "name": "ref1", "image": abs_str, "role": "edit" }])
-                } else {
-                    json!([{ "name": "ref1", "image": abs_str }])
-                };
-                payload.insert("references".to_owned(), ref_entry);
+                let refs_arr: Vec<Value> = ref_paths
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, rel)| {
+                        let abs_str = if idx == 0 {
+                            first_abs.clone()
+                        } else {
+                            resolve_media_path(rel, datasets_dir)
+                        };
+                        let name = format!("ref{}", idx + 1);
+                        if idx == 0 && is_edit_track {
+                            json!({ "name": name, "image": abs_str, "role": "edit" })
+                        } else {
+                            json!({ "name": name, "image": abs_str })
+                        }
+                    })
+                    .collect();
+                payload.insert("references".to_owned(), Value::Array(refs_arr));
                 if is_edit_track && spec.edit_use_img2img {
-                    payload.insert("image".to_owned(), Value::String(abs_str));
+                    payload.insert("image".to_owned(), Value::String(first_abs));
                     payload.insert("strength".to_owned(), json!(spec.edit_strength));
                 }
             } else if spec.requires_reference {
@@ -437,6 +440,73 @@ pub fn build_request_payload(
     }
 
     Ok(Value::Object(payload))
+}
+
+/// Normalize and prepend any missing `<ref1>` / `<edit:ref1>`, `<ref2>`, `<ref3>`, ... tokens
+/// required to bind all `ref_count` reference images into a prompt.
+pub(crate) fn bind_reference_tags(
+    prompt: &str,
+    ref_count: usize,
+    use_edit_ref1: bool,
+    strip_edit_tags: bool,
+) -> String {
+    if ref_count == 0 {
+        return prompt.to_owned();
+    }
+    let mut body = if strip_edit_tags {
+        let mut s = prompt.to_owned();
+        for idx in 0..ref_count {
+            let slot = idx + 1;
+            let edit_tag = format!("<edit:ref{slot}>");
+            if s.contains(&edit_tag) {
+                s = s.replace(&edit_tag, &format!("<ref{slot}>"));
+            }
+        }
+        s
+    } else if use_edit_ref1 {
+        if prompt.contains("<edit:ref1>") {
+            prompt.to_owned()
+        } else if prompt.contains("<ref1>") {
+            prompt.replace("<ref1>", "<edit:ref1>")
+        } else {
+            prompt.to_owned()
+        }
+    } else {
+        prompt.to_owned()
+    };
+
+    let mut missing = Vec::new();
+    for idx in 0..ref_count {
+        let slot = idx + 1;
+        let ref_tag = format!("<ref{slot}>");
+        let edit_tag = format!("<edit:ref{slot}>");
+        if idx == 0 {
+            if use_edit_ref1 {
+                if !body.contains("<edit:ref1>") {
+                    missing.push("<edit:ref1>".to_owned());
+                }
+            } else if strip_edit_tags {
+                if !body.contains("<ref1>") {
+                    missing.push("<ref1>".to_owned());
+                }
+            } else if !body.contains("<ref1>") && !body.contains("<edit:ref1>") {
+                missing.push("<ref1>".to_owned());
+            }
+        } else {
+            if strip_edit_tags && body.contains(&edit_tag) {
+                body = body.replace(&edit_tag, &ref_tag);
+            }
+            if !body.contains(&ref_tag) && !body.contains(&edit_tag) {
+                missing.push(ref_tag);
+            }
+        }
+    }
+
+    if missing.is_empty() {
+        body
+    } else {
+        format!("{} {}", missing.join(" "), body)
+    }
 }
 
 fn resolve_media_path(rel_or_abs: &str, datasets_dir: &Path) -> String {
