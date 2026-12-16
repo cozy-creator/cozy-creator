@@ -78,6 +78,10 @@ enum Command {
     New(project::New),
     /// Open the current project in your browser.
     Open(open::Args),
+    /// Unlock the current encrypted project with a passphrase or recovery secret.
+    Unlock(project::vault::UnlockArgs),
+    /// Lock the current encrypted project and unmount its readable view.
+    Lock(project::vault::LockArgs),
     /// Compare two or three pinned local image or video takes at the same source time.
     Compare(compare::Args),
     /// Run a function in the current project.
@@ -330,6 +334,8 @@ async fn dispatch(ctx: &Context, command: Command) -> Result<ExitCode, Error> {
         Command::Prefetch(args) => prefetch::exec(ctx, args).await,
         Command::Key(args) => project::key(ctx, args).await,
         Command::Vault(args) => project::vault::exec(ctx, args).await,
+        Command::Unlock(args) => project::vault::unlock_cmd(ctx, args).await,
+        Command::Lock(args) => project::vault::lock_cmd(ctx, args).await,
         Command::Open(args) => open::exec(ctx, args).await,
         Command::Compare(args) => compare::exec(ctx, args).await,
         Command::Login(args) => account::login(ctx, args).await,

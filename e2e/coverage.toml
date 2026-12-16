@@ -304,6 +304,16 @@ test = "pr: compare-takes.sh and web-3 compare-takes open two or three pinned lo
 "--port" = "pr: entrypoint parser, loopback listener and preserved config tests"
 test = "pr: entrypoints, a private window of $BROWSER's Chrome started at the page's address; open_outside (cl-1179), outside a project Cozy Creator's root, one notice, exit 0, --json's note; --json starting none, and with no private-window browser nothing opened, the address and one line; web-open opens the link in a browser; web-restart, a tab through a Calcifer restart and what's typed as cozy locks; page_http (commands) refuses what must be; open_unlocks (projectvault), a locked project unlocked at a terminal by passphrase or recovery secret, refused with --json or from a pipe"
 
+[unlock]
+test = "pending: top-level alias for cozy vault unlock (same handler as vault unlock; unit-tested in crates/cli)"
+"--passphrase-file" = "pending: top-level alias for cozy vault unlock --passphrase-file"
+"--recovery-file" = "pending: top-level alias for cozy vault unlock --recovery-file"
+"--idle" = "pending: top-level alias for cozy vault unlock --idle"
+"--max-duration" = "pending: top-level alias for cozy vault unlock --max-duration"
+
+[lock]
+test = "pending: top-level alias for cozy vault lock (same handler as vault lock; unit-tested in crates/cli)"
+
 ["vault"]
 "--directory" = "pr: projectvault: convert and rekey from outside the backing folder"
 

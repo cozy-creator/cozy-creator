@@ -314,7 +314,7 @@ async fn watch_stream(
     let mut final_state: Option<WorkflowState> = None;
     while let Some(ev) = stream.next().await {
         if ctx.json {
-            if output::try_ndjson(&ev)? == output::StdoutState::Closed {
+            if output::try_ndjson(&workflow_ndjson_event(&ev))? == output::StdoutState::Closed {
                 return Ok(ExitCode::SUCCESS);
             }
         } else {
@@ -488,6 +488,17 @@ async fn fetch_output(
         output::say(ctx, &format!("{name}: {}", output::link(ctx, &abs)));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn workflow_ndjson_event(ev: &WorkflowEvent) -> output::TypedEvent<&WorkflowEvent> {
+    let kind = match &ev.kind {
+        WorkflowEventKind::Status { .. } => "workflow.status",
+        WorkflowEventKind::Log { .. } => "workflow.log",
+        WorkflowEventKind::Step { .. } => "workflow.step",
+        WorkflowEventKind::Output { .. } => "workflow.output",
+        WorkflowEventKind::Done { .. } => "workflow.done",
+    };
+    output::TypedEvent { kind, payload: ev }
 }
 
 fn render_event(ev: &WorkflowEvent) {
@@ -738,5 +749,80 @@ mod tests {
         assert!(!validate_output_dest("wf-1", 2, dir.path()).unwrap());
         assert!(!validate_output_dest("wf-1", 2, &dir.path().join("new_dir")).unwrap());
         assert!(validate_output_dest("wf-1", 1, &file_like).unwrap());
+    }
+
+    #[test]
+    fn workflow_ndjson_events_carry_type_discriminator_for_every_variant() {
+        let state = WorkflowState {
+            id: "wf-123".into(),
+            name: "pipeline.wasm".into(),
+            status: WorkflowStatus::Running,
+            wasm_sha256: "a".repeat(64),
+            started_at_ms: 1000,
+            ..Default::default()
+        };
+        let done_state = WorkflowState {
+            status: WorkflowStatus::Succeeded,
+            finished_at_ms: Some(2000),
+            ..state.clone()
+        };
+        let cases = [
+            (
+                WorkflowEventKind::Status {
+                    state: state.clone(),
+                },
+                "workflow.status",
+                "status",
+            ),
+            (
+                WorkflowEventKind::Log {
+                    level: "info".into(),
+                    message: "line 1\nline 2".into(),
+                },
+                "workflow.log",
+                "log",
+            ),
+            (
+                WorkflowEventKind::Step {
+                    target: "sdxl/generate".into(),
+                    run_id: "wf-123-step-1".into(),
+                    status: "completed".into(),
+                },
+                "workflow.step",
+                "step",
+            ),
+            (
+                WorkflowEventKind::Output {
+                    name: "final".into(),
+                    artifact_ref: "attempt:r1/image/0".into(),
+                },
+                "workflow.output",
+                "output",
+            ),
+            (
+                WorkflowEventKind::Done { state: done_state },
+                "workflow.done",
+                "done",
+            ),
+        ];
+
+        for (seq, (kind, expected_type, expected_event)) in cases.into_iter().enumerate() {
+            let ev = WorkflowEvent {
+                seq: seq as u64 + 1,
+                at_ms: 1000 + seq as i64,
+                kind,
+            };
+            let line = output::format_ndjson(&workflow_ndjson_event(&ev));
+            assert!(
+                !line.contains('\n'),
+                "NDJSON line must be single-line: {line}"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(parsed["type"], expected_type);
+            assert_eq!(parsed["event"], expected_event);
+            assert_eq!(parsed["seq"], seq as u64 + 1);
+            let round_trip: WorkflowEvent = serde_json::from_str(&line).unwrap();
+            assert_eq!(round_trip, ev);
+        }
     }
 }
