@@ -3,7 +3,7 @@
 import type { Container, FederatedPointerEvent } from "pixi.js"
 import { takesKeys } from "../../ui/press"
 import type { Viewport as PixiViewport } from "pixi-viewport"
-import type { CanvasStore, ElementNode } from "../CanvasStore"
+import { placingOf, type CanvasStore, type ElementNode } from "../CanvasStore"
 import type { Box } from "../graph"
 import { aspectOf, bodyBox, bodyWidth, NARROWEST, watched, WIDEST } from "../shown"
 import type { Board } from "./Board"
@@ -272,12 +272,12 @@ export function createInteraction(o: InteractionOptions): Interaction {
     // A box waiting on a download or an install: its words lead to it on its machine (cl-1205, cl-1218).
     if (part === "waits") {
       const leads = scene.leadsOf(name)
-      if (leads) store.showWaited(leads.machine, leads.on)
+      if (leads) store.ports.showWaited(leads.machine, leads.on)
       return
     }
     if (part === "cancel") {
       const view = store.get(name), take = view && watched(view)
-      if (view?.placing) store.cancel(name)
+      if (placingOf(view)) store.cancel(name)
       else if (take) store.cancelTake(name, { id: take.id, run: take.run })
       else store.cancelRender(name)
       return
@@ -312,7 +312,7 @@ export function createInteraction(o: InteractionOptions): Interaction {
     const owner = store.inPlace
     if (!owner) return
     owner.pulled = false
-    requestAnimationFrame(() => { if (store.inPlace === owner) store.fitHere(true) })
+    requestAnimationFrame(() => { if (store.inPlace === owner) store.ports.fitHere(true) })
   }
 
   /** What a press began is undone: a drag goes back, a pull goes back, a marquee keeps what it selected. */
@@ -366,10 +366,10 @@ export function createInteraction(o: InteractionOptions): Interaction {
     const anchor = anchorNode()
     if (event.key === "Enter") {
       const view = anchor ? store.get(anchor.data.name) : undefined
-      if (anchor && view?.asset && !view.placing && view.draft === undefined) {
+      if (anchor && view?.asset && !placingOf(view) && view.ui.draftName === undefined) {
         event.preventDefault()
         event.stopImmediatePropagation()
-        store.openHere(anchor.data.name)
+        store.ports.openHere(anchor.data.name)
       }
       return
     }

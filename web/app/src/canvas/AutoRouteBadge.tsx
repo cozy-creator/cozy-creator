@@ -8,7 +8,7 @@ import {
   formatAutoRouteSummary,
   formatParamValue,
 } from "./autoRoute"
-import type { ElementView } from "./CanvasStore"
+import { placingOf, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { useClosesInPlace } from "./RenderOnNew"
 import { shownOf } from "./shown"
@@ -18,7 +18,7 @@ import "./FocusParameters.css"
  * Compact collapsible Focus take provenance inspector for `cozy/auto` renders.
  * Reads the shown take's `Version.routed` provenance and offers a 1-click "Pin this setup" action.
  */
-export function AutoRouteBadge({ name, view }: { name: string; view: ElementView }) {
+export function AutoRouteBadge({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const { client } = useConnection()
   const tools = useSignal(store.tools)
@@ -29,7 +29,7 @@ export function AutoRouteBadge({ name, view }: { name: string; view: ElementView
   const shown = shownOf(view)
   const versionNumber = shown?.number
   const servedName = store.servedName(name)
-  const enabled = Boolean(store.projectId && view.here && !view.placing && versionNumber !== undefined)
+  const enabled = Boolean(store.projectId && view.ui.here && !placingOf(view) && versionNumber !== undefined)
 
   const { data } = useQuery({
     queryKey: [

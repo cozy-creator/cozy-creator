@@ -154,8 +154,8 @@ export function clipOf(store: CanvasStore, name: string, fps: number): ClipNow |
   const field = shown?.field ?? view?.asset?.kind
   if (field !== "video" && field !== "image") return null
   return {
-    clip: mention(view?.name ?? name),
-    name: view?.name ?? name,
+    clip: mention(view?.localName ?? name),
+    name: view?.localName ?? name,
     field,
     frames: field === "image" ? Math.round(STILL_S * fps) : undefined,
     sha256: shown?.sha256,

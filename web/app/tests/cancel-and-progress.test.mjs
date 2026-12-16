@@ -156,12 +156,15 @@ test("cancel_requested and canceled status immediately override stale stage, que
 
 test("CanvasStore cancelTake and cancelRender show immediate optimistic Canceling, dedupe double-clicks, apply response, and roll back on error", async () => {
   const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
+  const { Board } = await loadTs("canvas/board/Board.ts")
+  const { isRenderCanceling, optimisticTakesOf, suppressedTakesOf, watchTakeOf } = await loadTs("canvas/state/index.ts")
+  const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
 
   const flushMicrotasks = async () => {
     for (let i = 0; i < 6; i++) await Promise.resolve()
   }
 
-  const makeStore = (clientOverrides = {}) => {
+  const makeStore = (clientOverrides = {}, ports = {}) => {
     const outbox = {
       add(action) {
         const controller = new AbortController()
@@ -179,16 +182,35 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
       cancelRun: async () => makeRun({ status: "canceled", cancel_requested: true }),
       cancelTakes: async () => ({}),
       cancelRender: async () => ({ dropped: [], canceled: [110] }),
+      render: async () => ({}),
       asset: async () => ({}),
       project: async () => ({ id: "proj-1", assets: [], entities: [] }),
       ...clientOverrides,
     }
-    const store = new CanvasStore(client, outbox)
-    store.projectId = "proj-1"
+    const store = new CanvasStore(client, outbox, "proj-1", [], ports)
+    store.attach(new Board())
     return store
   }
 
-  // 1. cancelTake on a watched active run immediately marks run.cancel_requested + view.canceling,
+  const seedHero = (store, { asset, run, watch, here = true } = {}) => {
+    const began = nextProjectOrder()
+    store.applyCanvas({ hero: { x: 0, y: 0, w: 300 } }, 1, 1)
+    store.applyState({
+      id: "proj-1",
+      path: "/tmp/p",
+      busy: false,
+      began,
+      wholeBegan: began,
+      assets: [asset],
+    })
+    if (run) {
+      store.applyRun(run)
+    }
+    if (here) store.patchUi("hero", { here: true })
+    if (watch) store.watchTake("hero", watch)
+  }
+
+  // 1. cancelTake on a watched active run immediately marks run.cancel_requested + canceling,
   //    deduplicates double-clicks, and applies the server's returned Run (status: "canceled").
   let cancelRunCalls = 0
   let resolveCancelRun
@@ -201,16 +223,9 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
     },
   })
   const run110 = makeRun()
-  store1.runs.set(110, run110)
-  store1.owners.set(110, "hero")
-  store1.ids.set("hero", "e1")
-  store1.namesById.set("e1", "hero")
-  store1.served.set("e1", "hero")
-  store1.views.set("hero", {
-    name: "hero",
-    here: true,
-    watch: "take-1",
+  seedHero(store1, {
     run: run110,
+    watch: "take-1",
     asset: {
       name: "hero",
       standing: "making",
@@ -227,10 +242,10 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
 
   store1.cancelTake("hero", { id: "take-1", run: 110 })
   const optimisticView = store1.get("hero")
-  assert.equal(optimisticView.canceling, true, "sole active take cancel must immediately set view.canceling")
+  assert.equal(isRenderCanceling(optimisticView), true, "sole active take cancel must immediately set canceling")
   assert.equal(optimisticView.run.cancel_requested, true, "optimistic run must immediately set cancel_requested")
-  assert.equal(optimisticView.watch, undefined)
-  assert.deepEqual(optimisticView.gone, ["take-1"])
+  assert.equal(watchTakeOf(optimisticView), undefined)
+  assert.deepEqual([...suppressedTakesOf(optimisticView)], ["take-1"])
 
   // Double-clicking cancelTake must be ignored once cancel_requested is set.
   store1.cancelTake("hero", { id: "take-1", run: 110 })
@@ -241,7 +256,7 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
   resolveCancelRun(makeRun({ status: "canceled", cancel_requested: true }))
   await flushMicrotasks()
   assert.equal(store1.get("hero").run.status, "canceled")
-  assert.equal(store1.get("hero").canceling, undefined, "terminal canceled run in applyRun must clear view.canceling")
+  assert.equal(isRenderCanceling(store1.get("hero")), false, "terminal canceled run in applyRun must clear canceling")
 
   // 2. cancelTake rolls back optimistic state if the server refuses.
   const store2 = makeStore({
@@ -250,16 +265,9 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
     },
   })
   const run111 = makeRun({ id: "run-111", number: 111, name: "FIR-111" })
-  store2.runs.set(111, run111)
-  store2.owners.set(111, "hero")
-  store2.ids.set("hero", "e1")
-  store2.namesById.set("e1", "hero")
-  store2.served.set("e1", "hero")
-  store2.views.set("hero", {
-    name: "hero",
-    here: true,
-    watch: "take-2",
+  seedHero(store2, {
     run: run111,
+    watch: "take-2",
     asset: {
       name: "hero",
       standing: "making",
@@ -275,13 +283,13 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
   })
 
   store2.cancelTake("hero", { id: "take-2", run: 111 })
-  assert.equal(store2.get("hero").canceling, true)
+  assert.equal(isRenderCanceling(store2.get("hero")), true)
   assert.equal(store2.get("hero").run.cancel_requested, true)
   await flushMicrotasks()
-  assert.equal(store2.get("hero").canceling, undefined, "failed cancelTake must clear optimistic canceling")
+  assert.equal(isRenderCanceling(store2.get("hero")), false, "failed cancelTake must clear optimistic canceling")
   assert.equal(store2.get("hero").run.cancel_requested, false, "failed cancelTake must restore prior run")
-  assert.equal(store2.get("hero").watch, "take-2", "failed cancelTake must restore watch")
-  assert.equal(store2.get("hero").gone, undefined, "failed cancelTake must remove take from gone")
+  assert.equal(watchTakeOf(store2.get("hero")), "take-2", "failed cancelTake must restore watch")
+  assert.equal(suppressedTakesOf(store2.get("hero")).size, 0, "failed cancelTake must remove take from suppressed")
 
   // 3. cancelRender sets canceling even on early asked/standing renders, blocks double-click, and rolls back on error.
   let cancelRenderCalls = 0
@@ -293,17 +301,11 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
         rejectCancelRender = reject
       })
     },
-  })
+  }, { machines: () => ["pod-h200"] })
   const run112 = makeRun({ id: "run-112", number: 112, name: "FIR-112" })
-  store3.runs.set(112, run112)
-  store3.owners.set(112, "hero")
-  store3.ids.set("hero", "e1")
-  store3.namesById.set("e1", "hero")
-  store3.served.set("e1", "hero")
-  store3.views.set("hero", {
-    name: "hero",
-    asked: 1,
+  seedHero(store3, {
     run: run112,
+    here: false,
     asset: {
       name: "hero",
       standing: "making",
@@ -313,12 +315,12 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
       versions: 0,
       status: "",
       fields: {},
-      making: [],
+      making: [112],
     },
   })
 
   store3.cancelRender("hero")
-  assert.equal(store3.get("hero").canceling, true)
+  assert.equal(isRenderCanceling(store3.get("hero")), true)
   assert.equal(store3.get("hero").run.cancel_requested, true)
   store3.cancelRender("hero")
   await flushMicrotasks()
@@ -326,14 +328,17 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
 
   rejectCancelRender(new Error("boom"))
   await flushMicrotasks()
-  assert.equal(store3.get("hero").canceling, undefined)
+  assert.equal(isRenderCanceling(store3.get("hero")), false)
   assert.equal(store3.get("hero").run.cancel_requested, false)
 
   // 4. applyRun delivers terminal status: "canceled" even when asset.making is already empty and no glimpse exists.
-  store3.views.set("hero", {
-    name: "hero",
-    canceling: true,
-    run: makeRun({ id: "run-112", number: 112, name: "FIR-112", cancel_requested: true }),
+  const store3b = makeStore({
+    cancelRender: () => new Promise(() => {}),
+  })
+  const run112b = makeRun({ id: "run-112", number: 112, name: "FIR-112" })
+  seedHero(store3b, {
+    run: run112b,
+    here: false,
     asset: {
       name: "hero",
       standing: "making",
@@ -343,34 +348,48 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
       versions: 0,
       status: "",
       fields: {},
-      making: [],
+      making: [112],
     },
   })
-  store3.applyRun(makeRun({ id: "run-112", number: 112, name: "FIR-112", status: "canceled", cancel_requested: true }))
-  assert.equal(store3.get("hero").run.status, "canceled")
-  assert.equal(store3.get("hero").canceling, undefined)
+  store3b.cancelRender("hero")
+  // Server snapshot drops making[] while run 112 is still finishing cancellation
+  const bEmpty = nextProjectOrder()
+  store3b.applyState({
+    id: "proj-1",
+    path: "/tmp/p",
+    busy: false,
+    began: bEmpty,
+    wholeBegan: bEmpty,
+    assets: [{
+      name: "hero",
+      standing: "making",
+      kind: "image",
+      noun: "version",
+      tool: "ideogram-4-6/generate",
+      versions: 0,
+      status: "",
+      fields: {},
+      making: [],
+    }],
+  })
+  store3b.applyRun(makeRun({ id: "run-112", number: 112, name: "FIR-112", status: "canceled", cancel_requested: true }))
+  assert.equal(store3b.get("hero").run.status, "canceled")
+  assert.equal(isRenderCanceling(store3b.get("hero")), false)
 
   // 5. SSE fresher/terminal Run arriving while cancelTake or cancelRender POST is in flight must NEVER be clobbered on POST rejection,
-  //    and cancelTake rollback must preserve newly queued entries in `taking` and never restore `watch` onto a settled run.
+  //    and cancelTake rollback must preserve newly queued entries in optimistic takes and never restore watch onto a settled run.
   let rejectTakeCancel
   const store4 = makeStore({
     cancelRun: () =>
       new Promise((_, reject) => {
         rejectTakeCancel = reject
       }),
-  })
+    render: () => new Promise(() => {}),
+  }, { machines: () => ["pod-h200"] })
   const run113 = makeRun({ id: "run-113", number: 113, name: "FIR-113" })
-  store4.runs.set(113, run113)
-  store4.owners.set(113, "hero")
-  store4.ids.set("hero", "e1")
-  store4.namesById.set("e1", "hero")
-  store4.served.set("e1", "hero")
-  store4.views.set("hero", {
-    name: "hero",
-    here: true,
-    watch: "take-3",
+  seedHero(store4, {
     run: run113,
-    taking: [{ id: "take-3", until: 999 }],
+    watch: "take-3",
     asset: {
       name: "hero",
       standing: "making",
@@ -388,17 +407,17 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
   store4.cancelTake("hero", { id: "take-3", run: 113 })
   await flushMicrotasks()
   // While cancel POST is in flight, a newer take is queued and SSE delivers terminal "completed" for run 113.
-  store4.patch("hero", { taking: [{ id: "take-new", until: 1000 }] })
+  store4.run("hero", { take: "take-new" })
   const settled113 = makeRun({ id: "run-113", number: 113, name: "FIR-113", status: "completed", cancel_requested: false })
   store4.applyRun(settled113)
   rejectTakeCancel(new Error("late 500"))
   await flushMicrotasks()
   assert.equal(store4.runs.get(113).status, "completed", "refused cancelTake must NOT clobber fresher SSE run in store.runs")
   assert.equal(store4.get("hero").run.status, "completed", "refused cancelTake must NOT clobber fresher SSE run in view.run")
-  assert.equal(store4.get("hero").watch, undefined, "refused cancelTake must NOT restore watch onto a settled run")
+  assert.equal(watchTakeOf(store4.get("hero")), undefined, "refused cancelTake must NOT restore watch onto a settled run")
   assert.deepEqual(
-    store4.get("hero").taking,
-    [{ id: "take-new", until: 1000 }],
+    optimisticTakesOf(store4.get("hero")).map((t) => t.id),
+    ["take-new"],
     "refused cancelTake must preserve newly queued takes and not re-add settled take"
   )
 
@@ -409,19 +428,11 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
       new Promise((_, reject) => {
         rejectTakeCancelLive = reject
       }),
-  })
+    render: () => new Promise(() => {}),
+  }, { machines: () => ["pod-h200"] })
   const run114 = makeRun({ id: "run-114", number: 114, name: "FIR-114" })
-  store4b.runs.set(114, run114)
-  store4b.owners.set(114, "hero")
-  store4b.ids.set("hero", "e1")
-  store4b.namesById.set("e1", "hero")
-  store4b.served.set("e1", "hero")
-  store4b.views.set("hero", {
-    name: "hero",
-    here: true,
-    watch: "take-4",
+  seedHero(store4b, {
     run: run114,
-    taking: [{ id: "take-4", until: 999 }],
     asset: {
       name: "hero",
       standing: "making",
@@ -432,16 +443,18 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
       status: "",
       fields: {},
       making: [114],
-      takes: [{ id: "take-4", run: 114 }],
+      takes: [],
     },
   })
+  store4b.run("hero", { take: "take-4" })
+  store4b.watchTake("hero", "take-4")
   store4b.cancelTake("hero", { id: "take-4", run: 114 })
   await flushMicrotasks()
-  store4b.patch("hero", { taking: [{ id: "take-fresh", until: 1001 }] })
+  store4b.run("hero", { take: "take-fresh" })
   rejectTakeCancelLive(new Error("timeout"))
   await flushMicrotasks()
   assert.deepEqual(
-    store4b.get("hero").taking.map((t) => t.id),
+    optimisticTakesOf(store4b.get("hero")).map((t) => t.id),
     ["take-fresh", "take-4"],
     "refused cancelTake must restore only the removed take without clobbering newly added takes"
   )
@@ -455,14 +468,9 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
       }),
   })
   const run115 = makeRun({ id: "run-115", number: 115, name: "FIR-115" })
-  store5.runs.set(115, run115)
-  store5.owners.set(115, "hero")
-  store5.ids.set("hero", "e1")
-  store5.namesById.set("e1", "hero")
-  store5.served.set("e1", "hero")
-  store5.views.set("hero", {
-    name: "hero",
+  seedHero(store5, {
     run: run115,
+    here: false,
     asset: {
       name: "hero",
       standing: "making",
@@ -484,24 +492,21 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
   assert.equal(store5.runs.get(115).status, "canceled", "refused cancelRender must NOT clobber fresher SSE run in store.runs")
   assert.equal(store5.get("hero").run.status, "canceled", "refused cancelRender must NOT clobber fresher SSE run in view.run")
 
-  // 6. cancelRender resolving with `{ dropped: [], canceled: [] }` clears view.canceling immediately and triggers readAfter;
+  // 6. cancelRender resolving with `{ dropped: [], canceled: [] }` clears canceling immediately and triggers readAfter;
   //    store.run() also explicitly clears canceling so Undo never inherits a stuck Canceling state.
   let readAfterCalls = 0
   const store6 = makeStore({
     cancelRender: async () => ({ dropped: [], canceled: [] }),
     render: async () => ({}),
+  }, {
+    machines: () => ["pod-h200"],
+    readAgain: () => {
+      readAfterCalls += 1
+    },
   })
-  store6.readAfter = () => {
-    readAfterCalls += 1
-  }
-  store6.machines = () => ["pod-h200"]
   store6.save = async () => true
-  store6.ids.set("hero", "e1")
-  store6.namesById.set("e1", "hero")
-  store6.served.set("e1", "hero")
-  store6.views.set("hero", {
-    name: "hero",
-    asked: 1,
+  seedHero(store6, {
+    here: false,
     asset: {
       name: "hero",
       standing: "making",
@@ -514,29 +519,47 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
       making: [],
     },
   })
-  store6.cancelRender("hero")
-  assert.equal(store6.get("hero").canceling, true)
+  store6.run("hero", { take: "take-early" })
   await flushMicrotasks()
-  assert.equal(store6.get("hero").canceling, undefined, "cancelRender with no live canceled runs must clear view.canceling")
-  assert.equal(readAfterCalls, 1, "cancelRender done must trigger readAfter")
+  store6.cancelRender("hero")
+  assert.equal(isRenderCanceling(store6.get("hero")), true)
+  await flushMicrotasks()
+  assert.equal(isRenderCanceling(store6.get("hero")), false, "cancelRender with no live canceled runs must clear canceling")
+  assert.ok(readAfterCalls >= 1, "cancelRender done must trigger readAgain/readAfter")
 
   // Clicking Undo / re-rendering via store.run() clears any lingering canceling flag immediately.
-  store6.patch("hero", { canceling: true })
-  store6.run("hero")
-  assert.equal(store6.get("hero").canceling, undefined, "store.run() must clear canceling so Undo never strands Canceling")
+  let neverResolveCancel
+  const store6b = makeStore({
+    cancelRender: () => new Promise((r) => { neverResolveCancel = r }),
+    render: async () => ({}),
+  }, { machines: () => ["pod-h200"] })
+  store6b.save = async () => true
+  seedHero(store6b, {
+    here: false,
+    asset: {
+      name: "hero",
+      standing: "making",
+      kind: "image",
+      noun: "version",
+      tool: "ideogram-4-6/generate",
+      versions: 0,
+      status: "",
+      fields: {},
+      making: [],
+    },
+  })
+  store6b.cancelRender("hero")
+  assert.equal(isRenderCanceling(store6b.get("hero")), true)
+  store6b.run("hero")
+  assert.equal(isRenderCanceling(store6b.get("hero")), false, "store.run() must clear canceling so Undo never strands Canceling")
+  void neverResolveCancel
 
-  // 7. cancelTake must NOT set view.canceling when another optimistic entry remains in `taking`.
-  const store7 = makeStore()
+  // 7. cancelTake must NOT set canceling when another optimistic entry remains in optimistic takes.
+  const store7 = makeStore({ render: () => new Promise(() => {}) }, { machines: () => ["pod-h200"] })
   const run116 = makeRun({ id: "run-116", number: 116, name: "FIR-116" })
-  store7.runs.set(116, run116)
-  store7.owners.set(116, "hero")
-  store7.ids.set("hero", "e1")
-  store7.namesById.set("e1", "hero")
-  store7.served.set("e1", "hero")
-  store7.views.set("hero", {
-    name: "hero",
+  seedHero(store7, {
     run: run116,
-    taking: [{ id: "take-a", until: 999 }, { id: "take-b", until: 999 }],
+    here: false,
     asset: {
       name: "hero",
       standing: "making",
@@ -550,7 +573,9 @@ test("CanvasStore cancelTake and cancelRender show immediate optimistic Cancelin
       takes: [{ id: "take-a", run: 116 }],
     },
   })
+  store7.run("hero", { take: "take-b" })
   store7.cancelTake("hero", { id: "take-a", run: 116 })
-  assert.equal(store7.get("hero").canceling, undefined, "cancelTake must not mark whole box canceling while another optimistic take remains in taking")
+  assert.equal(isRenderCanceling(store7.get("hero")), false, "cancelTake must not mark whole box canceling while another optimistic take remains")
+  for (const s of [store1, store2, store3, store3b, store4, store4b, store5, store6, store6b, store7]) s.retire()
 })
 

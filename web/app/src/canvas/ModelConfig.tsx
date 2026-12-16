@@ -4,7 +4,7 @@ import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
 import { useSignal } from "../ui/signal"
 import type { Tool } from "../api/calcifer"
-import type { CanvasStore, ElementView } from "./CanvasStore"
+import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { useCanvasStore, useElement } from "./context"
 import { modelChoiceLabel, type PickerSlot, slotsOf, withTriggers } from "./ModelPicker"
 import { insertAtCaret } from "./triggers"
@@ -25,7 +25,7 @@ function rowsOf(value: unknown, slot: string, declared: PickerSlot | undefined):
 }
 
 /** All effective model and LoRA override rows for a box. */
-export function activeModelRows(store: CanvasStore, name: string, view: ElementView | undefined, tool: Tool | undefined): Row[] {
+export function activeModelRows(store: CanvasStore, name: string, view: NodeRecord | undefined, tool: Tool | undefined): Row[] {
   const slots = slotsOf(tool)
   const models = entryOf(store.valueOf(name, "models"))
   const chosen = new Set(slots.map((slot) => slot.slot))

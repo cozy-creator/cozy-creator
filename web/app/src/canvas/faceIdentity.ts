@@ -7,6 +7,7 @@ import { operationOf } from "./palette"
 import { baseOf, splitRolePrefix } from "./ranges"
 import { enhancedModelKey } from "./rewrite"
 import { madeHere, type Shown } from "./shown"
+import { placingOf, type NodeOverlay, type NodeUiState } from "./state"
 import { mentionsIn, rowsIn, withMentions } from "./text"
 import { numbersOf, SELF, versionIn, versionOf } from "./versions"
 
@@ -17,9 +18,8 @@ export const FACE_IDENTITY_MODES = ["off", "refine", "lock"] as const
 export type FaceIdentityMode = (typeof FACE_IDENTITY_MODES)[number]
 
 export type FocusFaceIdentityView = {
-  here?: boolean
-  hereWords?: boolean
-  placing?: unknown
+  ui: Pick<NodeUiState, "here" | "hereWords">
+  overlay: NodeOverlay
 }
 
 export interface MediaPickerCandidate {
@@ -503,7 +503,7 @@ export function shouldShowFaceIdentity({
   resolveKind: (mention: string) => string | undefined
   hasImageCandidates?: boolean
 }): boolean {
-  if (!view.here || !view.hereWords || view.placing) return false
+  if (!view.ui.here || !view.ui.hereWords || placingOf(view as never)) return false
   if (!supportsFaceIdentity(tool)) return false
   if (isMatchFacesOn(parseFaceIdentity(values[FACE_IDENTITY_FIELD]))) return true
   if (hasImageCandidates) return true

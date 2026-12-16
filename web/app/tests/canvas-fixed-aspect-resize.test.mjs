@@ -17,7 +17,7 @@ function createTestHarness(views, poses, tools) {
   }
 
   globalThis.Element = FakeElement
-  globalThis.document = { activeElement: null, body: new FakeElement() }
+  globalThis.document = { activeElement: null, body: new FakeElement(), visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
   globalThis.window = {
     addEventListener(type, fn) {
       if (!winListeners.has(type)) winListeners.set(type, new Set())
@@ -173,15 +173,30 @@ test("Canvas-mode corner resize is strictly fixed-aspect proportional for genera
 
   const views = {
     empty_img: {
-      name: "empty_img",
+      id: "id-empty_img",
+      localName: "empty_img",
+      overlay: { kind: "idle" },
+      pose: { kind: "synced", box: { x: 0, y: 0, w: 300 } },
+      render: { kind: "quiet" },
+      ui: {},
       asset: { name: "empty_img", kind: "image", tool: "img-gen/draw", fields: { aspect_ratio: "1:1" } },
     },
     empty_vid: {
-      name: "empty_vid",
+      id: "id-empty_vid",
+      localName: "empty_vid",
+      overlay: { kind: "idle" },
+      pose: { kind: "synced", box: { x: 400, y: 0, w: 360 } },
+      render: { kind: "quiet" },
+      ui: {},
       asset: { name: "empty_vid", kind: "video", tool: "vid-gen/shot", fields: { aspect_ratio: "16:9" } },
     },
     rendered_photo: {
-      name: "rendered_photo",
+      id: "id-rendered_photo",
+      localName: "rendered_photo",
+      overlay: { kind: "idle" },
+      pose: { kind: "synced", box: { x: 900, y: 0, w: 240 } },
+      render: { kind: "quiet" },
+      ui: {},
       asset: { name: "rendered_photo", kind: "image", sha256: "sha256:abc", path: "photo.png", field: "image", width: 1200, height: 800 },
     },
   }
@@ -313,13 +328,25 @@ test("Variable aspect ratio resizing stays strictly scoped to Focus mode when co
   const { reshapes } = await loadTs("canvas/shown.ts")
 
   // Empty generating tool node -> reshapes (in Focus, hereWords is true so Corner mounts).
-  const emptyTool = { name: "gen", asset: { name: "gen", kind: "image", tool: "img-gen/draw", fields: {} } }
+  const emptyTool = {
+    id: "id-gen",
+    localName: "gen",
+    overlay: { kind: "idle" },
+    pose: { kind: "synced", box: { x: 0, y: 0, w: 300 } },
+    render: { kind: "quiet" },
+    ui: {},
+    asset: { name: "gen", kind: "image", tool: "img-gen/draw", fields: {} },
+  }
   assert.equal(reshapes(emptyTool), true)
 
   // Tool node that already has a rendered image, viewing that take (!hereWords) -> does NOT reshape.
   const renderedTake = {
-    name: "gen",
-    here: true,
+    id: "id-gen",
+    localName: "gen",
+    overlay: { kind: "idle" },
+    pose: { kind: "synced", box: { x: 0, y: 0, w: 300 } },
+    render: { kind: "quiet" },
+    ui: { here: true },
     asset: {
       name: "gen",
       kind: "image",
@@ -331,13 +358,16 @@ test("Variable aspect ratio resizing stays strictly scoped to Focus mode when co
   assert.equal(reshapes(renderedTake), false)
 
   // Same tool node after clicking "+ New take" / "Edit" in Focus (hereWords: true) -> reshapes for the new take.
-  assert.equal(reshapes({ ...renderedTake, hereWords: true }), true)
+  assert.equal(reshapes({ ...renderedTake, ui: { ...renderedTake.ui, hereWords: true } }), true)
 
   // Raw imported image (no tool) -> NEVER reshapes, even if hereWords were somehow set.
   const rawImage = {
-    name: "photo",
-    here: true,
-    hereWords: true,
+    id: "id-photo",
+    localName: "photo",
+    overlay: { kind: "idle" },
+    pose: { kind: "synced", box: { x: 0, y: 0, w: 300 } },
+    render: { kind: "quiet" },
+    ui: { here: true, hereWords: true },
     asset: { name: "photo", kind: "image", sha256: "sha256:222", path: "p.png", field: "image", width: 800, height: 600 },
   }
   assert.equal(reshapes(rawImage), false)

@@ -1,4 +1,5 @@
 import { Container, Graphics, Rectangle, Sprite, Texture, TilingSprite } from "pixi.js"
+import { glimpseOf, isRenderAsked, isRenderCanceling, landedOf, placingOf } from "../CanvasStore"
 import type { Box } from "../graph"
 import { BODY, FAR, HEAD, nameTopOf, SMALL, SUB_ROW, TITLE, TRASH_TOP, UNDER, UNTOOL, hexOf } from "../shown"
 import { mentionRoleOf } from "../ranges"
@@ -96,7 +97,7 @@ export class CardView {
     if (node.name !== this.name) { this.name = node.name; for (const [part, area] of this.parts) hits.set(area, { name: node.name, part }) }
     // Compared in place, not joined into a string: a frame of a pan allocates nothing per card.
     const inputs = this.inputs
-    const next = [node.box.w, node.box.h, node.selected, node.view.draft !== undefined, state.hover, state.resizing, state.dropTarget, state.broken,
+    const next = [node.box.w, node.box.h, node.selected, node.view.ui.draftName !== undefined, state.hover, state.resizing, state.dropTarget, state.broken,
       env.theme, env.band, env.titleSize, env.resolution, env.epoch] as const
     let same = this.shown === show && this.signature !== "" && inputs.length === next.length
     for (let i = 0; i < next.length; i++) if (inputs[i] !== next[i]) { inputs[i] = next[i]; same = false }
@@ -204,7 +205,7 @@ export class CardView {
       this.header(show, node, state, w, far, colors, label, env)
       if (!far) this.under(show, body, w, colors, label, env.zoom)
     }
-    if (show.progress?.fraction !== undefined && !node.view.canceling && !["canceling", "canceled", "failed"].includes(show.progress.phase)) {
+    if (show.progress?.fraction !== undefined && !isRenderCanceling(node.view) && !["canceling", "canceled", "failed"].includes(show.progress.phase)) {
       const meter = { x: body.x, y: body.y, w: body.w * Math.min(0.99, show.progress.fraction), h: Math.min(body.h, 3 / env.zoom) }
       this.ink.rect(meter.x, meter.y, meter.w, meter.h).fill(colors.running)
       this.drawn.meter = meter
@@ -214,7 +215,7 @@ export class CardView {
     this.pin(env.zoom)
     if (state.dropTarget) this.dashed(this.ink, { x: body.x - 4, y: body.y - 4, w: body.w + 8, h: body.h + 8 }, colors.ember, 2 / Math.min(1, env.zoom))
     this.area("body", body)
-    const canResize = Boolean(node.view.asset) && !node.view.placing && !far && !show.entity && !show.collapsed
+    const canResize = Boolean(node.view.asset) && !placingOf(node.view) && !far && !show.entity && !show.collapsed
     const corner = { x: body.x + body.w - 18, y: body.y + body.h - 18, w: 22, h: 22 }
     if (canResize && (state.hover || node.selected || state.resizing)) {
       const c = corner
@@ -236,7 +237,7 @@ export class CardView {
     const size = env.titleSize
     const y = nameTopOf(size)
     let left = 2
-    const naming = node.view.draft !== undefined
+    const naming = node.view.ui.draftName !== undefined
     // Green first, at its top left, while a version is unseen (cl-1105); a run's queued, running or failed dot beside it.
     const dots = naming ? [] : [show.unseen ? colors.unseen : -1, show.state && show.state !== "unseen" ? colors[show.state] : -1].filter((color) => color >= 0)
     if (dots.length) {
@@ -249,8 +250,9 @@ export class CardView {
       this.area("dot", { x: 0, y: cy - dot, w: span + 4, h: dot * 2 })
       left = span + 8
     } else this.area("dot", null)
-    const hasControl = !far && !naming && (node.view.asset || node.view.landed || node.view.placing)
-    const hasCollapse = hasControl && node.view.asset?.kind === "text" && !node.view.placing
+    const placing = placingOf(node.view)
+    const hasControl = !far && !naming && Boolean(node.view.asset || landedOf(node.view) || placing)
+    const hasCollapse = hasControl && node.view.asset?.kind === "text" && !placing
     const hasDetach = hasCollapse && Boolean(show.attachedTo) && (Boolean(state.hover) || node.selected)
     const controlsWidth = (hasControl ? 30 : 0) + (hasCollapse ? 26 : 0) + (hasDetach ? 26 : 0)
     const hasVersion = !far && !naming && show.version ? width(show.version, SMALL) + 10 : 0
@@ -271,7 +273,7 @@ export class CardView {
     const x = w - 26, top = TRASH_TOP, hot = state.hover === "delete" || state.hover === "cancel"
     const color = hot ? colors.ink : colors.mute
     if (hot) this.ink.roundRect(x - 2, top, 28, 28, 6).fill({ color: colors.ink, alpha: 0.08 })
-    if (node.view.placing) {
+    if (placing) {
       this.ink.moveTo(x + 7, top + 8).lineTo(x + 19, top + 20).moveTo(x + 19, top + 8).lineTo(x + 7, top + 20).stroke({ width: 1.7, color })
       this.area("cancel", { x: x - 2, y: top, w: 28, h: 28 })
     } else {
@@ -555,7 +557,7 @@ export class CardView {
   private syncLatent(env: CardEnv) {
     const { node } = this.input!
     const view = node.view, run = node.runContext?.run ?? view.run, kind = view.asset?.kind
-    const wanted = run?.status === "in_progress" && run.machine_state !== "queued" && view.viewed === undefined && !view.glimpse && !view.asset?.pinned && (kind === "image" || kind === "video") ? run.number : undefined
+    const wanted = run?.status === "in_progress" && run.machine_state !== "queued" && view.ui.viewed === undefined && !glimpseOf(view) && !view.asset?.pinned && (kind === "image" || kind === "video") ? run.number : undefined
     if (this.latent && this.latent.run !== wanted) { this.latent.handle.release(); this.latent.sprite.destroy(); this.latent = undefined }
     if (wanted !== undefined && !this.latent) {
       const sprite = new Sprite({ texture: Texture.EMPTY, eventMode: "none" })
@@ -629,8 +631,8 @@ export class CardView {
   /** What's held over a box that takes it (app.css .card.hot): an ember outline 2px off it, in a soft 6px ember halo. The selection and the
    *  hover are the scene's (Scene.rings), in screen pixels over every card. */
   private hot(node: SceneNode, body: Box, colors: Palette) {
-    if (node.selected || !node.view.hot) return
-    const edge = node.view.refused ? colors.failed : colors.ember
+    if (node.selected || !node.view.ui.hot) return
+    const edge = node.view.ui.refused ? colors.failed : colors.ember
     this.ink.rect(body.x - 4, body.y - 4, body.w + 8, body.h + 8).stroke({ width: 8, color: colors.ember, alpha: 0.22, alignment: 0.5 })
     this.ink.rect(body.x - 3, body.y - 3, body.w + 6, body.h + 6).stroke({ width: 2, color: edge, alignment: 0.5 })
   }
@@ -644,11 +646,11 @@ export class CardView {
     const view = node.view
     const body = pictureBox(node)
     body.x -= node.box.x; body.y -= node.box.y
-    const rendering = !view.here && Boolean(view.asset?.standing === "making" || view.queued || view.asked !== undefined)
+    const rendering = !view.ui.here && Boolean(view.asset?.standing === "making" || view.ui.queued || isRenderAsked(view))
     const main = this.pictures.get("main")
     const loading = Boolean(main && !main.handle?.texture && main.next && !main.next.failed && !main.local)
     const indeterminate = Boolean(
-      !view.here && show.progress && show.progress.fraction === undefined && !view.canceling
+      !view.ui.here && show.progress && show.progress.fraction === undefined && !isRenderCanceling(view)
       && !["canceling", "canceled", "failed", "local"].includes(show.progress.phase),
     )
     const still = env.reduced || env.software

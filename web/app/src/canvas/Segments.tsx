@@ -4,7 +4,7 @@ import type { Pickup } from "../api/calcifer"
 import { machinesQuery, runResultQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { useSignal } from "../ui/signal"
-import type { ElementView } from "./CanvasStore"
+import { glimpseOf, isRenderAsked, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { timedList } from "./controls"
 import { useFullScreen } from "./FullScreen"
@@ -37,12 +37,12 @@ export const bare = (take: string) => take.replace(/^<|>$/g, "")
 
 /** A video being made, nothing of it landed yet: in Focus it has a finished take's player from the first, filled in as what it makes so far
  *  comes (Paul, 11-12), so the take lands in its place. */
-export const beingMade = (view: ElementView) =>
-  !shownOf(view) && view.asset?.kind === "video" && !view.asset.timeline && (view.asset.standing === "making" || Boolean(view.queued) || view.asked !== undefined || Boolean(view.glimpse))
+export const beingMade = (view: NodeRecord) =>
+  !shownOf(view) && view.asset?.kind === "video" && !view.asset.timeline && (view.asset.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view) || Boolean(glimpseOf(view)))
 
 /** Under a video looked at in Focus: the one transport every video has (cl-965). Full screen, its track goes over the picture with it,
  *  above it (cl-1080). */
-export function VideoTransport({ name, view }: { name: string; view: ElementView }) {
+export function VideoTransport({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const shown = shownOf(view)
   const fps = shown?.fps ?? FPS
@@ -62,7 +62,7 @@ export function VideoTransport({ name, view }: { name: string; view: ElementView
 /** Its track (Paul, 11-12; cl-965): the take's segments as spans on the time ruler every video has, the one the playhead is in marked,
  *  and Redo from there. Only whole segments are redone, each continuing from the frames before it, so every later one goes again too.
  *  Segment 1 offers no redo: that's a new take. A take its tool said no seams of is one span. Above it, what the take went on from. */
-export function Segments({ name, view, inFrame = false }: { name: string; view: ElementView; inFrame?: boolean }) {
+export function Segments({ name, view, inFrame = false }: { name: string; view: NodeRecord; inFrame?: boolean }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const shown = shownOf(view)
@@ -93,7 +93,7 @@ export function Segments({ name, view, inFrame = false }: { name: string; view: 
   // What this take went on from: another box's take, or its own from a seam.
   const made: Pickup | null | undefined = making ? null : view.asset?.prefixes?.find((version) => version.number === shown?.number)?.pickup
   const of = made ? store.mentionOf(bare(made.take), name) : null
-  const own = of?.name === store.resolveName(name)
+  const own = of?.name === name
   const last = making ? length : shown?.duration_ms ? framesIn(shown.duration_ms, fps) : 0
   const blocks = last ? segmentsOf(pickup && seams ? seams : [], last) : []
   const at = blocks.length ? Math.min(blocks.length - 1, segmentAt(frame, pickup && seams ? seams : [])) : 0
@@ -154,20 +154,20 @@ export function Segments({ name, view, inFrame = false }: { name: string; view: 
 
 /** In the frame of a draft that goes on from a take (cl-951): its kept part's last frame, what's kept and what's made again, the two
  *  on one line, and Cancel, back to a plain draft. */
-export function LeadIn({ name, view }: { name: string; view: ElementView }) {
+export function LeadIn({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const held = useHeld()
-  const going = view.continuing
+  const going = view.ui.continuing
   const said = going ? store.mentionOf(bare(going.take), name) : null
   const source = said ? store.get(said.name) : undefined
   const version = source?.asset?.prefixes?.find((held) => held.number === said?.number)
   const seams = useSeams(version?.run ?? undefined)
   const file: Shown | null = going ? store.fileOf(bare(going.take), name) : null
   if (!going || !said || !file?.duration_ms) return null
-  const fps = view.continuingFps ?? file.fps ?? FPS
+  const fps = view.ui.continuingFps ?? file.fps ?? FPS
   const last = framesIn(file.duration_ms, fps)
-  const own = said.name === store.resolveName(name)
+  const own = said.name === name
   const take = `<${said.name}.${said.number}>`
   const end = pickupAt(last, last, tools.get(view.asset?.tool ?? "")?.pickup ?? undefined) ?? last
   const blocks = seams ? segmentsOf(seams, last) : null
@@ -206,11 +206,11 @@ export function LeadIn({ name, view }: { name: string; view: ElementView }) {
 
 /** On a draft that can go on from a video: pick one of the other boxes' takes to continue from its end (cl-951). A take let go on the
  *  box does the same. */
-export function ContinueFrom({ name, view }: { name: string; view: ElementView }) {
+export function ContinueFrom({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   useSignal(store.names)
-  if (view.continuing || !tools.get(view.asset?.tool ?? "")?.pickup) return null
+  if (view.ui.continuing || !tools.get(view.asset?.tool ?? "")?.pickup) return null
   const takes = store.videoTakes(name)
   if (!takes.length) return null
   return (

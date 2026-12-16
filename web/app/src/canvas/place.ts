@@ -3,13 +3,24 @@ import { lost } from "../api/outbox"
 import { hashFile, inLine, sendFile } from "../api/upload"
 import { say } from "../ui/notes"
 import type { Asset, Imported, Card, Tool, Opened } from "../api/calcifer"
-import { CARD_WIDTH, type CanvasStore, type CarriedFile, type MediaKind, type Pushes, type Stage } from "./CanvasStore"
+import {
+  CARD_WIDTH,
+  asNodeId,
+  placingOf,
+  type CanvasStore,
+  type CarriedFile,
+  type MediaKind,
+  type NodeRecord,
+  type PlacingStage,
+  type Pushes,
+} from "./CanvasStore"
+import { NOT_YET, QUIET_RENDER } from "./state"
 import { clampCardBox, clampWorldPoint } from "./board/Camera"
 import { startingFields, TEXT_TOOL } from "./controls"
 import { type CopiedBox, copyOf } from "./copy"
 import { asName, nameKey, stemName } from "./names"
 import { pictureSize } from "./pictureSize"
-import { heightFor, underOf } from "./shown"
+import { heightFor, underOf, valuesOf } from "./shown"
 import { mentionsMoved } from "./text"
 
 const GAP = 32
@@ -83,20 +94,29 @@ export class Placer {
     const placing = files.map((file, i) => {
       const media = mediaOf(file)
       const stem = stemName(file.name) || "file"
-      const view = { name: stem, placing: { media, stage: "waiting" as const, stem, abort: new AbortController() }, aspect: pictures[i]?.aspect }
+      const placingInfo = { media, stage: "waiting" as const, stem, abort: new AbortController() }
+      const tempRecord: NodeRecord = {
+        id: asNodeId(`placing-probe:${i}`),
+        localName: stem,
+        serverName: null,
+        overlay: { kind: "creating", tempId: asNodeId(`placing-probe:${i}`), stage: "placing", seq: NOT_YET, placing: placingInfo },
+        pose: { kind: "synced", card: { x: 0, y: 0 } },
+        render: QUIET_RENDER,
+        ui: { aspect: pictures[i]?.aspect },
+      }
       // As tall as it is drawn, and the room it keeps under it: no box of the drop lies on another, so none of them moves.
-      return { file, media, view, tall: heightFor(view, CARD_WIDTH) + underOf(view) }
+      return { file, media, stem, placingInfo, aspect: pictures[i]?.aspect, tall: heightFor(tempRecord, CARD_WIDTH) + underOf(tempRecord) }
     })
     for (let row = 0; row * columns < placing.length; row++) {
       const boxes = placing.slice(row * columns, (row + 1) * columns)
-      boxes.forEach(({ file, view, tall }, column) => {
+      boxes.forEach(({ file, stem, placingInfo, aspect, tall }, column) => {
         const i = row * columns + column
         const key = `placing:${++this.nextKey}`
         const at = clampCardBox({ x: Math.round(left + column * (CARD_WIDTH + GAP)), y: Math.round(top), w: CARD_WIDTH }, tall)
         // Its step is made when it's sent; what it pushes aside as it's dropped is part of it already.
         const by = edit ?? crypto.randomUUID()
-        this.store.addPlacing(key, view.name, view.placing, at, { naming: files.length === 1 && !then, preview: pictures[i]?.url, aspect: view.aspect }, by)
-        void this.run(key, file, view.placing.abort.signal, at, then, by, !edit)
+        this.store.addPlacing(key, stem, placingInfo, at, { naming: files.length === 1 && !then, preview: pictures[i]?.url, aspect }, by)
+        void this.run(key, file, placingInfo.abort.signal, at, then, by, !edit)
       })
       top += Math.max(...boxes.map(({ tall }) => tall)) + GAP
     }
@@ -161,8 +181,8 @@ export class Placer {
     const key = `copies-${crypto.randomUUID()}`
     const placing = boxes.map(({ from, at }) => {
       const view = this.store.get(from)!
-      const asset: Asset = { ...view.asset!, fields: { ...view.asset!.fields, ...view.sent, ...view.drafts }, etag: undefined, making: undefined, rendering: undefined }
-      return { wanted: asset.name, view: { asset, aspect: view.aspect, viewed: view.viewed }, dropped: at }
+      const asset: Asset = { ...view.asset!, fields: valuesOf(view) as Asset["fields"], etag: undefined, making: undefined, rendering: undefined }
+      return { wanted: asset.name, spec: { asset, aspect: view.ui.aspect, viewed: view.ui.viewed }, dropped: at }
     })
     const said = boxes.length === 1 ? boxes[0].from : `${boxes.length} boxes`
     const names = this.store.placeAll(
@@ -178,7 +198,7 @@ export class Placer {
     const moved = new Map(boxes.map(({ from }, i) => [nameKey(from), names[i]]))
     for (const name of names) {
       const asset = this.store.get(name)?.asset
-      if (asset) this.store.patch(name, { asset: { ...asset, fields: mentionsMoved(asset.fields, moved) as Asset["fields"] } })
+      if (asset) this.store.patchCreatingAsset(name, { ...asset, fields: mentionsMoved(asset.fields, moved) as Asset["fields"] })
     }
     return names
   }
@@ -282,7 +302,8 @@ export class Placer {
 
   /** In the queue at once; sent once `bytes` are held and it's named, as it's called and where it is by then. */
   private async ask(key: string, bytes: Promise<string>, dropped: { x: number; y: number; w: number }, edit: string, own: boolean, placing: AbortSignal): Promise<string> {
-    if (own && !this.store.history.stepOf({ edit })) this.store.newStep(`Added ${this.store.get(key)!.name}`, [], edit)
+    const stem = placingOf(this.store.get(key))?.stem ?? key
+    if (own && !this.store.history.stepOf({ edit })) this.store.newStep(`Added ${stem}`, [], edit)
     this.store.joinStep(edit, [key])
     const once = `import-${crypto.randomUUID()}`
     // What its drop pushed aside goes with it, the same on every try: one request, one transaction, one entry.
@@ -302,8 +323,7 @@ export class Placer {
           }
           if (over || !this.store.get(key)) throw new Error("Cancelled")
           this.stage(key, "adding")
-          this.store.beginAdding()
-          asked = { digest, name: this.store.get(key)!.name, at: this.store.position(key) ?? dropped, pushes: this.store.pushesFor(edit) }
+          asked = { digest, name: placingOf(this.store.get(key))?.stem ?? key, at: this.store.position(key) ?? dropped, pushes: this.store.pushesFor(edit) }
         }
         const { digest, name, at, pushes } = asked
         return this.client.import(await this.project(), once, { source: digest, name, at, moves: pushes.moves, placed: pushes.placed }, { once: signal, edit })
@@ -314,13 +334,12 @@ export class Placer {
       return answer.name
     } finally {
       over = true
-      if (asked) this.store.endAdding()
     }
   }
 
   /** Where it's got, which nothing shows: only Cancel reads it. */
-  private stage(key: string, stage: Stage) {
-    if (this.store.get(key)?.placing?.stage !== stage) this.store.patchPlacing(key, { stage })
+  private stage(key: string, stage: PlacingStage) {
+    if (placingOf(this.store.get(key))?.stage !== stage) this.store.patchPlacing(key, { stage })
   }
 
   private async hashAndSend(key: string, file: File, signal: AbortSignal): Promise<string> {

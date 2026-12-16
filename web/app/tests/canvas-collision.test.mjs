@@ -323,7 +323,7 @@ test("Paul live repro: renaming fibo2 from image_1 then dragging flux.2 never du
   store.openName("image_1")
   store.acceptName("image_1", "fibo2")
   await new Promise((r) => setTimeout(r, 10))
-  assert.equal(store.get("fibo2")?.name, "fibo2")
+  assert.equal(store.get("fibo2")?.localName, "fibo2")
   assert.equal(store.get("fibo2")?.asset?.tool, "fibo-2/image")
 
   // 3. Now user drags out flux.2 (whose tool.name is ALSO "image_1"!) at (500, 100).
@@ -331,12 +331,11 @@ test("Paul live repro: renaming fibo2 from image_1 then dragging flux.2 never du
   assert.equal(second, "image_1", "flux.2 gets free name image_1, distinct from fibo2")
   assert.notEqual(second, "fibo2")
 
-  // CRITICAL: resolveName("image_1") must resolve to "image_1" (NOT stale alias "fibo2"!),
-  // and store.get("image_1") must return flux.2's view, NOT fibo2's view!
-  assert.equal(store.resolveName("image_1"), "image_1")
-  assert.equal(store.get("image_1")?.name, "image_1")
+  // CRITICAL: store.get("image_1") must return flux.2's distinct NodeId record, NOT fibo2's!
+  assert.notEqual(store.idOf("image_1"), store.idOf("fibo2"))
+  assert.equal(store.get("image_1")?.localName, "image_1")
   assert.equal(store.get("image_1")?.asset?.tool, "flux-2/image")
-  assert.equal(store.get("fibo2")?.name, "fibo2")
+  assert.equal(store.get("fibo2")?.localName, "fibo2")
   assert.equal(store.get("fibo2")?.asset?.tool, "fibo-2/image")
 
   // Distinct positions (not collapsing onto fibo2's position!).

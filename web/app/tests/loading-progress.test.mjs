@@ -196,7 +196,12 @@ test("board presentation shows live elapsed time across active non-settled phase
     box: { x: 0, y: 0, w: 240, h: 180 },
     selected: false,
     view: {
-      name,
+      id: `n-${name}`,
+      localName: name,
+      overlay: { kind: "idle" },
+      pose: { kind: "synced", box: { x: 0, y: 0, w: 240 } },
+      render: { kind: "quiet" },
+      ui: {},
       asset: { name, standing: "making", kind: "image", noun: "version", tool: "minimax-h3-image/generate", versions: 0, status: "", fields: {} },
       run,
     },

@@ -17,7 +17,7 @@ import { type Ask, asked, giveUp } from "../app/making"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import { AssetMenu } from "./AssetMenu"
-import { CARD_WIDTH, CanvasStore, type ElementNode } from "./CanvasStore"
+import { CARD_WIDTH, CanvasStore, placingOf, type ElementNode } from "./CanvasStore"
 import { CanvasStoreProvider, useCanvasStore, useElement } from "./context"
 import { carriedAt, LET_GO, type Load, type LetGo } from "./carry"
 import { boxAt, carriedOver, letGo } from "./checkpoints"
@@ -136,10 +136,12 @@ function ProjectSync({ id }: { id: string }) {
   }, [stream, store, id])
   useEffect(() => bridge.onRun((run) => store.applyRun(run)), [bridge, store])
   useEffect(() => {
-    store.readAgain = (names, fresh) => bridge.readAgain(id, names, fresh)
-    store.forget = (names) => bridge.forget(id, names)
-    store.forgotten = (names) => bridge.forgotten(id, names)
-    store.readWhole = () => bridge.changed(id, {})
+    return store.bindPorts({
+      readAgain: (names, fresh) => bridge.readAgain(id, names, fresh),
+      forget: (names) => bridge.forget(id, names),
+      forgotten: (names) => bridge.forgotten(id, names),
+      readWhole: () => bridge.changed(id, {}),
+    })
   }, [bridge, store, id])
   return null
 }
@@ -166,9 +168,10 @@ function useMachines(store: CanvasStore, pinned: string[]) {
   const key = names.join()
   // biome-ignore lint/correctness/useExhaustiveDependencies: the names, as text
   useEffect(() => {
-    store.machines = () => names
+    const unbind = store.bindPorts({ machines: () => names })
     store.machineSet.set(key)
     if (names.length) store.machineUp()
+    return unbind
   }, [store, key])
   return isPending ? null : names
 }
@@ -189,8 +192,12 @@ function Addressed({ name, enter, leave }: { name: string; enter: (name: string)
   const names = useSignal(store.names)
   // biome-ignore lint/correctness/useExhaustiveDependencies: names tells it the project has been read
   useEffect(() => {
-    if (there) enter(store.resolveName(name))
-    else if (store.hasRead) leave()
+    if (there) enter(name)
+    else if (store.hasRead) {
+      // During an in-Focus rename, `focusedName` already holds the new name while React Router commits `hereRenamed`.
+      const focused = store.focusedName.get()
+      if (focused === null || focused === name) leave()
+    }
   }, [there, name, names, store, enter, leave])
   return null
 }
@@ -397,55 +404,56 @@ function Canvas({
   }, [showMotion])
   const closingAddress = useRef<string | null>(null)
   // Once arrived, Focus fits and moves its own image camera.
-  store.fitHere = () => {}
-  store.enterFocus = (room) => {
-    const travel = focusTravel.current
-    if (!travel || travel.started || store.inPlace !== travel.owner || !store.focusEntering.get()) return
-    const pane = stage.current?.querySelector(".canvas-root")?.getBoundingClientRect()
-    const others = (ms: number) => flow.fade.hide(store.idOf(travel.owner.name) ?? flow.byName(travel.owner.name)?.id ?? null, ms)
-    // No room to draw in on: Focus shows where it is, never held hidden.
-    if (!room || room.width <= 0 || room.height <= 0 || !pane) {
+  store.bindPorts({
+    fitHere: () => {},
+    enterFocus: (room) => {
+      const travel = focusTravel.current
+      if (!travel || travel.started || store.inPlace !== travel.owner || !store.focusEntering.get()) return
+      const pane = stage.current?.querySelector(".canvas-root")?.getBoundingClientRect()
+      const others = (ms: number) => flow.fade.hide(store.idOf(travel.owner.name) ?? flow.byName(travel.owner.name)?.id ?? null, ms)
+      // No room to draw in on: Focus shows where it is, never held hidden.
+      if (!room || room.width <= 0 || room.height <= 0 || !pane) {
+        clearTimeout(focusFallback.current)
+        focusFallback.current = undefined
+        others(0)
+        store.focusEntering.set(false)
+        return
+      }
+      travel.started = true
+      const token = transition.current
+      const { body } = travel
+      const zoom = Math.min(room.width / body.w, room.height / body.h)
+      const viewport = {
+        x: room.x - pane.left + (room.width - body.w * zoom) / 2 - body.x * zoom,
+        y: room.y - pane.top + (room.height - body.h * zoom) / 2 - body.y * zoom,
+        zoom,
+      }
+      let done = false
+      const arrived = () => {
+        if (done) return
+        done = true
+        clearTimeout(focusFallback.current)
+        focusFallback.current = undefined
+        if (transition.current !== token || focusTravel.current !== travel || store.inPlace !== travel.owner) return
+        if (!sameView(flow.getViewport(), viewport)) void flow.setViewport(viewport, { clamp: false })
+        store.focusEntering.set(false)
+      }
+      // Focus shows as the move ends, landed or cut short on the way (a wheel, a key, another move): the Camera says either. The other boxes
+      // fade out as it moves (Paul, 11-17), each from where it is.
+      const ms = focusMs()
+      others(ms)
       clearTimeout(focusFallback.current)
-      focusFallback.current = undefined
-      others(0)
-      store.focusEntering.set(false)
-      return
-    }
-    travel.started = true
-    const token = transition.current
-    const { body } = travel
-    const zoom = Math.min(room.width / body.w, room.height / body.h)
-    const viewport = {
-      x: room.x - pane.left + (room.width - body.w * zoom) / 2 - body.x * zoom,
-      y: room.y - pane.top + (room.height - body.h * zoom) / 2 - body.y * zoom,
-      zoom,
-    }
-    let done = false
-    const arrived = () => {
-      if (done) return
-      done = true
-      clearTimeout(focusFallback.current)
-      focusFallback.current = undefined
-      if (transition.current !== token || focusTravel.current !== travel || store.inPlace !== travel.owner) return
-      if (!sameView(flow.getViewport(), viewport)) void flow.setViewport(viewport, { clamp: false })
-      store.focusEntering.set(false)
-    }
-    // Focus shows as the move ends, landed or cut short on the way (a wheel, a key, another move): the Camera says either. The other boxes
-    // fade out as it moves (Paul, 11-17), each from where it is.
-    const ms = focusMs()
-    others(ms)
-    clearTimeout(focusFallback.current)
-    focusFallback.current = setTimeout(arrived, ms + 150)
-    glide(flow.setViewport(viewport, { duration: ms, clamp: false }), arrived)
-  }
+      focusFallback.current = setTimeout(arrived, ms + 150)
+      glide(flow.setViewport(viewport, { duration: ms, clamp: false }), arrived)
+    },
+  })
   /** Focus one asset while preserving Wander's camera and palette state. */
   const writeHere = useCallback(
     (name: string, options?: { immediate?: boolean }) => {
-      name = store.resolveName(name)
       closingAddress.current = null
       if (store.inPlace?.name === name) return
       const view = store.get(name)
-      if (!view?.asset || view.placing || view.draft !== undefined) return
+      if (!view?.asset || placingOf(view) || view.ui.draftName !== undefined) return
       // Once a visit, at its first box: one opened from another, or again on the way back, keeps it.
       visit.current ??= flow.getViewport()
       store.restZoom = visit.current.zoom
@@ -455,14 +463,14 @@ function Canvas({
       setHoming(false)
       if (store.inPlace) {
         void store.save(store.inPlace.name)
-        store.patch(store.inPlace.name, { here: undefined, hereWords: undefined })
+        store.patchUi(store.inPlace.name, { here: undefined, hereWords: undefined })
       }
       const owner = { name }
       store.inPlace = owner
       store.view(name)
       const words = !view.asset.prefixes?.length && !view.asset.sha256
       if (words) store.focusing = name
-      store.patch(name, { here: true, hereWords: words || undefined })
+      store.patchUi(name, { here: true, hereWords: words || undefined })
       if (store.writeOnOpen === name) store.writeNext(name, true)
       store.writeOnOpen = null
       const nextView = store.get(name) ?? view
@@ -478,13 +486,14 @@ function Canvas({
     },
     [store, flow, setHoming],
   )
-  store.openHere = (name: string) => {
-    const key = store.resolveName(name)
-    const view = store.get(key)
-    if (!view?.asset || view.placing || view.draft !== undefined) return
-    writeHere(key)
-    navigate(to(`assets/${encodeURIComponent(key)}`))
-  }
+  store.bindPorts({
+    openHere: (name: string) => {
+      const view = store.get(name)
+      if (!view?.asset || placingOf(view) || view.ui.draftName !== undefined) return
+      writeHere(name)
+      navigate(to(`assets/${encodeURIComponent(name)}`))
+    },
+  })
   const stopWriting = useCallback(() => {
     const held = store.inPlace
     const palette = toolsBeforeFocus.current
@@ -499,7 +508,7 @@ function Canvas({
     store.inPlace = null
     if (held) {
       void store.save(held.name)
-      store.patch(held.name, { here: undefined, hereWords: undefined })
+      store.patchUi(held.name, { here: undefined, hereWords: undefined })
       store.view(held.name)
     }
     store.focusEntering.set(false)
@@ -532,23 +541,24 @@ function Canvas({
     stopWriting()
     navigate(to())
   }, [store, navigate, stopWriting, to])
-  store.leaveHere = leaveHere
+  store.bindPorts({
+    leaveHere,
+    hereRenamed: (name) => navigate(to(focusedAssetPath(name)), { replace: true }),
+  })
   useEffect(() => {
     if (store.focusedName.get() === null && toolsBeforeFocus.current !== null) stopWriting()
   }, [store, focusedName, stopWriting])
-  store.hereRenamed = (name) => navigate(to(focusedAssetPath(name)), { replace: true })
   const enterAddressed = useCallback((name: string) => {
     const current = openedNow.current
-    const resolved = store.resolveName(name)
-    if (!current || store.resolveName(current) !== resolved || closingAddress.current === resolved) return
-    writeHere(resolved)
-  }, [store, writeHere])
+    if (!current || current !== name || closingAddress.current === name) return
+    writeHere(name)
+  }, [writeHere])
   // The address says which box is being worked on, so a reload or Back finds it, and anything else leaves it.
   useEffect(() => {
     const current = openedNow.current
-    if (!current || store.resolveName(current) !== closingAddress.current) closingAddress.current = null
+    if (!current || current !== closingAddress.current) closingAddress.current = null
     if (!current) stopWriting()
-  }, [opened, store, stopWriting])
+  }, [opened, stopWriting])
   const picker = useRef<HTMLInputElement>(null)
   const settling = useRef<ReturnType<typeof setTimeout>>(undefined)
   const pointer = useRef<{ x: number; y: number } | null>(null)
@@ -591,19 +601,21 @@ function Canvas({
       fitted = true
       keepViewport(store.projectId, flow.getViewport())
     }
-    store.onFirstRead = async () => {
-      if (flow.getNodes().length || !store.projectId) return fitOnce()
-    }
-    store.onPlaced = fitOnce
-    store.askMachine = () => navigate(to("machines"))
-    store.showWaited = (machine, on) => navigate(to(leadsTo({ machine, on })))
-    store.rent = (pick) => {
-      const chosen = pick ? `?${new URLSearchParams({ rent: pick.sku, gpus: String(pick.gpus) })}` : ""
-      navigate(`${to("machines")}${chosen}`)
-    }
+    const unbindPorts = store.bindPorts({
+      onFirstRead: async () => {
+        if (flow.getNodes().length || !store.projectId) return fitOnce()
+      },
+      onPlaced: fitOnce,
+      askMachine: () => navigate(to("machines")),
+      showWaited: (machine, on) => navigate(to(leadsTo({ machine, on }))),
+      rent: (pick) => {
+        const chosen = pick ? `?${new URLSearchParams({ rent: pick.sku, gpus: String(pick.gpus) })}` : ""
+        navigate(`${to("machines")}${chosen}`)
+      },
+    })
     const stopDrawn = flow.subscribeDrawn(() => { if (flow.hasDrawn) void fitOnce() })
     store.attach(flow)
-    return () => { stopDrawn(); store.detach() }
+    return () => { unbindPorts(); stopDrawn(); store.detach() }
   }, [store, flow, saved, openedOn, bridge, navigate, to, keepView, keepViewport])
 
   /** Where the last zoom of the buttons or keys is going, so a second press steps on from there, not from part of the way. */
@@ -622,7 +634,7 @@ function Canvas({
   const zoomTo = useCallback(
     (zoom: number) => {
       if (store.focusedName.get()) {
-        store.focusZoomTo?.(zoom)
+        store.ports.focusZoomTo?.(zoom)
         return
       }
       const pane = stage.current?.querySelector(".canvas-root")?.getBoundingClientRect()
@@ -644,7 +656,7 @@ function Canvas({
   )
   const zoomBy = useCallback((by: 1 | -1) => {
     if (store.focusedName.get()) {
-      store.focusZoomBy?.(by)
+      store.ports.focusZoomBy?.(by)
       return
     }
     zoomTo(stepZoom(aimed().zoom, by))
@@ -652,7 +664,7 @@ function Canvas({
   /** Everything; a box worked on, it and what's under it as they were drawn in. */
   const fit = useCallback(() => {
     if (store.focusedName.get()) {
-      store.focusFit?.()
+      store.ports.focusFit?.()
       return
     }
     aim.current = null
@@ -661,7 +673,7 @@ function Canvas({
   /** What's selected, else the box worked on. */
   const fitSelected = useCallback(() => {
     if (store.focusedName.get()) {
-      store.focusFit?.()
+      store.ports.focusFit?.()
       return
     }
     const nodes = flow.getNodes().filter((node) => node.selected)
@@ -798,11 +810,13 @@ function Canvas({
     },
     [flow],
   )
-  store.duplicate = (names) => selectOnly(placer.duplicate(names))
-  store.placeFiles = (files, then, near) => {
-    const by = near ? store.position(near) : null
-    placer.add(files, by ? { x: by.x + (by.w ?? CARD_WIDTH) + CARD_WIDTH, y: by.y } : visibleCentre(), then)
-  }
+  store.bindPorts({
+    duplicate: (names) => selectOnly(placer.duplicate(names)),
+    placeFiles: (files, then, near) => {
+      const by = near ? store.position(near) : null
+      placer.add(files, by ? { x: by.x + (by.w ?? CARD_WIDTH) + CARD_WIDTH, y: by.y } : visibleCentre(), then)
+    },
+  })
 
   const draggedEls = (nodes: ElementNode[]) => {
     const ids = new Set(nodes.map(node => node.id))
@@ -879,7 +893,7 @@ function Canvas({
     (name: string, event: KeyboardEvent) => {
       const view = store.get(name)
       const asset = view?.asset
-      if (!view || !asset || view.hereWords || event.target instanceof HTMLSelectElement || !["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)) return false
+      if (!view || !asset || view.ui.hereWords || event.target instanceof HTMLSelectElement || !["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)) return false
       // Enter on a focused control presses it (Rename, Render, a menu's item): it never steps or edits a take (cl-1053).
       if (event.key === "Enter" && event.target instanceof Element && event.target.closest("button, a[href], [role=button], [role=menuitem], [role=option], [role=tab]")) return false
       const row = asset.kind === "image" ? [...(asset.prefixes ?? [])] : [...(asset.prefixes ?? [])].reverse()
@@ -908,7 +922,7 @@ function Canvas({
       // Bubbling up to here: a name field or the names offered in a text has taken its own Esc, and a menu goes first.
       if (store.viewing.get()) return
       const here = store.inPlace?.name
-      if (event.key === "Escape" && here && !store.menu.get() && store.get(here)?.draft === undefined) return leaveHere()
+      if (event.key === "Escape" && here && !store.menu.get() && store.get(here)?.ui.draftName === undefined) return leaveHere()
       // Never leak keystrokes into canvas hotkeys while gliding into Focus (its input is still hidden) or gliding back from it.
       if (store.focusEntering.get() || motion.current.homing) return
       // Undo and redo are the project's, but in a field with words in it, which keeps its own.
@@ -930,8 +944,8 @@ function Canvas({
       if (event.key === "Escape") {
         store.menu.set(null)
         for (const node of flow.getNodes()) {
-          const placing = store.get(node.data.name)?.placing
-          if (node.selected && placing && placing.stage !== "adding") store.cancel(store.resolveName(node.data.name))
+          const placing = placingOf(store.get(node.data.name))
+          if (node.selected && placing && placing.stage !== "adding") store.cancel(node.data.name)
         }
         flow.replaceNodes(flow.getNodes().map((node) => (node.selected ? { ...node, selected: false } : node)))
       } else if (event.key === "Delete" || (event.key === "Backspace" && (here ? command : !command))) {
@@ -944,7 +958,7 @@ function Canvas({
       } else if (command && !event.altKey && !event.shiftKey && letter === "d") {
         // Duplicate, as in Figma, and never the browser's bookmark: what's selected, else the box worked on.
         event.preventDefault()
-        store.duplicate(here ? [here] : chosen())
+        store.ports.duplicate(here ? [here] : chosen())
       } else if (command && event.key.toLowerCase() === "a") {
         event.preventDefault()
         flow.replaceNodes(flow.getNodes().map((node) => ({ ...node, selected: true })))
@@ -985,7 +999,7 @@ function Canvas({
       event.preventDefault()
       const here = store.inPlace?.name
       // On a picture with no tool, a picture is its next version.
-      const joins = here && store.joins(here) && !store.get(here)?.hereWords ? here : null
+      const joins = here && store.joins(here) && !store.get(here)?.ui.hereWords ? here : null
       // At the pointer when it's on the canvas, else beside what was copied, as in Figma.
       const point = pointer.current ? flow.screenToWorld(pointer.current) : null
       const one = own?.length === 1 ? own[0] : null
@@ -1013,13 +1027,12 @@ function Canvas({
   )
   const focusNode = useCallback(
     (name: string, options?: { immediate?: boolean }) => {
-      const key = store.resolveName(name)
-      const view = store.get(key)
-      if (!store.projectId || !view?.asset || view.placing || view.draft !== undefined) return
-      if (store.focusedName.get() === key) return
+      const view = store.get(name)
+      if (!store.projectId || !view?.asset || placingOf(view) || view.ui.draftName !== undefined) return
+      if (store.focusedName.get() === name) return
       flow.replaceNodes(flow.getNodes().map((held) => (held.selected ? { ...held, selected: false } : held)))
-      writeHere(key, options)
-      navigate(to(`assets/${encodeURIComponent(key)}`))
+      writeHere(name, options)
+      navigate(to(`assets/${encodeURIComponent(name)}`))
     },
     [store, flow, writeHere, navigate, to],
   )
@@ -1106,7 +1119,7 @@ function Canvas({
         <Dots />
         <Stage
           store={store}
-          onReady={() => store.onPlaced?.()}
+          onReady={() => store.ports.onPlaced?.()}
           active={active}
           disabled={comparing || Boolean(focusedName) || homing}
           locked={homing}

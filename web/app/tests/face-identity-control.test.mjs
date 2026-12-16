@@ -36,10 +36,13 @@ const { partitionAssetEditFields } = await loadTs("canvas/megapixelsBar.ts")
 const { modelLabel, operationOf, paletteEntries, toolFitsNode } = await loadTs("canvas/palette.ts")
 const { goingOn } = await loadTs("canvas/toolchange.ts")
 
-const focusComposing = { here: true, hereWords: true, placing: false }
-const focusViewing = { here: true, hereWords: false, placing: false }
-const onCanvas = { here: false, hereWords: false, placing: false }
-const placing = { here: true, hereWords: true, placing: true }
+const focusComposing = { ui: { here: true, hereWords: true }, overlay: { kind: "idle" } }
+const focusViewing = { ui: { here: true, hereWords: false }, overlay: { kind: "idle" } }
+const onCanvas = { ui: { here: false, hereWords: false }, overlay: { kind: "idle" } }
+const placing = {
+  ui: { here: true, hereWords: true },
+  overlay: { kind: "creating", seq: 1, acked: false, placing: { abort: new AbortController() } },
+}
 
 const fluxTool = {
   id: "flux-2/image",

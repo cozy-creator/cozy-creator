@@ -1,6 +1,6 @@
 import type { Tool } from "../api/calcifer"
 import { autoToolForKind, isAutoTool } from "./autoRoute"
-import type { CanvasStore, ElementView } from "./CanvasStore"
+import { isRenderAsked, placingOf, type CanvasStore, type NodeRecord } from "./CanvasStore"
 import { fieldsOf, mainText } from "./controls"
 import { type CropRect, framePixelAspect } from "./cropMath"
 import { effectivePromptText, getEnhancedEntry, hasActiveEnhanced, withEnhancedEntry } from "./enhancedPrompts"
@@ -143,7 +143,7 @@ export function collectPrimaryPromptMentions(
 export function collectFocusReferences(
   store: CanvasStore,
   name: string,
-  view: ElementView,
+  view: NodeRecord,
   tools: Map<string, Tool>,
 ): FocusReferenceItem[] {
   const asset = view.asset
@@ -216,7 +216,7 @@ export function collectFocusReferences(
 
     let snippet: string | undefined
     if (kind === "text") {
-      const textVal = targetView ? store.valueOf(targetView.name, "text") : undefined
+      const textVal = targetView ? store.valueOf(targetView.localName, "text") : undefined
       const rawText = typeof textVal === "string" && textVal.trim() ? textVal.trim() : file?.text?.trim()
       if (rawText) snippet = rawText
     }
@@ -225,10 +225,10 @@ export function collectFocusReferences(
       !isMissing &&
         targetView?.asset &&
         !file &&
-        (targetView.asset.making?.length || targetView.queued || targetView.asked !== undefined),
+        (targetView.asset.making?.length || targetView.ui.queued || isRenderAsked(targetView)),
     )
 
-    const aspect = file?.width && file?.height ? file.width / file.height : targetView?.aspect
+    const aspect = file?.width && file?.height ? file.width / file.height : targetView?.ui.aspect
     const displayName = formatReferenceTitle(
       targetName,
       said?.number,
@@ -253,7 +253,7 @@ export function collectFocusReferences(
       making,
       missing: isMissing,
       unused,
-      clickable: Boolean(said && !isMissing && targetView?.asset && !targetView.placing && nameKey(said.name) !== nameKey(name)),
+      clickable: Boolean(said && !isMissing && targetView?.asset && !placingOf(targetView) && nameKey(said.name) !== nameKey(name)),
     })
   }
 
@@ -295,7 +295,7 @@ export function modelUsesAngleMentions(modelKey: string | undefined): boolean {
 
 export interface ApplyEditFramePatchInput {
   name: string
-  view: ElementView
+  view: NodeRecord
   tools: Map<string, Tool>
   frame: CropRect
   srcW: number

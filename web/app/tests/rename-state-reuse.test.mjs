@@ -74,6 +74,7 @@ test("rename image_3 -> person_1 then drop new image_3 while rename is in flight
   const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
   const { Board } = await loadTs("canvas/board/Board.ts")
   const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
+  const { draftsOf, glimpseOf } = await loadTs("canvas/state/index.ts")
 
   let resolveRename
   let resolveNewAsset
@@ -99,8 +100,9 @@ test("rename image_3 -> person_1 then drop new image_3 while rename is in flight
     async run() { return { id: "run-42", project_id: "proj-rename-inflight", number: 42, status: "in_progress", output: [] } },
   }
 
-  const store = new CanvasStore(client, makeSerialOutbox(), "proj-rename-inflight", ["image_3"])
-  store.readAgain = (names, fresh) => readAgainCalls.push({ names, fresh })
+  const store = new CanvasStore(client, makeSerialOutbox(), "proj-rename-inflight", ["image_3"], {
+    readAgain: (names, fresh) => readAgainCalls.push({ names, fresh }),
+  })
   store.addTools([IMAGE_TOOL])
   const board = new Board()
   store.attach(board)
@@ -147,7 +149,7 @@ test("rename image_3 -> person_1 then drop new image_3 while rename is in flight
   store.acceptName("image_3", "person_1")
   await tick()
 
-  assert.equal(store.get("person_1")?.name, "person_1")
+  assert.equal(store.get("person_1")?.localName, "person_1")
   assert.equal(store.get("person_1")?.asset?.name, "person_1")
   assert.equal(store.valueOf("person_1", "instructions"), "a tall samurai portrait in rain, cinematic")
   assert.equal(store.menu.get()?.name, "person_1")
@@ -165,11 +167,11 @@ test("rename image_3 -> person_1 then drop new image_3 while rename is in flight
   assert.equal(placedName, "image_3")
 
   // New image_3 must be 100% blank and distinct from person_1.
-  assert.equal(store.resolveName("image_3"), "image_3")
+  assert.notEqual(store.idOf("image_3"), store.idOf("person_1"))
   assert.equal(store.servedName("image_3"), "image_3")
   assert.equal(store.valueOf("image_3", "instructions"), undefined)
   assert.equal(store.valueOf("image_3", "description"), undefined)
-  assert.equal(store.get("image_3")?.drafts, undefined)
+  assert.equal(draftsOf(store.get("image_3")), undefined)
   assert.equal(store.get("image_3")?.asset?.versions, 0)
   assert.equal(store.get("image_3")?.asset?.prefixes, undefined)
   assert.equal(store.position("image_3")?.x, 900)
@@ -202,14 +204,14 @@ test("rename image_3 -> person_1 then drop new image_3 while rename is in flight
   assert.equal(store.valueOf("image_3", "description"), undefined, "new image_3 must not inherit stale description")
   assert.equal(store.get("image_3")?.asset?.versions, 0, "new image_3 must not inherit versions")
   assert.equal(store.get("image_3")?.run, undefined, "new image_3 must not inherit person_1's active run")
-  assert.equal(store.get("image_3")?.glimpse, undefined, "new image_3 must not inherit person_1's glimpse")
+  assert.equal(glimpseOf(store.get("image_3")), undefined, "new image_3 must not inherit person_1's glimpse")
   assert.equal(store.estimates.get().get("image_3"), undefined, "new image_3 must not inherit person_1's estimate")
   assert.equal(store.position("image_3")?.x, 900)
 
   // Meanwhile `person_1` kept all of its state, its run/glimpse, its estimate, and its own position!
   assert.equal(store.valueOf("person_1", "instructions"), "a tall samurai portrait in rain, cinematic")
   assert.equal(store.get("person_1")?.run?.number, 42, "person_1 receives run #42 updates")
-  assert.equal(store.get("person_1")?.glimpse?.number, 42, "person_1 receives run #42 glimpse")
+  assert.equal(glimpseOf(store.get("person_1"))?.number, 42, "person_1 receives run #42 glimpse")
   assert.equal(store.estimates.get().get("person_1")?.seconds, 12, "in-flight estimate lands on person_1")
   assert.equal(store.position("person_1")?.x, 600, "person_1 was not moved to image_3's position")
 
@@ -422,7 +424,7 @@ test("rename refusal while a new optimistic box reused old name does not clobber
   await tick(10)
 
   assert.equal(store.valueOf("image_3", "instructions"), "original image_3")
-  assert.equal(store.get("image_4")?.name, "image_4")
+  assert.equal(store.get("image_4")?.localName, "image_4")
   assert.equal(store.valueOf("image_4", "instructions"), undefined)
   assert.equal(board.byName("person_1"), undefined)
   assert.deepEqual(board.getNodes().map((n) => n.data.name).sort(), ["image", "image_2", "image_3", "image_4"])
@@ -865,13 +867,13 @@ test("placeAll.done adopts server-assigned name even if an earlier rename refusa
   // Rename refused -> shifts pending box from image_3 to image_4.
   rejectRename()
   await tick(10)
-  assert.equal(store.get("image_4")?.name, "image_4")
+  assert.equal(store.get("image_4")?.localName, "image_4")
 
   // Server answers newAsset with image_5 -> shifted box adopts image_5 cleanly!
   resolveNewAsset()
   await tick(10)
 
-  assert.equal(store.get("image_5")?.name, "image_5")
+  assert.equal(store.get("image_5")?.localName, "image_5")
   assert.equal(board.byName("image_4"), undefined)
   assert.equal(store.valueOf("image_3", "instructions"), "original image_3")
   assert.equal(store.valueOf("image_5", "instructions"), undefined)

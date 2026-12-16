@@ -7,6 +7,7 @@ import { Icon } from "../ui/Icon"
 import { ACCORDION_TRANSITION } from "../ui/motion"
 import { LET_GO, type LetGo } from "./carry"
 import type { CarriedFile } from "./CanvasStore"
+import { isRenderAsked } from "./state"
 import { caretToEnd } from "./MentionText"
 import { NameField } from "./NameField"
 import { shouldCloseFocusOnBackdropClick } from "./focusedRename"
@@ -38,7 +39,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
       const viewer = element.current?.querySelector<HTMLElement>(".focus-viewer")
       const room = viewer?.clientWidth && viewer.clientHeight ? viewer : element.current?.querySelector<HTMLElement>(".focus-body")
       const rect = room?.getBoundingClientRect()
-      store.enterFocus(rect ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height } : null)
+      store.ports.enterFocus(rect ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height } : null)
     })
     return () => cancelAnimationFrame(frame)
   }, [entering, shown, name, store])
@@ -58,12 +59,12 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   }, [shown])
   // Hidden while it enters, nothing in it can take the caret: once shown, its words do, typing going on from what they say (a prompt is
   // MentionText's `plaintext-only`).
-  const hereWords = Boolean(view?.hereWords)
+  const hereWords = Boolean(view?.ui.hereWords)
   useEffect(() => {
-    if (entering || !shown || !hereWords || store.get(name)?.draft !== undefined) return
+    if (entering || !shown || !hereWords || store.get(name)?.ui.draftName !== undefined) return
     let frame = 0
     const place = () => {
-      if (store.focusEntering.get() || !store.get(name)?.hereWords || store.get(name)?.draft !== undefined) return true
+      if (store.focusEntering.get() || !store.get(name)?.ui.hereWords || store.get(name)?.ui.draftName !== undefined) return true
       const active = document.activeElement
       if (active instanceof HTMLElement && element.current?.contains(active) && (active.isContentEditable || ["INPUT", "TEXTAREA"].includes(active.tagName))) return true
       const words = element.current?.querySelector<HTMLElement>(".focus-body [contenteditable]:not([contenteditable='false']), .focus-body textarea")
@@ -96,7 +97,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   // Made, its file still on its way here: it says so as a render on its way does.
   const arriving = useArriving(view)
   // The run its render's row last spoke of: once its take lands the row stays, saying so (Paul, 11-12); one that made none goes (cl-1070).
-  const going = view?.asset && (view.asset.standing === "making" || Boolean(view.queued) || view.asked !== undefined) ? makingRun(view) : arriving
+  const going = view?.asset && (view.asset.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)) ? makingRun(view) : arriving
   const [spoke, setSpoke] = useState<{ name: string; run: number } | null>(null)
   useEffect(() => {
     if (going !== undefined) setSpoke({ name, run: going })
@@ -104,23 +105,23 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
   if (!view?.asset && !view?.entity) return null
   const version = shownOf(view)?.number
   // An Edit is never written as a take: what it shows is its cut, its versions joined from it (cl-957).
-  const writing = Boolean(view.hereWords) && !watched(view) && !view.asset?.timeline
+  const writing = Boolean(view.ui.hereWords) && !watched(view) && !view.asset?.timeline
   // A render on its way says how between its name and its picture, large, and covers none of it (Paul, 11-12).
-  const onItsWay = view.asset?.standing === "making" || Boolean(view.queued) || view.asked !== undefined
+  const onItsWay = view.asset?.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)
   // What its runs said (a slow run, a hot GPU: cl-913), as an open box's head says it: a compact warning pill that shows the lines.
-  const warnings = view.warnings ?? []
+  const warnings = view.ui.warnings ?? []
   const missingCount = view.asset?.missing?.length ?? 0
   const warningLabel = missingCount > 0 && warnings.length <= missingCount
     ? `${missingCount} missing ${missingCount === 1 ? "ref" : "refs"}`
     : `${warnings.length} ${warnings.length === 1 ? "warning" : "warnings"}`
   const cancelRename = () => {
-    store.patch(name, { draft: undefined })
+    store.patchUi(name, { draftName: undefined })
     requestAnimationFrame(() => nameButton.current?.focus({ preventScroll: true }))
   }
   return (
     <section ref={element} className="focus-viewport" aria-label="Focused asset" data-focused-asset={name} data-entering={entering || undefined}
       onPointerDownCapture={() => {
-        editingOnPress.current = view.draft !== undefined
+        editingOnPress.current = view.ui.draftName !== undefined
       }}
       onClick={(event) => {
         const wasEditing = editingOnPress.current
@@ -136,19 +137,19 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
       <header className="focus-heading">
         <button type="button" className="tb" aria-label="Back to canvas" onClick={onClose}><Icon name="back" />Back to canvas</button>
         <div className="focus-title">
-          {view.draft === undefined && <StateDot state={viewState(view)} unseen={view.asset?.unseen?.length ?? 0} noun={view.asset?.noun ?? "take"} />}
-          {view.draft !== undefined ? (
-            <NameField name={name} draft={view.draft} onCancel={cancelRename} />
+          {view.ui.draftName === undefined && <StateDot state={viewState(view)} unseen={view.asset?.unseen?.length ?? 0} noun={view.asset?.noun ?? "take"} />}
+          {view.ui.draftName !== undefined ? (
+            <NameField name={name} draft={view.ui.draftName} onCancel={cancelRename} />
           ) : (
             <button ref={nameButton} type="button" className="focus-name" aria-label="Rename box" title="Rename (F2)" onClick={() => store.openName(name)}>
-              <span className="focus-name-text">{view.name}</span>
+              <span className="focus-name-text">{view.localName}</span>
               <Icon name="edit" />
             </button>
           )}
           {/* Which take it is, a picture's or a video's: being written, "New take", unmistakably; none with no takes (cl-925). */}
           {(view.asset?.kind === "image" || view.asset?.kind === "video") && (version !== undefined || Boolean(view.asset.prefixes?.length) || Boolean(view.asset.sha256) || Boolean(view.asset.making?.length)) && <span className={`focus-version-label ${writing ? "writing" : ""}`} aria-label="Take">{writing ? "New take" : version === undefined ? "Rendering" : `v${version}`}</span>}
           {warnings.length > 0 && (
-            <button type="button" className="iconb warned focus-warning-pill" aria-label="Warnings" aria-expanded={Boolean(view.warned)} title={noHash(warnings.join("\n"))} onClick={() => store.patch(name, { warned: !view.warned })}>
+            <button type="button" className="iconb warned focus-warning-pill" aria-label="Warnings" aria-expanded={Boolean(view.ui.warned)} title={noHash(warnings.join("\n"))} onClick={() => store.patchUi(name, { warned: !view.ui.warned })}>
               <Icon name="warning" />
               <span>{warningLabel}</span>
             </button>
@@ -159,7 +160,7 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
       </header>
       {view.asset?.rendering == null && !view.asset?.timeline && (onItsWay || arriving !== undefined ? <RunFace view={view} name={name} number={onItsWay ? makingRun(view) : arriving} full above /> : spoke?.name === name && view.asset?.prefixes?.some((held) => held.run === spoke.run) && <RunDone view={view} number={spoke.run} />)}
       <AnimatePresence initial={false}>
-        {view.warned && warnings.length > 0 && (
+        {view.ui.warned && warnings.length > 0 && (
           <motion.div
             key="focus-warnings"
             className="focus-warnings"

@@ -40,6 +40,7 @@ const {
   shortModelName,
 } = await loadTs("canvas/autoRoute.ts")
 const { madeHere, makes, paints, toolName } = await loadTs("canvas/shown.ts")
+const { sentFieldsOf } = await loadTs("canvas/state/index.ts")
 const { enhancedModelKey } = await loadTs("canvas/rewrite.ts")
 const { fieldsOf } = await loadTs("canvas/controls.ts")
 const { modelSwitcherOptions, operationOf, paletteEntries, toolFitsNode } = await loadTs("canvas/palette.ts")
@@ -560,8 +561,8 @@ test("cozy/auto image cards support MegapixelsBarControl and FaceIdentityControl
   assert.equal(audFields.some((f) => f.field === "aspect_ratio"), false)
 
   // MegapixelsBarControl promotion on cozy/auto image card
-  const focusComposing = { here: true, hereWords: true, placing: false, asset: imageAsset }
-  const focusVideoComposing = { here: true, hereWords: true, placing: false, asset: videoAsset }
+  const focusComposing = { ui: { here: true, hereWords: true }, overlay: { kind: "idle" }, asset: imageAsset }
+  const focusVideoComposing = { ui: { here: true, hereWords: true }, overlay: { kind: "idle" }, asset: videoAsset }
   const mpField = megapixelsFieldOf(imgFields)
   assert.ok(mpField, "cozy/auto image exposes promotable megapixels field")
   assert.equal(mpField.auto, true)
@@ -758,8 +759,10 @@ test("CanvasStore.pinAutoSetup migrates Original prompt on versioned nodes, prun
       },
     ],
   })
-  // Seed stale optimistic sent state to prove pinAutoSetup prunes it
-  store.patch("scene_1", { sent: { instructions: "Original anime swordswoman under neon rain", steps: 20 } })
+  // Seed an optimistic in-flight write to prove pinAutoSetup prunes sent fields cleanly
+  void store.setFields("scene_1", { instructions: "Original anime swordswoman under neon rain", steps: 20 })
+  await outbox.wait()
+  patches.length = 0
 
   const patch = buildPinSetupPatch(
     {
@@ -812,7 +815,7 @@ test("CanvasStore.pinAutoSetup migrates Original prompt on versioned nodes, prun
   assert.deepEqual(view.asset.fields.enhanced, {
     "sdxl/image@crody/nova-anime-xl": { prompt: "1girl, katana, neon rain, masterpiece" },
   })
-  assert.equal(view.sent, undefined)
+  assert.equal(sentFieldsOf(view), undefined)
   assert.ok(
     saidNotes.some((n) => n.text === "Pinned SDXL · Image setup"),
     "confirmed pinAutoSetup emits success toast after server ack",
@@ -867,8 +870,8 @@ test("CanvasStore.setTool migrates Original prompt, initializes startingFields, 
       },
     ],
   })
-  store.patch("img_1", { here: true, hereWords: true })
-  store.patch("vid_1", { here: true, hereWords: true })
+  store.patchUi("img_1", { here: true, hereWords: true })
+  store.patchUi("vid_1", { here: true, hereWords: true })
 
   // 1. Concrete SDXL -> FLUX.2: migrates prompt -> instructions, clears incompatible SDXL models & lora, keeps hereWords=true
   store.setTool("img_1", "flux-2/image")
@@ -880,7 +883,7 @@ test("CanvasStore.setTool migrates Original prompt, initializes startingFields, 
     models: null,
     lora: null,
   })
-  assert.equal(store.get("img_1").hereWords, true, "setTool must not reset hereWords")
+  assert.equal(store.get("img_1").ui.hereWords, true, "setTool must not reset hereWords")
 
   // 2. cozy/auto video -> MiniMax H3: migrates instructions -> summary AND initializes startingFields (beats)
   store.setTool("vid_1", "minimax-h3/generate")
@@ -889,7 +892,7 @@ test("CanvasStore.setTool migrates Original prompt, initializes startingFields, 
   assert.equal(patches[1].body.fields.summary, "Drone sweeps over misty mountain ridge")
   assert.equal(patches[1].body.fields.instructions, null)
   assert.deepEqual(patches[1].body.fields.beats, [{ duration: 5 }])
-  assert.equal(store.get("vid_1").hereWords, true)
+  assert.equal(store.get("vid_1").ui.hereWords, true)
 
   // 3. takeToolOff on cozy/auto with empty tools map still toasts "Took Auto off ..."
   const coldStore = new CanvasStore(client, outbox, "proj-1", [])

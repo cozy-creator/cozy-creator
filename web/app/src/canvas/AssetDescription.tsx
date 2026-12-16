@@ -2,7 +2,7 @@ import { type FocusEvent, type KeyboardEvent, useEffect, useRef, useState } from
 import { ApiError } from "../api/client"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
-import type { ElementView } from "./CanvasStore"
+import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { canAutoDescribeAsset, formatVlmError, showAssetDescription } from "./rewrite"
 import { shownOf } from "./shown"
@@ -12,7 +12,7 @@ import { shownOf } from "./shown"
  * in Focus view (`#4408` Phase 3): click to edit inline (persisted via `PATCH /v1/projects/{id}/assets/{name}`),
  * or click Auto-describe (`POST /v1/projects/{id}/assets/{name}/caption`) with spinner and error hint.
  */
-export function AssetDescription({ name, view }: { name: string; view: ElementView }) {
+export function AssetDescription({ name, view }: { name: string; view: NodeRecord }) {
   const store = useCanvasStore()
   const { client } = useConnection()
   const raw = store.valueOf(name, "description")
@@ -147,7 +147,7 @@ export function AssetDescription({ name, view }: { name: string; view: ElementVi
       if (description) {
         setJustDescribed({ asset: name, base: storeDescription, text: description })
         if (editingRef.current) setDraft(description)
-        store.readAgain([store.servedName(name)])
+        store.ports.readAgain([store.servedName(name)])
       }
     } catch (caught) {
       if (!mountedRef.current || requestIdRef.current !== reqId) return

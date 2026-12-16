@@ -132,11 +132,11 @@ export function forgetTriggers(store: CanvasStore, name: string) {
 }
 
 async function retrigger(store: CanvasStore, id: string | undefined, name: string, brought: string[], left: string[]) {
-  const before = id ? store.nameOfId(id) : store.resolveName(name)
+  const before = id ? store.nameOfId(id) : name
   if (!before) return
   const triggersOf = async (models: string[]) => (await Promise.all(models.map((model) => store.modelDetail(model).then((card) => card.kind === "lora" ? card.triggers ?? [] : [], () => [])))).flat()
   const [cards, staying] = await Promise.all([Promise.all([...brought, ...left].map(async (model) => [model, await triggersOf([model])] as const)), triggersOf(lorasOn(store, before))])
-  const current = id ? store.nameOfId(id) : store.resolveName(name)
+  const current = id ? store.nameOfId(id) : name
   if (!current) return
   // As the box stands once its cards are read: it may have moved on, and the next change says the rest.
   const now = chosenOf(store.get(current)?.asset?.chosen ?? [])

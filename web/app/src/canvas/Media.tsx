@@ -12,7 +12,7 @@ import { useConnection } from "../app/Connection"
 import { mediaEpoch, retireMedia, useAskedImage } from "../app/media"
 import type { MainFile } from "../api/calcifer"
 import { useCanvasStore } from "./context"
-import type { ElementView } from "./CanvasStore"
+import { clearWatchOverlay, type GlimpseFrame, glimpseOf, isRenderAsked, type NodeRecord, type NodeUiState, placingOf } from "./state"
 import { fieldsOf } from "./controls"
 import { Icon, type IconName } from "../ui/Icon"
 import { tabShown, useSignal } from "../ui/signal"
@@ -277,13 +277,14 @@ const FILE = /^files\/[0-9a-f]{64}(\.\w+)?$/
 /** Its bytes are in the project's files/, which the file route serves, so a person can download it. */
 export const downloadable = (file: Pick<MainFile, "path" | "absent">) => !file.absent && FILE.test(file.path)
 
-export function sourceOf(view: ElementView, shown: Shown | null): Source | null {
+export function sourceOf(view: NodeRecord, shown: Shown | null): Source | null {
   const asset = view.asset
-  if (!asset || view.placing) return null
+  if (!asset || placingOf(view)) return null
   if (!shown && asset.kind === "video") {
-    const run = watched(view)?.run ?? (view.viewed === undefined ? asset.making?.[0] : undefined)
+    const run = watched(view)?.run ?? (view.ui.viewed === undefined ? asset.making?.[0] : undefined)
+    const glimpse = glimpseOf(view)
     // What of it landed here plays on its glimpse; before any has, straight from its machine.
-    if (run) return view.glimpse?.media === "video" && view.glimpse.number === run ? null : { run, output: "video" }
+    if (run) return glimpse?.media === "video" && glimpse.number === run ? null : { run, output: "video" }
   }
   if (shown?.field !== "video" && shown?.field !== "audio") return null
   if (!shown.absent) return FILE.test(shown.path) ? { path: shown.path } : null
@@ -313,16 +314,16 @@ async function fromMachine(client: Client, source: { project: string; run: numbe
 }
 
 /** What a double-click can show large: the file itself, here or on its machine, and nothing that's only words. */
-export function viewable(view: ElementView | undefined): boolean {
+export function viewable(view: NodeRecord | undefined): boolean {
   const shown = view ? shownOf(view) : null
-  if (!view || !shown || view.hereWords) return false
+  if (!view || !shown || view.ui.hereWords) return false
   return shown.field === "image" ? !shown.absent && FILE.test(shown.path) : shown.field === "video" && Boolean(sourceOf(view, shown))
 }
 
 /** Played on click, or at once with `auto`: a file Calcifer serves, by its API path, asked of it in pieces (cl-1220), or one straight from a machine. */
 /** `controller`: in Focus, the one transport and track drive it (cl-965), so it has no controls of its own, and a file opens at once to show
  *  its own frame at its own size, not the poster's small one stretched over it (cl-1080; Paul, 11-16). */
-export function Player({ field, path, machine, sound, seek, auto, from, onTime, controller }: { field: string; path?: string; machine?: { project: string; run: number; output: string }; sound?: { project: string; sha256: string }; seek?: ElementView["seek"]; auto?: boolean; from?: number; onTime?(seconds: number): void; controller?: VideoPlayback }) {
+export function Player({ field, path, machine, sound, seek, auto, from, onTime, controller }: { field: string; path?: string; machine?: { project: string; run: number; output: string }; sound?: { project: string; sha256: string }; seek?: NodeUiState["seek"]; auto?: boolean; from?: number; onTime?(seconds: number): void; controller?: VideoPlayback }) {
   const { client, stream } = useConnection()
   const [state, setState] = useState<"idle" | "waiting" | "playing" | "unplayable">("idle")
   const [why, setWhy] = useState("This browser can't play it")
@@ -539,7 +540,7 @@ interface Way {
 
 /** What its run is making, faded under how far it's got (cr-282): the newest picture its machine made of the latents, watched while its run
  *  goes and this tab is seen (`watchLatent`, asked of Calcifer once for this and the board's card). The take replaces it. */
-function LatentPreview({ view, number }: { view: ElementView; number: number }) {
+function LatentPreview({ view, number }: { view: NodeRecord; number: number }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const project = store.projectId
@@ -581,7 +582,7 @@ function LatentPreview({ view, number }: { view: ElementView; number: number }) 
 
 /** The words a text tool's run `number` has written so far, from its record as the events stream keeps it (`project-run`), while it
  *  writes them and until its version lands (xs-209). */
-export function useWords(view: ElementView, number: number | undefined): string | undefined {
+export function useWords(view: NodeRecord, number: number | undefined): string | undefined {
   const { client } = useConnection()
   const store = useCanvasStore()
   const project = store.projectId
@@ -638,7 +639,7 @@ function FramePicture({ sha256, open, restWidth, onSize, onShown }: { sha256: st
 }
 
 /** Words as a frame draws them, read only: each mention a chip, struck through when it names nothing or its tool can't use it, saying why. */
-function Said({ words, view, name }: { words: string; view: ElementView; name: string }) {
+function Said({ words, view, name }: { words: string; view: NodeRecord; name: string }) {
   const store = useCanvasStore()
   const toolFields = store.toolFieldsOf(name)
   const chipOf = (mention: string) => {
@@ -668,7 +669,7 @@ function Said({ words, view, name }: { words: string; view: ElementView; name: s
 }
 
 /** Behind its words, faded, the pictures they mention, or `mentions`: one fills the frame, up to four tile it 2×2, up to nine 3×3. */
-export function Ghosts({ name, view, mentions, cardWidth = 960 }: { name: string; view: ElementView; mentions?: string[]; cardWidth?: number }) {
+export function Ghosts({ name, view, mentions, cardWidth = 960 }: { name: string; view: NodeRecord; mentions?: string[]; cardWidth?: number }) {
   const store = useCanvasStore()
   useSignal(store.names)
   useSignal(store.tools)
@@ -719,7 +720,7 @@ function askedIn(input: Record<string, unknown> | undefined, field: string): str
 
 /** A take being made, with nothing of it yet: behind its face (RunFace), what the words its run was asked mention, until it lands. Asked and
  *  not sent yet, it has no run: the box's own words are what's sent. */
-function MadeFrom({ view, name, run, cardWidth }: { view: ElementView; name: string; run?: number; cardWidth: number }) {
+function MadeFrom({ view, name, run, cardWidth }: { view: NodeRecord; name: string; run?: number; cardWidth: number }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
@@ -805,7 +806,7 @@ export function Spread({ pictures, cardWidth, className }: { pictures: SpreadPic
  *  mentions marked as the editor marks them. The run's own words and pictures, not the box's since; with no run yet, the box's own, which
  *  are what's sent. A preview of what it makes, when its package sends one, covers the pictures; the words stay. Inside its frame:
  *  nothing of it changes the box's size. */
-function Making({ view, name, run, cardWidth }: { view: ElementView; name: string; run?: number; cardWidth: number }) {
+function Making({ view, name, run, cardWidth }: { view: NodeRecord; name: string; run?: number; cardWidth: number }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
@@ -845,28 +846,30 @@ function Making({ view, name, run, cardWidth }: { view: ElementView; name: strin
   )
 }
 
-export function Media({ view, name, cardWidth, restWidth = cardWidth, children }: { view: ElementView; name: string; cardWidth: number; restWidth?: number; children?: ReactNode }) {
+export function Media({ view, name, cardWidth, restWidth = cardWidth, children }: { view: NodeRecord; name: string; cardWidth: number; restWidth?: number; children?: ReactNode }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const layer = useFocusLayer()
   const onTop = (node: ReactNode) => (layer?.overlay ? createPortal(node, layer.overlay) : node)
-  const { asset, placing, preview } = view
+  const { asset } = view
+  const placing = placingOf(view)
+  const preview = view.ui.preview
   const focused = useSignal(store.focusedName) === name
   // Being worked on, a take can be played and scrubbed, unless its words are over it.
-  const open = Boolean(view.here && !view.hereWords)
+  const open = Boolean(view.ui.here && !view.ui.hereWords)
   const shown = shownOf(view)
   const watch = watched(view)
   const pendingImage = asset?.kind === "image" && Boolean(watch && watch.number === undefined)
   // Drawn: only the take shown, as its takes and label say, once its file is here; never another in its place (cl-942). Its neighbours,
   // or those of what showed before a take was asked for, stay decoded.
-  const nearImage = asset?.kind === "image" ? shown ?? shownOf({ ...view, watch: undefined }) : null
+  const nearImage = asset?.kind === "image" ? shown ?? shownOf({ ...view, render: clearWatchOverlay(view.render) }) : null
   const drawnImage = asset?.kind === "image" && shown && !shown.absent ? shown : null
   // A dropped picture shows its own bytes for as long as it shows that file: no copy of it is asked for, so nothing takes its place.
   const own = Boolean(preview && (!preview.sha256 || !nearImage || hexOf(nearImage.sha256) === preview.sha256))
   const field = shown?.field ?? placing?.media ?? asset?.kind
   const source = sourceOf(view, shown)
   const making = asset?.standing === "making"
-  const onItsWay = making || Boolean(view.queued) || view.asked !== undefined
+  const onItsWay = making || Boolean(view.ui.queued) || isRenderAsked(view)
   const busy = onItsWay && (Boolean(watch && watch.number === undefined) || !shown)
   // Made, with its file still on its way here: it says so, as a render on its way does.
   const arriving = useArriving(view)
@@ -874,7 +877,8 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
   // Its run writing words: they show as they come, until its version lands with them (xs-209); open, under what it was asked (InFrame).
   const writing = useWords(view, run)
   // What a render showed so far: only the run its frame is on's, never another take's (cl-945).
-  const glimpse = view.glimpse && (run === undefined || view.glimpse.number === run) ? view.glimpse : undefined
+  const rawGlimpse = glimpseOf(view)
+  const glimpse = rawGlimpse && (run === undefined || rawGlimpse.number === run) ? rawGlimpse : undefined
   const here = shown && !shown.absent ? shown : null
   // A video whose file says `orbit` turns, not plays: open, a drag turns it from the file here.
   const orbit = field === "video" ? orbitOf(shown) : null
@@ -893,11 +897,11 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
   })
   const neighborPaths = Object.fromEntries(imageVersions.flatMap((version) => version.main && !version.main.absent ? [[version.main.sha256, version.main.path]] : []))
 
-  const slid = view.slid !== undefined && view.slid === shown?.number
+  const slid = view.ui.slid !== undefined && view.ui.slid === shown?.number
   const blank = !preview && !shown && !firstClip
   const glimpsed = Boolean(
     glimpse &&
-    view.viewed === undefined &&
+    view.ui.viewed === undefined &&
     ((!shown && (making || asset?.failure)) ||
       (shown?.absent && arriving !== undefined && shown.run !== undefined && glimpse.number === shown.run)),
   )
@@ -910,15 +914,15 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
   // Its take being made, with nothing of it yet: what its words mention is behind its face.
   // An image or video being made at rest says what it's made from, in its frame (cl-940, cl-947), over what it shows; an image too, open on
   // a take of it being made (cl-945).
-  const makingMedia = (!view.here || (asset?.kind === "image" && Boolean(watch && watch.number === undefined) && !view.hereWords)) && (asset?.kind === "image" || asset?.kind === "video") && !asset.timeline && onItsWay && asset.rendering == null && makes(view)
-  const madeFrom = blank && busy && makes(view) && !asset?.timeline && !view.hereWords && view.viewed === undefined && !glimpse && !makingMedia && writing === undefined
+  const makingMedia = (!view.ui.here || (asset?.kind === "image" && Boolean(watch && watch.number === undefined) && !view.ui.hereWords)) && (asset?.kind === "image" || asset?.kind === "video") && !asset.timeline && onItsWay && asset.rendering == null && makes(view)
+  const madeFrom = blank && busy && makes(view) && !asset?.timeline && !view.ui.hereWords && view.ui.viewed === undefined && !glimpse && !makingMedia && writing === undefined
   const glyph = blank && !words && !clips && faceOf(view) === "edit" && !making && field ? GLYPHS[field] : undefined
   // On its way, its face says so whole, unless a take is looked at, a glimpse of what it's making shows or its words are being written:
   // then along its bottom.
-  const full = (busy || arriving !== undefined) && view.viewed === undefined && !glimpse && !(view.here && view.hereWords) && writing === undefined
+  const full = (busy || arriving !== undefined) && view.ui.viewed === undefined && !glimpse && !(view.ui.here && view.ui.hereWords) && writing === undefined
   return (
-    <div className={`media ${glimpsed ? "glimpsed" : ""} ${asset?.kind === "image" ? "image-asset" : ""} ${pendingImage ? "pending-image" : ""} ${asset?.kind === "image" && view.hereWords ? "image-editing" : ""} ${view.here && view.hereWords ? "writing" : ""} ${shown?.alpha ? "alpha" : ""} ${slid ? "slid" : ""} ${blank ? "blank" : ""}`} style={{ aspectRatio: aspectOf(view) }} onAnimationEnd={() => slid && store.patch(name, { slid: undefined })}>
-      <div className="media-pixels" data-image-reference={asset?.kind === "image" && shown && !view.hereWords ? "" : undefined}>
+    <div className={`media ${glimpsed ? "glimpsed" : ""} ${asset?.kind === "image" ? "image-asset" : ""} ${pendingImage ? "pending-image" : ""} ${asset?.kind === "image" && view.ui.hereWords ? "image-editing" : ""} ${view.ui.here && view.ui.hereWords ? "writing" : ""} ${shown?.alpha ? "alpha" : ""} ${slid ? "slid" : ""} ${blank ? "blank" : ""}`} style={{ aspectRatio: aspectOf(view) }} onAnimationEnd={() => slid && store.patchUi(name, { slid: undefined })}>
+      <div className="media-pixels" data-image-reference={asset?.kind === "image" && shown && !view.ui.hereWords ? "" : undefined}>
         {preview && (
           <img
             src={preview.url}
@@ -933,9 +937,9 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
         {/* A video in Focus is its own frames at their own size (Player, OrbitView), nothing under them: never a thumbnail standing in
             before its first frame (Paul, 11-18: "Just display the video; delete this little 'fallback thumbnail'"). */}
         {nearImage && field === "image" && !own && <BufferedImage sha256={drawnImage?.sha256 ?? null} originalPath={drawnImage?.path} neighborPaths={neighborPaths} neighbors={nearImage.absent || nearImage === drawnImage ? neighbors : [nearImage.sha256, ...neighbors]} onSize={setAspect} onShown={() => store.showThumb(name)} />}
-        {here && field !== "video" && field !== "image" && field !== "text" && <FramePicture key={here.sha256} sha256={here.sha256} open={Boolean(view.here)} restWidth={restWidth} onSize={setAspect} onShown={() => store.showThumb(name)} />}
+        {here && field !== "video" && field !== "image" && field !== "text" && <FramePicture key={here.sha256} sha256={here.sha256} open={Boolean(view.ui.here)} restWidth={restWidth} onSize={setAspect} onShown={() => store.showThumb(name)} />}
         {/* What a tool wrote, whole, to read and select (xs-204), and its words as they come (xs-209): one element, so it reads on. */}
-        {(writing !== undefined ? !view.here : Boolean(here)) && field === "text" && asset?.tool && <Answer words={writing ?? here?.text ?? ""} version={writing === undefined ? here?.number : undefined} writing={writing !== undefined} />}
+        {(writing !== undefined ? !view.ui.here : Boolean(here)) && field === "text" && asset?.tool && <Answer words={writing ?? here?.text ?? ""} version={writing === undefined ? here?.number : undefined} writing={writing !== undefined} />}
         {shown?.absent && arriving === undefined && <span className="media-note">{shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"}</span>}
         {!shown && firstClip && <Thumb sha256={firstClip} cardWidth={cardWidth} />}
       </div>
@@ -947,16 +951,16 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
           <Icon name={glyph} />
         </span>
       )}
-      {glimpsed && glimpse && <Glimpse glimpse={glimpse} failed={Boolean(asset?.failure) && !making && arriving === undefined} open={Boolean(view.here)} playhead={playhead} controller={focused && glimpse.media === "video" ? store.playbackOf(name, FPS) : undefined} />}
+      {glimpsed && glimpse && <Glimpse glimpse={glimpse} failed={Boolean(asset?.failure) && !making && arriving === undefined} open={Boolean(view.ui.here)} playhead={playhead} controller={focused && glimpse.media === "video" ? store.playbackOf(name, FPS) : undefined} />}
       {full && <div className="media-making" />}
       {madeFrom && <MadeFrom view={view} name={name} run={run} cardWidth={cardWidth} />}
       {makingMedia && <Making view={view} name={name} run={run} cardWidth={cardWidth} />}
       {/* At rest it keeps its size (cl-936): what's being made fades in over it, unless what it shows is approved; an image's covers its references (cl-940). */}
-      {(busy || (!view.here && making && (!asset?.pinned || makingMedia))) && run !== undefined && view.viewed === undefined && !glimpse && field !== "text" && <LatentPreview view={view} number={run} />}
+      {(busy || (!view.ui.here && making && (!asset?.pinned || makingMedia))) && run !== undefined && view.ui.viewed === undefined && !glimpse && field !== "text" && <LatentPreview view={view} number={run} />}
       {busy && asset?.rendering != null && <Progress fraction={asset.rendering} says={`Rendering ${percentOf(asset.rendering)}%`} rendering />}
       {/* What it can do is in Focus: at rest a box is its name, its picture, its tool and shape, and how its render goes (cl-932). */}
       {/* Over the frame in Focus, never zoomed with the picture (cl-1190). */}
-      {view.here && asset?.kind === "image" && asset.tool && !view.hereWords && !pendingImage && shown && onTop(<button type="button" className="image-edit-action canvas-control" aria-label="Edit image" onClick={(event) => { event.stopPropagation(); store.beginImageEdit(name) }}>Edit</button>)}
+      {view.ui.here && asset?.kind === "image" && asset.tool && !view.ui.hereWords && !pendingImage && shown && onTop(<button type="button" className="image-edit-action canvas-control" aria-label="Edit image" onClick={(event) => { event.stopPropagation(); store.beginImageEdit(name) }}>Edit</button>)}
       {turning && here && <OrbitView key={here.sha256} path={turning.path} shown={here} orbit={turning.orbit} name={name} />}
       {orbit && here && !open && !busy && (
         <span className="orbit-badge" title="An orbit. Open it, then drag to turn it.">
@@ -970,8 +974,8 @@ export function Media({ view, name, cardWidth, restWidth = cardWidth, children }
           path={"path" in source ? client.file(store.projectId, source.path) : undefined}
           machine={"run" in source ? { ...source, project: store.projectId } : undefined}
           sound={field === "audio" && here ? { project: store.projectId, sha256: here.sha256 } : undefined}
-          seek={view.seek}
-          onTime={field === "video" ? (seconds) => store.patch(name, { scrub: seconds }) : undefined}
+          seek={view.ui.seek}
+          onTime={field === "video" ? (seconds) => store.patchUi(name, { scrub: seconds }) : undefined}
           auto={playsOn !== undefined}
           from={playsOn}
           controller={focused && field === "video" ? store.playbackOf(name, shown?.fps ?? 24) : undefined}
@@ -996,7 +1000,7 @@ interface Playhead {
 /** Where each run's glimpse last was, by its run and the revision it played: a newer revision of it starts there, however its box redrew. */
 const glimpsedAt = new Map<string, { rev: number; at: number; playing: boolean }>()
 
-function Glimpse({ glimpse, failed, open, playhead, controller }: { glimpse: NonNullable<ElementView["glimpse"]>; failed: boolean; open: boolean; playhead: { current: Playhead | null }; controller?: VideoPlayback }) {
+function Glimpse({ glimpse, failed, open, playhead, controller }: { glimpse: GlimpseFrame; failed: boolean; open: boolean; playhead: { current: Playhead | null }; controller?: VideoPlayback }) {
   const { client } = useConnection()
   const store = useCanvasStore()
   const [src, setSrc] = useState<string>()

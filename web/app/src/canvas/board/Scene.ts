@@ -1,6 +1,6 @@
 import { Color, Container, Graphics } from "pixi.js"
 import type { Client } from "../../api/client"
-import type { CanvasStore } from "../CanvasStore"
+import { placingOf, type CanvasStore } from "../CanvasStore"
 import { carried } from "../checkpoints"
 import { connectorSegment } from "../attach"
 import { GLIDE_MS } from "../clear"
@@ -146,7 +146,7 @@ export class Scene {
     for (const held of this.held.values()) {
       const node = held.node, hostName = held.show?.attachedTo
       if (!node || !hostName || !held.view.root.visible) continue
-      const hostHeld = this.viewOf(this.o.store.resolveName(hostName))
+      const hostHeld = this.viewOf(hostName)
       if (!hostHeld?.node || !hostHeld.view.root.visible) continue
       const hostBody = worldBodyOf(hostHeld), noteBody = worldBodyOf(held)
       if (!hostBody || !noteBody) continue
@@ -210,7 +210,7 @@ export class Scene {
     for (const held of this.held.values()) {
       const node = held.node, root = held.view.root
       if (!node || !root.visible) continue
-      const hovered = !node.selected && this.hover?.name === node.name && !node.view.hot
+      const hovered = !node.selected && this.hover?.name === node.name && !node.view.ui.hot
       if (!node.selected && !hovered) continue
       const px = node.selected ? 2 : 1, inside = NAME_FOOT * zoom < px + 1
       const body = pictureBox(node), scale = root.scale.x
@@ -242,7 +242,7 @@ export class Scene {
       onRevealed: (name, aspect, local) => {
         if (!local) this.o.store.showThumb(name)
         const view = this.o.store.get(name)
-        if (aspect && view && !view.aspect && !view.asset?.width && !view.entity && !view.asset?.timeline) this.o.store.setAspect(name, aspect)
+        if (aspect && view && !view.ui.aspect && !view.asset?.width && !view.entity && !view.asset?.timeline) this.o.store.setAspect(name, aspect)
       },
     }
   }
@@ -287,10 +287,10 @@ export class Scene {
     }
     let scale = dragging ? (scene.offering ? 0.7 : 1.015) : 1
     let alpha = dragging ? (scene.offering ? 0.55 : 0.94) : 1
-    if (view.landing && !view.placing && !view.preview && !this.landed.has(node.id) && !env.reduced) { this.landed.add(node.id); held.landing = now }
+    if (view.ui.landing && !placingOf(view) && !view.ui.preview && !this.landed.has(node.id) && !env.reduced) { this.landed.add(node.id); held.landing = now }
     if (held.landing !== undefined) {
       const t = (now - held.landing) / 260
-      if (t >= 1) { held.landing = undefined; if (store.get(name) === view && view.landing) store.patch(name, { landing: undefined }) }
+      if (t >= 1) { held.landing = undefined; if (store.get(name) === view && view.ui.landing) store.patchUi(name, { landing: undefined }) }
       else { scale *= t < 0.6 ? 0.82 + 0.22 * ease(t / 0.6) : 1.04 - 0.04 * ease((t - 0.6) / 0.4); alpha *= t < 0.6 ? 0.4 + 0.6 * ease(t / 0.6) : 1; animating = true }
     }
     // Focus's fade: gone, a box isn't drawn; on its way out or back, it takes no pointer.

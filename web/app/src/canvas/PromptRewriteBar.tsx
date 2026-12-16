@@ -2,7 +2,7 @@ import { type FocusEvent, type KeyboardEvent, type ReactNode, useEffect, useId, 
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
 import { isAutoTool } from "./autoRoute"
-import type { CanvasStore, ElementView } from "./CanvasStore"
+import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { fieldsOf, fullRows } from "./controls"
 import {
@@ -36,8 +36,7 @@ export function resolveTargetName(store: CanvasStore, nodeId: string, fallbackNa
   const byId = store.nameOfId(nodeId)
   if (byId) return store.get(byId) ? byId : null
   if (nodeId !== fallbackName) return null
-  const resolved = store.resolveName(fallbackName)
-  return store.get(resolved) ? resolved : null
+  return store.get(fallbackName) ? fallbackName : null
 }
 
 function writeFieldDraftByPlace(
@@ -97,7 +96,7 @@ export interface PromptRewriteFieldProps {
   name: string
   place: string
   label: string
-  view: ElementView
+  view: NodeRecord
   value: string
   framed?: boolean
   /** True only for the primary prompt field (`place === mainField`). Sub-fields keep inline Rewrite. */

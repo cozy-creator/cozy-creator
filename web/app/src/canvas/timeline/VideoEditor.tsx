@@ -238,7 +238,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const { client } = useConnection()
   const view = useElement(name)
   const asset = view?.asset
-  const viewed = view?.viewed === undefined ? undefined : asset?.prefixes?.find((version) => version.number === view.viewed)?.timeline
+  const viewed = view?.ui.viewed === undefined ? undefined : asset?.prefixes?.find((version) => version.number === view.ui.viewed)?.timeline
   const reading = viewed ?? asset?.timeline
   const fps = reading?.fps ?? 24
   const written = reading?.tracks[0]?.clips ?? NONE
@@ -525,7 +525,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const putIn = useCallback(
     (names: string[], x: number) => {
       setCaret(null)
-      const asked = names.filter((held) => store.resolveName(held) !== store.resolveName(name))
+      const asked = names.filter((held) => held !== name)
       const taken = asked.flatMap((held) => clipOf(store, held, fps) ?? [])
       const refused = asked.filter((held) => !clipOf(store, held, fps))
       if (refused.length) say(`Only videos and images can go on the timeline, so ${refused.join(", ")} ${refused.length === 1 ? "wasn't" : "weren't"} added`)
@@ -556,7 +556,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     }
   }, [store, target, putIn])
   // Nothing's being dragged over it any more.
-  const hot = Boolean(view?.hot)
+  const hot = Boolean(view?.ui.hot)
   useEffect(() => {
     if (!hot) setCaret(null)
   }, [hot])
@@ -570,7 +570,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
     const files = [...event.dataTransfer.files].filter((file) => /^(video|image)\//.test(file.type))
     if (!files.length) return void say("Only videos and images can go on the timeline")
     let at = indexAt(place.current, xAt(event.clientX))
-    store.placeFiles(files, (made) => {
+    store.ports.placeFiles(files, (made) => {
       const clip = clipOf(store, made, fps)
       if (!clip) return
       const now = current.current

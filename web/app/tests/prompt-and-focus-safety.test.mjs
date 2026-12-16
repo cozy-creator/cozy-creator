@@ -37,10 +37,11 @@ const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms))
 
 // ─── Category 1: Box Instructions / Prompt Loss ─────────────────────────────
 
-test("#1: view.sent is guarded by sentUntil against stale reads and placeAll records made.etag in own", async () => {
+test("#1: writing overlay seq guards sent against stale reads and placeAll records made.etag in knownEtag", async () => {
   const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
   const { Board } = await loadTs("canvas/board/Board.ts")
   const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
+  const { sentFieldsOf, writeStateOf, writingCountOf } = await loadTs("canvas/state/index.ts")
 
   const readAgainCalls = []
   let resolvePatch
@@ -54,8 +55,9 @@ test("#1: view.sent is guarded by sentUntil against stale reads and placeAll rec
     async moveCards() { return { seq: 2, kept: {} } },
   }
 
-  const store = new CanvasStore(client, makeSerialOutbox(), "proj-1", [])
-  store.readAgain = (names) => readAgainCalls.push(names)
+  const store = new CanvasStore(client, makeSerialOutbox(), "proj-1", [], {
+    readAgain: (names) => readAgainCalls.push(names),
+  })
   const board = new Board()
   store.attach(board)
   store.applyCanvas({}, 0, 1)
@@ -75,17 +77,19 @@ test("#1: view.sent is guarded by sentUntil against stale reads and placeAll rec
   store.place("box_a", { asset }, { x: 100, y: 100 }, async (at) => client.newAsset("proj-1", "o1", { name: "box_a", at }), () => {})
   await tick()
 
-  // placeAll must have recorded made.etag in own.
-  assert.equal(store.get("box_a")?.known, "etag-placed")
+  // placeAll must have recorded made.etag on creating overlay ackEtag & effective asset.
+  assert.equal(store.get("box_a")?.overlay.kind, "creating")
+  assert.equal(store.get("box_a")?.overlay.ackEtag, "etag-placed")
+  assert.equal(store.get("box_a")?.asset?.etag, "etag-placed")
 
   // Capture a stale read order BEFORE write finishes.
   const staleBegan = nextProjectOrder()
 
-  // User types instructions and saves -> write starts, sentUntil = Infinity.
+  // User types instructions and saves -> write starts, in-flight write count > 0.
   store.setDraft("box_a", "instructions", "cinematic harbor at dusk")
   const savePromise = store.save("box_a")
   assert.equal(store.valueOf("box_a", "instructions"), "cinematic harbor at dusk")
-  assert.equal(store.get("box_a")?.sentUntil, Number.POSITIVE_INFINITY)
+  assert.ok(writingCountOf(store.get("box_a")) > 0)
 
   // Stale read arriving while write is in flight must NOT wipe sent.
   store.applyState({
@@ -97,14 +101,15 @@ test("#1: view.sent is guarded by sentUntil against stale reads and placeAll rec
     wholeBegan: staleBegan,
   })
   assert.equal(store.valueOf("box_a", "instructions"), "cinematic harbor at dusk")
-  assert.equal(store.get("box_a")?.sent?.instructions, "cinematic harbor at dusk")
+  assert.equal(sentFieldsOf(store.get("box_a"))?.instructions, "cinematic harbor at dusk")
 
-  // Write finishes -> sets sentUntil = nextProjectOrder(), schedules readAfter.
+  // Write finishes -> sets finite MutationSeq on write state (inFlightCount === 0), schedules readAfter.
   await tick()
   readAgainCalls.length = 0
   resolvePatch({ etag: "etag-saved", fields: { instructions: "cinematic harbor at dusk" }, heads: ["h1"] })
   await savePromise
-  assert.ok(Number.isFinite(store.get("box_a")?.sentUntil), "sentUntil becomes finite order on done")
+  assert.equal(writingCountOf(store.get("box_a")), 0)
+  assert.ok(Number.isFinite(writeStateOf(store.get("box_a").overlay)?.seq), "write state carries finite seq on done")
   assert.ok(readAgainCalls.some((names) => names.includes("box_a")), "write done schedules readAfter")
 
   // A stale read begun BEFORE write finished (with an unrelated earlier etag) MUST NOT clear sent!
@@ -117,9 +122,9 @@ test("#1: view.sent is guarded by sentUntil against stale reads and placeAll rec
     wholeBegan: staleBegan,
   })
   assert.equal(store.valueOf("box_a", "instructions"), "cinematic harbor at dusk")
-  assert.equal(store.get("box_a")?.sent?.instructions, "cinematic harbor at dusk")
+  assert.equal(sentFieldsOf(store.get("box_a"))?.instructions, "cinematic harbor at dusk")
 
-  // A fresh read begun AFTER sentUntil clears sent and adopts server fields.
+  // A fresh read begun AFTER write seq clears sent and returns overlay to idle.
   const freshBegan = nextProjectOrder()
   store.applyState({
     id: "proj-1",
@@ -129,8 +134,8 @@ test("#1: view.sent is guarded by sentUntil against stale reads and placeAll rec
     began: freshBegan,
     wholeBegan: freshBegan,
   })
-  assert.equal(store.get("box_a")?.sent, undefined)
-  assert.equal(store.get("box_a")?.sentUntil, undefined)
+  assert.equal(sentFieldsOf(store.get("box_a")), undefined)
+  assert.equal(store.get("box_a")?.overlay.kind, "idle")
   assert.equal(store.valueOf("box_a", "instructions"), "cinematic harbor at dusk")
 
   store.retire()
@@ -178,10 +183,10 @@ test("#2: moveName migrates own/typing/focusing/writeOnOpen/movedAt/told/hot/pul
   store.openName("alpha")
   store.acceptName("alpha", "beta")
 
-  // Verify per-name state migrated to "beta".
+  // Verify per-node state survives rename to "beta".
   assert.equal(store.focusing, "beta")
   assert.equal(store.writeOnOpen, "beta")
-  assert.equal(store.get("beta")?.hot, true)
+  assert.equal(store.get("beta")?.ui.hot, true)
   await tick()
   resolveRename({ from: "alpha", to: "beta", versions: 0 })
   await tick()
@@ -216,6 +221,7 @@ test("#3: retool prunes overwritten sent/typedFrom keys and showAs (Undo) clears
   const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
   const { Board } = await loadTs("canvas/board/Board.ts")
   const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
+  const { draftsOf, sentFieldsOf } = await loadTs("canvas/state/index.ts")
 
   const patchCalls = []
   const client = {
@@ -249,18 +255,18 @@ test("#3: retool prunes overwritten sent/typedFrom keys and showAs (Undo) clears
   store.setDraft("card", "prompt", "my prompt text")
   store.putTool("card", toolB)
 
-  // Stale `prompt` must be pruned from `view.sent` so it doesn't mask toolB's cleared `prompt`!
-  assert.equal(store.get("card")?.sent?.prompt, undefined, "retool pruned overwritten prompt from view.sent")
+  // Stale `prompt` must be pruned from sent fields so it doesn't mask toolB's cleared `prompt`!
+  assert.equal(sentFieldsOf(store.get("card"))?.prompt, undefined, "retool pruned overwritten prompt from sent")
   assert.equal(store.valueOf("card", "instructions"), "my prompt text", "words moved cleanly to toolB's instructions")
   await tick(20)
 
   // Now type an unsaved draft and trigger Undo -> showAs must clear drafts and cancel pause timer!
   store.setDraft("card", "instructions", "unsaved draft before undo")
-  assert.equal(store.get("card")?.drafts?.instructions, "unsaved draft before undo")
+  assert.equal(draftsOf(store.get("card"))?.instructions, "unsaved draft before undo")
   const callsBeforeUndo = patchCalls.length
   store.undo()
-  assert.equal(store.get("card")?.drafts, undefined, "showAs cleared pending drafts on Undo")
-  assert.equal(store.get("card")?.sent, undefined, "showAs cleared sent on Undo")
+  assert.equal(draftsOf(store.get("card")), undefined, "showAs cleared pending drafts on Undo")
+  assert.equal(sentFieldsOf(store.get("card")), undefined, "showAs cleared sent on Undo")
 
   // Wait past TYPING_PAUSE_MS (300ms) to verify the canceled pause timer never fires a stale save!
   await tick(360)
@@ -318,6 +324,7 @@ test("#5: body() matches base.sent to plain vs typed and write() refused does no
   const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
   const { Board } = await loadTs("canvas/board/Board.ts")
   const { nextProjectOrder } = await loadTs("api/projectOrder.ts")
+  const { draftsOf, sentFieldsOf } = await loadTs("canvas/state/index.ts")
 
   let call = 0
   let rejectFirst
@@ -357,8 +364,8 @@ test("#5: body() matches base.sent to plain vs typed and write() refused does no
   rejectFirst(new Error("transient conflict"))
   assert.equal(await p1, false)
   assert.equal(store.valueOf("box", "instructions"), "second edit", "newer queued edit survives older write refusal")
-  assert.equal(store.get("box")?.sent?.instructions, "second edit")
-  assert.equal(store.get("box")?.drafts, undefined, "older failed edit was NOT restored over newer queued write")
+  assert.equal(sentFieldsOf(store.get("box"))?.instructions, "second edit")
+  assert.equal(draftsOf(store.get("box")), undefined, "older failed edit was NOT restored over newer queued write")
 
   // Write 2 succeeds.
   await tick()
@@ -464,7 +471,7 @@ test("#7 & #8: Interaction guards Enter on non-asset/placing/draft nodes and blo
   })
 
   const opened = []
-  store.openHere = (name) => opened.push(name)
+  store.bindPorts({ openHere: (name) => opened.push(name) })
 
   // Minimal event emitters for stage & root.
   const stageHandlers = new Map()
@@ -542,7 +549,7 @@ test("#7 & #8: Interaction guards Enter on non-asset/placing/draft nodes and blo
     assert.deepEqual(opened, [], "Enter while draft is open does not open Focus")
 
     // #7: Pressing Enter on a ready asset calls openHere.
-    store.patch("card", { draft: undefined })
+    store.patchUi("card", { draftName: undefined })
     keyDown({ key: "Enter", code: "Enter", target: root, preventDefault() {}, stopImmediatePropagation() {} })
     assert.deepEqual(opened, ["card"], "Enter on ready asset calls openHere")
 
@@ -598,13 +605,15 @@ test("#9: removing the focused node exits Focus cleanly via leaveHere", async ()
   })
 
   let leftCount = 0
-  store.leaveHere = () => {
-    leftCount += 1
-    store.inPlace = null
-    store.focusEntering.set(false)
-    store.focusedName.set(null)
-    board.fade.show(0)
-  }
+  store.bindPorts({
+    leaveHere: () => {
+      leftCount += 1
+      store.inPlace = null
+      store.focusEntering.set(false)
+      store.focusedName.set(null)
+      board.fade.show(0)
+    },
+  })
 
   // Enter Focus on "a" and hide others.
   store.inPlace = { name: "a" }

@@ -25,13 +25,13 @@ export function copyOf(store: CanvasStore, name: string, whole = false): CopiedB
   const at = store.poseOf(name)
   if (!view || !asset || !at) return null
   const shown = shownOf(view)
-  if (!whole && shown && !shown.absent && view.here && !view.hereWords) {
+  if (!whole && shown && !shown.absent && view.ui.here && !view.ui.hereWords) {
     const held = store.valueOf(name, "description")
     const description = typeof held === "string" ? held : undefined
     const called = shown.number === undefined || !asset.prefixes?.length || !asset.tool ? asset.name : `${asset.name}_${shown.number}`
     return { at, file: { sha256: shown.sha256, field: shown.field, name: called, description, from: asset.name } }
   }
-  const made = { kind: asset.kind, tool: asset.tool, fields: { ...asset.fields, ...view.sent, ...view.drafts }, timeline: asset.timeline, name: asset.name }
+  const made = { kind: asset.kind, tool: asset.tool, fields: valuesOf(view) as Asset["fields"], timeline: asset.timeline, name: asset.name }
   return { at, made, from: asset.name }
 }
 

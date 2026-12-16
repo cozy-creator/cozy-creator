@@ -427,7 +427,7 @@ test("partitionAssetEditFields hides empty negative_prompt, suppresses duplicate
     { field: "steps", type: "number", label: "Steps", min: 1, max: 50, default: 25 },
   ]
   const inFrame = [sdxlFields[0]]
-  const viewBase = { here: true, hereWords: true, placing: false, asset: { tool: "sdxl/image" } }
+  const viewBase = { ui: { here: true, hereWords: true }, overlay: { kind: "idle" }, asset: { tool: "sdxl/image" } }
 
   // 1. Fresh SDXL box with empty negative_prompt -> standalone negative_prompt is hidden.
   const fresh = partitionAssetEditFields(viewBase, sdxlFields, inFrame, { prompt: "a cat" }, true)
@@ -457,7 +457,20 @@ test("partitionAssetEditFields hides empty negative_prompt, suppresses duplicate
   assert.deepEqual(legacyMidEdit.shown.map((f) => f.field), ["negative_prompt"])
 
   const legacyMidEditSent = partitionAssetEditFields(
-    { ...viewBase, sent: { negative_prompt: "blurry, lowres" } },
+    {
+      ...viewBase,
+      overlay: {
+        kind: "writing",
+        patches: [],
+        fieldDrafts: {},
+        sentFields: { negative_prompt: "blurry, lowres" },
+        inFlightCount: 0,
+        baseRev: null,
+        ownEtags: new Set(),
+        lastOwnEtag: null,
+        seq: 1,
+      },
+    },
     sdxlFields,
     inFrame,
     { prompt: "a cat", negative_prompt: "" },
@@ -470,7 +483,17 @@ test("partitionAssetEditFields hides empty negative_prompt, suppresses duplicate
     {
       ...viewBase,
       asset: { tool: "sdxl/image", fields: { prompt: "a cat", negative_prompt: "blurry, lowres" } },
-      sent: { negative_prompt: "" },
+      overlay: {
+        kind: "writing",
+        patches: [],
+        fieldDrafts: {},
+        sentFields: { negative_prompt: "" },
+        inFlightCount: 0,
+        baseRev: null,
+        ownEtags: new Set(),
+        lastOwnEtag: null,
+        seq: 1,
+      },
     },
     sdxlFields,
     inFrame,
