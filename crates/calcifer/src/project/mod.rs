@@ -2201,7 +2201,7 @@ fn cuts_same(folder: &Folder, lock: &Lock, asset: &format::Asset, reads: &[forma
 
 /// The newest version of cut `asset` that cutting it again from `inputs` would only make again.
 fn same_cut<'a>(folder: &Folder, lock: &'a Lock, asset: &format::Asset, reads: &[format::ReadNow], inputs: &str) -> Option<&'a Version> {
-    lock.asset(&asset.name)?.versions.iter().rev().find(|old| cuts_same(folder, lock, asset, reads, inputs, old))
+    lock.asset(&asset.name)?.succeeded_versions().rev().find(|old| cuts_same(folder, lock, asset, reads, inputs, old))
 }
 
 /// The version cut `asset` shows (`standing`: its pinned one, else its newest), when cutting it again would only make that again: then a
@@ -2434,7 +2434,7 @@ fn row(reading: &Reading, i: usize) -> Row {
     let main = folder::main_of(&files).and_then(|sha256| lock.files.get(sha256));
     let measured = |number: fn(&folder::File) -> u64| main.map(number).filter(|&number| number > 0);
     let (absent, machine) = main.map_or((false, None), whereabouts);
-    let failure = held.and_then(|held| held.failed.as_ref()).filter(|failed| failed.inputs == standing.inputs).map(|failed| failed.error.clone());
+    let failure = held.and_then(|held| held.failed.as_ref()).map(|failed| failed.error.clone());
     let row_standing = match &standing.state {
         Stand::Missing => RowStanding::Missing,
         _ => RowStanding::Current,
@@ -2450,15 +2450,20 @@ fn row(reading: &Reading, i: usize) -> Row {
         versions: held.map_or(0, |held| held.versions.len() as u32),
         prefixes: (held.into_iter().flat_map(|held| &held.versions))
             .filter_map(|version| {
+                let prefix = match version.main() {
+                    Some(sha256) => folder::prefix_of(sha256).to_owned(),
+                    None if version.is_failed() => String::new(),
+                    None => return None,
+                };
                 Some(VersionPrefix {
                     number: version.number,
                     id: version.id.clone(),
-                    prefix: folder::prefix_of(version.main()?).to_owned(),
+                    prefix,
                     pickup: version.pickup.clone(),
                     latents: version.files.get("latents").and_then(|sha256| lock.files.get(sha256)).filter(|file| file.stays()).map(|file| file.machine.clone()),
                     execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                     run: version.run,
-                    main: main_file(folder, lock, version),
+                    main: if version.is_failed() { None } else { main_file(folder, lock, version) },
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
                     from: cut_from(lock, version),
                     without: version.without.iter().map(folder::Without::said).collect(),
@@ -2470,6 +2475,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                         };
                         tools::timeline_now(version.clips.clone(), version.fps, files, lock)
                     }),
+                    failure: version.failure.clone(),
                 })
             })
             .collect(),
@@ -2518,7 +2524,7 @@ fn orphans(doc: &Doc, folder: &Folder, lock: &Lock) -> Vec<Orphan> {
     let kept = kept_files(doc, lock);
     let empty = |kind: &str| -> Vec<&str> {
         (0..doc.assets.len())
-            .filter(|&i| doc.makes(i) && doc.assets[i].kind == kind && lock.asset(&doc.assets[i].name).is_none_or(|held| held.versions.is_empty()))
+            .filter(|&i| doc.makes(i) && doc.assets[i].kind == kind && lock.asset(&doc.assets[i].name).is_none_or(|held| !held.has_succeeded()))
             .map(|i| doc.assets[i].name.as_str())
             .collect()
     };
@@ -3424,7 +3430,10 @@ async fn retry(
         return Err(Refusal(Error::new(Kind::Conflict, "run_completed", format!("{name} completed: nothing to retry"))));
     }
     let project = api.projects.get(&api, &id)?;
-    let made = project.folder.lock().map_err(Refusal)?.assets.values().find(|held| held.failed.as_ref().and_then(|failed| failed.run) == Some(row.number)).map(|held| held.name.clone());
+    let made = project.folder.lock().map_err(Refusal)?.assets.values().find(|held| {
+        held.failed.as_ref().and_then(|failed| failed.run) == Some(row.number)
+            || held.versions.iter().any(|version| version.is_failed() && version.run == Some(row.number))
+    }).map(|held| held.name.clone());
     if let Some(made) = made {
         let asked = Runs { names: vec![made], n: 1, on: vec![], hub: String::new(), approve: false, pickup: None, takes: vec![], agreed: None };
         return Ok((StatusCode::ACCEPTED, Json(render(&api, &id, asked).await?)).into_response());
@@ -3840,7 +3849,7 @@ async fn approve(
     let i = find(&doc, &asked.name).map_err(Refusal)?;
     let asset = &doc.assets[i];
     let noun = noun(&doc, &lock, i);
-    let versions: Vec<&Version> = lock.asset(&asset.name).into_iter().flat_map(|held| &held.versions).collect();
+    let versions: Vec<&Version> = lock.asset(&asset.name).into_iter().flat_map(folder::Asset::succeeded_versions).collect();
     // A short run of digits is a version. Anything else is a file of the project's, by hash: any picture can be what this asset is.
     let wanted = asked.version.parse::<u32>().ok().filter(|_| asked.version.len() <= 6);
     let chosen = match wanted {
@@ -3925,7 +3934,7 @@ async fn unpin(
     let name = asset.name.clone();
     let stand = doc.stand(&lock);
     let version = stand[i].version().filter(|_| asset.pin.is_some());
-    if asset.pin.is_some() && asset.hollow && lock.asset(&name).is_none_or(|held| held.versions.is_empty()) {
+    if asset.pin.is_some() && asset.hollow && lock.asset(&name).is_none_or(|held| !held.has_succeeded()) {
         let said = format!("{name} is just a file, so there's nothing to change. To get rid of it, delete the box.");
         return Err(Refusal(Error::new(Kind::Usage, "project_edit", said).next("cozy open")));
     }
@@ -6231,7 +6240,7 @@ impl Walk {
                 return self.folder().update_walk(|walk| settle(&mut walk.walk));
             };
             let now = self.folder().lock()?;
-            let holds = now.asset(&name).and_then(|held| held.versions.iter().rev().find(|version| version.inputs == inputs)).map(|version| version.number);
+            let holds = now.asset(&name).and_then(|held| held.succeeded_versions().rev().find(|version| version.inputs == inputs)).map(|version| version.number);
             let going = now.pending.values().any(|pending| name_key(&pending.asset) == name_key(&name) && pending.version.inputs == inputs);
             let pickup = next.take.as_ref().and_then(|take| take.pickup.clone());
             // What stays on a machine that's gone isn't read: a function does without it.
@@ -7342,21 +7351,30 @@ impl Walk {
         }
         let folder = self.folder();
         let lost = run.output.iter().find(|output| !output.stays && output.export_error.is_some());
+        let lost_err = version.as_ref().zip(lost).map(|(coming, output)| {
+            let said = format!("{}: run {} made its file, but Cozy couldn't download it: {}.", coming.name, run.number, inner(&output.export_error.clone().unwrap_or_default()));
+            Error::new(Kind::Unavailable, "version_unsaved", said).next(format!("cozy run watch {}", run.number))
+        });
         // One write, the project first: killed between, what never came is gone and a restart hears of this run again, which changes nothing.
         folder.update_lock(|lock| {
             lock.runs.retain(|row| row.run != run.number);
             lock.walk.runs.remove(&run.number);
             lock.walk.landing.retain(|row| row.run != run.number);
-            if let (Some(coming), true) = (&version, lost.is_some()) {
+            if let (Some(coming), Some(err)) = (&version, &lost_err) {
                 let held = lock.asset_mut(&coming.name, "");
-                held.versions.retain(|version| version.number != coming.number);
-                held.discarded.retain(|version| version.number != coming.number);
+                if let Some(existing) = held.versions.iter_mut().find(|v| v.number == coming.number) {
+                    existing.files.clear();
+                    existing.metadata.clear();
+                    existing.failure = Some(err.clone());
+                } else {
+                    held.discarded.retain(|version| version.number != coming.number);
+                }
             }
         })?;
         let Some(Coming { name, number, take }) = version else { return Ok(()) };
         self.project.walker.lock().expect("walker lock").arrived.insert(run.number);
         let jobs = self.project.jobs.arrived(&name, number, lost.is_none());
-        let Some(output) = lost else {
+        let Some(err) = lost_err else {
             for job in jobs {
                 keep_job(self.folder(), Some(job));
             }
@@ -7367,14 +7385,12 @@ impl Walk {
             true => tally.takes = tally.takes.saturating_sub(1),
             false => tally.versions = tally.versions.saturating_sub(1),
         }
-        let said = format!("{name}: run {} made its file, but Cozy couldn't download it: {}.", run.number, inner(&output.export_error.clone().unwrap_or_default()));
-        let err = Error::new(Kind::Unavailable, "version_unsaved", said).next(format!("cozy run watch {}", run.number));
         for job in jobs {
             keep_job(
                 self.folder(),
                 Some(Job {
                     state: JobState::Failed,
-                    number: None,
+                    number: Some(number),
                     path: None,
                     why: None,
                     error: Some(err.clone()),
@@ -7404,8 +7420,21 @@ impl Walk {
                 return Ok(None);
             }
             self.missed.lock().expect("missed lock").names.insert(name.clone());
+            // Its machine shut down under it (cl-1085): said as that, which Retry renders again elsewhere. Not the machine's fault.
+            let lost = run.status == RunStatus::Failed && run.reason.as_ref().is_some_and(|reason| reason.code == api::calcifer::MACHINE_LOST);
+            let err = failed_run_error(&name, run, lost);
             // Made again with what it asked, its seed too; and its number stays taken, so the next try is the next.
             let tried = pending.version.seed.map(|seed| Tried { inputs: pending.version.inputs.clone(), seed });
+            let failed_version = (run.status == RunStatus::Failed && pending.version.number > 0).then(|| {
+                let mut version = pending.version.clone();
+                version.files.clear();
+                version.metadata.clear();
+                version.run = Some(run.number);
+                version.run_id = Some(run.id.clone());
+                version.execution_ms += run.execution_ms.unwrap_or(0);
+                version.failure = Some(err.clone());
+                version
+            });
             let remains = folder.act(|| {
                 // A delete can stage its cancellation while its commit waits on SQLite.
                 // Readers still see the old name then. Recheck under the same project
@@ -7420,6 +7449,9 @@ impl Walk {
                     if tried.is_some() {
                         held.tried.clone_from(&tried);
                     }
+                    if let Some(version) = failed_version.clone() {
+                        held.list(version);
+                    }
                 })?;
                 Ok(true)
             })?;
@@ -7427,12 +7459,10 @@ impl Walk {
                 self.deleted(pending.job_of(key), &name);
                 return Ok(None);
             }
-            // Its machine shut down under it (cl-1085): said as that, which Retry renders again elsewhere. Not the machine's fault.
-            let lost = run.status == RunStatus::Failed && run.reason.as_ref().is_some_and(|reason| reason.code == api::calcifer::MACHINE_LOST);
             if let (Some(machine), Some(reason), RunStatus::Failed, false) = (&run.machine, &run.reason, run.status, lost) {
                 self.fault(machine, &reason.code, &reason.message)?;
             }
-            return Err(failed_run_error(&name, run, lost));
+            return Err(err);
         }
         let mut version = pending.version.clone();
         version.run = Some(run.number);
@@ -7495,7 +7525,24 @@ impl Walk {
         }
         if saved.is_empty() && version.files.is_empty() {
             let said = format!("{name}: run {} finished without saving a file.", run.number);
-            return Err(Error::new(Kind::Unavailable, "version_unsaved", said).next(format!("cozy run watch {}", run.number)));
+            let err = Error::new(Kind::Unavailable, "version_unsaved", said).next(format!("cozy run watch {}", run.number));
+            if version.number > 0 {
+                let mut failed_version = version.clone();
+                failed_version.files.clear();
+                failed_version.metadata.clear();
+                failed_version.failure = Some(err.clone());
+                let _ = folder.act(|| {
+                    if self.gone(&name) {
+                        return Ok(());
+                    }
+                    folder.update_lock(|lock| {
+                        let held = lock.asset_mut(&name, &pending.kind);
+                        held.numbered = held.numbered.max(failed_version.number);
+                        held.list(failed_version.clone());
+                    })
+                });
+            }
+            return Err(err);
         }
         saved.append(&mut stayed);
         version.files.extend(saved.clone());
@@ -7675,7 +7722,7 @@ impl Walk {
             if let Some(held) = same_cut(folder, &lock, asset, &standing.reads, inputs) {
                 // Said as any cut is, so its job names its film at the root.
                 let sha256 = held.files.get("video");
-                let newest = lock.asset(&asset.name).and_then(|held| held.versions.last()?.files.get("video"));
+                let newest = lock.asset(&asset.name).and_then(folder::Asset::latest_succeeded).and_then(|v| v.files.get("video"));
                 let frames = sha256.and_then(|sha256| lock.files.get(sha256)).map_or(0, |film| film.frames);
                 let retimed = tools::measure(&pieces, canvas.fps).map(|cut| cut.retimed).unwrap_or_default();
                 self.cut.lock().expect("cut lock").insert(name.clone());
@@ -7726,7 +7773,7 @@ impl Walk {
         };
         let now = folder.lock()?;
         let held = now.asset(&asset.name);
-        let before = held.and_then(|held| held.versions.last()?.files.get("video").cloned());
+        let before = held.and_then(folder::Asset::latest_succeeded).and_then(|v| v.files.get("video").cloned());
         let sha256 = folder.take(&part)?;
         let path = folder.lock()?.files.get(&sha256).and_then(|file| folder.path(&file.path));
         let mut film = folder.dir.join(&name);

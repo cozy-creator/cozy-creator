@@ -777,6 +777,14 @@ fn recovered(job: &mut Job, pending: &[TakeNow], versions: &[VersionPrefix]) -> 
     if let Some(version) = versions.iter().find(|version| version.id == job.id) {
         job.number = Some(version.number);
         job.run = version.run.or(job.run);
+        job.took_ms = version.execution_ms;
+        job.why = None;
+        if let Some(err) = &version.failure {
+            job.path = None;
+            job.state = JobState::Failed;
+            job.error = Some(err.clone());
+            return Ok(true);
+        }
         match version.main.as_ref() {
             Some(main) if main.absent => {
                 return Err(output_unavailable(job, "its file is not stored on this computer"));
@@ -788,9 +796,7 @@ fn recovered(job: &mut Job, pending: &[TakeNow], versions: &[VersionPrefix]) -> 
                 job.path = None;
             }
         }
-        job.took_ms = version.execution_ms;
         job.state = JobState::Done;
-        job.why = None;
         return Ok(true);
     }
     Err(unknown(job))

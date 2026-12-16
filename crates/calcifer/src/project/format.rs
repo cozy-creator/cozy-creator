@@ -470,7 +470,7 @@ impl Doc {
             }
         }
         for i in 0..doc.assets.len() {
-            if doc.assets[i].hollow && doc.assets[i].pin.is_none() && doc.assets[i].description.is_empty() && doc.assets[i].text.is_none() && lock.asset(&doc.assets[i].name).is_none_or(|held| held.versions.is_empty()) {
+            if doc.assets[i].hollow && doc.assets[i].pin.is_none() && doc.assets[i].description.is_empty() && doc.assets[i].text.is_none() && lock.asset(&doc.assets[i].name).is_none_or(|held| !held.has_succeeded()) {
                 let (name, said) = (doc.assets[i].name.clone(), doc.nothing_to_make(i));
                 doc.warn(&name, said);
             }
@@ -513,7 +513,7 @@ impl Doc {
                 Err(why) => self.warn(name, format!("{name}'s approved{why}")),
             },
         }
-        let held = lock.asset(name).and_then(|held| held.versions.last());
+        let held = lock.asset(name).and_then(folder::Asset::latest_succeeded);
         let made = held.and_then(|version| KINDS.iter().copied().find(|kind| version.files.contains_key(*kind)));
         let of_file = pin.as_ref().and_then(|sha256| lock.files.get(sha256)).and_then(folder::File::media);
         let makes = tool.as_ref().and_then(|tool| lock.makes.get(tool)).and_then(|kind| KINDS.iter().copied().find(|known| known == kind));
@@ -1014,15 +1014,17 @@ impl Doc {
             let of = &self.assets[read.asset];
             let held = self.held(read.asset, lock);
             let deleted = held.is_some_and(|held| held.discarded.iter().any(|version| version.number == number));
-            if !deleted && self.version_files(read.asset, number, lock).is_some() {
+            let failed = held.is_some_and(|held| held.version(number).is_some_and(folder::Version::is_failed));
+            if !deleted && !failed && self.version_files(read.asset, number, lock).is_some() {
                 continue;
             }
-            let listed: Vec<String> = held.into_iter().flat_map(|held| &held.versions).map(|version| version.number.to_string()).collect();
+            let listed: Vec<String> = held.into_iter().flat_map(folder::Asset::succeeded_versions).map(|version| version.number.to_string()).collect();
             let said = &read.said;
-            let why = match (deleted, listed.as_slice()) {
-                (true, _) => format!("<{said}> was deleted. It's in the project's history, and Undo brings back {}'s {number}", of.name),
-                (_, []) => format!("<{said}>: {} has no versions yet", of.name),
-                (_, listed) => format!("<{said}>: {} has no version {number}, only {}", of.name, listed.join(", ")),
+            let why = match (deleted, failed, listed.as_slice()) {
+                (true, _, _) => format!("<{said}> was deleted. It's in the project's history, and Undo brings back {}'s {number}", of.name),
+                (_, true, _) => format!("<{said}>: {}'s version {number} failed and has no output", of.name),
+                (_, _, []) => format!("<{said}>: {} has no versions yet", of.name),
+                (_, _, listed) => format!("<{said}>: {} has no version {number}, only {}", of.name, listed.join(", ")),
             };
             gone.push((said.as_str(), why));
         }
@@ -1116,15 +1118,16 @@ impl Doc {
         let inputs = reads.as_ref().map(|reads| self.key(i, reads));
         let reads = reads.unwrap_or_default();
         let stand = |state, files| Standing { state, files, inputs: inputs.clone(), reads: reads.clone() };
-        let versions = self.held(i, lock).map(|held| held.versions.as_slice()).unwrap_or_default();
+        let held = self.held(i, lock);
+        let versions = held.map(|held| held.versions.as_slice()).unwrap_or_default();
         if let Some(sha256) = &asset.pin {
-            return match asset.selected_version.and_then(|number| versions.iter().find(|version| version.number == number && version.main() == Some(sha256)))
-                .or_else(|| versions.iter().rev().find(|version| version.main() == Some(sha256))) {
+            return match asset.selected_version.and_then(|number| versions.iter().find(|version| !version.is_failed() && version.number == number && version.main() == Some(sha256)))
+                .or_else(|| versions.iter().rev().find(|version| !version.is_failed() && version.main() == Some(sha256))) {
                 Some(version) => stand(State::Pinned { version: Some(version.number) }, Some(version.files.clone())),
                 None => stand(State::Pinned { version: None }, Some(Files::from([(asset.kind.clone(), sha256.clone())]))),
             };
         }
-        if let Some(version) = versions.last() {
+        if let Some(version) = held.and_then(folder::Asset::latest_succeeded) {
             return stand(State::Current(version.number), Some(version.files.clone()));
         }
         if asset.hollow && (!asset.description.is_empty() || asset.text.is_some()) {
@@ -1166,10 +1169,10 @@ impl Doc {
     pub(super) fn version_files(&self, j: usize, number: u32, lock: &Lock) -> Option<Files> {
         let asset = &self.assets[j];
         let held = self.held(j, lock);
-        if let Some(version) = held.and_then(|held| held.on_record().find(|version| version.number == number)) {
+        if let Some(version) = held.and_then(|held| held.on_record().find(|version| version.number == number && !version.is_failed())) {
             return Some(version.files.clone());
         }
-        let none_yet = number == 1 && held.is_none_or(|held| held.on_record().next().is_none());
+        let none_yet = number == 1 && held.is_none_or(|held| held.on_record().all(folder::Version::is_failed));
         asset.pin.as_ref().filter(|_| none_yet).map(|sha256| Files::from([(asset.kind.clone(), sha256.clone())]))
     }
 

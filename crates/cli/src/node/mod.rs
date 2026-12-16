@@ -329,7 +329,7 @@ fn latest(asset: &Asset) -> Option<String> {
     if asset.failure.is_some() {
         return Some("failed".to_owned());
     }
-    asset.prefixes.iter().map(|prefix| prefix.number).max().map(|number| format!("{number} done"))
+    asset.prefixes.iter().filter(|prefix| prefix.failure.is_none()).map(|prefix| prefix.number).max().map(|number| format!("{number} done"))
 }
 
 /// The installable skill and the offline guide share a single source.

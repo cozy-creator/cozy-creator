@@ -19,7 +19,7 @@ import { compactAutoFrom } from "./board/presentation"
 import { enhancedModelKey, showAssetDescription } from "./rewrite"
 import { rewriteStore } from "./rewriteStore"
 import { ContinueFrom, LeadIn, Segments, VideoTransport } from "./Segments"
-import { aspectOf, bodyWidth, faceOf, madeHere, makes, makingShape, paints, ratioOf, reshapes, shownOf, takingOf, valuesOf, watched, widthFor } from "./shown"
+import { aspectOf, bodyWidth, faceOf, madeHere, makes, makingShape, paints, ratioOf, reshapes, shownOf, takingOf, valuesOf, viewedFailedVersion, watched, widthFor } from "./shown"
 import { chipWords, noHash, piecesOf, rowsIn, took } from "./text"
 import { VideoEditor } from "./timeline/VideoEditor"
 import { ToolLine } from "./ToolLine"
@@ -33,6 +33,7 @@ import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
 import { SlowNotice } from "./RenderTime"
 import { orderTakes } from "./takeOrder"
 import { TakeProgress } from "./TakeProgress"
+import { FailedTakePanel, shortFailureSummary } from "./FailedTakePanel"
 
 /** How wide a picture is asked for while the canvas is drawn in on it. */
 const HERE_THUMB = 960
@@ -224,6 +225,7 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
   const watch = watched(view)
   // Rendered from its words, what's being made is what's looked at.
   const shown = onWords || watch ? null : shownOf(view)
+  const viewedFailed = onWords || watch ? null : viewedFailedVersion(view)
   // Each take on its way by its id, from the click to its version (cl-945); a run no take names, and what's asked with no take named
   // (what a box reads, before Calcifer lists it), merged with completed versions in strict newest-queued order.
   const pending = takingOf(view)
@@ -342,6 +344,39 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
           )
         }
         const { version } = item
+        if (version.failure) {
+          const isFailedSelected = viewedFailed?.number === version.number
+          const summary = shortFailureSummary(asset.name, version.failure)
+          return (
+            <span key={`version:${version.number}`} className={`take-at ${asset.kind === "image" ? "image-version-entry" : ""}`}>
+              {asset.kind === "image" && <span className="variant-number failed" aria-hidden="true">v{version.number}</span>}
+              <button
+                type="button"
+                className={`take failed ${isFailedSelected ? "on" : ""}`}
+                aria-label={`${asset.noun} ${version.number} failed: ${summary}`}
+                aria-pressed={isFailedSelected}
+                title={[`${asset.noun} ${version.number}`, "failed", summary, version.run != null ? `Run ${store.runName(version.run)}` : ""].filter(Boolean).join(" · ")}
+                data-take={version.number}
+                data-take-id={version.id || undefined}
+                data-failed="true"
+                style={asset.kind === "image" ? (comingTile ?? tileOf(1.5)) : undefined}
+                onClick={() => pick(version.number)}
+              >
+                <span className="take-failed-body">
+                  <span className="take-failed-head">
+                    <Icon name="warning" />
+                    <span>Failed</span>
+                    {asset.kind !== "image" && <span className="take-failed-version">v{version.number}</span>}
+                  </span>
+                  <span className="take-failed-summary">{summary}</span>
+                </span>
+              </button>
+              <button type="button" className="take-off" aria-label={`Discard ${asset.noun} ${version.number}`} title={`Discard ${asset.noun} ${version.number}`} onClick={() => store.discardTake(name, version.number)}>
+                <Icon name="trash" />
+              </button>
+            </span>
+          )
+        }
         return (
           <span key={`version:${version.number}`} className={`take-at ${asset.kind === "image" ? "image-version-entry" : ""}`}>
             {asset.kind === "image" && <span className="variant-number" aria-hidden="true">v{version.number}</span>}
@@ -841,6 +876,7 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   })
   // What it shows has been looked at: its dot goes (cl-928).
   const shownNow = view ? shownOf(view) : null
+  const failedTake = here && view && !placingOf(view) && !view.asset?.timeline ? viewedFailedVersion(view) : null
   const showing = shownNow?.number
   const shownSha = shownNow?.sha256
   const unseen = view?.asset?.unseen
@@ -854,6 +890,7 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
     view &&
     !placing &&
     !view.asset?.timeline &&
+    !failedTake &&
     view.asset?.kind === "image" &&
     !view.ui.hereWords &&
     shownNow &&
@@ -933,11 +970,11 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
   const looking = here && asset?.kind !== "image" && !view.ui.hereWords && paints(view, tools)
   // An Edit is a video editor: its cut playing in the frame, its timeline under it, its versions beside it (cl-957).
   const cut = Boolean(asset?.timeline)
-  const hasDescription = here && Boolean(asset) && !placing && showAssetDescription(asset, store.valueOf(name, "description"))
+  const hasDescription = here && Boolean(asset) && !placing && !failedTake && showAssetDescription(asset, store.valueOf(name, "description"))
   // Under it: its fields and Render, its description (on image assets with media), or what it says (Status).
-  const under = here && Boolean(asset) && !cut && (hasDescription || ((asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)))
+  const under = here && Boolean(asset) && !cut && !failedTake && (hasDescription || ((asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing)))
   // Any other video plays on the same transport and track, its segments on it (cl-965).
-  const plays = asset?.kind === "video" && !asset.timeline && !editing
+  const plays = asset?.kind === "video" && !asset.timeline && !editing && !failedTake
   // Its fields show under it, Render first (cl-938).
   const fielded = here && Boolean(asset?.tool) && (asset?.kind !== "image" || editing) && !(asset?.kind === "video" && !asset.timeline && !editing) && !looking
   // An approved box says nothing but what's asked of it: what's wrong with its words is on its controls.
@@ -967,8 +1004,15 @@ const CardBody = memo(function CardBody({ name, width }: { name: string; width: 
     >
       <FocusReferences refs={focusRefs} />
       {!placing && !cut && <FocusActions view={view} name={name} canCrop={canCrop} cropping={cropping} editMode={Boolean(editTargetImg)} onToggleCrop={toggleCrop} />}
-      {cut ? <VideoEditor name={name} settings={here && asset?.tool && <AssetEdit name={name} view={view} editing />} /> : <FocusFrame aspect={frameAspect} pixels={framePixels} fitted={asset?.kind !== "text"} full={plays} cropping={cropping} under={plays ? <VideoTransport name={name} view={view} /> : undefined}>
-        {framingEditTarget && editTargetImg ? (
+      {cut ? <VideoEditor name={name} settings={here && asset?.tool && <AssetEdit name={name} view={view} editing />} /> : <FocusFrame aspect={frameAspect} pixels={failedTake ? undefined : framePixels} fitted={!failedTake && asset?.kind !== "text"} zooms={!failedTake} full={plays} cropping={cropping} under={plays ? <VideoTransport name={name} view={view} /> : undefined}>
+        {failedTake && asset ? (
+          <FailedTakePanel
+            name={name}
+            asset={asset}
+            version={failedTake}
+            onEditDraft={canDraftNewTake(asset) ? nextTake(store, view, name, tools).write : undefined}
+          />
+        ) : framingEditTarget && editTargetImg ? (
           <>
             <div className="crop-edit-preview">
               <Thumb sha256={editTargetImg.sha256} cardWidth={HERE_THUMB} />

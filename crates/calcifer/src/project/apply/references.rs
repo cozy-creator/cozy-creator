@@ -317,13 +317,13 @@ impl Checks {
             let held = projected.asset(name);
             let available = || {
                 held.into_iter()
-                    .flat_map(|h| &h.versions)
+                    .flat_map(folder::Asset::succeeded_versions)
                     .map(|v| v.number)
                     .collect::<Vec<_>>()
             };
             let mut actual = kind;
             if let Some(number) = read.version {
-                let Some(version) = held.and_then(|h| h.version(number)) else {
+                let Some(version) = held.and_then(|h| h.version(number)).filter(|v| !v.is_failed()) else {
                     told.errors.push(input.diagnostic(
                         "reference_take_missing",
                         name,
@@ -361,7 +361,7 @@ impl Checks {
                 }
             } else if read.part.is_some() {
                 continue; // Extra output selected at render time.
-            } else if kind != TEXT && held.is_none_or(|h| h.versions.is_empty()) {
+            } else if kind != TEXT && held.is_none_or(|h| !h.has_succeeded()) {
                 dependencies
                     .entry(name_key(&input.owner))
                     .or_default()
@@ -430,7 +430,7 @@ impl Checks {
                             Some(Write::Edit { files, .. }) if !files.is_empty() => true,
                             _ => lock
                                 .asset(read.name)
-                                .is_some_and(|held| !held.versions.is_empty()),
+                                .is_some_and(folder::Asset::has_succeeded),
                         };
                         if !has_take {
                             dependencies

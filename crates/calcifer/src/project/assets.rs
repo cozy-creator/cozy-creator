@@ -317,6 +317,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path((id, name)): Path<(St
                 fields: version.fields.clone().or_else(|| recovered.get(&version.inputs).cloned()),
                 execution_ms: (version.execution_ms > 0).then_some(version.execution_ms),
                 routed: version.routed.clone(),
+                failure: version.failure.clone(),
             })
             .collect();
         let discarded = lock.asset(&asset.name).into_iter().flat_map(|held| &held.discarded).map(|version| version.number).collect();
@@ -691,7 +692,7 @@ fn pictures(folder: &folder::Folder, name: &str, tool: &str, write: bool) -> Res
     let Some(i) = doc.find(name) else { return Ok(None) };
     let asset = &doc.assets[i];
     let kinded = |number: Option<u32>| Ok(number.map(|number| (number, asset.kind.clone())));
-    let newest = lock.asset(&asset.name).and_then(|held| held.versions.last()).map(|version| version.number);
+    let newest = lock.asset(&asset.name).and_then(folder::Asset::latest_succeeded).map(|version| version.number);
     let Some(pin) = &asset.pin else { return kinded(newest) };
     let number = |lock: &folder::Lock| lock.asset(&asset.name).and_then(|held|
         asset.selected_version.and_then(|number| held.versions.iter().find(|version| version.number == number && version.main() == Some(pin)))
@@ -775,6 +776,8 @@ pub(super) async fn discard(State(api): State<Arc<Api>>, Path((id, name, number)
     let noun = noun(&doc, &lock, i);
     let Some(held) = lock.asset(&name).filter(|held| held.version(number).is_some()) else { return Err(Refusal(no_version(&lock, &name, noun, number))) };
     let main = held.version(number).and_then(folder::Version::main);
+    let discarded_failed = held.version(number).is_some_and(folder::Version::is_failed);
+    let discarded_run = held.version(number).and_then(|version| version.run);
     let approved = doc.assets[i].selected_version.map_or_else(
         || doc.assets[i].pin.as_ref().is_some_and(|pin| main == Some(pin) && !held.versions.iter().any(|other| other.number != number && other.main() == Some(pin))),
         |selected| selected == number,
@@ -785,7 +788,13 @@ pub(super) async fn discard(State(api): State<Arc<Api>>, Path((id, name, number)
             if approved {
                 folder.edit(|written| written.unapproved(&name))?;
             }
-            folder.update_lock(|lock| lock.asset_mut(&name, "").discard(number))?;
+            folder.update_lock(|lock| {
+                let held = lock.asset_mut(&name, "");
+                held.discard(number);
+                if discarded_failed && held.failed.as_ref().is_some_and(|failed| failed.run == discarded_run || discarded_run.is_none()) {
+                    held.failed = None;
+                }
+            })?;
             history::take(folder, &name, number, noun, Took::Listed, Took::Discarded);
             // Its answer is kept with it, in its transaction (cl-885), as `moving` says it.
             super::keyed::answering(StatusCode::OK, &VersionMoved { read_by: read_by.clone(), ..moving(folder, &name, number, noun, approved)? });
@@ -920,8 +929,8 @@ fn moving(folder: &folder::Folder, name: &str, number: u32, noun: &str, approved
     let held = lock.asset(name);
     let pinned = folder.reading_boxes(|written| written.get(name).and_then(|held| held.get("approved").cloned()))?;
     let pin = format::approved_file(pinned.as_ref(), &lock);
-    let on = held.and_then(|held| held.versions.iter().rev().find(|version| pin.is_some() && version.main() == pin.as_ref()));
-    let stands = on.or_else(|| held.and_then(|held| held.versions.last())).map(|version| version.number);
+    let on = held.and_then(|held| held.succeeded_versions().rev().find(|version| pin.is_some() && version.main() == pin.as_ref()));
+    let stands = on.or_else(|| held.and_then(folder::Asset::latest_succeeded)).map(|version| version.number);
     Ok(VersionMoved { name: name.to_owned(), number, noun: noun.to_owned(), approved, stands, read_by: vec![], already: false })
 }
 
@@ -935,7 +944,7 @@ async fn moved(api: &Arc<Api>, project: &Arc<Project>, name: String, number: u32
     if doc.tool(i) == Some(Tool::Cut) {
         Walk::new(api, project).film_follows(&doc, &stand, &lock, i).await;
     }
-    let stands = stand[i].version().or(lock.asset(&name).and_then(|held| held.versions.last()).map(|version| version.number));
+    let stands = stand[i].version().or(lock.asset(&name).and_then(folder::Asset::latest_succeeded).map(|version| version.number));
     Ok(Json(VersionMoved { name, number, noun: noun.to_owned(), approved, stands, read_by: vec![], already: false }))
 }
 

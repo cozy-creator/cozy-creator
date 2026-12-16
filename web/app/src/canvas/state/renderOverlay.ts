@@ -429,7 +429,7 @@ export function reconcileRenderFromSnapshot(
       nextRun = latestArriving ? opts.latestRun : keepCancelingRun ? opts.prevRun : undefined
       updateRun = nextRun !== opts.prevRun
     }
-    if (latest && newest && newest !== prevLatest?.number && opts.prevAsset) {
+    if (latest && !latest.failure && newest && newest !== prevLatest?.number && opts.prevAsset) {
       slid = newest
       if (!latestArriving || (glimpse && latest.run !== glimpse.number)) {
         glimpse = undefined

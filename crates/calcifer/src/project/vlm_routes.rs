@@ -180,7 +180,7 @@ fn asset_image_file(
             .cloned()
             .or_else(|| {
                 lock.asset(&asset.name)
-                    .and_then(|held| held.versions.last())
+                    .and_then(folder::Asset::latest_succeeded)
                     .map(|v| v.files.clone())
             })?,
     };

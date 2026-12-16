@@ -1,4 +1,4 @@
-import type { MainFile, Tool } from "../api/calcifer"
+import type { Asset, ErrorBody, MainFile, Tool, VersionPrefix } from "../api/calcifer"
 import { COLLAPSED_BODY_HEIGHT } from "./attach"
 import { AUTO_TOOL_LABEL, isAutoTool } from "./autoRoute"
 import type { Box } from "./graph"
@@ -21,8 +21,25 @@ export interface Shown extends MainFile {
   run?: number
 }
 
+/** Whether a version prefix records a failed run rather than a landed output. */
+export const isFailedVersion = (version?: Pick<VersionPrefix, "failure"> | null): boolean => Boolean(version?.failure)
+
+/** Succeeded versions of an asset, in chronological order (skipping failed attempts). */
+export const succeededVersionsOf = (asset?: Pick<Asset, "prefixes"> | null): VersionPrefix[] =>
+  (asset?.prefixes ?? []).filter((version) => !isFailedVersion(version))
+
+/** The failed version currently being inspected in Focus, or null unless explicitly selected via `ui.viewed`. */
+export function viewedFailedVersion(node: NodeRecord): (VersionPrefix & { failure: ErrorBody }) | null {
+  if (node.ui.hereWords || watched(node)) return null
+  if (node.ui.viewed === undefined) return null
+  const found = node.asset?.prefixes?.find((held) => held.number === node.ui.viewed)
+  return found?.failure ? (found as VersionPrefix & { failure: ErrorBody }) : null
+}
+
 /**
  * What a card shows: the version being looked at, else its state (its approved version, else its newest), else its newest.
+ * Failed versions are never returned as media output: selecting a failed version yields `null` here so Focus displays
+ * the Failed Take Error Panel, while `selectedOnly` (and unselected views) always fall back to the newest succeeded version.
  */
 export function shownOf(node: NodeRecord, selectedOnly = false): Shown | null {
   const asset = node.asset
@@ -32,8 +49,15 @@ export function shownOf(node: NodeRecord, selectedOnly = false): Shown | null {
   if (watch && watch.number === undefined) return null
   const versions = asset.prefixes ?? []
   const version = (number?: number | null) => versions.find((held) => held.number === number)
-  const held = (selectedOnly ? undefined : version(watch?.number) ?? version(node.ui.viewed)) ?? version(asset.version)
-  if (held?.main) return { ...held.main, number: held.number, run: held.run ?? undefined }
+  if (!selectedOnly) {
+    const explicit = version(watch?.number) ?? version(node.ui.viewed)
+    if (explicit) {
+      if (explicit.failure) return null
+      if (explicit.main) return { ...explicit.main, number: explicit.number, run: explicit.run ?? undefined }
+    }
+  }
+  const held = version(asset.version)
+  if (held && !held.failure && held.main) return { ...held.main, number: held.number, run: held.run ?? undefined }
   if (asset.sha256 && asset.path && asset.field) {
     const { path, sha256, field, width, height, display_aspect, duration_ms, alpha, absent, machine } = asset
     return {
@@ -51,7 +75,7 @@ export function shownOf(node: NodeRecord, selectedOnly = false): Shown | null {
       ...(asset.kind === "image" ? { number: 1 } : {}),
     }
   }
-  const newest = versions.at(-1)
+  const newest = [...versions].reverse().find((v) => !v.failure && Boolean(v.main))
   return newest?.main ? { ...newest.main, number: newest.number, run: newest.run ?? undefined } : null
 }
 
@@ -216,7 +240,7 @@ export const paints = (node: NodeRecord, tools: Map<string, Tool>) => {
   return tools.get(node.asset?.tool ?? "")?.makes === "image"
 }
 
-export const reshapes = (node: NodeRecord) => makes(node) && (Boolean(node.ui.hereWords) || !shownOf(node))
+export const reshapes = (node: NodeRecord) => makes(node) && (Boolean(node.ui.hereWords) || (!shownOf(node) && !viewedFailedVersion(node)))
 
 const madeShape = (node: NodeRecord) => ratioOf(valueIn(node, "aspect_ratio")) ?? node.ui.auto
 
@@ -250,7 +274,7 @@ export function aspectOf(node: NodeRecord): number {
 
 function imageViewHeight(node: NodeRecord, canonicalWidth: number): number | undefined {
   if (node.asset?.kind !== "image" || node.ui.hereWords || !shownOf(node)) return undefined
-  const versions = node.asset.prefixes ?? []
+  const versions = succeededVersionsOf(node.asset)
   const original = versions.find((version) => version.number === 1)?.main ?? versions[0]?.main
   const first = original?.width && original.height ? original.width / original.height : undefined
   const lone = !versions.length && node.asset.width && node.asset.height ? node.asset.width / node.asset.height : undefined

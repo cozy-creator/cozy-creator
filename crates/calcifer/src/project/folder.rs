@@ -313,11 +313,22 @@ pub(crate) struct Version {
     /// Auto-routing provenance when this version was generated via `cozy/auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed: Option<api::calcifer::project::AutoRouteProvenance>,
+    /// Why this attempt failed, when its run ended with an error rather than a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Error>,
 }
 
 impl Version {
+    /// Whether this version records a failed run rather than a landed output.
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failure.is_some()
+    }
+
     /// The file people mean by it: its video, else its picture, else its sound, else its first.
     pub(crate) fn main(&self) -> Option<&String> {
+        if self.is_failed() {
+            return None;
+        }
         main_of(&self.files)
     }
 
@@ -450,6 +461,21 @@ pub(crate) struct Tried {
 impl Asset {
     pub(crate) fn version(&self, number: u32) -> Option<&Version> {
         self.versions.iter().find(|version| version.number == number)
+    }
+
+    /// Its succeeded versions, oldest first (skipping failed attempts).
+    pub(crate) fn succeeded_versions(&self) -> impl DoubleEndedIterator<Item = &Version> {
+        self.versions.iter().filter(|version| !version.is_failed())
+    }
+
+    /// Its newest succeeded version (skipping failed attempts).
+    pub(crate) fn latest_succeeded(&self) -> Option<&Version> {
+        self.succeeded_versions().next_back()
+    }
+
+    /// Whether it has at least one succeeded version.
+    pub(crate) fn has_succeeded(&self) -> bool {
+        self.versions.iter().any(|version| !version.is_failed())
     }
 
     /// Its versions and those discarded.
@@ -2027,16 +2053,22 @@ impl Folder {
                     job.state,
                     api::calcifer::project::JobState::Waiting | api::calcifer::project::JobState::Running
                 ) {
-                    job.state = api::calcifer::project::JobState::Done;
                     job.number = Some(version.number);
                     job.run = version.run.or(job.run);
                     job.took_ms = (version.execution_ms > 0).then_some(version.execution_ms).or(job.took_ms);
-                    job.path = if discarded {
-                        None
-                    } else {
-                        version.main().and_then(|sha| lock.files.get(sha)).map(|f| f.path.clone()).filter(|p| !p.is_empty())
-                    };
                     job.why = None;
+                    if let Some(err) = &version.failure {
+                        job.state = api::calcifer::project::JobState::Failed;
+                        job.path = None;
+                        job.error = Some(err.clone());
+                    } else {
+                        job.state = api::calcifer::project::JobState::Done;
+                        job.path = if discarded {
+                            None
+                        } else {
+                            version.main().and_then(|sha| lock.files.get(sha)).map(|f| f.path.clone()).filter(|p| !p.is_empty())
+                        };
+                    }
                 }
             } else if let Some((_, pending)) = lock.pending.iter().find(|(k, p)| p.job_of(k) == job.id.as_str()) {
                 if !pending.asset.is_empty() {
