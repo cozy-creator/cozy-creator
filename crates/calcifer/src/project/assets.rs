@@ -791,7 +791,7 @@ pub(super) async fn discard(State(api): State<Arc<Api>>, Path((id, name, number)
             folder.update_lock(|lock| {
                 let held = lock.asset_mut(&name, "");
                 held.discard(number);
-                if discarded_failed && held.failed.as_ref().is_some_and(|failed| failed.run == discarded_run || discarded_run.is_none()) {
+                if discarded_failed && held.failed.as_ref().is_some_and(|failed| failed.run == discarded_run || discarded_run.is_none() || failed.run.is_none()) {
                     held.failed = None;
                 }
             })?;

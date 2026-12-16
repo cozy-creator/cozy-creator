@@ -28,6 +28,10 @@ export const isFailedVersion = (version?: Pick<VersionPrefix, "failure"> | null)
 export const succeededVersionsOf = (asset?: Pick<Asset, "prefixes"> | null): VersionPrefix[] =>
   (asset?.prefixes ?? []).filter((version) => !isFailedVersion(version))
 
+/** The newest succeeded version of an asset, skipping failed attempts. */
+export const latestSucceededVersion = (asset?: Pick<Asset, "prefixes"> | null): VersionPrefix | undefined =>
+  [...(asset?.prefixes ?? [])].reverse().find((version) => !isFailedVersion(version))
+
 /** The failed version currently being inspected in Focus, or null unless explicitly selected via `ui.viewed`. */
 export function viewedFailedVersion(node: NodeRecord): (VersionPrefix & { failure: ErrorBody }) | null {
   if (node.ui.hereWords || watched(node)) return null

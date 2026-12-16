@@ -72,6 +72,7 @@ import {
   faceOf,
   heightFor,
   hexOf,
+  latestSucceededVersion,
   madeHere,
   makes,
   NARROWEST,
@@ -1566,7 +1567,8 @@ export class CanvasStore {
       chose(this, cur.localName, prevAsset?.chosen, asset.chosen, mine)
     }
 
-    const latest = asset.prefixes?.at(-1)
+    const latest = latestSucceededVersion(asset)
+    const prevLatest = latestSucceededVersion(prevAsset)
     const latestRun =
       latest?.run != null
         ? (this.runs.get(latest.run) ?? (cur.run?.number === latest.run ? cur.run : undefined))
@@ -1656,8 +1658,7 @@ export class CanvasStore {
     if (
       assetChanged &&
       newest &&
-      !latest?.failure &&
-      !prevAsset?.prefixes?.some((held) => !held.failure) &&
+      !prevLatest &&
       cur.ui.here &&
       nextHereWords &&
       !draftsOf(cur) &&
@@ -1695,7 +1696,7 @@ export class CanvasStore {
     this.reshape(nextRecord.localName)
 
     // Landing notification for newly produced successful take (failed takes notify via `this.failed`).
-    if (assetChanged && this.hasRead && latest && !latest.failure && newest !== prevAsset?.prefixes?.at(-1)?.number) {
+    if (assetChanged && this.hasRead && latest && newest !== prevLatest?.number) {
       const wasMaking = Boolean(
         (latest.id && takingOf(prev).some((t) => t.id === latest.id)) ||
           (latest.run != null && prevAsset?.making?.includes(latest.run)),
@@ -2477,15 +2478,22 @@ export class CanvasStore {
   private failed(id: NodeId, name: string, failure: ErrorBody, versionNumber?: number) {
     const formatted = formatRenderFailure(name, failure)
     const jump = () => {
-      const target = this.getById(id)?.localName ?? name
-      this.ports.openHere(target)
-      if (versionNumber !== undefined) this.pickTake(target, versionNumber)
+      const rec = this.getById(id)
+      if (!rec) return
+      this.ports.openHere(rec.localName)
+      if (versionNumber !== undefined && rec.asset?.prefixes?.some((held) => held.number === versionNumber)) {
+        this.pickTake(rec.localName, versionNumber)
+      }
+    }
+    const retryTarget = () => {
+      const rec = this.getById(id)
+      if (rec) this.retry(rec.localName)
     }
     const action =
       versionNumber !== undefined
         ? { label: `View v${versionNumber}`, run: jump }
         : formatted.retryable
-          ? { label: "Retry", run: () => this.retry(this.getById(id)?.localName ?? name) }
+          ? { label: "Retry", run: retryTarget }
           : { label: "View", run: jump }
     say(formatted.headline, undefined, {
       action,
@@ -2673,7 +2681,12 @@ export class CanvasStore {
       version: asset.version === number ? nextStanding : asset.version,
       ...(approved ? { approved: undefined, pinned: false } : {}),
     }
-    this.patchUiById(rec.id, { viewed: rec.ui.viewed === number ? undefined : rec.ui.viewed })
+    const wasViewed = rec.ui.viewed === number
+    const backToDraft = wasViewed && !nextStanding && !asset.sha256 && Boolean(asset.tool) && !asset.timeline
+    this.patchUiById(rec.id, {
+      viewed: wasViewed ? undefined : rec.ui.viewed,
+      ...(backToDraft ? { hereWords: true } : {}),
+    })
     this.over(
       key,
       gone,

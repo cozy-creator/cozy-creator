@@ -148,11 +148,25 @@ export function FocusedViewport({ name, onClose, onCopyVersion }: { name: string
             </button>
           )}
           {/* Which take it is, a picture's or a video's: being written, "New take", unmistakably; none with no takes (cl-925). */}
-          {(view.asset?.kind === "image" || view.asset?.kind === "video") && (version !== undefined || Boolean(view.asset.prefixes?.length) || Boolean(view.asset.sha256) || Boolean(view.asset.making?.length)) && (
-            <span className={`focus-version-label ${writing ? "writing" : failedTake ? "failed" : ""}`} aria-label="Take">
-              {writing ? "New take" : failedTake ? `v${failedTake.number} · Failed` : version === undefined ? "Rendering" : `v${version}`}
-            </span>
-          )}
+          {(view.asset?.kind === "image" || view.asset?.kind === "video") && (() => {
+            const hasSucceeded = Boolean(view.asset.prefixes?.some((held) => !held.failure))
+            const labelText = writing
+              ? hasSucceeded || Boolean(view.asset.sha256) || onItsWay
+                ? "New take"
+                : null
+              : failedTake
+                ? `v${failedTake.number} · Failed`
+                : version !== undefined
+                  ? `v${version}`
+                  : onItsWay
+                    ? "Rendering"
+                    : null
+            return labelText ? (
+              <span className={`focus-version-label ${writing ? "writing" : failedTake ? "failed" : ""}`} aria-label="Take">
+                {labelText}
+              </span>
+            ) : null
+          })()}
           {warnings.length > 0 && (
             <button type="button" className="iconb warned focus-warning-pill" aria-label="Warnings" aria-expanded={Boolean(view.ui.warned)} title={noHash(warnings.join("\n"))} onClick={() => store.patchUi(name, { warned: !view.ui.warned })}>
               <Icon name="warning" />

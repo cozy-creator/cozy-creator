@@ -418,9 +418,11 @@ export function reconcileRenderFromSnapshot(
   let viewedChange: { set: true; value: number | undefined } | undefined
   let clearVideoDraftMode = false
 
+  const latestSucceeded = (candidate?: Asset) => [...(candidate?.prefixes ?? [])].reverse().find((version) => !version.failure)
+
   if (opts.prevAsset !== asset) {
-    const latest = asset.prefixes?.at(-1)
-    const prevLatest = opts.prevAsset?.prefixes?.at(-1)
+    const latest = latestSucceeded(asset)
+    const prevLatest = latestSucceeded(opts.prevAsset)
     const newest = latest?.number
     const latestArriving = Boolean(latest?.main?.absent && hasArrivingOutput(opts.latestRun))
 
@@ -429,7 +431,7 @@ export function reconcileRenderFromSnapshot(
       nextRun = latestArriving ? opts.latestRun : keepCancelingRun ? opts.prevRun : undefined
       updateRun = nextRun !== opts.prevRun
     }
-    if (latest && !latest.failure && newest && newest !== prevLatest?.number && opts.prevAsset) {
+    if (latest && newest && newest !== prevLatest?.number && opts.prevAsset) {
       slid = newest
       if (!latestArriving || (glimpse && latest.run !== glimpse.number)) {
         glimpse = undefined
@@ -445,25 +447,29 @@ export function reconcileRenderFromSnapshot(
         watchTakeId = undefined
       } else {
         const version = opts.here ? asset.prefixes?.find((p) => p.id === watchTakeId) : undefined
-        const landedNumber =
-          version?.number !== undefined
-            ? version.number
-            : opts.here && opts.madeHere && (newest ?? 0) > (prevLatest?.number ?? 0)
-              ? newest
-              : undefined
-        if (landedNumber !== undefined) {
+        if (version?.failure) {
           watchTakeId = undefined
-          viewedChange = { set: true, value: landedNumber === asset.version ? undefined : landedNumber }
-          if (asset.kind === "video") clearVideoDraftMode = true
-        } else if (!still) {
-          watchTakeId = undefined
+        } else {
+          const landedNumber =
+            version?.number !== undefined
+              ? version.number
+              : opts.here && opts.madeHere && (newest ?? 0) > (prevLatest?.number ?? 0)
+                ? newest
+                : undefined
+          if (landedNumber !== undefined) {
+            watchTakeId = undefined
+            viewedChange = { set: true, value: landedNumber === asset.version ? undefined : landedNumber }
+            if (asset.kind === "video") clearVideoDraftMode = true
+          } else if (!still) {
+            watchTakeId = undefined
+          }
         }
       }
     }
   }
 
   const making = asset.making ?? []
-  const latest = asset.prefixes?.at(-1)
+  const latest = latestSucceeded(asset)
   const latestArriving = Boolean(latest?.main?.absent && hasArrivingOutput(opts.latestRun))
 
   let nextRender: RenderOverlay

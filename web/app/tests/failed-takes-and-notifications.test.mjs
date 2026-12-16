@@ -26,6 +26,7 @@ const { shownOf, selectedOf, viewedFailedVersion, reshapes } = await loadTs("can
 const { numbersOf } = await loadTs("canvas/versions.ts")
 const { CanvasStore } = await loadTs("canvas/CanvasStore.ts")
 const { Board } = await loadTs("canvas/board/Board.ts")
+const { reconcileRenderFromSnapshot } = await loadTs("canvas/state/renderOverlay.ts")
 const notes = await loadTs("ui/notes.ts")
 
 const OOM_ERROR = {
@@ -386,6 +387,194 @@ test("CanvasStore notifies pre-submission asset.failure (no version created) inc
   store.applyState(projectOf(makeAsset("hero", { standing: "making", etag: "etag-3", failure: null }), 4))
   store.applyState(projectOf(makeAsset("hero", { standing: "missing", etag: "etag-4", failure: validationFailure }), 5))
   assert.equal(notes.past.get().length, 2)
+
+  store.retire()
+})
+
+test("P1 #1: discarding the viewed failed take on a node with 0 succeeded takes returns Focus to draft mode (hereWords: true)", () => {
+  const client = {
+    discardVersion: async (_proj, name, number) => ({ name, number, noun: "version", stands: null }),
+  }
+  const store = new CanvasStore(client, makeSerialOutbox(), "proj-p1-1", [])
+  store.attach(new Board())
+
+  const projectOf = (asset, began) => ({
+    id: "proj-p1-1",
+    code: "PRJ000011",
+    key: "PRJ",
+    path: "/tmp/proj-p1-1",
+    busy: false,
+    assets: [asset],
+    warnings: [],
+    unsent: [],
+    began,
+    wholeBegan: began,
+  })
+  store.applyCanvas({ hero: { x: 0, y: 0, w: 300 } }, 1, 1)
+  store.applyState(
+    projectOf(
+      makeAsset("hero", {
+        standing: "missing",
+        versions: 1,
+        version: null,
+        prefixes: [failedVersion(1, 301)],
+        failure: failedVersion(1, 301).failure,
+      }),
+      1,
+    ),
+  )
+
+  // User opens Focus and selects the only failed take v1.
+  store.patchUi("hero", { here: true, hereWords: undefined, viewed: 1 })
+  assert.equal(store.get("hero")?.ui.viewed, 1)
+  assert.equal(store.get("hero")?.ui.hereWords, undefined)
+
+  // Discarding v1 leaves 0 succeeded takes: must clear viewed and restore hereWords: true.
+  store.discardTake("hero", 1)
+  assert.equal(store.get("hero")?.ui.viewed, undefined)
+  assert.equal(store.get("hero")?.ui.hereWords, true)
+  assert.deepEqual(store.get("hero")?.asset?.prefixes, [])
+
+  store.retire()
+})
+
+test("P1 #3: out-of-order take landing after a higher-numbered failure still slides/notifies, and watched failed take clears watch without setting ui.viewed", () => {
+  // Part A: reconcileRenderFromSnapshot with concurrent out-of-order completion (v3 fails before v2 finishes).
+  const prevAsset = makeAsset("hero", {
+    standing: "making",
+    making: [402],
+    takes: [{ id: "take-2", run: 402, queued: false }],
+    versions: 2,
+    version: 1,
+    prefixes: [okVersion(1, 401), failedVersion(3, 403)],
+  })
+  const nextAsset = makeAsset("hero", {
+    standing: "current",
+    making: [],
+    takes: [],
+    versions: 3,
+    version: 2,
+    prefixes: [okVersion(1, 401), okVersion(2, 402), failedVersion(3, 403)],
+  })
+  const outOfOrder = reconcileRenderFromSnapshot(
+    {
+      kind: "streaming",
+      runNumber: 402,
+      takes: [],
+      watchTakeId: "take-2",
+      canceling: false,
+      suppressedTakes: new Set(),
+    },
+    nextAsset,
+    {
+      snapshotSeq: 2,
+      queued: false,
+      here: true,
+      madeHere: false,
+      prevAsset,
+      prevRun: undefined,
+      latestRun: undefined,
+    },
+  )
+  assert.equal(outOfOrder.slid, 2, "newly landed succeeded v2 below failed v3 must still trigger slid=2")
+  assert.deepEqual(outOfOrder.viewedChange, { set: true, value: undefined })
+
+  // Part B: watching a take that fails clears watchTakeId WITHOUT setting viewedChange.
+  const prevBeforeFail = makeAsset("hero", {
+    standing: "making",
+    making: [403],
+    takes: [{ id: "take-3", run: 403, queued: false }],
+    versions: 1,
+    version: 1,
+    prefixes: [okVersion(1, 401)],
+  })
+  const afterFail = makeAsset("hero", {
+    standing: "current",
+    making: [],
+    takes: [],
+    versions: 2,
+    version: 1,
+    prefixes: [okVersion(1, 401), failedVersion(3, 403)],
+  })
+  const watchedFail = reconcileRenderFromSnapshot(
+    {
+      kind: "streaming",
+      runNumber: 403,
+      takes: [],
+      watchTakeId: "take-3",
+      canceling: false,
+      suppressedTakes: new Set(),
+    },
+    afterFail,
+    {
+      snapshotSeq: 3,
+      queued: false,
+      here: true,
+      madeHere: false,
+      prevAsset: prevBeforeFail,
+      prevRun: undefined,
+      latestRun: undefined,
+    },
+  )
+  assert.equal(watchedFail.viewedChange, undefined, "watched failed take must not leak into ui.viewed")
+  assert.equal(watchedFail.slid, undefined)
+  assert.equal(watchedFail.render.kind, "quiet")
+})
+
+test("P2 #4: failure toast action ignores deleted/reused node and discarded failed version", () => {
+  const opened = []
+  const store = new CanvasStore(
+    {
+      discardVersion: async (_proj, name, number) => ({ name, number, noun: "version", stands: 1 }),
+      run: async () => ({ id: "run-502", number: 502, status: "in_progress", created_at_ms: Date.now(), output: [] }),
+    },
+    makeSerialOutbox(),
+    "proj-p2-4",
+    [],
+    { openHere: (name) => opened.push(name) },
+  )
+  store.attach(new Board())
+
+  const projectOf = (assets, began) => ({
+    id: "proj-p2-4",
+    code: "PRJ000024",
+    key: "PRJ",
+    path: "/tmp/proj-p2-4",
+    busy: false,
+    assets,
+    warnings: [],
+    unsent: [],
+    began,
+    wholeBegan: began,
+  })
+  store.applyCanvas({ hero: { x: 0, y: 0, w: 300 } }, 1, 1)
+  store.applyState(projectOf([makeAsset("hero", { versions: 1, version: 1, prefixes: [okVersion(1, 501)] })], 1))
+
+  // Failed v2 lands -> fires toast with View v2
+  store.applyState(
+    projectOf(
+      [
+        makeAsset("hero", {
+          etag: "etag-2",
+          versions: 2,
+          version: 1,
+          prefixes: [okVersion(1, 501), failedVersion(2, 502)],
+          failure: failedVersion(2, 502).failure,
+        }),
+      ],
+      2,
+    ),
+  )
+  assert.equal(notes.past.get().length, 1)
+  const toastNote = notes.past.get()[0]
+
+  // Node is deleted and a brand-new node reuses the name "hero".
+  store.applyState(projectOf([], 3))
+  store.applyState(projectOf([makeAsset("hero", { etag: "etag-reused", versions: 0, prefixes: [] })], 4))
+
+  // Clicking the old toast action must NOT jump to the new unrelated node reusing "hero".
+  notes.runAction(toastNote)
+  assert.deepEqual(opened, [])
 
   store.retire()
 })

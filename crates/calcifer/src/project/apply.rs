@@ -381,7 +381,7 @@ fn validate_approved(planning: &mut Planning<'_>, merge: &NodeMerge<'_>, path: &
         .lock
         .asset(merge.name)
         .into_iter()
-        .flat_map(|held| &held.versions)
+        .flat_map(folder::Asset::succeeded_versions)
         .map(|version| version.number)
         .collect();
     let numbered = planning.lock.asset(merge.name).map_or(0, |held| held.numbered);
