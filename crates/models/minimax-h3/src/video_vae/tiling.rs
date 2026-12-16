@@ -27,20 +27,21 @@ pub const PIXEL_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 /// Default spatial tile size in pixel space (`256 × 256`).
 pub const TILE_SIZE: usize = 256;
-/// Large spatial tile size (`512 × 512`) selected on medium/high-VRAM GPUs when untiled decode
-/// does not fit cleanly alongside resident model state, before falling back to `256 × 256`.
-pub const H3_VAE_LARGE_TILE_SIZE: usize = 512;
 /// Minimum spatial overlap between neighboring tiles in pixel space (`64` px).
 pub const MIN_OVERLAP: usize = 64;
 
 /// Spatial tiling plan for [`super::decoder::H3ViTDecoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum H3SpatialDecodePlan {
-    /// Decode the full latent spatial frame in a single tile batch (0 tile stitching, minimum
-    /// total ViT tokens on 80–96 GB GPUs such as H100).
+    /// Decode the full latent spatial frame in a single tile batch without spatial stitching.
+    ///
+    /// Valid for production frames ONLY when `pix_h <= cfg.tile_size && pix_w <= cfg.tile_size`
+    /// (`<= 256 × 256`). Decoding larger frames untiled on `H3ViTDecoder` triggers severe uniform
+    /// `16 × 16` pixel checkerboard grid artifacts because the ViT decoder was trained strictly on
+    /// canonical `256 × 256` spatial tiles.
     Untiled,
     /// Tile spatially with `(tile_size, min_overlap)` and linear ramp stitching (canonical
-    /// consumer-GPU safe default is `tile_size = 256, min_overlap = 64`).
+    /// production default is `tile_size = 256, min_overlap = 64` across all `H3DecoderMode`s).
     Tiled {
         tile_size: usize,
         min_overlap: usize,

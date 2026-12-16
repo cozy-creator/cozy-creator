@@ -31,14 +31,14 @@ pub use encoder::{
 };
 pub use tiling::{
     CLIP_LENGTH, CONDITION_POSTERIOR_SEED, DEFAULT_LATENT_CHANNELS, FRAME_OVERLAP,
-    FRAME_PRE_PADDING, H3_VAE_LARGE_TILE_SIZE, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD,
-    H3SpatialDecodePlan, LatentStats, MIN_OVERLAP, PIXEL_MEAN, PIXEL_STD, SPATIAL_RATIO,
-    TEMPORAL_RATIO, TEMPORAL_WINDOW_TOKENS, TILE_SIZE, TOKEN_DROP, TOKEN_OVERLAP,
-    TOKENS_CHUNK_SIZE, TemporalDecodePlan, TemporalEncodePlan, TemporalWindow, TileGridPlan,
-    TilePlan, blend_tensors, denormalize_ncthw_to_rgb8_frames, f16_bits_to_f32, f32_to_f16_bits,
-    linear_blend_weights, normalize_rgb8_frames_to_ncthw, posterior_mode_tensor,
-    round_trip_f16_f32, round_trip_f16_slice, round_trip_f16_tensor, sample_posterior_f32,
-    sample_posterior_tensor, split_tiles, split_tiles_with, stitch_tiles,
+    FRAME_PRE_PADDING, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD, H3SpatialDecodePlan,
+    LatentStats, MIN_OVERLAP, PIXEL_MEAN, PIXEL_STD, SPATIAL_RATIO, TEMPORAL_RATIO,
+    TEMPORAL_WINDOW_TOKENS, TILE_SIZE, TOKEN_DROP, TOKEN_OVERLAP, TOKENS_CHUNK_SIZE,
+    TemporalDecodePlan, TemporalEncodePlan, TemporalWindow, TileGridPlan, TilePlan, blend_tensors,
+    denormalize_ncthw_to_rgb8_frames, f16_bits_to_f32, f32_to_f16_bits, linear_blend_weights,
+    normalize_rgb8_frames_to_ncthw, posterior_mode_tensor, round_trip_f16_f32,
+    round_trip_f16_slice, round_trip_f16_tensor, sample_posterior_f32, sample_posterior_tensor,
+    split_tiles, split_tiles_with, stitch_tiles,
 };
 
 use crate::Result;
@@ -1229,19 +1229,13 @@ mod tests {
     }
 
     #[test]
-    fn decoder_adaptive_tiling_plan_and_graph_state_lifecycle() {
+    fn decoder_canonical_tiling_plan_and_graph_state_lifecycle() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let prod_cfg = H3ViTDecoderConfig::video_3d();
 
-        // 1. 768×1344 on 80 GB H100 (e.g. 50 GiB free or 20 GiB free) selects Untiled;
-        //    24 GB consumer GPU with ~3 GiB free safely picks canonical 256×256 tiles.
-        let untiled_768p = estimate_h3_video_decode_working_set_bytes(
-            &prod_cfg,
-            768,
-            1344,
-            H3SpatialDecodePlan::Untiled,
-            50 * GIB,
-        );
+        // 1. Canonical 256×256 tiled working set for 768×1344 fits well under consumer 3 GiB
+        //    free VRAM budget, and `select_h3_video_decode_tiling` ALWAYS picks canonical 256×256
+        //    tiling for any frame larger than 256×256 across all VRAM tiers.
         let tiled256_768p = estimate_h3_video_decode_working_set_bytes(
             &prod_cfg,
             768,
@@ -1249,54 +1243,26 @@ mod tests {
             H3SpatialDecodePlan::canonical(),
             3 * GIB,
         );
-        assert!(untiled_768p < 20 * GIB, "768p untiled estimate too large: {untiled_768p}");
-        assert!(tiled256_768p < 3 * GIB, "768p 256px tiled estimate too large: {tiled256_768p}");
-        assert_eq!(
-            select_h3_video_decode_tiling(&prod_cfg, 768, 1344, 50 * GIB),
-            H3SpatialDecodePlan::Untiled
-        );
-        assert_eq!(
-            select_h3_video_decode_tiling(&prod_cfg, 768, 1344, 2 * GIB),
-            H3SpatialDecodePlan::canonical()
-        );
-        assert_eq!(
-            select_h3_video_decode_tiling(&prod_cfg, 768, 1344, 0),
-            H3SpatialDecodePlan::canonical()
-        );
-
-        // 2. Intermediate free VRAM at high resolution (1536×2560): prefers 512×512 over 256×256
-        //    when untiled exceeds free VRAM.
-        let untiled_1536p = estimate_h3_video_decode_working_set_bytes(
-            &prod_cfg,
-            1536,
-            2560,
-            H3SpatialDecodePlan::Untiled,
-            16 * GIB,
-        );
-        let probe_free = untiled_1536p - 1;
-        let large_1536p = estimate_h3_video_decode_working_set_bytes(
-            &prod_cfg,
-            1536,
-            2560,
-            H3SpatialDecodePlan::Tiled {
-                tile_size: H3_VAE_LARGE_TILE_SIZE,
-                min_overlap: MIN_OVERLAP,
-            },
-            probe_free,
-        );
         assert!(
-            large_1536p <= probe_free,
-            "512px tiling ({large_1536p}) should fit under untiled peak ({probe_free}) at 1536p"
+            tiled256_768p < 3 * GIB,
+            "768p 256px tiled estimate too large: {tiled256_768p}"
         );
-        assert_eq!(
-            select_h3_video_decode_tiling(&prod_cfg, 1536, 2560, probe_free),
-            H3SpatialDecodePlan::Tiled {
-                tile_size: H3_VAE_LARGE_TILE_SIZE,
-                min_overlap: MIN_OVERLAP,
-            }
-        );
+        for free_vram in [0u64, 2 * GIB, 16 * GIB, 50 * GIB, 80 * GIB, 96 * GIB] {
+            assert_eq!(
+                select_h3_video_decode_tiling(&prod_cfg, 768, 1344, free_vram),
+                H3SpatialDecodePlan::canonical()
+            );
+            assert_eq!(
+                select_h3_video_decode_tiling(&prod_cfg, 1536, 2560, free_vram),
+                H3SpatialDecodePlan::canonical()
+            );
+            assert_eq!(
+                select_h3_video_decode_tiling(&prod_cfg, 256, 256, free_vram),
+                H3SpatialDecodePlan::Untiled
+            );
+        }
 
-        // 3. StepGraph geometry state reuses across internal `decode_tiles_batch` calls,
+        // 2. StepGraph geometry state reuses across internal `decode_tiles_batch` calls,
         //    invalidates on spatial change / arena change / clear, and releases cleanly on exit
         //    from standalone `decode_clip_with_plan`, `decode_image_rgb8`, and streaming decode.
         let cfg = tiny_decoder_config(H3DecoderMode::Video3d);
@@ -1321,14 +1287,20 @@ mod tests {
         let z_b = ctx_b.from_host_f32(&lat_a_vals, [1, 4, 5, 6, 6]).unwrap();
         let _ = dec.decode_tiles_batch(&mut ctx_b, &z_b).unwrap();
         let gh_b = dec.cached_graph_geometry_hash().unwrap();
-        assert_ne!(gh_a, gh_b, "arena_id change must invalidate cached graph geometry");
+        assert_ne!(
+            gh_a, gh_b,
+            "arena_id change must invalidate cached graph geometry"
+        );
 
         // Different spatial dims MUST invalidate geometry hash.
         let lat_c_vals = rng.next_gaussian_vec(4 * 5 * 8 * 8);
         let z_c = ctx_b.from_host_f32(&lat_c_vals, [1, 4, 5, 8, 8]).unwrap();
         let _ = dec.decode_tiles_batch(&mut ctx_b, &z_c).unwrap();
         let gh_c = dec.cached_graph_geometry_hash().unwrap();
-        assert_ne!(gh_b, gh_c, "spatial dimension change must invalidate cached graph geometry");
+        assert_ne!(
+            gh_b, gh_c,
+            "spatial dimension change must invalidate cached graph geometry"
+        );
 
         // `clear_graph_state`, `decode_clip_with_plan`, `decode_video_streaming_with_plan`, and
         // `decode_image_rgb8` MUST all clear `graph_state` on exit.
@@ -1349,23 +1321,26 @@ mod tests {
             );
         }
 
-        let mut chunks_untiled = 0usize;
-        let frames_u = dec
-            .decode_video_streaming_with_plan(
-                &mut ctx_b,
-                &z_c,
-                H3SpatialDecodePlan::Untiled,
-                |_, _| {
-                    chunks_untiled += 1;
+        for plan in [
+            H3SpatialDecodePlan::Untiled,
+            H3SpatialDecodePlan::Tiled {
+                tile_size: 8,
+                min_overlap: 2,
+            },
+        ] {
+            let mut chunks = 0usize;
+            let frames = dec
+                .decode_video_streaming_with_plan(&mut ctx_b, &z_c, plan, |_, _| {
+                    chunks += 1;
                     Ok(())
-                },
-            )
-            .unwrap();
-        assert!(chunks_untiled > 0 && frames_u > 0);
-        assert!(
-            dec.cached_graph_geometry_hash().is_none(),
-            "decode_video_streaming_with_plan must release graph_state on return"
-        );
+                })
+                .unwrap();
+            assert!(chunks > 0 && frames > 0);
+            assert!(
+                dec.cached_graph_geometry_hash().is_none(),
+                "decode_video_streaming_with_plan({plan:?}) must release graph_state on return"
+            );
+        }
 
         let img_cfg = tiny_decoder_config(H3DecoderMode::Image2d);
         let img_loader = WeightLoader::synthetic(QuantLane::Bf16, 778);
@@ -1373,7 +1348,9 @@ mod tests {
         let mut img_ctx = StepCtx::new(64 * 1024 * 1024);
         let img_lat_vals = rng.next_gaussian_vec(4 * 6 * 6);
         let img_z = img_ctx.from_host_f32(&img_lat_vals, [1, 4, 6, 6]).unwrap();
-        let _ = img_dec.decode_image_rgb8(&mut img_ctx, &img_z, false).unwrap();
+        let _ = img_dec
+            .decode_image_rgb8(&mut img_ctx, &img_z, false)
+            .unwrap();
         assert!(
             img_dec.cached_graph_geometry_hash().is_none(),
             "decode_image_rgb8 must release graph_state on return"
@@ -1381,16 +1358,55 @@ mod tests {
     }
 
     #[test]
-    fn image_modes_always_require_canonical_256_spatial_tiling() {
+    fn all_h3_decoder_modes_require_canonical_256_spatial_tiling_above_tile_size() {
         const GIB: u64 = 1024 * 1024 * 1024;
-        // `H3ViTDecoder` in image modes (`Image2d` for `minimax-h3-image` and `PH3Image3d` for
-        // `p-h3-image`) was trained strictly with fixed 256×256 spatial tiling; untiled or
-        // 512×512 decode produces severe uniform 16×16 pixel checkerboard artifacts.
-        for cfg in [H3ViTDecoderConfig::image_2d(), H3ViTDecoderConfig::ph3_image_3d()] {
+        // All three `H3ViTDecoder` modes (`Video3d` for `minimax-h3`, `Image2d` for
+        // `minimax-h3-image`, and `PH3Image3d` for `p-h3-image`) were trained strictly with
+        // canonical 256×256 spatial tiling (64 px min overlap); untiled or 512×512 decode on any
+        // frame larger than 256×256 produces severe uniform 16×16 pixel checkerboard artifacts.
+        let vram_tiers = [
+            0u64,
+            512 * 1024 * 1024,
+            2 * GIB,
+            16 * GIB,
+            50 * GIB,
+            80 * GIB,
+            96 * GIB,
+            u64::MAX,
+        ];
+        for cfg in [
+            H3ViTDecoderConfig::video_3d(),
+            H3ViTDecoderConfig::image_2d(),
+            H3ViTDecoderConfig::ph3_image_3d(),
+        ] {
             assert_eq!(cfg.tile_size, TILE_SIZE);
             assert_eq!(cfg.min_overlap, MIN_OVERLAP);
-            for (h, w) in [(256, 256), (1024, 1024), (2048, 2048), (2912, 2912)] {
-                for free_vram in [0u64, 512 * 1024 * 1024, 16 * GIB, 80 * GIB] {
+
+            // Frames <= 256×256 fit inside one canonical tile -> `Untiled` (no stitching needed).
+            for (h, w) in [(128, 128), (128, 256), (256, 128), (256, 256)] {
+                for &free_vram in &vram_tiers {
+                    assert_eq!(
+                        select_h3_video_decode_tiling(&cfg, h, w, free_vram),
+                        H3SpatialDecodePlan::Untiled,
+                        "mode={:?} ({h}x{w}, free={free_vram}) <= 256x256 should decode untiled",
+                        cfg.mode
+                    );
+                }
+            }
+
+            // Any frame strictly larger than 256 px on either axis MUST ALWAYS select canonical
+            // 256×256 tiling (NEVER Untiled and NEVER 512×512) regardless of VRAM tier.
+            for (h, w) in [
+                (256, 272),
+                (272, 256),
+                (512, 512),
+                (768, 1344),
+                (1024, 1024),
+                (1536, 2560),
+                (2048, 2048),
+                (2912, 2912),
+            ] {
+                for &free_vram in &vram_tiers {
                     assert_eq!(
                         select_h3_video_decode_tiling(&cfg, h, w, free_vram),
                         H3SpatialDecodePlan::canonical(),
