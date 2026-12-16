@@ -2813,6 +2813,31 @@ impl QwenImage21Vae {
         Ok(out)
     }
 
+    /// Estimate peak GPU working-set bytes required for untiled [`Self::decode_nchw`] at output
+    /// pixel dimensions `(width, height)`.
+    pub fn estimate_untiled_decode_vram_bytes(width: u32, height: u32) -> u64 {
+        let pixels = u64::from(width.max(1)).saturating_mul(u64::from(height.max(1)));
+        pixels
+            .saturating_mul(768)
+            .saturating_add(768 * 1024 * 1024)
+            .clamp(1024 * 1024 * 1024, 6 * 1024 * 1024 * 1024)
+    }
+
+    /// Select untiled decoding (`None`) when live free GPU VRAM (`free_vram_bytes`) comfortably
+    /// fits [`Self::decode_nchw`], or `Some(RowStripConfig::default())` when VRAM is tight or
+    /// unknown (`None` / `0`).
+    pub fn select_row_strip_config_for_free_vram(
+        width: u32,
+        height: u32,
+        free_vram_bytes: Option<u64>,
+    ) -> Option<RowStripConfig> {
+        let needed = Self::estimate_untiled_decode_vram_bytes(width, height);
+        match free_vram_bytes {
+            Some(free) if free >= needed => None,
+            _ => Some(RowStripConfig::default()),
+        }
+    }
+
     /// Untiled decoder forward over denormalized latents `[N, z_dim, H_lat, W_lat]` ->
     /// raw `[N, out_channels, H, W]` NCHW pixels.
     ///
@@ -4299,5 +4324,37 @@ mod tests {
                 "{label} BF16 NHWC row-strip vs NCHW ref must be bit-identical on CPU (got {diff_t_bf16})"
             );
         }
+    }
+
+    #[test]
+    fn select_row_strip_config_adapts_to_free_vram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let need_1mp = QwenImage21Vae::estimate_untiled_decode_vram_bytes(1024, 1024);
+        let need_4mp = QwenImage21Vae::estimate_untiled_decode_vram_bytes(2048, 2048);
+        assert!(need_1mp >= GIB && need_1mp < 2 * GIB);
+        assert!(need_4mp > 3 * GIB && need_4mp <= 5 * GIB);
+
+        // Unknown / CPU (`None`) or tight VRAM keeps row-strip tiling active.
+        assert_eq!(
+            QwenImage21Vae::select_row_strip_config_for_free_vram(2048, 2048, None),
+            Some(RowStripConfig::default())
+        );
+        assert_eq!(
+            QwenImage21Vae::select_row_strip_config_for_free_vram(2048, 2048, Some(0)),
+            Some(RowStripConfig::default())
+        );
+        assert_eq!(
+            QwenImage21Vae::select_row_strip_config_for_free_vram(2048, 2048, Some(need_4mp - 1)),
+            Some(RowStripConfig::default())
+        );
+        // Sufficient free VRAM selects untiled (`None`) for a single GPU pass.
+        assert_eq!(
+            QwenImage21Vae::select_row_strip_config_for_free_vram(2048, 2048, Some(need_4mp)),
+            None
+        );
+        assert_eq!(
+            QwenImage21Vae::select_row_strip_config_for_free_vram(1024, 1024, Some(4 * GIB)),
+            None
+        );
     }
 }

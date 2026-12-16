@@ -1379,4 +1379,46 @@ mod tests {
             "decode_image_rgb8 must release graph_state on return"
         );
     }
+
+    #[test]
+    fn image_modes_select_adaptive_untiled_large_and_canonical_tiling() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for cfg in [H3ViTDecoderConfig::image_2d(), H3ViTDecoderConfig::ph3_image_3d()] {
+            // 1. Default 4 MP (`2048×2048`): untiled when VRAM fits (e.g. 16 GiB free),
+            //    canonical `256×256` when unknown (`0`) or ultra-tight (`512 MiB`).
+            assert_eq!(
+                select_h3_video_decode_tiling(&cfg, 2048, 2048, 16 * GIB),
+                H3SpatialDecodePlan::Untiled
+            );
+            assert_eq!(
+                select_h3_video_decode_tiling(&cfg, 2048, 2048, 0),
+                H3SpatialDecodePlan::canonical()
+            );
+            assert_eq!(
+                select_h3_video_decode_tiling(&cfg, 2048, 2048, 512 * 1024 * 1024),
+                H3SpatialDecodePlan::canonical()
+            );
+
+            // 2. 8 MP (`2912×2912`): untiled on datacenter VRAM, `512×512` intermediate tier
+            //    when untiled exceeds free VRAM, canonical `256×256` when VRAM is tight.
+            let untiled_8mp = estimate_h3_video_decode_working_set_bytes(
+                &cfg,
+                2912,
+                2912,
+                H3SpatialDecodePlan::Untiled,
+                16 * GIB,
+            );
+            assert_eq!(
+                select_h3_video_decode_tiling(&cfg, 2912, 2912, untiled_8mp + GIB),
+                H3SpatialDecodePlan::Untiled
+            );
+            assert_eq!(
+                select_h3_video_decode_tiling(&cfg, 2912, 2912, untiled_8mp.saturating_sub(1)),
+                H3SpatialDecodePlan::Tiled {
+                    tile_size: H3_VAE_LARGE_TILE_SIZE,
+                    min_overlap: MIN_OVERLAP,
+                }
+            );
+        }
+    }
 }

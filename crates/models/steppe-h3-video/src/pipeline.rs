@@ -483,8 +483,7 @@ impl SteppeH3VideoPipeline {
             let aligned_src_f32 = ctx.to_host_f32(&aligned_src_f32_tensor)?;
 
             let padded_src_work = if act_dtype == DType::Bf16 {
-                let padded_host = ctx.to_host_f32(&padded_src_f32)?;
-                ctx.from_host_f32_as_bf16(&padded_host, [batch, c, t_s_win, h_pad_src, w_pad_src])?
+                strassen::nn::to_dtype(&ctx, &padded_src_f32, DType::Bf16)?
             } else {
                 padded_src_f32
             };

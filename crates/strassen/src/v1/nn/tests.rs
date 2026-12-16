@@ -2844,6 +2844,26 @@ fn bottom_right_causal_sdpa_and_row_softmax_and_tiled_single_head_sdpa() {
         1e-5,
         "tiled_single_head_sdpa_bf16 (tile_q=7) vs direct Attention",
     );
+
+    // 4. Rectangular `seq_q != seq_kv` (frame-causal 3D VAE mid-attention prefix K/V).
+    let (seq_q, seq_kv) = (11usize, 29usize);
+    let q_rect_v: Vec<f32> = (0..b * seq_q * dim).map(|i| ((i as f32) * 0.09).cos()).collect();
+    let k_rect_v: Vec<f32> = (0..b * seq_kv * dim).map(|i| ((i as f32) * 0.13).sin()).collect();
+    let v_rect_v: Vec<f32> = (0..b * seq_kv * dim).map(|i| ((i as f32) * 0.19).cos()).collect();
+    let q_rect = ctx.from_host_f32(&q_rect_v, [b, seq_q, 1, dim]).unwrap();
+    let k_rect = ctx.from_host_f32(&k_rect_v, [b, seq_kv, 1, dim]).unwrap();
+    let v_rect = ctx.from_host_f32(&v_rect_v, [b, seq_kv, 1, dim]).unwrap();
+    let direct_rect = nn::Attention::new(1, dim)
+        .forward(&ctx, &q_rect, &k_rect, &v_rect, nn::AttnSpec::new())
+        .unwrap();
+    let mut tiled_rect = ctx.alloc([b, seq_q, 1, dim], DType::F32).unwrap();
+    nn::tiled_single_head_sdpa_bf16(&ctx, &q_rect, &k_rect, &v_rect, &mut tiled_rect, 5).unwrap();
+    assert_close(
+        &ctx.to_host_f32(&tiled_rect).unwrap(),
+        &ctx.to_host_f32(&direct_rect).unwrap(),
+        1e-5,
+        "tiled_single_head_sdpa_bf16 rectangular (seq_q=11, seq_kv=29, tile_q=5) vs direct Attention",
+    );
 }
 
 #[test]

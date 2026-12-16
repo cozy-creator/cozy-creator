@@ -75,6 +75,18 @@ fn estimate_qwen2_vae_decode_bytes(width: u32, height: u32) -> u64 {
         .clamp(1024 * 1024 * 1024, 6 * 1024 * 1024 * 1024)
 }
 
+/// Normalize an extracted byte attention mask (`0` = padding, non-zero = valid) to `None` when
+/// every token is valid, avoiding unnecessary padded-prompt CPU SDPA fallbacks in `qwen-image-2`.
+fn normalize_qwen2_attention_mask(mask: Option<&[u8]>) -> Option<Vec<bool>> {
+    mask.and_then(|m| {
+        if m.iter().all(|&b| b != 0) {
+            None
+        } else {
+            Some(m.iter().map(|&b| b != 0).collect())
+        }
+    })
+}
+
 fn map_qwen2_vae_decode_err(err: QwenImage2Error) -> Error {
     match err {
         QwenImage2Error::Executor(Error::OutOfMemory(msg)) => {
@@ -1288,10 +1300,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     let num_images = params.num_images.max(1);
     let total_steps_all = steps_per_img * u64::from(num_images);
 
-    let attn_mask_bool: Option<Vec<bool>> = text_hs
-        .attention_mask
-        .as_ref()
-        .map(|m| m.iter().map(|&b| b != 0).collect());
+    let attn_mask_bool = normalize_qwen2_attention_mask(text_hs.attention_mask.as_deref());
 
     let mut images = Vec::with_capacity(num_images as usize);
     let mut peak_vram_bytes = 0u64;
@@ -3137,5 +3146,16 @@ mod tests {
         assert_eq!(out, "decoded-row-strip");
         assert_eq!(reclaims, vec![false, true]);
         assert_eq!(retry_strip_configs, vec![false, true]);
+    }
+
+    #[test]
+    fn qwen2_attention_mask_normalization_strips_all_valid_masks() {
+        assert_eq!(normalize_qwen2_attention_mask(None), None);
+        assert_eq!(normalize_qwen2_attention_mask(Some(&[])), None);
+        assert_eq!(normalize_qwen2_attention_mask(Some(&[1, 1, 1, 1])), None);
+        assert_eq!(
+            normalize_qwen2_attention_mask(Some(&[1, 1, 0, 1])),
+            Some(vec![true, true, false, true])
+        );
     }
 }

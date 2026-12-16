@@ -391,24 +391,46 @@ impl MidAttention3D {
 
         // Frame-causal attention without dense `[seq, seq]` bias: frame `ft` queries `[B, spatial, 1, C]`
         // attend only to K/V prefix frames `0..=ft` (`[B, (ft+1)*spatial, 1, C]`).
-        // Runs natively on CUDA `strassen_flash_sdpa_hd512_bf16` with O(1) mask memory!
+        // Route CUDA BF16 through Tensor-Core `nn::tiled_single_head_sdpa_bf16` (avoiding scalar
+        // `flash_sdpa_hd512_bf16` on `head_dim = 512`), falling back to `Attention` on CPU / F32.
+        const MID_ATTN_TILE_Q: usize = 2048;
+        let use_tiled_sdpa = ctx.engine().is_cuda()
+            && ctx.engine().has_row_softmax_bf16()
+            && q.dtype() == DType::Bf16;
         let attn_out = if t > 1 {
             let mut frame_outs = Vec::with_capacity(t);
             for ft in 0..t {
                 let q_f = q.narrow(1, ft * spatial, spatial)?.contiguous(ctx)?;
                 let k_f = k.narrow(1, 0, (ft + 1) * spatial)?.contiguous(ctx)?;
                 let v_f = v.narrow(1, 0, (ft + 1) * spatial)?.contiguous(ctx)?;
-                let o_f = self.attn.forward(
-                    ctx,
-                    &q_f,
-                    &k_f,
-                    &v_f,
-                    AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
-                )?;
+                let o_f = if use_tiled_sdpa {
+                    let mut buf = ctx.alloc([b, spatial, 1, c], DType::Bf16)?;
+                    nn::tiled_single_head_sdpa_bf16(
+                        ctx,
+                        &q_f,
+                        &k_f,
+                        &v_f,
+                        &mut buf,
+                        MID_ATTN_TILE_Q,
+                    )?;
+                    buf
+                } else {
+                    self.attn.forward(
+                        ctx,
+                        &q_f,
+                        &k_f,
+                        &v_f,
+                        AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+                    )?
+                };
                 frame_outs.push(o_f);
             }
             let refs: Vec<&Tensor> = frame_outs.iter().collect();
             nn::cat(ctx, &refs, 1)?
+        } else if use_tiled_sdpa {
+            let mut buf = ctx.alloc([b, seq, 1, c], DType::Bf16)?;
+            nn::tiled_single_head_sdpa_bf16(ctx, &q, &k, &v, &mut buf, MID_ATTN_TILE_Q)?;
+            buf
         } else {
             self.attn.forward(
                 ctx,
@@ -900,11 +922,104 @@ impl AutoencoderKLHunyuanVideo {
             .map_err(Kandinsky6Error::from)
     }
 
+    /// Estimate peak GPU working-set bytes required to decode a single `[b, C_lat, t_lat, h_lat, w_lat]`
+    /// latent tile in BF16 (`block_out_channels[0]` peak full-resolution 3D activation stage × 6
+    /// live buffers + `512 MiB` cuDNN/allocator headroom).
+    pub fn estimate_decode_tile_vram_bytes(
+        &self,
+        b: usize,
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+    ) -> u64 {
+        const MIB: u64 = 1024 * 1024;
+        if b == 0 || t_lat == 0 || h_lat == 0 || w_lat == 0 {
+            return 0;
+        }
+        let t_out = if t_lat > 1 {
+            1 + (t_lat - 1).saturating_mul(self.config.temporal_compression_ratio)
+        } else {
+            1
+        };
+        let h_out = h_lat.saturating_mul(self.config.spatial_compression_ratio);
+        let w_out = w_lat.saturating_mul(self.config.spatial_compression_ratio);
+        let c0 = self.config.block_out_channels.first().copied().unwrap_or(128);
+        let full_stage_bf16 = (b as u64)
+            .saturating_mul(c0 as u64)
+            .saturating_mul(t_out as u64)
+            .saturating_mul(h_out as u64)
+            .saturating_mul(w_out as u64)
+            .saturating_mul(2);
+        full_stage_bf16.saturating_mul(6).saturating_add(512 * MIB)
+    }
+
+    /// Select adaptive `(tile_lat_t, overlap_lat_t, tile_lat_hw, overlap_lat_hw)` for decoding
+    /// `[b, C_lat, t_lat, h_lat, w_lat]` given live free GPU VRAM (`free_vram_bytes`).
+    ///
+    /// Progression from fastest to lowest VRAM:
+    /// 1. Untiled (`t_lat, 0, max(h_lat, w_lat), 0`) when the full clip fits in free VRAM.
+    /// 2. Temporal-only tiling (`tile_lat_t = 8` or `4`, full spatial frame, zero spatial seams).
+    /// 3. Large `512×512` spatial tiles (`tile_lat_hw = 64, ov = 8`) with `tile_lat_t = 8` or `4`.
+    /// 4. Conservative `256×256` spatial tiles (`tile_lat_t = 8, ov = 2, tile_lat_hw = 32, ov = 4`)
+    ///    when VRAM is tight or unknown (`None` / CPU).
+    pub fn select_decode_tiling_for_free_vram(
+        &self,
+        b: usize,
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        free_vram_bytes: Option<u64>,
+    ) -> (usize, usize, usize, usize) {
+        const FALLBACK: (usize, usize, usize, usize) = (8, 2, 32, 4);
+        let Some(free) = free_vram_bytes else {
+            return FALLBACK;
+        };
+        if free == 0 {
+            return FALLBACK;
+        }
+        let full_t = t_lat.max(1);
+        let full_hw = h_lat.max(w_lat).max(1);
+        let candidates = [
+            (full_t, 0usize, full_hw, 0usize),
+            (8usize, 2usize, full_hw, 0usize),
+            (4usize, 1usize, full_hw, 0usize),
+            (8usize, 2usize, 64usize, 8usize),
+            (4usize, 1usize, 64usize, 8usize),
+            FALLBACK,
+        ];
+        for &(tt, ot, thw, ohw) in &candidates {
+            let eff_t = t_lat.min(tt);
+            let eff_h = h_lat.min(thw);
+            let eff_w = w_lat.min(thw);
+            if self.estimate_decode_tile_vram_bytes(b, eff_t, eff_h, eff_w) <= free {
+                return (tt, ot, thw, ohw);
+            }
+        }
+        FALLBACK
+    }
+
     /// Decode scaled video latents `[B, 16, T_lat, H/8, W/8]` into RGB video `[B, 3, T, H, W]`
-    /// clamped to `[-1.0, 1.0]` (`T = (T_lat - 1) * 4 + 1`), using automatic temporal & spatial
-    /// tiling when latents exceed 24 GB VRAM tile bounds.
+    /// clamped to `[-1.0, 1.0]` (`T = (T_lat - 1) * 4 + 1`), using VRAM-adaptive untiled /
+    /// temporal / spatial tiling based on live free GPU VRAM.
     pub fn decode(&self, ctx: &StepCtx, latents_ncthw: &Tensor) -> Result<Tensor> {
-        self.decode_tiled(ctx, latents_ncthw, 8, 2, 32, 4)
+        let (b, t_lat, h_lat, w_lat) = (
+            latents_ncthw.dim(0)?,
+            latents_ncthw.dim(2)?,
+            latents_ncthw.dim(3)?,
+            latents_ncthw.dim(4)?,
+        );
+        let budget = ctx.engine().vram_budget_bytes();
+        let free_vram = ctx.engine().mem_info().map(|(used, total)| {
+            let live_free = total.saturating_sub(used);
+            if budget > 0 {
+                live_free.min(budget)
+            } else {
+                live_free
+            }
+        });
+        let (tt, ot, thw, ohw) =
+            self.select_decode_tiling_for_free_vram(b, t_lat, h_lat, w_lat, free_vram);
+        self.decode_tiled(ctx, latents_ncthw, tt, ot, thw, ohw)
     }
 
     /// Decode scaled video latents with explicit latent-space temporal/spatial tile & overlap sizes.
@@ -1013,10 +1128,9 @@ impl AutoencoderKLHunyuanVideo {
         self.inner
             .with_pinned(ctx, |m| {
                 let post = m.post_quant_conv.forward(ctx, &z)?;
-                let dec = m.decoder.forward(ctx, &post)?;
-                let mut dec_f32 = nn::to_dtype(ctx, &dec, DType::F32)?;
-                nn::clamp_in_place(ctx, &mut dec_f32, -1.0, 1.0)?;
-                Ok(dec_f32)
+                let mut dec = m.decoder.forward(ctx, &post)?;
+                nn::clamp_in_place(ctx, &mut dec, -1.0, 1.0)?;
+                Ok(dec)
             })
             .map_err(Kandinsky6Error::from)
     }
@@ -1139,5 +1253,58 @@ fn accumulate_tile_ncthw(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_decode_tiling_adapts_to_free_vram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cfg = HunyuanVideoVaeConfig::canonical();
+        let vae = AutoencoderKLHunyuanVideo::load(&cfg, WeightLoader::manifest()).unwrap();
+
+        // 768×512 (`h_lat=64, w_lat=96`), 121 frames (`t_lat=31`).
+        let (b, t_lat, h_lat, w_lat) = (1, 31, 64, 96);
+
+        // CPU (`None`) and zero VRAM retain conservative `(8, 2, 32, 4)` tiling.
+        assert_eq!(
+            vae.select_decode_tiling_for_free_vram(b, t_lat, h_lat, w_lat, None),
+            (8, 2, 32, 4)
+        );
+        assert_eq!(
+            vae.select_decode_tiling_for_free_vram(b, t_lat, h_lat, w_lat, Some(0)),
+            (8, 2, 32, 4)
+        );
+
+        // Short clip (`t_lat=4`, 13 frames, 768×512) fits completely untiled on 24+ GB GPUs.
+        assert_eq!(
+            vae.select_decode_tiling_for_free_vram(b, 4, h_lat, w_lat, Some(16 * GIB)),
+            (4, 0, 96, 0)
+        );
+
+        // Long 121-frame clip on H100 (`40 GiB` free) runs temporal-only `t=8` with full spatial frame.
+        assert_eq!(
+            vae.select_decode_tiling_for_free_vram(b, t_lat, h_lat, w_lat, Some(40 * GIB)),
+            (8, 2, 96, 0)
+        );
+
+        // 24 GB GPU (`10 GiB` free) drops to temporal-only `t=4`, still avoiding `256×256` micro-tiling.
+        assert_eq!(
+            vae.select_decode_tiling_for_free_vram(b, t_lat, h_lat, w_lat, Some(10 * GIB)),
+            (4, 1, 96, 0)
+        );
+
+        // Tight VRAM (`6 GiB` free) uses large `512×512` tiles (`tile_lat_hw = 64`), and `2 GiB` falls back to `256×256`.
+        assert_eq!(
+            vae.select_decode_tiling_for_free_vram(b, t_lat, h_lat, w_lat, Some(6 * GIB)),
+            (4, 1, 64, 8)
+        );
+        assert_eq!(
+            vae.select_decode_tiling_for_free_vram(b, t_lat, h_lat, w_lat, Some(2 * GIB)),
+            (8, 2, 32, 4)
+        );
     }
 }
