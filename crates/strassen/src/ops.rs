@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::kernels::catalog::{Fp8GemmStrategy, Int8GemmStrategy};
 use crate::kernels::{QuantLane, SmArch};
 use crate::{Error, Result};
 
@@ -101,18 +102,19 @@ impl BenchWeightLane {
     }
 
     /// Whether `int8.convrot` execution should be enabled for `(sm_code, sidecar_has_int8)`.
+    ///
+    /// Driven directly by [`crate::kernels::catalog::ArchSpec::has_int8_tc`]: enabled on all
+    /// INT8-capable SMs (`sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_100`/`sm_120`/`sm_121`, including
+    /// `sm_100` `tcgen05` TMA INT8) when the sidecar exports INT8 kernels, and always disabled
+    /// on `sm_103` (B300 lacks hardware INT8 Tensor Cores).
     pub fn resolve_allow_int8(self, sm_code: u32, sidecar_has_int8: bool) -> bool {
-        if sm_code == 103 {
+        let has_int8_tc = SmArch::from_sm_code(sm_code).is_none_or(|a| a.spec().has_int8_tc);
+        if !has_int8_tc {
             return false;
         }
         match self {
             Self::Bf16 => false,
-            Self::Int8 => sidecar_has_int8,
-            Self::Auto => {
-                let arch_prefers_int8 = SmArch::from_sm_code(sm_code)
-                    .is_none_or(SmArch::prefers_sm80_int8_convrot);
-                sidecar_has_int8 && arch_prefers_int8
-            }
+            Self::Int8 | Self::Auto => sidecar_has_int8,
         }
     }
 }
@@ -127,6 +129,8 @@ pub enum LinearBackend {
     CozyInt8ConvRot,
     /// Row-wise FP8 E4M3 Tensor Core GEMM via `cuBLASLt` / `cozy_fp8`.
     Fp8Rowwise,
+    /// Per-tensor FP8 E4M3 Tensor Core GEMM via `cuBLASLt` (`SCALAR_32F`) / broadcast rowwise FP8.
+    Fp8Tensorwise,
     /// Blackwell SM120 NVFP4 SVDQuant GEMM (`svdq.nvfp4`).
     SvdqNvfp4,
     /// Block-scaled plain NVFP4 GEMM (`nvfp4`).
@@ -171,16 +175,16 @@ pub fn select_linear_backend(
     lane: QuantLane,
     has_cozy_int8: bool,
 ) -> LinearBackend {
+    let spec = arch.spec();
     match lane {
-        QuantLane::Int8ConvRot if has_cozy_int8 && !matches!(arch, SmArch::Sm103) => {
+        QuantLane::Int8ConvRot if has_cozy_int8 && spec.has_int8_tc => {
             LinearBackend::CozyInt8ConvRot
         }
-        QuantLane::Fp8Rowwise if arch.supports_fp8() => LinearBackend::Fp8Rowwise,
-        QuantLane::SvdqNvfp4 if arch.supports_blackwell_fp4() => LinearBackend::SvdqNvfp4,
-        QuantLane::Nvfp4 if arch.supports_blackwell_fp4() => LinearBackend::Nvfp4,
-        QuantLane::W4A8ConvRot if has_cozy_int8 && !matches!(arch, SmArch::Sm103) => {
-            LinearBackend::W4A8ConvRot
-        }
+        QuantLane::Fp8Rowwise if spec.has_fp8_tc => LinearBackend::Fp8Rowwise,
+        QuantLane::Fp8Tensorwise if spec.has_fp8_tc => LinearBackend::Fp8Tensorwise,
+        QuantLane::SvdqNvfp4 if spec.has_nvfp4_tc => LinearBackend::SvdqNvfp4,
+        QuantLane::Nvfp4 if spec.has_nvfp4_tc => LinearBackend::Nvfp4,
+        QuantLane::W4A8ConvRot if has_cozy_int8 && spec.has_int8_tc => LinearBackend::W4A8ConvRot,
         _ => LinearBackend::CublasLtBf16,
     }
 }
@@ -335,37 +339,30 @@ pub fn select_fp8_gemm_family(arch: SmArch, has_fp8_gemm: bool) -> Option<Fp8Gem
     if !has_fp8_gemm {
         return None;
     }
-    match arch {
-        SmArch::Sm90 => Some(Fp8GemmFamily::Wgmma),
-        SmArch::Sm100 | SmArch::Sm103 => Some(Fp8GemmFamily::Tcgen05),
-        SmArch::Sm120 | SmArch::Sm121 => Some(Fp8GemmFamily::MmaSyncSm120),
-        SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 => None,
+    match arch.spec().fp8_gemm_strategy {
+        Fp8GemmStrategy::WgmmaHybridCublasLt { .. } => Some(Fp8GemmFamily::Wgmma),
+        Fp8GemmStrategy::Tcgen05 => Some(Fp8GemmFamily::Tcgen05),
+        Fp8GemmStrategy::MmaSyncSm120 => Some(Fp8GemmFamily::MmaSyncSm120),
+        Fp8GemmStrategy::CublasLtOnly | Fp8GemmStrategy::FusedDequantBf16 => None,
     }
 }
 
 /// Select the shape-aware FP8 rowwise GEMM family for `(arch, has_fp8_gemm, m, n)`, including
-/// cuBLASLt `OUTER_VEC_32F` rowwise fast-accum dispatch:
-/// - Hopper (`Sm90`): dispatches `M >= 4096 && N >= 2048` to [`Fp8GemmFamily::CublasLtRowwise`]
-///   (3–23% faster than CUTLASS WGMMA FP8 on H100 SXM; falls back to `Wgmma` if runtime cuBLASLt
-///   declines `OUTER_VEC_32F`), and uses `Wgmma` for smaller shapes (or `CublasLtRowwise` if
-///   `!has_fp8_gemm`).
-/// - Ada (`Sm89`, RTX 4090 / L40S): dispatches to [`Fp8GemmFamily::CublasLtRowwise`] (sidecar
-///   exports `strassen_fp8_quantize` without `gemm_fp8.cu`).
-/// - Datacenter Blackwell (`Sm100`/`Sm103`) and consumer Blackwell (`Sm120`/`Sm121`): uses
-///   [`Fp8GemmFamily::Tcgen05`] / [`Fp8GemmFamily::MmaSyncSm120`] when `has_fp8_gemm` is true,
-///   falling back cleanly to [`Fp8GemmFamily::CublasLtRowwise`] when the sidecar omits
-///   `gemm_fp8.cu` (e.g. Windows MSVC builds).
-/// - Ampere (`Sm80`/`Sm86`): `None` (no hardware FP8 Tensor Cores).
+/// cuBLASLt `OUTER_VEC_32F` rowwise fast-accum dispatch driven by [`crate::kernels::catalog::ArchSpec`].
 pub fn select_fp8_gemm_family_for_shape(
     arch: SmArch,
     has_fp8_gemm: bool,
     m: usize,
     n: usize,
 ) -> Option<Fp8GemmFamily> {
-    match arch {
-        SmArch::Sm89 => Some(Fp8GemmFamily::CublasLtRowwise),
-        SmArch::Sm90 => {
-            if m >= HOPPER_FP8_CUBLASLT_MIN_M && n >= HOPPER_FP8_CUBLASLT_MIN_N {
+    match arch.spec().fp8_gemm_strategy {
+        Fp8GemmStrategy::FusedDequantBf16 => None,
+        Fp8GemmStrategy::CublasLtOnly => Some(Fp8GemmFamily::CublasLtRowwise),
+        Fp8GemmStrategy::WgmmaHybridCublasLt {
+            cublas_min_m,
+            cublas_min_n,
+        } => {
+            if m >= cublas_min_m && n >= cublas_min_n {
                 Some(Fp8GemmFamily::CublasLtRowwise)
             } else if has_fp8_gemm {
                 Some(Fp8GemmFamily::Wgmma)
@@ -373,21 +370,16 @@ pub fn select_fp8_gemm_family_for_shape(
                 Some(Fp8GemmFamily::CublasLtRowwise)
             }
         }
-        SmArch::Sm100 | SmArch::Sm103 => {
-            if has_fp8_gemm {
-                Some(Fp8GemmFamily::Tcgen05)
-            } else {
-                Some(Fp8GemmFamily::CublasLtRowwise)
-            }
-        }
-        SmArch::Sm120 | SmArch::Sm121 => {
-            if has_fp8_gemm {
-                Some(Fp8GemmFamily::MmaSyncSm120)
-            } else {
-                Some(Fp8GemmFamily::CublasLtRowwise)
-            }
-        }
-        SmArch::Sm80 | SmArch::Sm86 => None,
+        Fp8GemmStrategy::Tcgen05 => Some(if has_fp8_gemm {
+            Fp8GemmFamily::Tcgen05
+        } else {
+            Fp8GemmFamily::CublasLtRowwise
+        }),
+        Fp8GemmStrategy::MmaSyncSm120 => Some(if has_fp8_gemm {
+            Fp8GemmFamily::MmaSyncSm120
+        } else {
+            Fp8GemmFamily::CublasLtRowwise
+        }),
     }
 }
 
@@ -396,20 +388,13 @@ pub fn select_fp8_gemm_family_for_shape(
 /// lacks hardware INT8 Tensor Cores).
 #[inline]
 pub const fn w4a8_unpack_rows_threshold(arch: SmArch) -> Option<usize> {
-    match arch {
-        SmArch::Sm90 => Some(W4A8_UNPACK_ROWS_WGMMA),
-        SmArch::Sm100 => Some(W4A8_UNPACK_ROWS_TCGEN05),
-        SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 | SmArch::Sm121 => {
-            Some(W4A8_UNPACK_ROWS_MMA_SYNC)
-        }
-        SmArch::Sm103 => None,
-    }
+    arch.spec().w4a8_unpack_min_m
 }
 
 /// Select the fastest execution path for group-16 W4A8 ConvRot-256 given `(arch, m, k, config,
 /// has_w4a8_unpack, caps)`:
-/// - Returns `None` on `Sm103` (no INT8 Tensor Cores), invalid `(m, k)`, or when neither fused
-///   `w4a8_gemm` nor unpack is available.
+/// - Returns `None` on architectures without INT8 Tensor Cores (`Sm103`), invalid `(m, k)`, or
+///   when neither fused `w4a8_gemm` nor unpack is available.
 /// - Selects [`W4a8ExecPath::UnpackToInt8`] when `has_w4a8_unpack` is true, a native INT8 GEMM
 ///   backend is available, and either `config == W4A8_UNPACK_CONFIG` (`3`) or `config < 0` with
 ///   `m >= w4a8_unpack_rows_threshold(arch)` (`32` on Hopper/B200, `2048` on Ampere/Ada/RTX 50).
@@ -422,7 +407,7 @@ pub fn select_w4a8_exec_path(
     has_w4a8_unpack: bool,
     caps: QuantKernelCapabilities,
 ) -> Option<W4a8ExecPath> {
-    if matches!(arch, SmArch::Sm103) || m == 0 || k == 0 || k > 32_768 || !k.is_multiple_of(256) {
+    if !arch.spec().has_int8_tc || m == 0 || k == 0 || k > 32_768 || !k.is_multiple_of(256) {
         return None;
     }
     let wants_unpack = config == W4A8_UNPACK_CONFIG
@@ -446,13 +431,8 @@ pub fn select_w4a8_exec_path(
     }
 }
 
-/// Select the best INT8 ConvRot linear kernel for `(arch, m, k, has_prologue, same_io_dtype, caps)`:
-/// - Prefers one-launch `Gemv` when `1 <= m <= 4`, no fused prologue, matching I/O dtype, and the
-///   quantized rows fit in `rotate.cu`'s 48 KiB shared-memory budget (`m * k + m * 36 <= 49152`).
-/// - Prefers `TmaWgmma` on `sm_90` and `TmaTcgen05` on `sm_100` when `has_int8_tma_gemm` is true.
-/// - Prefers `MmaSyncSm80` (`gemm_sm80.cu`) on `sm_80`/`sm_86`/`sm_89`/`sm_120`/`sm_121` (and as
-///   fallback on `sm_90`/`sm_100` when TMA was not compiled).
-/// - Returns `None` on `sm_103` (B300 lacks INT8 tensor cores).
+/// Select the best INT8 ConvRot linear kernel for `(arch, m, k, has_prologue, same_io_dtype, caps)`
+/// driven directly by [`crate::kernels::catalog::ArchSpec::int8_gemm_strategy`].
 pub fn select_int8_gemm_backend(
     arch: SmArch,
     m: usize,
@@ -461,7 +441,8 @@ pub fn select_int8_gemm_backend(
     same_io_dtype: bool,
     caps: QuantKernelCapabilities,
 ) -> Option<Int8GemmBackend> {
-    if matches!(arch, SmArch::Sm103) || m == 0 || k == 0 || k > 32_768 || !k.is_multiple_of(256) {
+    let spec = arch.spec();
+    if !spec.has_int8_tc || m == 0 || k == 0 || k > 32_768 || !k.is_multiple_of(256) {
         return None;
     }
     // `cozy_int8::gemv` fits when M <= 4 and `M * K + M * (kGemvWarps + 1) * sizeof(float) <= 48 KiB`.
@@ -474,16 +455,14 @@ pub fn select_int8_gemm_backend(
     {
         return Some(Int8GemmBackend::Gemv);
     }
-    match arch {
-        SmArch::Sm90 if caps.has_int8_tma_gemm => Some(Int8GemmBackend::TmaWgmma),
-        SmArch::Sm100 if caps.has_int8_tma_gemm => Some(Int8GemmBackend::TmaTcgen05),
-        SmArch::Sm80
-        | SmArch::Sm86
-        | SmArch::Sm89
-        | SmArch::Sm90
-        | SmArch::Sm100
-        | SmArch::Sm120
-        | SmArch::Sm121
+    match spec.int8_gemm_strategy {
+        Int8GemmStrategy::Unsupported => None,
+        Int8GemmStrategy::TmaWgmma if caps.has_int8_tma_gemm => Some(Int8GemmBackend::TmaWgmma),
+        Int8GemmStrategy::TmaTcgen05 if caps.has_int8_tma_gemm => Some(Int8GemmBackend::TmaTcgen05),
+        Int8GemmStrategy::MmaSync
+        | Int8GemmStrategy::TmaWgmma
+        | Int8GemmStrategy::TmaTcgen05
+        | Int8GemmStrategy::TmaSm120
             if caps.has_int8_convrot =>
         {
             Some(Int8GemmBackend::MmaSyncSm80)
@@ -492,17 +471,17 @@ pub fn select_int8_gemm_backend(
     }
 }
 
-/// Select the optimal linear backend for `(arch, lane, caps)` using full xs-234 Slice 3 capability probes.
+/// Select the optimal linear backend for `(arch, lane, caps)` driven by [`crate::kernels::catalog::ArchSpec`].
 pub fn select_quant_linear_backend(
     arch: SmArch,
     lane: QuantLane,
     caps: QuantKernelCapabilities,
 ) -> LinearBackend {
+    let spec = arch.spec();
     match lane {
         QuantLane::Int8ConvRot
-            if !matches!(arch, SmArch::Sm103)
-                && ((matches!(arch, SmArch::Sm90 | SmArch::Sm100) && caps.has_int8_tma_gemm)
-                    || caps.has_int8_convrot) =>
+            if spec.has_int8_tc
+                && ((spec.prefers_tma_int8 && caps.has_int8_tma_gemm) || caps.has_int8_convrot) =>
         {
             LinearBackend::CozyInt8ConvRot
         }
@@ -511,82 +490,62 @@ pub fn select_quant_linear_backend(
         {
             LinearBackend::Fp8Rowwise
         }
-        QuantLane::SvdqNvfp4 if arch.supports_blackwell_fp4() && caps.has_svdq => {
-            LinearBackend::SvdqNvfp4
-        }
-        QuantLane::Nvfp4 if arch.supports_blackwell_fp4() && caps.has_nvfp4 => {
-            LinearBackend::Nvfp4
-        }
-        QuantLane::W4A8ConvRot if !matches!(arch, SmArch::Sm103) && caps.has_w4a8 => {
-            LinearBackend::W4A8ConvRot
-        }
+        QuantLane::Fp8Tensorwise if spec.has_fp8_tc => LinearBackend::Fp8Tensorwise,
+        QuantLane::SvdqNvfp4 if spec.has_nvfp4_tc && caps.has_svdq => LinearBackend::SvdqNvfp4,
+        QuantLane::Nvfp4 if spec.has_nvfp4_tc && caps.has_nvfp4 => LinearBackend::Nvfp4,
+        QuantLane::W4A8ConvRot if spec.has_int8_tc && caps.has_w4a8 => LinearBackend::W4A8ConvRot,
         _ => LinearBackend::CublasLtBf16,
     }
 }
 
-/// Recommend the highest-throughput quantization lane for `(arch, caps)` across xs-234 Slice 3 kernels:
-/// - `sm_100`/`sm_103` (B200/B300): `Fp8Rowwise` (`tcgen05` 2.5–2.9 PF) when available, else `Bf16`.
+/// Recommend the highest-throughput quantization lane for `(arch, caps)` driven by [`crate::kernels::catalog::ArchSpec`]:
+/// - `sm_100` (B200): `Fp8Rowwise` (`tcgen05`) when available, else `Int8ConvRot` (`tcgen05` TMA INT8), else `Bf16`.
+/// - `sm_103` (B300): `Fp8Rowwise` (`tcgen05`) when available, else `Bf16` (no INT8 Tensor Cores).
 /// - `sm_90` (H100/H200): `Fp8Rowwise` (WGMMA FP8) when available, else `Int8ConvRot` (WGMMA TMA), else `Bf16`.
 /// - `sm_120`/`sm_121` (RTX 5090 / PRO 6000 / DGX Spark): `SvdqNvfp4` when available, else `Int8ConvRot`,
 ///   else `Fp8Rowwise`, else `Bf16`.
 /// - `sm_80`/`sm_86`/`sm_89`: `Int8ConvRot` when available, else `Bf16`.
 pub fn recommended_quant_lane(arch: SmArch, caps: QuantKernelCapabilities) -> QuantLane {
-    match arch {
-        SmArch::Sm100 | SmArch::Sm103 => {
+    let spec = arch.spec();
+    match spec.default_quant_lane {
+        QuantLane::Fp8Rowwise => {
             if caps.has_fp8_gemm {
                 QuantLane::Fp8Rowwise
-            } else {
-                QuantLane::Bf16
-            }
-        }
-        SmArch::Sm90 => {
-            if caps.has_fp8_gemm {
-                QuantLane::Fp8Rowwise
-            } else if caps.has_int8_tma_gemm {
+            } else if spec.prefers_tma_int8 && caps.has_int8_tma_gemm {
                 QuantLane::Int8ConvRot
             } else {
                 QuantLane::Bf16
             }
         }
-        SmArch::Sm120 | SmArch::Sm121 => {
+        QuantLane::SvdqNvfp4 => {
             if caps.has_svdq {
                 QuantLane::SvdqNvfp4
-            } else if caps.has_int8_convrot {
+            } else if spec.has_int8_tc && caps.has_int8_convrot {
                 QuantLane::Int8ConvRot
-            } else if caps.has_fp8_gemm {
+            } else if spec.has_fp8_tc && caps.has_fp8_gemm {
                 QuantLane::Fp8Rowwise
             } else {
                 QuantLane::Bf16
             }
         }
-        SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 => {
-            if caps.has_int8_convrot {
+        QuantLane::Int8ConvRot => {
+            if spec.has_int8_tc && caps.has_int8_convrot {
                 QuantLane::Int8ConvRot
             } else {
                 QuantLane::Bf16
             }
         }
+        _ => QuantLane::Bf16,
     }
 }
 
-/// Select the preferred `conv/conv8.cu` tile config for `(arch, has_conv8)`.
-///
-/// Matches `cozy-runtime`'s `_conv8.py`:
-/// - Disabled (`None`) on datacenter Hopper/Blackwell (`sm_90`/`sm_100`/`sm_103`) where cuDNN
-///   BF16 Tensor Cores beat INT8 `mma.sync` 3D conv by 1.5–1.7× (450 vs 747 TFLOPS on H100 SXM)
-///   and `sm_103` lacks INT8 MMA.
-/// - Enabled on Ampere/Ada/consumer Blackwell where INT8 3D conv beats cuDNN BF16 by 2.5–2.7×:
-///   config `2` (`128x128x128`, 4-stage, 132 KiB smem) on `sm_80` and config `0` (`128x128x128`,
-///   3-stage, 99 KiB smem) on `sm_86`/`sm_89`/`sm_120`/`sm_121`.
-pub fn select_conv8_config(arch: SmArch, has_conv8: bool) -> Option<i32> {
+/// Select the preferred `conv/conv8.cu` tile config for `(arch, has_conv8)` from [`crate::kernels::catalog::ArchSpec`].
+#[inline]
+pub const fn select_conv8_config(arch: SmArch, has_conv8: bool) -> Option<i32> {
     if !has_conv8 {
         return None;
     }
-    match arch {
-        SmArch::Sm80 => Some(2),
-        SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 | SmArch::Sm121 => Some(0),
-        SmArch::Sm90 | SmArch::Sm100 | SmArch::Sm103 => None,
-    }
+    arch.spec().conv8_tile_config
 }
 
 /// Whether `(n, k, r)` satisfies `cozy_svdq::fits(N, K, R)` (`gemm/svdq.h`).
@@ -1035,14 +994,18 @@ pub fn validate_conv8_3d_shapes(
         )));
     }
 
-    // Exact conv.cpp:85-86 stride-1 padding equations:
-    // z + t - 1 - 2*pt == d, p + r - 1 - 2*pr == h, q + s - 1 - 2*ps == w
-    let pad_ok = |out_ext: i32, kern: i32, pad: i32, in_ext: i32| -> bool {
+    // Stride-1 padding equations matching `conv8.cuh`:
+    // - Spatial (symmetric): `p + r - 1 - 2*pr == h`, `q + s - 1 - 2*ps == w`.
+    // - Temporal: `conv8.cuh` indexes strictly via left-padding `pt` and explicit output extent `z`,
+    //   supporting BOTH symmetric (`z + t - 1 - 2*pt == d`) and causal left-only (`z + t - 1 - pt == d`).
+    let sym_pad_ok = |out_ext: i32, kern: i32, pad: i32, in_ext: i32| -> bool {
         i64::from(out_ext) + i64::from(kern) - 1 - 2 * i64::from(pad) == i64::from(in_ext)
     };
-    if !pad_ok(dims.z, t, pt, dims.d)
-        || !pad_ok(dims.p, r, pr, dims.h)
-        || !pad_ok(dims.q_out, s, ps, dims.wd)
+    let temporal_pad_ok = sym_pad_ok(dims.z, t, pt, dims.d)
+        || (i64::from(dims.z) + i64::from(t) - 1 - i64::from(pt) == i64::from(dims.d));
+    if !temporal_pad_ok
+        || !sym_pad_ok(dims.p, r, pr, dims.h)
+        || !sym_pad_ok(dims.q_out, s, ps, dims.wd)
     {
         return Err(Error::Config(format!(
             "conv8_3d spatial/padding mismatch: in=({d},{h},{wd}), out=({z},{p},{q_out}), kernel={kernel_trs:?}, pad={pad_trs:?}"
@@ -3434,6 +3397,21 @@ mod tests {
             recommended_quant_lane(SmArch::Sm89, all_caps),
             QuantLane::Int8ConvRot
         );
+        // Sm100 (B200) has tcgen05 TMA INT8 (`gemm_tma.cu`), so when FP8 is absent it falls back
+        // to `Int8ConvRot` (aligned with Sm90), whereas Sm103 (B300, no INT8 TC) falls back to Bf16.
+        let tma_int8_only = QuantKernelCapabilities {
+            has_fp8_gemm: false,
+            has_int8_tma_gemm: true,
+            ..empty_caps
+        };
+        assert_eq!(
+            recommended_quant_lane(SmArch::Sm100, tma_int8_only),
+            QuantLane::Int8ConvRot
+        );
+        assert_eq!(
+            recommended_quant_lane(SmArch::Sm103, tma_int8_only),
+            QuantLane::Bf16
+        );
         assert_eq!(
             recommended_quant_lane(SmArch::Sm100, empty_caps),
             QuantLane::Bf16
@@ -3749,7 +3727,33 @@ mod tests {
             )
             .is_err()
         );
-        // Padding equation violation: z + t - 1 - 2*pt = 5 + 3 - 1 - 2 = 5 != d (4).
+        // Valid 3x3x3 causal left-only padded conv: d=4, h=8, w=8, pad_l=(2,1,1), pad_r=(0,1,1) -> z=4, p=8, q=8.
+        let causal_valid = validate_conv8_3d_shapes(
+            &[2, 4, 8, 8, 512],
+            &[256, 27, 512],
+            &[2, 4, 8, 8, 256],
+            2 * 4 * 8 * 8,
+            256 * 27,
+            (3, 3, 3),
+            (2, 1, 1),
+            true,
+        )
+        .unwrap();
+        assert_eq!((causal_valid.d, causal_valid.z), (4, 4));
+        // Valid 3x3x3 causal left-only pad=1 -> z=3 for d=4 (z + t - 1 - pt = 3 + 3 - 1 - 1 = 4).
+        let causal_trim = validate_conv8_3d_shapes(
+            &[1, 4, 8, 8, 64],
+            &[64, 27, 64],
+            &[1, 3, 8, 8, 64],
+            4 * 8 * 8,
+            64,
+            (3, 3, 3),
+            (1, 1, 1),
+            false,
+        )
+        .unwrap();
+        assert_eq!((causal_trim.d, causal_trim.z), (4, 3));
+        // Padding equation violation: z + t - 1 - 2*pt = 5 != 4 and z + t - 1 - pt = 6 != 4.
         assert!(
             validate_conv8_3d_shapes(
                 &[1, 4, 8, 8, 512],
@@ -4565,10 +4569,15 @@ mod tests {
                     "select_linear_backend vs select_quant_linear_backend mismatch on ({sm:?}, {lane:?})"
                 );
             }
+            let expected_fp8_tensorwise = if sm.supports_fp8() {
+                LinearBackend::Fp8Tensorwise
+            } else {
+                LinearBackend::CublasLtBf16
+            };
             assert_eq!(
                 select_linear_backend(sm, QuantLane::Fp8Tensorwise, true),
-                LinearBackend::CublasLtBf16,
-                "Fp8Tensorwise must not conflate with Fp8Rowwise on {sm:?}"
+                expected_fp8_tensorwise,
+                "Fp8Tensorwise must resolve cleanly without conflating with Fp8Rowwise on {sm:?}"
             );
             let expected_fp8_rowwise = if sm.supports_fp8() {
                 LinearBackend::Fp8Rowwise
@@ -4897,6 +4906,14 @@ mod tests {
                     catalog_int8.id, expected_catalog_id,
                     "KernelRegistry::select_linear({arch:?}, Int8ConvRot) must match runtime dispatch"
                 );
+                assert!(
+                    BenchWeightLane::Auto.resolve_allow_int8(arch.sm_code(), true),
+                    "BenchWeightLane::Auto must allow INT8 on INT8-capable {arch:?}"
+                );
+                assert!(
+                    BenchWeightLane::Int8.resolve_allow_int8(arch.sm_code(), true),
+                    "BenchWeightLane::Int8 must allow INT8 on INT8-capable {arch:?}"
+                );
             }
 
             // 4. SDPA head_dim dispatch matrix (incl. Ampere head_dim=40 SDXL ControlNet & 72 SigLIP2).
@@ -4977,6 +4994,164 @@ mod tests {
                     eff.validate_for_arch(arch).unwrap_or_else(|e| {
                         panic!("validate_for_arch failed for ({arch:?}, {profile:?}, {eff:?}): {e}")
                     });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_op_arch_matrix_invariants() {
+        use crate::kernels::catalog::ARCH_SPECS;
+        use crate::v1::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile};
+
+        #[derive(Debug, Clone, Copy)]
+        enum OpKind {
+            Linear(QuantLane),
+            Sdpa(AttentionBackend),
+            Conv2d,
+            Conv3dConv8,
+            W4A8,
+            Int8Gemm,
+        }
+
+        let all_ops = [
+            OpKind::Linear(QuantLane::Bf16),
+            OpKind::Linear(QuantLane::Fp16),
+            OpKind::Linear(QuantLane::Fp8Rowwise),
+            OpKind::Linear(QuantLane::Fp8Tensorwise),
+            OpKind::Linear(QuantLane::Int8ConvRot),
+            OpKind::Linear(QuantLane::Nvfp4),
+            OpKind::Linear(QuantLane::SvdqNvfp4),
+            OpKind::Linear(QuantLane::W4A8ConvRot),
+            OpKind::Sdpa(AttentionBackend::Auto),
+            OpKind::Sdpa(AttentionBackend::Cudnn9),
+            OpKind::Sdpa(AttentionBackend::Fa2),
+            OpKind::Sdpa(AttentionBackend::Int8Dense),
+            OpKind::Sdpa(AttentionBackend::Fp8Dense),
+            OpKind::Sdpa(AttentionBackend::Sol),
+            OpKind::Sdpa(AttentionBackend::SolInt8),
+            OpKind::Sdpa(AttentionBackend::SolFp8),
+            OpKind::Sdpa(AttentionBackend::Attn4),
+            OpKind::Sdpa(AttentionBackend::Sage3),
+            OpKind::Conv2d,
+            OpKind::Conv3dConv8,
+            OpKind::W4A8,
+            OpKind::Int8Gemm,
+        ];
+
+        let all_caps = QuantKernelCapabilities {
+            has_int8_convrot: true,
+            has_int8_tma_gemm: true,
+            has_int8_gemv: true,
+            has_fp8_gemm: true,
+            has_svdq: true,
+            has_w4a8: true,
+            has_nvfp4: true,
+            has_conv8: true,
+            has_rotate_prologue: true,
+            has_rms_rope: true,
+        };
+
+        assert_eq!(ARCH_SPECS.len(), 8);
+        for spec in ARCH_SPECS {
+            let arch = spec.arch;
+            for op in all_ops {
+                match op {
+                    OpKind::Linear(lane) => {
+                        let backend = select_quant_linear_backend(arch, lane, all_caps);
+                        if !spec.has_int8_tc {
+                            assert!(
+                                !matches!(
+                                    backend,
+                                    LinearBackend::CozyInt8ConvRot | LinearBackend::W4A8ConvRot
+                                ),
+                                "{arch:?} lacks INT8 TC but resolved {lane:?} to {backend:?}"
+                            );
+                        }
+                        if !spec.has_fp8_tc {
+                            assert!(
+                                !matches!(
+                                    backend,
+                                    LinearBackend::Fp8Rowwise | LinearBackend::Fp8Tensorwise
+                                ),
+                                "{arch:?} lacks FP8 TC but resolved {lane:?} to {backend:?}"
+                            );
+                        }
+                        if !spec.has_nvfp4_tc {
+                            assert!(
+                                !matches!(backend, LinearBackend::Nvfp4 | LinearBackend::SvdqNvfp4),
+                                "{arch:?} lacks NVFP4 TC but resolved {lane:?} to {backend:?}"
+                            );
+                        }
+                    }
+                    OpKind::Sdpa(backend) => {
+                        let res = backend.validate_for_arch(arch);
+                        if !spec.has_int8_tc
+                            && matches!(
+                                backend,
+                                AttentionBackend::Int8Dense | AttentionBackend::SolInt8
+                            )
+                        {
+                            assert!(
+                                res.is_err(),
+                                "{arch:?} lacks INT8 TC and must refuse {backend:?}"
+                            );
+                        }
+                        if !spec.has_fp8_tc
+                            && matches!(
+                                backend,
+                                AttentionBackend::Fp8Dense | AttentionBackend::SolFp8
+                            )
+                        {
+                            assert!(
+                                res.is_err(),
+                                "{arch:?} lacks FP8 TC and must refuse {backend:?}"
+                            );
+                        }
+                        if matches!(backend, AttentionBackend::Attn4) {
+                            assert_eq!(res.is_ok(), spec.has_attn4_int4);
+                        }
+                        if matches!(backend, AttentionBackend::Sage3) {
+                            assert_eq!(res.is_ok(), spec.has_sage3_fp4);
+                        }
+                    }
+                    OpKind::Conv2d => {
+                        assert_eq!(select_conv2d_backend(true), Conv2dBackend::Cudnn9TensorCore);
+                        assert_eq!(select_conv2d_backend(false), Conv2dBackend::Im2ColCublasLt);
+                    }
+                    OpKind::Conv3dConv8 => {
+                        let cfg = select_conv8_config(arch, true);
+                        assert_eq!(cfg, spec.conv8_tile_config);
+                        if !spec.has_int8_tc {
+                            assert_eq!(cfg, None);
+                        }
+                    }
+                    OpKind::W4A8 => {
+                        let path = select_w4a8_exec_path(arch, 4096, 3072, -1, true, all_caps);
+                        assert_eq!(path.is_some(), spec.has_int8_tc);
+                    }
+                    OpKind::Int8Gemm => {
+                        let gemm =
+                            select_int8_gemm_backend(arch, 1024, 3072, false, true, all_caps);
+                        assert_eq!(gemm.is_some(), spec.has_int8_tc);
+                    }
+                }
+            }
+
+            // Datacenter Hopper/Blackwell H3 automatic Sol guard invariant:
+            // Sm90 / Sm100 / Sm103 stay on dense native WGMMA FA3 / tcgen05 UMMA SDPA under
+            // automatic Fast/Aggressive profiles (never routing to slow SM80 mma.sync Sol).
+            for profile in [InferenceProfile::Fast, InferenceProfile::Aggressive] {
+                for pol in [
+                    AttentionPolicy::for_h3_turbo(profile, arch),
+                    AttentionPolicy::for_h3_regular(profile, arch),
+                    AttentionPolicy::for_h3_regenerate(profile, arch),
+                ] {
+                    let sparse = pol.is_sparse_call(5, 10, 30, 32_768, 512, false);
+                    assert_eq!(
+                        sparse, spec.allows_auto_h3_sol,
+                        "H3 auto Sol mismatch for ({arch:?}, {profile:?})"
+                    );
                 }
             }
         }

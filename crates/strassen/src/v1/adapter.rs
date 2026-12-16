@@ -139,20 +139,31 @@ impl QuantPolicy {
             return lane;
         }
 
+        let spec = arch.spec();
         match self.preference {
             QuantPreference::Auto => match stored_lane {
-                QuantLane::Fp8Rowwise | QuantLane::SvdqNvfp4 | QuantLane::Nvfp4 => stored_lane,
-                QuantLane::Int8ConvRot => match arch {
-                    SmArch::Sm80
-                    | SmArch::Sm86
-                    | SmArch::Sm89
-                    | SmArch::Sm90
-                    | SmArch::Sm100
-                    | SmArch::Sm120
-                    | SmArch::Sm121 => QuantLane::Int8ConvRot,
-                    // B300 (sm_103) lacks hardware INT8 Tensor Cores; fall back safely to BF16.
-                    _ => QuantLane::Bf16,
-                },
+                QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise => {
+                    if spec.has_fp8_tc {
+                        stored_lane
+                    } else {
+                        QuantLane::Bf16
+                    }
+                }
+                QuantLane::SvdqNvfp4 | QuantLane::Nvfp4 => {
+                    if spec.has_nvfp4_tc {
+                        stored_lane
+                    } else {
+                        QuantLane::Bf16
+                    }
+                }
+                QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot => {
+                    if spec.has_int8_tc {
+                        stored_lane
+                    } else {
+                        // B300 (sm_103) lacks hardware INT8 Tensor Cores; fall back safely to BF16.
+                        QuantLane::Bf16
+                    }
+                }
                 other => other,
             },
             QuantPreference::ForceBf16 => QuantLane::Bf16,
@@ -381,41 +392,47 @@ impl AttentionBackend {
     /// Validate that `self` is hardware-supported on `arch`, failing loudly on mismatches
     /// (e.g. `Int8Dense`/`SolInt8` on `Sm103` B300, `Attn4` off Ampere/Ada, `Sage3` off `Sm120/121`).
     pub fn validate_for_arch(self, arch: SmArch) -> Result<()> {
+        let spec = arch.spec();
         match self {
             Self::Auto | Self::Cudnn9 | Self::Fa2 | Self::Sol => Ok(()),
             Self::Int8Dense | Self::SolInt8 => {
-                if arch == SmArch::Sm103 {
+                if !spec.has_int8_tc {
                     return Err(Error::Config(format!(
-                        "attention backend {} is refused on sm_103 (B300 lacks hardware INT8 Tensor Cores); use fp8-dense / sol-fp8 or lossless auto",
-                        self.as_str()
+                        "attention backend {} is refused on sm_{} (lacks hardware INT8 Tensor Cores); use fp8-dense / sol-fp8 or lossless auto",
+                        self.as_str(),
+                        spec.sm_code,
                     )));
                 }
                 Ok(())
             }
-            Self::Fp8Dense | Self::SolFp8 => match arch {
-                SmArch::Sm89
-                | SmArch::Sm90
-                | SmArch::Sm100
-                | SmArch::Sm103
-                | SmArch::Sm120
-                | SmArch::Sm121 => Ok(()),
-                other => Err(Error::Config(format!(
-                    "attention backend {} requires FP8 Tensor Cores (sm_89+), refused on {other:?}",
-                    self.as_str()
-                ))),
-            },
-            Self::Attn4 => match arch {
-                SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 => Ok(()),
-                other => Err(Error::Config(format!(
-                    "attention backend attn4 requires Ampere/Ada INT4 Tensor Cores (sm_80/sm_86/sm_89), refused on {other:?}"
-                ))),
-            },
-            Self::Sage3 => match arch {
-                SmArch::Sm120 | SmArch::Sm121 => Ok(()),
-                other => Err(Error::Config(format!(
-                    "attention backend sage3 requires Blackwell consumer/prosumer NVFP4 Tensor Cores (sm_120/sm_121), refused on {other:?}"
-                ))),
-            },
+            Self::Fp8Dense | Self::SolFp8 => {
+                if spec.has_fp8_tc {
+                    Ok(())
+                } else {
+                    Err(Error::Config(format!(
+                        "attention backend {} requires FP8 Tensor Cores (sm_89+), refused on {arch:?}",
+                        self.as_str()
+                    )))
+                }
+            }
+            Self::Attn4 => {
+                if spec.has_attn4_int4 {
+                    Ok(())
+                } else {
+                    Err(Error::Config(format!(
+                        "attention backend attn4 requires Ampere/Ada INT4 Tensor Cores (sm_80/sm_86/sm_89), refused on {arch:?}"
+                    )))
+                }
+            }
+            Self::Sage3 => {
+                if spec.has_sage3_fp4 {
+                    Ok(())
+                } else {
+                    Err(Error::Config(format!(
+                        "attention backend sage3 requires Blackwell consumer/prosumer NVFP4 Tensor Cores (sm_120/sm_121), refused on {arch:?}"
+                    )))
+                }
+            }
         }
     }
 }
@@ -568,150 +585,148 @@ impl AttentionPolicy {
 
     /// Build the canonical MiniMax-H3 Turbo (8-step) policy for `(profile, arch)`:
     /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
-    /// - `Fast` (default for `minimax-h3`, Owner decision 2026-12-11): Sol `4+4`
-    ///   (`dense_first_steps = 4, tau = 1.0`, blocks `0, 1` always dense/exact; `sm_90` guarded
-    ///   with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN` so H100 stays on WGMMA FA3 unless
-    ///   explicitly Sol-pinned).
+    /// - `Fast` (default for `minimax-h3`): Sol `4+4` (`dense_first_steps = 4, tau = 1.0`, blocks
+    ///   `0, 1` always dense/exact; Hopper `sm_90` and datacenter Blackwell `sm_100`/`sm_103`
+    ///   guarded with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN` via `ArchSpec::allows_auto_h3_sol`
+    ///   so they stay on native WGMMA FA3 / `tcgen05` UMMA SDPA unless explicitly Sol-pinned).
     /// - `Aggressive`: Sol `2+6` (`dense_first_steps = 2, tau = 1.0`, blocks `0, 1` always dense/exact).
     pub fn for_h3_turbo(profile: InferenceProfile, arch: SmArch) -> Self {
-        let min_sol = if arch == SmArch::Sm90 {
-            H3_SM90_MIN_SOL_SEQ_LEN
-        } else {
+        let spec = arch.spec();
+        let min_sol = if spec.allows_auto_h3_sol {
             0
+        } else {
+            H3_SM90_MIN_SOL_SEQ_LEN
+        };
+        let sol_backend = if spec.has_int8_tc {
+            AttentionBackend::SolInt8
+        } else {
+            AttentionBackend::SolFp8
         };
         match profile {
             InferenceProfile::Exact | InferenceProfile::Quality => Self::auto().with_profile(profile),
             InferenceProfile::Fast => Self::auto()
                 .with_profile(profile)
-                .with_backend(if arch == SmArch::Sm103 {
-                    AttentionBackend::SolFp8
-                } else {
-                    AttentionBackend::SolInt8
-                })
+                .with_backend(sol_backend)
                 .with_dense_windows(4, 0)
                 .with_outlier_layers(vec![0, 1])
                 .with_tau(1.0)
                 .with_min_sol_seq_len(min_sol),
             InferenceProfile::Aggressive => Self::auto()
                 .with_profile(profile)
-                .with_backend(if arch == SmArch::Sm103 {
-                    AttentionBackend::SolFp8
-                } else {
-                    AttentionBackend::SolInt8
-                })
+                .with_backend(sol_backend)
                 .with_dense_windows(2, 0)
                 .with_outlier_layers(vec![0, 1])
                 .with_tau(1.0)
-                .with_int8_pv(arch != SmArch::Sm103)
+                .with_int8_pv(spec.has_int8_tc)
                 .with_min_sol_seq_len(min_sol),
         }
     }
 
     /// Build the canonical MiniMax-H3 Regular (30/50-step) policy for `(profile, arch)`:
     /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
-    /// - `Fast` (default for `minimax-h3`, Owner decision 2026-12-11): Sol `10+20`
-    ///   (`dense_first_steps = 10, tau = 1.0`, blocks `0, 1` always dense/exact; `sm_90` guarded
-    ///   with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN` so H100 stays on WGMMA FA3 unless
-    ///   explicitly Sol-pinned).
+    /// - `Fast` (default for `minimax-h3`): Sol `10+20` (`dense_first_steps = 10, tau = 1.0`,
+    ///   blocks `0, 1` always dense/exact; `sm_90`/`sm_100`/`sm_103` guarded via
+    ///   `ArchSpec::allows_auto_h3_sol` so they stay on native WGMMA FA3 / `tcgen05` UMMA SDPA
+    ///   unless explicitly Sol-pinned).
     /// - `Aggressive`: Sol `6+24` (`dense_first_steps = 6, tau = 1.0`, blocks `0, 1` always dense/exact).
     pub fn for_h3_regular(profile: InferenceProfile, arch: SmArch) -> Self {
-        let min_sol = if arch == SmArch::Sm90 {
-            H3_SM90_MIN_SOL_SEQ_LEN
-        } else {
+        let spec = arch.spec();
+        let min_sol = if spec.allows_auto_h3_sol {
             0
+        } else {
+            H3_SM90_MIN_SOL_SEQ_LEN
+        };
+        let sol_backend = if spec.has_int8_tc {
+            AttentionBackend::SolInt8
+        } else {
+            AttentionBackend::SolFp8
         };
         match profile {
             InferenceProfile::Exact | InferenceProfile::Quality => Self::auto().with_profile(profile),
             InferenceProfile::Fast => Self::auto()
                 .with_profile(profile)
-                .with_backend(if arch == SmArch::Sm103 {
-                    AttentionBackend::SolFp8
-                } else {
-                    AttentionBackend::SolInt8
-                })
+                .with_backend(sol_backend)
                 .with_dense_windows(10, 0)
                 .with_outlier_layers(vec![0, 1])
                 .with_tau(1.0)
                 .with_min_sol_seq_len(min_sol),
             InferenceProfile::Aggressive => Self::auto()
                 .with_profile(profile)
-                .with_backend(if arch == SmArch::Sm103 {
-                    AttentionBackend::SolFp8
-                } else {
-                    AttentionBackend::SolInt8
-                })
+                .with_backend(sol_backend)
                 .with_dense_windows(6, 0)
                 .with_outlier_layers(vec![0, 1])
                 .with_tau(1.0)
-                .with_int8_pv(arch != SmArch::Sm103)
+                .with_int8_pv(spec.has_int8_tc)
                 .with_min_sol_seq_len(min_sol),
         }
     }
 
     /// Build the canonical MiniMax-H3 Regenerate-2K policy for `(profile, arch)`:
     /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
-    /// - `Fast` (default for `minimax-h3`, Owner decision 2026-12-11): Sol `1+rest`
-    ///   (`dense_first_steps = 1, tau = 1.0`, blocks `0, 1` always dense/exact; `sm_90` guarded
-    ///   with `min_sol_seq_len = H3_SM90_MIN_SOL_SEQ_LEN` so H100 stays on WGMMA FA3 unless
-    ///   explicitly Sol-pinned).
+    /// - `Fast` (default for `minimax-h3`): Sol `1+rest` (`dense_first_steps = 1, tau = 1.0`,
+    ///   blocks `0, 1` always dense/exact; `sm_90`/`sm_100`/`sm_103` guarded via
+    ///   `ArchSpec::allows_auto_h3_sol` so they stay on native WGMMA FA3 / `tcgen05` UMMA SDPA
+    ///   unless explicitly Sol-pinned).
     /// - `Aggressive`: Sol `0+all` (`dense_first_steps = 0, tau = 1.75`, blocks `0, 1` always dense/exact).
     pub fn for_h3_regenerate(profile: InferenceProfile, arch: SmArch) -> Self {
-        let min_sol = if arch == SmArch::Sm90 {
-            H3_SM90_MIN_SOL_SEQ_LEN
-        } else {
+        let spec = arch.spec();
+        let min_sol = if spec.allows_auto_h3_sol {
             0
+        } else {
+            H3_SM90_MIN_SOL_SEQ_LEN
+        };
+        let sol_backend = if spec.has_int8_tc {
+            AttentionBackend::SolInt8
+        } else {
+            AttentionBackend::SolFp8
         };
         match profile {
             InferenceProfile::Exact | InferenceProfile::Quality => Self::auto().with_profile(profile),
             InferenceProfile::Fast => Self::auto()
                 .with_profile(profile)
-                .with_backend(if arch == SmArch::Sm103 {
-                    AttentionBackend::SolFp8
-                } else {
-                    AttentionBackend::SolInt8
-                })
+                .with_backend(sol_backend)
                 .with_dense_windows(1, 0)
                 .with_outlier_layers(vec![0, 1])
                 .with_tau(1.0)
                 .with_min_sol_seq_len(min_sol),
             InferenceProfile::Aggressive => Self::auto()
                 .with_profile(profile)
-                .with_backend(if arch == SmArch::Sm103 {
-                    AttentionBackend::SolFp8
-                } else {
-                    AttentionBackend::SolInt8
-                })
+                .with_backend(sol_backend)
                 .with_dense_windows(0, 0)
                 .with_outlier_layers(vec![0, 1])
                 .with_tau(1.75)
-                .with_int8_pv(arch != SmArch::Sm103)
+                .with_int8_pv(spec.has_int8_tc)
                 .with_min_sol_seq_len(min_sol),
         }
     }
 
     /// Build the opt-in image-model attention policy for `(profile, arch)` with block-0 16-bit guard:
     /// - `Exact` / `Quality`: 100% lossless 16-bit dense attention.
-    /// - `Fast`: per-SM 8-bit dense (`Int8Dense` on `sm_80..sm_121` excl. `sm_103`, `Fp8Dense` on `sm_103`),
+    /// - `Fast`: per-SM 8-bit dense (`Int8Dense` when `has_int8_tc`, `Fp8Dense` on `sm_103`),
     ///   with block `0` guarded lossless 16-bit (`outlier_layers = [0]`).
     /// - `Aggressive`: opt-in 4-bit dense (`Attn4` on `sm_80/86/89`, `Sage3` with `per_block_mean = false`
     ///   on `sm_120/121`, `Int8Dense` on `sm_90/100`, `Fp8Dense` on `sm_103`), with block `0` guarded 16-bit.
     pub fn for_image_model(profile: InferenceProfile, arch: SmArch) -> Self {
+        let spec = arch.spec();
         match profile {
             InferenceProfile::Exact | InferenceProfile::Quality => Self::auto().with_profile(profile),
             InferenceProfile::Fast => Self::auto()
                 .with_profile(profile)
-                .with_backend(if arch == SmArch::Sm103 {
-                    AttentionBackend::Fp8Dense
-                } else {
+                .with_backend(if spec.has_int8_tc {
                     AttentionBackend::Int8Dense
+                } else {
+                    AttentionBackend::Fp8Dense
                 })
                 .with_outlier_layers(vec![0]),
             InferenceProfile::Aggressive => {
-                let backend = match arch {
-                    SmArch::Sm80 | SmArch::Sm86 | SmArch::Sm89 => AttentionBackend::Attn4,
-                    SmArch::Sm120 | SmArch::Sm121 => AttentionBackend::Sage3,
-                    SmArch::Sm103 => AttentionBackend::Fp8Dense,
-                    _ => AttentionBackend::Int8Dense,
+                let backend = if spec.has_attn4_int4 {
+                    AttentionBackend::Attn4
+                } else if spec.has_sage3_fp4 {
+                    AttentionBackend::Sage3
+                } else if spec.has_int8_tc {
+                    AttentionBackend::Int8Dense
+                } else {
+                    AttentionBackend::Fp8Dense
                 };
                 Self::auto()
                     .with_profile(profile)
@@ -3583,6 +3598,35 @@ mod tests {
         assert_eq!(
             h100_pinned_sol
                 .effective_backend(SmArch::Sm90, 5, 10, 30, 99_000, 1000, false)
+                .unwrap(),
+            AttentionBackend::SolInt8
+        );
+
+        // Datacenter Blackwell B200 (Sm100) is likewise guarded onto native cuDNN 9 tcgen05 UMMA
+        // SDPA under automatic Fast/Aggressive profiles (never routing to slow SM80 mma.sync Sol),
+        // while explicit Sol backend pins clear `min_sol_seq_len` to 0.
+        for profile in [InferenceProfile::Fast, InferenceProfile::Aggressive] {
+            for pol in [
+                AttentionPolicy::for_h3_turbo(profile, SmArch::Sm100),
+                AttentionPolicy::for_h3_regular(profile, SmArch::Sm100),
+                AttentionPolicy::for_h3_regenerate(profile, SmArch::Sm100),
+            ] {
+                assert_eq!(pol.min_sol_seq_len, H3_SM90_MIN_SOL_SEQ_LEN);
+                assert!(!pol.is_sparse_call(5, 10, 30, 99_000, 1000, false));
+                assert_eq!(
+                    pol.effective_backend(SmArch::Sm100, 5, 10, 30, 99_000, 1000, false)
+                        .unwrap(),
+                    AttentionBackend::Auto
+                );
+            }
+        }
+        let b200_pinned_sol = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm100)
+            .with_validated_backend(AttentionBackend::SolInt8, SmArch::Sm100)
+            .unwrap();
+        assert_eq!(b200_pinned_sol.min_sol_seq_len, 0);
+        assert_eq!(
+            b200_pinned_sol
+                .effective_backend(SmArch::Sm100, 5, 4, 8, 33_000, 1000, false)
                 .unwrap(),
             AttentionBackend::SolInt8
         );

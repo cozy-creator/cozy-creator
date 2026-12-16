@@ -1205,7 +1205,7 @@ impl Conv3d {
                 && self.weight.lane == QuantLane::Int8ConvRot
                 && crate::ops::select_conv8_config(arch, cuda.ops().has_conv8()).is_some()
                 && cfg.stride == (1, 1, 1)
-                && pt_l == pt_r
+                && conv8_temporal_padding_supported(pt_l, pt_r)
             {
                 if !is_ndhwc {
                     return Err(Error::Config(format!(
@@ -2777,6 +2777,15 @@ impl ConvTranspose1d {
     }
 }
 
+/// Whether `(pt_l, pt_r)` temporal padding is directly supported by `conv8.cuh`
+/// (which indexes strictly via left-padding `pt` and explicit output extent `Z`, supporting both
+/// symmetric `(pt, pt)` and causal left-only `(pt_l, 0)` padding).
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn conv8_temporal_padding_supported(pt_l: usize, pt_r: usize) -> bool {
+    pt_l == pt_r || pt_r == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3188,5 +3197,20 @@ mod tests {
             max_temporal_unroll_chunk_frames(300 * 1024 * 1024, 300 * 1024 * 1024, 0),
             1
         );
+    }
+
+    #[test]
+    fn conv8_supports_symmetric_and_causal_left_only_temporal_padding() {
+        // Symmetric temporal padding (pt_l == pt_r)
+        assert!(conv8_temporal_padding_supported(0, 0));
+        assert!(conv8_temporal_padding_supported(1, 1));
+        assert!(conv8_temporal_padding_supported(2, 2));
+        // Causal left-only temporal padding (pt_l > 0, pt_r == 0)
+        assert!(conv8_temporal_padding_supported(1, 0));
+        assert!(conv8_temporal_padding_supported(2, 0));
+        assert!(conv8_temporal_padding_supported(4, 0));
+        // Asymmetric right-padded shapes remain rejected
+        assert!(!conv8_temporal_padding_supported(0, 1));
+        assert!(!conv8_temporal_padding_supported(2, 1));
     }
 }

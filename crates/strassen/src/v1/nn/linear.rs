@@ -54,6 +54,31 @@ fn lane_needs_per_row_scale(lane: QuantLane) -> bool {
     )
 }
 
+/// Whether `QuantLane::Fp8Tensorwise` can execute directly via single-row GPU per-tensor
+/// activation quantization (`strassen_fp8_quantize` with `m = 1, k = M * K <= 32768`) +
+/// `CublasLt::linear_fp8_e4m3` (`SCALAR_32F`), versus broadcasting the scalar weight scale
+/// `[1] -> [N]` on GPU into `gpu_ops::linear_fp8` for larger activation tensors.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[inline]
+fn fp8_tensorwise_uses_scalar_cublas(
+    m: usize,
+    n: usize,
+    k: usize,
+    out_is_bf16: bool,
+    x_is_bf16_or_fp16: bool,
+    bias_is_bf16_or_none: bool,
+) -> bool {
+    m.checked_mul(k)
+        .is_some_and(|mk| mk > 0 && mk <= 32_768 && mk.is_multiple_of(16))
+        && n > 0
+        && n.is_multiple_of(16)
+        && k > 0
+        && k.is_multiple_of(16)
+        && out_is_bf16
+        && x_is_bf16_or_fp16
+        && bias_is_bf16_or_none
+}
+
 /// Optional fused activation/normalization prologue applied immediately before [`Linear`] GEMM.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1315,6 +1340,125 @@ impl Linear {
                         cuda.cublas_workspace(),
                         cuda.compute_stream(),
                     )?;
+                }
+                QuantLane::Fp8Tensorwise => {
+                    if !arch.spec().has_fp8_tc {
+                        return Err(Error::Unsupported(format!(
+                            "CUDA Linear {:?} Fp8Tensorwise requires FP8 Tensor Cores (sm_89+), unavailable on {arch:?}",
+                            self.name()
+                        )));
+                    }
+                    if !k.is_multiple_of(16) {
+                        return Err(Error::Config(format!(
+                            "Linear {:?} Fp8Tensorwise requires in_features ({k}) divisible by 16",
+                            self.name()
+                        )));
+                    }
+                    if !cuda.ops().has_fp8_quantize() {
+                        return Err(Error::Unsupported(format!(
+                            "CUDA Linear {:?} Fp8Tensorwise requires sidecar strassen_fp8_quantize",
+                            self.name()
+                        )));
+                    }
+                    let use_scalar_cublas = fp8_tensorwise_uses_scalar_cublas(
+                        m,
+                        n,
+                        k,
+                        out.dtype() == DType::Bf16,
+                        matches!(x_for_gemm.dtype(), DType::Bf16 | DType::Fp16),
+                        self.bias.as_ref().is_none_or(|b| b.dtype == DType::Bf16),
+                    );
+                    if use_scalar_cublas {
+                        let q_act = s.alloc([m, k], DType::Fp8E4m3)?;
+                        let act_scale = s.alloc([1], DType::F32)?;
+                        let x_va = cuda.resolve_va(&x_for_gemm)?;
+                        let q_va = cuda.resolve_va(&q_act)?;
+                        let as_va = cuda.resolve_va(&act_scale)?;
+                        let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+                        let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
+                        let out_va = cuda.resolve_va(out)?;
+                        // Single-row flatten `[1, M*K]` computes exact global `amax / 448.0` on GPU,
+                        // then dispatches `CublasLt::linear_fp8_e4m3` (`SCALAR_32F`) + optional bias.
+                        cuda.ops().fp8_quantize(
+                            x_va,
+                            x_for_gemm.dtype() == DType::Fp16,
+                            q_va,
+                            as_va,
+                            1,
+                            (m * k) as i32,
+                            None,
+                            cuda.compute_stream(),
+                        )?;
+                        cuda.cublas().linear_fp8_e4m3(
+                            q_va,
+                            w_va,
+                            out_va,
+                            as_va,
+                            ws_va,
+                            m,
+                            n,
+                            k,
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )?;
+                        if let Some(ref b) = bias_view {
+                            cuda.ops().add_bias_bf16(
+                                out_va,
+                                b.ptr(),
+                                m as i64,
+                                n as i32,
+                                cuda.compute_stream(),
+                            )?;
+                        }
+                    } else {
+                        // Large activations (`M*K > 32768`) or FP16/non-16-aligned N: broadcast
+                        // scalar weight scale `[1] -> [N]` on GPU (zero host sync, CUDA-Graph-safe)
+                        // and run per-row activation quantization + shape-aware FP8 Tensor Core GEMM.
+                        let q_act = s.alloc([m, k], DType::Fp8E4m3)?;
+                        let act_scales = s.alloc([m], DType::F32)?;
+                        let w_scale_vec = s.alloc([n], DType::F32)?;
+                        let x_view = TensorView::new(
+                            cuda.resolve_va(&x_for_gemm)?,
+                            x_for_gemm.dtype(),
+                            vec![m, x_cols],
+                        )?;
+                        let out_view =
+                            TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
+                        let q_view =
+                            TensorView::new(cuda.resolve_va(&q_act)?, DType::Fp8E4m3, vec![m, k])?;
+                        let as_view =
+                            TensorView::new(cuda.resolve_va(&act_scales)?, DType::F32, vec![m])?;
+                        let w_va = cuda.resolve_va(self.weight.as_tensor())?;
+                        let ws_scalar_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
+                        let ws_vec_va = cuda.resolve_va(&w_scale_vec)?;
+                        cuda.ops().copy_strided(
+                            ws_scalar_va,
+                            ws_vec_va,
+                            &[n as i64],
+                            &[0],
+                            4,
+                            cuda.compute_stream(),
+                        )?;
+                        let w_view = TensorView::new(w_va, DType::Fp8E4m3, vec![n, k])?;
+                        let ws_view = TensorView::new(ws_vec_va, DType::F32, vec![n])?;
+                        gpu_ops::linear_fp8(
+                            cuda.cublas(),
+                            cuda.ops(),
+                            arch,
+                            &x_view,
+                            &q_view,
+                            &as_view,
+                            &w_view,
+                            &ws_view,
+                            bias_view.as_ref(),
+                            &out_view,
+                            None,
+                            s.engine().sm_count(),
+                            DEFAULT_AUTO_GEMM_CONFIG,
+                            cuda.cublas_workspace(),
+                            cuda.compute_stream(),
+                        )?;
+                    }
                 }
                 QuantLane::SvdqNvfp4 => {
                     let rank = derive_svdq_rank(cuda, &self.weight, k, n)?;
@@ -2699,5 +2843,30 @@ mod tests {
             // Concat W4A8ConvRot is NOT row-concatenable -> resolves to None (per-member fallback).
             assert_eq!(concat.resolved_effective_lane(&policy, SmArch::Sm120), None);
         }
+    }
+
+    #[test]
+    fn fp8_tensorwise_scalar_cublas_selector_invariants() {
+        // Fits single-row per-tensor GPU quant (M*K <= 32768) with 16-aligned N/K and BF16 out.
+        assert!(super::fp8_tensorwise_uses_scalar_cublas(
+            8, 1024, 3072, true, true, true
+        ));
+        assert!(super::fp8_tensorwise_uses_scalar_cublas(
+            1, 4096, 4096, true, true, true
+        ));
+        // Exceeds 32768 elements -> uses zero-sync GPU broadcast + linear_fp8 path.
+        assert!(!super::fp8_tensorwise_uses_scalar_cublas(
+            64, 3072, 3072, true, true, true
+        ));
+        // Non-16-aligned N or non-BF16 output -> uses broadcast + linear_fp8 path.
+        assert!(!super::fp8_tensorwise_uses_scalar_cublas(
+            4, 1000, 1024, true, true, true
+        ));
+        assert!(!super::fp8_tensorwise_uses_scalar_cublas(
+            4, 1024, 1024, false, true, true
+        ));
+        assert!(!super::fp8_tensorwise_uses_scalar_cublas(
+            4, 1024, 1024, true, true, false
+        ));
     }
 }
