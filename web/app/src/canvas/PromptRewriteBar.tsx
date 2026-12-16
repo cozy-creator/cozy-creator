@@ -1,11 +1,10 @@
-import { type FocusEvent, type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react"
-import { ApiError } from "../api/client"
+import { type FocusEvent, type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
 import { isAutoTool } from "./autoRoute"
-import type { ElementView } from "./CanvasStore"
+import type { CanvasStore, ElementView } from "./CanvasStore"
 import { useCanvasStore } from "./context"
-import { fieldsOf } from "./controls"
+import { fieldsOf, fullRows } from "./controls"
 import {
   getEnhancedEntry,
   hasActiveEnhanced,
@@ -20,18 +19,69 @@ import {
   showUsingOriginalHint,
   truncatePromptPreview,
   withEnhancedEntry,
-  withFinalEnhancedEntry,
   withoutEnhancedEntry,
 } from "./enhancedPrompts"
 import {
   enhancedModelKey,
-  formatVlmError,
   inferAspectRatioForRewrite,
   inferModelForRewrite,
-  type RewriteDoneEvent,
   type RewritePromptRequest,
 } from "./rewrite"
+import { rewriteStore, type RewriteTargetAdapter } from "./rewriteStore"
 import { valuesOf } from "./shown"
+import { rowsIn } from "./text"
+
+export function resolveTargetName(store: CanvasStore, nodeId: string, fallbackName: string): string | null {
+  if (!store.projectId) return null
+  const byId = store.nameOfId(nodeId)
+  if (byId) return store.get(byId) ? byId : null
+  if (nodeId !== fallbackName) return null
+  const resolved = store.resolveName(fallbackName)
+  return store.get(resolved) ? resolved : null
+}
+
+function writeFieldDraftByPlace(
+  store: CanvasStore,
+  name: string,
+  place: string,
+  text: string,
+  flush: boolean,
+): void {
+  const view = store.get(name)
+  if (!view?.asset) return
+  const fields = view.asset.tool ? fieldsOf(view.asset, store.tools.get()) : []
+  const direct = fields.find((field) => field.field === place)
+  if (direct || !place.includes(".")) {
+    store.setDraft(name, place, text)
+    if (flush) void store.save(name)
+    return
+  }
+  const parts = place.split(".")
+  const rootField = fields.find((field) => field.field === parts[0])
+  if (parts.length === 3 && rootField?.list && /^\d+$/.test(parts[1])) {
+    const idx = Number(parts[1])
+    const member = parts[2]
+    const rows = fullRows(rootField, rowsIn(store.valueOf(name, rootField.field)))
+    if (idx >= 0 && idx < rows.length) {
+      store.setDraft(
+        name,
+        rootField.field,
+        rows.map((row, at) => (at === idx ? { ...row, [member]: text } : row)),
+      )
+      if (flush) void store.save(name)
+    }
+    return
+  }
+  if (parts.length === 2 && rootField && !rootField.list) {
+    const current = store.valueOf(name, rootField.field)
+    const row =
+      typeof current === "object" && current !== null && !Array.isArray(current)
+        ? (current as Record<string, unknown>)
+        : {}
+    store.setDraft(name, rootField.field, { ...row, [parts[1]]: text })
+    if (flush) void store.save(name)
+  }
+}
 
 export interface PromptEditorHooks {
   editorKey: string
@@ -87,6 +137,8 @@ export function PromptRewriteField({
   const { client } = useConnection()
   const negativeInputId = useId()
 
+  const projectId = store.projectId ?? ""
+  const nodeId = store.idOf(name) ?? name
   const modelsField = store.valueOf(name, "models")
   const autoTool = isAutoTool(view.asset?.tool)
   const modelKey = isPrimary && !autoTool ? (enhancedModelKey(view.asset?.tool, modelsField) ?? "") : ""
@@ -98,92 +150,86 @@ export function PromptRewriteField({
   const enhancedPrompt = savedEntry?.prompt ?? ""
   const enhancedNegative = savedEntry?.negative_prompt ?? ""
 
-  const [viewMode, setViewMode] = useState<PromptViewMode>(() =>
-    accordionEnabled ? initialPromptViewMode(savedEntry) : "original",
+  const rewriteState = useSyncExternalStore(
+    rewriteStore.subscribe,
+    () => (projectId ? rewriteStore.getField(projectId, nodeId, place) : undefined),
   )
-  const [streaming, setStreaming] = useState(false)
-  const [streamPreview, setStreamPreview] = useState<{ prompt: string; negative_prompt: string } | null>(null)
-  const [enhancedFocused, setEnhancedFocused] = useState(false)
-  const [receivedNegativeDelta, setReceivedNegativeDelta] = useState(false)
-  const [preRewrite, setPreRewrite] = useState<string | null>(null)
-  const [done, setDone] = useState<RewriteDoneEvent | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const matchingAccordion =
+    accordionEnabled && rewriteState?.mode === "accordion" && rewriteState.modelKey === modelKey
+      ? rewriteState
+      : undefined
+  const matchingInline = !accordionEnabled && rewriteState?.mode === "inline" ? rewriteState : undefined
 
-  const abortRef = useRef<AbortController | null>(null)
-  const requestIdRef = useRef(0)
-  const receivedDeltaRef = useRef(false)
-  const streamPreviewRef = useRef<{ prompt: string; negative_prompt: string } | null>(null)
+  const viewMode: PromptViewMode = accordionEnabled
+    ? (matchingAccordion?.viewMode ?? initialPromptViewMode(savedEntry))
+    : "original"
+  const streaming = accordionEnabled
+    ? matchingAccordion?.status === "rewriting"
+    : matchingInline?.status === "rewriting"
+  const streamPreview =
+    streaming && matchingAccordion
+      ? { prompt: matchingAccordion.streamPrompt, negative_prompt: matchingAccordion.streamNegative }
+      : null
+  const receivedNegativeDelta = Boolean(matchingAccordion?.receivedNegativeDelta)
+  const preRewrite = matchingInline?.preRewrite ?? null
+  const done = accordionEnabled ? (matchingAccordion?.done ?? null) : (matchingInline?.done ?? null)
+  const error = accordionEnabled
+    ? matchingAccordion?.status === "error"
+      ? matchingAccordion.error
+      : null
+    : matchingInline?.status === "error"
+      ? matchingInline.error
+      : null
+
+  const [enhancedFocused, setEnhancedFocused] = useState(false)
   const mountedRef = useRef(true)
   const boundRef = useRef({ onDraft, onSave })
   boundRef.current = { onDraft, onSave }
-
-  const updateStreamPreview = (next: { prompt: string; negative_prompt: string } | null) => {
-    streamPreviewRef.current = next
-    setStreamPreview(next)
-  }
-
-  const rendering = Boolean(view.asset?.making?.length || view.queued || view.asked !== undefined)
-  const prevRendering = useRef(rendering)
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      requestIdRef.current++
-      receivedDeltaRef.current = false
-      streamPreviewRef.current = null
-      abortRef.current?.abort()
-      abortRef.current = null
     }
   }, [])
 
-  // Reset transient stream state and sync accordion view mode whenever the target asset, field, or active model changes.
   useEffect(() => {
-    requestIdRef.current++
-    receivedDeltaRef.current = false
-    streamPreviewRef.current = null
-    abortRef.current?.abort()
-    abortRef.current = null
-    setStreaming(false)
-    setStreamPreview(null)
     setEnhancedFocused(false)
-    setReceivedNegativeDelta(false)
-    setPreRewrite(null)
-    setDone(null)
-    setError(null)
-    if (accordionEnabled) {
-      const currentEntry = getEnhancedEntry(store.valueOf(name, "enhanced"), modelKey)
-      setViewMode(initialPromptViewMode(currentEntry))
-    } else {
-      setViewMode("original")
-    }
-  }, [name, place, modelKey, accordionEnabled, store])
+  }, [nodeId, place, modelKey, accordionEnabled])
 
   // Flip back to Original if Undo or a remote CRDT update deletes `enhanced[modelKey]` while viewing Enhanced.
   // Never yank focus away while the user is actively editing inside the Enhanced editor.
   useEffect(() => {
     if (shouldResetToOriginal(accordionEnabled, streaming, viewMode, savedEntry, enhancedFocused)) {
-      setViewMode("original")
+      if (projectId) rewriteStore.setViewMode(projectId, nodeId, place, modelKey, "original")
     }
-  }, [accordionEnabled, streaming, viewMode, savedEntry, enhancedFocused])
+  }, [accordionEnabled, streaming, viewMode, savedEntry, enhancedFocused, projectId, nodeId, place, modelKey])
 
-  // Clear transient rewrite indicators once a render is committed from the Render button.
-  useEffect(() => {
-    const started = !prevRendering.current && rendering
-    prevRendering.current = rendering
-    if (!started) return
-    if (abortRef.current) {
-      requestIdRef.current++
-      receivedDeltaRef.current = false
-      streamPreviewRef.current = null
-      abortRef.current.abort()
-      abortRef.current = null
-      setStreaming(false)
-      setStreamPreview(null)
-    }
-    setPreRewrite(null)
-    setDone(null)
-  }, [rendering])
+  const createTargetAdapter = (): RewriteTargetAdapter => ({
+    readValue: (field) => {
+      const current = resolveTargetName(store, nodeId, name)
+      return current ? store.valueOf(current, field) : undefined
+    },
+    commitEnhanced: (nextMap) => {
+      const current = resolveTargetName(store, nodeId, name)
+      if (!current) return
+      if (current === name) {
+        void store.setField(name, "enhanced", nextMap)
+      } else {
+        void store.setField(current, "enhanced", nextMap)
+      }
+    },
+    commitInlineDraft: (text, flush) => {
+      const current = resolveTargetName(store, nodeId, name)
+      if (!current) return
+      if (mountedRef.current && current === name) {
+        boundRef.current.onDraft(text)
+        if (flush) boundRef.current.onSave()
+      } else {
+        writeFieldDraftByPlace(store, current, place, text, flush)
+      }
+    },
+  })
 
   const buildRewriteRequest = (inputPrompt: string, mode: "auto" | "polish"): RewritePromptRequest => {
     const tools = store.tools.get()
@@ -205,34 +251,12 @@ export function PromptRewriteField({
   }
 
   const stopRewrite = () => {
-    const received = receivedDeltaRef.current
-    const partial = streamPreviewRef.current
-    requestIdRef.current++
-    receivedDeltaRef.current = false
-    abortRef.current?.abort()
-    abortRef.current = null
-    setStreaming(false)
-    updateStreamPreview(null)
-    if (accordionEnabled) {
-      if (received && partial && (partial.prompt.trim() || partial.negative_prompt.trim())) {
-        const nextMap = withFinalEnhancedEntry(
-          store.valueOf(name, "enhanced"),
-          modelKey,
-          partial.prompt.trim(),
-          partial.negative_prompt.trim() || null,
-        )
-        void store.setField(name, "enhanced", nextMap)
-      } else if (!hasAnyEnhanced(getEnhancedEntry(store.valueOf(name, "enhanced"), modelKey))) {
-        setViewMode("original")
-      }
-    } else if (!received) {
-      setPreRewrite(null)
-    }
+    if (!projectId) return
+    rewriteStore.stopRewrite(projectId, nodeId, place, createTargetAdapter())
   }
 
   const startAccordionRewrite = async (source: "original" | "enhanced") => {
     if (streaming || !accordionEnabled) return
-    const projectId = store.projectId
     const inputPrompt = source === "original" ? value : enhancedPrompt
     if (!projectId || !inputPrompt.trim()) return
 
@@ -242,124 +266,32 @@ export function PromptRewriteField({
 
     const mode = source === "original" ? "auto" : "polish"
     const hadPriorEntry = hasAnyEnhanced(savedEntry)
-    const targetKey = modelKey
-
-    const reqId = ++requestIdRef.current
-    receivedDeltaRef.current = false
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-
-    setViewMode("enhanced")
-    setStreaming(true)
-    updateStreamPreview({ prompt: "", negative_prompt: "" })
-    setReceivedNegativeDelta(false)
-    setError(null)
-    setDone(null)
-
-    const req = buildRewriteRequest(inputPrompt, mode)
-    let accumulatedPos = ""
-    let accumulatedNeg = ""
-
-    try {
-      await client.rewritePromptStream(projectId, req, {
-        signal: controller.signal,
-        onDelta: (chunk) => {
-          if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
-          if (!chunk) return
-          accumulatedPos += chunk
-          receivedDeltaRef.current = true
-          updateStreamPreview({ prompt: accumulatedPos, negative_prompt: accumulatedNeg })
-        },
-        onNegativeDelta: (chunk) => {
-          if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
-          if (!chunk) return
-          accumulatedNeg += chunk
-          receivedDeltaRef.current = true
-          setReceivedNegativeDelta(true)
-          updateStreamPreview({ prompt: accumulatedPos, negative_prompt: accumulatedNeg })
-        },
-        onDone: (result) => {
-          if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
-          const finalPrompt = (result.prompt ?? result.text ?? "").trim() || accumulatedPos.trim()
-          const finalNeg =
-            result.negative_prompt !== undefined ? (result.negative_prompt ?? "").trim() : accumulatedNeg.trim()
-          if (!finalPrompt) {
-            updateStreamPreview(null)
-            setDone(null)
-            setError("Rewriter returned an empty prompt.")
-            if (!hadPriorEntry) setViewMode("original")
-            return
-          }
-          receivedDeltaRef.current = true
-          if (finalNeg) setReceivedNegativeDelta(true)
-          const nextMap = withFinalEnhancedEntry(store.valueOf(name, "enhanced"), targetKey, finalPrompt, finalNeg)
-          updateStreamPreview(null)
-          void store.setField(name, "enhanced", nextMap)
-          setDone(result)
-        },
-        onError: (err) => {
-          if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
-          updateStreamPreview(null)
-          setError(formatVlmError(err))
-          if (!hadPriorEntry) setViewMode("original")
-        },
-      })
-    } catch (caught) {
-      if (!mountedRef.current || requestIdRef.current !== reqId) return
-      updateStreamPreview(null)
-      if (caught instanceof DOMException && caught.name === "AbortError") {
-        if (!hadPriorEntry) setViewMode("original")
-      } else {
-        const message =
-          caught instanceof ApiError
-            ? formatVlmError(caught.body)
-            : caught instanceof Error
-              ? caught.message
-              : "Prompt rewrite failed."
-        setError(message)
-        if (!hadPriorEntry) setViewMode("original")
-      }
-    } finally {
-      if (mountedRef.current && requestIdRef.current === reqId) {
-        abortRef.current = null
-        updateStreamPreview(null)
-        setStreaming(false)
-      }
-    }
+    await rewriteStore.startAccordionRewrite({
+      projectId,
+      nodeId,
+      place,
+      modelKey,
+      hadPriorEntry,
+      client,
+      request: buildRewriteRequest(inputPrompt, mode),
+      target: createTargetAdapter(),
+    })
   }
 
   const clearEnhanced = () => {
     if (!accordionEnabled) return
-    requestIdRef.current++
-    receivedDeltaRef.current = false
-    abortRef.current?.abort()
-    abortRef.current = null
-    setStreaming(false)
-    updateStreamPreview(null)
+    if (projectId) rewriteStore.clearAccordion(projectId, nodeId, place, modelKey)
     setEnhancedFocused(false)
-    setReceivedNegativeDelta(false)
-    setDone(null)
-    setError(null)
-    setViewMode("original")
     const next = withoutEnhancedEntry(store.valueOf(name, "enhanced"), modelKey)
     void store.setField(name, "enhanced", next)
   }
 
   const onEnhancedPromptDraft = (next: string) => {
     let streamedNeg: string | undefined
-    if (abortRef.current) {
-      streamedNeg = streamPreviewRef.current?.negative_prompt || undefined
-      requestIdRef.current++
-      receivedDeltaRef.current = false
-      abortRef.current.abort()
-      abortRef.current = null
-      setStreaming(false)
-      updateStreamPreview(null)
-    }
-    if (done !== null || error !== null) {
-      setDone(null)
-      setError(null)
+    if (streaming && projectId) {
+      streamedNeg = rewriteStore.cancelForManualEdit(projectId, nodeId, place)?.streamNegative || undefined
+    } else if ((done !== null || error !== null) && projectId) {
+      rewriteStore.clearFeedback(projectId, nodeId, place)
     }
     const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, {
       prompt: next,
@@ -370,18 +302,10 @@ export function PromptRewriteField({
 
   const onEnhancedNegativeDraft = (next: string) => {
     let streamedPos: string | undefined
-    if (abortRef.current) {
-      streamedPos = streamPreviewRef.current?.prompt
-      requestIdRef.current++
-      receivedDeltaRef.current = false
-      abortRef.current.abort()
-      abortRef.current = null
-      setStreaming(false)
-      updateStreamPreview(null)
-    }
-    if (done !== null || error !== null) {
-      setDone(null)
-      setError(null)
+    if (streaming && projectId) {
+      streamedPos = rewriteStore.cancelForManualEdit(projectId, nodeId, place)?.streamPrompt
+    } else if ((done !== null || error !== null) && projectId) {
+      rewriteStore.clearFeedback(projectId, nodeId, place)
     }
     const nextMap = withEnhancedEntry(store.valueOf(name, "enhanced"), modelKey, {
       ...(streamedPos !== undefined ? { prompt: streamedPos } : {}),
@@ -397,12 +321,12 @@ export function PromptRewriteField({
   const openOriginalView = () => {
     onEnhancedSave()
     setEnhancedFocused(false)
-    setViewMode("original")
+    if (projectId) rewriteStore.setViewMode(projectId, nodeId, place, modelKey, "original")
   }
 
   const openEnhancedView = () => {
     onSave()
-    setViewMode("enhanced")
+    if (projectId) rewriteStore.setViewMode(projectId, nodeId, place, modelKey, "enhanced")
   }
 
   const onEnhancedFocus = () => {
@@ -428,129 +352,40 @@ export function PromptRewriteField({
   }
 
   const onOriginalAccordionDraft = (next: string) => {
-    if (error !== null) setError(null)
+    if (error !== null && projectId) rewriteStore.clearError(projectId, nodeId, place)
     onDraft(next)
   }
 
   // Legacy inline rewrite for non-primary sub-fields (e.g. MiniMax-H3 `beats.N.description`).
   const startInlineRewrite = async () => {
     if (streaming) return
-    const projectId = store.projectId
     const original = value
     if (!projectId || !original.trim()) return
 
-    const reqId = ++requestIdRef.current
-    receivedDeltaRef.current = false
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-
-    setStreaming(true)
-    setError(null)
-    setDone(null)
-    setPreRewrite(original)
-
-    const req = buildRewriteRequest(original, "auto")
-    let accumulated = ""
-
-    try {
-      await client.rewritePromptStream(projectId, req, {
-        signal: controller.signal,
-        onDelta: (chunk) => {
-          if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
-          if (!chunk) return
-          accumulated += chunk
-          receivedDeltaRef.current = true
-          boundRef.current.onDraft(accumulated)
-        },
-        onDone: (result) => {
-          if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
-          const finalText = (result.prompt ?? result.text ?? "").trim() || accumulated.trim()
-          if (!finalText) {
-            if (!receivedDeltaRef.current) setPreRewrite(null)
-            setDone(null)
-            setError("Rewriter returned an empty prompt.")
-            return
-          }
-          receivedDeltaRef.current = true
-          boundRef.current.onDraft(finalText)
-          boundRef.current.onSave()
-          setDone(result)
-        },
-        onError: (err) => {
-          if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== reqId) return
-          setError(formatVlmError(err))
-          if (!receivedDeltaRef.current) setPreRewrite(null)
-        },
-      })
-    } catch (caught) {
-      if (!mountedRef.current || requestIdRef.current !== reqId) return
-      if (caught instanceof DOMException && caught.name === "AbortError") {
-        if (!receivedDeltaRef.current) setPreRewrite(null)
-      } else {
-        const message =
-          caught instanceof ApiError
-            ? formatVlmError(caught.body)
-            : caught instanceof Error
-              ? caught.message
-              : "Prompt rewrite failed."
-        setError(message)
-        if (!receivedDeltaRef.current) setPreRewrite(null)
-      }
-    } finally {
-      if (mountedRef.current && requestIdRef.current === reqId) {
-        abortRef.current = null
-        setStreaming(false)
-      }
-    }
+    await rewriteStore.startInlineRewrite({
+      projectId,
+      nodeId,
+      place,
+      original,
+      client,
+      request: buildRewriteRequest(original, "auto"),
+      target: createTargetAdapter(),
+    })
   }
 
   const revertRewrite = () => {
-    if (preRewrite === null) return
-    requestIdRef.current++
-    receivedDeltaRef.current = false
-    abortRef.current?.abort()
-    abortRef.current = null
-    const restore = preRewrite
-    setStreaming(false)
-    setPreRewrite(null)
-    setDone(null)
-    setError(null)
-    boundRef.current.onDraft(restore)
-    boundRef.current.onSave()
+    if (!projectId || preRewrite === null) return
+    rewriteStore.revertInline(projectId, nodeId, place, createTargetAdapter())
   }
 
   const onInlineUserDraft = (next: string) => {
-    if (abortRef.current) {
-      requestIdRef.current++
-      receivedDeltaRef.current = false
-      abortRef.current.abort()
-      abortRef.current = null
-      setStreaming(false)
-    }
-    if (preRewrite !== null || done !== null || error !== null) {
-      receivedDeltaRef.current = false
-      setPreRewrite(null)
-      setDone(null)
-      setError(null)
-    }
+    if (projectId) rewriteStore.cancelForManualEdit(projectId, nodeId, place)
     onDraft(next)
   }
 
   const onUserSubmit = onSubmit
     ? () => {
-        if (abortRef.current) {
-          requestIdRef.current++
-          receivedDeltaRef.current = false
-          abortRef.current.abort()
-          abortRef.current = null
-          setStreaming(false)
-          updateStreamPreview(null)
-        }
-        receivedDeltaRef.current = false
-        setPreRewrite(null)
-        setDone(null)
-        setError(null)
+        if (projectId) rewriteStore.resetNode(projectId, nodeId)
         onSubmit()
       }
     : undefined
@@ -752,7 +587,9 @@ export function PromptRewriteField({
                   className="prompt-rewrite-dismiss canvas-control"
                   aria-label="Dismiss rewrite error"
                   title="Dismiss"
-                  onClick={() => setError(null)}
+                  onClick={() => {
+                    if (projectId) rewriteStore.clearError(projectId, nodeId, place)
+                  }}
                 >
                   <Icon name="close" />
                 </button>
@@ -811,7 +648,9 @@ export function PromptRewriteField({
                     className="prompt-rewrite-dismiss canvas-control"
                     aria-label="Dismiss rewrite error"
                     title="Dismiss"
-                    onClick={() => setError(null)}
+                    onClick={() => {
+                    if (projectId) rewriteStore.clearError(projectId, nodeId, place)
+                  }}
                   >
                     <Icon name="close" />
                   </button>
@@ -981,7 +820,9 @@ export function PromptRewriteField({
                 className="prompt-rewrite-dismiss canvas-control"
                 aria-label="Dismiss rewrite error"
                 title="Dismiss"
-                onClick={() => setError(null)}
+                onClick={() => {
+                if (projectId) rewriteStore.clearError(projectId, nodeId, place)
+              }}
               >
                 <Icon name="close" />
               </button>
@@ -1082,7 +923,9 @@ export function PromptRewriteField({
               className="prompt-rewrite-dismiss canvas-control"
               aria-label="Dismiss rewrite error"
               title="Dismiss"
-              onClick={() => setError(null)}
+              onClick={() => {
+                if (projectId) rewriteStore.clearError(projectId, nodeId, place)
+              }}
             >
               <Icon name="close" />
             </button>

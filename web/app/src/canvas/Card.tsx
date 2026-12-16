@@ -1,5 +1,5 @@
-import { type CSSProperties, type MouseEvent, memo, type PointerEvent, useEffect, useRef, useState } from "react"
-import type { MainFile, Tool, ToolField } from "../api/calcifer"
+import { type CSSProperties, type MouseEvent, memo, type PointerEvent, useEffect, useRef, useState, useSyncExternalStore } from "react"
+import type { Asset, MainFile, Tool, ToolField } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
@@ -8,13 +8,15 @@ import { AssetEdit, InFrame, RenderButton, TextAsset } from "./AssetEdit"
 import type { CanvasStore, CarriedFile, ElementView } from "./CanvasStore"
 import { carryOnMove } from "./carry"
 import { useCanvasStore, useElement } from "./context"
-import { fieldsOf, shapeNear } from "./controls"
+import { fieldsOf, mainText, shapeNear } from "./controls"
 import { useDragScroll } from "./dragScroll"
+import { effectivePromptText, truncatePromptPreview } from "./enhancedPrompts"
 import { downloadable, Media, Preview, Thumb, usePreview } from "./Media"
 import { caretToEnd } from "./MentionText"
 import { ratioWords } from "./ratios"
 import { compactAutoFrom } from "./board/presentation"
-import { showAssetDescription } from "./rewrite"
+import { enhancedModelKey, showAssetDescription } from "./rewrite"
+import { rewriteStore } from "./rewriteStore"
 import { ContinueFrom, LeadIn, Segments, VideoTransport } from "./Segments"
 import { aspectOf, bodyWidth, faceOf, madeHere, makes, makingShape, paints, ratioOf, reshapes, shownOf, takingOf, valuesOf, watched, widthFor } from "./shown"
 import { chipWords, noHash, piecesOf, rowsIn, took } from "./text"
@@ -88,30 +90,43 @@ function TakeThumb({ main, width, onShown }: { main: MainFile; width: number; on
   )
 }
 
-/** Its next take, offered once it has any, made, on its way or failed: only a box with none hides it, its words being what's asked (Paul,
- *  11-12, cl-925 and cl-941). An Edit's + is its words. */
+function canDraftNewTake(asset: Asset | undefined): boolean {
+  return Boolean(asset && asset.tool && !asset.timeline && !madeHere(asset.tool))
+}
+
+/** Its next take, offered once it has any, made, on its way or failed: its pinned 'New' tile is always at the top of the takes rail. */
 function nextTake(store: CanvasStore, view: ElementView, name: string, tools: Map<string, Tool>) {
   const asset = view.asset!
   const making = asset.making ?? []
   const waiting = !making.length && (view.queued || view.asked !== undefined)
   const writes = paints(view, tools)
-  const any = Boolean(asset.prefixes?.length) || Boolean(asset.sha256) || Boolean(asset.timeline) || takingOf(view).length > 0 || making.length > 0 || Boolean(waiting) || Boolean(asset.failure)
-  const adds = (writes || (asset.kind === "video" && Boolean(asset.tool))) && any
+  const pinned = canDraftNewTake(asset)
+  const any = Boolean(asset.prefixes?.length) || Boolean(asset.sha256) || takingOf(view).length > 0 || making.length > 0 || Boolean(waiting) || Boolean(asset.failure)
+  const adds = pinned && any
   const write = () => {
-    // Already on them, the caret goes back in.
-    const prompt = view.hereWords ? document.querySelector<HTMLElement>(`.card.here[data-asset="${CSS.escape(name)}"] .in-frame .mention-text`) : null
-    if (writes && prompt) {
-      prompt.focus()
-      caretToEnd(prompt)
-      return
+    const watching = Boolean(watched(view))
+    const alreadyOnDraft = Boolean(view.hereWords) && !watching
+    // Already on the New draft tile, return the caret to the prompt editor.
+    if (alreadyOnDraft) {
+      const prompt = document.querySelector<HTMLElement>(`.card.here[data-asset="${CSS.escape(name)}"] .in-frame .mention-text`)
+      if (prompt) {
+        prompt.focus()
+        caretToEnd(prompt)
+        return
+      }
     }
     if (writes) return store.writeNext(name)
     store.focusFit?.()
     store.focusing = name
-    store.patch(name, { hereWords: true, continuing: undefined, continuingFps: undefined, watch: undefined })
+    store.patch(name, {
+      hereWords: true,
+      watch: undefined,
+      ...(alreadyOnDraft ? {} : { continuing: undefined, continuingFps: undefined }),
+    })
   }
-  const label = writes ? "Its next take" : asset.timeline ? "Its words" : "New video"
-  return { adds, write, label, title: writes ? "New image" : "New video", tool: tools.get(asset.tool ?? "")?.label, on: Boolean(view.hereWords), word: writes || asset.kind === "video" }
+  const label = writes ? "Its next take" : asset.kind === "video" ? "New video" : asset.kind === "audio" ? "New audio" : "New draft"
+  const title = writes ? "New image" : asset.kind === "video" ? "New video" : asset.kind === "audio" ? "New audio" : "New draft"
+  return { adds, pinned, write, label, title, tool: tools.get(asset.tool ?? "")?.label, on: Boolean(view.hereWords), word: pinned }
 }
 
 /** In Focus, on the title row above the frame's right edge, the same for every tool (Paul, 11-12): Crop (when viewing an image), New, then
@@ -172,16 +187,28 @@ function hasTakesRail(store: CanvasStore, view: ElementView, name: string, tools
   const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
   const waiting = !pending.length && !making.length && (view.queued || view.asked !== undefined)
   const next = nextTake(store, view, name, tools)
-  return Boolean(next.adds || versions.length || view.joining || pending.length || making.length || waiting)
+  return Boolean(next.pinned || versions.length || view.joining || pending.length || making.length || waiting)
 }
 
-/** Each take or version beside the box in Focus, strictly newest-queued first regardless of status (queued, running, or completed): a click
- *  previews it; a double tap approves an image. A drag up or down scrolls the column; a drag any other way carries a take out. An Edit's
- *  clips are what a take holds, so they stay with it unless it's approved. */
+/** Each take or version beside the box in Focus, with a pinned 'New' draft tile at the top followed by takes strictly newest-queued first:
+ *  a click previews it; a double tap approves an image. A drag up or down scrolls the column; a drag any other way carries a take out.
+ *  An Edit's clips are what a take holds, so they stay with it unless it's approved. */
 function Takes({ view, name, width }: { view: ElementView; name: string; width: number }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const asset = view.asset!
+  const projectId = store.projectId ?? ""
+  const nodeId = store.idOf(name) ?? name
+  const values = valuesOf(view)
+  const activeModelKey = asset.tool ? (enhancedModelKey(asset.tool, values.models) ?? "") : ""
+  const rewriting = useSyncExternalStore(
+    rewriteStore.subscribe,
+    () => (projectId ? rewriteStore.isNodeRewriting(projectId, nodeId, activeModelKey) : false),
+  )
+  const rewriteError = useSyncExternalStore(
+    rewriteStore.subscribe,
+    () => (projectId ? rewriteStore.nodeRewriteError(projectId, nodeId, activeModelKey) : null),
+  )
   const list = useDragScroll({
     axis: "y",
     lift(pressed) {
@@ -211,8 +238,25 @@ function Takes({ view, name, width }: { view: ElementView; name: string; width: 
   }
   const coming = asset.kind === "image" ? makingShape(view) ?? (measured ? measured.width! / measured.height! : undefined) : undefined
   const comingTile = coming ? tileOf(coming) : undefined
+  const draftTileStyle = comingTile ? { ...comingTile, minWidth: 140 } : undefined
   const next = nextTake(store, view, name, tools)
-  if (!next.adds && !items.length && !view.joining) return null
+  if (!next.pinned && !items.length && !view.joining) return null
+  const fields = asset.tool ? fieldsOf(asset, tools) : []
+  const primaryField = mainText(fields)
+  const rawMainPrompt = primaryField && typeof values[primaryField.field] === "string" ? (values[primaryField.field] as string) : ""
+  const activePrompt = primaryField ? effectivePromptText(rawMainPrompt, values.enhanced, activeModelKey) : ""
+  const fallbackBeatPrompt = !activePrompt.trim()
+    ? fields
+        .filter((field) => field.type === "group" && field.list)
+        .flatMap((group) => rowsIn(values[group.field]))
+        .map((row) => {
+          const textKey = Object.keys(row).find((key) => typeof row[key] === "string" && (row[key] as string).trim())
+          return textKey ? String(row[textKey]) : ""
+        })
+        .find(Boolean) ?? ""
+    : ""
+  const draftSummary = truncatePromptPreview(activePrompt || fallbackBeatPrompt, 54)
+  const isDraftSelected = Boolean(onWords) && !watch
   const pick = (number: number) => {
     store.pickTake(name, number)
     if (onWords || watch) store.patch(name, { hereWords: undefined, watch: undefined })
@@ -220,6 +264,40 @@ function Takes({ view, name, width }: { view: ElementView; name: string; width: 
   return (
     <div ref={list} className={`here-side ${asset.kind === "image" ? "image-history" : ""} canvas-control`}>
     <div className="takes canvas-control">
+      {next.pinned && (
+        <span key="new-draft" className="take-at take-draft-entry">
+          <button
+            type="button"
+            className={`take add take-draft ${isDraftSelected ? "on" : ""} ${rewriting ? "rewriting" : ""}`}
+            data-take-draft="true"
+            data-rewriting={rewriting ? "true" : undefined}
+            aria-label={rewriting ? `${next.label} (rewriting prompt)` : next.label}
+            aria-pressed={isDraftSelected}
+            title={rewriting ? `${next.title} — Rewriting prompt…` : rewriteError ? `${next.title} — ${rewriteError}` : next.title}
+            style={draftTileStyle}
+            onClick={next.write}
+          >
+            <span className="take-draft-head">
+              <Icon name="plus" />
+              <span className="take-draft-title">New</span>
+            </span>
+            {rewriting ? (
+              <span className="take-draft-status rewriting" role="status">
+                <span className="take-draft-spinner" aria-hidden="true" />
+                <span>Rewriting…</span>
+              </span>
+            ) : rewriteError ? (
+              <span className="take-draft-status error" role="status">
+                Rewrite failed
+              </span>
+            ) : draftSummary ? (
+              <span className="take-draft-summary">{draftSummary}</span>
+            ) : next.tool ? (
+              <span className="take-new">{next.tool}</span>
+            ) : null}
+          </button>
+        </span>
+      )}
       {items.map((item) => {
         if (item.kind === "waiting") {
           return (

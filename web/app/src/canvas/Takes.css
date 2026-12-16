@@ -68,3 +68,103 @@
   width: 18px;
   height: 18px;
 }
+
+/* Pinned "New" draft tile at the top of the Focus takes rail: always present for editable drafts,
+   highlighting active selection and in-flight prompt rewrites even while inspecting another take. */
+.here-side .take-draft-entry {
+  max-width: 100%;
+}
+.here-side .take.add.take-draft {
+  max-width: 100%;
+  padding: 8px 10px;
+  gap: 6px;
+  font-size: var(--small);
+  line-height: 1.25;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+.here-side .take.add.take-draft.on {
+  border-style: solid;
+  border-color: var(--ember);
+  background: color-mix(in srgb, var(--ember) 8%, var(--card));
+  color: var(--ink);
+}
+.here-side .take.add.take-draft.rewriting {
+  border-color: var(--ember);
+  animation: take-draft-pulse 1.6s ease-in-out infinite;
+}
+.take-draft-head {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font: 600 var(--small) / 1.15 var(--sans);
+  color: var(--ink);
+}
+.take-draft .take-draft-head .icon {
+  width: 14px;
+  height: 14px;
+  vertical-align: 0;
+  flex: none;
+}
+.here-side .take.add.take-draft.on .take-draft-head,
+.here-side .take.add.take-draft.rewriting .take-draft-head {
+  color: var(--ember);
+}
+.take-draft-summary {
+  display: -webkit-box;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--mute);
+  font: var(--tiny) / 1.25 var(--sans);
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+.take-draft-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font: 600 var(--tiny) / 1.2 var(--sans);
+  white-space: nowrap;
+}
+.take-draft-status.rewriting {
+  border: 1px solid color-mix(in srgb, var(--ember) 45%, var(--line));
+  background: color-mix(in srgb, var(--ember) 14%, var(--float));
+  color: var(--ember);
+}
+.take-draft-status.error {
+  border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line));
+  background: color-mix(in srgb, var(--bad) 12%, var(--float));
+  color: var(--bad);
+}
+.take-draft-spinner {
+  width: 10px;
+  height: 10px;
+  flex: none;
+  border: 1.8px solid color-mix(in srgb, var(--ember) 30%, transparent);
+  border-top-color: var(--ember);
+  border-radius: 50%;
+  animation: take-draft-spin 0.85s linear infinite;
+}
+@keyframes take-draft-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes take-draft-pulse {
+  0%, 100% { background: color-mix(in srgb, var(--ember) 6%, var(--card)); }
+  50% { background: color-mix(in srgb, var(--ember) 14%, var(--card)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .here-side .take.add.take-draft,
+  .here-side .take.add.take-draft.rewriting,
+  .take-draft-spinner {
+    animation: none;
+    transition: none;
+  }
+}

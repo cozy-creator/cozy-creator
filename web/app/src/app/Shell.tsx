@@ -10,6 +10,7 @@ import { protectProjectView, privateProject } from "./view"
 import { say } from "../ui/notes"
 import { appearanceQuery, projectQuery, projectsQuery, projectViewQuery } from "../api/queries"
 import { CanvasHost } from "../canvas/CanvasHost"
+import { rewriteStore } from "../canvas/rewriteStore"
 import { warningsOf } from "../canvas/graph"
 import { noHash } from "../canvas/text"
 import { MachineTabs } from "../panels/machines/MachineTabs"
@@ -384,6 +385,15 @@ export function Shell() {
   const { client, stream, bridge, outbox, canvases, retireProject, privateViewEpoch } = useConnection()
   const privateEpoch = useSignal(privateViewEpoch)
   const id = useProjectId()
+  const prevProjectId = useRef<string | null>(id)
+  useEffect(() => {
+    const prev = prevProjectId.current
+    if (prev && prev !== id) rewriteStore.abortProject(prev)
+    prevProjectId.current = id
+  }, [id])
+  useEffect(() => () => {
+    if (prevProjectId.current) rewriteStore.abortProject(prevProjectId.current)
+  }, [])
   const making = useSignal(asked)
   // A project opened: what the + asked for is put away.
   useEffect(() => { if (id && asked.get()?.by === "plus") asked.set(null) }, [id])
