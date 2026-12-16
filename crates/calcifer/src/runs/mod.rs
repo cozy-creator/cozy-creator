@@ -1991,6 +1991,8 @@ mod tests {
 
     #[test]
     fn provisioning_gpus_rejected_for_existing_machines_and_allowed_for_new() {
+        use super::{On, validate_provisioning_gpus};
+
         assert!(validate_provisioning_gpus(&On::New(None), Some(4), false).is_ok());
         assert!(validate_provisioning_gpus(&On::New(Some("h100".into())), Some(4), false).is_ok());
         assert!(validate_provisioning_gpus(&On::Machine("local".into()), None, false).is_ok());

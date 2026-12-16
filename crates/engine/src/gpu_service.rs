@@ -8935,7 +8935,6 @@ mod gpu_affinity_tests {
             generation: "gen-1".into(),
             application: "app:main".into(),
             degree,
-            followers: vec![],
             started: true,
             loaded,
             loaded_apps: BTreeMap::new(),
