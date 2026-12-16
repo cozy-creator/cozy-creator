@@ -1206,19 +1206,14 @@ pub fn normalize_pair_for_arena(
     let edge_a = first.width.max(first.height);
     let edge_b = second.width.max(second.height);
     let common_edge = edge_a.min(edge_b);
-    let norm_a = if edge_a > common_edge {
-        resize_for_vlm(first, common_edge)?
+    let target_edge = if max_side > 0 {
+        common_edge.min(max_side)
     } else {
-        first.clone()
-    };
-    let norm_b = if edge_b > common_edge {
-        resize_for_vlm(second, common_edge)?
-    } else {
-        second.clone()
+        common_edge
     };
     Ok((
-        resize_for_vlm(&norm_a, max_side)?,
-        resize_for_vlm(&norm_b, max_side)?,
+        resize_for_vlm(first, target_edge)?,
+        resize_for_vlm(second, target_edge)?,
     ))
 }
 

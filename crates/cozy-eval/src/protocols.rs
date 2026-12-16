@@ -757,15 +757,47 @@ fn strip_outer_sentence_punct(s: &str) -> &str {
     }
 }
 
-/// Normalize text for OCR comparison: normalize fullwidth/typographic punctuation to ASCII,
-/// Unicode lowercase, and collapse whitespace runs to single ASCII space.
+/// Normalize text for OCR comparison:
+/// 1. Map fullwidth/typographic punctuation (e.g. `，`, `！`, `。`, curly quotes) to ASCII.
+/// 2. Unicode lowercase and collapse whitespace runs to a single ASCII space.
+/// 3. Canonicalize optional whitespace around clause punctuation (`,`, `;`, `:`, `!`, `?`, and
+///    non-ASCII-adjacent `.`): drop stray space immediately before clause punctuation and insert a
+///    single space after it when followed by an alphanumeric character (preserving numeric
+///    literals like `1,000`, `12:30`, `3.14` and ASCII domains like `cozy.ai`).
 pub fn normalize_ocr_text(s: &str) -> String {
     let punct_norm = normalize_ocr_punctuation(s);
-    punct_norm
+    let collapsed = punct_norm
         .split_whitespace()
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    let mut out = String::with_capacity(collapsed.len() + 8);
+    for (idx, &ch) in chars.iter().enumerate() {
+        let prev = idx.checked_sub(1).map(|i| chars[i]);
+        let next = chars.get(idx + 1).copied();
+        let is_clause_punct = match ch {
+            ',' | ':' => !(prev.is_some_and(|p| p.is_ascii_digit())
+                && next.is_some_and(|n| n.is_ascii_digit())),
+            ';' | '!' | '?' => true,
+            '.' => {
+                out.trim_end()
+                    .chars()
+                    .next_back()
+                    .is_some_and(|p| !p.is_ascii())
+                    || next.is_some_and(|n| !n.is_ascii())
+            }
+            _ => false,
+        };
+        if is_clause_punct && out.ends_with(' ') {
+            out.pop();
+        }
+        out.push(ch);
+        if is_clause_punct && next.is_some_and(char::is_alphanumeric) {
+            out.push(' ');
+        }
+    }
+    out
 }
 
 /// Compute exact Unicode scalar (`char`) Levenshtein edit distance between `a` and `b`

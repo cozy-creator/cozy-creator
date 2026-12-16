@@ -6289,7 +6289,7 @@ fn multi_ref_vlm_judge_scene_reference_rule_and_sc_only_parsing() {
     // 2. Multi-ref prompt clearly labels Image 1..3 INPUT REFERENCES + Image 4 GENERATED OUTPUT,
     //    applies SCENE-REFERENCE RULE, and drops pointwise PQ from the JSON schema.
     let multi_prompt = build_viescore_prompt_with_refs(&scene_ref_item, 3);
-    assert!(multi_prompt.contains("Image 1 to Image 3: INPUT REFERENCES"));
+    assert!(multi_prompt.contains("Image 1..Image 3: INPUT REFERENCES"));
     assert!(multi_prompt.contains("Image 4: The GENERATED OUTPUT"));
     assert!(multi_prompt.contains("SCENE-REFERENCE RULE"));
     assert!(!multi_prompt.contains("\"PQ\""));
@@ -6300,7 +6300,7 @@ fn multi_ref_vlm_judge_scene_reference_rule_and_sc_only_parsing() {
 
     // 3. Pairwise prompt for 3 references labels Images 1..3 INPUT REFERENCES, Image 4 Candidate A, Image 5 Candidate B
     let pw_multi = build_pairwise_prompt_with_refs(&scene_ref_item, VlmRubricPreset::VieScore, 3, false);
-    assert!(pw_multi.contains("Images 1 to 3: INPUT REFERENCES"));
+    assert!(pw_multi.contains("Images 1..3: INPUT REFERENCES"));
     assert!(pw_multi.contains("Image 4 (CANDIDATE A"));
     assert!(pw_multi.contains("Image 5 (CANDIDATE B"));
     assert!(pw_multi.contains("ANTI-BIAS PROTOCOL"));
@@ -6582,7 +6582,7 @@ fn arena_resolution_normalization_multi_ref_bias_diagnostics_and_per_track_best_
         assert_eq!(req.images[1].id, "ref_2");
         assert_eq!(req.images[2].id, "cand_1");
         assert_eq!(req.images[3].id, "cand_2");
-        assert!(req.prompt.contains("Images 1 to 2: INPUT REFERENCES"));
+        assert!(req.prompt.contains("Images 1..2: INPUT REFERENCES"));
         // Both candidate images normalized to matching 128x128 dimensions
         assert_eq!((req.images[2].image.width, req.images[2].image.height), (128, 128));
         assert_eq!((req.images[3].image.width, req.images[3].image.height), (128, 128));
@@ -6591,7 +6591,7 @@ fn arena_resolution_normalization_multi_ref_bias_diagnostics_and_per_track_best_
     assert_eq!(report.bias_diagnostics.swap_agreed_matches, 1);
     assert_eq!(report.bias_diagnostics.swap_agreement_rate, 1.0);
     let arena_md = render_arena_markdown(&report);
-    assert!(arena_md.contains("Judge Swap Agreement"));
+    assert!(arena_md.contains("Swap-Agreement & Bias Diagnostics:"));
 
     // 3. Bias diagnostics count pos1 bias, pos2 bias, and one-sided ties accurately
     let diag = compute_arena_bias_diagnostics(&[
@@ -6808,8 +6808,8 @@ fn ocr_exact_match_handles_outer_sentence_punctuation_and_fullwidth_chars() {
     );
     assert_eq!(res2.exact_match_accuracy, 1.0);
 
-    // Fullwidth CJK punctuation normalized to ASCII
-    assert_eq!(normalize_ocr_text("Hello，world！"), "hello,world!");
+    // Fullwidth CJK punctuation + optional spacing/newlines around punctuation normalized to ASCII
+    assert_eq!(normalize_ocr_text("Hello，world！"), "hello, world!");
     let res3 = score_ocr_targets(
         &["你好，世界！".to_owned()],
         "你好,世界",
@@ -6822,6 +6822,24 @@ fn ocr_exact_match_handles_outer_sentence_punctuation_and_fullwidth_chars() {
     );
     assert_eq!(res4.exact_match_accuracy, 1.0);
     assert_eq!(res4.word_accuracy, 1.0);
+    let res5 = score_ocr_targets(
+        &["OPEN，24 HOURS！".to_owned()],
+        "OPEN, 24 HOURS",
+    );
+    assert_eq!(res5.exact_match_accuracy, 1.0);
+    assert_eq!(res5.word_accuracy, 1.0);
+
+    // Real sota_hard_bench Chinese fullwidth-comma + space/newline OCR regression
+    let cn_expected = vec!["人生靠自己，三分天注定七分靠打拼".to_owned()];
+    let cn_ascii_space = score_ocr_targets(&cn_expected, "人生靠自己, 三分天注定七分靠打拼");
+    assert_eq!(cn_ascii_space.exact_match_accuracy, 1.0);
+    assert_eq!(cn_ascii_space.word_accuracy, 1.0);
+    assert_eq!(cn_ascii_space.normalized_levenshtein, 1.0);
+
+    let cn_newline = score_ocr_targets(&cn_expected, "人生靠自己，\n三分天注定七分靠打拼");
+    assert_eq!(cn_newline.exact_match_accuracy, 1.0);
+    assert_eq!(cn_newline.word_accuracy, 1.0);
+    assert_eq!(cn_newline.normalized_levenshtein, 1.0);
 
     // Still rejects genuinely different words & substrings (no false positive on CAT vs SCATTERED)
     let res_neg = score_ocr_targets(&["CAT".to_owned()], "SCATTERED");
