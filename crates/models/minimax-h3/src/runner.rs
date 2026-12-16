@@ -4345,12 +4345,14 @@ mod tests {
             );
         }
 
-        // On Sm90 (H100) 5s video (`33_000 < H3_SM90_MIN_SOL_SEQ_LEN`), all 8 steps run dense FA3
-        // and MUST share one StepGraph hash (no spurious recapture at Step 4).
+        // On Sm90 (H100), live 15s measurement showed Hopper WGMMA FA3 dense (`37.0 s/step`)
+        // beats Ampere-WMMA Sol (`70.2 s/step`) even at 15s (`~99k` tokens), so automatic
+        // `for_h3_turbo` keeps all 8 steps on dense FA3 (single StepGraph hash across 5s and 15s),
+        // while an explicitly Sol-pinned policy still transitions cleanly at Step 4.
         let h100_policy = AttentionPolicy::for_h3_turbo(InferenceProfile::Fast, SmArch::Sm90);
-        let h100_gh = |seq: usize, step_idx: usize| {
+        let h100_gh = |pol: &AttentionPolicy, seq: usize, step_idx: usize| {
             let (sparse_regime, dense_step) = h3_step_attention_regime(
-                &h100_policy,
+                pol,
                 step_idx,
                 num_steps,
                 seq,
@@ -4359,20 +4361,23 @@ mod tests {
             );
             h3_denoise_step_geometry_hash(seq, seq, 3072, seq, 1, sparse_regime, dense_step)
         };
-        let h100_5s_step0 = h100_gh(33_000, 0);
-        for s in 1..8 {
-            assert_eq!(
-                h100_gh(33_000, s),
-                h100_5s_step0,
-                "H100 5s dense-guarded steps 0..8 must share one StepGraph hash"
-            );
+        for seq_len in [33_000usize, 70_000, 99_000] {
+            let step0 = h100_gh(&h100_policy, seq_len, 0);
+            for s in 1..8 {
+                assert_eq!(
+                    h100_gh(&h100_policy, seq_len, s),
+                    step0,
+                    "H100 dense-guarded steps 0..8 at seq={seq_len} must share one StepGraph hash"
+                );
+            }
         }
-        // On Sm90 10s+ video (`70_000 >= H3_SM90_MIN_SOL_SEQ_LEN`), Step 3 -> Step 4 transitions
-        // cleanly from dense FA3 to Sol sparse.
+        let h100_pinned = h100_policy
+            .with_validated_backend(AttentionBackend::SolInt8, SmArch::Sm90)
+            .unwrap();
         assert_ne!(
-            h100_gh(70_000, 3),
-            h100_gh(70_000, 4),
-            "H100 10s+ video must invalidate StepGraph at the dense -> Sol boundary"
+            h100_gh(&h100_pinned, 70_000, 3),
+            h100_gh(&h100_pinned, 70_000, 4),
+            "H100 explicitly Sol-pinned video must invalidate StepGraph at dense -> Sol boundary"
         );
     }
 

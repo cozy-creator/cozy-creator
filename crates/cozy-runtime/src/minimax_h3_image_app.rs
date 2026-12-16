@@ -44,9 +44,12 @@ use crate::llm_client::{
     resolve_minimax_h3_image_expander_caption, resolve_minimax_h3_image_hidden_states_cached,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, encode_rgb_with_format,
-    maybe_preserve_edit_rgb8_masked, parse_reference_role_field, record_edit_reference_index,
+    ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, decode_with_vram_guard_and_retry,
+    encode_rgb_with_format, maybe_preserve_edit_rgb8_masked, parse_reference_role_field,
+    query_engine_free_vram, reclaim_vram_for_vae_decode, record_edit_reference_index,
 };
+#[cfg(test)]
+use crate::media_io::is_vram_oom_error;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
@@ -102,55 +105,12 @@ fn estimate_h3_image_vae_decode_bytes(
 }
 
 #[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
-fn is_vram_oom_error(err: &Error) -> bool {
-    if matches!(err, Error::OutOfMemory(_)) {
-        return true;
-    }
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("cuda_error_out_of_memory") || msg.contains("out of memory")
-}
-
-#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
 fn map_h3_image_vae_decode_err(err: minimax_h3::MinimaxH3Error) -> Error {
     match err {
         minimax_h3::MinimaxH3Error::Strassen(Error::OutOfMemory(msg)) => {
             Error::OutOfMemory(format!("minimax-h3-image VAE decode: {msg}"))
         }
         other => Error::Kernel(format!("minimax-h3-image VAE decode: {other}")),
-    }
-}
-
-/// Run a VAE decode closure with a pre-decode free-VRAM guard (`< min_free_bytes` triggers soft
-/// reclaim before allocating decode scratch) and a single aggressive-reclaim retry on
-/// `Error::OutOfMemory`.
-#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
-fn decode_with_vram_guard_and_retry<T>(
-    min_free_bytes: u64,
-    query_free: impl Fn() -> Option<u64>,
-    mut reclaim: impl FnMut(bool),
-    mut decode: impl FnMut() -> Result<T>,
-) -> Result<T> {
-    if let Some(free) = query_free()
-        && free < min_free_bytes
-    {
-        tracing::info!(
-            free_mib = free >> 20,
-            min_free_mib = min_free_bytes >> 20,
-            "minimax-h3-image pre-VAE-decode VRAM guard: free VRAM below threshold, reclaiming idle pages and cozy-llama VRAM"
-        );
-        reclaim(false);
-    }
-    match decode() {
-        Ok(val) => Ok(val),
-        Err(err) if is_vram_oom_error(&err) => {
-            tracing::warn!(
-                error = %err,
-                "minimax-h3-image VAE decode hit OOM; aggressively reclaiming idle VRAM + cozy-llama and retrying once"
-            );
-            reclaim(true);
-            decode()
-        }
-        Err(err) => Err(err),
     }
 }
 
@@ -945,9 +905,8 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
 
         // 6. Unpatchify -> shared `H3ViTDecoder(Image2d)` decode -> PNG/WebP encode inside a
         //    per-image StepCtx so multi-image batches never accumulate VAE scratch.
-        //    Compare live free VRAM against the actual estimated decode working set for this
-        //    canvas; if tight (or if decode hits OOM), reclaim DiT ephemera, idle `varena` pages,
-        //    and idle `cozy-llama` VRAM (text encoding is already finished) and retry once cleanly.
+        //    Staged reclaim checks DiT ephemera first and avoids unloading reusable `cozy-llama`
+        //    TE weights unless free VRAM remains below `needed_decode_bytes` (or retry on OOM).
         let decode_t0 = Instant::now();
         let latent_4d = unpatchify_h3_image_rows(&denoised_rows, target_lat_h, target_lat_w)
             .map_err(|e| Error::Kernel(e.to_string()))?;
@@ -955,36 +914,13 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         let needed_decode_bytes =
             estimate_h3_image_vae_decode_bytes(&cfg.vae_decoder, target_width, target_height);
         let chunk = decode_with_vram_guard_and_retry(
+            "minimax-h3-image",
             needed_decode_bytes,
-            || {
-                engine
-                    .mem_info()
-                    .map(|(used, total)| total.saturating_sub(used))
-            },
+            || query_engine_free_vram(&engine),
             |force_llm| {
-                engine.release_ephemeral_buffers();
-                #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-                {
-                    let dev = engine.device_ordinal();
-                    if dev >= 0 {
-                        let _ = strassen::internal::alloc::reclaim_idle(dev, true);
-                        if let Some(cache) = llm_cache {
-                            let threshold = if force_llm {
-                                0
-                            } else {
-                                crate::llm_client::SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES
-                            };
-                            let _ = cache.reclaim_idle_if_above(dev, threshold, force_llm);
-                        }
-                    }
-                }
-                #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-                {
-                    engine.reclaim_driver_room();
-                    let _ = (force_llm, llm_cache);
-                }
+                reclaim_vram_for_vae_decode(&engine, needed_decode_bytes, llm_cache, force_llm);
             },
-            || {
+            |_is_retry| {
                 let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
                 let z_t = dec_ctx.from_host_f32(
                     &latent_4d,
@@ -1131,6 +1067,7 @@ pub(crate) struct WarmMinimaxH3ImageRunner {
 #[cfg(feature = "cuda")]
 impl WarmMinimaxH3ImageRunner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.vae_bridge.clear_graph_state();
         self.pipeline.engine().release_ephemeral_buffers();
         self.pipeline.engine().reclaim_own_vmm_weights();
     }
@@ -2158,10 +2095,11 @@ mod tests {
         let mut reclaims = Vec::new();
         let mut attempts = 0usize;
         let out = decode_with_vram_guard_and_retry(
+            "minimax-h3-image",
             need_4mp,
             || Some(need_4mp + 2 * gib),
             |force| reclaims.push(force),
-            || {
+            |_| {
                 attempts += 1;
                 Ok::<_, Error>("decoded-ok")
             },
@@ -2175,10 +2113,11 @@ mod tests {
         let mut reclaims = Vec::new();
         let mut attempts = 0usize;
         let out = decode_with_vram_guard_and_retry(
+            "minimax-h3-image",
             need_4mp,
             || Some(need_4mp / 2),
             |force| reclaims.push(force),
-            || {
+            |_| {
                 attempts += 1;
                 Ok::<_, Error>("decoded-after-soft-reclaim")
             },
@@ -2192,10 +2131,11 @@ mod tests {
         let mut reclaims = Vec::new();
         let mut attempts = 0usize;
         let out = decode_with_vram_guard_and_retry(
+            "minimax-h3-image",
             need_4mp,
             || Some(need_4mp + 2 * gib),
             |force| reclaims.push(force),
-            || {
+            |_| {
                 attempts += 1;
                 if attempts == 1 {
                     Err(map_h3_image_vae_decode_err(
@@ -2217,10 +2157,11 @@ mod tests {
         let mut reclaims = Vec::new();
         let mut attempts = 0usize;
         let err = decode_with_vram_guard_and_retry(
+            "minimax-h3-image",
             need_4mp,
             || Some(need_4mp + 2 * gib),
             |force| reclaims.push(force),
-            || {
+            |_| {
                 attempts += 1;
                 Err::<(), _>(Error::Kernel("bad tensor shape".into()))
             },
@@ -2234,10 +2175,11 @@ mod tests {
         let mut reclaims = Vec::new();
         let mut attempts = 0usize;
         let err = decode_with_vram_guard_and_retry(
+            "minimax-h3-image",
             need_4mp,
             || Some(need_4mp / 2),
             |force| reclaims.push(force),
-            || {
+            |_| {
                 attempts += 1;
                 Err::<(), _>(Error::OutOfMemory("still oom".into()))
             },

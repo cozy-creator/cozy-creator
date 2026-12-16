@@ -1482,6 +1482,11 @@ impl PH3ImageVaeBridge {
         stats.normalize_tensor(ctx, &f16_rt)
     }
 
+    /// Release any cached [`H3ViTDecoder`] `StepGraph` and fixed-VA buffer state cleanly.
+    pub fn clear_graph_state(&mut self) {
+        self.decoder.clear_graph_state();
+    }
+
     /// Decode normalized `[1, 24, 1, H_lat, W_lat]` image latents through shared
     /// `H3ViTDecoder(PH3Image3d)` into an interleaved `RGB8` [`Rgb8FrameChunk`].
     pub fn decode_image_rgb8(
@@ -1490,25 +1495,29 @@ impl PH3ImageVaeBridge {
         z_normalized_5d: &Tensor,
         use_tiling: bool,
     ) -> Result<Rgb8FrameChunk> {
-        if z_normalized_5d.ndim() != 5 || z_normalized_5d.dim(2)? != 1 {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "PH3ImageVaeBridge::decode_image_rgb8 expects 5D [1, 24, 1, H, W], got {:?}",
-                z_normalized_5d.shape()
-            )));
-        }
-        let stats = self.decoder.config.latent_stats()?;
-        let z_denorm = stats.denormalize_tensor(ctx, z_normalized_5d)?;
-        let z_cast = strassen::nn::to_dtype(ctx, &z_denorm, self.decoder.weight_dtype())?;
-        let decoded = self.decoder.decode_clip(ctx, &z_cast, use_tiling)?;
-        let (h, w) = (decoded.dim(3)?, decoded.dim(4)?);
-        let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
-        let data = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;
-        Ok(Rgb8FrameChunk {
-            num_frames: 1,
-            height: h,
-            width: w,
-            data,
-        })
+        let res = (|| -> Result<Rgb8FrameChunk> {
+            if z_normalized_5d.ndim() != 5 || z_normalized_5d.dim(2)? != 1 {
+                return Err(MinimaxH3Error::Geometry(format!(
+                    "PH3ImageVaeBridge::decode_image_rgb8 expects 5D [1, 24, 1, H, W], got {:?}",
+                    z_normalized_5d.shape()
+                )));
+            }
+            let stats = self.decoder.config.latent_stats()?;
+            let z_denorm = stats.denormalize_tensor(ctx, z_normalized_5d)?;
+            let z_cast = strassen::nn::to_dtype(ctx, &z_denorm, self.decoder.weight_dtype())?;
+            let decoded = self.decoder.decode_clip(ctx, &z_cast, use_tiling)?;
+            let (h, w) = (decoded.dim(3)?, decoded.dim(4)?);
+            let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
+            let data = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;
+            Ok(Rgb8FrameChunk {
+                num_frames: 1,
+                height: h,
+                width: w,
+                data,
+            })
+        })();
+        self.clear_graph_state();
+        res
     }
 }
 

@@ -60,14 +60,17 @@ use minimax_h3::runner::MinimaxH3Weights;
 use minimax_h3::story::{
     self as h3_story, SegmentCallOptions, StoryReference, StoryReferenceKind,
 };
-use minimax_h3::video_vae::decoder::H3ViTDecoder;
+use minimax_h3::video_vae::decoder::{
+    H3ViTDecoder, Rgb8FrameChunk, estimate_h3_video_decode_working_set_bytes,
+    select_h3_video_decode_tiling,
+};
 #[cfg(feature = "cuda")]
 use minimax_h3::video_vae::decoder::H3ViTDecoderConfig;
 use minimax_h3::video_vae::encoder::H3VaeEncoder;
 #[cfg(feature = "cuda")]
 use minimax_h3::video_vae::encoder::H3VaeEncoderConfig;
 use minimax_h3::video_vae::tiling::{
-    CONDITION_POSTERIOR_SEED, LatentStats, normalize_rgb8_frames_to_ncthw,
+    CONDITION_POSTERIOR_SEED, H3SpatialDecodePlan, LatentStats, normalize_rgb8_frames_to_ncthw,
 };
 use minimax_h3::{
     H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
@@ -1089,7 +1092,8 @@ impl MinimaxH3Request {
     /// explicit `attention_backend` override.
     ///
     /// **Owner decision (2026-12-11):** Defaults to [`InferenceProfile::Fast`] (`4+4` Hybrid Sol
-    /// on Turbo, `10+20` on Regular; `sm_90` 5s stays on Hopper WGMMA FA3 via `min_sol_seq_len`).
+    /// on Turbo, `10+20` on Regular; `sm_90` stays on Hopper WGMMA FA3 across all lengths unless
+    /// explicitly Sol-pinned via `attention_backend`, per live H100 15s `37.0s` FA3 vs `70.2s` Sol).
     /// Callers can opt into 100% lossless dense via `profile = "quality"` or `"exact"`.
     pub fn resolve_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
         let base = if self.turbo {
@@ -2713,8 +2717,10 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     if req.retake.is_some() {
         mp4_cfg = mp4_cfg.with_keyframe_interval(1);
     }
-    let mut mp4_writer = Mp4StreamWriter::start(mp4_cfg)
-        .map_err(|e| Error::Config(format!("Mp4StreamWriter::start failed: {e}")))?;
+    let mut mp4_writer = Some(
+        Mp4StreamWriter::start(mp4_cfg.clone())
+            .map_err(|e| Error::Config(format!("Mp4StreamWriter::start failed: {e}")))?,
+    );
 
     let face_refs: Vec<RgbImage> = if req.face_identity.is_enabled() {
         let mut refs = Vec::new();
@@ -2743,28 +2749,30 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     let apply_face_pass = req.face_identity.is_enabled() && !face_refs.is_empty();
 
     if let Some(ref mut vdec) = video_decoder {
-        let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?
-            .with_attn_policy(AttentionPolicy::auto().with_profile(req.profile));
-        let z_tensor = if engine.is_cuda() {
-            dec_ctx.from_host_f32_as_bf16(
-                decode_video_ref,
-                [1, v_channels, decode_f_lat, decode_h_lat, decode_w_lat],
-            )?
-        } else {
-            dec_ctx.from_host_f32(
-                decode_video_ref,
-                [1, v_channels, decode_f_lat, decode_h_lat, decode_w_lat],
-            )?
-        };
+        let latent_shape = [1, v_channels, decode_f_lat, decode_h_lat, decode_w_lat];
         if apply_face_pass {
-            let mut all_rgb = Vec::new();
-            let mut total_frames = 0usize;
-            vdec.decode_video_streaming_rgb8(&mut dec_ctx, &z_tensor, true, |chunk| {
-                all_rgb.extend_from_slice(&chunk.data);
-                total_frames = total_frames.saturating_add(chunk.num_frames);
-                Ok(())
-            })
-            .map_err(|e| Error::Config(format!("H3ViTDecoder streaming decode failed: {e}")))?;
+            let mut face_buf: (Vec<u8>, usize) = (Vec::new(), 0usize);
+            decode_h3_video_with_adaptive_tiling_and_oom_retry(
+                &engine,
+                vdec,
+                decode_video_ref,
+                latent_shape,
+                req.profile,
+                llm_cache,
+                &mp4_cfg,
+                &mut mp4_writer,
+                &mut face_buf,
+                |(rgb, total)| {
+                    rgb.clear();
+                    *total = 0;
+                },
+                |(rgb, total), _writer, chunk| {
+                    rgb.extend_from_slice(&chunk.data);
+                    *total = total.saturating_add(chunk.num_frames);
+                    Ok(())
+                },
+            )?;
+            let (all_rgb, total_frames) = face_buf;
             let processed = apply_video_face_identity_post_pass_flat_rgb(
                 req.face_identity,
                 all_rgb,
@@ -2777,13 +2785,28 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
                 "minimax-h3",
             )?;
             mp4_writer
+                .as_mut()
+                .expect("mp4_writer initialized")
                 .push_rgb8_chunk(&processed, total_frames)
                 .map_err(|e| Error::Config(format!("Mp4StreamWriter::push_rgb8_chunk failed: {e}")))?;
         } else {
-            vdec.decode_video_streaming_rgb8(&mut dec_ctx, &z_tensor, true, |chunk| {
-                Ok(mp4_writer.push_rgb8_chunk(&chunk.data, chunk.num_frames)?)
-            })
-            .map_err(|e| Error::Config(format!("H3ViTDecoder streaming decode failed: {e}")))?;
+            let mut stream_state = ();
+            decode_h3_video_with_adaptive_tiling_and_oom_retry(
+                &engine,
+                vdec,
+                decode_video_ref,
+                latent_shape,
+                req.profile,
+                llm_cache,
+                &mp4_cfg,
+                &mut mp4_writer,
+                &mut stream_state,
+                |()| {},
+                |(), writer, chunk| {
+                    writer.push_rgb8_chunk(&chunk.data, chunk.num_frames)?;
+                    Ok(())
+                },
+            )?;
         }
     } else if allow_synthetic_fallbacks {
         // Synthetic CPU fallback frame synthesis directly from denoised latents (used in
@@ -2808,6 +2831,8 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
             )?;
         }
         mp4_writer
+            .as_mut()
+            .expect("mp4_writer initialized")
             .push_rgb8_chunk(&rgb_frames, out_num_frames as usize)
             .map_err(|e| Error::Config(format!("Mp4StreamWriter::push_rgb8_chunk failed: {e}")))?;
     } else {
@@ -2815,6 +2840,8 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
             "MiniMax-H3 Video VAE decoder is missing; refusing synthetic frame fallback".into(),
         ));
     }
+
+    let mut mp4_writer = mp4_writer.take().expect("mp4_writer initialized");
 
     mp4_writer
         .push_audio_stereo_f32(&audio_left, &audio_right)
@@ -3202,6 +3229,7 @@ pub(crate) struct WarmMinimaxH3Runner {
 #[cfg(feature = "cuda")]
 impl WarmMinimaxH3Runner {
     pub(crate) fn release_gpu_ephemera(&mut self) {
+        self.video_decoder.clear_graph_state();
         self.pipeline.clear_cached_ctx();
         self.engine.release_ephemeral_buffers();
         self.engine.reclaim_own_vmm_weights();
@@ -6248,54 +6276,46 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     if src.audio_stereo.is_none() {
         mp4_cfg.audio = None;
     }
-    let mut mp4_writer = Mp4StreamWriter::start(mp4_cfg)
-        .map_err(|e| Error::Config(format!("upscale Mp4StreamWriter::start failed: {e}")))?;
+    let mut mp4_writer = Some(
+        Mp4StreamWriter::start(mp4_cfg.clone())
+            .map_err(|e| Error::Config(format!("upscale Mp4StreamWriter::start failed: {e}")))?,
+    );
 
     let target_frames = src.orig_frames.max(1);
     let mut delivered = 0usize;
     if let Some(ref mut vdec) = video_decoder {
-        // On tight-VRAM GPUs (< 12 GiB free before 1440p/2160p ViT decode), evict the cached
-        // `cozy-llama` sidecar so Qwen3-VL's ~30 GiB does not compete with H3ViTDecoder scratch.
-        // High-VRAM GPUs (e.g. 141 GiB H200) keep the sidecar warm across calls.
-        const MIN_DECODE_HEADROOM_BYTES: u64 = 12 * 1024 * 1024 * 1024;
-        if engine.is_cuda()
-            && let Some((used, total)) = engine.mem_info()
-            && total.saturating_sub(used) < MIN_DECODE_HEADROOM_BYTES
-            && let Some(cache) = llm_cache
-        {
-            drop(cache.take());
-        }
-        let mut dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 128 * 1024 * 1024)?
-            .with_attn_policy(AttentionPolicy::auto().with_profile(req.profile));
-        let z_tensor = if engine.is_cuda() {
-            dec_ctx.from_host_f32_as_bf16(
-                &refined_ncthw,
-                [1, v_channels, latent_frames, target_lat_h, target_lat_w],
-            )?
-        } else {
-            dec_ctx.from_host_f32(
-                &refined_ncthw,
-                [1, v_channels, latent_frames, target_lat_h, target_lat_w],
-            )?
-        };
-        vdec.decode_video_streaming_rgb8(&mut dec_ctx, &z_tensor, true, |chunk| {
-            let take = chunk.num_frames.min(target_frames.saturating_sub(delivered));
-            if take == 0 {
-                return Ok(());
-            }
-            let cropped = center_crop_rgb8_frames(
-                &chunk.data,
-                take,
-                chunk.width,
-                chunk.height,
-                kept_w as usize,
-                kept_h as usize,
-            );
-            mp4_writer.push_rgb8_chunk(&cropped, take)?;
-            delivered += take;
-            Ok(())
-        })
-        .map_err(|e| Error::Kernel(format!("upscale H3ViTDecoder decode failed: {e}")))?;
+        let latent_shape = [1, v_channels, latent_frames, target_lat_h, target_lat_w];
+        decode_h3_video_with_adaptive_tiling_and_oom_retry(
+            &engine,
+            vdec,
+            &refined_ncthw,
+            latent_shape,
+            req.profile,
+            llm_cache,
+            &mp4_cfg,
+            &mut mp4_writer,
+            &mut delivered,
+            |del| {
+                *del = 0;
+            },
+            |del, writer, chunk| {
+                let take = chunk.num_frames.min(target_frames.saturating_sub(*del));
+                if take == 0 {
+                    return Ok(());
+                }
+                let cropped = center_crop_rgb8_frames(
+                    &chunk.data,
+                    take,
+                    chunk.width,
+                    chunk.height,
+                    kept_w as usize,
+                    kept_h as usize,
+                );
+                writer.push_rgb8_chunk(&cropped, take)?;
+                *del += take;
+                Ok(())
+            },
+        )?;
     } else if allow_synthetic_fallbacks {
         let rgb_full = synthesize_rgb8_frames_from_latents(
             &refined_ncthw,
@@ -6312,6 +6332,8 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
             kept_h as usize,
         );
         mp4_writer
+            .as_mut()
+            .expect("upscale mp4_writer initialized")
             .push_rgb8_chunk(&cropped, target_frames)
             .map_err(|e| Error::Config(format!("upscale push_rgb8_chunk failed: {e}")))?;
         delivered = target_frames;
@@ -6320,6 +6342,8 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
             "minimax-h3/upscale missing `H3ViTDecoder`; refusing synthetic frame fallback".into(),
         ));
     }
+
+    let mut mp4_writer = mp4_writer.take().expect("upscale mp4_writer initialized");
 
     if let Some((ref left, ref right)) = src.audio_stereo {
         mp4_writer
@@ -6716,6 +6740,150 @@ pub(crate) fn run_minimax_h3_upscale_gpu_pipeline_cached<W: Write + Send>(
         cancel_flag,
         writer,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_h3_video_decode_attempt<S>(
+    engine: &Arc<Engine>,
+    vdec: &mut H3ViTDecoder,
+    z_host_f32: &[f32],
+    latent_shape: [usize; 5],
+    profile: InferenceProfile,
+    plan: H3SpatialDecodePlan,
+    mp4_writer_slot: &mut Option<Mp4StreamWriter>,
+    state: &mut S,
+    on_frames: &mut impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> minimax_h3::Result<()>,
+) -> Result<usize> {
+    let mut dec_ctx = StepCtx::with_engine(Arc::clone(engine), 128 * 1024 * 1024)?
+        .with_attn_policy(AttentionPolicy::auto().with_profile(profile));
+    let z_tensor = if engine.is_cuda() {
+        dec_ctx.from_host_f32_as_bf16(z_host_f32, latent_shape)?
+    } else {
+        dec_ctx.from_host_f32(z_host_f32, latent_shape)?
+    };
+    let writer = mp4_writer_slot
+        .as_mut()
+        .expect("mp4_writer initialized before H3ViTDecoder streaming decode");
+    vdec.decode_video_streaming_rgb8_with_plan(&mut dec_ctx, &z_tensor, plan, |chunk| {
+        on_frames(state, writer, chunk)
+    })
+    .map_err(|err| match err {
+        minimax_h3::MinimaxH3Error::Strassen(Error::OutOfMemory(msg)) => {
+            Error::OutOfMemory(format!("H3ViTDecoder streaming decode failed: {msg}"))
+        }
+        other => Error::Kernel(format!("H3ViTDecoder streaming decode failed: {other}")),
+    })
+}
+
+/// Select an adaptive spatial decode plan (`Untiled` on 80–96 GB GPUs -> `512×512` -> canonical
+/// `256×256` on tight GPUs) with non-evicting Stage-1 ephemera trim and single duplicate-frame-safe
+/// OOM retry on canonical `256×256` tiling.
+#[allow(clippy::too_many_arguments)]
+fn decode_h3_video_with_adaptive_tiling_and_oom_retry<S>(
+    engine: &Arc<Engine>,
+    vdec: &mut H3ViTDecoder,
+    z_host_f32: &[f32],
+    latent_shape: [usize; 5],
+    profile: InferenceProfile,
+    llm_cache: Option<&SharedLlmClientCache>,
+    mp4_cfg: &Mp4StreamWriterConfig,
+    mp4_writer_slot: &mut Option<Mp4StreamWriter>,
+    state: &mut S,
+    mut on_reset: impl FnMut(&mut S),
+    mut on_frames: impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> minimax_h3::Result<()>,
+) -> Result<usize> {
+    let pix_h = latent_shape[3].saturating_mul(vdec.config.patch_size_s.max(1));
+    let pix_w = latent_shape[4].saturating_mul(vdec.config.patch_size_s.max(1));
+    let canonical_plan = H3SpatialDecodePlan::Tiled {
+        tile_size: vdec.config.tile_size,
+        min_overlap: vdec.config.min_overlap,
+    };
+
+    let mut free_vram = crate::media_io::query_engine_free_vram(engine).unwrap_or(0);
+    let untiled_bytes = estimate_h3_video_decode_working_set_bytes(
+        &vdec.config,
+        pix_h,
+        pix_w,
+        H3SpatialDecodePlan::Untiled,
+        free_vram,
+    );
+    let min_tiled_bytes = estimate_h3_video_decode_working_set_bytes(
+        &vdec.config,
+        pix_h,
+        pix_w,
+        canonical_plan,
+        0,
+    );
+    if engine.is_cuda() && free_vram > 0 && free_vram < untiled_bytes {
+        crate::media_io::release_engine_ephemera_only(engine);
+        free_vram = crate::media_io::query_engine_free_vram(engine).unwrap_or(free_vram);
+        if free_vram < min_tiled_bytes {
+            crate::media_io::reclaim_vram_for_vae_decode(
+                engine,
+                min_tiled_bytes,
+                llm_cache,
+                false,
+            );
+            free_vram = crate::media_io::query_engine_free_vram(engine).unwrap_or(free_vram);
+        }
+    }
+
+    let initial_plan = select_h3_video_decode_tiling(&vdec.config, pix_h, pix_w, free_vram);
+    tracing::info!(
+        pix_h,
+        pix_w,
+        free_mib = free_vram >> 20,
+        untiled_mib = untiled_bytes >> 20,
+        min_tiled_mib = min_tiled_bytes >> 20,
+        plan = ?initial_plan,
+        "H3ViTDecoder selected spatial video decode plan"
+    );
+
+    match run_h3_video_decode_attempt(
+        engine,
+        vdec,
+        z_host_f32,
+        latent_shape,
+        profile,
+        initial_plan,
+        mp4_writer_slot,
+        state,
+        &mut on_frames,
+    ) {
+        Ok(frames) => Ok(frames),
+        Err(err) if crate::media_io::is_vram_oom_error(&err) => {
+            tracing::warn!(
+                error = %err,
+                initial_plan = ?initial_plan,
+                fallback_plan = ?canonical_plan,
+                "H3ViTDecoder hit VRAM OOM; aggressively reclaiming VRAM + cozy-llama and restarting MP4 writer on canonical tiling"
+            );
+            vdec.clear_graph_state();
+            on_reset(state);
+            drop(mp4_writer_slot.take());
+            *mp4_writer_slot = Some(Mp4StreamWriter::start(mp4_cfg.clone()).map_err(|e| {
+                Error::Config(format!("Mp4StreamWriter::start retry failed: {e}"))
+            })?);
+            crate::media_io::reclaim_vram_for_vae_decode(
+                engine,
+                min_tiled_bytes,
+                llm_cache,
+                true,
+            );
+            run_h3_video_decode_attempt(
+                engine,
+                vdec,
+                z_host_f32,
+                latent_shape,
+                profile,
+                canonical_plan,
+                mp4_writer_slot,
+                state,
+                &mut on_frames,
+            )
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -9172,6 +9340,16 @@ mod tests {
             default_pol_h100.min_sol_seq_len,
             strassen::adapter::H3_SM90_MIN_SOL_SEQ_LEN
         );
+        // Live 1× H100 SXM 15s measurement (~99k tokens): 37.0 s/step FA3 vs 70.2 s/step Sol, so
+        // default H100 policy stays on Auto across both 5s (33k) and 15s (99k).
+        for seq_len in [33_000usize, 99_000] {
+            assert_eq!(
+                default_pol_h100
+                    .effective_backend(SmArch::Sm90, 5, 4, 8, seq_len, 1000, false)
+                    .unwrap(),
+                AttentionBackend::Auto
+            );
+        }
         let default_pol_b300 = default_turbo_req.resolve_attention_policy(SmArch::Sm103).unwrap();
         assert_eq!(default_pol_b300.backend, AttentionBackend::SolFp8);
 
@@ -9222,6 +9400,12 @@ mod tests {
         .resolve_attention_policy(SmArch::Sm90)
         .unwrap();
         assert_eq!(pinned_sol_h100.min_sol_seq_len, 0);
+        assert_eq!(
+            pinned_sol_h100
+                .effective_backend(SmArch::Sm90, 5, 10, 30, 99_000, 1000, false)
+                .unwrap(),
+            AttentionBackend::SolInt8
+        );
 
         // 3. Explicit `int8-dense` on Sm103 (B300) is refused loudly at policy resolution,
         //    and on supported arches (`Sm89`, `Sm120`) clears `dense_first_steps` to 0 so

@@ -105,7 +105,7 @@ use crate::upscale_dat2_app::{
 };
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::vram_authority::{
-    AdmissionAction, CudnnAndGraphPool, LlmSidecarResidency, SharedFlux2VaePool,
+    AdmissionAction, AdmissionPolicy, CudnnAndGraphPool, LlmSidecarResidency, SharedFlux2VaePool,
     VmmScratchPoolHandle,
 };
 use crate::vram_authority::{GpuMemoryAuthority, LlmMemorySource, ModelResidencyTier};
@@ -671,7 +671,7 @@ impl LoadedConstruction {
         }
         let vae_overhead = non_vmm_vae_vram_overhead_bytes(
             self.family(),
-            self.vae_checkpoint.is_some(),
+            self.vae_checkpoint.is_some() || self.bundled_vae_weight_bytes() > 0,
             self.bundled_vae_weight_bytes(),
             geom,
         );
@@ -3652,9 +3652,13 @@ impl ExecutorSession {
                     kandinsky_6::KANDINSKY6_DEFAULT_HEIGHT,
                     kandinsky_6::KANDINSKY6_DEFAULT_FRAMES,
                 ),
-                ModelFamily::MinimaxH3Image | ModelFamily::PH3Image => {
+                ModelFamily::MinimaxH3Image => {
+                    DenoiseGeometry::image(2048, 2048).with_text_tokens(128)
+                }
+                ModelFamily::PH3Image => {
                     DenoiseGeometry::image(1024, 1024).with_text_tokens(128)
                 }
+                ModelFamily::QwenImage2 => DenoiseGeometry::image(2048, 2048).with_text_tokens(512),
                 ModelFamily::RelayVsr => DenoiseGeometry::image(512, 512).with_text_tokens(0),
                 _ => DenoiseGeometry::image_1024(),
             };
@@ -6219,11 +6223,15 @@ impl ExecutorSession {
             }
         }
 
-        match self.vram_authority.plan_admission_with_observed_free(
+        match self.vram_authority.plan_admission_with_policy(
             dev,
             initial_required_headroom,
             Some(live_free),
             &protected,
+            AdmissionPolicy {
+                demote_siblings_before_llm: !incoming_already_on_gpu,
+                preserve_llm_sidecar: preserve_matching_te,
+            },
         ) {
             Ok(plan) => {
                 tracing::info!(
@@ -6448,7 +6456,9 @@ impl ExecutorSession {
                 })
                 .collect();
             let dev_llm_for_fallback = self.node_state.llm_client_for_gpu(dev);
-            let has_idle_llm = !dev_llm_for_fallback.is_in_flight() && !preserve_matching_te;
+            // Allow fallback escalation to reclaim an idle LLM after `DemoteSiblingToRam` and
+            // before `HardEvictSibling` even if primary admission set `preserve_matching_te`.
+            let has_idle_llm = !dev_llm_for_fallback.is_in_flight();
             let has_shared_flux2_vae = self.shared_flux2_vae.count_on_device(dev) > 0;
             let fallback_plan = plan_vram_pressure_evictions(
                 free_now,
@@ -9183,6 +9193,14 @@ fn non_vmm_vae_vram_overhead_bytes(
         if geom.is_some_and(|g| g.reference_tokens > 0) {
             extra = extra.saturating_add(NON_VMM_FLUX2_VAE_REF_ENCODE_BYTES);
         }
+    } else if family == ModelFamily::QwenImage2 {
+        // `QwenImage21Vae` defaults to 4.0 MP (`2048x2048`) untiled decode (~4 GiB activation /
+        // workspace peak), scaling proportionally per megapixel (1 GiB at 1 MP .. 4 GiB at 4 MP).
+        let pixels = geom.map_or(2048u64 * 2048, |g| {
+            u64::from(g.width.max(1)).saturating_mul(u64::from(g.height.max(1)))
+        });
+        let area_scale = pixels.div_ceil(1024 * 1024).clamp(1, 4);
+        extra = extra.saturating_add((1024u64 * 1024 * 1024).saturating_mul(area_scale));
     }
     extra
 }
@@ -9397,11 +9415,12 @@ pub(crate) fn post_te_required_headroom_bytes(
 /// Decide whether pre-invoke VRAM relief should keep an already-loaded matching `cozy-llama`
 /// text encoder resident instead of unloading it right before this invoke encodes its prompt:
 /// - Always `false` when `cozy-llama` does not hold the incoming construction's matching TE.
-/// - `true` when the incoming construction is already resident on GPU (avoids an immediate
-///   unload -> +2s reload thrash; post-TE `LlmClientCheckout::drop` still reclaims if tight).
-/// - On a cold invoke (`!incoming_already_on_gpu`), requires authoritative `te_vram_bytes > 0`
-///   AND `post_te_required_headroom + te_vram_bytes <= total_vram_bytes - MIN_DRIVER_OVERHEAD_BYTES`
-///   so an unknown (`0 B`) TE footprint never bypasses pre-invoke VRAM relief on tight GPUs.
+/// - Checks `post_te_required_headroom + te_vram_bytes <= total_vram_bytes - MIN_DRIVER_OVERHEAD_BYTES`
+///   for both cold and warm GPU-resident invokes so higher-res/ref-edit geometry that exceeds
+///   usable capacity never suppresses TE reclamation.
+/// - On a cold invoke (`!incoming_already_on_gpu`), also requires authoritative
+///   `te_vram_bytes > 0` and `total_vram_bytes > 0` so an unknown (`0 B`) TE footprint never
+///   bypasses pre-invoke VRAM relief on tight GPUs.
 #[cfg_attr(
     not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
     allow(dead_code)
@@ -9416,10 +9435,10 @@ pub(crate) fn should_preserve_matching_te(
     if !te_matches {
         return false;
     }
-    if incoming_already_on_gpu {
-        return true;
+    if total_vram_bytes == 0 {
+        return incoming_already_on_gpu;
     }
-    if te_vram_bytes == 0 || total_vram_bytes == 0 {
+    if !incoming_already_on_gpu && te_vram_bytes == 0 {
         return false;
     }
     let usable = total_vram_bytes.saturating_sub(MIN_DRIVER_OVERHEAD_BYTES);
@@ -22724,6 +22743,82 @@ mod tests {
         );
         assert!(hires_delta > 0);
         assert!(hires_vae > t2i_vae);
+
+        // `QwenImage2` accounts for `QwenImage21Vae` decode peak (~4 GiB at 4 MP default / 2048x2048,
+        // ~1 GiB at 1024x1024) in `non_vmm_vae_vram_overhead_bytes`.
+        let qwen_default_vae =
+            non_vmm_vae_vram_overhead_bytes(ModelFamily::QwenImage2, true, 256 * mib, None);
+        let qwen_1mp_vae = non_vmm_vae_vram_overhead_bytes(
+            ModelFamily::QwenImage2,
+            true,
+            256 * mib,
+            Some(&t2i_geom),
+        );
+        let qwen_4mp_vae = non_vmm_vae_vram_overhead_bytes(
+            ModelFamily::QwenImage2,
+            true,
+            256 * mib,
+            Some(&hires_geom),
+        );
+        assert_eq!(qwen_default_vae, 256 * mib + 4 * gib);
+        assert_eq!(qwen_4mp_vae, 256 * mib + 4 * gib);
+        assert_eq!(qwen_1mp_vae, 256 * mib + gib);
+    }
+
+    #[test]
+    fn should_preserve_matching_te_and_fallback_llm_reclaim_ordering() {
+        let gib = 1024u64 * 1024 * 1024;
+        let total_h100 = 80 * gib; // 79 GiB usable
+
+        // Warm GPU-resident incoming (`incoming_already_on_gpu = true`) preserves TE when within
+        // usable capacity, even if `te_vram == 0`...
+        assert!(should_preserve_matching_te(true, true, 60 * gib, 0, total_h100));
+        assert!(should_preserve_matching_te(
+            true,
+            true,
+            60 * gib,
+            16 * gib,
+            total_h100
+        ));
+        // ...but MUST NOT preserve TE when higher-res / ref-edit pushes `post_te + te_vram > usable`.
+        assert!(!should_preserve_matching_te(
+            true,
+            true,
+            66 * gib,
+            16 * gib,
+            total_h100
+        ));
+
+        // In fallback escalation (`has_idle_llm = !in_flight`), a cold switch whose sibling
+        // demotion wasn't enough MUST reclaim idle LLM AFTER `DemoteSiblingToRam` and BEFORE
+        // `HardEvictSibling` instead of hard-evicting siblings while pinning an idle LLM.
+        let siblings = vec![SiblingVramCandidate {
+            name: "moss-image".into(),
+            last_used_seq: 10,
+            residency: Some(WarmResidency::Gpu),
+            warm_level: Some(Level::Gpu),
+        }];
+        let cold_fallback =
+            plan_vram_pressure_evictions(8 * gib, 62 * gib, &siblings, true, false, false);
+        assert_eq!(
+            cold_fallback,
+            vec![
+                VramEvictionAction::DemoteSiblingToRam("moss-image".into()),
+                VramEvictionAction::ReclaimIdleLlm,
+                VramEvictionAction::HardEvictSibling("moss-image".into()),
+            ]
+        );
+        // Warm fallback escalation (`incoming_already_on_gpu = true`) reclaims idle LLM first.
+        let warm_fallback =
+            plan_vram_pressure_evictions(8 * gib, 62 * gib, &siblings, true, false, true);
+        assert_eq!(
+            warm_fallback,
+            vec![
+                VramEvictionAction::ReclaimIdleLlm,
+                VramEvictionAction::DemoteSiblingToRam("moss-image".into()),
+                VramEvictionAction::HardEvictSibling("moss-image".into()),
+            ]
+        );
     }
 
     #[test]

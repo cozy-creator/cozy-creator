@@ -10,10 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde_json::Value;
+use strassen::engine::Engine;
 use strassen::model::RunCallbacks;
 use strassen::{Error, Result};
 
-use crate::llm_client::decode_base64;
+use crate::llm_client::{SharedLlmClientCache, decode_base64};
 use crate::server::send_progress_frame;
 
 /// Strictly parse a `"sha256:<64-lowercase-hex>"` TensorFS digest reference.
@@ -1015,6 +1016,124 @@ pub fn maybe_preserve_edit_rgb8_masked(
     blend_outpaint_mask_rgb8(&preserved, &generated_rgb, mask)
 }
 
+/// Returns `true` when `err` represents GPU VRAM exhaustion (`Error::OutOfMemory` or a CUDA
+/// OOM string wrapped in a driver/kernel error).
+pub(crate) fn is_vram_oom_error(err: &Error) -> bool {
+    if matches!(err, Error::OutOfMemory(_)) {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("cuda_error_out_of_memory") || msg.contains("out of memory")
+}
+
+/// Query live free VRAM bytes `(total - used)` on `engine` when available (`Some`), or `None`.
+#[inline]
+pub(crate) fn query_engine_free_vram(engine: &Engine) -> Option<u64> {
+    engine
+        .mem_info()
+        .map(|(used, total)| total.saturating_sub(used))
+}
+
+/// Stage 1 non-evicting GPU ephemera trim prior to VAE decode: releases scratch slabs,
+/// CUDA Graph mempool, and idle unpinned `varena` slabs while preserving DiT VMM weight pages,
+/// captured `StepGraph`s (`graph_scratch_generation`), and warm `cozy-llama` text encoders.
+pub(crate) fn release_engine_ephemera_only(engine: &Engine) {
+    engine.release_ephemeral_buffers();
+    let _ = engine.trim_device_graph_mempool();
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    {
+        let dev = engine.device_ordinal();
+        if dev >= 0 {
+            let _ = strassen::internal::alloc::reclaim_idle(dev, false);
+        }
+    }
+    #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+    engine.reclaim_driver_room();
+}
+
+/// Staged pre-VAE-decode / OOM-retry VRAM reclaim that avoids evicting warm `cozy-llama` TEs
+/// unless releasing DiT ephemera (Stage 1) and cuDNN scratch + DiT VMM weight pages (Stage 2)
+/// still leaves free VRAM below `min_free_bytes` (or `force_llm == true`).
+pub(crate) fn reclaim_vram_for_vae_decode(
+    engine: &Engine,
+    min_free_bytes: u64,
+    llm_cache: Option<&SharedLlmClientCache>,
+    force_llm: bool,
+) {
+    release_engine_ephemera_only(engine);
+    if !force_llm
+        && let Some(free) = query_engine_free_vram(engine)
+        && free >= min_free_bytes
+    {
+        return;
+    }
+
+    let _ = engine.release_cudnn_scratch();
+    let _ = engine.reclaim_own_vmm_weights();
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    {
+        let dev = engine.device_ordinal();
+        if dev >= 0 {
+            let _ = strassen::internal::alloc::reclaim_idle(dev, true);
+            if !force_llm
+                && let Some(free) = query_engine_free_vram(engine)
+                && free >= min_free_bytes
+            {
+                return;
+            }
+            if let Some(cache) = llm_cache {
+                let threshold = if force_llm {
+                    0
+                } else {
+                    crate::llm_client::SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES
+                };
+                let _ = cache.reclaim_idle_if_above(dev, threshold, force_llm);
+            }
+        }
+    }
+    #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+    {
+        engine.reclaim_driver_room();
+        let _ = (force_llm, llm_cache);
+    }
+}
+
+/// Execute a VAE decode closure with a pre-decode free-VRAM guard (`< min_free_bytes` triggers soft
+/// reclaim before allocating decode scratch) and a single aggressive-reclaim retry (`is_retry = true`)
+/// on [`is_vram_oom_error`].
+pub(crate) fn decode_with_vram_guard_and_retry<T>(
+    model_label: &str,
+    min_free_bytes: u64,
+    query_free: impl Fn() -> Option<u64>,
+    mut reclaim: impl FnMut(bool),
+    mut decode: impl FnMut(bool) -> Result<T>,
+) -> Result<T> {
+    if let Some(free) = query_free()
+        && free < min_free_bytes
+    {
+        tracing::info!(
+            model = model_label,
+            free_mib = free >> 20,
+            min_free_mib = min_free_bytes >> 20,
+            "pre-VAE-decode VRAM guard: free VRAM below threshold, reclaiming idle headroom"
+        );
+        reclaim(false);
+    }
+    match decode(false) {
+        Ok(val) => Ok(val),
+        Err(err) if is_vram_oom_error(&err) => {
+            tracing::warn!(
+                model = model_label,
+                error = %err,
+                "VAE decode hit OOM; aggressively reclaiming idle VRAM + cozy-llama and retrying once"
+            );
+            reclaim(true);
+            decode(true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Bridge `strassen::model::RunCallbacks` to TensorD `Event::Progress` IPC frames + cooperative
 /// cancellation.
 pub(crate) struct IpcStepCallbacks<'a, W: Write + Send> {
@@ -1459,5 +1578,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(untouched_masked, raw);
+
+        // 8. `is_vram_oom_error` and `decode_with_vram_guard_and_retry` handle soft guard + OOM retry.
+        assert!(is_vram_oom_error(&Error::OutOfMemory("oom".into())));
+        assert!(is_vram_oom_error(&Error::Kernel(
+            "cuMemAlloc_v2 failed: CUDA_ERROR_OUT_OF_MEMORY".into()
+        )));
+        assert!(!is_vram_oom_error(&Error::Kernel("bad tensor shape".into())));
+
+        let mut reclaims = Vec::new();
+        let mut retry_flags = Vec::new();
+        let res = decode_with_vram_guard_and_retry(
+            "test-model",
+            4 * 1024,
+            || Some(8 * 1024),
+            |force| reclaims.push(force),
+            |is_retry| {
+                retry_flags.push(is_retry);
+                if !is_retry {
+                    Err(Error::Kernel("out of memory".into()))
+                } else {
+                    Ok("recovered")
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(res, "recovered");
+        assert_eq!(reclaims, vec![true]);
+        assert_eq!(retry_flags, vec![false, true]);
     }
 }

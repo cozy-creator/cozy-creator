@@ -729,16 +729,8 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     };
 
     // Phase 0: Rewrite `<key>` prompt mentions (or apply canonical `UPSCALE_PROMPT` when invoked as
-    // `upscale` with empty prompt) and extract real prompt conditioning via `cozy-llama`
-    // (`[9, 19, 29]` for Dev, `[8, 17, 26]` for Klein) or precomputed `.safetensors` override.
+    // `upscale` with empty prompt).
     let effective_prompt = resolve_flux2_effective_prompt(&params.prompt, extras);
-    let (_profile, text_hs) = prepare_flux2_conditioning_cached(
-        variant_name,
-        &effective_prompt,
-        llm_cfg,
-        llm_cache,
-        precomputed_override,
-    )?;
 
     let (decoded_refs, eff_w, eff_h, outpaint_mask) =
         prepare_flux2_decoded_references(params.width, params.height, extras)?;
@@ -884,6 +876,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     type DenoisedLatentBatch = (Vec<(u64, Vec<f32>)>, u64, bool);
 
     let run_denoise_batch = |runner: &mut Flux2GpuRunner,
+                             text_hs: &crate::llm_client::ExtractedHiddenStates,
                              encoded_refs: Option<&flux_2::EncodedReferences>,
                              start_latent_bf16: Option<&[u8]>,
                              peak: &mut u64,
@@ -1098,12 +1091,26 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             },
         };
 
-        // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load`
-        // and `LlmClientCheckout::drop` account for its live DiT VRAM across `cozy-llama` calls.
+        // Register all active engines while held out of `warm_cache` so `ensure_vram_for_llm_load`
+        // and `LlmClientCheckout::drop` account for live DiT/VAE VRAM across `cozy-llama` calls.
         let _incoming_engine_guard = llm_cache
             .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.runner.engine())));
+        let _incoming_vae_guard = warm.vae_engine.as_ref().and_then(|ve| {
+            llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(ve)))
+        });
 
         let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
+            // Encode real prompt conditioning AFTER registering `warm.runner.engine()` with
+            // `llm_cache` (matching `minimax_h3_image_app` / `moss_image_app` / `qwen_image_2_app`)
+            // so `LlmClientCheckout::drop` sees resident incoming VMM weights cleanly.
+            let (_profile, text_hs) = prepare_flux2_conditioning_cached(
+                variant_name,
+                &effective_prompt,
+                llm_cfg,
+                llm_cache,
+                precomputed_override,
+            )?;
+
             // Phase 0b (flux2_edit): Reuse weight-hash-keyed shared `Flux2Vae` across
             // `flux-2`, `fibo-2`, and `flux-3-klein` (0s VAE reload when weights match).
             let (encoded_refs, start_latent_bf16) = if !decoded_refs.is_empty() {
@@ -1155,6 +1162,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             // Phase 1: Denoise all batch images on the warm `Flux2GpuRunner`.
             let (denoised_latents, actual_per_img_steps, cancelled) = run_denoise_batch(
                 &mut warm.runner,
+                &text_hs,
                 encoded_refs.as_ref(),
                 start_latent_bf16.as_deref(),
                 &mut peak_vram_bytes,
@@ -1165,19 +1173,22 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             }
 
             // Phase 3: Lazily initialize & reuse co-resident `AutoencoderKlGpuDecoder`.
-            // On tight consumer GPUs (<= 40 GiB, e.g. 56-block FLUX.2 Dev on RTX 4090 / 5090),
-            // release DiT ephemeral scratch & idle varena pages before VAE init/decode, and
-            // reclaim DiT VMM weight pages if live free VRAM is still below `FLUX2_VAE_DECODE_MIN_FREE_BYTES`
+            // Proactively trim DiT ephemeral scratch before lazy `vae_engine` init OR when live
+            // free VRAM is below `VAE_TIGHT_TILE_FREE_THRESHOLD_BYTES` (6 GiB) so `varena` does not
+            // invoke `LlmSidecarVramDonor` to evict warm Mistral-24B TE right before W1! Only
+            // reclaim DiT VMM weight pages if free VRAM remains below `FLUX2_VAE_DECODE_MIN_FREE_BYTES`
             // (preserving pinned host slabs, Turbo LoRA, and captured `StepGraph`s).
+            const VAE_TIGHT_TILE_FREE_THRESHOLD_BYTES: u64 = 6 * 1024 * 1024 * 1024;
             let free_before_vae = warm
                 .runner
                 .engine()
                 .mem_info()
                 .map(|(used, total)| total.saturating_sub(used))
                 .unwrap_or(u64::MAX);
-            if free_before_vae < 4 * 1024 * 1024 * 1024 {
-                warm.runner.engine().release_ephemeral_buffers();
-                crate::server::reclaim_gpu_idle(device);
+            if warm.vae_engine.is_none()
+                || free_before_vae < VAE_TIGHT_TILE_FREE_THRESHOLD_BYTES
+            {
+                crate::media_io::release_engine_ephemera_only(warm.runner.engine());
                 let free_after_ephemera = warm
                     .runner
                     .engine()
@@ -1214,7 +1225,6 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 .vae_decoder
                 .as_ref()
                 .expect("FLUX.2 vae_decoder initialized above");
-            const VAE_TIGHT_TILE_FREE_THRESHOLD_BYTES: u64 = 6 * 1024 * 1024 * 1024;
             let mem_info = warm.runner.engine().mem_info();
             let total_vram_bytes = mem_info
                 .map(|(_, total)| total)
@@ -1332,9 +1342,18 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     let _incoming_engine_guard = llm_cache
         .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.runner.engine())));
 
+    let (_profile, text_hs) = prepare_flux2_conditioning_cached(
+        variant_name,
+        &effective_prompt,
+        llm_cfg,
+        llm_cache,
+        precomputed_override,
+    )?;
+
     let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
         let (denoised_latents, actual_per_img_steps, cancelled) = run_denoise_batch(
             &mut warm.runner,
+            &text_hs,
             encoded_refs.as_ref(),
             start_latent_bf16.as_deref(),
             &mut peak_vram_bytes,
