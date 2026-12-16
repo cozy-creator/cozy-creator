@@ -286,6 +286,8 @@ struct LoadedSlot {
     #[allow(dead_code)]
     checkpoint: Arc<Checkpoint>,
     #[allow(dead_code)]
+    snapshot_path: Option<PathBuf>,
+    #[allow(dead_code)]
     store_path: Option<PathBuf>,
 }
 
@@ -3569,7 +3571,8 @@ impl ExecutorSession {
                 && !binding.snapshot.is_empty()
                 && let Some(comp) = ck
                     .header()
-                    .component("model")
+                    .component("prompt_upsampler")
+                    .or_else(|| ck.header().component("model"))
                     .or_else(|| ck.header().components().first())
             {
                 expander_binding = Some((
@@ -3633,6 +3636,8 @@ impl ExecutorSession {
                 LoadedSlot {
                     slot_name,
                     checkpoint: ck,
+                    snapshot_path: (!binding.snapshot.is_empty())
+                        .then(|| PathBuf::from(&binding.snapshot)),
                     store_path,
                 },
             );
@@ -4514,7 +4519,11 @@ impl ExecutorSession {
                 .with_reference_tokens(
                     u32::from(k6_req.first_frame.is_some()) + u32::from(k6_req.last_frame.is_some()),
                 );
-            let steps = k6_req.steps.unwrap_or(10);
+            let steps = k6_req.steps.unwrap_or(if k6_req.upscale {
+                kandinsky_6::KANDINSKY6_SR_DEFAULT_STEPS
+            } else {
+                10
+            });
             let timesteps = loaded
                 .model
                 .as_dit()
@@ -5237,6 +5246,10 @@ impl ExecutorSession {
             if flux3_klein_extras.has_edit_target {
                 features.insert("edit_preserve".into(), Value::from(true));
             }
+            features.insert(
+                "prompt_upsampling".into(),
+                Value::from(flux3_klein_extras.prompt_upsampling),
+            );
         }
         if family == ModelFamily::Krea2 {
             features.insert(
@@ -8883,7 +8896,9 @@ fn build_opportunistic_pre_encode_query(
             ))
         }
         ModelFamily::Flux3Klein => {
-            if prep.flux3_klein_extras.hidden_states_path.is_some() {
+            if prep.flux3_klein_extras.hidden_states_path.is_some()
+                || prep.flux3_klein_extras.prompt_upsampling
+            {
                 return None;
             }
             Some(LlmHiddenStateQuery::flux3_klein_qwen3_vl(
@@ -8893,7 +8908,10 @@ fn build_opportunistic_pre_encode_query(
         }
         ModelFamily::PH3Image => {
             let req = prep.p_h3_image.as_ref()?;
-            if req.hidden_states_path.is_some() || !req.references.is_empty() {
+            if req.hidden_states_path.is_some()
+                || !req.references.is_empty()
+                || req.prompt_upsampling
+            {
                 return None;
             }
             Some(LlmHiddenStateQuery::p_h3_image_qwen3_vl(
@@ -10564,6 +10582,28 @@ fn run_kandinsky6_gpu_dispatch<W: Write + Send>(
         .values()
         .find(|s| s.checkpoint.header().component("tokenizer_2").is_some())
         .map(|s| Arc::clone(&s.checkpoint));
+    let latent_upscaler_checkpoint = loaded.latent_upsampler_checkpoint.clone().or_else(|| {
+        loaded
+            .slots
+            .values()
+            .find(|s| {
+                s.checkpoint
+                    .header()
+                    .component(kandinsky_6::KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT)
+                    .is_some()
+            })
+            .map(|s| Arc::clone(&s.checkpoint))
+    });
+    let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+        &loaded.primary_checkpoint,
+        loaded
+            .slots
+            .iter()
+            .filter(|(k, _)| {
+                !is_slot_unbound(invoke, k) && !matches!(slot_leaf_name(k), "full" | "model")
+            })
+            .map(|(k, s)| (k.as_str(), &s.checkpoint)),
+    );
     let checkpoints = crate::kandinsky_6_app::Kandinsky6Checkpoints {
         primary: Arc::clone(&loaded.primary_checkpoint),
         video_vae: loaded.vae_checkpoint.clone(),
@@ -10571,11 +10611,13 @@ fn run_kandinsky6_gpu_dispatch<W: Write + Send>(
         vocoder: loaded.vocoder_checkpoint.clone(),
         clip: clip_checkpoint,
         tokenizer_2: tokenizer_2_checkpoint,
+        latent_upscaler: latent_upscaler_checkpoint,
     };
     crate::kandinsky_6_app::run_kandinsky6_real_gpu_pipeline(
         &invoke.request_id,
         req,
         &checkpoints,
+        &lora_slots,
         &loaded.warm_runner,
         device_ordinal,
         vram_budget_bytes,
@@ -11406,6 +11448,203 @@ fn resolve_minimax_h3_image_expander(
     None
 }
 
+/// Resolve the optional FLUX.3 Klein official prompt upsampler (`flux-3-image-klein-pup`) slot
+/// only when `prompt_upsampling` is explicitly enabled so cold `prompt_upsampling = false` runs
+/// never trigger on-demand model downloads.
+#[cfg(feature = "cuda")]
+fn resolve_flux3_klein_expander(
+    loaded: &LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    prompt_upsampling: bool,
+) -> Option<crate::flux3_klein_app::Flux3KleinExpanderSlot> {
+    if !prompt_upsampling {
+        return None;
+    }
+    if let Some((snap, store, comp, ck)) = loaded.expander_binding.as_ref().filter(|_| {
+        !loaded
+            .slots
+            .keys()
+            .any(|k| slot_leaf_name(k) == "expander" && is_slot_unbound(invoke, k))
+    }) {
+        let comp_name = ck
+            .header()
+            .component("model")
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| comp.clone());
+        match crate::flux3_klein_app::Flux3KleinExpanderSlot::from_checkpoint(
+            snap.clone(),
+            store.clone(),
+            comp_name,
+            ck,
+        ) {
+            Ok(slot) => return Some(slot),
+            Err(err) => {
+                tracing::warn!(
+                    "flux.3-klein expander asset load failed ({err}); rendering prompt as written"
+                );
+                return None;
+            }
+        }
+    }
+    if let Some((snap, store, comp)) = loaded.upsampler_binding.as_ref().filter(|_| {
+        !loaded
+            .slots
+            .keys()
+            .any(|k| slot_leaf_name(k) == "upsampler" && is_slot_unbound(invoke, k))
+    }) {
+        return Some(crate::flux3_klein_app::Flux3KleinExpanderSlot {
+            snapshot: snap.clone(),
+            store: store.clone(),
+            component: comp.clone(),
+            estimated_weight_bytes: 0,
+            system_prompts: flux_3_klein::Flux3PupSystemPrompts::canonical(),
+        });
+    }
+    match open_invoke_source_checkpoints(invoke, &loaded.slots, loaded.store_root.as_deref()) {
+        Ok(source_slots) => {
+            for (param, ck) in source_slots {
+                let leaf = slot_leaf_name(&param);
+                if leaf != "expander" && leaf != "upsampler" {
+                    continue;
+                }
+                let Some(manifest) = invoke.sources.get(&param) else {
+                    continue;
+                };
+                let Some(comp) = ck
+                    .header()
+                    .component("model")
+                    .or_else(|| ck.header().components().first())
+                else {
+                    continue;
+                };
+                let store = invoke
+                    .store
+                    .clone()
+                    .or_else(|| loaded.slots.values().find_map(|s| s.store_path.clone()))
+                    .or_else(|| loaded.store_root.clone());
+                match crate::flux3_klein_app::Flux3KleinExpanderSlot::from_checkpoint(
+                    PathBuf::from(manifest.trim()),
+                    store,
+                    comp.name.clone(),
+                    &ck,
+                ) {
+                    Ok(slot) => return Some(slot),
+                    Err(err) => {
+                        tracing::warn!(
+                            "flux.3-klein on_demand expander asset load failed ({err}); rendering prompt as written"
+                        );
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                "flux.3-klein on_demand expander open failed ({err}); rendering prompt as written"
+            );
+        }
+    }
+    None
+}
+
+/// Resolve the optional P-Image-OSS (`p-h3-image`) official Qwen3.5-9B `prompt_upsampler` slot
+/// only when `prompt_upsampling` is explicitly enabled. Supports both a dedicated `on_demand`
+/// `expander` slot and the bundled `prompt_upsampler` component inside the primary checkpoint.
+#[cfg(feature = "cuda")]
+fn resolve_p_h3_image_expander(
+    loaded: &LoadedConstruction,
+    invoke: &executor_api::Invoke,
+    prompt_upsampling: bool,
+) -> Option<crate::p_h3_image_app::PH3ImageExpanderSlot> {
+    if !prompt_upsampling {
+        return None;
+    }
+    if let Some((snap, store, comp, ck)) = loaded.expander_binding.as_ref().filter(|_| {
+        !loaded
+            .slots
+            .keys()
+            .any(|k| slot_leaf_name(k) == "expander" && is_slot_unbound(invoke, k))
+    }) {
+        let comp_name = ck
+            .header()
+            .component("prompt_upsampler")
+            .or_else(|| ck.header().component("model"))
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| comp.clone());
+        return Some(crate::p_h3_image_app::PH3ImageExpanderSlot::from_checkpoint(
+            snap.clone(),
+            store.clone(),
+            comp_name,
+            ck,
+        ));
+    }
+    match open_invoke_source_checkpoints(invoke, &loaded.slots, loaded.store_root.as_deref()) {
+        Ok(source_slots) => {
+            for (param, ck) in source_slots {
+                if slot_leaf_name(&param) != "expander" {
+                    continue;
+                }
+                let Some(manifest) = invoke.sources.get(&param) else {
+                    continue;
+                };
+                let Some(comp) = ck
+                    .header()
+                    .component("prompt_upsampler")
+                    .or_else(|| ck.header().component("model"))
+                    .or_else(|| ck.header().components().first())
+                else {
+                    continue;
+                };
+                let store = invoke
+                    .store
+                    .clone()
+                    .or_else(|| loaded.slots.values().find_map(|s| s.store_path.clone()))
+                    .or_else(|| loaded.store_root.clone());
+                return Some(crate::p_h3_image_app::PH3ImageExpanderSlot::from_checkpoint(
+                    PathBuf::from(manifest.trim()),
+                    store,
+                    comp.name.clone(),
+                    &ck,
+                ));
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                "p-h3-image on_demand expander open failed ({err}); falling back to primary checkpoint component if present"
+            );
+        }
+    }
+    if loaded
+        .primary_checkpoint
+        .header()
+        .component("prompt_upsampler")
+        .is_some()
+        && let Some((snap, store)) = loaded
+            .slots
+            .values()
+            .find(|s| {
+                s.snapshot_path.is_some()
+                    && (Arc::ptr_eq(&s.checkpoint, &loaded.primary_checkpoint)
+                        || s.checkpoint.id().sha256 == loaded.primary_checkpoint.id().sha256)
+            })
+            .and_then(|s| {
+                s.snapshot_path.clone().map(|snap| {
+                    (
+                        snap,
+                        s.store_path.clone().or_else(|| loaded.store_root.clone()),
+                    )
+                })
+            })
+    {
+        return Some(crate::p_h3_image_app::PH3ImageExpanderSlot::from_checkpoint(
+            snap,
+            store,
+            "prompt_upsampler".to_owned(),
+            &loaded.primary_checkpoint,
+        ));
+    }
+    None
+}
+
 /// Resolve the optional Ideogram 4.6 `magic_prompt_lora` slot only when `magic_prompt` is
 /// explicitly enabled, so cold `magic_prompt = false` runs never read `system_prompts.json` and
 /// fire `Request::ModelNeed` for an unused LoRA checkpoint.
@@ -11820,7 +12059,9 @@ fn run_gpu_pipeline<W: Write + Send>(
                     })
                     .map(|(k, s)| (k.as_str(), &s.checkpoint)),
             );
-            let (images, cancelled, peak_vram_bytes) =
+            let active_expander =
+                resolve_p_h3_image_expander(loaded, invoke, req_ref.prompt_upsampling);
+            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 crate::p_h3_image_app::run_p_h3_image_real_gpu_pipeline(
                     &invoke.request_id,
                     req_ref,
@@ -11835,6 +12076,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &sidecar_path,
                     &loaded.face_identity_bindings,
                     llm_cfg,
+                    active_expander.as_ref(),
                     llm_cache,
                     cancel_flag,
                     writer,
@@ -11842,7 +12084,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
-                rewritten_prompt: None,
+                rewritten_prompt,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -11861,7 +12103,12 @@ fn run_gpu_pipeline<W: Write + Send>(
                     })
                     .map(|(k, s)| (k.as_str(), &s.checkpoint)),
             );
-            let (images, cancelled, peak_vram_bytes) =
+            let active_expander = resolve_flux3_klein_expander(
+                loaded,
+                invoke,
+                flux3_klein_extras.prompt_upsampling,
+            );
+            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 crate::flux3_klein_app::run_flux3_klein_real_gpu_pipeline(
                     &invoke.request_id,
                     active_dit,
@@ -11877,6 +12124,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                     flux3_klein_extras,
                     &loaded.face_identity_bindings,
                     llm_cfg,
+                    active_expander.as_ref(),
                     llm_cache,
                     cancel_flag,
                     writer,
@@ -11884,7 +12132,7 @@ fn run_gpu_pipeline<W: Write + Send>(
                 .map_err(map_strassen_invoke_err)?;
             Ok(ExecutionOutcome {
                 images,
-                rewritten_prompt: None,
+                rewritten_prompt,
                 cancelled,
                 peak_vram_bytes,
             })
@@ -18721,6 +18969,7 @@ mod tests {
             LoadedSlot {
                 slot_name: "image.models.full".into(),
                 checkpoint: Arc::clone(&full_ck),
+                snapshot_path: None,
                 store_path: None,
             },
         );
@@ -18729,6 +18978,7 @@ mod tests {
             LoadedSlot {
                 slot_name: "image.models.model".into(),
                 checkpoint: Arc::clone(&model_ck),
+                snapshot_path: None,
                 store_path: None,
             },
         );
@@ -18814,6 +19064,7 @@ mod tests {
             LoadedSlot {
                 slot_name: "image.models.vae".into(),
                 checkpoint: Arc::clone(&explicit_vae_ck),
+                snapshot_path: None,
                 store_path: None,
             },
         );
@@ -20804,6 +21055,7 @@ mod tests {
                 LoadedSlot {
                     slot_name: name.to_owned(),
                     checkpoint: Arc::clone(ck),
+                    snapshot_path: None,
                     store_path: None,
                 },
             );
@@ -21326,6 +21578,7 @@ mod tests {
             LoadedSlot {
                 slot_name: "generate.models.model".into(),
                 checkpoint: Arc::clone(&primary_ck),
+                snapshot_path: None,
                 store_path: Some(dir.path().to_path_buf()),
             },
         );
@@ -21509,6 +21762,7 @@ mod tests {
                 LoadedSlot {
                     slot_name: name.to_owned(),
                     checkpoint: ck,
+                    snapshot_path: None,
                     store_path: None,
                 },
             );
@@ -21571,6 +21825,7 @@ mod tests {
             LoadedSlot {
                 slot_name: "prepare.models.vae".to_owned(),
                 checkpoint: prepare_vae_ck,
+                snapshot_path: None,
                 store_path: None,
             },
         );

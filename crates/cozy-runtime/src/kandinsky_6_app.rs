@@ -25,8 +25,10 @@ use std::time::Instant;
 use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use kandinsky_6::{
     KANDINSKY6_AUDIO_SAMPLE_RATE, KANDINSKY6_DEFAULT_FRAMES, KANDINSKY6_DEFAULT_HEIGHT,
-    KANDINSKY6_DEFAULT_WIDTH, KANDINSKY6_FPS, KANDINSKY6_SPATIAL_STRIDE, Kandinsky6Mode,
-    snap_video_frames,
+    KANDINSKY6_DEFAULT_WIDTH, KANDINSKY6_FPS, KANDINSKY6_SPATIAL_STRIDE,
+    KANDINSKY6_SR_DEFAULT_LQ_NOISE_SCALE, KANDINSKY6_SR_DEFAULT_MIN_OVERLAP,
+    KANDINSKY6_SR_DEFAULT_SCALE, KANDINSKY6_SR_DEFAULT_STEPS, Kandinsky6ExpandMode,
+    Kandinsky6Mode, format_kandinsky6_expand_prompt, snap_video_frames,
 };
 use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
@@ -36,8 +38,8 @@ use strassen_media::mux::{Mp4AudioConfig, Mp4StreamWriter, Mp4StreamWriterConfig
 use tensorfs::sha256::hex_digest;
 
 use crate::llm_client::{
-    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
-    resolve_hidden_states_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage,
+    SharedLlmClientCache, resolve_hidden_states_cached, resolve_kandinsky6_expanded_prompt,
 };
 use crate::media_io::ImageInputSource;
 use crate::server::{
@@ -48,14 +50,17 @@ use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
 use crate::minimax_h3_app::resize_rgb8;
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
+use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
 #[cfg(feature = "cuda")]
 use kandinsky_6::{
     AutoencoderKLHunyuanVideo, ClipTextConfig, ClipTextEncoder, ClipTokenizer,
-    HunyuanVideoVaeConfig, KANDINSKY6_DEFAULT_SHIFT, Kandinsky6ConditioningMedia,
-    Kandinsky6Config, Kandinsky6Dit, Kandinsky6GenerateParams, Kandinsky6Pipeline,
+    HunyuanVideoVaeConfig, KANDINSKY6_DEFAULT_SHIFT, KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT,
+    Kandinsky6ConditioningMedia, Kandinsky6Config, Kandinsky6Dit, Kandinsky6GenerateParams,
+    Kandinsky6Pipeline, Kandinsky6SRConfig, Kandinsky6SRLatentUpscalerBank,
+    Kandinsky6SRLatentUpscalerConfig, Kandinsky6SRParams, Kandinsky6SRPipeline,
+    Kandinsky6SRTransformer3DModel, Kandinsky6SRVAE, Kandinsky6SRVaeConfig,
     Kandinsky6TextConditioning, MelConverter44k, MmaudioBigVganVocoder, MmaudioVae,
-    MmaudioVaeConfig, MmaudioVocoderConfig,
+    MmaudioVaeConfig, MmaudioVocoderConfig, looks_like_kandinsky6_sr_component,
 };
 #[cfg(feature = "cuda")]
 use strassen::ctx::StepCtx;
@@ -86,6 +91,11 @@ pub struct Kandinsky6Request {
     pub guidance_scale: Option<f32>,
     pub seed: u64,
     pub generate_audio: bool,
+    pub expand_prompts: bool,
+    pub upscale: bool,
+    pub resolution_scale: f64,
+    pub lq_noise_scale: f64,
+    pub min_overlap: f64,
     pub first_frame: Option<ImageInputSource>,
     pub last_frame: Option<ImageInputSource>,
     pub audio_input: Option<PathBuf>,
@@ -165,7 +175,7 @@ impl Kandinsky6Request {
     /// Parse and validate a Kandinsky 6.0 request payload.
     pub fn from_payload(
         payload: &Value,
-        _entrypoint: &str,
+        entrypoint: &str,
         inputs_map: &BTreeMap<String, PathBuf>,
     ) -> std::result::Result<Self, String> {
         let empty = serde_json::Map::new();
@@ -320,6 +330,70 @@ impl Kandinsky6Request {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
+        let expand_prompts = match obj
+            .get("expand_prompts")
+            .or_else(|| obj.get("prompt_upsampling"))
+        {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("`expand_prompts` must be a boolean".into()),
+        };
+
+        let upscale = entrypoint.to_ascii_lowercase().contains("upscale")
+            || match obj.get("upscale") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err("`upscale` must be a boolean".into()),
+            };
+
+        let resolution_scale = match obj
+            .get("resolution_scale")
+            .or_else(|| obj.get("scale"))
+            .filter(|v| !v.is_null())
+        {
+            None => KANDINSKY6_SR_DEFAULT_SCALE,
+            Some(v) => {
+                let s = v
+                    .as_f64()
+                    .ok_or_else(|| "`resolution_scale` must be 2, 2.25, or 4".to_owned())?;
+                if (s - 2.0).abs() >= 1e-6
+                    && (s - 2.25).abs() >= 1e-6
+                    && (s - 4.0).abs() >= 1e-6
+                {
+                    return Err(format!(
+                        "Kandinsky 6.0 VSR `resolution_scale` ({s}) must be 2, 2.25, or 4"
+                    ));
+                }
+                s
+            }
+        };
+
+        let lq_noise_scale = match obj.get("lq_noise_scale").filter(|v| !v.is_null()) {
+            None => KANDINSKY6_SR_DEFAULT_LQ_NOISE_SCALE,
+            Some(v) => {
+                let s = v
+                    .as_f64()
+                    .ok_or_else(|| "`lq_noise_scale` must be a finite number in (0, 1]".to_owned())?;
+                if !s.is_finite() || s <= 0.0 || s > 1.0 {
+                    return Err(format!("`lq_noise_scale` ({s}) must be in (0, 1]"));
+                }
+                s
+            }
+        };
+
+        let min_overlap = match obj.get("min_overlap").filter(|v| !v.is_null()) {
+            None => KANDINSKY6_SR_DEFAULT_MIN_OVERLAP,
+            Some(v) => {
+                let m = v
+                    .as_f64()
+                    .ok_or_else(|| "`min_overlap` must be a finite number in [0, 1)".to_owned())?;
+                if !m.is_finite() || !(0.0..1.0).contains(&m) {
+                    return Err(format!("`min_overlap` ({m}) must be in [0, 1)"));
+                }
+                m
+            }
+        };
+
         let first_frame = obj
             .get("first_frame")
             .or_else(|| obj.get("image"))
@@ -344,9 +418,17 @@ impl Kandinsky6Request {
         let video_input = obj
             .get("video_input")
             .or_else(|| obj.get("video_path"))
+            .or_else(|| obj.get("video"))
             .filter(|v| !v.is_null())
             .map(|v| resolve_media_path_field(v, inputs_map, "video_input"))
             .transpose()?;
+
+        if upscale && video_input.is_none() {
+            return Err(
+                "Kandinsky 6.0 VSR `upscale` requires a `video` (or `video_input`) file path"
+                    .into(),
+            );
+        }
 
         let hidden_states_path = obj
             .get("hidden_states_path")
@@ -365,6 +447,11 @@ impl Kandinsky6Request {
             guidance_scale,
             seed,
             generate_audio,
+            expand_prompts,
+            upscale,
+            resolution_scale,
+            lq_noise_scale,
+            min_overlap,
             first_frame,
             last_frame,
             audio_input,
@@ -403,9 +490,18 @@ impl Kandinsky6Request {
         features.insert("fps".into(), Value::from(self.fps));
         features.insert("seed".into(), Value::from(self.seed));
         features.insert("audio".into(), Value::from(self.generate_audio));
+        features.insert("expand_prompts".into(), Value::from(self.expand_prompts));
+        features.insert("upscale".into(), Value::from(self.upscale));
+        if self.upscale {
+            features.insert("resolution_scale".into(), Value::from(self.resolution_scale));
+        }
         features.insert(
             "mode".into(),
-            serde_json::to_value(self.inferred_mode()).unwrap_or(Value::String("t2av".into())),
+            if self.upscale {
+                Value::String("vsr".into())
+            } else {
+                serde_json::to_value(self.inferred_mode()).unwrap_or(Value::String("t2av".into()))
+            },
         );
         if let Some(s) = self.steps {
             features.insert("steps".into(), Value::from(s));
@@ -443,6 +539,7 @@ pub(crate) struct Kandinsky6Checkpoints {
     pub vocoder: Option<Arc<Checkpoint>>,
     pub clip: Option<Arc<Checkpoint>>,
     pub tokenizer_2: Option<Arc<Checkpoint>>,
+    pub latent_upscaler: Option<Arc<Checkpoint>>,
 }
 
 /// Resolve Kandinsky 6.0 Qwen2.5-VL-7B `FinalNorm` hidden states via `cozy-llama` IPC (or
@@ -499,12 +596,12 @@ fn mux_kandinsky6_mp4(
     fps: u32,
     num_frames: u32,
     rgb_all: &[u8],
-    audio_mono_f32: Option<(&[f32], u32)>,
+    audio_stereo_f32: Option<(&[f32], &[f32], u32)>,
 ) -> Result<Vec<u8>> {
     let mp4_path = work_dir.join("kandinsky6_out.mp4");
     let mut cfg = Mp4StreamWriterConfig::new(&mp4_path, width, height).with_preset("ultrafast");
     cfg.fps = fps.max(1);
-    cfg.audio = audio_mono_f32.map(|(_, sr)| Mp4AudioConfig {
+    cfg.audio = audio_stereo_f32.map(|(_, _, sr)| Mp4AudioConfig {
         sample_rate: sr,
         channels: 2,
         bitrate_kbps: 192,
@@ -514,10 +611,10 @@ fn mux_kandinsky6_mp4(
     writer
         .push_rgb8_chunk(rgb_all, num_frames as usize)
         .map_err(|e| Error::Kernel(format!("MP4 mux video push: {e}")))?;
-    if let Some((mono, _sr)) = audio_mono_f32 {
+    if let Some((left, right, _sr)) = audio_stereo_f32 {
         writer
-            .push_audio_stereo_f32(mono, mono)
-            .map_err(|e| Error::Kernel(format!("MP4 mux 44.1 kHz audio push: {e}")))?;
+            .push_audio_stereo_f32(left, right)
+            .map_err(|e| Error::Kernel(format!("MP4 mux audio push: {e}")))?;
     }
     let _summary = writer
         .finish()
@@ -654,13 +751,85 @@ fn rgb8_frames_to_5d_tensor(
     }
 }
 
-/// Resident GPU runner for `ModelFamily::Kandinsky6` cached across warm invokes.
+/// Expand a Kandinsky 6.0 prompt using the already-loaded `Qwen2.5-VL-7B` text encoder via
+/// `cozy-llama` IPC (`kandinskylab/kandinsky-6` `beautifier_qwen25.py` verbatim templates).
+fn maybe_expand_kandinsky6_prompt<W: Write + Send>(
+    request_id: &str,
+    req: &Kandinsky6Request,
+    mode: Kandinsky6Mode,
+    llm_cfg: &LlmClientConfig,
+    llm_cache: Option<&SharedLlmClientCache>,
+    writer: &mut W,
+) -> Result<String> {
+    if !req.expand_prompts || req.hidden_states_path.is_some() || req.prompt.trim().is_empty() {
+        return Ok(req.prompt.clone());
+    }
+    let t0 = std::time::Instant::now();
+    let (expand_mode, images) = if let Some(ref ff) = req.first_frame {
+        let (width, height, rgb) = ff.decode_rgb()?;
+        (
+            Kandinsky6ExpandMode::I2va,
+            vec![LlmRgbImage::new(width, height, rgb)?],
+        )
+    } else if req.generate_audio && mode != Kandinsky6Mode::T2v {
+        (Kandinsky6ExpandMode::T2va, Vec::new())
+    } else {
+        (Kandinsky6ExpandMode::T2v, Vec::new())
+    };
+    let chat_prompt = format_kandinsky6_expand_prompt(&req.prompt, expand_mode, !images.is_empty());
+    let expanded = match resolve_kandinsky6_expanded_prompt(
+        llm_cfg,
+        llm_cache,
+        &chat_prompt,
+        &images,
+        req.seed,
+    ) {
+        Ok(Some(text)) if !text.trim().is_empty() => text,
+        Ok(_) => {
+            tracing::warn!(
+                "kandinsky-6 expand_prompts returned empty caption; rendering prompt as written"
+            );
+            req.prompt.clone()
+        }
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(err) => {
+            tracing::warn!(
+                "kandinsky-6 expand_prompts failed ({err}); rendering prompt as written"
+            );
+            req.prompt.clone()
+        }
+    };
+    send_progress_frame(
+        writer,
+        request_id,
+        "expanding prompt",
+        1,
+        1,
+        t0.elapsed().as_secs_f64() * 1000.0,
+        0,
+    )?;
+    Ok(expanded)
+}
+
+#[cfg(feature = "cuda")]
+enum Kandinsky6WarmInner {
+    Ti2va {
+        pipeline: Kandinsky6Pipeline,
+        clip: Option<ClipTextEncoder>,
+        clip_tokenizer: Option<ClipTokenizer>,
+        active_adapters: Vec<WarmAdapterKey>,
+    },
+    Sr {
+        pipeline: Kandinsky6SRPipeline,
+    },
+}
+
+/// Resident GPU runner for `ModelFamily::Kandinsky6` (both TI2VA generation and VSR 2.0
+/// super-resolution) cached across warm invokes.
 #[cfg(feature = "cuda")]
 pub(crate) struct WarmKandinsky6Runner {
     engine: Arc<Engine>,
-    pipeline: Kandinsky6Pipeline,
-    clip: Option<ClipTextEncoder>,
-    clip_tokenizer: Option<ClipTokenizer>,
+    inner: Kandinsky6WarmInner,
 }
 
 #[cfg(feature = "cuda")]
@@ -730,13 +899,14 @@ fn load_clip_tokenizer_from_checkpoint(ck: &Checkpoint) -> Option<ClipTokenizer>
     ClipTokenizer::from_vocab_and_merges(&vocab_bytes?, &merges_bytes?).ok()
 }
 
-/// Live CUDA GPU execution for `ModelFamily::Kandinsky6`.
+/// Live CUDA GPU execution for `ModelFamily::Kandinsky6` (TI2VA generation + VSR 2.0 upscale).
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
     request_id: &str,
     req: &Kandinsky6Request,
     checkpoints: &Kandinsky6Checkpoints,
+    lora_slots: &[(String, Arc<Checkpoint>, f32)],
     warm_cache: &ConstructionWarmCache,
     device: i32,
     vram_budget_bytes: u64,
@@ -748,6 +918,34 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<Kandinsky6Output> {
+    let is_sr_checkpoint = checkpoints
+        .primary
+        .component("transformer")
+        .ok()
+        .is_some_and(looks_like_kandinsky6_sr_component);
+    if req.upscale || is_sr_checkpoint {
+        if !is_sr_checkpoint {
+            return Err(Error::Config(
+                "Kandinsky 6.0 `upscale` requires a Kandinsky-6.0-VSR-2.0 checkpoint (`Kandinsky6SRTransformer3DModel`), not a base TI2VA checkpoint"
+                    .into(),
+            ));
+        }
+        return run_kandinsky6_sr_real_gpu_pipeline(
+            request_id,
+            req,
+            checkpoints,
+            warm_cache,
+            device,
+            vram_budget_bytes,
+            vram_cap_bytes,
+            sidecar_path,
+            llm_cache,
+            work_dir,
+            cancel_flag,
+            writer,
+        );
+    }
+
     let find_opt_comp = |opt_ck: Option<&Arc<Checkpoint>>, names: &[&str]| -> Option<(Arc<Checkpoint>, String)> {
         if let Some(ck) = opt_ck {
             for &name in names {
@@ -794,6 +992,7 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
         .map(|ck| ck.id().sha256.clone())
         .unwrap_or_else(|| "primary".to_owned());
     let quant_policy = QuantPolicy::auto();
+    let requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
     let warm_key = build_kandinsky6_warm_key(
         device,
         vram_budget_bytes,
@@ -811,7 +1010,27 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
         let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
     }
     let mut warm = match cached {
-        Some(WarmRunner::Kandinsky6(runner)) => *runner,
+        Some(WarmRunner::Kandinsky6(mut runner)) => {
+            if let Kandinsky6WarmInner::Ti2va {
+                ref mut pipeline,
+                ref mut active_adapters,
+                ..
+            } = runner.inner
+                && *active_adapters != requested_adapters
+            {
+                let t_swap = Instant::now();
+                let lora_set =
+                    crate::lora_slots::load_transformer_lora_set("Kandinsky 6.0", lora_slots)?;
+                pipeline.set_loras(lora_set);
+                *active_adapters = requested_adapters.clone();
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "Kandinsky 6.0 warm runner hot-swapped transformer LoRAs"
+                );
+            }
+            *runner
+        }
         _ => {
             let engine = Engine::cuda(
                 EngineConfig::new()
@@ -835,6 +1054,8 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let dit = Kandinsky6Dit::load(&dit_cfg, dit_loader)
                 .map_err(|e| Error::Config(e.to_string()))?;
+            let lora_set =
+                crate::lora_slots::load_transformer_lora_set("Kandinsky 6.0", lora_slots)?;
 
             let vvae_comp = vvae_ck
                 .component(&vvae_name)
@@ -925,12 +1146,16 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
             };
 
             let pipeline =
-                Kandinsky6Pipeline::new(dit, Some(video_vae), audio_vae, vocoder, Some(mel), true);
+                Kandinsky6Pipeline::new(dit, Some(video_vae), audio_vae, vocoder, Some(mel), true)
+                    .with_loras(lora_set);
             WarmKandinsky6Runner {
                 engine,
-                pipeline,
-                clip,
-                clip_tokenizer,
+                inner: Kandinsky6WarmInner::Ti2va {
+                    pipeline,
+                    clip,
+                    clip_tokenizer,
+                    active_adapters: requested_adapters,
+                },
             }
         }
     };
@@ -950,6 +1175,383 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
         cancel_flag,
         writer,
     );
+    if res.is_ok() {
+        warm_cache.insert(warm_key, WarmRunner::Kandinsky6(Box::new(warm)));
+    }
+    res
+}
+
+/// Live CUDA GPU execution for Kandinsky 6.0 VSR 2.0 (`Kandinsky6SRPipeline`), preserving the
+/// source video's original stereo audio track cleanly in the upscaled MP4.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run_kandinsky6_sr_real_gpu_pipeline<W: Write + Send>(
+    request_id: &str,
+    req: &Kandinsky6Request,
+    checkpoints: &Kandinsky6Checkpoints,
+    warm_cache: &ConstructionWarmCache,
+    device: i32,
+    vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    sidecar_path: &Path,
+    llm_cache: Option<&SharedLlmClientCache>,
+    work_dir: &Path,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<Kandinsky6Output> {
+    let vid_path = req.video_input.as_deref().ok_or_else(|| {
+        Error::Config(
+            "Kandinsky 6.0 VSR `upscale` requires a `video` (or `video_input`) file path".into(),
+        )
+    })?;
+
+    let probe = strassen_media::mux::Mp4Reader::probe(vid_path).map_err(|e| {
+        Error::Kernel(format!(
+            "failed to probe Kandinsky 6.0 VSR input video {}: {e}",
+            vid_path.display()
+        ))
+    })?;
+    let fps = if probe.fps().is_finite() && probe.fps() > 0.0 {
+        probe.fps()
+    } else {
+        req.fps
+    };
+    let decoded = strassen_media::mux::Mp4Reader::read_video_frames_rgb8(vid_path, 0, None)
+        .map_err(|e| {
+            Error::Kernel(format!(
+                "failed to decode Kandinsky 6.0 VSR input video {}: {e}",
+                vid_path.display()
+            ))
+        })?;
+    if decoded.frame_count == 0 {
+        return Err(Error::Config(format!(
+            "Kandinsky 6.0 VSR input video {} contained zero decodable frames",
+            vid_path.display()
+        )));
+    }
+    let audio_sr = probe
+        .audio_sample_rate
+        .unwrap_or(KANDINSKY6_AUDIO_SAMPLE_RATE);
+    let preserved_audio = if probe.has_audio {
+        let aud = strassen_media::mux::Mp4Reader::read_audio_stereo_f32(
+            vid_path,
+            audio_sr,
+            None,
+            None,
+        )
+        .map_err(|e| {
+            Error::Kernel(format!(
+                "failed to extract original audio from {}: {e}",
+                vid_path.display()
+            ))
+        })?;
+        if aud.left.is_empty() || aud.right.is_empty() {
+            None
+        } else {
+            Some(aud)
+        }
+    } else {
+        None
+    };
+
+    let find_opt_comp = |opt_ck: Option<&Arc<Checkpoint>>, names: &[&str]| -> Option<(Arc<Checkpoint>, String)> {
+        if let Some(ck) = opt_ck {
+            for &name in names {
+                if ck.header().component(name).is_some() {
+                    return Some((Arc::clone(ck), name.to_owned()));
+                }
+            }
+        }
+        for &name in names {
+            if checkpoints.primary.header().component(name).is_some() {
+                return Some((Arc::clone(&checkpoints.primary), name.to_owned()));
+            }
+        }
+        None
+    };
+
+    let (vae_ck, vae_name) = find_opt_comp(checkpoints.video_vae.as_ref(), &["vae", "video_vae"])
+        .ok_or_else(|| {
+            Error::Config(
+                "Kandinsky 6.0 VSR 2.0 is missing required `vae` (K-VAE f16t4) component in Load.models"
+                    .into(),
+            )
+        })?;
+    let lu_pair = find_opt_comp(
+        checkpoints.latent_upscaler.as_ref(),
+        &[KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT],
+    );
+    let tiling_scale = if (req.resolution_scale - 4.0).abs() < 1e-6 {
+        4usize
+    } else {
+        2usize
+    };
+    let lu_tag = lu_pair
+        .as_ref()
+        .map(|(ck, n)| format!("{}:{n}", ck.id().sha256))
+        .unwrap_or_else(|| "none".to_owned());
+
+    let quant_policy = QuantPolicy::auto();
+    let warm_key = build_kandinsky6_warm_key(
+        device,
+        vram_budget_bytes,
+        &checkpoints.primary.id().sha256,
+        &vae_ck.id().sha256,
+        &vae_name,
+        &format!("sr:{lu_tag}:scale{tiling_scale}"),
+        "sr",
+        "sr",
+        quant_policy.clone(),
+    );
+
+    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    if let Some(ev_dev) = evicted_device {
+        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+    }
+    let mut warm = match cached {
+        Some(WarmRunner::Kandinsky6(runner)) => *runner,
+        _ => {
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+            )?;
+
+            let dit_comp = checkpoints
+                .primary
+                .component("transformer")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let dit_cfg = Kandinsky6SRConfig::from_component(dit_comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&checkpoints.primary),
+                "transformer",
+                quant_policy.clone(),
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let dit = Kandinsky6SRTransformer3DModel::load(&dit_cfg, dit_loader)
+                .map_err(|e| Error::Config(e.to_string()))?;
+
+            let vae_comp = vae_ck
+                .component(&vae_name)
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let vae_cfg = Kandinsky6SRVaeConfig::from_component(vae_comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let vae_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                vae_ck,
+                &vae_name,
+                QuantPolicy::force_bf16(),
+            )?;
+            let vae = Kandinsky6SRVAE::load(&vae_cfg, vae_loader)
+                .map_err(|e| Error::Config(e.to_string()))?;
+
+            let latent_upscaler = if let Some((ck, name)) = lu_pair {
+                let lu_comp = ck
+                    .component(&name)
+                    .map_err(|e| Error::Weights(e.to_string()))?;
+                let lu_cfg = Kandinsky6SRLatentUpscalerConfig::from_component(lu_comp)
+                    .map_err(|e| Error::Config(e.to_string()))?;
+                if lu_cfg.is_empty() {
+                    tracing::warn!(
+                        component = %name,
+                        "Kandinsky 6.0 VSR latent_upscaler component has neither x2 nor x4 weights; falling back to bilinear pixel upscale + K-VAE re-encode"
+                    );
+                }
+                let lu_loader = WeightLoader::from_checkpoint_live(
+                    Arc::clone(&engine),
+                    ck,
+                    &name,
+                    QuantPolicy::force_bf16(),
+                )?;
+                let bank = Kandinsky6SRLatentUpscalerBank::load_for_scale(
+                    &lu_cfg,
+                    &lu_loader,
+                    tiling_scale,
+                )
+                .map_err(|e| Error::Config(e.to_string()))?;
+                if !bank.supports_scale(tiling_scale) {
+                    tracing::warn!(
+                        tiling_scale,
+                        "Kandinsky 6.0 VSR latent_upscaler missing {tiling_scale}x branch; falling back to bilinear pixel upscale + K-VAE re-encode"
+                    );
+                }
+                Some(bank)
+            } else {
+                None
+            };
+
+            let pipeline = Kandinsky6SRPipeline::new(dit, vae, latent_upscaler);
+            WarmKandinsky6Runner {
+                engine,
+                inner: Kandinsky6WarmInner::Sr { pipeline },
+            }
+        }
+    };
+
+    let _incoming_engine_guard =
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+
+    let res = (|| -> Result<Kandinsky6Output> {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(Kandinsky6Output {
+                mp4_bytes: Vec::new(),
+                width: decoded.width,
+                height: decoded.height,
+                num_frames: decoded.frame_count as u32,
+                fps,
+                has_audio: false,
+                audio_sample_rate: audio_sr,
+                seed: req.seed,
+                prompt: req.prompt.clone(),
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
+
+        let snapped = snap_video_frames(decoded.frame_count as u32) as usize;
+        let frame_bytes = (decoded.width as usize) * (decoded.height as usize) * 3;
+        let mut frames = Vec::with_capacity(snapped);
+        for i in 0..snapped {
+            let src_idx = i.min(decoded.frame_count - 1);
+            frames.push(decoded.data[src_idx * frame_bytes..(src_idx + 1) * frame_bytes].to_vec());
+        }
+
+        let mut ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 256 * 1024 * 1024)?
+            .with_cancel(Arc::clone(&cancel_flag));
+        let video_t = rgb8_frames_to_5d_tensor(&ctx, &frames, decoded.width, decoded.height)?;
+        let steps = req.steps.unwrap_or(KANDINSKY6_SR_DEFAULT_STEPS);
+        let sr_params = Kandinsky6SRParams {
+            resolution_scale: req.resolution_scale,
+            num_inference_steps: steps,
+            lq_noise_scale: req.lq_noise_scale,
+            min_overlap: req.min_overlap,
+            seed: req.seed,
+        };
+
+        let sr_t0 = Instant::now();
+        let mut step_io_err: Option<io::Error> = None;
+        let Kandinsky6WarmInner::Sr { ref mut pipeline } = warm.inner else {
+            return Err(Error::Config(
+                "internal error: expected Kandinsky 6.0 VSR warm runner".into(),
+            ));
+        };
+        let sr_out = match pipeline.upscale(&mut ctx, &video_t, &sr_params, |done, total| {
+            if step_io_err.is_none()
+                && !cancel_flag.load(Ordering::Acquire)
+                && let Err(e) = send_progress_frame(
+                    writer,
+                    request_id,
+                    "upscaling",
+                    done as u64,
+                    total as u64,
+                    sr_t0.elapsed().as_secs_f64() * 1000.0,
+                    done as u64,
+                )
+            {
+                step_io_err = Some(e);
+            }
+        }) {
+            Ok(out) => out,
+            Err(kandinsky_6::Kandinsky6Error::Strassen(Error::Cancelled)) => {
+                return Ok(Kandinsky6Output {
+                    mp4_bytes: Vec::new(),
+                    width: decoded.width,
+                    height: decoded.height,
+                    num_frames: decoded.frame_count as u32,
+                    fps,
+                    has_audio: false,
+                    audio_sample_rate: audio_sr,
+                    seed: req.seed,
+                    prompt: req.prompt.clone(),
+                    cancelled: true,
+                    peak_vram_bytes: 0,
+                });
+            }
+            Err(_) if cancel_flag.load(Ordering::Acquire) => {
+                return Ok(Kandinsky6Output {
+                    mp4_bytes: Vec::new(),
+                    width: decoded.width,
+                    height: decoded.height,
+                    num_frames: decoded.frame_count as u32,
+                    fps,
+                    has_audio: false,
+                    audio_sample_rate: audio_sr,
+                    seed: req.seed,
+                    prompt: req.prompt.clone(),
+                    cancelled: true,
+                    peak_vram_bytes: 0,
+                });
+            }
+            Err(e) => return Err(Error::Kernel(e.to_string())),
+        };
+        if let Some(io_err) = step_io_err {
+            return Err(Error::Io(io_err));
+        }
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(Kandinsky6Output {
+                mp4_bytes: Vec::new(),
+                width: sr_out.width,
+                height: sr_out.height,
+                num_frames: sr_out.num_frames,
+                fps,
+                has_audio: false,
+                audio_sample_rate: audio_sr,
+                seed: req.seed,
+                prompt: req.prompt.clone(),
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
+
+        // Trim any frame padding we added beyond the original decoded frame count so audio and
+        // video duration stay aligned.
+        let out_frames = (decoded.frame_count as u32).min(sr_out.num_frames);
+        let out_frame_bytes = (sr_out.width as usize) * (sr_out.height as usize) * 3;
+        let rgb_trimmed = &sr_out.video_rgb8[..(out_frames as usize) * out_frame_bytes];
+        let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
+
+        let mux_t0 = Instant::now();
+        let audio_tuple = preserved_audio
+            .as_ref()
+            .map(|a| (a.left.as_slice(), a.right.as_slice(), a.sample_rate));
+        let has_audio = audio_tuple.is_some();
+        let mp4_bytes = mux_kandinsky6_mp4(
+            work_dir,
+            sr_out.width,
+            sr_out.height,
+            fps.round().max(1.0) as u32,
+            out_frames,
+            rgb_trimmed,
+            audio_tuple,
+        )?;
+        send_progress_frame(
+            writer,
+            request_id,
+            "muxing",
+            1,
+            1,
+            mux_t0.elapsed().as_secs_f64() * 1000.0,
+            (sr_out.tile_count * steps) as u64 + 1,
+        )?;
+
+        Ok(Kandinsky6Output {
+            mp4_bytes,
+            width: sr_out.width,
+            height: sr_out.height,
+            num_frames: out_frames,
+            fps,
+            has_audio,
+            audio_sample_rate: audio_sr,
+            seed: req.seed,
+            prompt: req.prompt.clone(),
+            cancelled: false,
+            peak_vram_bytes,
+        })
+    })();
+
     if res.is_ok() {
         warm_cache.insert(warm_key, WarmRunner::Kandinsky6(Box::new(warm)));
     }
@@ -984,16 +1586,31 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
         });
     }
 
-    let cfg = warm.pipeline.dit.config().clone();
+    let Kandinsky6WarmInner::Ti2va {
+        ref mut pipeline,
+        ref clip,
+        ref clip_tokenizer,
+        ..
+    } = warm.inner
+    else {
+        return Err(Error::Config(
+            "internal error: expected Kandinsky 6.0 TI2VA warm runner".into(),
+        ));
+    };
+
+    let cfg = pipeline.dit.config().clone();
     let steps = req.steps.unwrap_or_else(|| cfg.variant.default_steps());
     let guidance_scale = req
         .guidance_scale
         .unwrap_or_else(|| cfg.variant.default_guidance());
     let mode = req.inferred_mode();
 
+    let effective_prompt =
+        maybe_expand_kandinsky6_prompt(request_id, req, mode, llm_cfg, llm_cache, writer)?;
+
     let encode_t0 = Instant::now();
     let qwen_hs = prepare_kandinsky6_qwen_conditioning_cached(
-        &req.prompt,
+        &effective_prompt,
         cfg.in_text_dim,
         llm_cfg,
         llm_cache,
@@ -1035,8 +1652,8 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
     };
 
     let encode_clip = |text: &str, ctx: &StepCtx| -> Result<Tensor> {
-        if let Some(ref clip) = warm.clip {
-            let tok = warm.clip_tokenizer.as_ref().ok_or_else(|| {
+        if let Some(clip) = clip {
+            let tok = clip_tokenizer.as_ref().ok_or_else(|| {
                 Error::Config(
                     "Kandinsky 6.0 CLIP `text_encoder_2` requires `tokenizer_2` assets; refusing silent dummy token fallback"
                         .into(),
@@ -1051,7 +1668,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
             ctx.from_host_f32(&vec![0.0f32; cfg.in_text_dim2], [1, cfg.in_text_dim2])
         }
     };
-    let clip_pooled = encode_clip(&req.prompt, &ctx)?;
+    let clip_pooled = encode_clip(&effective_prompt, &ctx)?;
     let neg_clip_pooled = if neg_qwen_embeds.is_some() {
         Some(encode_clip(&req.negative_prompt, &ctx)?)
     } else {
@@ -1140,8 +1757,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
 
     let gen_t0 = Instant::now();
     let mut step_io_err: Option<io::Error> = None;
-    let out = warm
-        .pipeline
+    let out = pipeline
         .generate(&mut ctx, &params, &text, &media, |step_idx, total| {
             if step_io_err.is_none()
                 && !cancel_flag.load(Ordering::Acquire)
@@ -1186,7 +1802,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
     let audio_tuple = out
         .audio_pcm_f32
         .as_deref()
-        .map(|pcm| (pcm, out.audio_sample_rate));
+        .map(|pcm| (pcm, pcm, out.audio_sample_rate));
     let has_audio = audio_tuple.is_some();
     let mp4_bytes = mux_kandinsky6_mp4(
         work_dir,
@@ -1216,7 +1832,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
         has_audio,
         audio_sample_rate: out.audio_sample_rate,
         seed: req.seed,
-        prompt: req.prompt.clone(),
+        prompt: effective_prompt,
         cancelled: false,
         peak_vram_bytes,
     })
@@ -1233,15 +1849,29 @@ pub fn run_kandinsky6_synthetic_pipeline<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<Kandinsky6Output> {
-    let _hs = prepare_kandinsky6_qwen_conditioning_cached(
-        &req.prompt,
-        3584,
-        llm_cfg,
-        llm_cache,
-        req.hidden_states_path.as_deref(),
-    )?;
+    let mode = req.inferred_mode();
+    let effective_prompt = if req.upscale {
+        req.prompt.clone()
+    } else {
+        let p = maybe_expand_kandinsky6_prompt(request_id, req, mode, llm_cfg, llm_cache, writer)?;
+        let _hs = prepare_kandinsky6_qwen_conditioning_cached(
+            &p,
+            3584,
+            llm_cfg,
+            llm_cache,
+            req.hidden_states_path.as_deref(),
+        )?;
+        p
+    };
 
-    let total_steps = req.steps.unwrap_or(10).max(1) as u64;
+    let total_steps = req
+        .steps
+        .unwrap_or(if req.upscale {
+            KANDINSKY6_SR_DEFAULT_STEPS
+        } else {
+            10
+        })
+        .max(1) as u64;
     for s in 1..=total_steps {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(Kandinsky6Output {
@@ -1253,12 +1883,20 @@ pub fn run_kandinsky6_synthetic_pipeline<W: Write + Send>(
                 has_audio: false,
                 audio_sample_rate: KANDINSKY6_AUDIO_SAMPLE_RATE,
                 seed: req.seed,
-                prompt: req.prompt.clone(),
+                prompt: effective_prompt,
                 cancelled: true,
                 peak_vram_bytes: 0,
             });
         }
-        send_progress_frame(writer, request_id, "denoising", s, total_steps, 0.2, s)?;
+        send_progress_frame(
+            writer,
+            request_id,
+            if req.upscale { "upscaling" } else { "denoising" },
+            s,
+            total_steps,
+            0.2,
+            s,
+        )?;
     }
 
     let smoke_w = req.width.clamp(64, 128) & !1;
@@ -1283,8 +1921,12 @@ pub fn run_kandinsky6_synthetic_pipeline<W: Write + Send>(
     .round()
     .max(1024.0) as usize;
     let mono = vec![0.0f32; samples];
-    let want_audio = req.generate_audio && req.inferred_mode() != Kandinsky6Mode::T2v;
-    let audio = want_audio.then_some((mono.as_slice(), KANDINSKY6_AUDIO_SAMPLE_RATE));
+    let want_audio = req.generate_audio && mode != Kandinsky6Mode::T2v;
+    let audio = want_audio.then_some((
+        mono.as_slice(),
+        mono.as_slice(),
+        KANDINSKY6_AUDIO_SAMPLE_RATE,
+    ));
 
     let mp4_bytes = mux_kandinsky6_mp4(
         work_dir,
@@ -1314,7 +1956,7 @@ pub fn run_kandinsky6_synthetic_pipeline<W: Write + Send>(
         has_audio: want_audio,
         audio_sample_rate: KANDINSKY6_AUDIO_SAMPLE_RATE,
         seed: req.seed,
-        prompt: req.prompt.clone(),
+        prompt: effective_prompt,
         cancelled: false,
         peak_vram_bytes: 0,
     })
@@ -1455,5 +2097,65 @@ mod tests {
         assert!(!q.include_final_norm);
         assert!(q.parse_special);
         assert!(!q.add_special_tokens);
+    }
+
+    #[test]
+    fn kandinsky6_expand_prompts_and_vsr_upscale_parsing() {
+        let empty = BTreeMap::new();
+        let exp = Kandinsky6Request::from_payload(
+            &json!({ "prompt": "a dog barking", "expand_prompts": true }),
+            "generate",
+            &empty,
+        )
+        .expect("expand_prompts valid");
+        assert!(exp.expand_prompts);
+        assert!(!exp.upscale);
+
+        // Non-boolean expand_prompts fails loudly.
+        assert!(
+            Kandinsky6Request::from_payload(
+                &json!({ "prompt": "hi", "expand_prompts": "yes" }),
+                "generate",
+                &empty,
+            )
+            .is_err()
+        );
+
+        // VSR upscale entrypoint requires `video` and validates scale in {2, 2.25, 4}.
+        assert!(
+            Kandinsky6Request::from_payload(&json!({}), "upscale", &empty).is_err()
+        );
+        let vsr = Kandinsky6Request::from_payload(
+            &json!({ "video": "/tmp/in.mp4", "resolution_scale": 2.25, "steps": 2 }),
+            "upscale",
+            &empty,
+        )
+        .expect("valid VSR upscale request");
+        assert!(vsr.upscale);
+        assert!((vsr.resolution_scale - 2.25).abs() < 1e-6);
+        assert_eq!(vsr.steps, Some(2));
+        assert_eq!(vsr.video_input.as_deref(), Some(Path::new("/tmp/in.mp4")));
+
+        assert!(
+            Kandinsky6Request::from_payload(
+                &json!({ "video": "/tmp/in.mp4", "resolution_scale": 3.0 }),
+                "upscale",
+                &empty,
+            )
+            .is_err()
+        );
+
+        // Verbatim upstream Qwen2.5-VL prompt expander formatting.
+        let p_t2v = format_kandinsky6_expand_prompt("ocean waves", Kandinsky6ExpandMode::T2v, false);
+        assert!(p_t2v.contains("IImportantly!"));
+        assert!(p_t2v.contains("ocean waves"));
+        assert!(p_t2v.ends_with("<|im_start|>assistant\n"));
+        let p_t2va =
+            format_kandinsky6_expand_prompt("ocean waves", Kandinsky6ExpandMode::T2va, false);
+        assert!(p_t2va.contains("<AUDCAP>"));
+        assert!(p_t2va.contains("ocean waves"));
+        let p_i2va = format_kandinsky6_expand_prompt("pan left", Kandinsky6ExpandMode::I2va, true);
+        assert!(p_i2va.contains("<__media__>"));
+        assert!(p_i2va.contains("pan left"));
     }
 }

@@ -1835,6 +1835,86 @@ impl LlmGenerateQuery {
         }
     }
 
+    /// Build a `black-forest-labs/flux-3-klein-upsampler` (Qwen3.5-9B) prompt-upsampling query
+    /// matching `flux3/pup.py` (`temperature=0.0`, `top_p=0.95`, `top_k=20`, `max_tokens=3584`,
+    /// `presence_penalty=1.5` for T2I / `0.0` for I2I, `n_ctx=8192`).
+    pub fn flux3_klein_upsampler(
+        plan: &flux_3_klein::Flux3PupPlan,
+        images: Vec<LlmRgbImage>,
+        seed: u64,
+    ) -> Self {
+        let pp = plan.mode.presence_penalty();
+        Self {
+            prompt: plan.chat_prompt.clone(),
+            max_tokens: flux_3_klein::FLUX3_PUP_MAX_TOKENS,
+            temperature: flux_3_klein::FLUX3_PUP_TEMPERATURE,
+            top_p: flux_3_klein::FLUX3_PUP_TOP_P,
+            top_k: Some(flux_3_klein::FLUX3_PUP_TOP_K),
+            presence_penalty: (pp != 0.0).then_some(pp),
+            seed: (seed & 0xFFFF_FFFF) as u32,
+            stop: flux_3_klein::FLUX3_PUP_STOP_TOKENS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            images,
+            n_ctx: Some(flux_3_klein::FLUX3_PUP_MIN_N_CTX),
+        }
+    }
+
+    /// Build a `PrunaAI/P-Image-OSS` Qwen3.5-9B `prompt_upsampler` query matching
+    /// `diffusers/modular_pipelines/p_image_oss/prompt_upsampler.py` (`do_sample=False`,
+    /// `max_new_tokens=1024` T2I / `1536` Edit).
+    pub fn p_h3_image_upsampler(
+        chat_prompt: String,
+        images: Vec<LlmRgbImage>,
+        seed: u64,
+    ) -> Self {
+        let is_edit = !images.is_empty();
+        Self {
+            prompt: chat_prompt,
+            max_tokens: if is_edit {
+                minimax_h3::PH3_UPSAMPLER_EDIT_MAX_TOKENS
+            } else {
+                minimax_h3::PH3_UPSAMPLER_T2I_MAX_TOKENS
+            },
+            temperature: minimax_h3::PH3_UPSAMPLER_TEMPERATURE,
+            top_p: minimax_h3::PH3_UPSAMPLER_TOP_P,
+            top_k: None,
+            presence_penalty: None,
+            seed: (seed & 0xFFFF_FFFF) as u32,
+            stop: minimax_h3::PH3_UPSAMPLER_STOP_TOKENS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            images,
+            n_ctx: None,
+        }
+    }
+
+    /// Build a Kandinsky 6.0 `expand_prompts=True` query reusing the already-loaded `Qwen2.5-VL-7B`
+    /// text encoder (`kandinsky/core/components/beautifier/qwen25.py`).
+    pub fn kandinsky6_expand_prompt(
+        chat_prompt: String,
+        images: Vec<LlmRgbImage>,
+        seed: u64,
+    ) -> Self {
+        Self {
+            prompt: chat_prompt,
+            max_tokens: kandinsky_6::KANDINSKY6_EXPAND_MAX_TOKENS,
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: Some(40),
+            presence_penalty: None,
+            seed: (seed & 0xFFFF_FFFF) as u32,
+            stop: kandinsky_6::KANDINSKY6_EXPAND_STOP_TOKENS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            images,
+            n_ctx: None,
+        }
+    }
+
     pub fn to_prepare_payload(&self) -> Value {
         let mut obj = serde_json::Map::new();
         obj.insert("mode".into(), json!("generate"));
@@ -6600,6 +6680,79 @@ pub fn resolve_qwen_image_2_expander_caption(
         "qwen-image-2 prompt enhancer produced no parseable JSON rewrite"
     );
     Ok(None)
+}
+
+/// Invoke `black-forest-labs/flux-3-image-klein-pup` (Qwen3.5-9B) via `cozy-llama`'s `generate`
+/// endpoint and reconcile locked bounding boxes when `plan.locked_boxes` is present.
+pub fn resolve_flux3_klein_upsampler_caption(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    plan: &flux_3_klein::Flux3PupPlan,
+    images: &[LlmRgbImage],
+    seed: u64,
+) -> Result<Option<String>> {
+    let eff = config.with_env_defaults();
+    if eff.endpoint.is_none() && !eff.auto_spawn {
+        return Err(Error::Config(format!(
+            "FLUX.3 Klein prompt upsampler requires a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`)"
+        )));
+    }
+    let query = LlmGenerateQuery::flux3_klein_upsampler(plan, images.to_vec(), seed);
+    let raw_text = generate_caption_cached(&eff, client_cache, &query)?;
+    Ok(flux_3_klein::finalize_flux3_pup_caption(
+        &raw_text,
+        plan.locked_boxes.as_deref(),
+    ))
+}
+
+/// Invoke `PrunaAI/P-Image-OSS` Qwen3.5-9B `prompt_upsampler` via `cozy-llama`'s `generate`
+/// endpoint and extract/validate the prompt following `</think>`.
+pub fn resolve_p_h3_image_upsampler_caption(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    chat_prompt: &str,
+    images: &[LlmRgbImage],
+    seed: u64,
+) -> Result<Option<String>> {
+    let eff = config.with_env_defaults();
+    if eff.endpoint.is_none() && !eff.auto_spawn {
+        return Err(Error::Config(format!(
+            "p-h3-image prompt upsampler requires a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`)"
+        )));
+    }
+    let query =
+        LlmGenerateQuery::p_h3_image_upsampler(chat_prompt.to_owned(), images.to_vec(), seed);
+    let raw_text = generate_caption_cached(&eff, client_cache, &query)?;
+    Ok(minimax_h3::parse_ph3_upsampler_answer(
+        &raw_text,
+        !images.is_empty(),
+    ))
+}
+
+/// Invoke Kandinsky 6.0's built-in `expand_prompts=True` beautifier reusing the already-loaded
+/// `Qwen2.5-VL-7B` text encoder via `cozy-llama`'s `generate` endpoint.
+pub fn resolve_kandinsky6_expanded_prompt(
+    config: &LlmClientConfig,
+    client_cache: Option<&SharedLlmClientCache>,
+    chat_prompt: &str,
+    images: &[LlmRgbImage],
+    seed: u64,
+) -> Result<Option<String>> {
+    let eff = config.with_env_defaults();
+    if eff.endpoint.is_none() && !eff.auto_spawn {
+        return Err(Error::Config(format!(
+            "Kandinsky 6.0 expand_prompts requires a live `cozy-llama` IPC endpoint (`{ENV_COZY_LLAMA_SOCKET}` / `--llm-socket`)"
+        )));
+    }
+    let query =
+        LlmGenerateQuery::kandinsky6_expand_prompt(chat_prompt.to_owned(), images.to_vec(), seed);
+    let raw_text = generate_caption_cached(&eff, client_cache, &query)?;
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
 }
 
 /// Optionally invoke `briaai/fibo-vlm` or `briaai/fibo-edit-vlm` via `cozy-llama`'s `generate`
