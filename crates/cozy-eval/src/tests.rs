@@ -5285,7 +5285,7 @@ fn native_strassen_dinov2_safetensors_standard_registers_swiglu_and_interp_round
 
     // 4. Dinov2DistributionScorer (identical sets -> FID ~ 0; shifted sets -> FID > 0)
     let std_arc = StdArc::new(std_scorer);
-    let dist_scorer = Dinov2DistributionScorer::new(std_arc).with_kid_params(4, 3);
+    let dist_scorer = Dinov2DistributionScorer::new(std_arc.clone()).with_kid_params(4, 3);
     let set_a = [&img_grad, &img_grad2, &img_checker];
     let set_b = [
         &img_checker,
