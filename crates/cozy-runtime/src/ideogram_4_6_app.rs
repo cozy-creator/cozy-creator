@@ -133,6 +133,8 @@ pub struct Ideogram46RequestExtras {
     /// Ordered reference images for multi-ref / multi-turn editing (with any `<edit:name>` target
     /// promoted to index `0`).
     pub references: Vec<ImageInputSource>,
+    /// Ordered reference mention keys matching `references` (`<key>` / `<edit:key>` -> `image N`).
+    pub reference_keys: Vec<String>,
     /// Optional binary inpaint edit mask.
     pub mask: Option<ImageInputSource>,
     /// `true` strictly when an `<edit:name>` (`role == "edit"`) image reference is present.
@@ -163,6 +165,7 @@ impl Default for Ideogram46RequestExtras {
     fn default() -> Self {
         Self {
             references: Vec::new(),
+            reference_keys: Vec::new(),
             mask: None,
             has_edit_target: false,
             edit_frame: None,
@@ -205,11 +208,13 @@ impl Ideogram46RequestExtras {
         }
 
         let mut references = Vec::new();
+        let mut reference_keys = Vec::new();
         let mut has_edit_target = false;
         let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
         if !extracted.image_references.is_empty() {
             has_edit_target = extracted.promote_edit_to_front();
-            for (_, src) in extracted.image_references {
+            for (key, src) in extracted.image_references {
+                reference_keys.push(key);
                 references.push(src);
             }
         }
@@ -227,6 +232,15 @@ impl Ideogram46RequestExtras {
                 let mut edit_idx: Option<usize> = None;
                 for (i, item) in arr.iter().enumerate() {
                     let role = parse_reference_role_field(item)?;
+                    let ref_key = item
+                        .as_object()
+                        .and_then(|m| {
+                            m.get("key")
+                                .or_else(|| m.get("name"))
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("")
+                        .to_owned();
                     let idx = references.len();
                     record_edit_reference_index(&mut edit_idx, idx, role)?;
                     references.push(ImageInputSource::from_json(
@@ -234,18 +248,31 @@ impl Ideogram46RequestExtras {
                         inputs_map,
                         &format!("reference_images[{i}]"),
                     )?);
+                    reference_keys.push(ref_key);
                 }
                 if let Some(idx) = edit_idx {
                     if idx > 0 {
                         let edit_src = references.remove(idx);
+                        let edit_key = reference_keys.remove(idx);
                         references.insert(0, edit_src);
+                        reference_keys.insert(0, edit_key);
                     }
                     has_edit_target = true;
                 }
             } else if let Some(single) = obj.get("image").filter(|v| !v.is_null()) {
                 let role = parse_reference_role_field(single)?;
+                let ref_key = single
+                    .as_object()
+                    .and_then(|m| {
+                        m.get("key")
+                            .or_else(|| m.get("name"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("")
+                    .to_owned();
                 has_edit_target = role == crate::media_io::ReferenceRole::Edit;
                 references.push(ImageInputSource::from_json(single, inputs_map, "image")?);
+                reference_keys.push(ref_key);
             }
         }
 
@@ -310,6 +337,7 @@ impl Ideogram46RequestExtras {
 
         Ok(Self {
             references,
+            reference_keys,
             mask,
             has_edit_target,
             edit_frame,
@@ -572,6 +600,91 @@ pub(crate) struct PreparedIdeogram46Inputs {
     hs: ExtractedHiddenStates,
 }
 
+/// Rewrite `<key>` and `<edit:key>` mentions into 1-based `image N` labels before Magic Prompt
+/// expansion and Qwen3-VL-8B prompt encoding.
+pub fn resolve_ideogram46_effective_prompt(
+    prompt: &str,
+    extras: &Ideogram46RequestExtras,
+) -> String {
+    if extras.reference_keys.is_empty() || !prompt.contains('<') {
+        return prompt.to_owned();
+    }
+    let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
+    for (idx, key) in extras.reference_keys.iter().enumerate() {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        replacements
+            .entry(trimmed)
+            .or_insert_with(|| format!("image {}", idx + 1));
+    }
+    if replacements.is_empty() {
+        return prompt.to_owned();
+    }
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>') {
+            let candidate = after_open[..close].trim();
+            let lookup = candidate
+                .get(..5)
+                .filter(|head| head.eq_ignore_ascii_case("edit:"))
+                .map_or(candidate, |_| candidate[5..].trim());
+            if let Some(replacement) = replacements.get(lookup) {
+                out.push_str(replacement);
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Default output area in binary megapixels (`1024²`) for an edit target of `(width, height)`
+/// when the caller omitted `megapixels`: preserves the source area clamped to `1.0..=16.0` MP
+/// so small edit targets (e.g. `480×576`) are not starved of 4×4 reference tokens.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn default_edit_megapixels(width: u32, height: u32) -> f64 {
+    (f64::from(width) * f64::from(height) / 1_048_576.0).clamp(1.0, 16.0)
+}
+
+/// Resolve effective output `(width, height)` when reference image(s) are attached and the caller
+/// omitted `width`, `height`, and `aspect_ratio`:
+/// - Edit target (`has_edit_target` or `edit_frame`): preserves framed source aspect ratio at
+///   `extras.megapixels` or source area clamped to `1.0..=16.0` MP.
+/// - Plain reference(s): preserves `ref_images[0]` aspect ratio at `extras.megapixels` or
+///   [`IDEOGRAM46_DEFAULT_MEGAPIXELS`] (`4.0` MP).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn resolve_ideogram46_effective_dimensions(
+    params_w: u32,
+    params_h: u32,
+    extras: &Ideogram46RequestExtras,
+    first_ref_dims: Option<(u32, u32)>,
+) -> std::result::Result<(u32, u32), String> {
+    if !extras.explicit_dimensions
+        && let Some((rw, rh)) = first_ref_dims
+    {
+        if extras.has_edit_target || extras.edit_frame.is_some() {
+            let (fw, fh) = extras
+                .edit_frame
+                .map_or((rw, rh), |f| f.framed_dimensions(rw, rh));
+            let target_mp = extras
+                .megapixels
+                .unwrap_or_else(|| default_edit_megapixels(fw, fh));
+            return resolve_ideogram_4_6_size(fw, fh, target_mp);
+        }
+        let target_mp = extras.megapixels.unwrap_or(IDEOGRAM46_DEFAULT_MEGAPIXELS);
+        return resolve_ideogram_4_6_size(rw, rh, target_mp);
+    }
+    Ok((params_w, params_h))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
@@ -594,22 +707,18 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
                 .map_err(|e| Error::Media(format!("reference image: {e}")))?,
         );
     }
-    let (effective_width, effective_height) = if !extras.explicit_dimensions
-        && (extras.has_edit_target || extras.edit_frame.is_some())
-        && let Some(edit_img) = ref_images.first()
-    {
-        let (fw, fh) = extras.edit_frame.map_or(
-            (edit_img.width as u32, edit_img.height as u32),
-            |f| f.framed_dimensions(edit_img.width as u32, edit_img.height as u32),
-        );
-        let target_mp = extras.megapixels.unwrap_or_else(|| {
-            (f64::from(fw) * f64::from(fh) / 1_048_576.0).clamp(0.25, 16.0)
-        });
-        resolve_ideogram_4_6_size(fw, fh, target_mp).map_err(Error::Config)?
-    } else {
-        (params.width, params.height)
-    };
+    let first_ref_dims = ref_images
+        .first()
+        .map(|img| (img.width as u32, img.height as u32));
+    let (effective_width, effective_height) = resolve_ideogram46_effective_dimensions(
+        params.width,
+        params.height,
+        extras,
+        first_ref_dims,
+    )
+    .map_err(Error::Config)?;
     let mut effective_params = params.clone();
+    effective_params.prompt = resolve_ideogram46_effective_prompt(&params.prompt, extras);
     effective_params.width = effective_width;
     effective_params.height = effective_height;
 
@@ -1292,6 +1401,14 @@ mod tests {
         assert_eq!(
             edit_extras.references[0],
             ImageInputSource::Path(PathBuf::from("/tmp/scene.png"))
+        );
+        assert_eq!(
+            edit_extras.reference_keys,
+            vec!["scene".to_owned(), "hat".to_owned()]
+        );
+        assert_eq!(
+            resolve_ideogram46_effective_prompt("put <hat> on <edit:scene>", &edit_extras),
+            "put image 2 on image 1"
         );
 
         // 3. Rule-2 retired-key refusal: `snapback` and `diff_snapback` fail loudly even when false/null!
@@ -2089,6 +2206,52 @@ mod tests {
                 &inputs,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn ideogram46_default_edit_megapixels_enforces_one_mp_floor_and_preserves_aspect_ratio() {
+        // Small edit source (480×576 ≈ 0.264 MP) floors at 1.0 MP while keeping 5:6 aspect ratio.
+        let small_mp = default_edit_megapixels(480, 576);
+        assert!((small_mp - 1.0).abs() < 1e-12);
+        let (w, h) = resolve_ideogram_4_6_size(480, 576, small_mp).unwrap();
+        assert_eq!((w, h), (928, 1120));
+        let src_ratio = 480.0 / 576.0;
+        let out_ratio = f64::from(w) / f64::from(h);
+        assert!((out_ratio - src_ratio).abs() < 0.01);
+
+        // Native >= 1 MP edit source preserves its exact megapixel area up to 16 MP.
+        assert!((default_edit_megapixels(1536, 2048) - 3.0).abs() < 1e-12);
+        assert!((default_edit_megapixels(2048, 2048) - 4.0).abs() < 1e-12);
+        assert!((default_edit_megapixels(6000, 4000) - 16.0).abs() < 1e-12);
+
+        // Plain `<ref>` (no edit target, omitted aspect_ratio/width/height) inherits the first
+        // reference's aspect ratio at 4 MP default instead of squishing to 2048x2048.
+        let ref_extras = Ideogram46RequestExtras {
+            explicit_dimensions: false,
+            has_edit_target: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_ideogram46_effective_dimensions(2048, 2048, &ref_extras, Some((1920, 1080)))
+                .unwrap(),
+            (2736, 1536)
+        );
+        // Explicit dimensions always win over reference aspect ratio.
+        let explicit_extras = Ideogram46RequestExtras {
+            explicit_dimensions: true,
+            has_edit_target: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_ideogram46_effective_dimensions(
+                2048,
+                2048,
+                &explicit_extras,
+                Some((1920, 1080))
+            )
+            .unwrap(),
+            (2048, 2048)
         );
     }
 }

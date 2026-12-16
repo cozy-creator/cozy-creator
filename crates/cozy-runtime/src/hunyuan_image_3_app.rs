@@ -34,7 +34,10 @@ use strassen::{Error, Result};
 use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
 };
-use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
+use crate::media_io::{
+    ImageFormat, ImageInputSource, encode_rgb_with_format, parse_reference_role_field,
+    record_edit_reference_index,
+};
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 #[cfg(feature = "cuda")]
@@ -101,6 +104,7 @@ impl HunyuanImage3RequestExtras {
         };
 
         let mut pictures = Vec::new();
+        let mut edit_ref_index: Option<usize> = None;
         if let Some(arr_val) = obj
             .get("pictures")
             .or_else(|| obj.get("references"))
@@ -117,11 +121,15 @@ impl HunyuanImage3RequestExtras {
                 ));
             }
             for (i, item) in arr.iter().enumerate() {
+                let role = parse_reference_role_field(item)?;
+                let idx = pictures.len();
+                record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                 if let Some(map) = item.as_object()
                     && let Some(img_val) = map.get("image")
                 {
                     let name = map
                         .get("name")
+                        .or_else(|| map.get("key"))
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
@@ -132,13 +140,25 @@ impl HunyuanImage3RequestExtras {
                     )?;
                     pictures.push((name, src));
                 } else {
-                    let src = ImageInputSource::from_json(
-                        item,
-                        inputs_map,
-                        &format!("pictures[{i}]"),
-                    )?;
-                    pictures.push((String::new(), src));
+                    let name = item
+                        .as_object()
+                        .and_then(|m| {
+                            m.get("name")
+                                .or_else(|| m.get("key"))
+                                .and_then(Value::as_str)
+                        })
+                        .unwrap_or("")
+                        .to_owned();
+                    let src =
+                        ImageInputSource::from_json(item, inputs_map, &format!("pictures[{i}]"))?;
+                    pictures.push((name, src));
                 }
+            }
+            if let Some(idx) = edit_ref_index
+                && idx > 0
+            {
+                let edit_pic = pictures.remove(idx);
+                pictures.insert(0, edit_pic);
             }
         }
         if pictures.is_empty() {
@@ -1222,5 +1242,18 @@ mod tests {
         assert_eq!(extras.pictures.len(), 2);
         assert_eq!(extras.pictures[0].0, "cafe");
         assert_eq!(extras.pictures[1].0, "alice");
+
+        // Explicit top-level `pictures` array with `role: "edit"` also promotes to index 0.
+        let explicit_payload = json!({
+            "pictures": [
+                { "name": "alice", "image": { "path": "/tmp/alice.png" }, "role": "reference" },
+                { "name": "cafe", "image": { "path": "/tmp/cafe.png" }, "role": "edit" }
+            ]
+        });
+        let explicit =
+            HunyuanImage3RequestExtras::from_payload(&explicit_payload, &BTreeMap::new()).unwrap();
+        assert_eq!(explicit.pictures.len(), 2);
+        assert_eq!(explicit.pictures[0].0, "cafe");
+        assert_eq!(explicit.pictures[1].0, "alice");
     }
 }

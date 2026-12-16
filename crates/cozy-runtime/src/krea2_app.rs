@@ -1612,7 +1612,7 @@ fn execute_krea2_with_ctx<W: Write + Send>(
         let sw = edit_src.width as u32;
         let sh = edit_src.height as u32;
         let target_mp = extras.megapixels.unwrap_or_else(|| {
-            (f64::from(sw) * f64::from(sh) / (1024.0 * 1024.0)).clamp(0.25, 4.0)
+            (f64::from(sw) * f64::from(sh) / (1024.0 * 1024.0)).clamp(1.0, 4.0)
         });
         resolve_krea2_size(sw, sh, target_mp).map_err(Error::Config)?
     } else {

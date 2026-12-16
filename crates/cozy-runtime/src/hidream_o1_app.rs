@@ -32,7 +32,10 @@ use tensorfs::store::Checkpoint;
 use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgb_images,
 };
-use crate::media_io::{ImageFormat, ImageInputSource, encode_rgb_with_format};
+use crate::media_io::{
+    ImageFormat, ImageInputSource, encode_rgb_with_format, parse_reference_role_field,
+    record_edit_reference_index,
+};
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
@@ -181,16 +184,21 @@ impl HiDreamO1RequestExtras {
         };
 
         let mut pictures = Vec::new();
+        let mut edit_ref_index: Option<usize> = None;
 
-        // 1. Primary `pictures` list (`PlacedPicture`: `{image, name?, box?}`).
+        // 1. Primary `pictures` list (`PlacedPicture`: `{image, name?, box?, role?}`).
         if let Some(arr_val) = obj.get("pictures").filter(|v| !v.is_null()) {
             let arr = arr_val
                 .as_array()
                 .ok_or_else(|| "`pictures` must be a JSON array".to_owned())?;
             for (i, item) in arr.iter().enumerate() {
+                let role = parse_reference_role_field(item)?;
+                let idx = pictures.len();
+                record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                 if let Some(item_obj) = item.as_object() {
                     let name = item_obj
                         .get("name")
+                        .or_else(|| item_obj.get("key"))
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
@@ -225,10 +233,18 @@ impl HiDreamO1RequestExtras {
             }
         }
 
-        // 2. Fallback: structured `prompt.references` (array OR map shaped, matching `media_io.rs`)
-        // or `images` / `references` / `image`.
+        // 2. Fallback: structured `prompt.references` or `instructions.references` (array OR map
+        //    shaped, matching `media_io::extract_prompt_and_references`) or `images`/`references`/`image`.
         if pictures.is_empty()
-            && let Some(p_obj) = obj.get("prompt").and_then(Value::as_object)
+            && let Some((field_prefix, p_obj)) = obj
+                .get("prompt")
+                .and_then(Value::as_object)
+                .map(|m| ("prompt", m))
+                .or_else(|| {
+                    obj.get("instructions")
+                        .and_then(Value::as_object)
+                        .map(|m| ("instructions", m))
+                })
             && let Some(refs_val) = p_obj.get("references").filter(|v| !v.is_null())
         {
             let has_image_locator = |m: &serde_json::Map<String, Value>| -> bool {
@@ -270,8 +286,8 @@ impl HiDreamO1RequestExtras {
 
             if let Some(arr) = refs_val.as_array() {
                 for (i, item) in arr.iter().enumerate() {
-                    let file_placeholder = format!("prompt.references.{i}.file");
-                    let image_placeholder = format!("prompt.references.{i}.image");
+                    let file_placeholder = format!("{field_prefix}.references.{i}.file");
+                    let image_placeholder = format!("{field_prefix}.references.{i}.image");
                     if let Some(s) = item.as_str() {
                         if !s.trim().is_empty() {
                             let source = ImageInputSource::from_json(
@@ -295,6 +311,7 @@ impl HiDreamO1RequestExtras {
                     {
                         continue;
                     }
+                    let role = parse_reference_role_field(item)?;
                     let name = item_obj
                         .get("key")
                         .or_else(|| item_obj.get("name"))
@@ -303,7 +320,9 @@ impl HiDreamO1RequestExtras {
                         .unwrap_or("")
                         .to_owned();
                     let box_norm = match item_obj.get("box") {
-                        Some(bv) => parse_box_norm(bv, &format!("prompt.references.{i}.box"))?,
+                        Some(bv) => {
+                            parse_box_norm(bv, &format!("{field_prefix}.references.{i}.box"))?
+                        }
                         None => None,
                     };
                     let source = resolve_ref_source(
@@ -312,6 +331,8 @@ impl HiDreamO1RequestExtras {
                         &file_placeholder,
                         &image_placeholder,
                     )?;
+                    let idx = pictures.len();
+                    record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                     pictures.push(HiDreamO1PictureInput {
                         source,
                         name,
@@ -326,14 +347,15 @@ impl HiDreamO1RequestExtras {
                     if item.is_null() {
                         continue;
                     }
-                    let file_placeholder = format!("prompt.references.{key}.file");
-                    let image_placeholder = format!("prompt.references.{key}.image");
+                    let file_placeholder = format!("{field_prefix}.references.{key}.file");
+                    let image_placeholder = format!("{field_prefix}.references.{key}.image");
                     if let Some(item_obj) = item.as_object() {
                         if let Some(ty) = item_obj.get("type").and_then(Value::as_str)
                             && !ty.eq_ignore_ascii_case("image")
                         {
                             continue;
                         }
+                        let role = parse_reference_role_field(item)?;
                         let name = item_obj
                             .get("key")
                             .or_else(|| item_obj.get("name"))
@@ -344,7 +366,7 @@ impl HiDreamO1RequestExtras {
                             .to_owned();
                         let box_norm = match item_obj.get("box") {
                             Some(bv) => {
-                                parse_box_norm(bv, &format!("prompt.references.{key}.box"))?
+                                parse_box_norm(bv, &format!("{field_prefix}.references.{key}.box"))?
                             }
                             None => None,
                         };
@@ -354,6 +376,8 @@ impl HiDreamO1RequestExtras {
                             &file_placeholder,
                             &image_placeholder,
                         )?;
+                        let idx = pictures.len();
+                        record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                         pictures.push(HiDreamO1PictureInput {
                             source,
                             name,
@@ -381,6 +405,9 @@ impl HiDreamO1RequestExtras {
                     .as_array()
                     .ok_or_else(|| "`images` must be a JSON array".to_owned())?;
                 for (i, item) in arr.iter().enumerate() {
+                    let role = parse_reference_role_field(item)?;
+                    let idx = pictures.len();
+                    record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                     let source = ImageInputSource::from_json(item, inputs_map, &format!("images[{i}]"))?;
                     pictures.push(HiDreamO1PictureInput {
                         source,
@@ -389,6 +416,8 @@ impl HiDreamO1RequestExtras {
                     });
                 }
             } else if let Some(single) = obj.get("image").filter(|v| !v.is_null()) {
+                let role = parse_reference_role_field(single)?;
+                record_edit_reference_index(&mut edit_ref_index, 0, role)?;
                 let source = ImageInputSource::from_json(single, inputs_map, "image")?;
                 pictures.push(HiDreamO1PictureInput {
                     source,
@@ -396,6 +425,13 @@ impl HiDreamO1RequestExtras {
                     box_norm: None,
                 });
             }
+        }
+
+        if let Some(idx) = edit_ref_index
+            && idx > 0
+        {
+            let edit_pic = pictures.remove(idx);
+            pictures.insert(0, edit_pic);
         }
 
         if pictures.len() > HIDREAM_O1_MAX_PICTURES {
@@ -481,7 +517,8 @@ impl HiDreamO1RequestExtras {
             if let ImageInputSource::Path(ref p) = pic.source
                 && let Some(raw) = p.to_str()
                 && let Some(prefix) = raw.strip_suffix(".file")
-                && prefix.starts_with("prompt.references.")
+                && (prefix.starts_with("prompt.references.")
+                    || prefix.starts_with("instructions.references."))
             {
                 let alt_key = format!("{prefix}.image");
                 if let Some(mapped) = inputs_map.get(&alt_key) {
@@ -508,11 +545,13 @@ impl HiDreamO1RequestExtras {
     }
 }
 
-/// Replace `<Name>` mentions with `Name` matching `packages/hidream-o1`'s `payload.rendered(adj)`.
+/// Replace `<Name>` and `<edit:Name>` mentions with `Name` matching `packages/hidream-o1`'s `payload.rendered(adj)`.
 fn render_hidream_prompt(raw: &str, pictures: &[HiDreamO1PictureInput]) -> String {
     let mut out = raw.to_owned();
     for pic in pictures {
         if !pic.name.is_empty() {
+            let edit_needle = format!("<edit:{}>", pic.name);
+            out = out.replace(&edit_needle, &pic.name);
             let needle = format!("<{}>", pic.name);
             out = out.replace(&needle, &pic.name);
         }
@@ -1019,6 +1058,40 @@ mod tests {
         assert_eq!(
             two_phase.pictures[2].source,
             ImageInputSource::Path(PathBuf::from("/spool/subject.png"))
+        );
+
+        // 4. Canvas `instructions.references` + `role: "edit"` promotes the edit target to index 0
+        //    and renders `<edit:Name>` cleanly.
+        let mut instr_inputs = BTreeMap::new();
+        instr_inputs.insert(
+            "instructions.references.0.file".to_owned(),
+            PathBuf::from("/spool/hat.png"),
+        );
+        instr_inputs.insert(
+            "instructions.references.1.file".to_owned(),
+            PathBuf::from("/spool/scene.png"),
+        );
+        let instr_payload = json!({
+            "instructions": {
+                "text": "put <Hat> into <edit:Scene>",
+                "references": [
+                    {"key": "Hat", "type": "image", "role": "reference"},
+                    {"key": "Scene", "type": "image", "role": "edit"}
+                ]
+            }
+        });
+        let instr_extras =
+            HiDreamO1RequestExtras::from_payload(&instr_payload, "image", &instr_inputs).unwrap();
+        assert_eq!(instr_extras.pictures.len(), 2);
+        assert_eq!(instr_extras.pictures[0].name, "Scene");
+        assert_eq!(
+            instr_extras.pictures[0].source,
+            ImageInputSource::Path(PathBuf::from("/spool/scene.png"))
+        );
+        assert_eq!(instr_extras.pictures[1].name, "Hat");
+        assert_eq!(
+            render_hidream_prompt("put <Hat> into <edit:Scene>", &instr_extras.pictures),
+            "put Hat into Scene"
         );
     }
 }
