@@ -7,12 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[lib]
-# Emit both `dylib` (the shared core loaded by `tensorfs-py` / C ABI clients with `-C prefer-dynamic`
-# so every GPU frontend in one process shares one registry) and `rlib` (so standalone CPU-only
-# binaries like `cozy` and `tfs` statically link `varena::ledger` with zero `.so` dependencies).
-crate-type = ["dylib", "rlib"]
-
 [dependencies]
 libloading = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }

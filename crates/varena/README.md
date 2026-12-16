@@ -1,8 +1,8 @@
 # Varena: one authority for a process's GPU memory
 
-Varena ships inside the TensorFS wheel and has no release of its own. It is an original
-implementation against the CUDA Driver API. Using it: [PUBLIC-API.md](PUBLIC-API.md) for C, Rust
-and Python, and [ARCHITECTURE.md](ARCHITECTURE.md) for the monorepo crate boundary and slimming roadmap.
+Varena is an original Rust `rlib` implementation against the CUDA Driver API and Metal unified
+memory, statically linked by `cozy-runtime` and `cozy-llama` (and pure-CPU `varena::ledger` by
+`cozy` and `tfs`). See [ARCHITECTURE.md](ARCHITECTURE.md) for the monorepo crate boundary.
 
 ## Who decides
 

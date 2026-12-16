@@ -20,7 +20,7 @@ use crate::{Error, Result};
 pub use crate::kernels::QuantLane;
 
 /// Alignment of tensor parts inside a packed `varena` `Region` (matches
-/// `varena_client::Gpu::region_parts` and CUDA TMA/vectorized load alignment).
+/// `varena` pack alignment and CUDA TMA/vectorized load alignment).
 pub const VARENA_PART_ALIGN: u64 = 256;
 
 /// Upper ceiling for the process-wide default pinned host-RAM budget on large (`> 64 GiB`) hosts

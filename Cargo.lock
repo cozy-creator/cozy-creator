@@ -859,7 +859,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
- "varena-client",
+ "varena",
 ]
 
 [[package]]
@@ -5304,13 +5304,6 @@ dependencies = [
  "nvml-wrapper-sys",
  "platform",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "varena-client"
-version = "0.1.0"
-dependencies = [
- "libloading 0.9.0",
 ]
 
 [[package]]

@@ -4,7 +4,7 @@
 //! (`!rental && !gpus.is_empty()`), this module ensures the native C++/CUDA/Metal sidecars
 //! matching **only this host** are present and verified:
 //! - Linux / Windows NVIDIA: per-SM CUDA kernel sidecar (`libstrassen_kernels_sm{arch}.so` /
-//!   `strassen_kernels_sm{arch}.dll` for the detected local GPU SM arch only), `libvarena`,
+//!   `strassen_kernels_sm{arch}.dll` for the detected local GPU SM arch only),
 //!   `cozy-llama` + `libllama`/`libggml-*`/`libmtmd`, and Windows CUDA redistrib DLLs.
 //! - macOS Apple Silicon: `strassen_kernels_apple.metallib` + `cozy-llama` + Metal llama dylibs.
 //! - CPU-only hosts: zero downloads and zero network traffic.
@@ -84,7 +84,7 @@ pub(crate) enum GpuBackend {
 pub(crate) enum ReleaseChannel {
     /// RC/dev build (`0.29.0-dev+g...`, `0.29.0-rc.1`, or `dev = true`):
     /// seeds missing runtime/per-SM sidecars from verified `strassen-v*`, then checks moving
-    /// `strassen-rc-dev` manifest on `x86_64-unknown-linux-gnu` for newer `libvarena.so` / `cozy-llama`.
+    /// `strassen-rc-dev` manifest on `x86_64-unknown-linux-gnu` for newer `cozy-llama`.
     RcDev { rc_minor: Option<String> },
     /// Stable release build (`0.29.0`): uses immutable verified `strassen-v*` releases only.
     Stable { minor: Option<String> },
@@ -490,7 +490,7 @@ pub(crate) fn check_completeness(
 
 /// Checks sidecar completeness with explicit `require_standalone_runtime` policy:
 /// - `false` (unified multi-call `cozy` mode): requires only native C++/CUDA/Metal sidecars
-///   (`libstrassen_kernels_sm*` / `.metallib`, `libvarena`, `cozy-llama` + llama shared libs,
+///   (`libstrassen_kernels_sm*` / `.metallib`, `cozy-llama` + llama shared libs,
 ///   Windows CUDA redistrib DLLs).
 /// - `true` (standalone engine mode): also requires standalone `cozy-runtime` / `cozy-runtime.exe`.
 pub(crate) fn check_completeness_with(
@@ -512,9 +512,6 @@ pub(crate) fn check_completeness_with(
             if !has_any_file(&bin_dirs, &["cozy-llama", "cozy-llm"]) {
                 missing_runtime.push("cozy-llama".to_owned());
             }
-            if !has_any_file(&lib_dirs, &["libvarena.so"]) {
-                missing_runtime.push("libvarena.so".to_owned());
-            }
             for lib in ["libllama", "libggml", "libggml-cuda"] {
                 if !has_shared_lib_prefix(&lib_dirs, lib, ".so") {
                     missing_runtime.push(format!("{lib}.so"));
@@ -528,9 +525,6 @@ pub(crate) fn check_completeness_with(
             if !has_any_file(&bin_dirs, &["cozy-llama", "cozy-llm"]) {
                 missing_runtime.push("cozy-llm".to_owned());
             }
-            if !has_any_file(&lib_dirs, &["libvarena.so"]) {
-                missing_runtime.push("libvarena.so".to_owned());
-            }
         }
         "x86_64-pc-windows-msvc" => {
             if require_standalone_runtime && !has_any_file(&bin_dirs, &["cozy-runtime.exe"]) {
@@ -540,7 +534,6 @@ pub(crate) fn check_completeness_with(
                 missing_runtime.push("cozy-llama.exe".to_owned());
             }
             for dll in [
-                "varena.dll",
                 "llama.dll",
                 "ggml.dll",
                 "ggml-cuda.dll",
@@ -1426,8 +1419,10 @@ fn resolve_active_lib_dir(dirs: &SidecarDirs, target: &str, backend: &GpuBackend
                 .filter_map(|sm| sidecar_asset_and_local_name(target, sm).map(|(_, local)| local))
                 .collect();
             if target == "x86_64-pc-windows-msvc" {
+                names.push("llama.dll".to_owned());
                 names.push("varena.dll".to_owned());
             } else {
+                names.push("libllama.so".to_owned());
                 names.push("libvarena.so".to_owned());
             }
             names
@@ -1930,14 +1925,13 @@ mod tests {
         assert!(!r0.is_complete());
         assert!(r0.missing_runtime_items.contains(&"cozy-runtime".to_owned()));
         assert!(r0.missing_runtime_items.contains(&"cozy-llama".to_owned()));
-        assert!(r0.missing_runtime_items.contains(&"libvarena.so".to_owned()));
+        assert!(!r0.missing_runtime_items.contains(&"libvarena.so".to_owned()));
         assert!(r0.missing_runtime_items.contains(&"libllama.so".to_owned()));
         assert_eq!(r0.missing_sm_arches, vec!["sm89".to_owned()]);
 
-        // Populate runtime/llama/varena EXCEPT libllama.so, plus sm89 sidecar.
+        // Populate runtime/llama EXCEPT libllama.so, plus sm89 sidecar (no libvarena.so needed).
         fs::write(bin_dir.join("cozy-runtime"), b"bin").unwrap();
         fs::write(bin_dir.join("cozy-llama"), b"bin").unwrap();
-        fs::write(lib_dir.join("libvarena.so"), b"lib").unwrap();
         fs::write(lib_dir.join("libggml.so.0"), b"lib").unwrap();
         fs::write(lib_dir.join("libggml-cuda.so.0"), b"lib").unwrap();
         fs::write(lib_dir.join("libstrassen_kernels_sm89.so"), b"sm89").unwrap();
@@ -2303,7 +2297,6 @@ mod tests {
         for file in [
             "cozy-runtime.exe",
             "cozy-llama.exe",
-            "varena.dll",
             "llama.dll",
             "ggml.dll",
             "ggml-cuda.dll",
@@ -2568,7 +2561,6 @@ mod tests {
         let sm89 = GpuBackend::Cuda(vec!["sm89".into()]);
 
         fs::write(linux_bin.join("cozy-llama"), b"llama").unwrap();
-        fs::write(linux_lib.join("libvarena.so"), b"varena").unwrap();
         fs::write(linux_lib.join("libllama.so.0"), b"llama").unwrap();
         fs::write(linux_lib.join("libggml.so.0"), b"ggml").unwrap();
         fs::write(linux_lib.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
@@ -2602,7 +2594,6 @@ mod tests {
         let sm120 = GpuBackend::Cuda(vec!["sm120".into()]);
         for file in [
             "cozy-llama.exe",
-            "varena.dll",
             "llama.dll",
             "ggml.dll",
             "ggml-cuda.dll",

@@ -19,7 +19,7 @@ pub(crate) struct Args {
     /// Release to install. Without a version, update to the latest release; an older one is installed only when named.
     /// With `--sidecars`, optionally pin a Strassen release tag or version (e.g. `strassen-v0.1.0`).
     version: Option<String>,
-    /// Install or refresh local GPU runtime sidecars (per-SM CUDA kernels, libvarena, cozy-llama,
+    /// Install or refresh local GPU runtime sidecars (per-SM CUDA kernels, cozy-llama,
     /// or Apple Metal shaders) instead of updating the cozy binary.
     #[arg(long)]
     sidecars: bool,
