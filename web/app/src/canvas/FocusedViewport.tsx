@@ -19,7 +19,7 @@ import { pressBeganOutside } from "../ui/press"
 import "./FocusedViewport.css"
 
 /** What's on a focused item rather than its background: full screen, all of it (cl-1080). */
-const OWN = ".focus-viewer[data-full], .media, .tl, .tl-player, .tl-transport, .focus-heading, .focus-warnings, .run-face, .here-side, .here-under, .image-controls, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
+const OWN = ".focus-viewer[data-full], .media, .tl, .tl-player, .tl-transport, .focus-heading, .focus-warnings, .run-face, .focus-references, .here-side, .here-under, .image-controls, .focus-image-zoom, .focus-actions, .focus-crop-bar, .crop-overlay, .crop-toolbar, .segments, button, input, textarea, select, [contenteditable]"
 const own = (element: Element) => Boolean(element.closest(OWN))
 
 /** A workspace for one item. The Wander camera stays behind it, unchanged. */

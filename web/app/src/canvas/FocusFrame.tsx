@@ -73,6 +73,7 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   const underEl = useRef<HTMLDivElement>(null)
   const [overlay, setOverlay] = useState<HTMLDivElement | null>(null)
   const [cropBar, setCropBar] = useState<HTMLDivElement | null>(null)
+  const [cropBarHeight, setCropBarHeight] = useState(0)
   const [cropStage, setCropStage] = useState<CropStageTransform | null>(null)
   const player = plays && canFull()
   const showing = useSignal(fullElement)
@@ -94,7 +95,10 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   const screen = useMemo(() => ({ full, toggle, offer }), [full, toggle, offer])
   const [resting, setResting] = useState(false)
   // Full screen, what's under it lies over the picture, which has the whole height.
-  const cropVerticalPad = room.width > 0 && room.width < 820 ? 120 : CROP_VERTICAL_PAD
+  const cropVerticalPad = Math.max(
+    room.width > 0 && room.width < 960 ? 124 : CROP_VERTICAL_PAD,
+    cropBarHeight > 0 ? cropBarHeight + 28 : 0,
+  )
   const roomWidth = cropping ? Math.max(0, room.width - CROP_SIDE_PAD) : room.width
   const roomHeight = Math.max(0, room.height - (under && !full ? UNDER : 0) - (cropping && !full ? cropVerticalPad : 0))
   const fitWidth = fitted && roomWidth && roomHeight ? Math.min(roomWidth, roomHeight * aspect) : roomWidth
@@ -241,8 +245,25 @@ export function FocusFrame({ aspect, pixels, fitted = true, zooms = true, full: 
   }, [])
   useLayoutEffect(() => {
     if (cropping) reset()
-    else setCropStage(null)
+    else {
+      setCropStage(null)
+      setCropBarHeight(0)
+    }
   }, [cropping, reset])
+  useLayoutEffect(() => {
+    if (!cropping || !cropBar) {
+      setCropBarHeight(0)
+      return
+    }
+    const measureBar = () => {
+      const h = Math.ceil(cropBar.getBoundingClientRect().height)
+      setCropBarHeight((was) => (was === h ? was : h))
+    }
+    measureBar()
+    const observer = new ResizeObserver(measureBar)
+    observer.observe(cropBar)
+    return () => observer.disconnect()
+  }, [cropping, cropBar])
   useLayoutEffect(() => {
     if (!resizingRef.current) setCamera((was) => { const next = bound(was); return was.x === next.x && was.y === next.y && was.scale === next.scale ? was : next })
   }, [width, height, room.width, room.height, bound])

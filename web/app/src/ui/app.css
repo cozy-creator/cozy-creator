@@ -3265,13 +3265,11 @@ a.tab:hover {
   object-fit: contain;
 }
 .media.image-editing .media-pixels {
-  opacity: 0.22;
+  opacity: 0;
+  pointer-events: none;
 }
 .media.pending-image .media-pixels {
   visibility: hidden;
-}
-.media.image-editing:has(.ghosts img) .media-pixels {
-  opacity: 0;
 }
 .image-history-toggle {
   display: inline-flex;

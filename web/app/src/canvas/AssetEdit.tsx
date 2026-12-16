@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { createContext, type Dispatch, type DragEvent, type FocusEvent, type PointerEvent, type ReactNode, type SetStateAction, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import { createContext, type Dispatch, type DragEvent, type PointerEvent, type ReactNode, type SetStateAction, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { ToolField } from "../api/calcifer"
 import { runFullQuery } from "../api/queries"
@@ -17,7 +17,7 @@ import { useCanvasStore, useElement } from "./context"
 import { atDefault, fieldsOf, fieldWords, fullRows, mainText, newRow, optionWord, timedList, totalOf, WANTED } from "./controls"
 import { type AnchoredMenuPlacement, computeAnchoredMenuPlacement, faceRefKey, projectMediaCandidates } from "./faceIdentity"
 import { sortChoiceOptions } from "./fieldOptions"
-import { Answer, Spread, Thumb, useWords } from "./Media"
+import { Answer, Thumb, useWords } from "./Media"
 import { partitionAssetEditFields } from "./megapixelsBar"
 import { MentionText } from "./MentionText"
 import { PromptRewriteField } from "./PromptRewriteBar"
@@ -28,7 +28,7 @@ import { angleOf, baseOf, degrees, FPS, framesIn, rangeOf, ranged, timecode } fr
 import { useClosesInPlace } from "./RenderOnNew"
 import { RenderTime } from "./RenderTime"
 import { makes, makingRun, valuesOf, watched } from "./shown"
-import { mentionsIn, type Row, rowsIn, textsIn } from "./text"
+import { mentionsIn, type Row, rowsIn } from "./text"
 import { UNSUPPORTED, UnsupportedNote } from "./Unsupported"
 import { WhenOff, whenOff } from "./When"
 import "./FocusParameters.css"
@@ -965,37 +965,20 @@ export function framedOf(view: ElementView, fields: ToolField[]): ToolField[] {
   return [...(first ? [first] : []), ...(rows ? [rows] : [])]
 }
 
-/** Behind what's written, faded, every picture it uses, mentioned or an image input, filling the frame as large as they can (`Spread`, cl-949);
- *  a new set fades in as the writing moves. */
-function Backdrop({ name, view, mentions }: { name: string; view: ElementView; mentions: string[] }) {
-  const store = useCanvasStore()
-  useSignal(store.names)
-  const pictures = view.asset ? store.mentionedPictures(name, mentions) : []
-  if (!pictures.length) return null
-  return (
-    <div key={pictures.map((ghost) => ghost.mention).join(" ")} className="backdrop" aria-hidden>
-      <Spread pictures={pictures.map((ghost) => ({ key: ghost.mention, sha256: ghost.sha256, shape: ghost.shape, making: ghost.making }))} cardWidth={960} />
-    </div>
-  )
-}
-
 /** The frame being written in, the same for a picture and a video: one prompt fills it; two or more are sections, each opened by its head, one
- *  at a time, with + for another row. Behind them the pictures the section being written mentions; with none being written, all it mentions;
- *  with none mentioned, its take, faded (the media under it). */
+ *  at a time, with + for another row. Non-edit references render in the dedicated left column; the darkened background canvas is reserved
+ *  exclusively for Edit mode (`<edit:target>`). */
 export function InFrame({ name, view }: { name: string; view: ElementView }) {
   const store = useCanvasStore()
   const tools = useSignal(store.tools)
   const fields = view.asset ? framedOf(view, fieldsOf(view.asset, tools)) : []
   const [first, list] = fields
   const [open, setOpen] = useState<"first" | number | null>(() => (list && first && first.type !== "slot" ? 0 : "first"))
-  const [writing, setWriting] = useState<"first" | number | null>(null)
   const panel = useId()
   // A text tool's words as its run writes them, under what it was asked (xs-209).
   const words = useWords(view, makingRun(view))
   if (!fields.length) return null
   const values = (field: ToolField) => store.valueOf(name, field.field)
-  const rows = list ? rowsIn(values(list)) : []
-  const mentionsOf = (texts: string[]) => [...new Set(texts.flatMap(mentionsIn))]
   const modelKey = enhancedModelKey(view.asset?.tool, store.valueOf(name, "models")) ?? ""
   const enhancedRaw = store.valueOf(name, "enhanced")
   const firstOriginal = first && first.type !== "slot" ? said(values(first)) : ""
@@ -1003,28 +986,13 @@ export function InFrame({ name, view }: { name: string; view: ElementView }) {
     first && first.type !== "slot"
       ? effectivePromptText(firstOriginal, enhancedRaw, modelKey)
       : values(first)
-  // What it's made from: Original prompt mentions carried forward alongside active Enhanced prompt,
-  // and its pictures given as inputs (cl-949: every one, never one picked).
-  const inputs = view.asset ? fieldsOf(view.asset, tools).filter((field) => field.type === "slot").flatMap((field) => textsIn(values(field))) : []
-  const firstTexts =
-    first && first.type !== "slot"
-      ? [...textsIn(firstOriginal), ...(firstEffective !== firstOriginal ? textsIn(firstEffective) : [])]
-      : textsIn(firstEffective)
-  const written = writing === "first" ? firstTexts : typeof writing === "number" ? textsIn(rows[writing]) : [...firstTexts, ...rows.flatMap(textsIn)]
-  const mentions = mentionsOf([...written, ...inputs])
   if (!list) {
     return (
       <div className="in-frame">
-        <Backdrop name={name} view={view} mentions={mentions} />
         <ControlRow name={name} field={first} view={view} focus={store.focusing === name} named={false} framed />
         {words !== undefined && <Answer words={words} writing />}
       </div>
     )
-  }
-  const sectionOf = (target: EventTarget | null): "first" | number | null => {
-    const place = (target as Element | null)?.closest?.("[data-field]")?.getAttribute("data-field") ?? ""
-    const row = place.match(new RegExp(`^${list.field}\\.(\\d+)`))
-    return row ? Number(row[1]) : place === first.field ? "first" : null
   }
   const shut = open !== "first"
   const firstPreview = typeof firstEffective === "string" ? firstEffective.replace(/\s+/g, " ").trim() : ""
@@ -1033,10 +1001,7 @@ export function InFrame({ name, view }: { name: string; view: ElementView }) {
       const row = typeof action === "function" ? action(typeof now === "number" ? now : null) : action
       return row ?? (now === "first" ? "first" : null)
     }) }}>
-      <div className="in-frame sections canvas-control"
-        onFocus={(event: FocusEvent<HTMLDivElement>) => setWriting(sectionOf(event.target))}
-        onBlur={(event: FocusEvent<HTMLDivElement>) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setWriting(null) }}>
-        <Backdrop name={name} view={view} mentions={mentions} />
+      <div className="in-frame sections canvas-control">
         <div className="frame-sections">
           <div className="beat beat-accordion frame-first" data-section={first.field}>
             <div className="beat-heading">
