@@ -748,15 +748,88 @@ pub(crate) fn run_command_with_timeout(
     }
 }
 
+fn hash_payload_media_field(path_str: &str) -> Result<Value> {
+    let p = Path::new(path_str);
+    let filename = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let sha256 = crate::render_cache::content_sha256(p)?;
+    Ok(json!({ "filename": filename, "sha256": sha256 }))
+}
+
+fn normalize_payload_for_provenance(payload: &Value) -> Result<Value> {
+    let mut normalized = payload.clone();
+    if let Some(map) = normalized.as_object_mut() {
+        for key in ["image", "first_frame", "video"] {
+            if let Some(path_str) = map.get(key).and_then(Value::as_str).map(str::to_owned) {
+                map.insert(key.to_owned(), hash_payload_media_field(&path_str)?);
+            }
+        }
+        for key in ["pictures", "references"] {
+            if let Some(Value::Array(items)) = map.get_mut(key) {
+                for entry in items.iter_mut() {
+                    if let Some(obj) = entry.as_object_mut()
+                        && let Some(path_str) =
+                            obj.get("image").and_then(Value::as_str).map(str::to_owned)
+                    {
+                        obj.insert("image".to_owned(), hash_payload_media_field(&path_str)?);
+                    }
+                }
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+#[derive(Serialize)]
+struct CanonicalRunnerInput<'a> {
+    label: &'a str,
+    step: Option<u64>,
+    model: crate::render_cache::CanonicalModelRenderSpec<'a>,
+    payload: Value,
+    references: Vec<crate::render_cache::CanonicalMediaRef>,
+    lane: Option<&'a str>,
+    extra_model_overrides: &'a BTreeMap<String, String>,
+    extra_lora_overrides: &'a [String],
+}
+
 pub(crate) fn render_key(
-    target: &CheckpointTarget, item: &EvalItem, cfg: &RunnerConfig, payload: &Value,
-) -> Result<String> {
-    crate::render_cache::key(
-        (target, payload, &cfg.lane, &cfg.machine, &cfg.cozy_bin,
-         &cfg.extra_model_overrides, &cfg.extra_lora_overrides),
-        &cfg.datasets_dir,
-        item.all_reference_paths().into_iter().chain(item.video_path()),
-    )
+    target: &CheckpointTarget,
+    item: &EvalItem,
+    cfg: &RunnerConfig,
+    payload: &Value,
+) -> Result<crate::render_cache::ProvenanceKey> {
+    let normalized_payload = normalize_payload_for_provenance(payload)?;
+    let mut references = Vec::new();
+    for (idx, rel) in item.all_reference_paths().into_iter().enumerate() {
+        let resolved = cfg.datasets_dir.join(rel);
+        references.push(crate::render_cache::media_ref(
+            format!("ref{}", idx + 1),
+            &resolved,
+        )?);
+    }
+    if let Some(vid) = item.video_path() {
+        let resolved = cfg.datasets_dir.join(vid);
+        references.push(crate::render_cache::media_ref("video", &resolved)?);
+    }
+    let input_key = crate::render_cache::input_key(CanonicalRunnerInput {
+        label: &target.label,
+        step: target.step,
+        model: crate::render_cache::CanonicalModelRenderSpec::from(&target.model),
+        payload: normalized_payload,
+        references,
+        lane: cfg.lane.as_deref(),
+        extra_model_overrides: &cfg.extra_model_overrides,
+        extra_lora_overrides: &cfg.extra_lora_overrides,
+    })?;
+    let runtime_key = crate::render_cache::runtime_key((&cfg.machine, &cfg.cozy_bin))?;
+    Ok(crate::render_cache::ProvenanceKey {
+        input_key,
+        runtime_key,
+    })
+}
+
+/// Verify that `media` matches `output_sha256` when recorded in `meta`.
+pub fn verify_cached_output_digest(meta: &Path, media: &Path) -> Result<()> {
+    crate::render_cache::verify_output_digest_if_present(meta, media)
 }
 
 /// Execute one `(target, item)` pair via `cozy run` (or resume/dry-run).
@@ -907,7 +980,7 @@ pub fn run_one(
         stdout_tail: tail_string(&stdout, 2000),
         stderr_tail: tail_string(&stderr, 2000),
     };
-    crate::render_cache::save(&meta_path, &out_media, key, &record, status == RunStatus::Ok)?;
+    crate::render_cache::save(&meta_path, &out_media, &key, &record, status == RunStatus::Ok)?;
     Ok(record)
 }
 

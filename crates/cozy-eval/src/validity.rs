@@ -1314,14 +1314,22 @@ pub fn compare_reports(
         let before = base_samples.get(&model).unwrap_or(&empty);
         let after = cand_samples.get(&model).unwrap_or(&empty);
         let duplicate = base_dupes.contains(&model) || cand_dupes.contains(&model);
-        if before.is_empty() || before != after || duplicate
-            || baseline.aggregates[&model].total != before.len()
-            || candidate.aggregates[&model].total != after.len()
-        {
-            warnings.push(format!(
+        let base_total = baseline.aggregates[&model].total;
+        let cand_total = candidate.aggregates[&model].total;
+        let aggregate_mismatch = base_total != before.len() || cand_total != after.len();
+        if before.is_empty() || before != after || duplicate || aggregate_mismatch {
+            let mut msg = format!(
                 "{model} sample coverage mismatch: {} matched, {} baseline, {} candidate, duplicates={duplicate}",
-                before.intersection(after).count(), before.len(), after.len(),
-            ));
+                before.intersection(after).count(),
+                before.len(),
+                after.len(),
+            );
+            if aggregate_mismatch {
+                msg.push_str(&format!(
+                    ", aggregate total mismatch (baseline.total={base_total}, candidate.total={cand_total})"
+                ));
+            }
+            warnings.push(msg);
             continue;
         }
         let base = &baseline.aggregates[&model];
