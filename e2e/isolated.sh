@@ -632,7 +632,7 @@ raw = json.dumps(header).encode()
 raw += b" " * (-len(raw) % 8)
 open(sys.argv[1], "wb").write(struct.pack("<Q", len(raw)) + raw + data)
 PYH3
-    # Three of its family: an edit LoRA, one whose card note is long (loraNotes.ts), which the picker wraps, and 360-orbit, whose
+    # Three of its family: an edit LoRA, a second adapter for picker wrapping/multi-trigger checks, and 360-orbit, whose
     # trigger is a whole prompt, commas and all: each --trigger is one entry, kept whole (cl-971).
     orbit='One frozen instant. Only the camera moves. In a continuous 360 orbit. Preserve every person and object in exactly the same world position, orientation, shape and pose throughout the shot. Airborne objects remain suspended at the captured height and angle: no wobbling, shaking, spinning, drifting, falling or continued action. Keep faces, hands, clothing, liquids and the background motionless while retaining their natural appearance. Camera parallax is the only source of apparent movement. No cuts, zoom, morphing or added objects.'
     for lora in alissonerdx/minimax-h3-vfx-edit nrdx/bfs-body-swap-selective-lora pablodawson/360-orbit; do

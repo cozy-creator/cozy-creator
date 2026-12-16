@@ -8,7 +8,6 @@ import { PAGE_TRANSITION, POPOVER_TRANSITION } from "../ui/motion"
 import { NSFW, isNsfw, useShowNsfw } from "../ui/Tags"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore, useElement } from "./context"
-import { loraNote } from "./loraNotes"
 import { added, appended, promptOf } from "./triggers"
 import "./ModelPicker.css"
 
@@ -75,7 +74,7 @@ export const modelChoiceLabel = (ref: string) => {
   const owner = parts.length > 1 ? parts.at(-2) : undefined
   return owner ? `${owner} / ${modelName(ref)}` : modelName(ref)
 }
-const descriptionOf = (model: PickerModel) => (model.description ?? loraNote(model.model)?.description)?.trim().replace(/\s+/g, " ") || "No description provided."
+const descriptionOf = (model: PickerModel) => model.description?.trim().replace(/\s+/g, " ") || "No description provided."
 /** What a tool's models and LoRAs are set by, the one list every model control reads: each slot it declares, and its child calls'
  *  slots of one parameter and one default as one (H3's segments each take `base_model`: one Base Model). A parameter only one of them
  *  fills is written by its name, which the binder takes to each call's slot of it (choices.rs `slots`); else by its path. */

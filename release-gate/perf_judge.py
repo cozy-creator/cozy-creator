@@ -1,6 +1,6 @@
 """Unified regression benchmark judge shared by analyze.py, ledger.py and bench.py.
 
-Pure Python stdlib (no numpy/PIL/torch) so plain `python3 -I` callers (ledger.py, gpu-check.py)
+Pure Python stdlib (no numpy/PIL/torch) so plain `python3 -I` callers (ledger.py)
 and full gate runners (analyze.py, bench.py) share one statistical model:
 
 - Rolling median over the last ROLLING_WINDOW (10) clean, non-throttled runs on the same SKU

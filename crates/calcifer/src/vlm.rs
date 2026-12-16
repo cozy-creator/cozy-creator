@@ -11,7 +11,12 @@
 //!    first, then ranking by VLM checkpoint warmth in VRAM, on-disk cache, and remote-before-local
 //!    load), pinned strictly to an already-ready machine so it never triggers a rental.
 //! 4. Actionable `Kind::Unavailable` (`vlm_unavailable`) refusal when no backend is available.
-use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    fmt,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use ::api::{
     calcifer::{Event, GpuWait, MachineKind, MachineState, On, Progress, Run, RunRequest, Status},
@@ -35,17 +40,32 @@ use crate::api::Api;
 
 /// Default model name sent to OpenAI-compatible VLM endpoints (`COZY_VLM_BASE_URL` / `COZY_LLAMA_URL`).
 pub(crate) const DEFAULT_VLM_MODEL: &str = "openuncensored/qwen4-35b-a3b-uncensored";
-/// Default TensorHub checkpoint used when routing through a ready GPU machine's `qwen4/ask` tool
-/// (`0.2.0` publishes the 4-bit `q4_k_m` GGUF lane + bundled `mmproj`; Owner decision 2026-12-13).
-pub(crate) const DEFAULT_QWEN4_CHECKPOINT: &str = "openuncensored/qwen4-35b-a3b-uncensored@0.2.0";
+/// Default TensorHub checkpoint used when routing through a ready GPU machine's `qwen4/ask` tool,
+/// derived from the built-in `qwen4` package manifest's `ask` model slot default.
+pub(crate) fn default_qwen4_checkpoint() -> &'static str {
+    static CHECKPOINT: OnceLock<String> = OnceLock::new();
+    CHECKPOINT
+        .get_or_init(|| {
+            ::api::builtins::find("qwen4")
+                .expect("built-in qwen4 package must be registered")
+                .interface()
+                .callables
+                .into_iter()
+                .find(|c| c.name == "ask")
+                .and_then(|c| c.models.into_iter().find(|slot| slot.param == "model"))
+                .and_then(|slot| slot.default)
+                .expect("built-in qwen4/ask must declare a default model slot")
+        })
+        .as_str()
+}
 /// Minimum GPU VRAM required to auto-select a cold machine for the default 4-bit Qwen4-35B
 /// checkpoint unless the model is already cached/warm there or `COZY_VLM_MODEL` is overridden.
 const DEFAULT_VLM_MIN_VRAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Default upper bound for a single VLM chat completion or active generation stall timeout.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum cumulative cold-start budget while a remote GPU run is queued, downloading weights
-/// (such as the 36.9 GB `qwen4-35b-a3b-uncensored@0.2.0` checkpoint on a fresh pod), or
-/// starting its executor before emitting its first output token.
+/// (such as the default Qwen4-35B checkpoint on a fresh pod), or starting its executor before
+/// emitting its first output token.
 pub(crate) const COLD_START_TIMEOUT: Duration = Duration::from_secs(600);
 /// Maximum number of preparation runs (`Submitted { preparing: true, .. }`, such as a fresh
 /// machine's runtime update or local package install) to wait out before re-submitting `qwen4/ask`.
@@ -296,7 +316,7 @@ impl VlmBackend {
             .is_some_and(|root| crate::project::vault::encrypted(&root));
         let explicit_model = env_non_empty("COZY_VLM_MODEL");
         let model_overridden = explicit_model.is_some();
-        let checkpoint = explicit_model.unwrap_or_else(|| DEFAULT_QWEN4_CHECKPOINT.to_owned());
+        let checkpoint = explicit_model.unwrap_or_else(|| default_qwen4_checkpoint().to_owned());
         let machine = select_vlm_machine(
             &candidates,
             &pinned,
@@ -399,11 +419,13 @@ impl TargetCheckpoint {
     }
 
     fn is_default_qwen4(&self) -> bool {
-        let default_release = DEFAULT_QWEN4_CHECKPOINT
-            .split_once('@')
-            .map(|(_, release)| release);
+        let default_checkpoint = default_qwen4_checkpoint();
+        let (default_model, default_release) = match default_checkpoint.split_once('@') {
+            Some((model, release)) => (model, Some(release)),
+            None => (default_checkpoint, None),
+        };
         self.digest.is_none()
-            && self.model.eq_ignore_ascii_case(DEFAULT_VLM_MODEL)
+            && self.model.eq_ignore_ascii_case(default_model)
             && self
                 .release
                 .as_deref()
@@ -2088,6 +2110,21 @@ mod tests {
     }
 
     #[test]
+    fn default_qwen4_checkpoint_matches_builtin_qwen4_ask_slot_default() {
+        let builtin = ::api::builtins::find("qwen4").expect("qwen4 builtin");
+        let expected = builtin
+            .interface()
+            .callables
+            .into_iter()
+            .find(|c| c.name == "ask")
+            .and_then(|c| c.models.into_iter().find(|slot| slot.param == "model"))
+            .and_then(|slot| slot.default)
+            .expect("qwen4/ask model slot default");
+        assert_eq!(default_qwen4_checkpoint(), expected);
+        assert!(TargetCheckpoint::parse(default_qwen4_checkpoint()).is_default_qwen4());
+    }
+
+    #[test]
     fn sse_parser_rejects_oversized_lines() {
         let mut parser = SseParser::default();
         let oversized = vec![b'a'; MAX_SSE_LINE_BYTES + 1];
@@ -2340,7 +2377,7 @@ mod tests {
             select_vlm_machine(
                 &candidates,
                 &["zodd".to_owned()],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             Some("zodd")
@@ -2360,7 +2397,7 @@ mod tests {
             select_vlm_machine(
                 &three,
                 &["zodd".to_owned(), "kuro".to_owned()],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             Some("kuro")
@@ -2374,7 +2411,7 @@ mod tests {
             select_vlm_machine(
                 &[stranger.clone(), rental],
                 &["offline-pod".to_owned()],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             Some("gremmy")
@@ -2383,7 +2420,7 @@ mod tests {
             select_vlm_machine(
                 &[stranger],
                 &["offline-pod".to_owned()],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             None
@@ -2405,7 +2442,7 @@ mod tests {
             select_vlm_machine(
                 &[gremmy_cold.clone(), zodd_warm],
                 &[],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             Some("zodd")
@@ -2428,7 +2465,7 @@ mod tests {
             select_vlm_machine(
                 &[gremmy_cold.clone(), zodd_resident.clone()],
                 &[],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             Some("zodd")
@@ -2446,7 +2483,7 @@ mod tests {
             select_vlm_machine(
                 &[gremmy_cached, zodd_resident],
                 &[],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             Some("zodd")
@@ -2477,7 +2514,7 @@ mod tests {
             select_vlm_machine(
                 &[gremmy_partial, zodd_cached.clone()],
                 &[],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             Some("zodd")
@@ -2514,7 +2551,7 @@ mod tests {
             select_vlm_machine(
                 &[gremmy_saturated.clone(), zodd_two_gpu.clone()],
                 &[],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             Some("zodd")
@@ -2526,7 +2563,7 @@ mod tests {
             select_vlm_machine(
                 &[zodd_two_gpu, gremmy_idle.clone()],
                 &[],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             Some("gremmy")
@@ -2538,7 +2575,7 @@ mod tests {
             select_vlm_machine(
                 &[local_idle.clone(), gremmy_saturated],
                 &[],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             Some("gremmy")
@@ -2552,7 +2589,7 @@ mod tests {
             select_vlm_machine(
                 &[gremmy_busy_runs, zodd_idle.clone()],
                 &[],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             Some("zodd")
@@ -2563,7 +2600,7 @@ mod tests {
             select_vlm_machine(
                 &[zodd_idle, gremmy_idle],
                 &[],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             Some("gremmy")
@@ -2571,7 +2608,7 @@ mod tests {
 
         // Local GPU with sufficient VRAM is used when no remote GPU is ready.
         assert_eq!(
-            select_vlm_machine(&[local_idle], &[], DEFAULT_QWEN4_CHECKPOINT, opts),
+            select_vlm_machine(&[local_idle], &[], default_qwen4_checkpoint(), opts),
             Some("local")
         );
     }
@@ -2582,7 +2619,7 @@ mod tests {
 
         // Empty candidate list never triggers a rental.
         assert_eq!(
-            select_vlm_machine(&[], &[], DEFAULT_QWEN4_CHECKPOINT, opts),
+            select_vlm_machine(&[], &[], default_qwen4_checkpoint(), opts),
             None
         );
 
@@ -2619,7 +2656,7 @@ mod tests {
                     capped_test_pod,
                 ],
                 &[],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 opts,
             ),
             None
@@ -2636,7 +2673,7 @@ mod tests {
             select_vlm_machine(
                 &[added.clone(), rental],
                 &[],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 encrypted_opts,
             ),
             Some("zodd")
@@ -2645,14 +2682,14 @@ mod tests {
             select_vlm_machine(
                 &[added.clone()],
                 &[],
-                DEFAULT_QWEN4_CHECKPOINT,
+                default_qwen4_checkpoint(),
                 encrypted_opts
             ),
             None
         );
         // Plaintext unpinned project may use a ready `Added` machine.
         assert_eq!(
-            select_vlm_machine(&[added], &[], DEFAULT_QWEN4_CHECKPOINT, opts),
+            select_vlm_machine(&[added], &[], default_qwen4_checkpoint(), opts),
             Some("alpha-added")
         );
     }
@@ -2664,14 +2701,14 @@ mod tests {
         // Cold 8 GiB local laptop GPU must be skipped for default 4-bit Qwen4-35B.
         let local_8gb = ready_multi_gpu_candidate("local", MachineKind::Local, 1, 8 * GIB);
         assert_eq!(
-            select_vlm_machine(&[local_8gb.clone()], &[], DEFAULT_QWEN4_CHECKPOINT, opts),
+            select_vlm_machine(&[local_8gb.clone()], &[], default_qwen4_checkpoint(), opts),
             None
         );
 
         // 16 GiB+ cold GPU passes the VRAM floor.
         let local_16gb = ready_multi_gpu_candidate("local", MachineKind::Local, 1, 16 * GIB);
         assert_eq!(
-            select_vlm_machine(&[local_16gb], &[], DEFAULT_QWEN4_CHECKPOINT, opts),
+            select_vlm_machine(&[local_16gb], &[], default_qwen4_checkpoint(), opts),
             Some("local")
         );
 
@@ -2684,7 +2721,7 @@ mod tests {
             Some(true),
         ));
         assert_eq!(
-            select_vlm_machine(&[local_8gb_cached], &[], DEFAULT_QWEN4_CHECKPOINT, opts),
+            select_vlm_machine(&[local_8gb_cached], &[], default_qwen4_checkpoint(), opts),
             Some("local")
         );
 
