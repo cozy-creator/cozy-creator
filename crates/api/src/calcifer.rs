@@ -878,6 +878,27 @@ impl OutputItem {
     }
 }
 
+/// Canonical leading-dot file extension (e.g. `.png`, `.mp4`, or `""`) for a media MIME type.
+pub fn output_extension(media_type: &str) -> &'static str {
+    let media_type = media_type.split(';').next().unwrap_or("").trim();
+    match media_type.to_ascii_lowercase().as_str() {
+        "image/png" => ".png",
+        "image/jpeg" | "image/jpg" => ".jpg",
+        "image/webp" => ".webp",
+        "image/gif" => ".gif",
+        "image/avif" => ".avif",
+        "video/mp4" => ".mp4",
+        "video/webm" => ".webm",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => ".wav",
+        "audio/mpeg" => ".mp3",
+        "audio/flac" => ".flac",
+        "audio/ogg" => ".ogg",
+        "application/json" => ".json",
+        "text/plain" => ".txt",
+        _ => "",
+    }
+}
+
 /// An export filename with complete output name/index identity, shared by Calcifer and client downloads.
 /// Sanitizing or truncating the readable part cannot merge distinct slots; TensorFS objects stay content-addressed.
 pub fn output_file_name(number: u64, name: &str, index: u32, media_type: &str) -> String {
@@ -897,23 +918,7 @@ pub fn output_file_name(number: u64, name: &str, index: u32, media_type: &str) -
         0 => format!("{number}-{name}"),
         i => format!("{number}-{name}-{i}"),
     };
-    let media_type = media_type.split(';').next().unwrap_or("").trim();
-    let extension = match media_type.to_ascii_lowercase().as_str() {
-        "image/png" => ".png",
-        "image/jpeg" | "image/jpg" => ".jpg",
-        "image/webp" => ".webp",
-        "image/gif" => ".gif",
-        "image/avif" => ".avif",
-        "video/mp4" => ".mp4",
-        "video/webm" => ".webm",
-        "audio/wav" | "audio/x-wav" | "audio/wave" => ".wav",
-        "audio/mpeg" => ".mp3",
-        "audio/flac" => ".flac",
-        "audio/ogg" => ".ogg",
-        "application/json" => ".json",
-        "text/plain" => ".txt",
-        _ => "",
-    };
+    let extension = output_extension(media_type);
     format!("{stem}-{identity}{extension}")
 }
 

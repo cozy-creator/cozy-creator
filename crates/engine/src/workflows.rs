@@ -11,7 +11,7 @@
 //!   buffer (zero workflow logs persisted to disk), cooperative cancellation & timeout propagating
 //!   to active child runs, and zero-trace child-run cleanup on exit.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -32,7 +32,7 @@ use tokio::sync::broadcast;
 
 use crate::api::auth::VerifiedActor;
 use crate::machine::lifecycle::Admission;
-use crate::runs::{actor_id, Log as RunLog, Runs};
+use crate::runs::{actor_id, Log as RunLog, OutputSnapshot, Runs};
 
 /// Maximum retained recent workflows in RAM.
 const MAX_RETAINED_WORKFLOWS: usize = 256;
@@ -62,6 +62,10 @@ const MAX_LOG_BYTES: usize = 16 * 1024;
 const EPOCH_POLL_INTERVAL_MS: u64 = 10;
 /// Bounded wait for a cancelled child run to settle before purging its artifacts.
 const CHILD_PURGE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default retention lease TTL for emitted outputs of completed workflows in zero-trace mode (1 hour).
+const WORKFLOW_OUTPUT_LEASE_TTL_MS: i64 = 3_600_000;
+/// Active grace added beyond `timeout_s` when pinning inputs/intermediates in zero-trace mode.
+const WORKFLOW_PIN_GRACE_MS: i64 = 300_000;
 /// Maximum live opaque media handles per workflow store.
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 const MAX_MEDIA_HANDLES: usize = 64;
@@ -180,7 +184,7 @@ impl Default for WorkflowLimits {
 }
 
 /// Host dispatch backend invoked by a running workflow for `call-tool`, `rewrite`, `guide`,
-/// `discover`, and child-run cancellation/cleanup.
+/// `discover`, `emit-output` validation, and child-run cancellation/cleanup.
 pub(crate) trait WorkflowDispatcher: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn call_tool(
@@ -190,10 +194,61 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
         target: &str,
         json_input: &str,
         stays: bool,
+        prior_child_runs: &[String],
         cancel_flag: &AtomicBool,
         timed_out: &AtomicBool,
         on_starting: &dyn Fn(&str) -> Result<(), String>,
     ) -> Result<(String, String), String>;
+
+    fn normalize_emitted_ref(
+        &self,
+        child_runs: &[String],
+        artifact_ref: &str,
+    ) -> Result<String, String> {
+        let parsed = parse_emitted_workflow_ref(child_runs, artifact_ref)?.ok_or_else(|| {
+            format!(
+                "emit-output requires run:<child_id>/outputs/<name> or artifact:sha256:<hex>, got {artifact_ref:?}"
+            )
+        })?;
+        match parsed {
+            ParsedWorkflowRef::RunOutput {
+                child_id,
+                output,
+                index,
+            } => {
+                if !child_runs.iter().any(|c| c == &child_id) {
+                    return Err(format!(
+                        "emit-output references run {child_id:?}, which does not belong to this workflow"
+                    ));
+                }
+                Ok(canonical_run_output_ref(
+                    &child_id,
+                    &output,
+                    index.unwrap_or(0),
+                ))
+            }
+            ParsedWorkflowRef::ArtifactDigest { hex, .. } => Ok(format!("artifact:sha256:{hex}")),
+            ParsedWorkflowRef::AttemptRef(raw) => Err(format!(
+                "emit-output cannot use executor-internal spool ref {raw:?}; emit outputs[i].asset_ref (run:<child_id>/outputs/<name>) or artifact:sha256:<hex>"
+            )),
+        }
+    }
+
+    fn pin_initial_inputs(&self, _inputs: &BTreeMap<String, String>) {}
+
+    fn pin_emitted_outputs(&self, _emitted_refs: &[String]) {}
+
+    fn release_pin_leases(&self) {}
+
+    fn release_all_leases(&self) {}
+
+    fn child_digest_emitted(&self, _child_run_id: &str, _emitted_refs: &[String]) -> bool {
+        false
+    }
+
+    fn output_media_type_hint(&self, _digest: &str) -> Option<String> {
+        None
+    }
 
     fn rewrite(&self, prompt: &str, model: &str) -> Result<String, String>;
 
@@ -255,15 +310,307 @@ pub(crate) trait WorkflowDispatcher: Send + Sync {
     fn purge_child_run(&self, child_run_id: &str);
 }
 
+#[derive(Clone, Debug)]
+struct ChildOutputMeta {
+    child_id: String,
+    output: String,
+    index: Option<u32>,
+    media_type: String,
+}
+
+#[derive(Default)]
+struct WorkflowOutputIndex {
+    /// `(child_id, output, index)` -> recorded metadata.
+    by_output: HashMap<(String, String, Option<u32>), ChildOutputMeta>,
+    /// `sha256:<hex>` -> `(media_type, producing child_ids)`.
+    by_digest: HashMap<String, (String, BTreeSet<String>)>,
+    /// `attempt:<req>/<kind>/<idx>` -> `ChildOutputMeta` from child result bindings.
+    by_attempt_ref: HashMap<String, ChildOutputMeta>,
+}
+
 /// Real Engine dispatcher executing `call-tool` locally at 0ms hop latency against `Arc<Runs>`.
 struct EngineRunsDispatcher {
     runs: Arc<Runs>,
     actor: VerifiedActor,
+    workflow_id: String,
+    lease_nonce: String,
+    active_lease_ttl_ms: i64,
+    output_index: Mutex<WorkflowOutputIndex>,
+    /// Active workflow-lifetime leases protecting inputs & intermediates until completion.
+    pin_leases: Mutex<HashMap<String, String>>,
+    /// Emitted final output leases retained until workflow TTL or eviction.
+    out_leases: Mutex<HashMap<String, String>>,
 }
 
 impl EngineRunsDispatcher {
-    fn new(runs: Arc<Runs>, actor: VerifiedActor) -> Self {
-        Self { runs, actor }
+    fn new(
+        runs: Arc<Runs>,
+        actor: VerifiedActor,
+        workflow_id: String,
+        active_lease_ttl_ms: i64,
+    ) -> Self {
+        Self {
+            runs,
+            actor,
+            workflow_id,
+            lease_nonce: crate::uuid::simple()[..8].to_owned(),
+            active_lease_ttl_ms: active_lease_ttl_ms.max(WORKFLOW_PIN_GRACE_MS),
+            output_index: Mutex::new(WorkflowOutputIndex::default()),
+            pin_leases: Mutex::new(HashMap::new()),
+            out_leases: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn actor_lease_key(&self) -> String {
+        crate::private_io::resource_key(&actor_id(self.actor))
+    }
+
+    fn pin_lease_in(
+        &self,
+        leases: &Mutex<HashMap<String, String>>,
+        kind: &str,
+        hex: &str,
+        length: u64,
+        ttl_ms: i64,
+    ) {
+        if !self.runs.service.engine.is_zero_trace() {
+            return;
+        }
+        if leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(hex)
+        {
+            return;
+        }
+        let actor_key = self.actor_lease_key();
+        let lease_id = format!("wf-{kind}:{}:{}:{hex}", self.workflow_id, self.lease_nonce);
+        let now = now_ms();
+        let exp = now.saturating_add(ttl_ms.max(1_000));
+        let object = tensorfs::format::ObjectRef {
+            sha256: hex.to_owned(),
+            length,
+        };
+        let created = {
+            let _custody = self.runs.objects.guard();
+            self.runs
+                .service
+                .engine
+                .with_journal(|j| j.create_artifact_lease(&lease_id, &actor_key, &object, exp, now))
+        };
+        match created {
+            Ok(_) => {
+                leases
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(hex.to_owned(), lease_id);
+                crate::reclaim::wake_all();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    workflow = %self.workflow_id,
+                    sha256 = %hex,
+                    "workflow {kind} lease failed: {err}"
+                );
+            }
+        }
+    }
+
+    fn pin_active_object(&self, hex: &str, length: u64) {
+        self.pin_lease_in(
+            &self.pin_leases,
+            "pin",
+            hex,
+            length,
+            self.active_lease_ttl_ms,
+        );
+    }
+
+    fn pin_final_object(&self, hex: &str, length: u64) {
+        self.pin_lease_in(
+            &self.out_leases,
+            "out",
+            hex,
+            length,
+            WORKFLOW_OUTPUT_LEASE_TTL_MS,
+        );
+    }
+
+    fn release_lease_map(&self, leases: &Mutex<HashMap<String, String>>) {
+        let ids: Vec<String> = leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, id)| id)
+            .collect();
+        if !self.runs.service.engine.is_zero_trace() || ids.is_empty() {
+            return;
+        }
+        let actor_key = self.actor_lease_key();
+        for lease_id in ids {
+            if let Err(err) = self
+                .runs
+                .service
+                .engine
+                .release_artifact_lease(&actor_key, &lease_id)
+            {
+                tracing::warn!(
+                    workflow = %self.workflow_id,
+                    lease_id = %lease_id,
+                    "workflow lease release failed: {err}"
+                );
+            }
+        }
+    }
+
+    fn record_child_outputs(
+        &self,
+        child_id: &str,
+        result_val: &serde_json::Value,
+        outputs: &[v1::Product],
+    ) {
+        let mut index = self.output_index.lock().unwrap_or_else(|e| e.into_inner());
+        for p in outputs {
+            if p.checkpoint.is_some() || p.digest.is_empty() {
+                continue;
+            }
+            let idx_opt = (p.index > 0).then_some(p.index);
+            let meta = ChildOutputMeta {
+                child_id: child_id.to_owned(),
+                output: p.output.clone(),
+                index: idx_opt,
+                media_type: p.media_type.clone(),
+            };
+            index
+                .by_output
+                .insert((child_id.to_owned(), p.output.clone(), idx_opt), meta);
+            let entry = index
+                .by_digest
+                .entry(p.digest.clone())
+                .or_insert_with(|| (p.media_type.clone(), BTreeSet::new()));
+            if entry.0.is_empty() && !p.media_type.is_empty() {
+                entry.0 = p.media_type.clone();
+            }
+            entry.1.insert(child_id.to_owned());
+        }
+        collect_attempt_bindings(child_id, result_val, outputs, &mut index);
+    }
+
+    fn open_child_output_as_input(
+        &self,
+        child_id: &str,
+        output: &str,
+        index: Option<u32>,
+    ) -> Result<ResolvedToolInput, String> {
+        let snap = self
+            .runs
+            .open_output(self.actor, child_id, output, index)
+            .map_err(|e| {
+                format!(
+                    "call-tool output ref {} failed ({}): {}",
+                    canonical_run_output_ref(child_id, output, index.unwrap_or(0)),
+                    e.code,
+                    e.message
+                )
+            })?;
+        let digest = snap.sha256.ok_or_else(|| {
+            format!(
+                "call-tool output ref {} has not finalized yet",
+                canonical_run_output_ref(child_id, output, index.unwrap_or(0))
+            )
+        })?;
+        let owner = actor_id(self.actor);
+        let held = self
+            .runs
+            .objects
+            .path(&owner, &digest)
+            .map_err(|e| format!("call-tool object lookup failed: {e}"))?;
+        if held.is_none() {
+            return Err(format!(
+                "call-tool output ref {} ({digest}) is not held in machine object storage",
+                canonical_run_output_ref(child_id, output, index.unwrap_or(0))
+            ));
+        }
+        let media_type = if !snap.media_type.trim().is_empty() {
+            snap.media_type
+        } else {
+            self.output_index
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .by_output
+                .get(&(child_id.to_owned(), output.to_owned(), index))
+                .map(|m| m.media_type.clone())
+                .unwrap_or_else(|| "application/octet-stream".to_owned())
+        };
+        Ok(ResolvedToolInput {
+            digest,
+            length: snap.length,
+            media_type,
+        })
+    }
+
+    fn resolve_tool_input(
+        &self,
+        prior_child_runs: &[String],
+        parsed: &ParsedWorkflowRef,
+    ) -> Result<ResolvedToolInput, String> {
+        match parsed {
+            ParsedWorkflowRef::RunOutput {
+                child_id,
+                output,
+                index,
+            } => {
+                if !prior_child_runs.iter().any(|c| c == child_id) {
+                    return Err(format!(
+                        "call-tool input references run {child_id:?}, which does not belong to this workflow"
+                    ));
+                }
+                self.open_child_output_as_input(child_id, output, *index)
+            }
+            ParsedWorkflowRef::ArtifactDigest { hex, digest } => {
+                let hint = self
+                    .output_index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .by_digest
+                    .get(digest)
+                    .map(|(mt, _)| mt.clone());
+                let snap = self
+                    .runs
+                    .open_object_snapshot(&actor_id(self.actor), hex, hint.as_deref())
+                    .map_err(|e| {
+                        format!(
+                            "call-tool input artifact:{digest} is not accessible ({}): {}",
+                            e.code, e.message
+                        )
+                    })?;
+                Ok(ResolvedToolInput {
+                    digest: digest.clone(),
+                    length: snap.length,
+                    media_type: snap.media_type,
+                })
+            }
+            ParsedWorkflowRef::AttemptRef(attempt_ref) => {
+                let meta = self
+                    .output_index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .by_attempt_ref
+                    .get(attempt_ref)
+                    .cloned();
+                let Some(meta) = meta else {
+                    return Err(format!(
+                        "call-tool cannot resolve unknown spool ref {attempt_ref:?}; pass outputs[i].asset_ref (run:<child_id>/outputs/<name>) or artifact:sha256:<hex>"
+                    ));
+                };
+                if !prior_child_runs.iter().any(|c| c == &meta.child_id) {
+                    return Err(format!(
+                        "call-tool spool ref {attempt_ref:?} belongs to another workflow"
+                    ));
+                }
+                self.open_child_output_as_input(&meta.child_id, &meta.output, meta.index)
+            }
+        }
     }
 }
 
@@ -275,6 +622,7 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
         target: &str,
         json_input: &str,
         _stays: bool,
+        prior_child_runs: &[String],
         cancel_flag: &AtomicBool,
         timed_out: &AtomicBool,
         on_starting: &dyn Fn(&str) -> Result<(), String>,
@@ -286,14 +634,29 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
             return Err("workflow_timeout: workflow deadline exceeded before call-tool".into());
         }
         let (package, entrypoint, release) = parse_tool_target(target)?;
-        let payload = if json_input.trim().is_empty() {
-            None
+        let (payload, resolved_inputs) = if json_input.trim().is_empty() {
+            (None, Vec::new())
         } else {
-            Some(
-                v1::Json::parse(json_input)
-                    .map_err(|e| format!("call-tool json-input is not valid JSON: {e}"))?,
-            )
+            let mut value: serde_json::Value = serde_json::from_str(json_input)
+                .map_err(|e| format!("call-tool json-input is not valid JSON: {e}"))?;
+            let resolved_inputs = resolve_json_inputs(&mut value, &|parsed| {
+                self.resolve_tool_input(prior_child_runs, parsed)
+            })?;
+            let rewritten = if resolved_inputs.is_empty() {
+                json_input.to_owned()
+            } else {
+                serde_json::to_string(&value)
+                    .map_err(|e| format!("call-tool json-input serialization failed: {e}"))?
+            };
+            let json = v1::Json::parse(rewritten)
+                .map_err(|e| format!("call-tool json-input is not valid JSON: {e}"))?;
+            (Some(json), resolved_inputs)
         };
+        for input in &resolved_inputs {
+            if let Some(hex) = parse_sha256_hex(&input.digest) {
+                self.pin_active_object(hex, input.length);
+            }
+        }
         let child_id = format!(
             "{workflow_id}-step-{step_index}-{}",
             &crate::uuid::simple()[..8]
@@ -311,6 +674,7 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
                 })),
                 entrypoint,
                 payload,
+                inputs: resolved_inputs,
                 ..Default::default()
             },
         };
@@ -351,6 +715,14 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
                                     serde_json::from_str::<serde_json::Value>(raw.get()).ok()
                                 })
                                 .unwrap_or_else(|| serde_json::json!({}));
+                            self.record_child_outputs(&child_id, &result_val, &outcome.outputs);
+                            for p in &outcome.outputs {
+                                if p.checkpoint.is_none() {
+                                    if let Some(hex) = parse_sha256_hex(&p.digest) {
+                                        self.pin_active_object(hex, p.length);
+                                    }
+                                }
+                            }
                             let outputs: Vec<serde_json::Value> = outcome
                                 .outputs
                                 .iter()
@@ -361,7 +733,7 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
                                         "digest": p.digest,
                                         "media_type": p.media_type,
                                         "length": p.length,
-                                        "asset_ref": format!("run:{}/outputs/{}", child_id, p.output),
+                                        "asset_ref": canonical_run_output_ref(&child_id, &p.output, p.index),
                                     })
                                 })
                                 .collect();
@@ -388,6 +760,171 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn normalize_emitted_ref(
+        &self,
+        child_runs: &[String],
+        artifact_ref: &str,
+    ) -> Result<String, String> {
+        let parsed = parse_emitted_workflow_ref(child_runs, artifact_ref)?.ok_or_else(|| {
+            format!(
+                "emit-output requires run:<child_id>/outputs/<name> or artifact:sha256:<hex>, got {artifact_ref:?}"
+            )
+        })?;
+        match parsed {
+            ParsedWorkflowRef::RunOutput {
+                child_id,
+                output,
+                index,
+            } => {
+                if !child_runs.iter().any(|c| c == &child_id) {
+                    return Err(format!(
+                        "emit-output references run {child_id:?}, which does not belong to this workflow"
+                    ));
+                }
+                let snap = self
+                    .runs
+                    .open_output(self.actor, &child_id, &output, index)
+                    .map_err(|e| format!("emit-output {}: {}", e.code, e.message))?;
+                if let Some(digest) = snap.sha256 {
+                    if let Some(hex) = parse_sha256_hex(&digest) {
+                        self.pin_active_object(hex, snap.length);
+                    }
+                    let mut idx = self.output_index.lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = idx
+                        .by_digest
+                        .entry(digest)
+                        .or_insert_with(|| (snap.media_type, BTreeSet::new()));
+                    entry.1.insert(child_id.clone());
+                }
+                Ok(canonical_run_output_ref(
+                    &child_id,
+                    &output,
+                    index.unwrap_or(0),
+                ))
+            }
+            ParsedWorkflowRef::ArtifactDigest { hex, digest } => {
+                let snap = self
+                    .runs
+                    .open_object_snapshot(&actor_id(self.actor), &hex, None)
+                    .map_err(|e| format!("emit-output {}: {}", e.code, e.message))?;
+                self.pin_active_object(&hex, snap.length);
+                let mut idx = self.output_index.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = idx
+                    .by_digest
+                    .entry(digest)
+                    .or_insert_with(|| (snap.media_type.clone(), BTreeSet::new()));
+                if entry.0.is_empty() && !snap.media_type.is_empty() {
+                    entry.0 = snap.media_type;
+                }
+                Ok(format!("artifact:sha256:{hex}"))
+            }
+            ParsedWorkflowRef::AttemptRef(raw) => {
+                let meta = self
+                    .output_index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .by_attempt_ref
+                    .get(&raw)
+                    .cloned();
+                let Some(meta) = meta else {
+                    return Err(format!(
+                        "emit-output cannot accept unknown or unauthorized spool ref {raw:?}; use outputs[i].asset_ref (run:<child_id>/outputs/<name>) or artifact:sha256:<hex>"
+                    ));
+                };
+                if !child_runs.iter().any(|c| c == &meta.child_id) {
+                    return Err(format!(
+                        "emit-output spool ref {raw:?} belongs to another workflow"
+                    ));
+                }
+                let snap = self
+                    .runs
+                    .open_output(self.actor, &meta.child_id, &meta.output, meta.index)
+                    .map_err(|e| format!("emit-output {}: {}", e.code, e.message))?;
+                if let Some(hex) = snap.sha256.as_deref().and_then(parse_sha256_hex) {
+                    self.pin_active_object(hex, snap.length);
+                }
+                Ok(canonical_run_output_ref(
+                    &meta.child_id,
+                    &meta.output,
+                    meta.index.unwrap_or(0),
+                ))
+            }
+        }
+    }
+
+    fn pin_initial_inputs(&self, inputs: &BTreeMap<String, String>) {
+        let owner = actor_id(self.actor);
+        for raw in inputs.values() {
+            if let Ok(Some(ParsedWorkflowRef::ArtifactDigest { hex, .. })) = parse_workflow_ref(raw)
+            {
+                if let Ok(snap) = self.runs.open_object_snapshot(&owner, &hex, None) {
+                    self.pin_active_object(&hex, snap.length);
+                }
+            }
+        }
+    }
+
+    fn pin_emitted_outputs(&self, emitted_refs: &[String]) {
+        let owner = actor_id(self.actor);
+        for raw in emitted_refs {
+            let Ok(Some(parsed)) = parse_workflow_ref(raw) else {
+                continue;
+            };
+            match parsed {
+                ParsedWorkflowRef::RunOutput {
+                    child_id,
+                    output,
+                    index,
+                } => {
+                    if let Ok(snap) = self.runs.open_output(self.actor, &child_id, &output, index) {
+                        if let Some(hex) = snap.sha256.as_deref().and_then(parse_sha256_hex) {
+                            self.pin_final_object(hex, snap.length);
+                        }
+                    }
+                }
+                ParsedWorkflowRef::ArtifactDigest { hex, .. } => {
+                    if let Ok(snap) = self.runs.open_object_snapshot(&owner, &hex, None) {
+                        self.pin_final_object(&hex, snap.length);
+                    }
+                }
+                ParsedWorkflowRef::AttemptRef(_) => {}
+            }
+        }
+    }
+
+    fn release_pin_leases(&self) {
+        self.release_lease_map(&self.pin_leases);
+    }
+
+    fn release_all_leases(&self) {
+        self.release_lease_map(&self.out_leases);
+        self.release_lease_map(&self.pin_leases);
+    }
+
+    fn child_digest_emitted(&self, child_run_id: &str, emitted_refs: &[String]) -> bool {
+        let index = self.output_index.lock().unwrap_or_else(|e| e.into_inner());
+        emitted_refs.iter().any(|raw| {
+            let Ok(Some(ParsedWorkflowRef::ArtifactDigest { digest, .. })) =
+                parse_workflow_ref(raw)
+            else {
+                return false;
+            };
+            index
+                .by_digest
+                .get(&digest)
+                .is_some_and(|(_, producers)| producers.contains(child_run_id))
+        })
+    }
+
+    fn output_media_type_hint(&self, digest: &str) -> Option<String> {
+        let index = self.output_index.lock().unwrap_or_else(|e| e.into_inner());
+        index
+            .by_digest
+            .get(digest)
+            .map(|(mt, _)| mt.clone())
+            .filter(|mt| !mt.is_empty())
     }
 
     fn rewrite(&self, prompt: &str, model: &str) -> Result<String, String> {
@@ -489,9 +1026,14 @@ struct WorkflowStore {
 
 impl WorkflowStore {
     /// Evict the oldest terminal workflows until fewer than `max_retained` entries remain.
-    /// Returns `true` if a slot is available, `false` if all `max_retained` slots are `Running`.
-    fn evict_terminal_for_slot(&mut self, max_retained: usize) -> bool {
+    /// Returns the evicted records so callers can purge child runs & release leases outside the
+    /// store mutex, or `Err(())` if all `max_retained` slots are currently `Running`.
+    fn evict_terminal_for_slot(
+        &mut self,
+        max_retained: usize,
+    ) -> Result<Vec<Arc<Mutex<WorkflowRecord>>>, ()> {
         let cap = max_retained.max(1);
+        let mut evicted = Vec::new();
         while self.records.len() >= cap {
             let pos = self.order.iter().position(|id| match self.records.get(id) {
                 Some(entry) => {
@@ -503,13 +1045,53 @@ impl WorkflowStore {
             match pos {
                 Some(idx) => {
                     if let Some(evicted_id) = self.order.remove(idx) {
-                        self.records.remove(&evicted_id);
+                        if let Some(rec) = self.records.remove(&evicted_id) {
+                            evicted.push(rec);
+                        }
                     }
                 }
-                None => return false,
+                None => return Err(()),
             }
         }
-        true
+        Ok(evicted)
+    }
+}
+
+fn release_evicted_records(evicted: Vec<Arc<Mutex<WorkflowRecord>>>) {
+    if evicted.is_empty() {
+        return;
+    }
+    let work = move || {
+        for rec in evicted {
+            let (children, dispatcher) = {
+                let guard = rec.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.state.child_runs.clone(),
+                    Arc::clone(&guard.dispatcher),
+                )
+            };
+            for child_id in children {
+                dispatcher.purge_child_run(&child_id);
+            }
+            dispatcher.release_all_leases();
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(work);
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("cozy-wf-evict".into())
+            .spawn(work);
+    }
+}
+
+fn resolve_workflow_id(requested_id: &str) -> Result<String, Error> {
+    let trimmed = requested_id.trim();
+    if trimmed.is_empty() {
+        Ok(format!("wf-{}", &crate::uuid::simple()[..16]))
+    } else {
+        validate_workflow_id(trimmed).map_err(|(code, msg)| Error::validation(code, msg))?;
+        Ok(trimmed.to_owned())
     }
 }
 
@@ -531,11 +1113,24 @@ impl WorkflowManager {
         self: &Arc<Self>,
         runs: Arc<Runs>,
         actor: VerifiedActor,
-        request: WorkflowRequest,
+        mut request: WorkflowRequest,
         admission: Option<Admission>,
     ) -> Result<WorkflowState, Error> {
-        let dispatcher: Arc<dyn WorkflowDispatcher> =
-            Arc::new(EngineRunsDispatcher::new(runs, actor));
+        let id = resolve_workflow_id(&request.id)?;
+        request.id = id.clone();
+        let timeout_s = request
+            .timeout_s
+            .unwrap_or(DEFAULT_WORKFLOW_TIMEOUT_S)
+            .clamp(1, MAX_WORKFLOW_TIMEOUT_S);
+        let active_lease_ttl_ms = (timeout_s as i64)
+            .saturating_mul(1_000)
+            .saturating_add(WORKFLOW_PIN_GRACE_MS);
+        let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(EngineRunsDispatcher::new(
+            runs,
+            actor,
+            id,
+            active_lease_ttl_ms,
+        ));
         self.launch_with_dispatcher(actor_id(actor), dispatcher, request, admission)
     }
 
@@ -551,13 +1146,7 @@ impl WorkflowManager {
             decode_workflow_wasm(&request.wasm_base64, request.wasm_sha256.as_deref())
                 .map_err(|(code, msg)| Error::validation(code, msg))?;
 
-        let id = if request.id.trim().is_empty() {
-            format!("wf-{}", &crate::uuid::simple()[..16])
-        } else {
-            let trimmed = request.id.trim();
-            validate_workflow_id(trimmed).map_err(|(code, msg)| Error::validation(code, msg))?;
-            trimmed.to_owned()
-        };
+        let id = resolve_workflow_id(&request.id)?;
 
         // Compile and link-validate synchronously BEFORE spawning so bad or WASI-escaping
         // `.wasm` components fail immediately with 400.
@@ -607,7 +1196,7 @@ impl WorkflowManager {
         });
         let record = Arc::new(Mutex::new(rec));
 
-        {
+        let evicted = {
             let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if store.records.contains_key(&id) {
                 return Err(Error::conflict(
@@ -615,7 +1204,8 @@ impl WorkflowManager {
                     format!("workflow {id:?} already exists"),
                 ));
             }
-            if !store.evict_terminal_for_slot(self.limits.max_retained_workflows) {
+            let Ok(evicted) = store.evict_terminal_for_slot(self.limits.max_retained_workflows)
+            else {
                 return Err(Error::new(
                     Kind::Capacity,
                     "workflow_capacity_exceeded",
@@ -624,10 +1214,13 @@ impl WorkflowManager {
                         self.limits.max_retained_workflows
                     ),
                 ));
-            }
+            };
             store.order.push_back(id.clone());
             store.records.insert(id.clone(), Arc::clone(&record));
-        }
+            evicted
+        };
+        release_evicted_records(evicted);
+        dispatcher.pin_initial_inputs(&inputs);
 
         let id_bg = id.clone();
         let record_bg = Arc::clone(&record);
@@ -649,6 +1242,28 @@ impl WorkflowManager {
                     Arc::clone(&dispatcher_bg),
                 );
                 let finished_at_ms = now_ms();
+                // Pin long-lived leases for emitted final outputs BEFORE publishing `Done` or
+                // releasing workflow-lifetime pin leases, avoiding any zero-trace sweep gap.
+                let emitted_for_lease: Option<Vec<String>> = if run_outcome.is_ok() {
+                    let guard = record_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.state.status.is_terminal() {
+                        Some(
+                            guard
+                                .state
+                                .outputs
+                                .iter()
+                                .map(|o| o.artifact_ref.clone())
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(ref emitted) = emitted_for_lease {
+                    dispatcher_bg.pin_emitted_outputs(emitted);
+                }
                 let (final_status, children_to_purge, emitted_refs) = {
                     let mut guard = record_bg.lock().unwrap_or_else(|e| e.into_inner());
                     guard.active_child_runs.clear();
@@ -693,19 +1308,27 @@ impl WorkflowManager {
                     (guard.state.status, children, emitted)
                 };
                 // Zero-trace cleanup:
-                // - On Failed or Canceled workflows, purge ALL child runs unconditionally.
-                // - On Succeeded workflows, preserve only child runs referenced by an exact
-                //   `run:{child_id}/outputs/` emitted output ref.
+                // - On Failed or Canceled workflows, purge ALL child runs and release ALL leases.
+                // - On Succeeded workflows, preserve only child runs referenced by an emitted output,
+                //   purge superseded/intermediate child runs, then release active `wf-pin` leases
+                //   while retaining `wf-out` leases until eviction or TTL.
                 for child_id in children_to_purge {
                     let keep = final_status == WorkflowStatus::Succeeded
-                        && should_preserve_child_run(&child_id, &emitted_refs);
+                        && (should_preserve_child_run(&child_id, &emitted_refs)
+                            || dispatcher_bg.child_digest_emitted(&child_id, &emitted_refs));
                     if !keep {
                         dispatcher_bg.purge_child_run(&child_id);
                     }
                 }
+                if final_status == WorkflowStatus::Succeeded {
+                    dispatcher_bg.release_pin_leases();
+                } else {
+                    dispatcher_bg.release_all_leases();
+                }
             });
 
         if let Err(e) = spawned {
+            dispatcher.release_all_leases();
             let mut store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             store.records.remove(&id);
             store.order.retain(|existing| existing != &id);
@@ -842,12 +1465,349 @@ impl WorkflowManager {
         }
         Ok(state)
     }
+
+    /// Open emitted output `name` of workflow `id` visible to `actor`, returning its streamable snapshot.
+    pub(crate) fn open_output(
+        &self,
+        runs: &Runs,
+        actor: VerifiedActor,
+        id: &str,
+        name: &str,
+    ) -> Result<OutputSnapshot, Error> {
+        let rec = self.lookup(actor, id)?;
+        let (owner_actor, status, child_runs, dispatcher, emitted_ref) = {
+            let guard = rec.lock().unwrap_or_else(|e| e.into_inner());
+            let found = guard
+                .state
+                .outputs
+                .iter()
+                .rev()
+                .find(|o| o.name == name)
+                .map(|o| o.artifact_ref.clone());
+            (
+                guard.owner_actor.clone(),
+                guard.state.status,
+                guard.state.child_runs.clone(),
+                Arc::clone(&guard.dispatcher),
+                found,
+            )
+        };
+        let absent = || {
+            Error::not_found(
+                "workflow_output_not_found",
+                format!("workflow {id:?} has no emitted output {name:?}"),
+            )
+        };
+        if matches!(status, WorkflowStatus::Failed | WorkflowStatus::Canceled) {
+            return Err(absent());
+        }
+        let artifact_ref = emitted_ref.ok_or_else(absent)?;
+        let parsed = parse_workflow_ref(&artifact_ref)
+            .map_err(|_| absent())?
+            .ok_or_else(absent)?;
+        match parsed {
+            ParsedWorkflowRef::RunOutput {
+                child_id,
+                output,
+                index,
+            } => {
+                if !child_runs.iter().any(|c| c == &child_id) {
+                    return Err(absent());
+                }
+                runs.open_output(actor, &child_id, &output, index)
+            }
+            ParsedWorkflowRef::ArtifactDigest { hex, digest } => {
+                let hint = dispatcher.output_media_type_hint(&digest);
+                runs.open_object_snapshot(&owner_actor, &hex, hint.as_deref())
+            }
+            ParsedWorkflowRef::AttemptRef(_) => Err(absent()),
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+fn record_emitted_output(guard: &mut WorkflowRecord, name: String, normalized_ref: String) {
+    if let Some(existing) = guard.state.outputs.iter_mut().find(|o| o.name == name) {
+        existing.artifact_ref = normalized_ref.clone();
+    } else {
+        guard.state.outputs.push(WorkflowOutput {
+            name: name.clone(),
+            artifact_ref: normalized_ref.clone(),
+        });
+    }
+    guard.push_event(WorkflowEventKind::Output {
+        name,
+        artifact_ref: normalized_ref,
+    });
 }
 
 /// Exact prefix check deciding whether `child_id` is referenced by any emitted output ref.
 fn should_preserve_child_run(child_id: &str, emitted_refs: &[String]) -> bool {
     let prefix = format!("run:{child_id}/outputs/");
     emitted_refs.iter().any(|r| r.starts_with(&prefix))
+}
+
+fn parse_sha256_hex(raw: &str) -> Option<&str> {
+    let hex = raw.trim().strip_prefix("sha256:")?;
+    if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Some(hex)
+    } else {
+        None
+    }
+}
+
+fn canonical_run_output_ref(child_id: &str, output: &str, index: u32) -> String {
+    if index > 0 {
+        format!("run:{child_id}/outputs/{output}/{index}")
+    } else {
+        format!("run:{child_id}/outputs/{output}")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedWorkflowRef {
+    RunOutput {
+        child_id: String,
+        output: String,
+        index: Option<u32>,
+    },
+    ArtifactDigest {
+        hex: String,
+        digest: String,
+    },
+    AttemptRef(String),
+}
+
+fn is_valid_ref_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+fn parse_workflow_ref(raw: &str) -> Result<Option<ParsedWorkflowRef>, String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("run:") {
+        if rest.chars().any(char::is_whitespace) {
+            return Ok(None);
+        }
+        let parts: Vec<&str> = rest.split('/').collect();
+        let (child_id, output, raw_index) = match parts.as_slice() {
+            [child, "outputs", out]
+                if is_valid_ref_id(child) && validate_output_name(out).is_ok() =>
+            {
+                (*child, *out, None)
+            }
+            [child, "outputs", out, idx]
+                if is_valid_ref_id(child)
+                    && validate_output_name(out).is_ok()
+                    && !idx.is_empty()
+                    && idx.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                let parsed = idx
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid run output index {idx:?} in {trimmed:?}"))?;
+                (*child, *out, (parsed > 0).then_some(parsed))
+            }
+            _ => return Ok(None),
+        };
+        return Ok(Some(ParsedWorkflowRef::RunOutput {
+            child_id: child_id.to_owned(),
+            output: output.to_owned(),
+            index: raw_index,
+        }));
+    }
+    if let Some(rest) = trimmed.strip_prefix("artifact:") {
+        if let Some(hex) = parse_sha256_hex(rest) {
+            return Ok(Some(ParsedWorkflowRef::ArtifactDigest {
+                hex: hex.to_owned(),
+                digest: format!("sha256:{hex}"),
+            }));
+        }
+        return Ok(None);
+    }
+    if let Some(rest) = trimmed.strip_prefix("attempt:") {
+        if rest.chars().any(char::is_whitespace) {
+            return Ok(None);
+        }
+        let parts: Vec<&str> = rest.split('/').collect();
+        let structured = match parts.as_slice() {
+            [req, "outputs", out] => is_valid_ref_id(req) && validate_output_name(out).is_ok(),
+            [req, "outputs", out, idx] => {
+                is_valid_ref_id(req)
+                    && validate_output_name(out).is_ok()
+                    && !idx.is_empty()
+                    && idx.bytes().all(|b| b.is_ascii_digit())
+            }
+            [req, kind, idx] => {
+                is_valid_ref_id(req)
+                    && *kind != "outputs"
+                    && validate_output_name(kind).is_ok()
+                    && !idx.is_empty()
+                    && idx.bytes().all(|b| b.is_ascii_digit())
+            }
+            _ => false,
+        };
+        if structured {
+            return Ok(Some(ParsedWorkflowRef::AttemptRef(trimmed.to_owned())));
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+fn parse_emitted_workflow_ref(
+    child_runs: &[String],
+    raw: &str,
+) -> Result<Option<ParsedWorkflowRef>, String> {
+    if let Some(parsed) = parse_workflow_ref(raw)? {
+        return Ok(Some(parsed));
+    }
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("run:") {
+        if !rest.chars().any(char::is_whitespace) {
+            let parts: Vec<&str> = rest.split('/').collect();
+            match parts.as_slice() {
+                [child, out]
+                    if *out != "outputs"
+                        && validate_output_name(out).is_ok()
+                        && child_runs.iter().any(|c| c == child) =>
+                {
+                    return Ok(Some(ParsedWorkflowRef::RunOutput {
+                        child_id: (*child).to_owned(),
+                        output: (*out).to_owned(),
+                        index: None,
+                    }));
+                }
+                [child, out, idx]
+                    if *out != "outputs"
+                        && validate_output_name(out).is_ok()
+                        && !idx.is_empty()
+                        && idx.bytes().all(|b| b.is_ascii_digit())
+                        && child_runs.iter().any(|c| c == child) =>
+                {
+                    let parsed = idx
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid run output index {idx:?} in {trimmed:?}"))?;
+                    return Ok(Some(ParsedWorkflowRef::RunOutput {
+                        child_id: (*child).to_owned(),
+                        output: (*out).to_owned(),
+                        index: (parsed > 0).then_some(parsed),
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedToolInput {
+    digest: String,
+    length: u64,
+    media_type: String,
+}
+
+fn resolve_json_inputs(
+    value: &mut serde_json::Value,
+    resolver: &dyn Fn(&ParsedWorkflowRef) -> Result<ResolvedToolInput, String>,
+) -> Result<Vec<v1::InputFile>, String> {
+    fn walk(
+        node: &mut serde_json::Value,
+        path: &mut Vec<String>,
+        order: u32,
+        resolver: &dyn Fn(&ParsedWorkflowRef) -> Result<ResolvedToolInput, String>,
+        out: &mut Vec<v1::InputFile>,
+    ) -> Result<(), String> {
+        match node {
+            serde_json::Value::String(text) => {
+                if let Some(parsed) = parse_workflow_ref(text)? {
+                    let resolved = resolver(&parsed)?;
+                    let field = if path.is_empty() {
+                        "input".to_owned()
+                    } else {
+                        path.join(".")
+                    };
+                    out.push(v1::InputFile {
+                        field,
+                        digest: resolved.digest.clone(),
+                        length: resolved.length,
+                        media_type: resolved.media_type,
+                        order,
+                    });
+                    *text = resolved.digest;
+                }
+                Ok(())
+            }
+            serde_json::Value::Array(items) => {
+                for (idx, item) in items.iter_mut().enumerate() {
+                    path.push(idx.to_string());
+                    let item_order = u32::try_from(idx).unwrap_or(u32::MAX);
+                    walk(item, path, item_order, resolver, out)?;
+                    path.pop();
+                }
+                Ok(())
+            }
+            serde_json::Value::Object(map) => {
+                for (key, item) in map.iter_mut() {
+                    path.push(key.clone());
+                    walk(item, path, order, resolver, out)?;
+                    path.pop();
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    let mut inputs = Vec::new();
+    walk(value, &mut Vec::new(), 0, resolver, &mut inputs)?;
+    Ok(inputs)
+}
+
+fn collect_attempt_bindings(
+    child_id: &str,
+    node: &serde_json::Value,
+    outputs: &[v1::Product],
+    index: &mut WorkflowOutputIndex,
+) {
+    match node {
+        serde_json::Value::Object(map) => {
+            if let (Some(asset_ref), Some(digest)) = (
+                map.get("asset_ref").and_then(serde_json::Value::as_str),
+                map.get("digest").and_then(serde_json::Value::as_str),
+            ) {
+                if asset_ref.starts_with("attempt:") && digest.starts_with("sha256:") {
+                    if let Some(product) = outputs
+                        .iter()
+                        .find(|p| p.checkpoint.is_none() && p.digest == digest)
+                    {
+                        index.by_attempt_ref.insert(
+                            asset_ref.to_owned(),
+                            ChildOutputMeta {
+                                child_id: child_id.to_owned(),
+                                output: product.output.clone(),
+                                index: (product.index > 0).then_some(product.index),
+                                media_type: product.media_type.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_attempt_bindings(child_id, child, outputs, index);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_attempt_bindings(child_id, item, outputs, index);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
@@ -1463,12 +2423,18 @@ mod runtime {
             let started_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let started_id_cb = Arc::clone(&started_id);
 
+            let prior_child_runs = {
+                let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+                guard.state.child_runs.clone()
+            };
+
             let res = self.dispatcher.call_tool(
                 &self.workflow_id,
                 step_index,
                 &target_trimmed,
                 &json_input,
                 stays,
+                &prior_child_runs,
                 &self.cancel_flag,
                 &self.timed_out,
                 &move |run_id: &str| {
@@ -1533,8 +2499,8 @@ mod runtime {
 
         fn emit_output(&mut self, name: String, artifact_ref: String) -> Result<(), String> {
             validate_output_name(&name)?;
-            let artifact_ref = artifact_ref.trim().to_owned();
-            if artifact_ref.is_empty() || artifact_ref.len() > 1024 {
+            let raw_ref = artifact_ref.trim().to_owned();
+            if raw_ref.is_empty() || raw_ref.len() > 1024 {
                 return Err("artifact-ref must be 1..=1024 bytes".into());
             }
             if self.emitted_outputs >= self.max_outputs {
@@ -1543,13 +2509,16 @@ mod runtime {
                     self.max_outputs
                 ));
             }
+            let child_runs = {
+                let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+                guard.state.child_runs.clone()
+            };
+            let normalized_ref = self
+                .dispatcher
+                .normalize_emitted_ref(&child_runs, &raw_ref)?;
             self.emitted_outputs += 1;
             let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-            guard.state.outputs.push(WorkflowOutput {
-                name: name.clone(),
-                artifact_ref: artifact_ref.clone(),
-            });
-            guard.push_event(WorkflowEventKind::Output { name, artifact_ref });
+            record_emitted_output(&mut guard, name, normalized_ref);
             Ok(())
         }
 
@@ -1963,6 +2932,7 @@ mod tests {
             target: &str,
             json_input: &str,
             stays: bool,
+            _prior_child_runs: &[String],
             cancel_flag: &AtomicBool,
             timed_out: &AtomicBool,
             on_starting: &dyn Fn(&str) -> Result<(), String>,
@@ -2565,5 +3535,1036 @@ mod tests {
 
         // Cleanup the spinning workflow.
         let _ = mgr.cancel(owner_actor(), "wf-running-1");
+    }
+
+    fn test_runs_and_identity(
+        dir: &std::path::Path,
+        worker_id: &str,
+        keys: crate::api::auth::Keys,
+    ) -> (Arc<crate::api::MachineIdentity>, Arc<Runs>) {
+        test_runs_and_identity_mode(dir, worker_id, keys, false)
+    }
+
+    fn test_runs_and_identity_mode(
+        dir: &std::path::Path,
+        worker_id: &str,
+        keys: crate::api::auth::Keys,
+        zero_trace: bool,
+    ) -> (Arc<crate::api::MachineIdentity>, Arc<Runs>) {
+        let root = dir.join("root");
+        let engine = root.join("var/lib/cozy/engine");
+        let generations = engine.join("generations");
+        let store_dir = dir.join("store");
+        let logs = dir.join("logs");
+        let store_logs = store_dir.join("logs");
+        std::fs::create_dir_all(&engine).unwrap();
+        std::fs::create_dir_all(&generations).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&store_logs).unwrap();
+
+        let store = crate::storage::open(&store_dir).unwrap();
+        let origin = crate::origin::Machine::new(store.clone(), None).unwrap();
+        let service = crate::service::Service::open_with_zero_trace(
+            &engine,
+            &generations,
+            1,
+            store,
+            zero_trace,
+            false,
+        )
+        .unwrap();
+        let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
+        let paths = crate::machine::update::Paths::new(&engine, &root);
+        let publisher = crate::published::Publisher::new(origin.clone());
+        let lifecycle =
+            crate::machine::lifecycle::Lifecycle::open(dir.join("idle.json"), false, true, 900_000)
+                .unwrap();
+        let updates = crate::machine::update::Updates::open(
+            paths.clone(),
+            service.engine.clone(),
+            Some(lifecycle.clone()),
+            Some(origin),
+        )
+        .unwrap();
+
+        let authority = crate::api::auth::Authority {
+            worker_id: worker_id.to_owned(),
+            boot_id: "boot-wf-test-1".into(),
+            keys,
+        };
+        let identity = Arc::new(crate::api::MachineIdentity {
+            authority,
+            cert_pem: String::new(),
+            key_pem: String::new(),
+            cert_der: Vec::new(),
+            readiness: crate::machine::receipt::Readiness::open(None, false).unwrap(),
+            started_at_ms: 1,
+            lifecycle,
+            hubs: Vec::new(),
+            updates,
+            webrtc: None,
+            player: crate::machine::player::Reach::default(),
+            webrtc_bound: None,
+            store: store_dir,
+            store_logs,
+            logs,
+            gpus: Vec::new(),
+            gpu_problems: Vec::new(),
+            gpu_memory_limit: None,
+            gpu_samples: None,
+            mode: "shared",
+            stuck: crate::machine::stuck::Before::watch(Vec::new(), paths, false),
+            broken: None,
+            reach_addresses: Arc::default(),
+            home: platform::paths::Home::under(dir),
+            pairing: Arc::new(crate::machine::pair::PairingStore::new()),
+            vault_store: None,
+        });
+        let runs = Arc::new(Runs {
+            service,
+            objects: objects.clone(),
+            local: Arc::new(crate::local_source::LocalSources::new(
+                objects,
+                publisher.clone(),
+                &generations,
+            )),
+            publisher,
+            own_hub: None,
+            contexts: Default::default(),
+            projection: Default::default(),
+            workflows: Arc::new(WorkflowManager::new()),
+        });
+        (identity, runs)
+    }
+
+    fn seed_completed_run_output(
+        runs: &Runs,
+        actor: VerifiedActor,
+        req_id: &str,
+        output_name: &str,
+        index: u32,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> String {
+        seed_completed_run_output_with_inputs(
+            runs,
+            actor,
+            req_id,
+            output_name,
+            index,
+            media_type,
+            bytes,
+            &[],
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_completed_run_output_with_inputs(
+        runs: &Runs,
+        actor: VerifiedActor,
+        req_id: &str,
+        output_name: &str,
+        index: u32,
+        media_type: &str,
+        bytes: &[u8],
+        input_objects: &[tensorfs::format::ObjectRef],
+        inputs: Vec<crate::journal::InputFile>,
+    ) -> String {
+        let actor_str = actor_id(actor);
+        let digest_raw = tensorfs::sha256::digest(bytes);
+        let hex = tensorfs::sha256::hex(&digest_raw);
+        let object = tensorfs::format::ObjectRef {
+            sha256: hex.clone(),
+            length: bytes.len() as u64,
+        };
+        let req_digest = format!(
+            "sha256:{}",
+            tensorfs::sha256::hex(&tensorfs::sha256::digest(req_id.as_bytes()))
+        );
+        let accepting = crate::journal::Accepting {
+            id: req_id,
+            digest: &req_digest,
+            invocation: crate::journal::Invocation {
+                package: "test/pkg".into(),
+                entrypoint: "generate".into(),
+                inputs,
+                ..Default::default()
+            },
+            objects: input_objects,
+            spec: b"{}",
+        };
+        let (record, created) = runs
+            .service
+            .engine
+            .accept_runs(&actor_str, vec![accepting], false)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(created);
+        let exec_id = record.id;
+        let mut cursor = std::io::Cursor::new(bytes);
+        let native = crate::products::retain(
+            &runs.service.engine,
+            &actor_str,
+            &exec_id,
+            &format!("owner:{req_id}:{output_name}:{index}"),
+            &mut cursor,
+            &object,
+        )
+        .unwrap();
+        let (op, pos) = if index > 0 {
+            (crate::stored::RunProductOp::Append, index - 1)
+        } else {
+            (crate::stored::RunProductOp::Set, 0)
+        };
+        let product = crate::stored::RunProduct {
+            output: output_name.to_owned(),
+            checkpoint: None,
+            op: op as i32,
+            index: pos,
+            content: Some(crate::stored::Ref {
+                digest: digest_raw.to_vec(),
+                length: bytes.len() as u64,
+            }),
+            media_type: media_type.to_owned(),
+            label: String::new(),
+            source: Some(native),
+            parts: Vec::new(),
+        };
+        assert!(runs
+            .service
+            .engine
+            .with_journal(|j| j.claim(&exec_id, 0))
+            .unwrap());
+        runs.service
+            .engine
+            .append_product(&exec_id, |_| Ok(Some(crate::products::encode(&product))))
+            .unwrap();
+        runs.service
+            .engine
+            .finish(
+                &exec_id,
+                crate::journal::Outcome::Completed(crate::journal::ResultRecord {
+                    value: serde_json::json!({}),
+                    artifacts: Vec::new(),
+                    asset_bindings: Vec::new(),
+                    adjustments: Vec::new(),
+                }),
+            )
+            .unwrap();
+        format!("sha256:{hex}")
+    }
+
+    #[test]
+    fn call_tool_chaining_resolves_run_outputs_and_artifacts_and_rejects_cross_workflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let key_b = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]);
+        let keys =
+            crate::api::auth::Keys::fixed(vec![key_a.verifying_key(), key_b.verifying_key()]);
+        let (_identity, runs) = test_runs_and_identity(dir.path(), "wf-worker-1", keys);
+
+        let actor_a = VerifiedActor {
+            public_key: key_a.verifying_key().to_bytes(),
+            owner: false,
+        };
+        let actor_b = VerifiedActor {
+            public_key: key_b.verifying_key().to_bytes(),
+            owner: false,
+        };
+
+        let img1 = b"\x89PNG\r\n\x1a\nstep1-png-bytes";
+        let digest1 = seed_completed_run_output(
+            &runs,
+            actor_a,
+            "wf-a-step-1-aaaa1111",
+            "image",
+            0,
+            "image/png",
+            img1,
+        );
+        let frame1 = b"RIFF1234WEBPframe1";
+        let frame_digest = seed_completed_run_output(
+            &runs,
+            actor_a,
+            "wf-a-step-2-bbbb2222",
+            "frames",
+            1,
+            "image/webp",
+            frame1,
+        );
+        // Same-actor run belonging to a DIFFERENT workflow, and a run belonging to another actor.
+        let other_wf_digest = seed_completed_run_output(
+            &runs,
+            actor_a,
+            "wf-other-step-1-cccc3333",
+            "image",
+            0,
+            "image/png",
+            b"\x89PNG\r\n\x1a\nother-wf",
+        );
+        let _ = other_wf_digest;
+        seed_completed_run_output(
+            &runs,
+            actor_b,
+            "wf-b-step-1-dddd4444",
+            "image",
+            0,
+            "image/png",
+            b"\x89PNG\r\n\x1a\nactor-b",
+        );
+
+        let own_art_bytes = b"\x89PNG\r\n\x1a\nown-uploaded-artifact";
+        let own_art_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(own_art_bytes));
+        let own_art_digest = format!("sha256:{own_art_hex}");
+        runs.objects
+            .carried(&actor_id(actor_a), &own_art_digest, own_art_bytes)
+            .unwrap();
+
+        let other_art_bytes = b"\x89PNG\r\n\x1a\nactor-b-private-artifact";
+        let other_art_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(other_art_bytes));
+        let other_art_digest = format!("sha256:{other_art_hex}");
+        runs.objects
+            .carried(&actor_id(actor_b), &other_art_digest, other_art_bytes)
+            .unwrap();
+
+        let dispatcher =
+            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-a".into(), 600_000);
+        let child_runs = vec![
+            "wf-a-step-1-aaaa1111".to_owned(),
+            "wf-a-step-2-bbbb2222".to_owned(),
+        ];
+
+        // 1. Top-level string, array elements, and deeply nested prompt images all resolve into `v1::InputFile`.
+        let mut payload = serde_json::json!({
+            "image": "run:wf-a-step-1-aaaa1111/outputs/image",
+            "images": [
+                "run:wf-a-step-1-aaaa1111/outputs/image",
+                format!("artifact:{own_art_digest}")
+            ],
+            "prompts": [
+                {
+                    "text": "run: describe the artifact: inside prose safely",
+                    "images": ["run:wf-a-step-2-bbbb2222/outputs/frames/1"]
+                }
+            ]
+        });
+        let inputs = resolve_json_inputs(&mut payload, &|parsed| {
+            dispatcher.resolve_tool_input(&child_runs, parsed)
+        })
+        .unwrap();
+        assert_eq!(payload["image"], digest1);
+        assert_eq!(payload["images"][0], digest1);
+        assert_eq!(payload["images"][1], own_art_digest);
+        assert_eq!(
+            payload["prompts"][0]["text"],
+            "run: describe the artifact: inside prose safely"
+        );
+        assert_eq!(payload["prompts"][0]["images"][0], frame_digest);
+        assert_eq!(inputs.len(), 4);
+        assert_eq!(
+            inputs[0],
+            v1::InputFile {
+                field: "image".into(),
+                digest: digest1.clone(),
+                length: img1.len() as u64,
+                media_type: "image/png".into(),
+                order: 0,
+            }
+        );
+        assert_eq!(inputs[1].field, "images.0");
+        assert_eq!(inputs[1].order, 0);
+        assert_eq!(inputs[2].field, "images.1");
+        assert_eq!(inputs[2].digest, own_art_digest);
+        assert_eq!(inputs[2].order, 1);
+        assert_eq!(inputs[3].field, "prompts.0.images.0");
+        assert_eq!(inputs[3].digest, frame_digest);
+        assert_eq!(inputs[3].order, 0);
+
+        // 2. Fail closed on cross-workflow `run:...` (even owned by same actor or even by owner!).
+        let owner_dispatcher =
+            EngineRunsDispatcher::new(Arc::clone(&runs), owner_actor(), "wf-a".into(), 600_000);
+        let mut cross_wf = serde_json::json!({
+            "image": "run:wf-other-step-1-cccc3333/outputs/image"
+        });
+        let err = resolve_json_inputs(&mut cross_wf, &|parsed| {
+            dispatcher.resolve_tool_input(&child_runs, parsed)
+        })
+        .unwrap_err();
+        assert!(err.contains("does not belong to this workflow"), "{err}");
+
+        let err_owner = resolve_json_inputs(
+            &mut serde_json::json!({ "image": "run:wf-other-step-1-cccc3333/outputs/image" }),
+            &|parsed| owner_dispatcher.resolve_tool_input(&child_runs, parsed),
+        )
+        .unwrap_err();
+        assert!(
+            err_owner.contains("does not belong to this workflow"),
+            "{err_owner}"
+        );
+
+        // 3. Fail closed on unauthorized actor `artifact:sha256:...` and `run:<other_actor>/...`.
+        let mut cross_actor_run = serde_json::json!({
+            "image": "run:wf-b-step-1-dddd4444/outputs/image"
+        });
+        assert!(resolve_json_inputs(&mut cross_actor_run, &|parsed| {
+            dispatcher.resolve_tool_input(&child_runs, parsed)
+        })
+        .is_err());
+
+        let mut unauth_art = serde_json::json!({
+            "images": [format!("artifact:{other_art_digest}")]
+        });
+        let err_art = resolve_json_inputs(&mut unauth_art, &|parsed| {
+            dispatcher.resolve_tool_input(&child_runs, parsed)
+        })
+        .unwrap_err();
+        assert!(err_art.contains("not accessible"), "{err_art}");
+
+        let mut invalid_attempt = serde_json::json!({
+            "image": "attempt:forged/image/0"
+        });
+        let err_att = resolve_json_inputs(&mut invalid_attempt, &|parsed| {
+            dispatcher.resolve_tool_input(&child_runs, parsed)
+        })
+        .unwrap_err();
+        assert!(err_att.contains("unknown spool ref"), "{err_att}");
+    }
+
+    #[test]
+    fn emit_output_normalizes_refs_and_preserves_artifact_child_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = ed25519_dalek::SigningKey::from_bytes(&[31u8; 32]);
+        let key_b = ed25519_dalek::SigningKey::from_bytes(&[32u8; 32]);
+        let keys =
+            crate::api::auth::Keys::fixed(vec![key_a.verifying_key(), key_b.verifying_key()]);
+        let (_identity, runs) = test_runs_and_identity(dir.path(), "wf-worker-2", keys);
+
+        let actor_a = VerifiedActor {
+            public_key: key_a.verifying_key().to_bytes(),
+            owner: false,
+        };
+        let actor_b = VerifiedActor {
+            public_key: key_b.verifying_key().to_bytes(),
+            owner: false,
+        };
+
+        let bytes = b"\x89PNG\r\n\x1a\nemit-norm";
+        let digest = seed_completed_run_output(
+            &runs,
+            actor_a,
+            "wf-norm-step-1-12345678",
+            "image",
+            0,
+            "image/png",
+            bytes,
+        );
+        let unauth_bytes = b"\x89PNG\r\n\x1a\nunauth";
+        let unauth_digest = format!(
+            "sha256:{}",
+            tensorfs::sha256::hex(&tensorfs::sha256::digest(unauth_bytes))
+        );
+        runs.objects
+            .carried(&actor_id(actor_b), &unauth_digest, unauth_bytes)
+            .unwrap();
+
+        let dispatcher =
+            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-norm".into(), 600_000);
+        dispatcher.record_child_outputs(
+            "wf-norm-step-1-12345678",
+            &serde_json::json!({
+                "image": { "asset_ref": "attempt:42/image/0", "digest": digest }
+            }),
+            &[v1::Product {
+                output: "image".into(),
+                index: 0,
+                digest: digest.clone(),
+                media_type: "image/png".into(),
+                length: bytes.len() as u64,
+                ..Default::default()
+            }],
+        );
+        let child_runs = vec!["wf-norm-step-1-12345678".to_owned()];
+
+        assert_eq!(
+            dispatcher
+                .normalize_emitted_ref(&child_runs, "run:wf-norm-step-1-12345678/image")
+                .unwrap(),
+            "run:wf-norm-step-1-12345678/outputs/image"
+        );
+        assert_eq!(
+            dispatcher
+                .normalize_emitted_ref(&child_runs, "attempt:42/image/0")
+                .unwrap(),
+            "run:wf-norm-step-1-12345678/outputs/image"
+        );
+        let art_ref = dispatcher
+            .normalize_emitted_ref(&child_runs, &format!("artifact:{digest}"))
+            .unwrap();
+        assert_eq!(art_ref, format!("artifact:{digest}"));
+        assert!(dispatcher.child_digest_emitted("wf-norm-step-1-12345678", &[art_ref]));
+
+        assert!(dispatcher
+            .normalize_emitted_ref(&child_runs, "attempt:999/image/0")
+            .unwrap_err()
+            .contains("unknown or unauthorized spool ref"));
+        assert!(dispatcher
+            .normalize_emitted_ref(&child_runs, &format!("artifact:{unauth_digest}"))
+            .is_err());
+        assert!(dispatcher
+            .normalize_emitted_ref(&child_runs, "run:other-child/outputs/image")
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn workflow_output_lookup_and_http_route_enforces_scope_and_streams_bytes() {
+        use axum::{
+            body::Body,
+            http::{header, Method, Request, StatusCode},
+            Router,
+        };
+        use http_body_util::BodyExt as _;
+        use tower_service::Service;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = ed25519_dalek::SigningKey::from_bytes(&[41u8; 32]);
+        let key_b = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+        let vk_a = key_a.verifying_key();
+        let vk_b = key_b.verifying_key();
+        let keys = crate::api::auth::Keys::read(
+            vec![],
+            move || {
+                Ok(crate::api::auth::HomeKeys {
+                    keys: vec![vk_a, vk_b],
+                    tiers: HashMap::new(),
+                })
+            },
+            || [(0, None); 3],
+        )
+        .unwrap();
+
+        let worker_id = "wf-http-worker";
+        let (identity, runs) = test_runs_and_identity(dir.path(), worker_id, keys);
+        let actor_a = VerifiedActor {
+            public_key: vk_a.to_bytes(),
+            owner: false,
+        };
+
+        let final_png = b"\x89PNG\r\n\x1a\nworkflow-final-output-bytes";
+        seed_completed_run_output(
+            &runs,
+            actor_a,
+            "wf-dl-step-1-deadbeef",
+            "image",
+            0,
+            "image/png",
+            final_png,
+        );
+
+        let blob_png = b"\x89PNG\r\n\x1a\nworkflow-artifact-output-bytes";
+        let blob_digest = format!(
+            "sha256:{}",
+            tensorfs::sha256::hex(&tensorfs::sha256::digest(blob_png))
+        );
+        runs.objects
+            .carried(&actor_id(actor_a), &blob_digest, blob_png)
+            .unwrap();
+
+        let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(EngineRunsDispatcher::new(
+            Arc::clone(&runs),
+            actor_a,
+            "wf-download-test".into(),
+            600_000,
+        ));
+        let wf_id = "wf-download-test";
+        let state = WorkflowState {
+            id: wf_id.into(),
+            name: "flow.wasm".into(),
+            status: WorkflowStatus::Succeeded,
+            wasm_sha256: "00".repeat(32),
+            started_at_ms: now_ms(),
+            finished_at_ms: Some(now_ms()),
+            outputs: vec![
+                WorkflowOutput {
+                    name: "final".into(),
+                    artifact_ref: "run:wf-dl-step-1-deadbeef/outputs/image".into(),
+                },
+                WorkflowOutput {
+                    name: "blob".into(),
+                    artifact_ref: format!("artifact:{blob_digest}"),
+                },
+            ],
+            child_runs: vec!["wf-dl-step-1-deadbeef".into()],
+            ..Default::default()
+        };
+        let (tx, _) = broadcast::channel(8);
+        let record = Arc::new(Mutex::new(WorkflowRecord {
+            owner_actor: actor_id(actor_a),
+            state,
+            events: VecDeque::new(),
+            next_seq: 0,
+            active_child_runs: Vec::new(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            timed_out: Arc::new(AtomicBool::new(false)),
+            dispatcher,
+            tx,
+        }));
+        {
+            let mut store = runs.workflows.inner.lock().unwrap();
+            store.order.push_back(wf_id.into());
+            store.records.insert(wf_id.into(), record);
+        }
+
+        let mint_cap = |key: &ed25519_dalek::SigningKey| -> String {
+            let token = crate::api::capability::mint(
+                key,
+                crate::api::capability::Grant {
+                    machine: worker_id.into(),
+                    action: crate::api::capability::MACHINE.into(),
+                    expires: (now_ms() / 1000) + 3600,
+                    ..Default::default()
+                },
+            );
+            format!("{}{}", crate::api::capability::SCHEME, token)
+        };
+        let cap_a = mint_cap(&key_a);
+        let cap_b = mint_cap(&key_b);
+        let mut app = crate::api::http::router(identity, runs);
+
+        async fn send(
+            app: &mut Router,
+            uri: &str,
+            auth: Option<&str>,
+            range: Option<&str>,
+        ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+            let mut builder = Request::builder().method(Method::GET).uri(uri);
+            if let Some(auth) = auth {
+                builder = builder.header(header::AUTHORIZATION, auth);
+            }
+            if let Some(range) = range {
+                builder = builder.header(header::RANGE, range);
+            }
+            let req = builder.body(Body::empty()).unwrap();
+            std::future::poll_fn(|cx| <Router as Service<Request<Body>>>::poll_ready(app, cx))
+                .await
+                .unwrap();
+            let resp = <Router as Service<Request<Body>>>::call(app, req)
+                .await
+                .unwrap();
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body = resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec();
+            (status, headers, body)
+        }
+
+        // 1. Authorized actor downloads child-run emitted output with proper Content-Type and ETag.
+        let (status, headers, body) = send(
+            &mut app,
+            "/v1/workflows/wf-download-test/outputs/final",
+            Some(&cap_a),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/png");
+        assert!(headers.get(header::ETAG).is_some());
+        assert_eq!(body.as_slice(), final_png);
+
+        // 2. Authorized actor downloads artifact-digest emitted output with magic-sniffed Content-Type.
+        let (status, headers, body) = send(
+            &mut app,
+            "/v1/workflows/wf-download-test/outputs/blob",
+            Some(&cap_a),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(body.as_slice(), blob_png);
+
+        // 3. Range request serves 206 Partial Content.
+        let (status, _headers, body) = send(
+            &mut app,
+            "/v1/workflows/wf-download-test/outputs/final",
+            Some(&cap_a),
+            Some("bytes=0-3"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body.as_slice(), &final_png[..4]);
+
+        // 4. Unknown output name, unknown workflow ID, unauthorized non-owner actor -> 404; unauth -> 401.
+        let (status, _, _) = send(
+            &mut app,
+            "/v1/workflows/wf-download-test/outputs/missing",
+            Some(&cap_a),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, _) = send(
+            &mut app,
+            "/v1/workflows/wf-download-test/outputs/final",
+            Some(&cap_b),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, _) = send(
+            &mut app,
+            "/v1/workflows/wf-unknown/outputs/final",
+            Some(&cap_a),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, _) = send(
+            &mut app,
+            "/v1/workflows/wf-download-test/outputs/final",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn parse_workflow_ref_ignores_plain_strings_and_bare_digests() {
+        let hex = "0123456789abcdef".repeat(4);
+        let bare = format!("sha256:{hex}");
+        for plain in [
+            "run:fast",
+            "run:1",
+            "run:owner/model",
+            "run: describe the image cleanly",
+            "artifact:latest",
+            "artifact:v2",
+            "attempt:1",
+            "attempt:fast/step",
+            bare.as_str(),
+        ] {
+            assert_eq!(
+                parse_workflow_ref(plain).unwrap(),
+                None,
+                "plain string {plain:?} must not be hijacked as a workflow ref"
+            );
+        }
+
+        // Valid structured refs still parse cleanly.
+        assert_eq!(
+            parse_workflow_ref("run:wf-1/outputs/image").unwrap(),
+            Some(ParsedWorkflowRef::RunOutput {
+                child_id: "wf-1".into(),
+                output: "image".into(),
+                index: None,
+            })
+        );
+        assert_eq!(
+            parse_workflow_ref("run:wf-1/outputs/frames/2").unwrap(),
+            Some(ParsedWorkflowRef::RunOutput {
+                child_id: "wf-1".into(),
+                output: "frames".into(),
+                index: Some(2),
+            })
+        );
+        assert_eq!(
+            parse_workflow_ref(&format!("artifact:{bare}")).unwrap(),
+            Some(ParsedWorkflowRef::ArtifactDigest {
+                hex: hex.clone(),
+                digest: bare.clone(),
+            })
+        );
+        assert_eq!(
+            parse_workflow_ref("attempt:42/outputs/image").unwrap(),
+            Some(ParsedWorkflowRef::AttemptRef(
+                "attempt:42/outputs/image".into()
+            ))
+        );
+        assert_eq!(
+            parse_workflow_ref("attempt:42/image/0").unwrap(),
+            Some(ParsedWorkflowRef::AttemptRef("attempt:42/image/0".into()))
+        );
+
+        // `resolve_json_inputs` leaves plain tags/checksums untouched with zero InputFiles.
+        let mut payload = serde_json::json!({
+            "mode": "run:fast",
+            "preset": "artifact:latest",
+            "retry": "attempt:1",
+            "model_sha256": bare,
+        });
+        let before = payload.clone();
+        let inputs = resolve_json_inputs(&mut payload, &|_| {
+            panic!("plain JSON strings must not invoke resolver")
+        })
+        .unwrap();
+        assert!(inputs.is_empty());
+        assert_eq!(payload, before);
+    }
+
+    #[test]
+    fn zero_trace_workflow_leases_preserve_shared_inputs_and_intermediates_until_exit_and_eviction()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = ed25519_dalek::SigningKey::from_bytes(&[51u8; 32]);
+        let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
+        let (_identity, runs) = test_runs_and_identity_mode(dir.path(), "wf-zt-worker", keys, true);
+        let actor_a = VerifiedActor {
+            public_key: key_a.verifying_key().to_bytes(),
+            owner: false,
+        };
+        let owner = actor_id(actor_a);
+
+        // Upload a shared input artifact (without a user lease).
+        let shared_bytes = b"\x89PNG\r\n\x1a\nshared-workflow-input";
+        let shared_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(shared_bytes));
+        let shared_digest = format!("sha256:{shared_hex}");
+        let shared_obj = tensorfs::format::ObjectRef {
+            sha256: shared_hex.clone(),
+            length: shared_bytes.len() as u64,
+        };
+        runs.objects
+            .carried(&owner, &shared_digest, shared_bytes)
+            .unwrap();
+
+        // Seed an unpinned terminal control run to contrast against our pinned workflow step.
+        let unpinned_bytes = b"\x89PNG\r\n\x1a\nunpinned-control";
+        let unpinned_digest = seed_completed_run_output(
+            &runs,
+            actor_a,
+            "wf-zt-control-0",
+            "image",
+            0,
+            "image/png",
+            unpinned_bytes,
+        );
+
+        let wf_id = "wf-zt-test";
+        let dispatcher =
+            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, wf_id.into(), 600_000);
+
+        // Pin active workflow lease for uploaded `artifact:sha256:...` BEFORE step 1 finishes.
+        let mut req_inputs = BTreeMap::new();
+        req_inputs.insert("hero".into(), format!("artifact:{shared_digest}"));
+        dispatcher.pin_initial_inputs(&req_inputs);
+
+        // Step 1 consumes `shared_digest` as an input and finishes -> Engine::finish calls
+        // `release_terminal_inputs`, which must NOT unlink `shared_digest` while `wf-pin` holds it.
+        let step1_req = "wf-zt-step-1-aaaa1111";
+        let step1_bytes = b"\x89PNG\r\n\x1a\nstep1-intermediate";
+        let step1_digest = seed_completed_run_output_with_inputs(
+            &runs,
+            actor_a,
+            step1_req,
+            "image",
+            0,
+            "image/png",
+            step1_bytes,
+            std::slice::from_ref(&shared_obj),
+            vec![crate::journal::InputFile {
+                input_id: "image".into(),
+                digest: shared_digest.clone(),
+                length: shared_bytes.len() as u64,
+                media_type: "image/png".into(),
+                order: 0,
+            }],
+        );
+        assert!(
+            runs.objects.path(&owner, &shared_digest).unwrap().is_some(),
+            "shared input artifact must stay pinned across step 1 completion"
+        );
+
+        let step1_hex = parse_sha256_hex(&step1_digest).unwrap();
+        dispatcher.pin_active_object(step1_hex, step1_bytes.len() as u64);
+
+        // Simulate `ZERO_TRACE_TTL` elapsing mid-workflow: unpinned control run IS purged,
+        // while `step1` stays protected by its active `wf-pin` lease!
+        std::thread::sleep(Duration::from_millis(25));
+        runs.service
+            .engine
+            .purge_expired_zero_trace(Duration::from_millis(5))
+            .unwrap();
+        assert!(runs
+            .objects
+            .path(&owner, &unpinned_digest)
+            .unwrap()
+            .is_none());
+        assert!(
+            runs.open_output(actor_a, step1_req, "image", None).is_ok(),
+            "intermediate child output must survive zero-trace TTL while workflow is active"
+        );
+
+        // Step 2 produces final output; emulate workflow success with final output pinned,
+        // step 1 purged as non-emitted/superseded intermediate, and pin leases released.
+        let step2_req = "wf-zt-step-2-bbbb2222";
+        let final_bytes = b"\x89PNG\r\n\x1a\nfinal-emitted";
+        let final_digest = seed_completed_run_output(
+            &runs,
+            actor_a,
+            step2_req,
+            "image",
+            0,
+            "image/png",
+            final_bytes,
+        );
+        let emitted_refs = vec![format!("run:{step2_req}/outputs/image")];
+        dispatcher.pin_emitted_outputs(&emitted_refs);
+        dispatcher.purge_child_run(step1_req);
+        dispatcher.release_pin_leases();
+
+        // Shared un-emitted input & intermediate step 1 are immediately scrubbed, while final stays.
+        assert!(runs.objects.path(&owner, &shared_digest).unwrap().is_none());
+        assert!(runs.objects.path(&owner, &step1_digest).unwrap().is_none());
+        assert!(runs.open_output(actor_a, step2_req, "image", None).is_ok());
+
+        // Overwriting the same output name replaces the prior entry so superseded child runs
+        // are not preserved forever.
+        let (tx, _) = broadcast::channel(4);
+        let mut rec = WorkflowRecord {
+            owner_actor: owner.clone(),
+            state: WorkflowState {
+                id: wf_id.into(),
+                status: WorkflowStatus::Running,
+                ..Default::default()
+            },
+            events: VecDeque::new(),
+            next_seq: 0,
+            active_child_runs: Vec::new(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            timed_out: Arc::new(AtomicBool::new(false)),
+            dispatcher: Arc::new(EngineRunsDispatcher::new(
+                Arc::clone(&runs),
+                actor_a,
+                wf_id.into(),
+                600_000,
+            )),
+            tx,
+        };
+        record_emitted_output(
+            &mut rec,
+            "final".into(),
+            format!("run:{step1_req}/outputs/image"),
+        );
+        record_emitted_output(
+            &mut rec,
+            "final".into(),
+            format!("run:{step2_req}/outputs/image"),
+        );
+        assert_eq!(rec.state.outputs.len(), 1);
+        assert_eq!(
+            rec.state.outputs[0].artifact_ref,
+            format!("run:{step2_req}/outputs/image")
+        );
+        let dedup_refs: Vec<String> = rec
+            .state
+            .outputs
+            .iter()
+            .map(|o| o.artifact_ref.clone())
+            .collect();
+        assert!(!should_preserve_child_run(step1_req, &dedup_refs));
+        assert!(should_preserve_child_run(step2_req, &dedup_refs));
+
+        // Workflow eviction releases final output leases & child runs cleanly.
+        dispatcher.purge_child_run(step2_req);
+        dispatcher.release_all_leases();
+        assert!(runs.objects.path(&owner, &final_digest).unwrap().is_none());
+    }
+
+    #[test]
+    fn non_zero_trace_workflow_completion_and_eviction_preserves_persistent_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = ed25519_dalek::SigningKey::from_bytes(&[61u8; 32]);
+        let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
+        let (_identity, runs) =
+            test_runs_and_identity_mode(dir.path(), "wf-persist-worker", keys, false);
+        assert!(!runs.service.engine.is_zero_trace());
+        let actor_a = VerifiedActor {
+            public_key: key_a.verifying_key().to_bytes(),
+            owner: false,
+        };
+        let owner = actor_id(actor_a);
+
+        // Persistent uploaded object and completed runs stored on a non-zero-trace machine.
+        let shared_bytes = b"\x89PNG\r\n\x1a\npersistent-shared-input";
+        let shared_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(shared_bytes));
+        let shared_digest = format!("sha256:{shared_hex}");
+        let shared_obj = tensorfs::format::ObjectRef {
+            sha256: shared_hex.clone(),
+            length: shared_bytes.len() as u64,
+        };
+        runs.objects
+            .carried(&owner, &shared_digest, shared_bytes)
+            .unwrap();
+
+        let step1_req = "wf-p-step-1-11111111";
+        let step1_bytes = b"\x89PNG\r\n\x1a\npersistent-step1";
+        let step1_digest = seed_completed_run_output_with_inputs(
+            &runs,
+            actor_a,
+            step1_req,
+            "image",
+            0,
+            "image/png",
+            step1_bytes,
+            std::slice::from_ref(&shared_obj),
+            vec![crate::journal::InputFile {
+                input_id: "image".into(),
+                digest: shared_digest.clone(),
+                length: shared_bytes.len() as u64,
+                media_type: "image/png".into(),
+                order: 0,
+            }],
+        );
+        let step2_req = "wf-p-step-2-22222222";
+        let final_bytes = b"\x89PNG\r\n\x1a\npersistent-final";
+        let final_digest = seed_completed_run_output(
+            &runs,
+            actor_a,
+            step2_req,
+            "image",
+            0,
+            "image/png",
+            final_bytes,
+        );
+
+        let dispatcher =
+            EngineRunsDispatcher::new(Arc::clone(&runs), actor_a, "wf-persist".into(), 600_000);
+
+        let mut req_inputs = BTreeMap::new();
+        req_inputs.insert("hero".into(), format!("artifact:{shared_digest}"));
+        dispatcher.pin_initial_inputs(&req_inputs);
+        dispatcher.pin_active_object(&shared_hex, shared_bytes.len() as u64);
+        dispatcher.pin_active_object(
+            parse_sha256_hex(&step1_digest).unwrap(),
+            step1_bytes.len() as u64,
+        );
+        dispatcher.pin_emitted_outputs(&[format!("run:{step2_req}/outputs/image")]);
+
+        // Must never create workflow leases on persistent (non-zero-trace) engines.
+        assert!(dispatcher.pin_leases.lock().unwrap().is_empty());
+        assert!(dispatcher.out_leases.lock().unwrap().is_empty());
+
+        // Neither completion cleanup nor eviction cleanup may delete persistent objects/runs.
+        dispatcher.purge_child_run(step1_req);
+        dispatcher.release_pin_leases();
+        dispatcher.purge_child_run(step2_req);
+        dispatcher.release_all_leases();
+
+        assert!(runs.objects.path(&owner, &shared_digest).unwrap().is_some());
+        assert!(runs.objects.path(&owner, &step1_digest).unwrap().is_some());
+        assert!(runs.objects.path(&owner, &final_digest).unwrap().is_some());
+        assert!(runs.open_output(actor_a, step1_req, "image", None).is_ok());
+        assert!(runs.open_output(actor_a, step2_req, "image", None).is_ok());
     }
 }

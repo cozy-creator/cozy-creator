@@ -22,6 +22,7 @@ use platform::{
 use api::{
     calcifer::{
         CalciferActivity, Down, Event, Holder, LogEvent, MachineList, PROCESS_HEADER, REFUSED, Run, RunList, StreamEvent,
+        output_extension,
         project::{VaultAsk, VaultChanged, VaultEvent},
     },
     error::{Envelope, Error, Kind, STOPPING},
@@ -88,6 +89,56 @@ pub(crate) struct Client(Arc<Inner>);
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client").field("holder", &self.holder().map(|holder| holder.pid)).finish()
+    }
+}
+
+/// Where a downloaded workflow output should be written.
+#[derive(Clone, Copy)]
+pub(crate) enum WorkflowOutputTarget<'a> {
+    /// Save directly to this exact file path.
+    File(&'a Path),
+    /// Save inside `dir` as `<stem>[.<ext>]`, inferring `<ext>` from response `Content-Type` and
+    /// disambiguating any filename in `avoid` with `-2`, `-3`, etc.
+    Dir {
+        dir: &'a Path,
+        stem: &'a str,
+        avoid: &'a std::collections::BTreeSet<String>,
+    },
+}
+
+pub(crate) fn resolve_workflow_output_file_name(
+    stem: &str,
+    media_type: &str,
+    avoid: &std::collections::BTreeSet<String>,
+) -> String {
+    let ext = output_extension(media_type);
+    let suffix = ext.trim_start_matches('.');
+    let already_has_ext = !ext.is_empty()
+        && stem
+            .rsplit_once('.')
+            .is_some_and(|(base, existing)| {
+                !base.is_empty() && existing.eq_ignore_ascii_case(suffix)
+            });
+    let (base, ext_part) = if ext.is_empty() || already_has_ext {
+        if let Some((b, existing)) = stem.rsplit_once('.').filter(|(b, _)| !b.is_empty()) {
+            (b, format!(".{existing}"))
+        } else {
+            (stem, String::new())
+        }
+    } else {
+        (stem, ext.to_owned())
+    };
+    let candidate = format!("{base}{ext_part}");
+    if !avoid.contains(&candidate.to_ascii_lowercase()) {
+        return candidate;
+    }
+    let mut n = 2u32;
+    loop {
+        let next = format!("{base}-{n}{ext_part}");
+        if !avoid.contains(&next.to_ascii_lowercase()) {
+            return next;
+        }
+        n = n.saturating_add(1);
     }
 }
 
@@ -543,6 +594,59 @@ impl Client {
         self.download_checked(path, to, Some(expected), moved).await
     }
 
+    /// Downloads an emitted output of a `.wasm` workflow, choosing `<stem>.<ext>` when writing to a
+    /// directory based on the response `Content-Type`.
+    pub(crate) async fn download_workflow_output(
+        &self,
+        path: &str,
+        target: WorkflowOutputTarget<'_>,
+    ) -> Result<(PathBuf, u64, String), Error> {
+        self.read_whole(|| async {
+            let answer = self
+                .opened(|c, base| c.get(format!("{base}{path}")))
+                .await?;
+            let media_type = answer
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            let dest = match target {
+                WorkflowOutputTarget::File(to) => {
+                    if let Some(parent) = to.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            Error::new(
+                                Kind::Unavailable,
+                                "download_unwritable",
+                                format!("{}: {e}", to.display()),
+                            )
+                        })?;
+                    }
+                    to.to_path_buf()
+                }
+                WorkflowOutputTarget::Dir { dir, stem, avoid } => {
+                    std::fs::create_dir_all(dir).map_err(|e| {
+                        Error::new(
+                            Kind::Unavailable,
+                            "download_unwritable",
+                            format!("{}: {e}", dir.display()),
+                        )
+                    })?;
+                    let file_name = resolve_workflow_output_file_name(stem, &media_type, avoid);
+                    dir.join(file_name)
+                }
+            };
+            Ok(
+                stream_body_to_file(answer, &dest, None, &|_, _| {})
+                    .await?
+                    .map(|written| (dest, written, media_type)),
+            )
+        })
+        .await
+    }
+
     async fn download_checked(
         &self,
         path: &str,
@@ -550,64 +654,11 @@ impl Client {
         expected: Option<&Digest>,
         moved: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> Result<u64, Error> {
-        use sha2::Digest as _;
         self.read_whole(|| async {
-            let mut answer = self
+            let answer = self
                 .opened(|c, base| c.get(format!("{base}{path}")))
                 .await?;
-            let total = answer.content_length();
-            moved(0, total);
-            let unwritable = |e: std::io::Error| {
-                Error::new(
-                    Kind::Unavailable,
-                    "download_unwritable",
-                    format!("{}: {e}", to.display()),
-                )
-            };
-            let parent = to
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let mut temp = tempfile::Builder::new()
-                .prefix(".cozy-dl-")
-                .make_in(parent, |p| {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(p)
-                })
-                .map_err(unwritable)?;
-            let mut hasher = expected.map(|_| sha2::Sha256::new());
-            let mut written = 0;
-            loop {
-                match answer.chunk().await {
-                    Ok(Some(chunk)) => {
-                        temp.as_file_mut().write_all(&chunk).map_err(unwritable)?;
-                        if let Some(hasher) = &mut hasher {
-                            hasher.update(&chunk);
-                        }
-                        written += chunk.len() as u64;
-                        moved(written, total);
-                    }
-                    Ok(None) => break,
-                    Err(e) => return Ok(Err(unreachable(e))),
-                }
-            }
-            if let (Some(want), Some(hasher)) = (expected, hasher) {
-                let got = Digest::from_bytes(hasher.finalize().into());
-                if got != *want {
-                    return Err(Error::new(
-                        Kind::Unavailable,
-                        "download_mismatch",
-                        format!("{} came as {got}, not {want}", to.display()),
-                    ));
-                }
-            }
-            temp.as_file().sync_all().map_err(unwritable)?;
-            let temp_path = temp.into_temp_path();
-            platform::durable::rename_over(&temp_path, to).map_err(unwritable)?;
-            let _ = temp_path.keep();
-            Ok(Ok(written))
+            stream_body_to_file(answer, to, expected, moved).await
         })
         .await
     }
@@ -1617,6 +1668,68 @@ impl Sse {
 /// `cozy calcifer`, detached, saying anything before its own log opens into that log.
 fn spawn(spec: &ServiceSpec) -> platform::Result<Detached> {
     process::detach(&spec.program, &spec.args, spec.log.as_deref())
+}
+
+async fn stream_body_to_file(
+    mut answer: Response,
+    to: &Path,
+    expected: Option<&Digest>,
+    moved: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+) -> Result<Result<u64, Error>, Error> {
+    use sha2::Digest as _;
+    let total = answer.content_length();
+    moved(0, total);
+    let unwritable = |e: std::io::Error| {
+        Error::new(
+            Kind::Unavailable,
+            "download_unwritable",
+            format!("{}: {e}", to.display()),
+        )
+    };
+    let parent = to
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::Builder::new()
+        .prefix(".cozy-dl-")
+        .make_in(parent, |p| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(p)
+        })
+        .map_err(unwritable)?;
+    let mut hasher = expected.map(|_| sha2::Sha256::new());
+    let mut written = 0;
+    loop {
+        match answer.chunk().await {
+            Ok(Some(chunk)) => {
+                temp.as_file_mut().write_all(&chunk).map_err(unwritable)?;
+                if let Some(hasher) = &mut hasher {
+                    hasher.update(&chunk);
+                }
+                written += chunk.len() as u64;
+                moved(written, total);
+            }
+            Ok(None) => break,
+            Err(e) => return Ok(Err(unreachable(e))),
+        }
+    }
+    if let (Some(want), Some(hasher)) = (expected, hasher) {
+        let got = Digest::from_bytes(hasher.finalize().into());
+        if got != *want {
+            return Err(Error::new(
+                Kind::Unavailable,
+                "download_mismatch",
+                format!("{} came as {got}, not {want}", to.display()),
+            ));
+        }
+    }
+    temp.as_file().sync_all().map_err(unwritable)?;
+    let temp_path = temp.into_temp_path();
+    platform::durable::rename_over(&temp_path, to).map_err(unwritable)?;
+    let _ = temp_path.keep();
+    Ok(Ok(written))
 }
 
 pub(crate) fn path(segments: &[&str]) -> String {

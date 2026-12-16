@@ -4,7 +4,7 @@
 //! Owner decision (2026-12-15): strictly accepts compiled `.wasm` Component Model binaries
 //! (`\0asm` magic). Raw `.py`/`.sh` host execution on Engine is never accepted.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Read as _,
     path::{Path, PathBuf},
@@ -13,15 +13,19 @@ use std::{
 
 use api::{
     calcifer::{
-        MAX_WORKFLOW_WASM_BYTES, WorkflowEvent, WorkflowEventKind, WorkflowList, WorkflowRequest,
-        WorkflowState, WorkflowStatus, validate_wasm_workflow_bytes,
+        MAX_WORKFLOW_WASM_BYTES, WorkflowEvent, WorkflowEventKind, WorkflowList, WorkflowOutput,
+        WorkflowRequest, WorkflowState, WorkflowStatus, validate_wasm_workflow_bytes,
     },
     error::{Error, Kind, exit_code},
 };
 use base64::Engine as _;
 use clap::Subcommand;
 
-use crate::{Context, calcifer_client, output};
+use crate::{
+    Context,
+    calcifer_client::{self, WorkflowOutputTarget},
+    output,
+};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -54,6 +58,15 @@ enum Command {
         /// Optional human-readable workflow name (defaults to filename).
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
+        /// Download emitted workflow outputs to this file (single output) or directory.
+        #[arg(
+            short = 'o',
+            long = "output",
+            visible_alias = "out",
+            value_name = "PATH",
+            conflicts_with = "detach"
+        )]
+        output: Option<PathBuf>,
     },
     /// Stream live RAM-only logs, steps, and outputs for a detached `.wasm` workflow.
     Watch {
@@ -62,6 +75,32 @@ enum Command {
         /// Machine hosting the workflow (optional when Calcifer already tracks the ID).
         #[arg(long, value_name = "MACHINE")]
         on: Option<String>,
+        /// Download emitted workflow outputs to this file (single output) or directory.
+        #[arg(
+            short = 'o',
+            long = "output",
+            visible_alias = "out",
+            value_name = "PATH"
+        )]
+        output: Option<PathBuf>,
+    },
+    /// Download an emitted output from a detached `.wasm` workflow.
+    Output {
+        /// Workflow ID (for example `wf-...`).
+        id: String,
+        /// Emitted output name (for example `final`).
+        name: String,
+        /// Machine hosting the workflow (optional when Calcifer already tracks the ID).
+        #[arg(long, value_name = "MACHINE")]
+        on: Option<String>,
+        /// Destination file path or directory (defaults to current directory).
+        #[arg(
+            short = 'o',
+            long = "output",
+            visible_alias = "out",
+            value_name = "PATH"
+        )]
+        output: Option<PathBuf>,
     },
     /// List active and recent detached `.wasm` workflows.
     #[command(alias = "list")]
@@ -90,8 +129,30 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             detach,
             timeout,
             name,
-        } => run(ctx, &file, &inputs, &params, on, detach, timeout, name).await,
-        Command::Watch { id, on } => watch(ctx, &id, on.as_deref()).await,
+            output,
+        } => {
+            run(
+                ctx,
+                &file,
+                &inputs,
+                &params,
+                on,
+                detach,
+                timeout,
+                name,
+                output.as_deref(),
+            )
+            .await
+        }
+        Command::Watch { id, on, output } => {
+            watch(ctx, &id, on.as_deref(), output.as_deref()).await
+        }
+        Command::Output {
+            id,
+            name,
+            on,
+            output,
+        } => fetch_output(ctx, &id, &name, on.as_deref(), output.as_deref()).await,
         Command::Ls { on } => list(ctx, on.as_deref()).await,
         Command::Cancel { id, on } => cancel(ctx, &id, on.as_deref()).await,
     }
@@ -187,6 +248,7 @@ async fn run(
     detach: bool,
     timeout: Option<u64>,
     name: Option<String>,
+    download_to: Option<&Path>,
 ) -> Result<ExitCode, Error> {
     let (bytes, sha256) = read_wasm_file_validated(file)?;
     let params = parse_params(raw_params)?;
@@ -224,13 +286,19 @@ async fn run(
         &client,
         &state.id,
         state.machine.as_deref().or(on.as_deref()),
+        download_to,
     )
     .await
 }
 
-async fn watch(ctx: &Context, id: &str, on: Option<&str>) -> Result<ExitCode, Error> {
+async fn watch(
+    ctx: &Context,
+    id: &str,
+    on: Option<&str>,
+    download_to: Option<&Path>,
+) -> Result<ExitCode, Error> {
     let client = ctx.calcifer().await?;
-    watch_stream(ctx, &client, id, on).await
+    watch_stream(ctx, &client, id, on, download_to).await
 }
 
 async fn watch_stream(
@@ -238,17 +306,12 @@ async fn watch_stream(
     client: &calcifer_client::Client,
     id: &str,
     on: Option<&str>,
+    download_to: Option<&Path>,
 ) -> Result<ExitCode, Error> {
     let base_path = calcifer_client::path(&["v1", "workflows", id]);
-    let stream_path = match on.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(machine) => format!(
-            "{base_path}?machine={}",
-            url::form_urlencoded::byte_serialize(machine.as_bytes()).collect::<String>()
-        ),
-        None => base_path,
-    };
+    let stream_path = with_machine_query(base_path, on);
     let mut stream = client.watch::<WorkflowEvent>(&stream_path).await?;
-    let mut final_status = None;
+    let mut final_state: Option<WorkflowState> = None;
     while let Some(ev) = stream.next().await {
         if ctx.json {
             if output::try_ndjson(&ev)? == output::StdoutState::Closed {
@@ -258,20 +321,173 @@ async fn watch_stream(
             render_event(&ev);
         }
         if let WorkflowEventKind::Done { state } = ev.kind {
-            final_status = Some(state.status);
+            final_state = Some(state);
             break;
         }
     }
-    match final_status {
-        Some(WorkflowStatus::Succeeded) => Ok(ExitCode::SUCCESS),
-        Some(_) => Ok(ExitCode::from(exit_code::INTERNAL as u8)),
-        None => Err(Error::new(
+    let Some(state) = final_state else {
+        return Err(Error::new(
             Kind::Unavailable,
             "workflow_stream_closed",
             format!("workflow {id} stream closed before reporting a final status"),
         )
-        .next(format!("cozy workflow watch {id}"))),
+        .next(format!("cozy workflow watch {id}")));
+    };
+    if state.status != WorkflowStatus::Succeeded {
+        return Ok(ExitCode::from(exit_code::INTERNAL as u8));
     }
+    if let Some(dest) = download_to {
+        let machine = state.machine.as_deref().or(on);
+        download_emitted_outputs(ctx, client, id, &state.outputs, machine, dest).await?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn with_machine_query(base: String, on: Option<&str>) -> String {
+    match on.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(machine) => format!(
+            "{base}?machine={}",
+            url::form_urlencoded::byte_serialize(machine.as_bytes()).collect::<String>()
+        ),
+        None => base,
+    }
+}
+
+fn sanitize_output_stem(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches('.');
+    if trimmed.is_empty() {
+        "output".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn looks_like_dir(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.ends_with('/')
+        || raw.ends_with('\\')
+        || path.is_dir()
+        || (!path.is_file() && path.extension().is_none())
+}
+
+fn validate_output_dest(id: &str, count: usize, dest: &Path) -> Result<bool, Error> {
+    if count > 1 && !looks_like_dir(dest) {
+        return Err(Error::new(
+            Kind::Usage,
+            "output_must_be_directory",
+            format!(
+                "workflow {id} emitted {count} outputs; multiple outputs require a directory path instead of {}",
+                dest.display()
+            ),
+        ));
+    }
+    Ok(count == 1 && !looks_like_dir(dest))
+}
+
+fn unique_emitted_outputs(outputs: &[WorkflowOutput]) -> Vec<&WorkflowOutput> {
+    let mut unique: Vec<&WorkflowOutput> = Vec::new();
+    for out in outputs {
+        unique.retain(|prev| prev.name != out.name);
+        unique.push(out);
+    }
+    unique
+}
+
+async fn download_emitted_outputs(
+    ctx: &Context,
+    client: &calcifer_client::Client,
+    id: &str,
+    outputs: &[WorkflowOutput],
+    on: Option<&str>,
+    dest: &Path,
+) -> Result<(), Error> {
+    let unique = unique_emitted_outputs(outputs);
+    if unique.is_empty() {
+        if !ctx.json {
+            output::say(ctx, "No workflow outputs emitted.");
+        }
+        return Ok(());
+    }
+    let single_file = validate_output_dest(id, unique.len(), dest)?;
+    let mut used_names = BTreeSet::new();
+    for out in unique {
+        let route = with_machine_query(
+            calcifer_client::path(&["v1", "workflows", id, "outputs", &out.name]),
+            on,
+        );
+        let stem = sanitize_output_stem(&out.name);
+        let target = if single_file {
+            WorkflowOutputTarget::File(dest)
+        } else {
+            WorkflowOutputTarget::Dir {
+                dir: dest,
+                stem: &stem,
+                avoid: &used_names,
+            }
+        };
+        let (saved, _, _) = client.download_workflow_output(&route, target).await?;
+        if let Some(file_name) = saved.file_name().and_then(|n| n.to_str()) {
+            used_names.insert(file_name.to_ascii_lowercase());
+        }
+        if !ctx.json {
+            let abs = std::path::absolute(&saved).unwrap_or(saved);
+            output::say(ctx, &format!("{}: {}", out.name, output::link(ctx, &abs)));
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_output(
+    ctx: &Context,
+    id: &str,
+    name: &str,
+    on: Option<&str>,
+    dest: Option<&Path>,
+) -> Result<ExitCode, Error> {
+    let client = ctx.calcifer().await?;
+    let route = with_machine_query(
+        calcifer_client::path(&["v1", "workflows", id, "outputs", name]),
+        on,
+    );
+    let stem = sanitize_output_stem(name);
+    let empty = BTreeSet::new();
+    let target = match dest {
+        Some(path) if !looks_like_dir(path) => WorkflowOutputTarget::File(path),
+        Some(dir) => WorkflowOutputTarget::Dir {
+            dir,
+            stem: &stem,
+            avoid: &empty,
+        },
+        None => WorkflowOutputTarget::Dir {
+            dir: Path::new("."),
+            stem: &stem,
+            avoid: &empty,
+        },
+    };
+    let (saved, written, media_type) = client.download_workflow_output(&route, target).await?;
+    let abs = std::path::absolute(&saved).unwrap_or(saved);
+    if ctx.json {
+        output::json(&serde_json::json!({
+            "id": id,
+            "name": name,
+            "path": abs.display().to_string(),
+            "bytes": written,
+            "media_type": media_type,
+        }));
+    } else {
+        output::say(ctx, &format!("{name}: {}", output::link(ctx, &abs)));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn render_event(ev: &WorkflowEvent) {
@@ -393,6 +609,41 @@ mod tests {
         assert!(cli.json);
 
         Cli::try_parse_from(["cozy", "workflow", "watch", "wf-123"]).expect("watch parses");
+        Cli::try_parse_from(["cozy", "workflow", "watch", "wf-123", "--out", "./out"])
+            .expect("watch --out parses");
+        Cli::try_parse_from([
+            "cozy",
+            "workflow",
+            "run",
+            "pipeline.wasm",
+            "-o",
+            "./out.png",
+        ])
+        .expect("run -o parses");
+        assert!(
+            Cli::try_parse_from([
+                "cozy",
+                "workflow",
+                "run",
+                "pipeline.wasm",
+                "--detach",
+                "-o",
+                "./out",
+            ])
+            .is_err()
+        );
+        Cli::try_parse_from([
+            "cozy",
+            "workflow",
+            "output",
+            "wf-123",
+            "final",
+            "--on",
+            "gpu-pod",
+            "-o",
+            "./final.png",
+        ])
+        .expect("output parses");
         Cli::try_parse_from(["cozy", "workflow", "ls", "--on", "local"]).expect("ls parses");
         Cli::try_parse_from(["cozy", "workflow", "cancel", "wf-123"]).expect("cancel parses");
     }
@@ -428,5 +679,64 @@ mod tests {
         assert_eq!(parsed["steps"], serde_json::json!(28));
         assert_eq!(parsed["fast"], serde_json::json!(true));
         assert_eq!(parsed["prompt"], serde_json::json!("a moody portrait"));
+    }
+
+    #[test]
+    fn output_naming_collision_disambiguation_and_multi_output_dest_validation() {
+        use std::collections::BTreeSet;
+
+        assert_eq!(sanitize_output_stem("frames[0]"), "frames_0_");
+        assert_eq!(sanitize_output_stem("..."), "output");
+        assert_eq!(sanitize_output_stem("final.png"), "final.png");
+
+        // Extension check must require an actual dot separator (`png` != `.png`).
+        let mut avoid = BTreeSet::new();
+        assert_eq!(
+            calcifer_client::resolve_workflow_output_file_name("png", "image/png", &avoid),
+            "png.png"
+        );
+        assert_eq!(
+            calcifer_client::resolve_workflow_output_file_name("final.png", "image/png", &avoid),
+            "final.png"
+        );
+
+        // Collisions after sanitization (`frames[0]` vs `frames_0_`) and after extension
+        // inference (`final.png` vs `final`) disambiguate with deterministic `-2`, `-3`, ...
+        let s1 = calcifer_client::resolve_workflow_output_file_name(
+            &sanitize_output_stem("frames[0]"),
+            "image/png",
+            &avoid,
+        );
+        assert_eq!(s1, "frames_0_.png");
+        avoid.insert(s1.to_ascii_lowercase());
+        let s2 = calcifer_client::resolve_workflow_output_file_name(
+            &sanitize_output_stem("frames_0_"),
+            "image/png",
+            &avoid,
+        );
+        assert_eq!(s2, "frames_0_-2.png");
+
+        let mut avoid2 = BTreeSet::new();
+        let f1 =
+            calcifer_client::resolve_workflow_output_file_name("final.png", "image/png", &avoid2);
+        assert_eq!(f1, "final.png");
+        avoid2.insert(f1.to_ascii_lowercase());
+        let f2 = calcifer_client::resolve_workflow_output_file_name("final", "image/png", &avoid2);
+        assert_eq!(f2, "final-2.png");
+
+        // Nonexistent path with extension like `./out.png` must be refused when >1 outputs exist.
+        let dir = tempfile::tempdir().unwrap();
+        let file_like = dir.path().join("out.png");
+        let err = validate_output_dest("wf-1", 2, &file_like).unwrap_err();
+        assert_eq!(err.kind, Kind::Usage);
+        assert!(
+            err.message
+                .contains("multiple outputs require a directory path"),
+            "{}",
+            err.message
+        );
+        assert!(!validate_output_dest("wf-1", 2, dir.path()).unwrap());
+        assert!(!validate_output_dest("wf-1", 2, &dir.path().join("new_dir")).unwrap());
+        assert!(validate_output_dest("wf-1", 1, &file_like).unwrap());
     }
 }

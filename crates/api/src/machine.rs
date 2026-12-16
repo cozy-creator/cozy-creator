@@ -243,6 +243,8 @@ pub mod path {
     pub const WORKFLOWS: &str = "/v1/workflows";
     /// `GET`: workflow status (JSON) or RAM-only SSE stream (`Accept: text/event-stream`); `DELETE`: cancel workflow.
     pub const WORKFLOW: &str = "/v1/workflows/{id}";
+    /// `GET`: download an emitted `.wasm` workflow output by output name.
+    pub const WORKFLOW_OUTPUT: &str = "/v1/workflows/{id}/outputs/{name}";
 }
 
 /// A preview's step, `<position>/<total>` (`path::PREVIEW`).

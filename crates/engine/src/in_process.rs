@@ -1574,6 +1574,34 @@ impl InProcessMachine {
         Ok(state)
     }
 
+    /// Streams `[range.0, range.1)` (or whole when `range.1 <= range.0`) of emitted output
+    /// `name` of detached `.wasm` workflow `id` at revision `rev` (0: current).
+    pub async fn read_workflow_output(
+        &self,
+        id: &str,
+        name: &str,
+        range: (u64, u64),
+        rev: u64,
+    ) -> Result<InProcessOutput, InProcessError> {
+        let actor = self.actor;
+        let id = id.to_owned();
+        let name = name.to_owned();
+        let snapshot = blocking(&self.runs, move |runs| {
+            runs.workflows.open_output(runs, actor, &id, &name)
+        })
+        .await?;
+        if rev > 0 && snapshot.rev != rev {
+            return Err(InProcessError::with_status(
+                412,
+                Error::conflict(
+                    "output_revision_moved",
+                    format!("the output is at revision {}", snapshot.rev),
+                ),
+            ));
+        }
+        stream_snapshot(snapshot, range, self.identity.lifecycle.clone())
+    }
+
     /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
     pub async fn lease_artifact(
         &self,
@@ -1829,64 +1857,77 @@ impl InProcessMachine {
                     ),
                 ));
             }
-            let OutputSnapshot { rev, parts, length, media_type, .. } = snapshot;
-            let (start, end) = if range.1 > range.0 {
-                let start = range.0;
-                let end = range.1.min(length);
-                if start >= end {
-                    return Err(InProcessError::with_status(
-                        416,
-                        Error::validation("range_unsatisfiable", format!("the output is {length} bytes")),
-                    ));
-                }
-                (start, end)
-            } else {
-                (0, length)
-            };
-            let reader = from_offset(parts, start)
-                .map_err(|e| Error::internal("output_unreadable", e.to_string()))?
-                .take(end - start);
-            let (sender, receiver) = tokio::sync::mpsc::channel(4);
-            tokio::task::spawn_blocking(move || {
-                let (mut reader, mut buffer, mut left) = (reader, vec![0_u8; 1 << 20], end - start);
-                while left > 0 {
-                    let read = match reader.read(&mut buffer) {
-                        Ok(0) => Err(InProcessError::from(Error::internal(
-                            "output_short",
-                            "the output's bytes ended before its length",
-                        ))),
-                        Ok(n) => Ok(Bytes::copy_from_slice(&buffer[..n])),
-                        Err(error) => Err(InProcessError::from(Error::internal(
-                            "output_unreadable",
-                            error.to_string(),
-                        ))),
-                    };
-                    left = match &read {
-                        Ok(bytes) => left - bytes.len() as u64,
-                        Err(_) => 0,
-                    };
-                    if sender.blocking_send(read).is_err() {
-                        return;
-                    }
-                }
-            });
-            let lifecycle = self.identity.lifecycle.clone();
-            let body = received(receiver).map(move |chunk| {
-                if chunk.is_ok() {
-                    lifecycle.transferred();
-                }
-                chunk
-            });
-            Ok(InProcessOutput {
-                rev,
-                length,
-                range: (start, end),
-                media_type,
-                body: Box::pin(body),
-            })
+            stream_snapshot(snapshot, range, self.identity.lifecycle.clone())
         })
         .await
     }
+}
+
+fn stream_snapshot(
+    snapshot: OutputSnapshot,
+    range: (u64, u64),
+    lifecycle: Arc<crate::machine::lifecycle::Lifecycle>,
+) -> Result<InProcessOutput, InProcessError> {
+    let OutputSnapshot {
+        rev,
+        parts,
+        length,
+        media_type,
+        ..
+    } = snapshot;
+    let (start, end) = if range.1 > range.0 {
+        let start = range.0;
+        let end = range.1.min(length);
+        if start >= end {
+            return Err(InProcessError::with_status(
+                416,
+                Error::validation("range_unsatisfiable", format!("the output is {length} bytes")),
+            ));
+        }
+        (start, end)
+    } else {
+        (0, length)
+    };
+    let reader = from_offset(parts, start)
+        .map_err(|e| Error::internal("output_unreadable", e.to_string()))?
+        .take(end - start);
+    let (sender, receiver) = tokio::sync::mpsc::channel(4);
+    tokio::task::spawn_blocking(move || {
+        let (mut reader, mut buffer, mut left) = (reader, vec![0_u8; 1 << 20], end - start);
+        while left > 0 {
+            let read = match reader.read(&mut buffer) {
+                Ok(0) => Err(InProcessError::from(Error::internal(
+                    "output_short",
+                    "the output's bytes ended before its length",
+                ))),
+                Ok(n) => Ok(Bytes::copy_from_slice(&buffer[..n])),
+                Err(error) => Err(InProcessError::from(Error::internal(
+                    "output_unreadable",
+                    error.to_string(),
+                ))),
+            };
+            left = match &read {
+                Ok(bytes) => left - bytes.len() as u64,
+                Err(_) => 0,
+            };
+            if sender.blocking_send(read).is_err() {
+                return;
+            }
+        }
+    });
+    let body = received(receiver).map(move |chunk| {
+        if chunk.is_ok() {
+            lifecycle.transferred();
+        }
+        chunk
+    });
+    Ok(InProcessOutput {
+        rev,
+        length,
+        range: (start, end),
+        media_type,
+        body: Box::pin(body),
+    })
 }
 
 /// A running pinned-TLS Engine `/v1/vaults/*` listener backed by a real

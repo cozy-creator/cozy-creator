@@ -193,6 +193,28 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
         })
     }
 
+    /// Streams `[range.0, range.1)` (or all when `range.1 <= range.0`) of emitted output `name`
+    /// of detached `.wasm` workflow `id` at revision `rev` (0: newest).
+    fn read_workflow_output<'a>(
+        &'a self,
+        id: &'a str,
+        name: &'a str,
+        _range: (u64, u64),
+        _rev: u64,
+    ) -> BoxFuture<'a, Result<Output, MachineError>> {
+        let id = id.to_owned();
+        let name = name.to_owned();
+        Box::pin(async move {
+            Err(MachineError::Refused {
+                status: 404,
+                error: Box::new(api::error::Error::not_found(
+                    "workflow_output_not_found",
+                    format!("workflow {id:?} has no emitted output {name:?}"),
+                )),
+            })
+        })
+    }
+
     /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
     fn lease_artifact<'a>(
         &'a self,
@@ -410,6 +432,16 @@ impl ComputeMachine for RemoteMachine {
         id: &'a str,
     ) -> BoxFuture<'a, Result<v1::WorkflowState, MachineError>> {
         Box::pin(self.machine.cancel_workflow(id))
+    }
+
+    fn read_workflow_output<'a>(
+        &'a self,
+        id: &'a str,
+        name: &'a str,
+        range: (u64, u64),
+        rev: u64,
+    ) -> BoxFuture<'a, Result<Output, MachineError>> {
+        Box::pin(self.machine.get_workflow_output(id, name, range, rev))
     }
 
     fn lease_artifact<'a>(
@@ -819,6 +851,23 @@ impl ComputeMachine for InProcessMachine {
         })
     }
 
+    fn read_workflow_output<'a>(
+        &'a self,
+        id: &'a str,
+        name: &'a str,
+        range: (u64, u64),
+        rev: u64,
+    ) -> BoxFuture<'a, Result<Output, MachineError>> {
+        Box::pin(async move {
+            let output = self
+                .inner
+                .read_workflow_output(id, name, range, rev)
+                .await
+                .map_err(map_in_process_error)?;
+            Ok(into_output(output))
+        })
+    }
+
     fn lease_artifact<'a>(
         &'a self,
         req: &'a v1::ArtifactLeaseRequest,
@@ -914,14 +963,18 @@ impl ComputeMachine for InProcessMachine {
                 .read_output(&target, range, rev)
                 .await
                 .map_err(map_in_process_error)?;
-            Ok(Output {
-                rev: output.rev,
-                length: output.length,
-                range: output.range,
-                media_type: output.media_type,
-                body: Box::pin(output.body.map_err(map_in_process_error)),
-            })
+            Ok(into_output(output))
         })
+    }
+}
+
+fn into_output(output: engine::in_process::InProcessOutput) -> Output {
+    Output {
+        rev: output.rev,
+        length: output.length,
+        range: output.range,
+        media_type: output.media_type,
+        body: Box::pin(output.body.map_err(map_in_process_error)),
     }
 }
 

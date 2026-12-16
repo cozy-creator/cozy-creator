@@ -895,6 +895,47 @@ impl Runs {
             .open_run_part(None, &object)
             .map_err(gone(storage))
     }
+
+    /// Opens an actor-owned/leased CAS object as an [`OutputSnapshot`] with hinted or magic-sniffed `media_type`.
+    pub(crate) fn open_object_snapshot(
+        &self,
+        actor: &str,
+        sha256_hex: &str,
+        media_type_hint: Option<&str>,
+    ) -> Result<OutputSnapshot, Error> {
+        let _ = self.service.engine.purge_expired_artifact_leases();
+        let held = self
+            .service
+            .engine
+            .read_journal(|j| j.object(&crate::private_io::resource_key(actor), sha256_hex))
+            .map_err(problem)?;
+        let Some(length) = held else {
+            return Err(Error::not_found(
+                "artifact_not_found",
+                format!("this machine does not hold artifact:sha256:{sha256_hex} for this caller"),
+            ));
+        };
+        let object = ObjectRef {
+            sha256: sha256_hex.to_owned(),
+            length,
+        };
+        let part = self
+            .service
+            .engine
+            .open_run_part(None, &object)
+            .map_err(gone(storage))?;
+        let media_type = match media_type_hint {
+            Some(mt) if !mt.trim().is_empty() => mt.to_owned(),
+            _ => sniff_part_media_type(&part, length),
+        };
+        Ok(OutputSnapshot {
+            parts: vec![(part, length)],
+            length,
+            rev: 1,
+            media_type,
+            sha256: Some(format!("sha256:{sha256_hex}")),
+        })
+    }
     /// `actor`'s installations, each with what it holds now (`StatusFrame.environments`).
     pub(crate) fn environments(&self, actor: VerifiedActor) -> Result<Vec<v1::Environment>, Error> {
         let (actor, gpu) = (actor_id(actor), self.service.gpu());
@@ -1588,6 +1629,52 @@ impl Runs {
         let at = events.iter().position(|event| matches!(event.event, v1::Event::Outcome(_))).unwrap_or(events.len());
         events.splice(at..at, said);
         Ok(events)
+    }
+}
+
+fn sniff_part_media_type(part: &crate::ephemeral::Part, length: u64) -> String {
+    let n = usize::try_from(length.min(64)).unwrap_or(64);
+    if n == 0 {
+        return "application/octet-stream".into();
+    }
+    let mut head = vec![0u8; n];
+    if part.read_exact_at(&mut head, 0).is_err() {
+        return "application/octet-stream".into();
+    }
+    sniff_magic_media_type(&head).to_owned()
+}
+
+fn sniff_magic_media_type(head: &[u8]) -> &'static str {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if head.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        "image/webp"
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        if &head[8..12] == b"avif" || &head[8..12] == b"avis" {
+            "image/avif"
+        } else {
+            "video/mp4"
+        }
+    } else if head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        "video/webm"
+    } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        "audio/wav"
+    } else if head.starts_with(b"fLaC") {
+        "audio/flac"
+    } else if head.starts_with(b"OggS") {
+        "audio/ogg"
+    } else if head.starts_with(b"ID3")
+        || (head.len() >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0)
+    {
+        "audio/mpeg"
+    } else if head.starts_with(b"P6") {
+        "image/x-portable-pixmap"
+    } else {
+        "application/octet-stream"
     }
 }
 
