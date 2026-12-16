@@ -33,8 +33,8 @@ use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
 };
 use crate::llm_client::{
-    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig,
-    resolve_flux3_klein_hidden_states_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
+    resolve_hidden_states_cached,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgb_with_format,
@@ -412,12 +412,12 @@ pub fn prepare_flux3_klein_conditioning_cached(
     llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
-    let hs = resolve_flux3_klein_hidden_states_cached(
+    let hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
         precomputed_override,
-        prompt,
-        expected_hidden_dim,
+        &LlmHiddenStateQuery::flux3_klein_qwen3_vl(prompt, Some(expected_hidden_dim)),
+        "FLUX.3 Klein Qwen3-VL-4B hidden states",
     )?;
     if hs.hidden_dim != expected_hidden_dim {
         return Err(Error::Config(format!(

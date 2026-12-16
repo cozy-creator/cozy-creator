@@ -252,13 +252,7 @@ impl EphemeralVramPool for CudnnAndGraphPool {
 
     fn trim(&self) -> u64 {
         #[cfg(feature = "cuda")]
-        {
-            strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(self.gpu_id);
-            if let Ok(rt) = strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(self.gpu_id, 0)
-            {
-                let _ = rt.driver_arc().device_graph_mem_trim(self.gpu_id);
-            }
-        }
+        trim_cuda_cudnn_and_graph_mempool(self.gpu_id);
         self.estimated_bytes.swap(0, Ordering::AcqRel)
     }
 }
@@ -1594,6 +1588,113 @@ impl GpuMemoryAuthority {
         }
         Ok(GangVramReservation { guards })
     }
+}
+
+/// Release persistent cuDNN workspace/NHWC scratch and trim the CUDA driver per-device Graph
+/// memory pool on `gpu_id`.
+#[cfg(feature = "cuda")]
+pub(crate) fn trim_cuda_cudnn_and_graph_mempool(gpu_id: i32) {
+    strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(gpu_id);
+    if let Ok(rt) = strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(gpu_id, 0) {
+        let _ = rt.driver_arc().device_graph_mem_trim(gpu_id);
+    }
+}
+
+/// Per-GPU CUDA/cuDNN VRAM probe and Tier-1/Tier-4 reclaimer owned by `vram_authority` so
+/// `llm_client` never reaches directly into `strassen::internal::{cuda_ffi, alloc, weights}`.
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+pub(crate) struct CudaDeviceVramReclaimer {
+    gpu_id: i32,
+    runtime: Option<strassen::internal::cuda_ffi::CudaBlockGraphRuntime>,
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+impl CudaDeviceVramReclaimer {
+    pub(crate) fn new(gpu_id: i32) -> Self {
+        let runtime =
+            strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(gpu_id, 0).ok();
+        Self { gpu_id, runtime }
+    }
+
+    /// Query live free GPU VRAM bytes on `gpu_id`, preferring `cuMemGetInfo` on the bound
+    /// runtime context and falling back to `varena::device_free_bytes`.
+    pub(crate) fn query_free_bytes(&self) -> Option<u64> {
+        if let Some(ref rt) = self.runtime
+            && let Ok((free, _)) = rt.driver_arc().mem_info()
+        {
+            return Some(free as u64);
+        }
+        varena::device_free_bytes(self.gpu_id)
+    }
+
+    /// Reclaim Tier-1 CUDA/cuDNN ephemera before a `cozy-llama` load on `gpu_id`:
+    /// per-engine ephemeral buffers + graph mempool + cuDNN scratch, process-wide cuDNN
+    /// scratch + device graph mempool trim, and any registered host ephemeral pools.
+    pub(crate) fn reclaim_cuda_ephemera_for_llm_load(
+        &self,
+        incoming_engines: &[Arc<strassen::engine::Engine>],
+        vram_host: Option<&Arc<dyn crate::llm_client::PreLlmVramHost>>,
+    ) -> u64 {
+        let mut freed = 0u64;
+        for eng in incoming_engines {
+            freed = freed.saturating_add(eng.release_ephemeral_buffers_reporting());
+            let _ = eng.trim_device_graph_mempool();
+            let _ = eng.release_cudnn_scratch();
+        }
+        strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(self.gpu_id);
+        if let Some(ref rt) = self.runtime {
+            let _ = rt.driver_arc().device_graph_mem_trim(self.gpu_id);
+        }
+        if let Some(host) = vram_host {
+            freed = freed.saturating_add(host.trim_ephemeral_pools(self.gpu_id));
+        }
+        freed
+    }
+
+    /// Tier-4 device-wide idle `varena` working slab sweep on `gpu_id`.
+    pub(crate) fn reclaim_device_idle_bytes(&self) -> u64 {
+        strassen::internal::alloc::reclaim_idle(self.gpu_id, true).unwrap_or(0) as u64
+    }
+}
+
+/// Check whether host pinned-memory admission has room to hold demoted VMM weights.
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+pub(crate) fn pinned_host_backing_available_for_vmm(
+    total_vmm_bytes: u64,
+    unpinned_vmm_bytes: u64,
+) -> bool {
+    unpinned_vmm_bytes == 0
+        || (usize::try_from(unpinned_vmm_bytes)
+            .is_ok_and(strassen::internal::weights::live_host_admission_allows_pin)
+            && usize::try_from(total_vmm_bytes).is_ok_and(|total| {
+                strassen::internal::weights::global_pinned_host_budget().limit_bytes() >= total
+            }))
+}
+
+/// Query total physical VRAM bytes for CUDA ordinal `gpu_id` via the CUDA driver (`0` if unavailable).
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+pub(crate) fn cuda_device_total_vram_bytes(gpu_id: i32) -> u64 {
+    strassen::internal::cuda_ffi::CudaDriver::load()
+        .ok()
+        .and_then(|drv| {
+            drv.device_get(gpu_id)
+                .ok()
+                .and_then(|d| drv.device_total_mem(d).ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Ensure this process holds a `varena` ledger row on `gpu_id` and ask idle peer executors to
+/// release the headroom needed before spawning a `cozy-llama` sidecar.
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+pub(crate) fn ensure_cuda_peer_headroom_for_llm_spawn(
+    gpu_id: i32,
+    compute_headroom: impl FnOnce(u64) -> u64,
+) {
+    let total_vram = cuda_device_total_vram_bytes(gpu_id);
+    let headroom = compute_headroom(total_vram);
+    let _ = varena::activate(gpu_id, strassen::engine::default_shared_gpu());
+    let _ = varena::ensure_free_from_idle_peers(gpu_id, headroom);
 }
 
 #[cfg(test)]

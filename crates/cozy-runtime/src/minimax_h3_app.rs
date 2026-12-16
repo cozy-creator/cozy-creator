@@ -106,8 +106,8 @@ use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_video_face_identity_post_pass_flat_rgb,
 };
 use crate::llm_client::{
-    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage,
-    LlmVideoClip, Qwen3VlMode, decode_base64, resolve_minimax_h3_hidden_states_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
+    LlmVideoClip, Qwen3VlMode, SharedLlmClientCache, decode_base64, resolve_hidden_states_cached,
 };
 use crate::server::{send_progress_frame, send_stage_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, local_file_fingerprint};
@@ -2360,14 +2360,17 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     }
 
     let _ = send_stage_frame(writer, request_id, "encoding prompt");
-    let hs: ExtractedHiddenStates = resolve_minimax_h3_hidden_states_cached(
+    let hs: ExtractedHiddenStates = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
         req.precomputed_hidden_states.as_deref(),
-        &req.effective_prompt,
-        qwen_mode,
-        llm_refs,
-        text_dim,
+        &LlmHiddenStateQuery::minimax_h3_qwen3_vl(
+            &req.effective_prompt,
+            qwen_mode,
+            llm_refs,
+            Some(text_dim),
+        ),
+        "MiniMax-H3 Qwen3-VL hidden states",
     )?;
 
     if cancel_flag.load(Ordering::Acquire) {
@@ -6051,14 +6054,17 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     send_progress_frame(writer, request_id, "encoding prompt", 0, 1, 0.0, 0)?;
     let prompt_t0 = Instant::now();
     let encoder_prompt = h3_story::encoder_prompt(true, &effective_prompt);
-    let hs = resolve_minimax_h3_hidden_states_cached(
+    let hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
         req.precomputed_hidden_states.as_deref(),
-        &encoder_prompt,
-        Qwen3VlMode::Fl2va,
-        Vec::new(),
-        cfg.text_dim as usize,
+        &LlmHiddenStateQuery::minimax_h3_qwen3_vl(
+            &encoder_prompt,
+            Qwen3VlMode::Fl2va,
+            Vec::new(),
+            Some(cfg.text_dim as usize),
+        ),
+        "MiniMax-H3 Qwen3-VL hidden states",
     )?;
     let prompt_ms = prompt_t0.elapsed().as_secs_f64() * 1000.0;
     send_progress_frame(writer, request_id, "encoding prompt", 1, 1, prompt_ms, 1)?;

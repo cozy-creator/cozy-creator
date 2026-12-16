@@ -39,8 +39,8 @@ use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
 };
 use crate::llm_client::{
-    ExtractedHiddenStates, LlmClientConfig, LlmRefMedia, LlmRgbImage, SharedLlmClientCache,
-    resolve_qwen_image_2_expander_caption, resolve_qwen_image_2_hidden_states_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
+    SharedLlmClientCache, resolve_hidden_states_cached, resolve_qwen_image_2_expander_caption,
 };
 use crate::media_io::{
     ImageFormat, ImageInputSource, IpcStepCallbacks, decode_with_vram_guard_and_retry,
@@ -787,14 +787,12 @@ pub fn prepare_qwen_image_2_conditioning_cached(
     for (w, h, rgb) in ref_images_rgb {
         llm_refs.push(LlmRefMedia::Image(LlmRgbImage::new(*w, *h, rgb.clone())?));
     }
-    let hs = resolve_qwen_image_2_hidden_states_cached(
+    let hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
         precomputed_override,
-        prompt,
-        llm_refs,
-        drop_idx,
-        expected_hidden_dim,
+        &LlmHiddenStateQuery::qwen_image_2(prompt, llm_refs, drop_idx, Some(expected_hidden_dim)),
+        "Qwen-Image 2.1 Qwen3-VL hidden states",
     )?;
     if hs.hidden_dim != expected_hidden_dim {
         return Err(Error::Config(format!(

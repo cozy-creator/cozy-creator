@@ -44,8 +44,8 @@ use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityMode, apply_video_face_identity_post_pass_flat_rgb,
 };
 use crate::llm_client::{
-    SharedLlmClientCache, ExtractedHiddenStates, LlmClientConfig,
-    resolve_ltx25_gemma_hidden_states_cached,
+    ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
+    resolve_hidden_states_cached,
 };
 use crate::media_io::{ImageInputSource, IpcStepCallbacks};
 use crate::minimax_h3_app::resize_rgb8;
@@ -378,14 +378,17 @@ pub fn prepare_ltx25_conditioning_cached(
     llm_cache: Option<&SharedLlmClientCache>,
     precomputed_override: Option<&Path>,
 ) -> Result<ExtractedHiddenStates> {
-    let hs = resolve_ltx25_gemma_hidden_states_cached(
+    let hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
         precomputed_override,
-        prompt,
-        num_transformer_layers,
-        LTX25_GEMMA_MAX_TOKENS,
-        expected_hidden_dim,
+        &LlmHiddenStateQuery::ltx25_gemma(
+            prompt,
+            num_transformer_layers,
+            LTX25_GEMMA_MAX_TOKENS,
+            Some(expected_hidden_dim),
+        ),
+        "LTX-2.5 Gemma hidden states",
     )?;
     if hs.hidden_dim != expected_hidden_dim {
         return Err(Error::Config(format!(
