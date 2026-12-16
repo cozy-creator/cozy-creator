@@ -14,6 +14,7 @@
 
 pub mod audio_vae;
 pub mod canvas;
+pub mod conditioning;
 pub mod connectors;
 pub mod edits;
 pub mod mel;
@@ -34,12 +35,32 @@ pub use audio_vae::{
 };
 pub use canvas::{
     LTX25_AUDIO_NOISE_STREAM, LTX25_MAX_DURATION_SECS, LTX25_MIN_DURATION_SECS,
-    LTX25_TWO_STAGE_SPATIAL_ALIGN, LTX25_VIDEO_NOISE_STREAM, Ltx25CanvasOutput,
-    Ltx25CanvasScheduler, Ltx25NoiseDraw, Ltx25Resolution, Ltx25TwoStageOutput, Ltx25TwoStagePlan,
-    Ltx25TwoStageRequest, TemporalRegionMask, ancestral_euler_step, counter_gaussian_f32,
-    noised_masked_f32, pack_audio_latents_4d_to_2d_f32, pack_video_latents_5d_to_2d_f32,
-    resolve_canvas_dimensions, run_canvas_av, run_two_stage_av, snap_duration_frames,
-    snap_retake_grid, unpack_audio_latents_2d_to_4d_f32, unpack_video_latents_2d_to_5d_f32,
+    LTX25_TWO_STAGE_SPATIAL_ALIGN, LTX25_VIDEO_NOISE_STREAM, Ltx25AudioInput, Ltx25CanvasOutput,
+    Ltx25CanvasScheduler, Ltx25DfrRequest, Ltx25ExtendedInputs, Ltx25KeyframePixelInput,
+    Ltx25NoiseDraw, Ltx25ReferenceVideoInput, Ltx25Resolution, Ltx25TwoStageOutput,
+    Ltx25TwoStagePlan, Ltx25TwoStageRequest, TemporalRegionMask, ancestral_euler_step,
+    counter_gaussian_f32, noised_masked_f32, pack_audio_latents_4d_to_2d_f32,
+    pack_video_latents_5d_to_2d_f32, resolve_canvas_dimensions, run_canvas_av, run_dfr_av,
+    run_two_stage_av, run_two_stage_av_extended, snap_duration_frames, snap_retake_grid,
+    unpack_audio_latents_2d_to_4d_f32, unpack_video_latents_2d_to_5d_f32,
+};
+pub use conditioning::{
+    AppendedTokenGroup, DFR_ANCHOR_KEYFRAME_STRENGTH, DFR_ANCESTRAL_STAGE2_SEED_OFFSET,
+    DFR_DETAILING_LORA_STRENGTH, DFR_EPILOGUE_ANCESTRAL_SEED_OFFSET,
+    DFR_EPILOGUE_KEYFRAME_STRENGTH, DFR_EPILOGUE_SPATIAL_OVERLAP, DFR_EPILOGUE_TILE_CELLS,
+    DFR_MAX_CONDITIONING_FPS, DFR_SEGMENT_CANDIDATES, DFR_SNAP_CONDITIONING_FPS_ABOVE,
+    LTX25_GEMMA4_ENHANCE_IMAGE_LONG_SIDE, LTX25_GEMMA4_ENHANCE_MAX_TOKENS,
+    LTX25_GEMMA4_ENHANCE_STOP_TOKENS, LTX25_GEMMA4_I2V_SYSTEM_PROMPT, LTX25_GEMMA4_MEDIA_MARKER,
+    LTX25_GEMMA4_T2V_SYSTEM_PROMPT, Ltx25ConditioningSet, Ltx25ExtendedVideoState,
+    Ltx25GeneratedKeyframeSlots, Ltx25IcLoraMetadata, Ltx25KeyframeConditioning,
+    Ltx25ReferenceVideoConditioning, Ltx25SpatialTile, Ltx25SpatialTileAxis,
+    Ltx25SpatialTilingPlan, build_self_attention_bias_f32, clean_ltx25_enhanced_prompt,
+    compact_token_mask_blocks, compute_trapezoidal_mask_1d, dfr_choose_segment_length,
+    dfr_conditioning_fps, dfr_epilogue_tile_count, dfr_padding_to_segment, dfr_resolve_canvas,
+    dfr_split_axis_by_count, dfr_trim_video_latents_5d, expand_token_mask_channels,
+    format_ltx25_gemma4_enhancer_prompt, num_frames_from_audio_duration,
+    read_ic_lora_metadata_from_component, read_ic_lora_metadata_from_safetensors,
+    temporal_subsample_video_frames,
 };
 pub use connectors::{
     LTX25_CONNECTOR_TENSORS_PER_BLOCK, LTX25_CONNECTORS_CAPTION_CHANNELS,
@@ -751,6 +772,32 @@ fn build_split_rope_from_midpoints(
     (cos_table, sin_table)
 }
 
+pub fn build_video_rope_tables_from_coords(
+    cfg: &Ltx25Config,
+    coords: &[[[f64; 2]; 3]],
+) -> (Vec<f32>, Vec<f32>) {
+    let mids: Vec<Vec<f64>> = coords
+        .iter()
+        .map(|c| {
+            vec![
+                (c[0][0] + c[0][1]) * 0.5,
+                (c[1][0] + c[1][1]) * 0.5,
+                (c[2][0] + c[2][1]) * 0.5,
+            ]
+        })
+        .collect();
+    build_split_rope_from_midpoints(
+        &mids,
+        &[
+            f64::from(cfg.pos_embed_max_pos),
+            f64::from(cfg.base_height),
+            f64::from(cfg.base_width),
+        ],
+        cfg.video_dim() as usize,
+        cfg.rope_theta,
+    )
+}
+
 pub fn build_video_rope_tables(
     cfg: &Ltx25Config,
     num_frames: usize,
@@ -758,16 +805,8 @@ pub fn build_video_rope_tables(
     width: usize,
     fps: f64,
 ) -> (Vec<f32>, Vec<f32>) {
-    let mids: Vec<Vec<f64>> = prepare_video_coords(cfg, num_frames, height, width, fps)
-        .iter()
-        .map(|c| vec![(c[0][0] + c[0][1]) * 0.5, (c[1][0] + c[1][1]) * 0.5, (c[2][0] + c[2][1]) * 0.5])
-        .collect();
-    build_split_rope_from_midpoints(
-        &mids,
-        &[f64::from(cfg.pos_embed_max_pos), f64::from(cfg.base_height), f64::from(cfg.base_width)],
-        cfg.video_dim() as usize,
-        cfg.rope_theta,
-    )
+    let coords = prepare_video_coords(cfg, num_frames, height, width, fps);
+    build_video_rope_tables_from_coords(cfg, &coords)
 }
 
 pub fn build_audio_rope_tables(cfg: &Ltx25Config, audio_num_frames: usize) -> (Vec<f32>, Vec<f32>) {
@@ -783,6 +822,23 @@ pub fn build_audio_rope_tables(cfg: &Ltx25Config, audio_num_frames: usize) -> (V
     )
 }
 
+pub fn build_cross_attn_video_rope_tables_from_coords(
+    cfg: &Ltx25Config,
+    coords: &[[[f64; 2]; 3]],
+) -> (Vec<f32>, Vec<f32>) {
+    let mids: Vec<Vec<f64>> = coords
+        .iter()
+        .map(|c| vec![(c[0][0] + c[0][1]) * 0.5])
+        .collect();
+    let mp = f64::from(cfg.pos_embed_max_pos.max(cfg.audio_pos_embed_max_pos));
+    build_split_rope_from_midpoints(
+        &mids,
+        &[mp],
+        cfg.audio_cross_attention_dim as usize,
+        cfg.rope_theta,
+    )
+}
+
 pub fn build_cross_attn_video_rope_tables(
     cfg: &Ltx25Config,
     num_frames: usize,
@@ -790,12 +846,8 @@ pub fn build_cross_attn_video_rope_tables(
     width: usize,
     fps: f64,
 ) -> (Vec<f32>, Vec<f32>) {
-    let mids: Vec<Vec<f64>> = prepare_video_coords(cfg, num_frames, height, width, fps)
-        .iter()
-        .map(|c| vec![(c[0][0] + c[0][1]) * 0.5])
-        .collect();
-    let mp = f64::from(cfg.pos_embed_max_pos.max(cfg.audio_pos_embed_max_pos));
-    build_split_rope_from_midpoints(&mids, &[mp], cfg.audio_cross_attention_dim as usize, cfg.rope_theta)
+    let coords = prepare_video_coords(cfg, num_frames, height, width, fps);
+    build_cross_attn_video_rope_tables_from_coords(cfg, &coords)
 }
 
 pub fn build_cross_attn_audio_rope_tables(
