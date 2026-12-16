@@ -1,102 +1,11 @@
 import assert from "node:assert/strict"
-import fs from "node:fs"
-import { createRequire, stripTypeScriptTypes } from "node:module"
-import os from "node:os"
-import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
+import { createTsLoader } from "./_ts_loader.mjs"
 
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const appDir = path.dirname(testsDir)
-const require = createRequire(path.join(appDir, "package.json"))
-
-let ts = null
-try {
-  ts = require("typescript")
-} catch {
-  // Bare worktree without node_modules: fall back to Node's built-in TS stripping for pure-TS modules.
-}
-
-if (typeof globalThis.addEventListener !== "function") globalThis.addEventListener = () => {}
-if (typeof globalThis.removeEventListener !== "function") globalThis.removeEventListener = () => {}
-if (typeof globalThis.window === "undefined") globalThis.window = globalThis
-if (typeof globalThis.document === "undefined") globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
-if (typeof globalThis.location === "undefined") globalThis.location = { origin: "http://127.0.0.1:8080", reload() {} }
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-post-gen-latency-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-const stubFiles = new Map()
-function writeStub(name, body) {
-  if (stubFiles.has(name)) return stubFiles.get(name)
-  const target = path.join(tmpDir, "__stubs__", `${name}.mjs`)
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(target, body)
-  stubFiles.set(name, target)
-  return target
-}
-
-const compiled = new Map()
-function compileTs(filename) {
-  if (compiled.has(filename)) return compiled.get(filename)
-  if (!filename.startsWith(path.join(appDir, "src") + path.sep)) return filename
-  const rel = path.relative(path.join(appDir, "src"), filename)
-  const target = path.join(tmpDir, rel.replace(/\.tsx?$/, ".mjs"))
-  compiled.set(filename, target)
-  let source = fs.readFileSync(filename, "utf8")
-  // Observe Bridge's unchanged production implementation without exporting it in the product (same as project-presence.mjs).
-  if (filename.endsWith("/app/Connection.tsx")) source += "\nexport { Bridge };\n"
-
-  let outputText
-  if (ts) {
-    outputText = ts.transpileModule(source, {
-      compilerOptions: {
-        target: ts.ScriptTarget.ES2022,
-        module: ts.ModuleKind.ESNext,
-        jsx: ts.JsxEmit.ReactJSX,
-      },
-    }).outputText
-  } else {
-    // Strip unused JSX module imports when running without typescript installed.
-    if (filename.endsWith("/app/Connection.tsx")) {
-      source = source
-        .replace(/^import \{ revokeProjectMedia \} from "\.\.\/canvas\/Media".*$/m, "const revokeProjectMedia = () => {}")
-        .replace(/^import \{ clearSteady \} from "\.\.\/canvas\/RunFace".*$/m, "const clearSteady = () => {}")
-        .replace(/^import \{ notes \} from "\.\.\/ui\/notes".*$/m, "const notes = { set() {} }")
-    }
-    outputText = stripTypeScriptTypes(source, { mode: "transform" })
-  }
-
-  outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1(\s+with\s*\{[^}]*\})?/g, (whole, quote, specifier, attrs = "") => {
-    if (specifier.endsWith(".css")) return whole
-    let resolved
-    if (specifier.startsWith(".")) {
-      const base = path.resolve(path.dirname(filename), specifier)
-      // JSON imports such as RunFace's stage labels are data. Leave the
-      // original file intact and use Node's native JSON module loader.
-      if (base.endsWith(".json")) return `from ${quote}${pathToFileURL(base).href}${quote} with { type: "json" }`
-      const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
-      if (!found) return whole
-      resolved = compileTs(found)
-    } else if (ts) {
-      resolved = require.resolve(specifier)
-      if (resolved.endsWith(".cjs") && fs.existsSync(resolved.slice(0, -4) + ".js")) resolved = resolved.slice(0, -4) + ".js"
-    } else if (specifier === "@tanstack/react-query") {
-      resolved = writeStub("react-query", "export class QueryClient {}\nexport const keepPreviousData = (x) => x;\nexport const queryOptions = (x) => x;\n")
-    } else if (specifier === "react") {
-      resolved = writeStub("react", "export const createContext = () => ({ Provider: null }); export const useContext = () => null; export const useSyncExternalStore = (_s, g) => g();\n")
-    } else {
-      return whole
-    }
-    return `from ${quote}${pathToFileURL(resolved).href}${quote}${attrs}`
-  })
-  outputText = outputText.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(target, outputText)
-  return target
-}
-
-const loadTs = (rel) => import(pathToFileURL(compileTs(path.join(appDir, "src", rel))).href)
+// Observe Bridge's unchanged production implementation without exporting it in the product (same as project-presence.mjs).
+const { loadTs } = createTsLoader({
+  transform: (rel, src) => (rel === "app/Connection.tsx" ? `${src}\nexport { Bridge };\n` : src),
+})
 
 const thumbs = await loadTs("api/thumbs.ts")
 const { Bridge } = await loadTs("app/Connection.tsx")

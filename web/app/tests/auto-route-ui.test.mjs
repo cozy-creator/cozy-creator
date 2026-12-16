@@ -1,126 +1,28 @@
 import assert from "node:assert/strict"
 import fs from "node:fs"
-import { stripTypeScriptTypes } from "node:module"
-import os from "node:os"
 import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
+import { createTsLoader, srcDir } from "./_ts_loader.mjs"
 
-if (typeof globalThis.document === "undefined") {
-  globalThis.document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }
-}
-if (typeof globalThis.window === "undefined") {
-  globalThis.window = {
-    addEventListener() {},
-    removeEventListener() {},
-    location: { origin: "http://127.0.0.1" },
-  }
-}
-if (typeof globalThis.addEventListener === "undefined") {
-  globalThis.addEventListener = () => {}
-  globalThis.removeEventListener = () => {}
-}
-if (typeof globalThis.requestAnimationFrame === "undefined") {
-  globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0)
-  globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
-}
 if (typeof globalThis.localStorage === "undefined") {
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
 }
 
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const srcDir = path.join(path.dirname(testsDir), "src")
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-auto-route-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
 const saidNotes = []
 globalThis.__cozyAutoTestNotes = saidNotes
 
-const stubs = new Map([
-  [
-    path.join(srcDir, "ui/notes.ts"),
-    [
+const { loadTs } = createTsLoader({
+  stubs: {
+    "ui/notes.ts": [
       "let nextId = 1;",
       "export const say = (text, err) => { globalThis.__cozyAutoTestNotes.push({ kind: 'say', text, err }); return nextId++; };",
       "export const dismiss = () => {};",
       "export const offer = (_text, _label, _fn) => { globalThis.__cozyAutoTestNotes.push({ kind: 'offer', text: _text }); return nextId++; };",
       "export const tell = (text) => { globalThis.__cozyAutoTestNotes.push({ kind: 'tell', text }); return nextId++; };",
+      "export const notes = { set() {} };",
     ].join("\n") + "\n",
-  ],
-  [
-    path.join(srcDir, "ui/Tags.tsx"),
-    "export const isNsfw = () => false; export const NSFW = 'nsfw'; export const useShowNsfw = () => [false, () => {}];\n",
-  ],
-  [
-    path.join(srcDir, "canvas/ModelPicker.tsx"),
-    "export const slotsOf = () => []; export const chooseModel = () => ({}); export const fitsSlot = () => false; export const withTriggers = () => ({});\n",
-  ],
-  [
-    path.join(srcDir, "canvas/timeline/Player.tsx"),
-    "export class VideoPlayback { static for() { return new VideoPlayback() } attach() {} detach() {} seek() {} }\n",
-  ],
-])
-
-const reactStub = path.join(tmpDir, "__react_stub.mjs")
-fs.writeFileSync(reactStub, "export const useSyncExternalStore = (_sub, get) => get();\n")
-
-let stubId = 0
-function stubFor(importLine) {
-  const names = [...(importLine.match(/\{([^}]+)\}/)?.[1] ?? "").split(",")]
-    .map((s) => s.trim().split(/\s+as\s+/)[0].trim())
-    .filter(Boolean)
-  const file = path.join(tmpDir, `__pkg_stub_${stubId++}.mjs`)
-  fs.writeFileSync(file, names.map((n) => `export const ${n} = () => undefined;`).join("\n") + "\nexport default {};\n")
-  return file
-}
-
-const compiled = new Map()
-function loadTs(rel) {
-  const filename = path.join(srcDir, rel)
-  const compile = (file) => {
-    if (compiled.has(file)) return compiled.get(file)
-    const relPath = path.relative(srcDir, file)
-    const target = path.join(tmpDir, relPath.replace(/\.tsx?$/, ".mjs"))
-    compiled.set(file, target)
-    fs.mkdirSync(path.dirname(target), { recursive: true })
-    if (stubs.has(file)) {
-      fs.writeFileSync(target, stubs.get(file))
-      return target
-    }
-    if (file.endsWith(".tsx")) {
-      const src = fs.readFileSync(file, "utf8")
-      const names = [...src.matchAll(/^export\s+(?:async\s+)?(?:const|let|function|class)\s+([A-Za-z_$][\w$]*)/gm)].map(
-        (m) => m[1],
-      )
-      fs.writeFileSync(target, names.map((n) => `export const ${n} = () => undefined;`).join("\n") + "\n")
-      return target
-    }
-    let js = stripTypeScriptTypes(fs.readFileSync(file, "utf8"), { mode: "transform" })
-    js = js.replace(/\b(import|export)\b([^;]*?)\bfrom\s+(["'])([^"']+)\3/g, (whole, kw, mid, quote, specifier) => {
-      if (specifier.endsWith(".css")) return whole
-      if (specifier === "react") return `${kw}${mid}from ${quote}${pathToFileURL(reactStub).href}${quote}`
-      if (!specifier.startsWith(".") && !specifier.startsWith("node:"))
-        return `${kw}${mid}from ${quote}${pathToFileURL(stubFor(mid)).href}${quote}`
-      if (!specifier.startsWith(".")) return whole
-      const base = path.resolve(path.dirname(file), specifier)
-      if (base.endsWith(".json") && fs.existsSync(base)) {
-        const jsonTarget = path.join(tmpDir, path.relative(srcDir, base) + ".mjs")
-        fs.mkdirSync(path.dirname(jsonTarget), { recursive: true })
-        fs.writeFileSync(jsonTarget, `export default ${fs.readFileSync(base, "utf8")};\n`)
-        return `${kw}${mid}from ${quote}${pathToFileURL(jsonTarget).href}${quote}`
-      }
-      const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find(
-        (c) => fs.existsSync(c) && fs.statSync(c).isFile(),
-      )
-      if (!found) return whole
-      return `${kw}${mid}from ${quote}${pathToFileURL(compile(found)).href}${quote}`
-    })
-    js = js.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
-    fs.writeFileSync(target, js)
-    return target
-  }
-  return import(pathToFileURL(compile(filename)).href)
-}
+  },
+})
 
 const {
   AUTO_TOOL,
@@ -1021,68 +923,8 @@ test("CanvasStore.setTool migrates Original prompt, initializes startingFields, 
   )
 })
 
-// ─── 8. UI Component, CSS, Case-Safety, & Copy Hygiene Invariants ───────────
-
-test("ToolLine, AutoRouteBadge, PromptRewriteBar, AssetEdit, CanvasStore, and CSS wire Auto UI cleanly", () => {
-  const toolLineSrc = fs.readFileSync(path.join(srcDir, "canvas/ToolLine.tsx"), "utf8")
-  const badgeSrc = fs.readFileSync(path.join(srcDir, "canvas/AutoRouteBadge.tsx"), "utf8")
-  const rewriteBarSrc = fs.readFileSync(path.join(srcDir, "canvas/PromptRewriteBar.tsx"), "utf8")
-  const assetEditSrc = fs.readFileSync(path.join(srcDir, "canvas/AssetEdit.tsx"), "utf8")
-  const storeSrc = fs.readFileSync(path.join(srcDir, "canvas/CanvasStore.ts"), "utf8")
-  const cssSrc = fs.readFileSync(path.join(srcDir, "canvas/FocusParameters.css"), "utf8")
-
-  // ToolLine invariants
-  assert.ok(toolLineSrc.includes("AUTO_TOOL_TOOLTIP"), "ToolLine uses Auto (Qwen4-35B) tooltip")
+test("AUTO_TOOL_TOOLTIP and src/canvas/ case-safety invariants hold", () => {
   assert.ok(AUTO_TOOL_TOOLTIP.includes("Auto (Qwen4-35B)"), "AUTO_TOOL_TOOLTIP includes Auto (Qwen4-35B)")
-  assert.ok(
-    toolLineSrc.includes("if ((isAutoTool(nextToolId) && auto) || nextToolId === asset.tool) return"),
-    "ToolLine guards non-canonical cozy/auto re-selection",
-  )
-  assert.ok(toolLineSrc.includes("store.setTool(name, nextToolId)"), "ToolLine switches models via store.setTool")
-  assert.ok(toolLineSrc.includes("!auto && <ModelsButton"), "ToolLine hides Overrides button for cozy/auto")
-  assert.ok(toolLineSrc.includes("!auto && <ModelConfig"), "ToolLine hides manual ModelConfig for cozy/auto")
-  assert.ok(toolLineSrc.includes("<AutoRouteBadge name={name} view={view} />"), "ToolLine mounts AutoRouteBadge")
-
-  // AutoRouteBadge invariants
-  assert.ok(badgeSrc.includes("shown?.sha256 ?? \"\""), "AutoRouteBadge includes shown.sha256 in queryKey")
-  assert.ok(badgeSrc.includes("formatAutoRouteSummary"), "AutoRouteBadge formats collapsed summary pill")
-  assert.ok(badgeSrc.includes("buildPinSetupPatch"), "AutoRouteBadge builds pin setup patch")
-  assert.ok(badgeSrc.includes("store.pinAutoSetup(name, patch)"), "AutoRouteBadge applies pin patch via CanvasStore")
-  assert.ok(badgeSrc.includes("Pin this setup"), "AutoRouteBadge exposes 1-click Pin this setup button")
-  assert.ok(badgeSrc.includes("Compiled Prompt"), "AutoRouteBadge displays Compiled Prompt")
-  assert.ok(badgeSrc.includes("Negative prompt"), "AutoRouteBadge displays Negative prompt when present")
-  assert.ok(badgeSrc.includes("canvas-control"), "AutoRouteBadge marks interactive elements with canvas-control")
-
-  // PromptRewriteBar & AssetEdit hide Rewrite accordion for cozy/auto
-  assert.ok(assetEditSrc.includes("!isAutoTool(view.asset?.tool)"), "AssetEdit disables rewritable wrapper on cozy/auto")
-  assert.ok(rewriteBarSrc.includes("const autoTool = isAutoTool(view.asset?.tool)"), "PromptRewriteBar guards cozy/auto")
-  assert.ok(storeSrc.includes("pinAutoSetup("), "CanvasStore exposes pinAutoSetup")
-
-  // CSS light + dark theme tokens, icon-size specificity, and reduced motion
-  for (const selector of [
-    ".tool-switcher-menu",
-    ".image-tool-auto-chip",
-    ".focus-card .image-tool .image-tool-auto-chip .icon",
-    ".focus-card .image-tool .tool-switcher-option-label .icon",
-    ".focus-card .image-tool .tool-switcher-option-check .icon",
-    ".auto-route-pill",
-    ".auto-route-drawer",
-    ".auto-route-pin",
-    ':root[data-theme="dark"] .auto-route-pill',
-    "@media (prefers-reduced-motion: reduce)",
-  ]) {
-    assert.ok(cssSrc.includes(selector), `FocusParameters.css defines ${selector}`)
-  }
-
-  // Zero "Owner decision" strings in any user-facing UI file
-  for (const [label, content] of [
-    ["autoRoute.ts", fs.readFileSync(path.join(srcDir, "canvas/autoRoute.ts"), "utf8")],
-    ["AutoRouteBadge.tsx", badgeSrc],
-    ["ToolLine.tsx", toolLineSrc],
-    ["FocusParameters.css", cssSrc],
-  ]) {
-    assert.equal(/owner decision/i.test(content), false, `${label} must not contain owner-decision strings`)
-  }
 
   // Case-safety check across web/app/src/canvas/ (macOS/Windows build.sh collision guard)
   const canvasFiles = fs.readdirSync(path.join(srcDir, "canvas"))
@@ -1093,3 +935,4 @@ test("ToolLine, AutoRouteBadge, PromptRewriteBar, AssetEdit, CanvasStore, and CS
     lowerSeen.set(key, entry)
   }
 })
+

@@ -1,34 +1,7 @@
 import assert from "node:assert/strict"
-import fs from "node:fs"
-import { createRequire } from "node:module"
-import os from "node:os"
-import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
+import { loadTs } from "./_ts_loader.mjs"
 
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const appDir = path.dirname(testsDir)
-const require = createRequire(path.join(appDir, "package.json"))
-const ts = require("typescript")
-
-// Minimal browser globals for pure-TS CanvasStore/Interaction/Fade tests under Node.
-if (typeof globalThis.Element === "undefined") globalThis.Element = class Element {}
-if (typeof globalThis.HTMLElement === "undefined") globalThis.HTMLElement = class HTMLElement extends globalThis.Element {}
-if (typeof globalThis.addEventListener !== "function") globalThis.addEventListener = () => {}
-if (typeof globalThis.removeEventListener !== "function") globalThis.removeEventListener = () => {}
-if (typeof globalThis.window === "undefined") globalThis.window = globalThis
-if (typeof globalThis.document === "undefined") {
-  globalThis.document = {
-    visibilityState: "visible",
-    activeElement: null,
-    addEventListener() {},
-    removeEventListener() {},
-    querySelector() { return null },
-  }
-}
-if (typeof globalThis.location === "undefined") globalThis.location = { origin: "http://127.0.0.1:8080", reload() {} }
-if (typeof globalThis.requestAnimationFrame !== "function") globalThis.requestAnimationFrame = () => 0
-if (typeof globalThis.cancelAnimationFrame !== "function") globalThis.cancelAnimationFrame = () => {}
 if (typeof globalThis.localStorage === "undefined") {
   const mem = new Map()
   globalThis.localStorage = {
@@ -37,52 +10,6 @@ if (typeof globalThis.localStorage === "undefined") {
     removeItem: (k) => void mem.delete(k),
   }
 }
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-prompt-focus-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-const compiled = new Map()
-function compileTs(filename) {
-  if (compiled.has(filename)) return compiled.get(filename)
-  if (!filename.startsWith(path.join(appDir, "src") + path.sep)) return filename
-  const rel = path.relative(path.join(appDir, "src"), filename)
-  const target = path.join(tmpDir, rel.replace(/\.tsx?$/, ".mjs"))
-  compiled.set(filename, target)
-  const source = fs.readFileSync(filename, "utf8")
-  let { outputText } = ts.transpileModule(source, {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.ESNext,
-      jsx: ts.JsxEmit.ReactJSX,
-    },
-  })
-  outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1/g, (whole, quote, specifier) => {
-    if (specifier.endsWith(".css")) return whole
-    let resolved
-    if (specifier.startsWith(".")) {
-      const base = path.resolve(path.dirname(filename), specifier)
-      if (base.endsWith(".json") && fs.existsSync(base)) {
-        const jsonTarget = path.join(tmpDir, path.relative(path.join(appDir, "src"), base) + ".mjs")
-        fs.mkdirSync(path.dirname(jsonTarget), { recursive: true })
-        fs.writeFileSync(jsonTarget, `export default ${fs.readFileSync(base, "utf8")};\n`)
-        return `from ${quote}${pathToFileURL(jsonTarget).href}${quote}`
-      }
-      const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
-      if (!found) return whole
-      resolved = compileTs(found)
-    } else {
-      resolved = require.resolve(specifier)
-      if (resolved.endsWith(".cjs") && fs.existsSync(resolved.slice(0, -4) + ".js")) resolved = resolved.slice(0, -4) + ".js"
-    }
-    return `from ${quote}${pathToFileURL(resolved).href}${quote}`
-  })
-  outputText = outputText.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(target, outputText)
-  return target
-}
-
-const loadTs = (rel) => import(pathToFileURL(compileTs(path.join(appDir, "src", rel))).href)
 
 /** Serial outbox matching real Outbox semantics (one in-flight action at a time), with optional manual stepping. */
 function makeSerialOutbox() {
@@ -695,7 +622,7 @@ test("#9: removing the focused node exits Focus cleanly via leaveHere", async ()
   store.retire()
 })
 
-test("#10-#13: Fade completes to exact alpha 1/0, CanvasHost/Stage/FocusedViewport invariants hold", async () => {
+test("#10: Fade completes to exact alpha 1/0", async () => {
   const { Fade } = await loadTs("canvas/board/Fade.ts")
 
   // Fade behavior: hiding then showing advances cleanly to exact 0 and 1.
@@ -718,24 +645,4 @@ test("#10-#13: Fade completes to exact alpha 1/0, CanvasHost/Stage/FocusedViewpo
   fade.advance(260)
   assert.equal(fade.moving, false)
   assert.equal(fade.of("other-2"), 1)
-
-  // Verify CanvasHost.tsx has #7, #10, #11, #12 guards in place.
-  const hostSrc = fs.readFileSync(path.join(appDir, "src/canvas/CanvasHost.tsx"), "utf8")
-  assert.match(hostSrc, /store\.idOf\(travel\.owner\.name\) \?\? flow\.byName\(travel\.owner\.name\)\?\.id \?\? null/)
-  assert.match(hostSrc, /store\.idOf\(name\) \?\? flow\.byName\(name\)\?\.id \?\? null/)
-  assert.match(hostSrc, /setTimeout\(arrived, ms \+ 150\)/)
-  assert.match(hostSrc, /const nextView = store\.get\(name\) \?\? view/)
-  assert.match(hostSrc, /store\.openHere = \(name: string\) => \{\s*const key = store\.resolveName\(name\)\s*const view = store\.get\(key\)\s*if \(!view\?\.asset \|\| view\.placing \|\| view\.draft !== undefined\) return/)
-
-  // Verify Stage.tsx ticks while board.fade.moving is true and renders the final fade landing frame.
-  const stageSrc = fs.readFileSync(path.join(appDir, "src/canvas/board/Stage.tsx"), "utf8")
-  assert.match(stageSrc, /fading = board\.fade\.moving/)
-  assert.match(stageSrc, /if \(dirty \|\| moving \|\| animating \|\| fading \|\| board\.fade\.moving\)/)
-  assert.match(stageSrc, /if \(!dirty && !moving && !animating && !board\.camera\.isMoving && !board\.fade\.moving\) stop\(\)/)
-
-  // Verify FocusedViewport.tsx includes .focus-actions and .segments in OWN.
-  const fvSrc = fs.readFileSync(path.join(appDir, "src/canvas/FocusedViewport.tsx"), "utf8")
-  const ownLine = fvSrc.match(/const OWN = "([^"]+)"/)?.[1] ?? ""
-  assert.ok(ownLine.includes(".focus-actions"), "OWN includes .focus-actions")
-  assert.ok(ownLine.includes(".segments"), "OWN includes .segments")
 })

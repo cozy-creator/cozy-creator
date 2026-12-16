@@ -1,39 +1,8 @@
 import assert from "node:assert/strict"
 import fs from "node:fs"
-import { stripTypeScriptTypes } from "node:module"
-import os from "node:os"
 import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
-
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const srcDir = path.join(path.dirname(testsDir), "src")
-const repoRoot = path.resolve(testsDir, "..", "..", "..")
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-field-options-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-const compiled = new Map()
-function loadTs(rel) {
-  const filename = path.join(srcDir, rel)
-  const compile = (file) => {
-    if (compiled.has(file)) return compiled.get(file)
-    const relPath = path.relative(srcDir, file)
-    const target = path.join(tmpDir, relPath.replace(/\.tsx?$/, ".mjs"))
-    compiled.set(file, target)
-    let js = stripTypeScriptTypes(fs.readFileSync(file, "utf8"), { mode: "strip" })
-    js = js.replace(/^(\s*import\b[^;\n]*?\bfrom\s+)(["'])([^"']+)\2/gm, (whole, head, quote, specifier) => {
-      if (!specifier.startsWith(".")) return whole
-      const base = path.resolve(path.dirname(file), specifier)
-      const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
-      if (!found) return whole
-      return `${head}${quote}${pathToFileURL(compile(found)).href}${quote}`
-    })
-    fs.mkdirSync(path.dirname(target), { recursive: true })
-    fs.writeFileSync(target, js)
-    return target
-  }
-  return import(pathToFileURL(compile(filename)).href)
-}
+import { loadTs, repoRoot } from "./_ts_loader.mjs"
 
 const { sortChoiceOptions, isFieldRelevant } = await loadTs("canvas/fieldOptions.ts")
 const { fieldsOf, heldBeyond } = await loadTs("canvas/controls.ts")

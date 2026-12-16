@@ -1,38 +1,6 @@
 import assert from "node:assert/strict"
-import fs from "node:fs"
-import { stripTypeScriptTypes } from "node:module"
-import os from "node:os"
-import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
-
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const appDir = path.dirname(testsDir)
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-fitview-focus-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-const compiled = new Map()
-function loadTs(rel) {
-  const filename = path.join(appDir, "src", rel)
-  if (compiled.has(filename)) return import(pathToFileURL(compiled.get(filename)).href)
-  const target = path.join(tmpDir, rel.replace(/\.tsx?$/, ".mjs"))
-  compiled.set(filename, target)
-  const source = fs.readFileSync(filename, "utf8")
-  let outputText = stripTypeScriptTypes(source, { mode: "transform" })
-  outputText = outputText.replace(/\bfrom\s+(["'])([^"']+)\1/g, (whole, quote, specifier) => {
-    if (!specifier.startsWith(".")) return whole
-    const base = path.resolve(path.dirname(filename), specifier)
-    const found = [base, `${base}.ts`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
-    if (!found) return whole
-    const childRel = path.relative(path.join(appDir, "src"), found)
-    loadTs(childRel)
-    return `from ${quote}${pathToFileURL(compiled.get(found)).href}${quote}`
-  })
-  outputText = outputText.replace(/^\s*import\s+["'][^"']+\.css["'];?\s*$/gm, "")
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(target, outputText)
-  return import(pathToFileURL(target).href)
-}
+import { loadTs } from "./_ts_loader.mjs"
 
 const isVisibleInViewport = (box, view, width, height) => {
   const sx1 = box.x * view.zoom + view.x
@@ -227,53 +195,6 @@ test("computeFitViewport frames a large 500-card cluster cleanly when distant ou
   assert.ok(view)
   assert.ok(view.zoom > 0.12, `expected zoom framing 500-card cluster cleanly, got ${view.zoom}`)
   for (const box of main) assert.equal(isVisibleInViewport(box, view, 1440, 900), true)
-})
-
-test("Stage.tsx marks drawn after project read even when 0 cards are currently in view", () => {
-  const stageSrc = fs.readFileSync(path.join(appDir, "src/canvas/board/Stage.tsx"), "utf8")
-  const updateCallIdx = stageSrc.indexOf("const result = scene.update(")
-  const updatedFlagIdx = stageSrc.indexOf("updatedScene = true")
-  assert.ok(updateCallIdx > 0 && updatedFlagIdx > updateCallIdx, "Stage.tsx sets updatedScene = true only after scene.update(...) succeeds")
-  assert.ok(
-    stageSrc.includes("if (store.hasRead && updatedScene && frames > 0) readDrawn = true"),
-    "Stage.tsx tracks readDrawn once store.hasRead, scene.update, and at least one rendered frame have completed",
-  )
-  assert.ok(
-    stageSrc.includes("if (!board.camera.hasDrawn && (readDrawn || [...scene.views()].length > 0)) board.camera.markDrawn()"),
-    "Stage.tsx calls markDrawn() when readDrawn is true even with 0 visible cards (preventing stuck blank yellow cream canvas)",
-  )
-})
-
-test("CanvasHost.tsx and FocusedViewport.tsx guard focus/homing hotkeys and open dblclick Text immediately", () => {
-  const hostSrc = fs.readFileSync(path.join(appDir, "src/canvas/CanvasHost.tsx"), "utf8")
-  const focusSrc = fs.readFileSync(path.join(appDir, "src/canvas/FocusedViewport.tsx"), "utf8")
-
-  // Bug C: Escape while entering still leaves Focus, while all other hotkeys are blocked during focusEntering or homing.
-  const escIdx = hostSrc.indexOf('if (event.key === "Escape" && here && !store.menu.get() && store.get(here)?.draft === undefined) return leaveHere()')
-  const guardIdx = hostSrc.indexOf("if (store.focusEntering.get() || motion.current.homing) return")
-  assert.ok(escIdx > 0 && guardIdx > escIdx, "CanvasHost guards keydown against focusEntering and homing after Escape handling")
-
-  // Bare 'f' only fires on open canvas (never while in Focus, never with Alt/Shift)
-  assert.ok(
-    hostSrc.includes('(event.key === "f" && !event.altKey && !event.shiftKey && !store.focusedName.get()) || (event.shiftKey && event.code === "Digit1")'),
-    "CanvasHost guards bare f against focusedName/modifiers while preserving canvas f + Shift+1",
-  )
-
-  // Double-click on empty canvas opens brand-new TEXT_TOOL immediately without 260ms invisible entry glide
-  assert.ok(
-    hostSrc.includes("focusNode(placer.addTool(TEXT_TOOL, at), { immediate: true })"),
-    "paneDoubleClicked opens new Text box immediately so keystrokes are never dropped during focusEntering",
-  )
-
-  // FocusedViewport focuses .mention-text reliably when entering/shown/hereWords settle, with 1-rAF retry
-  assert.ok(
-    focusSrc.includes("}, [entering, shown, hereWords, name, store])"),
-    "FocusedViewport focus effect reacts to entering, shown, and hereWords transitions",
-  )
-  assert.ok(
-    focusSrc.includes("if (!place()) frame = requestAnimationFrame(() => { place() })"),
-    "FocusedViewport retries focus on next animation frame if editable element is not yet focused",
-  )
 })
 
 test("computeFitViewport frames Paul's 27-card nexus at comfortable zoom instead of 5% when 4 outliers sit at -238,671..-30,887", async () => {

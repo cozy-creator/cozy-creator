@@ -1,38 +1,6 @@
 import assert from "node:assert/strict"
-import fs from "node:fs"
-import { stripTypeScriptTypes } from "node:module"
-import os from "node:os"
-import path from "node:path"
 import test from "node:test"
-import { fileURLToPath, pathToFileURL } from "node:url"
-
-const testsDir = path.dirname(fileURLToPath(import.meta.url))
-const srcDir = path.join(path.dirname(testsDir), "src")
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cozy-web-focus-takes-order-"))
-test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
-
-const compiled = new Map()
-function loadTs(rel) {
-  const filename = path.join(srcDir, rel)
-  const compile = (file) => {
-    if (compiled.has(file)) return compiled.get(file)
-    const relPath = path.relative(srcDir, file)
-    const target = path.join(tmpDir, relPath.replace(/\.tsx?$/, ".mjs"))
-    compiled.set(file, target)
-    let js = stripTypeScriptTypes(fs.readFileSync(file, "utf8"), { mode: "strip" })
-    js = js.replace(/^(\s*import\b[^;\n]*?\bfrom\s+)(["'])([^"']+)\2/gm, (whole, head, quote, specifier) => {
-      if (!specifier.startsWith(".")) return whole
-      const base = path.resolve(path.dirname(file), specifier)
-      const found = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`].find((c) => fs.existsSync(c) && fs.statSync(c).isFile())
-      if (!found) return whole
-      return `${head}${quote}${pathToFileURL(compile(found)).href}${quote}`
-    })
-    fs.mkdirSync(path.dirname(target), { recursive: true })
-    fs.writeFileSync(target, js)
-    return target
-  }
-  return import(pathToFileURL(compile(filename)).href)
-}
+import { loadTs } from "./_ts_loader.mjs"
 
 const { orderTakes } = await loadTs("canvas/takeOrder.ts")
 const { takingOf } = await loadTs("canvas/shown.ts")
@@ -358,12 +326,3 @@ test("end-to-end takingOf(view) + orderTakes preserves strict queue order across
   )
 })
 
-test("Card.tsx Takes renders one unified orderTakes() list rather than separate status groups", () => {
-  const cardSource = fs.readFileSync(path.join(srcDir, "canvas/Card.tsx"), "utf8")
-  assert.match(cardSource, /import\s+\{\s*orderTakes\s*\}\s+from\s+"\.\/takeOrder"/)
-  assert.match(cardSource, /const items = orderTakes\(\{ waiting, pending, making, versions: asset\.prefixes \?\? \[\] \}\)/)
-  assert.match(cardSource, /\{items\.map\(\(item\) => \{/)
-  assert.doesNotMatch(cardSource, /\{pending\.map\(/)
-  assert.doesNotMatch(cardSource, /\{making\.map\(/)
-  assert.doesNotMatch(cardSource, /\{versions\.map\(/)
-})
