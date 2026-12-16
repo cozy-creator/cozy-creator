@@ -1184,19 +1184,12 @@ fn decode_reference_video_5d_tensor(
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn merge_ic_lora_meta(a: Ltx25IcLoraMetadata, b: Ltx25IcLoraMetadata) -> Ltx25IcLoraMetadata {
-    Ltx25IcLoraMetadata {
-        reference_downscale_factor: if a.reference_downscale_factor > 1 {
-            a.reference_downscale_factor
-        } else {
-            b.reference_downscale_factor
-        },
-        reference_temporal_scale_factor: if a.reference_temporal_scale_factor > 1 {
-            a.reference_temporal_scale_factor
-        } else {
-            b.reference_temporal_scale_factor
-        },
+fn is_ic_lora_adapter(label: &str, meta: Ltx25IcLoraMetadata) -> bool {
+    if meta.reference_downscale_factor > 1 || meta.reference_temporal_scale_factor > 1 {
+        return true;
     }
+    let lower = label.to_ascii_lowercase();
+    lower.contains("ic-lora") || lower.contains("ic_lora") || lower.contains("iclora")
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -1337,6 +1330,7 @@ pub fn execute_ltx25_with_components<W: Write + Send>(
         vocoder,
         Ltx25IcLoraMetadata::default(),
         None,
+        None,
         Ltx25IcLoraMetadata::default(),
         face_identity_bindings,
         llm_cfg,
@@ -1370,6 +1364,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
     audio_vae: &AutoencoderKLLTX2Audio,
     vocoder: &LTX2VocoderWithBWE,
     ic_lora_meta: Ltx25IcLoraMetadata,
+    stage2_non_ic_loras: Option<Arc<LoraSet>>,
     detailing_loras: Option<Arc<LoraSet>>,
     detailing_ic_meta: Ltx25IcLoraMetadata,
     face_identity_bindings: &FaceIdentityBindings,
@@ -1397,11 +1392,18 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
 
     // Decode optional A2Vid source audio first so omitting `duration`/`num_frames` derives
     // `num_frames` directly from effective decoded audio length (verbatim `a2vid_two_stage.py`).
+    // Always cap decode duration at `LTX25_MAX_DURATION_SECS` so long audio files don't waste
+    // STFT/VAE time before truncation.
     let decoded_audio = if let Some(ref audio_path) = req.audio_input {
-        let max_dur = req.audio_max_duration.or_else(|| {
-            req.explicit_frame_count
-                .then(|| f64::from(req.num_frames) / req.fps.max(1.0))
-        });
+        let max_dur = Some(
+            req.audio_max_duration
+                .or_else(|| {
+                    req.explicit_frame_count
+                        .then(|| f64::from(req.num_frames) / req.fps.max(1.0))
+                })
+                .unwrap_or(LTX25_MAX_DURATION_SECS)
+                .min(LTX25_MAX_DURATION_SECS),
+        );
         Some(decode_ltx25_audio_input(
             audio_path,
             req.audio_start_time,
@@ -1654,6 +1656,20 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
             sample_rate: *sr,
             freeze_in_stage2: !req.refine_audio,
         });
+    // Verbatim `ICLoraPipeline` (`DEFAULT_IC_LORA_STAGES = [1]`): when `stage_2_ic_lora == false`,
+    // swap Stage 2 to the non-IC-LoRA user adapter set (or empty when only IC-LoRA(s) are loaded)
+    // so an IC-LoRA never runs in Stage 2 without its reference video tokens.
+    let ic_stage2_loras = if owned_ref_video.is_some()
+        && !req.stage_2_ic_lora
+        && !pipeline.loras().is_empty()
+    {
+        Some(match stage2_non_ic_loras {
+            Some(ref non_ic) if non_ic.len() < pipeline.loras().len() => Arc::clone(non_ic),
+            _ => LoraSet::empty_arc(),
+        })
+    } else {
+        None
+    };
     let reference_video = owned_ref_video
         .as_ref()
         .map(|(t1, t2)| Ltx25ReferenceVideoInput {
@@ -1664,7 +1680,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
             strength: req.video_conditioning_strength,
             attention_strength: req.conditioning_attention_strength,
             apply_stage2_ic_lora: req.stage_2_ic_lora,
-            stage2_loras: None,
+            stage2_loras: ic_stage2_loras,
         });
 
     let ext_inputs = Ltx25ExtendedInputs {
@@ -1880,6 +1896,7 @@ pub(crate) struct WarmLtx25Runner {
     vocoder: LTX2VocoderWithBWE,
     active_adapters: Vec<WarmAdapterKey>,
     active_ic_meta: Ltx25IcLoraMetadata,
+    active_non_ic_loras: Arc<LoraSet>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1958,30 +1975,52 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
     // Compute deterministic adapter fingerprint covering both bound TensorFS transformer LoRA
     // slots and any local `.safetensors` LoRAs in the request payload.
     let mut requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
-    let mut local_adapters: Vec<LoraAdapter> = Vec::with_capacity(req.loras.len());
+    let mut local_adapters: Vec<(LoraAdapter, bool)> = Vec::with_capacity(req.loras.len());
     let mut local_ic_meta = Ltx25IcLoraMetadata::default();
     for (idx, spec) in req.loras.iter().enumerate() {
         let (ad, key, meta) = load_local_lora_file(spec, &format!("local_lora_{idx}"))?;
+        let is_ic = is_ic_lora_adapter(&spec.path.to_string_lossy(), meta);
         requested_adapters.push(key);
-        local_adapters.push(ad);
-        local_ic_meta = merge_ic_lora_meta(local_ic_meta, meta);
+        local_adapters.push((ad, is_ic));
+        local_ic_meta = local_ic_meta
+            .merge(meta)
+            .map_err(|e| Error::Config(e.to_string()))?;
     }
 
-    let load_user_loras = |local_ads: &[LoraAdapter],
+    let load_user_loras = |local_ads: &[(LoraAdapter, bool)],
                            local_meta: Ltx25IcLoraMetadata|
-     -> Result<(Arc<LoraSet>, Ltx25IcLoraMetadata)> {
-        let base_set = crate::lora_slots::load_transformer_lora_set("ltx-2.5", lora_slots)?;
-        let mut combined = (*base_set).clone();
-        for ad in local_ads {
-            combined.push(ad.clone());
-        }
+     -> Result<(Arc<LoraSet>, Arc<LoraSet>, Ltx25IcLoraMetadata)> {
+        let mut combined = LoraSet::empty();
+        let mut non_ic = LoraSet::empty();
         let mut ic_meta = local_meta;
-        for (_, ck, _) in lora_slots {
-            if let Ok(comp) = ck.component("transformer") {
-                ic_meta = merge_ic_lora_meta(ic_meta, read_ic_lora_metadata_from_component(comp));
+        for slot in lora_slots {
+            let slot_meta = slot
+                .1
+                .component("transformer")
+                .map(read_ic_lora_metadata_from_component)
+                .unwrap_or_default();
+            ic_meta = ic_meta
+                .merge(slot_meta)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            let slot_set = crate::lora_slots::load_transformer_lora_set(
+                "ltx-2.5",
+                std::slice::from_ref(slot),
+            )?;
+            let slot_is_ic = is_ic_lora_adapter(&slot.0, slot_meta);
+            for ad in slot_set.adapters() {
+                combined.push(ad.clone());
+                if !slot_is_ic && !is_ic_lora_adapter(&ad.name, Ltx25IcLoraMetadata::default()) {
+                    non_ic.push(ad.clone());
+                }
             }
         }
-        Ok((Arc::new(combined), ic_meta))
+        for (ad, is_ic) in local_ads {
+            combined.push(ad.clone());
+            if !*is_ic {
+                non_ic.push(ad.clone());
+            }
+        }
+        Ok((Arc::new(combined), Arc::new(non_ic), ic_meta))
     };
 
     let quant_policy = QuantPolicy::auto();
@@ -2010,10 +2049,12 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
         Some(WarmRunner::Ltx25(mut runner)) => {
             if runner.active_adapters != requested_adapters {
                 let t_swap = Instant::now();
-                let (lora_set, ic_meta) = load_user_loras(&local_adapters, local_ic_meta)?;
+                let (lora_set, non_ic_loras, ic_meta) =
+                    load_user_loras(&local_adapters, local_ic_meta)?;
                 runner.pipeline.set_loras(lora_set);
                 runner.active_adapters = requested_adapters.clone();
                 runner.active_ic_meta = ic_meta;
+                runner.active_non_ic_loras = non_ic_loras;
                 tracing::info!(
                     tensorfs_lora_slots = lora_slots.len(),
                     local_loras = local_adapters.len(),
@@ -2045,7 +2086,8 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let dit_weights = Ltx25Weights::load(&dit_cfg, &dit_loader)?;
-            let (lora_set, ic_meta) = load_user_loras(&local_adapters, local_ic_meta)?;
+            let (lora_set, non_ic_loras, ic_meta) =
+                load_user_loras(&local_adapters, local_ic_meta)?;
             let pipeline =
                 Ltx25Pipeline::new(Arc::clone(&engine), dit_weights, true).with_loras(lora_set);
 
@@ -2133,12 +2175,14 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
                 vocoder,
                 active_adapters: requested_adapters,
                 active_ic_meta: ic_meta,
+                active_non_ic_loras: non_ic_loras,
             }
         }
     };
 
-    // Load optional DFR detailing IC-LoRA (`Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler`
+    // Load required DFR detailing IC-LoRA (`Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler`
     // at verbatim strength `0.5`) and compose with active user LoRAs for DFR Stage 2 + Epilogue.
+    // Fail loudly rather than silently running IC-LoRA guide conditioning against an unadapted base DiT.
     let (detailing_loras, detailing_ic_meta) = if req.dfr {
         if let Some(ref det_spec) = req.detailing_lora {
             let (ad, _key, meta) = load_local_lora_file(det_spec, "dfr_detailing_lora")?;
@@ -2160,7 +2204,19 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
                 .unwrap_or_default();
             (Some(compose_lora_sets(warm.pipeline.loras(), &extra)), meta)
         } else {
-            (None, Ltx25IcLoraMetadata::default())
+            tracing::warn!(
+                width = req.width,
+                height = req.height,
+                spatial_upscalings = req.spatial_upscalings,
+                "LTX-2.5 DFR requested without a detailing IC-LoRA bound; refusing silent unadapted run"
+            );
+            warm_cache.insert(warm_key, WarmRunner::Ltx25(Box::new(warm)));
+            return Err(Error::Config(
+                "LTX-2.5 DFR (`dfr: true` / `resolution: \"4k\"`) requires the detailing IC-LoRA \
+                 (`Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler`); bind a \
+                 `detailing_lora`/`dfr_lora`/`pixel_spatial_upscaler` slot or pass `detailing_lora`"
+                    .into(),
+            ));
         }
     } else {
         (None, Ltx25IcLoraMetadata::default())
@@ -2181,6 +2237,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
         &warm.audio_vae,
         &warm.vocoder,
         warm.active_ic_meta,
+        Some(Arc::clone(&warm.active_non_ic_loras)),
         detailing_loras,
         detailing_ic_meta,
         face_identity_bindings,
@@ -2705,18 +2762,36 @@ mod tests {
         assert_eq!(decoded_sr, 16_000);
         assert_eq!(planar.len(), 2 * 8_000);
 
-        // 4. IC-LoRA metadata merge helper preserves non-default scale factors.
-        let merged = merge_ic_lora_meta(
-            Ltx25IcLoraMetadata {
-                reference_downscale_factor: 1,
-                reference_temporal_scale_factor: 2,
-            },
+        // 4. IC-LoRA metadata merge preserves non-default scale factors and rejects conflicts.
+        let merged = Ltx25IcLoraMetadata {
+            reference_downscale_factor: 1,
+            reference_temporal_scale_factor: 2,
+        }
+        .merge(Ltx25IcLoraMetadata {
+            reference_downscale_factor: 2,
+            reference_temporal_scale_factor: 1,
+        })
+        .unwrap();
+        assert_eq!(merged.reference_downscale_factor, 2);
+        assert_eq!(merged.reference_temporal_scale_factor, 2);
+        assert!(
             Ltx25IcLoraMetadata {
                 reference_downscale_factor: 2,
                 reference_temporal_scale_factor: 1,
-            },
+            }
+            .merge(Ltx25IcLoraMetadata {
+                reference_downscale_factor: 4,
+                reference_temporal_scale_factor: 1,
+            })
+            .is_err()
         );
-        assert_eq!(merged.reference_downscale_factor, 2);
-        assert_eq!(merged.reference_temporal_scale_factor, 2);
+        assert!(is_ic_lora_adapter(
+            "depth-ic-lora.safetensors",
+            Ltx25IcLoraMetadata::default()
+        ));
+        assert!(!is_ic_lora_adapter(
+            "cinematic_style.safetensors",
+            Ltx25IcLoraMetadata::default()
+        ));
     }
 }

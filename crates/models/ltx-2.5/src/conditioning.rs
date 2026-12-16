@@ -600,7 +600,7 @@ impl Ltx25ExtendedVideoState {
             )?;
             let start = token_mask.len();
             clean_video_f32.extend_from_slice(&packed);
-            pre_noise_latent_f32.extend(std::iter::repeat_n(0.0_f32, kf_tokens * v_c));
+            pre_noise_latent_f32.extend_from_slice(&packed);
             token_mask.extend(std::iter::repeat_n(1.0 - kf.strength, kf_tokens));
             coords.extend(kf.rope_coords(cfg, conditioning_fps));
             appended_groups.push(AppendedTokenGroup {
@@ -665,7 +665,7 @@ impl Ltx25ExtendedVideoState {
             )?;
             let start = token_mask.len();
             clean_video_f32.extend_from_slice(&packed);
-            pre_noise_latent_f32.extend(std::iter::repeat_n(0.0_f32, rv_tokens * v_c));
+            pre_noise_latent_f32.extend_from_slice(&packed);
             token_mask.extend(std::iter::repeat_n(1.0 - rv.strength, rv_tokens));
             coords.extend(rv.rope_coords(cfg, conditioning_fps));
             appended_groups.push(AppendedTokenGroup {
@@ -1355,14 +1355,14 @@ pub fn format_ltx25_gemma4_enhancer_prompt(prompt: &str, is_i2v: bool) -> String
     let safe_prompt = prompt.replace(LTX25_GEMMA4_MEDIA_MARKER, "").trim().to_owned();
     if is_i2v {
         format!(
-            "<|turn>system\n{}<turn|>\n<|turn>user\n{}User Raw Input Prompt: {}.<turn|>\n<|turn>model\n",
+            "<|turn>system\n{}<turn|>\n<|turn>user\n{}User Raw Input Prompt: {}.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
             LTX25_GEMMA4_I2V_SYSTEM_PROMPT.trim(),
             LTX25_GEMMA4_MEDIA_MARKER,
             safe_prompt
         )
     } else {
         format!(
-            "<|turn>system\n{}<turn|>\n<|turn>user\nuser prompt: {}<turn|>\n<|turn>model\n",
+            "<|turn>system\n{}<turn|>\n<|turn>user\nuser prompt: {}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
             LTX25_GEMMA4_T2V_SYSTEM_PROMPT.trim(),
             safe_prompt
         )
@@ -1534,15 +1534,79 @@ mod tests {
 
         let t2v = format_ltx25_gemma4_enhancer_prompt("A cat surfing <__media__> waves", false);
         assert!(t2v.starts_with("<|turn>system\n"));
-        assert!(t2v.contains("<|turn>user\nuser prompt: A cat surfing  waves<turn|>\n<|turn>model\n"));
+        assert!(t2v.contains(
+            "<|turn>user\nuser prompt: A cat surfing  waves<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+        ));
         assert!(!t2v.contains("<__media__>"));
 
         let i2v = format_ltx25_gemma4_enhancer_prompt("The cat leaps", true);
-        assert!(i2v.contains("<|turn>user\n<__media__>User Raw Input Prompt: The cat leaps.<turn|>\n<|turn>model\n"));
+        assert!(i2v.contains(
+            "<|turn>user\n<__media__>User Raw Input Prompt: The cat leaps.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+        ));
 
         let cleaned = clean_ltx25_enhanced_prompt(
             "<|channel>thought\nplanning...<channel|>\n  \"A sleek \u{2018}cat\u{2019} \u{2014} surfing.\"",
         );
         assert_eq!(cleaned, "A sleek 'cat' - surfing.\"");
+    }
+
+    #[test]
+    fn appended_keyframe_and_reference_video_preserve_clean_latent_at_zero_noise_with_partial_strength()
+    {
+        let cfg = Ltx25Config::ltx25_22b();
+        let grid = Ltx25LatentGrid::from_pixels(9, 64, 64, 24.0).unwrap();
+        let v_c = cfg.in_channels as usize;
+        let mask = TemporalRegionMask::t2v(grid);
+        let clean_target = vec![0.25_f32; grid.video_tokens() * v_c];
+        let kf_val = 2.0_f32;
+        let rv_val = -3.0_f32;
+        let cond = Ltx25ConditioningSet {
+            keyframes: vec![
+                Ltx25KeyframeConditioning::single_frame(
+                    vec![kf_val; v_c * grid.latent_height * grid.latent_width],
+                    grid.latent_height,
+                    grid.latent_width,
+                    8,
+                    0.5,
+                )
+                .unwrap(),
+            ],
+            reference_videos: vec![
+                Ltx25ReferenceVideoConditioning::new(
+                    vec![rv_val; v_c * grid.latent_frames * grid.latent_height * grid.latent_width],
+                    grid.latent_frames,
+                    grid.latent_height,
+                    grid.latent_width,
+                    1,
+                    1,
+                    0.4,
+                    1.0,
+                )
+                .unwrap(),
+            ],
+            ..Default::default()
+        };
+        let state = Ltx25ExtendedVideoState::build(
+            &cfg,
+            &mask,
+            &clean_target,
+            None,
+            &cond,
+            0.0,
+            42,
+            0,
+            24.0,
+        )
+        .unwrap();
+        let kf_start = grid.video_tokens() * v_c;
+        let kf_len = grid.tokens_per_frame() * v_c;
+        for &v in &state.initial_video_f32[kf_start..kf_start + kf_len] {
+            assert!((v - kf_val).abs() < 1e-6, "keyframe shrank: {v} != {kf_val}");
+        }
+        let rv_start = kf_start + kf_len;
+        let rv_len = grid.video_tokens() * v_c;
+        for &v in &state.initial_video_f32[rv_start..rv_start + rv_len] {
+            assert!((v - rv_val).abs() < 1e-6, "ref video shrank: {v} != {rv_val}");
+        }
     }
 }
