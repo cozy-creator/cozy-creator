@@ -1134,7 +1134,6 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                                 device,
                                 sidecar_path,
                                 None,
-                                false,
                             )?;
                             let vae = flux_2::Flux2Vae::from_checkpoint(
                                 Arc::clone(&engine),
@@ -1217,7 +1216,6 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                     device,
                     sidecar_path,
                     None,
-                    false,
                 )?);
             }
             if warm.vae_decoder.is_none() {
@@ -1305,7 +1303,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
                 crate::server::reclaim_gpu_idle(device);
             }
             let vae_enc_engine =
-                crate::server::build_gpu_engine(device, sidecar_path, None, false)?;
+                crate::server::build_gpu_engine(device, sidecar_path, None)?;
             let flux2_vae = flux_2::Flux2Vae::encoder_from_checkpoint(
                 Arc::clone(&vae_enc_engine),
                 Arc::clone(&vae_source_ck),
@@ -1380,7 +1378,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             return Ok((Vec::new(), true, peak_vram_bytes));
         }
 
-        let vae_engine = crate::server::build_gpu_engine(device, sidecar_path, None, false)?;
+        let vae_engine = crate::server::build_gpu_engine(device, sidecar_path, None)?;
         let vae_decoder = AutoencoderKlGpuDecoder::from_checkpoint(vae_engine, vae_source_ck)
             .map_err(|e| Error::Config(format!("FLUX.2 VAE init: {e}")))?;
         let (images, dec_cancelled) = decode_batch(

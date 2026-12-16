@@ -754,6 +754,74 @@ pub type FnStrassenCudnnScratchGeneration = unsafe extern "C" fn(device: c_int) 
 /// under pressure and incrementing `scratch_generation` so captured graphs recapture cleanly).
 pub type FnStrassenCudnnReleaseScratch = unsafe extern "C" fn(device: c_int) -> CuResult;
 
+/// Bind caller-owned `varena`-backed workspace & NHWC transpose scratch pointers into `strassen_cudnn.cu`.
+pub type FnStrassenCudnnSetExternalWorkspace = unsafe extern "C" fn(
+    device: c_int,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    conv_scratch: *mut c_void,
+    conv_scratch_bytes: usize,
+) -> CuResult;
+
+/// Build/lookup a cuDNN 9 Composite SDPA execution plan and return required workspace bytes (`-1` if unsupported).
+pub type FnStrassenCudnnSdpaWorkspaceBytes = unsafe extern "C" fn(
+    batch: c_int,
+    heads: c_int,
+    seq_q: c_int,
+    seq_k: c_int,
+    head_dim: c_int,
+    q_seq_stride: i64,
+    k_seq_stride: i64,
+    v_seq_stride: i64,
+    o_seq_stride: i64,
+    causal: c_int,
+) -> i64;
+
+/// Build/lookup a cuDNN 9 NHWC Graph Conv2d plan and return required workspace bytes (`-1` if unsupported),
+/// writing required NHWC layout-transpose scratch bytes to `out_nhwc_scratch_bytes` when `is_nhwc == 0`.
+pub type FnStrassenCudnnConv2dWorkspaceBytes = unsafe extern "C" fn(
+    n: c_int,
+    c_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    c_out: c_int,
+    kh: c_int,
+    kw: c_int,
+    stride_h: c_int,
+    stride_w: c_int,
+    pad_h: c_int,
+    pad_w: c_int,
+    dilation_h: c_int,
+    dilation_w: c_int,
+    is_nhwc: c_int,
+    out_nhwc_scratch_bytes: *mut usize,
+) -> i64;
+
+/// cuDNN 9 NHWC Graph / Tensor Core BF16 NCHW Conv2d with explicit caller-supplied NHWC transpose scratch.
+pub type FnStrassenCudnnConv2dBf16Ex = unsafe extern "C" fn(
+    x: *const c_void,
+    w: *const c_void,
+    y: *mut c_void,
+    n: c_int,
+    c_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    c_out: c_int,
+    kh: c_int,
+    kw: c_int,
+    stride_h: c_int,
+    stride_w: c_int,
+    pad_h: c_int,
+    pad_w: c_int,
+    dilation_h: c_int,
+    dilation_w: c_int,
+    nhwc_scratch: *mut c_void,
+    nhwc_scratch_bytes: usize,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    stream: CuStream,
+) -> CuResult;
+
 /// Pre-build and cache a cuDNN 9 Composite SDPA execution plan outside CUDA Graph capture.
 pub type FnStrassenCudnnSdpaPrepare = unsafe extern "C" fn(
     batch: c_int,
@@ -2129,9 +2197,13 @@ pub(crate) struct StrassenCudnnBundle {
     pub(crate) sdpa_causal_bf16: Option<FnStrassenFlashSdpaBf16>,
     pub(crate) scratch_generation: Option<FnStrassenCudnnScratchGeneration>,
     pub(crate) release_scratch: Option<FnStrassenCudnnReleaseScratch>,
+    pub(crate) set_external_workspace: Option<FnStrassenCudnnSetExternalWorkspace>,
+    pub(crate) sdpa_workspace_bytes: Option<FnStrassenCudnnSdpaWorkspaceBytes>,
+    pub(crate) conv2d_workspace_bytes: Option<FnStrassenCudnnConv2dWorkspaceBytes>,
     pub(crate) conv2d_available: Option<FnStrassenCudnnAvailable>,
     pub(crate) conv2d_prepare: Option<FnStrassenCudnnConv2dPrepare>,
     pub(crate) conv2d_bf16: Option<FnStrassenCudnnConv2dBf16>,
+    pub(crate) conv2d_bf16_ex: Option<FnStrassenCudnnConv2dBf16Ex>,
     pub(crate) conv2d_nhwc_prepare: Option<FnStrassenCudnnConv2dPrepare>,
     pub(crate) conv2d_nhwc_bf16: Option<FnStrassenCudnnConv2dBf16>,
 }
@@ -2167,6 +2239,24 @@ impl StrassenCudnnBundle {
                     .get::<FnStrassenCudnnReleaseScratch>(b"strassen_cudnn_release_scratch\0")
                     .ok()
                     .map(|s| *s),
+                set_external_workspace: lib
+                    .get::<FnStrassenCudnnSetExternalWorkspace>(
+                        b"strassen_cudnn_set_external_workspace\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                sdpa_workspace_bytes: lib
+                    .get::<FnStrassenCudnnSdpaWorkspaceBytes>(
+                        b"strassen_cudnn_sdpa_workspace_bytes\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                conv2d_workspace_bytes: lib
+                    .get::<FnStrassenCudnnConv2dWorkspaceBytes>(
+                        b"strassen_cudnn_conv2d_workspace_bytes\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
                 conv2d_available: lib
                     .get::<FnStrassenCudnnAvailable>(b"strassen_cudnn_conv2d_available\0")
                     .ok()
@@ -2177,6 +2267,10 @@ impl StrassenCudnnBundle {
                     .map(|s| *s),
                 conv2d_bf16: lib
                     .get::<FnStrassenCudnnConv2dBf16>(b"strassen_cudnn_conv2d_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                conv2d_bf16_ex: lib
+                    .get::<FnStrassenCudnnConv2dBf16Ex>(b"strassen_cudnn_conv2d_bf16_ex\0")
                     .ok()
                     .map(|s| *s),
                 conv2d_nhwc_prepare: lib
@@ -3194,18 +3288,28 @@ mod tests {
         let cudnn_src = include_str!("../../csrc/strassen_cudnn.cu");
         for sym in [
             "uint64_t strassen_cudnn_scratch_generation(",
+            "int strassen_cudnn_set_external_workspace(",
             "int strassen_cudnn_release_scratch(",
+            "int64_t strassen_cudnn_sdpa_workspace_bytes(",
             "int strassen_cudnn_sdpa_causal_prepare(",
             "int strassen_cudnn_sdpa_causal_bf16(",
             "int strassen_cudnn_conv2d_available(",
+            "int64_t strassen_cudnn_conv2d_workspace_bytes(",
             "int strassen_cudnn_conv2d_prepare(",
             "int strassen_cudnn_conv2d_nhwc_prepare(",
             "int strassen_cudnn_conv2d_nhwc_bf16(",
+            "int strassen_cudnn_conv2d_bf16_ex(",
             "int strassen_cudnn_conv2d_bf16(",
         ] {
             assert!(
                 cudnn_src.contains(sym),
                 "strassen_cudnn.cu is missing expected C-ABI entrypoint `{sym}`"
+            );
+        }
+        for forbidden in ["cudaMalloc(", "cudaMallocAsync(", "cudaFree(", "cudaFreeAsync("] {
+            assert!(
+                !cudnn_src.contains(forbidden),
+                "strassen_cudnn.cu must route all workspace/scratch through varena (found `{forbidden}`)"
             );
         }
 

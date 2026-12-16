@@ -432,6 +432,15 @@ impl VaeTileConfig {
         })
     }
 
+    /// Untiled full-frame tile config for reactive `varena::run_adaptive` decoding
+    /// (`Full -> 256 -> 128 -> 64 -> 32` step-down on OOM).
+    pub const fn full() -> Self {
+        Self {
+            tile_latent_size: usize::MAX,
+            overlap_latents: 0,
+        }
+    }
+
     /// Select a VRAM-appropriate spatial tiling configuration:
     /// - `>= 64 GiB` VRAM (H100 / H200 / B200): `tile_latent_size = 256, overlap_latents = 32` so
     ///   images up to `2048×2048` run in a single untiled GPU pass.
@@ -453,6 +462,89 @@ impl VaeTileConfig {
             }
         } else {
             Self::default()
+        }
+    }
+}
+
+/// Adaptive spatial tile granularity for 2D Conv VAE (`AutoencoderKL`) decoding.
+///
+/// Ordered strictly from smallest (minimum atomic tile) to largest (fastest untiled pass)
+/// so `Ord` satisfies `varena::AdaptiveOp::step_down`'s strict-decrease invariant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VaeTileLevel {
+    Tile32 = 32,
+    Tile64 = 64,
+    Tile128 = 128,
+    Tile256 = 256,
+    Full = usize::MAX,
+}
+
+impl VaeTileLevel {
+    /// Coarsest meaningful starting level for latent extent `(h_lat, w_lat)` and optional upper
+    /// tile cap `max_tile`.
+    pub const fn initial_for_extent(
+        h_lat: usize,
+        w_lat: usize,
+        max_tile: Option<usize>,
+    ) -> Self {
+        let max_lat = if h_lat > w_lat { h_lat } else { w_lat };
+        if max_lat <= 32 {
+            return Self::Tile32;
+        }
+        match max_tile {
+            None => Self::Full,
+            Some(t) if t >= max_lat => Self::Full,
+            Some(t) if t >= 256 => Self::Tile256,
+            Some(t) if t >= 128 => Self::Tile128,
+            Some(t) if t >= 64 => Self::Tile64,
+            Some(_) => Self::Tile32,
+        }
+    }
+
+    /// Next strictly smaller spatial tile granularity on OOM (`Full -> 256 -> 128 -> 64 -> 32`),
+    /// skipping tile sizes >= `max(h_lat, w_lat)` that would duplicate an untiled pass.
+    pub const fn step_down(self, h_lat: usize, w_lat: usize) -> Option<Self> {
+        let max_lat = if h_lat > w_lat { h_lat } else { w_lat };
+        let candidates = [Self::Tile256, Self::Tile128, Self::Tile64, Self::Tile32];
+        let mut idx = 0;
+        while idx < candidates.len() {
+            let cand = candidates[idx];
+            if (cand as usize) < (self as usize)
+                && ((cand as usize) < max_lat || matches!(cand, Self::Tile32))
+            {
+                return Some(cand);
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    /// Convert this adaptive level into concrete [`VaeTileConfig`] dimensions for `(h_lat, w_lat)`.
+    pub const fn to_tile_config(self, h_lat: usize, w_lat: usize) -> VaeTileConfig {
+        match self {
+            Self::Full => {
+                let max_lat = if h_lat > w_lat { h_lat } else { w_lat };
+                VaeTileConfig {
+                    tile_latent_size: if max_lat == 0 { 1 } else { max_lat },
+                    overlap_latents: 0,
+                }
+            }
+            Self::Tile256 => VaeTileConfig {
+                tile_latent_size: 256,
+                overlap_latents: 32,
+            },
+            Self::Tile128 => VaeTileConfig {
+                tile_latent_size: 128,
+                overlap_latents: 32,
+            },
+            Self::Tile64 => VaeTileConfig {
+                tile_latent_size: 64,
+                overlap_latents: 32,
+            },
+            Self::Tile32 => VaeTileConfig {
+                tile_latent_size: 32,
+                overlap_latents: 8,
+            },
         }
     }
 }
@@ -1538,57 +1630,49 @@ impl VaeDecoder {
         })
     }
 
-    /// Direct host-output spatial overlap-tiled VAE decode returning verified `[N, 3, H, W]` F32
-    /// pixels directly on host without redundant GPU re-upload/re-download round-trips.
-    pub fn decode_tiled_to_host_f32(
+    fn upload_latent_nchw(
+        s: &StepCtx,
+        z_host: &[f32],
+        shape: [usize; 4],
+        dtype: DType,
+    ) -> strassen::Result<Tensor> {
+        match dtype {
+            DType::Bf16 => s.from_host_f32_as_bf16(z_host, shape),
+            DType::F32 => s.from_host_f32(z_host, shape),
+            other => Err(strassen::Error::Unsupported(format!(
+                "VaeDecoder::decode_tiled requires BF16 or F32 latents, got {other}"
+            ))),
+        }
+        .map(|t| t.with_layout(Layout::Nchw))
+    }
+
+    fn decode_host_f32_with_tile_once(
         &self,
         ctx: &StepCtx,
-        z_nchw: &Tensor,
+        z_host: &[f32],
+        shape: [usize; 4],
+        dtype: DType,
         apply_scaling_factor: bool,
         tile: VaeTileConfig,
     ) -> strassen::Result<Vec<f32>> {
-        if tile.tile_latent_size == 0 || tile.overlap_latents >= tile.tile_latent_size {
-            return Err(strassen::Error::Config(format!(
-                "invalid VaeTileConfig: tile_latent_size={}, overlap_latents={}",
-                tile.tile_latent_size, tile.overlap_latents
-            )));
-        }
-        if z_nchw.ndim() != 4 {
-            return Err(strassen::Error::Config(format!(
-                "VaeDecoder::decode_tiled expects 4D [N, C, H, W] latent, got {:?}",
-                z_nchw.shape()
-            )));
-        }
-        let (n, z_c, h_lat, w_lat) = (
-            z_nchw.dim(0)?,
-            z_nchw.dim(1)?,
-            z_nchw.dim(2)?,
-            z_nchw.dim(3)?,
-        );
-        if z_c != self.config.latent_channels as usize {
-            return Err(strassen::Error::Config(format!(
-                "VaeDecoder::decode_tiled latent channels {z_c} != configured {}",
-                self.config.latent_channels
-            )));
-        }
+        let [n, z_c, h_lat, w_lat] = shape;
 
         // Fast path: latent fits inside a single tile — stays 100% on GPU until a single final D2H!
         if h_lat <= tile.tile_latent_size && w_lat <= tile.tile_latent_size {
             let host_f32 = ctx.scope(|s| {
-                let decoded = self.decode_nchw(s, z_nchw, apply_scaling_factor)?;
+                let z_t = Self::upload_latent_nchw(s, z_host, shape, dtype)?;
+                let decoded = self.decode_nchw(s, &z_t, apply_scaling_factor)?;
                 s.to_host_f32(&decoded)
             })?;
             check_finite_rgb(&host_f32).map_err(|e| strassen::Error::Kernel(e.to_string()))?;
             return Ok(host_f32);
         }
 
-        let dtype = z_nchw.dtype();
         let scale = self.config.decoder_spatial_scale_factor() as usize;
         let out_c = self.config.out_channels as usize;
         let out_h = h_lat * scale;
         let out_w = w_lat * scale;
 
-        let z_host = ctx.to_host_f32(z_nchw)?;
         let y_ranges = compute_tile_ranges(h_lat, tile.tile_latent_size, tile.overlap_latents);
         let x_ranges = compute_tile_ranges(w_lat, tile.tile_latent_size, tile.overlap_latents);
 
@@ -1643,18 +1727,8 @@ impl VaeDecoder {
                     }
 
                     let tile_rgb_host = ctx.scope(|s| {
-                        let tile_z = match dtype {
-                            DType::Bf16 => {
-                                s.from_host_f32_as_bf16(&tile_z_host, [n, z_c, th, tw])?
-                            }
-                            DType::F32 => s.from_host_f32(&tile_z_host, [n, z_c, th, tw])?,
-                            other => {
-                                return Err(strassen::Error::Unsupported(format!(
-                                    "VaeDecoder::decode_tiled requires BF16 or F32 latents, got {other}"
-                                )));
-                            }
-                        }
-                        .with_layout(Layout::Nchw);
+                        let tile_z =
+                            Self::upload_latent_nchw(s, &tile_z_host, [n, z_c, th, tw], dtype)?;
                         let tile_rgb = Self::decode_nchw_inner(
                             &self.config,
                             dec,
@@ -1707,6 +1781,114 @@ impl VaeDecoder {
 
         check_finite_rgb(&out_f32).map_err(|e| strassen::Error::Kernel(e.to_string()))?;
         Ok(out_f32)
+    }
+
+    /// Adaptive host-output VAE decode backed by `varena::run_adaptive`: starts at `Full` (or
+    /// `start_tile`) and steps down reactively on `OutOfMemory` (`Full -> 256 -> 128 -> 64 -> 32`
+    /// latent tiles) without ever failing mid-run, keeping full untiled speed whenever VRAM fits.
+    pub fn decode_host_f32_adaptive(
+        &self,
+        ctx: &StepCtx,
+        z_host: &[f32],
+        shape: [usize; 4],
+        dtype: DType,
+        apply_scaling_factor: bool,
+        start_tile: Option<VaeTileConfig>,
+    ) -> strassen::Result<Vec<f32>> {
+        if let Some(tile) = start_tile
+            && (tile.tile_latent_size == 0 || tile.overlap_latents >= tile.tile_latent_size)
+        {
+            return Err(strassen::Error::Config(format!(
+                "invalid VaeTileConfig: tile_latent_size={}, overlap_latents={}",
+                tile.tile_latent_size, tile.overlap_latents
+            )));
+        }
+        let [n, z_c, h_lat, w_lat] = shape;
+        if z_c != self.config.latent_channels as usize {
+            return Err(strassen::Error::Config(format!(
+                "VaeDecoder::decode_tiled latent channels {z_c} != configured {}",
+                self.config.latent_channels
+            )));
+        }
+        let expected_elems = n
+            .checked_mul(z_c)
+            .and_then(|v| v.checked_mul(h_lat))
+            .and_then(|v| v.checked_mul(w_lat))
+            .ok_or_else(|| strassen::Error::Config("VaeDecoder latent shape overflow".into()))?;
+        if z_host.len() != expected_elems {
+            return Err(strassen::Error::Config(format!(
+                "VaeDecoder latent host slice length {} != expected {expected_elems} for {:?}",
+                z_host.len(),
+                shape
+            )));
+        }
+
+        let initial_level = VaeTileLevel::initial_for_extent(
+            h_lat,
+            w_lat,
+            start_tile.map(|t| t.tile_latent_size),
+        );
+        let site_key = format!(
+            "autoencoder_kl_decode:{:?}:{}x{}x{}x{}",
+            self.config.variant, n, z_c, h_lat, w_lat
+        );
+        ctx.engine().run_adaptive(
+            site_key,
+            initial_level,
+            |lvl| lvl.step_down(h_lat, w_lat),
+            |lvl| {
+                let tile_cfg = match start_tile {
+                    Some(custom) if lvl == initial_level => custom,
+                    _ => lvl.to_tile_config(h_lat, w_lat),
+                };
+                self.decode_host_f32_with_tile_once(
+                    ctx,
+                    z_host,
+                    shape,
+                    dtype,
+                    apply_scaling_factor,
+                    tile_cfg,
+                )
+            },
+        )
+    }
+
+    /// Direct host-output spatial overlap-tiled VAE decode returning verified `[N, 3, H, W]` F32
+    /// pixels directly on host with reactive `varena::run_adaptive` tile step-down on OOM.
+    pub fn decode_tiled_to_host_f32(
+        &self,
+        ctx: &StepCtx,
+        z_nchw: &Tensor,
+        apply_scaling_factor: bool,
+        tile: VaeTileConfig,
+    ) -> strassen::Result<Vec<f32>> {
+        if tile.tile_latent_size == 0 || tile.overlap_latents >= tile.tile_latent_size {
+            return Err(strassen::Error::Config(format!(
+                "invalid VaeTileConfig: tile_latent_size={}, overlap_latents={}",
+                tile.tile_latent_size, tile.overlap_latents
+            )));
+        }
+        if z_nchw.ndim() != 4 {
+            return Err(strassen::Error::Config(format!(
+                "VaeDecoder::decode_tiled expects 4D [N, C, H, W] latent, got {:?}",
+                z_nchw.shape()
+            )));
+        }
+        let shape = [
+            z_nchw.dim(0)?,
+            z_nchw.dim(1)?,
+            z_nchw.dim(2)?,
+            z_nchw.dim(3)?,
+        ];
+        let z_host = ctx.to_host_f32(z_nchw)?;
+        self.decode_host_f32_adaptive(
+            ctx,
+            &z_host,
+            shape,
+            z_nchw.dtype(),
+            apply_scaling_factor,
+            Some(tile),
+        )
     }
 
     /// Spatial overlap-tiled VAE decode over `[N, z_ch, H_lat, W_lat]` NCHW latents using smooth
@@ -2446,7 +2628,7 @@ pub mod gpu {
     use strassen::ctx::StepCtx;
     use strassen::engine::Engine;
     use strassen::QuantLane;
-    use strassen::tensor::Layout;
+    use strassen::tensor::{DType, Layout};
     use strassen::weights::WeightLoader;
 
     use super::{
@@ -2456,15 +2638,6 @@ pub mod gpu {
     };
     use crate::fixture::convert_bytes_to_f32;
     use crate::{Error, Result};
-
-    fn bf16_chw_to_rgb_u8(
-        raw_bf16: &[u8],
-        width: u32,
-        height: u32,
-    ) -> Result<(Vec<u8>, PixelIntegrityStats)> {
-        let floats = convert_bytes_to_f32("BF16", raw_bf16)?;
-        f32_chw_to_rgb_u8(&floats, width, height).map_err(map_media_err)
-    }
 
     /// Timing, memory, and float-pixel telemetry from one GPU VAE decode.
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2621,7 +2794,9 @@ pub mod gpu {
             Ok((nchw_f32, z_ch, h_lat, w_lat, apply_scale))
         }
 
-        /// Decode a host `f32` latent into RGB u8 pixels (`[H, W, 3]`) + telemetry.
+        /// Decode a host `f32` latent into RGB u8 pixels (`[H, W, 3]`) + telemetry using
+        /// `varena::run_adaptive` (starting at `Full` untiled speed and stepping down tile size
+        /// reactively on OOM).
         pub fn decode_host_f32(
             &self,
             latent_f32: &[f32],
@@ -2635,22 +2810,20 @@ pub mod gpu {
 
             let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
             ctx.begin_step();
-            let z = ctx
-                .from_host_f32_as_bf16(&nchw_f32, [1, z_ch, h_lat, w_lat])
-                .map_err(|e| Error::Kernel(e.to_string()))?
-                .with_layout(Layout::Nchw);
-            let rgb_t = self
+            let rgb_f32 = self
                 .decoder
-                .decode_nchw(&ctx, &z, apply_scale)
-                .map_err(|e| Error::Kernel(e.to_string()))?;
-            self.engine
-                .sync_compute()
+                .decode_host_f32_adaptive(
+                    &ctx,
+                    &nchw_f32,
+                    [1, z_ch, h_lat, w_lat],
+                    DType::Bf16,
+                    apply_scale,
+                    None,
+                )
                 .map_err(|e| Error::Kernel(e.to_string()))?;
             let peak_vram_bytes = self.engine.mem_info().map_or(0, |(used, _)| used);
-            let raw_rgb = ctx
-                .to_host_bytes(&rgb_t)
-                .map_err(|e| Error::Kernel(e.to_string()))?;
-            let (rgb_u8, pixel_stats) = bf16_chw_to_rgb_u8(&raw_rgb, width, height)?;
+            let (rgb_u8, pixel_stats) =
+                f32_chw_to_rgb_u8(&rgb_f32, width, height).map_err(map_media_err)?;
 
             Ok((
                 rgb_u8,
@@ -2675,7 +2848,8 @@ pub mod gpu {
         }
 
         /// Decode a host `f32` latent into RGB u8 pixels (`[H, W, 3]`) + telemetry using spatial
-        /// overlap-tiled decoding and the [`check_finite_rgb`] integrity gate.
+        /// overlap-tiled decoding with reactive `varena::run_adaptive` OOM step-down and the
+        /// [`check_finite_rgb`] integrity gate.
         pub fn decode_host_f32_tiled(
             &self,
             latent_f32: &[f32],
@@ -2690,13 +2864,16 @@ pub mod gpu {
 
             let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
             ctx.begin_step();
-            let z = ctx
-                .from_host_f32_as_bf16(&nchw_f32, [1, z_ch, h_lat, w_lat])
-                .map_err(|e| Error::Kernel(e.to_string()))?
-                .with_layout(Layout::Nchw);
             let rgb_f32 = self
                 .decoder
-                .decode_tiled_to_host_f32(&ctx, &z, apply_scale, tile)
+                .decode_host_f32_adaptive(
+                    &ctx,
+                    &nchw_f32,
+                    [1, z_ch, h_lat, w_lat],
+                    DType::Bf16,
+                    apply_scale,
+                    Some(tile),
+                )
                 .map_err(|e| Error::Kernel(e.to_string()))?;
             let peak_vram_bytes = self.engine.mem_info().map_or(0, |(used, _)| used);
             let (rgb_u8, pixel_stats) =
@@ -3643,5 +3820,39 @@ mod tests {
                 "Flux2Vae tiled/untiled token mismatch at {i}: got={va} exp={vb}"
             );
         }
+    }
+
+    #[test]
+    fn vae_tile_level_steps_down_monotonically_for_4k_and_1k() {
+        let mut chain_4k = vec![VaeTileLevel::initial_for_extent(512, 512, None)];
+        while let Some(next) = chain_4k.last().unwrap().step_down(512, 512) {
+            assert!(next < *chain_4k.last().unwrap());
+            chain_4k.push(next);
+        }
+        assert_eq!(
+            chain_4k,
+            vec![
+                VaeTileLevel::Full,
+                VaeTileLevel::Tile256,
+                VaeTileLevel::Tile128,
+                VaeTileLevel::Tile64,
+                VaeTileLevel::Tile32,
+            ]
+        );
+
+        let mut chain_1k = vec![VaeTileLevel::initial_for_extent(128, 128, None)];
+        while let Some(next) = chain_1k.last().unwrap().step_down(128, 128) {
+            assert!(next < *chain_1k.last().unwrap());
+            chain_1k.push(next);
+        }
+        assert_eq!(
+            chain_1k,
+            vec![VaeTileLevel::Full, VaeTileLevel::Tile64, VaeTileLevel::Tile32]
+        );
+
+        // Floor extent <= 32 starts directly at Tile32 with step_down == None.
+        let floor = VaeTileLevel::initial_for_extent(32, 32, None);
+        assert_eq!(floor, VaeTileLevel::Tile32);
+        assert_eq!(floor.step_down(32, 32), None);
     }
 }

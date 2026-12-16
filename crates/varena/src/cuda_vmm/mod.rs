@@ -43,8 +43,8 @@ pub mod fork_guard;
 mod declarative;
 pub use declarative::{
     AdaptiveOp, BlockPin, OwnerHandle, PhaseGuard, PhaseKind, PhaseSpec, PhysicalFloor,
-    PipelinePlan, RequestGuard, WorkingBuf, WorkingScope, check_physical_fit_against,
-    run_adaptive,
+    PipelinePlan, RequestGuard, StableScratch, WorkingBuf, WorkingScope,
+    check_physical_fit_against, run_adaptive,
 };
 
 use fence::{Fences, Waits};

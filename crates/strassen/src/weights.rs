@@ -1938,7 +1938,7 @@ pub fn prepack_checkpoint_regions_into_host_pool(
 
 #[cfg(feature = "cuda")]
 pub mod varena_bind {
-    //! Live `varena::Region` & standalone `DeviceBuf` weight binding for `--features cuda`.
+    //! Live `varena::Region` weight binding for `--features cuda`.
 
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1957,7 +1957,7 @@ pub mod varena_bind {
         VarenaUploadContext, map_varena_err, release_pin_fenced, use_region_on,
     };
     use crate::cuda_ffi::{
-        CuDevicePtr, CudaBlockGraphRuntime, DeviceBuf, PinnedHostBuf, StreamHandle,
+        CuDevicePtr, CudaBlockGraphRuntime, PinnedHostBuf, StreamHandle,
     };
     use crate::scheduler::f32_to_bf16_bits;
     use crate::{Error, Result};
@@ -1972,8 +1972,6 @@ pub mod varena_bind {
     pub enum RegionBacking {
         /// `varena` VMM stable virtual-address region backed by a [`varena::Source`].
         Varena(Arc<varena::Region>),
-        /// Standalone `cuMemAlloc_v2` device buffer (zero VMM streaming; full-resident mode).
-        Standalone(DeviceBuf),
     }
 
     /// Pre-packed host memory backing one checkpoint weight region for fast PCIe refills.
@@ -1982,16 +1980,6 @@ pub mod varena_bind {
         Pinned(Arc<PinnedHostBuf>),
         Pageable(Arc<Vec<u8>>),
         SharedBytes(Arc<HostSlab<Arc<[u8]>>>),
-    }
-
-    impl PackedHostRegion {
-        fn as_slice(&self) -> &[u8] {
-            match self {
-                Self::Pinned(p) => p.as_slice(),
-                Self::Pageable(v) => v.as_slice(),
-                Self::SharedBytes(s) => s.data().as_ref(),
-            }
-        }
     }
 
     static GLOBAL_CUDA_HOST_CHUNK_POOL: OnceLock<HostChunkPool<PackedHostRegion>> = OnceLock::new();
@@ -2412,101 +2400,6 @@ pub mod varena_bind {
             })
         }
 
-        /// Build a standalone `DeviceBuf`-backed region loaded eagerly from a `tensorfs` checkpoint.
-        ///
-        /// Returns `(region, disk_bytes_read, h2d_bytes_uploaded)`.
-        pub fn from_checkpoint_standalone(
-            runtime: &CudaBlockGraphRuntime,
-            checkpoint: &Checkpoint,
-            component: &str,
-            layout: BlockRegionLayout,
-        ) -> Result<(Self, u64, u64)> {
-            let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
-                build_tensor_maps(&layout);
-            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
-                Error::Weights(format!(
-                    "region {:?} size {} exceeds usize",
-                    layout.name, layout.aligned_bytes
-                ))
-            })?;
-            let alloc_len = aligned_len.max(256);
-            let content_sha = compute_region_content_sha256(checkpoint, component, &layout, alloc_len);
-            let (host_region, disk_bytes_read) = pack_checkpoint_region_host(
-                runtime,
-                checkpoint,
-                component,
-                &layout,
-                alloc_len,
-                content_sha,
-                false,
-            )?;
-            let buf = runtime.alloc_buf(alloc_len)?;
-            let host_slice: &[u8] = host_region.as_slice();
-            buf.upload_sync(host_slice, runtime.copy_stream_handle())?;
-            let stable_va = buf.ptr();
-            Ok((
-                Self {
-                    layout,
-                    stable_va,
-                    tensor_offsets,
-                    tensor_part_offsets,
-                    tensor_lanes,
-                    backing: RegionBacking::Standalone(buf),
-                    direct_pinned_capture: None,
-                },
-                disk_bytes_read,
-                host_slice.len() as u64,
-            ))
-        }
-
-        /// Build a standalone `DeviceBuf`-backed region populated with deterministic synthetic weights.
-        ///
-        /// Returns `(region, h2d_bytes_uploaded)`.
-        pub fn from_synthetic_standalone(
-            runtime: &CudaBlockGraphRuntime,
-            layout: BlockRegionLayout,
-            seed: u64,
-        ) -> Result<(Self, u64)> {
-            let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
-                build_tensor_maps(&layout);
-            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
-                Error::Weights(format!(
-                    "region {:?} size {} exceeds usize",
-                    layout.name, layout.aligned_bytes
-                ))
-            })?;
-            let alloc_len = aligned_len.max(256);
-            let buf = runtime.alloc_buf(alloc_len)?;
-            let (tile, overrides) = build_synthetic_pinned_plan(runtime, &layout, alloc_len, seed)?;
-            let mut h2d_bytes = 0u64;
-            let mut offset = 0usize;
-            while offset < alloc_len {
-                let n = (alloc_len - offset).min(tile.len());
-                buf.upload_at_sync(offset, &tile.as_slice()[..n], runtime.copy_stream_handle())?;
-                offset += n;
-                h2d_bytes += n as u64;
-            }
-            for (off, ov) in &overrides {
-                if *off + ov.len() <= alloc_len {
-                    buf.upload_at_sync(*off, ov.as_slice(), runtime.copy_stream_handle())?;
-                    h2d_bytes += ov.len() as u64;
-                }
-            }
-            let stable_va = buf.ptr();
-            Ok((
-                Self {
-                    layout,
-                    stable_va,
-                    tensor_offsets,
-                    tensor_part_offsets,
-                    tensor_lanes,
-                    backing: RegionBacking::Standalone(buf),
-                    direct_pinned_capture: None,
-                },
-                h2d_bytes,
-            ))
-        }
-
         /// Build a `varena`-backed GPU weight region from in-memory host weight tensors (e.g.
         /// load-time weight-norm folded FP32 `Conv1d`/`ConvTranspose1d` tensors for `H3AudioVae`).
         #[allow(clippy::too_many_arguments)]
@@ -2555,49 +2448,6 @@ pub mod varena_bind {
             })
         }
 
-        /// Build a standalone `DeviceBuf`-backed GPU weight region eagerly uploaded from in-memory
-        /// host weight tensors (e.g. load-time folded FP32 weights). Returns `(region, h2d_bytes)`.
-        pub fn from_host_bytes_standalone(
-            runtime: &CudaBlockGraphRuntime,
-            layout: BlockRegionLayout,
-            host_tensors: &BTreeMap<String, Arc<Vec<u8>>>,
-            fallback_seed: Option<u64>,
-        ) -> Result<(Self, u64)> {
-            let (tensor_offsets, tensor_part_offsets, tensor_lanes) =
-                build_tensor_maps(&layout);
-            let aligned_len = usize::try_from(layout.aligned_bytes).map_err(|_| {
-                Error::Weights(format!(
-                    "region {:?} size {} exceeds usize",
-                    layout.name, layout.aligned_bytes
-                ))
-            })?;
-            let alloc_len = aligned_len.max(256);
-            let host_region = pack_host_map_region_host(
-                runtime,
-                &layout,
-                alloc_len,
-                host_tensors,
-                fallback_seed,
-                false,
-            )?;
-            let buf = runtime.alloc_buf(alloc_len)?;
-            let host_slice: &[u8] = host_region.as_slice();
-            buf.upload_sync(host_slice, runtime.copy_stream_handle())?;
-            let stable_va = buf.ptr();
-            Ok((
-                Self {
-                    layout,
-                    stable_va,
-                    tensor_offsets,
-                    tensor_part_offsets,
-                    tensor_lanes,
-                    backing: RegionBacking::Standalone(buf),
-                    direct_pinned_capture: None,
-                },
-                host_slice.len() as u64,
-            ))
-        }
-
         /// Return the stable GPU virtual address for tensor `key`'s primary payload (`""` or `"weight"`).
         pub fn tensor_va(&self, key: &str) -> Result<CuDevicePtr> {
             let off = self.tensor_offsets.get(key).copied().ok_or_else(|| {
@@ -2641,45 +2491,36 @@ pub mod varena_bind {
 
         /// Ensure this region's physical pages are resident and pinned for `stream`.
         pub fn acquire_pin(&self, stream: StreamHandle) -> Result<ActiveRegionPin> {
-            match &self.backing {
-                RegionBacking::Varena(region) => {
-                    let pin = use_region_on(region, stream)?;
-                    Ok(ActiveRegionPin {
-                        pin: Some(pin),
-                        stream,
-                    })
-                }
-                RegionBacking::Standalone(_) => Ok(ActiveRegionPin { pin: None, stream }),
-            }
+            let RegionBacking::Varena(region) = &self.backing;
+            let pin = use_region_on(region, stream)?;
+            Ok(ActiveRegionPin {
+                pin: Some(pin),
+                stream,
+            })
         }
 
         /// Lock-free check whether this region already holds or has prefetched GPU contents.
         pub fn holds_contents(&self) -> bool {
-            match &self.backing {
-                RegionBacking::Varena(region) => region.holds_contents(),
-                RegionBacking::Standalone(_) => true,
-            }
+            let RegionBacking::Varena(region) = &self.backing;
+            region.holds_contents()
         }
 
         /// Mark this region as high priority (kept resident ahead of streamed blocks).
         pub fn set_high(&self, high: bool) -> Result<()> {
-            if let RegionBacking::Varena(region) = &self.backing {
-                region.set_high(high).map_err(map_varena_err)?;
-            }
+            let RegionBacking::Varena(region) = &self.backing;
+            region.set_high(high).map_err(map_varena_err)?;
             Ok(())
         }
 
         /// Clone the underlying `Arc<varena::Region>` when backed by `varena` VMM.
         pub fn varena_region(&self) -> Option<Arc<varena::Region>> {
-            match &self.backing {
-                RegionBacking::Varena(region) => Some(Arc::clone(region)),
-                RegionBacking::Standalone(_) => None,
-            }
+            let RegionBacking::Varena(region) = &self.backing;
+            Some(Arc::clone(region))
         }
 
         /// Whether this region is backed by `varena` VMM.
         pub fn is_varena(&self) -> bool {
-            matches!(self.backing, RegionBacking::Varena(_))
+            true
         }
 
         /// Return `Some(alloc_len)` if this region is currently resident in VRAM (`holds_contents()`)
@@ -2782,10 +2623,6 @@ pub mod varena_bind {
                 Self::Shared(slab) => slab.data(),
                 Self::Owned(region) => region,
             }
-        }
-
-        fn as_slice(&self) -> &[u8] {
-            self.as_packed().as_slice()
         }
     }
 

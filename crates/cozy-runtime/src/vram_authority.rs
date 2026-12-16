@@ -42,14 +42,14 @@ use crate::warm_cache::SharedFlux2VaeCache;
 pub const DEFAULT_DRIVER_OVERHEAD_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Conservative fallback VRAM estimate per cached `SharedFlux2VaeEntry` when the engine reports
-/// `0` VMM weight bytes (non-VMM `with_vmm_streaming(false)` `Flux2Vae` weights).
+/// `0` VMM weight bytes (before first residency sample).
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 const DEFAULT_SHARED_FLUX2_VAE_ENTRY_BYTES: u64 = 640 * 1024 * 1024;
 
 /// Compute total resident VRAM bytes for one `SharedFlux2VaeEntry`:
-/// when `vmm_weight_bytes == 0` (the non-VMM `with_vmm_streaming(false)` case), always counts
+/// when `vmm_weight_bytes == 0`, always counts
 /// `DEFAULT_SHARED_FLUX2_VAE_ENTRY_BYTES` PLUS any live `ephemeral_bytes` so non-zero scratch
-/// never masks the ~640 MiB non-VMM VAE weight footprint.
+/// never masks the ~640 MiB VAE weight footprint.
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) fn shared_flux2_vae_entry_vram_bytes(
     vmm_weight_bytes: u64,

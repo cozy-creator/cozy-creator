@@ -1397,7 +1397,6 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
                 EngineConfig::new()
                     .with_device(device)
                     .with_sidecar_path(sidecar_path)
-                    .with_vmm_streaming(false)
                     .with_optional_vram_budget_bytes(vram_cap_bytes),
             )?;
             let models = load_face_identity_models_from_bindings(Arc::clone(&engine), bindings)?;

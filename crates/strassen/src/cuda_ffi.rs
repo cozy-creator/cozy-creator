@@ -114,44 +114,6 @@ const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
 /// `CU_MEMORYTYPE_DEVICE` for `CUDA_MEMCPY2D`.
 const CU_MEMORYTYPE_DEVICE: c_int = 0x02;
-/// `CU_MEM_ALLOCATION_TYPE_PINNED`.
-const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
-/// `CU_MEM_HANDLE_TYPE_NONE`.
-const CU_MEM_HANDLE_TYPE_NONE: c_int = 0;
-/// `CU_MEM_LOCATION_TYPE_DEVICE`.
-const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
-/// `CU_MEM_ALLOC_GRANULARITY_MINIMUM`.
-const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = 0;
-/// `CU_MEM_ACCESS_FLAGS_PROT_READWRITE`.
-const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_int = 3;
-
-/// Opaque CUDA VMM physical allocation handle (`CUmemGenericAllocationHandle`).
-pub type CuMemGenericAllocationHandle = u64;
-
-/// Exact C-ABI layout of `CUmemLocation` from NVIDIA `cuda.h`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CuMemLocation {
-    kind: c_int,
-    id: c_int,
-}
-
-/// Exact C-ABI layout of `CUmemAllocationProp` from NVIDIA `cuda.h`.
-#[repr(C)]
-struct CuMemAllocationProp {
-    kind: c_int,
-    handles: c_int,
-    location: CuMemLocation,
-    win32_handle_meta_data: *mut c_void,
-    alloc_flags: [u8; 8],
-}
-
-/// Exact C-ABI layout of `CUmemAccessDesc` from NVIDIA `cuda.h`.
-#[repr(C)]
-struct CuMemAccessDesc {
-    location: CuMemLocation,
-    flags: c_int,
-}
 
 /// Exact C-ABI layout of `CUDA_MEMCPY2D_v2` from NVIDIA `cuda.h`.
 #[repr(C)]
@@ -186,8 +148,6 @@ type FnCuCtxGetCurrent = unsafe extern "system" fn(*mut CuContext) -> CuResult;
 type FnCuCtxPushCurrent = unsafe extern "system" fn(CuContext) -> CuResult;
 type FnCuCtxPopCurrent = unsafe extern "system" fn(*mut CuContext) -> CuResult;
 type FnCuCtxSynchronize = unsafe extern "system" fn() -> CuResult;
-type FnCuMemAlloc = unsafe extern "system" fn(*mut CuDevicePtr, usize) -> CuResult;
-type FnCuMemFree = unsafe extern "system" fn(CuDevicePtr) -> CuResult;
 type FnCuMemHostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> CuResult;
 type FnCuMemFreeHost = unsafe extern "system" fn(*mut c_void) -> CuResult;
 type FnCuMemGetInfo = unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult;
@@ -245,43 +205,8 @@ type FnCuGraphLaunch = unsafe extern "system" fn(CuGraphExec, CuStream) -> CuRes
 type FnCuGraphExecDestroy = unsafe extern "system" fn(CuGraphExec) -> CuResult;
 type FnCuGraphDestroy = unsafe extern "system" fn(CuGraph) -> CuResult;
 type FnCuDeviceTotalMem = unsafe extern "system" fn(*mut usize, CuDevice) -> CuResult;
-type FnCuMemGetAllocationGranularity =
-    unsafe extern "system" fn(*mut usize, *const CuMemAllocationProp, c_int) -> CuResult;
-type FnCuMemAddressReserve =
-    unsafe extern "system" fn(*mut CuDevicePtr, usize, usize, CuDevicePtr, u64) -> CuResult;
-type FnCuMemAddressFree = unsafe extern "system" fn(CuDevicePtr, usize) -> CuResult;
-type FnCuMemCreate = unsafe extern "system" fn(
-    *mut CuMemGenericAllocationHandle,
-    usize,
-    *const CuMemAllocationProp,
-    u64,
-) -> CuResult;
 type FnCuCtxGetDevice = unsafe extern "system" fn(*mut CuDevice) -> CuResult;
 type FnCuDeviceGraphMemTrim = unsafe extern "system" fn(CuDevice) -> CuResult;
-type FnCuMemMap = unsafe extern "system" fn(
-    CuDevicePtr,
-    usize,
-    usize,
-    CuMemGenericAllocationHandle,
-    u64,
-) -> CuResult;
-type FnCuMemSetAccess =
-    unsafe extern "system" fn(CuDevicePtr, usize, *const CuMemAccessDesc, usize) -> CuResult;
-type FnCuMemUnmap = unsafe extern "system" fn(CuDevicePtr, usize) -> CuResult;
-type FnCuMemRelease = unsafe extern "system" fn(CuMemGenericAllocationHandle) -> CuResult;
-
-/// Optional CUDA 10.2+ Virtual Memory Management (`cuMemAddressReserve` / `cuMemCreate` /
-/// `cuMemMap` / `cuMemUnmap`) dispatch table loaded dynamically from `libcuda`.
-struct CudaVmmFns {
-    cu_mem_get_allocation_granularity: FnCuMemGetAllocationGranularity,
-    cu_mem_address_reserve: FnCuMemAddressReserve,
-    cu_mem_address_free: FnCuMemAddressFree,
-    cu_mem_create: FnCuMemCreate,
-    cu_mem_map: FnCuMemMap,
-    cu_mem_set_access: FnCuMemSetAccess,
-    cu_mem_unmap: FnCuMemUnmap,
-    cu_mem_release: FnCuMemRelease,
-}
 
 /// Dynamically loaded CUDA Driver API table for explicit per-block `cuGraphLaunch` execution.
 pub struct CudaDriver {
@@ -299,8 +224,6 @@ pub struct CudaDriver {
     cu_ctx_pop_current: FnCuCtxPopCurrent,
     cu_ctx_synchronize: Option<FnCuCtxSynchronize>,
     cu_ctx_get_device: Option<FnCuCtxGetDevice>,
-    cu_mem_alloc: FnCuMemAlloc,
-    cu_mem_free: FnCuMemFree,
     cu_mem_host_alloc: FnCuMemHostAlloc,
     cu_mem_free_host: FnCuMemFreeHost,
     cu_mem_get_info: FnCuMemGetInfo,
@@ -334,7 +257,6 @@ pub struct CudaDriver {
     cu_graph_exec_destroy: FnCuGraphExecDestroy,
     cu_graph_destroy: FnCuGraphDestroy,
     cu_device_graph_mem_trim: Option<FnCuDeviceGraphMemTrim>,
-    vmm: Option<CudaVmmFns>,
 }
 
 // SAFETY: CUDA Driver API function pointers are process-global and thread-safe to invoke once
@@ -399,24 +321,6 @@ impl CudaDriver {
                 unsafe { lib.get::<$ty>($name) }.ok().map(|s| *s)
             }};
         }
-        let vmm = (|| -> Option<CudaVmmFns> {
-            Some(CudaVmmFns {
-                cu_mem_get_allocation_granularity: opt_sym!(
-                    b"cuMemGetAllocationGranularity\0",
-                    FnCuMemGetAllocationGranularity
-                )?,
-                cu_mem_address_reserve: opt_sym!(
-                    b"cuMemAddressReserve\0",
-                    FnCuMemAddressReserve
-                )?,
-                cu_mem_address_free: opt_sym!(b"cuMemAddressFree\0", FnCuMemAddressFree)?,
-                cu_mem_create: opt_sym!(b"cuMemCreate\0", FnCuMemCreate)?,
-                cu_mem_map: opt_sym!(b"cuMemMap\0", FnCuMemMap)?,
-                cu_mem_set_access: opt_sym!(b"cuMemSetAccess\0", FnCuMemSetAccess)?,
-                cu_mem_unmap: opt_sym!(b"cuMemUnmap\0", FnCuMemUnmap)?,
-                cu_mem_release: opt_sym!(b"cuMemRelease\0", FnCuMemRelease)?,
-            })
-        })();
         let driver = Self {
             cu_init: sym!(b"cuInit\0", FnCuInit),
             cu_device_get_count: sym!(b"cuDeviceGetCount\0", FnCuDeviceGetCount),
@@ -442,8 +346,6 @@ impl CudaDriver {
                     .ok()
                     .map(|s| *s)
             },
-            cu_mem_alloc: sym!(b"cuMemAlloc_v2\0", FnCuMemAlloc),
-            cu_mem_free: sym!(b"cuMemFree_v2\0", FnCuMemFree),
             cu_mem_host_alloc: sym!(b"cuMemHostAlloc\0", FnCuMemHostAlloc),
             cu_mem_free_host: sym!(b"cuMemFreeHost\0", FnCuMemFreeHost),
             cu_mem_get_info: sym!(b"cuMemGetInfo_v2\0", FnCuMemGetInfo),
@@ -493,7 +395,6 @@ impl CudaDriver {
                 b"cuDeviceGraphMemTrim\0",
                 FnCuDeviceGraphMemTrim
             ),
-            vmm,
             _lib: lib,
         };
         // SAFETY: `cuInit(0)` initializes the CUDA driver once per process.
@@ -704,85 +605,6 @@ impl CudaDriver {
         // SAFETY: `device` is a valid CUDA device ordinal and `cuDeviceGraphMemTrim` is
         // synchronous and thread-safe once `cuInit` has succeeded.
         check_cu("cuDeviceGraphMemTrim", unsafe { f(device) })
-    }
-
-    /// Run a raw CUDA allocation (`cuMemAlloc_v2` / `cuMemCreate`) through `varena`'s single
-    /// unified demand-reclaim sequence (`varena::acquire_with_reclaim`):
-    /// 1. Fast path with zero reclaim when VRAM already fits.
-    /// 2. Non-evicting trim (`cuDeviceGraphMemTrim` + `varena::trim_working`) before touching weights.
-    /// 3. Full 10-step `varena::reclaim::acquire` (including cuDNN scratch release, idle peers,
-    ///    and Belady-ranked weights) retrying after each step before ever propagating OOM.
-    fn alloc_with_varena_reclaim<T>(
-        &self,
-        device: CuDevice,
-        bytes: usize,
-        op_name: &'static str,
-        mut try_cu: impl FnMut() -> std::result::Result<T, c_int>,
-    ) -> Result<T> {
-        let res = varena::acquire_with_reclaim(
-            device,
-            bytes,
-            |blocking| {
-                let _ = self.device_graph_mem_trim(device);
-                if blocking {
-                    release_loaded_cudnn_scratch(device);
-                }
-            },
-            || match try_cu() {
-                Ok(val) => Ok(val),
-                Err(code) => {
-                    if code == 2 {
-                        Err(varena::Error::OutOfMemory {
-                            requested_bytes: bytes,
-                        })
-                    } else {
-                        Err(varena::Error::Cuda {
-                            operation: op_name,
-                            code,
-                        })
-                    }
-                }
-            },
-        );
-        match res {
-            Ok(val) => Ok(val),
-            Err(varena::Error::OutOfMemory { .. }) => {
-                check_cu(op_name, 2)?;
-                unreachable!()
-            }
-            Err(varena::Error::Cuda { operation, code }) => {
-                check_cu(operation, code)?;
-                unreachable!()
-            }
-            Err(err) => Err(varena_bridge::map_varena_err(err)),
-        }
-    }
-
-    /// Allocate `bytes` of device memory on the current CUDA context (`cuMemAlloc_v2`),
-    /// routing OOM recovery through `varena`'s unified demand-reclaim sequence before failing.
-    pub fn mem_alloc(&self, bytes: usize) -> Result<CuDevicePtr> {
-        if bytes == 0 {
-            return Ok(0);
-        }
-        let dev = self.current_device().unwrap_or(0);
-        self.alloc_with_varena_reclaim(dev, bytes, "cuMemAlloc_v2", || {
-            let mut ptr: CuDevicePtr = 0;
-            // SAFETY: `ptr` is a valid out-pointer on the active CUDA context.
-            let code = unsafe { (self.cu_mem_alloc)(&mut ptr, bytes) };
-            if code == 0 { Ok(ptr) } else { Err(code) }
-        })
-    }
-
-    /// Free device memory previously allocated by `mem_alloc` (`cuMemFree_v2`).
-    ///
-    /// # Safety
-    /// `ptr` must be a live device allocation from `cuMemAlloc_v2` with no in-flight readers/writers.
-    pub unsafe fn mem_free(&self, ptr: CuDevicePtr) -> Result<()> {
-        if ptr == 0 {
-            return Ok(());
-        }
-        // SAFETY: Caller guarantees ownership and quiescence of `ptr`.
-        check_cu("cuMemFree_v2", unsafe { (self.cu_mem_free)(ptr) })
     }
 
     /// Allocate `bytes` of page-locked (pinned) host memory (`cuMemHostAlloc`).
@@ -1348,32 +1170,8 @@ impl CudaDriver {
         check_cu("cuGraphDestroy", unsafe { (self.cu_graph_destroy)(graph) })
     }
 
-    fn vmm_fns(&self) -> Result<&CudaVmmFns> {
-        self.vmm.as_ref().ok_or_else(|| {
-            Error::Unsupported("CUDA driver does not expose Virtual Memory Management APIs".into())
-        })
-    }
-
-    #[inline]
-    fn vmm_device_prop(device: CuDevice) -> CuMemAllocationProp {
-        CuMemAllocationProp {
-            kind: CU_MEM_ALLOCATION_TYPE_PINNED,
-            handles: CU_MEM_HANDLE_TYPE_NONE,
-            location: CuMemLocation {
-                kind: CU_MEM_LOCATION_TYPE_DEVICE,
-                id: device,
-            },
-            win32_handle_meta_data: std::ptr::null_mut(),
-            alloc_flags: [0; 8],
-        }
-    }
-
-    /// Returns `true` if both the loaded CUDA driver and `device` support CUDA VMM
-    /// (`cuMemAddressReserve` / `cuMemCreate` / `cuMemMap`) with a non-zero granularity.
+    /// Returns `true` if `device` supports CUDA Virtual Memory Management.
     pub fn supports_vmm(&self, device: CuDevice) -> bool {
-        if self.vmm.is_none() {
-            return false;
-        }
         let mut supported: c_int = 0;
         // SAFETY: `supported` is a valid out-pointer and driver is initialized.
         let attr_ok = unsafe {
@@ -1383,130 +1181,7 @@ impl CudaDriver {
                 device,
             )
         } == 0;
-        if !attr_ok || supported == 0 {
-            return false;
-        }
-        self.vmm_allocation_granularity(device)
-            .is_ok_and(|g| g > 0)
-    }
-
-    /// Query minimum CUDA VMM physical allocation granularity for `device` (typically 2 MiB).
-    pub fn vmm_allocation_granularity(&self, device: CuDevice) -> Result<usize> {
-        let vmm = self.vmm_fns()?;
-        let prop = Self::vmm_device_prop(device);
-        let mut granularity: usize = 0;
-        // SAFETY: `granularity` and `prop` are valid stack pointers matching NVIDIA CUDA VMM ABI.
-        check_cu("cuMemGetAllocationGranularity", unsafe {
-            (vmm.cu_mem_get_allocation_granularity)(
-                &mut granularity,
-                &prop,
-                CU_MEM_ALLOC_GRANULARITY_MINIMUM,
-            )
-        })?;
-        if granularity == 0 {
-            return Err(Error::Unsupported(
-                "cuMemGetAllocationGranularity returned zero".into(),
-            ));
-        }
-        Ok(granularity)
-    }
-
-    /// Reserve `size` bytes of contiguous GPU virtual address space (`cuMemAddressReserve`).
-    /// Costs 0 bytes of physical VRAM until physical handles are mapped into the range.
-    pub fn vmm_address_reserve(&self, size: usize) -> Result<CuDevicePtr> {
-        let vmm = self.vmm_fns()?;
-        let mut ptr: CuDevicePtr = 0;
-        // SAFETY: `ptr` is a valid out-pointer; `size` is a multiple of VMM granularity.
-        check_cu("cuMemAddressReserve", unsafe {
-            (vmm.cu_mem_address_reserve)(&mut ptr, size, 0, 0, 0)
-        })?;
-        Ok(ptr)
-    }
-
-    /// Free a previously unmapped GPU virtual address reservation (`cuMemAddressFree`).
-    ///
-    /// # Safety
-    /// `[ptr, ptr + size)` must be an owned reservation from [`Self::vmm_address_reserve`] with
-    /// all physical mappings already unmapped.
-    pub unsafe fn vmm_address_free(&self, ptr: CuDevicePtr, size: usize) -> Result<()> {
-        let vmm = self.vmm_fns()?;
-        // SAFETY: Caller guarantees owned, completely unmapped virtual reservation.
-        check_cu("cuMemAddressFree", unsafe {
-            (vmm.cu_mem_address_free)(ptr, size)
-        })
-    }
-
-    /// Allocate `size` bytes of physical device memory (`cuMemCreate`) on `device`,
-    /// routing OOM recovery through `varena`'s unified demand-reclaim sequence before failing.
-    pub fn vmm_create(&self, device: CuDevice, size: usize) -> Result<CuMemGenericAllocationHandle> {
-        let vmm = self.vmm_fns()?;
-        let prop = Self::vmm_device_prop(device);
-        self.alloc_with_varena_reclaim(device, size, "cuMemCreate", || {
-            let mut handle: CuMemGenericAllocationHandle = 0;
-            // SAFETY: `handle` and `prop` are valid stack pointers; `size` satisfies granularity.
-            let code = unsafe { (vmm.cu_mem_create)(&mut handle, size, &prop, 0) };
-            if code == 0 { Ok(handle) } else { Err(code) }
-        })
-    }
-
-    /// Map physical allocation `handle` into `[ptr, ptr + size)` (`cuMemMap`).
-    ///
-    /// # Safety
-    /// `[ptr, ptr + size)` must be an unmapped sub-range of an owned virtual reservation and
-    /// `handle` must be a live physical allocation of at least `size` bytes.
-    pub unsafe fn vmm_map(
-        &self,
-        ptr: CuDevicePtr,
-        size: usize,
-        handle: CuMemGenericAllocationHandle,
-    ) -> Result<()> {
-        let vmm = self.vmm_fns()?;
-        // SAFETY: Caller guarantees valid unmapped reservation slice and owned physical handle.
-        check_cu("cuMemMap", unsafe { (vmm.cu_mem_map)(ptr, size, 0, handle, 0) })
-    }
-
-    /// Grant read/write access on `device` to mapped VMM range `[ptr, ptr + size)` (`cuMemSetAccess`).
-    ///
-    /// # Safety
-    /// `[ptr, ptr + size)` must be currently mapped via [`Self::vmm_map`].
-    pub unsafe fn vmm_set_access_rw(
-        &self,
-        device: CuDevice,
-        ptr: CuDevicePtr,
-        size: usize,
-    ) -> Result<()> {
-        let vmm = self.vmm_fns()?;
-        let access = CuMemAccessDesc {
-            location: CuMemLocation {
-                kind: CU_MEM_LOCATION_TYPE_DEVICE,
-                id: device,
-            },
-            flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
-        };
-        // SAFETY: Caller guarantees mapped range; single local RW access descriptor is valid.
-        check_cu("cuMemSetAccess", unsafe {
-            (vmm.cu_mem_set_access)(ptr, size, &access, 1)
-        })
-    }
-
-    /// Unmap `[ptr, ptr + size)` (`cuMemUnmap`), preserving the underlying virtual reservation.
-    ///
-    /// # Safety
-    /// `[ptr, ptr + size)` must be an owned mapped range with no in-flight GPU accesses.
-    pub unsafe fn vmm_unmap(&self, ptr: CuDevicePtr, size: usize) -> Result<()> {
-        let vmm = self.vmm_fns()?;
-        // SAFETY: Caller guarantees owned mapped range and stream quiescence.
-        check_cu("cuMemUnmap", unsafe { (vmm.cu_mem_unmap)(ptr, size) })
-    }
-
-    /// Release a physical VMM allocation handle (`cuMemRelease`).
-    ///
-    /// # Safety
-    /// `handle` must be an owned handle from [`Self::vmm_create`] and must not be used afterward.
-    pub unsafe fn vmm_release(&self, handle: CuMemGenericAllocationHandle) -> Result<()> {
-        let vmm = self.vmm_fns()?;
-        // SAFETY: Caller guarantees exclusive handle ownership.
-        check_cu("cuMemRelease", unsafe { (vmm.cu_mem_release)(handle) })
+        attr_ok && supported != 0
     }
 }
 
@@ -1531,79 +1206,15 @@ impl DeviceMemView for DeviceBuf {
     }
 }
 
-struct CudaVmmPageOps {
-    driver: Arc<CudaDriver>,
-    device: CuDevice,
-    context: ContextHandle,
-}
-
-impl CudaVmmPageOps {
-    fn push_ctx(&self) -> Option<CtxPushGuard<'_>> {
-        if self.context.raw().is_null() {
-            return None;
-        }
-        // SAFETY: `self.context` is retained by `CudaBlockGraphRuntime`, which outlives every
-        // `VmmScratchSlab` owned by `CudaEngineInner`.
-        unsafe { self.driver.ctx_push_current(self.context.raw()) }.ok()
-    }
-}
-
-impl crate::v1::engine::VmmPageOps for CudaVmmPageOps {
-    fn granularity(&self) -> Result<usize> {
-        let _ctx = self.push_ctx();
-        self.driver.vmm_allocation_granularity(self.device)
-    }
-
-    fn reserve(&self, size: usize) -> Result<u64> {
-        let _ctx = self.push_ctx();
-        self.driver.vmm_address_reserve(size)
-    }
-
-    fn free_address(&self, ptr: u64, size: usize) -> Result<()> {
-        let _ctx = self.push_ctx();
-        // SAFETY: `VmmSlabMachine` only calls `free_address` after unmapping all chunks.
-        unsafe { self.driver.vmm_address_free(ptr, size) }
-    }
-
-    fn create(&self, size: usize) -> Result<u64> {
-        let _ctx = self.push_ctx();
-        self.driver.vmm_create(self.device, size)
-    }
-
-    fn map(&self, ptr: u64, size: usize, handle: u64) -> Result<()> {
-        let _ctx = self.push_ctx();
-        // SAFETY: `VmmSlabMachine` maps each fresh handle into an unoccupied sub-range of its VA reservation.
-        unsafe { self.driver.vmm_map(ptr, size, handle) }
-    }
-
-    fn set_access_rw(&self, ptr: u64, size: usize) -> Result<()> {
-        let _ctx = self.push_ctx();
-        // SAFETY: `VmmSlabMachine` grants RW access strictly after `map` succeeds for `[ptr..ptr+size)`.
-        unsafe { self.driver.vmm_set_access_rw(self.device, ptr, size) }
-    }
-
-    fn unmap(&self, ptr: u64, size: usize) -> Result<()> {
-        let _ctx = self.push_ctx();
-        // SAFETY: Callers synchronize all GPU streams before calling `unmap_physical` or dropping the slab.
-        unsafe { self.driver.vmm_unmap(ptr, size) }
-    }
-
-    fn release(&self, handle: u64) -> Result<()> {
-        let _ctx = self.push_ctx();
-        // SAFETY: `VmmSlabMachine` owns each handle exclusively and never reuses it after release.
-        unsafe { self.driver.vmm_release(handle) }
-    }
-}
-
-/// Stable-VA CUDA VMM scratch slab (`cuMemAddressReserve` + demand-mapped 2 MiB physical chunks).
+/// Stable-VA CUDA VMM scratch slab backed exclusively by [`varena::StableScratch`].
 ///
 /// Reserves a contiguous GPU virtual address range once (0 bytes of physical VRAM) and maps
-/// physical pages on demand via `cuMemCreate` + `cuMemMap` + `cuMemSetAccess`. Calling
-/// [`Self::unmap_physical`] returns 100% of physical VRAM to the CUDA driver while preserving the
-/// exact virtual address reservation so captured `CUgraphExec` graphs survive
-/// `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with zero recapture.
+/// physical pages on demand through `varena`. Calling [`Self::unmap_physical`] returns 100% of
+/// physical VRAM while preserving the exact virtual address reservation so captured `CUgraphExec`
+/// graphs survive `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with zero recapture.
 pub struct VmmScratchSlab {
-    inner: crate::v1::engine::VmmSlabMachine<CudaVmmPageOps>,
+    driver: Arc<CudaDriver>,
+    inner: varena::StableScratch,
 }
 
 impl VmmScratchSlab {
@@ -1612,7 +1223,7 @@ impl VmmScratchSlab {
     pub fn reserve(
         driver: Arc<CudaDriver>,
         device: CuDevice,
-        context: ContextHandle,
+        _context: ContextHandle,
         reserve_bytes: usize,
     ) -> Result<Self> {
         if !driver.supports_vmm(device) {
@@ -1620,22 +1231,20 @@ impl VmmScratchSlab {
                 "CUDA device {device} does not support Virtual Memory Management"
             )));
         }
-        let ops = CudaVmmPageOps {
-            driver,
-            device,
-            context,
-        };
-        let inner = crate::v1::engine::VmmSlabMachine::reserve(ops, reserve_bytes)?;
-        Ok(Self { inner })
+        let vdev = varena::Device::open(device).map_err(varena_bridge::map_varena_err)?;
+        let inner = varena::StableScratch::reserve(vdev, reserve_bytes)
+            .map_err(varena_bridge::map_varena_err)?;
+        Ok(Self { driver, inner })
     }
 
     /// Ensure at least `min_bytes` of physical VRAM are mapped starting at [`Self::ptr`], preserving
     /// the exact base VA.
     ///
-    /// Returns `Ok(true)` if mapped, or `Ok(false)` if `min_bytes` exceeds [`Self::reserved_bytes`]
-    /// (signaling the caller to fall back cleanly to raw `DeviceBuf`).
+    /// Returns `Ok(true)` if mapped, or `Ok(false)` if `min_bytes` exceeds [`Self::reserved_bytes`].
     pub fn ensure_mapped(&mut self, min_bytes: usize) -> Result<bool> {
-        self.inner.ensure_mapped(min_bytes)
+        self.inner
+            .ensure_mapped(min_bytes)
+            .map_err(varena_bridge::map_varena_err)
     }
 
     /// Unmap and release all physical VRAM chunks while preserving the exact VA reservation and
@@ -1643,12 +1252,16 @@ impl VmmScratchSlab {
     ///
     /// Callers must synchronize all GPU streams that may touch this slab before calling.
     pub fn unmap_physical(&mut self) -> Result<usize> {
-        self.inner.unmap_physical()
+        self.inner
+            .unmap_physical()
+            .map_err(varena_bridge::map_varena_err)
     }
 
     /// Remap physical pages back up to [`Self::high_water_mapped_bytes`] at the identical VA.
     pub fn remap_high_water(&mut self) -> Result<bool> {
-        self.inner.remap_high_water()
+        self.inner
+            .remap_high_water()
+            .map_err(varena_bridge::map_varena_err)
     }
 
     /// Base 64-bit CUDA device virtual address (`CUdeviceptr`) — invariant for the slab's lifetime.
@@ -1724,17 +1337,16 @@ impl VmmScratchSlab {
         if data.is_empty() {
             return Ok(());
         }
-        let driver = &self.inner.ops().driver;
         // SAFETY: Bounds verified against `mapped_bytes` above; `stream` is a live runtime-owned
         // `StreamHandle`; `stream_synchronize` ensures `data` stays valid until DMA completes.
         unsafe {
-            driver.memcpy_htod_async(
+            self.driver.memcpy_htod_async(
                 self.inner.ptr() + byte_offset as u64,
                 data.as_ptr().cast(),
                 data.len(),
                 stream.raw(),
             )?;
-            driver.stream_synchronize(stream.raw())?;
+            self.driver.stream_synchronize(stream.raw())?;
         }
         Ok(())
     }
@@ -1752,8 +1364,8 @@ impl DeviceMemView for VmmScratchSlab {
     }
 }
 
-/// CUDA scratch slab backed either by a stable-VA [`VmmScratchSlab`] (preferred) or a fallback
-/// raw [`DeviceBuf`] (`cuMemAlloc_v2`) on non-VMM drivers or allocations exceeding the VA cap.
+/// CUDA scratch slab backed either by a stable-VA [`VmmScratchSlab`] (`varena::StableScratch`)
+/// or a [`DeviceBuf`] (`varena::working`) when allocations exceed the stable-VA cap.
 pub enum CudaScratchSlab {
     Vmm(VmmScratchSlab),
     Raw(DeviceBuf),
@@ -1823,18 +1435,56 @@ impl DeviceMemView for CudaScratchSlab {
     }
 }
 
-/// RAII CUDA device buffer (`cuMemAlloc_v2` / `cuMemFree_v2`) guaranteeing zero leaks.
+/// RAII CUDA device buffer backed exclusively by `varena::working` (zero raw `cuMemAlloc_v2`).
 pub struct DeviceBuf {
     driver: Arc<CudaDriver>,
+    device: CuDevice,
+    stream: u64,
     ptr: CuDevicePtr,
     bytes: usize,
 }
 
 impl DeviceBuf {
-    /// Allocate `bytes` on the active CUDA context.
+    /// Allocate `bytes` on the active CUDA device via `varena::working` (legacy stream `0`).
     pub fn alloc(driver: Arc<CudaDriver>, bytes: usize) -> Result<Self> {
-        let ptr = driver.mem_alloc(bytes)?;
-        Ok(Self { driver, ptr, bytes })
+        let device = driver.current_device().unwrap_or(0);
+        Self::alloc_on_device_stream(driver, device, bytes, 0)
+    }
+
+    /// Allocate `bytes` on `device` via `varena::working`, stream-fenced on `stream` on drop.
+    pub fn alloc_on_stream(
+        driver: Arc<CudaDriver>,
+        device: CuDevice,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> Result<Self> {
+        Self::alloc_on_device_stream(driver, device, bytes, stream.raw() as u64)
+    }
+
+    fn alloc_on_device_stream(
+        driver: Arc<CudaDriver>,
+        device: CuDevice,
+        bytes: usize,
+        stream: u64,
+    ) -> Result<Self> {
+        if bytes == 0 {
+            return Ok(Self {
+                driver,
+                device,
+                stream,
+                ptr: 0,
+                bytes: 0,
+            });
+        }
+        let ptr =
+            varena::working::alloc(device, bytes, stream, None).map_err(varena_bridge::map_varena_err)?;
+        Ok(Self {
+            driver,
+            device,
+            stream,
+            ptr,
+            bytes,
+        })
     }
 
     /// Raw 64-bit CUDA device virtual address (`CUdeviceptr`).
@@ -1939,8 +1589,7 @@ impl DeviceBuf {
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
         if self.ptr != 0 {
-            // SAFETY: `self.ptr` was allocated by `cuMemAlloc_v2` and is owned exclusively by `self`.
-            let _ = unsafe { self.driver.mem_free(self.ptr) };
+            let _ = varena::working::free(self.device, self.ptr, self.stream);
             self.ptr = 0;
         }
     }
@@ -2916,10 +2565,12 @@ impl Drop for CudaBlockGraphRuntime {
         if !self.compute_stream.is_null() {
             // SAFETY: `self.compute_stream` is a live stream owned by `self`.
             let _ = unsafe { self.driver.stream_synchronize(self.compute_stream) };
+            let _ = varena::working::retire_stream(self.device, self.compute_stream as u64);
         }
         if !self.copy_stream.is_null() {
             // SAFETY: `self.copy_stream` is a live stream owned by `self`.
             let _ = unsafe { self.driver.stream_synchronize(self.copy_stream) };
+            let _ = varena::working::retire_stream(self.device, self.copy_stream as u64);
         }
         let mut destroyed_any = false;
         for slot in &mut self.block_graphs {
@@ -4706,8 +4357,266 @@ fn register_loaded_cudnn_sidecar(sidecar: &Arc<KernelSidecarBundle>) {
     }
 }
 
+/// Cap persistent per-device cuDNN NHWC layout-transpose scratch so tight-VRAM streaming never
+/// hoards VRAM; shapes above this threshold use a stream-fenced transient `varena::working` buffer.
+const MAX_PERSISTENT_CUDNN_CONV_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+
+/// CUDA error code returned by `strassen_cudnn.cu` when a plan is supported but requires the
+/// caller to grow/supply a larger `varena`-backed workspace or NHWC transpose scratch buffer.
+const CUDA_ERROR_MEMORY_ALLOCATION: CuResult = 2;
+
+#[derive(Default)]
+struct CudnnVarenaScratch {
+    workspace_ptr: u64,
+    workspace_cap: usize,
+    conv_scratch_ptr: u64,
+    conv_scratch_cap: usize,
+}
+
+static CUDNN_VARENA_SCRATCH: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<i32, CudnnVarenaScratch>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Stream-fenced transient `varena::working` buffer for large eager cuDNN NHWC Conv2d transposes.
+struct TransientCudnnScratch {
+    device: i32,
+    stream: u64,
+    ptr: u64,
+    bytes: usize,
+}
+
+impl TransientCudnnScratch {
+    fn alloc(device: i32, bytes: usize, stream: u64) -> Result<Self> {
+        let ptr = varena::working::alloc(device, bytes, stream, None)
+            .map_err(varena_bridge::map_varena_err)?;
+        Ok(Self {
+            device,
+            stream,
+            ptr,
+            bytes,
+        })
+    }
+}
+
+impl Drop for TransientCudnnScratch {
+    fn drop(&mut self) {
+        if self.ptr != 0 {
+            let _ = varena::working::free(self.device, self.ptr, self.stream);
+            self.ptr = 0;
+        }
+    }
+}
+
+fn cudnn_current_device() -> i32 {
+    static DRIVER: OnceLock<Option<CudaDriver>> = OnceLock::new();
+    DRIVER
+        .get_or_init(|| CudaDriver::load().ok())
+        .as_ref()
+        .and_then(CudaDriver::current_device)
+        .unwrap_or(0)
+}
+
+fn free_cudnn_varena_scratch_for_device(device: i32) {
+    let target_dev = if device >= 0 {
+        device
+    } else {
+        cudnn_current_device()
+    };
+    let removed = {
+        let mut map = CUDNN_VARENA_SCRATCH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&target_dev)
+    };
+    if let Some(entry) = removed {
+        if entry.workspace_ptr != 0 {
+            let _ = varena::working::free(target_dev, entry.workspace_ptr, 0);
+        }
+        if entry.conv_scratch_ptr != 0 {
+            let _ = varena::working::free(target_dev, entry.conv_scratch_ptr, 0);
+        }
+        let _ = varena::trim_working(target_dev);
+    }
+}
+
+/// Ensure per-device `varena::working`-backed cuDNN workspace and (up to 256 MiB) persistent NHWC
+/// transpose scratch buffers cover `needed_ws` and `needed_conv_scratch`, binding them into
+/// `sidecar` via `strassen_cudnn_set_external_workspace`.
+fn ensure_cudnn_varena_buffers(
+    sidecar: &KernelSidecarBundle,
+    needed_ws: usize,
+    needed_conv_scratch: usize,
+    stream: u64,
+) -> Result<bool> {
+    let Some(set_ext) = sidecar.cudnn().and_then(|c| c.set_external_workspace) else {
+        return Ok(false);
+    };
+    let dev = cudnn_current_device();
+    let persistent_conv = if needed_conv_scratch <= MAX_PERSISTENT_CUDNN_CONV_SCRATCH_BYTES {
+        needed_conv_scratch
+    } else {
+        0
+    };
+
+    let mut map = CUDNN_VARENA_SCRATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(dev).or_default();
+
+    let mut old_ws = 0u64;
+    let mut old_conv = 0u64;
+
+    if needed_ws > entry.workspace_cap {
+        let new_ptr = varena::working::alloc(dev, needed_ws, stream, None)
+            .map_err(varena_bridge::map_varena_err)?;
+        old_ws = entry.workspace_ptr;
+        entry.workspace_ptr = new_ptr;
+        entry.workspace_cap = needed_ws;
+    }
+    if persistent_conv > entry.conv_scratch_cap {
+        let new_ptr = match varena::working::alloc(dev, persistent_conv, stream, None) {
+            Ok(ptr) => ptr,
+            Err(err) => {
+                // Still bind any newly grown workspace and free its replaced buffer cleanly.
+                // SAFETY: `sidecar` is live; pointers are valid `varena::working` allocations.
+                let _ = unsafe {
+                    set_ext(
+                        dev,
+                        entry.workspace_ptr as *mut c_void,
+                        entry.workspace_cap,
+                        entry.conv_scratch_ptr as *mut c_void,
+                        entry.conv_scratch_cap,
+                    )
+                };
+                if old_ws != 0 {
+                    let _ = varena::working::free(dev, old_ws, stream);
+                }
+                return Err(varena_bridge::map_varena_err(err));
+            }
+        };
+        old_conv = entry.conv_scratch_ptr;
+        entry.conv_scratch_ptr = new_ptr;
+        entry.conv_scratch_cap = persistent_conv;
+    }
+
+    // SAFETY: `sidecar` keeps the loaded library alive; `workspace_ptr` / `conv_scratch_ptr` are
+    // owned `varena::working` device allocations (or 0/null) valid for the recorded capacities.
+    let rc = unsafe {
+        set_ext(
+            dev,
+            entry.workspace_ptr as *mut c_void,
+            entry.workspace_cap,
+            entry.conv_scratch_ptr as *mut c_void,
+            entry.conv_scratch_cap,
+        )
+    };
+    drop(map);
+
+    if old_ws != 0 {
+        let _ = varena::working::free(dev, old_ws, stream);
+    }
+    if old_conv != 0 {
+        let _ = varena::working::free(dev, old_conv, stream);
+    }
+    check_cu("strassen_cudnn_set_external_workspace", rc)?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_cudnn_sdpa_with_varena(
+    sidecar: &KernelSidecarBundle,
+    batch: i32,
+    heads: i32,
+    seq_q: i32,
+    seq_k: i32,
+    head_dim: i32,
+    q_seq_stride: i64,
+    k_seq_stride: i64,
+    v_seq_stride: i64,
+    o_seq_stride: i64,
+    causal: bool,
+    stream: u64,
+) -> Result<bool> {
+    let Some(ws_fn) = sidecar.cudnn().and_then(|c| c.sdpa_workspace_bytes) else {
+        return Ok(false);
+    };
+    // SAFETY: Queries/caches the cuDNN 9 SDPA execution plan with zero GPU allocation.
+    let ws_bytes = unsafe {
+        ws_fn(
+            batch,
+            heads,
+            seq_q,
+            seq_k,
+            head_dim,
+            q_seq_stride,
+            k_seq_stride,
+            v_seq_stride,
+            o_seq_stride,
+            c_int::from(causal),
+        )
+    };
+    if ws_bytes < 0 {
+        return Ok(false);
+    }
+    if ws_bytes > 0 {
+        let _ = ensure_cudnn_varena_buffers(sidecar, ws_bytes as usize, 0, stream)?;
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_cudnn_conv2d_with_varena(
+    sidecar: &KernelSidecarBundle,
+    n: i32,
+    c_in: i32,
+    h_in: i32,
+    w_in: i32,
+    c_out: i32,
+    kh: i32,
+    kw: i32,
+    stride_h: i32,
+    stride_w: i32,
+    pad_h: i32,
+    pad_w: i32,
+    dilation_h: i32,
+    dilation_w: i32,
+    is_nhwc: bool,
+    stream: u64,
+) -> Result<Option<(usize, usize)>> {
+    let Some(ws_fn) = sidecar.cudnn().and_then(|c| c.conv2d_workspace_bytes) else {
+        return Ok(None);
+    };
+    let mut nhwc_scratch_bytes: usize = 0;
+    // SAFETY: Queries/caches the cuDNN 9 NHWC Graph Conv2d plan with zero GPU allocation.
+    let ws_bytes = unsafe {
+        ws_fn(
+            n,
+            c_in,
+            h_in,
+            w_in,
+            c_out,
+            kh,
+            kw,
+            stride_h,
+            stride_w,
+            pad_h,
+            pad_w,
+            dilation_h,
+            dilation_w,
+            c_int::from(is_nhwc),
+            &mut nhwc_scratch_bytes,
+        )
+    };
+    if ws_bytes < 0 {
+        return Ok(None);
+    }
+    let ws_needed = ws_bytes as usize;
+    let _ = ensure_cudnn_varena_buffers(sidecar, ws_needed, nhwc_scratch_bytes, stream)?;
+    Ok(Some((ws_needed, nhwc_scratch_bytes)))
+}
+
 /// Release persistent cuDNN workspace and NHWC scratch across any live loaded sidecars for
-/// `device` (safe no-op if no loaded sidecar exports `strassen_cudnn_release_scratch`).
+/// `device` and return their `varena::working` backing buffers immediately.
 pub fn release_loaded_cudnn_scratch(device: i32) {
     let live: Vec<Arc<KernelSidecarBundle>> = {
         let mut list = LOADED_CUDNN_SIDECARS
@@ -4725,11 +4634,12 @@ pub fn release_loaded_cudnn_scratch(device: i32) {
     };
     for sidecar in live {
         if let Some(f) = sidecar.cudnn().and_then(|c| c.release_scratch) {
-            // SAFETY: `sidecar` holds the `Library` alive for the full duration of this call,
-            // and `strassen_cudnn_release_scratch` synchronizes and frees under its own mutex.
+            // SAFETY: `sidecar` holds the `Library` alive for the full duration of this call;
+            // `strassen_cudnn_release_scratch` clears external pointers and bumps generation.
             let _ = unsafe { f(device) };
         }
     }
+    free_cudnn_varena_scratch_for_device(device);
 }
 
 /// Safe Rust handle around a loaded `libstrassen_kernels_sm{arch}.so` sidecar for BF16 & INT8 DiT ops.
@@ -4880,9 +4790,11 @@ impl StrassenKernelOps {
         let Some(f) = self.sidecar.cudnn().and_then(|c| c.release_scratch) else {
             return false;
         };
-        // SAFETY: `self.sidecar` keeps the loaded sidecar `Library` alive; `f` synchronizes
-        // and frees device scratch buffers under its internal mutex without holding it across sync.
-        unsafe { f(device) == 0 }
+        // SAFETY: `self.sidecar` keeps the loaded sidecar `Library` alive; `f` clears external
+        // pointers and bumps `scratch_generation` under its internal mutex.
+        let ok = unsafe { f(device) == 0 };
+        free_cudnn_varena_scratch_for_device(device);
+        ok
     }
 
     /// Whether runtime-loaded cuDNN 9 Flash SDPA is available on the current CUDA device.
@@ -4979,6 +4891,27 @@ impl StrassenKernelOps {
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
             Error::Kernel("loaded sidecar does not export strassen_cudnn_sdpa_* symbols".into())
         })?;
+        if cudnn.sdpa_workspace_bytes.is_some() && cudnn.set_external_workspace.is_some() {
+            if prepare_cudnn_sdpa_with_varena(
+                &self.sidecar,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                false,
+                0,
+            )? {
+                return Ok(());
+            }
+            return Err(Error::Unsupported(format!(
+                "strassen_cudnn_sdpa_prepare declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+            )));
+        }
         // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
         check_cu("strassen_cudnn_sdpa_prepare", unsafe {
             (cudnn.sdpa_prepare)(
@@ -5019,7 +4952,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         if let Some(cudnn) = self.sidecar.cudnn() {
             // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
-            let rc = unsafe {
+            let mut rc = unsafe {
                 (cudnn.sdpa_bf16)(
                     q as *const c_void,
                     k as *const c_void,
@@ -5038,6 +4971,43 @@ impl StrassenKernelOps {
                     stream.raw(),
                 )
             };
+            if rc == CUDA_ERROR_MEMORY_ALLOCATION
+                && prepare_cudnn_sdpa_with_varena(
+                    &self.sidecar,
+                    batch,
+                    heads,
+                    seq_q,
+                    seq_k,
+                    head_dim,
+                    q_seq_stride,
+                    k_seq_stride,
+                    v_seq_stride,
+                    o_seq_stride,
+                    false,
+                    stream.raw() as u64,
+                )?
+            {
+                // SAFETY: `varena`-backed workspace was just bound for this plan.
+                rc = unsafe {
+                    (cudnn.sdpa_bf16)(
+                        q as *const c_void,
+                        k as *const c_void,
+                        v as *const c_void,
+                        out as *mut c_void,
+                        batch,
+                        heads,
+                        seq_q,
+                        seq_k,
+                        head_dim,
+                        q_seq_stride,
+                        k_seq_stride,
+                        v_seq_stride,
+                        o_seq_stride,
+                        scale,
+                        stream.raw(),
+                    )
+                };
+            }
             if rc == 0 {
                 return Ok(());
             }
@@ -5087,15 +5057,37 @@ impl StrassenKernelOps {
         v_seq_stride: i64,
         o_seq_stride: i64,
     ) -> Result<()> {
-        let func = self
-            .sidecar
-            .cudnn()
-            .and_then(|c| c.sdpa_causal_prepare)
-            .ok_or_else(|| {
-                Error::Unsupported(
-                    "loaded sidecar does not export strassen_cudnn_sdpa_causal_prepare".into(),
-                )
-            })?;
+        let cudnn = self.sidecar.cudnn().ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_cudnn_sdpa_causal_prepare".into(),
+            )
+        })?;
+        let func = cudnn.sdpa_causal_prepare.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_cudnn_sdpa_causal_prepare".into(),
+            )
+        })?;
+        if cudnn.sdpa_workspace_bytes.is_some() && cudnn.set_external_workspace.is_some() {
+            if prepare_cudnn_sdpa_with_varena(
+                &self.sidecar,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                true,
+                0,
+            )? {
+                return Ok(());
+            }
+            return Err(Error::Unsupported(format!(
+                "strassen_cudnn_sdpa_causal_prepare declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
+            )));
+        }
         // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
         let rc = unsafe {
             func(
@@ -5151,7 +5143,7 @@ impl StrassenKernelOps {
                 )
             })?;
         // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
-        let rc = unsafe {
+        let mut rc = unsafe {
             func(
                 q as *const c_void,
                 k as *const c_void,
@@ -5170,6 +5162,43 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         };
+        if rc == CUDA_ERROR_MEMORY_ALLOCATION
+            && prepare_cudnn_sdpa_with_varena(
+                &self.sidecar,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                true,
+                stream.raw() as u64,
+            )?
+        {
+            // SAFETY: `varena`-backed workspace was just bound for this causal SDPA plan.
+            rc = unsafe {
+                func(
+                    q as *const c_void,
+                    k as *const c_void,
+                    v as *const c_void,
+                    out as *mut c_void,
+                    batch,
+                    heads,
+                    seq_q,
+                    seq_k,
+                    head_dim,
+                    q_seq_stride,
+                    k_seq_stride,
+                    v_seq_stride,
+                    o_seq_stride,
+                    scale,
+                    stream.raw(),
+                )
+            };
+        }
         if rc == 0 {
             return Ok(());
         }
@@ -5200,13 +5229,39 @@ impl StrassenKernelOps {
         dilation_h: i32,
         dilation_w: i32,
     ) -> Result<()> {
-        let func = self
-            .sidecar
-            .cudnn()
-            .and_then(|c| c.conv2d_prepare)
-            .ok_or_else(|| {
-                Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_prepare".into())
-            })?;
+        let cudnn = self.sidecar.cudnn().ok_or_else(|| {
+            Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_prepare".into())
+        })?;
+        if cudnn.conv2d_workspace_bytes.is_some() && cudnn.set_external_workspace.is_some() {
+            if prepare_cudnn_conv2d_with_varena(
+                &self.sidecar,
+                n,
+                c_in,
+                h_in,
+                w_in,
+                c_out,
+                kh,
+                kw,
+                stride_h,
+                stride_w,
+                pad_h,
+                pad_w,
+                dilation_h,
+                dilation_w,
+                false,
+                0,
+            )?
+            .is_some()
+            {
+                return Ok(());
+            }
+            return Err(Error::Unsupported(
+                "strassen_cudnn_conv2d_prepare declined shape".into(),
+            ));
+        }
+        let func = cudnn.conv2d_prepare.ok_or_else(|| {
+            Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_prepare".into())
+        })?;
         // SAFETY: Validated positive shape/kernel metadata for NHWC Graph plan caching outside capture.
         check_cu("strassen_cudnn_conv2d_prepare", unsafe {
             func(
@@ -5234,15 +5289,43 @@ impl StrassenKernelOps {
         dilation_h: i32,
         dilation_w: i32,
     ) -> Result<()> {
-        let func = self
-            .sidecar
-            .cudnn()
-            .and_then(|c| c.conv2d_nhwc_prepare)
-            .ok_or_else(|| {
-                Error::Kernel(
-                    "loaded sidecar does not export strassen_cudnn_conv2d_nhwc_prepare".into(),
-                )
-            })?;
+        let cudnn = self.sidecar.cudnn().ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export strassen_cudnn_conv2d_nhwc_prepare".into(),
+            )
+        })?;
+        if cudnn.conv2d_workspace_bytes.is_some() && cudnn.set_external_workspace.is_some() {
+            if prepare_cudnn_conv2d_with_varena(
+                &self.sidecar,
+                n,
+                c_in,
+                h_in,
+                w_in,
+                c_out,
+                kh,
+                kw,
+                stride_h,
+                stride_w,
+                pad_h,
+                pad_w,
+                dilation_h,
+                dilation_w,
+                true,
+                0,
+            )?
+            .is_some()
+            {
+                return Ok(());
+            }
+            return Err(Error::Unsupported(
+                "strassen_cudnn_conv2d_nhwc_prepare declined shape".into(),
+            ));
+        }
+        let func = cudnn.conv2d_nhwc_prepare.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export strassen_cudnn_conv2d_nhwc_prepare".into(),
+            )
+        })?;
         // SAFETY: Validated positive shape/kernel metadata for native NHWC Graph plan caching outside capture.
         check_cu("strassen_cudnn_conv2d_nhwc_prepare", unsafe {
             func(
@@ -5284,7 +5367,7 @@ impl StrassenKernelOps {
                 Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_nhwc_bf16".into())
             })?;
         // SAFETY: Caller supplies valid NHWC BF16 `x_nhwc`, `w_nhwc`, `y_nhwc` and scratch `workspace` on `stream`.
-        check_cu("strassen_cudnn_conv2d_nhwc_bf16", unsafe {
+        let mut rc = unsafe {
             func(
                 x_nhwc as *const c_void,
                 w_nhwc as *const c_void,
@@ -5306,7 +5389,54 @@ impl StrassenKernelOps {
                 workspace.bytes(),
                 stream.raw(),
             )
-        })
+        };
+        if rc == CUDA_ERROR_MEMORY_ALLOCATION
+            && prepare_cudnn_conv2d_with_varena(
+                &self.sidecar,
+                n,
+                c_in,
+                h_in,
+                w_in,
+                c_out,
+                kh,
+                kw,
+                stride_h,
+                stride_w,
+                pad_h,
+                pad_w,
+                dilation_h,
+                dilation_w,
+                true,
+                stream.raw() as u64,
+            )?
+            .is_some()
+        {
+            // SAFETY: `varena`-backed workspace was just bound for this NHWC Conv2d plan.
+            rc = unsafe {
+                func(
+                    x_nhwc as *const c_void,
+                    w_nhwc as *const c_void,
+                    y_nhwc as *mut c_void,
+                    n,
+                    c_in,
+                    h_in,
+                    w_in,
+                    c_out,
+                    kh,
+                    kw,
+                    stride_h,
+                    stride_w,
+                    pad_h,
+                    pad_w,
+                    dilation_h,
+                    dilation_w,
+                    workspace.ptr() as *mut c_void,
+                    workspace.bytes(),
+                    stream.raw(),
+                )
+            };
+        }
+        check_cu("strassen_cudnn_conv2d_nhwc_bf16", rc)
     }
 
     /// Run cuDNN 9 Tensor Core BF16 NCHW Conv2d (NHWC Graph fast path + tiled transpose, falling
@@ -5335,15 +5465,14 @@ impl StrassenKernelOps {
         workspace: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<()> {
-        let func = self
-            .sidecar
-            .cudnn()
-            .and_then(|c| c.conv2d_bf16)
-            .ok_or_else(|| {
-                Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_bf16".into())
-            })?;
+        let cudnn = self.sidecar.cudnn().ok_or_else(|| {
+            Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_bf16".into())
+        })?;
+        let func = cudnn.conv2d_bf16.ok_or_else(|| {
+            Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_bf16".into())
+        })?;
         // SAFETY: Caller supplies valid NCHW BF16 `x`, `w`, `y` and scratch `workspace` on `stream`.
-        check_cu("strassen_cudnn_conv2d_bf16", unsafe {
+        let mut rc = unsafe {
             func(
                 x as *const c_void,
                 w as *const c_void,
@@ -5365,7 +5494,89 @@ impl StrassenKernelOps {
                 workspace.bytes(),
                 stream.raw(),
             )
-        })
+        };
+        if rc == CUDA_ERROR_MEMORY_ALLOCATION
+            && let Some((_ws_needed, nhwc_scratch_needed)) = prepare_cudnn_conv2d_with_varena(
+                &self.sidecar,
+                n,
+                c_in,
+                h_in,
+                w_in,
+                c_out,
+                kh,
+                kw,
+                stride_h,
+                stride_w,
+                pad_h,
+                pad_w,
+                dilation_h,
+                dilation_w,
+                false,
+                stream.raw() as u64,
+            )?
+        {
+            if nhwc_scratch_needed > MAX_PERSISTENT_CUDNN_CONV_SCRATCH_BYTES
+                && let Some(func_ex) = cudnn.conv2d_bf16_ex
+            {
+                let transient = TransientCudnnScratch::alloc(
+                    cudnn_current_device(),
+                    nhwc_scratch_needed,
+                    stream.raw() as u64,
+                )?;
+                // SAFETY: `transient` is a live `varena::working` buffer valid for `nhwc_scratch_needed` on `stream`.
+                rc = unsafe {
+                    func_ex(
+                        x as *const c_void,
+                        w as *const c_void,
+                        y as *mut c_void,
+                        n,
+                        c_in,
+                        h_in,
+                        w_in,
+                        c_out,
+                        kh,
+                        kw,
+                        stride_h,
+                        stride_w,
+                        pad_h,
+                        pad_w,
+                        dilation_h,
+                        dilation_w,
+                        transient.ptr as *mut c_void,
+                        transient.bytes,
+                        workspace.ptr() as *mut c_void,
+                        workspace.bytes(),
+                        stream.raw(),
+                    )
+                };
+            } else {
+                // SAFETY: Persistent `varena`-backed workspace & NHWC scratch were just bound.
+                rc = unsafe {
+                    func(
+                        x as *const c_void,
+                        w as *const c_void,
+                        y as *mut c_void,
+                        n,
+                        c_in,
+                        h_in,
+                        w_in,
+                        c_out,
+                        kh,
+                        kw,
+                        stride_h,
+                        stride_w,
+                        pad_h,
+                        pad_w,
+                        dilation_h,
+                        dilation_w,
+                        workspace.ptr() as *mut c_void,
+                        workspace.bytes(),
+                        stream.raw(),
+                    )
+                };
+            }
+        }
+        check_cu("strassen_cudnn_conv2d_bf16", rc)
     }
 
     /// In-place row-broadcast BF16 bias add: `y[r, c] += bias[c]`.
@@ -9897,6 +10108,23 @@ impl StrassenConvVaeOps {
             return false;
         };
         let stride = (heads * head_dim) as i64;
+        if cudnn.sdpa_workspace_bytes.is_some() && cudnn.set_external_workspace.is_some() {
+            return prepare_cudnn_sdpa_with_varena(
+                &self.sidecar,
+                batch as c_int,
+                heads as c_int,
+                seq_q as c_int,
+                seq_k as c_int,
+                head_dim as c_int,
+                stride,
+                stride,
+                stride,
+                stride,
+                false,
+                0,
+            )
+            .unwrap_or(false);
+        }
         // SAFETY: Pre-finalizes cuDNN 9 SDPA execution plan for contiguous `[B, S, H, D]`.
         unsafe {
             (cudnn.sdpa_prepare)(
@@ -9931,7 +10159,33 @@ impl StrassenConvVaeOps {
         if !self.cudnn_conv2d_ready {
             return false;
         }
-        let Some(prepare) = self.sidecar.cudnn().and_then(|c| c.conv2d_prepare) else {
+        let Some(cudnn) = self.sidecar.cudnn() else {
+            return false;
+        };
+        if cudnn.conv2d_workspace_bytes.is_some() && cudnn.set_external_workspace.is_some() {
+            return prepare_cudnn_conv2d_with_varena(
+                &self.sidecar,
+                batch as c_int,
+                c_in as c_int,
+                h_in as c_int,
+                w_in as c_int,
+                c_out as c_int,
+                k_h as c_int,
+                k_w as c_int,
+                stride as c_int,
+                stride as c_int,
+                pad as c_int,
+                pad as c_int,
+                1,
+                1,
+                false,
+                0,
+            )
+            .ok()
+            .flatten()
+            .is_some();
+        }
+        let Some(prepare) = cudnn.conv2d_prepare else {
             return false;
         };
         // SAFETY: Pre-finalizes cuDNN 9 NHWC Graph Conv2d plan and pre-sizes device scratch outside capture.
@@ -9982,7 +10236,7 @@ impl StrassenConvVaeOps {
                 Error::Kernel("loaded sidecar does not export strassen_cudnn_conv2d_nhwc_bf16".into())
             })?;
         // SAFETY: Caller provides valid NHWC BF16 device buffers and scratch workspace on `stream`.
-        check_cu("strassen_cudnn_conv2d_nhwc_bf16", unsafe {
+        let mut rc = unsafe {
             func(
                 x_nhwc as *const c_void,
                 w_nhwc as *const c_void,
@@ -10004,7 +10258,54 @@ impl StrassenConvVaeOps {
                 workspace.bytes(),
                 stream.raw(),
             )
-        })
+        };
+        if rc == CUDA_ERROR_MEMORY_ALLOCATION
+            && prepare_cudnn_conv2d_with_varena(
+                &self.sidecar,
+                batch as c_int,
+                c_in as c_int,
+                h_in as c_int,
+                w_in as c_int,
+                c_out as c_int,
+                k_h as c_int,
+                k_w as c_int,
+                stride as c_int,
+                stride as c_int,
+                pad as c_int,
+                pad as c_int,
+                1,
+                1,
+                true,
+                stream.raw() as u64,
+            )?
+            .is_some()
+        {
+            // SAFETY: `varena`-backed workspace was just bound for this NHWC Conv2d plan.
+            rc = unsafe {
+                func(
+                    x_nhwc as *const c_void,
+                    w_nhwc as *const c_void,
+                    y_nhwc as *mut c_void,
+                    batch as c_int,
+                    c_in as c_int,
+                    h_in as c_int,
+                    w_in as c_int,
+                    c_out as c_int,
+                    k_h as c_int,
+                    k_w as c_int,
+                    stride as c_int,
+                    stride as c_int,
+                    pad as c_int,
+                    pad as c_int,
+                    1,
+                    1,
+                    workspace.ptr() as *mut c_void,
+                    workspace.bytes(),
+                    stream.raw(),
+                )
+            };
+        }
+        check_cu("strassen_cudnn_conv2d_nhwc_bf16", rc)
     }
 
     /// GroupNorm (`[B, C, HW]`, NCHW) with optional fused SiLU activation.
@@ -10072,11 +10373,12 @@ impl StrassenConvVaeOps {
 
         if self.cudnn_conv2d_ready
             && (bias.is_none() || self.cv().add_nchw_bias_bf16.is_some())
-            && let Some(cudnn_conv2d) = self.sidecar.cudnn().and_then(|c| c.conv2d_bf16)
+            && let Some(cudnn) = self.sidecar.cudnn()
+            && let Some(cudnn_conv2d) = cudnn.conv2d_bf16
         {
             // SAFETY: Caller supplies valid NCHW BF16 device buffers for `x`, `weight`, `out`,
             // and a valid workspace buffer (`cublas_ws`).
-            let rc = unsafe {
+            let mut rc = unsafe {
                 cudnn_conv2d(
                     x as *const c_void,
                     weight as *const c_void,
@@ -10099,6 +10401,89 @@ impl StrassenConvVaeOps {
                     stream.raw(),
                 )
             };
+            if rc == CUDA_ERROR_MEMORY_ALLOCATION
+                && let Ok(Some((_ws_needed, nhwc_scratch_needed))) =
+                    prepare_cudnn_conv2d_with_varena(
+                        &self.sidecar,
+                        batch as c_int,
+                        c_in as c_int,
+                        h_in as c_int,
+                        w_in as c_int,
+                        c_out as c_int,
+                        k_h as c_int,
+                        k_w as c_int,
+                        stride as c_int,
+                        stride as c_int,
+                        pad as c_int,
+                        pad as c_int,
+                        1,
+                        1,
+                        false,
+                        stream.raw() as u64,
+                    )
+            {
+                if nhwc_scratch_needed > MAX_PERSISTENT_CUDNN_CONV_SCRATCH_BYTES
+                    && let Some(func_ex) = cudnn.conv2d_bf16_ex
+                {
+                    if let Ok(transient) = TransientCudnnScratch::alloc(
+                        cudnn_current_device(),
+                        nhwc_scratch_needed,
+                        stream.raw() as u64,
+                    ) {
+                        // SAFETY: `transient` is a live `varena::working` buffer valid on `stream`.
+                        rc = unsafe {
+                            func_ex(
+                                x as *const c_void,
+                                weight as *const c_void,
+                                out as *mut c_void,
+                                batch as c_int,
+                                c_in as c_int,
+                                h_in as c_int,
+                                w_in as c_int,
+                                c_out as c_int,
+                                k_h as c_int,
+                                k_w as c_int,
+                                stride as c_int,
+                                stride as c_int,
+                                pad as c_int,
+                                pad as c_int,
+                                1,
+                                1,
+                                transient.ptr as *mut c_void,
+                                transient.bytes,
+                                cublas_ws.ptr() as *mut c_void,
+                                cublas_ws.bytes(),
+                                stream.raw(),
+                            )
+                        };
+                    }
+                } else {
+                    // SAFETY: Persistent `varena`-backed workspace & NHWC scratch were just bound.
+                    rc = unsafe {
+                        cudnn_conv2d(
+                            x as *const c_void,
+                            weight as *const c_void,
+                            out as *mut c_void,
+                            batch as c_int,
+                            c_in as c_int,
+                            h_in as c_int,
+                            w_in as c_int,
+                            c_out as c_int,
+                            k_h as c_int,
+                            k_w as c_int,
+                            stride as c_int,
+                            stride as c_int,
+                            pad as c_int,
+                            pad as c_int,
+                            1,
+                            1,
+                            cublas_ws.ptr() as *mut c_void,
+                            cublas_ws.bytes(),
+                            stream.raw(),
+                        )
+                    };
+                }
+            }
             if rc == 0 {
                 if let Some(b) = bias {
                     self.add_nchw_bias_bf16(out, b, batch, c_out, h_out * w_out, stream)?;
@@ -10596,7 +10981,7 @@ impl StrassenConvVaeOps {
             {
                 // SAFETY: Caller supplies valid 16-byte-aligned `[batch, seq, heads * head_dim]`
                 // BF16 device buffers; falls back cleanly to `strassen_flash_sdpa_bf16` if unsupported.
-                let rc = unsafe {
+                let mut rc = unsafe {
                     (cudnn.sdpa_bf16)(
                         q as *const c_void,
                         k as *const c_void,
@@ -10615,6 +11000,44 @@ impl StrassenConvVaeOps {
                         stream.raw(),
                     )
                 };
+                if rc == CUDA_ERROR_MEMORY_ALLOCATION
+                    && prepare_cudnn_sdpa_with_varena(
+                        &self.sidecar,
+                        batch as c_int,
+                        heads as c_int,
+                        seq_q as c_int,
+                        seq_k as c_int,
+                        head_dim as c_int,
+                        stride,
+                        stride,
+                        stride,
+                        stride,
+                        false,
+                        stream.raw() as u64,
+                    )
+                    .unwrap_or(false)
+                {
+                    // SAFETY: `varena`-backed workspace was just bound for this SDPA plan.
+                    rc = unsafe {
+                        (cudnn.sdpa_bf16)(
+                            q as *const c_void,
+                            k as *const c_void,
+                            v as *const c_void,
+                            out as *mut c_void,
+                            batch as c_int,
+                            heads as c_int,
+                            seq_q as c_int,
+                            seq_k as c_int,
+                            head_dim as c_int,
+                            stride,
+                            stride,
+                            stride,
+                            stride,
+                            scale,
+                            stream.raw(),
+                        )
+                    };
+                }
                 if rc == 0 {
                     return Ok(());
                 }

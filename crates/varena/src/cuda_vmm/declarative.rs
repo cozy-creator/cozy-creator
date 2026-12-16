@@ -304,6 +304,247 @@ impl Drop for WorkingBuf {
     }
 }
 
+/// Stable-VA VMM scratch slab managed strictly through `varena` (`cuMemAddressReserve` +
+/// demand-mapped granularity-aligned physical chunks accounted under `Device::working` and
+/// backed by `varena`'s unified reclaim sequence).
+///
+/// Reserves a dedicated virtual address range once (0 physical bytes), maps physical pages on
+/// demand via [`Self::ensure_mapped`], and releases 100% of physical VRAM on
+/// [`Self::unmap_physical`] while preserving the exact base VA so captured CUDA graphs survive
+/// `Map(Level::Ram)` -> `Map(Level::Gpu)` swaps with zero recapture.
+pub struct StableScratch {
+    device: &'static Device,
+    base: u64,
+    reserved_bytes: usize,
+    granularity: usize,
+    chunks: Vec<u64>,
+    mapped_bytes: usize,
+    high_water_mapped_bytes: usize,
+    pid: u32,
+}
+
+impl StableScratch {
+    /// Reserve a stable virtual address span of `reserve_bytes` (rounded up to device VMM
+    /// granularity) with 0 bytes of physical VRAM mapped initially.
+    pub fn reserve(device: &'static Device, reserve_bytes: usize) -> Result<Self> {
+        super::check_process()?;
+        if reserve_bytes == 0 {
+            return Err(Error::Invalid("StableScratch reserve_bytes must be non-zero"));
+        }
+        let granularity = device.granularity().max(1);
+        let reserved_bytes = reserve_bytes
+            .checked_add(granularity - 1)
+            .ok_or(Error::Invalid("StableScratch reserve_bytes overflow"))?
+            / granularity
+            * granularity;
+        let driver = device.driver();
+        let _ctx = driver.enter()?;
+        let base = driver.reserve(reserved_bytes)?;
+        Ok(Self {
+            device,
+            base,
+            reserved_bytes,
+            granularity,
+            chunks: Vec::new(),
+            mapped_bytes: 0,
+            high_water_mapped_bytes: 0,
+            pid: std::process::id(),
+        })
+    }
+
+    /// Ensure at least `min_bytes` of physical VRAM are mapped starting at [`Self::ptr`],
+    /// preserving the exact base VA.
+    ///
+    /// Returns `Ok(true)` if mapped, or `Ok(false)` if `min_bytes` exceeds [`Self::reserved_bytes`].
+    pub fn ensure_mapped(&mut self, min_bytes: usize) -> Result<bool> {
+        super::check_process()?;
+        if self.pid != std::process::id() {
+            return Err(Error::Invalid("StableScratch used after fork"));
+        }
+        if min_bytes <= self.mapped_bytes {
+            return Ok(true);
+        }
+        let gran = self.granularity;
+        let target = min_bytes
+            .checked_add(gran - 1)
+            .ok_or(Error::Invalid("StableScratch min_bytes overflow"))?
+            / gran
+            * gran;
+        if target > self.reserved_bytes {
+            return Ok(false);
+        }
+        let delta = target - self.mapped_bytes;
+        let start_offset = self.mapped_bytes;
+        let num_new = delta / gran;
+        let ordinal = self.device.ordinal();
+        let base = self.base;
+        let device = self.device;
+
+        let new_handles = reclaim::acquire(
+            ordinal,
+            delta,
+            reclaim::Wait::Yes,
+            reclaim::Protect::default(),
+            || {
+                super::gate(ordinal)?.not_capturing()?;
+                let driver = device.driver();
+                let _ctx = driver.enter()?;
+                device.admit(delta)?;
+                let mut created: Vec<u64> = Vec::with_capacity(num_new);
+                let mut mapped_count = 0usize;
+                let rollback = |driver: &super::cuda::Driver,
+                                device: &Device,
+                                created: &[u64],
+                                mapped_count: usize| {
+                    if mapped_count > 0 {
+                        let mapped_span = mapped_count * gran;
+                        let _ = driver.unmap(base + start_offset as u64, mapped_span);
+                    }
+                    for &h in created {
+                        let _ = driver.release(h);
+                    }
+                    if !created.is_empty() {
+                        let released_bytes = created.len() * gran;
+                        device.working.fetch_sub(released_bytes, Ordering::AcqRel);
+                        device
+                            .released
+                            .fetch_add(released_bytes as u64, Ordering::AcqRel);
+                    }
+                };
+                for idx in 0..num_new {
+                    let handle = match driver.create(gran) {
+                        Ok(h) => h,
+                        Err(failure) => {
+                            rollback(driver, device, &created, mapped_count);
+                            return Err(match failure {
+                                super::AllocationFailure::DriverOutOfMemory(_) => {
+                                    super::AllocationFailure::DriverOutOfMemory(delta)
+                                }
+                                other => other,
+                            });
+                        }
+                    };
+                    created.push(handle);
+                    device.working.fetch_add(gran, Ordering::AcqRel);
+                    let off = start_offset + idx * gran;
+                    if let Err(err) = driver.map_only(base + off as u64, gran, handle) {
+                        rollback(driver, device, &created, mapped_count);
+                        return Err(err.into());
+                    }
+                    mapped_count += 1;
+                }
+                if let Err(err) = driver.grant(base + start_offset as u64, delta) {
+                    rollback(driver, device, &created, mapped_count);
+                    return Err(err.into());
+                }
+                Ok(created)
+            },
+        )?;
+
+        self.chunks.extend(new_handles);
+        self.mapped_bytes = target;
+        self.high_water_mapped_bytes = self.high_water_mapped_bytes.max(self.mapped_bytes);
+        Ok(true)
+    }
+
+    /// Unmap and release all physical VRAM chunks while preserving the exact VA reservation and
+    /// [`Self::high_water_mapped_bytes`]. Returns the physical bytes freed.
+    ///
+    /// Callers must synchronize all GPU streams that may touch this slab before calling.
+    pub fn unmap_physical(&mut self) -> Result<usize> {
+        if self.mapped_bytes == 0 && self.chunks.is_empty() {
+            return Ok(0);
+        }
+        super::check_process()?;
+        if self.pid != std::process::id() {
+            return Err(Error::Invalid("StableScratch used after fork"));
+        }
+        let driver = self.device.driver();
+        let _ctx = driver.enter()?;
+        let freed = self.mapped_bytes;
+        let unmap_res = if freed > 0 {
+            driver.unmap(self.base, freed)
+        } else {
+            Ok(())
+        };
+        let mut release_res = Ok(());
+        for handle in self.chunks.drain(..) {
+            if let Err(err) = driver.release(handle)
+                && release_res.is_ok()
+            {
+                release_res = Err(err);
+            }
+        }
+        if freed > 0 {
+            self.device.working.fetch_sub(freed, Ordering::AcqRel);
+            self.device
+                .released
+                .fetch_add(freed as u64, Ordering::AcqRel);
+            self.mapped_bytes = 0;
+        }
+        unmap_res?;
+        release_res?;
+        Ok(freed)
+    }
+
+    /// Remap physical pages back up to [`Self::high_water_mapped_bytes`] at the identical VA.
+    pub fn remap_high_water(&mut self) -> Result<bool> {
+        self.ensure_mapped(self.high_water_mapped_bytes)
+    }
+
+    /// Base 64-bit CUDA device virtual address — invariant for the slab's lifetime.
+    #[inline]
+    pub fn ptr(&self) -> u64 {
+        self.base
+    }
+
+    /// Currently mapped physical capacity in bytes.
+    #[inline]
+    pub fn mapped_bytes(&self) -> usize {
+        self.mapped_bytes
+    }
+
+    /// Total reserved virtual address span in bytes.
+    #[inline]
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes
+    }
+
+    /// Peak mapped physical capacity remembered across [`Self::unmap_physical`].
+    #[inline]
+    pub fn high_water_mapped_bytes(&self) -> usize {
+        self.high_water_mapped_bytes
+    }
+
+    /// Device VMM physical allocation granularity in bytes (typically 2 MiB).
+    #[inline]
+    pub fn granularity(&self) -> usize {
+        self.granularity
+    }
+
+    /// Number of currently mapped physical chunks.
+    #[inline]
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+}
+
+impl Drop for StableScratch {
+    fn drop(&mut self) {
+        if self.pid != std::process::id() {
+            return;
+        }
+        let _ = self.unmap_physical();
+        if self.base != 0 {
+            let driver = self.device.driver();
+            if let Ok(_ctx) = driver.enter() {
+                let _ = driver.free_address(self.base, self.reserved_bytes);
+            }
+            self.base = 0;
+        }
+    }
+}
+
 /// Execution cadence of a declarative pipeline phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhaseKind {
