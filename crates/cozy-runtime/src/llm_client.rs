@@ -534,10 +534,6 @@ pub(crate) fn required_llm_vram_bytes(stored_weight_bytes: u64, total_vram_bytes
 /// Mirrors [`CozyLlamaClient::with_reused_client`] so an already-resident model (or a different
 /// snapshot sharing identical `weights_fingerprint` and LoRA binding) is never misclassified as
 /// needing a reload.
-#[cfg_attr(
-    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
-    allow(dead_code)
-)]
 pub(crate) fn client_needs_gpu_load(
     client: Option<&CozyLlamaClient>,
     config: &LlmClientConfig,
@@ -737,6 +733,30 @@ fn normalize_llm_component_tag(component: Option<&str>) -> Option<String> {
                 .collect::<String>()
         })
         .filter(|c| !c.is_empty())
+}
+
+/// Emit `"loading text encoder"` and eagerly load `cozy-llama` weights when `config` requires a
+/// cold load or model switch, then emit `"encoding prompt"`. When the text encoder is already
+/// resident (or bypassed via `precomputed`), emits only `"encoding prompt"` with zero extra IPC.
+pub fn prepare_prompt_encoding_stage(
+    cache: Option<&SharedLlmClientCache>,
+    config: &LlmClientConfig,
+    precomputed: Option<&Path>,
+    mut emit: impl FnMut(&str),
+) -> Result<()> {
+    let effective = config.with_env_defaults();
+    if precomputed.is_none()
+        && (effective.endpoint.is_some() || effective.auto_spawn)
+        && let Some(cache) = cache
+        && cache.needs_load_for(&effective)
+    {
+        emit("loading text encoder");
+        cache.with_checked_out_routed(&effective, |slot, routed_cfg| {
+            CozyLlamaClient::ensure_loaded_cached(slot, routed_cfg)
+        })?;
+    }
+    emit("encoding prompt");
+    Ok(())
 }
 
 /// Canonical DiT-family-agnostic `cozy-llama` construction key derived from a component's
@@ -2518,6 +2538,15 @@ impl CozyLlamaClient<LocalStream> {
             c.extract_hidden_states_inner(query)
         })
     }
+    /// Ensure `cache` holds a live `CozyLlamaClient` with `config`'s model weights loaded (without
+    /// issuing any inference/encoding RPC).
+    pub fn ensure_loaded_cached(
+        cache: &mut Option<Self>,
+        config: &LlmClientConfig,
+    ) -> Result<()> {
+        Self::with_reused_client(cache, config, "load_text_encoder", |_| Ok(()))
+    }
+
     /// Ensure `cache` holds a live `CozyLlamaClient` matching `config` (reconnecting or reloading
     /// on device/snapshot/component/construction changes) and invoke `op`.
     fn with_reused_client<T>(
@@ -4109,6 +4138,13 @@ impl SharedLlmClientCache {
         device_spec: &str,
     ) -> bool {
         Self::unload_detached_shared_daemon_with_snapshot(shared_daemon, device_spec).0
+    }
+
+    /// Returns `true` when `config` requires `cozy-llama` to load model weights onto GPU (cold
+    /// start or model/adapter switch) rather than reusing an already-resident model.
+    pub fn needs_load_for(&self, config: &LlmClientConfig) -> bool {
+        let guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        client_needs_gpu_load(guard.as_ref(), config).0
     }
 
     /// Run `f` with exclusive RAII checkout of the cached [`CozyLlamaClient`]. Sets `in_flight`
@@ -11343,6 +11379,27 @@ pub(crate) mod tests {
         assert!(should_restore_loaded_on_load_cancel(
             false, true, true, "llm-pe"
         ));
+
+        // `prepare_prompt_encoding_stage` skips `"loading text encoder"` when already warm or
+        // when precomputed hidden states bypass `cozy-llama`.
+        let warm_cache = SharedLlmClientCache::new();
+        *warm_cache.slot.lock().unwrap() = Some(client);
+        let mut warm_stages = Vec::new();
+        prepare_prompt_encoding_stage(Some(&warm_cache), &same_cfg, None, |s| {
+            warm_stages.push(s.to_owned());
+        })
+        .unwrap();
+        assert_eq!(warm_stages, vec!["encoding prompt"]);
+
+        let mut precomputed_stages = Vec::new();
+        prepare_prompt_encoding_stage(
+            Some(&warm_cache),
+            &diff_cfg,
+            Some(Path::new("/tmp/precomputed.safetensors")),
+            |s| precomputed_stages.push(s.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(precomputed_stages, vec!["encoding prompt"]);
         assert!(!should_restore_loaded_on_load_cancel(
             false, false, true, "llm-pe"
         ));

@@ -822,7 +822,14 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
 
     // 2. Encode prompt via unmodified Qwen3-VL-8B-Instruct 13-layer `GemmaInterleaved` extraction
     //    (`add_generation_prompt = !has_references`).
-    let _ = send_stage_frame(writer, request_id, "encoding prompt");
+    crate::llm_client::prepare_prompt_encoding_stage(
+        llm_cache,
+        llm_cfg,
+        extras.hidden_states_path.as_deref(),
+        |stage| {
+            let _ = send_stage_frame(writer, request_id, stage);
+        },
+    )?;
     let hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
@@ -2031,6 +2038,7 @@ mod tests {
             t2i_stages,
             vec![
                 ("expanding prompt".into(), None, None, 0),
+                ("loading text encoder".into(), None, None, 0),
                 ("encoding prompt".into(), None, None, 0),
                 ("denoising".into(), Some(0), Some(2), 0),
                 ("denoising".into(), Some(1), Some(2), 1),
@@ -2081,6 +2089,7 @@ mod tests {
             i2i_stages,
             vec![
                 ("expanding prompt".into(), None, None, 0),
+                ("loading text encoder".into(), None, None, 0),
                 ("encoding prompt".into(), None, None, 0),
                 ("encoding reference images".into(), None, None, 0),
                 ("denoising".into(), Some(0), Some(2), 0),

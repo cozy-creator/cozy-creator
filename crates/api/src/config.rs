@@ -4,7 +4,12 @@
 //! from, and a pod's machine contract). The home is always `<user home>/.cozy`. A key this
 //! build does not read is named once and ignored, so a file another version wrote never disables
 //! a command; retired keys fail loudly (`config_retired`).
-use std::{collections::BTreeMap, fmt, path::PathBuf, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 use platform::paths::Home;
 use serde::{Deserialize, Serialize};
@@ -106,6 +111,12 @@ pub struct CalciferConfig {
     pub send_performance_data: Option<bool>,
     /// Tests only: a shorter wait than the fixed 10 minutes from a run's report to its sending.
     pub report_seconds: Option<u32>,
+    /// Developer mode: unlocks dev-only features such as `use_ssh`.
+    #[serde(default)]
+    pub dev_mode: bool,
+    /// Automatically attach the local default SSH public key to every rental; requires `dev_mode = true`.
+    #[serde(default)]
+    pub use_ssh: bool,
 }
 
 /// `[machine]`: this computer's machine (Engine, `cozy machine serve`), which judges these. A
@@ -255,9 +266,114 @@ pub fn set_calcifer_port(home: &Home, port: Option<u16>) -> Result<Option<u16>, 
     set_calcifer(home, "port", port.map(|port| toml_edit::value(i64::from(port))), |config| config.calcifer.port)
 }
 
+/// Enforces that `use_ssh = true` is only allowed when `dev_mode = true`.
+pub fn validate_dev_ssh(dev_mode: bool, use_ssh: bool) -> Result<(), Error> {
+    if use_ssh && !dev_mode {
+        return Err(Error::new(
+            Kind::Usage,
+            "use_ssh_requires_dev_mode",
+            "use_ssh requires dev_mode = true in ~/.cozy/config.toml",
+        )
+        .remedy("Enable `dev_mode = true` first (`cozy config set dev_mode true`), or set `use_ssh = false`"));
+    }
+    Ok(())
+}
+
+/// Reads and validates an OpenSSH `.pub` public key file (single non-empty line, not a private key).
+pub fn read_ssh_public_key_file(file: &Path) -> Result<String, Error> {
+    let text = std::fs::read_to_string(file).map_err(|e| {
+        Error::new(Kind::Usage, "ssh_key_unreadable", format!("{}: {e}", file.display()))
+    })?;
+    let key = text.trim();
+    let one_line = !key.is_empty() && !key.contains(['\n', '\r', '\0']) && key.len() <= 8192;
+    if !one_line || key.contains("PRIVATE KEY") {
+        return Err(Error::new(
+            Kind::Usage,
+            "ssh_key_invalid",
+            format!("{} must contain one OpenSSH public key, not a private key", file.display()),
+        )
+        .remedy("Provide an OpenSSH .pub public key file"));
+    }
+    Ok(key.to_owned())
+}
+
+/// Locates and validates the user's default OpenSSH public key (`~/.ssh/id_ed25519.pub`, falling
+/// back to `~/.ssh/id_ecdsa.pub` and `~/.ssh/id_rsa.pub`).
+pub fn read_default_ssh_public_key(user_home: &Path) -> Result<(PathBuf, String), Error> {
+    let file = ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"]
+        .iter()
+        .map(|name| user_home.join(".ssh").join(name))
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            Error::new(
+                Kind::Usage,
+                "ssh_key_missing",
+                format!("no SSH public key found in {}", user_home.join(".ssh").display()),
+            )
+            .remedy("Create a key with `ssh-keygen -t ed25519`, or set `use_ssh = false` (`cozy config set use_ssh false`)")
+        })?;
+    let key = read_ssh_public_key_file(&file)?;
+    Ok((file, key))
+}
+
 /// Persist whether anonymous performance data is sent (`calcifer.send_performance_data`). Returns the previous setting.
 pub fn set_send_performance_data(home: &Home, send: bool) -> Result<Option<bool>, Error> {
     set_calcifer(home, "send_performance_data", Some(toml_edit::value(send)), |config| config.calcifer.send_performance_data)
+}
+
+/// Atomically persist `[calcifer]` settings (`send_performance_data`, `dev_mode`, `use_ssh`) while
+/// preserving comments, unknown fields, and other sections. Enforces `use_ssh => dev_mode`.
+pub fn set_calcifer_settings(
+    home: &Home,
+    send_performance_data: bool,
+    dev_mode: bool,
+    use_ssh: bool,
+) -> Result<(), Error> {
+    validate_dev_ssh(dev_mode, use_ssh)?;
+    let path = home.config();
+    let shown = path.display().to_string();
+    let io = |error: platform::Error| Error::new(Kind::Unavailable, "config_write", error.to_string());
+    home.open().map_err(io)?;
+    let _held = platform::lock::LockFile::new(path.with_extension("lock"))
+        .lock(platform::lock::Kind::Exclusive)
+        .map_err(io)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(invalid(&shown, "", &error.to_string())),
+    };
+    let prev = Config::parse(&text, &shown)?.0;
+    let mut document: toml_edit::DocumentMut =
+        text.parse().map_err(|error| invalid(&shown, "", &format!("{error}")))?;
+    let send_changed = prev.calcifer.send_performance_data != Some(send_performance_data);
+    let dev_changed = prev.calcifer.dev_mode != dev_mode;
+    let ssh_changed = prev.calcifer.use_ssh != use_ssh;
+    if !send_changed && !dev_changed && !ssh_changed {
+        return Ok(());
+    }
+    if !document.contains_key("calcifer") {
+        document["calcifer"] = toml_edit::table();
+    }
+    let calcifer = document["calcifer"].as_table_like_mut().expect("validated Calcifer table");
+    if send_changed {
+        calcifer.insert("send_performance_data", toml_edit::value(send_performance_data));
+    }
+    if dev_changed {
+        calcifer.insert("dev_mode", toml_edit::value(dev_mode));
+    }
+    if ssh_changed {
+        calcifer.insert("use_ssh", toml_edit::value(use_ssh));
+    }
+    if dev_changed {
+        document.remove("dev_mode");
+    }
+    if ssh_changed {
+        document.remove("use_ssh");
+    }
+    let updated = document.to_string();
+    let _ = Config::parse(&updated, &shown)?;
+    platform::durable::replace(&path, updated.as_bytes(), 0o600).map_err(io)?;
+    Ok(())
 }
 
 /// Writes one `[calcifer]` key (`None`: removes it), unless it already reads as asked, and answers what it read before. Other
@@ -624,7 +740,17 @@ fn parse_table(text: &str, file: &str) -> Result<toml::Table, Error> {
 
 /// The table as a Config, naming each key this build does not read. A value `env` set is refused
 /// by its variable's name.
-fn extract(table: toml::Table, file: &str, env: &[(&str, &str)]) -> Result<(Config, Vec<String>), Error> {
+fn extract(mut table: toml::Table, file: &str, env: &[(&str, &str)]) -> Result<(Config, Vec<String>), Error> {
+    for key in ["dev_mode", "use_ssh"] {
+        if let Some(val) = table.remove(key) {
+            let calcifer = table
+                .entry("calcifer")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let Some(calcifer_table) = calcifer.as_table_mut() {
+                calcifer_table.entry(key).or_insert(val);
+            }
+        }
+    }
     if table
         .get("calcifer")
         .and_then(toml::Value::as_table)
@@ -654,6 +780,7 @@ fn extract(table: toml::Table, file: &str, env: &[(&str, &str)]) -> Result<(Conf
             }
         })?;
     config.normalize();
+    validate_dev_ssh(config.calcifer.dev_mode, config.calcifer.use_ssh)?;
     Ok((config, warnings))
 }
 
@@ -747,6 +874,54 @@ mod tests {
         assert!(warnings.is_empty());
         assert!(cfg.machine.vault_enabled);
         assert_eq!(cfg.machine.vault_quota_bytes, Some(25u64 << 30));
+    }
+
+    #[test]
+    fn dev_mode_and_use_ssh_defaults_and_strict_invariant() {
+        let (default_cfg, warnings) = Config::parse("", "config.toml").unwrap();
+        assert!(warnings.is_empty());
+        assert!(!default_cfg.calcifer.dev_mode);
+        assert!(!default_cfg.calcifer.use_ssh);
+
+        // `use_ssh = true` without `dev_mode = true` fails loudly (both under `[calcifer]` and top-level).
+        for raw in ["[calcifer]\nuse_ssh = true\n", "use_ssh = true\n", "[calcifer]\ndev_mode = false\nuse_ssh = true\n"] {
+            let err = Config::parse(raw, "config.toml").unwrap_err();
+            assert_eq!(err.kind, Kind::Usage);
+            assert_eq!(err.code, "use_ssh_requires_dev_mode");
+            assert!(err.message.contains("use_ssh requires dev_mode = true"), "unexpected: {}", err.message);
+        }
+
+        // `dev_mode = true` + `use_ssh = true` accepted cleanly with zero warnings (both placements).
+        for raw in ["[calcifer]\ndev_mode = true\nuse_ssh = true\n", "dev_mode = true\nuse_ssh = true\n"] {
+            let (cfg, warnings) = Config::parse(raw, "config.toml").unwrap();
+            assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+            assert!(cfg.calcifer.dev_mode);
+            assert!(cfg.calcifer.use_ssh);
+        }
+
+        // Persisting settings enforces invariant and round-trips through `~/.cozy/config.toml`.
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        assert_eq!(
+            set_calcifer_settings(&home, true, false, true).unwrap_err().code,
+            "use_ssh_requires_dev_mode"
+        );
+        set_calcifer_settings(&home, true, true, true).unwrap();
+        let saved = std::fs::read_to_string(home.config()).unwrap();
+        let (parsed, warnings) = Config::parse(&saved, "config.toml").unwrap();
+        assert!(warnings.is_empty());
+        assert!(parsed.calcifer.dev_mode);
+        assert!(parsed.calcifer.use_ssh);
+        // Disabling `dev_mode` while keeping `use_ssh = true` is rejected.
+        assert_eq!(
+            set_calcifer_settings(&home, true, false, true).unwrap_err().code,
+            "use_ssh_requires_dev_mode"
+        );
+        set_calcifer_settings(&home, true, false, false).unwrap();
+        let (parsed_off, _) = Config::parse(&std::fs::read_to_string(home.config()).unwrap(), "config.toml").unwrap();
+        assert!(!parsed_off.calcifer.dev_mode);
+        assert!(!parsed_off.calcifer.use_ssh);
     }
 
     #[test]

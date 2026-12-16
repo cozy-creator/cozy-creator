@@ -176,21 +176,15 @@ fn ssh_key(ctx: &Context, file: Option<&std::path::Path>) -> Result<String, Erro
                     .next("cozy machine rent <sku> --ssh <file>")
             })?,
     };
-    let text = std::fs::read_to_string(&file).map_err(|e| {
-        Error::new(Kind::Usage, "ssh_key_unreadable", format!("{}: {e}", file.display()))
+    let key = api::config::read_ssh_public_key_file(&file).map_err(|err| {
+        if err.code == "ssh_key_invalid" {
+            err.remedy("Provide the .pub file with --ssh <file>")
+        } else {
+            err
+        }
     })?;
-    let key = text.trim();
-    let one_line = !key.is_empty() && !key.contains(['\n', '\r', '\0']) && key.len() <= 8192;
-    if !one_line || key.contains("PRIVATE KEY") {
-        return Err(Error::new(
-            Kind::Usage,
-            "ssh_key_invalid",
-            format!("{} must contain one OpenSSH public key, not a private key", file.display()),
-        )
-        .remedy("Provide the .pub file with --ssh <file>"));
-    }
     output::say(ctx, &format!("root logs in with {}", file.display()));
-    Ok(key.to_owned())
+    Ok(key)
 }
 
 /// What the Hub says of a rental for a person to know: why it runs off the requester's continent.

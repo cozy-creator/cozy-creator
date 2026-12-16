@@ -677,7 +677,14 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         prompt_llm_images.push(to_llm_rgb(strip)?);
     }
 
-    let _ = send_stage_frame(writer, request_id, "encoding prompt");
+    crate::llm_client::prepare_prompt_encoding_stage(
+        llm_cache,
+        llm_cfg,
+        extras.hidden_states_path.as_deref(),
+        |stage| {
+            let _ = send_stage_frame(writer, request_id, stage);
+        },
+    )?;
     let prompt_bundles: Fibo2TextBundles = resolve_fibo2_bundles_cached(
         llm_cfg,
         llm_cache,

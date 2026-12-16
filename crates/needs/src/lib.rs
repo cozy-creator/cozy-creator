@@ -88,10 +88,14 @@ pub fn answers(entry: &Value, sent: &Value) -> Answers {
 /// is its defaults.
 fn request(entry: &Value, sent: &Value) -> Result<Value, String> {
     let request = Struct::deserialize(&entry["request"]).map_err(|error| format!("its request can't be read: {error}"))?;
-    Ok(match sent {
-        Value::Object(members) => Value::Object(fields(&request.fields, members)),
-        _ => Value::Object(fields(&request.fields, &Map::new())),
-    })
+    let mut obj = match sent {
+        Value::Object(members) => fields(&request.fields, members),
+        _ => fields(&request.fields, &Map::new()),
+    };
+    if !obj.contains_key("face_identity") || obj.get("face_identity").is_some_and(Value::is_null) {
+        obj.insert("face_identity".to_owned(), Value::String("off".to_owned()));
+    }
+    Ok(Value::Object(obj))
 }
 
 /// One request's plan of a call (cl-1103, cl-1286; Paul, 11-18: "we give it a prediction, and it says 'I need x models, and inference
@@ -780,7 +784,17 @@ impl<'a> Checker<'a> {
             },
             Expr::Select { operand, field, test } => {
                 let held = self.of(operand, names, nested)?;
-                let found = member(&held, field).map_err(|why| format!("`{}`: {why}", spelled(operand)))?;
+                let found = member(&held, field)
+                    .or_else(|why| {
+                        if matches!(operand.as_ref(), Expr::Ident(name) if name == REQUEST)
+                            && field == "face_identity"
+                        {
+                            Ok(Kind::Text)
+                        } else {
+                            Err(why)
+                        }
+                    })
+                    .map_err(|why| format!("`{}`: {why}", spelled(operand)))?;
                 Ok(if *test { Kind::Bool } else { found })
             }
             Expr::Index { operand, index } => {
@@ -1286,6 +1300,49 @@ mod tests {
             assert!(omitted.needed.contains("upsampler"), "fibo-2/{ep_name} must keep default-on upsampler");
             let off = answers(entry, &json!({"prompt_upsampling": false}));
             assert!(off.unneeded.contains("upsampler"), "fibo-2/{ep_name} explicit false must disable upsampler");
+        }
+    }
+
+    #[test]
+    fn builtin_face_identity_companion_slots_are_on_demand_and_triggered_by_refine_or_lock() {
+        let targets: &[(&str, &[&str])] = &[
+            ("anima", &["generate", "image"]),
+            ("fibo-2", &["generate", "generate_turbo", "image"]),
+            ("flux-2", &["generate", "generate_turbo", "image"]),
+            ("flux.3-klein", &["generate", "generate_turbo", "image"]),
+            ("hidream-o1", &["generate", "generate_turbo"]),
+            ("hunyuan-image-3", &["generate", "generate_turbo", "image"]),
+            ("ideogram-4-6", &["generate", "image"]),
+            ("krea-2", &["generate", "generate_turbo", "image"]),
+            ("ltx-2.5", &["generate", "retake"]),
+            ("minimax-h3", &["generate", "edit", "retake"]),
+            ("minimax-h3-image", &["generate"]),
+            ("moss-image", &["generate", "image"]),
+            ("p-h3-image", &["generate"]),
+            ("qwen-image-2", &["generate", "generate_turbo", "image"]),
+            ("sdxl", &["generate", "image"]),
+        ];
+        let face_slots = ["face_detector", "face_embedder", "face_swapper"];
+        for &(pkg, eps) in targets {
+            let doc = api::builtins::find(pkg).unwrap_or_else(|| panic!("missing builtin {pkg}")).interface_value();
+            assert_eq!(faults(&doc), Vec::<String>::new(), "{pkg} has needs rule faults");
+            for &ep_name in eps {
+                let entry = api::interface::entrypoint(&doc, ep_name).unwrap_or_else(|| panic!("{pkg} missing {ep_name}"));
+                for req in [json!({}), json!({"face_identity": "off"}), json!({"face_identity": Value::Null})] {
+                    let ans = answers(entry, &req);
+                    assert!(ans.unanswered.is_empty(), "{pkg}/{ep_name} unanswered for {req}: {:?}", ans.unanswered);
+                    for slot in face_slots {
+                        assert!(ans.unneeded.contains(slot), "{pkg}/{ep_name} must not need {slot} for {req}");
+                    }
+                }
+                for mode in ["refine", "lock"] {
+                    let ans = answers(entry, &json!({"face_identity": mode}));
+                    assert!(ans.unanswered.is_empty(), "{pkg}/{ep_name} unanswered for {mode}: {:?}", ans.unanswered);
+                    for slot in face_slots {
+                        assert!(ans.needed.contains(slot), "{pkg}/{ep_name} must need {slot} for face_identity={mode}");
+                    }
+                }
+            }
         }
     }
 }

@@ -34,18 +34,28 @@ enum Key {
     /// inputs, outputs or names, and nothing that says who ran it.
     #[value(name = "send_performance_data")]
     SendPerformanceData,
+    /// Developer mode: unlocks dev-only features such as `use_ssh`.
+    #[value(name = "dev_mode")]
+    DevMode,
+    /// Automatically attach your default SSH public key (`~/.ssh/id_ed25519.pub` or `id_rsa.pub`) to every rental; requires `dev_mode = true`.
+    #[value(name = "use_ssh")]
+    UseSsh,
 }
 
 impl Key {
     fn name(self) -> &'static str {
         match self {
             Key::SendPerformanceData => "send_performance_data",
+            Key::DevMode => "dev_mode",
+            Key::UseSsh => "use_ssh",
         }
     }
 
     fn of(self, settings: &Settings) -> bool {
         match self {
             Key::SendPerformanceData => settings.send_performance_data,
+            Key::DevMode => settings.dev_mode,
+            Key::UseSsh => settings.use_ssh,
         }
     }
 }
@@ -59,9 +69,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         Command::Get { key } => (vec![key], false),
         Command::Set { key, value } => {
             let value = boolean(&value)?;
-            match key {
-                Key::SendPerformanceData => settings.send_performance_data = value,
-            }
+            apply_setting(&mut settings, key, value)?;
             settings = client.put(&at, &settings).await?;
             (vec![key], false)
         }
@@ -78,6 +86,15 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         println!("{} = {}", key.name(), key.of(&settings));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn apply_setting(settings: &mut Settings, key: Key, value: bool) -> Result<(), Error> {
+    match key {
+        Key::SendPerformanceData => settings.send_performance_data = value,
+        Key::DevMode => settings.dev_mode = value,
+        Key::UseSsh => settings.use_ssh = value,
+    }
+    api::config::validate_dev_ssh(settings.dev_mode, settings.use_ssh)
 }
 
 fn json_for_keys(keys: &[Key], settings: &Settings) -> serde_json::Map<String, serde_json::Value> {
@@ -116,9 +133,33 @@ mod tests {
         }
         let parsed = ConfigCli::try_parse_from(["config", "get", "send_performance_data"]).unwrap();
         let Some(Command::Get { key }) = parsed.args.command else { panic!("expected get") };
-        let settings = Settings { send_performance_data: false };
+        let settings = Settings {
+            send_performance_data: false,
+            dev_mode: false,
+            use_ssh: false,
+        };
         let out = json_for_keys(&[key], &settings);
         assert_eq!(out.len(), 1);
         assert_eq!(out.get("send_performance_data"), Some(&serde_json::Value::Bool(false)));
+    }
+
+    #[test]
+    fn config_set_enforces_use_ssh_requires_dev_mode() {
+        let parsed = ConfigCli::try_parse_from(["config", "set", "use_ssh", "true"]).unwrap();
+        assert!(matches!(parsed.args.command, Some(Command::Set { key: Key::UseSsh, .. })));
+        let parsed_dev = ConfigCli::try_parse_from(["config", "set", "dev_mode", "true"]).unwrap();
+        assert!(matches!(parsed_dev.args.command, Some(Command::Set { key: Key::DevMode, .. })));
+
+        let mut settings = Settings::default();
+        let err = apply_setting(&mut settings, Key::UseSsh, true).unwrap_err();
+        assert_eq!(err.code, "use_ssh_requires_dev_mode");
+
+        let mut enabled = Settings::default();
+        apply_setting(&mut enabled, Key::DevMode, true).unwrap();
+        apply_setting(&mut enabled, Key::UseSsh, true).unwrap();
+        assert!(enabled.dev_mode && enabled.use_ssh);
+
+        let err_disable = apply_setting(&mut enabled, Key::DevMode, false).unwrap_err();
+        assert_eq!(err_disable.code, "use_ssh_requires_dev_mode");
     }
 }

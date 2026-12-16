@@ -43,6 +43,7 @@ test("stages.json matches descriptive engine & runtime loading stages without re
     ["loading video decoder on GPU 0", "Loading video decoder on GPU 0"],
     ["loading audio decoder on GPU 0", "Loading audio decoder on GPU 0"],
     ["loading decoder on GPU 1", "Loading decoder on GPU 1"],
+    ["loading text encoder", "Loading text encoder"],
     ["loading the models", "Loading the models"],
   ]) {
     const entry = stageOf(raw)
@@ -91,7 +92,7 @@ test("workWords and eta replace 'time left unknown' with informative first-run &
       eta_basis: "steps",
     },
   })
-  assert.equal(workWords(steppingRun, 120_000), "Rendering, step 4 of 20 · 14s left")
+  assert.equal(workWords(steppingRun, 120_000), "Denoising, step 4 of 20 · 14s left")
   assert.equal(eta(steppingRun), "14s left")
 
   // JSON `eta_s: null` still triggers `firstRun()` cleanly.
@@ -106,8 +107,8 @@ test("workWords and eta replace 'time left unknown' with informative first-run &
   assert.equal(workWords(jsonNullFirstRun, 112_000), "Loading 3 models (24.5GB) on GPU 0 · 12s (first run)")
 
   // RunDrawer suppresses duplicated ETA via `{ includeEta: false }`, while elapsed works on active runs with unknown ETA.
-  assert.equal(progressWords(steppingRun, { includeEta: false }), "Rendering · step 4 of 20")
-  assert.equal(progressWords(steppingRun), "Rendering · step 4 of 20 · 14s left")
+  assert.equal(progressWords(steppingRun, { includeEta: false }), "Denoising · step 4 of 20")
+  assert.equal(progressWords(steppingRun), "Denoising · step 4 of 20 · 14s left")
   const noEtaRun = makeRun({
     status: "queued",
     started_at_ms: null,
@@ -169,6 +170,33 @@ test("stages.json recognizes 'expanding prompt' as working/token stage", async (
   assert.equal(stageName("expanding prompt"), "Expanding prompt")
   assert.equal(countWords({ stage: "expanding prompt", completed: 0, total: 0, bytes_done: 0, bytes_total: 0 }), "")
   assert.equal(stageLine({ stage: "expanding prompt", completed: 19, total: 0, bytes_done: 0, bytes_total: 0 }), "Expanding prompt, 19 tokens")
+})
+
+test("stages.json uses plain, obvious run stage labels", async () => {
+  const { stageName, stageOf } = await loadTs("panels/runs/words.ts")
+  for (const [raw, expected, phase] of [
+    ["loading text encoder", "Loading text encoder", "loading"],
+    ["encoding prompt", "Encoding prompt", "working"],
+    ["condition_text", "Encoding prompt", "working"],
+    ["tokenize", "Tokenizing prompt", "working"],
+    ["encoding reference images", "Encoding reference images", "working"],
+    ["encoding pictures", "Encoding reference images", "working"],
+    ["condition_media", "Encoding reference images", "working"],
+    ["conditioning", "Preparing inputs", "working"],
+    ["condition", "Preparing inputs", "working"],
+    ["reading", "Preparing inputs", "working"],
+    ["capturing graphs", "Capturing CUDA graphs", "compiling"],
+    ["compiling flash attention", "Compiling flash attention", "compiling"],
+    ["copying fp8 kernels", "Loading fp8 kernels", "compiling"],
+    ["checking attention", "Checking attention", "compiling"],
+    ["denoise", "Denoising", "working"],
+    ["denoising", "Denoising", "working"],
+  ]) {
+    const entry = stageOf(raw)
+    assert.ok(entry, `stage ${raw} must match in stages.json`)
+    assert.equal(entry.phase, phase, `stage ${raw} phase`)
+    assert.equal(stageName(raw), expected, `stage ${raw} label`)
+  }
 })
 
 test("board presentation shows live elapsed time across active non-settled phases when ETA is unknown", async () => {

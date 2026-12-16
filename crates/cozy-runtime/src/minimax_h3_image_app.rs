@@ -779,7 +779,14 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     }
 
     // 2. Extract real Qwen3-VL layer-50 conditioning via `cozy-llama` or precomputed override.
-    let _ = send_stage_frame(writer, request_id, "encoding prompt");
+    crate::llm_client::prepare_prompt_encoding_stage(
+        llm_cache,
+        llm_cfg,
+        req.hidden_states_path.as_deref(),
+        |stage| {
+            let _ = send_stage_frame(writer, request_id, stage);
+        },
+    )?;
     let text_hs = prepare_minimax_h3_image_conditioning_cached(
         effective_prompt,
         &ref_decoded,

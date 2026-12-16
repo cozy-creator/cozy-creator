@@ -2714,6 +2714,12 @@ pub struct Settings {
     /// Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
     /// outputs or names, and nothing that says who ran it (cl-1006).
     pub send_performance_data: bool,
+    /// Developer mode: unlocks dev-only features such as `use_ssh`.
+    #[serde(default)]
+    pub dev_mode: bool,
+    /// Automatically attach the local default SSH public key to every rental; requires `dev_mode = true`.
+    #[serde(default)]
+    pub use_ssh: bool,
 }
 
 /// `GET /v1/status`: this Calcifer at a glance. It never waits on a Hub.

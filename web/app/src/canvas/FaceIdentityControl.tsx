@@ -124,7 +124,12 @@ export function FaceIdentityControl({ name, view }: { name: string; view: Elemen
       className={`face-id-bar canvas-control ${matchOn ? "is-on" : ""}`}
       data-face-identity={mode}
     >
-      <span className="face-id-label">Face</span>
+      <span
+        className="face-id-label"
+        title="Face identity preservation: Off (no face post-pass), Refine (zoomed face detail refinement), Lock (post-gen face identity swap)"
+      >
+        Face
+      </span>
       <div className="face-id-modes" role="radiogroup" aria-label="Face identity">
         {FACE_IDENTITY_MODES.map((option) => {
           const active = mode === option

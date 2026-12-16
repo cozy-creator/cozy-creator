@@ -2359,7 +2359,14 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         }
     }
 
-    let _ = send_stage_frame(writer, request_id, "encoding prompt");
+    crate::llm_client::prepare_prompt_encoding_stage(
+        llm_cache,
+        llm_cfg,
+        req.precomputed_hidden_states.as_deref(),
+        |stage| {
+            let _ = send_stage_frame(writer, request_id, stage);
+        },
+    )?;
     let hs: ExtractedHiddenStates = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
