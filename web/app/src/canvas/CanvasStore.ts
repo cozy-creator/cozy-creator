@@ -61,6 +61,7 @@ import { addOnsOn, comingOff, goingOn, holdsPictures, migratePromptField, readsB
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
+import { rewriteStore } from "./rewriteStore"
 import { plainProject } from "../app/view"
 import { settled } from "../panels/runs/words"
 
@@ -579,6 +580,7 @@ export class CanvasStore {
     this.ahead.set(new Map())
     this.viewport?.replaceNodes([])
     this.detach()
+    rewriteStore.abortProject(this.projectId)
     this.projectId = null
     this.state = null; this.rows = null; this.cardsRead = undefined
     this.typing = null; this.gesture = null; this.pulling = null
@@ -775,7 +777,7 @@ export class CanvasStore {
               : words
     if (number !== undefined && next !== words) this.setDraft(name, field, next)
     this.focusing = name
-    this.patch(name, { hereWords: true })
+    this.patch(name, { hereWords: true, watch: undefined })
   }
 
   /** What a box's fields mention, in order. */
@@ -1252,6 +1254,9 @@ export class CanvasStore {
         if (view.over && over?.length !== view.over.length) change.over = over?.length ? over : undefined
         let landing: VersionPrefix | undefined
         if (view.asset !== asset || view.landed) {
+          if ((view.asset?.tool ?? null) !== (asset.tool ?? null)) {
+            rewriteStore.abortNode(this.projectId, this.ids.get(asset.name) ?? asset.name)
+          }
           // What its tool's rules chose moved by a write of this page's (cl-1281): the triggers go with it.
           const mine = Boolean(view.writing) || view.pending === NOT_YET || (asset.etag != null && (asset.etag === view.known || Boolean(this.own.get(asset.name)?.has(asset.etag))))
           chose(this, asset.name, view.asset?.chosen, asset.chosen, mine)
@@ -1744,7 +1749,12 @@ export class CanvasStore {
     const asset = this.get(name)?.asset
     if (!asset) return
     this.looked(name)
-    this.patch(name, { watch: undefined, ...(["image", "video"].includes(asset.kind) ? { hereWords: undefined, continuing: undefined, continuingFps: undefined } : {}) })
+    this.patch(name, {
+      watch: undefined,
+      ...((asset.tool && !asset.timeline) || ["image", "video"].includes(asset.kind)
+        ? { hereWords: undefined, continuing: undefined, continuingFps: undefined }
+        : {}),
+    })
     this.view(name, number === asset.version ? undefined : number)
     if (asset.kind === "image") return
     if (!asset.tool || asset.timeline) return
@@ -1897,6 +1907,7 @@ export class CanvasStore {
     // machine coming up, it's that take.
     const take = also.take ?? newTakeId()
     const id = this.ids.get(key)
+    rewriteStore.resetNode(this.projectId, id ?? key)
     if (!also.take && id) this.aims.set(id, take)
     also = { ...also, take }
     if (!view.taking?.some((held) => held.id === take)) this.patch(key, { taking: [...(view.taking ?? []), { id: take, until: NOT_YET }] })
@@ -2295,6 +2306,7 @@ export class CanvasStore {
     const wont = wontGoOn(tool, view.asset, key)
     if (wont) return void say(wont)
     if (readsBox(tool, view.asset)) return void this.madeFrom(key, view.asset, tool)
+    rewriteStore.abortNode(this.projectId, this.ids.get(key) ?? key)
     void this.save(key)
     const step = goingOn(view.asset, { ...view.asset.fields, ...view.sent, ...view.drafts }, this.tools.get().get(view.asset.tool ?? ""), tool, view.viewed)
     this.retool(key, step, step.lost.length ? `${name} now uses ${toolName(tool)}, which doesn't take ${step.lost.join(" or ")}` : undefined)
@@ -2329,6 +2341,7 @@ export class CanvasStore {
     const key = this.resolveName(name)
     const view = this.views.get(key)
     if (!view?.asset) return
+    rewriteStore.abortNode(this.projectId, this.ids.get(key) ?? key)
     void this.save(key)
     const before = view.asset.tool ?? ""
     const known = isAutoTool(before) ? autoToolForKind(view.asset.kind) : this.tools.get().get(before)
@@ -2631,6 +2644,7 @@ export class CanvasStore {
 
   private removeNode(name: string) {
     const id = this.ids.get(name)
+    rewriteStore.abortNode(this.projectId, id ?? name)
     const focused = this.inPlace?.name === name || this.focusedName.get() === name
     this.unsettled.delete(name)
     this.views.delete(name)
@@ -3155,6 +3169,7 @@ export class CanvasStore {
     const view = this.views.get(key)
     if (!view?.asset) return
     if (view.asset.tool === tool || (isAutoTool(tool) && isAutoTool(view.asset.tool))) return
+    rewriteStore.abortNode(this.projectId, this.ids.get(key) ?? key)
     void this.save(key)
     const fromTool = isAutoTool(view.asset.tool)
       ? autoToolForKind(view.asset.kind)
@@ -3831,6 +3846,7 @@ export class CanvasStore {
         this.pauses.delete(snap.name)
         const id = this.ids.get(snap.name)
         if (id) this.typedFrom.delete(id)
+        rewriteStore.abortNode(this.projectId, id ?? snap.name)
         this.patch(snap.name, { drafts: undefined, sent: undefined, sentUntil: undefined })
         overlays.push(this.overlay(snap.name, rowOf(snap.view.asset)))
         this.reshape(snap.name)
