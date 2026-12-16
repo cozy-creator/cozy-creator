@@ -6899,8 +6899,34 @@ impl ExecutorSession {
                 ..Frame::default()
             });
         }
-        if let Some(plugin) = self.wasm_plugin.clone() {
-            if invoke.target_devices.len() > 1 {
+        let t0 = Instant::now();
+        // Unified fail-closed device validation BEFORE wasm_plugin, quantize, and model dispatch:
+        // rejects negative/duplicate `Invoke.target_devices` (`invalid_target_devices`) and any
+        // multi-GPU request (`unsupported_multi_gpu`, checking raw `Start.devices` token count
+        // before collapsing against `CUDA_VISIBLE_DEVICES`).
+        let target_label = if self.wasm_plugin.is_some() {
+            format!("wasm/{}", invoke.entrypoint)
+        } else if let Some(c) = self.constructions.get(&invoke.construction) {
+            format!("{}/{}", c.family().as_str(), invoke.entrypoint)
+        } else {
+            format!("unknown/{}", invoke.entrypoint)
+        };
+        let cvd = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+        let (devices, target_devs) = match resolve_and_validate_invoke_devices(
+            &self.devices,
+            &invoke.target_devices,
+            cvd.as_deref(),
+            &target_label,
+        ) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                self.prepared.remove(&invoke.request_id);
+                self.prepared_quantize.remove(&invoke.request_id);
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                let (code, message) = match err {
+                    InvokeDeviceError::InvalidTargetDevices(msg) => ("invalid_target_devices", msg),
+                    InvokeDeviceError::UnsupportedMultiGpu(msg) => ("unsupported_multi_gpu", msg),
+                };
                 return Ok(Frame {
                     reply: "invoke".into(),
                     ok: true,
@@ -6909,19 +6935,21 @@ impl ExecutorSession {
                     outcome: Some(Outcome {
                         terminal: "refused".into(),
                         origin: "runtime".into(),
-                        code: "unsupported_multi_gpu".into(),
-                        message: format!(
-                            "multi-GPU execution on devices {:?} is not supported for wasm plugin entrypoint {}: supported degrees are [1]",
-                            invoke.target_devices, invoke.entrypoint
-                        ),
+                        code: code.into(),
+                        message,
                         traceback: String::new(),
+                    }),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        ..Default::default()
                     }),
                     ..Frame::default()
                 });
             }
+        };
+        if let Some(plugin) = self.wasm_plugin.clone() {
             return self.on_invoke_wasm(plugin, invoke, writer);
         }
-        let t0 = Instant::now();
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
         let prepared = self.prepared.remove(&invoke.request_id);
         let prepared_quantize = self.prepared_quantize.remove(&invoke.request_id);
@@ -7071,106 +7099,6 @@ impl ExecutorSession {
             .as_ref()
             .map(|p| Arc::clone(&p.cancelled))
             .unwrap_or_else(|| acquire_cancel_flag(&self.cancelled_ids, &invoke.request_id));
-
-        // Resolve and validate effective target GPU ordinals for this invoke (`Invoke::target_devices`
-        // is the single source of truth; `Start::devices` is only a single-GPU fallback when omitted).
-        let (devices, target_devs): (String, Vec<i32>) = if !invoke.target_devices.is_empty() {
-            if invoke.target_devices.iter().any(|&d| d < 0) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(Frame {
-                    reply: "invoke".into(),
-                    ok: true,
-                    request_id: invoke.request_id.clone(),
-                    quiescent: true,
-                    outcome: Some(Outcome {
-                        terminal: "refused".into(),
-                        origin: "runtime".into(),
-                        code: "invalid_target_devices".into(),
-                        message: format!(
-                            "Invoke.target_devices contains negative GPU ordinal(s): {:?}",
-                            invoke.target_devices
-                        ),
-                        traceback: String::new(),
-                    }),
-                    metrics: Some(Metrics {
-                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                        ..Default::default()
-                    }),
-                    ..Frame::default()
-                });
-            }
-            let mut devs = invoke.target_devices.clone();
-            devs.sort_unstable();
-            if devs.windows(2).any(|w| w[0] == w[1]) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(Frame {
-                    reply: "invoke".into(),
-                    ok: true,
-                    request_id: invoke.request_id.clone(),
-                    quiescent: true,
-                    outcome: Some(Outcome {
-                        terminal: "refused".into(),
-                        origin: "runtime".into(),
-                        code: "invalid_target_devices".into(),
-                        message: format!(
-                            "Invoke.target_devices contains duplicate GPU ordinal(s): {:?}",
-                            invoke.target_devices
-                        ),
-                        traceback: String::new(),
-                    }),
-                    metrics: Some(Metrics {
-                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                        ..Default::default()
-                    }),
-                    ..Frame::default()
-                });
-            }
-            let spec = devs
-                .iter()
-                .map(|d| d.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            (spec, devs)
-        } else if !self.devices.trim().is_empty() {
-            (self.devices.clone(), parse_all_cuda_devices(&self.devices))
-        } else {
-            (String::new(), Vec::new())
-        };
-
-        // Fail closed on multi-GPU dispatch: never silently drop `target_devs[1..]` and execute
-        // single-GPU on GPU 0 while leaving follower GPUs idle. Only models/entrypoints with real
-        // compiled multi-rank execution registered in `Hello::parallel_capabilities` may run on
-        // multiple GPUs.
-        if target_devs.len() > 1 {
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let family = self
-                .constructions
-                .get(&invoke.construction)
-                .map(|c| c.family().as_str())
-                .unwrap_or("unknown");
-            let message = format!(
-                "multi-GPU execution on devices {target_devs:?} is not supported for {family}/{}: supported degrees are [1]",
-                invoke.entrypoint
-            );
-            return Ok(Frame {
-                reply: "invoke".into(),
-                ok: true,
-                request_id: invoke.request_id.clone(),
-                quiescent: true,
-                outcome: Some(Outcome {
-                    terminal: "refused".into(),
-                    origin: "runtime".into(),
-                    code: "unsupported_multi_gpu".into(),
-                    message,
-                    traceback: String::new(),
-                }),
-                metrics: Some(Metrics {
-                    handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
-                    ..Default::default()
-                }),
-                ..Frame::default()
-            });
-        }
 
         // Preempt any speculative `PreEncodeText` currently running on our target GPU(s) so an
         // arriving DiT or Ulysses gang acquires immediately without waiting behind speculative TE.
@@ -12253,6 +12181,69 @@ fn parse_all_cuda_devices(devices: &str) -> Vec<i32> {
         ordinals.push(parse_first_cuda_device(devices));
     }
     ordinals
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InvokeDeviceError {
+    InvalidTargetDevices(String),
+    UnsupportedMultiGpu(String),
+}
+
+/// Resolve and validate the executor-visible logical CUDA ordinals for an `Invoke`.
+///
+/// Enforces fail-closed invariants across every invoke path (`wasm_plugin`, `quantize`, and
+/// native model dispatch):
+/// - Rejects negative or duplicate ordinals in `Invoke.target_devices` (`InvalidTargetDevices`).
+/// - Rejects any `> 1` device request (`UnsupportedMultiGpu`) — including checking raw token
+///   count on `Start.devices` *before* mapping against `CUDA_VISIBLE_DEVICES` so `"0,1"` under
+///   single-GPU `CUDA_VISIBLE_DEVICES="0"` never silently collapses to `[0]`.
+fn resolve_and_validate_invoke_devices(
+    session_devices: &str,
+    invoke_target_devices: &[i32],
+    cuda_visible_devices: Option<&str>,
+    target_label: &str,
+) -> Result<(String, Vec<i32>), InvokeDeviceError> {
+    if !invoke_target_devices.is_empty() {
+        if invoke_target_devices.iter().any(|&d| d < 0) {
+            return Err(InvokeDeviceError::InvalidTargetDevices(format!(
+                "Invoke.target_devices contains negative GPU ordinal(s): {invoke_target_devices:?}"
+            )));
+        }
+        let mut devs = invoke_target_devices.to_vec();
+        devs.sort_unstable();
+        if devs.windows(2).any(|w| w[0] == w[1]) {
+            return Err(InvokeDeviceError::InvalidTargetDevices(format!(
+                "Invoke.target_devices contains duplicate GPU ordinal(s): {invoke_target_devices:?}"
+            )));
+        }
+        if devs.len() > 1 {
+            return Err(InvokeDeviceError::UnsupportedMultiGpu(format!(
+                "multi-GPU execution on devices {devs:?} is not supported for {target_label}: supported degrees are [1]"
+            )));
+        }
+        let spec = devs
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        return Ok((spec, devs));
+    }
+
+    let raw_tokens: Vec<&str> = session_devices
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_tokens.is_empty() {
+        return Ok((String::new(), Vec::new()));
+    }
+    if raw_tokens.len() > 1 {
+        return Err(InvokeDeviceError::UnsupportedMultiGpu(format!(
+            "multi-GPU execution on Start.devices {session_devices:?} is not supported for {target_label}: supported degrees are [1]"
+        )));
+    }
+    let ord = resolve_cuda_device_ordinal(raw_tokens[0], cuda_visible_devices);
+    Ok((session_devices.to_owned(), vec![ord]))
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -23595,6 +23586,83 @@ mod tests {
             let outcome = reply.outcome.as_ref().expect("typed Outcome");
             assert_eq!(outcome.terminal, "refused");
             assert_eq!(outcome.code, "invalid_target_devices");
+        }
+    }
+
+    #[test]
+    fn resolve_and_validate_invoke_devices_blocks_multi_token_start_devices_under_single_cvd() {
+        // Regression test: `Start.devices = "0,1"` under single-GPU `CUDA_VISIBLE_DEVICES="0"`
+        // MUST fail closed with `UnsupportedMultiGpu` rather than collapsing `[0, 0] -> [0]`!
+        let err = resolve_and_validate_invoke_devices("0,1", &[], Some("0"), "flux2/generate")
+            .unwrap_err();
+        assert!(matches!(err, InvokeDeviceError::UnsupportedMultiGpu(_)));
+
+        let uuid_err = resolve_and_validate_invoke_devices(
+            "GPU-aaaa,GPU-bbbb",
+            &[],
+            Some("GPU-aaaa"),
+            "minimax-h3/generate",
+        )
+        .unwrap_err();
+        assert!(matches!(uuid_err, InvokeDeviceError::UnsupportedMultiGpu(_)));
+
+        // Single-device `Start.devices` under partitioned `CUDA_VISIBLE_DEVICES` resolves cleanly.
+        assert_eq!(
+            resolve_and_validate_invoke_devices("1", &[], Some("1"), "flux2/generate").unwrap(),
+            ("1".to_owned(), vec![0])
+        );
+        assert_eq!(
+            resolve_and_validate_invoke_devices("", &[0], Some("1"), "flux2/generate").unwrap(),
+            ("0".to_owned(), vec![0])
+        );
+        assert_eq!(
+            resolve_and_validate_invoke_devices("", &[], None, "quantize").unwrap(),
+            (String::new(), Vec::new())
+        );
+
+        // Negative and duplicate `Invoke.target_devices` fail closed with `InvalidTargetDevices`.
+        assert!(matches!(
+            resolve_and_validate_invoke_devices("0", &[-1], None, "wasm/run"),
+            Err(InvokeDeviceError::InvalidTargetDevices(_))
+        ));
+        assert!(matches!(
+            resolve_and_validate_invoke_devices("0", &[0, 0], None, "wasm/run"),
+            Err(InvokeDeviceError::InvalidTargetDevices(_))
+        ));
+        assert!(matches!(
+            resolve_and_validate_invoke_devices("0", &[0, 1], None, "wasm/run"),
+            Err(InvokeDeviceError::UnsupportedMultiGpu(_))
+        ));
+    }
+
+    #[test]
+    fn invoke_quantize_with_multi_gpu_or_invalid_target_devices_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool-quant");
+
+        for (req_id, bad_devs, expected_code) in [
+            ("req-quant-multi", vec![0, 1], "unsupported_multi_gpu"),
+            ("req-quant-neg", vec![-1], "invalid_target_devices"),
+            ("req-quant-dup", vec![1, 1], "invalid_target_devices"),
+        ] {
+            let mut invoke = match sample_invoke_command(req_id, &spool) {
+                Command::Invoke(inv) => *inv,
+                _ => unreachable!(),
+            };
+            invoke.entrypoint = api::interface::RECIPES.into();
+            invoke.target_devices = bad_devs;
+            let frames = round_trip_commands(
+                vec![sample_start_command(), Command::Invoke(Box::new(invoke))],
+                ServerConfig {
+                    cpu_smoke_mode: true,
+                    ..ServerConfig::default()
+                },
+            );
+            let reply = frames.last().expect("invoke reply");
+            assert!(reply.ok && reply.quiescent);
+            let outcome = reply.outcome.as_ref().expect("typed Outcome");
+            assert_eq!(outcome.terminal, "refused");
+            assert_eq!(outcome.code, expected_code);
         }
     }
 }

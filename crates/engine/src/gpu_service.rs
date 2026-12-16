@@ -2686,18 +2686,19 @@ impl Pool {
             .collect::<Vec<_>>()
             .join(","))
     }
-    /// Physical GPU ordinals for `gpus` starting at envelope index `start`, sent verbatim in
-    /// `Invoke.target_devices` as the single source of truth for GPU assignment (empty for CPU).
-    fn lane_target_devices(&self, start: usize, gpus: &[Device]) -> Vec<i32> {
-        gpus.iter()
-            .enumerate()
-            .map(|(offset, d)| {
-                self.inventory(&d.entry)
-                    .map(|row| row.device_index as i32)
-                    .or_else(|| d.entry.trim().parse::<i32>().ok())
-                    .unwrap_or((start + offset) as i32)
-            })
-            .collect()
+    /// Executor-visible logical CUDA ordinals for `gpus` starting at envelope index `start`, sent
+    /// in `Invoke.target_devices` as the single source of truth for GPU assignment (empty for CPU).
+    ///
+    /// - A lane-attached node-wide daemon is sealed to `all_devices()` (`0..N`), so envelope slots
+    ///   `start..start + gpus.len()` map directly to logical ordinals `start..start + gpus.len()`.
+    /// - A standalone per-lane spawned executor is sealed to `lane_devices(start, degree)`, so its
+    ///   CUDA-visible logical ordinals are always `0..gpus.len()`.
+    fn lane_target_devices(&self, start: usize, gpus: &[Device], lane_attached: bool) -> Vec<i32> {
+        if gpus.is_empty() {
+            return Vec::new();
+        }
+        let base = if lane_attached { start } else { 0 };
+        (0..gpus.len()).map(|offset| (base + offset) as i32).collect()
     }
     /// Every GPU in this machine's envelope, comma-separated (used to seal the single node-wide
     /// `cozy-runtime` daemon across GPUs `0..N-1`).
@@ -7045,7 +7046,8 @@ impl Pool {
             false => error,
         };
         let lane = self.lane_devices(start, degree)?;
-        let target_devices = self.lane_target_devices(start, gpus);
+        let target_devices =
+            self.lane_target_devices(start, gpus, session.executor.is_lane_attached());
         let mut callbacks = Callbacks {
             engine,
             pool: self,
@@ -11253,26 +11255,38 @@ if __name__ == "__main__":
     }
 
     #[test]
-    fn lane_target_devices_populates_exact_gpu_ordinals_and_empty_for_cpu() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
-        let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" }))
-            .expect("gpu config");
-        let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
+    fn lane_target_devices_populates_executor_visible_logical_ordinals_and_empty_for_cpu() {
+        // Test partitioned physical envelope ("2,3") AND UUID-addressed envelope ("GPU-aaaa,GPU-bbbb")
+        // so both node-daemon (`lane_attached = true`, sealed to `all_devices()`) and standalone
+        // per-lane executors (`lane_attached = false`, sealed to `lane_devices(start, degree)`)
+        // always emit executor-visible logical CUDA ordinals matching `CUDA_VISIBLE_DEVICES`.
+        for devices in ["2,3", "GPU-aaaa,GPU-bbbb"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+            let cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": devices }))
+                .expect("gpu config");
+            let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
 
-        let cpu_lane = pool.lane(0, 0).expect("cpu lane");
-        assert!(pool.lane_target_devices(0, cpu_lane).is_empty());
+            let cpu_lane = pool.lane(0, 0).expect("cpu lane");
+            assert!(pool.lane_target_devices(0, cpu_lane, true).is_empty());
+            assert!(pool.lane_target_devices(0, cpu_lane, false).is_empty());
 
-        let gpu0 = pool.lane(0, 1).expect("gpu 0 lane");
-        assert_eq!(pool.lane_target_devices(0, gpu0), vec![0]);
+            let gpu0 = pool.lane(0, 1).expect("envelope slot 0");
+            assert_eq!(pool.lane_target_devices(0, gpu0, true), vec![0]);
+            assert_eq!(pool.lane_target_devices(0, gpu0, false), vec![0]);
 
-        let gpu1 = pool.lane(1, 1).expect("gpu 1 lane");
-        assert_eq!(pool.lane_target_devices(1, gpu1), vec![1]);
+            // Envelope slot 1: node daemon sees all 2 devices so slot 1 is logical ordinal 1;
+            // standalone executor is sealed to just slot 1 so its logical CUDA ordinal is 0!
+            let gpu1 = pool.lane(1, 1).expect("envelope slot 1");
+            assert_eq!(pool.lane_target_devices(1, gpu1, true), vec![1]);
+            assert_eq!(pool.lane_target_devices(1, gpu1, false), vec![0]);
 
-        let gang01 = pool.lane(0, 2).expect("gang 0..2 lane");
-        assert_eq!(pool.lane_target_devices(0, gang01), vec![0, 1]);
+            let gang01 = pool.lane(0, 2).expect("gang 0..2");
+            assert_eq!(pool.lane_target_devices(0, gang01, true), vec![0, 1]);
+            assert_eq!(pool.lane_target_devices(0, gang01, false), vec![0, 1]);
 
-        pool.stop().expect("stop pool");
+            pool.stop().expect("stop pool");
+        }
     }
 
     #[test]

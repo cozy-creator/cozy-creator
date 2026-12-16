@@ -418,8 +418,9 @@ pub struct Invoke {
     /// machine's model store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<PathBuf>,
-    /// Single source of truth for physical GPU ordinals targeted by this invoke (e.g. `[0]`,
-    /// `[1]`, `[0, 1]`). Empty only for CPU / deviceless entrypoints (`accelerator == false`).
+    /// Single source of truth for executor-visible logical CUDA ordinals targeted by this invoke
+    /// (matching the executor's `CUDA_VISIBLE_DEVICES` mask, e.g. `[0]`, `[1]`, `[0, 1]`).
+    /// Empty only for CPU / deviceless entrypoints (`accelerator == false`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_devices: Vec<i32>,
 }

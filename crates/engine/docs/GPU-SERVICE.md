@@ -106,8 +106,8 @@ The machine builds its `GpuConfig` at start (`serve.rs`) from its GPUs and `conf
   (cgroups, tokens) are killed and removed. A leader still tearing down (no pidfd yet) is watched by sampling.
 - Multi-GPU execution (degree K > 1): hosted in-process by the node-wide `cozy-runtime` daemon
   (`Hello::multi_lane == 1`, zero follower OS processes). Engine populates `Invoke.target_devices`
-  with the assigned physical GPU ordinals on every GPU invoke as the single source of truth;
-  `cozy-runtime` fails closed with typed error code `unsupported_multi_gpu` whenever
+  with the assigned executor-visible logical CUDA ordinals on every GPU invoke as the single source
+  of truth; `cozy-runtime` fails closed with typed error code `unsupported_multi_gpu` whenever
   `target_devices.len() > 1` targets a model/entrypoint without compiled multi-rank execution.
   Legacy multi-process `RankGroup` / `follower_pids` formation and `Start`/`Load.sequence_parallel_degree`
   have been removed.

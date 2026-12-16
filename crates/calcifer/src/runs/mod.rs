@@ -912,7 +912,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             }
             offers = offered;
         }
-        Resolved::Release { package, card, .. } if matches!(on, On::New(None)) => {
+        Resolved::Release { package, card, .. } if should_consider_instead_of_renting(&on, ask.gpus) => {
             let run = Weighed { hub: &hub, package, release: &card.release, function: &callable.name, spec: &submit.spec, size, gpus, gpu: needs_gpu };
             if let Some((machine, said, offered)) = instead_of_renting(api, run).await {
                 // Not what was asked: said as a warning, which every client shows.
@@ -1113,6 +1113,10 @@ fn project_of(api: &Api, ask: &RunRequest) -> Result<Option<PathBuf>, Error> {
         return Err(api::calcifer::project::unnamed());
     }
     Ok(project)
+}
+
+fn should_consider_instead_of_renting(on: &On, gpus: Option<u32>) -> bool {
+    matches!(on, On::New(None)) && gpus.is_none()
 }
 
 fn validate_provisioning_gpus(on: &On, gpus: Option<u32>, warm: bool) -> Result<(), Error> {
@@ -2002,6 +2006,17 @@ mod tests {
             let err = validate_provisioning_gpus(&on, Some(2), false).unwrap_err();
             assert_eq!(err.code, "gpus_requires_new");
         }
+    }
+
+    #[test]
+    fn explicit_provisioning_gpus_skips_instead_of_renting_diversion() {
+        use super::{On, should_consider_instead_of_renting};
+
+        assert!(should_consider_instead_of_renting(&On::New(None), None));
+        assert!(!should_consider_instead_of_renting(&On::New(None), Some(2)));
+        assert!(!should_consider_instead_of_renting(&On::New(None), Some(4)));
+        assert!(!should_consider_instead_of_renting(&On::New(Some("h100".into())), None));
+        assert!(!should_consider_instead_of_renting(&On::Machine("pod-a".into()), None));
     }
 }
 
