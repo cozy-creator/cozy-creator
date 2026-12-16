@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 pub use crate::kernels::abi::{
     CozyAttn4Call, CozyInt8Prologue, CuFunction, CuModule, CuResult, CuStream,
@@ -3078,6 +3078,19 @@ type FnCublasLtMatmul = unsafe extern "C" fn(
 ) -> c_int;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CublasLtScaleMode {
+    /// Dense unscaled GEMM (BF16/FP16/F32/INT8).
+    None,
+    /// Per-tensor scalar F32 A/B scaling (`SCALAR_32F`, e.g. `linear_fp8_e4m3`).
+    Scalar { has_a_scale: bool, has_b_scale: bool },
+    /// Per-row/per-column outer-vector F32 A/B scaling (`OUTER_VEC_32F`, CUDA 12.9+ / 13.x FP8).
+    OuterVec32F {
+        fast_accum: bool,
+        scale_aligned_16: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct CublasLtPlanKey {
     a_type: CublasDataType,
     b_type: CublasDataType,
@@ -3086,6 +3099,7 @@ struct CublasLtPlanKey {
     scale_type: CublasDataType,
     trans_w: bool,
     has_bias: bool,
+    scale_mode: CublasLtScaleMode,
     m: usize,
     n: usize,
     k: usize,
@@ -3101,8 +3115,29 @@ struct CachedCublasLtPlan {
     b_layout: CublasLtMatrixLayout,
     c_layout: CublasLtMatrixLayout,
     algo: Option<CublasLtMatmulAlgo>,
-    bias_supported: bool,
-    bias_lock: Option<Arc<Mutex<()>>>,
+    workspace_size: usize,
+    supported: bool,
+    desc_lock: Option<Arc<Mutex<()>>>,
+}
+
+impl CachedCublasLtPlan {
+    fn unsupported() -> Self {
+        Self {
+            desc: std::ptr::null_mut(),
+            a_layout: std::ptr::null_mut(),
+            b_layout: std::ptr::null_mut(),
+            c_layout: std::ptr::null_mut(),
+            algo: None,
+            workspace_size: 0,
+            supported: false,
+            desc_lock: None,
+        }
+    }
+}
+
+#[inline]
+fn is_cublas_unsupported(rc: c_int) -> bool {
+    rc == CUBLAS_STATUS_NOT_SUPPORTED || rc == CUBLAS_STATUS_INVALID_VALUE
 }
 
 // SAFETY: Cached cuBLASLt descriptors and heuristic algorithms are immutable read-only
@@ -3329,6 +3364,74 @@ impl CublasLt {
         )
     }
 
+    /// Row-major FP16 linear projection `Y[M, N] = X[M, K] @ W[N, K]^T` using FP32 accumulation
+    /// (`CUDA_R_16F`, `CUBLAS_COMPUTE_32F`, `CUDA_R_32F` scale).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp16(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        self.linear_row_major(
+            CublasDataType::F16,
+            CublasDataType::F16,
+            CublasDataType::F16,
+            CublasComputeType::F32,
+            CublasDataType::F32,
+            x,
+            k,
+            w,
+            k,
+            y,
+            n,
+            m,
+            n,
+            k,
+            None,
+            None,
+            workspace,
+            stream,
+        )
+    }
+
+    /// Row-major FP16 linear projection `Y[M, N] = X[M, K] @ W[N, K]^T + bias[N]` with fused
+    /// `CUBLASLT_EPILOGUE_BIAS`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_linear_fp16_with_bias(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        bias: CuDevicePtr,
+        y: CuDevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        self.try_linear_half_strided_with_bias(
+            CublasDataType::F16,
+            x,
+            k,
+            w,
+            k,
+            bias,
+            y,
+            n,
+            m,
+            n,
+            k,
+            workspace,
+            stream,
+        )
+    }
+
     /// Row-major BF16 linear projection `Y[M, N] = X[M, K] @ W[N, K]^T + bias[N]` with fused
     /// `CUBLASLT_EPILOGUE_BIAS`.
     ///
@@ -3369,6 +3472,40 @@ impl CublasLt {
         workspace: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<bool> {
+        self.try_linear_half_strided_with_bias(
+            CublasDataType::Bf16,
+            x,
+            x_stride,
+            w,
+            w_stride,
+            bias,
+            y,
+            y_stride,
+            m,
+            n,
+            k,
+            workspace,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_linear_half_strided_with_bias(
+        &self,
+        dtype: CublasDataType,
+        x: CuDevicePtr,
+        x_stride: usize,
+        w: CuDevicePtr,
+        w_stride: usize,
+        bias: CuDevicePtr,
+        y: CuDevicePtr,
+        y_stride: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<bool> {
         if m == 0 || n == 0 || k == 0 {
             return Ok(true);
         }
@@ -3380,20 +3517,21 @@ impl CublasLt {
                 "invalid cuBLASLt strides (x={x_stride}, w={w_stride}, y={y_stride}, trans_w=true) for M={m}, N={n}, K={k}"
             )));
         }
-        // cuBLASLt vectorized BF16 bias epilogue requires 16-byte aligned bias pointer and
-        // non-null address; unaligned pointers cleanly fall back to separate `add_bias_bf16`.
+        // cuBLASLt vectorized half/BF16 bias epilogue requires 16-byte aligned bias pointer and
+        // non-null address; unaligned pointers cleanly fall back to separate bias add.
         if bias == 0 || !bias.is_multiple_of(16) {
             return Ok(false);
         }
 
         let key = CublasLtPlanKey {
-            a_type: CublasDataType::Bf16,
-            b_type: CublasDataType::Bf16,
-            out_type: CublasDataType::Bf16,
+            a_type: dtype,
+            b_type: dtype,
+            out_type: dtype,
             compute_type: CublasComputeType::F32,
             scale_type: CublasDataType::F32,
             trans_w: true,
             has_bias: true,
+            scale_mode: CublasLtScaleMode::None,
             m,
             n,
             k,
@@ -3402,40 +3540,15 @@ impl CublasLt {
             y_stride,
             max_workspace_bytes: workspace.bytes(),
         };
-        let (desc, a_layout, b_layout, c_layout, algo, bias_supported, bias_lock) = {
-            let mut cache = self.plan_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(plan) = cache.get(&key) {
-                (
-                    plan.desc,
-                    plan.a_layout,
-                    plan.b_layout,
-                    plan.c_layout,
-                    plan.algo,
-                    plan.bias_supported,
-                    plan.bias_lock.clone(),
-                )
-            } else {
-                let plan = self.build_cached_plan(key, Some(bias))?;
-                let tup = (
-                    plan.desc,
-                    plan.a_layout,
-                    plan.b_layout,
-                    plan.c_layout,
-                    plan.algo,
-                    plan.bias_supported,
-                    plan.bias_lock.clone(),
-                );
-                cache.insert(key, plan);
-                tup
-            }
-        };
-        if !bias_supported {
+        let (desc, a_layout, b_layout, c_layout, algo, workspace_size, supported, desc_lock) =
+            self.get_or_build_plan(key, Some(bias), None, None)?;
+        if !supported || workspace.bytes() < workspace_size {
             return Ok(false);
         }
         let Some(algo_val) = algo else {
             return Ok(false);
         };
-        let Some(lock) = bias_lock else {
+        let Some(lock) = desc_lock else {
             return Ok(false);
         };
 
@@ -3454,7 +3567,7 @@ impl CublasLt {
         // concurrent callers on the same shape never race on `desc`'s host-side bias pointer.
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: `desc` is owned by `self.plan_cache` until `CublasLt::drop`; `bias_ptr_val` is a
-        // validated non-null 16-byte aligned device pointer for `N` BF16 bias elements.
+        // validated non-null 16-byte aligned device pointer for `N` bias elements.
         let set_status = unsafe {
             (self.desc_set_attr)(
                 desc,
@@ -3622,8 +3735,15 @@ impl CublasLt {
                 "null device pointer in try_linear_fp8_e4m3_rowwise".into(),
             ));
         }
-        // cuBLASLt FP8 E4M3 requires 16-byte aligned matrix pointers and K divisible by 16.
-        if !k.is_multiple_of(16) || !x.is_multiple_of(16) || !w.is_multiple_of(16) || !y.is_multiple_of(16) {
+        // cuBLASLt FP8 E4M3 requires 16-byte aligned matrix pointers, 4-byte aligned F32 scales,
+        // and K divisible by 16.
+        if !k.is_multiple_of(16)
+            || !x.is_multiple_of(16)
+            || !w.is_multiple_of(16)
+            || !y.is_multiple_of(16)
+            || !x_scale.is_multiple_of(4)
+            || !w_scale.is_multiple_of(4)
+        {
             return Ok(CublasLtRowwiseFp8Status::Unsupported);
         }
 
@@ -3632,86 +3752,7 @@ impl CublasLt {
         } else {
             CublasDataType::Bf16
         };
-
-        struct Guard<T: Copy> {
-            raw: T,
-            destroy: unsafe extern "C" fn(T) -> c_int,
-        }
-        impl<T: Copy> Drop for Guard<T> {
-            fn drop(&mut self) {
-                // SAFETY: Descriptor was created by the matching cuBLASLt create function.
-                let _ = unsafe { (self.destroy)(self.raw) };
-            }
-        }
-
-        let is_unsupported_rc =
-            |rc: c_int| rc == CUBLAS_STATUS_NOT_SUPPORTED || rc == CUBLAS_STATUS_INVALID_VALUE;
-
-        let mut a_layout: CublasLtMatrixLayout = std::ptr::null_mut();
-        // Column-major identity: Y^T[N, M] = op_T(W^T[K, N]) @ op_N(X^T[K, M]).
-        // SAFETY: Valid layout parameters for row-major W[N, K] viewed as col-major [K, N].
-        check_cublas("cublasLtMatrixLayoutCreate(A_fp8)", unsafe {
-            (self.layout_create)(
-                &mut a_layout,
-                CublasDataType::Fp8E4M3 as c_int,
-                k as u64,
-                n as u64,
-                k as i64,
-            )
-        })?;
-        let a_guard = Guard {
-            raw: a_layout,
-            destroy: self.layout_destroy,
-        };
-
-        let mut b_layout: CublasLtMatrixLayout = std::ptr::null_mut();
-        // SAFETY: Valid layout parameters for row-major X[M, K] viewed as col-major [K, M].
-        check_cublas("cublasLtMatrixLayoutCreate(B_fp8)", unsafe {
-            (self.layout_create)(
-                &mut b_layout,
-                CublasDataType::Fp8E4M3 as c_int,
-                k as u64,
-                m as u64,
-                k as i64,
-            )
-        })?;
-        let b_guard = Guard {
-            raw: b_layout,
-            destroy: self.layout_destroy,
-        };
-
-        let mut c_layout: CublasLtMatrixLayout = std::ptr::null_mut();
-        // SAFETY: Valid layout parameters for row-major Y[M, N] viewed as col-major [N, M].
-        check_cublas("cublasLtMatrixLayoutCreate(C_fp8)", unsafe {
-            (self.layout_create)(&mut c_layout, out_type as c_int, n as u64, m as u64, n as i64)
-        })?;
-        let c_guard = Guard {
-            raw: c_layout,
-            destroy: self.layout_destroy,
-        };
-
-        let mut pref: CublasLtMatmulPreference = std::ptr::null_mut();
-        // SAFETY: Valid preference out-pointer.
-        check_cublas("cublasLtMatmulPreferenceCreate(fp8_rowwise)", unsafe {
-            (self.pref_create)(&mut pref)
-        })?;
-        let pref_guard = Guard {
-            raw: pref,
-            destroy: self.pref_destroy,
-        };
-        let max_ws = workspace.bytes() as u64;
-        check_cublas(
-            "cublasLtMatmulPreferenceSetAttribute(MAX_WORKSPACE_fp8_rowwise)",
-            // SAFETY: `max_ws` is a valid u64 workspace byte limit.
-            unsafe {
-                (self.pref_set_attr)(
-                    pref_guard.raw,
-                    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                    (&max_ws as *const u64).cast(),
-                    std::mem::size_of::<u64>(),
-                )
-            },
-        )?;
+        let scale_aligned_16 = x_scale.is_multiple_of(16) && w_scale.is_multiple_of(16);
 
         // Try fused bias epilogue first when a 16-byte aligned bias pointer is supplied; if the
         // cuBLASLt heuristic declines fused bias + OUTER_VEC_32F (e.g. certain shapes), retry
@@ -3742,168 +3783,112 @@ impl CublasLt {
                 break;
             };
             let fuse_bias = epilogue_bias_ptr != 0;
-
-            let mut desc: CublasLtMatmulDesc = std::ptr::null_mut();
-            // SAFETY: Valid out-pointer and ABI enum codes.
-            check_cublas("cublasLtMatmulDescCreate(fp8_rowwise)", unsafe {
-                (self.desc_create)(
-                    &mut desc,
-                    CublasComputeType::F32 as c_int,
-                    CublasDataType::F32 as c_int,
-                )
-            })?;
-            let desc_guard = Guard {
-                raw: desc,
-                destroy: self.desc_destroy,
+            let key = CublasLtPlanKey {
+                a_type: CublasDataType::Fp8E4M3,
+                b_type: CublasDataType::Fp8E4M3,
+                out_type,
+                compute_type: CublasComputeType::F32,
+                scale_type: CublasDataType::F32,
+                trans_w: true,
+                has_bias: fuse_bias,
+                scale_mode: CublasLtScaleMode::OuterVec32F {
+                    fast_accum,
+                    scale_aligned_16,
+                },
+                m,
+                n,
+                k,
+                x_stride: k,
+                w_stride: k,
+                y_stride: n,
+                max_workspace_bytes: workspace.bytes(),
             };
 
-            let trans_a: c_int = CUBLAS_OP_T;
-            let trans_b: c_int = CUBLAS_OP_N;
-            let scale_mode: c_int = CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
-            let fast_acc: i8 = i8::from(fast_accum);
+            let (desc, a_layout, b_layout, c_layout, algo, workspace_size, supported, desc_lock) =
+                self.get_or_build_plan(
+                    key,
+                    fuse_bias.then_some(epilogue_bias_ptr),
+                    Some(w_scale),
+                    Some(x_scale),
+                )?;
+            if !supported || workspace.bytes() < workspace_size {
+                if fuse_bias {
+                    continue;
+                }
+                return Ok(CublasLtRowwiseFp8Status::Unsupported);
+            }
+            let (Some(algo_val), Some(lock)) = (algo, desc_lock) else {
+                if fuse_bias {
+                    continue;
+                }
+                return Ok(CublasLtRowwiseFp8Status::Unsupported);
+            };
+
             let a_sc_ptr = w_scale as *const c_void;
             let b_sc_ptr = x_scale as *const c_void;
 
-            // SAFETY: Valid descriptor and properly sized cuBLASLt attribute pointers.
+            // Serialize per-call scale/bias pointer updates + `cublasLtMatmul` on the cached
+            // descriptor so concurrent callers of the same shape never race on host descriptor
+            // pointer attributes.
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: `desc` is owned by `self.plan_cache` until `CublasLt::drop` and serialized
+            // by `desc_lock`; scale and optional bias device pointers are validated non-null.
             let set_rc = unsafe {
                 let mut rc = (self.desc_set_attr)(
-                    desc_guard.raw,
-                    CUBLASLT_MATMUL_DESC_TRANSA,
-                    (&trans_a as *const c_int).cast(),
-                    std::mem::size_of::<c_int>(),
+                    desc,
+                    CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                    (&a_sc_ptr as *const *const c_void).cast(),
+                    std::mem::size_of::<*const c_void>(),
                 );
                 if rc == 0 {
                     rc = (self.desc_set_attr)(
-                        desc_guard.raw,
-                        CUBLASLT_MATMUL_DESC_TRANSB,
-                        (&trans_b as *const c_int).cast(),
-                        std::mem::size_of::<c_int>(),
-                    );
-                }
-                if rc == 0 {
-                    rc = (self.desc_set_attr)(
-                        desc_guard.raw,
-                        CUBLASLT_MATMUL_DESC_FAST_ACCUM,
-                        (&fast_acc as *const i8).cast(),
-                        std::mem::size_of::<i8>(),
-                    );
-                }
-                if rc == 0 {
-                    rc = (self.desc_set_attr)(
-                        desc_guard.raw,
-                        CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
-                        (&scale_mode as *const c_int).cast(),
-                        std::mem::size_of::<c_int>(),
-                    );
-                }
-                if rc == 0 {
-                    rc = (self.desc_set_attr)(
-                        desc_guard.raw,
-                        CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
-                        (&scale_mode as *const c_int).cast(),
-                        std::mem::size_of::<c_int>(),
-                    );
-                }
-                if rc == 0 {
-                    rc = (self.desc_set_attr)(
-                        desc_guard.raw,
-                        CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                        (&a_sc_ptr as *const *const c_void).cast(),
-                        std::mem::size_of::<*const c_void>(),
-                    );
-                }
-                if rc == 0 {
-                    rc = (self.desc_set_attr)(
-                        desc_guard.raw,
+                        desc,
                         CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
                         (&b_sc_ptr as *const *const c_void).cast(),
                         std::mem::size_of::<*const c_void>(),
                     );
                 }
                 if rc == 0 && fuse_bias {
-                    let epilogue: c_uint = CUBLASLT_EPILOGUE_BIAS;
-                    let bias_dt: c_int = out_type as c_int;
                     let b_ptr_val = epilogue_bias_ptr as *const c_void;
                     rc = (self.desc_set_attr)(
-                        desc_guard.raw,
-                        CUBLASLT_MATMUL_DESC_EPILOGUE,
-                        (&epilogue as *const c_uint).cast(),
-                        std::mem::size_of::<c_uint>(),
+                        desc,
+                        CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                        (&b_ptr_val as *const *const c_void).cast(),
+                        std::mem::size_of::<*const c_void>(),
                     );
-                    if rc == 0 {
-                        rc = (self.desc_set_attr)(
-                            desc_guard.raw,
-                            CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
-                            (&bias_dt as *const c_int).cast(),
-                            std::mem::size_of::<c_int>(),
-                        );
-                    }
-                    if rc == 0 {
-                        rc = (self.desc_set_attr)(
-                            desc_guard.raw,
-                            CUBLASLT_MATMUL_DESC_BIAS_POINTER,
-                            (&b_ptr_val as *const *const c_void).cast(),
-                            std::mem::size_of::<*const c_void>(),
-                        );
-                    }
                 }
                 rc
             };
-            if is_unsupported_rc(set_rc) {
+            if is_cublas_unsupported(set_rc) {
                 if fuse_bias {
                     continue;
                 }
                 return Ok(CublasLtRowwiseFp8Status::Unsupported);
             }
-            check_cublas("cublasLtMatmulDescSetAttribute(fp8_rowwise)", set_rc)?;
+            check_cublas("cublasLtMatmulDescSetAttribute(fp8_rowwise_ptrs)", set_rc)?;
 
-            let mut heuristic = CublasLtMatmulHeuristicResult::default();
-            let mut returned_count: c_int = 0;
-            // SAFETY: All descriptors and heuristic result out-buffer are valid.
-            let heur_rc = unsafe {
-                (self.algo_get_heuristic)(
-                    self.handle,
-                    desc_guard.raw,
-                    a_guard.raw,
-                    b_guard.raw,
-                    c_guard.raw,
-                    c_guard.raw,
-                    pref_guard.raw,
-                    1,
-                    &mut heuristic,
-                    &mut returned_count,
-                )
-            };
-            if is_unsupported_rc(heur_rc) || returned_count <= 0 || heuristic.state != 0 {
-                if fuse_bias {
-                    continue;
-                }
-                return Ok(CublasLtRowwiseFp8Status::Unsupported);
-            }
-            check_cublas("cublasLtMatmulAlgoGetHeuristic(fp8_rowwise)", heur_rc)?;
-
-            // SAFETY: Valid descriptors, device pointers, workspace, and stream.
+            // SAFETY: Cached descriptors, layouts, device pointers, workspace, and stream are valid.
             let matmul_rc = unsafe {
                 (self.matmul)(
                     self.handle,
-                    desc_guard.raw,
+                    desc,
                     (&alpha_f32 as *const f32).cast(),
                     w as *const c_void,
-                    a_guard.raw,
+                    a_layout,
                     x as *const c_void,
-                    b_guard.raw,
+                    b_layout,
                     (&beta_f32 as *const f32).cast(),
                     y as *const c_void,
-                    c_guard.raw,
+                    c_layout,
                     y as *mut c_void,
-                    c_guard.raw,
-                    &heuristic.algo,
+                    c_layout,
+                    &algo_val as *const CublasLtMatmulAlgo,
                     ws_ptr,
                     workspace.bytes(),
                     stream.raw(),
                 )
             };
-            if is_unsupported_rc(matmul_rc) {
+            if is_cublas_unsupported(matmul_rc) {
                 if fuse_bias {
                     continue;
                 }
@@ -4184,117 +4169,59 @@ impl CublasLt {
             ),
         };
 
-        // Fast cached path for dense BF16/FP16/INT8 GEMMs (no dynamic per-call FP8 scale ptrs).
-        if a_scale_ptr.is_none() && b_scale_ptr.is_none() {
-            let key = CublasLtPlanKey {
-                a_type,
-                b_type,
-                out_type,
-                compute_type,
-                scale_type,
-                trans_w,
-                has_bias: false,
-                m,
-                n,
-                k,
-                x_stride,
-                w_stride,
-                y_stride,
-                max_workspace_bytes: workspace.bytes(),
-            };
-            let (desc, a_layout, b_layout, c_layout, algo) = {
-                let mut cache = self.plan_cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(plan) = cache.get(&key) {
-                    (plan.desc, plan.a_layout, plan.b_layout, plan.c_layout, plan.algo)
-                } else {
-                    let plan = self.build_cached_plan(key, None)?;
-                    let tup = (
-                        plan.desc,
-                        plan.a_layout,
-                        plan.b_layout,
-                        plan.c_layout,
-                        plan.algo,
-                    );
-                    cache.insert(key, plan);
-                    tup
-                }
-            };
-            let algo_ptr = algo
-                .as_ref()
-                .map_or(std::ptr::null(), |a| a as *const CublasLtMatmulAlgo);
-            // SAFETY: Cached descriptors and layouts live until `CublasLt::drop`; device pointers,
-            // workspace, and stream are valid per caller contract.
-            return check_cublas("cublasLtMatmul", unsafe {
-                (self.matmul)(
-                    self.handle,
-                    desc,
-                    alpha_ptr,
-                    w as *const c_void,
-                    a_layout,
-                    x as *const c_void,
-                    b_layout,
-                    beta_ptr,
-                    y as *const c_void,
-                    c_layout,
-                    y as *mut c_void,
-                    c_layout,
-                    algo_ptr,
-                    ws_ptr,
-                    workspace.bytes(),
-                    stream.raw(),
-                )
-            });
+        if a_scale_ptr == Some(0) || b_scale_ptr == Some(0) {
+            return Err(Error::Kernel(
+                "null scale device pointer in cublasLtMatmul".into(),
+            ));
         }
 
-        // Uncached path when per-call FP8 A/B scale pointers are supplied.
-        struct Guard<T: Copy> {
-            raw: T,
-            destroy: unsafe extern "C" fn(T) -> c_int,
-        }
-        impl<T: Copy> Drop for Guard<T> {
-            fn drop(&mut self) {
-                // SAFETY: Descriptor was created by the matching cuBLASLt create function.
-                let _ = unsafe { (self.destroy)(self.raw) };
+        let scale_mode = if a_scale_ptr.is_some() || b_scale_ptr.is_some() {
+            CublasLtScaleMode::Scalar {
+                has_a_scale: a_scale_ptr.is_some(),
+                has_b_scale: b_scale_ptr.is_some(),
             }
-        }
-
-        let mut desc: CublasLtMatmulDesc = std::ptr::null_mut();
-        // SAFETY: Valid out-pointer and ABI enum codes.
-        check_cublas("cublasLtMatmulDescCreate", unsafe {
-            (self.desc_create)(&mut desc, compute_type as c_int, scale_type as c_int)
-        })?;
-        let desc_guard = Guard {
-            raw: desc,
-            destroy: self.desc_destroy,
+        } else {
+            CublasLtScaleMode::None
         };
+        let key = CublasLtPlanKey {
+            a_type,
+            b_type,
+            out_type,
+            compute_type,
+            scale_type,
+            trans_w,
+            has_bias: false,
+            scale_mode,
+            m,
+            n,
+            k,
+            x_stride,
+            w_stride,
+            y_stride,
+            max_workspace_bytes: workspace.bytes(),
+        };
+        let (desc, a_layout, b_layout, c_layout, algo, workspace_size, _supported, desc_lock) =
+            self.get_or_build_plan(key, None, a_scale_ptr, b_scale_ptr)?;
+        if workspace.bytes() < workspace_size {
+            return Err(Error::Kernel(format!(
+                "cuBLASLt workspace too small ({} < {workspace_size} bytes)",
+                workspace.bytes()
+            )));
+        }
+        let algo_ptr = algo
+            .as_ref()
+            .map_or(std::ptr::null(), |a| a as *const CublasLtMatmulAlgo);
 
-        let trans_a: c_int = if trans_w { CUBLAS_OP_T } else { CUBLAS_OP_N };
-        let trans_b: c_int = CUBLAS_OP_N;
-        // SAFETY: Setting TRANSA (`T` for `X @ W^T`, `N` for `X @ B`), TRANSB=N.
-        check_cublas("cublasLtMatmulDescSetAttribute(TRANSA)", unsafe {
-            (self.desc_set_attr)(
-                desc_guard.raw,
-                CUBLASLT_MATMUL_DESC_TRANSA,
-                (&trans_a as *const c_int).cast(),
-                std::mem::size_of::<c_int>(),
-            )
-        })?;
-        // SAFETY: Setting TRANSB=N.
-        check_cublas("cublasLtMatmulDescSetAttribute(TRANSB)", unsafe {
-            (self.desc_set_attr)(
-                desc_guard.raw,
-                CUBLASLT_MATMUL_DESC_TRANSB,
-                (&trans_b as *const c_int).cast(),
-                std::mem::size_of::<c_int>(),
-            )
-        })?;
-
+        let _desc_guard = desc_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(a_sc) = a_scale_ptr {
             let ptr_val = a_sc as *const c_void;
-            // SAFETY: Setting FP8 A scale device pointer attribute.
+            // SAFETY: `desc` is owned by `self.plan_cache` until `CublasLt::drop` and serialized
+            // by `desc_lock`; `ptr_val` is a valid non-null F32 scale device pointer.
             check_cublas("cublasLtMatmulDescSetAttribute(A_SCALE)", unsafe {
                 (self.desc_set_attr)(
-                    desc_guard.raw,
+                    desc,
                     CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
                     (&ptr_val as *const *const c_void).cast(),
                     std::mem::size_of::<*const c_void>(),
@@ -4303,10 +4230,11 @@ impl CublasLt {
         }
         if let Some(b_sc) = b_scale_ptr {
             let ptr_val = b_sc as *const c_void;
-            // SAFETY: Setting FP8 B scale device pointer attribute.
+            // SAFETY: `desc` is owned by `self.plan_cache` until `CublasLt::drop` and serialized
+            // by `desc_lock`; `ptr_val` is a valid non-null F32 scale device pointer.
             check_cublas("cublasLtMatmulDescSetAttribute(B_SCALE)", unsafe {
                 (self.desc_set_attr)(
-                    desc_guard.raw,
+                    desc,
                     CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
                     (&ptr_val as *const *const c_void).cast(),
                     std::mem::size_of::<*const c_void>(),
@@ -4314,117 +4242,22 @@ impl CublasLt {
             })?;
         }
 
-        let mut a_layout: CublasLtMatrixLayout = std::ptr::null_mut();
-        let (a_rows, a_cols) = if trans_w {
-            (k as u64, n as u64)
-        } else {
-            (n as u64, k as u64)
-        };
-        // SAFETY: Valid layout parameters for A_col (`W^T [K, N]` when `trans_w`, `B^T [N, K]` otherwise).
-        check_cublas("cublasLtMatrixLayoutCreate(A)", unsafe {
-            (self.layout_create)(
-                &mut a_layout,
-                a_type as c_int,
-                a_rows,
-                a_cols,
-                w_stride as i64,
-            )
-        })?;
-        let a_guard = Guard {
-            raw: a_layout,
-            destroy: self.layout_destroy,
-        };
-
-        let mut b_layout: CublasLtMatrixLayout = std::ptr::null_mut();
-        // SAFETY: Valid layout parameters.
-        check_cublas("cublasLtMatrixLayoutCreate(B)", unsafe {
-            (self.layout_create)(
-                &mut b_layout,
-                b_type as c_int,
-                k as u64,
-                m as u64,
-                x_stride as i64,
-            )
-        })?;
-        let b_guard = Guard {
-            raw: b_layout,
-            destroy: self.layout_destroy,
-        };
-
-        let mut c_layout: CublasLtMatrixLayout = std::ptr::null_mut();
-        // SAFETY: Valid layout parameters.
-        check_cublas("cublasLtMatrixLayoutCreate(C)", unsafe {
-            (self.layout_create)(
-                &mut c_layout,
-                out_type as c_int,
-                n as u64,
-                m as u64,
-                y_stride as i64,
-            )
-        })?;
-        let c_guard = Guard {
-            raw: c_layout,
-            destroy: self.layout_destroy,
-        };
-
-        let mut pref: CublasLtMatmulPreference = std::ptr::null_mut();
-        // SAFETY: Valid preference out-pointer.
-        check_cublas("cublasLtMatmulPreferenceCreate", unsafe {
-            (self.pref_create)(&mut pref)
-        })?;
-        let pref_guard = Guard {
-            raw: pref,
-            destroy: self.pref_destroy,
-        };
-        let max_ws = workspace.bytes() as u64;
-        // SAFETY: `max_ws` is a valid u64 workspace byte limit.
-        check_cublas("cublasLtMatmulPreferenceSetAttribute(MAX_WORKSPACE)", unsafe {
-            (self.pref_set_attr)(
-                pref_guard.raw,
-                CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                (&max_ws as *const u64).cast(),
-                std::mem::size_of::<u64>(),
-            )
-        })?;
-
-        let mut heuristic = CublasLtMatmulHeuristicResult::default();
-        let mut returned_count: c_int = 0;
-        // SAFETY: All descriptors and heuristic result out-buffer are valid.
-        check_cublas("cublasLtMatmulAlgoGetHeuristic", unsafe {
-            (self.algo_get_heuristic)(
-                self.handle,
-                desc_guard.raw,
-                a_guard.raw,
-                b_guard.raw,
-                c_guard.raw,
-                c_guard.raw,
-                pref_guard.raw,
-                1,
-                &mut heuristic,
-                &mut returned_count,
-            )
-        })?;
-        let algo_ptr: *const CublasLtMatmulAlgo = if returned_count > 0 && heuristic.state == 0 {
-            &heuristic.algo
-        } else {
-            std::ptr::null()
-        };
-
-        // SAFETY: All device pointers, matrix dimensions, layouts, workspace, and stream are valid.
+        // SAFETY: Cached descriptors and layouts live until `CublasLt::drop`; device pointers,
+        // workspace, and stream are valid per caller contract.
         check_cublas("cublasLtMatmul", unsafe {
             (self.matmul)(
                 self.handle,
-                desc_guard.raw,
+                desc,
                 alpha_ptr,
                 w as *const c_void,
-                a_guard.raw,
+                a_layout,
                 x as *const c_void,
-                b_guard.raw,
+                b_layout,
                 beta_ptr,
                 y as *const c_void,
-                c_guard.raw,
+                c_layout,
                 y as *mut c_void,
-                c_guard.raw,
+                c_layout,
                 algo_ptr,
                 ws_ptr,
                 workspace.bytes(),
@@ -4433,11 +4266,60 @@ impl CublasLt {
         })
     }
 
+    #[allow(clippy::type_complexity)]
+    fn get_or_build_plan(
+        &self,
+        key: CublasLtPlanKey,
+        sample_bias_ptr: Option<CuDevicePtr>,
+        sample_a_scale_ptr: Option<CuDevicePtr>,
+        sample_b_scale_ptr: Option<CuDevicePtr>,
+    ) -> Result<(
+        CublasLtMatmulDesc,
+        CublasLtMatrixLayout,
+        CublasLtMatrixLayout,
+        CublasLtMatrixLayout,
+        Option<CublasLtMatmulAlgo>,
+        usize,
+        bool,
+        Option<Arc<Mutex<()>>>,
+    )> {
+        let mut cache = self.plan_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(plan) = cache.get(&key) {
+            return Ok((
+                plan.desc,
+                plan.a_layout,
+                plan.b_layout,
+                plan.c_layout,
+                plan.algo,
+                plan.workspace_size,
+                plan.supported,
+                plan.desc_lock.clone(),
+            ));
+        }
+        let plan =
+            self.build_cached_plan(key, sample_bias_ptr, sample_a_scale_ptr, sample_b_scale_ptr)?;
+        let tup = (
+            plan.desc,
+            plan.a_layout,
+            plan.b_layout,
+            plan.c_layout,
+            plan.algo,
+            plan.workspace_size,
+            plan.supported,
+            plan.desc_lock.clone(),
+        );
+        cache.insert(key, plan);
+        Ok(tup)
+    }
+
     fn build_cached_plan(
         &self,
         key: CublasLtPlanKey,
         sample_bias_ptr: Option<CuDevicePtr>,
+        sample_a_scale_ptr: Option<CuDevicePtr>,
+        sample_b_scale_ptr: Option<CuDevicePtr>,
     ) -> Result<CachedCublasLtPlan> {
+        let is_outer_vec = matches!(key.scale_mode, CublasLtScaleMode::OuterVec32F { .. });
         let mut desc: CublasLtMatmulDesc = std::ptr::null_mut();
         // SAFETY: Valid out-pointer and ABI enum codes.
         check_cublas("cublasLtMatmulDescCreate", unsafe {
@@ -4458,6 +4340,7 @@ impl CublasLt {
 
         let trans_a: c_int = if key.trans_w { CUBLAS_OP_T } else { CUBLAS_OP_N };
         let trans_b: c_int = CUBLAS_OP_N;
+        let mut plan_unsupported = false;
         let set_res = (|| {
             // SAFETY: Setting TRANSA (`T` for `X @ W^T`, `N` for `X @ B`), TRANSB=N.
             check_cublas("cublasLtMatmulDescSetAttribute(TRANSA)", unsafe {
@@ -4477,36 +4360,139 @@ impl CublasLt {
                     std::mem::size_of::<c_int>(),
                 )
             })?;
+            match key.scale_mode {
+                CublasLtScaleMode::None => {}
+                CublasLtScaleMode::Scalar {
+                    has_a_scale,
+                    has_b_scale,
+                } => {
+                    if has_a_scale && let Some(a_sc) = sample_a_scale_ptr {
+                        let ptr_val = a_sc as *const c_void;
+                        // SAFETY: Setting FP8 A scalar scale device pointer attribute for heuristic.
+                        check_cublas("cublasLtMatmulDescSetAttribute(A_SCALE)", unsafe {
+                            (self.desc_set_attr)(
+                                desc,
+                                CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                (&ptr_val as *const *const c_void).cast(),
+                                std::mem::size_of::<*const c_void>(),
+                            )
+                        })?;
+                    }
+                    if has_b_scale && let Some(b_sc) = sample_b_scale_ptr {
+                        let ptr_val = b_sc as *const c_void;
+                        // SAFETY: Setting FP8 B scalar scale device pointer attribute for heuristic.
+                        check_cublas("cublasLtMatmulDescSetAttribute(B_SCALE)", unsafe {
+                            (self.desc_set_attr)(
+                                desc,
+                                CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                (&ptr_val as *const *const c_void).cast(),
+                                std::mem::size_of::<*const c_void>(),
+                            )
+                        })?;
+                    }
+                }
+                CublasLtScaleMode::OuterVec32F { fast_accum, .. } => {
+                    let scale_mode: c_int = CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
+                    let fast_acc: i8 = i8::from(fast_accum);
+                    // SAFETY: Setting FAST_ACCUM, OUTER_VEC_32F scale modes, and sample scale pointers.
+                    let rc = unsafe {
+                        let mut rc = (self.desc_set_attr)(
+                            desc,
+                            CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                            (&fast_acc as *const i8).cast(),
+                            std::mem::size_of::<i8>(),
+                        );
+                        if rc == 0 {
+                            rc = (self.desc_set_attr)(
+                                desc,
+                                CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
+                                (&scale_mode as *const c_int).cast(),
+                                std::mem::size_of::<c_int>(),
+                            );
+                        }
+                        if rc == 0 {
+                            rc = (self.desc_set_attr)(
+                                desc,
+                                CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
+                                (&scale_mode as *const c_int).cast(),
+                                std::mem::size_of::<c_int>(),
+                            );
+                        }
+                        if rc == 0 && let Some(a_sc) = sample_a_scale_ptr {
+                            let ptr_val = a_sc as *const c_void;
+                            rc = (self.desc_set_attr)(
+                                desc,
+                                CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                (&ptr_val as *const *const c_void).cast(),
+                                std::mem::size_of::<*const c_void>(),
+                            );
+                        }
+                        if rc == 0 && let Some(b_sc) = sample_b_scale_ptr {
+                            let ptr_val = b_sc as *const c_void;
+                            rc = (self.desc_set_attr)(
+                                desc,
+                                CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                (&ptr_val as *const *const c_void).cast(),
+                                std::mem::size_of::<*const c_void>(),
+                            );
+                        }
+                        rc
+                    };
+                    if is_cublas_unsupported(rc) {
+                        plan_unsupported = true;
+                        return Ok(());
+                    }
+                    check_cublas("cublasLtMatmulDescSetAttribute(fp8_rowwise)", rc)?;
+                }
+            }
             if key.has_bias {
                 let epilogue: c_uint = CUBLASLT_EPILOGUE_BIAS;
-                // SAFETY: Setting `CUBLASLT_MATMUL_DESC_EPILOGUE = CUBLASLT_EPILOGUE_BIAS`.
-                check_cublas("cublasLtMatmulDescSetAttribute(EPILOGUE)", unsafe {
-                    (self.desc_set_attr)(
+                // SAFETY: Setting `CUBLASLT_MATMUL_DESC_EPILOGUE = CUBLASLT_EPILOGUE_BIAS`,
+                // optional `BIAS_DATA_TYPE` (for FP8 rowwise), and aligned sample `BIAS_POINTER`.
+                let rc = unsafe {
+                    let mut rc = (self.desc_set_attr)(
                         desc,
                         CUBLASLT_MATMUL_DESC_EPILOGUE,
                         (&epilogue as *const c_uint).cast(),
                         std::mem::size_of::<c_uint>(),
-                    )
-                })?;
-                if let Some(bias_va) = sample_bias_ptr {
-                    let ptr_val = bias_va as *const c_void;
-                    // SAFETY: Supplying a 16-byte aligned sample bias pointer so heuristic query
-                    // validates alignment accurately for `CUBLASLT_EPILOGUE_BIAS`.
-                    check_cublas("cublasLtMatmulDescSetAttribute(BIAS_POINTER)", unsafe {
-                        (self.desc_set_attr)(
+                    );
+                    if rc == 0 && is_outer_vec {
+                        let bias_dt: c_int = key.out_type as c_int;
+                        rc = (self.desc_set_attr)(
+                            desc,
+                            CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                            (&bias_dt as *const c_int).cast(),
+                            std::mem::size_of::<c_int>(),
+                        );
+                    }
+                    if rc == 0 && let Some(bias_va) = sample_bias_ptr {
+                        let ptr_val = bias_va as *const c_void;
+                        rc = (self.desc_set_attr)(
                             desc,
                             CUBLASLT_MATMUL_DESC_BIAS_POINTER,
                             (&ptr_val as *const *const c_void).cast(),
                             std::mem::size_of::<*const c_void>(),
-                        )
-                    })?;
+                        );
+                    }
+                    rc
+                };
+                if (is_outer_vec && is_cublas_unsupported(rc))
+                    || (!is_outer_vec && rc == CUBLAS_STATUS_NOT_SUPPORTED)
+                {
+                    plan_unsupported = true;
+                    return Ok(());
                 }
+                check_cublas("cublasLtMatmulDescSetAttribute(EPILOGUE_BIAS)", rc)?;
             }
             Ok(())
         })();
         if let Err(err) = set_res {
             cleanup_desc(desc);
             return Err(err);
+        }
+        if plan_unsupported {
+            cleanup_desc(desc);
+            return Ok(CachedCublasLtPlan::unsupported());
         }
 
         let mut a_layout: CublasLtMatrixLayout = std::ptr::null_mut();
@@ -4560,7 +4546,6 @@ impl CublasLt {
         let mut pref: CublasLtMatmulPreference = std::ptr::null_mut();
         let mut heuristic = CublasLtMatmulHeuristicResult::default();
         let mut returned_count: c_int = 0;
-        let mut bias_not_supported = false;
         let heur_res = (|| {
             // SAFETY: Valid preference out-pointer.
             check_cublas("cublasLtMatmulPreferenceCreate", unsafe {
@@ -4591,8 +4576,10 @@ impl CublasLt {
                     &mut returned_count,
                 )
             };
-            if key.has_bias && status == CUBLAS_STATUS_NOT_SUPPORTED {
-                bias_not_supported = true;
+            if (is_outer_vec && is_cublas_unsupported(status))
+                || (key.has_bias && status == CUBLAS_STATUS_NOT_SUPPORTED)
+            {
+                plan_unsupported = true;
                 return Ok(());
             }
             check_cublas("cublasLtMatmulAlgoGetHeuristic", status)
@@ -4609,16 +4596,33 @@ impl CublasLt {
             return Err(err);
         }
 
-        let algo = if !bias_not_supported && returned_count > 0 && heuristic.state == 0 {
+        let algo = if !plan_unsupported
+            && returned_count > 0
+            && heuristic.state == 0
+            && heuristic.workspace_size <= key.max_workspace_bytes
+        {
             Some(heuristic.algo)
         } else {
             None
         };
-        let bias_supported = key.has_bias && algo.is_some();
-        let bias_lock = if bias_supported {
+        let requires_algo = key.has_bias || is_outer_vec;
+        if plan_unsupported || (requires_algo && algo.is_none()) {
+            cleanup_layout(c_layout);
+            cleanup_layout(b_layout);
+            cleanup_layout(a_layout);
+            cleanup_desc(desc);
+            return Ok(CachedCublasLtPlan::unsupported());
+        }
+        let needs_desc_lock = key.has_bias || !matches!(key.scale_mode, CublasLtScaleMode::None);
+        let desc_lock = if needs_desc_lock {
             Some(Arc::new(Mutex::new(())))
         } else {
             None
+        };
+        let workspace_size = if algo.is_some() {
+            heuristic.workspace_size
+        } else {
+            0
         };
         Ok(CachedCublasLtPlan {
             desc,
@@ -4626,8 +4630,9 @@ impl CublasLt {
             b_layout,
             c_layout,
             algo,
-            bias_supported,
-            bias_lock,
+            workspace_size,
+            supported: true,
+            desc_lock,
         })
     }
 }
@@ -5018,6 +5023,18 @@ impl StrassenKernelOps {
             if rc == 0 {
                 return Ok(());
             }
+            static WARN_CUDNN_SDPA_FALLBACK: Once = Once::new();
+            WARN_CUDNN_SDPA_FALLBACK.call_once(|| {
+                tracing::warn!(
+                    rc,
+                    batch,
+                    heads,
+                    seq_q,
+                    seq_k,
+                    head_dim,
+                    "cuDNN 9 Flash SDPA declined shape; falling back to Strassen flash_sdpa_bf16"
+                );
+            });
         }
         self.flash_sdpa_bf16(
             q,
@@ -13580,6 +13597,106 @@ mod perf_fuse_ffi_tests {
     }
 
     #[test]
+    fn cublaslt_plan_key_distinguishes_fp8_scale_modes_alignment_bias_and_workspace() {
+        let base = CublasLtPlanKey {
+            a_type: CublasDataType::Fp8E4M3,
+            b_type: CublasDataType::Fp8E4M3,
+            out_type: CublasDataType::Bf16,
+            compute_type: CublasComputeType::F32,
+            scale_type: CublasDataType::F32,
+            trans_w: true,
+            has_bias: false,
+            scale_mode: CublasLtScaleMode::None,
+            m: 4096,
+            n: 3072,
+            k: 3072,
+            x_stride: 3072,
+            w_stride: 3072,
+            y_stride: 3072,
+            max_workspace_bytes: 32 * 1024 * 1024,
+        };
+        let scalar_ab = CublasLtPlanKey {
+            scale_mode: CublasLtScaleMode::Scalar {
+                has_a_scale: true,
+                has_b_scale: true,
+            },
+            ..base
+        };
+        let scalar_a_only = CublasLtPlanKey {
+            scale_mode: CublasLtScaleMode::Scalar {
+                has_a_scale: true,
+                has_b_scale: false,
+            },
+            ..base
+        };
+        let rowwise_fast_aligned = CublasLtPlanKey {
+            scale_mode: CublasLtScaleMode::OuterVec32F {
+                fast_accum: true,
+                scale_aligned_16: true,
+            },
+            ..base
+        };
+        let rowwise_accurate = CublasLtPlanKey {
+            scale_mode: CublasLtScaleMode::OuterVec32F {
+                fast_accum: false,
+                scale_aligned_16: true,
+            },
+            ..base
+        };
+        let rowwise_unaligned_scale = CublasLtPlanKey {
+            scale_mode: CublasLtScaleMode::OuterVec32F {
+                fast_accum: true,
+                scale_aligned_16: false,
+            },
+            ..base
+        };
+        let rowwise_bias = CublasLtPlanKey {
+            has_bias: true,
+            ..rowwise_fast_aligned
+        };
+        let rowwise_f16 = CublasLtPlanKey {
+            out_type: CublasDataType::F16,
+            ..rowwise_fast_aligned
+        };
+        let rowwise_small_ws = CublasLtPlanKey {
+            max_workspace_bytes: 4 * 1024 * 1024,
+            ..rowwise_fast_aligned
+        };
+
+        let keys = [
+            base,
+            scalar_ab,
+            scalar_a_only,
+            rowwise_fast_aligned,
+            rowwise_accurate,
+            rowwise_unaligned_scale,
+            rowwise_bias,
+            rowwise_f16,
+            rowwise_small_ws,
+        ];
+        let mut set = std::collections::HashSet::new();
+        for key in keys {
+            assert!(
+                set.insert(key),
+                "duplicate CublasLtPlanKey collision for {key:?}"
+            );
+        }
+        assert_eq!(set.len(), keys.len());
+        assert!(is_cublas_unsupported(CUBLAS_STATUS_NOT_SUPPORTED));
+        assert!(is_cublas_unsupported(CUBLAS_STATUS_INVALID_VALUE));
+        assert!(!is_cublas_unsupported(0));
+
+        let neg = CachedCublasLtPlan::unsupported();
+        assert!(!neg.supported);
+        assert!(neg.desc.is_null());
+        assert!(neg.a_layout.is_null());
+        assert!(neg.b_layout.is_null());
+        assert!(neg.c_layout.is_null());
+        assert!(neg.algo.is_none());
+        assert!(neg.desc_lock.is_none());
+    }
+
+    #[test]
     fn cudnn_sdpa_plan_key_distinguishes_row_bias_shapes_and_dtypes() {
         let base = CudnnGqaSdpaPlanKey {
             device: 0,
@@ -13637,6 +13754,7 @@ mod perf_fuse_ffi_tests {
             scale_type: CublasDataType::F32,
             trans_w: true,
             has_bias: false,
+            scale_mode: CublasLtScaleMode::None,
             m: 1024,
             n: 3072,
             k: 3072,

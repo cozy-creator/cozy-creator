@@ -23,7 +23,7 @@ use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
 
@@ -67,6 +67,36 @@ pub(crate) enum MetalDType {
     Bf16,
     F16,
     F32,
+}
+
+/// Pure-Rust MPS eligibility check for `matmul_nt` (`C[M, N] = A[M, K] * B[N, K]^T + bias?[N]`).
+///
+/// Apple's `MPSMatrixMultiplication` accelerates 4-byte-aligned F16/F32 GEMMs above the 64^3
+/// dispatch threshold when bias dtype matches `dtype`, and rejects `Bf16` (routing BF16 to
+/// `gemm_tiled_bf16`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_use_mps_matmul_nt(
+    has_mps: bool,
+    dtype: MetalDType,
+    bias_dtype: Option<MetalDType>,
+    m: usize,
+    n: usize,
+    k: usize,
+    a_offset: usize,
+    b_offset: usize,
+    c_offset: usize,
+) -> bool {
+    let elem_bytes = dtype.elem_bytes();
+    let mps_ok = has_mps && dtype.mps_data_type().is_some();
+    let aligned_4 = (k * elem_bytes).is_multiple_of(4)
+        && (n * elem_bytes).is_multiple_of(4)
+        && a_offset.is_multiple_of(4)
+        && b_offset.is_multiple_of(4)
+        && c_offset.is_multiple_of(4);
+    let large_enough = m.saturating_mul(n).saturating_mul(k) >= 64 * 64 * 64;
+    let bias_matches = bias_dtype.is_none_or(|bdt| bdt == dtype);
+    mps_ok && aligned_4 && large_enough && bias_matches
 }
 
 impl MetalDType {
@@ -2283,16 +2313,17 @@ impl MetalContext {
         }
         #[cfg(target_os = "macos")]
         {
-            let elem_bytes = dtype.elem_bytes();
-            let mps_ok = self.rt.has_mps() && dtype.mps_data_type().is_some();
-            let aligned_4 = (k * elem_bytes).is_multiple_of(4)
-                && (n * elem_bytes).is_multiple_of(4)
-                && a.offset.is_multiple_of(4)
-                && b.offset.is_multiple_of(4)
-                && c.offset.is_multiple_of(4);
-            let large_enough = m.saturating_mul(n).saturating_mul(k) >= 64 * 64 * 64;
-            let bias_matches = bias.is_none_or(|(_, bdt)| bdt == dtype);
-            if mps_ok && aligned_4 && large_enough && bias_matches {
+            if should_use_mps_matmul_nt(
+                self.rt.has_mps(),
+                dtype,
+                bias.map(|(_, bdt)| bdt),
+                m,
+                n,
+                k,
+                a.offset,
+                b.offset,
+                c.offset,
+            ) {
                 let should_flush = {
                     let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.handle.is_none() {
@@ -2323,6 +2354,18 @@ impl MetalContext {
                 }
                 return Ok(());
             }
+        }
+
+        if dtype == MetalDType::Bf16 && m.saturating_mul(n).saturating_mul(k) >= 64 * 64 * 64 {
+            static WARN_METAL_BF16_SCALAR_GEMM: Once = Once::new();
+            WARN_METAL_BF16_SCALAR_GEMM.call_once(|| {
+                tracing::warn!(
+                    m,
+                    n,
+                    k,
+                    "Metal MPSMatrixMultiplication does not support BF16; dispatching large BF16 GEMM to scalar gemm_tiled_bf16"
+                );
+            });
         }
 
         let (bias_slice, bias_dt) = match bias {
@@ -2509,6 +2552,90 @@ mod tests {
         assert_eq!(to_u32(42, "ok").unwrap(), 42);
         #[cfg(target_pointer_width = "64")]
         assert!(to_u32((u32::MAX as usize) + 1, "overflow").is_err());
+    }
+
+    #[test]
+    fn metal_mps_matmul_routing_policy() {
+        // Large 4-byte-aligned F16 / F32 GEMMs with matching bias engage MPS.
+        assert!(should_use_mps_matmul_nt(
+            true,
+            MetalDType::F16,
+            Some(MetalDType::F16),
+            256,
+            256,
+            256,
+            0,
+            0,
+            0
+        ));
+        assert!(should_use_mps_matmul_nt(
+            true,
+            MetalDType::F32,
+            None,
+            128,
+            128,
+            128,
+            0,
+            0,
+            0
+        ));
+        // BF16 never routes to MPSMatrixMultiplication.
+        assert!(!should_use_mps_matmul_nt(
+            true,
+            MetalDType::Bf16,
+            None,
+            256,
+            256,
+            256,
+            0,
+            0,
+            0
+        ));
+        // Mismatched bias dtype, small shapes, unaligned offsets, or missing MPS stay off MPS.
+        assert!(!should_use_mps_matmul_nt(
+            true,
+            MetalDType::F16,
+            Some(MetalDType::F32),
+            256,
+            256,
+            256,
+            0,
+            0,
+            0
+        ));
+        assert!(!should_use_mps_matmul_nt(
+            true,
+            MetalDType::F16,
+            None,
+            16,
+            16,
+            16,
+            0,
+            0,
+            0
+        ));
+        assert!(!should_use_mps_matmul_nt(
+            true,
+            MetalDType::F16,
+            None,
+            256,
+            256,
+            256,
+            2,
+            0,
+            0
+        ));
+        assert!(!should_use_mps_matmul_nt(
+            false,
+            MetalDType::F16,
+            None,
+            256,
+            256,
+            256,
+            0,
+            0,
+            0
+        ));
     }
 
     #[test]
