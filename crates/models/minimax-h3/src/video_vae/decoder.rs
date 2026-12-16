@@ -28,10 +28,10 @@ use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader};
 use tensorfs::format::Component;
 
 use crate::video_vae::tiling::{
-    CLIP_LENGTH, DEFAULT_LATENT_CHANNELS, H3_VAE_LARGE_TILE_SIZE, H3_VIDEO_LATENTS_MEAN,
-    H3_VIDEO_LATENTS_STD, H3SpatialDecodePlan, LatentStats, MIN_OVERLAP, SPATIAL_RATIO,
-    TEMPORAL_RATIO, TILE_SIZE, TOKEN_DROP, TemporalDecodePlan, TileGridPlan, blend_tensors,
-    denormalize_ncthw_to_rgb8_frames, stitch_tiles, upload_tensor_matching_dtype,
+    CLIP_LENGTH, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD,
+    H3SpatialDecodePlan, LatentStats, MIN_OVERLAP, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE,
+    TOKEN_DROP, TemporalDecodePlan, TileGridPlan, blend_tensors, denormalize_ncthw_to_rgb8_frames,
+    stitch_tiles, upload_tensor_matching_dtype,
 };
 use crate::{MinimaxH3Error, Result};
 
@@ -771,66 +771,30 @@ pub fn estimate_h3_video_decode_working_set_bytes(
         .saturating_add(512 * MIB)
 }
 
-/// Select the fastest spatial decode plan for `(pix_h, pix_w)` that fits within `free_vram_bytes`:
-/// - For image modes ([`H3DecoderMode::Image2d`] / [`H3DecoderMode::PH3Image3d`]), ALWAYS returns
-///   canonical `cfg.tile_size × cfg.tile_size` (`256 × 256`, `64` px overlap). These ViT decoders
-///   were trained strictly on fixed `256 × 256` tiles; untiled or `512 × 512` decoding triggers
-///   severe uniform `16 × 16` pixel checkerboard artifacts across the decoded image.
-/// - For [`H3DecoderMode::Video3d`]:
-///   1. [`H3SpatialDecodePlan::Untiled`] when the frame is already at most `cfg.tile_size` OR full
-///      untiled decode fits comfortably inside `free_vram_bytes` (zero stitching, near-half ViT tokens).
-///   2. Large `512 × 512` tiles when the frame exceeds `512 px` and `512 × 512` tiles fit cleanly.
-///   3. Canonical `cfg.tile_size × cfg.tile_size` (`256 × 256`, `64` px overlap) whenever VRAM is
-///      tight or unknown (`free_vram_bytes == 0`).
+/// Select the canonical spatial decode plan for `(pix_h, pix_w)` on [`H3ViTDecoder`].
+///
+/// All three [`H3DecoderMode`] variants ([`H3DecoderMode::Video3d`], [`H3DecoderMode::Image2d`],
+/// and [`H3DecoderMode::PH3Image3d`]) are ViT VAE decoders trained strictly on canonical
+/// `cfg.tile_size × cfg.tile_size` (`256 × 256`, `64` px min overlap) spatial tiles. Untiled or
+/// larger-tile (`512 × 512`) decoding on any frame exceeding `cfg.tile_size` triggers severe
+/// uniform `16 × 16` pixel checkerboard grid artifacts across the decoded frame.
+///
+/// - Returns [`H3SpatialDecodePlan::Untiled`] ONLY when `pix_h <= cfg.tile_size && pix_w <= cfg.tile_size`.
+/// - Returns canonical `H3SpatialDecodePlan::Tiled { tile_size: cfg.tile_size, min_overlap: cfg.min_overlap }`
+///   for every larger frame regardless of `free_vram_bytes` or decoder mode.
 pub fn select_h3_video_decode_tiling(
     cfg: &H3ViTDecoderConfig,
     pix_h: usize,
     pix_w: usize,
-    free_vram_bytes: u64,
+    _free_vram_bytes: u64,
 ) -> H3SpatialDecodePlan {
-    let canonical = H3SpatialDecodePlan::Tiled {
-        tile_size: cfg.tile_size,
-        min_overlap: cfg.min_overlap,
-    };
-    if matches!(cfg.mode, H3DecoderMode::Image2d | H3DecoderMode::PH3Image3d) {
-        return canonical;
-    }
     if pix_h <= cfg.tile_size && pix_w <= cfg.tile_size {
         return H3SpatialDecodePlan::Untiled;
     }
-    if free_vram_bytes == 0 {
-        return canonical;
+    H3SpatialDecodePlan::Tiled {
+        tile_size: cfg.tile_size,
+        min_overlap: cfg.min_overlap,
     }
-    let untiled_need = estimate_h3_video_decode_working_set_bytes(
-        cfg,
-        pix_h,
-        pix_w,
-        H3SpatialDecodePlan::Untiled,
-        free_vram_bytes,
-    );
-    if untiled_need <= free_vram_bytes {
-        return H3SpatialDecodePlan::Untiled;
-    }
-    if H3_VAE_LARGE_TILE_SIZE > cfg.tile_size
-        && cfg.min_overlap < H3_VAE_LARGE_TILE_SIZE
-        && (pix_h > H3_VAE_LARGE_TILE_SIZE || pix_w > H3_VAE_LARGE_TILE_SIZE)
-    {
-        let large = H3SpatialDecodePlan::Tiled {
-            tile_size: H3_VAE_LARGE_TILE_SIZE,
-            min_overlap: cfg.min_overlap,
-        };
-        let large_need = estimate_h3_video_decode_working_set_bytes(
-            cfg,
-            pix_h,
-            pix_w,
-            large,
-            free_vram_bytes,
-        );
-        if large_need <= free_vram_bytes {
-            return large;
-        }
-    }
-    canonical
 }
 
 /// Fixed-VA persistent buffers and captured [`StepGraph`] cached across equal-geometry temporal

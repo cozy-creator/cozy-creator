@@ -2755,7 +2755,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         let latent_shape = [1, v_channels, decode_f_lat, decode_h_lat, decode_w_lat];
         if apply_face_pass {
             let mut face_buf: (Vec<u8>, usize) = (Vec::new(), 0usize);
-            decode_h3_video_with_adaptive_tiling_and_oom_retry(
+            decode_h3_video_with_canonical_tiling_and_oom_retry(
                 &engine,
                 vdec,
                 decode_video_ref,
@@ -2794,7 +2794,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
                 .map_err(|e| Error::Config(format!("Mp4StreamWriter::push_rgb8_chunk failed: {e}")))?;
         } else {
             let mut stream_state = ();
-            decode_h3_video_with_adaptive_tiling_and_oom_retry(
+            decode_h3_video_with_canonical_tiling_and_oom_retry(
                 &engine,
                 vdec,
                 decode_video_ref,
@@ -6291,7 +6291,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     let mut delivered = 0usize;
     if let Some(ref mut vdec) = video_decoder {
         let latent_shape = [1, v_channels, latent_frames, target_lat_h, target_lat_w];
-        decode_h3_video_with_adaptive_tiling_and_oom_retry(
+        decode_h3_video_with_canonical_tiling_and_oom_retry(
             &engine,
             vdec,
             &refined_ncthw,
@@ -6781,11 +6781,15 @@ fn run_h3_video_decode_attempt<S>(
     })
 }
 
-/// Select an adaptive spatial decode plan (`Untiled` on 80–96 GB GPUs -> `512×512` -> canonical
-/// `256×256` on tight GPUs) with non-evicting Stage-1 ephemera trim and single duplicate-frame-safe
-/// OOM retry on canonical `256×256` tiling.
+/// Decode `H3ViTDecoder(Video3d)` latents using canonical `256×256` spatial tiling (`64` px min
+/// overlap; untiled ONLY for `<= 256×256` frames) with non-evicting Stage-1 ephemera trim and a
+/// single duplicate-frame-safe OOM retry after aggressive VRAM + `cozy-llama` reclaim.
+///
+/// `H3ViTDecoder` was trained strictly on fixed `256×256` spatial tiles across all modes; untiled
+/// or `512×512` decoding on frames larger than `256×256` produces severe `16×16` pixel
+/// checkerboard artifacts.
 #[allow(clippy::too_many_arguments)]
-fn decode_h3_video_with_adaptive_tiling_and_oom_retry<S>(
+fn decode_h3_video_with_canonical_tiling_and_oom_retry<S>(
     engine: &Arc<Engine>,
     vdec: &mut H3ViTDecoder,
     z_host_f32: &[f32],
@@ -6800,48 +6804,29 @@ fn decode_h3_video_with_adaptive_tiling_and_oom_retry<S>(
 ) -> Result<usize> {
     let pix_h = latent_shape[3].saturating_mul(vdec.config.patch_size_s.max(1));
     let pix_w = latent_shape[4].saturating_mul(vdec.config.patch_size_s.max(1));
-    let canonical_plan = H3SpatialDecodePlan::Tiled {
-        tile_size: vdec.config.tile_size,
-        min_overlap: vdec.config.min_overlap,
-    };
 
     let mut free_vram = crate::media_io::query_engine_free_vram(engine).unwrap_or(0);
-    let untiled_bytes = estimate_h3_video_decode_working_set_bytes(
-        &vdec.config,
-        pix_h,
-        pix_w,
-        H3SpatialDecodePlan::Untiled,
-        free_vram,
-    );
-    let min_tiled_bytes = estimate_h3_video_decode_working_set_bytes(
-        &vdec.config,
-        pix_h,
-        pix_w,
-        canonical_plan,
-        0,
-    );
-    if engine.is_cuda() && free_vram > 0 && free_vram < untiled_bytes {
+    let plan = select_h3_video_decode_tiling(&vdec.config, pix_h, pix_w, free_vram);
+    let needed_bytes =
+        estimate_h3_video_decode_working_set_bytes(&vdec.config, pix_h, pix_w, plan, free_vram);
+    let min_tiled_bytes =
+        estimate_h3_video_decode_working_set_bytes(&vdec.config, pix_h, pix_w, plan, 0);
+    if engine.is_cuda() && free_vram > 0 && free_vram < needed_bytes {
         crate::media_io::release_engine_ephemera_only(engine);
         free_vram = crate::media_io::query_engine_free_vram(engine).unwrap_or(free_vram);
         if free_vram < min_tiled_bytes {
-            crate::media_io::reclaim_vram_for_vae_decode(
-                engine,
-                min_tiled_bytes,
-                llm_cache,
-                false,
-            );
+            crate::media_io::reclaim_vram_for_vae_decode(engine, min_tiled_bytes, llm_cache, false);
             free_vram = crate::media_io::query_engine_free_vram(engine).unwrap_or(free_vram);
         }
     }
 
-    let initial_plan = select_h3_video_decode_tiling(&vdec.config, pix_h, pix_w, free_vram);
     tracing::info!(
         pix_h,
         pix_w,
         free_mib = free_vram >> 20,
-        untiled_mib = untiled_bytes >> 20,
+        needed_mib = needed_bytes >> 20,
         min_tiled_mib = min_tiled_bytes >> 20,
-        plan = ?initial_plan,
+        plan = ?plan,
         "H3ViTDecoder selected spatial video decode plan"
     );
 
@@ -6851,7 +6836,7 @@ fn decode_h3_video_with_adaptive_tiling_and_oom_retry<S>(
         z_host_f32,
         latent_shape,
         profile,
-        initial_plan,
+        plan,
         mp4_writer_slot,
         state,
         &mut on_frames,
@@ -6860,8 +6845,7 @@ fn decode_h3_video_with_adaptive_tiling_and_oom_retry<S>(
         Err(err) if crate::media_io::is_vram_oom_error(&err) => {
             tracing::warn!(
                 error = %err,
-                initial_plan = ?initial_plan,
-                fallback_plan = ?canonical_plan,
+                plan = ?plan,
                 "H3ViTDecoder hit VRAM OOM; aggressively reclaiming VRAM + cozy-llama and restarting MP4 writer on canonical tiling"
             );
             vdec.clear_graph_state();
@@ -6882,7 +6866,7 @@ fn decode_h3_video_with_adaptive_tiling_and_oom_retry<S>(
                 z_host_f32,
                 latent_shape,
                 profile,
-                canonical_plan,
+                plan,
                 mp4_writer_slot,
                 state,
                 &mut on_frames,
