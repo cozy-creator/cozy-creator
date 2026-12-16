@@ -1895,6 +1895,33 @@ impl LoraSet {
         &self.adapters
     }
 
+    /// Deterministic FNV-1a fingerprint of the active runtime adapter set (adapter count, names,
+    /// strengths, and layer counts) for [`StepGraph`](crate::graph::StepGraph) invalidation.
+    pub fn fingerprint(&self) -> u64 {
+        const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut h = OFFSET_BASIS;
+        for b in (self.adapters.len() as u64).to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        for ad in &self.adapters {
+            for &b in ad.name.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(PRIME);
+            }
+            for b in ad.strength.to_bits().to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(PRIME);
+            }
+            for b in (ad.len() as u64).to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(PRIME);
+            }
+        }
+        h
+    }
+
     /// Returns `true` if any active (non-zero strength) adapter in this set contains a DoRA
     /// per-row magnitude vector requiring eager weight baking.
     pub fn has_dora(&self) -> bool {
@@ -3947,5 +3974,24 @@ mod tests {
             .unwrap();
         assert_eq!(touched, vec!["down.blocks.0.to.q"]);
         tracker.commit_revert(LoraRevertStrategy::SelectiveHostRamDma);
+    }
+
+    #[test]
+    fn lora_set_fingerprint_is_deterministic_and_sensitive_to_name_strength_and_layers() {
+        let empty_a = LoraSet::empty();
+        let empty_b = LoraSet::empty();
+        assert_eq!(empty_a.fingerprint(), empty_b.fingerprint());
+
+        let base = make_test_lora_set("style", &["blk.0.qkv"], 1.0, false);
+        let same = make_test_lora_set("style", &["blk.0.qkv"], 1.0, false);
+        let diff_name = make_test_lora_set("other", &["blk.0.qkv"], 1.0, false);
+        let diff_strength = make_test_lora_set("style", &["blk.0.qkv"], 0.5, false);
+        let diff_layers = make_test_lora_set("style", &["blk.0.qkv", "blk.1.qkv"], 1.0, false);
+
+        assert_eq!(base.fingerprint(), same.fingerprint());
+        assert_ne!(base.fingerprint(), empty_a.fingerprint());
+        assert_ne!(base.fingerprint(), diff_name.fingerprint());
+        assert_ne!(base.fingerprint(), diff_strength.fingerprint());
+        assert_ne!(base.fingerprint(), diff_layers.fingerprint());
     }
 }

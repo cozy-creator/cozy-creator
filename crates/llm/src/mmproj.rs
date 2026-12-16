@@ -35,6 +35,10 @@ use tensorfs::format::decode::elem;
 use tensorfs::format::{Body, Component, Dtype, Location, Tensor};
 use tensorfs::store::Checkpoint;
 
+use crate::disk_cache::{
+    self, DiskCacheConfig, DiskCachePruneResult, cleanup_stale_temp_files_at,
+    default_free_space_bytes,
+};
 use crate::engine::{bf16_to_f32, f16_to_f32};
 use crate::ffi::{GGML_TYPE_F16, GGML_TYPE_F32};
 use crate::loader::{
@@ -54,13 +58,13 @@ pub const MMPROJ_CACHE_DIR: &str = "mmproj-cache";
 /// when an operator explicitly sets `COZY_LLM_MMPROJ_CACHE_MAX_BYTES` /
 /// `COZY_LLM_MMPROJ_CACHE_MAX_GIB`).
 pub const DEFAULT_MIN_MMPROJ_FREE_HEADROOM_BYTES: u64 =
-    crate::gguf_cache::DEFAULT_MIN_FREE_HEADROOM_BYTES;
+    disk_cache::DEFAULT_MIN_FREE_HEADROOM_BYTES;
 
 /// Environment variable configuring an optional explicit byte cap of `<root>/mmproj-cache/`.
 pub const ENV_MMPROJ_CACHE_MAX_BYTES: &str = "COZY_LLM_MMPROJ_CACHE_MAX_BYTES";
 
 /// Orphaned `.tmp-mmproj-*` files older than this age (15 minutes) are removed during pruning.
-const STALE_MMPROJ_TMP_AGE: Duration = Duration::from_secs(900);
+const STALE_MMPROJ_TMP_AGE: Duration = disk_cache::STALE_TMP_AGE;
 
 /// Configuration governing `<root>/mmproj-cache/` disk headroom guards and optional byte ceiling.
 ///
@@ -90,57 +94,42 @@ impl MmprojCacheConfig {
     ///   (unset = no fixed GiB cap, governed by real free disk headroom).
     /// - `COZY_LLM_MMPROJ_CACHE_MIN_FREE_BYTES` / `COZY_LLM_MMPROJ_CACHE_MIN_FREE_GIB`
     pub fn from_env() -> Self {
-        Self::from_env_values(
-            std::env::var(ENV_MMPROJ_CACHE_MAX_BYTES).ok().as_deref(),
-            std::env::var("COZY_LLM_MMPROJ_CACHE_MAX_GIB")
-                .ok()
-                .as_deref(),
-            std::env::var("COZY_LLM_MMPROJ_CACHE_MIN_FREE_BYTES")
-                .ok()
-                .as_deref(),
-            std::env::var("COZY_LLM_MMPROJ_CACHE_MIN_FREE_GIB")
-                .ok()
-                .as_deref(),
-        )
+        let cfg = DiskCacheConfig::from_env_prefix("COZY_LLM_MMPROJ_CACHE");
+        Self {
+            max_cache_bytes: cfg.max_cache_bytes,
+            min_free_headroom_bytes: cfg.min_free_headroom_bytes,
+        }
     }
 
+    #[cfg(test)]
     fn from_env_values(
         max_bytes_raw: Option<&str>,
         max_gib_raw: Option<&str>,
         min_free_bytes_raw: Option<&str>,
         min_free_gib_raw: Option<&str>,
     ) -> Self {
-        let mut cfg = Self::default();
-        if let Some(raw) = max_bytes_raw
-            && let Ok(bytes) = raw.trim().parse::<u64>()
-        {
-            cfg.max_cache_bytes = Some(bytes);
-        } else if let Some(raw) = max_gib_raw
-            && let Ok(gib) = raw.trim().parse::<u64>()
-        {
-            cfg.max_cache_bytes = Some(gib.saturating_mul(1024 * 1024 * 1024));
+        let cfg = DiskCacheConfig::from_env_values(
+            max_bytes_raw,
+            max_gib_raw,
+            min_free_bytes_raw,
+            min_free_gib_raw,
+        );
+        Self {
+            max_cache_bytes: cfg.max_cache_bytes,
+            min_free_headroom_bytes: cfg.min_free_headroom_bytes,
         }
-        if let Some(raw) = min_free_bytes_raw
-            && let Ok(bytes) = raw.trim().parse::<u64>()
-        {
-            cfg.min_free_headroom_bytes = bytes;
-        } else if let Some(raw) = min_free_gib_raw
-            && let Ok(gib) = raw.trim().parse::<u64>()
-        {
-            cfg.min_free_headroom_bytes = gib.saturating_mul(1024 * 1024 * 1024);
+    }
+
+    fn disk_config(&self) -> DiskCacheConfig {
+        DiskCacheConfig {
+            max_cache_bytes: self.max_cache_bytes,
+            min_free_headroom_bytes: self.min_free_headroom_bytes,
         }
-        cfg
     }
 }
 
 /// Summary returned by [`prune_mmproj_cache`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MmprojCachePruneResult {
-    pub evicted_files: usize,
-    pub evicted_bytes: u64,
-    pub removed_stale_tmps: usize,
-    pub remaining_bytes: u64,
-}
+pub type MmprojCachePruneResult = DiskCachePruneResult;
 
 /// GGUF binary version emitted by the synthesizer.
 const GGUF_VERSION: u32 = 3;
@@ -675,61 +664,6 @@ fn touch_mmproj_lru_mtime(path: &Path) {
     let _ = platform::durable::set_times(path, times);
 }
 
-fn is_mmproj_temp_filename(name: &str) -> bool {
-    name.starts_with(".tmp-mmproj-")
-        || name.starts_with(".tmp")
-        || name.contains(".tmp.")
-        || name.ends_with(".tmp")
-}
-
-fn cleanup_stale_mmproj_temps_at(cache_dir: &Path, now: SystemTime, max_age: Duration) -> usize {
-    let Ok(entries) = fs::read_dir(cache_dir) else {
-        return 0;
-    };
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !is_mmproj_temp_filename(name_str) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            continue;
-        }
-        let Ok(mtime) = meta.modified() else {
-            continue;
-        };
-        if now.duration_since(mtime).unwrap_or_default() >= max_age
-            && fs::remove_file(&path).is_ok()
-        {
-            removed += 1;
-        }
-    }
-    removed
-}
-
-fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        if p.exists() {
-            return Some(p);
-        }
-        cur = p.parent();
-    }
-    None
-}
-
-fn default_mmproj_free_space_bytes(path: &Path) -> Option<u64> {
-    let probe = nearest_existing_ancestor(path)?;
-    platform::durable::space(probe).ok().map(|s| s.free)
-}
-
 /// Enforce `config.max_cache_bytes` (when set) and `config.min_free_headroom_bytes` over
 /// `<root>/mmproj-cache/` via LRU eviction (oldest `mtime` first), removing orphaned stale
 /// `.tmp-mmproj-*` files while NEVER evicting `protect` (the currently requested or newly written
@@ -739,14 +673,7 @@ pub fn prune_mmproj_cache(
     protect: Option<&Path>,
     config: &MmprojCacheConfig,
 ) -> MmprojCachePruneResult {
-    prune_mmproj_cache_with_free_at(
-        cache_dir,
-        protect,
-        config,
-        SystemTime::now(),
-        STALE_MMPROJ_TMP_AGE,
-        default_mmproj_free_space_bytes,
-    )
+    disk_cache::prune_disk_cache(cache_dir, protect, &config.disk_config(), "mmproj")
 }
 
 fn prune_mmproj_cache_with_free_at(
@@ -757,113 +684,15 @@ fn prune_mmproj_cache_with_free_at(
     stale_tmp_age: Duration,
     free_bytes_fn: impl FnOnce(&Path) -> Option<u64>,
 ) -> MmprojCachePruneResult {
-    let Ok(dir_meta) = fs::symlink_metadata(cache_dir) else {
-        return MmprojCachePruneResult::default();
-    };
-    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
-        return MmprojCachePruneResult::default();
-    }
-
-    let removed_stale_tmps = cleanup_stale_mmproj_temps_at(cache_dir, now, stale_tmp_age);
-    let protect_canonical = protect.and_then(|p| fs::canonicalize(p).ok());
-
-    struct Entry {
-        path: PathBuf,
-        bytes: u64,
-        mtime: SystemTime,
-    }
-
-    let Ok(read_dir) = fs::read_dir(cache_dir) else {
-        return MmprojCachePruneResult {
-            removed_stale_tmps,
-            ..MmprojCachePruneResult::default()
-        };
-    };
-
-    let mut evictable = Vec::new();
-    let mut protected_bytes = 0u64;
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.ends_with(".gguf") || is_mmproj_temp_filename(name_str) {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            continue;
-        }
-        let is_protected = protect.is_some_and(|p| {
-            path == p
-                || (protect_canonical.is_some()
-                    && fs::canonicalize(&path).ok() == protect_canonical)
-        });
-        if is_protected {
-            protected_bytes = protected_bytes.saturating_add(meta.len());
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        evictable.push(Entry {
-            path,
-            bytes: meta.len(),
-            mtime,
-        });
-    }
-
-    evictable.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
-    let mut total_bytes: u64 = protected_bytes
-        .saturating_add(evictable.iter().map(|e| e.bytes).sum::<u64>());
-    let mut effective_free = free_bytes_fn(cache_dir);
-    let mut evicted_files = 0usize;
-    let mut evicted_bytes = 0u64;
-
-    let constraints_met = |bytes: u64, free: Option<u64>| -> bool {
-        let within_budget = config.max_cache_bytes.is_none_or(|cap| bytes <= cap);
-        let enough_disk = free.is_none_or(|f| f >= config.min_free_headroom_bytes);
-        within_budget && enough_disk
-    };
-
-    for entry in evictable {
-        if constraints_met(total_bytes, effective_free) {
-            break;
-        }
-        match fs::remove_file(&entry.path) {
-            Ok(()) => {
-                total_bytes = total_bytes.saturating_sub(entry.bytes);
-                if let Some(ref mut f) = effective_free {
-                    *f = f.saturating_add(entry.bytes);
-                }
-                evicted_files += 1;
-                evicted_bytes = evicted_bytes.saturating_add(entry.bytes);
-                tracing::info!(
-                    evicted_path = %entry.path.display(),
-                    evicted_mib = entry.bytes / (1024 * 1024),
-                    remaining_mib = total_bytes / (1024 * 1024),
-                    max_cache_mib = ?config.max_cache_bytes.map(|b| b / (1024 * 1024)),
-                    min_free_headroom_mib = config.min_free_headroom_bytes / (1024 * 1024),
-                    "evicted LRU mmproj cache entry to stay within disk/cache budget"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    path = %entry.path.display(),
-                    error = %err,
-                    "failed to remove LRU mmproj cache entry; continuing"
-                );
-            }
-        }
-    }
-
-    MmprojCachePruneResult {
-        evicted_files,
-        evicted_bytes,
-        removed_stale_tmps,
-        remaining_bytes: total_bytes,
-    }
+    disk_cache::prune_disk_cache_with_free_at(
+        cache_dir,
+        protect,
+        &config.disk_config(),
+        now,
+        stale_tmp_age,
+        "mmproj",
+        free_bytes_fn,
+    )
 }
 
 /// Ensure sufficient free disk space before materializing an `mmproj` file of `needed_bytes`,
@@ -955,13 +784,13 @@ pub fn ensure_cached_bundled_mmproj(
                 return Ok(hit);
             }
 
-            let _ = cleanup_stale_mmproj_temps_at(&cache_dir, SystemTime::now(), STALE_MMPROJ_TMP_AGE);
+            let _ = cleanup_stale_temp_files_at(&cache_dir, SystemTime::now(), STALE_MMPROJ_TMP_AGE);
             ensure_mmproj_disk_space_with_free(
                 &cache_dir,
                 Some(&dest),
                 length,
                 &cache_cfg,
-                default_mmproj_free_space_bytes,
+                default_free_space_bytes,
             )?;
 
             // Stream asset in bounded 4 MiB chunks with a hard `length + 1` cap so a multi-GiB
@@ -1057,13 +886,13 @@ pub fn ensure_cached_bundled_mmproj(
                 return Ok(hit);
             }
 
-            let _ = cleanup_stale_mmproj_temps_at(&cache_dir, SystemTime::now(), STALE_MMPROJ_TMP_AGE);
+            let _ = cleanup_stale_temp_files_at(&cache_dir, SystemTime::now(), STALE_MMPROJ_TMP_AGE);
             ensure_mmproj_disk_space_with_free(
                 &cache_dir,
                 Some(&dest),
                 layout.expected_total_len,
                 &cache_cfg,
-                default_mmproj_free_space_bytes,
+                default_free_space_bytes,
             )?;
 
             let res = write_bundled_bytes_atomic(
@@ -2400,13 +2229,13 @@ pub fn ensure_cached_mmproj_with_lora(
         return Ok(hit);
     }
 
-    let _ = cleanup_stale_mmproj_temps_at(&cache_dir, SystemTime::now(), STALE_MMPROJ_TMP_AGE);
+    let _ = cleanup_stale_temp_files_at(&cache_dir, SystemTime::now(), STALE_MMPROJ_TMP_AGE);
     ensure_mmproj_disk_space_with_free(
         &cache_dir,
         Some(&dest),
         expected_total_len,
         &cache_cfg,
-        default_mmproj_free_space_bytes,
+        default_free_space_bytes,
     )?;
 
     let res = write_mmproj_atomic(

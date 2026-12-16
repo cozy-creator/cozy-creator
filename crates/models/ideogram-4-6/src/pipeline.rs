@@ -27,7 +27,7 @@ use crate::config::{
 };
 use crate::dit::{
     Ideogram46PrecomputedCond, Ideogram46Transformer, build_ideogram46_mrope,
-    ideogram46_sequence_position_ids, lora_set_fingerprint,
+    ideogram46_sequence_position_ids,
 };
 use crate::snapback::{SnapbackParams, diff_snapback};
 
@@ -713,9 +713,7 @@ impl Ideogram46Pipeline {
 
         // Check whether cached warm StepGraph + persistent buffers match this request's geometry.
         let (lora_count, lora_fp) = if let Some(ref loras) = self.loras {
-            let mut c = StepCtx::with_engine(Arc::clone(&self.engine), 1024)?;
-            c.set_loras(Arc::clone(loras));
-            (c.loras().len(), lora_set_fingerprint(&c))
+            (loras.len(), loras.fingerprint() as usize)
         } else {
             (0, 0)
         };

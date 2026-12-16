@@ -30,6 +30,7 @@
 
 pub mod allocator;
 pub mod cli;
+pub mod disk_cache;
 pub mod engine;
 pub mod ffi;
 mod ffi_gen;

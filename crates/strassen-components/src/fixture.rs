@@ -1,6 +1,7 @@
 //! Deterministic synthetic fixture generators, SplitMix64 + Box-Muller Gaussian PRNG,
 //! IEEE-754 `f16`/`bf16`/`f32` byte converters, and rectified-flow start-latent noising.
 
+pub use strassen::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 
 use crate::{Error, Result};
@@ -140,92 +141,6 @@ pub fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
         .iter()
         .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
         .collect()
-}
-
-/// Exact IEEE-754 binary32 -> binary16 (round-to-nearest-even) conversion in safe Rust.
-pub fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-
-    if exp == 0xFF {
-        // Inf or NaN.
-        if mant == 0 {
-            return sign | 0x7C00;
-        }
-        let payload = ((mant >> 13) as u16) | 0x0200;
-        return sign | 0x7C00 | payload;
-    }
-
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        return sign | 0x7C00; // Overflow -> Inf
-    }
-    if unbiased < -25 {
-        return sign; // Strictly below half the smallest subnormal (2^-25) -> signed zero
-    }
-    if unbiased < -14 {
-        // Subnormal binary16.
-        let shift = (-14 - unbiased) as u32;
-        let full_mant = mant | 0x0080_0000;
-        let total_shift = shift + 13;
-        let half_mant = full_mant >> total_shift;
-        let rem_mask = (1u32 << total_shift) - 1;
-        let rem = full_mant & rem_mask;
-        let halfway = 1u32 << (total_shift - 1);
-        let rounded = if rem > halfway || (rem == halfway && (half_mant & 1) != 0) {
-            half_mant + 1
-        } else {
-            half_mant
-        };
-        return sign | (rounded as u16);
-    }
-
-    // Normal binary16.
-    let f16_exp = (unbiased + 15) as u32;
-    let half_mant = mant >> 13;
-    let rem = mant & 0x1FFF;
-    let mut combined = (f16_exp << 10) | half_mant;
-    if rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0) {
-        combined += 1;
-    }
-    sign | (combined as u16)
-}
-
-/// Exact IEEE-754 binary16 -> binary32 conversion in safe Rust (normals, subnormals, inf, NaN).
-#[inline]
-pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let mant = u32::from(bits & 0x03FF);
-
-    let f32_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            // Subnormal -> normalize.
-            let mut m = mant;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            let f32_exp = ((e + 127) as u32) << 23;
-            sign | f32_exp | (m << 13)
-        }
-    } else if exp == 31 {
-        if mant == 0 {
-            sign | 0x7F80_0000
-        } else {
-            sign | 0x7FC0_0000 | (mant << 13)
-        }
-    } else {
-        let f32_exp = (exp + 112) << 23;
-        sign | f32_exp | (mant << 13)
-    };
-    f32::from_bits(f32_bits)
 }
 
 /// Convert raw little-endian bytes of `F16`, `BF16`, or `F32` tensor data into little-endian BF16 bytes.

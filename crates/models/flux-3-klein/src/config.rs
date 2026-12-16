@@ -588,38 +588,11 @@ pub fn verify_manifest_bijection(
     model: &Flux3KleinModel,
     canonical: &BTreeMap<String, Vec<u64>>,
 ) -> strassen::Result<()> {
-    let expected = model.expected_tensors();
-    let rust_map: BTreeMap<String, Vec<u64>> = expected
-        .into_iter()
-        .map(|t| (t.key, t.shape))
-        .collect();
-
-    let missing: Vec<&String> = canonical
-        .keys()
-        .filter(|k| !rust_map.contains_key(*k))
-        .collect();
-    let extra: Vec<&String> = rust_map
-        .keys()
-        .filter(|k| !canonical.contains_key(*k))
-        .collect();
-    let mismatched: Vec<String> = rust_map
-        .iter()
-        .filter_map(|(k, s)| {
-            canonical
-                .get(k)
-                .filter(|cs| *cs != s)
-                .map(|cs| format!("{k}: rust={s:?} != canonical={cs:?}"))
-        })
-        .collect();
-
-    if !missing.is_empty() || !extra.is_empty() || !mismatched.is_empty() {
-        return Err(strassen::Error::Config(format!(
-            "FLUX.3 Klein manifest bijection failed: missing={} ({missing:?}), extra={} ({extra:?}), mismatched={} ({mismatched:?})",
-            missing.len(),
-            extra.len(),
-            mismatched.len(),
-        )));
-    }
+    strassen::weights::verify_manifest_bijection(
+        "FLUX.3 Klein",
+        &model.expected_tensors(),
+        canonical.iter().map(|(k, s)| (k.as_str(), s.as_slice())),
+    )?;
     Ok(())
 }
 
@@ -629,43 +602,14 @@ pub fn parse_family_manifest_json(
     family_json_str: &str,
     flow_map: bool,
 ) -> strassen::Result<BTreeMap<String, Vec<u64>>> {
-    let doc: serde_json::Value = serde_json::from_str(family_json_str)?;
-    let tf = &doc["components"]["transformer"];
-    let keys_arr = tf["keys"].as_array().ok_or_else(|| {
-        strassen::Error::Config("family JSON missing components.transformer.keys array".into())
-    })?;
-    let optional: Vec<&str> = tf["optional"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
-        .unwrap_or_default();
-
-    let mut out = BTreeMap::new();
-    for entry in keys_arr {
-        let pair = entry.as_array().ok_or_else(|| {
-            strassen::Error::Config("family JSON tensor entry must be [key, shape]".into())
-        })?;
-        if pair.len() != 2 {
-            return Err(strassen::Error::Config(
-                "family JSON tensor entry must have length 2".into(),
-            ));
+    let mut out = strassen::weights::parse_family_component_keys(family_json_str, "transformer")?;
+    if !flow_map {
+        let doc: serde_json::Value = serde_json::from_str(family_json_str)?;
+        if let Some(arr) = doc["components"]["transformer"]["optional"].as_array() {
+            for k in arr.iter().filter_map(serde_json::Value::as_str) {
+                out.remove(k);
+            }
         }
-        let key = pair[0]
-            .as_str()
-            .ok_or_else(|| strassen::Error::Config("family JSON tensor key must be a string".into()))?
-            .to_owned();
-        if !flow_map && optional.contains(&key.as_str()) {
-            continue;
-        }
-        let shape = pair[1]
-            .as_array()
-            .ok_or_else(|| strassen::Error::Config(format!("shape for {key} must be an array")))?
-            .iter()
-            .map(|v| {
-                v.as_u64()
-                    .ok_or_else(|| strassen::Error::Config(format!("non-u64 dim in {key}")))
-            })
-            .collect::<strassen::Result<Vec<u64>>>()?;
-        out.insert(key, shape);
     }
     Ok(out)
 }

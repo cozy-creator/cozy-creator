@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::dist::{UlyssesCrossPlan, UlyssesPlan};
 use crate::kernels::SmArch;
 use crate::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
 use crate::v1::tensor::{DType, DimVec, PersistentBacking, StorageRef, Tensor};
 use crate::v1::weights::WeightTensor;
@@ -4372,59 +4373,6 @@ fn encode_one_f32(v: f32, dtype: DType, dst: &mut [u8]) -> Result<()> {
             "CPU f32 encode does not support dtype {other}"
         ))),
     }
-}
-
-/// IEEE-754 binary16 -> binary32 decode (exact, pure safe Rust).
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let frac = u32::from(bits & 0x03ff);
-    let f32_bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            let mut m = frac;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03ff;
-            sign | (((e + 127) as u32) << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7f80_0000 | (frac << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (frac << 13)
-    };
-    f32::from_bits(f32_bits)
-}
-
-/// IEEE-754 binary32 -> binary16 round-to-nearest-even (pure safe Rust).
-fn f32_to_f16_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let frac = bits & 0x007f_ffff;
-    if exp == 255 {
-        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
-    }
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        return sign | 0x7c00;
-    }
-    if unbiased < -24 {
-        return sign;
-    }
-    if unbiased < -14 {
-        let shift = (-14 - unbiased) as u32;
-        let mant = (0x0080_0000 | frac) >> (shift + 13);
-        return sign | (mant as u16);
-    }
-    let half_exp = ((unbiased + 15) as u16) << 10;
-    let round_bit = (frac >> 12) & 1;
-    let half_frac = (frac >> 13) as u16;
-    sign | (half_exp + half_frac + round_bit as u16)
 }
 
 /// Deterministic small well-conditioned synthetic weights for offline CPU forward passes.

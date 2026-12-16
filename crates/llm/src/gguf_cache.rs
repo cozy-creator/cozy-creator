@@ -26,6 +26,10 @@ use tensorfs::format::Dtype;
 use tensorfs::sha256::{Sha256, hex as sha256_hex};
 use tensorfs::store::Checkpoint;
 
+use crate::disk_cache::{
+    self, DiskCacheConfig, DiskCachePruneResult, cleanup_stale_temp_files_at,
+    default_free_space_bytes, list_cache_entries_lru,
+};
 use crate::loader::{
     F32ElementTransform, GgufFileLayout, GgufMetadataPlan, Qwen35VReorder, TensorReadMode,
 };
@@ -42,10 +46,10 @@ pub const GGUF_CACHE_SCHEMA_VERSION: u32 = 1;
 /// by real free disk headroom (`platform::durable::space`): older `.gguf` files are LRU-evicted
 /// only when needed to keep at least this much free disk space (or when an operator explicitly sets
 /// `COZY_LLM_GGUF_CACHE_MAX_BYTES` / `COZY_LLM_GGUF_CACHE_MAX_GIB`).
-pub const DEFAULT_MIN_FREE_HEADROOM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const DEFAULT_MIN_FREE_HEADROOM_BYTES: u64 = disk_cache::DEFAULT_MIN_FREE_HEADROOM_BYTES;
 
 /// Orphaned `.tmp.*` files older than this age (15 minutes) are cleaned up during cache maintenance.
-const STALE_TMP_AGE: Duration = Duration::from_secs(900);
+const STALE_TMP_AGE: Duration = disk_cache::STALE_TMP_AGE;
 
 /// Threshold above which standalone staging buffers use `reserve_exact` to avoid 2× growth.
 const EXACT_STAGING_THRESHOLD: usize = 16 * 1024 * 1024;
@@ -105,34 +109,33 @@ impl GgufCacheConfig {
         min_free_bytes_raw: Option<&str>,
         min_free_gib_raw: Option<&str>,
     ) -> Self {
-        let mut cfg = Self::default();
+        let budget = DiskCacheConfig::from_env_values(
+            max_bytes_raw,
+            max_gib_raw,
+            min_free_bytes_raw,
+            min_free_gib_raw,
+        );
+        let mut enabled = true;
         if let Some(raw) = enabled_raw {
             let trimmed = raw.trim().to_ascii_lowercase();
             if matches!(trimmed.as_str(), "0" | "false" | "off" | "no") {
-                cfg.enabled = false;
+                enabled = false;
             } else if matches!(trimmed.as_str(), "1" | "true" | "on" | "yes") {
-                cfg.enabled = true;
+                enabled = true;
             }
         }
-        if let Some(raw) = max_bytes_raw
-            && let Ok(bytes) = raw.trim().parse::<u64>()
-        {
-            cfg.max_cache_bytes = Some(bytes);
-        } else if let Some(raw) = max_gib_raw
-            && let Ok(gib) = raw.trim().parse::<u64>()
-        {
-            cfg.max_cache_bytes = Some(gib.saturating_mul(1024 * 1024 * 1024));
+        Self {
+            enabled,
+            max_cache_bytes: budget.max_cache_bytes,
+            min_free_headroom_bytes: budget.min_free_headroom_bytes,
         }
-        if let Some(raw) = min_free_bytes_raw
-            && let Ok(bytes) = raw.trim().parse::<u64>()
-        {
-            cfg.min_free_headroom_bytes = bytes;
-        } else if let Some(raw) = min_free_gib_raw
-            && let Ok(gib) = raw.trim().parse::<u64>()
-        {
-            cfg.min_free_headroom_bytes = gib.saturating_mul(1024 * 1024 * 1024);
+    }
+
+    fn disk_config(&self) -> DiskCacheConfig {
+        DiskCacheConfig {
+            max_cache_bytes: self.max_cache_bytes,
+            min_free_headroom_bytes: self.min_free_headroom_bytes,
         }
-        cfg
     }
 }
 
@@ -160,13 +163,7 @@ pub enum CacheSpaceOutcome {
 }
 
 /// Summary returned by [`prune_gguf_cache`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GgufCachePruneResult {
-    pub evicted_files: usize,
-    pub evicted_bytes: u64,
-    pub removed_stale_tmps: usize,
-    pub remaining_bytes: u64,
-}
+pub type GgufCachePruneResult = DiskCachePruneResult;
 
 // --------------------------------------------------------------------------- Cache key & paths
 
@@ -491,118 +488,6 @@ fn touch_lru_mtime(path: &Path) {
 
 // --------------------------------------------------------------------------- Disk space & LRU
 
-#[derive(Debug)]
-struct CacheEntryInfo {
-    path: PathBuf,
-    bytes: u64,
-    mtime: SystemTime,
-}
-
-fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        if p.exists() {
-            return Some(p);
-        }
-        cur = p.parent();
-    }
-    None
-}
-
-fn default_free_space_bytes(path: &Path) -> Option<u64> {
-    let probe = nearest_existing_ancestor(path)?;
-    platform::durable::space(probe).ok().map(|s| s.free)
-}
-
-fn is_temp_cache_filename(name: &str) -> bool {
-    name.contains(".tmp.") || name.starts_with(".tmp") || name.ends_with(".tmp")
-}
-
-fn cleanup_stale_temp_files(cache_dir: &Path, now: SystemTime) -> usize {
-    cleanup_stale_temp_files_with_age(cache_dir, now, STALE_TMP_AGE)
-}
-
-fn cleanup_stale_temp_files_with_age(cache_dir: &Path, now: SystemTime, max_age: Duration) -> usize {
-    let Ok(entries) = fs::read_dir(cache_dir) else {
-        return 0;
-    };
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !is_temp_cache_filename(name_str) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            continue;
-        }
-        let Ok(mtime) = meta.modified() else {
-            continue;
-        };
-        if now.duration_since(mtime).unwrap_or_default() >= max_age
-            && fs::remove_file(&path).is_ok()
-        {
-            removed += 1;
-        }
-    }
-    removed
-}
-
-fn paths_match_in_dir(entry_path: &Path, protect: &Path, protect_canonical: Option<&Path>) -> bool {
-    if entry_path == protect {
-        return true;
-    }
-    if let Some(canon) = protect_canonical
-        && fs::canonicalize(entry_path).ok().as_deref() == Some(canon)
-    {
-        return true;
-    }
-    false
-}
-
-fn list_cache_entries_lru(cache_dir: &Path, exclude: Option<&Path>) -> (Vec<CacheEntryInfo>, u64) {
-    let Ok(entries) = fs::read_dir(cache_dir) else {
-        return (Vec::new(), 0);
-    };
-    let protect_canonical = exclude.and_then(|p| fs::canonicalize(p).ok());
-    let mut out = Vec::new();
-    let mut protected_bytes = 0u64;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.ends_with(".gguf") || is_temp_cache_filename(name_str) {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            continue;
-        }
-        if exclude.is_some_and(|p| paths_match_in_dir(&path, p, protect_canonical.as_deref())) {
-            protected_bytes = protected_bytes.saturating_add(meta.len());
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        out.push(CacheEntryInfo {
-            path,
-            bytes: meta.len(),
-            mtime,
-        });
-    }
-    out.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
-    (out, protected_bytes)
-}
-
 /// Enforce `config.max_cache_bytes` and `config.min_free_headroom_bytes` over `<root>/gguf-cache/`
 /// via LRU eviction (oldest `mtime` first), cleaning stale `.tmp*` files while NEVER evicting
 /// `protect` (the active or newly committed `.gguf` entry).
@@ -611,16 +496,10 @@ pub fn prune_gguf_cache(
     protect: Option<&Path>,
     config: &GgufCacheConfig,
 ) -> GgufCachePruneResult {
-    prune_gguf_cache_with_free_at(
-        cache_dir,
-        protect,
-        config,
-        SystemTime::now(),
-        STALE_TMP_AGE,
-        default_free_space_bytes,
-    )
+    disk_cache::prune_disk_cache(cache_dir, protect, &config.disk_config(), "GGUF")
 }
 
+#[cfg(test)]
 fn prune_gguf_cache_with_free_at(
     cache_dir: &Path,
     protect: Option<&Path>,
@@ -629,64 +508,15 @@ fn prune_gguf_cache_with_free_at(
     stale_tmp_age: Duration,
     free_bytes_fn: impl FnOnce(&Path) -> Option<u64>,
 ) -> GgufCachePruneResult {
-    let Ok(dir_meta) = fs::symlink_metadata(cache_dir) else {
-        return GgufCachePruneResult::default();
-    };
-    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
-        return GgufCachePruneResult::default();
-    }
-
-    let removed_stale_tmps = cleanup_stale_temp_files_with_age(cache_dir, now, stale_tmp_age);
-    let (entries, protected_bytes) = list_cache_entries_lru(cache_dir, protect);
-    let mut total_bytes: u64 = protected_bytes
-        .saturating_add(entries.iter().map(|e| e.bytes).sum::<u64>());
-    let mut effective_free = free_bytes_fn(cache_dir);
-    let mut evicted_files = 0usize;
-    let mut evicted_bytes = 0u64;
-
-    let constraints_met = |bytes: u64, free: Option<u64>| -> bool {
-        let within_budget = config.max_cache_bytes.is_none_or(|cap| bytes <= cap);
-        let enough_disk = free.is_none_or(|f| f >= config.min_free_headroom_bytes);
-        within_budget && enough_disk
-    };
-
-    for entry in entries {
-        if constraints_met(total_bytes, effective_free) {
-            break;
-        }
-        match fs::remove_file(&entry.path) {
-            Ok(()) => {
-                total_bytes = total_bytes.saturating_sub(entry.bytes);
-                if let Some(ref mut f) = effective_free {
-                    *f = f.saturating_add(entry.bytes);
-                }
-                evicted_files += 1;
-                evicted_bytes = evicted_bytes.saturating_add(entry.bytes);
-                tracing::info!(
-                    evicted_path = %entry.path.display(),
-                    evicted_mib = entry.bytes / (1024 * 1024),
-                    remaining_mib = total_bytes / (1024 * 1024),
-                    max_cache_mib = ?config.max_cache_bytes.map(|b| b / (1024 * 1024)),
-                    min_free_headroom_mib = config.min_free_headroom_bytes / (1024 * 1024),
-                    "pruned LRU GGUF cache entry to stay within disk/cache budget"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    path = %entry.path.display(),
-                    error = %err,
-                    "failed to prune LRU GGUF cache entry; continuing"
-                );
-            }
-        }
-    }
-
-    GgufCachePruneResult {
-        evicted_files,
-        evicted_bytes,
-        removed_stale_tmps,
-        remaining_bytes: total_bytes,
-    }
+    disk_cache::prune_disk_cache_with_free_at(
+        cache_dir,
+        protect,
+        &config.disk_config(),
+        now,
+        stale_tmp_age,
+        "GGUF",
+        free_bytes_fn,
+    )
 }
 
 /// Enforce `config.max_cache_bytes` (via LRU eviction) and `config.min_free_headroom_bytes`
@@ -723,7 +553,7 @@ pub fn prepare_cache_space_with_free(
     }
 
     if cache_dir.exists() {
-        let _ = cleanup_stale_temp_files(cache_dir, SystemTime::now());
+        let _ = cleanup_stale_temp_files_at(cache_dir, SystemTime::now(), STALE_TMP_AGE);
     }
 
     let (entries, _) = list_cache_entries_lru(cache_dir, Some(dest));

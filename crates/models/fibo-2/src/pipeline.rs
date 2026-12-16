@@ -27,7 +27,7 @@ use crate::config::{
 };
 use crate::model::{
     BriaFibo2Transformer2DModel, Fibo2PrecomputedText, build_fibo2_image_rope_scaled,
-    build_fibo2_joint_rope_scaled, lora_set_fingerprint,
+    build_fibo2_joint_rope_scaled,
 };
 
 /// Seed salt XOR'd with `params.seed` to draw independent Pass-2 hires refinement noise.
@@ -925,7 +925,7 @@ impl Fibo2Pipeline {
                 base_pre,
                 neg_pre,
                 prep_ctx.loras().len(),
-                lora_set_fingerprint(prep_ctx),
+                prep_ctx.loras().fingerprint() as usize,
             )
         };
 

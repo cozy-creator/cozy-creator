@@ -3,8 +3,6 @@
 //! checkpoint inspection, 529-tensor (Diffusers split) / 461-tensor (Comfy fused) manifest
 //! verification, quantization lane helpers, and [`DitArchitecture`] implementation.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use strassen::internal::graph::BlockGraphSpec;
 use strassen::internal::kernels::{BlockKernelOp, QuantLane};
@@ -599,35 +597,15 @@ pub fn verify_manifest_bijection(
     model: &Ideogram46Model,
     family_json: &str,
 ) -> std::result::Result<usize, String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(family_json).map_err(|e| format!("parse ideogram-4-6.json: {e}"))?;
-    let keys_arr = parsed
-        .get("components")
-        .and_then(|c| c.get("transformer"))
-        .and_then(|t| t.get("keys"))
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "ideogram-4-6.json missing components.transformer.keys".to_owned())?;
-
-    let mut manifest_map: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    for entry in keys_arr {
-        let arr = entry
-            .as_array()
-            .filter(|a| a.len() == 2)
-            .ok_or_else(|| "invalid key entry in ideogram-4-6.json".to_owned())?;
-        let key = arr[0]
-            .as_str()
-            .ok_or_else(|| "non-string key in ideogram-4-6.json".to_owned())?
-            .to_owned();
-        let shape: Vec<u64> = arr[1]
-            .as_array()
-            .ok_or_else(|| format!("non-array shape for {key}"))?
-            .iter()
-            .map(|v| v.as_u64().ok_or_else(|| format!("non-u64 dim for {key}")))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        manifest_map.insert(key, shape);
-    }
-
-    verify_map_bijection(&manifest_map, &model.expected_tensors(), "canonical")
+    let manifest_map =
+        strassen::weights::parse_family_component_keys(family_json, "transformer")
+            .map_err(|e| e.to_string())?;
+    strassen::weights::verify_manifest_bijection(
+        "ideogram-4-6 canonical",
+        &model.expected_tensors(),
+        manifest_map.iter().map(|(k, s)| (k.as_str(), s.as_slice())),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Verify bijective tensor-key + shape equality between a fused `Ideogram46Model::dev_fused()`
@@ -636,34 +614,11 @@ pub fn verify_manifest_bijection_fused(
     model: &Ideogram46Model,
     family_json: &str,
 ) -> std::result::Result<usize, String> {
+    let mut manifest_map =
+        strassen::weights::parse_family_component_keys(family_json, "transformer")
+            .map_err(|e| e.to_string())?;
     let parsed: serde_json::Value =
         serde_json::from_str(family_json).map_err(|e| format!("parse ideogram-4-6.json: {e}"))?;
-    let keys_arr = parsed
-        .get("components")
-        .and_then(|c| c.get("transformer"))
-        .and_then(|t| t.get("keys"))
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "ideogram-4-6.json missing components.transformer.keys".to_owned())?;
-
-    let mut manifest_map: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    for entry in keys_arr {
-        let arr = entry
-            .as_array()
-            .filter(|a| a.len() == 2)
-            .ok_or_else(|| "invalid key entry in ideogram-4-6.json".to_owned())?;
-        let key = arr[0]
-            .as_str()
-            .ok_or_else(|| "non-string key in ideogram-4-6.json".to_owned())?
-            .to_owned();
-        let shape: Vec<u64> = arr[1]
-            .as_array()
-            .ok_or_else(|| format!("non-array shape for {key}"))?
-            .iter()
-            .map(|v| v.as_u64().ok_or_else(|| format!("non-u64 dim for {key}")))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        manifest_map.insert(key, shape);
-    }
-
     let fused = parsed
         .get("forms")
         .and_then(|f| f.get("fused"))
@@ -697,46 +652,12 @@ pub fn verify_manifest_bijection_fused(
         }
     }
 
-    verify_map_bijection(&manifest_map, &model.expected_tensors(), "fused")
-}
-
-fn verify_map_bijection(
-    manifest_map: &BTreeMap<String, Vec<u64>>,
-    expected: &[ExpectedTensor],
-    label: &str,
-) -> std::result::Result<usize, String> {
-    let mut expected_map: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    for t in expected {
-        if expected_map.insert(t.key.clone(), t.shape.clone()).is_some() {
-            return Err(format!("duplicate expected tensor key: {}", t.key));
-        }
-    }
-    let missing: Vec<&String> = manifest_map
-        .keys()
-        .filter(|k| !expected_map.contains_key(*k))
-        .collect();
-    let extra: Vec<&String> = expected_map
-        .keys()
-        .filter(|k| !manifest_map.contains_key(*k))
-        .collect();
-    if !missing.is_empty() || !extra.is_empty() {
-        return Err(format!(
-            "ideogram-4-6 {label} manifest bijection failed: missing={} ({:?}), extra={} ({:?})",
-            missing.len(),
-            &missing[..missing.len().min(5)],
-            extra.len(),
-            &extra[..extra.len().min(5)]
-        ));
-    }
-    for (k, m_shape) in manifest_map {
-        let e_shape = &expected_map[k];
-        if m_shape != e_shape {
-            return Err(format!(
-                "shape mismatch for {k}: manifest={m_shape:?} != expected={e_shape:?}"
-            ));
-        }
-    }
-    Ok(expected_map.len())
+    strassen::weights::verify_manifest_bijection(
+        "ideogram-4-6 fused",
+        &model.expected_tensors(),
+        manifest_map.iter().map(|(k, s)| (k.as_str(), s.as_slice())),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// [`DitArchitecture`] implementation for Ideogram 4.6 dev (`ModelFamily::Ideogram46`).
