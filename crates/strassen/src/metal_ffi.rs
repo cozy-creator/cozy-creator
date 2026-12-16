@@ -74,7 +74,7 @@ pub(crate) enum MetalDType {
 pub enum MetalGpuFamily {
     /// M1 / M2 (Pro/Max/Ultra): `simdgroup_float8x8` / `simdgroup_half8x8` MMA (`-std=metal3.1`).
     Apple7_8,
-    /// M3 / M4 / M5 (Pro/Max/Ultra): native hardware `bfloat` (`simdgroup_bfloat8x8`, `-std=metal3.2`).
+    /// M3 / M4 / M5 (Pro/Max/Ultra): native hardware `bfloat` (`simdgroup_bfloat8x8`, `-std=metal3.1`).
     Apple9Plus,
 }
 
@@ -1301,6 +1301,10 @@ mod objc_metal {
             Self { rt, id }
         }
 
+        pub(crate) fn as_raw(&self) -> Id {
+            self.id
+        }
+
         pub(crate) fn into_raw(mut self) -> RawHandle {
             let id = self.id;
             self.id = std::ptr::null_mut();
@@ -1446,11 +1450,14 @@ impl MetalContext {
                     ))
                 })
             })?;
-            let lib_raw = library_guard.into_raw();
             let has_apple9_bf16_kernels = if supports_apple9 {
-                let probe_gemm = rt.new_compute_pipeline(device, lib_raw.0, "gemm_sgm_bf16_a9");
-                let probe_sdpa =
-                    rt.new_compute_pipeline(device, lib_raw.0, "flash_sdpa_sgm_bf16_a9");
+                let probe_gemm =
+                    rt.new_compute_pipeline(device, library_guard.as_raw(), "gemm_sgm_bf16_a9");
+                let probe_sdpa = rt.new_compute_pipeline(
+                    device,
+                    library_guard.as_raw(),
+                    "flash_sdpa_sgm_bf16_a9",
+                );
                 match (probe_gemm, probe_sdpa) {
                     (Ok(p1), Ok(p2)) => {
                         rt.release(p1);
@@ -1481,7 +1488,7 @@ impl MetalContext {
                 rt,
                 device,
                 queue: queue_guard.into_raw(),
-                library: lib_raw,
+                library: library_guard.into_raw(),
                 pipelines: Mutex::new(HashMap::new()),
                 commit_lock: Mutex::new(()),
                 pending: Mutex::new(objc_metal::PendingCmdBuf {

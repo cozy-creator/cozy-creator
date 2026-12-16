@@ -40,16 +40,16 @@ xcrun -sdk macosx metal \
 
 LINK_INPUTS=("${AIR_A7}")
 if xcrun -sdk macosx metal \
-    -std=metal3.2 \
+    -std=metal3.1 \
     -O2 \
     -DSTRASSEN_METAL_NATIVE_BF16=1 \
     -DSTRASSEN_METAL_A9_ONLY=1 \
     -c "${SRC}" \
     -o "${AIR_A9}" 2>/dev/null; then
-    echo "[strassen-metal] compiled Apple9+ native bfloat slice -> ${AIR_A9} (MSL 3.2)"
+    echo "[strassen-metal] compiled Apple9+ native bfloat slice -> ${AIR_A9} (MSL 3.1)"
     LINK_INPUTS+=("${AIR_A9}")
 else
-    echo "[strassen-metal] note: Xcode toolchain lacks MSL 3.2; universal metallib will use Apple7/8+ simdgroup_float8x8 BF16 path"
+    echo "[strassen-metal] note: Xcode toolchain lacks bfloat simdgroup_matrix; universal metallib will use Apple7/8+ simdgroup_float8x8 BF16 path"
 fi
 
 echo "[strassen-metal] linking ${LINK_INPUTS[*]} -> ${OUT}"

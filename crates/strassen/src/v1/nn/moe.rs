@@ -987,9 +987,8 @@ pub fn moe_combine_scatter_add_device(
         )));
     }
     let dtype = expert_outputs.dtype();
-    let out = ctx.alloc([routing.num_tokens, d], dtype)?;
     if routing.num_tokens == 0 || d == 0 {
-        return Ok(out);
+        return ctx.alloc([routing.num_tokens, d], dtype);
     }
 
     #[cfg(feature = "cuda")]
@@ -999,6 +998,7 @@ pub fn moe_combine_scatter_add_device(
     {
         let cuda = ctx.engine().cuda_inner()?;
         if cuda.ops().has_moe_ops() {
+            let out = ctx.alloc([routing.num_tokens, d], dtype)?;
             let exp_c = contiguous(ctx, expert_outputs)?;
             let exp_va = cuda.resolve_va(&exp_c)?;
             let pos_va = cuda.resolve_va(&routing.inv_pos)?;
@@ -1019,7 +1019,7 @@ pub fn moe_combine_scatter_add_device(
     }
 
     let exp_c = contiguous(ctx, expert_outputs)?;
-    let exp_vals = ctx.engine().read_tensor_f32_cpu(&exp_c)?;
+    let exp_vals = ctx.to_host_f32(&exp_c)?;
     let inv_bytes = ctx.to_host_bytes(&routing.inv_pos)?;
     let inv_pos: Vec<usize> = inv_bytes
         .chunks_exact(4)
@@ -1039,8 +1039,12 @@ pub fn moe_combine_scatter_add_device(
             }
         }
     }
-    ctx.engine().write_tensor_f32_cpu(&out, &acc)?;
-    Ok(out)
+    let out_f32 = ctx.from_host_f32(&acc, [routing.num_tokens, d])?;
+    if dtype == DType::F32 {
+        Ok(out_f32)
+    } else {
+        to_dtype(ctx, &out_f32, dtype)
+    }
 }
 
 #[cfg(test)]

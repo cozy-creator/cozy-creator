@@ -3287,7 +3287,9 @@ impl KernelSidecarBundle {
         self.cudnn.as_ref().is_some_and(|c| {
             c.conv3d_workspace_bytes.is_some()
                 && c.conv3d_ndhwc_bf16.is_some()
+                && c.conv3d_ndhwc_f32.is_some()
                 && c.conv3d_bf16_ex.is_some()
+                && c.conv3d_f32_ex.is_some()
         })
     }
 
@@ -3699,7 +3701,11 @@ mod tests {
         let win_fp8_src = include_str!("../../csrc/strassen_win_gemm_fp8.cu");
         for token in [
             "struct alignas(8) MsvcSafeParams",
+            "g_win_fp8_param_ring",
+            "void strassen_msvc_stage_params_kernel(",
             "void strassen_msvc_tma_kernel(",
+            "fence.proxy.tensormap::generic.release.gpu;",
+            "fence.proxy.tensormap::generic.acquire.gpu [%0], 128;",
             "cudaLaunchKernelEx(",
             "cudaError_t fp8_gemm(",
         ] {

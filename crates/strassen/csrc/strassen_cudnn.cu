@@ -2485,6 +2485,16 @@ int execute_conv3d_ncdhw_impl(
         return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
     }
 
+    // Verify cuDNN execution workspace capacity BEFORE launching NCDHW -> NDHWC transposes so
+    // an undersized workspace returns `cudaErrorMemoryAllocation` immediately without wasted work.
+    if (ws_needed > 0) {
+        const bool caller_ws_ok = (conv_ws != nullptr && conv_ws_bytes >= ws_needed);
+        const bool device_ws_ok = (ds->workspace != nullptr && ds->workspace_cap >= ws_needed);
+        if (!caller_ws_ok && !device_ws_ok) {
+            return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
+        }
+    }
+
     auto* base = static_cast<uint8_t*>(scratch_base);
     void* x_ndhwc = base;
     void* w_ndhwc_buf = base + x_bytes;

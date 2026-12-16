@@ -68,20 +68,28 @@ __global__ void moe_route_topk_f32_kernel(
     }
     const bool finite_max = isfinite(local_max);
 
-    // Pass 2: exact FP32 exp sum.
+    // Pass 2: exact FP32 exp sum (ignoring non-finite entries so partial NaNs never poison sum).
     float local_sum = 0.0f;
     if (finite_max) {
         for (int e = lane; e < num_experts; e += 32) {
-            local_sum += expf(row[e] - local_max);
+            const float v = row[e];
+            if (isfinite(v)) {
+                const float ex = expf(v - local_max);
+                if (isfinite(ex)) {
+                    local_sum += ex;
+                }
+            }
         }
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             local_sum += __shfl_xor_sync(0xFFFFFFFFu, local_sum, offset);
         }
     }
-    const float inv_sum = (finite_max && local_sum > 0.0f) ? (1.0f / local_sum) : 0.0f;
+    const float inv_sum = (finite_max && isfinite(local_sum) && local_sum > 0.0f)
+        ? (1.0f / local_sum)
+        : 0.0f;
 
-    // Pass 3: deterministic top-K with lowest-index tie breaking.
+    // Pass 3: deterministic top-K with lowest-index tie breaking (immune to partial/all NaNs).
     int chosen_idx[kMaxTopK];
     float chosen_prob[kMaxTopK];
     float top_sum = 0.0f;
@@ -101,8 +109,10 @@ __global__ void moe_route_topk_f32_kernel(
             if (already) {
                 continue;
             }
-            const float p = finite_max ? (expf(row[e] - local_max) * inv_sum) : 0.0f;
-            if (p > best_val || (p == best_val && e < best_idx)) {
+            const float v = row[e];
+            const float raw_p = (finite_max && isfinite(v)) ? (expf(v - local_max) * inv_sum) : 0.0f;
+            const float p = isfinite(raw_p) ? raw_p : 0.0f;
+            if (best_idx == num_experts || p > best_val || (p == best_val && e < best_idx)) {
                 best_val = p;
                 best_idx = e;
             }
@@ -112,7 +122,9 @@ __global__ void moe_route_topk_f32_kernel(
         for (int offset = 16; offset > 0; offset >>= 1) {
             const float other_val = __shfl_xor_sync(0xFFFFFFFFu, best_val, offset);
             const int other_idx = __shfl_xor_sync(0xFFFFFFFFu, best_idx, offset);
-            if (other_val > best_val || (other_val == best_val && other_idx < best_idx)) {
+            if (other_idx != num_experts &&
+                (best_idx == num_experts || other_val > best_val ||
+                 (other_val == best_val && other_idx < best_idx))) {
                 best_val = other_val;
                 best_idx = other_idx;
             }
@@ -130,7 +142,9 @@ __global__ void moe_route_topk_f32_kernel(
             const int e = chosen_idx[slot];
             topk_indices[out_base + slot] = static_cast<int32_t>(e);
             topk_weights[out_base + slot] = chosen_prob[slot] / denom;
-            atomicAdd(&expert_counts[e], 1);
+            if (e >= 0 && e < num_experts) {
+                atomicAdd(&expert_counts[e], 1);
+            }
         }
     }
 }

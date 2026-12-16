@@ -7,11 +7,18 @@
 // MSVC `error C2719: formal parameter with requested alignment of 128 won't be aligned` on Win64.
 //
 // Fix:
-// Wrap `Kernel::Params` in an 8-byte-aligned raw byte carrier (`MsvcSafeParams<Kernel>`) as the
-// SOLE `__grid_constant__` parameter of `strassen_msvc_tma_kernel<Kernel>`.
-// - On the Win64 host stub: `alignof(MsvcSafeParams<Kernel>) == 8`, satisfying MSVC x64 ABI.
-// - On the CUDA device: the sole kernel parameter begins at `.param` offset 0 (256-byte aligned),
-//   preserving exact 64/128-byte `CUtensorMap` alignment for `cp.async.bulk.tensor` TMA loads.
+// Stage `Kernel::Params` into a statically-allocated, 128-byte-aligned `.global` ring buffer
+// (`g_win_fp8_param_ring`) via a tiny value-passing staging kernel (`stage_params_kernel`) taking
+// an 8-byte-aligned `MsvcSafeParams<Kernel>` carrier, followed on the same stream by
+// `strassen_msvc_tma_kernel<Kernel>(const typename Kernel::Params* params_ptr)`.
+// - Host stub: `alignof(MsvcSafeParams<Kernel>) == 8` and `alignof(const Params*) == 8` -> zero C2719.
+// - Device TMA alignment: every ring slot is 128-byte aligned in `.global` memory, so every
+//   `CUtensorMap` inside `*params_ptr` satisfies the 64-byte hardware alignment requirement.
+// - TMA cache coherency: `stage_params_kernel` issues `fence.proxy.tensormap::generic.release.gpu`
+//   and `strassen_msvc_tma_kernel` issues `fence.proxy.tensormap::generic.acquire.gpu [addr], 128`
+//   across the staged struct before `__syncthreads()` and `op(*params_ptr, smem_buf)`.
+// - CUDA Graph safe: `stage_params_kernel` captures `MsvcSafeParams` by value (no host stack ptr).
+// - Zero raw CUDA allocations (`cudaMalloc`/`cuMemAlloc`): uses static `__device__` `.bss` storage.
 
 #include <cuda.h>
 
@@ -95,19 +102,78 @@ using EpilogueOf = std::conditional_t<std::is_same_v<Schedule, Cooperative>,
                                       cutlass::epilogue::TmaWarpSpecialized>;
 #endif
 
-// MSVC-safe by-value parameter carrier (alignof == 8 on host, .param offset 0 on device).
+// 128-byte-aligned static `.global` ring buffer for staging `Kernel::Params` (zero raw CUDA allocs).
+// 256 slots x 2048 B = 512 KiB per device, supporting deep concurrent / multi-stream pipelines.
+constexpr size_t kParamRingSlots = 256;
+constexpr size_t kParamSlotBytes = 2048;
+__device__ alignas(128) unsigned char g_win_fp8_param_ring[kParamRingSlots][kParamSlotBytes];
+
+// MSVC-safe by-value parameter carrier (alignof == 8 on host; rounded to 8-byte multiple).
 template <typename Kernel>
 struct alignas(8) MsvcSafeParams {
-    unsigned char storage[sizeof(typename Kernel::Params)];
+    static constexpr size_t kCopyBytes =
+        (sizeof(typename Kernel::Params) + sizeof(uint64_t) - 1u) & ~(sizeof(uint64_t) - 1u);
+    unsigned char storage[kCopyBytes];
 };
+
+// Stage `raw_params` (captured by value for CUDA Graph safety) into a 128-byte-aligned `.global`
+// ring slot and release generic writes to the Hopper/Blackwell tensormap proxy.
+template <typename Kernel>
+__global__ void strassen_msvc_stage_params_kernel(
+    typename Kernel::Params* __restrict__ dst_global,
+    MsvcSafeParams<Kernel> raw_params) {
+    auto* dst = reinterpret_cast<uint64_t*>(dst_global);
+    const auto* src = reinterpret_cast<const uint64_t*>(raw_params.storage);
+    constexpr int kWords = static_cast<int>(MsvcSafeParams<Kernel>::kCopyBytes / sizeof(uint64_t));
+    for (int i = static_cast<int>(threadIdx.x); i < kWords; i += static_cast<int>(blockDim.x)) {
+        dst[i] = src[i];
+    }
+    __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        asm volatile("fence.proxy.tensormap::generic.release.gpu;" ::: "memory");
+    }
+#endif
+}
 
 template <typename Kernel>
 __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
-void strassen_msvc_tma_kernel(const __grid_constant__ MsvcSafeParams<Kernel> raw_params) {
+void strassen_msvc_tma_kernel(const typename Kernel::Params* __restrict__ params_ptr) {
     extern __shared__ char smem_buf[];
-    const auto& params = *reinterpret_cast<const typename Kernel::Params*>(&raw_params);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // Invalidate stale SM tensormap proxy cache lines for this reused 128-byte-aligned ring slot.
+    constexpr size_t kParamsAligned =
+        ((sizeof(typename Kernel::Params) + 127u) / 128u) * 128u;
+    const auto* base_bytes = reinterpret_cast<const unsigned char*>(params_ptr);
+    for (size_t off = static_cast<size_t>(threadIdx.x) * 128u; off < kParamsAligned;
+         off += static_cast<size_t>(blockDim.x) * 128u) {
+        const uint64_t addr = reinterpret_cast<uint64_t>(base_bytes + off);
+        asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;"
+                     :: "l"(addr) : "memory");
+    }
+    __syncthreads();
+#endif
     Kernel op;
-    op(params, smem_buf);
+    op(*params_ptr, smem_buf);
+}
+
+inline cudaError_t acquire_param_slot(int device, void** out_slot) {
+    static std::atomic<void*> ring_bases[64] = {};
+    static std::atomic<uint32_t> ring_cursors[64] = {};
+    const int dev_idx = device & 63;
+    void* base = ring_bases[dev_idx].load(std::memory_order_acquire);
+    if (base == nullptr) {
+        const cudaError_t e = cudaGetSymbolAddress(&base, g_win_fp8_param_ring);
+        if (e != cudaSuccess) {
+            return e;
+        }
+        ring_bases[dev_idx].store(base, std::memory_order_release);
+    }
+    const uint32_t slot =
+        ring_cursors[dev_idx].fetch_add(1u, std::memory_order_relaxed) &
+        static_cast<uint32_t>(kParamRingSlots - 1u);
+    *out_slot = static_cast<unsigned char*>(base) + static_cast<size_t>(slot) * kParamSlotBytes;
+    return cudaSuccess;
 }
 
 using Fn = cudaError_t (*)(const void*, const void*, const float*, const float*, const void*,
@@ -148,8 +214,10 @@ struct WinFp8TmaGemm {
                            cudaStream_t s) {
         static_assert(alignof(MsvcSafeParams<Kernel>) <= 8,
                       "MsvcSafeParams must remain <= 8-byte aligned to avoid MSVC C2719");
-        static_assert(sizeof(MsvcSafeParams<Kernel>) == sizeof(typename Kernel::Params),
-                      "MsvcSafeParams byte size must match Kernel::Params");
+        static_assert(MsvcSafeParams<Kernel>::kCopyBytes <= kParamSlotBytes,
+                      "Kernel::Params exceeds static 128-byte-aligned ring slot capacity");
+        static_assert((kParamSlotBytes % 128u) == 0u,
+                      "Param ring slot stride must preserve 128-byte TMA alignment");
 
         static std::atomic<uint64_t> configured{0};
         int device = 0;
@@ -183,19 +251,30 @@ struct WinFp8TmaGemm {
         if (!Kernel::can_implement(args)) return cudaErrorNotSupported;
         auto params = Kernel::to_underlying_arguments(args, nullptr);
 
+        void* raw_slot = nullptr;
+        const cudaError_t slot_err = acquire_param_slot(device, &raw_slot);
+        if (slot_err != cudaSuccess) return slot_err;
+        auto* d_params = static_cast<typename Kernel::Params*>(raw_slot);
+
         MsvcSafeParams<Kernel> carrier{};
         std::memcpy(carrier.storage, &params, sizeof(params));
+        strassen_msvc_stage_params_kernel<Kernel><<<1, 32, 0, s>>>(d_params, carrier);
+        const cudaError_t stage_err = cudaGetLastError();
+        if (stage_err != cudaSuccess) return stage_err;
 
-        cudaLaunchAttribute attributes[2];
+        // Omit PDL (`cudaLaunchAttributeProgrammaticStreamSerialization`) so hardware guarantees
+        // `strassen_msvc_stage_params_kernel` completes before `strassen_msvc_tma_kernel` reads
+        // `d_params`.
+        cudaLaunchAttribute attributes[1];
         attributes[0].id = cudaLaunchAttributeClusterDimension;
         attributes[0].val.clusterDim = {
             unsigned(size<0>(Cluster{})), unsigned(size<1>(Cluster{})), 1};
-        attributes[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attributes[1].val.programmaticStreamSerializationAllowed = 1;
         cudaLaunchConfig_t config{
             Kernel::get_grid_shape(params), Kernel::get_block_shape(),
-            size_t(Kernel::SharedStorageSize), s, attributes, 2};
-        return cudaLaunchKernelEx(&config, strassen_msvc_tma_kernel<Kernel>, carrier);
+            size_t(Kernel::SharedStorageSize), s, attributes, 1};
+        return cudaLaunchKernelEx(
+            &config, strassen_msvc_tma_kernel<Kernel>,
+            static_cast<const typename Kernel::Params*>(d_params));
     }
 };
 

@@ -1169,6 +1169,7 @@ kernel void flash_sdpa_sgm_##NAME(                                              
             }                                                                                   \
             simdgroup_barrier(mem_flags::mem_threadgroup);                                      \
             simdgroup_load(o_acc[kd], &o_stage[simd_id][0][0], 8u);                             \
+            simdgroup_barrier(mem_flags::mem_threadgroup);                                      \
         }                                                                                       \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                        \
         for (uint idx = tid; idx < BK * D_MAX; idx += 128u) {                                   \
@@ -1223,7 +1224,7 @@ DEFINE_FLASH_SDPA_SGM(f32,     float,  float, 16u, load_f32,  to_f32_mma, store_
 
 // ---------------------------------------------------------------------------
 // Apple9+ (M3/M4/M5) native hardware `bfloat` (`simdgroup_bfloat8x8`) kernels
-// Compiled into the universal `.metallib` via `-std=metal3.2 -DSTRASSEN_METAL_NATIVE_BF16=1`
+// Compiled into the universal `.metallib` via `-std=metal3.1 -DSTRASSEN_METAL_NATIVE_BF16=1`
 // and at runtime via `MetalContext` when `supports_apple9()` is true.
 // ---------------------------------------------------------------------------
 #if defined(STRASSEN_METAL_NATIVE_BF16) && defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 310)
