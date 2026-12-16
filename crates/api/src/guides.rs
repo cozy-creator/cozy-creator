@@ -223,7 +223,7 @@ pub fn infer_lineage(
 
     // 6. General SDXL tag or slug fallback.
     if is_sdxl_hint(model_ref, tags) {
-        return Some(if is_photoreal_sdxl(model_ref, tags) {
+        return Some(if is_photoreal_checkpoint(model_ref, tags, None) {
             "sdxl:photoreal"
         } else {
             "sdxl:base"
@@ -388,7 +388,20 @@ fn infer_sdxl_dialect_only(model_ref: Option<&str>, tags: &[String]) -> Option<&
     }
 }
 
-fn is_photoreal_sdxl(model_ref: Option<&str>, tags: &[String]) -> bool {
+fn is_photoreal_tag(tag: &str) -> bool {
+    matches!(
+        normalize_tag(tag).as_str(),
+        "photoreal" | "photorealistic" | "photorealism" | "realistic" | "realism"
+    )
+}
+
+/// Detects photorealistic fine-tunes across SDXL, Pony, and Illustrious checkpoint lineages
+/// (e.g. `cyberdelia/cyberrealistic-pony`, `stable-yogi/realism-illustrious`, `juggernaut-xl`).
+pub fn is_photoreal_checkpoint(
+    model_ref: Option<&str>,
+    tags: &[String],
+    expert: Option<&ModelExpert>,
+) -> bool {
     if let Some(m) = model_ref {
         let lower = clean_model_base(m)
             .to_ascii_lowercase()
@@ -404,19 +417,15 @@ fn is_photoreal_sdxl(model_ref: Option<&str>, tags: &[String]) -> bool {
             return true;
         }
     }
-    tags.iter().any(|tag| {
-        matches!(
-            normalize_tag(tag).as_str(),
-            "photoreal" | "photorealistic" | "photorealism" | "realistic" | "realism"
-        )
-    })
+    tags.iter().any(|tag| is_photoreal_tag(tag))
+        || expert.is_some_and(|exp| exp.styles.iter().any(|style| is_photoreal_tag(style)))
 }
 
 fn infer_sdxl_sublineage(model_ref: Option<&str>, tags: &[String]) -> &'static str {
     if let Some(dialect) = infer_sdxl_dialect_only(model_ref, tags) {
         return dialect;
     }
-    if is_photoreal_sdxl(model_ref, tags) {
+    if is_photoreal_checkpoint(model_ref, tags, None) {
         "sdxl:photoreal"
     } else {
         "sdxl:base"

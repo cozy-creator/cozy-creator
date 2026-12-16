@@ -476,24 +476,6 @@ Because no `<asset>` references are present (pure T2VA), emit the official MiniM
 - `overall_soundscape:` — grounded diegetic ambient & foley sound cues.
 - `non_diegetic_music:` — musical score/mood cues, or `N/A` if silent/diegetic only.";
 
-/// Primary checkpoint/model slot names inspected in priority order when resolving a box's active
-/// model override for per-model enhanced prompts and prompt profiles.
-const PRIMARY_MODEL_SLOTS: &[&str] = &["checkpoint", "model", "base", "unet", "dit", "transformer"];
-
-/// Auxiliary model slot tokens ignored when inferring a box's primary checkpoint override.
-const AUXILIARY_MODEL_SLOTS: &[&str] = &[
-    "lora",
-    "adapter",
-    "controlnet",
-    "vae",
-    "clip",
-    "text_encoder",
-    "encoder",
-    "upscaler",
-    "refiner",
-    "mmproj",
-];
-
 fn model_ref_of(entry: &serde_json::Value) -> Option<String> {
     match entry {
         serde_json::Value::String(s) => {
@@ -520,32 +502,12 @@ pub(crate) fn primary_model_ref(models_field: Option<&serde_json::Value>) -> Opt
     let serde_json::Value::Object(map) = models else {
         return None;
     };
-    let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+    let mut entries: Vec<(&str, String)> = map
+        .iter()
+        .filter_map(|(slot, entry)| Some((slot.as_str(), model_ref_of(entry)?)))
+        .collect();
     entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-    for preferred in PRIMARY_MODEL_SLOTS {
-        if let Some(found) = entries
-            .iter()
-            .find(|(slot, _)| {
-                let leaf = slot
-                    .rsplit_once(".models.")
-                    .map_or(slot.as_str(), |(_, p)| p);
-                leaf.eq_ignore_ascii_case(preferred)
-            })
-            .and_then(|(_, entry)| model_ref_of(entry))
-        {
-            return Some(found);
-        }
-    }
-    entries
-        .into_iter()
-        .filter(|(slot, _)| {
-            let leaf = slot
-                .rsplit_once(".models.")
-                .map_or(slot.as_str(), |(_, p)| p);
-            let lower = leaf.to_ascii_lowercase().replace('-', "_");
-            !AUXILIARY_MODEL_SLOTS.iter().any(|aux| lower.contains(aux))
-        })
-        .find_map(|(_, entry)| model_ref_of(entry))
+    ::api::model_ref::find_primary_slot(&entries, |(slot, _)| *slot).map(|(_, model)| model.clone())
 }
 
 /// Strips `@release` and leading `_/` or `local/` from a Cozy tool target string.
@@ -629,51 +591,28 @@ fn parse_tool_parts(tool: &str) -> (String, String) {
     }
 }
 
-fn normalize_tag(tag: &str) -> String {
-    tag.trim().to_ascii_lowercase().replace([':', '_', ' '], "-")
-}
-
-/// Detects photorealistic fine-tunes within Pony / Illustrious / SDXL checkpoint lineages
-/// (e.g. `cyberdelia/cyberrealistic-pony`, `stable-yogi/realism-illustrious`, `cyberrealistic-xl`).
-fn is_photoreal_checkpoint(
-    model: Option<&str>,
+/// Prepends any `expert.prompting.dialect` as a `dialect-<name>` tag so lineage and profile
+/// selection honor cached TensorHub metadata identically across live rewrites and `/context`.
+pub(crate) fn effective_model_tags(
     model_tags: &[String],
     expert: Option<&::api::hub::ModelExpert>,
-) -> bool {
-    if let Some(m) = model {
-        let trimmed = m.trim();
-        let without_pin = trimmed.split('@').next().unwrap_or(trimmed);
-        let (base, _) = ::api::model_ref::components(without_pin);
-        let lower = base.to_ascii_lowercase().replace(['_', ' '], "-");
-        if lower.contains("photoreal")
-            || lower.contains("realistic")
-            || lower.contains("realism")
-            || lower.contains("realvis")
-        {
-            return true;
-        }
+) -> Vec<String> {
+    let dialect = expert
+        .and_then(|e| e.prompting.as_ref())
+        .and_then(|p| p.dialect.as_deref())
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    let mut tags = Vec::with_capacity(model_tags.len() + usize::from(dialect.is_some()));
+    if let Some(dialect) = dialect {
+        let tag = if dialect.to_ascii_lowercase().starts_with("dialect-") {
+            dialect.to_owned()
+        } else {
+            format!("dialect-{dialect}")
+        };
+        tags.push(tag);
     }
-    if model_tags.iter().any(|tag| {
-        let norm = normalize_tag(tag);
-        matches!(
-            norm.as_str(),
-            "photoreal" | "photorealistic" | "photorealism" | "realistic" | "realism"
-        )
-    }) {
-        return true;
-    }
-    if let Some(exp) = expert
-        && exp.styles.iter().any(|style| {
-            let norm = normalize_tag(style);
-            matches!(
-                norm.as_str(),
-                "photoreal" | "photorealistic" | "photorealism" | "realistic" | "realism"
-            )
-        })
-    {
-        return true;
-    }
-    false
+    tags.extend(model_tags.iter().cloned());
+    tags
 }
 
 /// Resolves an SDXL checkpoint's prompt dialect via the canonical [`::api::guides::infer_lineage`]
@@ -857,9 +796,63 @@ fn is_positional_image_mention(m: &RewriteMention) -> bool {
         && m.kind.eq_ignore_ascii_case("image")
 }
 
+fn push_mention_line(out: &mut String, head: &str, token: Option<&str>, m: &RewriteMention) {
+    out.push_str("- ");
+    out.push_str(head);
+    out.push_str(" (");
+    if let Some(tok) = token {
+        out.push_str(tok);
+        out.push_str(", ");
+    }
+    out.push_str(&format!("kind={}, role={}", m.kind, m.role));
+    if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!(", asset_type={asset_type}"));
+    }
+    out.push(')');
+    if let Some(desc) = m
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(": ");
+        out.push_str(desc);
+    }
+    out.push('\n');
+}
+
+/// Deduplicates positional image mentions by canonical key (upgrading reference -> edit) and
+/// promotes the first `<edit:...>` image to slot 1 to match `cozy-runtime`'s `promote_edit_to_front()`.
+fn ordered_image_refs(mentions: &[RewriteMention]) -> Vec<&RewriteMention> {
+    let mut refs: Vec<&RewriteMention> = Vec::new();
+    let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for m in mentions.iter().filter(|m| is_positional_image_mention(m)) {
+        let key = canonical_media_key(&m.key);
+        if let Some(&idx) = by_key.get(&key) {
+            if m.role.eq_ignore_ascii_case("edit") && !refs[idx].role.eq_ignore_ascii_case("edit") {
+                refs[idx] = m;
+            }
+        } else {
+            by_key.insert(key, refs.len());
+            refs.push(m);
+        }
+    }
+    if let Some(pos) = refs
+        .iter()
+        .position(|m| m.role.eq_ignore_ascii_case("edit"))
+        && pos > 0
+    {
+        let edit_ref = refs.remove(pos);
+        refs.insert(0, edit_ref);
+    }
+    refs
+}
+
 /// Assembles the `(system_prompt, user_prompt, profile)` tuple for a [`RewriteRequest`].
 pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static PromptProfile) {
     let original_tokens = extract_mention_tokens(&req.prompt);
+    let is_ref_or_edit =
+        |role: &str| role.eq_ignore_ascii_case("reference") || role.eq_ignore_ascii_case("edit");
     let has_edit = req
         .mentions
         .iter()
@@ -869,58 +862,42 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
                 .get(1..6)
                 .is_some_and(|head| head.eq_ignore_ascii_case(b"edit:"))
         });
-    let has_refs = req.mentions.iter().any(|m| {
-        m.role.eq_ignore_ascii_case("reference") || m.role.eq_ignore_ascii_case("edit")
-    }) || original_tokens.iter().any(|tok| {
-        let inner = tok.trim_start_matches('<').trim_end_matches('>');
-        graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
-    });
+    let has_refs = req.mentions.iter().any(|m| is_ref_or_edit(&m.role))
+        || original_tokens.iter().any(|tok| {
+            let inner = tok.trim_start_matches('<').trim_end_matches('>');
+            graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
+        });
 
     let non_image_keys: HashSet<String> = req
         .mentions
         .iter()
         .filter(|m| m.kind.eq_ignore_ascii_case("text") || m.kind.eq_ignore_ascii_case("audio"))
         .map(|m| {
-            let inner = if m.role.eq_ignore_ascii_case("edit") {
-                format!("edit:{}", m.key)
-            } else if m.role.eq_ignore_ascii_case("reference") || m.role.trim().is_empty() {
-                m.key.clone()
-            } else {
-                format!("{}:{}", m.role.replace('_', "-"), m.key)
-            };
-            canonical_mention_token(&inner)
+            let tok = format_mention_token(m);
+            canonical_mention_token(tok.trim_start_matches('<').trim_end_matches('>'))
         })
         .collect();
-    let has_image_refs = req.mentions.iter().any(|m| {
-        (m.role.eq_ignore_ascii_case("reference") || m.role.eq_ignore_ascii_case("edit"))
-            && !m.kind.eq_ignore_ascii_case("text")
-            && !m.kind.eq_ignore_ascii_case("audio")
-    }) || original_tokens.iter().any(|tok| {
-        let inner = tok.trim_start_matches('<').trim_end_matches('>');
-        let key = canonical_mention_token(inner);
-        !non_image_keys.contains(&key)
-            && graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
-    });
+    let token_image_ref_count = original_tokens
+        .iter()
+        .filter(|tok| {
+            let inner = tok.trim_start_matches('<').trim_end_matches('>');
+            !non_image_keys.contains(&canonical_mention_token(inner))
+                && graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
+        })
+        .count();
+    let has_image_refs = token_image_ref_count > 0
+        || req.mentions.iter().any(|m| {
+            is_ref_or_edit(&m.role)
+                && !m.kind.eq_ignore_ascii_case("text")
+                && !m.kind.eq_ignore_ascii_case("audio")
+        });
 
     let expert_prompting = req.expert.as_ref().and_then(|e| e.prompting.as_ref());
     let expert_dialect = expert_prompting
         .and_then(|p| p.dialect.as_deref())
         .map(str::trim)
         .filter(|d| !d.is_empty());
-    let effective_tags: Vec<String> = match expert_dialect {
-        Some(dialect) => {
-            let mut tags = Vec::with_capacity(req.model_tags.len() + 1);
-            let tag = if dialect.to_ascii_lowercase().starts_with("dialect-") {
-                dialect.to_owned()
-            } else {
-                format!("dialect-{dialect}")
-            };
-            tags.push(tag);
-            tags.extend(req.model_tags.iter().cloned());
-            tags
-        }
-        None => req.model_tags.clone(),
-    };
+    let effective_tags = effective_model_tags(&req.model_tags, req.expert.as_ref());
 
     let (pkg, _) = parse_tool_parts(&req.tool);
     // Fibo 2.0 and Ideogram 4.6 switch from T2I JSON to their edit/reference JSON schemas whenever
@@ -934,20 +911,19 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         &effective_tags,
         effective_edit,
     );
-    let is_photoreal =
-        is_photoreal_checkpoint(req.model.as_deref(), &effective_tags, req.expert.as_ref());
+    let is_photoreal = ::api::guides::is_photoreal_checkpoint(
+        req.model.as_deref(),
+        &effective_tags,
+        req.expert.as_ref(),
+    );
 
-    let mut system = String::new();
-    let expert_rules = expert_prompting
+    // 1. Authoritative mode-specific model guide (T2I vs Edit), followed by optional TensorHub notes.
+    let mut system = String::from(profile.rules);
+    if let Some(rules) = expert_prompting
         .and_then(|p| p.rules.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    // Always lead with the authoritative mode-specific `profile.rules` (T2I vs Edit and exact
-    // official templates/reference syntax for `minimax-h3-image`, `p-h3-image`, `qwen-image-2`,
-    // `fibo-2`, `ideogram-4-6`, etc.) so a generic 1-sentence TensorHub blurb never overwrites
-    // a model's required prompt template.
-    system.push_str(profile.rules);
-    if let Some(rules) = expert_rules {
+        .filter(|s| !s.is_empty())
+    {
         system.push_str(
             "\n\nCHECKPOINT NOTES (from TensorHub — do not override the model's required template or reference syntax above):\n",
         );
@@ -962,9 +938,8 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         .map(|p| {
             p.avoid
                 .iter()
-                .map(String::as_str)
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
         })
         .filter(|items| !items.is_empty())
@@ -975,31 +950,22 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         }
     }
 
-    // Checkpoint-lineage photoreal vs anime specialization for Pony & Illustrious fine-tunes.
     match (profile.id, is_photoreal) {
-        ("dialect-pony", true) => {
-            system.push_str(
-                "\n\nCHECKPOINT VARIANT (Photoreal Pony):\n\
-                 This checkpoint is a photorealistic Pony fine-tune (e.g. CyberRealistic Pony). Begin with `score_9, score_8_up, score_7_up`, OMIT `source_anime`, `source_cartoon`, and `source_pony`, and pair concise tags with concrete photographic lighting, natural skin texture, and camera lens cues within ~55-65 CLIP tokens.",
-            );
-        }
-        ("dialect-pony", false) => {
-            system.push_str(
-                "\n\nCHECKPOINT VARIANT (Stylized / Anime Pony):\n\
-                 Begin with `score_9, score_8_up, score_7_up` plus an appropriate stylized source tag (`source_anime`, `source_cartoon`, or `source_pony` matching the draft), followed by concise high-signal Danbooru tags within ~55-65 CLIP tokens.",
-            );
-        }
-        ("dialect-illustrious", true) => {
-            system.push_str(
-                "\n\nCHECKPOINT VARIANT (Photoreal Illustrious):\n\
-                 This checkpoint is a photorealistic Illustrious fine-tune (e.g. Realism Illustrious). Lead with `masterpiece, best quality, newest` (omit `very aesthetic` or flat anime tags unless requested) and pair concise Danbooru subject/composition tags with concrete photographic lighting, natural skin texture, and lens cues within ~55-65 CLIP tokens.",
-            );
-        }
+        ("dialect-pony", true) => system.push_str(
+            "\n\nCHECKPOINT VARIANT (Photoreal Pony):\n\
+             Begin with `score_9, score_8_up, score_7_up`, OMIT `source_anime`, `source_cartoon`, and `source_pony`, and pair concise tags with concrete photographic lighting, natural skin texture, and camera lens cues within ~55-65 CLIP tokens.",
+        ),
+        ("dialect-pony", false) => system.push_str(
+            "\n\nCHECKPOINT VARIANT (Stylized / Anime Pony):\n\
+             Begin with `score_9, score_8_up, score_7_up` plus a stylized source tag (`source_anime`, `source_cartoon`, or `source_pony`), followed by concise high-signal Danbooru tags within ~55-65 CLIP tokens.",
+        ),
+        ("dialect-illustrious", true) => system.push_str(
+            "\n\nCHECKPOINT VARIANT (Photoreal Illustrious):\n\
+             Lead with `masterpiece, best quality, newest` (omit `very aesthetic` or flat anime tags unless requested) and pair concise Danbooru tags with concrete photographic lighting, natural skin texture, and lens cues within ~55-65 CLIP tokens.",
+        ),
         _ => {}
     }
 
-    // MiniMax-H3 Ref2VA 6-section vs T2VA template (owner decision 2026-12-13).
-    // Never append the pure T2VA template when in video-editing mode (`minimax-h3/edit` / `retake`).
     if pkg == "minimax-h3" {
         if has_refs {
             system.push_str("\n\n");
@@ -1010,31 +976,23 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         }
     }
 
-    // Mode guidance.
-    system.push_str("\n\nREWRITE MODE:\n");
-    match req.mode {
+    // 2. Mode, target field, and aspect ratio.
+    let mode_line = match req.mode {
         RewriteMode::Auto if has_edit => {
-            system.push_str(
-                "Edit mode detected (`<edit:...>` present): clearly describe the targeted edits while explicitly preserving all untouched parts of the edited image/video.",
-            );
+            "Edit mode (`<edit:...>` present): describe the requested edits clearly while preserving all untouched parts."
         }
         RewriteMode::Auto | RewriteMode::Expand => {
-            system.push_str(
-                "Expand the user's draft into a rich, concrete, production-ready prompt while staying 100% faithful to their creative intent.",
-            );
+            "Expand the user's draft into a concrete, production-ready prompt faithful to their intent."
         }
         RewriteMode::Polish => {
-            system.push_str(
-                "Polish phrasing, visual clarity, and camera/lighting specificity while keeping roughly the same length and structure as the draft.",
-            );
+            "Polish phrasing, visual clarity, and camera/lighting specificity while keeping roughly the same length."
         }
         RewriteMode::Shorten => {
-            system.push_str(
-                "Shorten and tighten the draft into a crisp, high-impact prompt, removing redundancy while preserving every essential visual detail.",
-            );
+            "Shorten and tighten into a crisp, high-impact prompt preserving every essential visual detail."
         }
-    }
-
+    };
+    system.push_str("\n\nREWRITE MODE:\n");
+    system.push_str(mode_line);
     if !req.field.trim().is_empty() {
         system.push_str(&format!("\nTARGET FIELD: `{}`", req.field.trim()));
     }
@@ -1044,65 +1002,23 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        system.push_str(&format!(
-            "\nASPECT RATIO: {ratio} (compose framing naturally for this aspect ratio)."
-        ));
+        system.push_str(&format!("\nASPECT RATIO: {ratio}."));
     }
 
-    // Referenced asset context (with cached VLM descriptions and positional image numbering
-    // matching `cozy-runtime`'s `promote_edit_to_front()` ordering).
+    // 3. Referenced project assets (with positional numbering matching `cozy-runtime`).
     let mut image_ref_count = 0usize;
     if !req.mentions.is_empty() {
         system.push_str("\n\nREFERENCED PROJECT ASSETS:\n");
         if profile.reference_style.preserves_angle_mentions() {
             for m in &req.mentions {
-                let token = format_mention_token(m);
-                system.push_str(&format!("- {token} (kind={}, role={}", m.kind, m.role));
-                if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
-                    system.push_str(&format!(", asset_type={asset_type}"));
-                }
-                system.push(')');
-                if let Some(desc) = m
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    system.push_str(&format!(": {desc}"));
-                }
-                system.push('\n');
+                let tok = format_mention_token(m);
+                push_mention_line(&mut system, &tok, None, m);
             }
         } else {
-            let mut image_refs: Vec<&RewriteMention> = Vec::new();
-            let mut image_pos: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-            for m in req.mentions.iter().filter(|m| is_positional_image_mention(m)) {
-                let key = canonical_media_key(&m.key);
-                match image_pos.get(&key).copied() {
-                    Some(existing) => {
-                        if m.role.eq_ignore_ascii_case("edit")
-                            && !image_refs[existing].role.eq_ignore_ascii_case("edit")
-                        {
-                            image_refs[existing] = m;
-                        }
-                    }
-                    None => {
-                        image_pos.insert(key, image_refs.len());
-                        image_refs.push(m);
-                    }
-                }
-            }
-            if let Some(edit_pos) = image_refs
-                .iter()
-                .position(|m| m.role.eq_ignore_ascii_case("edit"))
-                && edit_pos > 0
-            {
-                let edit_ref = image_refs.remove(edit_pos);
-                image_refs.insert(0, edit_ref);
-            }
+            let image_refs = ordered_image_refs(&req.mentions);
             image_ref_count = image_refs.len();
             for (idx, m) in image_refs.iter().enumerate() {
-                let token = format_mention_token(m);
+                let tok = format_mention_token(m);
                 let label = match profile.reference_style {
                     ReferenceStyle::PictureNumbered => format!("<Picture {}>", idx + 1),
                     ReferenceStyle::ImageNumbered if image_refs.len() == 1 => {
@@ -1111,75 +1027,38 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
                     ReferenceStyle::ImageNumbered => format!("<image{}>", idx + 1),
                     _ => format!("Image {}", idx + 1),
                 };
-                system.push_str(&format!(
-                    "- {label} ({token}, kind={}, role={}",
-                    m.kind, m.role
-                ));
-                if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
-                    system.push_str(&format!(", asset_type={asset_type}"));
-                }
-                system.push(')');
-                if let Some(desc) = m
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    system.push_str(&format!(": {desc}"));
-                }
-                system.push('\n');
+                push_mention_line(&mut system, &label, Some(&tok), m);
             }
-            for m in req.mentions.iter().filter(|m| !is_positional_image_mention(m)) {
-                let token = format_mention_token(m);
-                system.push_str(&format!("- {token} (kind={}, role={}", m.kind, m.role));
-                if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
-                    system.push_str(&format!(", asset_type={asset_type}"));
-                }
-                system.push(')');
-                if let Some(desc) = m
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    system.push_str(&format!(": {desc}"));
-                }
-                system.push('\n');
+            for m in req
+                .mentions
+                .iter()
+                .filter(|m| !is_positional_image_mention(m))
+            {
+                let tok = format_mention_token(m);
+                push_mention_line(&mut system, &tok, None, m);
             }
         }
     }
     if image_ref_count == 0 && has_image_refs {
-        image_ref_count = original_tokens
-            .iter()
-            .filter(|tok| {
-                let inner = tok.trim_start_matches('<').trim_end_matches('>');
-                let key = canonical_mention_token(inner);
-                !non_image_keys.contains(&key)
-                    && graph::mention(inner).is_none_or(|m| m.role.is_reference() || m.is_edit())
-            })
-            .count();
+        image_ref_count = token_image_ref_count;
     }
 
-    // Hard mention / reference-convention invariant.
+    // 4. Hard reference & output-format rules.
     system.push_str("\nHARD RULES:\n");
     if profile.reference_style.preserves_angle_mentions() {
         if !original_tokens.is_empty() {
             system.push_str(&format!(
-                "- You MUST preserve EVERY one of these mention tokens verbatim (exact spelling, brackets, and any `edit:` or slot prefix): {}.\n",
+                "- You MUST preserve EVERY one of these mention tokens verbatim (exact spelling, brackets, and any `edit:` or slot prefix): {}.\n\
+                 - Do NOT rename, remove, split, or invent any new `<...>` mention tokens.\n",
                 original_tokens.join(", ")
             ));
-            system.push_str(
-                "- Do NOT rename, remove, split, or invent any new `<...>` mention tokens.\n",
-            );
         } else {
-            system.push_str(
-                "- Do NOT invent any `<...>` mention tokens that were not in the user's draft.\n",
-            );
+            system.push_str("- Do NOT invent any `<...>` mention tokens.\n");
         }
     } else {
         if !original_tokens.is_empty() {
             system.push_str(&format!(
-                "- Do NOT include raw Cozy box tokens ({}) in your output — all referenced images/assets are attached automatically in the exact order listed above.\n",
+                "- Do NOT include raw Cozy box tokens ({}) in your output — referenced assets are attached automatically in the order listed above.\n",
                 original_tokens.join(", ")
             ));
         } else if !has_image_refs
@@ -1189,89 +1068,72 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
             )
             || (profile.reference_style == ReferenceStyle::ImageNumbered && image_ref_count < 2)
         {
-            system.push_str(
-                "- Do NOT emit any `<...>` angle-bracket mention tokens in your output.\n",
-            );
+            system.push_str("- Do NOT emit any `<...>` angle-bracket mention tokens.\n");
         }
         if has_image_refs {
-            match profile.reference_style {
+            let ref_rule = match profile.reference_style {
                 ReferenceStyle::PictureNumbered => {
-                    system.push_str(
-                        "- Refer to the attached images strictly as `<Picture 1>`, `<Picture 2>`, ... in the exact order listed above (never raw Cozy `<name>` / `<edit:name>` tokens).\n",
-                    );
+                    "- Refer to attached images strictly as `<Picture 1>`, `<Picture 2>`, ... in the order listed above (never raw Cozy `<name>` / `<edit:name>` tokens).\n"
+                }
+                ReferenceStyle::ImageNumbered if image_ref_count >= 2 => {
+                    "- Multiple images are attached: refer to them strictly as `<image1>`, `<image2>`, ... (never 'image 1', 'the first image', or raw Cozy `<name>` / `<edit:name>` tokens).\n"
                 }
                 ReferenceStyle::ImageNumbered => {
-                    if image_ref_count >= 2 {
-                        system.push_str(
-                            "- Multiple images are attached: refer to them strictly as `<image1>`, `<image2>`, ... (never 'image 1', 'the first image', or raw Cozy `<name>` / `<edit:name>` tokens).\n",
-                        );
-                    } else {
-                        system.push_str(
-                            "- A single image is attached: refer to it naturally as `the image` or `the input image` with NO `<image1>` tags (and never raw Cozy `<name>` / `<edit:name>` tokens).\n",
-                        );
-                    }
+                    "- A single image is attached: refer to it naturally as `the image` or `the input image` with NO `<image1>` tags (and never raw Cozy `<name>` / `<edit:name>` tokens).\n"
                 }
                 ReferenceStyle::NaturalPositional => {
-                    system.push_str(
-                        "- Refer to the attached images in natural prose matching their order (e.g. 'the subject from the first image', 'image 1', 'image 2') and concrete visual traits.\n",
-                    );
+                    "- Refer to attached images naturally by order ('image 1', 'image 2', or subject description) and concrete visual traits.\n"
                 }
                 ReferenceStyle::VisualTraitsOnly => {
-                    system.push_str(
-                        "- Translate each referenced subject's appearance directly into concrete visual traits/tags using the provided images and descriptions.\n",
-                    );
+                    "- Translate each referenced subject's appearance directly into concrete visual traits/tags using the provided images and descriptions.\n"
                 }
-                ReferenceStyle::CozyMentions => {}
-            }
+                ReferenceStyle::CozyMentions => "",
+            };
+            system.push_str(ref_rule);
         }
     }
     system.push_str(
-        "- Strictly preserve the user's explicit time-of-day, weather, and core lighting mood without drifting (e.g., never turn \"at night\" into overcast dusk or daytime).\n",
+        "- Strictly preserve the user's explicit time-of-day, weather, and core lighting mood without drifting (e.g., never turn \"at night\" into dusk or daytime).\n",
     );
     if has_edit && !profile.edit_mode {
         system.push_str(
-            "- Because an `<edit:...>` mention is present, explicitly specify what changes and what stays preserved on the edited asset.\n",
+            "- Specify what changes and what stays preserved on the `<edit:...>` asset.\n",
         );
     }
+
     if req.supports_negative {
         match profile.reference_style {
-            ReferenceStyle::CozyMentions if !original_tokens.is_empty() => {
-                system.push_str(
-                    "- Keep ALL `<...>` mention tokens strictly inside the `POSITIVE:` section (NEVER place `<...>` mention tokens inside `NEGATIVE:`).\n",
-                );
-            }
-            ReferenceStyle::PictureNumbered if has_image_refs => {
-                system.push_str(
-                    "- Keep native `<Picture 1>`, `<Picture 2>`, ..., and `<Subject 1>`, `<Subject 2>`, ... tags strictly inside the `POSITIVE:` section (NEVER emit raw Cozy `<name>` / `<edit:name>` tokens, and NEVER place any `<...>` tags inside `NEGATIVE:`).\n",
-                );
-            }
+            ReferenceStyle::CozyMentions if !original_tokens.is_empty() => system.push_str(
+                "- Keep ALL `<...>` mention tokens strictly inside `POSITIVE:` (NEVER place `<...>` tokens inside `NEGATIVE:`).\n",
+            ),
+            ReferenceStyle::PictureNumbered if has_image_refs => system.push_str(
+                "- Keep native `<Picture 1>`, `<Picture 2>`, ..., and `<Subject 1>`, `<Subject 2>`, ... tags strictly inside the `POSITIVE:` section (NEVER emit raw Cozy `<name>` / `<edit:name>` tokens, and NEVER place any `<...>` tags inside `NEGATIVE:`).\n",
+            ),
             ReferenceStyle::ImageNumbered if has_image_refs && image_ref_count >= 2 => {
                 system.push_str(
                     "- Keep native `<image1>`, `<image2>`, ... tags strictly inside the `POSITIVE:` section (NEVER emit raw Cozy `<name>` / `<edit:name>` tokens, and NEVER place any `<...>` tags inside `NEGATIVE:`).\n",
                 );
             }
-            _ if !original_tokens.is_empty() => {
-                system.push_str(
-                    "- NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`.\n",
-                );
-            }
+            _ if !original_tokens.is_empty() => system.push_str(
+                "- NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`.\n",
+            ),
             _ => {}
         }
-        system.push_str("\nOUTPUT FORMAT (POSITIVE + NEGATIVE SPLIT):\n");
         system.push_str(
-            "This model supports a separate negative prompt. Split the user's intent into EXACTLY two plain-text sections using these exact uppercase headers on their own lines:\n\
+            "\nOUTPUT FORMAT (POSITIVE + NEGATIVE SPLIT):\n\
+             Split the prompt into EXACTLY two plain-text sections:\n\
              POSITIVE:\n\
-             <the enhanced positive prompt describing only what SHOULD appear>\n\
+             <what SHOULD appear>\n\
              NEGATIVE:\n\
-             <the enhanced negative prompt describing what to avoid>\n",
+             <what to avoid>\n",
         );
         if profile.json_output {
             system.push_str(
-                "- Place the single compact valid JSON object immediately under `POSITIVE:` (no markdown fences), and place concise plain-text exclusions under `NEGATIVE:`.\n",
+                "- Place the single compact valid JSON object immediately under `POSITIVE:` (no fences), and plain-text exclusions under `NEGATIVE:`.\n",
             );
         }
         system.push_str(
-            "- Move any exclusions in the draft (\"no X\", \"without Y\", \"avoid Z\") out of `POSITIVE:` and into `NEGATIVE:`.\n",
+            "- Move any draft exclusions (\"no X\", \"without Y\", \"avoid Z\") into `NEGATIVE:`.\n",
         );
         let default_neg = expert_prompting
             .and_then(|p| p.default_negative_prompt.as_deref())
@@ -1279,30 +1141,26 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
             .filter(|s| !s.is_empty());
         if let Some(neg) = default_neg {
             system.push_str(&format!(
-                "- NEGATIVE guidance: start from this model's recommended negative prompt (`{neg}`) and add any user-requested exclusions from the draft.\n"
+                "- NEGATIVE guidance: start from `{neg}` and add any user-requested exclusions.\n"
             ));
         } else {
             system.push_str(&format!(
                 "- NEGATIVE guidance: {}\n",
-                negative_prompt_guidance(profile.id, is_photoreal)
+                negative_prompt_guidance(profile.id, &pkg, is_photoreal)
             ));
         }
         system.push_str(
-            "- Output ONLY the `POSITIVE:` and `NEGATIVE:` sections with no preamble, no markdown bold (`**`), no headings (`###`), no surrounding quotes, and no markdown code fences.",
+            "- Output ONLY `POSITIVE:` and `NEGATIVE:` with no preamble, markdown, quotes, or code fences.",
         );
     } else if profile.json_output {
         system.push_str(
-            "- This model has NO separate negative prompt: express any user exclusions positively inside the JSON description fields.\n",
-        );
-        system.push_str(
-            "- Output ONLY the single compact valid JSON object with no preamble, no section headers (no `**Prompt:**` or `Prompt:`), no explanation, no surrounding quotes, and no markdown code fences.",
+            "- This model has NO separate negative prompt: express exclusions positively inside the JSON fields.\n\
+             - Output ONLY the single compact valid JSON object with no preamble, headers, quotes, or code fences.",
         );
     } else {
         system.push_str(
-            "- This model has NO separate negative prompt: rephrase any user exclusions (\"no X\", \"avoid Y\") positively inside the single prompt.\n",
-        );
-        system.push_str(
-            "- Output ONLY the rewritten prompt text with no preamble, no section headers (no `**Prompt:**` or `Prompt:`), no explanation, no surrounding quotes, and no markdown code fences.",
+            "- This model has NO separate negative prompt: rephrase exclusions positively inside the prompt.\n\
+             - Output ONLY the rewritten prompt text with no preamble, headers, quotes, or code fences.",
         );
     }
 
@@ -1310,35 +1168,41 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     (system, user, profile)
 }
 
-fn negative_prompt_guidance(profile_id: &str, is_photoreal: bool) -> &'static str {
+fn negative_prompt_guidance(profile_id: &str, pkg: &str, is_photoreal: bool) -> String {
+    let lineage = match profile_id {
+        "dialect-pony" => "sdxl:pony-v6",
+        "dialect-illustrious" => "sdxl:illustrious",
+        "dialect-noobai" => "sdxl:noobai",
+        "sdxl" => "sdxl:photoreal",
+        "anima" => "anima",
+        "moss-image" => "moss-image",
+        "fibo-2" | "fibo-2-edit" => "fibo-2",
+        _ => pkg,
+    };
+    let base = ::api::guides::find(lineage)
+        .and_then(|g| g.prompting.default_negative_prompt.as_deref())
+        .unwrap_or(
+            "blurry, low quality, deformed, distorted anatomy, bad hands, extra fingers, plastic skin, watermark, unsolicited text, artifacts",
+        );
     match (profile_id, is_photoreal) {
-        ("dialect-pony", true) => {
-            "Put Pony V6 photoreal negative tags (`score_6, score_5, score_4, worst quality, low quality, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, anime, cartoon, 3d render, plastic skin`) plus any user-requested exclusions converted to concise tags."
-        }
-        ("dialect-pony", false) => {
-            "Put Pony V6 negative tags (`score_6, score_5, score_4, worst quality, low quality, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, 3d, photo, realistic`) plus any user-requested exclusions converted to concise Danbooru negative tags."
-        }
-        ("dialect-illustrious", true) => {
-            "Put Illustrious photoreal negative tags (`worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, signature, jpeg artifacts, anime, cartoon, 3d render, plastic skin`; do NOT use Pony `score_6`/`score_9` tags) plus any user-requested exclusions."
-        }
-        ("dialect-illustrious" | "dialect-noobai", false) | ("dialect-noobai", true) => {
-            "Put Illustrious/NoobAI Danbooru negative tags (`worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, missing fingers, blurry, watermark, signature, jpeg artifacts`; do NOT use Pony `score_6`/`score_9` tags) plus any user-requested exclusions converted to concise Danbooru negative tags."
-        }
-        ("sdxl", _) => {
-            "Put photoreal SDXL negative exclusions (`cgi, 3d render, plastic skin, airbrushed, bad anatomy, deformed hands, extra fingers, blurry, watermark, text, lowres`) plus any user-requested exclusions from the draft."
-        }
-        ("anima", _) => {
-            "Put Anima Danbooru negative tags (`worst quality, low quality, score_1, score_2, score_3, bad anatomy, bad hands, extra digits, missing fingers, artist name, blurry, watermark, jpeg artifacts, chromatic aberration`) plus any user-requested exclusions converted to concise Danbooru tags."
-        }
-        ("moss-image", _) => {
-            "Put concise MOSS-Image negative exclusions (`blurry, low quality, deformed anatomy, bad hands, extra fingers, oversaturated, plastic skin, watermark, unsolicited text, jpeg artifacts`) plus any user-requested exclusions from the draft."
-        }
-        ("fibo-2" | "fibo-2-edit", _) => {
-            "Put concise Fibo 2.0 negative exclusions (`plastic skin, airbrushed, smooth featureless surface, oversaturated, lens flare, motion blur, soft out-of-focus haze, deformed anatomy, bad hands, watermark, unsolicited text`) plus any user-requested exclusions from the draft."
-        }
-        _ => {
-            "Put concise artifact/quality exclusions (e.g. `blurry, low quality, deformed, distorted anatomy, bad hands, extra fingers, plastic skin, watermark, unsolicited text, artifacts`) plus any user-requested exclusions from the draft."
-        }
+        ("dialect-pony", true) => format!(
+            "Put Pony V6 photoreal negative tags (`{base}, anime, cartoon, 3d render, plastic skin`) plus any user-requested exclusions converted to concise tags."
+        ),
+        ("dialect-pony", false) => format!(
+            "Put Pony V6 negative tags (`{base}, 3d, photo, realistic`) plus any user-requested exclusions converted to concise Danbooru negative tags."
+        ),
+        ("dialect-illustrious", true) => format!(
+            "Put Illustrious photoreal negative tags (`{base}, anime, cartoon, 3d render, plastic skin`; do NOT use Pony `score_6`/`score_9` tags) plus any user-requested exclusions."
+        ),
+        ("dialect-illustrious" | "dialect-noobai", _) => format!(
+            "Put Illustrious/NoobAI Danbooru negative tags (`{base}`; do NOT use Pony `score_6`/`score_9` tags) plus any user-requested exclusions converted to concise Danbooru negative tags."
+        ),
+        ("moss-image", _) => format!(
+            "Put concise MOSS-Image negative exclusions (`{base}`) plus any user-requested exclusions from the draft."
+        ),
+        _ => format!(
+            "Start from this model's recommended negative exclusions (`{base}`) plus any user-requested exclusions from the draft."
+        ),
     }
 }
 
@@ -1472,23 +1336,6 @@ fn strip_surrounding_fences(raw: &str) -> &str {
     body.strip_suffix("```").map_or(body, str::trim)
 }
 
-const IDEOGRAM_TOP_KEYS: &[&str] = &[
-    "high_level_description",
-    "style_description",
-    "compositional_deconstruction",
-];
-const IDEOGRAM_COMP_KEYS: &[&str] = &["background", "elements"];
-const IDEOGRAM_ELEM_KEYS: &[&str] = &["type", "text", "desc", "color_palette"];
-
-const IDEOGRAM_EDIT_KEYS: &[&str] = &[
-    "high_level_instruction",
-    "content_change_instructions",
-    "content_that_stay_the_same",
-    "style_change_instructions",
-    "style_that_stay_the_same",
-];
-const IDEOGRAM_EDIT_ENTRY_KEYS: &[&str] = &["type", "desc"];
-
 const FIBO_TOP_KEYS: &[&str] = &[
     "short_description",
     "objects",
@@ -1503,228 +1350,174 @@ const FIBO_TOP_KEYS: &[&str] = &[
     "edit_instruction",
 ];
 
-fn write_compact_json_key(out: &mut String, key: &str) {
-    if let Ok(encoded) = serde_json::to_string(key) {
-        out.push_str(&encoded);
-        out.push(':');
-    }
+struct JsonKeySpec {
+    order: &'static [&'static str],
+    drop: &'static [&'static str],
+    children: &'static [(&'static str, &'static JsonKeySpec)],
 }
 
-fn write_compact_json_value(out: &mut String, val: &serde_json::Value) {
-    if let Ok(encoded) = serde_json::to_string(val) {
-        out.push_str(&encoded);
-    }
-}
+const IDEOGRAM_ELEM_SPEC: JsonKeySpec = JsonKeySpec {
+    order: &["type", "text", "desc", "color_palette"],
+    drop: &["bbox"],
+    children: &[],
+};
+const IDEOGRAM_COMP_SPEC: JsonKeySpec = JsonKeySpec {
+    order: &["background", "elements"],
+    drop: &[],
+    children: &[("elements", &IDEOGRAM_ELEM_SPEC)],
+};
+const IDEOGRAM_T2I_SPEC: JsonKeySpec = JsonKeySpec {
+    order: &[
+        "high_level_description",
+        "style_description",
+        "compositional_deconstruction",
+    ],
+    drop: &["aspect_ratio"],
+    children: &[("compositional_deconstruction", &IDEOGRAM_COMP_SPEC)],
+};
+const IDEOGRAM_EDIT_ENTRY_SPEC: JsonKeySpec = JsonKeySpec {
+    order: &["type", "desc"],
+    drop: &["bbox"],
+    children: &[],
+};
+const IDEOGRAM_EDIT_SPEC: JsonKeySpec = JsonKeySpec {
+    order: &[
+        "high_level_instruction",
+        "content_change_instructions",
+        "content_that_stay_the_same",
+        "style_change_instructions",
+        "style_that_stay_the_same",
+    ],
+    drop: &["target_canvas", "aspect_ratio"],
+    children: &[
+        ("content_change_instructions", &IDEOGRAM_EDIT_ENTRY_SPEC),
+        ("content_that_stay_the_same", &IDEOGRAM_EDIT_ENTRY_SPEC),
+        ("style_change_instructions", &IDEOGRAM_EDIT_ENTRY_SPEC),
+        ("style_that_stay_the_same", &IDEOGRAM_EDIT_ENTRY_SPEC),
+    ],
+};
+const FIBO_T2I_SPEC: JsonKeySpec = JsonKeySpec {
+    order: FIBO_TOP_KEYS,
+    drop: &["edit_instruction"],
+    children: &[],
+};
+const FIBO_EDIT_SPEC: JsonKeySpec = JsonKeySpec {
+    order: FIBO_TOP_KEYS,
+    drop: &[],
+    children: &[],
+};
 
-fn write_ordered_json_object(
-    out: &mut String,
-    map: &serde_json::Map<String, serde_json::Value>,
-    key_order: &[&str],
-    drop_keys: &[&str],
-    mut write_val: impl FnMut(&str, &serde_json::Value, &mut String),
-) {
-    out.push('{');
-    let mut first = true;
-    for &key in key_order {
-        if drop_keys.contains(&key) {
-            continue;
-        }
-        if let Some(val) = map.get(key) {
-            if !first {
-                out.push(',');
+struct OrderedJson<'a>(&'a serde_json::Value, &'static JsonKeySpec);
+
+impl Serialize for OrderedJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            serde_json::Value::Object(map) => {
+                let mut m = serializer.serialize_map(None)?;
+                let mut emit = |k: &str, val: &serde_json::Value| -> Result<(), S::Error> {
+                    if self.1.drop.iter().any(|&d| d == k) {
+                        return Ok(());
+                    }
+                    match self.1.children.iter().find(|&&(ck, _)| ck == k) {
+                        Some(&(_, child)) => m.serialize_entry(k, &OrderedJson(val, child)),
+                        None => m.serialize_entry(k, val),
+                    }
+                };
+                for &k in self.1.order {
+                    if let Some(val) = map.get(k) {
+                        emit(k, val)?;
+                    }
+                }
+                for (k, val) in map {
+                    if !self.1.order.iter().any(|&o| o == k.as_str()) {
+                        emit(k, val)?;
+                    }
+                }
+                m.end()
             }
-            first = false;
-            write_compact_json_key(out, key);
-            write_val(key, val, out);
+            serde_json::Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    if item.is_object() {
+                        seq.serialize_element(&OrderedJson(item, self.1))?;
+                    } else {
+                        seq.serialize_element(item)?;
+                    }
+                }
+                seq.end()
+            }
+            other => other.serialize(serializer),
         }
     }
-    for (key, val) in map {
-        if key_order.contains(&key.as_str()) || drop_keys.contains(&key.as_str()) {
-            continue;
-        }
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        write_compact_json_key(out, key);
-        write_val(key, val, out);
-    }
-    out.push('}');
+}
+
+fn non_empty_str(val: Option<&serde_json::Value>) -> Option<String> {
+    val.and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// Emits a validated JSON object compactly, preserving Ideogram 4.6 (T2I or `instruction_caption`
 /// edit) or Fibo 2.0 (T2I or `edit_instruction` edit) canonical key order while dropping
 /// Ideogram-forbidden `aspect_ratio`, `target_canvas`, and element `bbox` fields.
 fn compact_canonical_json_object(
-    map: &serde_json::Map<String, serde_json::Value>,
+    mut map: serde_json::Map<String, serde_json::Value>,
     profile_id: Option<&str>,
 ) -> String {
-    if let Some(ic_map) = map
-        .get("instruction_caption")
-        .and_then(serde_json::Value::as_object)
-        .or_else(|| {
-            (profile_id == Some("ideogram-4-6-edit") && map.contains_key("high_level_instruction"))
-                .then_some(map)
-        })
-    {
-        let mut out = String::from("{\"instruction_caption\":");
-        write_ordered_json_object(
-            &mut out,
-            ic_map,
-            IDEOGRAM_EDIT_KEYS,
-            &["target_canvas", "aspect_ratio"],
-            |_, val, buf| {
-                if let Some(entries) = val.as_array() {
-                    buf.push('[');
-                    for (i, entry) in entries.iter().enumerate() {
-                        if i > 0 {
-                            buf.push(',');
-                        }
-                        if let Some(entry_map) = entry.as_object() {
-                            write_ordered_json_object(
-                                buf,
-                                entry_map,
-                                IDEOGRAM_EDIT_ENTRY_KEYS,
-                                &["bbox"],
-                                |_, ev, buf2| write_compact_json_value(buf2, ev),
-                            );
-                        } else {
-                            write_compact_json_value(buf, entry);
-                        }
-                    }
-                    buf.push(']');
-                } else {
-                    write_compact_json_value(buf, val);
-                }
-            },
-        );
-        out.push('}');
-        return out;
+    if let Some(ic_val) = map.get("instruction_caption").filter(|v| v.is_object()) {
+        let inner =
+            serde_json::to_string(&OrderedJson(ic_val, &IDEOGRAM_EDIT_SPEC)).unwrap_or_default();
+        return format!("{{\"instruction_caption\":{inner}}}");
+    }
+    if profile_id == Some("ideogram-4-6-edit") && map.contains_key("high_level_instruction") {
+        let wrapped = serde_json::Value::Object(map);
+        let inner =
+            serde_json::to_string(&OrderedJson(&wrapped, &IDEOGRAM_EDIT_SPEC)).unwrap_or_default();
+        return format!("{{\"instruction_caption\":{inner}}}");
     }
 
-    let is_ideogram = profile_id == Some("ideogram-4-6")
+    if profile_id == Some("ideogram-4-6")
         || map.contains_key("high_level_description")
-        || map.contains_key("compositional_deconstruction");
-    if is_ideogram {
-        let mut out = String::new();
-        write_ordered_json_object(
-            &mut out,
-            map,
-            IDEOGRAM_TOP_KEYS,
-            &["aspect_ratio"],
-            |top_key, top_val, buf| {
-                if top_key == "compositional_deconstruction"
-                    && let Some(cd_map) = top_val.as_object()
-                {
-                    write_ordered_json_object(
-                        buf,
-                        cd_map,
-                        IDEOGRAM_COMP_KEYS,
-                        &[],
-                        |cd_key, cd_val, buf2| {
-                            if cd_key == "elements"
-                                && let Some(elems) = cd_val.as_array()
-                            {
-                                buf2.push('[');
-                                for (i, elem) in elems.iter().enumerate() {
-                                    if i > 0 {
-                                        buf2.push(',');
-                                    }
-                                    if let Some(elem_map) = elem.as_object() {
-                                        write_ordered_json_object(
-                                            buf2,
-                                            elem_map,
-                                            IDEOGRAM_ELEM_KEYS,
-                                            &["bbox"],
-                                            |_, ev, buf3| write_compact_json_value(buf3, ev),
-                                        );
-                                    } else {
-                                        write_compact_json_value(buf2, elem);
-                                    }
-                                }
-                                buf2.push(']');
-                            } else {
-                                write_compact_json_value(buf2, cd_val);
-                            }
-                        },
-                    );
-                } else {
-                    write_compact_json_value(buf, top_val);
-                }
-            },
-        );
-        return out;
+        || map.contains_key("compositional_deconstruction")
+    {
+        let val = serde_json::Value::Object(map);
+        return serde_json::to_string(&OrderedJson(&val, &IDEOGRAM_T2I_SPEC)).unwrap_or_default();
     }
 
-    let is_fibo = matches!(profile_id, Some("fibo-2" | "fibo-2-edit"))
-        || map.contains_key("short_description");
-    if is_fibo {
-        let drop_keys: &[&str] = if profile_id == Some("fibo-2") {
-            &["edit_instruction"]
-        } else {
-            &[]
-        };
-        let owned = if profile_id == Some("fibo-2-edit")
-            && !map
-                .get("edit_instruction")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
+    if matches!(profile_id, Some("fibo-2" | "fibo-2-edit")) || map.contains_key("short_description")
+    {
+        if profile_id == Some("fibo-2-edit") && non_empty_str(map.get("edit_instruction")).is_none()
         {
-            let mut m = map.clone();
-            let fallback = m
-                .remove("reworded_prompt")
-                .and_then(|v| {
-                    v.as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                })
+            let fallback = non_empty_str(map.remove("reworded_prompt").as_ref())
+                .or_else(|| non_empty_str(map.get("short_description")))
+                .or_else(|| non_empty_str(map.get("background_setting")))
                 .or_else(|| {
-                    ["short_description", "background_setting"]
-                        .iter()
-                        .find_map(|key| {
-                            m.get(*key)
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                        })
-                })
-                .or_else(|| {
-                    m.get("objects")
-                        .and_then(serde_json::Value::as_array)
-                        .and_then(|arr| arr.first())
-                        .and_then(|obj| obj.get("description"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
+                    non_empty_str(
+                        map.get("objects")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(|obj| obj.get("description")),
+                    )
                 });
             let Some(inst) = fallback else {
                 // Never emit a valid JSON object lacking `edit_instruction` on `fibo-2-edit`,
                 // which `fibo2_app.rs` would reject as a config error.
                 return String::new();
             };
-            m.insert("edit_instruction".into(), serde_json::Value::String(inst));
-            Some(m)
+            map.insert("edit_instruction".into(), serde_json::Value::String(inst));
+        }
+        let spec = if profile_id == Some("fibo-2") {
+            &FIBO_T2I_SPEC
         } else {
-            None
+            &FIBO_EDIT_SPEC
         };
-        let effective_map = owned.as_ref().unwrap_or(map);
-        let mut out = String::new();
-        write_ordered_json_object(
-            &mut out,
-            effective_map,
-            FIBO_TOP_KEYS,
-            drop_keys,
-            |_, val, buf| {
-                write_compact_json_value(buf, val);
-            },
-        );
-        return out;
+        let val = serde_json::Value::Object(map);
+        return serde_json::to_string(&OrderedJson(&val, spec)).unwrap_or_default();
     }
 
-    serde_json::to_string(map).unwrap_or_default()
+    serde_json::to_string(&map).unwrap_or_default()
 }
 
 /// Repairs a JSON object candidate that failed `serde_json::from_str` solely because 1-2
@@ -1779,38 +1572,37 @@ fn try_repair_unclosed_json_object(
     }
 }
 
+fn parse_json_object(s: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match serde_json::from_str::<serde_json::Value>(s) {
+        Ok(serde_json::Value::Object(map)) => Some(map),
+        _ => None,
+    }
+}
+
 fn try_compact_json_prompt(
     text: &str,
     profile_id: Option<&str>,
     allow_extract: bool,
 ) -> Option<String> {
     let trimmed = text.trim();
-    if trimmed.starts_with('{') {
-        if let Ok(serde_json::Value::Object(map)) =
-            serde_json::from_str::<serde_json::Value>(trimmed)
-        {
-            return Some(compact_canonical_json_object(&map, profile_id));
-        }
-        if let Some(map) = try_repair_unclosed_json_object(trimmed) {
-            return Some(compact_canonical_json_object(&map, profile_id));
-        }
+    if trimmed.starts_with('{')
+        && let Some(map) =
+            parse_json_object(trimmed).or_else(|| try_repair_unclosed_json_object(trimmed))
+    {
+        return Some(compact_canonical_json_object(map, profile_id));
     }
     if allow_extract && let Some(start) = trimmed.find('{') {
         if let Some(end) = trimmed.rfind('}')
             && start < end
+            && let Some(map) = parse_json_object(&trimmed[start..=end])
         {
-            let slice = &trimmed[start..=end];
-            if let Ok(serde_json::Value::Object(map)) =
-                serde_json::from_str::<serde_json::Value>(slice)
-            {
-                return Some(compact_canonical_json_object(&map, profile_id));
-            }
+            return Some(compact_canonical_json_object(map, profile_id));
         }
         if start > 0 {
             let tail = trimmed[start..].trim_end();
             let tail = tail.strip_suffix("```").map_or(tail, str::trim_end);
             if let Some(map) = try_repair_unclosed_json_object(tail) {
-                return Some(compact_canonical_json_object(&map, profile_id));
+                return Some(compact_canonical_json_object(map, profile_id));
             }
         }
     }
@@ -1902,30 +1694,15 @@ fn clean_section_output_with_profile(
     profile_id: Option<&str>,
 ) -> String {
     let no_think = crate::vlm::strip_think_blocks(raw);
-    let trimmed = no_think.as_str().trim();
     let allow_extract = profile_expects_json(profile_id);
-
-    // Fast path: raw or fenced JSON object — never run prose header/quote strippers on JSON.
-    let unfenced = strip_surrounding_fences(trimmed);
-    if unfenced.starts_with('{') {
-        if let Some(compact) = try_compact_json_prompt(unfenced, profile_id, allow_extract) {
-            return compact;
-        }
-        // Truncated or malformed JSON starting with `{`: return fence-stripped text gracefully.
-        return unfenced.to_owned();
-    }
-
-    let mut current = trimmed;
+    let mut current = no_think.as_str().trim();
     for _ in 0..4 {
-        let unfenced_step = strip_surrounding_fences(current);
-        if unfenced_step.starts_with('{') {
-            if let Some(compact) = try_compact_json_prompt(unfenced_step, profile_id, allow_extract)
-            {
-                return compact;
-            }
-            return unfenced_step.to_owned();
+        let unfenced = strip_surrounding_fences(current);
+        if unfenced.starts_with('{') {
+            return try_compact_json_prompt(unfenced, profile_id, allow_extract)
+                .unwrap_or_else(|| unfenced.to_owned());
         }
-        let next = strip_outer_quotes(strip_leading_headers(unfenced_step, headers));
+        let next = strip_outer_quotes(strip_leading_headers(unfenced, headers));
         if next == current {
             break;
         }

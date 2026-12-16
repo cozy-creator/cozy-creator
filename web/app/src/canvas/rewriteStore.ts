@@ -40,6 +40,29 @@ export interface RewriteTargetAdapter {
   commitInlineDraft: (text: string, flush: boolean) => void
 }
 
+export type RewriteStartOptions =
+  | {
+      mode: "accordion"
+      projectId: string
+      nodeId: string
+      place: string
+      modelKey: string
+      hadPriorEntry: boolean
+      client: Pick<Client, "rewritePromptStream">
+      request: RewritePromptRequest
+      target: RewriteTargetAdapter
+    }
+  | {
+      mode: "inline"
+      projectId: string
+      nodeId: string
+      place: string
+      original: string
+      client: Pick<Client, "rewritePromptStream">
+      request: RewritePromptRequest
+      target: RewriteTargetAdapter
+    }
+
 interface InternalEntry {
   state: RewriteFieldState
   requestId: number
@@ -252,33 +275,31 @@ export class RewriteStore {
     })
   }
 
-  async startAccordionRewrite({
-    projectId,
-    nodeId,
-    place,
-    modelKey,
-    hadPriorEntry,
-    client,
-    request,
-    target,
-  }: {
-    projectId: string
-    nodeId: string
-    place: string
-    modelKey: string
-    hadPriorEntry: boolean
-    client: Pick<Client, "rewritePromptStream">
-    request: RewritePromptRequest
-    target: RewriteTargetAdapter
-  }): Promise<void> {
-    if (!projectId || !nodeId || !modelKey) return
+  async startAccordionRewrite(
+    params: Omit<Extract<RewriteStartOptions, { mode: "accordion" }>, "mode">,
+  ): Promise<void> {
+    return this.startRewrite({ ...params, mode: "accordion" })
+  }
+
+  async startInlineRewrite(
+    params: Omit<Extract<RewriteStartOptions, { mode: "inline" }>, "mode">,
+  ): Promise<void> {
+    return this.startRewrite({ ...params, mode: "inline" })
+  }
+
+  async startRewrite(options: RewriteStartOptions): Promise<void> {
+    const { mode, projectId, nodeId, place, client, request, target } = options
+    const isAccordion = mode === "accordion"
+    const modelKey = isAccordion ? options.modelKey : ""
+    const hadPriorEntry = isAccordion ? options.hadPriorEntry : false
+    if (!projectId || !nodeId || (isAccordion ? !modelKey : !options.original.trim())) return
     this.abortOtherActiveOnNode(projectId, nodeId)
 
     const key = fieldKey(projectId, nodeId, place)
     const prev = this.entries.get(key)
     if (prev) {
       prev.requestId += 1
-      if (prev.controller) prev.controller.abort()
+      prev.controller?.abort()
       prev.controller = null
       prev.target = null
     }
@@ -290,15 +311,15 @@ export class RewriteStore {
         projectId,
         nodeId,
         place,
-        mode: "accordion",
+        mode,
         status: "rewriting",
         modelKey,
-        viewMode: "enhanced",
+        ...(isAccordion ? { viewMode: "enhanced" as const } : {}),
         streamPrompt: "",
         streamNegative: "",
         receivedDelta: false,
         receivedNegativeDelta: false,
-        preRewrite: null,
+        preRewrite: isAccordion ? null : options.original,
         done: null,
         error: null,
       },
@@ -312,239 +333,103 @@ export class RewriteStore {
 
     let accumulatedPos = ""
     let accumulatedNeg = ""
+    const isCurrent = () => !controller.signal.aborted && entry.requestId === reqId
+    const clearHandle = () => {
+      entry.controller = null
+      entry.target = null
+    }
+    const failPatch = (): Partial<RewriteFieldState> =>
+      isAccordion
+        ? {
+            streamPrompt: "",
+            streamNegative: "",
+            ...(!hadPriorEntry ? { viewMode: "original" as const } : {}),
+          }
+        : !entry.state.receivedDelta
+          ? { preRewrite: null }
+          : {}
 
     try {
       await client.rewritePromptStream(projectId, request, {
         signal: controller.signal,
         onDelta: (chunk) => {
-          if (controller.signal.aborted || entry.requestId !== reqId) return
-          if (!chunk) return
+          if (!isCurrent() || !chunk) return
           accumulatedPos += chunk
-          this.updateState(entry, {
-            streamPrompt: accumulatedPos,
-            receivedDelta: true,
-          })
+          this.updateState(entry, { streamPrompt: accumulatedPos, receivedDelta: true })
+          if (!isAccordion) entry.target?.commitInlineDraft(accumulatedPos, false)
         },
-        onNegativeDelta: (chunk) => {
-          if (controller.signal.aborted || entry.requestId !== reqId) return
-          if (!chunk) return
-          accumulatedNeg += chunk
-          this.updateState(entry, {
-            streamNegative: accumulatedNeg,
-            receivedDelta: true,
-            receivedNegativeDelta: true,
-          })
-        },
+        ...(isAccordion
+          ? {
+              onNegativeDelta: (chunk: string) => {
+                if (!isCurrent() || !chunk) return
+                accumulatedNeg += chunk
+                this.updateState(entry, {
+                  streamNegative: accumulatedNeg,
+                  receivedDelta: true,
+                  receivedNegativeDelta: true,
+                })
+              },
+            }
+          : {}),
         onDone: (result) => {
-          if (controller.signal.aborted || entry.requestId !== reqId) return
+          if (!isCurrent()) return
           const finalPrompt = (result.prompt ?? result.text ?? "").trim() || accumulatedPos.trim()
           const finalNeg =
             result.negative_prompt !== undefined
               ? (result.negative_prompt ?? "").trim()
               : accumulatedNeg.trim()
           if (!finalPrompt) {
-            entry.controller = null
-            entry.target = null
-            this.updateState(entry, {
-              status: "error",
-              streamPrompt: "",
-              streamNegative: "",
-              done: null,
-              error: "Rewriter returned an empty prompt.",
-              ...(!hadPriorEntry ? { viewMode: "original" } : {}),
-            })
-            return
-          }
-          const nextMap = withFinalEnhancedEntry(
-            entry.target?.readValue("enhanced"),
-            modelKey,
-            finalPrompt,
-            finalNeg,
-          )
-          entry.target?.commitEnhanced(nextMap)
-          entry.controller = null
-          entry.target = null
-          this.updateState(entry, {
-            status: "idle",
-            viewMode: "enhanced",
-            streamPrompt: "",
-            streamNegative: "",
-            receivedDelta: true,
-            ...(finalNeg ? { receivedNegativeDelta: true } : {}),
-            done: result,
-            error: null,
-          })
-        },
-        onError: (err) => {
-          if (controller.signal.aborted || entry.requestId !== reqId) return
-          entry.controller = null
-          entry.target = null
-          this.updateState(entry, {
-            status: "error",
-            streamPrompt: "",
-            streamNegative: "",
-            error: formatVlmError(err),
-            ...(!hadPriorEntry ? { viewMode: "original" } : {}),
-          })
-        },
-      })
-    } catch (caught) {
-      if (entry.requestId !== reqId) return
-      entry.controller = null
-      entry.target = null
-      if (caught instanceof DOMException && caught.name === "AbortError") {
-        this.updateState(entry, {
-          status: "idle",
-          streamPrompt: "",
-          streamNegative: "",
-          ...(!hadPriorEntry ? { viewMode: "original" } : {}),
-        })
-      } else {
-        const message =
-          caught instanceof ApiError
-            ? formatVlmError(caught.body)
-            : caught instanceof Error
-              ? caught.message
-              : "Prompt rewrite failed."
-        this.updateState(entry, {
-          status: "error",
-          streamPrompt: "",
-          streamNegative: "",
-          error: message,
-          ...(!hadPriorEntry ? { viewMode: "original" } : {}),
-        })
-      }
-    } finally {
-      if (entry.requestId === reqId && entry.controller === controller) {
-        entry.controller = null
-        entry.target = null
-        if (entry.state.status === "rewriting") {
-          this.updateState(entry, {
-            status: "idle",
-            streamPrompt: "",
-            streamNegative: "",
-          })
-        }
-      }
-    }
-  }
-
-  async startInlineRewrite({
-    projectId,
-    nodeId,
-    place,
-    original,
-    client,
-    request,
-    target,
-  }: {
-    projectId: string
-    nodeId: string
-    place: string
-    original: string
-    client: Pick<Client, "rewritePromptStream">
-    request: RewritePromptRequest
-    target: RewriteTargetAdapter
-  }): Promise<void> {
-    if (!projectId || !nodeId || !original.trim()) return
-    this.abortOtherActiveOnNode(projectId, nodeId)
-
-    const key = fieldKey(projectId, nodeId, place)
-    const prev = this.entries.get(key)
-    if (prev) {
-      prev.requestId += 1
-      if (prev.controller) prev.controller.abort()
-      prev.controller = null
-      prev.target = null
-    }
-
-    const reqId = (prev?.requestId ?? 0) + 1
-    const controller = new AbortController()
-    const entry: InternalEntry = {
-      state: {
-        projectId,
-        nodeId,
-        place,
-        mode: "inline",
-        status: "rewriting",
-        modelKey: "",
-        streamPrompt: "",
-        streamNegative: "",
-        receivedDelta: false,
-        receivedNegativeDelta: false,
-        preRewrite: original,
-        done: null,
-        error: null,
-      },
-      requestId: reqId,
-      controller,
-      hadPriorEntry: false,
-      target,
-    }
-    this.entries.set(key, entry)
-    this.emit()
-
-    let accumulated = ""
-
-    try {
-      await client.rewritePromptStream(projectId, request, {
-        signal: controller.signal,
-        onDelta: (chunk) => {
-          if (controller.signal.aborted || entry.requestId !== reqId) return
-          if (!chunk) return
-          accumulated += chunk
-          this.updateState(entry, {
-            streamPrompt: accumulated,
-            receivedDelta: true,
-          })
-          entry.target?.commitInlineDraft(accumulated, false)
-        },
-        onDone: (result) => {
-          if (controller.signal.aborted || entry.requestId !== reqId) return
-          const finalText = (result.prompt ?? result.text ?? "").trim() || accumulated.trim()
-          if (!finalText) {
-            entry.controller = null
-            entry.target = null
+            clearHandle()
             this.updateState(entry, {
               status: "error",
               done: null,
               error: "Rewriter returned an empty prompt.",
-              ...(!entry.state.receivedDelta ? { preRewrite: null } : {}),
+              ...failPatch(),
             })
             return
           }
           const activeTarget = entry.target
-          entry.controller = null
-          entry.target = null
+          if (isAccordion) {
+            const nextMap = withFinalEnhancedEntry(
+              activeTarget?.readValue("enhanced"),
+              modelKey,
+              finalPrompt,
+              finalNeg,
+            )
+            activeTarget?.commitEnhanced(nextMap)
+          }
+          clearHandle()
           this.updateState(entry, {
             status: "idle",
             streamPrompt: "",
             receivedDelta: true,
             done: result,
             error: null,
+            ...(isAccordion
+              ? {
+                  viewMode: "enhanced" as const,
+                  streamNegative: "",
+                  ...(finalNeg ? { receivedNegativeDelta: true } : {}),
+                }
+              : {}),
           })
-          activeTarget?.commitInlineDraft(finalText, true)
+          if (!isAccordion) activeTarget?.commitInlineDraft(finalPrompt, true)
         },
         onError: (err) => {
-          if (controller.signal.aborted || entry.requestId !== reqId) return
-          entry.controller = null
-          entry.target = null
+          if (!isCurrent()) return
+          clearHandle()
           this.updateState(entry, {
             status: "error",
             error: formatVlmError(err),
-            ...(!entry.state.receivedDelta ? { preRewrite: null } : {}),
+            ...failPatch(),
           })
         },
       })
     } catch (caught) {
       if (entry.requestId !== reqId) return
-      entry.controller = null
-      entry.target = null
+      clearHandle()
       if (caught instanceof DOMException && caught.name === "AbortError") {
-        this.updateState(entry, {
-          status: "idle",
-          ...(!entry.state.receivedDelta ? { preRewrite: null } : {}),
-        })
+        this.updateState(entry, { status: "idle", ...failPatch() })
       } else {
         const message =
           caught instanceof ApiError
@@ -552,18 +437,16 @@ export class RewriteStore {
             : caught instanceof Error
               ? caught.message
               : "Prompt rewrite failed."
-        this.updateState(entry, {
-          status: "error",
-          error: message,
-          ...(!entry.state.receivedDelta ? { preRewrite: null } : {}),
-        })
+        this.updateState(entry, { status: "error", error: message, ...failPatch() })
       }
     } finally {
       if (entry.requestId === reqId && entry.controller === controller) {
-        entry.controller = null
-        entry.target = null
+        clearHandle()
         if (entry.state.status === "rewriting") {
-          this.updateState(entry, { status: "idle" })
+          this.updateState(entry, {
+            status: "idle",
+            ...(isAccordion ? { streamPrompt: "", streamNegative: "" } : {}),
+          })
         }
       }
     }

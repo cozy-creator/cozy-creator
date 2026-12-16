@@ -301,6 +301,65 @@ impl fmt::Display for ModelRef {
     }
 }
 
+/// Primary checkpoint/model slot names inspected in priority order when resolving a tool or box's
+/// active base model slot.
+pub const PRIMARY_MODEL_SLOTS: &[&str] = &[
+    "checkpoint",
+    "model",
+    "base",
+    "unet",
+    "dit",
+    "transformer",
+    "full",
+];
+
+/// Auxiliary slot tokens ignored when inferring a tool or box's primary checkpoint slot.
+pub const AUXILIARY_MODEL_SLOTS: &[&str] = &[
+    "lora",
+    "adapter",
+    "controlnet",
+    "vae",
+    "clip",
+    "text_encoder",
+    "encoder",
+    "upscaler",
+    "refiner",
+    "mmproj",
+    "drafter",
+    "expander",
+    "upsampler",
+];
+
+/// Returns the leaf slot name after any `.models.` path prefix
+/// (for example `"generate.models.checkpoint"` -> `"checkpoint"`).
+pub fn slot_leaf(slot: &str) -> &str {
+    slot.rsplit_once(".models.").map_or(slot, |(_, leaf)| leaf)
+}
+
+/// Whether `slot` names an auxiliary model slot (VAE, LoRA, encoder, upsampler, etc.)
+/// rather than a primary checkpoint.
+pub fn is_auxiliary_slot(slot: &str) -> bool {
+    let lower = slot_leaf(slot).to_ascii_lowercase().replace('-', "_");
+    AUXILIARY_MODEL_SLOTS.iter().any(|aux| lower.contains(aux))
+}
+
+/// Selects the primary slot item from `items` by checking [`PRIMARY_MODEL_SLOTS`] in priority
+/// order, then falling back to the first non-auxiliary slot.
+pub fn find_primary_slot<'a, T>(
+    items: &'a [T],
+    slot_of: impl Fn(&'a T) -> &'a str,
+) -> Option<&'a T> {
+    for &preferred in PRIMARY_MODEL_SLOTS {
+        if let Some(found) = items
+            .iter()
+            .find(|item| slot_leaf(slot_of(*item)).eq_ignore_ascii_case(preferred))
+        {
+            return Some(found);
+        }
+    }
+    items.iter().find(|item| !is_auxiliary_slot(slot_of(*item)))
+}
+
 fn grammar(raw: &str) -> Error {
     usage(
         "model_ref_invalid",
@@ -345,6 +404,24 @@ mod tests {
         assert_eq!(ModelKind::from_role("lora"), Some(ModelKind::Lora));
         assert_eq!(ModelKind::from_role("unknown"), None);
         assert_eq!(serde_json::to_string(&ModelKind::Base).unwrap(), "\"base\"");
+    }
+
+    #[test]
+    fn primary_slot_selection_honors_priority_and_skips_auxiliary_slots() {
+        assert_eq!(slot_leaf("generate.models.checkpoint"), "checkpoint");
+        assert!(is_auxiliary_slot("vae"));
+        assert!(is_auxiliary_slot("generate.models.drafter"));
+        assert!(is_auxiliary_slot("upsampler"));
+        assert!(!is_auxiliary_slot("full"));
+
+        let slots = ["vae", "lora", "drafter", "full", "unet"];
+        assert_eq!(find_primary_slot(&slots, |s| *s), Some(&"unet"));
+
+        let fallback = ["vae", "expander", "base_model"];
+        assert_eq!(find_primary_slot(&fallback, |s| *s), Some(&"base_model"));
+
+        let aux_only = ["vae", "lora", "mmproj", "upsampler"];
+        assert_eq!(find_primary_slot(&aux_only, |s| *s), None);
     }
 }
 
