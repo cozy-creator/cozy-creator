@@ -536,7 +536,7 @@ refused quantize model quantize circlestone-labs/anima --lane int8 --package ani
 refused update machine update local --runtime 0.30.0 -y
 refused show machine show local
 refused logs machine logs local --lines 5
-refused authorize machine authorize "$key"
+refused share machine share
 refused doctor doctor --on local
 cozy run birefnet/remove_background --file "image=$dog" > "$OUT/refused.txt" 2>&1 && check "a local run without --on was not refused"
 grep -q "This computer can't run models on" "$OUT/refused.txt" && grep -q -- '--on new' "$OUT/refused.txt" \
@@ -1645,15 +1645,12 @@ grep -q '"latents": *"Latents"' "$OUT/child-latents.ndjson" && grep -q '"clip": 
 path_manifest() {
 step "a manifest naming a host path is refused"
 [ -n "$LOCAL" ] || return 0
-local pem=$OUT/signer.pem key='' code=0
-for _ in $(seq 100); do
-  openssl genpkey -algorithm ed25519 -out "$pem" 2> /dev/null || { check "path manifest: openssl could not make an Ed25519 key"; return; }
-  key=$(openssl pkey -in "$pem" -pubout -outform DER | tail -c 32 | base64 | tr '+/' '-_' | tr -d '=\n')
-  [[ $key == -* ]] || break
-done
-cozy --json machine authorize "$key" > "$OUT/path-authorize.json" || { check "path manifest: machine authorize failed"; return; }
+local pem=$OUT/signer.pem token='' code=0
+openssl genpkey -algorithm ed25519 -out "$pem" 2> /dev/null || { check "path manifest: openssl could not make an Ed25519 key"; return; }
+cozy --json machine share > "$OUT/path-share.json" || { check "path manifest: machine share failed"; return; }
+token=$(jq -r '.token // empty' "$OUT/path-share.json")
 cozy --json machine show local > "$OUT/path-local.json" || check "path manifest: machine show local failed"
-uv run -q --no-project --with cryptography python -I - "$pem" "$(jq -r .address "$OUT/path-local.json")" \
+COZY_E2E_PAIR_TOKEN="$token" uv run -q --no-project --with cryptography python -I - "$pem" "$(jq -r '.reach // .address' "$OUT/path-local.json")" \
   "$(jq -r .fingerprint "$OUT/path-local.json")" "$here/weightless" "$OUT/path-refused.json" <<'PY' || code=$?
 import base64, hashlib, http.client, json, os, ssl, sys, time
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
@@ -1670,14 +1667,24 @@ def call(method, path, body=b"", token=""):
     connection.connect()
     leaf = hashlib.sha256(connection.sock.getpeercert(binary_form=True)).hexdigest()
     assert leaf == fingerprint.removeprefix("sha256:"), f"{address} presents the leaf {leaf}, not {fingerprint}"
-    headers = {"content-length": str(len(body))} | ({"authorization": f"Cozy-Cap {token}"} if token else {})
+    headers = {"content-length": str(len(body)), "content-type": "application/json"} | ({"authorization": f"Cozy-Cap {token}"} if token else {})
     connection.request(method, path, body=body, headers=headers)
     answer = connection.getresponse()
     return answer.status, answer.read()
 
-worker = json.loads(call("GET", "/v1/status")[1])["worker_id"]
+pair_raw = os.environ["COZY_E2E_PAIR_TOKEN"].strip().removeprefix("cozy-pair://v1/")
+pair = json.loads(base64.urlsafe_b64decode(pair_raw + "=" * (-len(pair_raw) % 4)))
+secret_bytes = base64.urlsafe_b64decode(pair["secret"] + "=" * (-len(pair["secret"]) % 4))
+claim_payload = b"cozy-pair-claim/1\0" + pair["worker_id"].encode() + b"\0" + pair["fp"].encode() + b"\0" + secret_bytes
 public = key.public_key().public_bytes_raw()
-grant = json.dumps({"m": worker, "a": "machine", "e": int(time.time()) + 600, "k": b64(hashlib.sha256(public).digest()[:16])}).encode()
+status, body = call("POST", "/v1/pair/claim", json.dumps({
+    "secret": pair["secret"],
+    "public_key": b64(public),
+    "device_name": "e2e-path",
+    "signature": b64(key.sign(claim_payload)),
+}).encode())
+assert status == 200, f"POST /v1/pair/claim: {status} {body[:300]!r}"
+grant = json.dumps({"m": fingerprint, "a": "machine", "e": int(time.time()) + 300, "k": b64(hashlib.sha256(public).digest()[:16])}).encode()
 signed = key.sign(b"cozy-capability/1\0" + grant)  # api::machine::capability's DOMAIN, then the grant
 token = f"{b64(grant)}.{b64(signed)}"
 # The fixture's folder on this computer, as a manifest named it before cl-817 (`in_place`).
@@ -1694,7 +1701,7 @@ refusal = json.loads(body)["runs"][0].get("refusal") if status == 200 else None 
 open(out, "w").write(json.dumps({"error": refusal}) if refusal else body.decode())
 sys.exit(0 if refusal else 1)
 PY
-cozy --json machine authorize "$key" --remove > /dev/null || check "path manifest: machine authorize --remove failed"
+cozy --json machine unshare e2e-path > /dev/null || check "path manifest: machine unshare failed"
 [ "$code" = 0 ] && J '.error.code == "local_source_path_refused"' "$OUT/path-refused.json" \
   || check "path manifest: not refused local_source_path_refused (exit $code): $(head -c 300 "$OUT/path-refused.json" 2> /dev/null)"
 }
@@ -2105,30 +2112,15 @@ code=0; timeout 8 "$COZY" machine logs local --follow > "$OUT/log-follow.txt" 2>
 printf 'machine\x1flogs\x1flocal\x1f--follow\x1f\x1e' >> "$OUT/argv.log"  # timeout runs the binary itself
 [ "$code" = 124 ] && [ -s "$OUT/log-follow.txt" ] || check "machine logs --follow: exited $code instead of following"
 
-step "this computer's machine, by its address and key"
-# Another computer adds it (release-gate session multi-machine): here, by its own address, it is refused.
-addr=$(jq -r .address "$OUT/local.json") || true; fp=$(jq -r .fingerprint "$OUT/local.json") || true
-code=0; cozy --json machine add e2e-self "$addr" --fingerprint "$fp" > "$OUT/added.json" 2> "$OUT/added.err" || code=$?
-[ "$code" = 6 ] && J '.error.code == "machine_is_local"' "$OUT/added.json" || check "machine add of this computer's own machine: exit $code, not refused: $(head -c 300 "$OUT/added.json")"
-! cozy --json machine ls | J '.machines | any(.name == "e2e-self")' || check "machine add: this computer's own machine is listed again as e2e-self"
-J '.controller_key | test("^[A-Za-z0-9_-]{43}$")' "$OUT/local.json" || check "machine show local: no controller key: $(head -c 300 "$OUT/local.json")"
+step "this computer's machine, pairing and self-join refusal"
+cozy --json machine share > "$OUT/share.json" || check "machine share failed"
+token=$(jq -r '.token // empty' "$OUT/share.json")
+[ -n "$token" ] || check "machine share: no pairing token: $(head -c 300 "$OUT/share.json")"
+code=0; cozy --json machine join "$token" --name e2e-self > "$OUT/added.json" 2> "$OUT/added.err" || code=$?
+[ "$code" = 6 ] && J '.error.code == "machine_is_local"' "$OUT/added.json" || check "machine join of this computer's own token: exit $code, not refused: $(head -c 300 "$OUT/added.json")"
+! cozy --json machine ls | J '.machines | any(.name == "e2e-self")' || check "machine join: this computer's own machine is listed again as e2e-self"
 code=0; cozy --json machine ssh local > "$OUT/ssh-local.json" 2> "$OUT/ssh-local.err" || code=$?
 [ "$code" = 2 ] && J '.error.code == "machine_ssh_none"' "$OUT/ssh-local.json" || check "machine ssh local: exit $code, not refused as no rental: $(head -c 300 "$OUT/ssh-local.json")"
-# One base64url key in 64 begins with `-`, which cozy and grep once read as an option (runs 41245693908, 41266489312):
-# this cell always takes such a key.
-for _ in $(seq 1000); do
-  openssl genpkey -algorithm ed25519 -out "$OUT/controller.pem" 2> /dev/null || check "openssl could not make an Ed25519 key"
-  key=$(openssl pkey -in "$OUT/controller.pem" -pubout -outform DER | tail -c 32 | base64 | tr '+/' '-_' | tr -d '=\n') || true
-  [[ $key == -* ]] && break
-done
-[[ $key == -* ]] || check "no Ed25519 key beginning with - in 1000"
-cozy --json machine authorize "$key" > "$OUT/authorize.json" && J '.changed == true' "$OUT/authorize.json" || check "machine authorize: the key was not added"
-grep -qx -- "$key" "$HOME/.cozy/keys/authorized" || check "machine authorize: the key is not in keys/authorized"
-# Authorized, it listens on every interface and says where other computers add it.
-J '.machine.reach | test(":[0-9]+$")' "$OUT/authorize.json" || check "machine authorize: no address to add it at: $(jq -c .machine.reach "$OUT/authorize.json")"
-cozy --json machine authorize "$key" | J '.changed == false' || check "machine authorize twice: added it again"
-cozy --json machine authorize "$key" --remove > "$OUT/unauthorize.json" && J '.changed == true' "$OUT/unauthorize.json" || check "machine authorize --remove: the key was not removed"
-! grep -qx -- "$key" "$HOME/.cozy/keys/authorized" || check "machine authorize --remove: the key is still in keys/authorized"
 code=0; cozy --json machine end local > "$OUT/end-local.json" 2> "$OUT/end-local.err" || code=$?
 [ "$code" = 2 ] && J '.error.code == "machine_local"' "$OUT/end-local.json" || check "machine end local: exit $code, not refused: $(head -c 300 "$OUT/end-local.json")"
 

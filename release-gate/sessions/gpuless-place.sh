@@ -104,10 +104,9 @@ jq -n --arg v "$version" --arg rt "$runtime" --arg tfs "$tensorfs" --argjson now
    models: [], queue: [], times: []}' > "$OUT/stand-g.frame.json"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=stand-g" -days 2 -keyout "$OUT/stand-g.key" -out "$OUT/stand-g.pem" > /dev/null 2>&1 || fail "stand-g's certificate"
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-python3 "$(dirname "$0")/../../e2e/cli/fakemachine.py" --port "$port" --cert "$OUT/stand-g.pem" --key "$OUT/stand-g.key" --frame "$OUT/stand-g.frame.json" > "$OUT/stand-g.log" 2>&1 & BG="$BG $!"
-for _ in $(seq 50); do curl -skf "https://127.0.0.1:$port/v1/status" > /dev/null 2>&1 && break; sleep 0.2; done
-fp=$(openssl x509 -in "$OUT/stand-g.pem" -outform der | sha256sum | cut -c1-64)
-cozy --json machine add stand-g "127.0.0.1:$port" --fingerprint "sha256:$fp" > "$OUT/stand-g-add.json" 2>&1 || fail "machine add stand-g: $(tail -c 300 "$OUT/stand-g-add.json")"
+python3 "$(dirname "$0")/../../e2e/cli/fakemachine.py" --port "$port" --cert "$OUT/stand-g.pem" --key "$OUT/stand-g.key" --frame "$OUT/stand-g.frame.json" --pair-token-out "$OUT/stand-g.token" > "$OUT/stand-g.log" 2>&1 & BG="$BG $!"
+for _ in $(seq 50); do curl -skf "https://127.0.0.1:$port/v1/status" > /dev/null 2>&1 && [ -s "$OUT/stand-g.token" ] && break; sleep 0.2; done
+cozy --json machine join "$(cat "$OUT/stand-g.token")" --name stand-g > "$OUT/stand-g-add.json" 2>&1 || fail "machine join stand-g: $(tail -c 300 "$OUT/stand-g-add.json")"
 in_project --json machine use local,stand-g > "$OUT/use-g.json" 2>&1 || fail "machine use local,stand-g: $(tail -c 300 "$OUT/use-g.json")"
 # Placed there: its run's POST, which stand-g refuses.
 went() { grep -q '"POST /v1/runs' "$OUT/stand-g.log"; }

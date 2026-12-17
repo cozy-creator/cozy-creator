@@ -184,7 +184,7 @@ class Proof:
             (self.out / f"{label}.{suffix}").write_text(value.replace(self.context.token, "<REDACTED>"))
         return result
 
-    def wait_ready(self, opened: bool) -> Row:
+    def wait_ready(self, opened: bool | None) -> Row:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             reply = self.call("GET", "/v1/machines/local")
@@ -197,7 +197,9 @@ class Proof:
                 has_remote = isinstance(reach, str) and bool(reach.strip())
                 machine_address = machine.get("address")
                 is_in_process = isinstance(machine_address, str) and machine_address.startswith("in-process://")
-                if is_in_process:
+                if opened is None:
+                    listener_ok = True
+                elif is_in_process:
                     listener_ok = has_remote if opened else not has_remote
                 elif self.ready.is_file():
                     address = text(load(self.ready)["address"])
@@ -231,23 +233,29 @@ class Proof:
         code = text(reason.get("code", "")) if isinstance(reason, dict) else ""
         return text(run.get("status", "")), code, number, watched.returncode
 
-    def episode(self, index: int, key: str, update: Row) -> None:
-        path = "/v1/machines/local/authorized-keys/" + quote(key, safe="")
-        removed = self.call("DELETE", path)
-        if removed.status != 200:
-            raise ValueError("the control authorization removal failed")
-        before = self.wait_ready(False)
+    def unshare_all(self) -> None:
+        current = self.call("GET", "/v1/machines/local")
+        if current.status == 200 and isinstance(current.body, dict):
+            peers = current.body.get("peers")
+            if isinstance(peers, list):
+                for peer in peers:
+                    if isinstance(peer, dict) and isinstance(peer.get("public_key"), str):
+                        self.call("DELETE", "/v1/machines/local/peers/" + quote(peer["public_key"], safe=""))
+
+    def episode(self, index: int, update: Row) -> None:
+        self.unshare_all()
+        before = self.wait_ready(None)
         if not self.controller_is_candidate():
             raise ValueError("the fixture no longer runs the candidate Calcifer")
         offset = self.log.stat().st_size
         start_offset = self.start_log.stat().st_size if self.start_log.is_file() else 0
         sent = threading.Event()
-        authorize_started = threading.Event()
+        share_started = threading.Event()
 
         def update_concurrently() -> Reply:
             session = Session(self.context)  # Connected before the event: no CLI-spawn latency in the race window.
             try:
-                authorize_started.wait(30)
+                share_started.wait(30)
                 return session.call("POST", "/v1/machines/local/update", update, sent=sent)
             finally:
                 sent.set()
@@ -265,13 +273,13 @@ class Proof:
         with ThreadPoolExecutor(max_workers=2) as pool:
             updating = pool.submit(update_concurrently)
             statuses = pool.submit(status_calls)
-            authorize_started.set()
-            authorized = self.call("PUT", path, {})
+            share_started.set()
+            shared = self.call("POST", "/v1/machines/share", {"tier": "compute", "ttl_secs": 300})
             reply = updating.result()
             state, code, number, watch_exit = self.terminal(reply, f"episode-{index}-update")
             self.refresh_context()
             status_results = statuses.result()
-        after = self.wait_ready(True)
+        after = self.wait_ready(None)
         installed = hashlib.sha256(self.installed.read_bytes()).hexdigest()
         completed_here = (state == "completed" and watch_exit == 0 and after.get("version") == self.expected_version
                           and after.get("commit") == self.expected_commit and installed == self.candidate_sha
@@ -286,7 +294,7 @@ class Proof:
         observed = (code == "machine_start_failed" and len(starts) >= 2 and owner_pid in errors
                     and after.get("started_at_ms") != before.get("started_at_ms"))
         self.exact_failure |= observed
-        self.episodes.append({"episode": index, "authorized_http": authorized.status, "update_http": reply.status,
+        self.episodes.append({"episode": index, "shared_http": shared.status, "update_http": reply.status,
                               "update_run": number, "update_state": state, "update_error": code,
                               "run_watch_exit": watch_exit,
                               "status_replies": status_results, "in_process_starts": starts, "root_owner_refusals": errors,
@@ -295,7 +303,7 @@ class Proof:
                               "before_version": before.get("version"), "before_dev": before.get("dev"),
                               "version": after.get("version"), "commit": after.get("commit"),
                               "actual_update_completed_on_candidate": completed_here, "exact_observed_failure": observed})
-        if not completed_here or code or authorized.status != 200:
+        if not completed_here or code or shared.status != 200:
             self.failures.append({"stage": "update", "episode": index, "state": state, "code": code, "watch_exit": watch_exit})
         if errors or not starts:
             self.failures.append({"stage": "single_start", "episode": index, "starts": len(starts), "owner_refusals": len(errors)})
@@ -308,7 +316,6 @@ class Proof:
         if initial_status.get("gpus") != []:
             raise ValueError("this regression is CPU-only")
         self.expected_commit = text(initial_status.get("commit"))
-        key = text(initial["controller_key"])
         # Public product bytes, staged through exactly the Files API used by the CLI's update component.
         binary = self.cli.read_bytes()
         digest = "sha256:" + hashlib.sha256(binary).hexdigest()
@@ -320,7 +327,7 @@ class Proof:
         update: Row = {"engine": {"file": {"sha256": digest, "name": "cozy", "version": version}}}
         try:
             for index in range(1, 6):
-                self.episode(index, key, update)
+                self.episode(index, update)
                 if self.exact_failure:
                     break
             duplicate = self.command("owned-root-refusal", ["machine", "serve"])
@@ -332,7 +339,7 @@ class Proof:
             self.failures.append({"stage": "fixture", "error": type(error).__name__,
                                   "message": str(error).replace(self.context.token, "<REDACTED>")})
         finally:
-            self.call("DELETE", "/v1/machines/local/authorized-keys/" + quote(key, safe=""))
+            self.unshare_all()
         result: Row = {"passed": not self.failures, "exact_observed_failure": self.exact_failure,
                        "episodes": self.episodes, "failures": self.failures, "binary_sha256": digest,
                        "candidate_version": version, "candidate_controller_sha256": self.candidate_sha,

@@ -8,7 +8,8 @@
 //! an engine that can't exit (cl-977) leaves its connections open in the kernel, and only an
 //! unanswered PING ends them, so its runs are attached again at the service after it.
 use std::{
-    sync::{Arc, Mutex, RwLock},
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -69,28 +70,103 @@ pub(crate) enum Error {
 impl Error {
 }
 
+/// Per-pinned-machine observed clock offset (`machine_unix_secs - local_unix_secs`).
+/// Updated from every HTTP response's `Date` header (including `401`/`403` refusals).
+static CLOCK_OFFSETS: LazyLock<RwLock<HashMap<[u8; 32], i64>>> = LazyLock::new(RwLock::default);
+
+/// Per-pinned-machine `FINGERPRINT_AUTH_V1` capability cache for rentals (0.29 skew window).
+static RENTAL_FINGERPRINT_AUTH: LazyLock<RwLock<HashMap<[u8; 32], bool>>> =
+    LazyLock::new(RwLock::default);
+
+fn local_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Records the target machine's clock offset from an HTTP response's RFC 7231 `Date` header.
+pub(crate) fn record_clock_from_headers(pin: [u8; 32], headers: &header::HeaderMap) {
+    let Some(server_secs) = headers
+        .get(header::DATE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(capability::parse_http_date)
+    else {
+        return;
+    };
+    let offset = server_secs.saturating_sub(local_unix_secs());
+    CLOCK_OFFSETS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(pin, offset);
+}
+
+/// Current Unix seconds on the pinned machine's observed clock (falls back to local clock before
+/// any response has been seen).
+pub(crate) fn machine_now(pin: [u8; 32]) -> i64 {
+    let offset = CLOCK_OFFSETS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pin)
+        .copied()
+        .unwrap_or(0);
+    local_unix_secs().saturating_add(offset)
+}
+
+/// Records whether a rental advertises `FINGERPRINT_AUTH_V1` in its `StatusFrame`.
+pub(crate) fn record_fingerprint_auth(pin: [u8; 32], supported: bool) {
+    RENTAL_FINGERPRINT_AUTH
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(pin, supported);
+}
+
 /// How each request is authorized.
 #[derive(Clone)]
 pub(crate) enum Auth {
-    /// Nothing: `status` answers identity and the readiness receipt only.
+    /// Nothing: `status` (on rentals) answers identity and the readiness receipt only; `pair_claim`.
     None,
-    /// A fresh machine-scope cap for every request, signed by `key` for the machine `worker`.
+    /// A fresh machine-scope cap for every request, signed by `key` for the pinned machine.
+    /// `m` is ALWAYS `sha256:<pin>` for home/peer machines and new rentals; `legacy_rental_worker`
+    /// is `Some(hub_worker_id)` ONLY for rentals, used solely when the rental's `identity_frame`
+    /// lacks `FINGERPRINT_AUTH_V1`.
     Key {
         key: Arc<SigningKey>,
-        worker: String,
+        pin: [u8; 32],
+        legacy_rental_worker: Option<String>,
     },
 }
 
 impl Auth {
+    fn audience(&self) -> Option<String> {
+        match self {
+            Auth::None => None,
+            Auth::Key {
+                pin,
+                legacy_rental_worker,
+                ..
+            } => {
+                if let Some(worker) = legacy_rental_worker {
+                    let supported = RENTAL_FINGERPRINT_AUTH
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(pin)
+                        .copied();
+                    if supported == Some(false) {
+                        return Some(worker.clone());
+                    }
+                }
+                Some(api::ids::Digest::from_bytes(*pin).to_string())
+            }
+        }
+    }
+
     fn header(&self) -> Option<String> {
         let token = match self {
             Auth::None => return None,
-            Auth::Key { key, worker } => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64);
+            Auth::Key { key, pin, .. } => {
+                let now = machine_now(*pin);
                 let grant = capability::Grant {
-                    machine: worker.clone(),
+                    machine: self.audience()?,
                     action: capability::MACHINE.into(),
                     expires: now + CAP_SECONDS,
                     ..Default::default()
@@ -194,10 +270,60 @@ impl Machine {
         format!("{origin}#{}", hex::encode(self.pin))
     }
 
+    /// Probes an unauthenticated `GET /v1/status` identity frame once for a rental whose
+    /// `FINGERPRINT_AUTH_V1` support is not yet known, so legacy v0.29.0 rentals cleanly receive
+    /// their Hub `worker_id` audience while new rentals and all home/peer machines always use
+    /// `sha256:<pin>`. Also syncs the machine's clock offset from `Date`.
+    async fn ensure_rental_audience(&self) {
+        let Auth::Key {
+            pin,
+            legacy_rental_worker: Some(_),
+            ..
+        } = &self.auth
+        else {
+            return;
+        };
+        if RENTAL_FINGERPRINT_AUTH
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(pin)
+        {
+            return;
+        }
+        let req = self
+            .control
+            .request(Method::GET, self.url(path::STATUS, &[]))
+            .header(header::ACCEPT, "application/json")
+            .timeout(STATUS_WAIT);
+        if let Ok(resp) = send_with_pin(*pin, req).await
+            && let Ok(frame) = json::<StatusFrame>(resp).await
+        {
+            record_fingerprint_auth(
+                *pin,
+                frame
+                    .node
+                    .has_capability(api::machine::node_cap::FINGERPRINT_AUTH_V1),
+            );
+        }
+    }
+
+    /// Sends a request built by `build`, recording the response's `Date` header on every answer
+    /// (including `401`/`403` refusals). If refused with `401 capability_expired`, retries once
+    /// with a freshly minted capability on the target machine's observed clock.
+    async fn send(&self, build: impl Fn() -> RequestBuilder) -> Result<Response, Error> {
+        self.ensure_rental_audience().await;
+        match send_with_pin(self.pin, build()).await {
+            Err(Error::Refused { status: 401, error }) if error.code == "capability_expired" => {
+                send_with_pin(self.pin, build()).await
+            }
+            other => other,
+        }
+    }
+
     /// Feature/authentication probe before any private file bytes cross the wire.
     pub(crate) async fn probe_private(&self) -> Result<(), Error> {
         let capability: api::machine::ProjectExecutionCapabilities =
-            json(send(self.request(Method::GET, path::HEALTH, &[])).await?).await?;
+            json(self.send(|| self.request(Method::GET, path::HEALTH, &[])).await?).await?;
         if !capability.ready() {
             return Err(Error::Refused { status: 409, error: Box::new(api::error::Error::new(
                 Kind::Conflict, "project_execution_unavailable", "This worker cannot protect project execution storage.",
@@ -208,17 +334,18 @@ impl Machine {
 
     /// Project `id`'s folder is gone (cl-1031): nothing of it stays on this machine.
     pub(crate) async fn project_gone(&self, id: &str) -> Result<(), Error> {
-        send(self.request(Method::POST, path::PROJECT_GONE, &[id])).await.map(|_| ())
+        self.send(|| self.request(Method::POST, path::PROJECT_GONE, &[id])).await.map(|_| ())
     }
 
     /// What a lock that couldn't reach this machine owes it (cl-1064): what it ran in vault view `view` is cancelled and retired.
     pub(crate) async fn project_gone_at(&self, view: &std::path::Path) -> Result<(), Error> {
-        send(self.request(Method::POST, path::PROJECT_GONE_AT, &[]).json(&api::machine::ViewGone { view: view.to_owned() })).await.map(|_| ())
+        let body = api::machine::ViewGone { view: view.to_owned() };
+        self.send(|| self.request(Method::POST, path::PROJECT_GONE_AT, &[]).json(&body)).await.map(|_| ())
     }
 
     pub(crate) async fn close_private(&self) -> Result<(), Error> {
         let scope = self.private.as_ref().ok_or_else(|| Error::Answer("closing private storage requires a selected project".into()))?;
-        send(self.request(Method::POST, path::PRIVATE_CLOSE, &[&scope.storage.project_id])).await.map(|_| ())
+        self.send(|| self.request(Method::POST, path::PRIVATE_CLOSE, &[&scope.storage.project_id])).await.map(|_| ())
     }
 
     fn private_headers(&self, request: RequestBuilder) -> RequestBuilder {
@@ -245,18 +372,30 @@ impl Machine {
         })
     }
 
-    /// The machine's frame. Without a credential: identity, version, capabilities and receipt.
+    /// The machine's frame. Without a credential (on rentals): identity, version, capabilities and receipt.
     pub(crate) async fn status(&self) -> Result<StatusFrame, Error> {
         let first = async {
-            let request = self.request(Method::GET, path::STATUS, &[]).timeout(STATUS_WAIT);
-            json(send(request.header(header::ACCEPT, "application/json")).await?).await
+            let resp = self
+                .send(|| {
+                    self.request(Method::GET, path::STATUS, &[])
+                        .timeout(STATUS_WAIT)
+                        .header(header::ACCEPT, "application/json")
+                })
+                .await?;
+            json(resp).await
         }
         .await;
         match first {
             Err(Error::Unreachable(_)) if self.candidates.len() > 1 => {
                 self.select_reachable().await?;
-                let request = self.request(Method::GET, path::STATUS, &[]).timeout(STATUS_WAIT);
-                json(send(request.header(header::ACCEPT, "application/json")).await?).await
+                let resp = self
+                    .send(|| {
+                        self.request(Method::GET, path::STATUS, &[])
+                            .timeout(STATUS_WAIT)
+                            .header(header::ACCEPT, "application/json")
+                    })
+                    .await?;
+                json(resp).await
             }
             other => other,
         }
@@ -269,8 +408,13 @@ impl Machine {
         if self.candidates.len() > 1 {
             self.select_reachable().await?;
         }
-        let request = self.request(Method::GET, path::STATUS, &[]);
-        let events = sse(send(request.header(header::ACCEPT, "text/event-stream")).await?)?;
+        let resp = self
+            .send(|| {
+                self.request(Method::GET, path::STATUS, &[])
+                    .header(header::ACCEPT, "text/event-stream")
+            })
+            .await?;
+        let events = sse(resp)?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event) if event.event == "status" => Some(parse(&event.data)),
@@ -282,11 +426,11 @@ impl Machine {
 
     /// Starts a rental's idle clock over; answers the frame with the new deadline.
     pub(crate) async fn keepalive(&self) -> Result<StatusFrame, Error> {
-        json(send(self.request(Method::POST, path::KEEPALIVE, &[])).await?).await
+        json(self.send(|| self.request(Method::POST, path::KEEPALIVE, &[])).await?).await
     }
 
     pub(crate) async fn remove_model(&self, asked: &api::machine::RemoveModel) -> Result<api::machine::RemovedModel, Error> {
-        json(send(self.request(Method::POST, path::MODELS_REMOVE, &[]).json(asked)).await?).await
+        json(self.send(|| self.request(Method::POST, path::MODELS_REMOVE, &[]).json(asked)).await?).await
     }
 
     /// Mints a short-lived single-use pairing offer on this machine (`POST /v1/pair/offer`).
@@ -294,7 +438,18 @@ impl Machine {
         &self,
         req: &api::machine::PairOfferRequest,
     ) -> Result<api::machine::PairOfferResponse, Error> {
-        json(send(self.request(Method::POST, path::PAIR_OFFER, &[]).json(req)).await?).await
+        json(self.send(|| self.request(Method::POST, path::PAIR_OFFER, &[]).json(req)).await?).await
+    }
+
+    /// Tells a paired peer machine to remove this computer's link key from its allowlist
+    /// (`POST /v1/pair/leave`). Best-effort on `cozy machine end <peer>`.
+    pub(crate) async fn pair_leave(&self) -> Result<(), Error> {
+        self.send(|| {
+            self.request(Method::POST, path::PAIR_LEAVE, &[])
+                .timeout(Duration::from_secs(5))
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Races pinned-TLS connects across all configured candidate endpoints (verifying leaf cert
@@ -314,13 +469,13 @@ impl Machine {
         let url = Url::parse(&format!("https://{winner}/"))
             .map_err(|e| Error::Unreachable(format!("the machine's address {winner}: {e}")))?;
         *self.origin.write().unwrap_or_else(|e| e.into_inner()) = url;
-        let answer = json(send(self.request(Method::POST, path::PAIR_CLAIM, &[]).json(req)).await?).await?;
+        let answer = json(send_with_pin(self.pin, self.request(Method::POST, path::PAIR_CLAIM, &[]).json(req)).await?).await?;
         Ok((winner, answer))
     }
 
     /// Lists encrypted project vaults and quota usage held by this peer (`GET /v1/vaults`).
     pub(crate) async fn list_vaults(&self) -> Result<api::machine::VaultList, Error> {
-        json(send(self.request(Method::GET, path::VAULTS, &[])).await?).await
+        json(self.send(|| self.request(Method::GET, path::VAULTS, &[])).await?).await
     }
 
     /// Uploads a vault's ciphertext-only portable keybag (`PUT /v1/vaults/{vault_id}/keybag`).
@@ -329,16 +484,19 @@ impl Machine {
         vault_id: &str,
         keybag: Vec<u8>,
     ) -> Result<api::machine::VaultKeybagAck, Error> {
-        let request = self
-            .request(Method::PUT, path::VAULT_KEYBAG, &[vault_id])
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(keybag);
-        json(send(request).await?).await
+        let resp = self
+            .send(|| {
+                self.request(Method::PUT, path::VAULT_KEYBAG, &[vault_id])
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(keybag.clone())
+            })
+            .await?;
+        json(resp).await
     }
 
     /// Downloads a vault's ciphertext-only portable keybag (`GET /v1/vaults/{vault_id}/keybag`).
     pub(crate) async fn get_vault_keybag(&self, vault_id: &str) -> Result<Vec<u8>, Error> {
-        let response = send(self.request(Method::GET, path::VAULT_KEYBAG, &[vault_id])).await?;
+        let response = self.send(|| self.request(Method::GET, path::VAULT_KEYBAG, &[vault_id])).await?;
         Ok(bytes(response).await?.to_vec())
     }
 
@@ -348,7 +506,7 @@ impl Machine {
         vault_id: &str,
         envelope: &api::machine::VaultLogEnvelope,
     ) -> Result<api::machine::VaultLogAppendAnswer, Error> {
-        json(send(self.request(Method::POST, path::VAULT_LOG, &[vault_id]).json(envelope)).await?)
+        json(self.send(|| self.request(Method::POST, path::VAULT_LOG, &[vault_id]).json(envelope)).await?)
             .await
     }
 
@@ -357,7 +515,7 @@ impl Machine {
         vault_id: &str,
         rotation: &api::machine::VaultRotation,
     ) -> Result<api::machine::VaultLogAppendAnswer, Error> {
-        json(send(self.request(Method::POST, path::VAULT_ROTATE, &[vault_id]).json(rotation)).await?)
+        json(self.send(|| self.request(Method::POST, path::VAULT_ROTATE, &[vault_id]).json(rotation)).await?)
             .await
     }
 
@@ -368,10 +526,15 @@ impl Machine {
         after: u64,
         limit: u32,
     ) -> Result<api::machine::VaultLogBatch, Error> {
-        let request = self
-            .request(Method::GET, path::VAULT_LOG, &[vault_id])
-            .query(&[("after", after.to_string()), ("limit", limit.to_string())]);
-        json(send(request).await?).await
+        let after_s = after.to_string();
+        let limit_s = limit.to_string();
+        let resp = self
+            .send(|| {
+                self.request(Method::GET, path::VAULT_LOG, &[vault_id])
+                    .query(&[("after", after_s.as_str()), ("limit", limit_s.as_str())])
+            })
+            .await?;
+        json(resp).await
     }
 
     /// Checks which opaque ciphertext blob identifiers the peer holds (`POST /v1/vaults/{vault_id}/blobs/held`).
@@ -383,7 +546,7 @@ impl Machine {
         let ask = api::machine::VaultBlobsHeldRequest {
             blob_ids: blob_ids.to_vec(),
         };
-        json(send(self.request(Method::POST, path::VAULT_BLOBS_HELD, &[vault_id]).json(&ask)).await?)
+        json(self.send(|| self.request(Method::POST, path::VAULT_BLOBS_HELD, &[vault_id]).json(&ask)).await?)
             .await
     }
 
@@ -396,13 +559,14 @@ impl Machine {
         length: u64,
         body: impl Into<reqwest::Body>,
     ) -> Result<api::machine::VaultBlobPutAnswer, Error> {
+        self.ensure_rental_audience().await;
         let request = self
             .request(Method::PUT, path::VAULT_BLOB, &[vault_id, blob_id])
             .header(api::machine::VAULT_GENERATION_HEADER, generation.to_string())
             .header(header::CONTENT_LENGTH, length)
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .body(body);
-        json(send(request).await?).await
+        json(send_with_pin(self.pin, request).await?).await
     }
 
     /// Streams one framed AEAD ciphertext blob from the peer (`GET /v1/vaults/{vault_id}/blobs/{blob_id}`).
@@ -411,7 +575,7 @@ impl Machine {
         vault_id: &str,
         blob_id: &str,
     ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>>, Error> {
-        let response = send(self.request(Method::GET, path::VAULT_BLOB, &[vault_id, blob_id])).await?;
+        let response = self.send(|| self.request(Method::GET, path::VAULT_BLOB, &[vault_id, blob_id])).await?;
         Ok(Box::pin(response.bytes_stream().map_err(transport)))
     }
 
@@ -424,7 +588,7 @@ impl Machine {
     ) -> Result<api::machine::VaultGenerationPurgeAnswer, Error> {
         let gen_str = generation.to_string();
         json(
-            send(self.request(Method::DELETE, path::VAULT_GENERATION, &[vault_id, &gen_str]))
+            self.send(|| self.request(Method::DELETE, path::VAULT_GENERATION, &[vault_id, &gen_str]))
                 .await?,
         )
         .await
@@ -432,7 +596,7 @@ impl Machine {
 
     /// Submits a run; its state, also when it was accepted before.
     pub(crate) async fn submit(&self, run: &RunRequest) -> Result<RunState, Error> {
-        json(send(self.request(Method::POST, path::RUNS, &[]).json(run)).await?).await
+        json(self.send(|| self.request(Method::POST, path::RUNS, &[]).json(run)).await?).await
     }
 
     /// Sends `runs` as one admission (`run-batch/1`): each one's state, or its refusal, in their order; then the events of its
@@ -442,8 +606,13 @@ impl Machine {
         &self,
         runs: &RunBatch,
     ) -> Result<(Vec<Result<RunState, Error>>, Option<EventStream>), Error> {
-        let request = self.request(Method::POST, path::RUNS_BATCH, &[]).header(header::ACCEPT, "text/event-stream, application/json");
-        let response = send(request.json(runs)).await?;
+        let response = self
+            .send(|| {
+                self.request(Method::POST, path::RUNS_BATCH, &[])
+                    .header(header::ACCEPT, "text/event-stream, application/json")
+                    .json(runs)
+            })
+            .await?;
         let streams = (response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()))
             .is_some_and(|v| v.starts_with("text/event-stream"));
         if !streams {
@@ -473,18 +642,23 @@ impl Machine {
 
     /// This key's upcoming jobs here, nearest first, replacing its last list (cl-967).
     pub(crate) async fn upcoming(&self, list: &api::machine::Upcoming) -> Result<(), Error> {
-        send(self.request(Method::PUT, path::UPCOMING, &[]).json(list)).await.map(|_| ())
+        self.send(|| self.request(Method::PUT, path::UPCOMING, &[]).json(list)).await.map(|_| ())
     }
 
     /// What this key expects demand for here with no job yet, replacing its last set (cl-967).
     pub(crate) async fn prepare(&self, list: &api::machine::Prepare) -> Result<(), Error> {
-        send(self.request(Method::PUT, path::PREPARE, &[]).json(list)).await.map(|_| ())
+        self.send(|| self.request(Method::PUT, path::PREPARE, &[]).json(list)).await.map(|_| ())
     }
 
     /// The runs this key reads, newest first, before the run numbered `before` (0: the newest).
     pub(crate) async fn runs(&self, before: u64, limit: u32) -> Result<RunList, Error> {
-        let request = self.request(Method::GET, path::RUNS, &[]).query(&[("before", before), ("limit", u64::from(limit))]);
-        json(send(request).await?).await
+        let resp = self
+            .send(|| {
+                self.request(Method::GET, path::RUNS, &[])
+                    .query(&[("before", before), ("limit", u64::from(limit))])
+            })
+            .await?;
+        json(resp).await
     }
 
     /// The run's log after `after`: its state first, then its events until its outcome. A run
@@ -494,18 +668,24 @@ impl Machine {
         id: &str,
         after: u64,
     ) -> Result<impl Stream<Item = Result<RunEvent, Error>> + Send + 'static, Error> {
-        let mut request = self.request(Method::GET, path::EVENTS, &[id]);
-        request = request.header(header::ACCEPT, "text/event-stream");
-        if after > 0 {
-            request = request.header("last-event-id", after.to_string());
-        }
-        Ok(run_events(sse(send(request).await?)?))
+        let resp = self
+            .send(|| {
+                let mut request = self
+                    .request(Method::GET, path::EVENTS, &[id])
+                    .header(header::ACCEPT, "text/event-stream");
+                if after > 0 {
+                    request = request.header("last-event-id", after.to_string());
+                }
+                request
+            })
+            .await?;
+        Ok(run_events(sse(resp)?))
     }
 
     /// The run's newest preview (`path::PREVIEW`); none while it has none. Asking keeps the machine
     /// making them for a while.
     pub(crate) async fn preview(&self, id: &str) -> Result<Option<Preview>, Error> {
-        let response = send(self.request(Method::GET, path::PREVIEW, &[id])).await?;
+        let response = self.send(|| self.request(Method::GET, path::PREVIEW, &[id])).await?;
         if response.status() == StatusCode::NO_CONTENT {
             return Ok(None);
         }
@@ -519,13 +699,13 @@ impl Machine {
 
     /// Cancels the run; an id the machine never received is recorded canceled.
     pub(crate) async fn cancel(&self, id: &str) -> Result<RunState, Error> {
-        json(send(self.request(Method::POST, path::CANCEL, &[id])).await?).await
+        json(self.send(|| self.request(Method::POST, path::CANCEL, &[id])).await?).await
     }
 
     /// Immediately purges a terminal run's artifacts, input/output blobs, staging/scratch, and
     /// journal rows on the machine. Tolerates `404` for older engines that do not serve this route.
     pub(crate) async fn purge_artifacts(&self, id: &str) -> Result<(), Error> {
-        match send(self.request(Method::DELETE, path::RUN_ARTIFACTS, &[id])).await {
+        match self.send(|| self.request(Method::DELETE, path::RUN_ARTIFACTS, &[id])).await {
             Ok(_) => Ok(()),
             Err(Error::Refused { status: 404, .. }) => Ok(()),
             Err(error) => Err(error),
@@ -534,17 +714,17 @@ impl Machine {
 
     /// Launches a detached sandboxed `.wasm` workflow (`POST /v1/workflows`).
     pub(crate) async fn create_workflow(&self, req: &WorkflowRequest) -> Result<WorkflowState, Error> {
-        json(send(self.request(Method::POST, path::WORKFLOWS, &[]).json(req)).await?).await
+        json(self.send(|| self.request(Method::POST, path::WORKFLOWS, &[]).json(req)).await?).await
     }
 
     /// Lists active and recent detached `.wasm` workflows (`GET /v1/workflows`).
     pub(crate) async fn list_workflows(&self) -> Result<WorkflowList, Error> {
-        json(send(self.request(Method::GET, path::WORKFLOWS, &[])).await?).await
+        json(self.send(|| self.request(Method::GET, path::WORKFLOWS, &[])).await?).await
     }
 
     /// Fetches the current snapshot of detached `.wasm` workflow `id` (`GET /v1/workflows/{id}`).
     pub(crate) async fn get_workflow(&self, id: &str) -> Result<WorkflowState, Error> {
-        json(send(self.request(Method::GET, path::WORKFLOW, &[id])).await?).await
+        json(self.send(|| self.request(Method::GET, path::WORKFLOW, &[id])).await?).await
     }
 
     /// Follows detached `.wasm` workflow `id`'s RAM-only SSE event stream after `after`.
@@ -553,13 +733,18 @@ impl Machine {
         id: &str,
         after: u64,
     ) -> Result<impl Stream<Item = Result<WorkflowEvent, Error>> + Send + 'static, Error> {
-        let mut request = self
-            .request(Method::GET, path::WORKFLOW, &[id])
-            .header(header::ACCEPT, "text/event-stream");
-        if after > 0 {
-            request = request.header("last-event-id", after.to_string());
-        }
-        let events = sse(send(request).await?)?;
+        let resp = self
+            .send(|| {
+                let mut request = self
+                    .request(Method::GET, path::WORKFLOW, &[id])
+                    .header(header::ACCEPT, "text/event-stream");
+                if after > 0 {
+                    request = request.header("last-event-id", after.to_string());
+                }
+                request
+            })
+            .await?;
+        let events = sse(resp)?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event)
@@ -578,7 +763,7 @@ impl Machine {
 
     /// Cancels detached `.wasm` workflow `id` (`DELETE /v1/workflows/{id}`).
     pub(crate) async fn cancel_workflow(&self, id: &str) -> Result<WorkflowState, Error> {
-        json(send(self.request(Method::DELETE, path::WORKFLOW, &[id])).await?).await
+        json(self.send(|| self.request(Method::DELETE, path::WORKFLOW, &[id])).await?).await
     }
 
     /// `[range.0, range.1)` (or all when `range.1 <= range.0`; open-ended when `range.1 == u64::MAX`)
@@ -592,7 +777,8 @@ impl Machine {
         rev: u64,
     ) -> Result<Output, Error> {
         read_range(
-            self.request(Method::GET, path::WORKFLOW_OUTPUT, &[id, name]),
+            self,
+            || self.request(Method::GET, path::WORKFLOW_OUTPUT, &[id, name]),
             range,
             rev,
         )
@@ -604,13 +790,13 @@ impl Machine {
         &self,
         req: &api::machine::ArtifactLeaseRequest,
     ) -> Result<api::machine::ArtifactLease, Error> {
-        json(send(self.request(Method::POST, path::ARTIFACTS_LEASE, &[]).json(req)).await?).await
+        json(self.send(|| self.request(Method::POST, path::ARTIFACTS_LEASE, &[]).json(req)).await?).await
     }
 
     /// Explicitly releases a remote artifact lease early (`DELETE /v1/artifacts/lease/{id}`).
     /// Tolerates `404` for already-released leases or older engines without this route.
     pub(crate) async fn release_artifact_lease(&self, id: &str) -> Result<(), Error> {
-        match send(self.request(Method::DELETE, path::ARTIFACT_LEASE, &[id])).await {
+        match self.send(|| self.request(Method::DELETE, path::ARTIFACT_LEASE, &[id])).await {
             Ok(_) => Ok(()),
             Err(Error::Refused { status: 404, .. }) => Ok(()),
             Err(error) => Err(error),
@@ -620,8 +806,18 @@ impl Machine {
     /// The newest `lines` whole lines (0: all) of a log the machine keeps, of those the ones from `since_ms` on, asked for
     /// as gzip: a machine that knows no gzip answers them plain, and one that knows no `since_ms` answers them all.
     pub(crate) async fn log(&self, name: &str, lines: u64, since_ms: Option<i64>) -> Result<Bytes, Error> {
-        let request = self.request(Method::GET, path::LOG, &[name]).header(header::ACCEPT_ENCODING, "gzip").query(&[("lines", lines)]);
-        let answer = send(match since_ms { Some(since) => request.query(&[("since_ms", since)]), None => request }).await?;
+        let answer = self
+            .send(|| {
+                let request = self
+                    .request(Method::GET, path::LOG, &[name])
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .query(&[("lines", lines)]);
+                match since_ms {
+                    Some(since) => request.query(&[("since_ms", since)]),
+                    None => request,
+                }
+            })
+            .await?;
         let gzip = answer.headers().get(header::CONTENT_ENCODING).is_some_and(|coding| coding.as_bytes().eq_ignore_ascii_case(b"gzip"));
         let body = bytes(answer).await?;
         if !gzip {
@@ -639,12 +835,17 @@ impl Machine {
         lines: u64,
         after: Option<&str>,
     ) -> Result<impl Stream<Item = Result<LogLines, Error>> + Send + 'static, Error> {
-        let mut request = self.request(Method::GET, path::LOG, &[name]);
-        request = match after {
-            Some(after) => request.header("last-event-id", after),
-            None => request.query(&[("lines", lines)]),
-        };
-        let events = sse(send(request.header(header::ACCEPT, "text/event-stream")).await?)?;
+        let resp = self
+            .send(|| {
+                let request = self.request(Method::GET, path::LOG, &[name]);
+                let request = match after {
+                    Some(after) => request.header("last-event-id", after),
+                    None => request.query(&[("lines", lines)]),
+                };
+                request.header(header::ACCEPT, "text/event-stream")
+            })
+            .await?;
+        let events = sse(resp)?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event) if event.event == "lines" => Some(parse(&event.data)),
@@ -656,8 +857,13 @@ impl Machine {
 
     /// Its GPUs' readings, once a second while this stays open (`path::GPUS`, cl-1100).
     pub(crate) async fn follow_gpus(&self) -> Result<impl Stream<Item = Result<GpuUse, Error>> + Send + 'static, Error> {
-        let request = self.request(Method::GET, path::GPUS, &[]);
-        let events = sse(send(request.header(header::ACCEPT, "text/event-stream")).await?)?;
+        let resp = self
+            .send(|| {
+                self.request(Method::GET, path::GPUS, &[])
+                    .header(header::ACCEPT, "text/event-stream")
+            })
+            .await?;
+        let events = sse(resp)?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event) if event.event == "gpus" => Some(parse(&event.data)),
@@ -682,9 +888,14 @@ impl Machine {
         digest: &str,
         length: u64,
     ) -> Result<impl Stream<Item = Result<u64, Error>> + Send + 'static, Error> {
-        let request = self.request(Method::GET, path::OBJECT, &[digest]);
-        let request = request.query(&[("length", length)]);
-        let events = sse(send(request.header(header::ACCEPT, "text/event-stream")).await?)?;
+        let resp = self
+            .send(|| {
+                self.request(Method::GET, path::OBJECT, &[digest])
+                    .query(&[("length", length)])
+                    .header(header::ACCEPT, "text/event-stream")
+            })
+            .await?;
+        let events = sse(resp)?;
         Ok(events.filter_map(|event| async move {
             match event {
                 Ok(event) if event.event == "held" => {
@@ -701,10 +912,8 @@ impl Machine {
         let ask = HeldRequest {
             digests: digests.to_vec(),
         };
-        let request = self
-            .request(Method::POST, path::OBJECTS_HELD, &[])
-            .json(&ask);
-        let answer: HeldAnswer = json(send(request).await?).await?;
+        let answer: HeldAnswer =
+            json(self.send(|| self.request(Method::POST, path::OBJECTS_HELD, &[]).json(&ask)).await?).await?;
         Ok(answer.held)
     }
 
@@ -718,7 +927,8 @@ impl Machine {
         rev: u64,
     ) -> Result<Output, Error> {
         read_output(
-            self.request(Method::GET, path::OUTPUT, &[target.run.as_str(), &target.output]),
+            self,
+            || self.request(Method::GET, path::OUTPUT, &[target.run.as_str(), &target.output]),
             target,
             range,
             rev,
@@ -783,6 +993,7 @@ impl Bulk {
         body: impl Into<reqwest::Body>,
         background: bool,
     ) -> Result<Vec<HeldObject>, Error> {
+        self.machine.ensure_rental_audience().await;
         let mut request = self
             .request(Method::PUT, path::OBJECTS, &[])
             .header(header::CONTENT_LENGTH, length)
@@ -791,7 +1002,7 @@ impl Bulk {
             request = request.header(api::machine::BACKGROUND, "1");
         }
         let request = request.body(body);
-        let answer: HeldAnswer = json(send(request).await?).await?;
+        let answer: HeldAnswer = json(send_with_pin(self.machine.pin, request).await?).await?;
         Ok(answer.held)
     }
 
@@ -805,6 +1016,7 @@ impl Bulk {
         body: impl Into<reqwest::Body>,
         background: bool,
     ) -> Result<Ranges, Error> {
+        self.machine.ensure_rental_audience().await;
         let mut request = self.request(Method::PUT, path::OBJECT, &[digest]);
         if total > 0 {
             let last = first + length.max(1) - 1;
@@ -820,7 +1032,7 @@ impl Bulk {
             .header(header::CONTENT_LENGTH, length)
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .body(body);
-        held(&send(request).await?)
+        held(&send_with_pin(self.machine.pin, request).await?)
     }
 
     /// `range` (`[first, end)`; an empty one: all of it) of an output at revision `rev` (0: its
@@ -832,7 +1044,8 @@ impl Bulk {
         rev: u64,
     ) -> Result<Output, Error> {
         read_output(
-            self.request(Method::GET, path::OUTPUT, &[target.run.as_str(), &target.output]),
+            &self.machine,
+            || self.request(Method::GET, path::OUTPUT, &[target.run.as_str(), &target.output]),
             target,
             range,
             rev,
@@ -847,37 +1060,54 @@ impl Bulk {
 }
 
 async fn read_output(
-    mut request: RequestBuilder,
+    machine: &Machine,
+    build: impl Fn() -> RequestBuilder,
     target: &OutputAt,
     range: (u64, u64),
     rev: u64,
 ) -> Result<Output, Error> {
-    if target.index > 0 {
-        request = request.query(&[("index", target.index)]);
-    }
-    if !target.member.is_empty() {
-        request = request.query(&[("member", &target.member)]);
-    }
-    read_range(request, range, rev).await
+    read_range(
+        machine,
+        || {
+            let mut request = build();
+            if target.index > 0 {
+                request = request.query(&[("index", target.index)]);
+            }
+            if !target.member.is_empty() {
+                request = request.query(&[("member", &target.member)]);
+            }
+            request
+        },
+        range,
+        rev,
+    )
+    .await
 }
 
 async fn read_range(
-    mut request: RequestBuilder,
+    machine: &Machine,
+    build: impl Fn() -> RequestBuilder,
     (first, end): (u64, u64),
     rev: u64,
 ) -> Result<Output, Error> {
-    if end > first {
-        let spec = if end == u64::MAX {
-            format!("bytes={first}-")
-        } else {
-            format!("bytes={first}-{}", end - 1)
-        };
-        request = request.header(header::RANGE, spec);
-    }
-    if rev > 0 {
-        request = request.header(header::IF_MATCH, format!("\"{rev}\""));
-    }
-    output_from_response(send(request).await?).await
+    let response = machine
+        .send(|| {
+            let mut request = build();
+            if end > first {
+                let spec = if end == u64::MAX {
+                    format!("bytes={first}-")
+                } else {
+                    format!("bytes={first}-{}", end - 1)
+                };
+                request = request.header(header::RANGE, spec);
+            }
+            if rev > 0 {
+                request = request.header(header::IF_MATCH, format!("\"{rev}\""));
+            }
+            request
+        })
+        .await?;
+    output_from_response(response).await
 }
 
 async fn output_from_response(response: Response) -> Result<Output, Error> {
@@ -968,9 +1198,11 @@ fn builder(pin: [u8; 32], alpn: &[&[u8]]) -> reqwest::ClientBuilder {
         .no_proxy()
 }
 
-/// Sends `request`: a 2xx response, or the machine's refusal.
-async fn send(request: RequestBuilder) -> Result<Response, Error> {
+/// Sends `request`, updating the target machine's observed clock offset from every response's
+/// `Date` header (including `401`/`403` refusals): returns a 2xx response, or the machine's refusal.
+async fn send_with_pin(pin: [u8; 32], request: RequestBuilder) -> Result<Response, Error> {
     let response = request.send().await.map_err(transport)?;
+    record_clock_from_headers(pin, response.headers());
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -1507,5 +1739,340 @@ mod tests {
         )
         .await;
         assert!(matches!(err, Err(super::Error::Unreachable(_))));
+    }
+
+    async fn spawn_pinned_tls_router(
+        router: axum::Router,
+    ) -> (String, [u8; 32], tokio::task::AbortHandle) {
+        use hyper_util::{
+            rt::{TokioExecutor, TokioIo},
+            server::conn::auto,
+            service::TowerToHyperService,
+        };
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+        use sha2::{Digest as _, Sha256};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-subj",
+                "/CN=calcifer-test",
+                "-days",
+                "2",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl req");
+        assert!(status.success(), "openssl cert generation failed");
+
+        let cert_pem = std::fs::read(&cert_path).unwrap();
+        let key_pem = std::fs::read(&key_path).unwrap();
+        let cert_der = CertificateDer::from_pem_slice(&cert_pem).unwrap();
+        let pin: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
+        let key_der = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let service = TowerToHyperService::new(router);
+        let http = Arc::new(auto::Builder::new(TokioExecutor::new()));
+        let task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let _ = stream.set_nodelay(true);
+                let acceptor = acceptor.clone();
+                let http = http.clone();
+                let service = service.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor.accept(stream).await {
+                        let _ = http.serve_connection(TokioIo::new(tls), service).await;
+                    }
+                });
+            }
+        })
+        .abort_handle();
+        (addr, pin, task)
+    }
+
+    #[tokio::test]
+    async fn clock_offset_retry_heals_ahead_and_behind_skew() {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode, header},
+            response::{IntoResponse, Response},
+            routing::get,
+        };
+        use ed25519_dalek::SigningKey;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        for skew_secs in [2700_i64, -2700_i64] {
+            let key = SigningKey::from_bytes(&[if skew_secs > 0 { 41_u8 } else { 42_u8 }; 32]);
+            let verifying = key.verifying_key();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let expected_pin = Arc::new(std::sync::OnceLock::<[u8; 32]>::new());
+
+            let router = Router::new().route(
+                "/v1/status",
+                get({
+                    let attempts = attempts.clone();
+                    let expected_pin = expected_pin.clone();
+                    move |headers: HeaderMap| {
+                        let attempts = attempts.clone();
+                        let expected_pin = expected_pin.clone();
+                        async move {
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            let real_now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_secs() as i64;
+                            let server_now = real_now + skew_secs;
+                            let date_hdr = api::machine::capability::format_http_date(server_now);
+                            let fp = api::ids::Digest::from_bytes(*expected_pin.get().unwrap())
+                                .to_string();
+                            let token = headers
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|v| v.strip_prefix("Cozy-Cap "))
+                                .unwrap_or("");
+                            let keys = [verifying];
+                            let verified = api::machine::capability::verify_for(
+                                token,
+                                &[fp.as_str()],
+                                &keys,
+                                server_now,
+                                "",
+                            );
+                            let mut resp: Response = match verified {
+                                Ok(_) => {
+                                    let mut frame = api::machine::StatusFrame::default();
+                                    frame.node.worker_id = fp;
+                                    frame.node.phase = api::machine::NodePhase::Ready;
+                                    (StatusCode::OK, axum::Json(frame)).into_response()
+                                }
+                                Err(api::machine::capability::Refusal::Expired) => (
+                                    StatusCode::UNAUTHORIZED,
+                                    axum::Json(serde_json::json!({
+                                        "error": {
+                                            "kind": "credential",
+                                            "code": "capability_expired",
+                                            "message": "expired"
+                                        }
+                                    })),
+                                )
+                                    .into_response(),
+                                Err(other) => (
+                                    StatusCode::UNAUTHORIZED,
+                                    axum::Json(serde_json::json!({
+                                        "error": {
+                                            "kind": "credential",
+                                            "code": "capability_invalid",
+                                            "message": format!("{other:?}")
+                                        }
+                                    })),
+                                )
+                                    .into_response(),
+                            };
+                            resp.headers_mut()
+                                .insert(header::DATE, date_hdr.parse().unwrap());
+                            resp
+                        }
+                    }
+                }),
+            );
+
+            let (addr, pin, task) = spawn_pinned_tls_router(router).await;
+            expected_pin.set(pin).unwrap();
+
+            let machine = super::Machine::new(
+                &addr,
+                pin,
+                super::Auth::Key {
+                    key: Arc::new(key),
+                    pin,
+                    legacy_rental_worker: None,
+                },
+            )
+            .unwrap();
+
+            let frame = machine
+                .status()
+                .await
+                .unwrap_or_else(|e| panic!("skew {skew_secs}s should self-heal via retry: {e}"));
+            assert_eq!(frame.node.phase, api::machine::NodePhase::Ready);
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                2,
+                "first attempt gets 401 capability_expired + Date, single retry succeeds"
+            );
+
+            // Verify play.rs / WebRTC clock helper now tracks the skewed server clock.
+            let real_now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let observed = super::machine_now(pin);
+            let expected = real_now + skew_secs;
+            assert!(
+                observed.abs_diff(expected) <= 3,
+                "machine_now({observed}) should match server clock({expected}) for skew {skew_secs}s"
+            );
+
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn rental_fingerprint_auth_v1_skew_detection() {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode, header},
+            response::{IntoResponse, Response},
+            routing::get,
+        };
+        use ed25519_dalek::SigningKey;
+        use std::sync::Arc;
+
+        for modern in [true, false] {
+            let key = SigningKey::from_bytes(&[if modern { 43_u8 } else { 44_u8 }; 32]);
+            let verifying = key.verifying_key();
+            let expected_pin = Arc::new(std::sync::OnceLock::<[u8; 32]>::new());
+            let hub_worker_id = "hub-worker-029";
+
+            let router = Router::new()
+                .route(
+                    "/v1/status",
+                    get({
+                        let expected_pin = expected_pin.clone();
+                        move || {
+                            let expected_pin = expected_pin.clone();
+                            async move {
+                                let fp = api::ids::Digest::from_bytes(*expected_pin.get().unwrap())
+                                    .to_string();
+                                let mut frame = api::machine::StatusFrame::default();
+                                frame.node.worker_id =
+                                    if modern { fp } else { hub_worker_id.into() };
+                                frame.node.phase = api::machine::NodePhase::Ready;
+                                if modern {
+                                    frame.node.capabilities =
+                                        vec![api::node_status::node_cap::FINGERPRINT_AUTH_V1.into()];
+                                }
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap()
+                                    .as_secs() as i64;
+                                let mut resp = (StatusCode::OK, axum::Json(frame)).into_response();
+                                resp.headers_mut().insert(
+                                    header::DATE,
+                                    api::machine::capability::format_http_date(now)
+                                        .parse()
+                                        .unwrap(),
+                                );
+                                resp
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/runs",
+                    get({
+                        let expected_pin = expected_pin.clone();
+                        move |headers: HeaderMap| {
+                            let expected_pin = expected_pin.clone();
+                            async move {
+                                let fp = api::ids::Digest::from_bytes(*expected_pin.get().unwrap())
+                                    .to_string();
+                                let required_aud = if modern { fp.as_str() } else { hub_worker_id };
+                                let token = headers
+                                    .get(header::AUTHORIZATION)
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|v| v.strip_prefix("Cozy-Cap "))
+                                    .unwrap_or("");
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap()
+                                    .as_secs() as i64;
+                                let keys = [verifying];
+                                let resp: Response = match api::machine::capability::verify_for(
+                                    token,
+                                    &[required_aud],
+                                    &keys,
+                                    now,
+                                    "",
+                                ) {
+                                    Ok(_) => (
+                                        StatusCode::OK,
+                                        axum::Json(serde_json::json!({"runs": []})),
+                                    )
+                                        .into_response(),
+                                    Err(other) => (
+                                        StatusCode::UNAUTHORIZED,
+                                        axum::Json(serde_json::json!({
+                                            "error": {
+                                                "kind": "credential",
+                                                "code": "capability_invalid",
+                                                "message": format!("expected aud={required_aud}: {other:?}")
+                                            }
+                                        })),
+                                    )
+                                        .into_response(),
+                                };
+                                resp
+                            }
+                        }
+                    }),
+                );
+
+            let (addr, pin, task) = spawn_pinned_tls_router(router).await;
+            expected_pin.set(pin).unwrap();
+
+            let machine = super::Machine::new(
+                &addr,
+                pin,
+                super::Auth::Key {
+                    key: Arc::new(key),
+                    pin,
+                    legacy_rental_worker: Some(hub_worker_id.into()),
+                },
+            )
+            .unwrap();
+
+            // Calling an authenticated endpoint triggers rental FINGERPRINT_AUTH_V1 detection once.
+            let resp = machine
+                .send(|| machine.request(reqwest::Method::GET, "/v1/runs", &[]))
+                .await
+                .unwrap_or_else(|e| panic!("modern={modern} rental call failed: {e}"));
+            assert!(resp.status().is_success());
+
+            task.abort();
+        }
     }
 }

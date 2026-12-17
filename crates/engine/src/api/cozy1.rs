@@ -605,28 +605,20 @@ impl Cozy {
             .map(spelled)
             .unwrap_or_default();
         let authority = &self.media.identity.authority;
-        let verified = authority
-            .keys
-            .check(|keys| capability::verify(token, &authority.worker_id, keys, unix_now(), &binding));
+        let verified = authority.verify(token, unix_now(), &binding);
         match verified {
             // A workspace is granted with its run alone (cl-1066).
             Ok((grant, _)) if !grant.scope.is_empty() && grant.run.is_empty() => {
                 self.bye("auth", "a capability grants a project's workspace only with its run")
             }
-            Ok((grant, signer)) => {
+            Ok((grant, actor)) => {
                 let mut welcome = json!({"t": "welcome", "v": 1, "machine": grant.machine,
                     "run": grant.run, "expires": grant.expires});
                 if !grant.outputs.is_empty() {
                     welcome["outputs"] = json!(grant.outputs);
                 }
                 self.out.push_back(welcome);
-                self.grant = Some((
-                    grant,
-                    VerifiedActor {
-                        public_key: signer.to_bytes(),
-                        owner: authority.keys.granted(&signer),
-                    },
-                ));
+                self.grant = Some((grant, actor));
             }
             Err(capability::Refusal::Expired) => {
                 self.bye("expired", &capability::Refusal::Expired.to_string())

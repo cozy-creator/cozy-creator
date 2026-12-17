@@ -587,7 +587,7 @@ impl Calcifer {
             if run.owner!=owner.project_id() { return Err(Failure::Refused("it was copied from another project's history".into())); }
             // Not proven yet (a new view after an unlock, a machine restarting, its namespace sealed by a lock): asked again,
             // proven afresh, never a loss (cl-1060).
-            return crate::private_io::execution_link(owner.project_id(),owner.root(),name,&link).await.map_err(|error|Failure::Again(error.into_code()));
+            return crate::private_io::existing_run_link(owner.project_id(),owner.root(),name,&link).await.map_err(|error|Failure::Again(error.into_code()));
         }
         Ok(link)
     }

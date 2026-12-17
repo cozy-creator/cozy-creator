@@ -1455,7 +1455,7 @@ pub struct Machine {
     /// Trust tier for a peer machine (`compute` or `vault_peer`); absent for local and rental machines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<PeerTier>,
-    /// The sha256 of its pinned TLS leaf: what `cozy machine add … --fingerprint` takes.
+    /// The sha256 of its pinned TLS leaf.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<Digest>,
     /// Why it ended; while `ending`, why by its Hub's word when the Hub ends it (its provider stopped it: cl-1203). A rental is
@@ -1503,14 +1503,18 @@ pub struct Machine {
     /// Its Hub did not answer the last listing.
     #[serde(default)]
     pub unverified: bool,
-    /// On `local`: this controller's public key, what another computer's `cozy machine authorize`
-    /// takes to let this one use its machine.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub controller_key: Option<String>,
-    /// On `local`: where other computers reach it, what their `cozy machine add` takes (a pod's
-    /// public address; this computer's LAN address while it listens for authorized controllers).
+    /// On `local`: where other computers reach it while an offer is open or a peer is admitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reach: Option<String>,
+    /// On `local`: peers admitted in `keys/peers.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<AdmittedPeer>,
+    /// On `local`: Unix milliseconds until which a pairing offer is open, when one is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_open_until_ms: Option<i64>,
+    /// On a peer migrated from legacy `owner.pem`: must be re-paired with `cozy machine share` / `join`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_pairing: bool,
     /// What an ending machine waits for before its end is carried out: its runs' outputs to land
     /// here. None once its end is under way, or when nothing holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2384,8 +2388,26 @@ pub struct Keepalive {
     pub idle_deadline_ms: Option<i64>,
 }
 
-/// `POST /v1/machines`: rent one (with an `Idempotency-Key`), add another computer's, or record
-/// this computer's.
+/// One peer admitted in this computer's allowlist (`keys/peers.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct AdmittedPeer {
+    pub name: String,
+    pub tier: PeerTier,
+    pub added_at_ms: i64,
+    pub public_key: String,
+}
+
+/// Answer to `DELETE /v1/machines/local/peers/{name}` (`cozy machine unshare <name>`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct UnsharedPeer {
+    pub name: String,
+    pub removed: bool,
+    pub machine: Machine,
+}
+
+/// `POST /v1/machines`: rent one (with an `Idempotency-Key`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2411,12 +2433,6 @@ pub enum NewMachine {
         /// Optional worker image override (e.g. `"strassen-cu132-linux-x86"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<String>,
-    },
-    Add {
-        name: String,
-        address: String,
-        /// `sha256:<hex>` of the machine's TLS leaf.
-        fingerprint: Digest,
     },
 }
 
@@ -2493,19 +2509,6 @@ pub struct Updating {
     pub run: Option<Run>,
     /// What it asks for, in words: `runtime 0.33.1 (prerelease), cozy 0.16.2 (installed)`.
     pub target: String,
-}
-
-/// `PUT` or `DELETE /v1/machines/local/authorized-keys/{key}`: whether the file changed, and
-/// `local` as it then is: once a key is added, where other computers add it (`reach`), unless it
-/// is busy and moves there once idle.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Authorized {
-    pub key: String,
-    pub file: PathBuf,
-    pub changed: bool,
-    pub machine: Machine,
-    /// It runs as a worker image's machine, whose renter names where it is reached.
-    pub image: bool,
 }
 
 /// `POST /v1/machines/share`: creates a single-use pairing token for this computer's machine.
@@ -2744,9 +2747,6 @@ pub struct CalciferStatus {
     /// leaves, which goes only to their own account's Calcifer (cl-1066).
     #[serde(default)]
     pub os_user: String,
-    /// This controller's Ed25519 public key (unpadded base64url): always available even when `local` is disabled.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub controller_key: String,
 }
 
 /// The header each request of a `cozy` process carries: its pid, so Calcifer tells its requests from everyone else's (cl-962).
@@ -3095,32 +3095,6 @@ mod tests {
             wire["addresses"],
             serde_json::json!(["192.168.1.50:8443", "100.64.12.34:8443"])
         );
-    }
-
-    #[test]
-    fn calcifer_status_controller_key_is_optional_on_wire_and_roundtrips() {
-        let legacy: CalciferStatus = serde_json::from_value(serde_json::json!({
-            "version": "0.29.0",
-            "os": "macos",
-            "local_usable": false,
-            "signed_in": true
-        }))
-        .unwrap();
-        assert!(legacy.controller_key.is_empty());
-        let wire_empty = serde_json::to_value(&legacy).unwrap();
-        assert!(wire_empty.get("controller_key").is_none());
-
-        let with_key = CalciferStatus {
-            controller_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-            ..legacy
-        };
-        let wire = serde_json::to_value(&with_key).unwrap();
-        assert_eq!(
-            wire["controller_key"],
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        );
-        let parsed: CalciferStatus = serde_json::from_value(wire).unwrap();
-        assert_eq!(parsed.controller_key, with_key.controller_key);
     }
 
     #[test]

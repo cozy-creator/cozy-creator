@@ -128,13 +128,13 @@ def start_controller():
 
 
 def controller_key():
-    # Read local's controller_key from `machine ls --full` without triggering `local_up()`,
-    # which would needlessly boot an in-process Engine or attach to `/` on a rental host.
-    listed = cli("--full", "machine", "ls")
-    for entry in listed.get("machines", []):
-        if entry.get("name") == "local" and entry.get("controller_key"):
-            return entry["controller_key"]
-    raise AssertionError(f"missing local controller_key in machine ls: {listed}")
+    # Read local's owner public key directly from keys/owner.pem without triggering `local_up()`.
+    der = sp.check_output(
+        ["openssl", "pkey", "-in", str(control / ".cozy/keys/owner.pem"), "-pubout", "-outform", "DER"],
+        stderr=sp.DEVNULL,
+    )
+    import base64
+    return base64.urlsafe_b64encode(der[-32:]).rstrip(b"=").decode()
 
 
 def register():
@@ -175,36 +175,33 @@ def register():
     engine = launch([worker / "bin/cozy", "machine", "serve", "--rental"], environment, "engine.log")
     (worker / "machine.pid").write_text(str(engine.pid))
 
+    fingerprint_box = []
+
     def connect():
         try:
             pem = ssl.get_server_certificate(("127.0.0.1", port))
-            fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+            fingerprint_box.append(hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest())
+            return True
         except OSError:
             return False
-        added = sp.run(
-            [*controller, "machine", "add", "fixture", f"127.0.0.1:{port}", "--fingerprint", "sha256:" + fingerprint],
-            env=env,
-            cwd=work,
-            capture_output=True,
-        )
-        return added.returncode == 0
 
-    wait_for(connect, engine, label="fixture engine registration")
-    cli(*source_both, refused="dev_rental_required")
-    cli(*source, refused="dev_rental_required")
+    wait_for(connect, engine, label="fixture engine TLS readiness")
+    fingerprint = fingerprint_box[-1]
     control_process.terminate()
     control_process.wait(timeout=30)
     with sqlite3.connect(control / ".cozy/calcifer/state.db") as db:
-        assert db.execute(
-            """UPDATE machines SET kind='rental', rental_id='dev-build-fixture',
-            held='engine fixture (dev)', hub='http://127.0.0.1:1' WHERE name='fixture'"""
-        ).rowcount == 1
+        db.execute(
+            """INSERT OR REPLACE INTO machines(name, kind, hub, rental_id, worker_id, address, pin, key, state, served, created_at, held, addresses)
+            VALUES('fixture', 'rental', 'http://127.0.0.1:1', 'dev-build-fixture', 'fixture', ?, ?, ?, 'ready', 0, ?, 'engine fixture (dev)', '[]')""",
+            (f"127.0.0.1:{port}", bytes.fromhex(fingerprint), str(control / ".cozy/keys/owner.pem"), int(time.time() * 1000)),
+        )
     start_controller()
     wait_for(
         lambda: cli("machine", "show", "fixture").get("status", {}).get("phase") == "ready",
         engine,
         label="fixture ready status",
     )
+    cli(*source_both, refused="dev_rental_required")
     cli(*source, refused="dev_rental_required")
     assert not (state / "dev-build").exists()
     cli(*update, "--engine", str(binary))

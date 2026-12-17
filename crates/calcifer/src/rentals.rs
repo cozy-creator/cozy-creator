@@ -1562,8 +1562,13 @@ impl Machines {
             false => vec![],
         };
         let pending = self.pending_end(&row.name)?;
-        // A peer machine nothing holds is removed now: no Hub is asked.
+        // A peer machine nothing holds is removed now: tell the peer and delete our link key.
         if row.kind == MachineKind::Peer && pending.is_none() && (force || owed.is_empty()) {
+            let leaving = self.clone();
+            let peer_row = row.clone();
+            self.spawn(async move {
+                leaving.leave_peer(&peer_row).await;
+            });
             self.ended(&row.name, "removed from this computer");
             let machine = self.picture(&self.row(&row.name)?)?;
             return Ok(Ended { machine, changed: true, abandoned });
@@ -1788,9 +1793,14 @@ impl Machines {
             self.calcifer.machine_changed();
             outcome.is_ok()
         };
-        // An added machine is removed from this controller: no Hub is asked.
+        // A paired peer machine is removed from this controller: tell the peer and delete our link key.
         if ask.hub.is_empty() {
             if let Some(name) = machine() {
+                if let Ok(Some(row)) = self.store().machine(&name)
+                    && row.kind == MachineKind::Peer
+                {
+                    self.leave_peer(&row).await;
+                }
                 self.ended(&name, "removed from this computer");
             }
             return settle(Ok(()));

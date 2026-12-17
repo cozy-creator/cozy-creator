@@ -193,19 +193,10 @@ impl fmt::Debug for VlmBackend {
 }
 
 impl VlmBackend {
-    /// Resolves the highest-priority available VLM backend.
-    ///
-    /// Order:
-    /// 1. `COZY_VLM_BASE_URL` (explicit BYOK OpenAI-compatible VLM).
-    /// 2. `COZY_LLAMA_URL` (local `cozy-llama` OpenAI-compatible HTTP server).
-    /// 3. Ready GPU machine via Calcifer (`qwen4/ask`), respecting project-pinned machines first,
-    ///    then preferring machines with the target VLM checkpoint warm in VRAM or cached on disk,
-    ///    then least-busy remote GPUs before local.
-    /// 4. Actionable `vlm_unavailable` refusal.
+    /// Resolves a ready GPU machine from [`crate::placement::candidates`] (`qwen4/ask`), strictly
+    /// never routing outside the machine list and never sending an encrypted project's work to a
+    /// peer.
     pub(crate) fn resolve(calcifer_ctx: Option<(&Arc<Api>, &str)>) -> Result<Self, Error> {
-        if let Some(env_backend) = Self::resolve_from_env() {
-            return Ok(env_backend);
-        }
         if let Some((api, project_id)) = calcifer_ctx
             && let Some(machine_backend) = Self::resolve_machine(api, project_id)
         {
@@ -214,120 +205,80 @@ impl VlmBackend {
         Err(Error::new(
             Kind::Unavailable,
             "vlm_unavailable",
-            "No VLM backend is available. Configure COZY_VLM_BASE_URL (or COZY_LLAMA_URL), or connect a ready GPU machine.",
+            "No VLM backend is available. Connect a ready GPU machine.",
         )
-        .remedy(
-            "Set COZY_VLM_BASE_URL to an OpenAI-compatible VLM endpoint, set COZY_LLAMA_URL to a local cozy-llama server, or start a ready GPU machine.",
-        ))
-    }
-
-    /// Resolves an OpenAI-compatible backend from environment variables alone.
-    pub(crate) fn resolve_from_env() -> Option<Self> {
-        let vlm_base = ::api::config::vlm_base_url();
-        let vlm_key = ::api::config::vlm_api_key();
-        let vlm_model = ::api::config::vlm_model();
-        let llama_url = ::api::config::llama_url();
-        let llama_key = ::api::config::llama_api_key();
-        Self::resolve_from_vars(
-            vlm_base.as_deref(),
-            vlm_key.as_deref(),
-            vlm_model.as_deref(),
-            llama_url.as_deref(),
-            llama_key.as_deref(),
-        )
-    }
-
-    /// Pure helper for env-var resolution (kept pure so tests never mutate process environment).
-    /// `COZY_VLM_API_KEY` is attached ONLY to `COZY_VLM_BASE_URL`, never leaked to `COZY_LLAMA_URL`.
-    pub(crate) fn resolve_from_vars(
-        vlm_base_url: Option<&str>,
-        vlm_api_key: Option<&str>,
-        vlm_model: Option<&str>,
-        llama_url: Option<&str>,
-        llama_api_key: Option<&str>,
-    ) -> Option<Self> {
-        let model = vlm_model
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_VLM_MODEL)
-            .to_owned();
-
-        if let Some(base_url) = vlm_base_url.map(str::trim).filter(|s| !s.is_empty()) {
-            let api_key = vlm_api_key
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            return Some(Self::OpenAi {
-                base_url: base_url.to_owned(),
-                api_key,
-                model,
-            });
-        }
-        if let Some(base_url) = llama_url.map(str::trim).filter(|s| !s.is_empty()) {
-            let api_key = llama_api_key
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            return Some(Self::OpenAi {
-                base_url: base_url.to_owned(),
-                api_key,
-                model,
-            });
-        }
-        None
+        .remedy("Start or rent a ready GPU machine (`cozy machine rent`)."))
     }
 
     /// Selects an already-ready GPU machine reachable via Calcifer (`qwen4/ask`), strictly never
-    /// triggering a rental.
-    ///
-    /// Respects the project's pinned machine(s) (`project::machines_of`) before falling back to
-    /// other ready GPUs, and ranks eligible candidates by VLM checkpoint warmth in VRAM,
-    /// on-disk cache status, remote-before-local locality, and current load.
+    /// triggering a rental. Candidate eligibility (including encrypted-project peer exclusion and
+    /// pinned machines) comes exclusively from [`crate::placement::candidates`].
     fn resolve_machine(api: &Arc<Api>, project_id: &str) -> Option<Self> {
-        let rows = api.calcifer.store().live_machines().ok()?;
-        let local_ok = platform::Os::CURRENT.local_inference();
-        let candidates: Vec<VlmMachineCandidate> = rows
-            .into_iter()
-            .filter(|row| {
-                row.state == MachineState::Ready
-                    && row.endpoint.is_some()
-                    && (row.kind != MachineKind::Local || local_ok)
-                    && api.machines.closing(&row.name).is_none()
-                    && api.machines.gone(&row.name).is_none()
-            })
-            .filter_map(|row| {
-                let frame = api.machines.live_frame(&row.name)?;
-                Some(VlmMachineCandidate {
-                    name: row.name,
-                    kind: row.kind,
-                    frame,
-                })
-            })
-            .collect();
-
-        let pinned: Vec<String> = crate::project::machines_of(api, project_id)
-            .unwrap_or_default()
+        let placed = crate::placement::candidates(
+            api,
+            &crate::placement::Work::for_project(Some(project_id)),
+        )
+        .ok()?;
+        let eligible_names: Vec<String> = placed
+            .machines
             .into_iter()
             .filter_map(|on| match on {
                 On::Machine(name) => Some(name),
                 _ => None,
             })
             .collect();
+        let fallback_names: Vec<String> = crate::placement::candidates(
+            api,
+            &crate::placement::Work::fallback(Some(project_id)),
+        )
+        .map(|c| {
+            c.machines
+                .into_iter()
+                .filter_map(|on| match on {
+                    On::Machine(name) => Some(name),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
-        let project_encrypted = crate::project::named(api, project_id)
-            .ok()
-            .is_some_and(|root| crate::project::vault::encrypted(&root));
+        let store = api.calcifer.store();
+        let local_ok = platform::Os::CURRENT.local_inference();
+        let candidate_for = |name: &str| -> Option<VlmMachineCandidate> {
+            let row = store.machine(name).ok()??;
+            if row.state != MachineState::Ready
+                || row.endpoint.is_none()
+                || (row.kind == MachineKind::Local && !local_ok)
+                || api.machines.closing(&row.name).is_some()
+                || api.machines.gone(&row.name).is_some()
+            {
+                return None;
+            }
+            let frame = api.machines.live_frame(&row.name)?;
+            Some(VlmMachineCandidate {
+                name: row.name,
+                kind: row.kind,
+                frame,
+            })
+        };
+
+        let mut candidates: Vec<VlmMachineCandidate> = Vec::new();
+        for name in eligible_names.iter().chain(&fallback_names) {
+            if !candidates.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+                && let Some(c) = candidate_for(name)
+            {
+                candidates.push(c);
+            }
+        }
+
         let explicit_model = ::api::config::vlm_model();
         let model_overridden = explicit_model.is_some();
         let checkpoint = explicit_model.unwrap_or_else(|| default_qwen4_checkpoint().to_owned());
         let machine = select_vlm_machine(
             &candidates,
-            &pinned,
+            &eligible_names,
             &checkpoint,
-            VlmSelectionOptions {
-                project_encrypted,
-                model_overridden,
-            },
+            VlmSelectionOptions { model_overridden },
         )?
         .to_owned();
 
@@ -348,12 +299,9 @@ pub(crate) struct VlmMachineCandidate {
     pub(crate) frame: v1::StatusFrame,
 }
 
-/// Additional routing constraints derived from the project and environment.
+/// Additional routing constraints for VLM machine selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct VlmSelectionOptions {
-    /// When `true`, the project is encrypted and must never route onto `MachineKind::Peer`
-    /// machines (which may belong to another user/host).
-    pub(crate) project_encrypted: bool,
     /// When `true`, `COZY_VLM_MODEL` was explicitly overridden, bypassing the default 16 GiB
     /// cold-GPU VRAM floor for Qwen4-35B.
     pub(crate) model_overridden: bool,
@@ -611,9 +559,6 @@ pub(crate) fn select_vlm_machine<'a>(
                 || !c.frame.gpus.iter().any(|gpu| gpu.out_of_service.is_empty())
                 || c.frame.gpus.iter().any(|gpu| gpu.memory_limit_bytes > 0)
             {
-                return false;
-            }
-            if options.project_encrypted && c.kind == MachineKind::Peer {
                 return false;
             }
             if enforce_vram_floor
@@ -2074,63 +2019,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_from_vars_prefers_explicit_vlm_then_llama_then_none() {
-        let byok = VlmBackend::resolve_from_vars(
-            Some("https://vlm.example.com/v1"),
-            Some("sk-secret"),
-            Some("custom-model"),
-            Some("http://127.0.0.1:8080"),
-            Some("llama-key"),
-        );
-        match byok {
-            Some(VlmBackend::OpenAi {
-                base_url,
-                api_key,
-                model,
-            }) => {
-                assert_eq!(base_url, "https://vlm.example.com/v1");
-                assert_eq!(api_key.as_deref(), Some("sk-secret"));
-                assert_eq!(model, "custom-model");
-            }
-            other => panic!("expected OpenAi BYOK backend, got {other:?}"),
-        }
-
-        // `COZY_VLM_API_KEY` must NEVER leak onto the `COZY_LLAMA_URL` fallback branch.
-        let llama = VlmBackend::resolve_from_vars(
-            Some("   "),
-            Some(concat!("sk-", "byok-secret-must-not-leak")),
-            None,
-            Some("http://127.0.0.1:8080"),
-            None,
-        );
-        match llama {
-            Some(VlmBackend::OpenAi {
-                base_url,
-                api_key,
-                model,
-            }) => {
-                assert_eq!(base_url, "http://127.0.0.1:8080");
-                assert_eq!(api_key, None);
-                assert_eq!(model, DEFAULT_VLM_MODEL);
-            }
-            other => panic!("expected OpenAi llama backend, got {other:?}"),
-        }
-
-        let llama_with_own_key = VlmBackend::resolve_from_vars(
-            None,
-            Some("sk-byok-secret"),
-            None,
-            Some("http://127.0.0.1:8080"),
-            Some("sk-llama-local"),
-        );
-        match llama_with_own_key {
-            Some(VlmBackend::OpenAi { api_key, .. }) => {
-                assert_eq!(api_key.as_deref(), Some("sk-llama-local"));
-            }
-            other => panic!("expected OpenAi llama backend with own key, got {other:?}"),
-        }
-
-        assert!(VlmBackend::resolve_from_vars(None, None, None, None, None).is_none());
+    fn resolve_without_calcifer_context_returns_vlm_unavailable() {
+        let err = VlmBackend::resolve(None).unwrap_err();
+        assert_eq!(err.code, "vlm_unavailable");
     }
 
     #[test]
@@ -2686,35 +2577,11 @@ mod tests {
             None
         );
 
-        // Encrypted projects must never route onto `MachineKind::Peer` machines.
-        let added = ready_gpu_candidate("alpha-peer", MachineKind::Peer);
-        let rental = ready_gpu_candidate("zodd", MachineKind::Rental);
-        let encrypted_opts = VlmSelectionOptions {
-            project_encrypted: true,
-            model_overridden: false,
-        };
+        // Plaintext unpinned project may use a ready `Peer` machine when passed in by `placement::candidates`.
+        let peer = ready_gpu_candidate("alpha-peer", MachineKind::Peer);
         assert_eq!(
-            select_vlm_machine(
-                &[added.clone(), rental],
-                &[],
-                default_qwen4_checkpoint(),
-                encrypted_opts,
-            ),
-            Some("zodd")
-        );
-        assert_eq!(
-            select_vlm_machine(
-                &[added.clone()],
-                &[],
-                default_qwen4_checkpoint(),
-                encrypted_opts
-            ),
-            None
-        );
-        // Plaintext unpinned project may use a ready `Added` machine.
-        assert_eq!(
-            select_vlm_machine(&[added], &[], default_qwen4_checkpoint(), opts),
-            Some("alpha-added")
+            select_vlm_machine(&[peer], &[], default_qwen4_checkpoint(), opts),
+            Some("alpha-peer")
         );
     }
 
@@ -2751,7 +2618,6 @@ mod tests {
 
         // 8 GiB GPU is allowed when `COZY_VLM_MODEL` is explicitly overridden.
         let override_opts = VlmSelectionOptions {
-            project_encrypted: false,
             model_overridden: true,
         };
         assert_eq!(

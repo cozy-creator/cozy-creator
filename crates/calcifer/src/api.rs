@@ -300,6 +300,7 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/machines", get(machines::list).post(machines::create))
         .route("/v1/machines/share", post(machines::share))
         .route("/v1/machines/join", post(machines::join))
+        .route("/v1/machines/local/peers/{name}", delete(machines::unshare))
         .route(
             "/v1/machines/{name}",
             get(machines::show).delete(machines::end),
@@ -312,10 +313,6 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/machines/{name}/models", get(machines::models))
         .route("/v1/machines/{name}/models/remove", post(machines::remove_model))
         .route("/v1/machines/{name}/update", post(crate::update::update))
-        .route(
-            "/v1/machines/{name}/authorized-keys/{key}",
-            put(crate::authorized::add).delete(crate::authorized::remove),
-        )
         .route("/v1/rental-skus", get(machines::rental_skus))
         .route("/v1/rentals", get(machines::rentals))
         .route("/v1/rental-quotes", post(machines::quote))
@@ -849,7 +846,6 @@ async fn status(State(api): State<Arc<Api>>) -> Result<Json<CalciferStatus>, Ref
         heap_bytes: platform::heap::held(),
         home: api.machines.user_home.clone(),
         os_user: crate::loopback::own().map(ToString::to_string).unwrap_or_default(),
-        controller_key: api.machines.controller_key().unwrap_or_default(),
     }))
 }
 

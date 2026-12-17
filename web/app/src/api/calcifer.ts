@@ -53,6 +53,11 @@ kind: string, requested: string, applied: string, reason: string,
 source: string, };
 
 /**
+ * One peer admitted in this computer's allowlist (`keys/peers.json`).
+ */
+export type AdmittedPeer = { name: string, tier: PeerTier, added_at_ms: number, public_key: string, };
+
+/**
  * The most a renter agreed to pay an hour: the order's `max_usd_micros_per_hour` at the Hub.
  */
 export type Agreed = { usd_micros_per_hour: number, };
@@ -517,11 +522,7 @@ home: string,
  * The OS account Calcifer runs as (uid, or SID on Windows): the CLI and the page read it before a passphrase or recovery secret
  * leaves, which goes only to their own account's Calcifer (cl-1066).
  */
-os_user: string,
-/**
- * This controller's Ed25519 public key (unpadded base64url): always available even when `local` is disabled.
- */
-controller_key?: string, };
+os_user: string, };
 
 /**
  * One settled call of a run (the run's own function or a child call).
@@ -1441,7 +1442,7 @@ addresses?: Array<string>,
  */
 tier?: PeerTier | null,
 /**
- * The sha256 of its pinned TLS leaf: what `cozy machine add … --fingerprint` takes.
+ * The sha256 of its pinned TLS leaf.
  */
 fingerprint?: Digest | null,
 /**
@@ -1497,15 +1498,21 @@ jobs?: Array<Run>,
  */
 unverified: boolean,
 /**
- * On `local`: this controller's public key, what another computer's `cozy machine authorize`
- * takes to let this one use its machine.
- */
-controller_key?: string | null,
-/**
- * On `local`: where other computers reach it, what their `cozy machine add` takes (a pod's
- * public address; this computer's LAN address while it listens for authorized controllers).
+ * On `local`: where other computers reach it while an offer is open or a peer is admitted.
  */
 reach?: string | null,
+/**
+ * On `local`: peers admitted in `keys/peers.json`.
+ */
+peers?: Array<AdmittedPeer>,
+/**
+ * On `local`: Unix milliseconds until which a pairing offer is open, when one is active.
+ */
+pairing_open_until_ms?: number | null,
+/**
+ * On a peer migrated from legacy `owner.pem`: must be re-paired with `cozy machine share` / `join`.
+ */
+needs_pairing?: boolean,
 /**
  * What an ending machine waits for before its end is carried out: its runs' outputs to land
  * here. None once its end is under way, or when nothing holds it.
@@ -2051,8 +2058,7 @@ reads?: string | null,
 moves?: { [key in string]: Card }, placed?: { [key in string]: number }, };
 
 /**
- * `POST /v1/machines`: rent one (with an `Idempotency-Key`), add another computer's, or record
- * this computer's.
+ * `POST /v1/machines`: rent one (with an `Idempotency-Key`).
  */
 export type NewMachine = { "kind": "rent", sku: string,
 /**
@@ -2074,11 +2080,7 @@ ssh_key?: string | null,
 /**
  * Optional worker image override (e.g. `"strassen-cu132-linux-x86"`).
  */
-image?: string | null, } | { "kind": "add", name: string, address: string,
-/**
- * `sha256:<hex>` of the machine's TLS leaf.
- */
-fingerprint: Digest, };
+image?: string | null, };
 
 /**
  * A render waiting because its machines have no GPU and nothing measured says its function runs without one (cl-1279).

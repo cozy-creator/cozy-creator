@@ -79,11 +79,13 @@ pub(crate) fn watch(
             // Seen before the read: a change while it reads is read again.
             watching.changes.borrow_and_update();
             let looked = look(&watching).await;
-            let (logs, seen) = (watching.identity.logs.clone(), watching.machine_log_seen);
-            if let Ok((seen, read)) = tokio::task::spawn_blocking(move || machine_log(&logs, seen)).await {
-                watching.machine_log_seen = seen;
-                if let Some(read) = read {
-                    watching.machine_log = Some(read);
+            if watching.identity.authority.keys.owns(&watching.actor.public_key) {
+                let (logs, seen) = (watching.identity.logs.clone(), watching.machine_log_seen);
+                if let Ok((seen, read)) = tokio::task::spawn_blocking(move || machine_log(&logs, seen)).await {
+                    watching.machine_log_seen = seen;
+                    if let Some(read) = read {
+                        watching.machine_log = Some(read);
+                    }
                 }
             }
             match looked.map(|next| v1::StatusFrame { machine_log: watching.machine_log.clone(), ..next }) {
@@ -176,6 +178,7 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
         v1::node_cap::CARRIED_OBJECTS.into(),
         v1::node_cap::OBJECTS_BATCH.into(),
         v1::node_cap::REMOTE_ARTIFACTS_V1.into(),
+        v1::node_cap::FINGERPRINT_AUTH_V1.into(),
     ];
     #[cfg(feature = "wasm")]
     capabilities.push(v1::node_cap::WORKFLOWS_V1.into());

@@ -44,6 +44,7 @@ struct PairingOffer {
     secret: [u8; 32],
     tier: PeerTier,
     expires_at: Instant,
+    expires_at_ms: i64,
     failed_attempts: u32,
 }
 
@@ -119,6 +120,62 @@ impl PairingStore {
         !state.active.is_empty()
     }
 
+    /// Unix timestamp in ms when the latest currently active pairing offer expires, if any.
+    pub(crate) fn open_until_ms(&self) -> Option<i64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.prune(Instant::now());
+        state.active.iter().map(|offer| offer.expires_at_ms).max()
+    }
+
+    /// Removes the peer matching `public_key` from `keys/peers.json` and reloads `keys`.
+    pub(crate) fn remove_peer_by_key(
+        &self,
+        public_key: &[u8; 32],
+        home: &Home,
+        keys: &Keys,
+    ) -> io::Result<bool> {
+        let target = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, public_key);
+        let _guard = self.peers_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = peer_entries(home)?;
+        let before = entries.len();
+        entries.retain(|entry| {
+            entry.public_key.trim() != target
+                && decode_public_key(entry.public_key.trim())
+                    .ok()
+                    .map(|vk| vk.to_bytes())
+                    != Some(*public_key)
+        });
+        let changed = entries.len() != before;
+        if changed {
+            write_peer_entries(home, &entries)?;
+            keys.reload();
+        }
+        Ok(changed)
+    }
+
+    /// Removes any peer matching `target` (by name, case-insensitively, or by base64url public key)
+    /// from `keys/peers.json` and reloads `keys` so open streams terminate immediately.
+    pub(crate) fn remove_peer_by_name_or_key(
+        &self,
+        target: &str,
+        home: &Home,
+        keys: &Keys,
+    ) -> io::Result<bool> {
+        let wanted = target.trim();
+        let _guard = self.peers_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = peer_entries(home)?;
+        let before = entries.len();
+        entries.retain(|entry| {
+            !entry.name.eq_ignore_ascii_case(wanted) && entry.public_key.trim() != wanted
+        });
+        let changed = entries.len() != before;
+        if changed {
+            write_peer_entries(home, &entries)?;
+            keys.reload();
+        }
+        Ok(changed)
+    }
+
     /// Mints a new single-use pairing offer and returns the encoded `cozy-pair://v1/...` response.
     pub(crate) fn create_offer(
         &self,
@@ -189,6 +246,7 @@ impl PairingStore {
             secret,
             tier: req.tier,
             expires_at,
+            expires_at_ms,
             failed_attempts: 0,
         });
 
@@ -230,7 +288,11 @@ impl PairingStore {
             Err(_) => return Err(ClaimError::Invalid),
         };
 
-        let (offer_tier, verifying_key) = {
+        // Lock peers_lock before state so persisting `peers.json` happens BEFORE the offer leaves
+        // `state.active`. That eliminates any window where neither `authorized(home)` nor
+        // `pairing.has_active()` holds (which could otherwise race with listener teardown).
+        let _peers_guard = self.peers_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let offer_tier = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.prune(now);
 
@@ -276,17 +338,11 @@ impl PairingStore {
                 }
             };
 
-            // Single-use: consume the offer atomically once both secret and signature verify.
-            let offer = state.active.remove(idx);
-            (offer.tier, verifying_key)
-        };
+            let offer_tier = state.active[idx].tier;
+            let canonical_key = encode_public_key(&verifying_key);
+            let device_name = sanitize_device_name(&req.device_name);
+            let added_at_ms = unix_now_ms();
 
-        let canonical_key = encode_public_key(&verifying_key);
-        let device_name = sanitize_device_name(&req.device_name);
-        let added_at_ms = unix_now_ms();
-
-        {
-            let _guard = self.peers_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut entries = peer_entries(home).map_err(ClaimError::Io)?;
             let new_entry = PeerEntry {
                 public_key: canonical_key.clone(),
@@ -304,8 +360,11 @@ impl PairingStore {
                 None => entries.push(new_entry),
             }
             write_peer_entries(home, &entries).map_err(ClaimError::Io)?;
+            // Single-use: consume the offer only after `peers.json` is durably on disk.
+            state.active.remove(idx);
             keys.reload();
-        }
+            offer_tier
+        };
 
         Ok(offer_tier)
     }
@@ -378,7 +437,6 @@ mod tests {
                 };
                 [
                     at(home_stamp.keys().join("owner.pem")),
-                    at(home_stamp.keys().join("authorized")),
                     at(peers_file(&home_stamp)),
                 ]
             },

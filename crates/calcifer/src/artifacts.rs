@@ -367,7 +367,13 @@ impl Calcifer {
                         "This project isn't open right now. Open it, then try again.",
                     )
                 })?;
-                crate::private_io::execution_link(owner.project_id(), owner.root(), machine, &base)
+                let placed = crate::placement::verify_project_machine(
+                    &self.store,
+                    owner.project_id(),
+                    owner.root(),
+                    machine,
+                )?;
+                crate::private_io::execution_link(owner.project_id(), owner.root(), &placed, &base)
                     .await
             }
             None => Ok(base),
@@ -432,7 +438,7 @@ impl Calcifer {
         let sent_id = row.sent_id();
         let link = match self.machine(&machine_name).ok().and_then(|(_, l, ..)| l) {
             Some(base) => match &owner {
-                Some(owner) => crate::private_io::execution_link(
+                Some(owner) => crate::private_io::existing_run_link(
                     owner.project_id(),
                     owner.root(),
                     &machine_name,

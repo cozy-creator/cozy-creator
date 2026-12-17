@@ -179,6 +179,7 @@ fn run_machine(
     let keys = grant.keys(leased)?;
     let identity = crate::api::Leaf::machine(
         grant.worker_id.clone(),
+        rental,
         keys.clone(),
         lifetime,
         readiness,
@@ -409,7 +410,7 @@ fn run_machine(
                 woken.notify_activity();
             }
         });
-        let (open, configured, authorizes) = (api.local_addr()?.ip().is_unspecified(), grant.listen_configured, home.clone());
+        let (open, authorizes) = (!api.local_addr()?.ip().is_loopback(), home.clone());
         std::thread::Builder::new().name("local-lifecycle".into()).spawn(move || {
             crate::machine::lifecycle::exit_when_idle(
                 lifecycle,
@@ -417,7 +418,7 @@ fn run_machine(
                 move || released.release_idle(),
                 move || parents.release_parents(),
                 move || stopped.stop(),
-                // Kept up for its authorized controllers and for a warm set member it holds, unless
+                // Kept up for its admitted peers and for a warm set member it holds, unless
                 // `cozy update` replaced its binary: it exits idle and Calcifer starts the new one.
                 move || {
                     let swapped = crate::machine::binary::launch().is_some_and(|launch| launch.swapped());
@@ -426,8 +427,8 @@ fn run_machine(
                         || pairing_for_idle.has_active())
                         && !swapped
                 },
-                // On every interface exactly while another computer's controller is authorized.
-                move || !configured && open != crate::machine::grant::authorized(&authorizes),
+                // Beyond loopback exactly while a peer is admitted (`listen_host` picks the address, never opens it).
+                move || open != crate::machine::grant::authorized(&authorizes),
             )
         })?;
     }

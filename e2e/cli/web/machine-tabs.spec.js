@@ -122,17 +122,12 @@ test('machine-tabs', { tag: '@solo' }, async ({ page, project, api, cli }) => {
       expect(user.code, `useradd: ${user.stderr}`).toBe(0);
       const installed = await run(dir, 'install', 'sudo', ['install', '-D', '-m', '755', process.env.COZY, `/opt/${STAND}/cozy`]);
       expect(installed.code, `its cozy: ${installed.stderr}`).toBe(0);
-      const its = await standAs(dir, 'local', '--json', 'machine', 'show', 'local');
-      expect(its.code, `its machine show local: ${its.stdout.slice(-300)} ${its.stderr.slice(-300)}`).toBe(0);
-      const fingerprint = JSON.parse(its.stdout).fingerprint;
-      const key = (await cli.json('machine', 'show', 'local')).controller_key;
-      expect(fingerprint && key, 'its fingerprint and this computer\'s key').toBeTruthy();
-      const allowed = await standAs(dir, 'authorize', '--json', 'machine', 'authorize', key);
-      expect(allowed.code, `authorize: ${allowed.stdout.slice(-300)} ${allowed.stderr.slice(-300)}`).toBe(0);
-      const reach = JSON.parse(allowed.stdout).machine?.reach;
-      expect(reach, 'where it answers').toBeTruthy();
       for (const name of NAMES) {
-        await cli.json('machine', 'add', name, reach, '--fingerprint', fingerprint);
+        const shared = await standAs(dir, `share-${name}`, '--json', 'machine', 'share');
+        expect(shared.code, `share ${name}: ${shared.stdout.slice(-300)} ${shared.stderr.slice(-300)}`).toBe(0);
+        const token = JSON.parse(shared.stdout).token;
+        expect(token, `pairing token for ${name}`).toBeTruthy();
+        await cli.json('machine', 'join', token, '--name', name);
         added.push(name);
       }
       await expect.poll(async () => {

@@ -64,16 +64,6 @@ impl From<Error> for LinkError {
             Error::Refused { error, .. } if error.code == "machine_released" => {
                 LinkError::Released(error.into_message())
             }
-            // The key is admitted: authorizing it again changes nothing.
-            Error::Refused { status: 401, error } if error.code == "machine_clock" => {
-                let error = error.into_inner();
-                LinkError::Refused {
-                    code: error.code,
-                    message: error.message,
-                    remedy: error.remedy,
-                    next: error.next,
-                }
-            }
             Error::Refused { status: 401, error } => LinkError::Unauthorized(error.into_message()),
             Error::Refused { status, error } if status < 500 => {
                 let error = error.into_inner();
@@ -107,8 +97,14 @@ pub(crate) struct Link {
 
 impl Link {
     /// The remote machine at `endpoint`, connected on first use and again whenever it breaks.
-    pub(crate) fn new(endpoint: &store::Endpoint, key: SigningKey) -> Result<Self, LinkError> {
-        Ok(Self::from_machine(Arc::new(RemoteMachine::new(endpoint, key)?)))
+    /// `is_rental` is true ONLY for Hub rentals (allowing legacy `worker_id` caps when a v0.29.0
+    /// rental lacks `FINGERPRINT_AUTH_V1`); peers and home machines always use `sha256:<pin>`.
+    pub(crate) fn new(
+        endpoint: &store::Endpoint,
+        key: SigningKey,
+        is_rental: bool,
+    ) -> Result<Self, LinkError> {
+        Ok(Self::from_machine(Arc::new(RemoteMachine::new(endpoint, key, is_rental)?)))
     }
 
     /// A `Link` backed by any [`ComputeMachine`] implementation.

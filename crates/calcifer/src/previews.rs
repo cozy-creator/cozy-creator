@@ -44,10 +44,12 @@ pub(crate) async fn serve(
         Some(project) => {
             let owner = api.projects.store(&api, project).await.map_err(Refusal)?;
             let (project_id, root) = owner.execution_scope();
-            crate::private_io::check_project_placement(project_id, root, &[::api::calcifer::On::Machine(machine)])
-                .map_err(Refusal)?;
-            let scope = crate::private_io::scope_for_project(project_id, root).map_err(Refusal)?;
-            link.with_private(scope)
+            if machine == "local" {
+                let scope = crate::private_io::scope_for_project(project_id, root).map_err(Refusal)?;
+                link.with_private(scope)
+            } else {
+                link
+            }
         }
         None => link,
     };

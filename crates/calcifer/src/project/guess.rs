@@ -416,8 +416,8 @@ async fn guesses_in(api: &Arc<Api>, project: &Arc<Project>, touched: &Mutex<Touc
     if boxes.is_empty() {
         return Some(vec![]);
     }
-    let on = match crate::runs::unnamed_set(api, Some(&project.id)).await {
-        Ok(on) => on,
+    let on = match crate::placement::candidates(api, &crate::placement::Work::for_project(Some(&project.id))) {
+        Ok(placed) => placed.machines,
         Err(e) => {
             unguessed(&folder, "", &format!("its machines can't be read: {}", e.message));
             return Some(vec![]);

@@ -13,7 +13,6 @@ mod access;
 mod maintenance_source;
 mod api;
 mod artifacts;
-mod authorized;
 mod coming;
 mod compute_machine;
 mod cozy;
@@ -1242,10 +1241,23 @@ impl Calcifer {
         batch: &str,
         task: store::Task,
     ) -> Result<(Submitted, Option<RunId>), Error> {
-        if let Some(project)=submit.project.as_deref() {
-            let (id,root)={ let store=self.project_store(project)?; let(id,root)=store.execution_scope(); (id.to_owned(),root.to_owned()) };
-            submit.on=private_io::check_project_placement(&id,&root,&[submit.on]).map_err(Error::Refused)?.into_iter().next()
-                .ok_or_else(||Error::Invalid("None of this project's machines can take this run right now.".into()))?;
+        if let Some(project) = submit.project.as_deref() {
+            let (id, root) = {
+                let store = self.project_store(project)?;
+                let (id, root) = store.execution_scope();
+                (id.to_owned(), root.to_owned())
+            };
+            if let On::Machine(name) = &submit.on {
+                let resolved = self.machine_name_now(name);
+                crate::placement::verify_project_machine(&self.store, &id, &root, &resolved)
+                    .map_err(Error::Refused)?;
+            } else if id.is_empty() || !root.is_absolute() {
+                return Err(Error::Refused(::api::error::Error::new(
+                    ::api::error::Kind::Conflict,
+                    "private_storage_unavailable",
+                    "This project isn't open right now. Open it, then try again.",
+                )));
+            }
         }
         if submit
             .spec
@@ -1445,7 +1457,7 @@ impl Calcifer {
             _ => None,
         };
         let link = match scope {
-            Some((project, root)) => match private_io::execution_link(&project, &root, &machine, &link).await {
+            Some((project, root)) => match private_io::existing_run_link(&project, &root, &machine, &link).await {
                 Ok(link) => link,
                 Err(_) => return,
             },
@@ -2613,12 +2625,11 @@ impl Calcifer {
                     self.waiting(id, message);
                     pause.wait(wake, Some(&mut changed)).await;
                 }
-                // The machine refuses this controller's key: a run it never accepted fails now, naming
-                // what admits it; one it accepted ends only with its outcome, and waits saying so.
+                // The machine refuses this controller's key: a run it never accepted fails now;
+                // one it accepted ends only with its outcome, and waits saying so.
                 Err(Stop::Unauthorized(message)) => {
-                    let key = self.machines().and_then(|m| m.controller_key().ok()).unwrap_or_default();
                     let said = format!(
-                        "{name} doesn't accept this computer's key ({message}). Authorize this computer's key on {name}."
+                        "{name} doesn't accept this computer's key ({message}). Pair again: on {name} run `cozy machine share`, here `cozy machine join <token>`."
                     );
                     if run.state == State::Accepted {
                         self.waiting(id, said);
@@ -2628,7 +2639,7 @@ impl Calcifer {
                             code: "machine_unauthorized".into(),
                             message: said,
                             origin: "machine".into(),
-                            next: vec![format!("cozy machine authorize {key}")],
+                            next: vec!["cozy machine join <token>".into()],
                             ..Default::default()
                         };
                         match self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason)) {
@@ -2724,8 +2735,18 @@ impl Calcifer {
                 // the live in-process link.
                 _ if endpoint.address.starts_with("in-process://") => None,
                 _ => {
+                    // Never sign peer requests with `owner.pem` (legacy migrated peer must re-pair).
+                    if row.kind == ::api::calcifer::MachineKind::Peer
+                        && self.machines().is_some_and(|m| m.peer_needs_pairing(&row))
+                    {
+                        return Err(format!(
+                            "Pair again: on {} run `cozy machine share`, here `cozy machine join <token>`.",
+                            row.name
+                        ));
+                    }
                     let key = machines::signer(&row.key).map_err(|e| e.into_message())?;
-                    let link = Link::new(endpoint, key).map_err(|e| e.to_string())?;
+                    let link = Link::new(endpoint, key, row.kind == ::api::calcifer::MachineKind::Rental)
+                        .map_err(|e| e.to_string())?;
                     entry.link = Some((endpoint.clone(), link.clone()));
                     Some(link)
                 }
@@ -2756,12 +2777,23 @@ impl Calcifer {
             }
         };
         let private = match project_scope {
-            Some((id, root)) => Some(private_io::execution_link(&id, &root, machine, link).await.map_err(|error| {
-                let error = error.into_inner();
-                Stop::Refused(Reason {
-                    code: error.code, message: error.message, origin: "project_execution".into(), ..Default::default()
-                })
-            })?),
+            Some((id, root)) => {
+                let link_res = if run.state == State::Accepted {
+                    // Already accepted before any encryption cutover: stay on its machine.
+                    private_io::existing_run_link(&id, &root, machine, link).await
+                } else {
+                    match crate::placement::verify_project_machine(&self.store, &id, &root, machine) {
+                        Ok(placed) => private_io::execution_link(&id, &root, &placed, link).await,
+                        Err(e) => Err(e),
+                    }
+                };
+                Some(link_res.map_err(|error| {
+                    let error = error.into_inner();
+                    Stop::Refused(Reason {
+                        code: error.code, message: error.message, origin: "project_execution".into(), ..Default::default()
+                    })
+                })?)
+            }
             None => None,
         };
         let link = private.as_ref().unwrap_or(link);
@@ -3715,7 +3747,11 @@ impl Calcifer {
         let encrypted = project.is_some_and(|(_, root)| crate::project::vault::encrypted_within(root));
         let base = self.ahead_link(machine, encrypted)?;
         let link = match project {
-            Some((id, root)) => private_io::execution_link(id, root, machine, &base).await.map_err(|e| e.into_message())?,
+            Some((id, root)) => {
+                let placed = crate::placement::verify_project_machine(&self.store, id, root, machine)
+                    .map_err(|e| e.into_message())?;
+                private_io::execution_link(id, root, &placed, &base).await.map_err(|e| e.into_message())?
+            }
             None => base,
         };
         let digests: Vec<Digest> = inputs.iter().map(|input| input.digest).collect();

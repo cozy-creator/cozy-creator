@@ -29,6 +29,248 @@ use crate::{
 /// Within this share of the soonest finish (or a second), two machines finish together.
 const TIE: f64 = 0.02;
 
+/// What is being placed by [`candidates`]: its project (if any), any explicitly named `--on`
+/// targets, and placement mode (`remote_only` for `instead_of_renting`, `fallback` for
+/// never-an-unnamed-peer fallback).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Work<'a> {
+    pub project: Option<&'a str>,
+    pub named: &'a [On],
+    pub remote_only: bool,
+    pub fallback: bool,
+}
+
+impl<'a> Work<'a> {
+    pub(crate) fn for_project(project: Option<&'a str>) -> Self {
+        Self {
+            project,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn named(project: Option<&'a str>, named: &'a [On]) -> Self {
+        Self {
+            project,
+            named,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn fallback(project: Option<&'a str>) -> Self {
+        Self {
+            project,
+            fallback: true,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn instead_of_renting(project: Option<&'a str>) -> Self {
+        Self {
+            project,
+            remote_only: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// The single authoritative candidate set produced by [`candidates`], carrying any warnings
+/// emitted when a named or pinned peer was skipped for an encrypted project.
+#[derive(Clone, Debug)]
+pub(crate) struct Candidates {
+    pub encrypted: bool,
+    pub machines: Vec<On>,
+    pub warnings: Vec<String>,
+}
+
+/// Proof token that a target machine was vetted by [`placement`] for a project's encryption
+/// policy. Its inner constructor is private to `placement`, so `private_io::execution_link`
+/// cannot be reached for new project work without passing through the single rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Placed {
+    machine: String,
+}
+
+impl Placed {
+    pub(crate) fn machine(&self) -> &str {
+        &self.machine
+    }
+}
+
+/// Warning line emitted when a peer machine is skipped for an encrypted project.
+pub(crate) fn encrypted_peer_warning(peer_name: &str) -> String {
+    format!("{peer_name} is someone else's computer, so this encrypted project's work stays on yours.")
+}
+
+/// Refusal emitted when an encrypted project names/pins only peer(s) and no machine of the
+/// user's own can run the work.
+fn encrypted_peer_refusal(skipped: &[String]) -> Error {
+    let names = skipped.join(", ");
+    Error::new(
+        Kind::Forbidden,
+        "encrypted_project_peer_forbidden",
+        format!(
+            "{names} is someone else's computer, so this encrypted project's work stays on yours — no machine of yours is available right now; run it on a new rental with `--on new`."
+        ),
+    )
+    .next("cozy run … --on new")
+}
+
+/// Whether `name` currently resolves to a joined `MachineKind::Peer` machine.
+pub(crate) fn is_peer_machine(store: &crate::store::Store, name: &str) -> bool {
+    store
+        .machine(name)
+        .ok()
+        .flatten()
+        .is_some_and(|row| row.kind == api::calcifer::MachineKind::Peer)
+}
+
+/// Verifies that `machine` is allowed to run new work for the project at `project_root`, yielding
+/// a [`Placed`] token required by `private_io::execution_link`. Refuses `MachineKind::Peer` for
+/// encrypted projects.
+pub(crate) fn verify_project_machine(
+    store: &crate::store::Store,
+    project_id: &str,
+    project_root: &std::path::Path,
+    machine: &str,
+) -> Result<Placed, Error> {
+    if project_id.is_empty() || !project_root.is_absolute() {
+        return Err(Error::new(
+            Kind::Conflict,
+            "private_storage_unavailable",
+            "This project isn't open right now. Open it, then try again.",
+        ));
+    }
+    let logical = crate::project::vault::logical(project_root);
+    if crate::project::vault::encrypted(&logical) && is_peer_machine(store, machine) {
+        return Err(encrypted_peer_refusal(&[machine.to_owned()]));
+    }
+    Ok(Placed {
+        machine: machine.to_owned(),
+    })
+}
+
+/// The ONE producer of candidate machine sets for every placement path (runs, renders,
+/// `instead_of_renting`, fallback, queue, Responses, auto-BiRefNet, prefetch, VLM asks).
+///
+/// Order:
+/// 1. Account's live machines (skipping migrated peers that still need pairing).
+/// 2. Encrypted-project rule: if `work.project` is encrypted, `MachineKind::Peer` machines are
+///    never eligible (whatever their tier — `vault_peer` holds ciphertext only, never plaintext).
+/// 3. Named (`work.named`) or project-pinned (`project::machines_of`) machines: if a peer is
+///    named or pinned for an encrypted project, it is skipped with one warning; if nothing remains,
+///    falls back to the user's own machines (or refuses naming `--on new` when none can run).
+/// 4. Fallback (`work.fallback`): never includes a peer it didn't name (`cl-1066`).
+/// 5. Remote-only (`work.remote_only`): excludes `local` (for `instead_of_renting`).
+pub(crate) fn candidates(api: &Api, work: &Work<'_>) -> Result<Candidates, Error> {
+    let encrypted = work.project.is_some_and(|named| {
+        crate::project::named(api, named)
+            .ok()
+            .is_some_and(|root| crate::project::vault::encrypted(&root))
+    });
+    let here = platform::Os::CURRENT.local_inference();
+    let store = api.calcifer.store();
+    let rows = store.live_machines().unwrap_or_default();
+    let live: Vec<api::calcifer::Machine> = rows
+        .iter()
+        .filter(|row| {
+            row.state != api::calcifer::MachineState::Ended
+                && (here || row.kind != api::calcifer::MachineKind::Local)
+                && !api.machines.peer_needs_pairing(row)
+        })
+        .filter_map(|row| api.machines.picture(row).ok())
+        .collect();
+    let own_machines: Vec<api::calcifer::Machine> = live
+        .iter()
+        .filter(|m| m.kind != api::calcifer::MachineKind::Peer)
+        .cloned()
+        .collect();
+    let own_pool = api::calcifer::render_set(&own_machines);
+    let usable_own_pool: Vec<On> = own_pool
+        .iter()
+        .filter(|on| (!on.is_local() || here) && (!work.remote_only || !on.is_local()))
+        .cloned()
+        .collect();
+    let full_pool = if encrypted || work.fallback {
+        own_pool.clone()
+    } else {
+        api::calcifer::render_set(&live)
+    };
+
+    let normalize = |list: &[On]| -> Vec<On> {
+        list.iter()
+            .map(|on| match on {
+                On::Machine(name) => On::Machine(api.calcifer.machine_name_now(name)),
+                other => other.clone(),
+            })
+            .collect()
+    };
+
+    let requested: Vec<On> = if work.fallback {
+        vec![]
+    } else if !work.named.is_empty() {
+        normalize(work.named)
+    } else if let Some(project) = work.project {
+        let pinned = crate::project::pinned_machines(api, project);
+        if pinned.is_empty() {
+            vec![]
+        } else if pinned.iter().all(|name| api.machines.gone(name).is_some()) {
+            // Every pinned machine is gone: fall back to own pool (never an unnamed peer, cl-1066).
+            return Ok(Candidates {
+                machines: usable_own_pool,
+                warnings: vec![],
+                encrypted,
+            });
+        } else {
+            let as_on: Vec<On> = pinned.into_iter().map(On::Machine).collect();
+            normalize(&as_on)
+        }
+    } else {
+        vec![]
+    };
+
+    let mut warnings = Vec::new();
+    let mut machines = if requested.is_empty() {
+        full_pool
+    } else if encrypted {
+        let mut kept = Vec::with_capacity(requested.len());
+        let mut skipped = Vec::new();
+        for on in requested {
+            match &on {
+                On::Machine(name) if is_peer_machine(store, name) => {
+                    if !skipped.iter().any(|s| s == name) {
+                        skipped.push(name.clone());
+                        warnings.push(encrypted_peer_warning(name));
+                    }
+                }
+                _ => kept.push(on),
+            }
+        }
+        if kept.is_empty() {
+            if work.remote_only && work.named.is_empty() {
+                usable_own_pool
+            } else if usable_own_pool.is_empty() {
+                return Err(encrypted_peer_refusal(&skipped));
+            } else {
+                usable_own_pool
+            }
+        } else {
+            kept
+        }
+    } else {
+        requested
+    };
+
+    if work.remote_only {
+        machines.retain(|on| !on.is_local());
+    }
+
+    Ok(Candidates {
+        encrypted,
+        machines,
+        warnings,
+    })
+}
+
 /// One job to place.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Job {
@@ -669,7 +911,14 @@ pub(crate) async fn takes(api: &Arc<Api>, on: &[On], offers: &[Offer], job: Opti
     }
     let said = format!("None of {} can take this run: {}.", names.join(", "), why.join("; "));
     // Where a render naming none goes, this computer and this account's rentals alone, never a rental it would buy.
-    let others: Vec<On> = api.machines.fallback().into_iter().filter(|other| !on.contains(other) && matches!(other, On::Machine(_))).collect();
+    let project = job.and_then(|j| j.scope.as_ref().map(|s| s.storage.project_id.as_str()));
+    let fallback = candidates(api, &Work::fallback(project))
+        .map(|c| c.machines)
+        .unwrap_or_else(|_| vec![On::Machine("local".into())]);
+    let others: Vec<On> = fallback
+        .into_iter()
+        .filter(|other| !on.contains(other) && matches!(other, On::Machine(_)))
+        .collect();
     if let (Some(job), false) = (job, others.is_empty()) {
         let (quoted, _) = Box::pin(self::offers(api, std::slice::from_ref(&Job { on: others, ..job.clone() }), false)).await;
         if let Some(offer) = quoted.first().and_then(|quoted| soonest(quoted, now_ms())) {
@@ -948,5 +1197,165 @@ mod tests {
         let fallback_offers = [fast_other, colocated];
         let fallback = soonest(&fallback_offers, 1_000).expect("fallback");
         assert_eq!(fallback.machine, On::Machine("alpha".into()));
+    }
+
+    #[tokio::test]
+    async fn encrypted_project_never_placed_on_peers_across_all_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(&dir.path().join("cozy"));
+        home.open().unwrap();
+        std::fs::create_dir_all(home.calcifer()).unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let config = api::config::Config {
+            hub_url: api::config::Origin::parse("http://127.0.0.1:9").unwrap(),
+            ..Default::default()
+        };
+        let machines = crate::machines::Machines::start(calcifer.clone(), home.clone(), dir.path(), &config);
+        let api = crate::api::Api::new(calcifer.clone(), machines, "placement-test");
+
+        // Seed Ready `local`, Ready `peer-compute` (Compute), and Ready `peer-vault` (VaultPeer).
+        let link_compute = home.link_key(&[1u8; 32]);
+        let link_vault = home.link_key(&[2u8; 32]);
+        std::fs::create_dir_all(home.links_dir()).unwrap();
+        std::fs::write(&link_compute, b"test").unwrap();
+        std::fs::write(&link_vault, b"test").unwrap();
+
+        calcifer
+            .put_machine(&crate::store::MachineRow {
+                name: "local".into(),
+                kind: api::calcifer::MachineKind::Local,
+                hub: String::new(),
+                rental_id: None,
+                endpoint: Some(crate::store::Endpoint {
+                    worker_id: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+                    address: "in-process://local".into(),
+                    addresses: vec![],
+                    pin: [0u8; 32],
+                }),
+                key: home.owner_key(),
+                state: api::calcifer::MachineState::Ready,
+                served: true,
+                reason: None,
+                tier: None,
+            })
+            .unwrap();
+        for (name, pin, key, tier) in [
+            ("peer-compute", [1u8; 32], link_compute, api::machine::PeerTier::Compute),
+            ("peer-vault", [2u8; 32], link_vault, api::machine::PeerTier::VaultPeer),
+        ] {
+            calcifer
+                .put_machine(&crate::store::MachineRow {
+                    name: name.into(),
+                    kind: api::calcifer::MachineKind::Peer,
+                    hub: String::new(),
+                    rental_id: None,
+                    endpoint: Some(crate::store::Endpoint {
+                        worker_id: api::ids::Digest::from_bytes(pin).to_string(),
+                        address: "127.0.0.1:9443".into(),
+                        addresses: vec!["127.0.0.1:9443".into()],
+                        pin,
+                    }),
+                    key,
+                    state: api::calcifer::MachineState::Ready,
+                    served: true,
+                    reason: None,
+                    tier: Some(tier),
+                })
+                .unwrap();
+        }
+
+        // Create a real encrypted project directory (with KEYBAG_FILE) and an unencrypted one.
+        let enc_dir = dir.path().join("enc-proj");
+        std::fs::create_dir_all(&enc_dir).unwrap();
+        std::fs::write(enc_dir.join(project_vault::KEYBAG_FILE), b"{}").unwrap();
+        let enc_str = enc_dir.to_string_lossy().to_string();
+
+        let plain_dir = dir.path().join("plain-proj");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        let plain_str = plain_dir.to_string_lossy().to_string();
+
+        // 1. `instead_of_renting` (`remote_only: true`, unnamed): encrypted project MUST NEVER return peers.
+        let instead_enc = candidates(
+            &api,
+            &Work {
+                project: Some(&enc_str),
+                named: &[],
+                fallback: false,
+                remote_only: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            instead_enc.machines.is_empty(),
+            "instead_of_renting must skip both compute and vault_peer for encrypted project, got: {:?}",
+            instead_enc.machines
+        );
+
+        // Unencrypted project DOES see the peers as remote candidates.
+        let instead_plain = candidates(
+            &api,
+            &Work {
+                project: Some(&plain_str),
+                named: &[],
+                fallback: false,
+                remote_only: true,
+            },
+        )
+        .unwrap();
+        assert!(instead_plain.machines.contains(&On::Machine("peer-compute".into())));
+        assert!(instead_plain.machines.contains(&On::Machine("peer-vault".into())));
+
+        // 2. Named `--on peer-compute` and `--on peer-vault` on encrypted project:
+        //    skipped with exact warning and falls back to `local`.
+        for peer in ["peer-compute", "peer-vault"] {
+            let named = [On::Machine(peer.into())];
+            let res = candidates(
+                &api,
+                &Work {
+                    project: Some(&enc_str),
+                    named: &named,
+                    fallback: false,
+                    remote_only: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                res.warnings,
+                vec![format!(
+                    "{peer} is someone else's computer, so this encrypted project's work stays on yours."
+                )]
+            );
+            assert!(
+                !res.machines.iter().any(|m| m == &On::Machine(peer.into())),
+                "peer {peer} must not remain in candidates"
+            );
+            if platform::Os::CURRENT.local_inference() {
+                assert_eq!(res.machines, vec![On::Machine("local".into())]);
+            }
+
+            // With remote_only (no own remote machine available), refuses naming `--on new`.
+            let err = candidates(
+                &api,
+                &Work {
+                    project: Some(&enc_str),
+                    named: &named,
+                    fallback: false,
+                    remote_only: true,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "encrypted_project_peer_forbidden");
+            assert!(
+                err.message.contains("--on new"),
+                "refusal must name --on new: {}",
+                err.message
+            );
+        }
+
+        // 3. `verify_project_machine` refuses both peers for encrypted project, allows `local`.
+        assert!(verify_project_machine(calcifer.store(), "enc-id", &enc_dir, "peer-compute").is_err());
+        assert!(verify_project_machine(calcifer.store(), "enc-id", &enc_dir, "peer-vault").is_err());
+        assert!(verify_project_machine(calcifer.store(), "enc-id", &enc_dir, "local").is_ok());
+        assert!(verify_project_machine(calcifer.store(), "plain-id", &plain_dir, "peer-compute").is_ok());
     }
 }

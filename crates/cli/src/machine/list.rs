@@ -236,13 +236,44 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
     if let Some(fingerprint) = &m.fingerprint {
         record = record.field("fingerprint", fingerprint);
     }
-    if let Some(reach) = &m.reach {
-        record = record.field("add it at", reach);
+    if m.kind == MachineKind::Local {
+        let addrs: Vec<&str> = if !m.addresses.is_empty() {
+            m.addresses.iter().map(String::as_str).collect()
+        } else {
+            m.reach.as_deref().into_iter().collect()
+        };
+        if !addrs.is_empty() && !m.peers.is_empty() {
+            let names: Vec<&str> = m
+                .peers
+                .iter()
+                .map(|p| if p.name.is_empty() { p.public_key.as_str() } else { p.name.as_str() })
+                .collect();
+            record = record.field(
+                "access",
+                format!("Reachable at {} by {}", addrs.join(", "), names.join(", ")),
+            );
+        } else if !addrs.is_empty() && m.pairing_open_until_ms.is_some() {
+            record = record.field("access", format!("Reachable at {} (pairing)", addrs.join(", ")));
+        } else {
+            record = record.field("access", "This computer only");
+        }
+        if let Some(until_ms) = m.pairing_open_until_ms {
+            let left = (until_ms - now_ms()).max(0);
+            record = record.note(format!("Pairing open for {} more", clock(left)));
+        }
+        for peer in &m.peers {
+            let label = if peer.name.is_empty() { &peer.public_key } else { &peer.name };
+            let added = jiff::Timestamp::from_millisecond(peer.added_at_ms)
+                .map(|ts| ts.strftime("%Y-%m-%d").to_string())
+                .unwrap_or_else(|_| "unknown".into());
+            record = record.field("peer", format!("{label} ({}, added {added})", peer.tier));
+        }
     }
-    if let Some(key) = &m.controller_key {
-        record = record
-            .field("controller key", key)
-            .note(format!("another computer lets this one use its machine: cozy machine authorize {key}"));
+    if m.needs_pairing {
+        record = record.note(format!(
+            "Pair again: on {} run `cozy machine share`, here `cozy machine join <token>`.",
+            m.name
+        ));
     }
     if let Some(r) = &m.rental {
         record = record

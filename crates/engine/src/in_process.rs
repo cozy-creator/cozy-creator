@@ -164,8 +164,7 @@ pub struct InProcessHost {
     cert_pin: [u8; 32],
     home: Home,
     state_dir: PathBuf,
-    listen_host: IpAddr,
-    listen_configured: bool,
+    configured_listen_host: Option<IpAddr>,
     worker_port: Option<u16>,
     enable_remote_listener: bool,
     runtime: tokio::runtime::Handle,
@@ -295,6 +294,7 @@ impl InProcessHost {
             let keys = grant.keys(vec![])?;
             let leaf = crate::api::Leaf::machine(
                 grant.worker_id.clone(),
+                false,
                 keys.clone(),
                 lifetime,
                 readiness,
@@ -582,8 +582,7 @@ impl InProcessHost {
                 boot_id,
                 cert_pin,
                 layout.state,
-                grant.listen_host,
-                grant.listen_configured,
+                grant.configured_listen_host,
                 grant.worker_port,
                 HeldLocks {
                     _agent: agent_held,
@@ -604,8 +603,7 @@ impl InProcessHost {
             boot_id,
             cert_pin,
             state_dir,
-            listen_host,
-            listen_configured,
+            configured_listen_host,
             worker_port,
             locks,
         ) = booted;
@@ -618,21 +616,34 @@ impl InProcessHost {
                 listener,
             )?);
         }
-        // Wake lifecycle whenever authorized keys change.
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let reach: Arc<Mutex<Option<String>>> = Arc::default();
+        let remote_listener: Arc<Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
+        // Wake lifecycle and close unused remote listener whenever admitted peer keys change.
         let (mut changes, woken) = (keys.subscribe(), runs.service.engine.clone());
+        let home_for_keys = home_for_host.clone();
+        let pairing_for_keys = identity.pairing.clone();
+        let remote_for_keys = remote_listener.clone();
+        let reach_for_keys = reach.clone();
+        let reach_addrs_for_keys = identity.reach_addresses.clone();
         boot_guard.tasks.push(
             runtime
                 .spawn(async move {
                     while changes.changed().await.is_ok() {
+                        close_remote_listener_if_unused(
+                            &home_for_keys,
+                            &pairing_for_keys,
+                            &remote_for_keys,
+                            &reach_for_keys,
+                            &reach_addrs_for_keys,
+                        );
                         woken.notify_activity();
                     }
                 })
                 .abort_handle(),
         );
 
-        let stopped = Arc::new(AtomicBool::new(false));
-        let reach: Arc<Mutex<Option<String>>> = Arc::default();
-        let remote_listener: Arc<Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
         let lifecycle_thread = {
             let lifecycle = identity.lifecycle.clone();
             let engine = runs.service.engine.clone();
@@ -658,11 +669,10 @@ impl InProcessHost {
                         move || parents.release_parents(),
                         move || stop_service.stop(),
                         move || {
-                            let authorized = crate::machine::grant::authorized(&home_for_idle);
                             let has_pairing = pairing_for_idle.has_active();
-                            if !authorized && !has_pairing {
+                            let authorized = crate::machine::grant::authorized(&home_for_idle);
+                            if !has_pairing && !authorized {
                                 close_remote_listener_if_unused(
-                                    listen_configured,
                                     &home_for_idle,
                                     &pairing_for_idle,
                                     &remote_for_idle,
@@ -692,8 +702,7 @@ impl InProcessHost {
             cert_pin,
             home: home_for_host,
             state_dir,
-            listen_host,
-            listen_configured,
+            configured_listen_host,
             worker_port,
             enable_remote_listener,
             runtime,
@@ -740,9 +749,30 @@ impl InProcessHost {
         self.machine.identity.reach_addresses.read().unwrap().clone()
     }
 
-    /// Starts or stops the optional remote pinned-TLS HTTP listener to match whether another
-    /// computer's controller is currently authorized, a pairing offer is active, or `listen_host`
-    /// was explicitly configured. When none of those hold, zero HTTP listener sockets are bound.
+    /// Unix milliseconds until which a pairing offer is open, if any.
+    pub fn pairing_open_until_ms(&self) -> Option<i64> {
+        self.machine.identity.pairing.open_until_ms()
+    }
+
+    /// Removes a peer (by name or base64url public key) from `keys/peers.json`, reloads `Keys`
+    /// so its open streams end immediately, and closes the remote listener if no peers or offers
+    /// remain.
+    pub fn unshare(&self, target: &str) -> Result<bool, InProcessError> {
+        let removed = self
+            .machine
+            .identity
+            .pairing
+            .remove_peer_by_name_or_key(target, &self.home, &self.machine.identity.authority.keys)
+            .map_err(|e| Error::internal("unshare_failed", format!("could not update peer allowlist: {e}")))?;
+        let _ = self.sync_remote_listener();
+        self.machine.runs.service.engine.notify_activity();
+        Ok(removed)
+    }
+
+    /// Starts or stops the optional remote pinned-TLS HTTP listener to match whether a peer is
+    /// currently admitted (`keys/peers.json`) or a pairing offer is active. `listen_host` picks
+    /// the address when open, and never opens a listener on its own. When neither holds, zero
+    /// HTTP listener sockets are bound.
     pub fn sync_remote_listener(&self) -> io::Result<()> {
         if !self.enable_remote_listener || self.is_stopped() {
             return Ok(());
@@ -751,9 +781,9 @@ impl InProcessHost {
             .remote_listener
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let authorized = crate::machine::grant::authorized(&self.home);
         let has_pairing = self.machine.identity.pairing.has_active();
-        let want_listener = self.listen_configured || authorized || has_pairing;
+        let authorized = crate::machine::grant::authorized(&self.home);
+        let want_listener = has_pairing || authorized;
         if !want_listener {
             if let Some(handle) = remote.take() {
                 handle.abort();
@@ -808,9 +838,8 @@ impl InProcessHost {
             ) {
                 Ok(offer) => offer,
                 Err(err) => {
-                    let still_needed = self.listen_configured
-                        || crate::machine::grant::authorized(&self.home)
-                        || self.machine.identity.pairing.has_active();
+                    let still_needed = self.machine.identity.pairing.has_active()
+                        || crate::machine::grant::authorized(&self.home);
                     if !still_needed {
                         if let Some(handle) = remote.take() {
                             handle.abort();
@@ -827,10 +856,9 @@ impl InProcessHost {
                 }
             }
         };
-        // Close the temporary `0.0.0.0` listener cleanly when this offer expires unclaimed and no
-        // peers are authorized.
+        // Close the temporary listener cleanly when this offer expires unclaimed and no
+        // peers are admitted.
         let stopped = self.stopped.clone();
-        let listen_configured = self.listen_configured;
         let home = self.home.clone();
         let pairing = self.machine.identity.pairing.clone();
         let remote_listener = self.remote_listener.clone();
@@ -846,7 +874,6 @@ impl InProcessHost {
                     return;
                 }
                 if close_remote_listener_if_unused(
-                    listen_configured,
                     &home,
                     &pairing,
                     &remote_listener,
@@ -873,11 +900,9 @@ impl InProcessHost {
         if remote.as_ref().is_some_and(|handle| !handle.is_finished()) {
             return Ok(());
         }
-        let host = if self.listen_configured {
-            self.listen_host
-        } else {
-            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-        };
+        let host = self
+            .configured_listen_host
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         let listener = crate::machine::net::kept_listener(
             &self.state_dir.join("api-port"),
             host,
@@ -971,10 +996,9 @@ impl Drop for InProcessHost {
 }
 
 /// Aborts the optional remote pinned-TLS HTTP listener and clears its advertised reach addresses
-/// when `listen_host` was not explicitly configured, no peers are authorized, and no pairing
-/// offers remain active. Returns `true` if a live listener was closed.
+/// when no peers are admitted and no pairing offers remain active. Returns `true` if a live listener
+/// was closed.
 fn close_remote_listener_if_unused(
-    listen_configured: bool,
     home: &Home,
     pairing: &crate::machine::pair::PairingStore,
     remote_listener: &Mutex<Option<tokio::task::AbortHandle>>,
@@ -982,10 +1006,9 @@ fn close_remote_listener_if_unused(
     reach_addresses: &std::sync::RwLock<Vec<String>>,
 ) -> bool {
     let mut remote = remote_listener.lock().unwrap_or_else(|e| e.into_inner());
-    if listen_configured
-        || crate::machine::grant::authorized(home)
-        || pairing.has_active()
-    {
+    // Check `has_active()` BEFORE `authorized(home)`: `claim` writes `peers.json` before removing
+    // the active offer, so checking in this order never observes a transient false-false gap.
+    if pairing.has_active() || crate::machine::grant::authorized(home) {
         return false;
     }
     let had = remote
@@ -1969,7 +1992,7 @@ impl VaultPeerServer {
     /// `peers` lists each authorized controller's Ed25519 verifying key bytes and its [`v1::PeerTier`].
     pub async fn start(
         root: &Path,
-        worker_id: &str,
+        _worker_id: &str,
         quota_bytes: u64,
         peers: Vec<([u8; 32], v1::PeerTier)>,
     ) -> io::Result<Self> {
@@ -2001,9 +2024,12 @@ impl VaultPeerServer {
             tiers,
         };
         let keys =
-            crate::api::auth::Keys::read(vec![], move || Ok(home_keys.clone()), || [(0, None); 3])?;
+            crate::api::auth::Keys::read(vec![], move || Ok(home_keys.clone()), || [(0, None); 2])?;
+        let fingerprint = ::api::ids::Digest::from_bytes(cert_pin).to_string();
         let authority = crate::api::auth::Authority {
-            worker_id: worker_id.to_owned(),
+            worker_id: fingerprint.clone(),
+            fingerprint: fingerprint.clone(),
+            rental: false,
             boot_id: lifetime.boot_id,
             keys,
         };
@@ -2045,7 +2071,7 @@ impl VaultPeerServer {
 
         Ok(Self {
             address: addr.to_string(),
-            worker_id: worker_id.to_owned(),
+            worker_id: fingerprint,
             cert_pin,
             vaults_dir,
             task,
@@ -2117,6 +2143,8 @@ mod tests {
         let verifying = key.verifying_key();
         let authority = Authority {
             worker_id: "local-test-worker".into(),
+            fingerprint: "local-test-worker".into(),
+            rental: false,
             boot_id: "boot-test-1".into(),
             keys: Keys::fixed(vec![verifying]),
         };
@@ -2318,7 +2346,9 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(host.worker_id(), "local");
+        let expected_id = ::api::ids::Digest::from_bytes(host.cert_pin()).to_string();
+        assert_eq!(host.worker_id(), expected_id);
+        assert_ne!(host.worker_id(), "local");
         assert!(host.reach().is_none());
         assert!(
             !root.join("var/lib/cozy/engine/api-ready.json").exists(),
@@ -2327,7 +2357,7 @@ mod tests {
 
         let machine = host.machine();
         let frame = machine.status().await.unwrap();
-        assert_eq!(frame.node.worker_id, "local");
+        assert_eq!(frame.node.worker_id, expected_id);
         assert_eq!(frame.node.phase, v1::NodePhase::Ready);
         assert!(frame.webrtc.is_none());
 
@@ -2684,5 +2714,435 @@ mod tests {
             .is_err());
 
         host.shutdown();
+    }
+
+    #[tokio::test]
+    async fn machine_trust_security_proofs_replay_owner_only_date_and_listener_gating() {
+        use axum::{
+            Router,
+            body::Body,
+            http::{Method, Request, StatusCode, header},
+        };
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use http_body_util::BodyExt as _;
+        use tower_service::Service;
+
+        fn mint_cap(key: &SigningKey, audience: &str, expires: u64) -> String {
+            let grant = ::api::machine::capability::Grant {
+                machine: audience.into(),
+                action: ::api::machine::capability::MACHINE.into(),
+                expires: expires as i64,
+                ..Default::default()
+            };
+            format!("Cozy-Cap {}", ::api::machine::capability::mint(key, grant))
+        }
+
+        async fn call(
+            app: &mut Router,
+            method: Method,
+            uri: &str,
+            auth: Option<&str>,
+            body: Vec<u8>,
+        ) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+            let mut builder = Request::builder().method(method).uri(uri);
+            if let Some(auth) = auth {
+                builder = builder.header(header::AUTHORIZATION, auth);
+            }
+            if !body.is_empty() {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+            }
+            let req = builder.body(Body::from(body)).unwrap();
+            std::future::poll_fn(|cx| <Router as Service<Request<Body>>>::poll_ready(app, cx))
+                .await
+                .unwrap();
+            let resp = <Router as Service<Request<Body>>>::call(app, req)
+                .await
+                .unwrap();
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            // Every response (200, 204, 401, 403, ...) must carry a valid RFC 7231 Date header.
+            let date_hdr = headers
+                .get(header::DATE)
+                .and_then(|v| v.to_str().ok())
+                .expect("every engine response must emit Date header");
+            assert!(
+                ::api::machine::capability::parse_http_date(date_hdr).is_some(),
+                "Date header must be valid RFC 7231: {date_hdr}"
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json = if bytes.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+            };
+            (status, headers, json)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner_a = SigningKey::from_bytes(&[31_u8; 32]);
+        let owner_b = SigningKey::from_bytes(&[32_u8; 32]);
+        let link_b = SigningKey::from_bytes(&[33_u8; 32]);
+
+        let write_owner = |home: &Home, key: &SigningKey| {
+            use ed25519_dalek::pkcs8::{EncodePrivateKey as _, spki::der::pem::LineEnding};
+            let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
+            let path = home.owner_key();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, pem.as_bytes()).unwrap();
+        };
+
+        let home_a = Home::under(&dir.path().join("home-a"));
+        home_a.open().unwrap();
+        write_owner(&home_a, &owner_a);
+        let mut cfg_a = ::api::config::Config::default();
+        cfg_a.machine.root = Some(dir.path().join("root-a"));
+        cfg_a.machine.store = Some(dir.path().join("store-a"));
+        cfg_a.machine.visible_devices = Some(String::new());
+        // Even with listen_host = 0.0.0.0, zero peers & zero offers MUST bind no remote listener.
+        cfg_a.machine.listen_host = Some("0.0.0.0".into());
+
+        let host_a = InProcessMachine::boot_local(LocalBootOptions {
+            home: home_a.clone(),
+            config: cfg_a,
+            actor_public_key: owner_a.verifying_key().to_bytes(),
+            enable_webrtc: false,
+            enable_remote_listener: true,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .expect("boot host_a");
+        assert!(
+            host_a.reach().is_none(),
+            "listen_host alone must never open a remote listener when nobody is admitted"
+        );
+
+        let home_b = Home::under(&dir.path().join("home-b"));
+        home_b.open().unwrap();
+        write_owner(&home_b, &owner_b);
+        let mut cfg_b = ::api::config::Config::default();
+        cfg_b.machine.root = Some(dir.path().join("root-b"));
+        cfg_b.machine.store = Some(dir.path().join("store-b"));
+        cfg_b.machine.visible_devices = Some(String::new());
+        cfg_b.machine.listen_host = None;
+        cfg_b.machine.vault_enabled = true;
+        cfg_b.machine.vault_quota_bytes = Some(16 << 20);
+
+        let host_b = InProcessMachine::boot_local(LocalBootOptions {
+            home: home_b.clone(),
+            config: cfg_b,
+            actor_public_key: owner_b.verifying_key().to_bytes(),
+            enable_webrtc: false,
+            enable_remote_listener: true,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .expect("boot host_b");
+        assert!(host_b.reach().is_none());
+
+        let fp_a = ::api::ids::Digest::from_bytes(host_a.cert_pin()).to_string();
+        let fp_b = ::api::ids::Digest::from_bytes(host_b.cert_pin()).to_string();
+        assert_ne!(fp_a, "local");
+        assert_ne!(fp_b, "local");
+        assert_ne!(fp_a, fp_b);
+        assert_eq!(host_a.worker_id(), fp_a);
+        assert_eq!(host_b.worker_id(), fp_b);
+
+        let frame_a = host_a.machine().status().await.unwrap();
+        assert!(
+            frame_a
+                .node
+                .has_capability(v1::node_cap::FINGERPRINT_AUTH_V1),
+            "home machine must advertise FINGERPRINT_AUTH_V1"
+        );
+
+        let mut app_a = crate::api::http::router(
+            host_a.machine.identity.clone(),
+            host_a.machine.runs.clone(),
+        );
+        let mut app_b = crate::api::http::router(
+            host_b.machine.identity.clone(),
+            host_b.machine.runs.clone(),
+        );
+
+        // 1. Unauthenticated /v1/status and /v1/health on home machine return 401 capability_absent + Date.
+        let (st, _, body) = call(&mut app_a, Method::GET, "/v1/status", None, vec![]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "capability_absent");
+        let (st, _, body) = call(&mut app_a, Method::GET, "/v1/health", None, vec![]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "capability_absent");
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // 2. C2 Replay proof: cap minted for B (even signed by A's own owner key!) MUST fail at A.
+        let cap_for_b_by_owner_a = mint_cap(&owner_a, &fp_b, now + 300);
+        let (st, _, body) = call(
+            &mut app_a,
+            Method::GET,
+            "/v1/status",
+            Some(&cap_for_b_by_owner_a),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "capability_invalid");
+
+        let (st, _, body) = call(
+            &mut app_a,
+            Method::POST,
+            "/v1/runs",
+            Some(&cap_for_b_by_owner_a),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "replay-update",
+                "spec": {"kind": "update", "engine": {"version": "0.99.0"}}
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "capability_invalid");
+
+        // Literal "local" audience MUST be refused.
+        let cap_literal_local = mint_cap(&owner_a, "local", now + 300);
+        let (st, _, body) = call(
+            &mut app_a,
+            Method::GET,
+            "/v1/status",
+            Some(&cap_literal_local),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "capability_invalid");
+
+        // Expired (6 min ago) and too-far-ahead (> 600s) caps MUST return 401 capability_expired + Date.
+        let cap_expired = mint_cap(&owner_a, &fp_a, now.saturating_sub(60));
+        let (st, _, body) = call(
+            &mut app_a,
+            Method::GET,
+            "/v1/status",
+            Some(&cap_expired),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "capability_expired");
+
+        let cap_too_far = mint_cap(&owner_a, &fp_a, now + 900);
+        let (st, _, body) = call(
+            &mut app_a,
+            Method::GET,
+            "/v1/status",
+            Some(&cap_too_far),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "capability_expired");
+
+        // Valid owner cap for A's fingerprint succeeds.
+        let cap_owner_a = mint_cap(&owner_a, &fp_a, now + 300);
+        let (st, _, _) = call(&mut app_a, Method::GET, "/v1/status", Some(&cap_owner_a), vec![]).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 3. Pairing offer opens listener on B; claim admits compute peer `link_b`.
+        let offer = host_b
+            .create_pair_offer(v1::PairOfferRequest {
+                tier: v1::PeerTier::Compute,
+                ttl_secs: Some(300),
+                machine_name: Some("box-b".into()),
+            })
+            .expect("create_pair_offer");
+        assert!(host_b.reach().is_some(), "offer must open remote listener");
+        assert!(host_b.pairing_open_until_ms().is_some());
+        let parsed = v1::pair::PairingToken::decode(&offer.token).unwrap();
+        let secret_bytes = parsed.secret_bytes().unwrap();
+        let claim_sig =
+            v1::pair::sign_claim(&link_b, &parsed.worker_id, &parsed.fp, &secret_bytes);
+        let claim_req = v1::PairClaimRequest {
+            secret: parsed.secret.clone(),
+            public_key: URL_SAFE_NO_PAD.encode(link_b.verifying_key().to_bytes()),
+            device_name: "peer-a".into(),
+            signature: claim_sig,
+        };
+        let (st, _, _) = call(
+            &mut app_b,
+            Method::POST,
+            "/v1/pair/claim",
+            None,
+            serde_json::to_vec(&claim_req).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 4. Owner-only enforcement on B for admitted `compute` peer `link_b`.
+        let cap_peer_b = mint_cap(&link_b, &fp_b, now + 300);
+        let (st, _, _) = call(&mut app_b, Method::GET, "/v1/status", Some(&cap_peer_b), vec![]).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, body) = call(
+            &mut app_b,
+            Method::POST,
+            "/v1/runs",
+            Some(&cap_peer_b),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "peer-release-update",
+                "spec": {"kind": "update", "engine": {"version": "0.99.0"}}
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "update_owner_only");
+
+        let (st, _, body) = call(
+            &mut app_b,
+            Method::POST,
+            "/v1/models/remove",
+            Some(&cap_peer_b),
+            serde_json::to_vec(&serde_json::json!({"repository": "org/model"})).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "model_remove_owner_only");
+
+        let (st, _, body) = call(
+            &mut app_b,
+            Method::GET,
+            "/v1/logs/engine",
+            Some(&cap_peer_b),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "log_owner_only");
+
+        let (st, _, body) = call(
+            &mut app_b,
+            Method::POST,
+            "/v1/keepalive",
+            Some(&cap_peer_b),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "keepalive_owner_only");
+
+        let (st, _, body) = call(
+            &mut app_b,
+            Method::POST,
+            "/v1/pair/offer",
+            Some(&cap_peer_b),
+            b"{}".to_vec(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "pair_owner_only");
+
+        let (st, _, body) = call(
+            &mut app_b,
+            Method::POST,
+            "/v1/project-gone/proj-1",
+            Some(&cap_peer_b),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "project_owner_only");
+
+        let (st, _, body) = call(
+            &mut app_b,
+            Method::GET,
+            "/v1/vaults",
+            Some(&cap_peer_b),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "vault_tier_required");
+
+        // Owner on B still succeeds on /v1/vaults (owner is its own role, not VaultPeer).
+        let cap_owner_b = mint_cap(&owner_b, &fp_b, now + 300);
+        let (st, _, _) = call(
+            &mut app_b,
+            Method::GET,
+            "/v1/vaults",
+            Some(&cap_owner_b),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 5. Peer self-leave via POST /v1/pair/leave revokes its access immediately.
+        let (st, _, _) = call(
+            &mut app_b,
+            Method::POST,
+            "/v1/pair/leave",
+            Some(&cap_peer_b),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let (st, _, body) = call(&mut app_b, Method::GET, "/v1/status", Some(&cap_peer_b), vec![]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "capability_invalid");
+
+        // 6. Re-pair and verify host_b.unshare closes remote listener and revokes peer.
+        let offer2 = host_b
+            .create_pair_offer(v1::PairOfferRequest {
+                tier: v1::PeerTier::Compute,
+                ttl_secs: Some(300),
+                machine_name: Some("box-b".into()),
+            })
+            .expect("offer2");
+        assert!(
+            host_b.reach().is_some(),
+            "reach must be Some right after offer2 (reach_addresses={:?}, authorized={}, active={})",
+            host_b.reach_addresses(),
+            crate::machine::grant::authorized(&home_b),
+            host_b.machine.identity.pairing.has_active(),
+        );
+        let parsed2 = v1::pair::PairingToken::decode(&offer2.token).unwrap();
+        let secret2 = parsed2.secret_bytes().unwrap();
+        let claim2 = v1::PairClaimRequest {
+            secret: parsed2.secret.clone(),
+            public_key: URL_SAFE_NO_PAD.encode(link_b.verifying_key().to_bytes()),
+            device_name: "peer-a-2".into(),
+            signature: v1::pair::sign_claim(&link_b, &parsed2.worker_id, &parsed2.fp, &secret2),
+        };
+        let (st, _, _) = call(
+            &mut app_b,
+            Method::POST,
+            "/v1/pair/claim",
+            None,
+            serde_json::to_vec(&claim2).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            host_b.reach().is_some(),
+            "reach must be Some right after claim2 (reach_addresses={:?}, authorized={}, active={}, is_stopped={})",
+            host_b.reach_addresses(),
+            crate::machine::grant::authorized(&home_b),
+            host_b.machine.identity.pairing.has_active(),
+            host_b.is_stopped(),
+        );
+
+        assert!(host_b.unshare("peer-a-2").unwrap());
+        assert!(
+            host_b.reach().is_none(),
+            "unsharing last peer must close remote listener immediately"
+        );
+        let (st, _, body) = call(&mut app_b, Method::GET, "/v1/status", Some(&cap_peer_b), vec![]).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "capability_invalid");
+
+        host_a.shutdown();
+        host_b.shutdown();
     }
 }

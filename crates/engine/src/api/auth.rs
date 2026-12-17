@@ -14,12 +14,47 @@ use std::{
 
 #[derive(Clone)]
 pub(crate) struct Authority {
+    /// Fingerprint (`sha256:<64 hex>`) on home machines; Hub-assigned worker id on rentals.
     pub worker_id: String,
+    /// This machine's TLS leaf SHA-256 fingerprint (`sha256:<64 hex>`).
+    pub fingerprint: String,
+    /// Whether this machine is a rental (accepts `worker_id` alongside `fingerprint` during the 0.29 skew window).
+    pub rental: bool,
     pub boot_id: String,
     pub keys: Keys,
 }
 
-/// Home-sourced keys and their peer trust tiers, loaded from `owner.pem`, `peers.json`, and `authorized`.
+impl Authority {
+    /// Single capability verifier shared by HTTP API, vault sync, and WebRTC `hello`.
+    /// Home machines accept ONLY their own TLS leaf fingerprint as audience `m`;
+    /// rentals also accept their Hub-assigned `worker_id` during the 0.29 skew window.
+    pub(crate) fn verify(
+        &self,
+        token: &str,
+        now: i64,
+        binding: &str,
+    ) -> Result<(api::machine::capability::Grant, VerifiedActor), api::machine::capability::Refusal> {
+        let fp = if self.fingerprint.is_empty() {
+            self.worker_id.as_str()
+        } else {
+            self.fingerprint.as_str()
+        };
+        let (grant, signer) = self.keys.check(|keys| {
+            if self.rental && !self.worker_id.is_empty() && self.worker_id != fp {
+                api::machine::capability::verify_for(token, &[fp, self.worker_id.as_str()], keys, now, binding)
+            } else {
+                api::machine::capability::verify(token, fp, keys, now, binding)
+            }
+        })?;
+        let actor = VerifiedActor {
+            public_key: signer.to_bytes(),
+            owner: self.keys.granted(&signer),
+        };
+        Ok((grant, actor))
+    }
+}
+
+/// Home-sourced keys and their peer trust tiers, loaded from `owner.pem` and `peers.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HomeKeys {
     pub(crate) keys: Vec<VerifyingKey>,
@@ -47,7 +82,7 @@ pub(crate) struct Keys {
     /// The home's owner key (`keys/owner.pem`: this computer's Calcifer, a pod's own shell), as it reads now.
     home_owner: Option<Arc<dyn Fn() -> Option<VerifyingKey> + Send + Sync>>,
 }
-pub(crate) type Stamp = [(u64, Option<std::time::SystemTime>); 3];
+pub(crate) type Stamp = [(u64, Option<std::time::SystemTime>); 2];
 impl Keys {
     pub(crate) fn fixed(keys: Vec<VerifyingKey>) -> Self {
         Self {

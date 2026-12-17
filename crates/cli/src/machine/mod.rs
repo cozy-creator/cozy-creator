@@ -5,11 +5,10 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use api::{
     calcifer::{
-        JoinMachine, Machine, MachineKind, MachineList, MachineShare, NewMachine, PeerTier,
-        ShareMachine, clock,
+        JoinMachine, Machine, MachineKind, MachineList, MachineShare, PeerTier,
+        ShareMachine, UnsharedPeer, clock,
     },
     error::{Error, Kind},
-    ids::Digest,
 };
 
 use crate::{Context, output};
@@ -127,32 +126,11 @@ enum Verb {
         #[arg(long, value_name = "shared|dedicated", value_parser = machine_mode)]
         mode: Option<api::config::MachineMode>,
     },
-    /// Add a machine by address and TLS fingerprint.
-    Add {
-        /// Name to use for this machine.
-        name: String,
-        /// Machine address as host:port.
-        address: String,
-        /// SHA-256 TLS fingerprint shown by cozy machine show local.
-        #[arg(long)]
-        fingerprint: Digest,
-    },
     /// Pin this project's runs to these machines, each run to whichever finishes first; with none, any machine.
     Use {
         /// Machine names, by space or comma (`local,ryuk`).
         #[arg(value_name = "MACHINE", value_delimiter = ',')]
         machines: Vec<String>,
-    },
-    // Authorizing a controller makes the machine listen on every interface.
-    /// Allow remote access from another controller's public key.
-    Authorize {
-        // Base64url keys may begin with a dash, so hyphenated values are accepted.
-        /// Controller public key from cozy machine show local.
-        #[arg(allow_hyphen_values = true)]
-        public_key: String,
-        /// Remove this controller's access.
-        #[arg(long)]
-        remove: bool,
     },
     /// Create a short-lived single-use pairing token to share this computer's machine.
     Share {
@@ -171,6 +149,11 @@ enum Verb {
         #[arg(long, value_name = "ALIAS")]
         name: Option<String>,
     },
+    /// Remove a paired peer from this computer's allowlist and close its open streams.
+    Unshare {
+        /// Peer name (from `cozy machine show local`) or base64url public key.
+        name: String,
+    },
 }
 
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
@@ -184,11 +167,6 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         Verb::End { name, force } => end::end(ctx, &name, force).await,
         Verb::Keepalive { name } => end::keepalive(ctx, &name).await,
         Verb::Ssh { name, command } => ssh(ctx, &name, &command).await,
-        Verb::Add {
-            name,
-            address,
-            fingerprint,
-        } => add(ctx, name, address, fingerprint).await,
         Verb::Update {
             name,
             runtime,
@@ -216,9 +194,9 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             )
             .await
         }
-        Verb::Authorize { public_key, remove } => local::authorize(ctx, &public_key, remove).await,
         Verb::Share { tier, ttl } => share(ctx, tier, ttl).await,
         Verb::Join { token, name } => join(ctx, token, name).await,
+        Verb::Unshare { name } => unshare(ctx, &name).await,
         Verb::Use { machines } => use_machines(ctx, machines).await,
     }
 }
@@ -299,43 +277,19 @@ pub(crate) async fn reader(ctx: &Context) -> Vec<(&'static str, String)> {
     crate::project::address(ctx).await.map(|project| vec![("project", project.id)]).unwrap_or_default()
 }
 
-async fn add(
-    ctx: &Context,
-    name: String,
-    address: String,
-    fingerprint: Digest,
-) -> Result<ExitCode, Error> {
-    route(&name)?;
-    let ask = NewMachine::Add {
-        name,
-        address,
-        fingerprint,
-    };
-    let added: Machine = ctx
-        .calcifer()
-        .await?
-        .post("/v1/machines", &ask, None)
-        .await?;
+async fn unshare(ctx: &Context, name: &str) -> Result<ExitCode, Error> {
+    api::calcifer::local_usable("local")?;
+    let path = crate::calcifer_client::path(&["v1", "machines", "local", "peers", name.trim()]);
+    let answer: UnsharedPeer = ctx.calcifer().await?.delete(&path).await?;
     if ctx.json {
-        output::json(&added);
+        output::json(&answer);
         return Ok(ExitCode::SUCCESS);
     }
-    output::Record::new()
-        .field("machine", &added.name)
-        .field("address", added.address.as_deref().unwrap_or("—"))
-        .field(
-            "fingerprint",
-            added.fingerprint.map_or("—".into(), |f| f.to_string()),
-        )
-        .field("state", list::state_cell(&added))
-        .print(ctx);
-    output::next(
-        ctx,
-        &[
-            &format!("cozy run <[org/]package/function> --on {}", added.name),
-            &format!("cozy machine show {}", added.name),
-        ],
-    );
+    if answer.removed {
+        output::say(ctx, &format!("Unshared this computer with {}. Its open streams have been closed.", answer.name));
+    } else {
+        output::say(ctx, &format!("{} was not in this computer's allowlist.", answer.name));
+    }
     Ok(ExitCode::SUCCESS)
 }
 

@@ -35,8 +35,8 @@ released=$(curl -fsSL --retry 3 https://github.com/cozy-creator/cozy-creator/rel
 [ -n "$runtime" ] && [ -n "$tensorfs" ] && [ -n "$released" ] \
   || { check "hold wins: the newest releases: Runtime ${runtime:-?}, TensorFS ${tensorfs:-?}, cozy ${released:-?}"; return; }
 held="runtime $runtime, tensorfs $tensorfs, engine $released"
-key=$(cozy --json machine show local | jq -r '.controller_key // empty')
-[ -n "$key" ] || { check "hold wins: machine show local names no controller key"; return; }
+key=$(openssl pkey -in "$HOME/.cozy/keys/owner.pem" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 | tr '+/' '-_' | tr -d '=\n')
+[ -n "$key" ] || { check "hold wins: owner public key not readable from $HOME/.cozy/keys/owner.pem"; return; }
 
 # The stood-in Hub, granting this computer's key; the rental's image: its own cozy (an update replaces the file it runs from) and pair.
 rm -rf "$d" && mkdir -p "$d/home/.cozy" "$d/root/opt/cozy/wheels" "$d/bin" "$d/x" || { check "hold wins: $d not made"; return; }
@@ -51,7 +51,7 @@ python3 "$here_holdwins/uplink.py" "$d/uplink.port" "$HW_PORT" 1048576 > "$d/upl
 for _ in $(seq 20); do [ -s "$d/uplink.port" ] && break; sleep 0.5; done
 relay=$(cat "$d/uplink.port" 2> /dev/null) && [ -n "$relay" ] || { check "hold wins: the uplink didn't start: $(tail -c 300 "$d/uplink.log")"; return; }
 
-# Added once for its address and fingerprint, then recorded as a rental this computer ordered, in a dev home, with it down.
+# Booted once for its leaf fingerprint, then recorded as a rental this computer ordered, in a dev home, with it down.
 hw_serve
 for _ in $(seq 240); do
   openssl s_client -connect "127.0.0.1:$HW_PORT" < /dev/null 2> /dev/null | openssl x509 -outform der > "$d/leaf.der" 2> /dev/null && [ -s "$d/leaf.der" ] && break
@@ -60,15 +60,9 @@ for _ in $(seq 240); do
 done
 [ -s "$d/leaf.der" ] || { check "hold wins: the rental never served on $HW_PORT: $(tail -c 800 "$d/machine.log")"; return; }
 fp=$(sha256sum < "$d/leaf.der" | cut -c1-64)
-for _ in $(seq 60); do
-  code=0; cozy --json machine add stand-h "127.0.0.1:$relay" --fingerprint "sha256:$fp" > "$d/add.json" 2>&1 || code=$?
-  [ "$code" = 0 ] && break
-  sleep 1
-done
-[ "$code" = 0 ] || { check "hold wins: machine add stand-h: $(tail -c 400 "$d/add.json") $(tail -c 400 "$d/machine.log")"; return; }
 hw_down
 systemctl --user stop cozy-calcifer || { check "hold wins: Calcifer didn't stop"; return; }
-hw_store "UPDATE machines SET kind = 'rental', rental_id = 'rental-holdwins', hub = 'http://127.0.0.1:1' WHERE name = 'stand-h'" \
+hw_store "INSERT OR REPLACE INTO machines(name, kind, hub, rental_id, worker_id, address, pin, key, state, served, created_at, addresses) VALUES('stand-h', 'rental', 'http://127.0.0.1:1', 'rental-holdwins', 'holdwins', '127.0.0.1:$relay', X'$fp', '$HOME/.cozy/keys/owner.pem', 'ready', 0, $(date +%s%3N), '[]')" \
   || { check "hold wins: stand-h wasn't recorded as a rental"; return; }
 { echo 'dev = true'; grep -v '^dev *=' "$HW_SAVED"; } > "$HW_CFG"
 hw_start || return

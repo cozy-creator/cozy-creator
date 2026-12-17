@@ -59,17 +59,18 @@ released=$(curl -fsSL --retry 3 https://github.com/cozy-creator/cozy-creator/rel
   | jq -r '.releases[] | select(.app_name == "cozy") | .app_version')
 [ -n "$runtime" ] && [ -n "$tensorfs" ] && [ -n "$released" ] \
   || { check "rc moves: the newest releases: Runtime ${runtime:-?}, TensorFS ${tensorfs:-?}, cozy ${released:-?}"; return 1; }
-RM_KEY=$(cozy --json machine show local | jq -r '.controller_key // empty')
-[ -n "$RM_KEY" ] || { check "rc moves: machine show local names no controller key"; return 1; }
+RM_KEY=$(openssl pkey -in "$HOME/.cozy/keys/owner.pem" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 | tr '+/' '-_' | tr -d '=\n')
+[ -n "$RM_KEY" ] || { check "rc moves: owner public key not readable from $HOME/.cozy/keys/owner.pem"; return 1; }
 rm -rf "$RM_DIR" && mkdir -p "$RM_DIR/image/bin" "$RM_DIR/image/wheels" "$RM_DIR/x" || { check "rc moves: $RM_DIR not made"; return 1; }
 rm_image "$released" cozy-runtime "$runtime" tensorfs "$tensorfs" || return 1
 echo "rc moves: each rental's image: cozy $released, Runtime $runtime, TensorFS $tensorfs; this computer's cozy $v"
 
-# Added once each for its address (its relay) and fingerprint, then recorded as a rental this computer ordered, with it down.
+# Booted once each for its fingerprint, then recorded as a rental this computer ordered, with it down.
 for name in "$@"; do rm_rental "$name" || return 1; done
 systemctl --user stop cozy-calcifer || { check "rc moves: Calcifer didn't stop"; return 1; }
 for name in "$@"; do
-  rm_store "UPDATE machines SET kind = 'rental', rental_id = 'rental-$name', hub = 'http://127.0.0.1:1' WHERE name = '$name'" \
+  fp=$(cat "$RM_DIR/$name/fp")
+  rm_store "INSERT OR REPLACE INTO machines(name, kind, hub, rental_id, worker_id, address, pin, key, state, served, created_at, addresses) VALUES('$name', 'rental', 'http://127.0.0.1:1', 'rental-$name', 'rcmoves-$name', '127.0.0.1:$(cat "$RM_DIR/$name/relay.port")', X'$fp', '$HOME/.cozy/keys/owner.pem', 'ready', 0, $(date +%s%3N), '[]')" \
     || { check "rc moves: $name wasn't recorded as a rental"; return 1; }
 done
 }
@@ -240,13 +241,7 @@ rm_rental() {
     sleep 0.5
   done
   [ -s "$d/leaf.der" ] || { check "rc moves: $name never served on $port: $(tail -c 800 "$d/machine.log")"; return 1; }
-  fp=$(sha256sum < "$d/leaf.der" | cut -c1-64)
-  for _ in $(seq 60); do
-    code=0; cozy --json machine add "$name" "127.0.0.1:$(cat "$d/relay.port")" --fingerprint "sha256:$fp" > "$d/add.json" 2>&1 || code=$?
-    [ "$code" = 0 ] && break
-    sleep 1
-  done
-  [ "$code" = 0 ] || { check "rc moves: machine add $name: $(tail -c 400 "$d/add.json") $(tail -c 400 "$d/machine.log")"; return 1; }
+  sha256sum < "$d/leaf.der" | cut -c1-64 > "$d/fp"
   rm_down "$name"
 }
 

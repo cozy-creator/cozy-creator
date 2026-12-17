@@ -244,7 +244,12 @@ async fn request(api: &Arc<Api>, project: &str, asked: &Asked, system: String, p
         return Err(invalid("model_required", "Name the function that answers in `model`, as `cozy run` names it: `qwen3/write`."));
     }
     let hub = crate::runs::hub(api, "");
-    let on = crate::project::machines_of(api, project).map_err(Refusal)?.into_iter().next().unwrap_or_else(|| crate::runs::default_on(api));
+    let on = crate::placement::candidates(api, &crate::placement::Work::for_project(Some(project)))
+        .map_err(Refusal)?
+        .machines
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| crate::runs::default_on(api));
     let root = crate::project::named(api, project).map_err(Refusal)?;
     let scope = crate::private_io::of_output(&crate::project::landing(&root)).map_err(Refusal)?;
     let described = crate::private_io::context(scope, crate::runs::target::describe(api, &hub, target, None, None, &on)).await.map_err(Refusal)?;

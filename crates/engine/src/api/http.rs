@@ -56,6 +56,18 @@ pub(super) struct Machine {
     runs: Arc<Runs>,
 }
 
+pub(crate) async fn date_header_middleware(
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    let formatted = capability::format_http_date(unix_now());
+    if let Ok(value) = HeaderValue::from_str(&formatted) {
+        response.headers_mut().insert(header::DATE, value);
+    }
+    response
+}
+
 pub(crate) fn router(identity: Arc<MachineIdentity>, runs: Arc<Runs>) -> Router {
     let vaults = super::vault::router(identity.clone());
     routes()
@@ -78,6 +90,7 @@ pub(crate) fn router(identity: Arc<MachineIdentity>, runs: Arc<Runs>) -> Router 
         )
         .with_state(Machine { identity, runs })
         .merge(vaults)
+        .layer(axum::middleware::from_fn(date_header_middleware))
 }
 
 fn routes() -> Router<Machine> {
@@ -111,6 +124,7 @@ fn routes() -> Router<Machine> {
         .route(path::GPUS, get(gpus))
         .route(path::PAIR_OFFER, post(pair_offer).layer(DefaultBodyLimit::max(64 << 10)))
         .route(path::PAIR_CLAIM, post(pair_claim).layer(DefaultBodyLimit::max(64 << 10)))
+        .route(path::PAIR_LEAVE, post(pair_leave))
         .route(path::WORKFLOWS, post(create_workflow).layer(DefaultBodyLimit::max(48 << 20)).get(list_workflows))
         .route(path::WORKFLOW, get(get_workflow).delete(cancel_workflow))
         .route(path::WORKFLOW_OUTPUT, get(get_workflow_output))
@@ -135,6 +149,7 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
         }
         let caller = m.caller(request.headers())?;
         caller.machine()?;
+        m.require_owner(&caller, "project_owner_only", "only this machine's owner may use its private project storage")?;
         let encoded = request.headers().get(v1::LOCAL_PRIVATE_DESCRIPTOR).and_then(|value| value.to_str().ok())
             .filter(|value| value.len() <= 12000).ok_or_else(|| Error::forbidden("private_storage_proof", "the private workspace proof is absent"))?;
         let decoded = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| Error::forbidden("private_storage_proof", "the private workspace descriptor is invalid"))?;
@@ -206,6 +221,7 @@ async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, hea
     }
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_owner(&caller, "project_owner_only", "only this machine's owner may manage its project storage")?;
     let actor = actor_id(caller.actor);
     m.call(move |runs| {
         runs.service.engine.forget_project(&project, &actor).map_err(|error| match error.kind() {
@@ -228,6 +244,7 @@ async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Byt
     }
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_owner(&caller, "project_owner_only", "only this machine's owner may manage its project storage")?;
     let gone: v1::ViewGone = serde_json::from_slice(&body).map_err(|_| Error::validation("view_gone_invalid", "a view gone names its path"))?;
     let actor = actor_id(caller.actor);
     m.call(move |runs| {
@@ -255,6 +272,7 @@ async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Byt
 async fn close_private(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_owner(&caller, "project_owner_only", "only this machine's owner may manage its project storage")?;
     let descriptor = crate::private_io::current().ok_or_else(|| Error::forbidden("private_storage_scope", "no private workspace was selected"))?;
     let actor = actor_id(caller.actor);
     m.call(move |runs| {
@@ -325,19 +343,25 @@ impl Machine {
             .and_then(|value| value.strip_prefix(capability::SCHEME))
             .ok_or_else(|| Error::credential("capability_absent", "the call carries no Cozy-Cap"))?;
         let authority = &self.identity.authority;
-        let (grant, signer) = authority
-            .keys
-            .check(|keys| capability::verify(token, &authority.worker_id, keys, unix_now(), ""))
+        let (grant, actor) = authority
+            .verify(token, unix_now(), "")
             .map_err(|refusal| match refusal {
-                capability::Refusal::Clock => Error::credential("machine_clock", format!("{refusal} (this machine reads {} Unix seconds): set right whichever is wrong", unix_now())),
+                capability::Refusal::Expired => {
+                    Error::credential("capability_expired", refusal.to_string())
+                }
                 refusal => Error::credential("capability_invalid", refusal.to_string()),
             })?;
-        let owner = authority.keys.granted(&signer);
-        let actor = VerifiedActor { public_key: signer.to_bytes(), owner };
         if let Some(said) = headers.get(v1::CLIENT).and_then(|value| value.to_str().ok()) {
             crate::clients::heard(&crate::runs::actor_id(actor), said);
         }
         Ok(Caller { actor, grant })
+    }
+
+    fn require_owner(&self, caller: &Caller, code: &'static str, message: &'static str) -> Result<(), Error> {
+        if !self.identity.authority.keys.owns(&caller.actor.public_key) {
+            return Err(Error::forbidden(code, message));
+        }
+        Ok(())
     }
 
     /// A response stream lives until its key stops authorizing; a play link's also until its
@@ -402,10 +426,14 @@ fn wants_events(headers: &HeaderMap) -> bool {
         .is_some_and(|accept| accept.contains("text/event-stream"))
 }
 
-/// `GET /v1/status`: anyone gets the identity frame with the readiness receipt; a
-/// machine-scope cap gets the whole picture, as SSE (sent again on change) when it asks.
+/// `GET /v1/status`: on a rental, anyone gets the identity frame with the readiness receipt;
+/// on a home machine, every call requires a valid machine-scope cap (only `POST /v1/pair/claim`
+/// answers without a cap while an offer is open).
 async fn status(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     let caller = match headers.contains_key(header::AUTHORIZATION) {
+        false if m.identity.lifecycle.is_local() => {
+            return Err(Error::credential("capability_absent", "the call carries no Cozy-Cap").into());
+        }
         false => None,
         true => Some(m.caller(&headers)?).filter(|c| c.machine().is_ok()),
     };
@@ -512,10 +540,11 @@ pub(super) fn event<T: Serialize>(name: &str, value: &T) -> Result<Event, Error>
         .map_err(|e| Error::internal("event_unencodable", e.to_string()))
 }
 
-/// `POST /v1/keepalive`: restarts the idle clock once; answers the frame with the new deadline.
+/// `POST /v1/keepalive`: owner-only; restarts the idle clock once and answers the frame with the new deadline.
 async fn keepalive(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_owner(&caller, "keepalive_owner_only", "only this machine's owner may renew its idle clock")?;
     let lifecycle = m.identity.lifecycle.clone();
     // The idle ledger is written durably, so on the blocking pool.
     m.call(move |_| lifecycle.renew()).await?;
@@ -527,13 +556,7 @@ async fn keepalive(State(m): State<Machine>, headers: HeaderMap) -> Answer {
 async fn pair_offer(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
-    if !m.identity.authority.keys.owns(&caller.actor.public_key) {
-        return Err(Error::forbidden(
-            "pair_owner_only",
-            "only this machine's owner may create pairing offers",
-        )
-        .into());
-    }
+    m.require_owner(&caller, "pair_owner_only", "only this machine's owner may create pairing offers")?;
     let req: v1::PairOfferRequest = if body.is_empty() {
         v1::PairOfferRequest::default()
     } else {
@@ -615,11 +638,28 @@ async fn pair_claim(State(m): State<Machine>, body: Bytes) -> Answer {
     ))
 }
 
-/// Removes a model's downloaded copies from this machine's store, never its origin. One a run here not ended reads is refused,
-/// naming the run: its weights never go from under a call.
+/// `POST /v1/pair/leave`: authenticated peer drops its own entry from this machine's allowlist
+/// (`keys/peers.json`) and reloads `Keys`, terminating its own open streams.
+async fn pair_leave(State(m): State<Machine>, headers: HeaderMap) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    let pairing = m.identity.pairing.clone();
+    let home = m.identity.home.clone();
+    let keys = m.identity.authority.keys.clone();
+    let pub_key = caller.actor.public_key;
+    tokio::task::spawn_blocking(move || pairing.remove_peer_by_key(&pub_key, &home, &keys))
+        .await
+        .map_err(|_| Error::internal("pair_leave_stopped", "pair leave operation stopped"))?
+        .map_err(|e| Error::internal("pair_leave_failed", format!("could not update peer allowlist: {e}")))?;
+    m.runs.service.engine.notify_activity();
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Removes a model's downloaded copies from this machine's store, never its origin. Owner-only.
 async fn remove_model(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_owner(&caller, "model_remove_owner_only", "only this machine's owner may remove models from its store")?;
     if crate::private_io::current().is_some() {
         return Err(Error::forbidden("model_remove_scoped", "a model leaves the machine's store, never a project's").into());
     }
@@ -662,11 +702,12 @@ pub(crate) fn run_id(id: &str) -> Result<(), Error> {
     }
 }
 
-/// `POST /v1/runs`: a machine update, the one request a controller of another release sends:
+/// `POST /v1/runs`: a machine update (owner-only), the one request a controller of another release sends:
 /// accepted (201), or answered as the one its id names (200).
 async fn update(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_owner(&caller, "update_owner_only", "only this machine's owner may update it")?;
     let request: v1::RunRequest = serde_json::from_slice(&body)
         .map_err(|e| Error::validation("invalid_request", format!("the run request is not JSON: {e}")))?;
     run_id(&request.id)?;
@@ -1084,6 +1125,7 @@ async fn log(
 ) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_owner(&caller, "log_owner_only", "only this machine's owner may read its logs")?;
     // TensorFS and Engine's memory notes append to the store's logs, each rotating to one older
     // file; Engine's own log rolls daily.
     let log = match name.as_str() {
@@ -1761,8 +1803,14 @@ async fn get_workflow_output(
     )
 }
 
-/// `/v1/health`: answers a bare probe, refuses one that carries a credential.
-async fn health(headers: HeaderMap) -> Result<StatusCode, Refusal> {
+/// `/v1/health`: on a rental, answers a bare probe and refuses one that carries a credential;
+/// on a home machine, refuses unauthenticated callers (only `POST /v1/pair/claim` answers without a cap).
+async fn health(State(m): State<Machine>, headers: HeaderMap) -> Result<StatusCode, Refusal> {
+    if m.identity.lifecycle.is_local() {
+        let caller = m.caller(&headers)?;
+        caller.machine()?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     match headers.contains_key(header::AUTHORIZATION) {
         true => Err(Error::credential("health_takes_no_credential", "health answers a bare probe").into()),
         false => Ok(StatusCode::NO_CONTENT),
@@ -1839,6 +1887,8 @@ mod tests {
 
         let authority = crate::api::auth::Authority {
             worker_id: worker_id.to_owned(),
+            fingerprint: worker_id.to_owned(),
+            rental: false,
             boot_id: "boot-http-test-1".into(),
             keys,
         };
@@ -1893,7 +1943,7 @@ mod tests {
             Grant {
                 machine: worker_id.into(),
                 action: capability::MACHINE.into(),
-                expires: unix_now() + 600,
+                expires: unix_now() + 300,
                 ..Grant::default()
             },
         );

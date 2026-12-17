@@ -23,7 +23,7 @@ use platform::{
     watch::{Watcher, Writes},
 };
 use engine::in_process::{InProcessHost, InProcessMachine, LocalBootOptions};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::store::Endpoint;
 
@@ -212,17 +212,53 @@ impl Local {
         stuck_now(self.root.clone(), self.start_log(), pid)
     }
 
-    /// Another computer's controller is authorized to use this machine (`keys/authorized` or
-    /// `keys/peers.json`): Calcifer starts it with itself, at login, and it stays up.
+    /// Another computer's peer is admitted to use this machine (`keys/peers.json`): Calcifer
+    /// starts it with itself, at login, and it stays up.
     pub(crate) fn authorized(&self) -> bool {
-        let text = std::fs::read_to_string(self.home.keys().join("authorized")).unwrap_or_default();
-        if text.lines().any(|line| !line.split('#').next().unwrap_or_default().trim().is_empty()) {
-            return true;
+        !self.admitted_peers().is_empty()
+    }
+
+    /// Unix milliseconds until which a pairing offer is open on the live in-process host, if any.
+    pub(crate) fn pairing_open_until_ms(&self) -> Option<i64> {
+        self.in_process().and_then(|(_, host)| host.pairing_open_until_ms())
+    }
+
+    /// The admitted peers persisted in `keys/peers.json`.
+    pub(crate) fn admitted_peers(&self) -> Vec<api::calcifer::AdmittedPeer> {
+        let Ok(bytes) = std::fs::read(self.home.keys().join("peers.json")) else {
+            return vec![];
+        };
+        serde_json::from_slice::<Vec<api::calcifer::AdmittedPeer>>(&bytes).unwrap_or_default()
+    }
+
+    /// Removes the peer matching `target` (by name or base64url public key) from `keys/peers.json`.
+    /// When hosted in-process, reloads `Keys` immediately (ending its open streams) and closes
+    /// the remote listener if no peers or offers remain.
+    pub(crate) fn unshare(&self, target: &str) -> Result<bool, Error> {
+        let wanted = target.trim();
+        if wanted.is_empty() {
+            return Err(Error::validation("peer_name_empty", "Name the peer to unshare."));
         }
-        std::fs::read(self.home.keys().join("peers.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).ok())
-            .is_some_and(|entries| !entries.is_empty())
+        if let Some((_, host)) = self.in_process() {
+            return host.unshare(wanted).map_err(|e| e.error);
+        }
+        let path = self.home.keys().join("peers.json");
+        let mut entries = self.admitted_peers();
+        let before = entries.len();
+        entries.retain(|entry| {
+            !entry.name.eq_ignore_ascii_case(wanted) && entry.public_key.trim() != wanted
+        });
+        let removed = entries.len() != before;
+        if removed {
+            let dir = path.parent().expect("peers.json has a directory");
+            platform::durable::private_dir(dir)
+                .map_err(|e| Error::internal("peers_unwritable", format!("{}: {e}", path.display())))?;
+            let encoded = serde_json::to_vec_pretty(&entries)
+                .map_err(|e| Error::internal("peers_unwritable", e.to_string()))?;
+            platform::durable::replace(&path, &encoded, 0o600)
+                .map_err(|e| Error::internal("peers_unwritable", format!("{}: {e}", path.display())))?;
+        }
+        Ok(removed)
     }
 
     /// Starts `local` in-process inside Calcifer via [`InProcessHost::boot_local`], or attaches
@@ -452,82 +488,9 @@ fn stuck_before(record: &Path) -> String {
 }
 
 impl Local {
-    /// The file of the controllers' keys this machine admits (`cozy machine authorize`).
-    pub(crate) fn keys_file(&self) -> PathBuf {
-        self.home.keys().join("authorized")
-    }
-
-    /// Adds (`add`) or takes back `key` in `keys_file`: true when the file changed. An in-process
-    /// host updates its optional remote listener immediately; an external Engine reads the file
-    /// again at its next call.
-    pub(crate) fn authorize(&self, key: &str, add: bool) -> Result<bool, Error> {
-        valid_key(key)?;
-        let file = self.keys_file();
-        let text = match std::fs::read_to_string(&file) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(keys_error(&file, e)),
-        };
-        let held = text.lines().any(|line| uncommented(line) == key);
-        let text = match (add, held) {
-            (true, false) => {
-                let mut text = text;
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text + key + "\n"
-            }
-            (false, true) => {
-                let kept: Vec<&str> = text.lines().filter(|line| uncommented(line) != key).collect();
-                let mut left = kept.join("\n");
-                if !left.is_empty() {
-                    left.push('\n');
-                }
-                left
-            }
-            _ => return Ok(false),
-        };
-        let dir = file.parent().expect("a keys file has a directory");
-        platform::durable::private_dir(dir).map_err(|e| keys_error(&file, std::io::Error::other(e)))?;
-        platform::durable::replace(&file, text.as_bytes(), 0o600)
-            .map_err(|e| keys_error(&file, std::io::Error::other(e)))?;
-        if let Some((_, host)) = self.in_process()
-            && let Err(e) = host.sync_remote_listener()
-        {
-            warn!("updating in-process local remote listener after authorization change: {e}");
-        }
-        Ok(true)
-    }
-
     /// It runs as a worker image's machine (its root is `/`), which its renter names the address of.
     pub(crate) fn image(&self) -> bool {
         self.root == Path::new("/")
-    }
-}
-
-/// A keys file's line without its comment.
-fn uncommented(line: &str) -> &str {
-    line.split('#').next().unwrap_or_default().trim()
-}
-
-fn keys_error(file: &Path, e: std::io::Error) -> Error {
-    Error::new(Kind::Internal, "keys_unwritable", format!("{}: {e}", file.display()))
-}
-
-/// Refuses anything but a controller's public key: 32 bytes of unpadded base64url Ed25519.
-fn valid_key(key: &str) -> Result<(), Error> {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    let valid = (URL_SAFE_NO_PAD.decode(key).ok())
-        .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
-        .is_some_and(|raw| ed25519_dalek::VerifyingKey::from_bytes(&raw).is_ok());
-    match valid {
-        true => Ok(()),
-        false => Err(Error::new(
-            Kind::Validation,
-            "public_key_invalid",
-            format!("{key:?} isn't a valid computer key (32 bytes of unpadded base64url)."),
-        )
-        .next("on that computer: cozy machine show local (its `controller key`)")),
     }
 }
 
@@ -566,22 +529,25 @@ mod tests {
 
         let row = machines.store().machine("local").unwrap().unwrap();
         let endpoint = row.endpoint.expect("in-process endpoint recorded");
-        assert_eq!(endpoint.worker_id, "local");
-        assert_eq!(endpoint.address, "in-process://local");
+        let expected_id = Digest::from_bytes(endpoint.pin).to_string();
+        let expected_addr = format!("in-process://{expected_id}");
+        assert_eq!(endpoint.worker_id, expected_id);
+        assert_ne!(endpoint.worker_id, "local");
+        assert_eq!(endpoint.address, expected_addr);
 
         let link = calcifer.link("local").unwrap().expect("in-process link attached");
-        assert_eq!(link.worker(), "in-process://local");
+        assert_eq!(link.worker(), expected_addr);
 
         // `status` directly in-process.
         let frame = link.status().await.unwrap();
-        assert_eq!(frame.node.worker_id, "local");
+        assert_eq!(frame.node.worker_id, expected_id);
         assert_eq!(frame.node.phase, v1::NodePhase::Ready);
         assert!(frame.webrtc.is_some(), "str0m WebRTC player listener remains available");
 
         // `machines.show("local")` observes the live in-process status.
         let shown = machines.show("local").await.unwrap();
         assert_eq!(shown.name, "local");
-        assert_eq!(shown.address.as_deref(), Some("in-process://local"));
+        assert_eq!(shown.address.as_deref(), Some(expected_addr.as_str()));
         assert_eq!(shown.status.as_ref().map(|s| s.node.phase), Some(v1::NodePhase::Ready));
 
         // `runs` directly in-process.

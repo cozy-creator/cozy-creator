@@ -60,21 +60,18 @@ redirector_stop() {
   REDIRECTOR=''
 }
 
-# machine_client <dir> <egress.py command and arguments…>: a fresh key authorized on local, egress.py run with it, the key
-# removed. Its answers go in <dir>/machine.json.
+# machine_client <dir> <egress.py command and arguments…>: a fresh key paired on local, egress.py run with it, the peer
+# unshared. Its answers go in <dir>/machine.json.
 machine_client() {
-  local dir=$1 pem=$1/signer.pem key='' code=0
+  local dir=$1 pem=$1/signer.pem token='' code=0
   shift
-  for _ in $(seq 100); do
-    openssl genpkey -algorithm ed25519 -out "$pem" 2> /dev/null || { check "egress: openssl could not make an Ed25519 key"; return 1; }
-    key=$(openssl pkey -in "$pem" -pubout -outform DER | tail -c 32 | base64 | tr '+/' '-_' | tr -d '=\n')
-    [[ $key == -* ]] || break
-  done
-  cozy --json machine authorize "$key" > "$dir/authorize.json" || { check "egress: machine authorize failed"; return 1; }
+  openssl genpkey -algorithm ed25519 -out "$pem" 2> /dev/null || { check "egress: openssl could not make an Ed25519 key"; return 1; }
+  cozy --json machine share > "$dir/share.json" || { check "egress: machine share failed"; return 1; }
+  token=$(jq -r '.token // empty' "$dir/share.json")
   cozy --json machine show local > "$dir/local.json" || check "egress: machine show local failed"
-  uv run -q --no-project --with cryptography python -I "$here/egress.py" "$1" "$pem" "$(jq -r .address "$dir/local.json")" \
-    "$(jq -r .fingerprint "$dir/local.json")" "$dir/machine.json" "${@:2}" || code=$?
-  cozy --json machine authorize "$key" --remove > /dev/null || check "egress: machine authorize --remove failed"
+  COZY_E2E_PAIR_TOKEN="$token" uv run -q --no-project --with cryptography python -I "$here/egress.py" "$1" "$pem" \
+    "$(jq -r '.reach // .address' "$dir/local.json")" "$(jq -r .fingerprint "$dir/local.json")" "$dir/machine.json" "${@:2}" || code=$?
+  cozy --json machine unshare e2e-egress > /dev/null || check "egress: machine unshare failed"
   [ "$code" = 0 ] || check "egress: the machine's requests failed (exit $code)"
   return "$code"
 }

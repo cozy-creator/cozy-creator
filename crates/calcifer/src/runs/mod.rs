@@ -232,11 +232,35 @@ pub(crate) async fn describe(
 async fn describe_asked(api: &Arc<Api>, asked: Asked) -> Result<Json<api::calcifer::Target>, Refusal> {
     if let Some(project)=asked.project.as_deref() { drop(api.projects.store(api,project).await.map_err(Refusal)?); }
     let hub = hub(api, asked.hub.as_deref().unwrap_or_default());
-    // Of several (named, else its project's), the first: what it calls is the same on each.
-    let pinned = match (&asked.on, asked.project.as_deref()) {
-        (Some(on), _) => on.split(',').map(str::trim).find(|word| !word.is_empty()).map(|first| On::from(first.to_owned())),
-        (None, Some(project)) => crate::project::machines_of(api, project).map_err(Refusal)?.into_iter().next(),
-        (None, None) => None,
+    // Of several (named, else its project's), the first eligible candidate via `placement::candidates`:
+    // encrypted projects never describe on a peer.
+    let named_list: Vec<On> = asked
+        .on
+        .as_deref()
+        .map(|on| {
+            on.split(',')
+                .map(str::trim)
+                .filter(|word| !word.is_empty())
+                .map(|first| On::from(first.to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let pinned = if !named_list.is_empty() || asked.project.is_some() {
+        crate::placement::candidates(
+            api,
+            &crate::placement::Work {
+                project: asked.project.as_deref(),
+                named: &named_list,
+                fallback: false,
+                remote_only: false,
+            },
+        )
+        .map_err(Refusal)?
+        .machines
+        .into_iter()
+        .next()
+    } else {
+        None
     };
     let on = pinned.unwrap_or_else(|| default_on(api));
     let code = match (asked.tree, asked.at) {
@@ -724,17 +748,18 @@ async fn prepare(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: For) -> R
 }
 
 async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: For) -> Result<Prepared, Error> {
-    // Resolved first on the first of its set.
-    let set = run_set(api, ask).await?;
-    let set = if let Some(named) = ask.project.as_deref() {
-        let (project, root) = {
-            let store = api.projects.store(api, named).await?;
-            store.admit_new_work().map_err(|error|refused(error.into()))?;
-            let (project, root) = store.execution_scope();
-            (project.to_owned(), root.to_owned())
-        };
-        crate::private_io::check_project_placement(&project, &root, &set)?
-    } else { set };
+    // Resolved first on the first of its set; all placement flows through `placement::candidates`.
+    if let Some(named) = ask.project.as_deref() {
+        let store = api.projects.store(api, named).await?;
+        store.admit_new_work().map_err(|error| refused(error.into()))?;
+    }
+    api::calcifer::machine_set(&ask.on)?;
+    let candidates = crate::placement::candidates(
+        api,
+        &crate::placement::Work::named(ask.project.as_deref(), &ask.on),
+    )?;
+    let set = candidates.machines;
+    let placement_warnings = candidates.warnings;
     let mut on = set.first().cloned().unwrap_or_else(|| default_on(api));
     validate_provisioning_gpus(&on, ask.gpus, ask.warm.is_some())?;
     // A machine on an older minor this computer may move is updated first, which the client follows, then asks again (cl-1069). Before
@@ -847,6 +872,9 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let named = format!("{package}/{}", callable.name);
     let (interface, release, summary) = (code.interface, code.release, code.summary);
     let (mut submit, mut notes, remote_inputs) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
+    for warning in placement_warnings {
+        notes.push(Note { level: NoteLevel::Warning, message: warning });
+    }
     let preferred_machines: Vec<String> = remote_inputs
         .iter()
         .filter_map(|(_, resolved)| resolved.machine.clone())
@@ -913,7 +941,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             offers = offered;
         }
         Resolved::Release { package, card, .. } if should_consider_instead_of_renting(&on, ask.gpus) => {
-            let run = Weighed { hub: &hub, package, release: &card.release, function: &callable.name, spec: &submit.spec, size, gpus, gpu: needs_gpu };
+            let run = Weighed { project: ask.project.as_deref(), hub: &hub, package, release: &card.release, function: &callable.name, spec: &submit.spec, size, gpus, gpu: needs_gpu };
             if let Some((machine, said, offered)) = instead_of_renting(api, run).await {
                 // Not what was asked: said as a warning, which every client shows.
                 notes.push(Note { level: NoteLevel::Warning, message: format!("{named}: {said}") });
@@ -967,6 +995,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
 
 /// A published function's run asked `--on new`, as placement weighs it.
 struct Weighed<'a> {
+    project: Option<&'a str>,
     hub: &'a str,
     package: &'a str,
     release: &'a str,
@@ -977,12 +1006,17 @@ struct Weighed<'a> {
     gpu: bool,
 }
 
-/// Where a `new` run goes instead of a rental (cl-915, Paul 11-12): the soonest finish of the account's rentals up or on their way
-/// and the computers added here, when it is sooner than a new rental's boot, preparation and run on the card its Hub would place it on;
-/// what it says of that, and the offers. None: it rents. This computer's machine isn't weighed: a run asked to rent wants a rented GPU.
+/// Where a `new` run goes instead of a rental (cl-915, Paul 11-12): the soonest finish of the
+/// eligible non-local machines from `placement::candidates` (which keeps peers out for encrypted
+/// projects, cl-1363), when it is sooner than a new rental's boot, preparation and run on the card
+/// its Hub would place it on; what it says of that, and the offers. None: it rents.
 async fn instead_of_renting(api: &Arc<Api>, run: Weighed<'_>) -> Option<(On, String, Vec<Vec<crate::placement::Offer>>)> {
-    let list = api.machines.list(false).await.ok()?;
-    let set: Vec<On> = list.render_set().into_iter().filter(|on| !on.is_local()).collect();
+    let candidates = crate::placement::candidates(
+        api,
+        &crate::placement::Work::instead_of_renting(run.project),
+    )
+    .ok()?;
+    let set = candidates.machines;
     if set.is_empty() {
         return None;
     }
@@ -1020,48 +1054,6 @@ async fn instead_of_renting(api: &Arc<Api>, run: Weighed<'_>) -> Option<(On, Str
         None => format!("{chosen} would finish it {here}, {than}, so the run goes there and nothing new is rented."),
     };
     Some((chosen, said, offers))
-}
-
-/// Where a run goes (cl-873): the machines it names, else `unnamed_set`.
-async fn run_set(api: &Arc<Api>, ask: &RunRequest) -> Result<Vec<On>, Error> {
-    api::calcifer::machine_set(&ask.on)?;
-    match ask.on.is_empty() {
-        true => unnamed_set(api, ask.project.as_deref()).await,
-        false => Ok(ask.on.clone()),
-    }
-}
-
-/// Where a run or a project's render that names no machine goes, for the CLI and the page alike (cl-894): its project's machines,
-/// else where a render's job would (Paul, 11-06; `MachineList::render_set`), this computer's `local` stopped or not: it starts to
-/// quote, so its start counts in its finish.
-pub(crate) async fn unnamed_set(api: &Arc<Api>, project: Option<&str>) -> Result<Vec<On>, Error> {
-    if let Some(project) = project {
-        let pinned = crate::project::machines_of(api, project)?;
-        if !pinned.is_empty() {
-            return Ok(pinned);
-        }
-    }
-    let encrypted = project.is_some_and(|named| {
-        crate::project::named(api, named)
-            .ok()
-            .is_some_and(|root| crate::project::vault::encrypted(&root))
-    });
-    let set = api.machines.list(false).await.map_or_else(
-        |_| vec![On::Machine("local".into())],
-        |list| {
-            if encrypted {
-                let allowed: Vec<_> = list
-                    .machines
-                    .into_iter()
-                    .filter(|machine| machine.kind != MachineKind::Peer)
-                    .collect();
-                api::calcifer::render_set(&allowed)
-            } else {
-                list.render_set()
-            }
-        },
-    );
-    Ok(set)
 }
 
 /// Where a run that names no machine is resolved and described: this computer's, on an OS that runs models itself; on another, a

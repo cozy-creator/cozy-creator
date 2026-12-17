@@ -209,18 +209,11 @@ class Worker:
         environment = json.loads(self.call("config", ["python3", "-c", CONFIGURE], user=True))
         self.receipt.add("remote_cpu_user_environment", **{key: environment.get(key) is True for key in ("runtime_dir_set", "runtime_dir_own", "session_bus_set")})
         self.stage("primary_identity")
-        primary = self.native.document("machine", "show", "local")
-        remote = json.loads(self.call("identity", [str(self.binary), "--json", "machine", "show", "local"], user=True))
-        key, fingerprint = primary.get("controller_key"), remote.get("fingerprint")
-        if not (isinstance(key, str) and isinstance(fingerprint, str)):
-            raise Failure("fixture_failure")
-        authorized = json.loads(self.call("authorize", [str(self.binary), "--json", "machine", "authorize", key], user=True))
-        # `reach` is where other computers add it, none on loopback (engine serve.rs `reach`); this
-        # loopback stand-in is added at its pinned `address`, `host:port` as `reach` would be.
-        reach = authorized.get("machine", {}).get("address")
-        require(isinstance(reach, str) and urlsplit("//" + reach).hostname in {"127.0.0.1", "::1", "localhost"}, "fixture_failure")
+        shared = json.loads(self.call("share", [str(self.binary), "--json", "machine", "share"], user=True))
+        token = shared.get("token")
+        require(isinstance(token, str) and token.startswith("cozy-pair://v1/"), "fixture_failure")
         self.stage("add")
-        self.native.document("machine", "add", self.name, reach, "--fingerprint", fingerprint)
+        self.native.document("machine", "join", token, "--name", self.name)
         runtime = ready.get("runtime")
         if runtime and Path(runtime).is_file():
             # This controller is refused a build no release vouches for (xs-196), as a typed error: the envelope after the

@@ -182,9 +182,24 @@ impl Home {
         self.ssh().join(format!("{rental_id}.known_hosts"))
     }
 
-    /// This controller's Ed25519 signer for the local machine and added machines.
+    /// This controller's Ed25519 signer for this computer's own machine only (never leaves the computer).
     pub fn owner_key(&self) -> PathBuf {
         self.keys().join("owner.pem")
+    }
+
+    /// Directory of per-peer link signing keys (`~/.cozy/keys/links`).
+    pub fn links_dir(&self) -> PathBuf {
+        self.keys().join("links")
+    }
+
+    /// Dedicated Ed25519 link key for one paired peer machine, keyed by its pinned TLS leaf SHA-256 hex.
+    pub fn link_key(&self, fingerprint: &[u8; 32]) -> PathBuf {
+        let mut hex = String::with_capacity(64);
+        for byte in fingerprint {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        self.links_dir().join(format!("{hex}.pem"))
     }
 
     /// One rental's key (PKCS#8 PEM, 0600), named by the name it was asked under: a single path

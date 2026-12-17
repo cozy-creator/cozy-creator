@@ -32,7 +32,7 @@ mod inspect;
 mod jobs;
 pub(crate) mod journal;
 pub(crate) mod key;
-pub(crate) use journal::{OpenProject, ProjectRef, ProjectStore, RunOwner};
+pub(crate) use journal::{OpenProject, ProjectStore, RunOwner};
 mod keyed;
 mod view;
 pub(crate) mod model;
@@ -3218,7 +3218,7 @@ fn build_auto_effective_fields(
 }
 
 /// `asked` of project `id`, planned as `render` takes it: refused, or its ask of the walk.
-async fn planned(api: &Arc<Api>, id: &str, mut asked: Runs, receipt: bool) -> Result<Plan, Refusal> {
+async fn planned(api: &Arc<Api>, id: &str, asked: Runs, receipt: bool) -> Result<Plan, Refusal> {
     let (api, id) = (api.clone(), id.to_owned());
     api::calcifer::machine_set(&asked.on).map_err(Refusal)?;
     if asked.approve && asked.n > 1 {
@@ -3232,17 +3232,16 @@ async fn planned(api: &Arc<Api>, id: &str, mut asked: Runs, receipt: bool) -> Re
     Origin::parse(&hub).map_err(Refusal)?;
     let project = api.projects.get(&api, &id)?;
     api.calcifer.project_store(&project.id)?.admit_new_work()?;
-    asked.on=crate::private_io::check_project_placement(&project.id,&project.root,&asked.on).map_err(Refusal)?;
     let id = project.id.clone();
-    // None named: where `cozy run` naming none goes (cl-894). A rental named by its order's handle, by its Hub's name for it (cl-1106).
+    // All candidate selection flows through `placement::candidates` (cl-1363).
     let any = asked.on.is_empty();
-    let on = match asked.on.is_empty() {
-        true => crate::runs::unnamed_set(&api, Some(&id)).await.map_err(Refusal)?,
-        false => asked.on.into_iter().map(|on| match on {
-            On::Machine(name) => On::Machine(api.calcifer.machine_name_now(&name)),
-            other => other,
-        }).collect(),
-    };
+    let placed = crate::placement::candidates(
+        &api,
+        &crate::placement::Work::named(Some(&id), &asked.on),
+    )
+    .map_err(Refusal)?;
+    let on = placed.machines;
+    let placement_warnings = placed.warnings;
     // What this render uses: the project as it is now, its snapshot kept by digest until the render ends.
     let written = project.folder.written().map_err(Refusal)?;
     let doc = Doc::asked(&project.folder, &written).map_err(Refusal)?;
@@ -3253,6 +3252,9 @@ async fn planned(api: &Arc<Api>, id: &str, mut asked: Runs, receipt: bool) -> Re
     // What the ask finds is its answer's: the walk it joins or begins says only what it does.
     let lines = std::cell::RefCell::new(Vec::<Said>::new());
     let say = |message: String| lines.borrow_mut().push(Said { level: NoteLevel::Warning, message, names: vec![] });
+    for warning in placement_warnings {
+        say(warning);
+    }
     let said = |name: &str, message: String| lines.borrow_mut().push(Said { level: NoteLevel::Info, message, names: vec![name.to_owned()] });
     let n = asked.n.max(1);
     // Every render makes new versions of what it names, and nothing else: what they read is read as it is (cl-1192, Paul 11-18).
@@ -4497,11 +4499,12 @@ impl Walk {
             return target.on.clone();
         }
         let api = self.host.api();
-        let now = match machines_of(&api, &self.project.id) {
-            Ok(pinned) if !pinned.is_empty() => pinned,
-            _ if vault::encrypted(&self.project.root) => api.machines.fallback(),
-            _ => api.machines.automatic(),
-        };
+        let now = crate::placement::candidates(
+            &api,
+            &crate::placement::Work::for_project(Some(&self.project.id)),
+        )
+        .map(|c| c.machines)
+        .unwrap_or_default();
         let mut on = target.on.clone();
         on.extend(now.into_iter().filter(|machine| !target.on.contains(machine)));
         on
@@ -4580,7 +4583,12 @@ impl Walk {
             return on.iter().filter(|on| !matches!(on, On::Machine(name) if api.machines.gone(name).is_some())).cloned().collect();
         }
         // The set a render naming none takes, under this project's storage policy. `any` alone is a rental, which never comes uninvited.
-        let automatic = crate::private_io::check_project_placement(&self.project.id, &self.project.root, &api.machines.fallback()).unwrap_or_default();
+        let automatic = crate::placement::candidates(
+            &api,
+            &crate::placement::Work::fallback(Some(&self.project.id)),
+        )
+        .map(|c| c.machines)
+        .unwrap_or_default();
         if self.fell_back.lock().expect("fell back lock").insert(ask.to_owned()) {
             let set = automatic.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
             let gone: Vec<&str> = gone.iter().map(|said| inner(said)).collect();
@@ -6560,7 +6568,13 @@ impl Walk {
     fn birefnet_candidates(&self, eligible_on: &[On], parent_on: Option<&On>) -> Vec<On> {
         let api = self.host.api();
         let mut ready_peers = vec![];
-        for peer in api.machines.fallback() {
+        let fallback = crate::placement::candidates(
+            &api,
+            &crate::placement::Work::fallback(Some(&self.project.id)),
+        )
+        .map(|c| c.machines)
+        .unwrap_or_default();
+        for peer in fallback {
             let On::Machine(ref name) = peer else { continue };
             if name == "local" {
                 if platform::Os::CURRENT.local_inference() {
@@ -8294,16 +8308,12 @@ fn chosen_models(chosen: &[v1::ModelChoice]) -> Map<String, Value> {
     Map::from_iter([("models".to_owned(), Value::Object(models))])
 }
 
-/// Where a job of Calcifer's queue may go (cl-1132): its project's machines (`machines_of`), else where a run naming none goes.
+/// Where a job of Calcifer's queue may go (cl-1132): via `placement::candidates`.
 pub(crate) async fn queue_set(api: &Arc<Api>, row: &crate::store::RunRow) -> Vec<On> {
-    if row.project_root.is_some()
-        && let Ok(set) = machines_of(api, &row.owner)
-        && !set.is_empty()
-    {
-        return set;
-    }
     let project = row.project_root.is_some().then_some(row.owner.as_str());
-    crate::runs::unnamed_set(api, project).await.unwrap_or_else(|_| vec![On::Machine("local".into())])
+    crate::placement::candidates(api, &crate::placement::Work::for_project(project))
+        .map(|c| c.machines)
+        .unwrap_or_else(|_| vec![On::Machine("local".into())])
 }
 
 /// Why a job of Calcifer's queue went nowhere (`queued_on`): it waits for what can change, or no machine will ever take it.
@@ -8402,17 +8412,33 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, package: &str,
     (chosen.map(|(chosen, _, fell_back)| (chosen, fell_back)), offers, said)
 }
 
-/// The machines the project `named` pins its runs to (cl-873), those that ended left out (cl-920); none: wherever they finish soonest.
-/// With every one of them gone now (ending, by this computer's or its Hub's word), this computer and this account's rentals: never an added
-/// machine the project didn't name (cl-1066).
-pub(crate) fn machines_of(api: &Arc<Api>, named: &str) -> Result<Vec<On>, Error> {
-    let project = api.projects.get(api, named).map_err(|Refusal(e)| e)?;
-    let pinned = chosen(api, &project.folder);
-    match pinned.iter().all(|name| api.machines.gone(name).is_some()) {
-        true if pinned.is_empty() => Ok(vec![]),
-        true => Ok(api.machines.fallback()),
-        false => Ok(pinned.into_iter().map(On::Machine).collect()),
+/// The machines the project `named` pins its runs to (cl-873), excluding ended ones.
+/// Fallback and encrypted-project peer exclusion live solely in `placement::candidates`.
+pub(crate) fn pinned_machines(api: &Api, named: &str) -> Vec<String> {
+    if let Some(project) = api.projects.open_now(named) {
+        return chosen(api, &project.folder);
     }
+    let dir = if api::target::written_as_path(named.trim()) {
+        self::named(api, named).ok()
+    } else {
+        known(api, named.trim()).ok().map(|entry| entry.path)
+    };
+    let Some(dir) = dir else {
+        return vec![];
+    };
+    // Match already-open projects by root path before touching disk (needed for mounted encrypted projects).
+    if let Some(project) = {
+        let open = api.projects.open.lock().expect("projects lock");
+        open.values()
+            .filter_map(Weak::upgrade)
+            .find(|p| p.root == dir || p.folder.dir == dir || p.code == named.trim())
+    } {
+        return chosen(api, &project.folder);
+    }
+    let Ok(folder) = Folder::open(&dir, &api.machines.home) else {
+        return vec![];
+    };
+    chosen(api, &folder)
 }
 
 /// A project's machines (cl-873), each by its name now, without those that ended or are no machines here (cl-920): a rental chosen
