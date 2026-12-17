@@ -30,7 +30,7 @@ class ParityRow(JobSpec):
 @dataclass(frozen=True)
 class ModelSpec:
     cozy: str
-    fal_t2i: str
+    fal_t2i: str | None
     fal_edit: str | None
     ref_style: str   # "picture" | "image" | "image_u" | "natural"
     mode: str        # "minimax" | "standard" | "ideogram" | "fibo" | "flux2"
@@ -45,7 +45,8 @@ MODELS: dict[str, ModelSpec] = {
     "fibo-2": ModelSpec("fibo-2/image", "bria/fibo-2/generate", "bria/fibo-2/edit", "image_u", "fibo", False, 1),
     "flux-2": ModelSpec("flux-2/image", "fal-ai/flux-2/klein/9b", "fal-ai/flux-2/klein/9b/edit", "natural", "flux2", True, 1),
     "flux.3-klein": ModelSpec("flux.3-klein/image", "blackforestlabs/flux-3/klein/text-to-image", "blackforestlabs/flux-3/klein/edit-image", "natural", "standard", True, 1),
-    "hunyuan-image-3": ModelSpec("hunyuan-image-3/image", "fal-ai/hunyuan-image/v3/instruct/text-to-image", "fal-ai/hunyuan-image/v3/instruct/edit", "natural", "standard", False, 1),
+    # Both fal Instruct endpoints returned HTTP 410 on 2026-12-17.
+    "hunyuan-image-3": ModelSpec("hunyuan-image-3/image", None, None, "natural", "standard", False, 1),
     "krea-2": ModelSpec("krea-2/image", "fal-ai/krea-2/turbo", None, "natural", "standard", True, 1),
 }
 
@@ -269,7 +270,7 @@ RECIPES = {
     "qwen-image-2": (40, False), "fibo-2": (50, False),
     "flux-2": (4, False), "flux.3-klein": (16, True),
     "ideogram-4-6": (12, False), "krea-2": (8, True),
-    "minimax-h3-image": (6, True),
+    "minimax-h3-image": (6, True), "hunyuan-image-3": (50, False),
 }
 
 
@@ -563,6 +564,10 @@ def main() -> int:
     keys = [k.strip() for k in args.prompts.split(",")]
     if set(models) - MODELS.keys() or set(keys) - PROMPTS.keys():
         parser.error("unknown model or prompt")
+    if not args.cozy_only:
+        for model in models:
+            if not MODELS[model].fal_t2i and not MODELS[model].fal_edit:
+                parser.error(f"{model} has no active fal endpoint. Run this model separately with --cozy-only.")
     fal_key = "" if args.cozy_only else load_fal_key()
     require(args.cozy_only or bool(fal_key), "fal key missing")
     with ExitStack() as stack:
