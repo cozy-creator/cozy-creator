@@ -7,7 +7,7 @@
 //!   [`weights`], [`nn`], [`graph`], [`adapter`], [`model`], [`scheduler`], and [`prelude`]).
 //!   It has ZERO `executor-api`, ZERO CLI binary, and ZERO hardcoded Cozy model families.
 //! - **Internal FFI & v0 compatibility (`strassen::internal`)**: Low-level CUDA Driver / cuBLASLt
-//!   / NCCL / Metal FFI, `varena` VMM allocator re-export (`internal::alloc`), per-SM C-ABI kernel
+//!   / NCCL / Metal FFI, per-SM C-ABI kernel
 //!   sidecar loader (`internal::kernels`), raw v0 tensor/weight/graph plumbing, and tokenizer
 //!   live behind `#[doc(hidden)] pub mod internal`.
 //! - **Model separation**: Flagship model topologies & GPU runners live under `crates/models/*`
@@ -60,10 +60,6 @@ pub mod prelude {
 #[doc(hidden)]
 #[path = "."]
 pub mod internal {
-    /// Re-export of the shared bottom-layer `varena` CUDA VMM allocator crate.
-    #[cfg(feature = "cuda")]
-    pub use varena as alloc;
-
     pub mod cuda_errors;
     #[cfg(feature = "cuda")]
     pub mod cuda_ffi;

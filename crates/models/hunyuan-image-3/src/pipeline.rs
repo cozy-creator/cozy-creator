@@ -1732,15 +1732,15 @@ impl HunyuanImage3Pipeline {
             on_step(step_idx, total_steps, step_ms);
         }
 
-        // Drop KV cache, base_hidden, and RoPE tables, reset scratch arena, and reclaim streamed
-        // 80B MoE weights from idle VMM pages before pinning the 3D VAE decoder!
+        // Drop KV cache, base_hidden, and RoPE tables, reset scratch arena, and release ephemeral
+        // buffers / unpin streamed MoE weights so `varena` can demand-reclaim only if the 3D VAE
+        // decoder needs VRAM (preserving resident 80B MoE weights on 180 GiB B200s).
         drop(kv_cache);
         drop(base_hidden);
         drop(rope_full);
         drop(rope_tail);
         ctx.begin_step();
         ctx.engine().release_ephemeral_buffers();
-        ctx.engine().reclaim_driver_room();
 
         // Stage 4: Stage-scoped 3D VAE decode of Pass-1 (1 MP -> RGB u8 HWC).
         let dec_f32 = ctx.scope(|s| {
@@ -1783,7 +1783,6 @@ impl HunyuanImage3Pipeline {
         })?;
         ctx.begin_step();
         ctx.engine().release_ephemeral_buffers();
-        ctx.engine().reclaim_driver_room();
 
         let (final_rgb, out_w, out_h) = if mp <= HUNYUAN_TILED_THRESHOLD_MP {
             self.refine_pass2_full_frame(
@@ -2116,14 +2115,14 @@ impl HunyuanImage3Pipeline {
             on_step(pass1_steps + step_idx, total_steps, step_ms);
         }
 
-        // Drop KV cache, base_hidden, and RoPE tables, reclaim VMM before tiled 3D VAE decode!
+        // Drop KV cache, base_hidden, and RoPE tables and release ephemeral buffers before tiled
+        // 3D VAE decode (leaving resident MoE weights intact when VRAM headroom suffices).
         drop(kv_cache);
         drop(base_hidden);
         drop(rope_full);
         drop(rope_tail);
         ctx.begin_step();
         ctx.engine().release_ephemeral_buffers();
-        ctx.engine().reclaim_driver_room();
 
         let dec_f32 = ctx.scope(|s| {
             let lat_final_bf16 = to_dtype(s, &latents_f32, DType::Bf16)?;
@@ -2511,13 +2510,12 @@ impl HunyuanImage3Pipeline {
             on_step(pass1_steps + step_idx, total_steps, step_ms);
         }
 
-        // Drop KV cache and RoPE tables, reclaim VMM before tiled 3D VAE decode!
+        // Drop KV cache and RoPE tables and release ephemeral buffers before tiled 3D VAE decode.
         drop(kv_cache);
         drop(tile_rope_tables);
         drop(rope_prefix);
         ctx.begin_step();
         ctx.engine().release_ephemeral_buffers();
-        ctx.engine().reclaim_driver_room();
 
         let dec_f32 = ctx.scope(|s| {
             let lat_final_bf16 =

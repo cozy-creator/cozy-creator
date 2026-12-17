@@ -2831,7 +2831,7 @@ impl UlyssesLtx25Driver {
         );
         let (cached, evicted_dev) = f_cache.take_matching_or_evict(&f_key);
         if let Some(ev_dev) = evicted_dev {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+            let _ = crate::vram_authority::reclaim_after_eviction(ev_dev);
         }
         let mut pipeline = match cached {
             Some(FollowerDitRunner::Ltx25 { pipeline }) => pipeline,

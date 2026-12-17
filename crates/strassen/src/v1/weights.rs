@@ -3785,8 +3785,9 @@ impl<B> StreamedBlocks<B> {
     /// without dropping pre-packed host-RAM regions or VA reservations.
     ///
     /// Call after denoising completes and before heavy downstream stages (e.g., LTX-2.5 3D causal
-    /// Video VAE decode) or `Map(Level::Ram)` demotion so `strassen::alloc::reclaim_idle` can
-    /// cleanly unmap 100% of idle DiT block physical VRAM pages back to CUDA. Subsequent calls to
+    /// Video VAE decode) or `Map(Level::Ram)` demotion so `varena` demand-reclaim (or
+    /// `cozy-runtime::vram_authority`) can cleanly unmap idle DiT block physical VRAM pages only
+    /// when VRAM pressure requires it. Subsequent calls to
     /// [`Self::for_each_with_geometry`] transparently re-activate the plan and re-populate blocks.
     pub fn deactivate_plan(&mut self) {
         #[cfg(feature = "cuda")]

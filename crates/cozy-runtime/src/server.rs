@@ -5169,7 +5169,7 @@ impl ExecutorSession {
                                     0,
                                 );
                                 for &d in devs {
-                                    let _ = strassen::internal::alloc::reclaim_idle(d, true);
+                                    let _ = crate::vram_authority::reclaim_device_vram(d);
                                 }
                                 invalidated_incoming = true;
                                 active_required = active_required.max(full_required_headroom);
@@ -5313,7 +5313,7 @@ impl ExecutorSession {
                             if let Some(other) = self.constructions.get_mut(name) {
                                 other.clear_warm_runner(false);
                                 for &d in devs {
-                                    let _ = strassen::internal::alloc::reclaim_idle(d, true);
+                                    let _ = crate::vram_authority::reclaim_device_vram(d);
                                 }
                                 invalidated_incoming = true;
                                 true
@@ -6957,8 +6957,7 @@ pub(crate) fn build_gpu_engine(
 pub(crate) fn reclaim_gpu_idle(device: i32) {
     #[cfg(feature = "cuda")]
     {
-        strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(device);
-        let _ = strassen::internal::alloc::reclaim_idle(device, true);
+        let _ = crate::vram_authority::reclaim_device_vram_with_cudnn(device);
     }
     #[cfg(not(feature = "cuda"))]
     {

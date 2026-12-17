@@ -2339,7 +2339,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send + ?Sized>(
                 );
                 let (cached, evicted_dev) = f_cache.take_matching_or_evict(&f_key);
                 if let Some(ev_dev) = evicted_dev {
-                    let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+                    let _ = crate::vram_authority::reclaim_after_eviction(ev_dev);
                 }
                 let (f_engine, mut f_pipeline) = match cached {
                     Some(FollowerDitRunner::Kandinsky6 { engine, pipeline }) => (engine, pipeline),

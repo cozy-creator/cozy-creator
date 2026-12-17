@@ -1157,7 +1157,9 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
                     let _ = engine.release_cudnn_scratch();
                 },
                 || {
-                    let _ = strassen::internal::alloc::reclaim_idle(engine.device_ordinal(), true);
+                    let _ = crate::vram_authority::reclaim_device_vram_with_cudnn(
+                        engine.device_ordinal(),
+                    );
                 },
             );
         }

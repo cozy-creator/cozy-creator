@@ -1222,19 +1222,13 @@ impl Ltx25Pipeline {
         self.weights.blocks.deactivate_plan();
     }
 
-    /// Release ephemeral DiT GPU scratch buffers, deactivate the streamed-block streaming plan,
-    /// and reclaim idle physical VRAM pages back to CUDA while keeping host-RAM `PackedHostRegion`
-    /// weight buffers intact for fast warm reuse.
-    ///
-    /// Call after Stage-2 denoising and before 3D causal Video VAE decode so consumer GPUs
-    /// (`<= 32 GiB`, e.g. RTX 5090) have full VRAM headroom for VAE decode without OOM.
+    /// Release ephemeral DiT GPU scratch buffers and deactivate the streamed-block streaming plan
+    /// so `varena` can demand-reclaim unpinned DiT weight pages if downstream stages (e.g. 3D
+    /// causal Video VAE decode on <= 32 GiB consumer GPUs) need VRAM, while keeping resident
+    /// weights intact whenever ample headroom already exists.
     pub fn release_streamed_residency(&mut self) {
         self.weights.blocks.deactivate_plan();
         self.engine.release_ephemeral_buffers();
-        #[cfg(feature = "cuda")]
-        if self.engine.is_cuda() {
-            let _ = strassen::internal::alloc::reclaim_idle(self.engine.device_ordinal(), true);
-        }
     }
 
     /// Execute a full multi-step Audio+Video denoising pass (supports T2V and I2V per-frame AdaLN).

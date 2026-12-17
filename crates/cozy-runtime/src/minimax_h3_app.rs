@@ -2858,7 +2858,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                     .with_flag("trunk", follower_trunk);
                     let (cached, evicted_dev) = slot.take_matching_or_evict(&follower_key);
                     if let Some(ev) = evicted_dev {
-                        let _ = strassen::internal::alloc::reclaim_idle(ev, true);
+                        let _ = crate::vram_authority::reclaim_after_eviction(ev);
                     }
                     let (f_engine, mut f_pipeline, f_adapters, f_turbo) = match cached {
                         Some(FollowerDitRunner::MinimaxH3 {
