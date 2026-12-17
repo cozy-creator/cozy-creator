@@ -420,8 +420,9 @@ pub mod gpu {
     };
     use crate::{
         FLUX2_DEV_DEFAULT_GUIDANCE, FLUX2_PATCH_PX, FLUX2_TURBO_DEFAULT_GUIDANCE, Flux2Config,
-        Flux2Model, Flux2StepState, Flux2Transformer, attn_backend_to_v1, deterministic_bf16_vec,
+        Flux2Model, Flux2StepState, Flux2Transformer, attn_backend_to_v1,
     };
+    use strassen_components::fixture::deterministic_bf16_vec;
     use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
     use strassen::ctx::StepCtx;
     use strassen::engine::{Engine, EngineConfig};
