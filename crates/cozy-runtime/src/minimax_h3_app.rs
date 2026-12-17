@@ -125,6 +125,56 @@ use crate::server::{send_progress_frame, send_stage_frame};
 use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, local_file_fingerprint};
 
+/// RAII session guard that binds per-request adapters and optional multi-GPU [`ProcessGroup`]
+/// onto a [`MinimaxH3Pipeline`] and guarantees cleanup on a single shared exit/drop path across
+/// success, cancellation, error, and panic — strictly AFTER both video and audio gathers finish.
+struct H3PipelineSessionGuard<'a> {
+    pipeline: &'a mut MinimaxH3Pipeline,
+    clear_ctx_on_drop: bool,
+    release_ephemeral_on_drop: bool,
+}
+
+impl<'a> H3PipelineSessionGuard<'a> {
+    fn attach(
+        pipeline: &'a mut MinimaxH3Pipeline,
+        dist: Option<Arc<strassen::engine::ProcessGroup>>,
+        loras: Option<Arc<LoraSet>>,
+        pdd8_heads: Option<Arc<PddOutputHeads>>,
+        adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
+        clear_ctx_on_drop: bool,
+        release_ephemeral_on_drop: bool,
+    ) -> Self {
+        pipeline.set_dist(dist);
+        pipeline.set_loras(loras);
+        pipeline.set_pdd8_heads(pdd8_heads);
+        pipeline.set_adaln_tables(adaln_tables);
+        Self {
+            pipeline,
+            clear_ctx_on_drop,
+            release_ephemeral_on_drop,
+        }
+    }
+
+    fn pipeline(&mut self) -> &mut MinimaxH3Pipeline {
+        self.pipeline
+    }
+}
+
+impl Drop for H3PipelineSessionGuard<'_> {
+    fn drop(&mut self) {
+        self.pipeline.set_loras(None);
+        self.pipeline.set_pdd8_heads(None);
+        self.pipeline.set_adaln_tables(None);
+        self.pipeline.set_dist(None);
+        if self.clear_ctx_on_drop {
+            self.pipeline.clear_cached_ctx();
+        }
+        if self.release_ephemeral_on_drop {
+            self.pipeline.engine().release_ephemeral_buffers();
+        }
+    }
+}
+
 /// Default video duration in seconds when omitted from the request payload.
 pub const H3_DEFAULT_DURATION_S: u32 = 5;
 /// Default full denoising steps for MiniMax-H3 (Owner decision 2026-12-13: matches
@@ -2756,9 +2806,6 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
     let active_lora_set = built_adapters.lora_set;
     let active_pdd8_heads = built_adapters.pdd8_heads;
     let active_adaln_tables = built_adapters.adaln_tables;
-    pipeline.set_loras(active_lora_set.clone());
-    pipeline.set_pdd8_heads(active_pdd8_heads.clone());
-    pipeline.set_adaln_tables(active_adaln_tables.clone());
 
     // 6. Execute `MinimaxH3Pipeline::denoise_ref2va` (single-GPU or multi-GPU Ulysses SP).
     // Emit `"denoising"` 0/N immediately before Step 1 so phase telemetry separates preparation
@@ -2783,6 +2830,15 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
         target_audio_rows,
         target_audio_cols,
     ) = {
+        let mut rank0_guard = H3PipelineSessionGuard::attach(
+            pipeline,
+            None,
+            active_lora_set.clone(),
+            active_pdd8_heads.clone(),
+            active_adaln_tables.clone(),
+            false,
+            false,
+        );
         #[cfg(feature = "cuda")]
         let multi_gpu_active = multi_gpu.filter(|mg| mg.target_devices.len() > 1);
         #[cfg(not(feature = "cuda"))]
@@ -2813,8 +2869,9 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                 mg.target_devices,
                 Arc::clone(&cancel_flag),
                 |_dev0, pg0| {
-                    pipeline.engine().make_current()?;
-                    pipeline.set_dist(Some(pg0));
+                    let p0 = rank0_guard.pipeline();
+                    p0.engine().make_current()?;
+                    p0.set_dist(Some(pg0));
                     let mut cb = IpcStepCallbacks::new(
                         request_id,
                         "denoising",
@@ -2824,7 +2881,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                         writer,
                     );
                     let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
-                    let denoise_res = pipeline.denoise_ref2va(
+                    let denoise_res = p0.denoise_ref2va(
                         &mut plan,
                         clips_opt,
                         &schedule,
@@ -2840,7 +2897,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                         return Ok(None);
                     }
                     let denoise = denoise_res?;
-                    let gathered = pipeline.gather_ref2va_targets_to_rank0(&plan, &denoise)?;
+                    let gathered = p0.gather_ref2va_targets_to_rank0(&plan, &denoise)?;
                     drop(denoise);
                     Ok(gathered)
                 },
@@ -2894,46 +2951,50 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                     };
 
                     f_engine.make_current()?;
-                    f_pipeline.set_dist(Some(pg));
-                    f_pipeline.set_loras(shared_loras.clone());
-                    f_pipeline.set_pdd8_heads(shared_pdd8.clone());
-                    f_pipeline.set_adaln_tables(shared_adaln.clone());
-
-                    let mut local_plan = (*shared_plan).clone();
-                    let mut local_clips = (*shared_clips).clone();
-                    let clips_opt = local_clips.releases().then_some(&mut local_clips);
-                    let mut cb = FollowerCancelCallbacks {
-                        cancel: Arc::clone(&follower_cancel),
-                    };
-                    let denoise_res = f_pipeline.denoise_ref2va(
-                        &mut local_plan,
-                        clips_opt,
-                        &shared_schedule,
-                        &shared_hs_bf16,
-                        QuantPolicy::auto(),
-                        follower_attn_policy.clone(),
-                        &mut cb,
-                    );
-                    f_pipeline.set_loras(None);
-                    f_pipeline.set_pdd8_heads(None);
-                    f_pipeline.set_adaln_tables(None);
-                    let res = match denoise_res {
-                        Ok(denoise) => {
-                            let g = if follower_cancel.load(Ordering::Acquire) {
-                                Ok(())
-                            } else {
-                                f_pipeline
-                                    .gather_ref2va_targets_to_rank0(&local_plan, &denoise)
-                                    .map(|_| ())
-                            };
-                            drop(denoise);
-                            g
+                    // Keep `dist`, cached `StepCtx`, and adapters alive through BOTH video and
+                    // audio gathers; `H3PipelineSessionGuard` cleans up on a single shared exit
+                    // path covering success, cancellation, error, and panic.
+                    let res = {
+                        let mut f_guard = H3PipelineSessionGuard::attach(
+                            &mut f_pipeline,
+                            Some(pg),
+                            shared_loras.clone(),
+                            shared_pdd8.clone(),
+                            shared_adaln.clone(),
+                            true,
+                            true,
+                        );
+                        let mut local_plan = (*shared_plan).clone();
+                        let mut local_clips = (*shared_clips).clone();
+                        let clips_opt = local_clips.releases().then_some(&mut local_clips);
+                        let mut cb = FollowerCancelCallbacks {
+                            cancel: Arc::clone(&follower_cancel),
+                        };
+                        let denoise_res = f_guard.pipeline().denoise_ref2va(
+                            &mut local_plan,
+                            clips_opt,
+                            &shared_schedule,
+                            &shared_hs_bf16,
+                            QuantPolicy::auto(),
+                            follower_attn_policy.clone(),
+                            &mut cb,
+                        );
+                        match denoise_res {
+                            Ok(denoise) => {
+                                let g = if follower_cancel.load(Ordering::Acquire) {
+                                    Ok(())
+                                } else {
+                                    f_guard
+                                        .pipeline()
+                                        .gather_ref2va_targets_to_rank0(&local_plan, &denoise)
+                                        .map(|_| ())
+                                };
+                                drop(denoise);
+                                g
+                            }
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
                     };
-                    f_pipeline.set_dist(None);
-                    f_pipeline.clear_cached_ctx();
-                    f_engine.release_ephemeral_buffers();
                     if res.is_ok() {
                         slot.insert(
                             follower_key,
@@ -2948,10 +3009,6 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                     res
                 },
             );
-            pipeline.set_dist(None);
-            pipeline.set_loras(None);
-            pipeline.set_pdd8_heads(None);
-            pipeline.set_adaln_tables(None);
             if cancel_flag.load(Ordering::Acquire) {
                 return Ok(cancelled_h3_output(req));
             }
@@ -2961,7 +3018,6 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
             gathered
         } else {
             let _ = multi_gpu_active;
-            pipeline.set_dist(None);
             let mut cb = IpcStepCallbacks::new(
                 request_id,
                 "denoising",
@@ -2971,7 +3027,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                 writer,
             );
             let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
-            let denoise_res = pipeline.denoise_ref2va(
+            let denoise_res = rank0_guard.pipeline().denoise_ref2va(
                 &mut plan,
                 clips_opt,
                 &schedule,
@@ -2980,10 +3036,6 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                 attn_policy,
                 &mut cb,
             );
-            // Clear per-request adapters cleanly so they never leak to a subsequent request on the same pipeline.
-            pipeline.set_loras(None);
-            pipeline.set_pdd8_heads(None);
-            pipeline.set_adaln_tables(None);
 
             if let Some(io_err) = cb.take_io_error() {
                 return Err(Error::Io(io_err));
@@ -3011,7 +3063,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                 writer,
             );
             let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
-            let denoise_res = pipeline.denoise_ref2va(
+            let denoise_res = rank0_guard.pipeline().denoise_ref2va(
                 &mut plan,
                 clips_opt,
                 &schedule,
@@ -3020,9 +3072,6 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send + ?Sized>(
                 attn_policy,
                 &mut cb,
             );
-            pipeline.set_loras(None);
-            pipeline.set_pdd8_heads(None);
-            pipeline.set_adaln_tables(None);
 
             if let Some(io_err) = cb.take_io_error() {
                 return Err(Error::Io(io_err));

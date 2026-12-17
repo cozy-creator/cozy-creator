@@ -6052,44 +6052,47 @@ pub fn assemble_fibo2_bundles_from_15_layers_f32(
         )));
     }
 
-    // 1. Per-layer float32 unit-RMSNorm (`eps = 1e-6`) -> BF16 `[15][seq_len * layer_dim * 2]`.
-    let layer_bytes = seq_len * layer_dim * 2;
-    let mut norm_layers: Vec<Vec<u8>> = (0..NUM_UNIQUE)
-        .map(|_| Vec::with_capacity(layer_bytes))
-        .collect();
+    // Map the 5 unique injection bundles (`b_idx = 1..=5`, where bundle 3 == bundle 0 `[8,19,30]`)
+    // directly to their 3 source slots in `FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES`. Normalizing
+    // straight into the 5 bundle buffers eliminates the 75 MiB intermediate `norm_layers` copy
+    // while preserving the exact FP32 reduction order (`sum(v*v) * inv_d`).
+    let unique = &fibo_2::FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES;
+    debug_assert_eq!(
+        fibo_2::FIBO2_TEXT_BUNDLES_LAYER_OUT[0],
+        fibo_2::FIBO2_TEXT_BUNDLES_LAYER_OUT[3],
+        "bundle 0 (perceiver) and bundle 3 (layer 22) share [8, 19, 30]"
+    );
+    let bundle_u_idx: [[usize; 3]; 5] = std::array::from_fn(|k| {
+        let tri = fibo_2::FIBO2_TEXT_BUNDLES_LAYER_OUT[k + 1];
+        [
+            unique.iter().position(|&x| x == tri[0]).expect("valid l_out"),
+            unique.iter().position(|&x| x == tri[1]).expect("valid l_out"),
+            unique.iter().position(|&x| x == tri[2]).expect("valid l_out"),
+        ]
+    });
+
+    let cap_feat_dim = layer_dim * 3;
+    let bundle_bytes = seq_len * cap_feat_dim * 2;
+    let mut unique_bundles: [Vec<u8>; 5] = std::array::from_fn(|_| Vec::with_capacity(bundle_bytes));
     let inv_d = 1.0_f32 / (layer_dim as f32);
     for s in 0..seq_len {
         let row_base = s * expected_dim;
-        for (u, dst) in norm_layers.iter_mut().enumerate() {
-            let src = &raw.data_f32[row_base + u * layer_dim..row_base + (u + 1) * layer_dim];
-            let mean_sq: f32 = src.iter().map(|&v| v * v).sum::<f32>() * inv_d;
-            let inv_rms = 1.0_f32 / (mean_sq + 1e-6_f32).sqrt();
-            for &v in src {
-                dst.extend_from_slice(&f32_to_bf16_bits(v * inv_rms).to_le_bytes());
+        for (k, dst) in unique_bundles.iter_mut().enumerate() {
+            for &ui in &bundle_u_idx[k] {
+                let src =
+                    &raw.data_f32[row_base + ui * layer_dim..row_base + (ui + 1) * layer_dim];
+                let mean_sq: f32 = src.iter().map(|&v| v * v).sum::<f32>() * inv_d;
+                let inv_rms = 1.0_f32 / (mean_sq + 1e-6_f32).sqrt();
+                for &v in src {
+                    dst.extend_from_slice(&f32_to_bf16_bits(v * inv_rms).to_le_bytes());
+                }
             }
         }
     }
 
-    // Map each bundle's 3 `l_out` indices into indices `0..15` within `FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES`.
-    let unique = &fibo_2::FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES;
-    let cap_feat_dim = layer_dim * 3;
-    let row_layer_bytes = layer_dim * 2;
-    let bundles_bf16: [Vec<u8>; 6] = std::array::from_fn(|b_idx| {
-        let tri = fibo_2::FIBO2_TEXT_BUNDLES_LAYER_OUT[b_idx];
-        let u_idx = [
-            unique.iter().position(|&x| x == tri[0]).expect("valid l_out"),
-            unique.iter().position(|&x| x == tri[1]).expect("valid l_out"),
-            unique.iter().position(|&x| x == tri[2]).expect("valid l_out"),
-        ];
-        let mut out = Vec::with_capacity(seq_len * cap_feat_dim * 2);
-        for s in 0..seq_len {
-            let off = s * row_layer_bytes;
-            for &ui in &u_idx {
-                out.extend_from_slice(&norm_layers[ui][off..off + row_layer_bytes]);
-            }
-        }
-        out
-    });
+    let [b1, b2, b3, b4, b5] = unique_bundles;
+    let b0 = b3.clone();
+    let bundles_bf16 = [b0, b1, b2, b3, b4, b5];
 
     Ok(fibo_2::Fibo2TextBundles {
         bundles_bf16,

@@ -16,7 +16,7 @@ use strassen::graph::{StepGraph, geometry_hash};
 use strassen::nn::{
     self, Attention, AttnSpec, GateMode, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
 };
-use strassen::tensor::{DType, Tensor};
+use strassen::tensor::{DType, StorageRef, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 use strassen_components::hires::ntk_by_parts_scaled_omega;
@@ -1277,8 +1277,61 @@ impl BriaFibo2Transformer2DModel {
         })
     }
 
+    /// Compute the dynamic Perceiver gist token count for a text sequence of `text_len` tokens.
+    pub fn compute_gist_for_len(&self, text_len: usize) -> usize {
+        compute_gist_count(
+            text_len,
+            self.config.min_num_gist_tokens,
+            self.config.max_num_gist_tokens,
+            self.config.gist_step,
+            self.config.gist_min_text_len,
+            self.config.gist_max_text_len,
+        )
+    }
+
+    /// Run `perceiver` once on `perceiver_bundle` (`[B, S_txt, cap_feat_dim]`) and return a newly
+    /// persisted gist tensor plus `num_gist` (rewinding scratch immediately).
+    pub fn precompute_gist(
+        &self,
+        ctx: &StepCtx,
+        perceiver_bundle: &Tensor,
+    ) -> Result<(Tensor, usize)> {
+        let text_len = perceiver_bundle.dim(1)?;
+        let num_gist = self.compute_gist_for_len(text_len);
+        let gist = ctx.scope(|s| {
+            let gist_scratch = self
+                .pinned
+                .with_pinned(s, |p| p.perceiver.forward(s, perceiver_bundle, num_gist))?;
+            persist_tensor(s, &gist_scratch)
+        })?;
+        Ok((gist, num_gist))
+    }
+
+    /// Run `perceiver` once on `perceiver_bundle` (`[B, S_txt, cap_feat_dim]`) and copy the
+    /// resulting gist tokens directly into caller-owned persistent `dst_gist` (rewinding scratch).
+    pub fn precompute_gist_into(
+        &self,
+        ctx: &StepCtx,
+        perceiver_bundle: &Tensor,
+        dst_gist: &mut Tensor,
+    ) -> Result<usize> {
+        let text_len = perceiver_bundle.dim(1)?;
+        let num_gist = self.compute_gist_for_len(text_len);
+        ctx.scope(|s| {
+            let gist_scratch = self
+                .pinned
+                .with_pinned(s, |p| p.perceiver.forward(s, perceiver_bundle, num_gist))?;
+            nn::copy_into(s, &gist_scratch, dst_gist)
+        })?;
+        Ok(num_gist)
+    }
+
     /// Run `perceiver` once on `encoder_bundles` (`[B, 6, S_txt, cap_feat_dim]` or slice of 6
     /// `[B, S_txt, cap_feat_dim]` tensors) and persist gist + injection bundles across steps.
+    ///
+    /// Injection bundles that are ALREADY contiguous persistent tensors (such as host uploads from
+    /// `StepCtx::from_host_bf16`) are retained zero-copy via `Tensor::clone()`; scratch or
+    /// non-contiguous inputs are copied into persistent buffers so scratch callers remain safe.
     pub fn precompute_text(
         &self,
         ctx: &StepCtx,
@@ -1291,23 +1344,16 @@ impl BriaFibo2Transformer2DModel {
                 bundles.len()
             )));
         }
-        let text_len = bundles[0].dim(1)?;
-        let num_gist = compute_gist_count(
-            text_len,
-            self.config.min_num_gist_tokens,
-            self.config.max_num_gist_tokens,
-            self.config.gist_step,
-            self.config.gist_min_text_len,
-            self.config.gist_max_text_len,
-        );
-        let gist_scratch = self
-            .pinned
-            .with_pinned(ctx, |p| p.perceiver.forward(ctx, &bundles[0], num_gist))?;
-        let gist = persist_tensor(ctx, &gist_scratch)?;
+        let (gist, num_gist) = self.precompute_gist(ctx, &bundles[0])?;
 
         let mut injection_bundles = Vec::with_capacity(self.config.injection_layer_ids.len());
         for b in &bundles[1..] {
-            injection_bundles.push(persist_tensor(ctx, b)?);
+            b.validate_live()?;
+            if matches!(b.storage(), StorageRef::Persistent(_)) && b.is_contiguous() {
+                injection_bundles.push(b.clone());
+            } else {
+                injection_bundles.push(persist_tensor(ctx, b)?);
+            }
         }
         Ok(Fibo2PrecomputedText {
             gist,

@@ -13008,6 +13008,22 @@ impl StrassenConvVaeOps {
         self.cv().bilinear_interpolate_nchw_bf16.is_some()
     }
 
+    pub fn has_bicubic_interpolate(&self, dtype: crate::tensor::DType) -> bool {
+        match dtype {
+            crate::tensor::DType::Bf16 => self.cv().bicubic_interpolate_nchw_bf16.is_some(),
+            crate::tensor::DType::F32 => self.cv().bicubic_interpolate_nchw_f32.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn has_nchw_to_rgb8(&self, dtype: crate::tensor::DType) -> bool {
+        match dtype {
+            crate::tensor::DType::Bf16 => self.cv().nchw_to_rgb8_bf16.is_some(),
+            crate::tensor::DType::F32 => self.cv().nchw_to_rgb8_f32.is_some(),
+            _ => false,
+        }
+    }
+
     pub fn has_mul_spatial_gate_bf16(&self) -> bool {
         self.cv().mul_spatial_gate_nchw_bf16.is_some()
     }
@@ -13818,6 +13834,97 @@ impl StrassenConvVaeOps {
                 out_h as c_int,
                 out_w as c_int,
                 c_int::from(align_corners),
+                stream.raw(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bicubic_interpolate_nchw(
+        &self,
+        dtype: crate::tensor::DType,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        batch: usize,
+        channels: usize,
+        in_h: usize,
+        in_w: usize,
+        out_h: usize,
+        out_w: usize,
+        align_corners: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::tensor::DType::Bf16 => (
+                "strassen_bicubic_interpolate_nchw_bf16",
+                self.cv()
+                    .bicubic_interpolate_nchw_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_bicubic_interpolate_nchw_bf16"))?,
+            ),
+            crate::tensor::DType::F32 => (
+                "strassen_bicubic_interpolate_nchw_f32",
+                self.cv()
+                    .bicubic_interpolate_nchw_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_bicubic_interpolate_nchw_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA bicubic_interpolate_nchw requires BF16 or F32 (got {other})"
+                )));
+            }
+        };
+        // SAFETY: Caller supplies valid NCHW src/dst device buffers matching `dtype`.
+        check_cu(name, unsafe {
+            f(
+                src as *const c_void,
+                dst as *mut c_void,
+                batch as c_int,
+                channels as c_int,
+                in_h as c_int,
+                in_w as c_int,
+                out_h as c_int,
+                out_w as c_int,
+                c_int::from(align_corners),
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn nchw_to_rgb8(
+        &self,
+        dtype: crate::tensor::DType,
+        src: CuDevicePtr,
+        dst: CuDevicePtr,
+        batch: usize,
+        hw: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let (name, f) = match dtype {
+            crate::tensor::DType::Bf16 => (
+                "strassen_nchw_to_rgb8_bf16",
+                self.cv()
+                    .nchw_to_rgb8_bf16
+                    .ok_or_else(|| Self::missing_sym("strassen_nchw_to_rgb8_bf16"))?,
+            ),
+            crate::tensor::DType::F32 => (
+                "strassen_nchw_to_rgb8_f32",
+                self.cv()
+                    .nchw_to_rgb8_f32
+                    .ok_or_else(|| Self::missing_sym("strassen_nchw_to_rgb8_f32"))?,
+            ),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "CUDA nchw_to_rgb8 requires BF16 or F32 (got {other})"
+                )));
+            }
+        };
+        // SAFETY: Caller supplies valid NCHW `[batch, 3, hw]` src and `[batch, hw, 3]` U8 dst buffers.
+        check_cu(name, unsafe {
+            f(
+                src as *const c_void,
+                dst as *mut c_void,
+                batch as c_int,
+                hw as i64,
                 stream.raw(),
             )
         })

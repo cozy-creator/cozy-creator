@@ -1707,10 +1707,21 @@ impl MinimaxH3Model {
         self.estimate_activation_bytes_chunked(batch, total_tokens, None)
     }
 
-    /// Estimate peak activation & scratch bytes for `total_tokens` with optional query/token
-    /// activation chunking (`chunk_tokens` shrinks `work_buf`, `q_buf`, `attn_out`, and `ff_chunk`
-    /// while keeping exact full-sequence attention over `k_buf`/`v_buf`, allowing 15s `109k`-token
-    /// MiniMax-H3 to plan & execute inside 6–8 GiB VRAM).
+    /// Estimate peak activation & scratch bytes for `total_tokens` with optional token-chunking
+    /// (`chunk_tokens`).
+    ///
+    /// Accurately tracks the two sequential block phases in `MinimaxH3Block::forward`:
+    /// - **Phase 2 (`attn`, inside `s.scope_mut`)**: `packed_hidden (S*H)` plus the full-sequence
+    ///   `q_full`/`k_full`/`v_full`/`attn_out` (`4*S*inner`) tensors remain simultaneously live
+    ///   (the current runner chunks `norm1`/`to_out` work buffers to `chunk*H` without yet striping
+    ///   `q_full`/`attn_out`), plus attention/quantization workspace.
+    /// - **Phase 3 (`ffn`, after `s_attn` rewinds Q/K/V/AttnOut)**: `packed_hidden (S*H)` plus
+    ///   chunked `n2`/`ff_out` (`2*ff_chunk*H`) and SwiGLU (`ff_chunk*3*FF`, `ff_chunk <= 8192`),
+    ///   plus workspace.
+    ///
+    /// Returns `max(attn_phase_bytes, ffn_phase_bytes)` so estimates never underreport below the
+    /// live 5-tensor attention peak (`2 * B * S * (4 * inner + H)`, e.g. `6.925 GiB` at 15s
+    /// `109,190` tokens before workspace and weights).
     pub fn estimate_activation_bytes_chunked(
         &self,
         batch: u32,
@@ -1724,13 +1735,16 @@ impl MinimaxH3Model {
         let ff = self.config.ffn_dim;
         let chunk = chunk_tokens.map_or(s, |c| (c as u64).clamp(1, s.max(1)));
         let ff_chunk = chunk.min(8192);
-        // Full-sequence: `packed_hidden (S*H)` + `K/V (2*S*inner)`.
-        // Chunked: `work_buf (chunk*H)` + `Q/AttnOut (2*chunk*inner)` + `SwiGLU (ff_chunk*3*FF)`.
-        let hidden_bytes = b * (s + chunk) * h * 2;
-        let qkv_attn_bytes = b * (2 * s + 2 * chunk) * inner * 2;
-        let ff_chunk_bytes = b * ff_chunk * (3 * ff) * 2;
         let workspace_bytes = 48 * 1024 * 1024_u64;
-        hidden_bytes + qkv_attn_bytes + ff_chunk_bytes + workspace_bytes
+
+        // Phase 2 (`attn`): live `packed_hidden (S*H)` + `work_buf (chunk*H)` + full `Q/K/V/O (4*S*inner)`.
+        let attn_phase_bytes =
+            b * (s + chunk) * h * 2 + b * (4 * s) * inner * 2 + workspace_bytes;
+        // Phase 3 (`ffn`): after `s_attn` rewinds Q/K/V/O; `packed_hidden (S*H)` + `n2/ff_out (2*ff_chunk*H)` + `SwiGLU`.
+        let ffn_phase_bytes =
+            b * (s + 2 * ff_chunk) * h * 2 + b * ff_chunk * (3 * ff) * 2 + workspace_bytes;
+
+        attn_phase_bytes.max(ffn_phase_bytes)
     }
 
     /// Recommend an automatic activation `--chunk-tokens` size when VRAM is tight (`<= 8.5 GiB`)
@@ -2421,48 +2435,65 @@ mod tests {
     }
 
     #[test]
-    fn fifteen_second_109k_tokens_plans_under_6gib_with_activation_chunking() {
+    fn fifteen_second_109k_tokens_activation_estimate_matches_live_tensors() {
         let model = MinimaxH3Model::fl2va();
         let geom_15s = H3SequenceGeometry::for_duration(1344, 768, 15, 128, vec![]).unwrap();
-        assert!(geom_15s.total_tokens > 100_000);
+        assert_eq!(geom_15s.total_tokens, 109_190);
         let gib = 1u64 << 30;
-        let auto_chunk = MinimaxH3Model::recommended_chunk_tokens(Some(6 * gib), geom_15s.total_tokens);
+        let auto_chunk =
+            MinimaxH3Model::recommended_chunk_tokens(Some(6 * gib), geom_15s.total_tokens);
         assert_eq!(auto_chunk, Some(2048));
+
+        // Exact lower bound of the five full-sequence BF16 tensors simultaneously live during
+        // Phase 2 (`packed_hidden`, `q_full`, `k_full`, `v_full`, `attn_out`):
+        // `2 * 109_190 * (4 * 7168 + 5376) = 7,435,402,240` bytes (~6.925 GiB).
+        let s = geom_15s.total_tokens as u64;
+        let five_live_tensors =
+            2 * s * (4 * model.config.attn_inner_dim() + model.config.hidden_size);
+        assert_eq!(five_live_tensors, 7_435_402_240);
 
         let unchunked = model.estimate_activation_bytes_for_tokens(1, geom_15s.total_tokens);
         let chunked = model.estimate_activation_bytes_chunked(1, geom_15s.total_tokens, auto_chunk);
         assert!(
-            chunked + 3 * gib < unchunked,
-            "expected activation chunking to save >3 GiB (unchunked={unchunked}, chunked={chunked})"
+            chunked >= five_live_tensors,
+            "chunked estimate ({chunked}) must never underreport below the 5 live tensors ({five_live_tensors})"
         );
-        let p6_bf16 =
-            model.plan_vmm_streaming_chunked(6 * gib, &geom_15s, QuantLane::Bf16, auto_chunk);
         assert!(
-            p6_bf16.resident_block_slots >= 1,
-            "expected >=1 resident BF16 block at 6 GiB with chunking, got {:?}",
-            p6_bf16
+            chunked + gib < unchunked,
+            "chunking norm1/to_out work_buf should save >1 GiB (unchunked={unchunked}, chunked={chunked})"
         );
+
+        // Without true query/output striping, 15s 109k tokens cannot fit inside 6 GiB VRAM:
+        // the planner must honestly report 0 resident block slots rather than green-lighting 6 GiB.
         let p6_int8 = model.plan_vmm_streaming_chunked(
             6 * gib,
             &geom_15s,
             QuantLane::Int8ConvRot,
             auto_chunk,
         );
-        assert!(
-            p6_int8.resident_block_slots >= 1,
-            "expected >=1 resident INT8 block at 6 GiB with chunking, got {:?}",
-            p6_int8
+        assert!(p6_int8.activation_bytes > 6 * gib);
+        assert_eq!(p6_int8.resident_block_slots, 0);
+        assert_eq!(p6_int8.available_cache_bytes, 0);
+
+        // On 12 GiB / 16 GiB consumer cards, the honest ~6.99 GiB activation peak leaves room for
+        // double-buffered INT8 block streaming.
+        let p12_int8 = model.plan_vmm_streaming_chunked(
+            12 * gib,
+            &geom_15s,
+            QuantLane::Int8ConvRot,
+            auto_chunk,
         );
-        let p8_int8 = model.plan_vmm_streaming_chunked(
-            8 * gib,
+        assert!(
+            p12_int8.resident_block_slots >= 2,
+            "expected >=2 resident INT8 blocks at 12 GiB, got {:?}",
+            p12_int8
+        );
+        let p16_int8 = model.plan_vmm_streaming_chunked(
+            16 * gib,
             &geom_15s,
             QuantLane::Int8ConvRot,
             Some(4096),
         );
-        assert!(
-            p8_int8.resident_block_slots >= 2,
-            "expected >=2 resident INT8 blocks at 8 GiB with chunking, got {:?}",
-            p8_int8
-        );
+        assert!(p16_int8.resident_block_slots > p12_int8.resident_block_slots);
     }
 }

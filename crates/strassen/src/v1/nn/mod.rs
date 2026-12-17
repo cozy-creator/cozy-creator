@@ -30,7 +30,9 @@ pub use conv::{
     CausalConvCache, Conv1d, Conv1dConfig, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose1dConfig,
     PadMode1d, SpatialTileConfig,
 };
-pub use linear::{Linear, LinearPrologue, PreparedFp8Input, PreparedInt8Input};
+pub use linear::{
+    Linear, LinearPrologue, PreparedFp8Input, PreparedInt8Input, PreparedW4a8Weight,
+};
 pub use moe::{
     MoeRouting, MoeRoutingDevice, embedding_lookup, moe_combine_scatter_add,
     moe_combine_scatter_add_device, moe_gather_rows, moe_gather_rows_device, moe_grouped_gemm_bf16,
@@ -42,8 +44,9 @@ pub use ops::{
     batch_norm_eval_nchw, bmm_nt_f32, broadcast_channel_add_in_place, cat, causal_pad3d, cfg_blend,
     clamp_in_place, contiguous, copy_into, deform_conv2d_cuda_if_supported, euler_step_in_place,
     fused_blocks_enabled, gate_residual_in_place, gate_residual_in_place_with_mode, geglu, gelu,
-    gelu_tanh, interpolate_2d_bicubic, interpolate_2d_bilinear, kaiser_sinc_resample1d,
-    l2_normalize_rows_f32, mul, mul_spatial_gate_nchw, pad_1d_replicate, pixel_shuffle_2d,
+    gelu_tanh, has_cuda_compact_bicubic, interpolate_2d_bicubic, interpolate_2d_bilinear,
+    kaiser_sinc_resample1d, l2_normalize_rows_f32, mul, mul_spatial_gate_nchw,
+    nchw_to_rgb8_neg1_pos1_cuda_if_supported, pad_1d_replicate, pixel_shuffle_2d,
     pixel_unshuffle_2d, row_softmax_in_place, scale_in_place, scale_softmax_rows_in_place_f32,
     sigmoid_mul, silu, situ, situ_split, snake_beta, snake1d, swiglu, swiglu_into, swiglu_split,
     tiled_single_head_sdpa_bf16, to_dtype, to_layout, unary, upsample_nearest_2d,
