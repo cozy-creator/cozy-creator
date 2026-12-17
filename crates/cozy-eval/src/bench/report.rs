@@ -1,4 +1,4 @@
-//! Self-contained interactive 4-tab HTML benchmark report generator and direct `cozy-eval`
+//! Self-contained interactive 5-tab HTML benchmark report generator and direct `cozy-eval`
 //! quality scoring integration.
 //!
 //! Emits `<out_dir>/{index.html, report-data.json, assets/}` covering:
@@ -9,7 +9,11 @@
 //! 3. **Cozy vs Old Cozy & Prompt Enhancers** (Old Cozy vs Current Cozy + 3-arm `Raw` / `Official PE`
 //!    / `Qwen-4 PE` with rewritten prompt diffs, rewrite+render timings, `cozy-eval` quality)
 //! 4. **Cozy vs ComfyUI (7 GPUs)** (GPU & verdict filters, precision notes, speedup badges,
-//!    expandable Kernel/GEMM/StepGraph/Varena telemetry inspector).
+//!    expandable Kernel/GEMM/StepGraph/Varena telemetry inspector)
+//! 5. **Kernel Matrix (Speed × Quality)** (per-`(GPU, Model, Case)` exact vs lossy attention kernel
+//!    comparison with warm median `exec_s`/`e2e_s`, speedup vs `cudnn9`, observed Strassen telemetry,
+//!    SSIM/MS-SSIM/PSNR + VIEScore delta vs exact `cudnn9` reference, visual side-by-side previews,
+//!    and data-driven fastest exact + quality-gated fastest lossy winner badges).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -20,10 +24,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
-use super::cache::{BenchCache, CacheStatus, DEFAULT_V010_DIR, eval_cache_key};
+use super::cache::{
+    BenchCache, CacheStatus, DEFAULT_V010_DIR, eval_cache_key, kernel_ref_cache_key,
+};
 use super::schema::{
-    BenchEvalScore, CacheRecord, GPU_PROFILES, ModelBenchSpec, PromptCase, default_model_specs,
-    default_prompt_cases, fallback_ref_paths_for_case, gpu_profile, normalize_gpu_id,
+    BenchEvalScore, CacheRecord, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, GPU_PROFILES,
+    KERNEL_SETTINGS, KernelRefComparison, KernelSettingSpec, LOSSY_QUALITY_FLOOR_SSIM,
+    LOSSY_QUALITY_FLOOR_VIE_DELTA, ModelBenchSpec, PromptCase, default_model_specs,
+    default_prompt_cases, fallback_ref_paths_for_case, find_kernel_setting, gpu_profile,
+    normalize_gpu_id, normalize_kernel_setting_id,
 };
 use crate::metrics::clip::NativeClipScorer;
 use crate::metrics::dinov2::NativeDinov2Scorer;
@@ -31,6 +40,7 @@ use crate::metrics::face_id::NativeFaceIdScorer;
 use crate::metrics::ssim::{
     CopyPasteConfig, compute_copy_paste_report, compute_image_signal_stats,
 };
+use crate::metrics::video::{VideoEvalConfig, VideoExtractionOutcome, extract_video_data};
 use crate::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
 use crate::protocols::{grade_ocr_item, score_ocr_targets};
 use crate::Result;
@@ -107,6 +117,8 @@ pub struct GeneratedReportSummary {
     pub comfy_speed_wins: usize,
     pub comfy_speed_losses: usize,
     pub kernel_alerts: usize,
+    pub kernel_sweep_groups: usize,
+    pub kernel_sweep_runs: usize,
 }
 
 /// Resolve existing reference image paths for `rec`, checking cache-relative `blobs/...` paths
@@ -167,7 +179,12 @@ pub fn score_record_if_needed(
         return Ok(None);
     };
     let blob_path = cache.blob_abs_path(rel_blob);
-    if !blob_path.is_file() || rec.media_kind.eq_ignore_ascii_case("video") {
+    if !blob_path.is_file() {
+        return Ok(None);
+    }
+
+    let is_video = rec.media_kind.eq_ignore_ascii_case("video");
+    if is_video && scorers.vlm_judge.is_none() {
         return Ok(None);
     }
 
@@ -210,6 +227,59 @@ pub fn score_record_if_needed(
         && let Some(cached) = cache.get_eval(&ekey)?
     {
         return Ok(Some((cached, false)));
+    }
+
+    // Native VLM judging for video blobs (e.g. MiniMax H3 video kernel sweeps).
+    if is_video {
+        let mut score = BenchEvalScore::default();
+        if let Some(ref judge) = scorers.vlm_judge {
+            let synthetic_case;
+            let eval_case = match case {
+                Some(c) => c,
+                None => {
+                    synthetic_case = PromptCase {
+                        id: rec.case_id.clone(),
+                        title: rec.case_id.clone(),
+                        category: "video".to_owned(),
+                        media_kind: "video".to_owned(),
+                        prompt: prompt_orig.to_owned(),
+                        cozy_prompt: None,
+                        ref_paths: rec.ref_paths.clone(),
+                        ref_roles: Vec::new(),
+                        seed: rec.seed.unwrap_or(42),
+                        width: rec.width,
+                        height: rec.height,
+                        aspect_ratio: None,
+                        duration_s: None,
+                        expect_audio: false,
+                        is_human: false,
+                        expect_scene_change: false,
+                        expected_text: Vec::new(),
+                    };
+                    &synthetic_case
+                }
+            };
+            let eval_item = eval_case.to_eval_item();
+            let batch = [VlmBatchItem {
+                item: &eval_item,
+                media: VlmBatchMedia::VideoFile(&blob_path),
+                references: Vec::new(),
+            }];
+            if let Ok(outcomes) = judge.judge_batch_results_with_components(&batch)
+                && let Some(Ok((vie, _components))) = outcomes.into_iter().next()
+            {
+                score.viescore_sc = Some(round2(vie.sc));
+                score.viescore_pq = vie.pq.map(round2);
+                score.viescore_o = Some(round2(vie.overall));
+                score.vlm_rationale = Some(vie.rationale);
+                score.copy_paste_detected = Some(vie.copy_paste_detected);
+                if vie.copy_paste_detected {
+                    score.failure_flags.push("copy_paste_detected".to_owned());
+                }
+            }
+        }
+        cache.put_eval(&ekey, &score)?;
+        return Ok(Some((score, true)));
     }
 
     let (w, h, rgb) = match decode_image_file_rgb(&blob_path) {
@@ -364,7 +434,186 @@ pub fn score_record_if_needed(
     Ok(Some((score, true)))
 }
 
-/// Generate the complete self-contained 4-tab HTML report bundle (`index.html`, `report-data.json`,
+/// Pair a candidate kernel-sweep record against the exact `cudnn9` reference record on the same
+/// `(gpu_sku, model, case_id)` to compute Wang-2004 SSIM, 5-scale MS-SSIM, PSNR dB, and (when
+/// eval scores are available) VIEScore SC/PQ/O + OCR deltas.
+///
+/// - For exact kernels (`is_lossy == false`), flags [`KernelRefComparison::exact_drift_flagged`]
+///   when `SSIM < EXACT_KERNEL_MIN_SSIM` (`0.995`).
+/// - For lossy kernels (`is_lossy == true`), evaluates [`KernelRefComparison::meets_quality_floor`]
+///   (`SSIM >= 0.85` and `VIEScore O delta >= -0.3` when VIEScore is present).
+/// - Deterministic structural comparisons are cached in `cache/kernel_ref/kref-<24hex>.json`.
+pub fn compute_kernel_ref_comparison(
+    cache: &BenchCache,
+    ref_rec: &CacheRecord,
+    cand_rec: &CacheRecord,
+    cand_spec: Option<&KernelSettingSpec>,
+    ref_eval: Option<&BenchEvalScore>,
+    cand_eval: Option<&BenchEvalScore>,
+    rescore: bool,
+) -> Result<Option<KernelRefComparison>> {
+    let (Some(ref_sha), Some(cand_sha)) = (
+        ref_rec.output_sha256.as_deref(),
+        cand_rec.output_sha256.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    let (Some(ref_rel), Some(cand_rel)) = (
+        ref_rec.output_blob.as_deref(),
+        cand_rec.output_blob.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    let ref_path = cache.blob_abs_path(ref_rel);
+    let cand_path = cache.blob_abs_path(cand_rel);
+    if !ref_path.is_file() || !cand_path.is_file() {
+        return Ok(None);
+    }
+
+    let ref_kernel = ref_rec
+        .kernel_setting
+        .as_deref()
+        .unwrap_or(EXACT_REF_KERNEL_ID);
+    let cand_kernel = cand_rec.kernel_setting.as_deref().unwrap_or("unknown");
+    let kref_key = kernel_ref_cache_key(ref_sha, cand_sha, ref_kernel, cand_kernel)?;
+
+    let (ssim, ms_ssim, psnr_db, video_keyframes_compared) = if ref_sha == cand_sha {
+        (Some(1.0), Some(1.0), Some(99.0), None)
+    } else if !rescore
+        && let Some(cached) = cache.get_kernel_ref(&kref_key)?
+        && cached.ssim.is_some()
+    {
+        (
+            cached.ssim,
+            cached.ms_ssim,
+            cached.psnr_db,
+            cached.video_keyframes_compared,
+        )
+    } else if cand_rec.media_kind.eq_ignore_ascii_case("video")
+        || ref_rec.media_kind.eq_ignore_ascii_case("video")
+    {
+        let vcfg = VideoEvalConfig::default();
+        let ref_ex = extract_video_data(&ref_path, &vcfg);
+        let cand_ex = extract_video_data(&cand_path, &vcfg);
+        match (ref_ex, cand_ex) {
+            (
+                Ok(VideoExtractionOutcome::Extracted(rvid)),
+                Ok(VideoExtractionOutcome::Extracted(cvid)),
+            ) => {
+                let n = rvid.keyframes.len().min(cvid.keyframes.len());
+                if n == 0 {
+                    (None, None, None, None)
+                } else {
+                    let cp_cfg = CopyPasteConfig::default();
+                    let mut ssim_sum = 0.0;
+                    let mut ms_sum = 0.0;
+                    let mut psnr_sum = 0.0;
+                    let mut ok_n = 0usize;
+                    for (rf, cf) in rvid.keyframes.iter().zip(cvid.keyframes.iter()).take(n) {
+                        if let Ok(cp) = compute_copy_paste_report(rf, cf, &cp_cfg) {
+                            ssim_sum += cp.ssim_luma;
+                            ms_sum += cp.ms_ssim;
+                            psnr_sum += cp.psnr_db;
+                            ok_n += 1;
+                        }
+                    }
+                    if ok_n > 0 {
+                        let denom = ok_n as f64;
+                        (
+                            Some(round4(ssim_sum / denom)),
+                            Some(round4(ms_sum / denom)),
+                            Some(round2(psnr_sum / denom)),
+                            Some(ok_n),
+                        )
+                    } else {
+                        (None, None, None, None)
+                    }
+                }
+            }
+            _ => (None, None, None, None),
+        }
+    } else {
+        let Ok((rw, rh, rrgb)) = decode_image_file_rgb(&ref_path) else {
+            return Ok(None);
+        };
+        let Ok((cw, ch, crgb)) = decode_image_file_rgb(&cand_path) else {
+            return Ok(None);
+        };
+        let ref_img = RgbImage::new(rw as usize, rh as usize, rrgb)?;
+        let cand_img = RgbImage::new(cw as usize, ch as usize, crgb)?;
+        let cp = compute_copy_paste_report(&ref_img, &cand_img, &CopyPasteConfig::default())?;
+        (
+            Some(round4(cp.ssim_luma)),
+            Some(round4(cp.ms_ssim)),
+            Some(round2(cp.psnr_db)),
+            None,
+        )
+    };
+
+    let viescore_sc_delta = match (
+        cand_eval.and_then(|e| e.viescore_sc),
+        ref_eval.and_then(|e| e.viescore_sc),
+    ) {
+        (Some(c), Some(r)) => Some(round2(c - r)),
+        _ => None,
+    };
+    let viescore_pq_delta = match (
+        cand_eval.and_then(|e| e.viescore_pq),
+        ref_eval.and_then(|e| e.viescore_pq),
+    ) {
+        (Some(c), Some(r)) => Some(round2(c - r)),
+        _ => None,
+    };
+    let viescore_o_delta = match (
+        cand_eval.and_then(|e| e.viescore_o),
+        ref_eval.and_then(|e| e.viescore_o),
+    ) {
+        (Some(c), Some(r)) => Some(round2(c - r)),
+        _ => None,
+    };
+    let ocr_exact_delta = match (
+        cand_eval.and_then(|e| e.ocr_exact),
+        ref_eval.and_then(|e| e.ocr_exact),
+    ) {
+        (Some(c), Some(r)) => Some(round4(c - r)),
+        _ => None,
+    };
+    let ocr_fuzzy_delta = match (
+        cand_eval.and_then(|e| e.ocr_fuzzy),
+        ref_eval.and_then(|e| e.ocr_fuzzy),
+    ) {
+        (Some(c), Some(r)) => Some(round4(c - r)),
+        _ => None,
+    };
+
+    let is_lossy = cand_spec.is_some_and(|s| s.is_lossy);
+    let exact_drift_flagged = !is_lossy && ssim.is_some_and(|s| s < EXACT_KERNEL_MIN_SSIM);
+    let ssim_ok = ssim.is_some_and(|s| s >= LOSSY_QUALITY_FLOOR_SSIM);
+    let vie_ok = viescore_o_delta.is_none_or(|d| d >= LOSSY_QUALITY_FLOOR_VIE_DELTA);
+    let meets_quality_floor = ssim_ok && vie_ok;
+
+    let cmp = KernelRefComparison {
+        ref_kernel: ref_kernel.to_owned(),
+        ref_cache_key: ref_rec.cache_key.clone(),
+        ref_output_sha256: ref_sha.to_owned(),
+        cand_output_sha256: cand_sha.to_owned(),
+        ssim,
+        ms_ssim,
+        psnr_db,
+        video_keyframes_compared,
+        viescore_sc_delta,
+        viescore_pq_delta,
+        viescore_o_delta,
+        ocr_exact_delta,
+        ocr_fuzzy_delta,
+        exact_drift_flagged,
+        meets_quality_floor,
+    };
+    cache.put_kernel_ref(&kref_key, &cmp)?;
+    Ok(Some(cmp))
+}
+
+/// Generate the complete self-contained 5-tab HTML report bundle (`index.html`, `report-data.json`,
 /// `assets/`) from `cache`.
 pub fn generate_report(
     cache: &BenchCache,
@@ -481,7 +730,7 @@ pub fn generate_report(
     // ---- Tab 3: Old Cozy vs Current Cozy & 3-Arm Prompt Enhancers ----
     let mut reg_pairs: BTreeSet<(String, String)> = BTreeSet::new();
     for rec in &cozy_records {
-        if !rec.case_id.starts_with("perf_") {
+        if rec.kernel_setting.is_none() && !rec.case_id.starts_with("perf_") {
             reg_pairs.insert((rec.model.clone(), rec.case_id.clone()));
         }
     }
@@ -643,6 +892,270 @@ pub fn generate_report(
         }));
     }
 
+    // ---- Tab 5: Kernel Matrix (Speed × Quality) ----
+    let mut kernel_groups_map: BTreeMap<(String, String, String), BTreeMap<String, &CacheRecord>> =
+        BTreeMap::new();
+    for rec in &cozy_records {
+        let Some(ref raw_ks) = rec.kernel_setting else {
+            continue;
+        };
+        if raw_ks.trim().is_empty() {
+            continue;
+        }
+        let ks = normalize_kernel_setting_id(raw_ks);
+        let gpu_id = rec
+            .gpu_sku
+            .as_deref()
+            .map(normalize_gpu_id)
+            .unwrap_or_else(|| "unknown".to_owned());
+        let slot = kernel_groups_map
+            .entry((gpu_id, rec.model.clone(), rec.case_id.clone()))
+            .or_default();
+        let replace = match slot.get(&ks) {
+            None => true,
+            Some(prev) => {
+                let cur_ver_match = rec.cozy_version.as_deref() == Some(current_version.as_str());
+                let prev_ver_match = prev.cozy_version.as_deref() == Some(current_version.as_str());
+                if cur_ver_match != prev_ver_match {
+                    cur_ver_match
+                } else if (rec.status == "ok") != (prev.status == "ok") {
+                    rec.status == "ok"
+                } else {
+                    rec.created_at >= prev.created_at
+                }
+            }
+        };
+        if replace {
+            slot.insert(ks, rec);
+        }
+    }
+
+    let mut kernel_rows: Vec<Value> = Vec::new();
+    let mut kernel_sweep_runs = 0usize;
+
+    for ((gpu_id, model, case_id), by_kernel) in &kernel_groups_map {
+        let mut ordered_keys: Vec<String> = by_kernel.keys().cloned().collect();
+        ordered_keys.sort_by_key(|k| {
+            let idx = KERNEL_SETTINGS
+                .iter()
+                .position(|s| s.id == k.as_str())
+                .unwrap_or(usize::MAX);
+            (idx, k.clone())
+        });
+
+        let ref_rec = by_kernel
+            .get(EXACT_REF_KERNEL_ID)
+            .copied()
+            .filter(|r| r.status == "ok");
+        let ref_exec_s = ref_rec.and_then(|r| r.execution_s);
+        let ref_e2e_s = ref_rec.and_then(|r| r.warm_median_s.or(r.wall_s));
+        let ref_primary_s = ref_exec_s.or(ref_e2e_s);
+        let ref_eval = ref_rec.and_then(|r| eval_by_record_key.get(&r.cache_key));
+
+        struct KernelRowEval<'a> {
+            ks: String,
+            spec: Option<&'static KernelSettingSpec>,
+            rec: &'a CacheRecord,
+            is_lossy: bool,
+            is_ref: bool,
+            exec_s: Option<f64>,
+            e2e_s: Option<f64>,
+            speedup_exec: Option<f64>,
+            speedup_e2e: Option<f64>,
+            speedup_vs_cudnn9: Option<f64>,
+            unapplied_pin: bool,
+            ref_cmp: Option<KernelRefComparison>,
+            asset: Option<String>,
+        }
+
+        let mut evaluated: Vec<KernelRowEval<'_>> = Vec::with_capacity(ordered_keys.len());
+        for ks in ordered_keys {
+            let rec = by_kernel[&ks];
+            kernel_sweep_runs += 1;
+            let spec = find_kernel_setting(&ks);
+            let is_lossy = spec
+                .map(|s| s.is_lossy)
+                .or_else(|| rec.metadata.get("is_lossy").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let is_ref = ks == EXACT_REF_KERNEL_ID;
+            let exec_s = rec.execution_s;
+            let e2e_s = rec.warm_median_s.or(rec.wall_s);
+            let speedup_exec = match (ref_exec_s, exec_s) {
+                (Some(r), Some(c)) if r > 0.0 && c > 0.0 => Some(round2(r / c)),
+                _ => None,
+            };
+            let speedup_e2e = match (ref_e2e_s, e2e_s) {
+                (Some(r), Some(c)) if r > 0.0 && c > 0.0 => Some(round2(r / c)),
+                _ => None,
+            };
+            let speedup_vs_cudnn9 = speedup_exec.or(speedup_e2e).or_else(|| {
+                match (ref_primary_s, exec_s.or(e2e_s)) {
+                    (Some(r), Some(c)) if r > 0.0 && c > 0.0 => Some(round2(r / c)),
+                    _ => None,
+                }
+            });
+
+            let unapplied_pin = rec
+                .metadata
+                .get("unapplied_pin")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || rec.telemetry.warnings.iter().any(|w| {
+                    let lower = w.to_ascii_lowercase();
+                    lower.contains("unapplied_pin") || lower.contains("was never applied")
+                })
+                || (rec.status == "ok"
+                    && rec.telemetry.observability_complete
+                    && spec.is_some_and(|s| !rec.telemetry.pin_matches_setting(s)));
+
+            let cand_eval = eval_by_record_key.get(&rec.cache_key);
+            let ref_cmp = if !is_ref
+                && rec.status == "ok"
+                && let Some(rrec) = ref_rec
+            {
+                compute_kernel_ref_comparison(cache, rrec, rec, spec, ref_eval, cand_eval, cfg.rescore)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+
+            if let Some(ref cmp) = ref_cmp
+                && cmp.exact_drift_flagged
+            {
+                kernel_alerts.push(json!({
+                    "model": rec.model,
+                    "case_id": rec.case_id,
+                    "gpu_sku": gpu_id,
+                    "cozy_version": rec.cozy_version.as_deref().unwrap_or("unknown"),
+                    "message": format!(
+                        "Exact kernel `{ks}` drifted vs cudnn9 reference (SSIM={:.4} < {:.3})",
+                        cmp.ssim.unwrap_or(0.0),
+                        EXACT_KERNEL_MIN_SSIM
+                    ),
+                }));
+            }
+
+            let asset = copy_blob_to_assets(cache, &assets_dir, rec, &mut copied_assets);
+            evaluated.push(KernelRowEval {
+                ks,
+                spec,
+                rec,
+                is_lossy,
+                is_ref,
+                exec_s,
+                e2e_s,
+                speedup_exec,
+                speedup_e2e,
+                speedup_vs_cudnn9,
+                unapplied_pin,
+                ref_cmp,
+                asset,
+            });
+        }
+
+        // Data-Driven Winners:
+        // 1. Fastest exact kernel (`!is_lossy`, `status == "ok"`, `!unapplied_pin`, `!exact_drift_flagged`).
+        // 2. Fastest lossy kernel meeting quality floor (`is_lossy`, `status == "ok"`, `!unapplied_pin`,
+        //    `SSIM >= 0.85` and `VIEScore O delta >= -0.3` when VIEScore is present).
+        let winner_exact_kernel = evaluated
+            .iter()
+            .filter(|e| {
+                !e.is_lossy
+                    && e.rec.status == "ok"
+                    && !e.unapplied_pin
+                    && !e.ref_cmp.as_ref().is_some_and(|c| c.exact_drift_flagged)
+                    && e.exec_s.or(e.e2e_s).is_some()
+            })
+            .min_by(|a, b| {
+                a.exec_s
+                    .or(a.e2e_s)
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b.exec_s.or(b.e2e_s).unwrap_or(f64::INFINITY))
+            })
+            .map(|e| e.ks.clone());
+
+        let winner_lossy_kernel = evaluated
+            .iter()
+            .filter(|e| {
+                e.is_lossy
+                    && e.rec.status == "ok"
+                    && !e.unapplied_pin
+                    && e.ref_cmp.as_ref().is_some_and(|c| c.meets_quality_floor)
+                    && e.exec_s.or(e.e2e_s).is_some()
+            })
+            .min_by(|a, b| {
+                a.exec_s
+                    .or(a.e2e_s)
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b.exec_s.or(b.e2e_s).unwrap_or(f64::INFINITY))
+            })
+            .map(|e| e.ks.clone());
+
+        let entries_json: Vec<Value> = evaluated
+            .into_iter()
+            .map(|e| {
+                let is_exact_winner = winner_exact_kernel.as_deref() == Some(e.ks.as_str());
+                let is_lossy_winner = winner_lossy_kernel.as_deref() == Some(e.ks.as_str());
+                let label = e
+                    .spec
+                    .map(|s| s.label.to_owned())
+                    .unwrap_or_else(|| e.ks.clone());
+                let notes = e.spec.map(|s| s.notes).unwrap_or("");
+                let observed_attention = e.rec.telemetry.observed_attention_kernels();
+                let cand_eval = eval_by_record_key.get(&e.rec.cache_key);
+                json!({
+                    "kernel_setting": e.ks,
+                    "label": label,
+                    "notes": notes,
+                    "is_lossy": e.is_lossy,
+                    "is_ref": e.is_ref,
+                    "exec_s": e.exec_s,
+                    "e2e_s": e.e2e_s,
+                    "speedup_exec": e.speedup_exec,
+                    "speedup_e2e": e.speedup_e2e,
+                    "speedup_vs_cudnn9": e.speedup_vs_cudnn9,
+                    "unapplied_pin": e.unapplied_pin,
+                    "observed_attention": observed_attention,
+                    "attention_selected": e.rec.telemetry.attention_selected,
+                    "ref_comparison": e.ref_cmp,
+                    "is_exact_winner": is_exact_winner,
+                    "is_lossy_winner": is_lossy_winner,
+                    "record": record_to_report_json(e.rec, e.asset, cand_eval),
+                })
+            })
+            .collect();
+
+        let prof = gpu_profile(gpu_id);
+        let gpu_name = prof.map(|p| p.name).unwrap_or(gpu_id.as_str());
+        let gpu_arch = prof.map(|p| p.arch).unwrap_or("unknown");
+        let case = case_map.get(case_id);
+        let sample_rec = ref_rec.or_else(|| by_kernel.values().next().copied());
+        let refs = sample_rec
+            .map(|r| copy_refs_to_assets(&assets_dir, &r.ref_paths, &mut copied_assets))
+            .unwrap_or_default();
+
+        kernel_rows.push(json!({
+            "gpu_id": gpu_id,
+            "gpu_name": gpu_name,
+            "gpu_arch": gpu_arch,
+            "model": model,
+            "model_name": model_display_name(model, &model_specs),
+            "case_id": case_id,
+            "case_title": case_display_title(case_id, case),
+            "category": case.map(|c| c.category.as_str()).unwrap_or("t2i"),
+            "prompt": sample_rec
+                .map(|r| r.prompt_original.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| case.map(|c| c.prompt.as_str()).unwrap_or("")),
+            "refs": refs,
+            "has_cudnn9_ref": ref_rec.is_some(),
+            "winner_exact_kernel": winner_exact_kernel,
+            "winner_lossy_kernel": winner_lossy_kernel,
+            "entries": entries_json,
+        }));
+    }
+
     let target_gpus: Vec<Value> = GPU_PROFILES
         .iter()
         .map(|g| {
@@ -665,6 +1178,7 @@ pub fn generate_report(
         "current_version": current_version,
         "old_version": old_version,
         "target_gpus": target_gpus,
+        "kernel_settings_catalog": KERNEL_SETTINGS,
         "summary": {
             "fal_pairs": fal_rows.len(),
             "regression_cases": reg_rows.len(),
@@ -672,12 +1186,15 @@ pub fn generate_report(
             "comfy_speed_wins": comfy_speed_wins,
             "comfy_speed_losses": comfy_speed_losses,
             "kernel_alerts": kernel_alerts.len(),
+            "kernel_sweep_groups": kernel_rows.len(),
+            "kernel_sweep_runs": kernel_sweep_runs,
             "cache": refreshed_status,
         },
         "kernel_alerts": kernel_alerts,
         "fal_rows": fal_rows,
         "reg_rows": reg_rows,
         "comfy_rows": comfy_rows,
+        "kernel_rows": kernel_rows,
     });
 
     let data_json_path = out_dir.join("report-data.json");
@@ -701,6 +1218,8 @@ pub fn generate_report(
         comfy_speed_wins,
         comfy_speed_losses,
         kernel_alerts: kernel_alerts.len(),
+        kernel_sweep_groups: kernel_rows.len(),
+        kernel_sweep_runs,
     })
 }
 
@@ -778,7 +1297,8 @@ fn pick_cozy_record<'a>(
     gpu_sku: Option<&str>,
 ) -> Option<&'a CacheRecord> {
     records.iter().find(|r| {
-        r.model == model
+        r.kernel_setting.is_none()
+            && r.model == model
             && r.case_id == case_id
             && r.arm == arm
             && cozy_version.is_none_or(|v| r.cozy_version.as_deref() == Some(v))
@@ -850,6 +1370,7 @@ fn record_to_report_json(
         "comfy_fingerprint": rec.comfy_fingerprint,
         "precision": rec.precision,
         "lane": rec.lane,
+        "kernel_setting": rec.kernel_setting,
         "error": rec.error,
         "notes": rec.notes,
         "telemetry": rec.telemetry,
@@ -922,7 +1443,11 @@ th{background:var(--surface2);color:var(--muted);font-weight:600;font-size:12px;
 .badge.win{background:rgba(52,211,153,.15);color:var(--win);border:1px solid rgba(52,211,153,.4)}
 .badge.loss{background:rgba(248,113,113,.15);color:var(--loss);border:1px solid rgba(248,113,113,.4)}
 .badge.warn{background:rgba(251,191,36,.15);color:var(--warn);border:1px solid rgba(251,191,36,.4)}
+.badge.accent{background:rgba(104,169,255,.15);color:var(--accent);border:1px solid rgba(104,169,255,.45)}
 .badge.neutral{background:var(--chip);color:var(--muted);border:1px solid var(--border)}
+.winner-bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.kernel-tbl td{vertical-align:middle}
+.thumb-cell img,.thumb-cell video{width:88px;height:66px;object-fit:cover;border-radius:6px;border:1px solid var(--border);background:#090c12;cursor:zoom-in}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:18px;margin-bottom:18px}
 .card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:10px}
 .card h3{margin:0;font-size:16px}
@@ -955,12 +1480,14 @@ pre{background:#0a0e15;border:1px solid var(--border);border-radius:8px;padding:
   <button class="tab" data-tab="fal">2. Cozy vs fal.ai</button>
   <button class="tab" data-tab="regression">3. Cozy vs Old Cozy &amp; Prompt Enhancers</button>
   <button class="tab" data-tab="comfy">4. Cozy vs ComfyUI (7 GPUs)</button>
+  <button class="tab" data-tab="kernels">5. Kernel Matrix (Speed &times; Quality)</button>
 </nav>
 <main>
   <section id="tab-overview" class="panel active"></section>
   <section id="tab-fal" class="panel"></section>
   <section id="tab-regression" class="panel"></section>
   <section id="tab-comfy" class="panel"></section>
+  <section id="tab-kernels" class="panel"></section>
 </main>
 <div id="lightbox" class="lightbox" onclick="this.classList.remove('open')"><img id="lb-img" alt="Zoomed output"></div>
 <script>
@@ -1073,6 +1600,7 @@ function renderArmCard(label, rec) {
       <div class="kpi"><div class="label">Old Cozy &amp; PE Cases</div><div class="val">${s.regression_cases}</div></div>
       <div class="kpi"><div class="label">ComfyUI Speed Wins</div><div class="val win">${s.comfy_speed_wins}</div></div>
       <div class="kpi"><div class="label">ComfyUI Speed Losses</div><div class="val ${s.comfy_speed_losses ? 'loss' : 'win'}">${s.comfy_speed_losses}</div></div>
+      <div class="kpi"><div class="label">Kernel Sweep Runs</div><div class="val">${s.kernel_sweep_runs || 0}</div></div>
       <div class="kpi"><div class="label">Cached Blobs / Evals</div><div class="val">${s.cache.counts.blobs} / ${s.cache.counts.eval}</div></div>
     </div>
     <h2>Cozy vs ComfyUI Speed Matrix (Cozy / ComfyUI warm median)</h2>
@@ -1164,6 +1692,166 @@ function renderArmCard(label, rec) {
   }
   document.getElementById('comfy-gpu').onchange = draw;
   document.getElementById('comfy-verdict').onchange = draw;
+  draw();
+})();
+
+(function renderKernels() {
+  const rowsAll = DATA.kernel_rows || [];
+  const catalog = DATA.kernel_settings_catalog || [];
+  const el = document.getElementById('tab-kernels');
+
+  if (!rowsAll.length) {
+    const catRows = catalog.map(k => `<tr>
+      <td><code>${esc(k.id)}</code></td>
+      <td>${esc(k.label)}</td>
+      <td><span class="badge ${k.is_lossy ? 'warn' : 'accent'}">${k.is_lossy ? 'LOSSY' : 'EXACT'}</span></td>
+      <td><code>${esc((k.supported_arches || []).join(', '))}</code></td>
+      <td class="sub">${esc(k.notes)}</td>
+    </tr>`).join('');
+    el.innerHTML = `<div class="card">
+      <h3>No Kernel Settings Sweep Records Cached Yet</h3>
+      <p class="sub">Benchmark exact vs. lossy attention kernels across models and GPUs (with automatic Strassen telemetry pin verification, Wang-2004 SSIM / 5-scale MS-SSIM / PSNR vs exact <code>cudnn9</code> reference, and optional VIEScore + OCR delta):</p>
+      <pre>cozy-eval bench kernel-sweep \\
+  --machine &lt;pod&gt; \\
+  --gpu rtx-5090 \\
+  --models qwen-image-2,flux-2 \\
+  --warm-repeats 2 \\
+  --vlm-machine &lt;vlm-pod&gt; \\
+  --out /home/fidika/cozy_v2/reports/kernel-matrix</pre>
+      <p class="sub">Default runs in Tabs 2–4 are isolated from kernel-sweep cache entries. Quality floors for Data-Driven Winner badges: Exact drift check <code>SSIM &ge; 0.995</code>; Lossy quality floor <code>SSIM &ge; 0.85</code> and <code>VIEScore &Delta; &ge; -0.3</code>.</p>
+      ${catRows ? `<h4>Registered Kernel Settings Catalog (${catalog.length})</h4><table><thead><tr><th>ID</th><th>Label</th><th>Class</th><th>Supported Arches</th><th>Notes</th></tr></thead><tbody>${catRows}</tbody></table>` : ''}
+    </div>`;
+    return;
+  }
+
+  const gpus = [...new Set(rowsAll.map(r => r.gpu_id))];
+  const models = [...new Set(rowsAll.map(r => r.model))];
+  el.innerHTML = `<div class="filters">
+    <select id="kern-gpu"><option value="">All GPUs (${gpus.length})</option>${gpus.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('')}</select>
+    <select id="kern-model"><option value="">All models (${models.length})</option>${models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('')}</select>
+    <select id="kern-class"><option value="">Exact &amp; Lossy</option><option value="exact">Exact only</option><option value="lossy">Lossy only</option></select>
+  </div><div id="kern-list"></div>`;
+
+  function fmtDelta(v, d=2, floor=-0.3) {
+    if (v == null) return '—';
+    const n = Number(v);
+    const sign = n > 0 ? '+' : '';
+    const cls = n >= floor ? 'win' : 'loss';
+    return `<span style="color:var(--${cls})">${sign}${n.toFixed(d)}</span>`;
+  }
+
+  function renderObserved(entry) {
+    const sel = entry.attention_selected || {};
+    const pairs = Object.entries(sel).map(([k,v]) => `${k}×${v}`);
+    if (pairs.length) return `<code>${esc(pairs.join(', '))}</code>`;
+    const obs = entry.observed_attention || [];
+    if (obs.length) return `<code>${esc(obs.join(', '))}</code>`;
+    return `<span class="sub">—</span>`;
+  }
+
+  function renderQualityCell(entry) {
+    if (entry.is_ref) return `<span class="badge accent">EXACT REF</span>`;
+    const c = entry.ref_comparison;
+    if (!c) return `<span class="sub">No cudnn9 ref</span>`;
+    const ssimCls = entry.is_lossy
+      ? (c.ssim != null && c.ssim >= 0.85 ? 'win' : 'loss')
+      : (c.exact_drift_flagged ? 'loss' : 'win');
+    const kfNote = c.video_keyframes_compared ? ` <span class="sub">(${c.video_keyframes_compared}f)</span>` : '';
+    return `<div>SSIM: <b style="color:var(--${ssimCls})">${fmtNum(c.ssim, 4)}</b>${kfNote}</div>
+      <div class="sub">MS-SSIM: ${fmtNum(c.ms_ssim, 4)} · PSNR: ${c.psnr_db != null ? fmtNum(c.psnr_db, 1) + ' dB' : '—'}</div>
+      ${c.exact_drift_flagged ? `<span class="badge loss">EXACT DRIFT &lt; 0.995</span>` : ''}
+      ${entry.is_lossy ? `<span class="badge ${c.meets_quality_floor ? 'win' : 'loss'}">${c.meets_quality_floor ? 'FLOOR PASS' : 'FLOOR FAIL'}</span>` : ''}`;
+  }
+
+  function renderVieCell(entry) {
+    const ev = entry.record && entry.record.eval;
+    const c = entry.ref_comparison;
+    const vieO = ev && ev.viescore_o != null ? `<b>${fmtNum(ev.viescore_o, 2)}</b>` : '—';
+    const delta = c && c.viescore_o_delta != null ? ` (${fmtDelta(c.viescore_o_delta, 2)})` : '';
+    const ocr = ev && ev.ocr_exact != null ? `<div class="sub">OCR: ${Math.round(ev.ocr_exact * 100)}%${c && c.ocr_exact_delta != null ? ` (${fmtDelta(c.ocr_exact_delta * 100, 1, -2.0)}pp)` : ''}</div>` : '';
+    return `<div>${vieO}${delta}</div>${ocr}`;
+  }
+
+  function draw() {
+    const gf = document.getElementById('kern-gpu').value;
+    const mf = document.getElementById('kern-model').value;
+    const cf = document.getElementById('kern-class').value;
+    const groups = rowsAll.filter(r => (!gf || r.gpu_id === gf) && (!mf || r.model === mf));
+    const rendered = groups.map(g => {
+      const entries = (g.entries || []).filter(e => !cf || (cf === 'lossy' ? e.is_lossy : !e.is_lossy));
+      if (!entries.length) return '';
+      const winExact = (g.entries || []).find(e => e.kernel_setting === g.winner_exact_kernel);
+      const winLossy = (g.entries || []).find(e => e.kernel_setting === g.winner_lossy_kernel);
+      const hasLossy = (g.entries || []).some(e => e.is_lossy);
+      const winnerBadges = `
+        ${winExact ? `<span class="badge accent">★ Fastest Exact: ${esc(winExact.kernel_setting)} (${fmtSec(winExact.exec_s ?? winExact.e2e_s)}${winExact.speedup_vs_cudnn9 ? ' · ' + winExact.speedup_vs_cudnn9 + '×' : ''})</span>` : ''}
+        ${winLossy ? `<span class="badge win">★ Fastest Lossy (Floor Pass): ${esc(winLossy.kernel_setting)} (${fmtSec(winLossy.exec_s ?? winLossy.e2e_s)}${winLossy.speedup_vs_cudnn9 ? ' · ' + winLossy.speedup_vs_cudnn9 + '×' : ''})</span>` : (hasLossy ? `<span class="badge warn">No lossy kernel met SSIM &ge; 0.85 / VIE &Delta; &ge; -0.3</span>` : '')}
+      `;
+      const tableRows = entries.map(e => {
+        const sp = e.is_ref
+          ? `<span class="badge neutral">1.00× (ref)</span>`
+          : (e.speedup_vs_cudnn9 != null
+              ? `<span class="badge ${e.speedup_vs_cudnn9 >= 1.02 ? 'win' : (e.speedup_vs_cudnn9 < 0.98 ? 'loss' : 'neutral')}">${fmtNum(e.speedup_vs_cudnn9, 2)}×</span>`
+              : '—');
+        const badges = [
+          `<span class="badge ${e.is_lossy ? 'warn' : 'accent'}">${e.is_lossy ? 'LOSSY' : 'EXACT'}</span>`,
+          e.is_exact_winner ? `<span class="badge accent">★ EXACT WINNER</span>` : '',
+          e.is_lossy_winner ? `<span class="badge win">★ LOSSY WINNER</span>` : '',
+          e.unapplied_pin ? `<span class="badge loss">UNAPPLIED PIN</span>` : '',
+          e.record && e.record.status !== 'ok' ? `<span class="badge loss">${esc(e.record.status)}</span>` : '',
+        ].filter(Boolean).join(' ');
+        const asset = e.record && e.record.asset;
+        const thumb = asset
+          ? (e.record.media_kind === 'video'
+              ? `<video muted loop controls src="${esc(asset)}"></video>`
+              : `<img src="${esc(asset)}" loading="lazy" onclick="zoom('${esc(asset)}')">`)
+          : `<span class="sub">—</span>`;
+        return `<tr>
+          <td><div><b>${esc(e.kernel_setting)}</b></div><div class="sub">${esc(e.label)}</div><div style="margin-top:4px">${badges}</div></td>
+          <td><div>Exec: <b>${fmtSec(e.exec_s)}</b></div><div class="sub">E2E: ${fmtSec(e.e2e_s)}</div></td>
+          <td>${sp}</td>
+          <td>${renderObserved(e)}</td>
+          <td>${renderQualityCell(e)}</td>
+          <td>${renderVieCell(e)}</td>
+          <td class="thumb-cell">${thumb}</td>
+        </tr>`;
+      }).join('');
+
+      const cards = entries.map(e => {
+        const title = `${e.kernel_setting} · ${e.is_lossy ? 'Lossy' : 'Exact'}${e.speedup_vs_cudnn9 ? ' · ' + e.speedup_vs_cudnn9 + '×' : ''}`;
+        return renderArmCard(title, e.record);
+      }).join('');
+
+      return `<div class="card">
+        <div class="card-head">
+          <h3>${esc(g.gpu_name)} <span class="badge neutral">${esc(g.gpu_arch)}</span> · ${esc(g.model_name)} — ${esc(g.case_title)}</h3>
+          <div class="winner-bar">${winnerBadges}</div>
+        </div>
+        ${g.prompt ? `<div class="prompt-box">${esc(g.prompt)}</div>` : ''}
+        ${g.refs && g.refs.length ? `<div class="refs">${g.refs.map(u => `<img src="${esc(u)}" onclick="zoom('${esc(u)}')">`).join('')}</div>` : ''}
+        <table class="kernel-tbl">
+          <thead><tr>
+            <th>Kernel Setting</th>
+            <th>Warm Median (Exec / E2E)</th>
+            <th>Speedup vs cudnn9</th>
+            <th>Observed Dispatched Kernels</th>
+            <th>Quality vs cudnn9 Ref</th>
+            <th>VIEScore O (&Delta;)</th>
+            <th>Preview</th>
+          </tr></thead>
+          <tbody>${tableRows}</tbody>
+        </table>
+        <details open><summary>Side-by-Side Visual Previews &amp; Full Strassen Telemetry (${entries.length} kernels)</summary>
+          <div class="arm-grid" style="margin-top:10px">${cards}</div>
+        </details>
+      </div>`;
+    }).filter(Boolean).join('');
+    document.getElementById('kern-list').innerHTML = rendered || `<div class="empty">No kernel-sweep records match this filter.</div>`;
+  }
+
+  document.getElementById('kern-gpu').onchange = draw;
+  document.getElementById('kern-model').onchange = draw;
+  document.getElementById('kern-class').onchange = draw;
   draw();
 })();
 </script>

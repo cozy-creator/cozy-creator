@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::schema::{
-    BenchEvalScore, CacheRecord, KernelTelemetry, TARGET_GPU_IDS, default_prompt_cases,
-    fallback_ref_paths_for_case, normalize_gpu_id,
+    BenchEvalScore, CacheRecord, KernelRefComparison, KernelTelemetry, TARGET_GPU_IDS,
+    default_prompt_cases, fallback_ref_paths_for_case, normalize_gpu_id,
+    normalize_kernel_setting_id,
 };
 use crate::Result;
 
@@ -43,6 +44,8 @@ pub struct CacheStatus {
     #[serde(default)]
     pub target_gpus: Vec<String>,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub kernel_settings: Vec<String>,
 }
 
 /// Summary of a [`BenchCache::seed_from_v010`] import operation.
@@ -67,7 +70,7 @@ impl BenchCache {
     /// Open (and create subdirectories for) a benchmark cache rooted at `root`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        for sub in ["blobs", "fal", "cozy", "comfyui", "eval"] {
+        for sub in ["blobs", "fal", "cozy", "comfyui", "eval", "kernel_ref"] {
             fs::create_dir_all(root.join(sub))?;
         }
         Ok(Self { root })
@@ -223,6 +226,27 @@ impl BenchCache {
         Ok(map)
     }
 
+    /// Look up a cached paired [`KernelRefComparison`] (`kernel_ref/<key>.json`).
+    pub fn get_kernel_ref(&self, key: &str) -> Result<Option<KernelRefComparison>> {
+        let path = self.track_dir("kernel_ref").join(format!("{key}.json"));
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path)?;
+        let cmp: KernelRefComparison = serde_json::from_str(&raw)?;
+        Ok(Some(cmp))
+    }
+
+    /// Persist a paired [`KernelRefComparison`] into `kernel_ref/<key>.json`.
+    pub fn put_kernel_ref(&self, key: &str, cmp: &KernelRefComparison) -> Result<PathBuf> {
+        let dir = self.track_dir("kernel_ref");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{key}.json"));
+        let body = serde_json::to_string_pretty(cmp)? + "\n";
+        fs::write(&path, body)?;
+        Ok(path)
+    }
+
     /// Summarize cache occupancy, Cozy versions, ComfyUI SHAs, GPU SKUs, and models.
     pub fn status(&self) -> Result<CacheStatus> {
         let fal = self.list_records("fal")?;
@@ -237,6 +261,7 @@ impl BenchCache {
         let mut comfy_shas = BTreeSet::new();
         let mut gpu_skus = BTreeSet::new();
         let mut models = BTreeSet::new();
+        let mut kernel_settings = BTreeSet::new();
 
         for r in fal.iter().chain(cozy.iter()).chain(comfyui.iter()) {
             models.insert(r.model.clone());
@@ -249,6 +274,11 @@ impl BenchCache {
                 && !g.is_empty()
             {
                 gpu_skus.insert(normalize_gpu_id(g));
+            }
+            if let Some(ref ks) = r.kernel_setting
+                && !ks.is_empty()
+            {
+                kernel_settings.insert(normalize_kernel_setting_id(ks));
             }
             if let Some(sha) = r
                 .comfy_fingerprint
@@ -274,6 +304,7 @@ impl BenchCache {
             gpu_skus: gpu_skus.into_iter().collect(),
             target_gpus: TARGET_GPU_IDS.iter().map(|s| (*s).to_owned()).collect(),
             models: models.into_iter().collect(),
+            kernel_settings: kernel_settings.into_iter().collect(),
         })
     }
 
@@ -513,6 +544,7 @@ impl BenchCache {
                         fal_endpoint,
                         gpu_sku,
                         height,
+                        kernel_setting: None,
                         lane,
                         media_kind: "image".to_owned(),
                         metadata,
@@ -698,6 +730,93 @@ pub fn cozy_cache_key(
     )
 }
 
+/// Canonical SHA-256 key (`cozy-<24hex>`) for a Cozy benchmark run with an optional explicit
+/// kernel setting pin.
+///
+/// When `kernel_setting` is `None`, delegates identically to [`cozy_cache_key`] so default
+/// unpinned cache keys remain 100% backward-compatible. When `Some(setting)`, hashes
+/// `"kernel_setting"` into the canonical payload so kernel-sweep runs are keyed by
+/// `(cozy_version, worker_sha, gpu_sku, model, case_id, kernel_setting, ...)` and NEVER
+/// overwrite default runs.
+#[allow(clippy::too_many_arguments)]
+pub fn cozy_kernel_cache_key(
+    cozy_version: &str,
+    worker_sha: Option<&str>,
+    model: &str,
+    case_id: &str,
+    arm: &str,
+    gpu_sku: Option<&str>,
+    lane: Option<&str>,
+    precision: Option<&str>,
+    kernel_setting: Option<&str>,
+    prompt_sent: &str,
+    ref_sha256s: &[String],
+    seed: Option<u64>,
+    steps: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<String> {
+    let Some(raw_ks) = kernel_setting.filter(|s| !s.trim().is_empty()) else {
+        return cozy_cache_key(
+            cozy_version,
+            worker_sha,
+            model,
+            case_id,
+            arm,
+            gpu_sku,
+            lane,
+            precision,
+            prompt_sent,
+            ref_sha256s,
+            seed,
+            steps,
+            width,
+            height,
+        );
+    };
+    let norm_ks = normalize_kernel_setting_id(raw_ks);
+    canonical_prefixed_key(
+        "cozy",
+        &json!({
+            "track": "cozy",
+            "cozy_version": cozy_version,
+            "worker_sha": worker_sha,
+            "model": model,
+            "case_id": case_id,
+            "arm": arm,
+            "gpu_sku": gpu_sku.map(normalize_gpu_id),
+            "lane": lane,
+            "precision": precision,
+            "kernel_setting": norm_ks,
+            "prompt_sent": prompt_sent,
+            "ref_sha256s": ref_sha256s,
+            "seed": seed,
+            "steps": steps,
+            "width": width,
+            "height": height,
+        }),
+    )
+}
+
+/// Canonical SHA-256 key (`kref-<24hex>`) for a cached paired structural quality comparison
+/// between a candidate kernel output and the exact `cudnn9` reference output.
+pub fn kernel_ref_cache_key(
+    ref_output_sha256: &str,
+    cand_output_sha256: &str,
+    ref_kernel: &str,
+    cand_kernel: &str,
+) -> Result<String> {
+    canonical_prefixed_key(
+        "kref",
+        &json!({
+            "ref_output_sha256": ref_output_sha256,
+            "cand_output_sha256": cand_output_sha256,
+            "ref_kernel": normalize_kernel_setting_id(ref_kernel),
+            "cand_kernel": normalize_kernel_setting_id(cand_kernel),
+        }),
+    )
+}
+
 /// Canonical SHA-256 key (`comfy-<24hex>`) for a ComfyUI benchmark cell, fingerprinted by
 /// `comfyui_sha`, `custom_nodes`, `comfy_kitchen`, `torch`, `gpu_sku`, and runtime `flags`.
 #[allow(clippy::too_many_arguments)]
@@ -759,7 +878,7 @@ fn canonical_prefixed_key(prefix: &str, payload: &Value) -> Result<String> {
 
 fn logical_identity(rec: &CacheRecord) -> String {
     format!(
-        "{}::{}::{}::{}::{}::{}",
+        "{}::{}::{}::{}::{}::{}::{}",
         rec.track,
         rec.model,
         rec.case_id,
@@ -768,6 +887,10 @@ fn logical_identity(rec: &CacheRecord) -> String {
         rec.gpu_sku
             .as_deref()
             .map(normalize_gpu_id)
+            .unwrap_or_default(),
+        rec.kernel_setting
+            .as_deref()
+            .map(normalize_kernel_setting_id)
             .unwrap_or_default(),
     )
 }
@@ -1027,6 +1150,7 @@ fn seed_perf_tables_md(
                         fal_endpoint: None,
                         gpu_sku: Some(gpu_sku.clone()),
                         height: None,
+                        kernel_setting: None,
                         lane,
                         media_kind: media_kind.to_owned(),
                         metadata,
@@ -1091,6 +1215,7 @@ fn seed_perf_tables_md(
                         fal_endpoint: None,
                         gpu_sku: Some(gpu_sku.clone()),
                         height: None,
+                        kernel_setting: None,
                         lane,
                         media_kind: media_kind.to_owned(),
                         metadata,
@@ -1153,6 +1278,7 @@ fn seed_perf_tables_md(
                     fal_endpoint: None,
                     gpu_sku: Some(gpu_sku.clone()),
                     height: None,
+                    kernel_setting: None,
                     lane,
                     media_kind: media_kind.to_owned(),
                     metadata,

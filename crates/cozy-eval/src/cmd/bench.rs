@@ -1,4 +1,4 @@
-//! `cozy-eval bench` CLI subcommand (`seed-cache`, `status`, `run`, `report`, `serve`).
+//! `cozy-eval bench` CLI subcommand (`seed-cache`, `status`, `run`, `kernel-sweep`, `report`, `serve`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -7,10 +7,12 @@ use clap::{Args, Subcommand};
 
 use cozy_eval::bench::{
     BenchCache, BenchReportConfig, BenchScorers, ComfyRunner, CozyRunner, CozyRunnerConfig,
-    DEFAULT_CACHE_DIR, DEFAULT_POD_COMFY_DIR, DEFAULT_REPORTS_DIR, DEFAULT_V010_DIR, FalRunner,
-    ModelBenchSpec, PodManager, PodRentOutcome, PromptCase, PromptRewriter, TARGET_GPU_IDS,
-    default_model_specs, default_prompt_cases, find_model_spec, generate_report, load_prompt_suite,
-    normalize_gpu_id, serve_reports,
+    DEFAULT_CACHE_DIR, DEFAULT_POD_COMFY_DIR, DEFAULT_REPORTS_DIR, DEFAULT_V010_DIR,
+    EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, FalRunner, GPU_PROFILES, KERNEL_SETTINGS,
+    KernelSettingSpec, ModelBenchSpec, PodManager, PodRentOutcome, PromptCase, PromptRewriter,
+    TARGET_GPU_IDS, compute_kernel_ref_comparison, default_model_specs, default_prompt_cases,
+    find_kernel_setting, find_model_spec, generate_report, gpu_profile, kernel_settings_for_arch,
+    load_prompt_suite, normalize_gpu_id, score_record_if_needed, serve_reports,
 };
 use cozy_eval::metrics::vlm_judge::VieScoreJudge;
 use cozy_eval::{EvalError, Result};
@@ -32,7 +34,9 @@ enum BenchCommand {
     Status(StatusArgs),
     /// Run cached benchmarks across `fal`, `regression` (Old Cozy + 3-arm PE), and `comfyui` (7 GPUs).
     Run(BenchRunArgs),
-    /// Score cached outputs via `cozy-eval` and build a self-contained 4-tab interactive HTML report.
+    /// Sweep exact & lossy attention kernel settings for speed × quality (SSIM/MS-SSIM/PSNR + VIEScore vs `cudnn9`).
+    KernelSweep(KernelSweepArgs),
+    /// Score cached outputs via `cozy-eval` and build a self-contained 5-tab interactive HTML report.
     Report(BenchReportArgs),
     /// Serve `/home/fidika/cozy_v2/reports/` dynamically with a pure-Rust Tokio HTTP server.
     Serve(BenchServeArgs),
@@ -129,6 +133,66 @@ struct BenchRunArgs {
 }
 
 #[derive(Debug, Args)]
+struct KernelSweepArgs {
+    /// Persistent benchmark cache directory.
+    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
+    cache_dir: PathBuf,
+    /// Existing Cozy machine/pod name to execute on (`--on <machine>`).
+    #[arg(long)]
+    machine: Option<String>,
+    /// Target GPU SKU slug or alias (e.g. `b200`, `h100-sxm5-80gb`, `rtx-5090`, `rtx-4090`, `rtx-3090`).
+    #[arg(long)]
+    gpu: String,
+    /// Optional comma-separated model IDs (defaults to built-in model catalog).
+    #[arg(long)]
+    models: Option<String>,
+    /// Optional comma-separated case IDs (defaults to canonical suite or `--suite`).
+    #[arg(long)]
+    cases: Option<String>,
+    /// Optional path to a custom JSON prompt suite (`PromptCase[]` or `{ "cases": [...] }`).
+    #[arg(long)]
+    suite: Option<PathBuf>,
+    /// Optional comma-separated kernel setting IDs (defaults to all settings supported on target GPU arch).
+    #[arg(long)]
+    kernels: Option<String>,
+    /// Number of warm repeats executed after the initial cold run.
+    #[arg(long, default_value_t = 2)]
+    warm_repeats: usize,
+    /// Ignore cached kernel-sweep records and re-run all selected kernels.
+    #[arg(long)]
+    force: bool,
+    /// Cozy version label stamped onto new kernel-sweep cache records.
+    #[arg(long, default_value = "current")]
+    cozy_version: String,
+    /// Optional Cozy worker/engine SHA override.
+    #[arg(long)]
+    worker_sha: Option<String>,
+    /// Path to the `cozy` CLI binary.
+    #[arg(long, default_value = "cozy")]
+    cozy_bin: PathBuf,
+    /// Optional execution/precision lane forwarded via `--lane <lane>`.
+    #[arg(long)]
+    lane: Option<String>,
+    /// Per-invocation timeout in seconds.
+    #[arg(long, default_value_t = 600)]
+    timeout_secs: u64,
+    /// Plan kernel sweep and check cache hits without executing remote GPU jobs.
+    #[arg(long)]
+    dry_run: bool,
+    #[command(flatten)]
+    vlm: VlmBackendArgs,
+    /// Isolated scratch Cozy project directory for `--vlm-machine`.
+    #[arg(long)]
+    project_dir: Option<PathBuf>,
+    /// Model name sent to `--vlm-url`.
+    #[arg(long, default_value = "Qwen/Qwen2.5-VL-7B-Instruct")]
+    vlm_model: String,
+    /// Optional output directory to generate the 5-tab HTML report immediately after the sweep.
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 struct BenchReportArgs {
     /// Output directory for `index.html`, `report-data.json`, and `assets/`.
     #[arg(long)]
@@ -200,6 +264,7 @@ impl BenchArgs {
             BenchCommand::SeedCache(args) => args.run(),
             BenchCommand::Status(args) => args.run(),
             BenchCommand::Run(args) => args.run(),
+            BenchCommand::KernelSweep(args) => args.run(),
             BenchCommand::Report(args) => args.run(),
             BenchCommand::Serve(args) => args.run(),
         }
@@ -251,6 +316,9 @@ impl StatusArgs {
                 TARGET_GPU_IDS.join(", ")
             );
             println!("Models:        {}", join_or_dash(&st.models));
+            if !st.kernel_settings.is_empty() {
+                println!("Kernels:       {}", join_or_dash(&st.kernel_settings));
+            }
         }
         Ok(ExitCode::SUCCESS)
     }
@@ -364,6 +432,7 @@ impl BenchRunArgs {
                 machine: self.machine.clone(),
                 gpu_sku: primary_gpu,
                 lane: self.lane.clone(),
+                kernel_setting: None,
                 warm_runs: self.warm_runs,
                 timeout_secs: self.timeout_secs,
                 refresh: self.refresh_cozy,
@@ -465,6 +534,7 @@ impl BenchRunArgs {
                     machine: Some(pod_name.clone()),
                     gpu_sku: Some(gpu_sku.clone()),
                     lane: self.lane.clone(),
+                    kernel_setting: None,
                     warm_runs: self.warm_runs,
                     timeout_secs: self.timeout_secs,
                     refresh: self.refresh_cozy,
@@ -518,6 +588,405 @@ impl BenchRunArgs {
     }
 }
 
+impl KernelSweepArgs {
+    fn run(self) -> Result<ExitCode> {
+        let parsed_preset = self.vlm.parse_preset()?;
+        self.vlm.validate_retired_flags()?;
+
+        let gpu_sku = normalize_gpu_id(&self.gpu);
+        let profile = gpu_profile(&gpu_sku).ok_or_else(|| {
+            let valid: Vec<&str> = GPU_PROFILES.iter().map(|g| g.id).collect();
+            EvalError::Config(format!(
+                "unknown target GPU `{}` (normalized `{gpu_sku}`); supported GPUs: {}",
+                self.gpu,
+                valid.join(", ")
+            ))
+        })?;
+        let arch = profile.arch;
+
+        let mut selected_kernels: Vec<&'static KernelSettingSpec> = match self.kernels.as_deref() {
+            Some(csv) => {
+                let mut out = Vec::new();
+                for raw in parse_csv_list(csv) {
+                    let spec = find_kernel_setting(&raw).ok_or_else(|| {
+                        let valid: Vec<&str> = KERNEL_SETTINGS.iter().map(|k| k.id).collect();
+                        EvalError::Config(format!(
+                            "unknown kernel setting `{raw}`; valid kernel settings: {}",
+                            valid.join(", ")
+                        ))
+                    })?;
+                    if !spec.supports_arch(arch) {
+                        eprintln!(
+                            "warning: skipping kernel `{}` on {} ({arch}); supported arches: {}",
+                            spec.id,
+                            profile.name,
+                            spec.supported_arches.join(", ")
+                        );
+                        continue;
+                    }
+                    if !out.iter().any(|existing: &&KernelSettingSpec| existing.id == spec.id) {
+                        out.push(spec);
+                    }
+                }
+                out
+            }
+            None => kernel_settings_for_arch(arch),
+        };
+        if selected_kernels.is_empty() {
+            return Err(EvalError::Config(format!(
+                "no kernel settings matched for {} ({arch})",
+                profile.name
+            )));
+        }
+        // Always execute the exact `cudnn9` baseline first if included so every subsequent kernel
+        // can immediately compute paired SSIM/MS-SSIM/PSNR + VIEScore delta against it.
+        if let Some(pos) = selected_kernels
+            .iter()
+            .position(|k| k.id == EXACT_REF_KERNEL_ID)
+            && pos > 0
+        {
+            let ref_spec = selected_kernels.remove(pos);
+            selected_kernels.insert(0, ref_spec);
+        }
+
+        let all_cases: Vec<PromptCase> = match self.suite.as_deref() {
+            Some(path) => load_prompt_suite(path)?,
+            None => default_prompt_cases(),
+        };
+        let cases: Vec<PromptCase> = match self.cases.as_deref() {
+            Some(csv) => {
+                let wanted = parse_csv_list(csv);
+                all_cases
+                    .into_iter()
+                    .filter(|c| wanted.iter().any(|w| w == &c.id))
+                    .collect()
+            }
+            None => all_cases,
+        };
+        if cases.is_empty() {
+            return Err(EvalError::Config(
+                "no benchmark cases matched `--cases` / `--suite`".into(),
+            ));
+        }
+
+        let models: Vec<ModelBenchSpec> = match self.models.as_deref() {
+            Some(csv) => {
+                let mut out = Vec::new();
+                for name in parse_csv_list(csv) {
+                    let spec = find_model_spec(&name).ok_or_else(|| {
+                        EvalError::Config(format!("unknown benchmark model `{name}`"))
+                    })?;
+                    out.push(spec);
+                }
+                out
+            }
+            None => default_model_specs(),
+        };
+
+        let cache = BenchCache::open(&self.cache_dir)?;
+
+        let scorers = if self.dry_run {
+            BenchScorers::none()
+        } else {
+            let vlm_backend = self.vlm.connect(
+                self.cozy_bin.clone(),
+                self.project_dir.clone(),
+                self.vlm_model.clone(),
+                None,
+            )?;
+            let vlm_judge = vlm_backend.map(|b| VieScoreJudge::new(b).with_preset(parsed_preset));
+            BenchScorers {
+                vlm_judge,
+                face_id: None,
+                clip: None,
+                dinov2: None,
+            }
+        };
+
+        let kernel_ids: Vec<&str> = selected_kernels.iter().map(|k| k.id).collect();
+        println!(
+            "[kernel-sweep] gpu={} ({arch}) machine={} version={} warm_repeats={} force={} kernels=[{}]",
+            profile.id,
+            self.machine.as_deref().unwrap_or("default"),
+            self.cozy_version,
+            self.warm_repeats,
+            self.force,
+            kernel_ids.join(", "),
+        );
+
+        let mut total_runs = 0usize;
+        let mut unapplied_pins = 0usize;
+        let mut exact_drifts = 0usize;
+        let mut lossy_floor_pass = 0usize;
+        let mut lossy_floor_fail = 0usize;
+
+        let includes_cudnn9 = selected_kernels.iter().any(|k| k.id == EXACT_REF_KERNEL_ID);
+        let existing_cozy = cache.list_records("cozy")?;
+
+        for model in &models {
+            for case in &cases {
+                if !model.supports_case(&case.id) {
+                    continue;
+                }
+
+                // Locate or run the exact `cudnn9` baseline if user omitted `cudnn9` from `--kernels`.
+                let mut ref_record = if includes_cudnn9 {
+                    None
+                } else {
+                    existing_cozy
+                        .iter()
+                        .find(|r| {
+                            r.status == "ok"
+                                && r.model == model.id
+                                && r.case_id == case.id
+                                && r.kernel_setting.as_deref() == Some(EXACT_REF_KERNEL_ID)
+                                && r.gpu_sku
+                                    .as_deref()
+                                    .map(normalize_gpu_id)
+                                    .as_deref()
+                                    == Some(gpu_sku.as_str())
+                                && r.cozy_version.as_deref() == Some(self.cozy_version.as_str())
+                        })
+                        .cloned()
+                };
+
+                if !includes_cudnn9
+                    && ref_record.is_none()
+                    && !self.dry_run
+                    && let Some(ref_spec) = find_kernel_setting(EXACT_REF_KERNEL_ID)
+                    && ref_spec.supports_arch(arch)
+                {
+                    println!(
+                        "[kernel-sweep] ensuring exact reference `{EXACT_REF_KERNEL_ID}` for {}/{} on {}",
+                        model.id, case.id, profile.id
+                    );
+                    let ref_runner = CozyRunner::new(CozyRunnerConfig {
+                        cozy_bin: self.cozy_bin.clone(),
+                        cozy_version: self.cozy_version.clone(),
+                        worker_sha: self.worker_sha.clone(),
+                        machine: self.machine.clone(),
+                        gpu_sku: Some(gpu_sku.clone()),
+                        lane: self.lane.clone(),
+                        kernel_setting: Some(EXACT_REF_KERNEL_ID.to_owned()),
+                        warm_runs: self.warm_repeats,
+                        timeout_secs: self.timeout_secs,
+                        refresh: self.force,
+                        dry_run: false,
+                    });
+                    match ref_runner.run_case(&cache, model, case, "raw", None) {
+                        Ok(rec) if rec.status == "ok" => {
+                            total_runs += 1;
+                            ref_record = Some(rec);
+                        }
+                        Ok(rec) => {
+                            eprintln!(
+                                "warning: exact reference `{EXACT_REF_KERNEL_ID}` failed for {}/{}: {:?}",
+                                model.id, case.id, rec.error
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "warning: exact reference `{EXACT_REF_KERNEL_ID}` errored for {}/{}: {err}",
+                                model.id, case.id
+                            );
+                        }
+                    }
+                }
+
+                let mut ref_eval = if !self.dry_run
+                    && let Some(ref rrec) = ref_record
+                {
+                    score_record_if_needed(&cache, rrec, Some(case), &scorers, self.force)
+                        .ok()
+                        .flatten()
+                        .map(|(s, _)| s)
+                } else {
+                    None
+                };
+
+                for &spec in &selected_kernels {
+                    let runner = CozyRunner::new(CozyRunnerConfig {
+                        cozy_bin: self.cozy_bin.clone(),
+                        cozy_version: self.cozy_version.clone(),
+                        worker_sha: self.worker_sha.clone(),
+                        machine: self.machine.clone(),
+                        gpu_sku: Some(gpu_sku.clone()),
+                        lane: self.lane.clone(),
+                        kernel_setting: Some(spec.id.to_owned()),
+                        warm_runs: self.warm_repeats,
+                        timeout_secs: self.timeout_secs,
+                        refresh: self.force,
+                        dry_run: self.dry_run,
+                    });
+
+                    let rec = match runner.run_case(&cache, model, case, "raw", None) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            eprintln!(
+                                "warning: [kernel-sweep] {}/{} ({}) failed: {err}",
+                                model.id, case.id, spec.id
+                            );
+                            continue;
+                        }
+                    };
+                    total_runs += 1;
+
+                    let unapplied = rec
+                        .metadata
+                        .get("unapplied_pin")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if unapplied {
+                        unapplied_pins += 1;
+                    }
+
+                    let cand_eval = if !self.dry_run && rec.status == "ok" {
+                        score_record_if_needed(&cache, &rec, Some(case), &scorers, self.force)
+                            .ok()
+                            .flatten()
+                            .map(|(s, _)| s)
+                    } else {
+                        None
+                    };
+
+                    if spec.id == EXACT_REF_KERNEL_ID {
+                        println!(
+                            "[kernel-sweep] {}/{}/{} [{} exact-ref] status={} exec={:?} e2e={:?} pin={}",
+                            profile.id,
+                            model.id,
+                            case.id,
+                            spec.id,
+                            rec.status,
+                            rec.execution_s,
+                            rec.warm_median_s.or(rec.wall_s),
+                            if unapplied { "UNAPPLIED" } else { "ok" },
+                        );
+                        if rec.status == "ok" {
+                            ref_record = Some(rec);
+                            ref_eval = cand_eval;
+                        }
+                        continue;
+                    }
+
+                    let ref_cmp = if !self.dry_run
+                        && rec.status == "ok"
+                        && let Some(ref rrec) = ref_record
+                    {
+                        compute_kernel_ref_comparison(
+                            &cache,
+                            rrec,
+                            &rec,
+                            Some(spec),
+                            ref_eval.as_ref(),
+                            cand_eval.as_ref(),
+                            self.force,
+                        )
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+
+                    let speedup_str = match (
+                        ref_record
+                            .as_ref()
+                            .and_then(|r| r.execution_s.or_else(|| r.primary_time_s())),
+                        rec.execution_s.or_else(|| rec.primary_time_s()),
+                    ) {
+                        (Some(rt), Some(ct)) if rt > 0.0 && ct > 0.0 => {
+                            format!("{:.2}x", rt / ct)
+                        }
+                        _ => "—".to_owned(),
+                    };
+
+                    let mut quality_summary = String::new();
+                    if let Some(ref cmp) = ref_cmp {
+                        if let Some(s) = cmp.ssim {
+                            quality_summary.push_str(&format!(" ssim={s:.4}"));
+                        }
+                        if let Some(ms) = cmp.ms_ssim {
+                            quality_summary.push_str(&format!(" ms_ssim={ms:.4}"));
+                        }
+                        if let Some(psnr) = cmp.psnr_db {
+                            quality_summary.push_str(&format!(" psnr={psnr:.1}dB"));
+                        }
+                        if let Some(vd) = cmp.viescore_o_delta {
+                            quality_summary.push_str(&format!(" vie_delta={vd:+.2}"));
+                        }
+                        if let Some(od) = cmp.ocr_exact_delta {
+                            quality_summary.push_str(&format!(" ocr_delta={:+.1}pp", od * 100.0));
+                        }
+                        if cmp.exact_drift_flagged {
+                            exact_drifts += 1;
+                            eprintln!(
+                                "warning: [kernel-sweep] EXACT DRIFT on {}/{} ({}): SSIM={:.4} < {:.3} vs {EXACT_REF_KERNEL_ID}",
+                                model.id,
+                                case.id,
+                                spec.id,
+                                cmp.ssim.unwrap_or(0.0),
+                                EXACT_KERNEL_MIN_SSIM,
+                            );
+                        }
+                        if spec.is_lossy {
+                            if cmp.meets_quality_floor {
+                                lossy_floor_pass += 1;
+                                quality_summary.push_str(" floor=PASS");
+                            } else {
+                                lossy_floor_fail += 1;
+                                quality_summary.push_str(" floor=FAIL");
+                            }
+                        }
+                    }
+
+                    println!(
+                        "[kernel-sweep] {}/{}/{} [{} {}] status={} exec={:?} e2e={:?} speedup={} pin={}{}",
+                        profile.id,
+                        model.id,
+                        case.id,
+                        spec.id,
+                        if spec.is_lossy { "lossy" } else { "exact" },
+                        rec.status,
+                        rec.execution_s,
+                        rec.warm_median_s.or(rec.wall_s),
+                        speedup_str,
+                        if unapplied { "UNAPPLIED" } else { "ok" },
+                        quality_summary,
+                    );
+                }
+            }
+        }
+
+        if let Some(ref out_dir) = self.out {
+            let cfg = BenchReportConfig {
+                title: format!(
+                    "Cozy Creator — Kernel Matrix Speed × Quality ({})",
+                    profile.name
+                ),
+                current_version: Some(self.cozy_version.clone()),
+                old_version: None,
+                skip_eval: self.dry_run,
+                rescore: false,
+                cases,
+            };
+            let summary = generate_report(&cache, out_dir, &cfg, &scorers)?;
+            println!(
+                "Generated 5-tab benchmark report at {} | kernel_groups={} kernel_runs={} alerts={} assets={}",
+                summary.index_html.display(),
+                summary.kernel_sweep_groups,
+                summary.kernel_sweep_runs,
+                summary.kernel_alerts,
+                summary.assets_copied,
+            );
+        }
+
+        println!(
+            "Kernel sweep complete | runs={} unapplied_pins={} exact_drifts={} lossy_floor_pass={} lossy_floor_fail={}",
+            total_runs, unapplied_pins, exact_drifts, lossy_floor_pass, lossy_floor_fail,
+        );
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 impl BenchReportArgs {
     fn run(self) -> Result<ExitCode> {
         self.native_scorers.validate_retired_flags()?;
@@ -563,13 +1032,15 @@ impl BenchReportArgs {
 
         let summary = generate_report(&cache, &self.out, &cfg, &scorers)?;
         println!(
-            "Generated benchmark report at {} | fal_pairs={} reg_cases={} comfy_cells={} (wins={} losses={}) alerts={} evals_computed={} assets={}",
+            "Generated benchmark report at {} | fal_pairs={} reg_cases={} comfy_cells={} (wins={} losses={}) kernel_groups={} kernel_runs={} alerts={} evals_computed={} assets={}",
             summary.index_html.display(),
             summary.fal_pairs,
             summary.regression_cases,
             summary.comfy_cells,
             summary.comfy_speed_wins,
             summary.comfy_speed_losses,
+            summary.kernel_sweep_groups,
+            summary.kernel_sweep_runs,
             summary.kernel_alerts,
             summary.evals_computed,
             summary.assets_copied,

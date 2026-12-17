@@ -33,10 +33,10 @@ use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use strassen_media::decode_image_file_rgb;
 
-use super::cache::{BenchCache, comfy_cache_key, cozy_cache_key, fal_cache_key};
+use super::cache::{BenchCache, comfy_cache_key, cozy_kernel_cache_key, fal_cache_key};
 use super::schema::{
-    CacheRecord, GpuProfile, KernelTelemetry, ModelBenchSpec, PromptCase, gpu_profile,
-    normalize_gpu_id,
+    CacheRecord, GpuProfile, KernelTelemetry, ModelBenchSpec, PromptCase, find_kernel_setting,
+    gpu_profile, normalize_gpu_id, normalize_kernel_setting_id,
 };
 use crate::prompt_expander::{
     discover_calcifer_holder, parse_calcifer_rewrite_sse_detailed, percent_encode_path_segment,
@@ -344,6 +344,9 @@ pub struct CozyRunnerConfig {
     pub machine: Option<String>,
     pub gpu_sku: Option<String>,
     pub lane: Option<String>,
+    /// Optional explicit kernel setting ID (e.g. `"cudnn9"`, `"fa2"`, `"int8-dense"`, `"sage2-fp8"`).
+    /// Passed strictly via `cozy run --attention-kernel <kernel>` — zero env vars.
+    pub kernel_setting: Option<String>,
     pub warm_runs: usize,
     pub timeout_secs: u64,
     pub refresh: bool,
@@ -359,6 +362,7 @@ impl Default for CozyRunnerConfig {
             machine: None,
             gpu_sku: None,
             lane: None,
+            kernel_setting: None,
             warm_runs: 1,
             timeout_secs: 600,
             refresh: false,
@@ -445,7 +449,17 @@ impl CozyRunner {
                 .as_deref()
                 .is_some_and(|l| l.eq_ignore_ascii_case("fp8"))
             && requested_lane.as_deref() == Some("bf16");
-        let cache_key = cozy_cache_key(
+        let kernel_setting_norm = self
+            .cfg
+            .kernel_setting
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_kernel_setting_id);
+        let kernel_spec = kernel_setting_norm
+            .as_deref()
+            .and_then(find_kernel_setting);
+
+        let cache_key = cozy_kernel_cache_key(
             &self.cfg.cozy_version,
             self.cfg.worker_sha.as_deref(),
             &model.id,
@@ -454,6 +468,7 @@ impl CozyRunner {
             gpu_norm.as_deref(),
             requested_lane.as_deref(),
             None,
+            kernel_setting_norm.as_deref(),
             &prompt_sent,
             &ref_sha256s,
             Some(case.seed),
@@ -495,6 +510,7 @@ impl CozyRunner {
                 fal_endpoint: None,
                 gpu_sku: gpu_norm,
                 height: case.height,
+                kernel_setting: kernel_setting_norm,
                 lane: requested_lane,
                 media_kind: case.media_kind.clone(),
                 metadata,
@@ -536,6 +552,7 @@ impl CozyRunner {
         let total_iters = 1 + self.cfg.warm_runs;
         let mut cold_s: Option<f64> = None;
         let mut warm_times_s: Vec<f64> = Vec::new();
+        let mut warm_exec_times_s: Vec<f64> = Vec::new();
         let mut last_run_id: Option<String> = None;
         let mut last_output_blob: Option<String> = None;
         let mut last_output_sha: Option<String> = None;
@@ -551,6 +568,12 @@ impl CozyRunner {
             .then(|| "gpu does not support fp8; fell back to bf16".to_owned());
         let mut last_steps = model.default_steps;
         let mut last_err: Option<String> = None;
+
+        let cli_attention_pin: Option<String> = kernel_setting_norm.as_ref().map(|ks| {
+            kernel_spec
+                .and_then(|s| s.cli_pin_arg())
+                .unwrap_or_else(|| ks.clone())
+        });
 
         for iter in 0..total_iters {
             let export_dir = scratch_proj.path().join(format!("export_{iter}"));
@@ -607,6 +630,9 @@ impl CozyRunner {
                 stdout = String::from_utf8_lossy(&output.stdout).into_owned();
                 stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             }
+            if let Some(ref pin) = cli_attention_pin {
+                cmd.arg("--attention-kernel").arg(pin);
+            }
 
             if !output.status.success() {
                 last_err = Some(format!(
@@ -637,7 +663,11 @@ impl CozyRunner {
                                 .and_then(Value::as_f64)
                         })
                     {
-                        last_exec_s = Some(round3(ms / 1000.0));
+                        let exec_s = round3(ms / 1000.0);
+                        last_exec_s = Some(exec_s);
+                        if iter > 0 {
+                            warm_exec_times_s.push(exec_s);
+                        }
                     }
                     if let Some(sha) = show_val
                         .get("software")
@@ -709,6 +739,9 @@ impl CozyRunner {
         }
 
         let warm_median_s = median_f64(&warm_times_s).map(round3);
+        let execution_median_s = median_f64(&warm_exec_times_s)
+            .map(round3)
+            .or(last_exec_s);
         let wall_s = warm_median_s.or(cold_s);
         let status = if last_err.is_some() {
             "failed".to_owned()
@@ -733,7 +766,7 @@ impl CozyRunner {
         }
 
         let final_cache_key = if last_lane != requested_lane {
-            cozy_cache_key(
+            cozy_kernel_cache_key(
                 &self.cfg.cozy_version,
                 last_worker_sha.as_deref(),
                 &model.id,
@@ -742,6 +775,7 @@ impl CozyRunner {
                 gpu_norm.as_deref(),
                 last_lane.as_deref(),
                 last_precision.as_deref(),
+                kernel_setting_norm.as_deref(),
                 &prompt_sent,
                 &ref_sha256s,
                 Some(case.seed),
@@ -753,6 +787,37 @@ impl CozyRunner {
             cache_key
         };
 
+        if !warm_exec_times_s.is_empty() {
+            metadata.insert("warm_exec_times_s".to_owned(), json!(warm_exec_times_s));
+        }
+        if status == "ok"
+            && let Some(spec) = kernel_spec
+        {
+            metadata.insert("is_lossy".to_owned(), Value::Bool(spec.is_lossy));
+            if !last_telemetry.pin_matches_setting(spec) {
+                let observed = last_telemetry.observed_attention_kernels();
+                let obs_label = if observed.is_empty() {
+                    "none reported".to_owned()
+                } else {
+                    observed.join(", ")
+                };
+                let warn = format!(
+                    "unapplied_pin: requested attention kernel `{}` did not match observed Strassen telemetry ({obs_label})",
+                    spec.id
+                );
+                eprintln!(
+                    "warning: [kernel-sweep] {}/{} ({}) {}",
+                    model.id, case.id, spec.id, warn
+                );
+                if !last_telemetry.warnings.iter().any(|w| w == &warn) {
+                    last_telemetry.warnings.push(warn);
+                }
+                metadata.insert("unapplied_pin".to_owned(), Value::Bool(true));
+            } else {
+                metadata.insert("unapplied_pin".to_owned(), Value::Bool(false));
+            }
+        }
+
         let rec = CacheRecord {
             arm: arm.to_owned(),
             cache_key: final_cache_key,
@@ -762,10 +827,11 @@ impl CozyRunner {
             cozy_version: Some(self.cfg.cozy_version.clone()),
             created_at: now,
             error: last_err,
-            execution_s: last_exec_s,
+            execution_s: execution_median_s,
             fal_endpoint: None,
             gpu_sku: gpu_norm,
             height: last_height,
+            kernel_setting: kernel_setting_norm,
             lane: last_lane,
             media_kind: case.media_kind.clone(),
             metadata,
@@ -955,6 +1021,7 @@ impl FalRunner {
                 fal_endpoint: Some(endpoint.to_owned()),
                 gpu_sku: None,
                 height: case.height,
+                kernel_setting: None,
                 lane: None,
                 media_kind: case.media_kind.clone(),
                 metadata: BTreeMap::new(),
@@ -1054,6 +1121,7 @@ impl FalRunner {
                 fal_endpoint: Some(endpoint.to_owned()),
                 gpu_sku: None,
                 height: case.height,
+                kernel_setting: None,
                 lane: None,
                 media_kind: case.media_kind.clone(),
                 metadata: BTreeMap::new(),
@@ -1099,6 +1167,7 @@ impl FalRunner {
                 fal_endpoint: Some(endpoint.to_owned()),
                 gpu_sku: None,
                 height: case.height,
+                kernel_setting: None,
                 lane: None,
                 media_kind: case.media_kind.clone(),
                 metadata: BTreeMap::new(),
@@ -1193,6 +1262,7 @@ impl FalRunner {
             fal_endpoint: Some(endpoint.to_owned()),
             gpu_sku: None,
             height,
+            kernel_setting: None,
             lane: None,
             media_kind: if ext == "mp4" {
                 "video".to_owned()
@@ -1737,6 +1807,7 @@ impl ComfyRunner {
                 fal_endpoint: None,
                 gpu_sku: Some(gpu_norm),
                 height: case.height,
+                kernel_setting: None,
                 lane: matched_lane,
                 media_kind: case.media_kind.clone(),
                 metadata,
@@ -1869,6 +1940,7 @@ impl ComfyRunner {
             fal_endpoint: None,
             gpu_sku: Some(gpu_norm),
             height: case.height,
+            kernel_setting: None,
             lane: matched_lane,
             media_kind: case.media_kind.clone(),
             metadata,
