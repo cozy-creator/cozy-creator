@@ -51,7 +51,7 @@ spelling. A reader also accepts `<kind>/1.<minor>`, the minor one or more decima
 |---|---|---|---|
 | tree | `cozytensors.tree` | JSON object | an object, a commit |
 | header | `cozytensors` | CBOR array | any tree file ending in `.cozytensors` |
-| repo | `cozytensors.repo` | JSON object | `refs/<org>/<name>.json` |
+| model | `cozytensors.model` | JSON object | `refs/<org>/<name>.json` |
 
 The schemas describe structure; they do not replace the rules below for canonical encoding, duplicate keys,
 value domains, arithmetic bounds and reference closure.
@@ -729,12 +729,10 @@ A model document records one named model's checkpoints and releases:
 - A **store** or **static origin** holds `refs/<org>/<name>.json` and `blobs/…` (§1). A machine's
   local model (`local/<name>`) can resolve its newest saved checkpoint when it has no releases.
 
-**Legacy documents.** Readers also accept `cozytensors.repo/1`, with `commits` instead of
-`checkpoints` and releases implicitly public when visibility is absent. A legacy-loaded model
-can retain its old encoded spelling; a loaded `model/1` document MUST stay modern on rewrite,
-preserving private releases, explicit visibility and deleted versions. Introducing a private
-release requires modern encoding. Old readers reject the new document kind. This mutable-document
-transition does not change immutable tree, header or chunk bytes or identities.
+**Single format.** Writers emit `cozytensors.model/1` only (xs-250). When opening a local store
+that still holds older `cozytensors.repo/1` documents, the store converts them in place to
+`cozytensors.model/1` under its `refs` lock. This mutable-document transition does not change
+immutable tree, header or chunk bytes or identities.
 
 **Resolution.** A consumer selects a model checkpoint by id, or a release (default: newest public)
 and one lane. The Hub selects a lane by actual stored kinds and byte sizes, hardware support and
@@ -797,7 +795,7 @@ wrong JSON type. Whitespace between tokens is allowed. A writer MUST produce the
 - strings with `"` and `\` escaped as `\"` and `\\`, the controls U+0008, U+0009, U+000A, U+000C and U+000D as `\b`,
   `\t`, `\n`, `\f`, `\r`, other controls below U+0020 as `\u00XX` (lowercase hex), and every other character as its
   UTF-8 bytes (Python: `json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`);
-- optional fields at their default omitted: an empty `lane`, `releases` or `commits`.
+- optional fields at their default omitted: an empty `lane` or `deleted`.
 
 ## 10. Chunks (informative)
 

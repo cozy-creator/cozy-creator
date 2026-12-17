@@ -39,11 +39,6 @@ crates/strassen/src/cuda_ffi.rs
 crates/strassen/src/kernels/abi.rs
 crates/strassen/src/metal_ffi.rs
 crates/strassen/src/nccl_ffi.rs
-crates/tensorfs-cuda/src/cuda.rs
-crates/tensorfs-cuda/src/decode.rs
-crates/tensorfs-cuda/src/device.rs
-crates/tensorfs-cuda/src/lib.rs
-crates/tensorfs-cuda/src/metrics.rs
 crates/tensorfs/src/fetch/mod.rs
 crates/tensorfs/src/io/host.rs
 crates/tensorfs/src/io/mod.rs

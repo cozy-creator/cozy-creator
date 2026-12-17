@@ -178,10 +178,16 @@ mod tests {
     }
 
     #[test]
-    fn selection_rule_8_maps_all_ggml_schemes_and_families() {
+    fn selection_rule_1_maps_all_ggml_schemes_and_families() {
         let raw: serde_json::Value =
             serde_json::from_str(include_str!("../spec/selection.json")).expect("valid selection.json");
-        assert_eq!(raw["rule"], 8);
+        assert_eq!(raw["rule"], 1);
+        for kind in raw["kinds"].as_array().expect("kinds array") {
+            assert!(
+                kind.get("since").is_none(),
+                "selection.json rule 1 must not carry stale `since` fields (xs-250): {kind}"
+            );
+        }
 
         assert_eq!(bits("q8_0"), 8);
         assert_eq!(bits("q6_k"), 6);

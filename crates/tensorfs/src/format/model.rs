@@ -1,7 +1,7 @@
 //! Model documents: `cozytensors.tree/1`, a checkpoint (one lane, one cozytensors file and the model
-//! files beside it), and a model's releases and checkpoints. Model documents read legacy
-//! `cozytensors.repo/1` and visibility-aware `cozytensors.model/1`; rewrites preserve modern
-//! visibility and history, while legacy records retain their encoded spelling.
+//! files beside it), and `cozytensors.model/1`, a model's releases and checkpoints. TensorFS writes
+//! `cozytensors.model/1` only (xs-250); [`Model::convert_legacy_repo`] is the sole one-way
+//! converter used when opening a store that still holds `cozytensors.repo/1` refs.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -124,8 +124,7 @@ impl Tree {
     }
 }
 
-/// A model's releases and checkpoints. New model/1 documents require explicit release
-/// visibility; legacy repo/1 bytes keep their historical public-release interpretation.
+/// A model's releases and checkpoints (`cozytensors.model/1`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(try_from = "ModelWire", into = "ModelWire")]
 pub struct Model {
@@ -133,7 +132,6 @@ pub struct Model {
     pub releases: Vec<Release>,
     pub checkpoints: Vec<ObjectRef>,
     pub deleted: Vec<String>,
-    modern: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -158,10 +156,8 @@ struct ModelWire {
     name: String,
     #[serde(default)]
     releases: Vec<ReleaseWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    commits: Option<Vec<ObjectRef>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    checkpoints: Option<Vec<ObjectRef>>,
+    #[serde(default)]
+    checkpoints: Vec<ObjectRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deleted: Vec<String>,
 }
@@ -170,28 +166,22 @@ struct ModelWire {
 struct ReleaseWire {
     version: String,
     lanes: BTreeMap<String, ObjectRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     visibility: Option<ReleaseVisibility>,
 }
 
 impl TryFrom<ModelWire> for Model {
     type Error = Error;
     fn try_from(w: ModelWire) -> Result<Self> {
-        let modern = check_format(&w.format, MODEL_FORMAT).is_ok();
-        if !modern {
-            check_format(&w.format, LEGACY_MODEL_FORMAT)?;
-        }
-        if (modern && w.commits.is_some()) || (!modern && w.checkpoints.is_some()) {
-            return invalid("model document uses the other format's checkpoint field");
-        }
+        check_format(&w.format, MODEL_FORMAT)?;
         let mut releases = Vec::new();
         for release in w.releases {
-            if modern && release.visibility.is_none() {
+            let Some(visibility) = release.visibility else {
                 return invalid(format!(
                     "{}@{}: model/1 release requires visibility public or private",
                     w.name, release.version
                 ));
-            }
+            };
             if !label(&release.version) || !release.lanes.keys().all(|lane| label(lane)) {
                 tracing::warn!(
                     "{}: release {:?} or one of its lanes is not a label: skipped",
@@ -203,15 +193,14 @@ impl TryFrom<ModelWire> for Model {
             releases.push(Release {
                 version: release.version,
                 lanes: release.lanes,
-                visibility: release.visibility.unwrap_or_default(),
+                visibility,
             });
         }
         let model = Model {
             name: w.name,
             releases,
-            checkpoints: if modern { w.checkpoints } else { w.commits }.unwrap_or_default(),
+            checkpoints: w.checkpoints,
             deleted: w.deleted,
-            modern,
         };
         if !model_name(&model.name) {
             return invalid(format!("model name {:?} is not <org>/<name>", model.name));
@@ -222,18 +211,8 @@ impl TryFrom<ModelWire> for Model {
 
 impl From<Model> for ModelWire {
     fn from(model: Model) -> Self {
-        let modern = model.modern
-            || model
-                .releases
-                .iter()
-                .any(|r| r.visibility == ReleaseVisibility::Private);
         ModelWire {
-            format: if modern {
-                MODEL_FORMAT
-            } else {
-                LEGACY_MODEL_FORMAT
-            }
-            .into(),
+            format: MODEL_FORMAT.into(),
             name: model.name,
             releases: model
                 .releases
@@ -241,14 +220,25 @@ impl From<Model> for ModelWire {
                 .map(|r| ReleaseWire {
                     version: r.version,
                     lanes: r.lanes,
-                    visibility: modern.then_some(r.visibility),
+                    visibility: Some(r.visibility),
                 })
                 .collect(),
-            commits: (!modern).then(|| model.checkpoints.clone()),
-            checkpoints: modern.then_some(model.checkpoints),
+            checkpoints: model.checkpoints,
             deleted: model.deleted,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct LegacyRepoWire {
+    format: String,
+    name: String,
+    #[serde(default)]
+    releases: Vec<ReleaseWire>,
+    #[serde(default)]
+    commits: Vec<ObjectRef>,
+    #[serde(default)]
+    deleted: Vec<String>,
 }
 
 /// The root namespace's org (Tensorhub's first-party models): a name with no org, `sdxl`, is
@@ -269,9 +259,39 @@ impl Model {
         }
     }
     pub(crate) fn from_json(bytes: &[u8]) -> Result<Model> {
-        match json::read(bytes, MODEL_FORMAT) {
-            Err(Error::Format { .. }) => json::read(bytes, LEGACY_MODEL_FORMAT),
-            parsed => parsed,
+        json::read(bytes, MODEL_FORMAT)
+    }
+    /// Sole one-way converter for legacy `cozytensors.repo/1` documents when a store opens (xs-250).
+    /// Returns `Ok(None)` when `bytes` is already `cozytensors.model/1`.
+    pub(crate) fn convert_legacy_repo(bytes: &[u8]) -> Result<Option<Model>> {
+        match json::read::<Model>(bytes, MODEL_FORMAT) {
+            Ok(_) => Ok(None),
+            Err(Error::Format { .. }) => {
+                let wire: LegacyRepoWire = json::read(bytes, LEGACY_MODEL_FORMAT)?;
+                check_format(&wire.format, LEGACY_MODEL_FORMAT)?;
+                let mut releases = Vec::new();
+                for release in wire.releases {
+                    if !label(&release.version) || !release.lanes.keys().all(|lane| label(lane)) {
+                        continue;
+                    }
+                    releases.push(Release {
+                        version: release.version,
+                        lanes: release.lanes,
+                        visibility: release.visibility.unwrap_or_default(),
+                    });
+                }
+                let model = Model {
+                    name: wire.name,
+                    releases,
+                    checkpoints: wire.commits,
+                    deleted: wire.deleted,
+                };
+                if !model_name(&model.name) {
+                    return invalid(format!("model name {:?} is not <org>/<name>", model.name));
+                }
+                Ok(Some(model))
+            }
+            Err(error) => Err(error),
         }
     }
     /// The canonical bytes; refuses a document a reader would refuse.
@@ -405,22 +425,59 @@ impl Model {
 #[allow(clippy::items_after_test_module)]
 mod compatibility_tests {
     #[test]
-    fn model_names_preserve_legacy_persisted_bytes() {
-        let legacy =
-            br#"{"commits":[],"format":"cozytensors.repo/1","name":"fixture/model","releases":[]}"#;
-        let mut model = super::Model::from_json(legacy).unwrap();
-        assert!(model.checkpoints.is_empty());
-        assert_eq!(model.to_json().unwrap(), legacy);
-        let checkpoint = crate::format::ObjectRef::of(b"checkpoint");
-        model.add_checkpoint(checkpoint.clone());
-        let bytes = model.to_json().unwrap();
-        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(wire["format"], "cozytensors.repo/1");
-        assert!(wire.get("checkpoints").is_none());
-        assert_eq!(
-            super::Model::from_json(&bytes).unwrap().checkpoints,
-            [checkpoint]
+    fn fresh_model_writes_model_v1_only_and_store_converts_legacy_repo_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        let (header, weights, tokenizer) = crate::store::file::tests::fixture();
+        store.put_bytes(&weights).unwrap();
+        store.put_bytes(&tokenizer).unwrap();
+        let header_id = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let tree = store
+            .put_tree(&super::Tree::of("fp16", header_id, &Default::default()).unwrap())
+            .unwrap();
+
+        // Fresh store writes cozytensors.model/1 ONLY (never cozytensors.repo/1 or `commits`).
+        let mut fresh = super::Model::new("acme/fresh");
+        fresh.set_lane("1.0", "fp16", tree.clone());
+        fresh.add_checkpoint(tree.clone());
+        store.update_ref("acme/fresh", |_| Some(fresh)).unwrap();
+        let raw = std::fs::read(dir.path().join("refs/acme/fresh.json")).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(wire["format"], "cozytensors.model/1");
+        assert!(wire.get("commits").is_none());
+        assert_eq!(wire["releases"][0]["visibility"], "public");
+        assert_eq!(wire["checkpoints"].as_array().unwrap().len(), 1);
+        drop(store);
+
+        // Plant a legacy cozytensors.repo/1 ref file directly on disk; opening the store converts
+        // it in place to cozytensors.model/1 under the refs lock.
+        let legacy_path = dir.path().join("refs/fixture/legacy.json");
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        let legacy = serde_json::json!({
+            "format": "cozytensors.repo/1",
+            "name": "fixture/legacy",
+            "commits": [&tree],
+            "releases": [{"version": "1.0", "lanes": {"fp16": &tree}}],
+            "deleted": ["0.9"]
+        });
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(
+            super::Model::from_json(&legacy_bytes).is_err(),
+            "Model::from_json must parse model/1 only; convert_legacy_repo is the sole repo/1 reader"
         );
+        std::fs::write(&legacy_path, &legacy_bytes).unwrap();
+
+        let reopened = crate::store::Store::open(dir.path()).unwrap();
+        let converted_raw = std::fs::read(&legacy_path).unwrap();
+        let converted: serde_json::Value = serde_json::from_slice(&converted_raw).unwrap();
+        assert_eq!(converted["format"], "cozytensors.model/1");
+        assert!(converted.get("commits").is_none());
+        assert_eq!(converted["releases"][0]["visibility"], "public");
+        assert_eq!(converted["deleted"], serde_json::json!(["0.9"]));
+
+        let loaded = reopened.get_ref("fixture/legacy").unwrap().unwrap();
+        assert_eq!(loaded.checkpoints, [tree.clone()]);
+        assert_eq!(loaded.resolve(Some("1.0"), Some("fp16")).unwrap().2, tree);
     }
 
     #[test]

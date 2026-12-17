@@ -190,7 +190,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: '2'
         run: |
-          cargo check --locked -p varena -p tensorfs -p tensorfs-cuda -p executor-api
+          cargo check --locked -p varena -p tensorfs -p executor-api
           cargo check --locked -p tensorfs --no-default-features
 
   # Manual platform proof of the actual encrypted filesystem, no account/rental/daemon.

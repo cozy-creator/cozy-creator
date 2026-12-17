@@ -150,6 +150,46 @@ impl Store {
         Ok(Some(new))
     }
 
+    /// Upgrades any legacy `cozytensors.repo/1` ref files in this store to `cozytensors.model/1`
+    /// under the `refs` record lock when the store opens (xs-250). Only files that actually carry
+    /// the legacy format take the lock and rewrite.
+    pub(super) fn convert_legacy_refs(&self) -> Result<()> {
+        let dir = self.root.join("refs");
+        let mut legacy = Vec::new();
+        for org in fs::read_dir(&dir).map_err(fail("list", &dir))? {
+            let org = org.map_err(fail("list", &dir))?.path();
+            if !org.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(&org).map_err(fail("list", &org))? {
+                let path = entry.map_err(fail("list", &org))?.path();
+                if path.extension().is_some_and(|ext| ext == "json") {
+                    if let Ok(bytes) = fs::read(&path) {
+                        if matches!(Model::convert_legacy_repo(&bytes), Ok(Some(_))) {
+                            legacy.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        if legacy.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock("refs")?;
+        for path in legacy {
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(fail("read", &path)(error)),
+            };
+            if let Some(model) = Model::convert_legacy_repo(&bytes).map_err(|e| invalid(&path, e))? {
+                let encoded = model.to_json().map_err(|e| invalid(&path, e))?;
+                self.commit(&path, &encoded, true)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Every model record, by name.
     pub fn refs(&self) -> Result<Vec<Model>> {
         let dir = self.root.join("refs");

@@ -29,7 +29,6 @@ on:
       - 'crates/varena/**'
       - 'crates/llm/**'
       - 'crates/tensorfs/**'
-      - 'crates/tensorfs-cuda/**'
       - 'crates/executor-api/**'
       - 'crates/api/**'
       - 'crates/platform/**'

@@ -67,8 +67,6 @@ const VOLUME_READS: usize = 8;
 const WRITE_BACKS: usize = 2;
 /// A volume read that takes no step for this long leaves the volume out (the network's stall rule).
 const VOLUME_STALL: Duration = Duration::from_secs(30);
-/// How often an object another process is fetching is looked at again.
-const CLAIM_POLL: Duration = Duration::from_millis(250);
 /// The least a cut gives away.
 const STEAL: u64 = 512 << 10;
 /// R2 fills a cold object an aligned MiB at a time: a request inside a chunk being filled waits for that fill, and
@@ -87,10 +85,12 @@ const HEDGES: u32 = 4;
 /// at least `TASK_DUPLICATE_FLOOR` (4 MiB) so earlier hedges can never permanently latch off tail hedging.
 const DUPLICATE: u64 = 64 << 20;
 const TASK_DUPLICATE_FLOOR: u64 = 4 << 20;
-/// Minimum streaming body duration before judging a range as a sub-floor slow drip.
+/// Minimum streaming body duration before judging a range as a pathological dead drip.
 const MIN_DRIP_WINDOW: Duration = Duration::from_secs(30);
-/// Minimum average body throughput (32 KiB/s) once `MIN_DRIP_WINDOW` has elapsed.
-const MIN_DRIP_RATE: f64 = (32 << 10) as f64;
+/// Pathological-drip floor (1 KiB/s) once `MIN_DRIP_WINDOW` has elapsed: catches a broken edge
+/// dribbling 1 B / 25 s under the 30 s stall timer without penalizing slow links or R2 cold fills
+/// (tfs-311).
+const MIN_DRIP_RATE: f64 = (1 << 10) as f64;
 
 fn can_hedge(task_duplicated: u64, task_length: u64, global_duplicated: u64, global_received: u64) -> bool {
     let task_cap = (task_length / 4).max(TASK_DUPLICATE_FLOOR);
@@ -104,7 +104,7 @@ fn can_hedge(task_duplicated: u64, task_length: u64, global_duplicated: u64, glo
     global_duplicated < global_cap
 }
 
-fn slow_drip(elapsed: Duration, bytes: u64) -> bool {
+fn dead_drip(elapsed: Duration, bytes: u64) -> bool {
     elapsed >= MIN_DRIP_WINDOW && (bytes as f64 / elapsed.as_secs_f64()) < MIN_DRIP_RATE
 }
 
@@ -123,8 +123,9 @@ const SPLIT: f64 = 4.0;
 /// The ramp (AWS CRT's): requests in flight start at `START` and double each `WINDOW` while the bytes
 /// received grow by `GAIN`, up to the cap. A doubling that hasn't shown is judged once its requests could deliver (from their
 /// median first byte, over a range at the median rate) and given back if it didn't pay; the level settles, and probes again
-/// after `REPROBE` such times. An error or a timeout halves them, once a window, never below `START`, and the ramp probes again.
+/// after `REPROBE` such times. An error or a timeout halves them, once a window, down to `MIN_STREAMS`, and the ramp probes again.
 const START: usize = 8;
+const MIN_STREAMS: usize = 1;
 const WINDOW: Duration = Duration::from_millis(500);
 const GAIN: f64 = 1.1;
 const REPROBE: u32 = 8;
@@ -181,12 +182,17 @@ pub(crate) struct Task {
     extra: AtomicU64,
     /// Its slowest range: how long it took, and its bytes.
     slowest: Mutex<(Duration, u64)>,
-    /// Where the origin redirected it, and until when (the redirect's `Cache-Control: max-age`): its
-    /// other ranges ask there directly, as an HTTP cache would.
-    delivery: Mutex<Option<(String, Instant)>>,
+    /// Where the origin redirected this object: its other ranges ask there directly for the
+    /// object's lifetime until storage refuses it, regardless of `Cache-Control` (xs-210).
+    delivery: Mutex<Option<String>>,
     /// One request asks the origin where the object is; its other ranges wait for that answer's head.
     locating: AtomicBool,
     located: watch::Sender<bool>,
+    /// Where its origin said to read it once storage refused the bearer URL first located (`Origin::renew`).
+    renewed: Mutex<Option<Location>>,
+    /// Whether the Hub/origin answered that this object is public and safe to write back to the
+    /// shared datacenter volume (tfs-309).
+    write_back: AtomicBool,
     /// Its last waiter left.
     left: Notify,
     done: watch::Sender<Option<std::result::Result<Tier, Refusal>>>,
@@ -930,9 +936,14 @@ pub(crate) struct Counters {
 enum Failed {
     /// Ask again (after the answer's stated wait, when it gave one).
     Again(String, Option<Duration>),
+    /// Pathological dead drip (< 1 KiB/s over 30 s): reconnect on a fresh socket and count toward
+    /// consecutive non-progress `ATTEMPTS` (tfs-311).
+    DeadDrip(String),
     Fatal(Refusal),
     /// It gave its place up to a more urgent range (`Slots::outranked`): its bytes so far stay, and it asks again from there.
     GaveWay,
+    /// Storage refused a bearer URL (the second): the origin may have another (`Origin::renew`).
+    Renew(String, String),
 }
 
 impl From<Refusal> for Failed {
@@ -1514,8 +1525,15 @@ impl Shared {
         }
         pace.volume_seen = read;
         if self.busy.load(Ordering::Acquire) == 0 {
-            let gone = pace.level.saturating_sub(START.min(pace.max));
-            self.shrink(&mut pace, gone);
+            let target = START.min(pace.max);
+            if pace.level > target {
+                let gone = pace.level - target;
+                self.shrink(&mut pace, gone);
+            } else if pace.level < target {
+                let grow = target - pace.level;
+                pace.level = target;
+                self.slots.add(grow);
+            }
             (pace.last, pace.settled, pace.doubled, pace.mark, pace.flowing) = (None, false, None, None, false);
             return true;
         }
@@ -1760,11 +1778,11 @@ impl Shared {
         self.congested();
     }
 
-    /// An error or a timeout: half the requests go, once a window, never below `START`; the ramp then
-    /// probes again (settled, a burst of 503s left it at one request for good: run 32321).
+    /// An error or a timeout: half the requests go, once a window, down to `MIN_STREAMS` (allowing
+    /// slow links to adapt down to 1–2 connections, tfs-311); the ramp then probes again.
     fn congested(&self) {
         let mut pace = lock(&self.pace);
-        let floor = START.min(pace.max);
+        let floor = MIN_STREAMS.min(pace.max);
         if pace.level <= floor || pace.halved.is_some_and(|at| at.elapsed() < WINDOW) {
             return;
         }
@@ -1823,6 +1841,8 @@ impl Shared {
                     delivery: Mutex::default(),
                     locating: AtomicBool::new(false),
                     located: watch::channel(false).0,
+                    renewed: Mutex::default(),
+                    write_back: AtomicBool::new(false),
                     left: Notify::new(),
                     done: watch::channel(None).0,
                 });
@@ -2133,12 +2153,10 @@ impl Shared {
         if self.store.reuse(&task.object).map_err(crate::store::Error::refusal)? {
             return Ok(Tier::Local);
         }
-        let _claim = loop {
-            if let Some(claim) = self.store.claim(&task.object) {
-                break claim;
-            }
-            tokio::time::sleep(CLAIM_POLL).await;
-        };
+        let (store, object) = (Arc::clone(&self.store), task.object.clone());
+        let _claim = tokio::task::spawn_blocking(move || store.claim_blocking(&object))
+            .await
+            .map_err(|error| Refusal { code: Code::IO_FAILED, detail: error.to_string() })?;
         // It may have landed while another held the claim.
         if self.store.reuse(&task.object).map_err(crate::store::Error::refusal)? {
             return Ok(Tier::Local);
@@ -2198,7 +2216,7 @@ impl Shared {
             }
         }
         self.origin_copy(task, admission, permit).await?;
-        if task.origin.public() {
+        if task.write_back.load(Ordering::Acquire) {
             self.write_back(task.object.clone(), replace);
         }
         Ok(Tier::Origin)
@@ -2210,18 +2228,29 @@ impl Shared {
         let (mut permit, mut wrong) = (Some(permit), None::<String>);
         loop {
             task.enter(Phase::Origin);
+            *lock(&task.renewed) = None;
+            task.write_back.store(false, Ordering::Release);
             let located = task.origin.locate(std::slice::from_ref(&task.object)).await;
             let Some(here) = located?.pop() else {
                 return refuse(Code::REF_NOT_FOUND, format!("{}: the origin located nothing", task.object.sha256));
             };
             match &here {
-                Location::File(path) => match self.read_file(task, &admission, path.clone(), None).await {
-                    FileRead::Done => {}
-                    FileRead::Absent => return refuse(Code::REF_NOT_FOUND, format!("{}: absent", path.display())),
-                    FileRead::Stuck(why) => return refuse(Code::TRANSFER_FAILED, why),
-                    FileRead::Failed(refusal) => return Err(refusal),
-                },
-                http => self.ranges(task, &admission, &http.http().expect("a URL location"), &mut permit).await?,
+                Location::File(path) => {
+                    task.write_back.store(true, Ordering::Release);
+                    match self.read_file(task, &admission, path.clone(), None).await {
+                        FileRead::Done => {}
+                        FileRead::Absent => return refuse(Code::REF_NOT_FOUND, format!("{}: absent", path.display())),
+                        FileRead::Stuck(why) => return refuse(Code::TRANSFER_FAILED, why),
+                        FileRead::Failed(refusal) => return Err(refusal),
+                    }
+                }
+                http => {
+                    let http = http.http().expect("a URL location");
+                    if let Some(public) = http.public {
+                        task.write_back.store(public, Ordering::Release);
+                    }
+                    self.ranges(task, &admission, &http, &mut permit).await?;
+                }
             }
             match Shared::commit(admission).await {
                 Ok(()) => return Ok(()),
@@ -2310,7 +2339,7 @@ impl Shared {
     /// Clears `task`'s cached redirect delivery URL and forgets cached DNS for both the redirect
     /// host and `origin_url`'s host so retries fetch a fresh presigned URL and re-resolve DNS.
     fn invalidate_route(&self, task: &Task, origin_url: &str) {
-        let delivery_url = lock(&task.delivery).take().map(|(url, _)| url);
+        let delivery_url = lock(&task.delivery).take();
         for url in delivery_url.as_deref().into_iter().chain(std::iter::once(origin_url)) {
             if let Some(host) = super::net::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)) {
                 self.client.policy().resolved.forget(&host);
@@ -2321,8 +2350,7 @@ impl Shared {
     /// One range, asked again by the one rule (`ask`) from the byte reached, to its end. False: it gave its place up
     /// (`Failed::GaveWay`), its bytes so far written.
     async fn range(&self, task: &Task, here: &HttpLocation<'_>, part: &mut Part<'_>, flying: &mut Flying) -> Result<bool> {
-        let remaining = part.end().saturating_sub(part.reached);
-        let (mut backoff, mut attempt, mut still) = (Backoff::range(remaining), 0u32, 0u32);
+        let (mut backoff, mut attempt, mut still) = (Backoff::transfer(), 0u32, 0u32);
         let (began, first) = (Instant::now(), part.reached);
         // Judged from its request's start (`due`), not from when it began waiting for a place.
         {
@@ -2334,7 +2362,7 @@ impl Shared {
             attempt += 1;
             let from = part.reached;
             let failed = self.request(task, here, part, flying, attempt).await;
-            let (why, wait, gained) = match failed {
+            let (why, wait, moved) = match failed {
                 Ok(()) => {
                     part.flush().await?;
                     if part.flight.stopped() {
@@ -2359,16 +2387,20 @@ impl Shared {
                     return Ok(false);
                 }
                 Err(Failed::Fatal(refusal)) => return Err(refusal),
-                Err(Failed::Again(why, wait)) => (why, wait, part.reached.saturating_sub(from)),
+                Err(Failed::Again(why, wait)) => (why, wait, part.reached > from),
+                Err(Failed::DeadDrip(why)) => (why, None, false),
+                Err(Failed::Renew(why, url)) => match self.renewed(task, &url).await? {
+                    true => (why, None, part.reached > from),
+                    false => return refuse(Code::CREDENTIAL_REQUIRED, why),
+                },
             };
-            let meaningful = gained >= ask::PROGRESS_FLOOR;
-            still = if meaningful { 0 } else { still + 1 };
+            still = if moved { 0 } else { still + 1 };
             task.unanswered.store(still, Ordering::Release);
             if still >= 2 {
                 self.invalidate_route(task, here.url);
             }
             self.stats.retries.fetch_add(1, Ordering::Relaxed);
-            match backoff.after(meaningful, wait) {
+            match backoff.after(moved, wait) {
                 // Its race may end meanwhile: the next request then asks for nothing.
                 Some(pause) => {
                     tokio::select! {
@@ -2397,9 +2429,13 @@ impl Shared {
         let range = (from > 0 || end < length).then(|| format!("bytes={from}-{}", end - 1));
         let shown_range = range.as_deref().unwrap_or("all");
         let ranged: Vec<_> = range.clone().map(|range| ("range".to_owned(), range)).into_iter().collect();
-        // Where the origin redirected this object while that holds, with only the range (credentials stay
-        // with the origin); else the origin.
-        let current = || lock(&task.delivery).clone().filter(|(_, until)| *until > Instant::now());
+        // A renewed bearer URL stands in for the one located.
+        let renewed = lock(&task.renewed).clone();
+        let renewed = renewed.as_ref().and_then(Location::http);
+        let here = renewed.as_ref().unwrap_or(here);
+        // Where the origin redirected this object for its lifetime (xs-210), with only the range
+        // (credentials stay with the origin); else the origin.
+        let current = || lock(&task.delivery).clone();
         let mut delivered = current();
         if delivered.is_none() && task.locating.swap(true, Ordering::AcqRel) {
             let _ = task.located.subscribe().wait_for(|located| *located).await;
@@ -2408,16 +2444,21 @@ impl Shared {
         let (sent, mut body) = (Instant::now(), None::<Instant>);
         let fresh = use_fresh_connection(attempt, part.hedged);
         let asked = match (&delivered, fresh) {
-            (Some((at, _)), false) => self.client.get_authorized(at, &ranged, None).await,
-            (Some((at, _)), true) => self.client.get_authorized_fresh(at, &ranged, None).await,
+            (Some(at), false) => self.client.get_authorized(at, &ranged, None).await,
+            (Some(at), true) => self.client.get_authorized_fresh(at, &ranged, None).await,
             (None, false) => self.client.get_authorized(here.url, &[here.headers, &ranged].concat(), here.provider).await,
             (None, true) => self.client.get_authorized_fresh(here.url, &[here.headers, &ranged].concat(), here.provider).await,
         };
         task.located.send_replace(true);
         let mut answer = match asked {
             Ok(answer) => {
-                if let (None, Some(until)) = (&delivered, answer.until) {
-                    *lock(&task.delivery) = Some((answer.url.clone(), until));
+                if delivered.is_none() {
+                    if answer.redirected {
+                        *lock(&task.delivery) = Some(answer.url.clone());
+                    }
+                    if here.public.is_none() && answer.cache_public == Some(true) {
+                        task.write_back.store(true, Ordering::Release);
+                    }
                 }
                 answer
             }
@@ -2444,6 +2485,8 @@ impl Shared {
                     *lock(&task.delivery) = None;
                     return Err(Failed::Again(why, None));
                 }
+                // A URL that is its own authority (a grant's): the origin may give a newer one.
+                401 | 403 if here.provider.is_none() && here.headers.is_empty() => return Err(Failed::Renew(why, here.url.to_owned())),
                 401 | 403 => Code::CREDENTIAL_REQUIRED,
                 404 | 410 => Code::REF_NOT_FOUND,
                 416 => Code::LENGTH_MISMATCH,
@@ -2511,11 +2554,11 @@ impl Shared {
                     if !paced(order) {
                         let elapsed = body.expect("body started above").elapsed();
                         let received = part.reached.saturating_sub(from);
-                        if slow_drip(elapsed, received) {
+                        if dead_drip(elapsed, received) {
                             let at = part.reached;
-                            tracing::info!(object, range = shown_range, attempt, at, received, elapsed_s = elapsed.as_secs_f64(), "body too slow (drip)");
+                            tracing::info!(object, range = shown_range, attempt, at, received, elapsed_s = elapsed.as_secs_f64(), "body dead drip (<1 KiB/s)");
                             self.congested_for_attempt(attempt);
-                            return Err(Failed::Again(format!("{object}: slow drip ({received} B in {:.1} s) at {at}", elapsed.as_secs_f64()), None));
+                            return Err(Failed::DeadDrip(format!("{object}: dead drip ({received} B in {:.1} s) at {at}", elapsed.as_secs_f64())));
                         }
                     }
                     if self.held(order) || self.slots.outranked(order) {
@@ -2539,6 +2582,26 @@ impl Shared {
         match part.reached >= end {
             true => Ok(()),
             false => Err(Failed::Again(format!("{object}: the body ended at {} of {end}", part.reached), None)),
+        }
+    }
+
+    /// Whether `task`'s origin gave a new place to read it once storage refused `url` (`Origin::renew`), which its
+    /// requests then ask.
+    async fn renewed(&self, task: &Task, url: &str) -> Result<bool> {
+        if !task.origin.renew(&task.object, url).await? {
+            return Ok(false);
+        }
+        let mut located = task.origin.locate(std::slice::from_ref(&task.object)).await?;
+        match located.pop().filter(|here| here.http().is_some()) {
+            Some(here) => {
+                tracing::info!(object = %task.object.sha256, "storage refused its URL: read where the origin renewed it");
+                if let Some(public) = here.http().and_then(|h| h.public) {
+                    task.write_back.store(public, Ordering::Release);
+                }
+                *lock(&task.renewed) = Some(here);
+                Ok(true)
+            }
+            None => Ok(false),
         }
     }
 
@@ -2744,10 +2807,6 @@ mod tests {
                 Ok(out)
             })
         }
-
-        fn public(&self) -> bool {
-            false
-        }
     }
 
     fn write_fixture_blob(dir: &std::path::Path, name: &str, bytes: &[u8]) -> (ObjectRef, PathBuf) {
@@ -2934,11 +2993,13 @@ mod tests {
     }
 
     #[test]
-    fn slow_drip_guard_fails_sub_floor_drips_and_allows_healthy_streams() {
-        assert!(!slow_drip(Duration::from_secs(29), 16 << 10));
-        assert!(slow_drip(Duration::from_secs(30), 16 << 10));
-        assert!(slow_drip(Duration::from_secs(60), 64 << 10));
-        assert!(!slow_drip(Duration::from_secs(30), 1 << 20));
+    fn dead_drip_guard_catches_pathological_drips_and_allows_slow_links() {
+        assert!(!dead_drip(Duration::from_secs(29), 1));
+        assert!(dead_drip(Duration::from_secs(30), 1), "1 B over 30 s is a dead drip");
+        assert!(dead_drip(Duration::from_secs(60), 30 << 10), "512 B/s over 60 s is a dead drip");
+        assert!(!dead_drip(Duration::from_secs(30), 24 * 30 * 1024), "24 KiB/s R2 cold fill must NOT be cut");
+        assert!(!dead_drip(Duration::from_secs(30), 16 * 30 * 1024), "16 KiB/s slow link must NOT be cut");
+        assert!(!dead_drip(Duration::from_secs(30), 1 << 20));
     }
 
     #[test]
@@ -3019,7 +3080,7 @@ mod tests {
             let addr = std::net::SocketAddr::from(([93, 184, 216, 34], 443));
             shared.client.policy().resolved.seed("r2.example.com", vec![addr]);
             shared.client.policy().resolved.seed("hub.example.com", vec![addr]);
-            *lock(&task.delivery) = Some(("https://r2.example.com/blob?sig=stale".to_owned(), Instant::now() + Duration::from_secs(300)));
+            *lock(&task.delivery) = Some("https://r2.example.com/blob?sig=stale".to_owned());
 
             shared.invalidate_route(&task, "https://hub.example.com/objects/test");
 
@@ -3075,6 +3136,13 @@ mod tests {
             }
             shared.congested_for_attempt(2);
             assert_eq!(lock(&shared.pace).level, 8);
+
+            // Slow-link congestion can adapt all the way down to 1-2 connections (removing the old floor of 8, tfs-311).
+            for expected in [4, 2, 1, 1] {
+                lock(&shared.pace).halved = None;
+                shared.congested();
+                assert_eq!(lock(&shared.pace).level, expected);
+            }
         });
     }
 
@@ -3086,9 +3154,6 @@ mod tests {
                 Box::pin(async {
                     panic!("simulated token provider / origin panic");
                 })
-            }
-            fn public(&self) -> bool {
-                false
             }
         }
 
@@ -3128,9 +3193,6 @@ mod tests {
                 Box::pin(async {
                     panic!("origin must not be contacted when local blob length mismatches caller ref");
                 })
-            }
-            fn public(&self) -> bool {
-                false
             }
         }
 

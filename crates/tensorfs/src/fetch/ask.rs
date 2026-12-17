@@ -16,16 +16,6 @@ use crate::err::{Code, Refusal};
 
 /// Attempts in a row that moved nothing before a request fails (object_store's `max_retries`).
 pub const ATTEMPTS: usize = 10;
-/// Minimum bytes an attempt must move to count as meaningful progress and reset the
-/// consecutive-non-progress retry counter (1 MiB). Prevents tiny drips (e.g. 64 KiB every
-/// few minutes) from resetting retries indefinitely.
-pub(crate) const PROGRESS_FLOOR: u64 = 1 << 20;
-/// Hard cap on total attempts across a range's lifetime, regardless of partial drips.
-pub(crate) const MAX_RANGE_TOTAL_ATTEMPTS: usize = 16;
-/// Minimum cumulative deadline for a range transfer (120 s).
-const MIN_RANGE_DEADLINE: Duration = Duration::from_secs(120);
-/// Floor throughput (64 KiB/s) used to compute a range's cumulative deadline.
-const RANGE_DEADLINE_BYTES_PER_S: u64 = 64 << 10;
 
 /// An answer that means "not now": 499 is a proxy's own dropped exchange (the Hub's blobs, run
 /// 15391). 501 and 505 say the ask can never be answered.
@@ -55,37 +45,21 @@ pub struct Backoff {
     next: Duration,
     made: usize,
     total_made: usize,
-    max_total: Option<usize>,
     began: Instant,
     within: Option<Duration>,
 }
 
 impl Backoff {
-    /// A transfer's request: [`ATTEMPTS`], 100 ms doubling to 15 s.
+    /// A transfer's request: [`ATTEMPTS`] consecutive non-progress attempts, 100 ms doubling to
+    /// 15 s, with no cumulative deadline or total-attempt cap (tfs-311: a slow link that moves
+    /// bytes finishes).
     pub fn transfer() -> Backoff {
         Backoff::of(ATTEMPTS, Duration::from_millis(100), Duration::from_secs(15), None)
-    }
-
-    /// A byte range's transfer: up to [`ATTEMPTS`] consecutive non-progress attempts,
-    /// capped at [`MAX_RANGE_TOTAL_ATTEMPTS`] total attempts across the range's lifetime,
-    /// and bounded by a cumulative deadline of `max(120 s, remaining_bytes / 64 KiB/s)`.
-    pub(crate) fn range(remaining_bytes: u64) -> Backoff {
-        let deadline = Duration::from_secs(remaining_bytes / RANGE_DEADLINE_BYTES_PER_S).max(MIN_RANGE_DEADLINE);
-        Backoff {
-            max_total: Some(MAX_RANGE_TOTAL_ATTEMPTS),
-            ..Backoff::of(ATTEMPTS, Duration::from_millis(100), Duration::from_secs(15), Some(deadline))
-        }
     }
 
     /// A call a person waits on: 5 attempts, about 1.5, 3, 6 and 12 s apart, and [`CALL`] in all.
     pub fn call() -> Backoff {
         Backoff::of(5, Duration::from_secs(1), Duration::from_secs(16), Some(CALL))
-    }
-
-    /// A release minutes old, until an index lists it (PyPI's CDN can lag an upload by minutes): pauses doubling from
-    /// 2 s to a minute, 10 minutes in all.
-    pub fn published() -> Backoff {
-        Backoff::of(20, Duration::from_secs(2), Duration::from_secs(60), Some(Duration::from_secs(600)))
     }
 
     /// Work no one waits on (an output brought here, a report): 5 attempts, about 3, 6, 12 and 24 s apart.
@@ -101,7 +75,6 @@ impl Backoff {
             next: first,
             made: 1,
             total_made: 1,
-            max_total: None,
             began: Instant::now(),
             within,
         }
@@ -112,14 +85,14 @@ impl Backoff {
         self.attempts
     }
 
-    /// The pause after a failed attempt (`moved`: it gained meaningful progress; `stated`: the answer's
-    /// Retry-After), or None once consecutive non-progress attempts, total attempts, or the cumulative
-    /// deadline are exhausted.
+    /// The pause after a failed attempt (`moved`: it made progress; `stated`: the answer's
+    /// Retry-After), or None once consecutive non-progress attempts (or a call's budget) are
+    /// exhausted.
     pub fn after(&mut self, moved: bool, stated: Option<Duration>) -> Option<Duration> {
         if moved {
             (self.next, self.made) = (self.first, 1);
         }
-        if self.made >= self.attempts || self.max_total.is_some_and(|cap| self.total_made >= cap) {
+        if self.made >= self.attempts {
             return None;
         }
         let pause = self.next;
@@ -168,10 +141,7 @@ pub(crate) async fn get(
     sink: &mut Sink<'_>,
 ) -> Result<Result<HeaderMap, u16>, GetError> {
     let (mut at, through) = range.unwrap_or((0, None));
-    let mut backoff = match through {
-        Some(end) => Backoff::range(end.saturating_sub(at).saturating_add(1)),
-        None => Backoff::transfer(),
-    };
+    let mut backoff = Backoff::transfer();
     let mut attempts_made: u32 = 0;
     loop {
         attempts_made += 1;
@@ -182,8 +152,8 @@ pub(crate) async fn get(
             Err(GetError::Exchange(refusal)) if transient(&refusal) => (refusal.detail, None),
             Err(error) => return Err(error),
         };
-        let meaningful = at.saturating_sub(from) >= PROGRESS_FLOOR;
-        match backoff.again(&why, meaningful, wait) {
+        let moved = at > from;
+        match backoff.again(&why, moved, wait) {
             Some((pause, line)) => {
                 tracing::info!(url = %shown(url), at, "{line}");
                 tokio::time::sleep(pause).await;
@@ -244,42 +214,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn range_backoff_terminates_64kib_drip_instead_of_looping_forever() {
-        let mut backoff = Backoff::range(1 << 20);
-        let drip_bytes: u64 = 64 << 10;
-        let meaningful = drip_bytes >= PROGRESS_FLOOR;
-        assert!(!meaningful, "a 64 KiB drip must not reset consecutive retries");
-
+    fn transfer_backoff_terminates_after_consecutive_non_progress_attempts() {
+        let mut backoff = Backoff::transfer();
         let mut retries = 0;
-        while backoff.after(meaningful, None).is_some() {
+        while backoff.after(false, None).is_some() {
             retries += 1;
-            assert!(retries <= ATTEMPTS, "drip must terminate within ATTEMPTS");
+            assert!(retries <= ATTEMPTS, "stalled retries must terminate within ATTEMPTS");
         }
         assert_eq!(retries, ATTEMPTS - 1);
     }
 
     #[test]
-    fn range_backoff_enforces_total_attempt_cap_even_with_1mib_progress() {
-        let mut backoff = Backoff::range(16 << 20);
-        let mut retries = 0;
-        while backoff.after(true, None).is_some() {
-            retries += 1;
-            assert!(retries <= MAX_RANGE_TOTAL_ATTEMPTS, "must not exceed total attempt cap");
+    fn transfer_backoff_allows_unlimited_progressing_retries_without_magic_deadline() {
+        let mut backoff = Backoff::transfer();
+        assert!(backoff.within.is_none(), "transfers must have no cumulative clock deadline (tfs-311)");
+        for _ in 0..40 {
+            assert!(
+                backoff.after(true, None).is_some(),
+                "a slow transfer that keeps moving bytes must never hit a magic attempt cap"
+            );
         }
-        assert_eq!(retries, MAX_RANGE_TOTAL_ATTEMPTS - 1);
-        assert_eq!(backoff.total_made, MAX_RANGE_TOTAL_ATTEMPTS);
-    }
-
-    #[test]
-    fn range_backoff_computes_and_enforces_cumulative_deadline() {
-        let mut small = Backoff::range(1 << 20);
-        assert_eq!(small.within, Some(Duration::from_secs(120)));
-
-        let large = Backoff::range(16 << 20);
-        assert_eq!(large.within, Some(Duration::from_secs(256)));
-
-        // Once the cumulative deadline is reached, even a meaningful-progress retry terminates cleanly.
-        small.within = Some(Duration::ZERO);
-        assert!(small.after(true, None).is_none());
     }
 }

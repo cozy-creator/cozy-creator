@@ -7,8 +7,8 @@
 //! - a `local/` model ref.
 //!
 //! Everything else is cache. A use (`uses/<name>`: the digests it keeps, its mtime the last use)
-//! keeps them and `snapshots/<name>/` for [`TTL`]; a use a live hold names is in use now. On a low
-//! disk the least recently used go first. Nothing is pinned, by hand or forever.
+//! keeps them and `snapshots/<name>/` while the disk has room; a use a live hold names is in use now.
+//! On a low disk the least recently used go first. Nothing is deleted for its age or pinned forever.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -17,7 +17,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use platform::durable::FileId;
@@ -27,15 +26,8 @@ use super::gc::Collected;
 use super::{fail, invalid, is_digest, platform, Result, Store};
 use crate::format::{Header, ObjectRef, Model};
 
-/// How long a use keeps what it names.
-pub(crate) const TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// How often maintenance expires uses.
-const SWEEP: Duration = Duration::from_secs(10 * 60);
 /// Under `uses/`: the headers of the checkpoints only a guess brought (`Store::guess`).
 pub(super) const GUESSED: &str = ".guessed";
-/// The most a collection that bytes wait on waits for the fence's readers, who hold it only between reading metadata and
-/// holding what it names.
-const FENCE_WAIT: Duration = Duration::from_secs(30);
 
 /// Digests kept while a holder is alive (`holds/<pid>-<n>` under an exclusive lock).
 /// Dropping the `Hold` unlinks its hold file cleanly so non-GC stores (`origin`) never leak
@@ -79,7 +71,8 @@ impl Hold {
         acquire(&self.store)
     }
 
-    pub(crate) fn extend(&self, digests: impl IntoIterator<Item = String>) -> Result<()> {
+    /// Pin additional digests under this same hold file (cross-process safe).
+    pub fn extend(&self, digests: impl IntoIterator<Item = String>) -> Result<()> {
         let _fence = acquire(&self.store)?;
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let mut lines = String::new();
@@ -194,55 +187,33 @@ pub(crate) fn try_collect(store: &Store) -> Result<Option<Fence>> {
     }
 }
 
-/// The fence for a collection that bytes wait on: its readers let go within moments, so it waits for them, up to
-/// `FENCE_WAIT`, and says how long it waited; never on a fence this thread holds itself. None: still held then.
+/// The fence for a collection that bytes wait on: blocks on the lock itself until readers let go
+/// (released by the kernel when a holder exits); never waits on a fence this thread holds itself.
 pub(crate) fn collect_fence(store: &Store) -> Result<Option<Fence>> {
-    wait_for_fence(store, FENCE_WAIT)
+    lock_fence(store)
 }
 
-fn wait_for_fence(store: &Store, budget: Duration) -> Result<Option<Fence>> {
-    let file = fence_file(store)?;
-    let (began, mut pause) = (Instant::now(), Duration::from_millis(1));
-    loop {
-        match file.try_lock() {
-            Ok(()) => {
-                if began.elapsed() >= Duration::from_millis(100) {
-                    tracing::info!("tensorfs: making room in {} waited {} ms for its readers", store.root.display(), began.elapsed().as_millis());
-                }
-                return Ok(Some(Fence::new(&store.root, file)));
-            }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => return Err(fail("lock", store.root())(error)),
-        }
-        if held_count(&store.root) > 0 {
-            return Ok(None);
-        }
-        let remaining = budget.saturating_sub(began.elapsed());
-        if remaining.is_zero() {
-            tracing::warn!("tensorfs: readers of {} still hold the store after {} ms", store.root.display(), budget.as_millis());
-            return Ok(None);
-        }
-        thread::sleep(pause.min(remaining));
-        pause = (pause * 2).min(Duration::from_millis(100));
+fn lock_fence(store: &Store) -> Result<Option<Fence>> {
+    if held_count(&store.root) > 0 {
+        return Ok(None);
     }
+    let file = fence_file(store)?;
+    let began = Instant::now();
+    file.lock().map_err(fail("lock", store.root()))?;
+    if began.elapsed() >= Duration::from_millis(100) {
+        tracing::info!("tensorfs: making room in {} waited {} ms for its readers", store.root.display(), began.elapsed().as_millis());
+    }
+    Ok(Some(Fence::new(&store.root, file)))
 }
 
-/// A concurrent inventory refresh can momentarily hold a shared fence right
-/// after an uninstall. Allow it to finish. A long-lived reader or a fence
-/// held by this thread still yields STORE_BUSY before any metadata is changed.
+/// Exclusive collection/removal fence: blocks on concurrent readers until they finish, while a
+/// fence held by this thread itself yields STORE_BUSY before any metadata is changed.
 pub(super) fn exclusive(store: &Store) -> Result<Fence> {
-    wait_for_fence(store, Duration::from_millis(500))?.ok_or_else(|| {
+    lock_fence(store)?.ok_or_else(|| {
         fail("modify", store.root())(io::Error::new(
             io::ErrorKind::WouldBlock, "model data is in use; retry after current work finishes",
         ))
     })
-}
-
-/// Non-failing variant of [`exclusive`]: waits briefly for concurrent readers, returning
-/// `Ok(None)` immediately when this thread already holds a shared fence (such as `Store::retain`)
-/// or when the fence remains contended.
-pub(super) fn try_exclusive(store: &Store) -> Result<Option<Fence>> {
-    wait_for_fence(store, Duration::from_millis(500))
 }
 
 /// `files/<id>`: a header file outside the store's own data.
@@ -294,6 +265,12 @@ pub(super) struct Use {
 impl Store {
     pub fn hold(&self, objects: &[ObjectRef]) -> Result<Arc<Hold>> {
         Hold::new(self, objects.iter().map(|o| o.sha256.clone()))
+    }
+
+    /// True if `sha256` is currently pinned by any live hold, header file root, or `local/` ref.
+    pub fn is_held(&self, sha256: &str) -> bool {
+        let sha = sha256.trim().strip_prefix("sha256:").unwrap_or(sha256.trim());
+        self.holders_except(None, false).is_ok_and(|holders| holders.contains_key(sha))
     }
 
     /// Records a use of `objects` under `name` (a digest): they and `snapshots/<name>/` stay for
@@ -429,12 +406,6 @@ impl Store {
                 self.closure(tree)?.into_iter().for_each(|o| root(o.sha256, 0));
             }
         }
-        // Active in-process GC leases atomically pin their objects under this process's PID so
-        // every mark/sweep, room calculation, model removal, and custody retirement respects them.
-        let pid = std::process::id();
-        for digest in self.leases.leased_objects() {
-            root(digest, pid);
-        }
         Ok(roots)
     }
 
@@ -459,9 +430,9 @@ impl Store {
         Ok(uses)
     }
 
-    /// The cache's upkeep, run as bytes come in and checkpoints open: once per sweep period,
-    /// expire uses past the TTL; then, while the disk is short of `incoming` bytes and a reserve,
-    /// drop the least recently used. False when `incoming` still does not fit: skip the write.
+    /// The cache's upkeep, run as bytes come in and checkpoints open: while the disk is short of
+    /// `incoming` bytes and a reserve, drop the least recently used (nothing is ever evicted for
+    /// age alone, tfs-311). False when `incoming` still does not fit: skip the write.
     /// An origin's handle runs none. A handle collects once at a time: an admit that finds one
     /// collecting waits for it, judges the disk again and, still short, collects for its own bytes.
     /// Short, in this order (cl-1081): the machine's garbage (`on_short`, which also ends idle executors
@@ -473,16 +444,12 @@ impl Store {
             return Ok(true);
         }
         let short = || shortfall(&self.root, incoming);
-        let stamp = self.root.join("uses").join(".swept");
-        let due = || {
-            fs::metadata(&stamp).and_then(|m| m.modified()).map_or(true, |t| t.elapsed().map_or(true, |age| age >= SWEEP))
-        };
-        if !due() && short()? == 0 {
+        if short()? == 0 {
             return Ok(true);
         }
         let mut collections = self.collections.lock().unwrap_or_else(PoisonError::into_inner);
         // Judged again once another's collection ends: what it freed was for its own bytes.
-        if due() || short()? > 0 {
+        if short()? > 0 {
             // The machine's garbage goes before any model (`on_short`).
             let reclaim = || -> Result<bool> {
                 Ok(match (self.reclaim.get(), short()?) {
@@ -496,7 +463,7 @@ impl Store {
             let mut held_off = fence.is_none();
             if let Some(_gc) = fence {
                 // A store GC cannot walk (a ref or header of another format) keeps all it holds.
-                if let Err(e) = self.upkeep(due(), &stamp, &short) {
+                if let Err(e) = self.upkeep(&short) {
                     tracing::warn!("tensorfs: cache upkeep skipped: {e}");
                 }
             }
@@ -511,7 +478,7 @@ impl Store {
                 let fence = collect_fence(self)?;
                 held_off = fence.is_none();
                 if fence.is_some() {
-                    if let Err(e) = self.upkeep(false, &stamp, &short) {
+                    if let Err(e) = self.upkeep(&short) {
                         tracing::warn!("tensorfs: cache upkeep skipped: {e}");
                     }
                 }
@@ -539,11 +506,11 @@ impl Store {
         }
         let short = || shortfall(&self.root, incoming);
         let mut collections = self.collections.lock().unwrap_or_else(PoisonError::into_inner);
-        // Waits out readers that are taking holds, so what they hold is judged, as long as `FENCE_WAIT`.
+        // Blocks on readers taking holds so what they hold is judged; fails only if this thread holds a fence.
         let Some(_fence) = collect_fence(self)? else {
             return Err(fail("make room in", self.root())(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!("its readers held it {} s; retry after current work finishes", FENCE_WAIT.as_secs()),
+                "model data is in use on this thread; retry after current work finishes",
             )));
         };
         let mut all = Collected::default();
@@ -579,7 +546,6 @@ impl Store {
     pub fn room(&self) -> Result<Room> {
         let _fence = acquire(self)?;
         let holders = self.holders_except(None, false)?;
-        let leased = self.leases.leased_objects();
         let roots: BTreeSet<String> = holders.keys().cloned().collect();
         let uses = self.uses(&roots, false)?;
         let objects = self.objects()?;
@@ -607,11 +573,10 @@ impl Store {
                 .unwrap_or_else(|| format!("cache entry {}", &lane.uses[0].name[..12])),
             used: lane.used,
             holders: holders.iter().filter(|(digest, _)| lane.held_by(digest, &count)).flat_map(|(_, pids)| pids.iter().copied()).collect(),
-            leased: leased.iter().any(|digest| lane.held_by(digest, &count)),
             digests: lane.digests.iter().map(|d| d.to_string()).collect(),
         }).collect();
         let lengths = objects.into_iter().map(|(sha, (length, _))| (sha, length)).collect();
-        Ok(Room { lanes, spare, lengths, leased })
+        Ok(Room { lanes, spare, lengths, roots })
     }
 
     /// When a collection last removed an object (`stamp_eviction`), in any process: what was
@@ -626,13 +591,7 @@ impl Store {
         file.set_modified(SystemTime::now()).map_err(fail("touch", &path))
     }
 
-    fn upkeep(&self, due: bool, stamp: &Path, short: &dyn Fn() -> Result<u64>) -> Result<()> {
-        if due {
-            let created = File::create(stamp).and_then(|f| f.set_modified(SystemTime::now()));
-            created.map_err(fail("create", stamp))?;
-            self.sweep_writers(TTL)?;
-            self.collect_locked(u64::MAX, TTL)?;
-        }
+    fn upkeep(&self, short: &dyn Fn() -> Result<u64>) -> Result<()> {
         // What a cut fetch kept can be asked for again, what only a guess brought no call has read, and a bake is made again
         // from what is on this disk: each goes before any model a call read.
         if short()? > 0 {
@@ -660,7 +619,7 @@ pub struct Room {
     /// What nothing keeps, freed by any collection.
     pub spare: u64,
     lengths: HashMap<String, u64>,
-    leased: BTreeSet<String>,
+    roots: BTreeSet<String>,
 }
 
 /// One lane of a `Room`: its model as people name it, its last use, and the processes whose live
@@ -669,8 +628,6 @@ pub struct RoomLane {
     pub name: String,
     pub used: SystemTime,
     pub holders: BTreeSet<u32>,
-    /// True when an active in-process [`crate::lease::StoreLease`] pins this lane.
-    pub leased: bool,
     digests: BTreeSet<String>,
 }
 
@@ -683,7 +640,7 @@ impl RoomLane {
 
 impl Room {
     /// The bytes dropping every lane `may` takes would free, with what nothing keeps: an object
-    /// goes only once no other lane keeps it and no active lease pins it.
+    /// goes only once no other lane keeps it and no active hold or root pins it.
     pub fn freed(&self, may: impl Fn(&RoomLane) -> bool) -> u64 {
         let kept: BTreeSet<&str> = self.lanes.iter().filter(|l| !may(l)).flat_map(|l| l.digests.iter().map(String::as_str)).collect();
         let gone: BTreeSet<&str> = self
@@ -691,13 +648,13 @@ impl Room {
             .iter()
             .filter(|l| may(l))
             .flat_map(|l| l.digests.iter().map(String::as_str))
-            .filter(|d| !kept.contains(d) && !self.leased.contains(*d))
+            .filter(|d| !kept.contains(d) && !self.roots.contains(*d))
             .collect();
         self.spare + gone.iter().map(|d| self.lengths.get(*d).copied().unwrap_or(0)).sum::<u64>()
     }
 
     /// Bytes exclusively kept by `lane` (not kept by any other lane in this `Room`), ignoring
-    /// active leases so diagnostics ("Still in use: ...") attribute leased models accurately.
+    /// active holds so diagnostics ("Still in use: ...") attribute held models accurately.
     pub fn lane_exclusive_bytes(&self, lane: &RoomLane) -> u64 {
         let kept: BTreeSet<&str> = self
             .lanes
@@ -739,6 +696,7 @@ fn touch(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     #[test]
     fn fence_dropped_on_another_thread_cleanly_decrements() {
@@ -910,5 +868,66 @@ mod tests {
         );
         drop(gc_b);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn old_models_and_partials_survive_when_disk_has_room_and_evict_lru_under_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let old_blob = store.put_bytes(&vec![0x11u8; 64 << 10]).unwrap();
+        let new_blob = store.put_bytes(&vec![0x22u8; 64 << 10]).unwrap();
+        store.used(&old_blob.sha256, [&old_blob]).unwrap();
+        store.used(&new_blob.sha256, [&new_blob]).unwrap();
+
+        // Backdate both blobs & uses past the old 7-day TTL (14 days vs 10 days ago).
+        let fourteen_days = SystemTime::now() - Duration::from_secs(14 * 24 * 60 * 60);
+        let ten_days = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
+        for (obj, at) in [(&old_blob, fourteen_days), (&new_blob, ten_days)] {
+            platform::durable::set_times(
+                &store.path(obj).unwrap(),
+                fs::FileTimes::new().set_modified(at),
+            )
+            .unwrap();
+            platform::durable::set_times(
+                &store.root().join("uses").join(&obj.sha256),
+                fs::FileTimes::new().set_modified(at),
+            )
+            .unwrap();
+        }
+
+        // Plant a cut download's partial + journal aged 3 hours (past GRACE).
+        let partial_obj = ObjectRef::of(b"cut-download-partial-payload");
+        {
+            let partial = store.partial(&partial_obj).unwrap();
+            partial.writer().unwrap().write_at(0, b"cut-download").unwrap();
+        }
+        let partial_data = store.root().join("tmp").join(format!("partial-{}", partial_obj.sha256));
+        let partial_journal = store.root().join("tmp").join(format!("partial-{}.held", partial_obj.sha256));
+        let three_hours = SystemTime::now() - Duration::from_secs(3 * 60 * 60);
+        for path in [&partial_data, &partial_journal] {
+            platform::durable::set_times(path, fs::FileTimes::new().set_modified(three_hours)).unwrap();
+        }
+
+        // With plenty of free disk, maintain() must NOT evict models older than 7 days or cut partials.
+        assert!(store.maintain(0).unwrap());
+        assert!(store.maintain(1024).unwrap());
+        assert!(store.holds(&old_blob), "14-day-old model must stay installed when disk has room (tfs-311)");
+        assert!(store.holds(&new_blob), "10-day-old model must stay installed when disk has room (tfs-311)");
+        assert!(partial_data.exists(), "cut partial must survive when disk has room (tfs-311)");
+        assert!(partial_journal.exists(), "cut partial journal must survive when disk has room (tfs-311)");
+
+        // Even an explicit GC pass (sweep_tmp) keeps cut partials until drop_partials() runs under pressure,
+        // and LRU-evicts ONLY the oldest model when asked for old_blob's bytes.
+        let collected = store.collect_garbage(old_blob.length, Duration::ZERO).unwrap();
+        assert_eq!(collected.objects, 1);
+        assert!(!store.holds(&old_blob), "oldest (LRU) model must be evicted first under pressure");
+        assert!(store.holds(&new_blob), "more recently used model must remain when oldest satisfied need");
+        assert!(partial_data.exists(), "sweep_tmp must never delete cut partials by age");
+
+        // Under disk pressure, drop_partials() reclaims unheld partials cleanly.
+        store.drop_partials().unwrap();
+        assert!(!partial_data.exists());
+        assert!(!partial_journal.exists());
     }
 }

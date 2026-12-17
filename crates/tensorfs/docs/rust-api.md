@@ -233,9 +233,9 @@ when other model data happens to be present in the cache.
 `Endpoint::new(url, token)` constructs a reference client; `Endpoint::with_config(url,
 &Config)` also supplies explicit cache/CA/provider configuration. `resolve(model_id, release,
 lane, hardware).await` returns the resolved checkpoint, header and lane-selection reasons.
-`Endpoint::new("local", ...)` addresses local model references. Mutable `format::Model`
-documents read both legacy `cozytensors.repo/1` and visibility-aware `cozytensors.model/1`;
-rewrites preserve the loaded modern format, private releases and deleted version names.
+`Endpoint::new("local", ...)` addresses local model references. Mutable `format::Model` documents read and write `cozytensors.model/1` only (preserving
+private releases and deleted version names); opening a local store converts any existing
+`cozytensors.repo/1` ref files in place under the `refs` record lock.
 
 `bearer(token)` returns `Arc<dyn TokenProvider>`. A custom provider implements
 `headers(&Request).await -> Result<Vec<(String, String)>>`; optional
