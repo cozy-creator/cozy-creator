@@ -257,8 +257,6 @@ fn run_machine(
     let (holding, executions) = (lifecycle.clone(), service.engine.clone());
     service.hold_while(move || holding.holding());
     lifecycle.on_change(move || executions.notify_activity());
-    crate::native_executor::validate_env()
-        .map_err(|refusal| io::Error::new(io::ErrorKind::InvalidInput, refusal.to_string()))?;
     boot.at("updates");
     let updates = crate::machine::update::Updates::open(
         paths.clone(),
@@ -323,6 +321,7 @@ fn run_machine(
         boot.at("rc-autoupdate");
         crate::machine::rc_autoupdate::sync_strassen_on_boot(
             &paths,
+            &grant.home,
             &updates,
             &gpus,
             runtime.handle(),
@@ -404,14 +403,11 @@ fn run_machine(
                 pool.upgrade().map_or(Ok(()), |pool| pool.retire_native_executors())
             }));
         }
-        if let Err(error) = service.import_installed() {
-            tracing::warn!("importing the installed environments: {error}");
-        }
     }
     let pairing = Arc::new(crate::machine::pair::PairingStore::new());
     if !rental {
         let (lifecycle, engine, home) = (lifecycle.clone(), service.engine.clone(), grant.home.clone());
-        let (released, parents, stopped, warm) = (service.clone(), service.clone(), service.clone(), service.clone());
+        let (released, stopped, warm) = (service.clone(), service.clone(), service.clone());
         let pairing_for_idle = pairing.clone();
         // A change of its controllers (`cozy machine authorize`, `--remove`) wakes its lifecycle.
         let (mut changes, woken) = (keys.subscribe(), service.engine.clone());
@@ -426,7 +422,6 @@ fn run_machine(
                 lifecycle,
                 engine,
                 move || released.release_idle(),
-                move || parents.release_parents(),
                 move || stopped.stop(),
                 // Kept up for its admitted peers and for a warm set member it holds, unless
                 // `cozy update` replaced its binary: it exits idle and Calcifer starts the new one.

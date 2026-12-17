@@ -47,12 +47,33 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$LlamaTag = "b13235"
 $LlamaRepo = "https://github.com/ggml-org/llama.cpp.git"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $CrateDir = (Resolve-Path (Join-Path $ScriptDir "..")).Path
 $RepoRoot = (Resolve-Path (Join-Path $CrateDir "..\..")).Path
 $PatchDir = Join-Path $CrateDir "patches"
+$PinFile = Join-Path $CrateDir "llama.pin"
+
+if (-not (Test-Path -LiteralPath $PinFile -PathType Leaf)) {
+    throw "Missing llama.cpp pin file: $PinFile"
+}
+$LlamaTag = ""
+$LlamaCommit = ""
+foreach ($Line in Get-Content -LiteralPath $PinFile) {
+    if ($Line -match '^tag=(.+)$') { $LlamaTag = $Matches[1].Trim() }
+    elseif ($Line -match '^commit=(.+)$') { $LlamaCommit = $Matches[1].Trim() }
+}
+if ([string]::IsNullOrWhiteSpace($LlamaTag) -or ($LlamaCommit -notmatch '^[0-9a-f]{40}$')) {
+    throw "Invalid $PinFile (expected tag=... and 40-hex commit=...)"
+}
+
+function Assert-LlamaPin {
+    param([Parameter(Mandatory = $true)][string]$RepoDir)
+    $Actual = (& git -C $RepoDir rev-parse HEAD 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $Actual -ne $LlamaCommit) {
+        throw "llama.cpp checkout at $RepoDir is at '$Actual', expected pinned commit $LlamaCommit ($LlamaTag from $PinFile)"
+    }
+}
 
 if ([string]::IsNullOrWhiteSpace($BuildRoot)) {
     $BuildRoot = Join-Path $RepoRoot "target\cozy-llama-$LlamaTag"
@@ -182,6 +203,9 @@ function Find-BuildArtifact {
 
 if ($SkipIfBuilt) {
     if (Test-PrebuiltReady) {
+        if (Test-Path -LiteralPath (Join-Path $SrcDir ".git")) {
+            Assert-LlamaPin -RepoDir $SrcDir
+        }
         Write-Host "==> Prebuilt llama.cpp Windows CUDA libraries and headers already present in $InstallDir; skipping clone/CMake build"
         Write-Host "    DLLs verified in:    $InstallBinDir"
         Write-Host "    Libs verified in:    $InstallLibDir"
@@ -214,7 +238,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $SrcDir ".git"))) {
         Write-Host "==> Removing incomplete non-git source directory at $SrcDir"
         Remove-Item -LiteralPath $SrcDir -Recurse -Force
     }
-    Write-Host "==> Cloning llama.cpp at exact tag $LlamaTag into $SrcDir"
+    Write-Host "==> Cloning llama.cpp at pinned tag $LlamaTag ($LlamaCommit) into $SrcDir"
     Invoke-Checked "git" @(
         "clone",
         "-c", "core.autocrlf=false",
@@ -224,8 +248,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $SrcDir ".git"))) {
         $LlamaRepo,
         $SrcDir
     )
+    Assert-LlamaPin -RepoDir $SrcDir
 } else {
     Write-Host "==> Reusing existing llama.cpp checkout at $SrcDir"
+    Assert-LlamaPin -RepoDir $SrcDir
     if ($CleanSrc) {
         Invoke-Checked "git" @("-C", $SrcDir, "reset", "--hard", "HEAD")
         Invoke-Checked "git" @("-C", $SrcDir, "clean", "-fd")

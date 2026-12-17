@@ -204,7 +204,8 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
             dev: identity.updates.dev(),
             capabilities,
             executor_backend: crate::native_executor::status_executor_backend().into(),
-            executor_sha256: identity.updates.strassen_sha256(),
+            engine_sha256: identity.updates.engine_digest(),
+            executor_sha256: identity.updates.engine_digest(),
             ..Default::default()
         },
         boot_id: identity.authority.boot_id.clone(),
@@ -363,8 +364,6 @@ async fn pictured(
             apply_remote_build_fields(
                 &mut frame.node,
                 || identity.updates.engine_digest(),
-                identity.updates.has_manual_strassen_override(),
-                || identity.updates.executor_digest(),
             );
         }
         Ok(frame)
@@ -373,24 +372,17 @@ async fn pictured(
 }
 
 /// Populates owner-only remote-build status fields (`REMOTE_BUILD` capability, `engine_sha256`,
-/// and `executor_sha256`).
-///
-/// Preserves the manual `--strassen` hot-swap digest already populated on `node.executor_sha256`
-/// from `identity_frame()` whenever a manual override marker (`strassen-sha256`) is active, rather
-/// than overwriting it with the running executable's `executor_digest()`.
+/// and `executor_sha256`). Since the runtime ships embedded inside `cozy` (`cl-1359`),
+/// `executor_sha256` always equals `engine_sha256`.
 fn apply_remote_build_fields(
     node: &mut v1::NodeStatus,
     engine_digest: impl FnOnce() -> String,
-    has_manual_strassen_override: bool,
-    executor_digest: impl FnOnce() -> String,
 ) {
     node.capabilities.push(v1::node_cap::REMOTE_BUILD.into());
-    node.engine_sha256 = engine_digest();
-    if !has_manual_strassen_override || node.executor_sha256.is_empty() {
-        let digest = executor_digest();
-        if !digest.is_empty() {
-            node.executor_sha256 = digest;
-        }
+    let digest = engine_digest();
+    node.engine_sha256 = digest.clone();
+    if !digest.is_empty() {
+        node.executor_sha256 = digest;
     }
 }
 
@@ -584,72 +576,20 @@ mod tests {
         }
 
         let engine_sha = "1".repeat(64);
-        let executor_sha = "2".repeat(64);
-        let manual_sha = "a".repeat(64);
 
-        // 1. Without a manual `--strassen` override marker (even if a pre-baked standalone
-        //    `cozy-runtime` exists on disk), remote-build status falls back to `executor_digest()`.
-        fs::write(
-            bin_dir.join(crate::native_executor::RUNTIME_BIN_NAME),
-            b"prebaked-runtime",
-        )
-        .unwrap();
-        updates.invalidate_strassen_sha256();
-        assert!(!updates.has_manual_strassen_override());
-        assert!(!updates.strassen_sha256().is_empty());
-
-        let mut node = v1::NodeStatus {
-            executor_sha256: updates.strassen_sha256(),
-            ..Default::default()
-        };
-        apply_remote_build_fields(
-            &mut node,
-            || engine_sha.clone(),
-            updates.has_manual_strassen_override(),
-            || executor_sha.clone(),
-        );
+        // Runtime ships embedded inside `cozy` (`cl-1359`): remote-build status always sets both
+        // `engine_sha256` and `executor_sha256` to the running `cozy` binary's digest, never
+        // overridden by any legacy `strassen-sha256` marker on disk.
+        let mut node = v1::NodeStatus::default();
+        apply_remote_build_fields(&mut node, || engine_sha.clone());
         assert_eq!(node.capabilities, vec![v1::node_cap::REMOTE_BUILD]);
         assert_eq!(node.engine_sha256, engine_sha);
-        assert_eq!(node.executor_sha256, executor_sha);
+        assert_eq!(node.executor_sha256, engine_sha);
 
-        // 2. With a persisted manual `--strassen` override (`strassen-sha256` marker), remote-build
-        //    status must keep the manual `strassen_sha256` digest rather than overwriting it with
-        //    `executor_digest()`.
-        fs::write(paths.update("strassen-sha256"), &manual_sha).unwrap();
-        updates.invalidate_strassen_sha256();
-        assert!(updates.has_manual_strassen_override());
-        assert_eq!(updates.strassen_sha256(), manual_sha);
-
-        let mut overridden = v1::NodeStatus {
-            executor_sha256: updates.strassen_sha256(),
-            ..Default::default()
-        };
-        apply_remote_build_fields(
-            &mut overridden,
-            || engine_sha.clone(),
-            updates.has_manual_strassen_override(),
-            || executor_sha.clone(),
-        );
-        assert_eq!(overridden.capabilities, vec![v1::node_cap::REMOTE_BUILD]);
-        assert_eq!(overridden.engine_sha256, engine_sha);
-        assert_eq!(overridden.executor_sha256, manual_sha);
-
-        // 3. Once the manual override marker is cleared (e.g. after release/rc-dev un-hold),
-        //    remote-build status falls back to `executor_digest()` again.
-        fs::remove_file(paths.update("strassen-sha256")).unwrap();
-        updates.invalidate_strassen_sha256();
-        assert!(!updates.has_manual_strassen_override());
-
-        let mut cleared = v1::NodeStatus {
-            executor_sha256: updates.strassen_sha256(),
-            ..Default::default()
-        };
-        apply_remote_build_fields(
-            &mut cleared,
-            || engine_sha.clone(),
-            updates.has_manual_strassen_override(),
-            || executor_sha.clone(),
-        );
-        assert_eq!(cleared.executor_sha256, executor_sha);
+        fs::write(paths.update("strassen-sha256"), "a".repeat(64)).unwrap();
+        let mut with_marker = v1::NodeStatus::default();
+        apply_remote_build_fields(&mut with_marker, || engine_sha.clone());
+        assert_eq!(with_marker.engine_sha256, engine_sha);
+        assert_eq!(with_marker.executor_sha256, engine_sha);
     }
 }

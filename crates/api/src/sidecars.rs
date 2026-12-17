@@ -39,7 +39,9 @@ include!(concat!(env!("OUT_DIR"), "/sidecars.rs"));
 /// All architectures with published CUDA sidecars across supported platforms.
 pub const SUPPORTED_CUDA_SM_ARCHES: &[&str] = LINUX_SMS;
 
-fn published_sms(os: &str) -> &'static [&'static str] {
+/// Published CUDA SM targets for `os` (`"linux"` or `"windows"`), generated from
+/// `crates/strassen/{linux,windows}-sm.txt`.
+pub fn published_sms(os: &str) -> &'static [&'static str] {
     match os {
         "linux" => LINUX_SMS,
         "windows" => WINDOWS_SMS,
@@ -695,11 +697,14 @@ fn is_dir_writable(dir: &Path) -> bool {
 }
 
 /// Checks whether all required native sidecars for `(target, backend)` are installed.
+///
+/// The Strassen runtime is embedded inside `cozy` (`cozy __cozy_runtime`, `cl-1359`), so only
+/// native GPU sidecars (`cozy-llama` + llama/ggml libs, Windows CUDA DLLs or Apple `.metallib`,
+/// and the matching per-SM CUDA kernel library) are required.
 pub fn check_completeness_with(
     dirs: &SidecarDirs,
     target: &str,
     backend: &GpuBackend,
-    require_standalone_runtime: bool,
 ) -> CompletenessReport {
     let bin_dirs = dirs.all_bin_dirs();
     let lib_dirs = dirs.all_lib_dirs();
@@ -707,11 +712,8 @@ pub fn check_completeness_with(
     let mut missing_sm = Vec::new();
 
     match target {
-        "x86_64-unknown-linux-gnu" => {
-            if require_standalone_runtime && !has_any_file(&bin_dirs, &["cozy-runtime"]) {
-                missing_runtime.push("cozy-runtime".to_owned());
-            }
-            if !has_any_file(&bin_dirs, &["cozy-llama", "cozy-llm"]) {
+        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" => {
+            if !has_any_file(&bin_dirs, &["cozy-llama"]) {
                 missing_runtime.push("cozy-llama".to_owned());
             }
             for lib in ["libllama", "libggml", "libggml-cuda"] {
@@ -720,19 +722,8 @@ pub fn check_completeness_with(
                 }
             }
         }
-        "aarch64-unknown-linux-gnu" => {
-            if require_standalone_runtime && !has_any_file(&bin_dirs, &["cozy-runtime"]) {
-                missing_runtime.push("cozy-runtime".to_owned());
-            }
-            if !has_any_file(&bin_dirs, &["cozy-llama", "cozy-llm"]) {
-                missing_runtime.push("cozy-llm".to_owned());
-            }
-        }
         "x86_64-pc-windows-msvc" => {
-            if require_standalone_runtime && !has_any_file(&bin_dirs, &["cozy-runtime.exe"]) {
-                missing_runtime.push("cozy-runtime.exe".to_owned());
-            }
-            if !has_any_file(&bin_dirs, &["cozy-llama.exe", "cozy-llm.exe"]) {
+            if !has_any_file(&bin_dirs, &["cozy-llama.exe"]) {
                 missing_runtime.push("cozy-llama.exe".to_owned());
             }
             for dll in [
@@ -749,10 +740,7 @@ pub fn check_completeness_with(
             }
         }
         "aarch64-apple-darwin" => {
-            if require_standalone_runtime && !has_any_file(&bin_dirs, &["cozy-runtime"]) {
-                missing_runtime.push("cozy-runtime".to_owned());
-            }
-            if !has_any_file(&bin_dirs, &["cozy-llama", "cozy-llm"]) {
+            if !has_any_file(&bin_dirs, &["cozy-llama"]) {
                 missing_runtime.push("cozy-llama".to_owned());
             }
             if !has_any_file(&lib_dirs, &[STRASSEN_APPLE_METALLIB]) {
@@ -800,7 +788,7 @@ pub fn inspect_local(home: &Home, installed_exe: Option<&Path>) -> LocalSidecarS
             completeness: None,
         };
     };
-    let completeness = check_completeness_with(&dirs, CURRENT_TARGET, backend, false);
+    let completeness = check_completeness_with(&dirs, CURRENT_TARGET, backend);
     LocalSidecarStatus {
         probe,
         dirs: Some(dirs),
@@ -1043,651 +1031,55 @@ pub fn atomic_commit_swaps(items: &[StagedSwap]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "update")]
-mod provision {
-    use super::*;
-    use platform::release::{self, StrassenFileKind};
-    use std::time::Duration;
-
-    const RELEASES_API_URL: &str =
-        "https://api.github.com/repos/cozy-creator/cozy-creator/releases?per_page=100";
-    const INDEX_TIMEOUT: Duration = Duration::from_secs(12);
-    const MAX_TEXT_BYTES: usize = 4 << 20;
-
-    /// Options controlling explicit local GPU sidecar installation / refresh.
-    #[derive(Clone, Debug, Default)]
-    pub struct ProvisionOptions {
-        /// Optional explicit Strassen release tag or version (e.g. `strassen-v0.1.0` or `0.1.0`).
-        pub target_tag: Option<String>,
-        /// Optional TensorHub origin for `GET /v1/software` version lookup.
-        pub hub_origin: Option<String>,
-        /// When true, also re-check installed sidecars against the resolved release and upgrade
-        /// any whose digest changed (used by `cozy update --sidecars`).
-        pub force: bool,
-        /// Whether this build / config tracks RC/dev releases.
-        pub dev: bool,
-    }
-
-    /// Outcome classification for CLI / JSON rendering.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum ProvisionStatus {
-        NoGpu,
-        UpToDate,
-        Installed,
-    }
-
-    /// Structured summary returned by [`provision_local`].
-    #[derive(Clone, Debug, Serialize)]
-    pub struct ProvisionOutcome {
-        pub status: ProvisionStatus,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub release_tag: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub backend: Option<GpuBackend>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub bin_dir: Option<PathBuf>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub lib_dir: Option<PathBuf>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        pub installed_items: Vec<String>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        pub unavailable_sm_arches: Vec<String>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        pub unsupported_sm_arches: Vec<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub signer: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub note: Option<String>,
-    }
-
-    /// Detects local GPU(s), verifies completeness, and downloads/verifies/atomically installs
-    /// missing (or outdated when `opts.force`) native GPU sidecars with live progress callbacks.
-    pub async fn provision_local(
-        home: &Home,
-        installed_exe: Option<&Path>,
-        opts: &ProvisionOptions,
-        moved: &mut (dyn FnMut(&str, u64) + Send),
-        say: &(dyn Fn(&str) + Sync),
-    ) -> Result<ProvisionOutcome, Error> {
-        let probe = detect_local_gpus();
-        let Some(backend) = probe.backend.clone() else {
-            if !probe.unsupported_sm_arches.is_empty() {
-                return Err(Error::new(
-                    Kind::Validation,
-                    "unsupported_gpu_arch",
-                    format!(
-                        "Detected NVIDIA GPU architecture(s) [{}] are not supported by prebuilt Strassen CUDA sidecars (supported: {}).",
-                        probe.unsupported_sm_arches.join(", "),
-                        published_sms(std::env::consts::OS).join(", ")
-                    ),
-                )
-                .remedy("Choose a GPU with a published sidecar for this platform, or use a remote machine.")
-                .next("cozy machine rent"));
-            }
-            return Ok(ProvisionOutcome {
-                status: ProvisionStatus::NoGpu,
-                release_tag: None,
-                backend: None,
-                bin_dir: None,
-                lib_dir: None,
-                installed_items: Vec::new(),
-                unavailable_sm_arches: Vec::new(),
-                unsupported_sm_arches: Vec::new(),
-                signer: None,
-                note: probe.note.or_else(|| {
-                    Some(
-                        "no local NVIDIA or Apple Silicon GPU detected; GPU sidecars are not needed on CPU-only machines"
-                            .to_owned(),
-                    )
-                }),
-            });
-        };
-
-        let dirs = resolve_dirs(home, installed_exe).map_err(|e| {
-            Error::new(
-                Kind::Internal,
-                "sidecar_dir_unwritable",
-                format!("Cannot prepare local GPU sidecar directory: {e}"),
-            )
-        })?;
-
-        let completeness = check_completeness_with(&dirs, release::TARGET, &backend, false);
-        if completeness.is_complete() && !opts.force {
-            return Ok(ProvisionOutcome {
-                status: ProvisionStatus::UpToDate,
-                release_tag: None,
-                backend: Some(backend),
-                bin_dir: Some(dirs.bin_dir),
-                lib_dir: Some(dirs.lib_dir),
-                installed_items: Vec::new(),
-                unavailable_sm_arches: Vec::new(),
-                unsupported_sm_arches: probe.unsupported_sm_arches,
-                signer: None,
-                note: None,
-            });
-        }
-
-        let allow_rc =
-            opts.dev || crate::prerelease::dev(crate::VERSION) || crate::VERSION.contains("-rc");
-        let preferred_minor = minor_from_version(crate::VERSION);
-
-        let tag = resolve_release_tag(opts, preferred_minor.as_deref(), allow_rc).await?;
-        let base_url = release::strassen_dir(&tag).map_err(refused)?;
-
-        say(&format!("verifying Strassen release {tag}"));
-        let sums_url = format!("{base_url}/STRASSEN-SHA256SUMS");
-        let sums = fetch_text(&sums_url).await?;
-        let bundles_url = format!("{base_url}/STRASSEN-SHA256SUMS.sigstore.jsonl");
-        let bundles = fetch_text(&bundles_url).await?;
-        let signer =
-            release::strassen_sums(&tag, &sums, &bundles_url, &bundles).map_err(refused)?;
-
-        let tmp_dir = home.tmp_dir();
-        fs::create_dir_all(&tmp_dir).map_err(|e| {
-            Error::new(
-                Kind::Internal,
-                "sidecar_staging_failed",
-                format!(
-                    "Cannot create Cozy temp staging directory {}: {e}",
-                    tmp_dir.display()
-                ),
-            )
-        })?;
-        let staging_root = tempfile::tempdir_in(&tmp_dir).map_err(|e| {
-            Error::new(
-                Kind::Internal,
-                "sidecar_staging_failed",
-                format!(
-                    "Cannot create staging directory in {}: {e}",
-                    tmp_dir.display()
-                ),
-            )
-        })?;
-        let extract_dir = staging_root.path().join("extracted");
-
-        let mut swaps: Vec<StagedSwap> = Vec::new();
-        let mut unavailable_sm_arches: Vec<String> = Vec::new();
-
-        // 1. Base runtime archive (`cozy-llama` + llama/ggml/mtmd libs, Windows CUDA DLLs, or Apple .metallib).
-        let runtime_stamp = dirs.lib_dir.join(".strassen-runtime.sha256");
-        let need_runtime = if !completeness.missing_runtime_items.is_empty() {
-            true
-        } else if opts.force {
-            if let Some(archive_name) = runtime_archive_asset(release::TARGET)
-                && let Some(expected_sha) = release::parse_sha256sums(&sums, archive_name)
-            {
-                let current_stamp = fs::read_to_string(&runtime_stamp)
-                    .ok()
-                    .map(|s| s.trim().to_ascii_lowercase());
-                current_stamp.as_deref() != Some(expected_sha.as_str())
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        let mut installed_runtime_sha: Option<String> = None;
-        if need_runtime {
-            let archive_name = runtime_archive_asset(release::TARGET).ok_or_else(|| {
-                Error::new(
-                    Kind::Unavailable,
-                    "unsupported_target",
-                    format!(
-                        "No Strassen GPU sidecar release archive exists for target {}",
-                        release::TARGET
-                    ),
-                )
-            })?;
-            let expected_sha = release::parse_sha256sums(&sums, archive_name).ok_or_else(|| {
-                Error::new(
-                    Kind::NotFound,
-                    "release_not_found",
-                    format!(
-                        "Strassen release {tag} STRASSEN-SHA256SUMS is missing `{archive_name}`"
-                    ),
-                )
-            })?;
-            let archive_url = format!("{base_url}/{archive_name}");
-            let staged_archive = staging_root.path().join(archive_name);
-            say(&format!("downloading {archive_name}"));
-            let mut progress = |at: u64| moved(archive_name, at);
-            let (file, actual_sha) =
-                tensorfs::fetch::get_pinned_into(&archive_url, &staged_archive, &mut progress)
-                    .await
-                    .map_err(|e| unavailable(&archive_url, e))?;
-            drop(file);
-            if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
-                return Err(Error::new(
-                    Kind::Validation,
-                    "sha256_mismatch",
-                    format!(
-                        "{archive_name}: downloaded sha256 {actual_sha} does not match STRASSEN-SHA256SUMS {expected_sha}"
-                    ),
-                ));
-            }
-            let extracted = release::extract_strassen_archive(&staged_archive, &extract_dir, true)
-                .map_err(refused)?;
-            for entry in extracted {
-                // Multi-call `cozy` embeds `cozy-runtime` behind `__cozy_runtime` (#4429).
-                if matches!(entry.name.as_str(), "cozy-runtime" | "cozy-runtime.exe") {
-                    continue;
-                }
-                let (target_path, executable) = match entry.kind {
-                    StrassenFileKind::Executable => (dirs.bin_dir.join(&entry.name), true),
-                    StrassenFileKind::Library => (dirs.lib_dir.join(&entry.name), false),
-                };
-                if entry.symlink_target.is_none() {
-                    validate_native_file(&entry.name, &entry.path)?;
-                }
-                swaps.push(StagedSwap {
-                    name: entry.name,
-                    staged: entry.path,
-                    target: target_path,
-                    symlink_target: entry.symlink_target,
-                    executable,
-                });
-            }
-            installed_runtime_sha = Some(expected_sha);
-        }
-
-        // 2. Per-SM CUDA kernel sidecars matching detected local GPU(s) ONLY.
-        if let GpuBackend::Cuda(ref sm_arches) = backend {
-            for sm in sm_arches {
-                let Some((remote_asset, local_name)) =
-                    sidecar_asset_and_local_name(release::TARGET, sm)
-                else {
-                    continue;
-                };
-                let Some(expected_sha) = release::parse_sha256sums(&sums, &remote_asset) else {
-                    unavailable_sm_arches.push(sm.clone());
-                    continue;
-                };
-                let target_path = dirs.lib_dir.join(&local_name);
-                let already_exact = file_sha256(&target_path)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|local_sha| local_sha.eq_ignore_ascii_case(&expected_sha));
-                if already_exact {
-                    continue;
-                }
-                if !opts.force && !completeness.missing_sm_arches.contains(sm) {
-                    continue;
-                }
-                let sidecar_url = format!("{base_url}/{remote_asset}");
-                let staged_sidecar = staging_root.path().join(&local_name);
-                say(&format!("downloading {remote_asset}"));
-                let mut progress = |at: u64| moved(&remote_asset, at);
-                let (file, actual_sha) =
-                    tensorfs::fetch::get_pinned_into(&sidecar_url, &staged_sidecar, &mut progress)
-                        .await
-                        .map_err(|e| unavailable(&sidecar_url, e))?;
-                drop(file);
-                if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
-                    return Err(Error::new(
-                        Kind::Validation,
-                        "sha256_mismatch",
-                        format!(
-                            "{remote_asset}: downloaded sha256 {actual_sha} does not match STRASSEN-SHA256SUMS {expected_sha}"
-                        ),
-                    ));
-                }
-                validate_native_file(&local_name, &staged_sidecar)?;
-                let mut probe_dirs = Vec::new();
-                if extract_dir.is_dir() {
-                    probe_dirs.push(extract_dir.as_path());
-                }
-                probe_dirs.push(staging_root.path());
-                for dir in dirs.all_lib_dirs() {
-                    if !probe_dirs.contains(&dir) {
-                        probe_dirs.push(dir);
-                    }
-                }
-                verify_sidecar_abi(&staged_sidecar, &probe_dirs).await?;
-                swaps.push(StagedSwap {
-                    name: local_name,
-                    staged: staged_sidecar,
-                    target: target_path,
-                    symlink_target: None,
-                    executable: true,
-                });
-            }
-        }
-
-        if swaps.is_empty() {
-            return Ok(ProvisionOutcome {
-                status: ProvisionStatus::UpToDate,
-                release_tag: Some(tag),
-                backend: Some(backend),
-                bin_dir: Some(dirs.bin_dir),
-                lib_dir: Some(dirs.lib_dir),
-                installed_items: Vec::new(),
-                unavailable_sm_arches,
-                unsupported_sm_arches: probe.unsupported_sm_arches,
-                signer: Some(signer),
-                note: None,
-            });
-        }
-
-        atomic_commit_swaps(&swaps).map_err(|e| {
-            Error::new(
-                Kind::Internal,
-                "sidecar_install_failed",
-                format!("Atomic installation of GPU sidecars failed (rolled back): {e}"),
-            )
-        })?;
-        if let Some(sha) = installed_runtime_sha {
-            let _ = platform::durable::replace(&runtime_stamp, sha.as_bytes(), 0o644);
-        }
-
-        Ok(ProvisionOutcome {
-            status: ProvisionStatus::Installed,
-            release_tag: Some(tag),
-            backend: Some(backend),
-            bin_dir: Some(dirs.bin_dir),
-            lib_dir: Some(dirs.lib_dir),
-            installed_items: swaps.into_iter().map(|s| s.name).collect(),
-            unavailable_sm_arches,
-            unsupported_sm_arches: probe.unsupported_sm_arches,
-            signer: Some(signer),
-            note: None,
-        })
-    }
-
-    async fn resolve_release_tag(
-        opts: &ProvisionOptions,
-        preferred_minor: Option<&str>,
-        allow_rc: bool,
-    ) -> Result<String, Error> {
-        let env_tag = crate::config::env_non_empty(ENV_STRASSEN_RELEASE_TAG);
-        if let Some(raw) = opts.target_tag.as_deref().or(env_tag.as_deref()) {
-            return normalize_hub_strassen_tag(raw).ok_or_else(|| {
-                Error::new(
-                    Kind::Usage,
-                    "invalid_release_tag",
-                    format!(
-                        "Invalid Strassen release tag {raw:?} (expected e.g. `strassen-v0.1.0`, `strassen-rc-0.29.0`, or `0.1.0`)."
-                    ),
-                )
-            });
-        }
-
-        if let Some(origin) = opts
-            .hub_origin
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let software_url = format!("{}/v1/software", origin.trim_end_matches('/'));
-            if let Ok(body) = fetch_text(&software_url).await
-                && let Some(tag) = resolve_tag_from_hub_software(&body)
-            {
-                return Ok(tag);
-            }
-        }
-
-        let releases_json = fetch_text(RELEASES_API_URL).await?;
-        select_best_strassen_tag(&releases_json, preferred_minor, allow_rc)
-    }
-
-    async fn fetch_text(url: &str) -> Result<String, Error> {
-        let client = tensorfs::fetch::http(&[])
-            .map_err(|e| unavailable(url, e))?
-            .timeout(INDEX_TIMEOUT)
-            .build()
-            .map_err(|e| unavailable(url, e))?;
-        let response = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| unavailable(url, e))?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(Error::new(
-                Kind::NotFound,
-                "release_not_found",
-                format!("Cozy couldn't find {url} (HTTP 404)."),
-            ));
-        }
-        let mut response = response
-            .error_for_status()
-            .map_err(|e| unavailable(url, e))?;
-        let mut buf = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| unavailable(url, e))? {
-            if buf.len().saturating_add(chunk.len()) > MAX_TEXT_BYTES {
-                return Err(Error::new(
-                    Kind::Unavailable,
-                    "sidecars_unavailable",
-                    format!(
-                        "{url} exceeded maximum metadata response size ({MAX_TEXT_BYTES} bytes)"
-                    ),
-                ));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        String::from_utf8(buf).map_err(|e| unavailable(url, e))
-    }
-
-    fn validate_native_file(name: &str, path: &Path) -> Result<(), Error> {
-        let mut head = [0u8; 4];
-        let mut file = File::open(path).map_err(|e| {
-            Error::new(
-                Kind::Internal,
-                "sidecar_io_error",
-                format!("Cannot open staged {name}: {e}"),
-            )
-        })?;
-        file.read_exact(&mut head).map_err(|e| {
-            Error::new(
-                Kind::Validation,
-                "binary_incompatible",
-                format!("Staged {name} is truncated or unreadable: {e}"),
-            )
-        })?;
-        let ok = if name == STRASSEN_APPLE_METALLIB {
-            &head == b"MTLB"
-        } else if cfg!(target_os = "linux") {
-            &head == b"\x7fELF"
-        } else if cfg!(target_os = "macos") {
-            head == [0xcf, 0xfa, 0xed, 0xfe]
-        } else if cfg!(windows) {
-            &head[..2] == b"MZ"
-        } else {
-            true
-        };
-        if !ok {
-            return Err(Error::new(
-                Kind::Validation,
-                "binary_incompatible",
-                format!("Staged {name} does not have a valid native binary header for this OS"),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Runs `<current_exe> __cozy_runtime --check-sidecar-abi <path>` on the blocking pool in a
-    /// crash-isolated, time-bounded child process to verify `cozy_kernels_abi_version()` matches
-    /// `SIDECAR_ABI_VERSION`. Fails closed on missing executable, timeout, or ABI mismatch.
-    async fn verify_sidecar_abi(staged_sidecar: &Path, lib_dirs: &[&Path]) -> Result<(), Error> {
-        let staged = staged_sidecar.to_path_buf();
-        let owned_lib_dirs: Vec<PathBuf> = lib_dirs.iter().map(|p| (*p).to_path_buf()).collect();
-        tokio::task::spawn_blocking(move || verify_sidecar_abi_blocking(&staged, &owned_lib_dirs))
-            .await
-            .map_err(|e| {
-                Error::new(
-                    Kind::Internal,
-                    "sidecar_abi_probe_failed",
-                    format!("Sidecar ABI probe worker failed: {e}"),
-                )
-            })?
-    }
-
-    fn verify_sidecar_abi_blocking(
-        staged_sidecar: &Path,
-        lib_dirs: &[PathBuf],
-    ) -> Result<(), Error> {
-        use std::process::{Command, Stdio};
-        const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-        const MAX_PIPE_BYTES: u64 = 64 * 1024;
-
-        let exe = platform::exe::running()
-            .or_else(|_| std::env::current_exe())
-            .map_err(|e| {
-                Error::new(
-                    Kind::Internal,
-                    "sidecar_abi_probe_failed",
-                    format!(
-                        "Cannot locate current cozy executable to verify sidecar ABI for {}: {e}",
-                        staged_sidecar.display()
-                    ),
-                )
-            })?;
-        let mut cmd = Command::new(&exe);
-        cmd.args([
-            std::ffi::OsStr::new("__cozy_runtime"),
-            std::ffi::OsStr::new("--check-sidecar-abi"),
-            staged_sidecar.as_os_str(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-        if !lib_dirs.is_empty() {
-            #[cfg(target_os = "linux")]
-            let var = "LD_LIBRARY_PATH";
-            #[cfg(target_os = "macos")]
-            let var = "DYLD_LIBRARY_PATH";
-            #[cfg(windows)]
-            let var = "PATH";
-            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-            let var = "LD_LIBRARY_PATH";
-
-            let mut paths: Vec<PathBuf> = lib_dirs.to_vec();
-            if let Some(existing) = std::env::var_os(var) {
-                paths.extend(std::env::split_paths(&existing));
-            }
-            if let Ok(joined) = std::env::join_paths(paths) {
-                cmd.env(var, joined);
-            }
-        }
-
-        let mut child = cmd.spawn().map_err(|e| {
-            Error::new(
-                Kind::Internal,
-                "sidecar_abi_probe_failed",
-                format!(
-                    "Cannot spawn sidecar ABI check for {}: {e}",
-                    staged_sidecar.display()
-                ),
-            )
-        })?;
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-        let (status, _stdout, stderr) = std::thread::scope(|scope| -> Result<_, Error> {
-            let out_t = scope.spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(ref mut pipe) = stdout_pipe {
-                    let _ = pipe.take(MAX_PIPE_BYTES).read_to_end(&mut buf);
-                }
-                buf
-            });
-            let err_t = scope.spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(ref mut pipe) = stderr_pipe {
-                    let _ = pipe.take(MAX_PIPE_BYTES).read_to_end(&mut buf);
-                }
-                buf
-            });
-            let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break status,
-                    Ok(None) => {}
-                    Err(e) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(Error::new(
-                            Kind::Internal,
-                            "sidecar_abi_probe_failed",
-                            format!(
-                                "Waiting on sidecar ABI probe for {} failed: {e}",
-                                staged_sidecar.display()
-                            ),
-                        ));
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::new(
-                        Kind::Validation,
-                        "sidecar_abi_probe_timeout",
-                        format!(
-                            "Sidecar ABI probe for {} timed out after {}s",
-                            staged_sidecar.display(),
-                            PROBE_TIMEOUT.as_secs()
-                        ),
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            };
-            Ok((
-                status,
-                out_t.join().unwrap_or_default(),
-                err_t.join().unwrap_or_default(),
-            ))
-        })?;
-        if status.success() {
-            return Ok(());
-        }
-        let stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
-        Err(Error::new(
-            Kind::Validation,
-            "sidecar_abi_mismatch",
-            format!(
-                "Staged CUDA kernel sidecar {} failed ABI verification: {}",
-                staged_sidecar.display(),
-                if stderr.is_empty() {
-                    status.to_string()
-                } else {
-                    stderr
-                }
-            ),
-        )
-        .remedy("Ensure your `cozy` binary and Strassen sidecar release are from compatible minor versions (see docs/VERSIONING.md)."))
-    }
-
-    fn minor_from_version(version: &str) -> Option<String> {
-        let (maj, min) = parse_major_minor(version)?;
-        Some(format!("{maj}.{min}.0"))
-    }
-
-    fn refused(e: release::Refused) -> Error {
-        let kind = match e.code {
-            "release_not_found" => Kind::NotFound,
-            "unattested" | "strassen_sidecar_protected" | "strassen_file_refused" => {
-                Kind::Validation
-            }
-            _ => Kind::Unavailable,
-        };
-        Error::new(kind, e.code, e.message)
-    }
-
-    fn unavailable(url: &str, error: impl std::fmt::Display) -> Error {
-        Error::new(
-            Kind::Unavailable,
-            "sidecars_unavailable",
-            format!("Cozy couldn't download GPU sidecar metadata/assets from {url}: {error}"),
-        )
-        .remedy(
-            "Check your network connection and try again, or pin a release with COZY_STRASSEN_RELEASE_TAG=strassen-v...",
-        )
-        .next("cozy doctor --install-gpu")
-    }
+/// Options controlling explicit local GPU sidecar installation / refresh (`POST /v1/sidecars/provision`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProvisionOptions {
+    /// Optional explicit Strassen release tag or version (e.g. `strassen-v0.1.0` or `0.1.0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_tag: Option<String>,
+    /// Optional TensorHub origin for `GET /v1/software` version lookup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_origin: Option<String>,
+    /// When true, also re-check installed sidecars against the resolved release and upgrade
+    /// any whose digest changed (used by `cozy update --sidecars`).
+    pub force: bool,
+    /// Whether this build / config tracks RC/dev releases.
+    pub dev: bool,
 }
 
-#[cfg(feature = "update")]
-pub use provision::{ProvisionOptions, ProvisionOutcome, ProvisionStatus, provision_local};
+/// Outcome classification for CLI / JSON rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvisionStatus {
+    NoGpu,
+    UpToDate,
+    Installed,
+}
+
+/// Structured summary returned by the unified GPU sidecar installer (`cl-1370`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvisionOutcome {
+    pub status: ProvisionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<GpuBackend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lib_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_sm_arches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_sm_arches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
 
 #[cfg(test)]
 mod tests {
@@ -1920,32 +1312,68 @@ mod tests {
 
     #[test]
     fn completeness_report_checks_multi_call_linux_sidecars() {
-        let dir = tempfile::tempdir().unwrap();
-        let dirs = SidecarDirs {
-            bin_dir: dir.path().to_path_buf(),
-            lib_dir: dir.path().to_path_buf(),
-            extra_bin_dirs: vec![],
-            extra_lib_dirs: vec![],
-        };
-        let sm89 = GpuBackend::Cuda(vec!["sm89".into()]);
-        let empty = check_completeness_with(&dirs, "x86_64-unknown-linux-gnu", &sm89, false);
-        assert!(!empty.is_complete());
-        assert!(!empty.missing_runtime_items.contains(&"libvarena.so".into()));
-        assert!(empty.missing_runtime_items.contains(&"cozy-llama".into()));
-        assert!(empty.missing_runtime_items.contains(&"libllama.so".into()));
-        assert_eq!(empty.missing_sm_arches, vec!["sm89".to_owned()]);
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let dir = tempfile::tempdir().unwrap();
+            let dirs = SidecarDirs {
+                bin_dir: dir.path().to_path_buf(),
+                lib_dir: dir.path().to_path_buf(),
+                extra_bin_dirs: vec![],
+                extra_lib_dirs: vec![],
+            };
+            let sm89 = GpuBackend::Cuda(vec!["sm89".into()]);
+            let empty = check_completeness_with(&dirs, target, &sm89);
+            assert!(!empty.is_complete(), "{target}");
+            assert!(!empty.missing_runtime_items.contains(&"cozy-runtime".into()), "{target}");
+            assert!(!empty.missing_runtime_items.contains(&"libvarena.so".into()), "{target}");
+            assert!(empty.missing_runtime_items.contains(&"cozy-llama".into()), "{target}");
+            assert!(empty.missing_runtime_items.contains(&"libllama.so".into()), "{target}");
+            assert!(empty.missing_runtime_items.contains(&"libggml.so".into()), "{target}");
+            assert!(empty.missing_runtime_items.contains(&"libggml-cuda.so".into()), "{target}");
+            assert_eq!(empty.missing_sm_arches, vec!["sm89".to_owned()], "{target}");
 
-        for file in [
-            "cozy-llama",
-            "libllama.so.0",
-            "libggml.so.0",
-            "libggml-cuda.so.0",
-            "libstrassen_kernels_sm89.so",
-        ] {
-            fs::write(dir.path().join(file), b"ok").unwrap();
+            // Legacy `cozy-llm` alone does NOT satisfy completeness (cr-361).
+            fs::write(dir.path().join("cozy-llm"), b"legacy").unwrap();
+            assert!(
+                check_completeness_with(&dirs, target, &sm89)
+                    .missing_runtime_items
+                    .contains(&"cozy-llama".into()),
+                "{target}"
+            );
+
+            for file in [
+                "cozy-llama",
+                "libllama.so.0",
+                "libggml.so.0",
+                "libggml-cuda.so.0",
+                "libstrassen_kernels_sm89.so",
+            ] {
+                fs::write(dir.path().join(file), b"ok").unwrap();
+            }
+            let full = check_completeness_with(&dirs, target, &sm89);
+            assert!(full.is_complete(), "{target}: {full:?}");
         }
-        let full = check_completeness_with(&dirs, "x86_64-unknown-linux-gnu", &sm89, false);
-        assert!(full.is_complete());
+    }
+
+    #[test]
+    fn provision_wire_types_roundtrip_json_with_defaults() {
+        let opts: ProvisionOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(opts, ProvisionOptions::default());
+
+        let outcome = ProvisionOutcome {
+            status: ProvisionStatus::UpToDate,
+            release_tag: None,
+            backend: Some(GpuBackend::Cuda(vec!["sm89".into()])),
+            bin_dir: None,
+            lib_dir: Some(PathBuf::from("/tmp/sidecars")),
+            installed_items: Vec::new(),
+            unavailable_sm_arches: Vec::new(),
+            unsupported_sm_arches: Vec::new(),
+            signer: None,
+            note: None,
+        };
+        let encoded = serde_json::to_string(&outcome).unwrap();
+        let decoded: ProvisionOutcome = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, outcome);
     }
 
     #[test]

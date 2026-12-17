@@ -747,18 +747,16 @@ pub(crate) async fn release_when_idle(
 /// executors outside the warm sets exit (`release`), after the whole window the machine stops
 /// (`stop`, false when work came meanwhile) and this process exits. While `kept` (another
 /// computer's controller is authorized to use it, or a warm set member is held here) it stays up,
-/// and at the whole window its import-only parents outside the warm sets go instead
-/// (`release_parents`). It sleeps until activity or the next deadline.
+/// It sleeps until activity or the next deadline.
 pub(crate) fn exit_when_idle(
     lifecycle: Arc<Lifecycle>,
     engine: Arc<crate::execution::Engine>,
     release: impl Fn(),
-    release_parents: impl Fn(),
     stop: impl Fn() -> io::Result<bool>,
     kept: impl Fn() -> bool,
     rebind: impl Fn() -> bool,
 ) {
-    let (mut released, mut parents_released) = (None, None);
+    let mut released = None;
     loop {
         let (seen, epoch) = (engine.activity_epoch(), lifecycle.epoch());
         match engine.jobs(lifecycle.ended_ms()) {
@@ -795,11 +793,6 @@ pub(crate) fn exit_when_idle(
         if lifecycle.kept.swap(held, Ordering::AcqRel) != held {
             crate::activity::status_changed();
         }
-        if now >= since + grace && held && parents_released != Some(since) {
-            tracing::info!("idle {} s, kept up for its controllers: its import-only parents end", (now - since) / 1000);
-            release_parents();
-            parents_released = Some(since);
-        }
         if now >= since + grace && !held {
             match lifecycle.claim().and_then(|claimed| Ok(claimed && stop()?)) {
                 Ok(true) => {
@@ -822,21 +815,20 @@ pub(crate) fn exit_when_idle(
 }
 
 /// Drives an in-process local machine through its idle clock without ever terminating the host
-/// process: after a third of the window idle executors exit (`release`), after the whole window
-/// either import-only parents exit while `kept` or the service stops (`stop`), notifies
-/// `on_idle_stop`, and returns cleanly. Also returns immediately when `shutdown` is set.
+/// process: after a third of the window idle executors exit (`release`), and after the whole window
+/// when not `kept` the service stops (`stop`), notifies `on_idle_stop`, and returns cleanly.
+/// Also returns immediately when `shutdown` is set.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_in_process(
     lifecycle: Arc<Lifecycle>,
     engine: Arc<crate::execution::Engine>,
     shutdown: Arc<AtomicBool>,
     release: impl Fn(),
-    release_parents: impl Fn(),
     stop: impl Fn() -> io::Result<bool>,
     kept: impl Fn() -> bool,
     on_idle_stop: impl FnOnce(),
 ) {
-    let (mut released, mut parents_released) = (None, None);
+    let mut released = None;
     let mut on_idle_stop = Some(on_idle_stop);
     while !shutdown.load(Ordering::Acquire) {
         let (seen, epoch) = (engine.activity_epoch(), lifecycle.epoch());
@@ -866,11 +858,6 @@ pub(crate) fn drive_in_process(
         let held = kept() && lifecycle.broken.get().is_none();
         if lifecycle.kept.swap(held, Ordering::AcqRel) != held {
             crate::activity::status_changed();
-        }
-        if now >= since + grace && held && parents_released != Some(since) {
-            tracing::info!("idle {} s, kept up for its controllers: its import-only parents end", (now - since) / 1000);
-            release_parents();
-            parents_released = Some(since);
         }
         if now >= since + grace && !held {
             match lifecycle.claim().and_then(|claimed| Ok(claimed && stop()?)) {

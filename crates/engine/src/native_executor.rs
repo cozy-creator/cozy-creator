@@ -1,56 +1,33 @@
-//! Native Rust executor discovery and dispatch policy (`xs-235`).
+//! Native Rust executor discovery and dispatch policy (`xs-235`, `cl-1359`).
 //!
-//! Locates installed native `cozy-runtime` (Strassen diffusion/video DiT) and `cozy-llama`/`cozy-llm`
-//! (libllama) binaries. Legacy Python executor / `uv` / PyTorch execution is retired; setting
-//! `COZY_EXECUTOR_BACKEND=python` or `COZY_STRASSEN_ONLY=0`/`false` fails loudly with
-//! `legacy_python_executor_retired`.
+//! Engine always launches the Strassen runtime embedded inside `cozy` (`cozy __cozy_runtime`),
+//! eliminating standalone `cozy-runtime` binary skew, and locates the `cozy-llama` sidecar
+//! binary for LLM workloads.
 
 use std::{
     env::{self, VarError},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        RwLock,
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
 
-/// Environment variable overriding executor backend selection (`auto` | `strassen`; `python` is retired).
-pub(crate) const ENV_BACKEND: &str = "COZY_EXECUTOR_BACKEND";
-/// Legacy environment variable for Strassen-only mode (`1`/`true` accepted as no-op; `0`/`false` is retired).
-pub(crate) const ENV_STRASSEN_ONLY: &str = "COZY_STRASSEN_ONLY";
-/// Environment variable overriding the native `cozy-runtime` binary path.
-pub(crate) const ENV_RUNTIME_BIN: &str = "COZY_NATIVE_RUNTIME_BIN";
-/// Environment variable overriding the native `cozy-llm` binary path.
+/// Environment variable overriding the native `cozy-llama` binary path.
 pub(crate) const ENV_LLM_BIN: &str = "COZY_NATIVE_LLM_BIN";
 
 /// All environment variables read by native executor discovery (registered as known in `config`).
-pub(crate) const KNOWN_ENV_NAMES: &[&str] = &[
-    ENV_BACKEND,
-    ENV_STRASSEN_ONLY,
-    ENV_RUNTIME_BIN,
-    ENV_LLM_BIN,
-];
-
-/// Binary filename for `cozy-runtime` on the current target OS.
-#[cfg(windows)]
-pub(crate) const RUNTIME_BIN_NAME: &str = "cozy-runtime.exe";
-/// Binary filename for `cozy-runtime` on the current target OS.
-#[cfg(not(windows))]
-pub(crate) const RUNTIME_BIN_NAME: &str = "cozy-runtime";
+pub(crate) const KNOWN_ENV_NAMES: &[&str] = &[ENV_LLM_BIN];
 
 /// Hidden multi-call subcommand intercepted by the unified `cozy` binary (`#4429`).
 pub(crate) const RUNTIME_SUBCOMMAND: &str = "__cozy_runtime";
 /// Hidden multi-call subcommand for process-isolated custom-GPU-kernel `.wasm` workers (`#4591`).
 pub(crate) const WASM_GPU_WORKER_SUBCOMMAND: &str = "__cozy_wasm_gpu_worker";
-/// Hidden CLI flag enabling isolated custom-GPU-kernel mode on standalone `cozy-runtime` (`#4591`).
+/// Hidden CLI flag enabling isolated custom-GPU-kernel mode on standalone test binaries (`#4591`).
 pub(crate) const ISOLATED_CUSTOM_GPU_WORKER_FLAG: &str = "--isolated-custom-gpu-worker";
 
 static MULTI_CALL_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(false);
-static MANUAL_RUNTIME_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 /// Opt this process into the unified multi-call `cozy __cozy_runtime` dispatch (`#4429`).
 ///
@@ -66,88 +43,27 @@ pub(crate) fn is_multi_call_runtime_enabled() -> bool {
     MULTI_CALL_RUNTIME_ENABLED.load(Ordering::Acquire)
 }
 
-/// Register or clear the explicit standalone `cozy-runtime` binary path installed by
-/// `cozy machine update --strassen` (`#4429`).
-///
-/// When set in a unified multi-call `cozy` process, this explicit hot-swap override takes
-/// precedence over `cozy __cozy_runtime` (while `COZY_NATIVE_RUNTIME_BIN` still wins over both).
-pub(crate) fn set_manual_runtime_override(path: Option<PathBuf>) {
-    match MANUAL_RUNTIME_OVERRIDE.write() {
-        Ok(mut guard) => *guard = path,
-        Err(poisoned) => *poisoned.into_inner() = path,
-    }
-}
-
-pub(crate) fn manual_runtime_override() -> Option<PathBuf> {
-    match MANUAL_RUNTIME_OVERRIDE.read() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
-}
-
-/// Primary binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
+/// Binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
 #[cfg(windows)]
 pub(crate) const LLM_BIN_NAME: &str = "cozy-llama.exe";
-/// Primary binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
+/// Binary filename for the native libllama executor (`cozy-llama`) on the current target OS.
 #[cfg(not(windows))]
 pub(crate) const LLM_BIN_NAME: &str = "cozy-llama";
 
-/// Compatibility alias binary filename (`cozy-llm`) on the current target OS.
-#[cfg(windows)]
-pub(crate) const LLM_COMPAT_BIN_NAME: &str = "cozy-llm.exe";
-/// Compatibility alias binary filename (`cozy-llm`) on the current target OS.
-#[cfg(not(windows))]
-pub(crate) const LLM_COMPAT_BIN_NAME: &str = "cozy-llm";
-
-/// Ordered candidate binary filenames for [`NativeFamily::Llm`] (`cozy-llama` preferred,
-/// `cozy-llm` compatibility alias fallback).
-pub(crate) const LLM_BIN_CANDIDATES: &[&str] = &[LLM_BIN_NAME, LLM_COMPAT_BIN_NAME];
-
-/// Configured executor backend dispatch mode (`COZY_EXECUTOR_BACKEND`).
-///
-/// Legacy Python execution has been retired; `strassen` (and `auto` / empty) are accepted as
-/// no-ops so live baked pods continue booting cleanly.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ExecutorBackend {
-    /// Native Strassen/libllama Rust executors.
-    #[default]
-    Strassen,
-}
-
-impl ExecutorBackend {
-    /// Parse `COZY_EXECUTOR_BACKEND` (empty/`auto`/`strassen` -> `Strassen`; `python` -> loud refusal).
-    pub(crate) fn parse(raw: &str) -> Result<Self, NativeRefusal> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" | "strassen" => Ok(Self::Strassen),
-            "python" => Err(NativeRefusal {
-                code: "legacy_python_executor_retired",
-                detail: format!(
-                    "{ENV_BACKEND}=python is retired: cozy-creator runs native Strassen (`cozy-runtime`) and `cozy-llama` executors only"
-                ),
-            }),
-            other => Err(NativeRefusal {
-                code: "native_executor_config_invalid",
-                detail: format!(
-                    "{ENV_BACKEND}={other:?} is invalid; expected `strassen` or `auto` (`python` is retired)"
-                ),
-            }),
-        }
-    }
-}
+/// Candidate binary filenames for [`NativeFamily::Llm`] (`cozy-llama` only; `cozy-llm` alias retired in `cr-361`).
+pub(crate) const LLM_BIN_CANDIDATES: &[&str] = &[LLM_BIN_NAME];
 
 /// Which native Rust executor family can serve a package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeFamily {
-    /// Diffusion / video DiT model family served by `cozy-runtime` (Strassen).
+    /// Diffusion / video DiT model family served by embedded `cozy __cozy_runtime` (Strassen).
     Strassen,
-    /// Text / chat LLM family served by `cozy-llm` (libllama).
+    /// Text / chat LLM family served by `cozy-llama` (libllama).
     Llm,
 }
 
-/// Resolved `cozy-runtime` launch target: either the unified `cozy` binary invoked via its hidden
-/// `cozy __cozy_runtime` multi-call subcommand (`#4429`), or an explicit standalone `cozy-runtime`
-/// binary (`COZY_NATIVE_RUNTIME_BIN`, manual `--strassen` hot-swap override, or legacy sibling /
-/// `~/.cozy/bin/cozy-runtime` fallback when multi-call is disabled).
+/// Resolved runtime launch target: the unified `cozy` binary invoked via its hidden
+/// `cozy __cozy_runtime` multi-call subcommand (`cl-1359`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedRuntime {
     pub binary: PathBuf,
@@ -155,13 +71,6 @@ pub(crate) struct ResolvedRuntime {
 }
 
 impl ResolvedRuntime {
-    pub(crate) fn standalone(binary: PathBuf) -> Self {
-        Self {
-            binary,
-            multi_call: false,
-        }
-    }
-
     pub(crate) fn multi_call(binary: PathBuf) -> Self {
         Self {
             binary,
@@ -371,17 +280,16 @@ impl std::error::Error for NativeRefusal {}
 /// Snapshot of native executor policy and discovered binaries.
 #[derive(Clone, Debug)]
 pub(crate) struct NativeDiscovery {
-    pub backend: Result<ExecutorBackend, NativeRefusal>,
-    pub strassen_only: Result<(), NativeRefusal>,
     pub runtime_bin: Result<Option<ResolvedRuntime>, NativeRefusal>,
     pub llm_bin: Result<Option<PathBuf>, NativeRefusal>,
 }
 
 impl NativeDiscovery {
-    /// Discover installed native binaries and backend policy from the current process environment.
+    /// Discover installed native binaries from the current process environment.
+    ///
+    /// Strassen diffusion/video workloads always launch the embedded `cozy __cozy_runtime`
+    /// subcommand (`cl-1359`); no standalone `cozy-runtime` lookup or override exists.
     pub(crate) fn from_env() -> Self {
-        let backend = parse_backend_env(env::var(ENV_BACKEND));
-        let strassen_only = parse_strassen_only_env(env::var(ENV_STRASSEN_ONLY));
         let current_exe = current_executable();
         let exe_dir = current_exe
             .as_deref()
@@ -390,24 +298,12 @@ impl NativeDiscovery {
         let home_dir = home_directory();
         let cozy_home = cozy_home_directory();
         let multi_call_enabled = is_multi_call_runtime_enabled();
-        let manual_override = if multi_call_enabled {
-            manual_runtime_override()
+
+        let runtime_bin = locate_embedded_runtime(if multi_call_enabled {
+            current_exe.as_deref()
         } else {
             None
-        };
-
-        let runtime_bin = locate_runtime_with_policy_and_cozy_home(
-            env::var(ENV_RUNTIME_BIN),
-            exe_dir.as_deref(),
-            if multi_call_enabled {
-                current_exe.as_deref()
-            } else {
-                None
-            },
-            manual_override.as_deref(),
-            home_dir.as_deref(),
-            cozy_home.as_deref(),
-        );
+        });
         let llm_bin = locate_binary_candidates_with_cozy_home(
             env::var(ENV_LLM_BIN),
             exe_dir.as_deref(),
@@ -418,22 +314,16 @@ impl NativeDiscovery {
         );
 
         Self {
-            backend,
-            strassen_only,
             runtime_bin,
             llm_bin,
         }
     }
 
-    /// Select the `cozy-runtime` binary for hosting a sandboxed `.wasm` plugin package.
+    /// Select the embedded `cozy __cozy_runtime` binary for hosting a sandboxed `.wasm` plugin package.
     pub(crate) fn select_runtime_for_wasm(&self, package: &str) -> Result<ResolvedRuntime, NativeRefusal> {
-        let _backend = self.backend.clone()?;
-        self.strassen_only.clone()?;
         match self.runtime_bin.clone()? {
             Some(resolved) => Ok(resolved),
-            None => Err(missing_binary_refusal(
-                RUNTIME_BIN_NAME,
-                ENV_RUNTIME_BIN,
+            None => Err(missing_embedded_runtime_refusal(
                 package,
                 "Wasm plugin execution",
             )),
@@ -442,9 +332,6 @@ impl NativeDiscovery {
 
     /// Select the native Rust executor binary for `package` (e.g. `"cozy-creator/flux-2"`).
     pub(crate) fn select(&self, package: &str) -> Result<NativeExecutor, NativeRefusal> {
-        let _backend = self.backend.clone()?;
-        self.strassen_only.clone()?;
-
         let runtime_bin = self.runtime_bin.clone()?;
         let llm_bin = self.llm_bin.clone()?;
 
@@ -460,61 +347,12 @@ impl NativeDiscovery {
             },
             Some(NativeFamily::Strassen) | None => match runtime_bin {
                 Some(resolved) => Ok(resolved.into_strassen_executor()),
-                None => Err(missing_binary_refusal(
-                    RUNTIME_BIN_NAME,
-                    ENV_RUNTIME_BIN,
+                None => Err(missing_embedded_runtime_refusal(
                     package,
                     "Strassen native execution",
                 )),
             },
         }
-    }
-}
-
-/// Validate retired/invalid executor environment variables eagerly at process startup.
-pub(crate) fn validate_env() -> Result<(), NativeRefusal> {
-    parse_backend_env(env::var(ENV_BACKEND))?;
-    parse_strassen_only_env(env::var(ENV_STRASSEN_ONLY))?;
-    Ok(())
-}
-
-/// Parse `COZY_EXECUTOR_BACKEND` from `env::var`, refusing retired `python` and invalid values.
-pub(crate) fn parse_backend_env(raw: Result<String, VarError>) -> Result<ExecutorBackend, NativeRefusal> {
-    match raw {
-        Ok(val) => ExecutorBackend::parse(&val),
-        Err(VarError::NotPresent) => Ok(ExecutorBackend::Strassen),
-        Err(VarError::NotUnicode(_)) => Err(NativeRefusal {
-            code: "native_executor_config_invalid",
-            detail: format!("{ENV_BACKEND} is not valid UTF-8"),
-        }),
-    }
-}
-
-/// Parse `COZY_STRASSEN_ONLY` strictly: unset/`""`/`"1"|"true"|"yes"|"on"` are accepted as no-ops;
-/// `"0"|"false"|"no"|"off"` fail loudly with `legacy_python_executor_retired`; anything else or
-/// non-UTF-8 fails with `native_executor_config_invalid`.
-pub(crate) fn parse_strassen_only_env(raw: Result<String, VarError>) -> Result<(), NativeRefusal> {
-    match raw {
-        Err(VarError::NotPresent) => Ok(()),
-        Err(VarError::NotUnicode(_)) => Err(NativeRefusal {
-            code: "native_executor_config_invalid",
-            detail: format!("{ENV_STRASSEN_ONLY} is not valid UTF-8"),
-        }),
-        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
-            "" | "1" | "true" | "yes" | "on" => Ok(()),
-            "0" | "false" | "no" | "off" => Err(NativeRefusal {
-                code: "legacy_python_executor_retired",
-                detail: format!(
-                    "{ENV_STRASSEN_ONLY}={val:?} is retired: legacy Python execution has been removed; cozy-creator always runs Strassen native executors"
-                ),
-            }),
-            other => Err(NativeRefusal {
-                code: "native_executor_config_invalid",
-                detail: format!(
-                    "{ENV_STRASSEN_ONLY}={other:?} is invalid; expected `1`/`true` (no-op) or unset (`0`/`false` is retired)"
-                ),
-            }),
-        },
     }
 }
 
@@ -625,100 +463,47 @@ fn matches_prefix_boundary(slug: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('-'))
 }
 
+fn missing_embedded_runtime_refusal(package: &str, reason: &str) -> NativeRefusal {
+    NativeRefusal {
+        code: "native_executor_missing",
+        detail: format!(
+            "{reason} requires the embedded `{RUNTIME_SUBCOMMAND}` runtime in `cozy` for `{package}`, \
+             but the running `cozy` executable is unavailable"
+        ),
+    }
+}
+
 fn missing_binary_refusal(
     bin_name: &str,
     override_env: &str,
     package: &str,
     reason: &str,
 ) -> NativeRefusal {
-    let checked = if bin_name == RUNTIME_BIN_NAME {
-        format!(
-            "checked {override_env}, manual --strassen override, unified multi-call \
-             ({RUNTIME_SUBCOMMAND}), sibling of current executable, and ~/.cozy/bin/{bin_name}"
-        )
-    } else {
-        format!(
-            "checked {override_env}, sibling of current executable, and ~/.cozy/bin/{bin_name}"
-        )
-    };
     NativeRefusal {
         code: "native_executor_missing",
         detail: format!(
             "{reason} requires native `{bin_name}` for `{package}`, but no executable was found \
-             ({checked})"
+             (checked {override_env}, sibling of current executable, and ~/.cozy/sidecars/v{}/{bin_name})",
+            env!("CARGO_PKG_VERSION")
         ),
     }
 }
 
-/// Locate the `cozy-runtime` executable to spawn in priority order (`#4429`):
+/// Resolve the embedded `cozy __cozy_runtime` launch target (`cl-1359`).
 ///
-/// When `multi_call_exe` is `Some` (unified `cozy` binary):
-/// 1. Explicit `COZY_NATIVE_RUNTIME_BIN` env var (validated loudly; never silently falls back),
-/// 2. Explicit manual `--strassen` hot-swap override (`manual_override`), if executable,
-/// 3. Unified multi-call `cozy __cozy_runtime` (`multi_call_exe`) — beats any stale standalone
-///    sibling or `~/.cozy/bin/cozy-runtime` left over from earlier installs,
-/// 4. Standalone sibling / `~/.cozy/bin/cozy-runtime` only if `multi_call_exe` is unavailable.
-///
-/// When `multi_call_exe` is `None` (`cargo test -p engine` or standalone engine builds):
-/// 1. Explicit `COZY_NATIVE_RUNTIME_BIN` env var (validated loudly),
-/// 2. Standalone sibling `cozy-runtime` next to the current executable,
-/// 3. Standalone `~/.cozy/bin/cozy-runtime`.
-#[cfg(test)]
-pub(crate) fn locate_runtime_with_policy(
-    override_env_val: Result<String, VarError>,
-    exe_dir: Option<&Path>,
+/// The runtime ships exclusively inside `cozy`: standalone `cozy-runtime` binaries, sibling
+/// fallbacks, manual `--strassen` overrides, and `COZY_NATIVE_RUNTIME_BIN` are retired so
+/// Engine, its runtime, and release gates always execute the exact same `cozy` binary.
+pub(crate) fn locate_embedded_runtime(
     multi_call_exe: Option<&Path>,
-    manual_override: Option<&Path>,
-    home_dir: Option<&Path>,
 ) -> Result<Option<ResolvedRuntime>, NativeRefusal> {
-    locate_runtime_with_policy_and_cozy_home(
-        override_env_val,
-        exe_dir,
-        multi_call_exe,
-        manual_override,
-        home_dir,
-        None,
-    )
-}
-
-fn locate_runtime_with_policy_and_cozy_home(
-    override_env_val: Result<String, VarError>,
-    exe_dir: Option<&Path>,
-    multi_call_exe: Option<&Path>,
-    manual_override: Option<&Path>,
-    home_dir: Option<&Path>,
-    cozy_home: Option<&Path>,
-) -> Result<Option<ResolvedRuntime>, NativeRefusal> {
-    if let Some(explicit) = validate_explicit_override(override_env_val, ENV_RUNTIME_BIN)? {
-        return Ok(Some(ResolvedRuntime::standalone(explicit)));
-    }
-
     if let Some(exe) = multi_call_exe {
-        if let Some(override_path) = manual_override {
-            if is_executable_file(override_path) {
-                if let Ok(canonical) = fs::canonicalize(override_path) {
-                    return Ok(Some(ResolvedRuntime::standalone(canonical)));
-                }
-            }
-        }
         if is_executable_file(exe) {
             if let Ok(canonical) = fs::canonicalize(exe) {
                 return Ok(Some(ResolvedRuntime::multi_call(canonical)));
             }
         }
     }
-
-    if let Some(standalone) = locate_binary_candidates_with_cozy_home(
-        Err(VarError::NotPresent),
-        exe_dir,
-        home_dir,
-        cozy_home,
-        &[RUNTIME_BIN_NAME],
-        ENV_RUNTIME_BIN,
-    )? {
-        return Ok(Some(ResolvedRuntime::standalone(standalone)));
-    }
-
     Ok(None)
 }
 
@@ -1172,89 +957,17 @@ mod tests {
     }
 
     #[test]
-    fn env_parsing_strictly_validates_backend_and_strassen_only() {
-        assert_eq!(
-            parse_backend_env(Err(VarError::NotPresent)).unwrap(),
-            ExecutorBackend::Strassen
-        );
-        assert_eq!(
-            parse_backend_env(Ok("".into())).unwrap(),
-            ExecutorBackend::Strassen
-        );
-        assert_eq!(
-            parse_backend_env(Ok("AUTO".into())).unwrap(),
-            ExecutorBackend::Strassen
-        );
-        assert_eq!(
-            parse_backend_env(Ok("strassen".into())).unwrap(),
-            ExecutorBackend::Strassen
-        );
-        assert_eq!(
-            parse_backend_env(Ok("python".into())).unwrap_err().code,
-            "legacy_python_executor_retired"
-        );
-        assert_eq!(
-            parse_backend_env(Ok("PYTHON".into())).unwrap_err().code,
-            "legacy_python_executor_retired"
-        );
-        assert_eq!(
-            parse_backend_env(Ok("bogus".into())).unwrap_err().code,
-            "native_executor_config_invalid"
-        );
-        assert_eq!(
-            parse_backend_env(Err(VarError::NotUnicode(OsString::from("bad"))))
-                .unwrap_err()
-                .code,
-            "native_executor_config_invalid"
-        );
-
-        assert!(parse_strassen_only_env(Err(VarError::NotPresent)).is_ok());
-        for accepted in ["", "1", "true", "TRUE", "yes", "on", " 1 "] {
-            assert!(
-                parse_strassen_only_env(Ok(accepted.into())).is_ok(),
-                "expected no-op acceptance for COZY_STRASSEN_ONLY={accepted:?}"
-            );
-        }
-        for retired in ["0", "false", "FALSE", "no", "off", "  off "] {
-            assert_eq!(
-                parse_strassen_only_env(Ok(retired.into()))
-                    .unwrap_err()
-                    .code,
-                "legacy_python_executor_retired",
-                "expected loud refusal for COZY_STRASSEN_ONLY={retired:?}"
-            );
-        }
-        for invalid in ["2", "maybe", "strassen", "enabled"] {
-            assert_eq!(
-                parse_strassen_only_env(Ok(invalid.into()))
-                    .unwrap_err()
-                    .code,
-                "native_executor_config_invalid",
-                "expected refusal for COZY_STRASSEN_ONLY={invalid:?}"
-            );
-        }
-        assert_eq!(
-            parse_strassen_only_env(Err(VarError::NotUnicode(OsString::from("bad"))))
-                .unwrap_err()
-                .code,
-            "native_executor_config_invalid"
-        );
-        assert_eq!(classify_package("cozy-creator/anima"), Some(NativeFamily::Strassen));
-        assert_eq!(classify_package("anima"), Some(NativeFamily::Strassen));
-    }
-
-    #[test]
     fn locate_binary_validates_overrides_loudly_and_canonicalizes_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let override_bin = dir.path().join("override").join(RUNTIME_BIN_NAME);
+        let override_bin = dir.path().join("override").join(LLM_BIN_NAME);
         let exe_dir = dir.path().join("exe");
-        let sibling_bin = exe_dir.join(RUNTIME_BIN_NAME);
+        let sibling_bin = exe_dir.join(LLM_BIN_NAME);
         let home_dir = dir.path().join("home");
         let home_bin = home_dir
             .join(".cozy")
             .join("sidecars")
             .join(format!("v{}", env!("CARGO_PKG_VERSION")))
-            .join(RUNTIME_BIN_NAME);
+            .join(LLM_BIN_NAME);
 
         // Nothing installed -> Ok(None).
         assert_eq!(
@@ -1262,14 +975,14 @@ mod tests {
                 Err(VarError::NotPresent),
                 Some(&exe_dir),
                 Some(&home_dir),
-                RUNTIME_BIN_NAME,
-                ENV_RUNTIME_BIN
+                LLM_BIN_NAME,
+                ENV_LLM_BIN
             )
             .unwrap(),
             None
         );
 
-        // Only ~/.cozy/bin present -> canonicalized ~/.cozy/bin.
+        // Only ~/.cozy/sidecars present -> canonicalized ~/.cozy/sidecars.
         make_fake_exec(&home_bin);
         let home_canon = fs::canonicalize(&home_bin).unwrap();
         assert_eq!(
@@ -1277,14 +990,14 @@ mod tests {
                 Err(VarError::NotPresent),
                 Some(&exe_dir),
                 Some(&home_dir),
-                RUNTIME_BIN_NAME,
-                ENV_RUNTIME_BIN
+                LLM_BIN_NAME,
+                ENV_LLM_BIN
             )
             .unwrap(),
             Some(home_canon)
         );
 
-        // Sibling of current exe takes precedence over ~/.cozy/bin and is canonicalized.
+        // Sibling of current exe takes precedence over ~/.cozy/sidecars and is canonicalized.
         make_fake_exec(&sibling_bin);
         let sibling_canon = fs::canonicalize(&sibling_bin).unwrap();
         assert_eq!(
@@ -1292,8 +1005,8 @@ mod tests {
                 Err(VarError::NotPresent),
                 Some(&exe_dir),
                 Some(&home_dir),
-                RUNTIME_BIN_NAME,
-                ENV_RUNTIME_BIN
+                LLM_BIN_NAME,
+                ENV_LLM_BIN
             )
             .unwrap(),
             Some(sibling_canon)
@@ -1308,13 +1021,13 @@ mod tests {
             .join(".")
             .join("..")
             .join("override")
-            .join(RUNTIME_BIN_NAME);
+            .join(LLM_BIN_NAME);
         let found = locate_binary(
             Ok(unnormalized.to_string_lossy().into_owned()),
             Some(&exe_dir),
             Some(&home_dir),
-            RUNTIME_BIN_NAME,
-            ENV_RUNTIME_BIN,
+            LLM_BIN_NAME,
+            ENV_LLM_BIN,
         )
         .unwrap()
         .unwrap();
@@ -1327,8 +1040,8 @@ mod tests {
                 Ok("   ".into()),
                 Some(&exe_dir),
                 Some(&home_dir),
-                RUNTIME_BIN_NAME,
-                ENV_RUNTIME_BIN
+                LLM_BIN_NAME,
+                ENV_LLM_BIN
             )
             .unwrap_err()
             .code,
@@ -1339,8 +1052,8 @@ mod tests {
                 Err(VarError::NotUnicode(OsString::from("bad"))),
                 Some(&exe_dir),
                 Some(&home_dir),
-                RUNTIME_BIN_NAME,
-                ENV_RUNTIME_BIN
+                LLM_BIN_NAME,
+                ENV_LLM_BIN
             )
             .unwrap_err()
             .code,
@@ -1352,8 +1065,8 @@ mod tests {
                 Ok(missing.to_string_lossy().into_owned()),
                 Some(&exe_dir),
                 Some(&home_dir),
-                RUNTIME_BIN_NAME,
-                ENV_RUNTIME_BIN
+                LLM_BIN_NAME,
+                ENV_LLM_BIN
             )
             .unwrap_err()
             .code,
@@ -1365,8 +1078,8 @@ mod tests {
                 Ok(exe_dir.to_string_lossy().into_owned()),
                 Some(&exe_dir),
                 Some(&home_dir),
-                RUNTIME_BIN_NAME,
-                ENV_RUNTIME_BIN
+                LLM_BIN_NAME,
+                ENV_LLM_BIN
             )
             .unwrap_err()
             .code,
@@ -1384,8 +1097,8 @@ mod tests {
                     Ok(non_exec.to_string_lossy().into_owned()),
                     Some(&exe_dir),
                     Some(&home_dir),
-                    RUNTIME_BIN_NAME,
-                    ENV_RUNTIME_BIN
+                    LLM_BIN_NAME,
+                    ENV_LLM_BIN
                 )
                 .unwrap_err()
                 .code,
@@ -1395,18 +1108,17 @@ mod tests {
     }
 
     #[test]
-    fn llm_binary_discovery_prefers_cozy_llama_and_falls_back_to_cozy_llm() {
+    fn llm_binary_discovery_resolves_only_cozy_llama_and_rejects_retired_cozy_llm_alias() {
         let dir = tempfile::tempdir().unwrap();
         let exe_dir = dir.path().join("exe");
         let home_dir = dir.path().join("home");
         let exe_llama = exe_dir.join(LLM_BIN_NAME);
-        let exe_llm = exe_dir.join(LLM_COMPAT_BIN_NAME);
         let sidecars = home_dir
             .join(".cozy")
             .join("sidecars")
             .join(format!("v{}", env!("CARGO_PKG_VERSION")));
         let home_llama = sidecars.join(LLM_BIN_NAME);
-        let home_llm = sidecars.join(LLM_COMPAT_BIN_NAME);
+        let home_retired_alias = sidecars.join("cozy-llm");
 
         // 1. Neither installed -> None.
         assert_eq!(
@@ -1421,9 +1133,8 @@ mod tests {
             None
         );
 
-        // 2. Only compat alias `cozy-llm` in ~/.cozy/bin -> falls back to `cozy-llm`.
-        make_fake_exec(&home_llm);
-        let home_llm_canon = fs::canonicalize(&home_llm).unwrap();
+        // 2. Retired `cozy-llm` alias alone is ignored (`cr-361`).
+        make_fake_exec(&home_retired_alias);
         assert_eq!(
             locate_binary_candidates(
                 Err(VarError::NotPresent),
@@ -1433,10 +1144,10 @@ mod tests {
                 ENV_LLM_BIN
             )
             .unwrap(),
-            Some(home_llm_canon)
+            None
         );
 
-        // 3. Adding primary `cozy-llama` in ~/.cozy/bin wins over compat alias `cozy-llm`.
+        // 3. `cozy-llama` in ~/.cozy/sidecars/v<ver>/ resolves cleanly.
         make_fake_exec(&home_llama);
         let home_llama_canon = fs::canonicalize(&home_llama).unwrap();
         assert_eq!(
@@ -1451,22 +1162,7 @@ mod tests {
             Some(home_llama_canon)
         );
 
-        // 4. Sibling `cozy-llm` in exe_dir falls back cleanly when `cozy-llama` is absent there.
-        make_fake_exec(&exe_llm);
-        let exe_llm_canon = fs::canonicalize(&exe_llm).unwrap();
-        assert_eq!(
-            locate_binary_candidates(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_CANDIDATES,
-                ENV_LLM_BIN
-            )
-            .unwrap(),
-            Some(exe_llm_canon)
-        );
-
-        // 5. Sibling `cozy-llama` in exe_dir takes precedence over sibling `cozy-llm`.
+        // 4. Sibling `cozy-llama` in exe_dir takes precedence over sidecars dir.
         make_fake_exec(&exe_llama);
         let exe_llama_canon = fs::canonicalize(&exe_llama).unwrap();
         assert_eq!(
@@ -1488,61 +1184,23 @@ mod tests {
     }
 
     #[test]
-    fn locate_runtime_prefers_unified_multi_call_over_stale_standalone_and_honors_explicit_overrides()
-    {
+    fn locate_embedded_runtime_always_uses_unified_cozy_binary() {
         let dir = tempfile::tempdir().unwrap();
         let exe_dir = dir.path().join("exe");
         let fake_cozy = exe_dir.join("cozy");
-        let sibling_rt = exe_dir.join(RUNTIME_BIN_NAME);
-        let home_dir = dir.path().join("home");
-        let home_rt = home_dir
-            .join(".cozy")
-            .join("sidecars")
-            .join(format!("v{}", env!("CARGO_PKG_VERSION")))
-            .join(RUNTIME_BIN_NAME);
-        let hotswap_rt = dir.path().join("hotswap").join(RUNTIME_BIN_NAME);
-        let override_rt = dir.path().join("override").join(RUNTIME_BIN_NAME);
         let socket = Path::new("/tmp/cozy-test/executor.sock");
         let root = Path::new("/tmp/cozy-test/exec-root");
 
-        // 1. Neither standalone binary nor unified current_exe -> Ok(None).
-        assert_eq!(
-            locate_runtime_with_policy(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                None,
-                None,
-                Some(&home_dir),
-            )
-            .unwrap(),
-            None
-        );
+        // 1. Without multi-call executable -> Ok(None).
+        assert_eq!(locate_embedded_runtime(None).unwrap(), None);
+        assert_eq!(locate_embedded_runtime(Some(&fake_cozy)).unwrap(), None);
 
-        // 2. Fresh unified install (only `cozy` exists, no standalone `cozy-runtime`) ->
-        //    non-cozy callers (multi_call_exe = None) return Ok(None), while unified `cozy`
-        //    resolves directly to `(current_exe, ["__cozy_runtime"])`.
+        // 2. Unified `cozy` executable resolves directly to `(current_exe, ["__cozy_runtime"])`.
         make_fake_exec(&fake_cozy);
-        assert_eq!(
-            locate_runtime_with_policy(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                None,
-                None,
-                Some(&home_dir),
-            )
-            .unwrap(),
-            None
-        );
         let cozy_canon = fs::canonicalize(&fake_cozy).unwrap();
-        let resolved = locate_runtime_with_policy(
-            Err(VarError::NotPresent),
-            Some(&exe_dir),
-            Some(&fake_cozy),
-            None,
-            Some(&home_dir),
-        )
-        .unwrap()
-        .expect("must resolve to unified multi-call cozy binary");
+        let resolved = locate_embedded_runtime(Some(&fake_cozy))
+            .unwrap()
+            .expect("must resolve to unified multi-call cozy binary");
         assert_eq!(resolved, ResolvedRuntime::multi_call(cozy_canon.clone()));
         let exec = resolved.into_strassen_executor();
         assert_eq!(exec, NativeExecutor::StrassenMultiCall(cozy_canon.clone()));
@@ -1556,148 +1214,7 @@ mod tests {
             ]
         );
 
-        // 3. Explicit invalid `COZY_NATIVE_RUNTIME_BIN` fails loudly (NEVER falls back to self or
-        //    manual hot-swap override).
-        make_fake_exec(&hotswap_rt);
-        let hotswap_rt_canon = fs::canonicalize(&hotswap_rt).unwrap();
-        assert_eq!(
-            locate_runtime_with_policy(
-                Ok(dir.path().join("missing-runtime").to_string_lossy().into_owned()),
-                Some(&exe_dir),
-                Some(&fake_cozy),
-                Some(&hotswap_rt),
-                Some(&home_dir),
-            )
-            .unwrap_err()
-            .code,
-            "native_executor_config_invalid"
-        );
-        assert_eq!(
-            locate_runtime_with_policy(
-                Ok("   ".into()),
-                Some(&exe_dir),
-                Some(&fake_cozy),
-                Some(&hotswap_rt),
-                Some(&home_dir),
-            )
-            .unwrap_err()
-            .code,
-            "native_executor_config_invalid"
-        );
-
-        // 4. Upgrade safety (#4429 Phase 3): a stale standalone `~/.cozy/bin/cozy-runtime` OR
-        //    stale sibling `cozy-runtime` MUST NOT shadow unified `cozy __cozy_runtime`!
-        make_fake_exec(&home_rt);
-        let home_rt_canon = fs::canonicalize(&home_rt).unwrap();
-        assert_eq!(
-            locate_runtime_with_policy(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&fake_cozy),
-                None,
-                Some(&home_dir),
-            )
-            .unwrap(),
-            Some(ResolvedRuntime::multi_call(cozy_canon.clone())),
-            "stale ~/.cozy/bin/cozy-runtime must not shadow unified cozy __cozy_runtime"
-        );
-
-        // In standalone mode (multi_call_exe = None, e.g. `cargo test -p engine`), `~/.cozy/bin`
-        // still works as before.
-        assert_eq!(
-            locate_runtime_with_policy(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                None,
-                None,
-                Some(&home_dir),
-            )
-            .unwrap(),
-            Some(ResolvedRuntime::standalone(home_rt_canon))
-        );
-
-        make_fake_exec(&sibling_rt);
-        let sibling_rt_canon = fs::canonicalize(&sibling_rt).unwrap();
-        assert_eq!(
-            locate_runtime_with_policy(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&fake_cozy),
-                None,
-                Some(&home_dir),
-            )
-            .unwrap(),
-            Some(ResolvedRuntime::multi_call(cozy_canon.clone())),
-            "stale sibling cozy-runtime must not shadow unified cozy __cozy_runtime"
-        );
-        assert_eq!(
-            locate_runtime_with_policy(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                None,
-                None,
-                Some(&home_dir),
-            )
-            .unwrap(),
-            Some(ResolvedRuntime::standalone(sibling_rt_canon)),
-            "standalone mode still prefers sibling cozy-runtime over ~/.cozy/bin"
-        );
-
-        // 5. Explicit manual `--strassen` hot-swap override beats unified `cozy __cozy_runtime`,
-        //    and falls through cleanly to unified `cozy __cozy_runtime` if the override file was
-        //    later removed from disk.
-        assert_eq!(
-            locate_runtime_with_policy(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&fake_cozy),
-                Some(&hotswap_rt),
-                Some(&home_dir),
-            )
-            .unwrap(),
-            Some(ResolvedRuntime::standalone(hotswap_rt_canon))
-        );
-        let deleted_hotswap = dir.path().join("hotswap").join("deleted-cozy-runtime");
-        assert_eq!(
-            locate_runtime_with_policy(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&fake_cozy),
-                Some(&deleted_hotswap),
-                Some(&home_dir),
-            )
-            .unwrap(),
-            Some(ResolvedRuntime::multi_call(cozy_canon))
-        );
-
-        // 6. Explicit `COZY_NATIVE_RUNTIME_BIN` takes top precedence over manual `--strassen`
-        //    hot-swap override, unified `cozy __cozy_runtime`, sibling, and `~/.cozy/bin`.
-        make_fake_exec(&override_rt);
-        let override_rt_canon = fs::canonicalize(&override_rt).unwrap();
-        let resolved_override = locate_runtime_with_policy(
-            Ok(override_rt.to_string_lossy().into_owned()),
-            Some(&exe_dir),
-            Some(&fake_cozy),
-            Some(&hotswap_rt),
-            Some(&home_dir),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            resolved_override,
-            ResolvedRuntime::standalone(override_rt_canon.clone())
-        );
-        let exec_override = resolved_override.into_strassen_executor();
-        assert_eq!(exec_override, NativeExecutor::Strassen(override_rt_canon));
-        assert_eq!(
-            exec_override.spawn_args(socket, root),
-            vec![
-                OsString::from("--connect"),
-                OsString::from("/tmp/cozy-test/executor.sock"),
-            ]
-        );
-
-        // 7. Serde round-trip requires explicit `multi_call` on `StrassenWasm`.
+        // 3. Serde round-trip requires explicit `multi_call` on `StrassenWasm`.
         let unified_json = serde_json::to_string(&exec).unwrap();
         let decoded_unified: NativeExecutor = serde_json::from_str(&unified_json).unwrap();
         assert_eq!(decoded_unified, exec);
@@ -1731,51 +1248,36 @@ mod tests {
 
     #[test]
     fn discovery_always_selects_native_or_refuses_loudly() {
-        let rt = PathBuf::from("/opt/cozy/bin/cozy-runtime");
         let cozy = PathBuf::from("/opt/cozy/bin/cozy");
-        let llm = PathBuf::from("/opt/cozy/bin/cozy-llm");
+        let llm = PathBuf::from("/opt/cozy/bin/cozy-llama");
 
-        // 1. Both native binaries installed -> routes diffusion/custom to Strassen and LLMs to cozy-llm.
-        let both = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Strassen),
-            strassen_only: Ok(()),
-            runtime_bin: Ok(Some(ResolvedRuntime::standalone(rt.clone()))),
-            llm_bin: Ok(Some(llm.clone())),
-        };
-        assert_eq!(
-            both.select("cozy-creator/flux-2").unwrap(),
-            NativeExecutor::Strassen(rt.clone())
-        );
-        assert_eq!(
-            both.select("cozy-creator/anima").unwrap(),
-            NativeExecutor::Strassen(rt.clone())
-        );
-        assert_eq!(
-            both.select("cozy-creator/ltx-2.5").unwrap(),
-            NativeExecutor::Strassen(rt.clone())
-        );
-        assert_eq!(
-            both.select("cozy-creator/qwen3").unwrap(),
-            NativeExecutor::Llm(llm.clone())
-        );
-        assert_eq!(
-            both.select("cozy-creator/llm").unwrap(),
-            NativeExecutor::Llm(llm.clone())
-        );
-        assert_eq!(
-            both.select("acme/custom-dit").unwrap(),
-            NativeExecutor::Strassen(rt.clone())
-        );
-
-        // 1b. Unified multi-call fallback -> routes diffusion/custom to `StrassenMultiCall`.
+        // 1. Unified multi-call `cozy` + `cozy-llama` routes diffusion/custom to `StrassenMultiCall` and LLMs to `cozy-llama`.
         let unified = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Strassen),
-            strassen_only: Ok(()),
             runtime_bin: Ok(Some(ResolvedRuntime::multi_call(cozy.clone()))),
             llm_bin: Ok(Some(llm.clone())),
         };
         assert_eq!(
             unified.select("cozy-creator/flux-2").unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
+        assert_eq!(
+            unified.select("cozy-creator/anima").unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
+        assert_eq!(
+            unified.select("cozy-creator/ltx-2.5").unwrap(),
+            NativeExecutor::StrassenMultiCall(cozy.clone())
+        );
+        assert_eq!(
+            unified.select("cozy-creator/qwen3").unwrap(),
+            NativeExecutor::Llm(llm.clone())
+        );
+        assert_eq!(
+            unified.select("cozy-creator/llm").unwrap(),
+            NativeExecutor::Llm(llm.clone())
+        );
+        assert_eq!(
+            unified.select("acme/custom-dit").unwrap(),
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
         assert_eq!(
@@ -1785,8 +1287,6 @@ mod tests {
 
         // 2. Missing native binaries refuse loudly (never fall back to Python/uv).
         let missing = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Strassen),
-            strassen_only: Ok(()),
             runtime_bin: Ok(None),
             llm_bin: Ok(None),
         };
@@ -1799,54 +1299,16 @@ mod tests {
             "native_executor_missing"
         );
 
-        // 3. Invalid explicit override MUST refuse loudly.
+        // 3. Invalid explicit LLM override MUST refuse loudly.
         let bad_override = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Strassen),
-            strassen_only: Ok(()),
-            runtime_bin: Err(NativeRefusal {
+            runtime_bin: Ok(None),
+            llm_bin: Err(NativeRefusal {
                 code: "native_executor_config_invalid",
                 detail: "bad override".into(),
             }),
-            llm_bin: Ok(None),
         };
         assert_eq!(
-            bad_override.select("cozy-creator/flux-2").unwrap_err().code,
-            "native_executor_config_invalid"
-        );
-
-        // 4. Retired COZY_EXECUTOR_BACKEND=python fails loudly.
-        let retired_backend = NativeDiscovery {
-            backend: parse_backend_env(Ok("python".into())),
-            strassen_only: Ok(()),
-            runtime_bin: Ok(Some(ResolvedRuntime::standalone(rt.clone()))),
-            llm_bin: Ok(Some(llm.clone())),
-        };
-        assert_eq!(
-            retired_backend.select("cozy-creator/flux-2").unwrap_err().code,
-            "legacy_python_executor_retired"
-        );
-
-        // 5. Retired COZY_STRASSEN_ONLY=0 fails loudly.
-        let retired_flag = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Strassen),
-            strassen_only: parse_strassen_only_env(Ok("0".into())),
-            runtime_bin: Ok(Some(ResolvedRuntime::standalone(rt))),
-            llm_bin: Ok(Some(llm)),
-        };
-        assert_eq!(
-            retired_flag.select("cozy-creator/flux-2").unwrap_err().code,
-            "legacy_python_executor_retired"
-        );
-
-        // 6. Invalid COZY_STRASSEN_ONLY value refuses loudly.
-        let bad_flag = NativeDiscovery {
-            backend: Ok(ExecutorBackend::Strassen),
-            strassen_only: parse_strassen_only_env(Ok("maybe".into())),
-            runtime_bin: Ok(None),
-            llm_bin: Ok(None),
-        };
-        assert_eq!(
-            bad_flag.select("cozy/flux-2").unwrap_err().code,
+            bad_override.select("cozy-creator/qwen3").unwrap_err().code,
             "native_executor_config_invalid"
         );
     }
@@ -1866,7 +1328,7 @@ mod tests {
         // 1. Zero-uv native generation publish + Catalog::resolve (no `env/` dir created).
         let generations_root = dir.path().join("generations");
         fs::create_dir_all(&generations_root).unwrap();
-        let fake_runtime = dir.path().join(RUNTIME_BIN_NAME);
+        let fake_runtime = dir.path().join("cozy");
         make_fake_exec(&fake_runtime);
         let identity = "0123456789abcdef0123456789abcdef";
         let interface = json!({
@@ -2217,25 +1679,20 @@ mod tests {
         header.to_cbor().unwrap()
     }
 
-    /// Locate a pre-built `cozy-runtime` binary from `COZY_NATIVE_RUNTIME_BIN` or the sibling
-    /// Cargo target profile directory (never shells out to `cargo build` inside a unit test).
+    /// Locate a pre-built `cozy` binary in the sibling Cargo target profile directory
+    /// (never shells out to `cargo build` inside a unit test).
     fn find_prebuilt_cozy_runtime() -> PathBuf {
-        if let Ok(explicit) = env::var(ENV_RUNTIME_BIN) {
-            let trimmed = explicit.trim();
-            if !trimmed.is_empty() && is_executable_file(Path::new(trimmed)) {
-                return fs::canonicalize(trimmed).expect("canonicalize COZY_NATIVE_RUNTIME_BIN");
-            }
-        }
+        let bin_name = if cfg!(windows) { "cozy.exe" } else { "cozy" };
         let current = env::current_exe().expect("current_exe");
         if let Some(profile_dir) = current.parent().and_then(Path::parent) {
-            let candidate = profile_dir.join(RUNTIME_BIN_NAME);
+            let candidate = profile_dir.join(bin_name);
             if is_executable_file(&candidate) {
-                return fs::canonicalize(&candidate).expect("canonicalize sibling cozy-runtime");
+                return fs::canonicalize(&candidate).expect("canonicalize sibling cozy");
             }
         }
         panic!(
-            "pre-built `{RUNTIME_BIN_NAME}` binary not found; build it first (`cargo build -p cozy-runtime --bin cozy-runtime`) \
-             or set `{ENV_RUNTIME_BIN}` before running this `--ignored` integration test"
+            "pre-built `{bin_name}` binary not found; build it first (`cargo build -p cozy --bin cozy`) \
+             before running this `--ignored` integration test"
         );
     }
 

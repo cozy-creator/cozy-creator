@@ -18,7 +18,6 @@
 
 set -euo pipefail
 
-LLAMA_TAG="b13235"
 LLAMA_REPO="https://github.com/ggml-org/llama.cpp.git"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,6 +25,28 @@ CRATE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WRAPPER_H="${CRATE_DIR}/csrc/bindgen_wrapper.h"
 PATCH_CUDA="${CRATE_DIR}/patches/0001-ggml-cuda-external-device-memory.patch"
 OUT_RS="${CRATE_DIR}/src/ffi_gen.rs"
+PIN_FILE="${CRATE_DIR}/llama.pin"
+
+if [[ ! -f "${PIN_FILE}" ]]; then
+  echo "error: missing llama.cpp pin file: ${PIN_FILE}" >&2
+  exit 1
+fi
+LLAMA_TAG="$(sed -n 's/^tag=//p' "${PIN_FILE}" | head -n 1 | tr -d '\r')"
+LLAMA_COMMIT="$(sed -n 's/^commit=//p' "${PIN_FILE}" | head -n 1 | tr -d '\r')"
+if [[ -z "${LLAMA_TAG}" || ! "${LLAMA_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "error: invalid ${PIN_FILE} (expected tag=... and 40-hex commit=...)" >&2
+  exit 1
+fi
+
+verify_llama_pin() {
+  local dir="$1"
+  local actual
+  actual="$(git -C "${dir}" rev-parse HEAD 2>/dev/null || true)"
+  if [[ "${actual}" != "${LLAMA_COMMIT}" ]]; then
+    echo "error: llama.cpp checkout at ${dir} is at '${actual:-unknown}', expected pinned commit ${LLAMA_COMMIT} (${LLAMA_TAG} from ${PIN_FILE})" >&2
+    exit 1
+  fi
+}
 
 BINDGEN_BIN="${BINDGEN:-bindgen}"
 if ! command -v "${BINDGEN_BIN}" >/dev/null 2>&1; then
@@ -72,8 +93,11 @@ SRC_DIR="${1:-${LLAMA_SRC_DIR:-}}"
 if [[ -z "${SRC_DIR}" ]]; then
   TMP_DIR="$(mktemp -d -t cozy-llama-bindgen.XXXXXX)"
   SRC_DIR="${TMP_DIR}/llama.cpp"
-  echo "==> Cloning llama.cpp at exact tag ${LLAMA_TAG} into ${SRC_DIR}"
+  echo "==> Cloning llama.cpp at pinned tag ${LLAMA_TAG} (${LLAMA_COMMIT}) into ${SRC_DIR}"
   git clone --depth 1 --branch "${LLAMA_TAG}" "${LLAMA_REPO}" "${SRC_DIR}"
+  verify_llama_pin "${SRC_DIR}"
+elif [[ -d "${SRC_DIR}/.git" ]]; then
+  verify_llama_pin "${SRC_DIR}"
 fi
 
 if [[ ! -f "${SRC_DIR}/include/llama.h" || ! -f "${SRC_DIR}/ggml/include/ggml-cuda.h" ]]; then
@@ -155,7 +179,6 @@ ALLOW_TYPES=(
   # Callbacks
   ggml_abort_callback
   ggml_backend_sched_eval_callback
-  ggml_backend_cuda_place_fn
   llama_progress_callback
   llama_model_set_tensor_data_t
   # C-ABI structs (each receives auto-generated `bindgen_test_layout_*` unit tests)
@@ -259,8 +282,7 @@ ALLOW_FUNCTIONS=(
   # patched ggml-cuda external device memory hooks (patch 0001)
   ggml_backend_cuda_set_allocator
   ggml_backend_cuda_buffer_type
-  ggml_backend_cuda_buffer_type_placed
-  ggml_backend_cuda_buffer_from_ptr
+  ggml_backend_cuda_get_device_count
 )
 
 ALLOW_VARS=(

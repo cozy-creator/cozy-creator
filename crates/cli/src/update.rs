@@ -70,36 +70,21 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `cozy update --sidecars [TAG]`: verifies and atomically installs/refreshes local GPU sidecars.
+/// `cozy update --sidecars [TAG]`: verifies and atomically installs/refreshes local GPU sidecars
+/// via Calcifer (`POST /v1/sidecars/provision`), sharing Engine's single sidecar installer and lock.
 async fn update_sidecars(ctx: &Context, wanted: Option<&str>) -> Result<(), Error> {
-    let exe = crate::calcifer_client::installed(&ctx.home).ok();
-    let bar = crate::progress::Transfer::stderr(ctx.term.stderr, "Downloading GPU sidecars");
-    let mut moved = |asset: &str, at: u64| {
-        bar.phase(&format!("Downloading {asset}"));
-        bar.update(crate::progress::TransferCounts {
-            files_done: 0,
-            files_total: None,
-            bytes_done: at,
-            bytes_total: None,
-            bytes_moved: at,
-        });
-    };
-    let json = ctx.json;
-    let say = |line: &str| {
-        if !json {
-            anstream::eprintln!("{line}");
-        }
-    };
     let opts = api::sidecars::ProvisionOptions {
         target_tag: wanted.map(str::to_owned),
         hub_origin: Some(ctx.hub().as_str().to_owned()),
         force: true,
         dev: ctx.config.dev,
     };
-    let outcome =
-        api::sidecars::provision_local(&ctx.home, exe.as_deref(), &opts, &mut moved, &say).await;
-    bar.finish_and_clear();
-    let outcome = outcome?;
+    crate::output::say(ctx, "checking and installing local GPU sidecars...");
+    let outcome: api::sidecars::ProvisionOutcome = ctx
+        .calcifer()
+        .await?
+        .post("/v1/sidecars/provision", &opts, None)
+        .await?;
 
     if ctx.json {
         crate::output::json(&sidecars_json_document(&outcome));

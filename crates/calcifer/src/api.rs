@@ -294,6 +294,7 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/prompts/route", post(crate::prompts_route::route))
         .route("/v1/down", post(down))
         .route("/v1/status", get(status))
+        .route("/v1/sidecars/provision", post(provision_sidecars))
         .route("/v1/settings", get(crate::reports::show).put(crate::reports::change))
         .route("/v1/appearance", get(appearance).put(set_appearance))
         .route("/v1/activity", get(activity))
@@ -847,6 +848,26 @@ async fn status(State(api): State<Arc<Api>>) -> Result<Json<CalciferStatus>, Ref
         home: api.machines.user_home.clone(),
         os_user: crate::loopback::own().map(ToString::to_string).unwrap_or_default(),
     }))
+}
+
+/// `POST /v1/sidecars/provision` (`cl-1370`): installs or refreshes local GPU sidecars through
+/// Engine's single shared sidecar installer under `~/.cozy/sidecars/.install.lock`.
+async fn provision_sidecars(
+    State(api): State<Arc<Api>>,
+    body: Result<axum::body::Bytes, BytesRejection>,
+) -> Result<Json<api::sidecars::ProvisionOutcome>, Refusal> {
+    let mut opts: api::sidecars::ProvisionOptions = parse(&body?)?;
+    if opts.hub_origin.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        opts.hub_origin = Some(api.machines.hubs.default_origin().as_str().to_owned());
+    }
+    let home = api.machines.hubs.home().clone();
+    let exe = platform::exe::running()
+        .or_else(|_| std::env::current_exe())
+        .ok();
+    let outcome = engine::provision_local_sidecars(&home, exe.as_deref(), &opts)
+        .await
+        .map_err(Refusal)?;
+    Ok(Json(outcome))
 }
 
 /// Who uses this Calcifer now (cl-962): a `cozy` of another version restarts it only when no page, run or other client does.

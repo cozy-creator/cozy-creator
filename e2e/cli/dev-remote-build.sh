@@ -58,9 +58,9 @@ controller = [binary, "--json", "-y"]
 running = []
 update = ("machine", "update", "fixture")
 source_both = (*update, "--source", str(src))
-source = (*update, "--source", str(src), "--strassen", str(src))
+source = (*update, "--source", str(src), "--engine", str(src))
 state = worker / "root/var/lib/cozy/engine/update"
-runtime = worker / "bin/cozy-runtime"
+cozy_worker = worker / "bin/cozy"
 
 
 def launch(argv, where, name):
@@ -211,37 +211,53 @@ def register():
 
 
 def edit(version):
-    (src / "crates/cozy-runtime/src/main.rs").write_text(f'fn main() {{ println!("fixture {version}"); }}\n')
+    # Tiny dependency-free `cozy` wrapper binary: answers `--version` and delegates runtime/engine
+    # execution to the real candidate binary so `--engine` restarts and proves readiness cleanly.
+    real_bin = str(binary).replace("\\", "\\\\").replace('"', '\\"')
+    (src / "crates/cozy/src/main.rs").write_text(
+        f'''use std::os::unix::process::CommandExt;
+fn main() {{
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 1 && args[0] == "--version" {{
+        println!("cozy 0.29.0-dev+fixture{version}");
+        return;
+    }}
+    let err = std::process::Command::new("{real_bin}").args(&args).exec();
+    eprintln!("fixture exec failed: {{err}}");
+    std::process::exit(1);
+}}
+'''
+    )
 
 
 def serving(version):
-    assert sp.check_output([runtime, "--version"], text=True).strip() == f"fixture {version}"
+    assert sp.check_output([cozy_worker, "--version"], text=True).strip() == f"cozy 0.29.0-dev+fixture{version}"
     status = cli("machine", "show", "fixture")["status"]
     assert status["phase"] == "ready"
-    assert status["executor_sha256"] == hashlib.sha256(runtime.read_bytes()).hexdigest()
-    return status["executor_sha256"]
+    digest = hashlib.sha256(cozy_worker.read_bytes()).hexdigest()
+    assert status["engine_sha256"] == digest
+    assert status["executor_sha256"] == digest
+    return digest
 
 
 def exercise():
     cli(*source_both, refused="dev_only")
     cli(*source, refused="dev_only")
     (control / ".cozy/config.toml").write_text("dev = true\n")
-    for package in ["cozy", "cozy-runtime"]:
-        folder = src / "crates" / package
-        (folder / "src").mkdir(parents=True)
-        (folder / "Cargo.toml").write_text(
-            f'[package]\nname="{package}"\nversion="0.1.0"\nedition="2024"\n[features]\ncuda=[]\n'
-        )
-        (folder / "src/main.rs").write_text("fn main() {}\n")
+    folder = src / "crates/cozy"
+    (folder / "src").mkdir(parents=True)
+    (folder / "Cargo.toml").write_text(
+        '[package]\nname="cozy"\nversion="0.1.0"\nedition="2024"\n'
+    )
+    (folder / "src/main.rs").write_text("fn main() {}\n")
     (src / "Cargo.toml").write_text(
-        '[workspace]\nmembers=["crates/cozy", "crates/cozy-runtime"]\nresolver="3"\n'
+        '[workspace]\nmembers=["crates/cozy"]\nresolver="3"\n'
     )
     (src / "Cargo.lock").write_text(
-        "version = 4\n"
-        + "".join(f'\n[[package]]\nname = "{p}"\nversion = "0.1.0"\n' for p in ("cozy", "cozy-runtime"))
+        'version = 4\n\n[[package]]\nname = "cozy"\nversion = "0.1.0"\n'
     )
     shutil.copy2(repo / "rust-toolchain.toml", src / "rust-toolchain.toml")
-    old = src / "crates/cozy-runtime/src/old.rs"
+    old = src / "crates/cozy/src/old.rs"
     old.write_text("pub const OLD: bool = true;\n")
     (src / "crates/private.md").write_text("excluded")
     edit(1)
@@ -262,7 +278,8 @@ def exercise():
     assert not any(item["path"].endswith("private.md") for item in manifest["files"])
     first = cli(*source)
     assert manifest["digest"] == "sha256:" + first["build"]["source_sha256"]
-    assert first["build"]["executor_sha256"] == serving(1)
+    assert first["build"]["engine_sha256"] == serving(1)
+    assert first["build"]["executor_sha256"] == first["build"]["engine_sha256"]
     assert first["build"]["archive_bytes"] == manifest["archive_bytes"]
     assert first["build"]["packing_ms"] >= 0 and first["build"]["controller_stage_ms"] >= 0
     assert first["build"]["compile_ms"] > 0 and first["build"]["activation_ms"] >= 0
@@ -270,17 +287,17 @@ def exercise():
     old.unlink()
     edit(2)
     # Keep the first compile open at a known point while a second save is queued.
-    hook = src / "crates/cozy-runtime/build.rs"
+    hook = src / "crates/cozy/build.rs"
     hook.write_text('''fn main() {
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../");
         std::fs::write(here.join("paused"), "ready").unwrap();
         while !here.join("resume").exists() { std::thread::sleep(std::time::Duration::from_millis(50)); }
     }''')
-    sp.run(["git", "add", "-N", "crates/cozy-runtime/build.rs"], cwd=src, env=env, check=True)
+    sp.run(["git", "add", "-N", "crates/cozy/build.rs"], cwd=src, env=env, check=True)
     observer = launch([*controller, *source], env, "observer.log")
     workspace = state / "dev-build"
     wait_for((workspace / "paused").exists, observer, label="build pause marker")
-    assert not (workspace / "src/crates/cozy-runtime/src/old.rs").exists()
+    assert not (workspace / "src/crates/cozy/src/old.rs").exists()
     job = next(
         j for j in cli("machine", "show", "fixture")["jobs"]
         if j["kind"] == "update" and j["status"] in ("in_progress", "queued")
@@ -298,19 +315,19 @@ def exercise():
     cli("run", "watch", job["id"])
     assert queued.wait(timeout=120) == 0
     before = serving(3)
-    assert before != first["executor_sha256"]
-    (src / "crates/cozy-runtime/src/main.rs").write_text('compile_error!("intentional failure");')
+    assert before != first["build"]["engine_sha256"]
+    (src / "crates/cozy/src/main.rs").write_text('compile_error!("intentional failure");')
     cli(*source, refused="remote_build_failed")
     assert serving(3) == before
     # Force failure after validation and drain, while backing up the old executable.
-    previous = worker / "bin/.cozy-runtime-previous"
+    previous = worker / "bin/.cozy-previous"
     previous.unlink(missing_ok=True)
     previous.mkdir()
     edit(4)
     cli(*source, refused="update_failed")
     assert serving(3) == before
     previous.rmdir()
-    assert cli(*source)["executor_sha256"] == serving(4)
+    assert cli(*source)["build"]["engine_sha256"] == serving(4)
     assert not (src / "target").exists()
     assert engine.poll() is None
     print("cl-1350 disposable rental OK")

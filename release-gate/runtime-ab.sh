@@ -1,36 +1,40 @@
-# runtime-ab.sh, a --cells hook (`-f cells=release-gate/runtime-ab.sh -f strassen=…`): the varena/executor change matrix
-# (no row > 5% worse) comparing a candidate Strassen bundle/tag (`$SSF`) against a base Strassen bundle/tag
-# (`$AB_BASE`, or the release the pod booted with if given `AB_BASE_SHA` / `AB_BASE`) on one pod, cold then warm,
-# uncapped and at 8 and 6 GiB, A B B A. Uses `cozy machine update --strassen` and checks `.status.executor_sha256`.
+# runtime-ab.sh, a --cells hook (`-f cells=release-gate/runtime-ab.sh`): the varena/executor change matrix
+# (no row > 5% worse) comparing a candidate `cozy` binary/version (`$AB_CAND`, defaulting to `$COZY_CAND` / `$CLI`)
+# against a base `cozy` binary/version (`$AB_BASE`, with optional `$AB_BASE_SHA`) on one pod, cold then warm,
+# uncapped and at 8 and 6 GiB, A B B A. Uses `cozy machine update --engine` (cl-1359: runtime ships embedded
+# inside `cozy`) and checks `.status.engine_sha256` so gates measure the exact `cozy` binary users run.
 AB_BASE_SPEC=${AB_BASE:-}
 AB_BASE_SHA=${AB_BASE_SHA:-}
-AB_CAND_SPEC=${SSF:-}
-AB_CAND_SHA=${WANT_SS_SHA:-${es:-}}
+AB_CAND_SPEC=${AB_CAND:-${COZY_CAND:-${CLI:-}}}
+AB_CAND_SHA=${AB_CAND_SHA:-${WANT_COZY_SHA:-}}
 if [ -z "$AB_CAND_SPEC" ] || [ -z "$AB_BASE_SPEC" ]; then
-  expect runtime-ab FAIL "needs --strassen candidate (\$SSF) and AB_BASE=<base strassen tag|bundle> (plus AB_BASE_SHA=<sha256> when matching a tag)"
+  expect runtime-ab FAIL "needs candidate cozy binary/version (\$AB_CAND or \$COZY_CAND) and AB_BASE=<base cozy binary|version> (plus AB_BASE_SHA=<sha256> when matching a release version)"
   return 0
+fi
+if [ -f "$AB_CAND_SPEC" ] && [ -z "$AB_CAND_SHA" ]; then
+  AB_CAND_SHA=$(sha256sum "$AB_CAND_SPEC" | cut -d' ' -f1)
 fi
 if [ -f "$AB_BASE_SPEC" ] && [ -z "$AB_BASE_SHA" ]; then
   AB_BASE_SHA=$(sha256sum "$AB_BASE_SPEC" | cut -d' ' -f1)
 fi
-if [ -n "$AB_BASE_SHA" ] && [ "$AB_BASE_SHA" = "$AB_CAND_SHA" ]; then
-  expect runtime-ab FAIL "base and candidate Strassen digests are identical ($AB_CAND_SHA)"
+if [ -n "$AB_BASE_SHA" ] && [ -n "$AB_CAND_SHA" ] && [ "$AB_BASE_SHA" = "$AB_CAND_SHA" ]; then
+  expect runtime-ab FAIL "base and candidate cozy digests are identical ($AB_CAND_SHA)"
   return 0
 fi
 ONLY=
 AB_PASS=0
-# ab_on <strassen spec> <expected executor sha256 or empty> <GiB|off>: restart onto Strassen under that VRAM cap.
+# ab_on <cozy spec> <expected engine sha256 or empty> <GiB|off>: restart onto `cozy` (embedded runtime) under that VRAM cap.
 ab_on() {
   local want=0 show backend sha lim i line before_ms
   [ -n "$(pod_derived "$CLI" "$M" reset)" ] || { log "runtime-ab: no derived-state reset on $M (an --ssh rental)"; return 1; }
   [ "$3" = off ] || want=$(($3 << 30))
   before_ms=$("$CLI" --json machine show "$M" 2> /dev/null | jq -r '.status.started_at_ms // 0')
-  "$CLI" --json machine update "$M" --strassen "$1" --gpu-memory-limit "$([ "$3" = off ] && echo off || echo "${3}GiB")" -y \
+  "$CLI" --json machine update "$M" --engine "$1" --gpu-memory-limit "$([ "$3" = off ] && echo off || echo "${3}GiB")" -y \
     > ab-update.json 2> ab-update.log || { log "runtime-ab: update to $1 at $3: $(tail -c 300 ab-update.log | tr '\n' ' ')"; return 1; }
   for i in $(seq 36); do
     show=$("$CLI" --json machine show "$M" 2> /dev/null)
     backend=$(jq -r '.status.executor_backend // ""' <<< "$show")
-    sha=$(jq -r '.status.executor_sha256 // ""' <<< "$show")
+    sha=$(jq -r '.status.engine_sha256 // .status.executor_sha256 // ""' <<< "$show")
     started=$(jq -r '.status.started_at_ms // 0' <<< "$show")
     lim=$(jq -r '[.status.gpus[]? | .memory_limit_bytes // 0 | tostring] | unique | join(",")' <<< "$show")
     if [ "$backend" = strassen ] && [ "$lim" = "$want" ] && [ "$started" -gt "${before_ms:-0}" ] 2>/dev/null && { [ -z "$2" ] || [ "$sha" = "$2" ]; }; then
@@ -40,7 +44,7 @@ ab_on() {
     fi
     sleep 5
   done
-  log "runtime-ab: machine show says backend=${backend:-?} sha=${sha:-?} cap=${lim:-?} (expected strassen sha=${2:-any} cap=$want)"
+  log "runtime-ab: machine show says backend=${backend:-?} engine_sha256=${sha:-?} cap=${lim:-?} (expected strassen sha=${2:-any} cap=$want)"
   return 1
 }
 ab_model() {
@@ -76,7 +80,7 @@ ab_model() {
 ab_arm() {
   if ab_on "$1" "$2" "$3"; then ab_model "$4" "$5" "$6"; else expect "$5$6" FAIL "$1 did not go on at $3"; fi
 }
-log "runtime-ab: Strassen base $AB_BASE_SPEC (${AB_BASE_SHA:0:12}) against candidate $AB_CAND_SPEC (${AB_CAND_SHA:0:12})"
+log "runtime-ab: cozy base $AB_BASE_SPEC (${AB_BASE_SHA:0:12}) against candidate $AB_CAND_SPEC (${AB_CAND_SHA:0:12})"
 for lvl in off 8 6; do
   for m in h3 qwen4mp sdxl klein ideogram ph3; do
     [ "$m" != ideogram ] && [ "$m" != ph3 ] || [ "$lvl" = off ] || continue

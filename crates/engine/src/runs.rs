@@ -1733,19 +1733,6 @@ impl Runs {
                 guesses.unlist();
             }
         }
-        if let (false, Some(gpu)) = (spec.warm, self.service.gpu()) {
-            gpu.prespawn(generation.clone());
-            // A pipeline's next packages: a root's calls go to the other packages' Apps its
-            // environment holds, so their parents start now too, under the same budget.
-            if spec.parent.is_empty() {
-                for callee in generation.record.callees.iter().filter(|callee| !callee.package.starts_with("runtime/")) {
-                    match generation.application(&callee.application) {
-                        Ok(view) => gpu.prespawn(view),
-                        Err(error) => crate::private_io::warning(&self.service.engine, id, format_args!("{} parent: {error}", callee.application)),
-                    }
-                }
-            }
-        }
         let fallback = (!generation.record.sdk_fallback.is_empty())
             .then(|| format!("{} {}: {}", installation.package, installation.release, generation.record.sdk_fallback));
         for warning in fallback.into_iter().chain(precision) {
@@ -1776,16 +1763,6 @@ impl Runs {
             }
         }
         if spec.warm {
-            // A package that does not import says so now, not at its first call.
-            if install_only && self.service.gpu().is_some() {
-                observe("importing it", 0, 0);
-            }
-            if let Some((code, said)) = self.service.gpu().filter(|_| install_only).and_then(|gpu| gpu.import_verdict(&generation, &stoppable.stop)) {
-                let warning = format!("{} can't be imported ({code}: {said}). Running it will fail the same way.", installation.package);
-                if let Err(error) = self.service.engine.append_warning(id, &warning) {
-                    crate::private_io::warning(&self.service.engine, id, format_args!("{warning} ({error})"));
-                }
-            }
             let models = match install_only {
                 true => self.warm_models(actor, id, &spec, &*observe, stoppable)?,
                 false => vec![],

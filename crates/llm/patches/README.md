@@ -2,7 +2,7 @@
 
 - **Patch file:** `0001-ggml-cuda-external-device-memory.patch`
 - **Upstream repo:** `https://github.com/ggml-org/llama.cpp`
-- **Upstream base tag:** `b13235` (MIT license)
+- **Upstream base pin:** `crates/llm/llama.pin` (`b13235` @ `6790357d4f99d81e3ead72b4e7f64e33467d6066`, MIT license)
 - **Original blob hashes:**
   - `ggml/include/ggml-cuda.h` (`1cd81ee..27e4ed1`)
   - `ggml/src/ggml-cuda/common.cuh` (`a5b13d6..32d8c1f`)
@@ -17,20 +17,13 @@ without competing allocators.
 
 Stock `ggml-cuda` checks `ggml_backend_buft_is_cuda` by buffer-type identity and routes all
 buffers, scratch pools, and cuBLAS workspaces straight to `cudaMalloc` / `cudaFree` (or its
-internal VMM pool). This minimal patch adds three opt-in C-ABI entry points without altering
+internal VMM pool). This minimal patch adds one opt-in C-ABI entry point without altering
 default `ggml-cuda` behavior when unset:
 
 1. `ggml_backend_cuda_set_allocator(int device, const ggml_backend_cuda_allocator * allocator)`
    Routes `ggml_cuda_device_malloc` / `ggml_cuda_device_free` (including buffer allocations,
    legacy pools, and cuBLAS workspaces) through caller-supplied `alloc`/`free` callbacks and
    disables `ggml_cuda_pool_vmm` on that device so every device byte flows through `varena`.
-2. `ggml_backend_cuda_buffer_type_placed(int device, ggml_backend_cuda_place_fn alloc_n, void * ctx)`
-   Lets `cozy-llm` receive all tensors of an allocation upfront and place them into `varena`
-   regions via `ggml_backend_multi_buffer_alloc_buffer`.
-3. `ggml_backend_cuda_buffer_from_ptr(buft, ptr, size, release, release_ctx)`
-   Wraps caller-owned device memory (such as a `varena` weight region) as a native CUDA buffer
-   that `ggml-cuda` treats as external (never zero-padding or calling `cudaFree`, instead invoking
-   `release(release_ctx)` on destruction).
 
 ## Applying
 

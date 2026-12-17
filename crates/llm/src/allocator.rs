@@ -1,7 +1,7 @@
 //! `varena` allocator bridge for `ggml-cuda`.
 //!
-//! Exports `extern "C"` callbacks (`cozy_varena_cuda_alloc`, `cozy_varena_cuda_free`, and
-//! `cozy_varena_release_external_buffer`) matching `ggml_backend_cuda_allocator` from
+//! Exports `extern "C"` callbacks (`cozy_varena_cuda_alloc`, `cozy_varena_cuda_free`)
+//! matching `ggml_backend_cuda_allocator` from
 //! `patches/0001-ggml-cuda-external-device-memory.patch`.
 //!
 //! Every allocation `ggml-cuda` makes (weights, KV cache, recurrent state, compute scratch,
@@ -425,48 +425,6 @@ pub unsafe extern "C" fn cozy_varena_cuda_free(
         // SAFETY: Caller guarantees `ctx` points to a live `AllocatorBridge`.
         let bridge = unsafe { &*(ctx as *const AllocatorBridge) };
         let _ = bridge.free(device, ptr, size);
-    });
-}
-
-/// Ownership token passed as `release_ctx` to `ggml_backend_cuda_buffer_from_ptr`.
-///
-/// When `ggml-cuda` destroys the external buffer, `cozy_varena_release_external_buffer` drops
-/// this token and releases the backing allocation or `varena` region pin.
-pub struct ExternalBufferLease {
-    bridge: Arc<AllocatorBridge>,
-    device: i32,
-    ptr: usize,
-    size: usize,
-}
-
-impl ExternalBufferLease {
-    /// Allocate a lease box suitable for `ggml_backend_cuda_buffer_from_ptr`'s `release_ctx`.
-    pub fn into_raw(bridge: Arc<AllocatorBridge>, device: i32, ptr: *mut c_void, size: usize) -> *mut c_void {
-        Box::into_raw(Box::new(Self {
-            bridge,
-            device,
-            ptr: ptr as usize,
-            size,
-        })) as *mut c_void
-    }
-}
-
-/// `extern "C"` release callback for `ggml_backend_cuda_buffer_from_ptr`.
-///
-/// # Safety
-/// `release_ctx` must be null or a pointer returned by [`ExternalBufferLease::into_raw`], passed
-/// at most once.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cozy_varena_release_external_buffer(release_ctx: *mut c_void) {
-    if release_ctx.is_null() {
-        return;
-    }
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: `release_ctx` was created by `ExternalBufferLease::into_raw` and is freed once.
-        let lease = unsafe { Box::from_raw(release_ctx as *mut ExternalBufferLease) };
-        let _ = lease
-            .bridge
-            .free(lease.device, lease.ptr as *mut c_void, lease.size);
     });
 }
 
@@ -2167,20 +2125,6 @@ mod tests {
         assert_eq!(final_snap.total_allocations, 3);
         assert_eq!(final_snap.total_bytes_allocated, 1280);
         assert_eq!(final_snap.total_frees, 3);
-    }
-
-    #[test]
-    fn external_buffer_lease_releases_on_callback() {
-        let backend = Arc::new(AccountingBackend::new());
-        let bridge = AllocatorBridge::new(backend, Some(4096));
-        let ptr = bridge.alloc(0, 1024).expect("alloc succeeds");
-        assert_eq!(bridge.snapshot().live_bytes, 1024);
-
-        let lease = ExternalBufferLease::into_raw(bridge.clone(), 0, ptr, 1024);
-        // SAFETY: `lease` was created by `ExternalBufferLease::into_raw` and invoked once.
-        unsafe { cozy_varena_release_external_buffer(lease) };
-        assert_eq!(bridge.snapshot().live_bytes, 0);
-        assert_eq!(bridge.snapshot().total_frees, 1);
     }
 
     #[test]
