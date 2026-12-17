@@ -564,7 +564,16 @@ impl Objects {
         let count = self
             .engine
             .with_journal(|j| j.mark_outputs_saved(&key, &normalized, now_ms))?;
+        if count > 0 {
+            crate::activity::status_changed();
+        }
         Ok(count)
+    }
+
+    /// Lists all non-ephemeral completed run outputs across all clients that have not yet been
+    /// marked durably saved via `POST /v1/outputs/saved` (`GET /v1/outputs/unsaved`, `cl-1374`).
+    pub(crate) fn unsaved_outputs(&self) -> io::Result<Vec<api::machine::UnsavedOutput>> {
+        self.engine.read_journal(|j| j.unsaved_outputs())
     }
 
     /// Holds what is needed now without any TTL-based deletion of rental/encrypted runs, inputs,

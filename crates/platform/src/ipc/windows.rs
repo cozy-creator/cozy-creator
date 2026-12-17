@@ -778,7 +778,7 @@ impl Drop for Security {
 }
 
 /// The user this process runs as, as an SID string; read once.
-pub(crate) fn this_user() -> io::Result<String> {
+pub fn this_user() -> io::Result<String> {
     static USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if let Some(user) = USER.get() {
         return Ok(user.clone());

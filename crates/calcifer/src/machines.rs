@@ -113,6 +113,9 @@ pub(crate) struct Machines {
     /// In-flight rental key aliases being minted between `write_key` and `begin_ask`, protecting
     /// them from concurrent orphan key sweeps during `list_hubs()`.
     pub(crate) minting_rental_keys: Mutex<HashSet<String>>,
+    /// Live `cozy machine end` output-wait status per machine name (stall notice / cross-client
+    /// unsaved outputs, `cl-1374` §5). Cleared once the wait completes.
+    pub(crate) end_wait_status: Mutex<HashMap<String, String>>,
 }
 
 /// How long a rental may say nothing after an update restarted it before this computer calls it broken (cl-977). Its own
@@ -123,7 +126,7 @@ const UPDATE_RETURN_MS: i64 = 10 * 60_000;
 /// What Calcifer last heard of a machine, never stored.
 #[derive(Default)]
 pub(crate) struct Seen {
-    frame: Option<v1::StatusFrame>,
+    pub(crate) frame: Option<v1::StatusFrame>,
     /// Its Status stream is open: `frame` is what it is now, not what it was when the stream broke.
     streaming: bool,
     /// When its last frame came, else (none came since this Calcifer started) its first failed attempt (unix ms).
@@ -254,6 +257,7 @@ impl Machines {
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
             securefs: config.machine.securefs.clone(),
             minting_rental_keys: Mutex::default(),
+            end_wait_status: Mutex::default(),
             calcifer,
         });
         me.calcifer.serve_with(&me);
@@ -1631,7 +1635,8 @@ impl Machines {
         if let Some(ask) = ending.filter(|_| row.state != MachineState::Ended) {
             machine.state = MachineState::Ending;
             let owed = self.end_owes(&ask.key, &row.name);
-            machine.ending = (!owed.is_empty()).then(|| exporting(&owed));
+            let wait_note = lock(&self.end_wait_status).get(&row.name).cloned();
+            machine.ending = wait_note.or_else(|| (!owed.is_empty()).then(|| exporting(&owed)));
             machine.end_unconfirmed = ask.reason.clone();
         } else if let Some(failed) = self.failed_end(row)? {
             machine.end_failed = Some(failed);
@@ -2162,6 +2167,9 @@ impl Machines {
         let frame = {
             let seen = lock(&self.seen);
             let Some(seen) = seen.get(name) else { return };
+            if seen.silent.is_some() {
+                return;
+            }
             let Some(frame) = seen.frame.as_ref().filter(|frame| working(frame)) else { return };
             if seen.vouched.as_ref().is_some_and(|(at_boot, at)| *at_boot == frame.boot_id && now.duration_since(*at) < VOUCH_EVERY) {
                 return;
@@ -2367,9 +2375,10 @@ impl Machines {
         broken_in(name, lock(&self.seen).get(name)?)
     }
 
-    /// A rental silent since an update restarted it, past `UPDATE_RETURN_MS` (cl-977): broken by this computer's word, its runs
-    /// unsent here leave it, and it is ended, billing for nothing. Nothing there can be making progress: it has said nothing since
-    /// its update drained its runs. Asked at each failed attempt to reach it, never on a timer.
+    /// A rental silent since an update restarted it, past `UPDATE_RETURN_MS` (cl-977, cl-1374 §5):
+    /// flagged broken on this computer (no new work placed, no Hub vouch sent) without forcing an
+    /// end that would skip the output wait or destroy owed outputs. The Hub's silence rule ends a
+    /// pod that is truly gone. Asked at each failed attempt to reach it, never on a timer.
     fn silent_after_update(self: &Arc<Self>, name: &str) {
         let Ok(Some(row)) = self.store().machine(name) else { return };
         if row.kind != MachineKind::Rental || row.state == MachineState::Ended {
@@ -2390,16 +2399,9 @@ impl Machines {
                 _ => return,
             }
         };
-        warn!(machine = name, "broken: {said}");
+        warn!(machine = name, "broken (no new work, no vouch; keeping any owed outputs): {said}");
         self.calcifer.touch(name);
         self.calcifer.machine_changed();
-        if self.pending_end(name).ok().flatten().is_some() {
-            return;
-        }
-        match self.end_here(row, true) {
-            Ok(_) => warn!(machine = name, "ending it: broken, it bills for nothing"),
-            Err(e) => warn!(machine = name, "ending it: {}", e.message),
-        }
     }
 
     fn closing_in(&self, row: &MachineRow, seen: &HashMap<String, Seen>) -> Option<String> {
@@ -3922,5 +3924,66 @@ mod fitting_tests {
         );
 
         host_b.shutdown();
+    }
+
+    #[tokio::test]
+    async fn silent_after_update_flags_broken_without_forcing_end_or_skipping_output_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = super::Home::under(&dir.path().join("home"));
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config {
+            hub_url: api::config::Origin::parse("http://127.0.0.1:9").unwrap(),
+            ..Default::default()
+        };
+        let machines = super::Machines::start(calcifer.clone(), home.clone(), dir.path(), &cfg);
+
+        machines
+            .store()
+            .put_machine(&crate::store::MachineRow {
+                name: "pod-updating".into(),
+                kind: api::calcifer::MachineKind::Rental,
+                hub: "http://127.0.0.1:9".into(),
+                rental_id: Some("rental-updating-1".into()),
+                endpoint: None,
+                key: home.rental_key("pod-updating"),
+                state: api::calcifer::MachineState::Ready,
+                served: true,
+                reason: None,
+                tier: None,
+            })
+            .unwrap();
+
+        // Simulate a rental that went silent past UPDATE_RETURN_MS while restarting for an update.
+        let now = crate::store::now_ms();
+        {
+            let mut seen = crate::lock(&machines.seen);
+            seen.insert(
+                "pod-updating".into(),
+                super::Seen {
+                    frame: Some(api::machine::StatusFrame {
+                        boot_id: "boot-1".into(),
+                        update: Some(api::machine::RunState {
+                            state: "running".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    heard: Some(now - super::UPDATE_RETURN_MS - 1_000),
+                    ..Default::default()
+                },
+            );
+        }
+
+        machines.silent_after_update("pod-updating");
+
+        // Must flag the rental broken (no new work placed, no Hub vouch)...
+        let broken = machines.broken("pod-updating").expect("flagged broken");
+        assert_eq!(broken.code, "silent_after_update");
+
+        // ...and MUST NOT create a forced `AskKind::End` that skips the output wait (`cl-1374` §5)!
+        assert!(
+            machines.pending_end("pod-updating").unwrap().is_none(),
+            "silent_after_update must never force-end a rental or skip its output wait"
+        );
     }
 }

@@ -1382,9 +1382,6 @@ fn project_runtime(root: &FsPath) -> Result<PathBuf, Error> {
     Ok(runtime)
 }
 
-/// How long a save from a local judged not answering may be still before a deadline lock cuts it (cl-1064, review 6939581151).
-const LOCAL_STILL: Duration = Duration::from_secs(3);
-
 /// In an owed view's runtime folder (cl-1064): its sealed mount point stays until the machine that didn't answer has done the
 /// clean-up a lock owes it, so nothing that machine still runs can write plaintext where the view was.
 const OWED_MARK: &str = "owed";
@@ -2052,108 +2049,56 @@ fn saving(api: &Arc<Api>, root: &FsPath) -> Option<Error> {
     Some(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; it locks once that's done"))
 }
 
-/// Before a lock closes the machine's side of the project (cl-1060), which forgets what the machine still holds for it: every
-/// output its runs still owe lands first, judged by progress, never a timer. The lock waits while those saves move bytes; a save
-/// silent for `EXPORT_SILENCE` (its machine not answering, its exporter unable to go on) is cut: its exporter ends, its half-written
-/// files go. A local run's outputs, which the machine's close then forgets, are recorded not saved and its run reads failed, saying
-/// why. A remote machine's run keeps its outputs across a lock (the lock closes only this computer's machine,
-/// `private_io::close_private_project`), so its save stays owed and resumes when that machine answers. The runs it cut and the runs
-/// it left owed, by name, for the lock's answer to its own client and nothing else (no log). One rule for every lock.
-/// `local_gone`: the deadline's ask found local not answering (cl-1064): a save from it is cut once still for `LOCAL_STILL`, not
-/// `EXPORT_SILENCE`, so the vault locks close to its deadline; its outputs read lost, saying local didn't answer. Still is judged by
-/// progress, from the later of its last bytes and the drain's start: a save whose bytes still come lands, and so does one from a
-/// local that came back as the drain began (review 6939581151).
-fn drain_saves(api: &Arc<Api>, root: &FsPath, local_gone: bool, saving: impl FnMut()) -> Result<(Vec<String>, Vec<String>), Error> {
-    drain_saves_while(api, root, local_gone, saving, || true, false)
+/// Stops active exporters for the project before a lock or storage change closes its view
+/// (`cl-1374` §6): no silence timer (`EXPORT_SILENCE`/`LOCAL_STILL`), no `drop_partials`, and no
+/// `output_not_saved` failure. Any write batch in flight drains when the lock takes its exclusive
+/// project transition gate; both local and remote outputs remain owed and resume from their
+/// `.part`/`.held` files (and `.vault-machine/objects` on local) at the next unlock.
+fn stop_saves(api: &Arc<Api>, root: &FsPath) -> Result<(Vec<String>, Vec<String>), Error> {
+    stop_saves_while(api, root, || true, false)
 }
 
-fn drain_saves_while(api: &Arc<Api>, root: &FsPath, mut local_gone: bool, mut saving: impl FnMut(), keep_going: impl Fn() -> bool, acquire_lock: bool) -> Result<(Vec<String>, Vec<String>), Error> {
+fn stop_saves_while(
+    api: &Arc<Api>,
+    root: &FsPath,
+    keep_going: impl Fn() -> bool,
+    acquire_lock: bool,
+) -> Result<(Vec<String>, Vec<String>), Error> {
     let journal = |_: crate::store::StoreError| error("project_journal", "the project journal could not be checked");
     let projects = api.projects.now_open();
-    let Some(project) = projects.iter().find(|project| project.root == root).cloned() else { return Ok((vec![], vec![])) };
+    let Some(project) = projects.iter().find(|project| project.root == root).cloned() else {
+        return Ok((vec![], vec![]));
+    };
     let owner = super::RunOwner::of(&project, &api.calcifer);
-    let (mut said, began) = (false, Instant::now());
-    // While its saves wait their `LOCAL_STILL`, local is asked every half second (each ask given its 2 s): the first answer means it
-    // came back (re-review 6939581151). Started with the first save from it; the asks end once one answers or the window does.
-    let back = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut asking = false;
-    loop {
-        if !keep_going() { return Ok((vec![], vec![])); }
-        // Its journal read waits its turn on the project, behind a transition that has it.
-        let (owed, from_local) = {
-            let store = owner.store().map_err(journal)?;
-            let owed = store.exports_owed().map_err(journal)?;
-            let from_local: Vec<crate::RunId> = if local_gone {
-                owed.iter().filter(|(id, _)| store.run(id.as_str()).ok().flatten().is_some_and(|row| row.machine.as_deref() == Some("local"))).map(|(id, _)| id.clone()).collect()
-            } else {
-                vec![]
-            };
-            (owed, from_local)
-        };
-        if owed.is_empty() { return Ok((vec![], vec![])); }
-        if !from_local.is_empty() && !std::mem::replace(&mut asking, true) {
-            let runtime = tokio::runtime::Handle::current();
-            for at in 0..(LOCAL_STILL.as_millis() / 500) as u64 {
-                let (machines, back) = (api.machines.clone(), back.clone());
-                runtime.spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(500 * at)).await;
-                    if !back.load(std::sync::atomic::Ordering::Acquire) && machines.answers_now("local").await {
-                        back.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                });
-            }
-        }
-        // Back: its saves, judged anew from now, go on as any do; their exporters are woken from their pause.
-        if !from_local.is_empty() && back.load(std::sync::atomic::Ordering::Acquire) {
-            for id in &from_local {
-                api.calcifer.export_fresh(id);
-                api.calcifer.export(id);
-            }
-            local_gone = false;
-            continue;
-        }
-        // An exporter missing is started; one going is left alone: waking it is no progress, and cuts its pause.
-        for (id, _) in &owed { if !api.calcifer.exporting(id) { api.calcifer.export(id); } }
-        if !said { saving(); said = true; }
-        let still_moving = |id: &crate::RunId| match from_local.contains(id) {
-            true => began.elapsed() < LOCAL_STILL || api.calcifer.export_moved_within(id, LOCAL_STILL),
-            false => api.calcifer.export_moving(id),
-        };
-        if owed.iter().any(|(id, _)| still_moving(id)) {
-            if stirred_until(Instant::now() + Duration::from_millis(250), || !keep_going()) {
-                return Ok((vec![], vec![]));
-            }
-            continue;
-        }
-        // Silent past `EXPORT_SILENCE`: cut, said so on the run and its items.
-        // When called without `operating(root)` (e.g. `lock_lapsed`), acquire it before any destructive
-        // export cancellation/failure and re-check `keep_going()` so an in-place unlock can never race.
-        let _operation = acquire_lock.then(|| operating(root));
-        if !keep_going() { return Ok((vec![], vec![])); }
-        let ids: Vec<crate::RunId> = owed.iter().map(|(id, _)| id.clone()).collect();
-        api.calcifer.end_exports_of(&ids);
-        let store = owner.store().map_err(journal)?;
-        let (mut cut, mut deferred) = (vec![], vec![]);
-        for (id, number) in owed {
-            let Ok(Some(row)) = store.run(id.as_str()) else { continue };
-            let items = store.outputs_to_export(id.as_str()).unwrap_or_default();
-            if items.is_empty() { continue; }
-            crate::outputs::drop_partials(&row, &items);
-            // Its machine keeps the outputs: owed, saved when it answers (a rental's paid work is never thrown away).
-            if row.machine.as_deref() != Some("local") {
-                deferred.push(format!("{}-{number}", project.key()));
-                continue;
-            }
-            let why = if from_local.contains(&id) { "not saved: this computer's machine didn't answer as the project locked at its deadline" } else { "not saved: its save stopped moving before the project locked" };
-            for item in &items {
-                if let Ok(events) = store.export_failed(id.as_str(), &item.name, item.index, item.rev, why) { api.calcifer.publish(&id, events); }
-            }
-            let reason = ::api::calcifer::Reason { code: "output_not_saved".into(), message: "the project locked while its outputs' save had stopped moving: they were not saved".into(), ..Default::default() };
-            if let Ok(events) = store.outputs_not_saved(id.as_str(), &reason) { api.calcifer.publish(&id, events); }
-            cut.push(format!("{}-{number}", project.key()));
-        }
-        return Ok((cut, deferred));
+    if !keep_going() {
+        return Ok((vec![], vec![]));
     }
+    let _operation = acquire_lock.then(|| operating(root));
+    if !keep_going() {
+        return Ok((vec![], vec![]));
+    }
+    let owed = {
+        let store = owner.store().map_err(journal)?;
+        store.exports_owed().map_err(journal)?
+    };
+    if owed.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+    let ids: Vec<crate::RunId> = owed.iter().map(|(id, _)| id.clone()).collect();
+    api.calcifer.end_exports_of(&ids);
+    let store = owner.store().map_err(journal)?;
+    let mut deferred = vec![];
+    for (id, number) in owed {
+        let Ok(Some(_row)) = store.run(id.as_str()) else { continue };
+        let items = store.outputs_to_export(id.as_str()).unwrap_or_default();
+        if items.is_empty() {
+            continue;
+        }
+        // Both local and remote outputs remain owed across the lock (cl-1374 §6) without deleting
+        // `.part`/`.held` or failing runs `output_not_saved`.
+        deferred.push(format!("{}-{number}", project.key()));
+    }
+    Ok((vec![], deferred))
 }
 
 /// Every unlocked vault's pages send what they typed, before a stop closes them all.
@@ -2215,8 +2160,14 @@ fn unsaid(root: &FsPath) {
 }
 
 fn close(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Result<(), Error> {
-    // Under the project's turn and before anything is revoked: a run that still writes into it (one `drain_saves` didn't see
-    // start) holds it (cl-1060).
+    // Under the project's exclusive transition (every in-flight write batch already drained):
+    // stop any newly-started exporter for this project, leaving its outputs owed (`cl-1374` §6).
+    if let Some(id) = project_id(root).or_else(|| {
+        let projects = api.projects.now_open();
+        projects.iter().find(|project| project.root == root).map(|project| project.id.clone())
+    }) {
+        api.calcifer.stop_project_exports(&id);
+    }
     if let Some(error) = saving(api, root) { return Err(error); }
     if let Some(held_session) = held(root) {
         let mut session = held_session.lock().expect("vault session");
@@ -2647,9 +2598,9 @@ fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
         // holds the gate until it settles, and it settles only when the lock gives up on local.
         if clocked && let Err(failure) = settle_unanswered(api, root, None) { lock_failed(root, &failure); }
     }
-    // Never hold `operating(root)` across `drain_saves` waits: an explicit unlock can preempt cleanly at any point,
-    // while destructive export cuts re-acquire `operating(root)` and re-check `still_needs()`.
-    if let Err(failure) = drain_saves_while(api, root, unanswered, || {}, still_needs, true) {
+    // Stop active exporters without failing runs or dropping partials (`cl-1374` §6); any write
+    // batch in flight finishes before `transition` acquires the exclusive close gate.
+    if let Err(failure) = stop_saves_while(api, root, still_needs, true) {
         if !still_needs() { return; }
         lock_failed(root, &failure);
     }
@@ -2808,8 +2759,9 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
             progress.phase("ending its runs");
             stirred_until(Instant::now() + LOCK_DRAIN, || runs_settled(api, root));
         }
-        // What the project's runs still owe lands before the machine's side closes, judged by progress (cl-1060).
-        (cut, deferred) = drain_saves(api, root, false, || progress.phase("saving its outputs first"))?;
+        // Stop active exporters cleanly without dropping partials or failing runs (`cl-1374` §6);
+        // any write batch in flight finishes when `transition` takes the exclusive project gate.
+        (cut, deferred) = stop_saves(api, root)?;
         // A request still holds the project: its view is revoked, and the sweeper locks once it ends.
         if let Some(busy) = busy.filter(|_| !unanswered) {
             if ended.is_empty() { return Err(busy); }
@@ -2826,9 +2778,9 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
     // open when it's asked.
     if ask.action == "decrypt" && held(root).is_some() { view(root)?; }
     let settling = !ended.is_empty() && !unanswered;
-    // A storage change closes the machine's side as a lock does: what the project's runs still owe lands first (cl-1060).
+    // Stop active exporters cleanly before a storage change closes the machine's side (`cl-1374` §6).
     if matches!(ask.action.as_str(), "encrypt" | "decrypt" | "rotate") {
-        let (more_cut, more_deferred) = drain_saves(api, root, false, || progress.phase("saving its outputs first"))?;
+        let (more_cut, more_deferred) = stop_saves(api, root)?;
         cut.extend(more_cut);
         deferred.extend(more_deferred);
     }
@@ -3194,9 +3146,10 @@ fn say(root: &FsPath, what: &'static str, said: impl FnOnce() -> String) {
     tracing::warn!("{}: {}", root.display(), said());
 }
 
-/// Whether every run of the project at `root` has finished writing and settled in its journal.
+/// Whether every run of the project at `root` has finished driving and settled in its journal.
+/// Exporters are paused cleanly by `stop_saves` rather than waited out here (`cl-1374` §6).
 fn runs_settled(api: &Arc<Api>, root: &FsPath) -> bool {
-    if let Some(id) = project_id(root) && api.calcifer.writing_into(&id).is_some() {
+    if let Some(id) = project_id(root) && !api.calcifer.driven_into(&id).is_empty() {
         return false;
     }
     let mounted = !encrypted(root) || held(root).is_some_and(|session| session.lock().expect("vault session").mount.is_mounted().unwrap_or(false));
@@ -3204,7 +3157,7 @@ fn runs_settled(api: &Arc<Api>, root: &FsPath) -> bool {
         return true;
     }
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
-        if api.calcifer.writing_into(&project.id).is_some() {
+        if !api.calcifer.driven_into(&project.id).is_empty() {
             return false;
         }
         let Ok(inspection) = inspection(root) else { return false };

@@ -252,7 +252,9 @@ pub(crate) fn configure_detached_command(ext: &ProviderExt, command: &mut Comman
     unix_common::configure_unix_arg0(command);
 }
 
-pub(crate) fn configure_securefs_mount(_command: &mut Command) {}
+pub(crate) fn configure_securefs_mount(_command: &mut Command) -> Result<()> {
+    Ok(())
+}
 
 pub(crate) fn debug_readiness(_view: &Path, _supervisor: u32) {}
 

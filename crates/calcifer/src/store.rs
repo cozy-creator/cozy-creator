@@ -561,6 +561,7 @@ pub(crate) struct OwedExport {
     pub name: String,
     pub index: u32,
     pub length: u64,
+    pub digest: String,
 }
 
 /// One output item at its newest revision, as its export sees it.
@@ -1785,7 +1786,7 @@ pub(crate) trait RunJournal {
     fn exports_owed_on(&self, machine: &str) -> Result<Vec<OwedExport>> {
         self.journal_read(|conn| {
             let mut statement = conn.prepare(&format!(
-                "SELECT runs.id, runs.number, outputs.name, outputs.idx, outputs.length
+                "SELECT runs.id, runs.number, outputs.name, outputs.idx, outputs.length, outputs.digest
                  FROM outputs CROSS JOIN runs ON runs.id = outputs.run
                  WHERE runs.machine = ?1 AND {OWED} AND (?2 IS NULL OR runs.owner=?2)
                  ORDER BY runs.number, outputs.created_seq"
@@ -1798,11 +1799,12 @@ pub(crate) trait RunJournal {
                         r.get::<_, String>(2)?,
                         r.get::<_, i64>(3)? as u32,
                         r.get::<_, i64>(4)? as u64,
+                        r.get::<_, String>(5)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows.into_iter()
-                .map(|(id, number, name, index, length)| {
+                .map(|(id, number, name, index, length, digest)| {
                     let run = RunId::try_from(id).map_err(|e| StoreError::Corrupt(e.into()))?;
                     Ok(OwedExport {
                         run,
@@ -1810,6 +1812,7 @@ pub(crate) trait RunJournal {
                         name,
                         index,
                         length,
+                        digest,
                     })
                 })
                 .collect()

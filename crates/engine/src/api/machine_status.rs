@@ -237,6 +237,31 @@ struct Held {
     dedicated_te_gpus: Vec<i32>,
     /// The caller's lists' runs (`ahead`), never among `runs`: their states, and their downloads in its activity.
     ahead: Vec<v1::RunState>,
+    /// Non-ephemeral completed run outputs not yet marked durably saved (`cl-1374`). Always 0 while locked.
+    unsaved_outputs: u64,
+}
+
+fn accessible_unsaved_outputs(runs: &Runs, reader: &str) -> u64 {
+    if let Some(vault) = runs.service.engine.sealed_vault() {
+        vault
+            .unlocked_scopes()
+            .into_iter()
+            .filter(|scope| vault.is_scope_accessible(scope, reader))
+            .map(|scope| {
+                crate::sealed_vault::within_scope(scope, || {
+                    runs.objects
+                        .unsaved_outputs()
+                        .map(|v| v.len() as u64)
+                        .unwrap_or(0)
+                })
+            })
+            .sum()
+    } else {
+        runs.objects
+            .unsaved_outputs()
+            .map(|v| v.len() as u64)
+            .unwrap_or(0)
+    }
 }
 
 async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: VerifiedActor) -> Result<Held, Error> {
@@ -267,6 +292,7 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
                 memory: runs.memory(),
                 lost: runs.lost(),
                 out: runs.out_of_service(),
+                unsaved_outputs: accessible_unsaved_outputs(runs, &reader),
             });
         }
         let problem = |error: std::io::Error| Error::internal("status_unreadable", error.to_string());
@@ -320,6 +346,7 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
             memory: runs.memory(),
             lost: runs.lost(),
             out: runs.out_of_service(),
+            unsaved_outputs: accessible_unsaved_outputs(runs, &reader),
         })
     })
     .await
@@ -414,7 +441,7 @@ fn host() -> &'static (String, u64) {
 }
 
 fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) -> v1::StatusFrame {
-    let Held { runs, environments, warm, models, mut memory, lost, mut out, queue, times, link, drive, serving, nvlink, interconnect, dedicated_te_gpus, mut ahead } = held;
+    let Held { runs, environments, warm, models, mut memory, lost, mut out, queue, times, link, drive, serving, nvlink, interconnect, dedicated_te_gpus, mut ahead, unsaved_outputs } = held;
     let (updates, lifecycle) = (&identity.updates, &identity.lifecycle);
     let activity = crate::activity::listed(|id| runs.iter().any(|run| run.id == id) || ahead.iter().any(|own| own.id == id));
     crate::ahead::progress(&mut ahead, &activity);
@@ -520,6 +547,7 @@ fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) 
         interconnect,
         dedicated_te_gpus,
         ahead,
+        unsaved_outputs,
         ..base
     }
 }

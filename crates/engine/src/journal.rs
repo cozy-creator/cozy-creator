@@ -736,6 +736,20 @@ fn decoded_execution(value: &str) -> io::Result<Execution> {
     }
     Ok(record)
 }
+
+/// Whether a completed execution is an internal/ephemeral run (VLM `_/qwen4/ask`, `_/qwen4/caption`,
+/// `_/qwen3/ask`, `_/qwen3/caption`, prompt rewrites, router, or checkpoint-only `quantize`) whose
+/// outputs must never block `cozy machine end` (`cl-1374`).
+pub(crate) fn is_ephemeral_execution(exec: &Execution) -> bool {
+    let pkg = exec
+        .invocation
+        .package
+        .strip_prefix("_/")
+        .unwrap_or(exec.invocation.package.as_str());
+    (matches!(pkg, "qwen4" | "qwen3")
+        && matches!(exec.invocation.entrypoint.as_str(), "ask" | "caption"))
+        || exec.invocation.entrypoint == "quantize"
+}
 fn private_scope(conn: &Connection, id: &str) -> io::Result<Option<api::machine::LocalPrivateStorage>> {
     let invocation: String = conn.query_row("SELECT invocation FROM executions WHERE id=?1", [id], |row| row.get(0)).map_err(db_error)?;
     let value: Value = serde_json::from_str(&invocation).map_err(db_error)?;
@@ -1039,11 +1053,14 @@ impl Journal {
             .map_err(db_error)
     }
 
-    /// All output artifact SHA-256 digests produced by completed runs in this journal that have
-    /// NOT yet been marked durably saved via `POST /v1/outputs/saved`.
+    /// All non-ephemeral completed run output artifacts in this journal that have NOT yet been
+    /// marked durably saved via `POST /v1/outputs/saved` (`GET /v1/outputs/unsaved`, `cl-1374`).
     ///
-    /// Disk-pressure reclaim MUST NEVER evict any digest returned here.
-    pub(crate) fn unsaved_output_digests(&self) -> io::Result<std::collections::HashSet<String>> {
+    /// Inspects both `result.artifacts` and published `run_products` rows (latest non-checkpoint
+    /// revision per `(output, op, index)`). Excludes internal/ephemeral runs (`qwen4/ask`,
+    /// `qwen4/caption`, `quantize`) so `cozy machine end` never hangs waiting for VLM /
+    /// prompt-rewrite / router outputs.
+    pub(crate) fn unsaved_outputs(&self) -> io::Result<Vec<api::machine::UnsavedOutput>> {
         let mut saved = std::collections::HashSet::new();
         {
             let mut stmt = self
@@ -1057,24 +1074,104 @@ impl Journal {
                 saved.insert(row.map_err(db_error)?);
             }
         }
-        let mut unsaved = std::collections::HashSet::new();
+        let mut unsaved = Vec::new();
         let mut stmt = self
             .connection
-            .prepare("SELECT record FROM executions WHERE state='completed'")
+            .prepare("SELECT id, record FROM executions WHERE state='completed'")
             .map_err(db_error)?;
         let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
             .map_err(db_error)?;
         for row in rows {
-            let raw = row.map_err(db_error)?;
+            let (exec_row_id, raw) = row.map_err(db_error)?;
             if let Ok(exec) = decoded_execution(&raw) {
+                if is_ephemeral_execution(&exec) {
+                    continue;
+                }
+                let target = match (
+                    exec.invocation.package.is_empty(),
+                    exec.invocation.entrypoint.is_empty(),
+                ) {
+                    (false, false) => {
+                        format!("{}/{}", exec.invocation.package, exec.invocation.entrypoint)
+                    }
+                    (false, true) => exec.invocation.package.clone(),
+                    _ => String::new(),
+                };
+                let actor = exec
+                    .submission
+                    .as_ref()
+                    .map(|s| s.actor.clone())
+                    .unwrap_or_default();
+                let mut seen_digests = std::collections::HashSet::new();
                 if let Some(result) = exec.result {
                     for artifact in result.artifacts {
-                        if !saved.contains(&artifact.sha256) {
-                            unsaved.insert(artifact.sha256);
+                        if !saved.contains(&artifact.sha256) && seen_digests.insert(artifact.sha256.clone()) {
+                            unsaved.push(api::machine::UnsavedOutput {
+                                run_id: exec.id.clone(),
+                                output: artifact.name,
+                                digest: format!("sha256:{}", artifact.sha256),
+                                length: artifact.length,
+                                target: target.clone(),
+                                actor: actor.clone(),
+                            });
                         }
                     }
                 }
+                // Published outputs (`run_products`): take latest revision per (output, op, index),
+                // skipping checkpoint outputs (which live in TensorFS rather than client downloads).
+                let mut prod_stmt = self
+                    .connection
+                    .prepare("SELECT product FROM run_products WHERE execution=?1 ORDER BY sequence")
+                    .map_err(db_error)?;
+                let prod_rows = prod_stmt
+                    .query_map([exec_row_id], |r| r.get::<_, Vec<u8>>(0))
+                    .map_err(db_error)?;
+                let mut latest: std::collections::BTreeMap<(String, i32, u32), crate::stored::RunProduct> =
+                    std::collections::BTreeMap::new();
+                for prod in prod_rows {
+                    let blob = prod.map_err(db_error)?;
+                    if let Ok(product) = crate::stored::decode::<crate::stored::RunProduct>(&blob) {
+                        latest.insert(
+                            (product.output.clone(), product.op, product.index),
+                            product,
+                        );
+                    }
+                }
+                for product in latest.into_values() {
+                    if product.checkpoint.is_some() {
+                        continue;
+                    }
+                    if let Some(content) = product.content {
+                        let hex = tensorfs::sha256::hex(&content.digest);
+                        if !saved.contains(&hex) && seen_digests.insert(hex.clone()) {
+                            unsaved.push(api::machine::UnsavedOutput {
+                                run_id: exec.id.clone(),
+                                output: product.output,
+                                digest: format!("sha256:{hex}"),
+                                length: content.length,
+                                target: target.clone(),
+                                actor: actor.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(unsaved)
+    }
+
+    /// All output artifact SHA-256 digests produced by completed runs in this journal that have
+    /// NOT yet been marked durably saved via `POST /v1/outputs/saved`.
+    ///
+    /// Disk-pressure reclaim MUST NEVER evict any digest returned here.
+    pub(crate) fn unsaved_output_digests(&self) -> io::Result<std::collections::HashSet<String>> {
+        let mut unsaved = std::collections::HashSet::new();
+        for item in self.unsaved_outputs()? {
+            if let Some(hex) = item.digest.strip_prefix("sha256:") {
+                unsaved.insert(hex.to_owned());
+            } else {
+                unsaved.insert(item.digest);
             }
         }
         Ok(unsaved)

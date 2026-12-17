@@ -23,18 +23,20 @@ crates/calcifer/src/lib.rs | Calcifer::follow | elapsed_cmp | BATCH_MAX_AGE | n 
 crates/calcifer/src/lib.rs | Calcifer::tick | elapsed_cmp | SLOW_EVERY | n | periodic slow-housekeeping cadence check
 crates/calcifer/src/local.rs | Local::serving | tokio::timeout | SERVING_CHECK | n | sampling cadence slice waiting for local engine ready file
 crates/calcifer/src/local.rs | stuck_now | recv_timeout | LOOK | a | bounded filesystem probe to avoid blocking on hung mount
-crates/calcifer/src/machine_client.rs | Machine::ensure_rental_audience | timeout | STATUS_WAIT | a | single-call machine status/audience HTTP bound
-crates/calcifer/src/machine_client.rs | Machine::pair_leave | timeout | 5s | e | best-effort unpair notification on leave
-crates/calcifer/src/machine_client.rs | Machine::status | timeout | STATUS_WAIT | a | single-call machine status probe bound
-crates/calcifer/src/machine_client.rs | Machine::status#2 | timeout | STATUS_WAIT | a | single-call machine status probe bound
-crates/calcifer/src/machine_client.rs | Machine::try_auto_unlock_rental | timeout | STATUS_WAIT | a | single-call rental unlock request bound
-crates/calcifer/src/machine_client.rs | builder | http2_keep_alive_timeout | dyn | c | HTTP/2 PING keepalive timeout (PROBE * PROBES)
-crates/calcifer/src/machine_client.rs | presented_leaf | tokio::timeout | LEAF_WAIT | a | single-call TLS leaf certificate probe bound
-crates/calcifer/src/machine_client.rs | presented_leaf#2 | tokio::timeout | LEAF_WAIT | a | single-call TLS leaf certificate probe bound
-crates/calcifer/src/machine_client.rs | probe_pinned_connect | tokio::timeout | timeout | a | single-call TCP/TLS connect probe bound
+crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::builder | http2_keep_alive_timeout | dyn | c | HTTP/2 PING keepalive timeout (PROBE * PROBES)
+crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::ensure_rental_audience | timeout | STATUS_WAIT | a | single-call machine status/audience HTTP bound
+crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::pair_leave | timeout | 5s | e | best-effort unpair notification on leave
+crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::presented_leaf | tokio::timeout | LEAF_WAIT | a | single-call TLS leaf certificate probe bound
+crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::presented_leaf#2 | tokio::timeout | LEAF_WAIT | a | single-call TLS leaf certificate probe bound
+crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::probe_pinned_connect | tokio::timeout | timeout | a | single-call TCP/TLS connect probe bound
+crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::status | timeout | STATUS_WAIT | a | single-call machine status probe bound
+crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::status#2 | timeout | STATUS_WAIT | a | single-call machine status probe bound
+crates/calcifer/src/machine_client.rs | Machine::ensure_spki_id | timeout | STATUS_WAIT | a | single-call TLS SPKI identity pre-probe bound
 crates/calcifer/src/machines.rs | Machines::follow_status | instant_deadline | hub_pause | n | next Hub refresh wake target
 crates/calcifer/src/machines.rs | Machines::follow_status | tokio::sleep_until | hub_at | n | sleep until next Hub refresh cadence
 crates/calcifer/src/machines.rs | Machines::leave_peer | tokio::timeout | 3s | e | best-effort peer departure notification grace
+crates/calcifer/src/machines.rs | Machines::lock_project_scopes | tokio::timeout | timeout | e | best-effort per-worker remote project vault lock fan-out bound
+crates/calcifer/src/machines.rs | Machines::lock_project_scopes#2 | tokio::timeout | timeout | e | best-effort aggregate remote project vault lock fan-out bound
 crates/calcifer/src/outputs.rs | Calcifer::export_run | elapsed_cmp | 200ms | n | UI progress emission throttle interval
 crates/calcifer/src/outputs.rs | fetch_file_single_shot | elapsed_cmp | WRITE_FLUSH_INTERVAL | n | periodic progress flush cadence during output download
 crates/calcifer/src/outputs.rs | read_range | elapsed_cmp | WRITE_FLUSH_INTERVAL | n | periodic progress flush cadence during ranged output download
@@ -62,8 +64,6 @@ crates/calcifer/src/project/mod.rs | Projects::linger | tokio::sleep_until | dyn
 crates/calcifer/src/project/mod.rs | heard_of | elapsed_cmp | HEARD_FOR | n | cache TTL for recently seen project metadata
 crates/calcifer/src/project/purge.rs | start | tokio::timeout | wait | d | wake purge loop when next undo/retention deadline arrives
 crates/calcifer/src/project/vault.rs | create_new | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before locking new vault
-crates/calcifer/src/project/vault.rs | drain_saves_while | elapsed_cmp | LOCAL_STILL | e | quiet-save check after local machine judged unresponsive
-crates/calcifer/src/project/vault.rs | drain_saves_while | instant_deadline | 250ms | n | sampling cadence while draining in-flight saves before vault lock
 crates/calcifer/src/project/vault.rs | end_if_gone | elapsed_cmp | 30s | e | post-unmount retry window to clean up runtime folder
 crates/calcifer/src/project/vault.rs | force_close | tokio::timeout | FORCE_ASK | e | bounded ask to close handles during forced vault lock
 crates/calcifer/src/project/vault.rs | lock_lapsed | instant_deadline | LOCK_FORCE | e | grace bound after vault lock deadline lapses
@@ -88,7 +88,7 @@ crates/calcifer/src/rc.rs | Read::now | elapsed_cmp | FRESH | n | RC update read
 crates/calcifer/src/rc.rs | client | read_timeout | read_silence | a | per-call RC download read silence bound (resets on every byte)
 crates/calcifer/src/rentals.rs | Machines::boot | elapsed_cmp | dyn | n | boot progress log/event cadence while rental boots
 crates/calcifer/src/rentals.rs | Machines::end_once | elapsed_cmp | dyn | e | retry/backoff window while ending a rental
-crates/calcifer/src/rentals.rs | Machines::outputs_landed | tokio::sleep_until | wake | n | cadence sleep while waiting for rental outputs to land
+crates/calcifer/src/rentals.rs | Machines::outputs_landed | tokio::sleep_until | at | n | one-shot stall notification while waiting for rental outputs to land (disabled once notified; never releases rental)
 crates/calcifer/src/runs/target.rs | Releases::fresh | elapsed_cmp | FRESH | n | release catalog cache freshness TTL
 crates/calcifer/src/runs/target.rs | Releases::fresh | tokio::timeout | CACHED_REFRESH_PREFERENCE | a | short Hub refresh preference falling back to cached release catalog
 crates/calcifer/src/runs/target.rs | Releases::kept | elapsed_cmp | RECENT | n | recent release lookup cache TTL

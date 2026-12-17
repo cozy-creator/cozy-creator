@@ -827,7 +827,7 @@ pub(crate) fn broken(m: &Machine) -> Option<String> {
     let broken = m.broken.as_ref().filter(|_| m.state != MachineState::Ended)?;
     let then = match m.kind {
         MachineKind::Rental if m.status.as_ref().is_some_and(|s| s.node.phase == api::calcifer::NodePhase::Releasing) => "it is releasing itself",
-        MachineKind::Rental if broken.code == "silent_after_update" => "Cozy ends it",
+        MachineKind::Rental if broken.code == "silent_after_update" => "it takes no new work; its Hub releases it if it stays silent",
         MachineKind::Rental => "it releases itself once nothing runs there",
         _ => "it takes no work, stops after 2 idle minutes, and its next use starts it and checks again",
     };

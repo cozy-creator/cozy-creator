@@ -1377,7 +1377,7 @@ pub(crate) fn supervise_detached(arguments: &[std::ffi::OsString]) -> Result<()>
     let mut command = provider.command("mount");
     // Child securefs must NOT inherit our blocked session signal mask.
     platform::process::reset_child_signals(&mut command);
-    sys::configure_securefs_mount(&mut command);
+    sys::configure_securefs_mount(&mut command)?;
     if read_only {
         command.args(["-o", "ro"]);
     }
