@@ -585,52 +585,6 @@ pub(crate) struct PreparedIdeogram46Inputs {
     hs: ExtractedHiddenStates,
 }
 
-/// Rewrite `<key>` and `<edit:key>` mentions into 1-based `image N` labels before Magic Prompt
-/// expansion and Qwen3-VL-8B prompt encoding.
-pub fn resolve_ideogram46_effective_prompt(
-    prompt: &str,
-    extras: &Ideogram46RequestExtras,
-) -> String {
-    if extras.reference_keys.is_empty() || !prompt.contains('<') {
-        return prompt.to_owned();
-    }
-    let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
-    for (idx, key) in extras.reference_keys.iter().enumerate() {
-        let trimmed = key.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        replacements
-            .entry(trimmed)
-            .or_insert_with(|| format!("image {}", idx + 1));
-    }
-    if replacements.is_empty() {
-        return prompt.to_owned();
-    }
-    let mut out = String::with_capacity(prompt.len());
-    let mut rest = prompt;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('>') {
-            let candidate = after_open[..close].trim();
-            let lookup = candidate
-                .get(..5)
-                .filter(|head| head.eq_ignore_ascii_case("edit:"))
-                .map_or(candidate, |_| candidate[5..].trim());
-            if let Some(replacement) = replacements.get(lookup) {
-                out.push_str(replacement);
-                rest = &after_open[close + 1..];
-                continue;
-            }
-        }
-        out.push('<');
-        rest = after_open;
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Default output area in binary megapixels (`1024²`) for an edit target of `(width, height)`
 /// when the caller omitted `megapixels`: preserves the source area clamped to `1.0..=16.0` MP
 /// so small edit targets (e.g. `480×576`) are not starved of 4×4 reference tokens.
@@ -703,7 +657,7 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
     )
     .map_err(Error::Config)?;
     let mut effective_params = params.clone();
-    effective_params.prompt = resolve_ideogram46_effective_prompt(&params.prompt, extras);
+    effective_params.prompt = params.prompt.clone();
     effective_params.width = effective_width;
     effective_params.height = effective_height;
 
@@ -1374,10 +1328,6 @@ mod tests {
         assert_eq!(
             edit_extras.reference_keys,
             vec!["scene".to_owned(), "hat".to_owned()]
-        );
-        assert_eq!(
-            resolve_ideogram46_effective_prompt("put <hat> on <edit:scene>", &edit_extras),
-            "put image 2 on image 1"
         );
 
         // 3. Rule-2 retired-key refusal: `snapback` and `diff_snapback` fail loudly even when false/null!

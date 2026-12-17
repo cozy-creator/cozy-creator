@@ -12,7 +12,7 @@ use tensorfs::format::{Body, ClassRef, Component, Dtype as TfsDtype, Location, T
 use crate::caption::{
     BriaFibo2ImageProcessor, FIBO2_MTMD_MEDIA_MARKER, clean_upsampler_caption,
     clean_upsampler_caption_with_fallback, draw_text_image, extract_text_render_strings,
-    format_prompt_references, format_upsampler_prompt, parse_prompt, prepare_edit_prompt,
+    format_upsampler_prompt, parse_prompt, prepare_edit_prompt,
     prepare_t2i_prompt,
 };
 use crate::config::{
@@ -274,26 +274,7 @@ fn caption_parsing_upsampler_clean_edit_formatting_and_text_render() {
     let cf_val: serde_json::Value = serde_json::from_str(&cleaned_fallback).unwrap();
     assert_eq!(cf_val["edit_instruction"], "add snow");
 
-    // 6. _said reference rewriting (1 ref vs >1 refs vs >4 truncation warning)
-    let (s1, k1, w1) = format_prompt_references("Put a hat on <kyogre.2>", &["kyogre.2".into()]);
-    assert_eq!(s1, "Put a hat on kyogre 2");
-    assert_eq!(k1, vec!["kyogre.2"]);
-    assert!(w1.is_none());
-
-    let (s2, k2, w2) = format_prompt_references(
-        "Combine <image_1> with <hero.1>",
-        &["image_1".into(), "hero.1".into()],
-    );
-    assert_eq!(s2, "Combine <image_1> with <image_2>");
-    assert_eq!(k2.len(), 2);
-    assert!(w2.is_none());
-
-    let five: Vec<String> = (1..=5).map(|i| format!("img{i}")).collect();
-    let (_, k5, w5) = format_prompt_references("<img1> <img2> <img3> <img4> <img5>", &five);
-    assert_eq!(k5.len(), 4);
-    assert!(w5.as_deref().is_some_and(|m| m.contains("<img5>")));
-
-    // 7. text_render extraction + T2I / Edit prompt formatting
+    // 6. text_render extraction + T2I / Edit prompt formatting
     let poster = r#"{"short_description":"sign","text_render":[{"text":"OPEN 24/7"},{"text":""}]}"#;
     assert_eq!(extract_text_render_strings(poster), vec!["OPEN 24/7"]);
     let t2i_marked = prepare_t2i_prompt(poster, Some(FIBO2_MTMD_MEDIA_MARKER));

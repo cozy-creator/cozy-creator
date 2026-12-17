@@ -29,10 +29,13 @@ pub struct Card {
 }
 
 impl Card {
-    /// What the package does in a line: its pyproject description, as the Hub read it from the
-    /// release's wheel ("" for a release committed before the Hub kept it).
+    /// What the package does in a line.
     pub fn summary(&self) -> &str {
-        self.document["summary"].as_str().unwrap_or_default()
+        self.document["summary"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.interface_document().get("summary").and_then(Value::as_str))
+            .unwrap_or_default()
     }
 
     /// It was kept by a cozy that keeps all this one reads of it (`KEPT`).
@@ -78,14 +81,22 @@ impl Card {
             .find_map(|raw| raw.trim().parse::<jiff::Timestamp>().ok())
     }
 
-    /// The package interface document, as the Hub answered it.
+    /// The package manifest/interface document, as the Hub answered it.
     pub fn interface_document(&self) -> &Value {
-        &self.document["package_interface"]
+        self.document
+            .get("manifest")
+            .filter(|v| v.is_object())
+            .unwrap_or(&self.document["package_interface"])
     }
 
-    /// What the release's wheel requires (`Requires-Dist`). None: a card kept before Calcifer kept them.
-    pub fn requirements(&self) -> Option<Vec<&str>> {
-        Some(self.document.get("requirements")?.as_array()?.iter().filter_map(Value::as_str).collect())
+    /// Declared first-party runtime family (`"flux2"`, `"llm"`, …), if any.
+    pub fn family(&self) -> Option<&str> {
+        crate::interface::family(self.interface_document())
+    }
+
+    /// Whether this release is a manifest-only first-party package (`family` declared, no `.wasm` module).
+    pub fn is_manifest_only_builtin(&self) -> bool {
+        self.family().is_some() && !self.has_wasm_artifact()
     }
 
     /// Its publisher's benchmarks (cl-1024): every row where its Hub serves them all (`benchmark_rows`, th-421), else those a cozy
@@ -99,12 +110,13 @@ impl Card {
         serde_json::from_value(rows.clone()).unwrap_or_default()
     }
 
-    /// The Wasm artifact descriptor on this release card (`wasm`, `release.wasm`, or `artifacts.wasm`),
-    /// if this release ships a `.wasm` package module. Legacy Python-only releases have `None`.
+    /// The Wasm artifact descriptor on this release card (`manifest.module`, `wasm`, `release.wasm`,
+    /// or `artifacts.wasm`), if this release ships a `.wasm` package module.
     pub fn wasm_artifact(&self) -> Option<&Value> {
         self.document
             .get("wasm")
             .filter(|v| v.is_object())
+            .or_else(|| self.interface_document().get("module").filter(|v| v.is_object()))
             .or_else(|| self.document.get("release").and_then(|r| r.get("wasm")).filter(|v| v.is_object()))
             .or_else(|| self.document.get("artifacts").and_then(|a| a.get("wasm")).filter(|v| v.is_object()))
     }
@@ -123,7 +135,7 @@ impl Card {
             .is_some_and(crate::interface::uses_custom_gpu_kernels);
         artifact_flag
             || self.interface.uses_custom_gpu_kernels
-            || crate::interface::uses_custom_gpu_kernels(&self.document["package_interface"])
+            || crate::interface::uses_custom_gpu_kernels(self.interface_document())
     }
 
     /// Execution trust tier for this release card.
@@ -227,14 +239,25 @@ pub fn compare_release_versions(left: &str, right: &str) -> Option<std::cmp::Ord
 
 /// Returns `true` iff `candidate` is strictly newer than `embedded` under version-ordered built-in
 /// resolution:
-/// 1. Release version (`pep440_rs::Version`, optional leading `'v'` stripped): strictly newer wins;
+/// 1. Schema guard (`P1-2`, `xs-247`/`xs-251`/`xs-253`): a legacy `cozy.package.interface/1`
+///    candidate (e.g. from a `v0.49.x` Hub or pre-`xs-247` local cache) NEVER overrides an
+///    embedded `cozy.package/1` builtin, because legacy cards lack `PromptSpec` label rules,
+///    `promote_edit_to_front`, `prompting` profiles, and `retired_fields`.
+/// 2. Release version (`pep440_rs::Version`, optional leading `'v'` stripped): strictly newer wins;
 ///    malformed/missing versions fail safe (`false`, preferring `embedded`).
-/// 2. A prerelease `candidate` never overrides a final `embedded` release on an unpinned run.
-/// 3. Equal release version: strictly higher `revision` (when both declare one) wins; otherwise
+/// 3. A prerelease `candidate` never overrides a final `embedded` release on an unpinned run.
+/// 4. Equal release version: strictly higher `revision` (when both declare one) wins; otherwise
 ///    strictly newer `updated_at` / `committed_at` / `created_at` timestamp (when both declare one)
 ///    wins.
-/// 4. Ties or missing tie-breaker metadata return `false` so `embedded` wins deterministically.
+/// 5. Ties or missing tie-breaker metadata return `false` so `embedded` wins deterministically.
 fn candidate_is_newer_than_embedded(embedded: &Card, candidate: &Card) -> bool {
+    let embedded_is_v1 = crate::interface::format(embedded.interface_document())
+        == crate::package_manifest::FORMAT;
+    let candidate_is_v1 = crate::interface::format(candidate.interface_document())
+        == crate::package_manifest::FORMAT;
+    if embedded_is_v1 && !candidate_is_v1 {
+        return false;
+    }
     let (Some(emb_ver), Some(cand_ver)) = (
         parse_release_version(&embedded.release),
         parse_release_version(&candidate.release),
@@ -366,21 +389,6 @@ pub async fn card(
     }
 }
 
-/// The card of `release` with its requirements: one kept without them is read again and kept, or, with no Hub, stands as it is.
-pub async fn card_requiring(
-    client: impl FnOnce() -> Result<Client, Error>,
-    root: &Path,
-    hub: &str,
-    package: &str,
-    release: &str,
-) -> Result<Card, Error> {
-    match kept(root, hub, package, release) {
-        Some(card) if card.requirements().is_some() && card.digest().is_some() && card.current() => Ok(card),
-        Some(card) => Ok(from_hub(client, root, hub, package, release).await.unwrap_or(card)),
-        None => from_hub(client, root, hub, package, release).await,
-    }
-}
-
 async fn from_hub(client: impl FnOnce() -> Result<Client, Error>, root: &Path, hub: &str, package: &str, release: &str) -> Result<Card, Error> {
     let (org, name) = package.split_once('/').expect("a package is org/name");
     let answer = client()?.get_package_release(org, name, release).await;
@@ -498,9 +506,17 @@ fn file(dir: &Path, release: &str) -> PathBuf {
     dir.join(format!("{}.json", release.replace(['/', '\\'], "_")))
 }
 
-/// A release card: `{release: {release, …}, package_interface, …}`.
+/// A release card: `{release: {release, …}, manifest | package_interface, …}`.
 pub(crate) fn read(document: &Value) -> Result<Card, Error> {
-    let release = document["release"]["release"].as_str().unwrap_or_default();
+    let iface_doc = document
+        .get("manifest")
+        .filter(|v| v.is_object())
+        .unwrap_or(&document["package_interface"]);
+    let release = document["release"]["release"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| iface_doc.get("release").and_then(Value::as_str).filter(|s| !s.is_empty()))
+        .unwrap_or_default();
     if release.is_empty() {
         return Err(Error::new(
             Kind::Unavailable,
@@ -508,11 +524,11 @@ pub(crate) fn read(document: &Value) -> Result<Card, Error> {
             "The Hub sent a release card with no release in it.",
         ));
     }
-    let interface = Interface::parse(&document["package_interface"]).map_err(|why| {
+    let interface = Interface::parse(iface_doc).map_err(|why| {
         Error::new(
             Kind::Unavailable,
             "hub.package_interface_invalid",
-            format!("Cozy couldn't read the package interface the Hub sent: {why}"),
+            format!("Cozy couldn't read the package manifest the Hub sent: {why}"),
         )
     })?;
     Ok(Card {
@@ -754,7 +770,16 @@ mod tests {
                 "digest": "sha256:old",
                 "committed_at": "2026-12-10T00:00:00Z"
             },
-            "package_interface": sample_interface_doc(),
+            "manifest": {
+                "format": "cozy.package/1",
+                "package": "_/qwen-image-2",
+                "release": "0.16.0",
+                "functions": [{
+                    "name": "generate",
+                    "request": { "fields": [] },
+                    "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] }
+                }]
+            },
             "summary": "Old release"
         });
         let new_raw = json!({
@@ -764,7 +789,16 @@ mod tests {
                 "revision": 3,
                 "committed_at": "2026-12-18T12:00:00Z"
             },
-            "package_interface": sample_interface_doc(),
+            "manifest": {
+                "format": "cozy.package/1",
+                "package": "_/qwen-image-2",
+                "release": "0.17.1",
+                "functions": [{
+                    "name": "generate",
+                    "request": { "fields": [] },
+                    "result": { "fields": [{ "name": "image", "type": { "asset": "image" } }] }
+                }]
+            },
             "summary": "New release"
         });
 
@@ -790,5 +824,46 @@ mod tests {
         let (chosen, source) = pick_newest_builtin_card(Card::from_builtin(builtin), Some(newest));
         assert_eq!(source, BuiltinCardSource::CachedHub);
         assert_eq!(chosen.release, "0.17.1");
+    }
+
+    #[test]
+    fn legacy_interface_card_never_clobbers_embedded_package_v1_builtin() {
+        let builtin = crate::builtins::find("_/flux-2").expect("flux-2 builtin");
+        let embedded = Card::from_builtin(builtin);
+        let embedded_prompt_spec = embedded
+            .interface
+            .callables
+            .iter()
+            .find(|c| c.name == "generate")
+            .and_then(|c| c.field("prompt"))
+            .and_then(|f| match f.ty.plain() {
+                crate::interface::Type::Prompt(spec) => Some(spec.clone()),
+                _ => None,
+            })
+            .expect("embedded flux-2 must declare PromptSpec");
+        assert!(
+            !embedded_prompt_spec.labels.is_empty(),
+            "embedded flux-2 PromptSpec must have label rules"
+        );
+        assert!(
+            !embedded.interface.prompting.is_empty(),
+            "embedded flux-2 must declare prompting profiles"
+        );
+
+        // Even a much higher version legacy v0.49.2 card (`cozy.package.interface/1`) must NOT
+        // override the embedded `cozy.package/1` builtin.
+        let legacy_higher = test_card("9.9.9", Some(99), Some("2099-01-01T00:00:00Z"), None);
+        assert_eq!(
+            crate::interface::format(legacy_higher.interface_document()),
+            crate::package_manifest::LEGACY_INTERFACE_FORMAT
+        );
+        assert!(
+            !card_is_newer_than_builtin(&legacy_higher, builtin),
+            "legacy cozy.package.interface/1 card must not override cozy.package/1 builtin"
+        );
+        let (chosen, source) = pick_newest_builtin_card(embedded, Some(legacy_higher));
+        assert_eq!(source, BuiltinCardSource::Embedded);
+        assert_eq!(chosen.release, builtin.release);
+        assert!(!chosen.interface.prompting.is_empty());
     }
 }

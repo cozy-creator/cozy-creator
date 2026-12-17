@@ -413,8 +413,7 @@ impl MinimaxH3ImageRequest {
             }
         }
 
-        let prompt =
-            crate::p_h3_image_app::rewrite_picture_mentions(&raw_prompt, &reference_keys);
+        let prompt = raw_prompt;
 
         let prompt_upsampling = match obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
             None => false,
@@ -1636,7 +1635,7 @@ mod tests {
         let req = MinimaxH3ImageRequest::from_payload(
             &json!({
                 "instructions": {
-                    "text": "dress <model.1> in <jacket> on a rooftop",
+                    "text": "dress <Picture 1> in <Picture 2> on a rooftop",
                     "references": [
                         {"key": "model.1", "type": "image", "file": "in0"},
                         {"key": "jacket", "type": "image", "file": "in1"}

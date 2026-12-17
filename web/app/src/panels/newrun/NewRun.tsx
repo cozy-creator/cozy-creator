@@ -64,7 +64,8 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
   const navigate = useNavigate()
   const to = useTo()
   const files = useFiles([], id)
-  const entry = (resolved.interface as TargetInterface).entrypoints?.find((candidate) => candidate.name === resolved.function)
+  const iface = resolved.interface as TargetInterface
+  const entry = (iface.functions ?? iface.entrypoints)?.find((candidate) => candidate.name === resolved.function)
   const fields = useMemo(() => (resolved.request as TargetRequest | null | undefined)?.fields ?? [], [resolved])
   const declared = useMemo(() => new Set(fields.map((field) => field.name)), [fields])
   const [values, setValues] = useState<Record<string, unknown>>(startInput ?? {})
@@ -145,7 +146,7 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
   return (
     <>
       {resolved.summary && <p className="muted">{resolved.summary}</p>}
-      {entry?.description && <p className="muted">{entry.description}</p>}
+      {(entry?.description ?? entry?.summary) && <p className="muted">{entry?.description ?? entry?.summary}</p>}
       <p className="muted">
         {resolved.release_from === "source" ? `Running from source: ${resolved.release}` : `Release ${resolved.release} (${resolved.release_from})`}
       </p>
@@ -212,9 +213,10 @@ function Asking({ target, resolved, id, startInput }: { target: string; resolved
         <summary>Models, precision and GPUs</summary>
         <div className="stack">
           {entry?.models?.map((slot) => {
-            const param = slot.path.split(".models.")[1] ?? slot.path
+            const param = slot.slot ?? slot.path?.split(".models.")[1] ?? slot.path ?? ""
+            if (!param) return null
             return (
-              <label key={slot.path}>
+              <label key={slot.path ?? slot.slot ?? param}>
                 {param}
                 <input
                   className="field"

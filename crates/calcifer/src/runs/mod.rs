@@ -1858,19 +1858,24 @@ pub(crate) fn builtin_override_for_card(
     (!api::hub::cards::card_is_newer_than_builtin(card, builtin)).then_some(builtin)
 }
 
-/// Merge any request fields declared by a newer embedded built-in interface (`crates/api/builtins/*.json`)
-/// that are missing from a lagging published Hub release callable (e.g. `megapixels` on `hunyuan-image-3`
-/// or `edit_frame` on edit-capable image tools) without altering or removing existing Hub fields.
-pub(crate) fn merge_builtin_callable_fields(
-    builtin: &api::builtins::BuiltinPackage,
-    callable: &mut Callable,
-) {
-    let builtin_iface = builtin.interface();
-    let Some(builtin_callable) = builtin_iface.callables.iter().find(|c| c.name == callable.name) else {
-        return;
-    };
+fn merge_builtin_callable_into(builtin_callable: &Callable, callable: &mut Callable) {
     for field in &builtin_callable.request.fields {
-        if callable.field(&field.name).is_none() {
+        if let Some(existing) = callable
+            .request
+            .fields
+            .iter_mut()
+            .find(|f| f.name == field.name)
+        {
+            if let (api::interface::Type::Prompt(dst_spec), api::interface::Type::Prompt(src_spec)) =
+                (&mut existing.ty, &field.ty)
+                && dst_spec.labels.is_empty()
+                && !src_spec.labels.is_empty()
+            {
+                dst_spec.labels = src_spec.labels.clone();
+                dst_spec.promote_edit_to_front = src_spec.promote_edit_to_front;
+                dst_spec.normalize_dots = src_spec.normalize_dots;
+            }
+        } else {
             callable.request.fields.push(field.clone());
             let default_key = format!("request/{}", field.name);
             if let Some(default_val) = builtin_callable.invocable.defaults.get(&default_key) {
@@ -1881,6 +1886,15 @@ pub(crate) fn merge_builtin_callable_fields(
                     .or_insert_with(|| default_val.clone());
             }
         }
+    }
+    if callable.prompting.is_none() {
+        callable.prompting = builtin_callable.prompting.clone();
+    }
+    for (k, v) in &builtin_callable.retired_fields {
+        callable
+            .retired_fields
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
     }
     if let (Some(dst_tool), Some(src_tool)) =
         (callable.tool.as_mut(), builtin_callable.tool.as_ref())
@@ -1897,43 +1911,41 @@ pub(crate) fn merge_builtin_callable_fields(
     }
 }
 
-/// Merge missing request fields from a newer embedded built-in interface across every matching
-/// callable of a lagging Hub release's [`Interface`].
+/// Merge any request fields, `PromptSpec` label rules, prompting bindings, and retired fields
+/// declared by a newer embedded built-in interface (`crates/api/builtins/*.json`) that are missing
+/// from a lagging published Hub release callable without altering or removing existing Hub fields.
+pub(crate) fn merge_builtin_callable_fields(
+    builtin: &api::builtins::BuiltinPackage,
+    callable: &mut Callable,
+) {
+    let builtin_iface = builtin.interface();
+    let Some(builtin_callable) = builtin_iface.callables.iter().find(|c| c.name == callable.name) else {
+        return;
+    };
+    merge_builtin_callable_into(builtin_callable, callable);
+}
+
+/// Merge missing request fields, `PromptSpec` rules, and `prompting` profiles from a newer
+/// embedded built-in interface across every matching callable of a lagging Hub release's [`Interface`].
 pub(crate) fn merge_builtin_interface_fields(
     builtin: &api::builtins::BuiltinPackage,
     interface: &mut Interface,
 ) {
     let builtin_iface = builtin.interface();
+    if interface.prompting.is_empty() && !builtin_iface.prompting.is_empty() {
+        interface.prompting = builtin_iface.prompting.clone();
+    }
+    for (k, v) in &builtin_iface.retired_fields {
+        interface
+            .retired_fields
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
     for callable in &mut interface.callables {
         let Some(builtin_callable) = builtin_iface.callables.iter().find(|c| c.name == callable.name) else {
             continue;
         };
-        for field in &builtin_callable.request.fields {
-            if callable.field(&field.name).is_none() {
-                callable.request.fields.push(field.clone());
-                let default_key = format!("request/{}", field.name);
-                if let Some(default_val) = builtin_callable.invocable.defaults.get(&default_key) {
-                    callable
-                        .invocable
-                        .defaults
-                        .entry(default_key)
-                        .or_insert_with(|| default_val.clone());
-                }
-            }
-        }
-        if let (Some(dst_tool), Some(src_tool)) =
-            (callable.tool.as_mut(), builtin_callable.tool.as_ref())
-        {
-            for tag in &src_tool.reserved {
-                if !dst_tool
-                    .reserved
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(tag))
-                {
-                    dst_tool.reserved.push(tag.clone());
-                }
-            }
-        }
+        merge_builtin_callable_into(builtin_callable, callable);
     }
 }
 

@@ -355,86 +355,28 @@ pub fn supports_negative_for_tool(tool_target: &str) -> bool {
     callable.is_some_and(|c| c.field("negative_prompt").is_some())
 }
 
-/// Derive the expected Calcifer rewrite profile ID for offline `--dry-run` labels and offline
-/// contract checks from Cozy's authoritative `api::guides::infer_lineage` metadata without
-/// duplicating `crates/calcifer/src/rewrite.rs` prompting rules.
+/// Derive the expected Calcifer rewrite profile ID directly from Cozy's single manifest source
+/// (`api::guides::resolve_profile_for_tool`, `xs-251`) — zero duplicate lookup tables.
 pub fn infer_dry_run_profile_id(
     tool_target: &str,
-    model_override: Option<&str>,
+    _model_override: Option<&str>,
     model_tags: &[String],
     has_edit: bool,
 ) -> String {
-    let (pkg, func) = parse_tool_parts(tool_target);
+    let (_, func) = parse_tool_parts(tool_target);
     let edit = has_edit || matches!(func.as_str(), "edit" | "retake");
-    match api::guides::infer_lineage(Some(&pkg), model_override, model_tags) {
-        Some("sdxl:pony-v6") => "dialect-pony".to_owned(),
-        Some("sdxl:illustrious") => "dialect-illustrious".to_owned(),
-        Some("sdxl:noobai") => "dialect-noobai".to_owned(),
-        Some("sdxl:photoreal" | "sdxl:base") => "sdxl".to_owned(),
-        Some("minimax-h3") => {
-            if edit {
-                "minimax-h3-edit".to_owned()
-            } else {
-                "minimax-h3".to_owned()
-            }
+    if let Some(profile) = api::guides::resolve_profile_for_tool(tool_target, model_tags) {
+        if edit && profile.edit_rules.is_some() {
+            return profile
+                .edit_id
+                .unwrap_or_else(|| format!("{}-edit", profile.id));
         }
-        Some("minimax-h3-image") => {
-            if edit {
-                "minimax-h3-image-edit".to_owned()
-            } else {
-                "minimax-h3-image".to_owned()
-            }
-        }
-        Some("p-h3-image") => {
-            if edit {
-                "p-h3-image-edit".to_owned()
-            } else {
-                "p-h3-image".to_owned()
-            }
-        }
-        Some("qwen-image-2") => {
-            if edit {
-                "qwen-image-2-edit".to_owned()
-            } else {
-                "qwen-image-2".to_owned()
-            }
-        }
-        Some("ideogram-4-6") => {
-            if edit {
-                "ideogram-4-6-edit".to_owned()
-            } else {
-                "ideogram-4-6".to_owned()
-            }
-        }
-        Some("fibo-2") => {
-            if edit {
-                "fibo-2-edit".to_owned()
-            } else {
-                "fibo-2".to_owned()
-            }
-        }
-        Some("moss-image") => "moss-image".to_owned(),
-        Some("anima") => "anima".to_owned(),
-        Some("ltx-2.5") => "hy-nomas".to_owned(),
-        _ if matches!(
-            pkg.as_str(),
-            "hy-nomas" | "ltx-2.5" | "ltx-2-5" | "kandinsky-6" | "steppe-h3-video"
-        ) =>
-        {
-            "hy-nomas".to_owned()
-        }
-        _ if matches!(
-            pkg.as_str(),
-            "flux-2" | "flux.3-klein" | "krea-2" | "hidream-o1" | "hunyuan-image-3"
-        ) =>
-        {
-            if edit {
-                "flux-2-edit".to_owned()
-            } else {
-                "flux-2".to_owned()
-            }
-        }
-        _ => "flux-2".to_owned(),
+        return profile.id;
+    }
+    if edit {
+        "flux-2-edit".to_owned()
+    } else {
+        "flux-2".to_owned()
     }
 }
 

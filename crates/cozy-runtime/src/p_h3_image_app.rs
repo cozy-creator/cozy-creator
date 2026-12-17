@@ -143,50 +143,6 @@ pub(crate) fn ph3_expander_llm_config(
     cfg
 }
 
-/// Rewrite `<key>` prompt mentions into 1-based `<Picture N>` tags in a single pass so Qwen3-VL
-/// `Ref2va` binds each reference picture cleanly without key collisions.
-pub fn rewrite_picture_mentions(prompt: &str, reference_keys: &[String]) -> String {
-    if reference_keys.is_empty() || !prompt.contains('<') {
-        return prompt.to_owned();
-    }
-    let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
-    for (idx, key) in reference_keys.iter().enumerate() {
-        let trimmed = key.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        replacements
-            .entry(trimmed)
-            .or_insert_with(|| format!("<Picture {}>", idx + 1));
-    }
-    if replacements.is_empty() {
-        return prompt.to_owned();
-    }
-
-    let mut out = String::with_capacity(prompt.len());
-    let mut rest = prompt;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('>') {
-            let candidate = after_open[..close].trim();
-            let lookup = candidate
-                .get(..5)
-                .filter(|head| head.eq_ignore_ascii_case("edit:"))
-                .map_or(candidate, |_| candidate[5..].trim());
-            if let Some(replacement) = replacements.get(lookup) {
-                out.push_str(replacement);
-                rest = &after_open[close + 1..];
-                continue;
-            }
-        }
-        out.push('<');
-        rest = after_open;
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Resolve the effective output canvas `(width, height)` for `p-h3-image`:
 /// when `aspect_ratio` is `None` and explicit `width`/`height` were not specified, inherit
 /// Picture 1's aspect ratio snapped to `PH3_IMAGE_GRID` at `req.megapixels` (preventing
@@ -404,7 +360,7 @@ impl PH3ImageRequest {
         }
         let has_edit_target = !upscale && found_edit_target;
 
-        let prompt = rewrite_picture_mentions(&raw_prompt, &reference_keys);
+        let prompt = raw_prompt;
 
         if upscale && references.is_empty() {
             return Err("p-h3-image `upscale` requires an input picture (`image` or `pictures[0]`)".into());
@@ -1685,11 +1641,11 @@ mod tests {
             inputs.insert(format!("in{i}"), PathBuf::from(format!("/tmp/ref_{i}.png")));
         }
 
-        // 1. `<key>` mentions rewrite cleanly in a single pass to 1-based `<Picture N>`.
+        // 1. Prompt arrives already rendered by Calcifer's binder (xs-253).
         let req = PH3ImageRequest::from_payload(
             &json!({
                 "instructions": {
-                    "text": "put <hero.1> next to <castle> while keeping <hero.1> smiling",
+                    "text": "put <Picture 1> next to <Picture 2> while keeping <Picture 1> smiling",
                     "references": [
                         {"key": "hero.1", "type": "image", "file": "in0"},
                         {"key": "castle", "type": "image", "file": "in1"}
@@ -2110,19 +2066,6 @@ mod tests {
         let lora_set = crate::lora_slots::load_transformer_lora_set("p-h3-image", &slots).unwrap();
         assert_eq!(lora_set.len(), 1);
         assert!(!lora_set.is_empty());
-    }
-
-    #[test]
-    fn ph3_image_rewrite_picture_mentions_strips_edit_prefix_case_insensitively() {
-        let keys = vec!["ash5".to_owned(), "jacket".to_owned()];
-        assert_eq!(
-            rewrite_picture_mentions("Put <jacket> onto <edit:ash5> in the studio", &keys),
-            "Put <Picture 2> onto <Picture 1> in the studio"
-        );
-        assert_eq!(
-            rewrite_picture_mentions("Relight <EDIT:ash5> softly", &keys),
-            "Relight <Picture 1> softly"
-        );
     }
 
     #[test]

@@ -524,9 +524,10 @@ impl LoadedConstruction {
         let Some(iface) = self.package_interface.as_ref() else {
             return false;
         };
-        let Some(entrypoints) = iface.get("entrypoints").and_then(Value::as_array) else {
+        let entrypoints: Vec<&Value> = api::interface::entrypoints(iface).collect();
+        if entrypoints.is_empty() {
             return false;
-        };
+        }
         let is_qualified = slot_name.contains('.');
         let target_leaf = slot_leaf_name(slot_name);
         if is_qualified {
@@ -5566,6 +5567,28 @@ impl ExecutorSession {
                             break;
                         }
                     }
+                    HostBridgeMsg::Event(WasmHostEvent::Preview { mime, bytes }) => {
+                        let frame = Frame {
+                            event: Some(Event::Progress),
+                            request_id: request_id.clone(),
+                            kind: Kind::Preview,
+                            preview: Some(executor_api::PreviewFrame {
+                                position: 0,
+                                total: 0,
+                                media_type: mime,
+                                width: 0,
+                                height: 0,
+                                frames: 1,
+                                data: bytes,
+                            }),
+                            ..Frame::default()
+                        };
+                        if let Err(err) = write_frame(&mut *writer, &frame) {
+                            cancel_flag.store(true, Ordering::Release);
+                            io_err = Some(err);
+                            break;
+                        }
+                    }
                     HostBridgeMsg::CallBuiltin {
                         target,
                         request_json,
@@ -8626,13 +8649,7 @@ impl ExecutorSession {
         let Some(doc) = doc else {
             return OutputSchema::List("images".into());
         };
-        let Some(entries) = doc.get("entrypoints").and_then(Value::as_array) else {
-            return OutputSchema::List("images".into());
-        };
-        let Some(entry) = entries
-            .iter()
-            .find(|e| e.get("name").and_then(Value::as_str) == Some(entrypoint))
-        else {
+        let Some(entry) = api::interface::entrypoint(doc, entrypoint) else {
             return OutputSchema::List("images".into());
         };
         let Some(fields) = entry

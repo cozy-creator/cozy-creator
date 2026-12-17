@@ -557,52 +557,6 @@ pub(crate) fn load_krea2_adapters(
     Ok((Arc::new(set), img_in_override))
 }
 
-/// Rewrite `<key>` prompt mentions for Krea 2 reference images in a single pass so keys cannot
-/// collide with each other:
-/// - Single reference (`reference_keys.len() == 1`): `<key>` -> `key.replace('.', " ")`.
-/// - Multiple references (`reference_keys.len() > 1`): `<key>` -> `"image N"` (1-based).
-pub fn rewrite_krea2_prompt_mentions(prompt: &str, reference_keys: &[String]) -> String {
-    if reference_keys.is_empty() || !prompt.contains('<') {
-        return prompt.to_owned();
-    }
-    let single = reference_keys.len() == 1;
-    let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
-    for (idx, key) in reference_keys.iter().enumerate() {
-        let trimmed = key.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let label = if single {
-            trimmed.replace('.', " ")
-        } else {
-            format!("image {}", idx + 1)
-        };
-        replacements.entry(trimmed).or_insert(label);
-    }
-    if replacements.is_empty() {
-        return prompt.to_owned();
-    }
-
-    let mut out = String::with_capacity(prompt.len());
-    let mut rest = prompt;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('>') {
-            let candidate = &after_open[..close];
-            if let Some(replacement) = replacements.get(candidate) {
-                out.push_str(replacement);
-                rest = &after_open[close + 1..];
-                continue;
-            }
-        }
-        out.push('<');
-        rest = after_open;
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Cap reference image dimensions to at most [`KREA2_MAX_REF_PIXELS`] (`1024 * 1024` = 1 MP)
 /// while preserving aspect ratio and snapping to positive multiples of `stride` (`16` canonically).
 pub fn cap_krea2_reference_dimensions(rw: u32, rh: u32, stride: u32) -> (u32, u32) {
@@ -1628,11 +1582,10 @@ fn execute_krea2_with_ctx<W: Write + Send>(
     let encoded_cond =
         encode_krea2_conditioning(&vae_ctx, pipeline, extras, eff_w, eff_h, stride)?;
 
-    // 2. Rewrite `<key>` prompt mentions and extract real Qwen3-VL-4B 12-layer conditioning
-    //    (+ negative branch when Krea CFG active), passing grounded multimodal pictures when present.
-    let effective_prompt = rewrite_krea2_prompt_mentions(&params.prompt, &extras.reference_keys);
+    // 2. Extract real Qwen3-VL-4B 12-layer conditioning (+ negative branch when Krea CFG active),
+    //    passing grounded multimodal pictures when present (mentions already rendered by Calcifer, xs-253).
     let pos_hs = prepare_krea2_conditioning_with_pictures_cached(
-        &effective_prompt,
+        &params.prompt,
         encoded_cond.vlm_images.clone(),
         encoded_cond.vlm_labels,
         expected_concat_dim,
@@ -2297,19 +2250,12 @@ mod tests {
         );
         assert_eq!(edit_single.reference_images.len(), 1);
         assert_eq!(edit_single.reference_keys, vec!["alice.1"]);
-        assert_eq!(
-            rewrite_krea2_prompt_mentions(
-                "make <alice.1> smile in rain",
-                &edit_single.reference_keys
-            ),
-            "make alice 1 smile in rain"
-        );
 
-        // 2. Multi-ref prompt rewrites `<key>` -> `"image N"` (1-based, single-pass).
+        // 2. Multi-ref edit payload selects Builtin Edit adapter.
         let edit_multi = Krea2RequestExtras::from_payload(
             &json!({
                 "instructions": {
-                    "text": "place <subject> inside <scene.2>",
+                    "text": "place image 1 inside image 2",
                     "references": [
                         {"key": "subject", "type": "image", "file": "in0"},
                         {"key": "scene.2", "type": "image", "file": "in1"}
@@ -2324,13 +2270,7 @@ mod tests {
             edit_multi.control_mode,
             Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit)
         );
-        assert_eq!(
-            rewrite_krea2_prompt_mentions(
-                "place <subject> inside <scene.2>",
-                &edit_multi.reference_keys
-            ),
-            "place image 1 inside image 2"
-        );
+        assert_eq!(edit_multi.reference_keys, vec!["subject", "scene.2"]);
 
         // 3. `control: [{image, kind, strength}]` skips strength 0 and selects first active entry.
         let ctrl = Krea2RequestExtras::from_payload(

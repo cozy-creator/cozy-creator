@@ -36,13 +36,13 @@ percent-encoding = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "time"], optional = true }
 tracing = { workspace = true, optional = true }
-semver = { workspace = true, optional = true }
+semver.workspace = true
 
 [features]
 # The Hub's client (`hub`), which Calcifer and Engine share: the only HTTP here.
 hub = ["dep:percent-encoding", "dep:reqwest", "dep:tokio", "dep:tracing", "platform/fetch", "tensorfs/net"]
 # cozy's own update (`update`), which `cozy update` and Calcifer share (cl-978): releases fetched and verified.
-update = ["hub", "platform/fetch", "dep:semver", "tokio/rt"]
+update = ["hub", "platform/fetch", "tokio/rt"]
 # The tools cozy fetches on demand (ffmpeg, uv), which `cozy doctor --fix` and Calcifer share (cl-1030, cl-1332).
 tools = ["platform/fetch", "tensorfs/net", "dep:tokio", "tokio/rt", "dep:tracing"]
 # TypeScript declarations of the API's records, for the page (examples/ts.rs).

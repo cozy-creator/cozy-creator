@@ -60,21 +60,24 @@ enum Command {
         #[command(flatten)]
         placement: Placement,
     },
-    /// Publish the package in the current directory.
-    #[command(hide = true)]
+    /// Build a `cozy.package/1` package directory (`cozy.toml` -> deterministic `manifest.json` + optional `.wasm`).
+    Build {
+        /// Package directory containing `cozy.toml` (default: current directory).
+        dir: Option<PathBuf>,
+        /// Output directory for `manifest.json` (and `module.wasm`, if built). Defaults to the package directory.
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// Skip running `cargo build --target wasm32-wasip2 --release` even if `Cargo.toml` is present.
+        #[arg(long)]
+        skip_cargo: bool,
+    },
+    /// Publish a built `cozy.package/1` package directory (`manifest.json` + optional `module.wasm`).
     Publish {
+        /// Package directory containing `manifest.json` (default: current directory).
+        dir: Option<PathBuf>,
         /// Use the first-party root namespace (Hub admins only).
         #[arg(long)]
         root: bool,
-    },
-    /// Write benchmarks.json from this project's warm runs of the package, for its next release to carry.
-    #[command(hide = true)]
-    Benchmarks {
-        /// [org/]name (default: the package in the current directory).
-        package: Option<String>,
-        /// Where to write them (default: benchmarks.json here).
-        #[arg(long, value_name = "FILE")]
-        out: Option<PathBuf>,
     },
     /// Permanently delete your package and all its releases from the Hub.
     Delete {
@@ -125,8 +128,8 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             };
             machine::uninstall(ctx, &names, placement.on()?, project).await
         }
-        Command::Publish { root } => author::publish(ctx, root).await,
-        Command::Benchmarks { package, out } => author::benchmarks(ctx, package, out).await,
+        Command::Build { dir, out, skip_cargo } => author::build(ctx, dir, out, skip_cargo).await,
+        Command::Publish { dir, root } => author::publish(ctx, dir, root).await,
         Command::Delete { package } => author::delete(ctx, &PackageRef::parse(&package)?).await,
         Command::Yank { release, undo } => {
             author::yank(ctx, &PackageRef::parse(&release)?, undo).await

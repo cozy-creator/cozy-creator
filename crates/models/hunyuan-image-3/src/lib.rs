@@ -49,7 +49,7 @@ pub use pipeline::{
     HunyuanGenerateOutput, HunyuanImage3Pipeline, HunyuanPictureInput, HunyuanSpecialTokens,
     SeededRng, SequenceMode, StageTransitionProcessor, UNIFIED_SYSTEM_PROMPT_EN,
     accumulate_tiled_velocity_f64, build_multimodal_sequence, compute_hires_canvas_size,
-    extract_chw_tile, extract_recaption, render_picture_mentions, sample_next_token,
+    extract_chw_tile, extract_recaption, sample_next_token,
 };
 pub use siglip2::{
     LightProjector, Siglip2EncoderLayer, Siglip2PreprocessedImage, Siglip2VisionInner,

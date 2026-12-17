@@ -260,21 +260,42 @@ impl Client {
             .await
     }
 
-    /// Fetches official Cozy lineage prompt guides from TensorHub (`GET /v1/guides`).
+    /// Fetches official Cozy prompting guides from TensorHub (`GET /v1/guides`).
+    ///
+    /// Supports both `v0.50.0+` (`cozy.package.guides/1`, filtered by `?package=&family=`) and
+    /// `v0.49.x` (`cozy.lineage.guides/1`, filtered by `?lineage=&family=`).
     pub async fn lineage_guides(
         &self,
         lineage: Option<&str>,
         family: Option<&str>,
     ) -> Result<crate::guides::LineageGuideRegistry, Error> {
-        let mut params: Vec<(&str, &str)> = Vec::new();
-        if let Some(lineage) = lineage.map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("lineage", lineage));
+        let trimmed_lineage = lineage.map(str::trim).filter(|s| !s.is_empty());
+        let package_param = trimmed_lineage.map(crate::guides::package_query_for_lineage);
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(pkg) = package_param {
+            params.push(("package", pkg));
+        }
+        if let Some(lineage) = trimmed_lineage {
+            params.push(("lineage", lineage.to_owned()));
         }
         if let Some(family) = family.map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("family", family));
+            params.push(("family", family.to_owned()));
         }
         let request = self.at(Method::GET, "/v1/guides", &[]).query(&params);
-        self.json(request).await
+        let raw: serde_json::Value = self.json(request).await?;
+        let mut registry = crate::guides::LineageGuideRegistry::from_hub_json(raw)
+            .map_err(Error::Answer)?;
+        if let Some(want) = trimmed_lineage
+            && !want.contains('/')
+        {
+            let canonical = crate::guides::find(want)
+                .map(|g| g.lineage.as_str())
+                .unwrap_or(want);
+            registry
+                .guides
+                .retain(|g| g.lineage.eq_ignore_ascii_case(canonical) || g.lineage.eq_ignore_ascii_case(want));
+        }
+        Ok(registry)
     }
 
     /// Fetches official lineage prompt guides from TensorHub, falling back gracefully to the
@@ -731,14 +752,12 @@ impl Client {
             .await
     }
 
-    /// The exact files of `release` for its Python and Linux CPU architecture, behind presigned
-    /// URLs. Without `cpu_arch`, older callers keep the Hub's x86_64 default.
+    /// The exact files of `release` for this machine's CPU architecture, behind presigned URLs.
     pub async fn get_package_download_plan(
         &self,
         org: &str,
         name: &str,
         release: &str,
-        python_version: Option<&str>,
         cpu_arch: Option<&str>,
     ) -> Result<PackageInstallPlan, Error> {
         let request = self.at(
@@ -748,7 +767,6 @@ impl Client {
         );
         let query = [
             ("release", Some(release)),
-            ("python_version", python_version),
             ("cpu_arch", cpu_arch),
         ];
         self.json(request.query(&query).json(&json!({}))).await
@@ -781,9 +799,8 @@ impl Client {
         name: &str,
         release: &str,
         publication_id: &str,
-        python_version: &str,
     ) -> Result<PackageFinalization, Error> {
-        let body = json!({"publication_id": publication_id, "python_version": python_version});
+        let body = json!({"publication_id": publication_id});
         let request = self.at(
             Method::POST,
             "/v1/packages/{org}/{name}/publish/{release}/finalize",
@@ -1233,5 +1250,85 @@ mod catalog_tests {
         let query: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(query["include"], "expert");
         assert_eq!(query["limit"], "200");
+    }
+
+    #[tokio::test]
+    async fn lineage_guides_parses_v50_package_guides_and_falls_back_on_404() {
+        // 1. Live v0.50.0 Hub serving `cozy.package.guides/1` filtered by `?package=`.
+        let sdxl_builtin = crate::builtins::find("_/sdxl").expect("sdxl builtin");
+        let sdxl_manifest = sdxl_builtin.interface_value();
+        let body = serde_json::json!({
+            "schema": crate::guides::PACKAGE_GUIDES_SCHEMA,
+            "guides": [{
+                "package": "_/sdxl",
+                "release": sdxl_builtin.release,
+                "family": "sdxl",
+                "summary": sdxl_builtin.summary,
+                "prompting": sdxl_manifest["prompting"],
+                "updated_at": "2026-12-16T00:00:00Z"
+            }]
+        })
+        .to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let received = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            std::io::BufReader::new(socket.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            request
+        });
+        let client = Client::connect(
+            &format!("http://{address}"),
+            reqwest::Client::new(),
+            Credential::Anonymous,
+        );
+        let (reg, from_hub) = client
+            .lineage_guides_or_embedded(Some("sdxl:pony-v6"), None)
+            .await;
+        assert!(from_hub, "v0.50.0 cozy.package.guides/1 response must parse live");
+        assert_eq!(reg.schema, crate::guides::PACKAGE_GUIDES_SCHEMA);
+        assert_eq!(reg.guides.len(), 1);
+        assert_eq!(reg.guides[0].lineage, "sdxl:pony-v6");
+        let request = received.join().unwrap();
+        let path = request.split_whitespace().nth(1).unwrap();
+        let url = url::Url::parse(&format!("http://{address}{path}")).unwrap();
+        let query: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query["package"], "_/sdxl");
+        assert_eq!(query["lineage"], "sdxl:pony-v6");
+
+        // 2. Pre-guides v0.49.2 Hub returning 404 degrades gracefully to offline embedded registry.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            let _ = std::io::BufReader::new(socket.try_clone().unwrap()).read_line(&mut request);
+            let body = r#"{"error":{"code":"not_found","message":"no such route"}}"#;
+            let _ = write!(
+                socket,
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let client = Client::connect(
+            &format!("http://{address}"),
+            reqwest::Client::new(),
+            Credential::Anonymous,
+        );
+        let (fallback, from_hub) = client
+            .lineage_guides_or_embedded(Some("flux-2"), None)
+            .await;
+        server.join().unwrap();
+        assert!(!from_hub, "404 must degrade to offline embedded registry");
+        assert_eq!(fallback.guides.len(), 1);
+        assert_eq!(fallback.guides[0].lineage, "flux-2");
     }
 }

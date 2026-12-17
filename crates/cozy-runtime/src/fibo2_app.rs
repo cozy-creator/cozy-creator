@@ -30,7 +30,7 @@ use fibo_2::{
     FIBO2_T2I_NEGATIVE_PROMPT, FIBO2_TEXT_IMAGES_MAX_NOISE_LEVEL, FIBO2_TEXT_LAYER_DIM,
     FIBO2_TURBO_DEFAULT_GUIDANCE, FIBO2_TURBO_DEFAULT_STEPS, FIBO2_UPSAMPLER_IMAGE_SIZE,
     Fibo2DenoiseConditioning, Fibo2GenerateParams, Fibo2Pipeline, Fibo2TextBundles,
-    draw_text_image, extract_text_render_strings, fibo2_hires_base_size, format_prompt_references,
+    draw_text_image, extract_text_render_strings, fibo2_hires_base_size,
     prepare_edit_prompt, prepare_t2i_prompt,
 };
 use serde_json::Value;
@@ -616,10 +616,7 @@ fn resolve_caption(
     edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
     llm_cache: Option<&SharedLlmClientCache>,
 ) -> Result<(String, Option<String>)> {
-    let (rewritten, _, warning) = format_prompt_references(raw_prompt, &extras.reference_keys);
-    if let Some(w) = warning {
-        tracing::warn!("{w}");
-    }
+    let rewritten = raw_prompt.to_owned();
 
     // Already a JSON object? Validate edit_instruction when editing.
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&rewritten) {

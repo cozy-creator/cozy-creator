@@ -1272,7 +1272,10 @@ pub(crate) fn validate_and_finalize_plan(
         &[],
         false,
     );
-    if rewrite::profile_preserves_angle_mentions(chosen_profile.id) {
+    if !chosen_profile.json_output
+        && !prompt.trim_start().starts_with('{')
+        && rewrite::profile_preserves_angle_mentions(&chosen_profile.id)
+    {
         let missing_mentions = rewrite::verify_preserved_mentions(&input.original_prompt, &prompt);
         if !missing_mentions.is_empty() {
             warnings.push(format!(
@@ -2129,8 +2132,9 @@ mod tests {
         // CFG-free `flux-2/image` MUST strip `negative_prompt`.
         assert_eq!(plan.negative_prompt, None);
         assert_eq!(plan.provenance.negative_prompt, None);
-        // Non-angle-mention tools (`flux-2/image`) MUST NOT prepend raw `<hero>` tokens.
-        assert!(!plan.prompt.contains("<hero>"));
+        // Under xs-253 single-path mention rendering, router preserves `<hero>` so Calcifer's
+        // binder renders it once using `flux-2`'s manifest label rules (`image 1`).
+        assert!(plan.prompt.contains("<hero>"));
         assert!(
             plan.provenance
                 .warnings
@@ -2150,8 +2154,7 @@ mod tests {
                 .any(|w| w.contains("incompatible LoRA"))
         );
         assert!(
-            !plan
-                .provenance
+            plan.provenance
                 .warnings
                 .iter()
                 .any(|w| w.contains("omitted original mention"))
