@@ -1,6 +1,8 @@
 //! Controlled interleavings against a real pinned TLS VaultPeer. Every operation reopens project.db.
 use super::*;
 use super::super::{KEYBAG_FILE, stage_clone};
+use automerge::AutoCommit;
+use crate::project::crdt;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
@@ -532,10 +534,38 @@ async fn rotation_refuses_to_hide_a_concurrent_old_generation_edit() {
 
 #[test]
 fn take_numbering_is_stable_across_partial_merges() {
-    use std::collections::BTreeMap;
-    let branch = |id: &str| {
-        let mut lock = folder::Lock::default();
-        let asset = lock.asset_mut("one", "image");
+    let temp = tempfile::tempdir().unwrap();
+    let base_stored = db::Stored {
+        written: Arc::new(written::Written {
+            head: vec![],
+            boxes: vec![written::Boxed {
+                id: "asset".into(),
+                name: "one".into(),
+                fields: vec![],
+                at: None,
+            }],
+        }),
+        ..Default::default()
+    };
+    let mut root_doc = crdt::Document::new(temp.path());
+    root_doc
+        .initialize(crdt::value(
+            &base_stored,
+            &[],
+            &serde_json::Value::Null,
+            Some(("proj".into(), "Test".into())),
+        ))
+        .unwrap();
+    let root_bytes = root_doc.doc.save();
+
+    let branch_bytes = |id: &str| {
+        let mut doc = crdt::Document::from_automerge(
+            AutoCommit::load(&root_bytes).unwrap(),
+            temp.path(),
+        )
+        .unwrap();
+        let mut after = base_stored.clone();
+        let asset = Arc::make_mut(&mut after.lock).asset_mut("one", "image");
         asset.id = "asset".into();
         asset.list(folder::Version {
             id: id.into(),
@@ -543,13 +573,24 @@ fn take_numbering_is_stable_across_partial_merges() {
             text: Some(id.into()),
             ..Default::default()
         });
-        lock.assets
+        doc.update_stored(&base_stored, &after, &[]).unwrap();
+        doc.doc.save()
     };
+    let branches: BTreeMap<&str, Vec<u8>> = ["a", "b", "c"]
+        .into_iter()
+        .map(|id| (id, branch_bytes(id)))
+        .collect();
+
     for order in [["a", "b", "c"], ["c", "b", "a"], ["b", "c", "a"]] {
-        let mut assets = BTreeMap::new();
+        let mut merged = crdt::Document::from_automerge(
+            AutoCommit::load(&root_bytes).unwrap(),
+            temp.path(),
+        )
+        .unwrap();
         for id in order {
-            db::merge_assets(&mut assets, &branch(id)).unwrap();
+            merged.merge_incremental(&[branches[id].clone()]).unwrap();
         }
+        let assets = merged.project_assets(&BTreeMap::new()).unwrap();
         let asset = &assets["one"];
         for (index, id) in ["a", "b", "c"].into_iter().enumerate() {
             let num = index as u32 + 2;
@@ -735,15 +776,11 @@ async fn concurrent_discard_and_take_import_converge_and_preserve_restore() {
         let stored = db::load(&conn, &at).unwrap();
         let asset = stored.lock.asset("one").unwrap();
         let active: Vec<_> = asset.versions.iter().map(|v| v.id.as_str()).collect();
-        let discarded: Vec<_> = asset
-            .discarded
-            .iter()
-            .map(|v| (v.id.as_str(), v.discard_rev))
-            .collect();
+        let discarded: Vec<_> = asset.discarded.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(active, vec![t2.0.as_str()], "active takes in {}", dir.display());
         assert_eq!(
             discarded,
-            vec![(t1.0.as_str(), 1)],
+            vec![t1.0.as_str()],
             "discarded takes in {}",
             dir.display()
         );
@@ -766,14 +803,10 @@ async fn concurrent_discard_and_take_import_converge_and_preserve_restore() {
         let stored = db::load(&conn, &at).unwrap();
         let asset = stored.lock.asset("one").unwrap();
         assert!(asset.discarded.is_empty(), "discarded in {}", dir.display());
-        let active: BTreeMap<_, _> = asset
-            .versions
-            .iter()
-            .map(|v| (v.id.as_str(), v.discard_rev))
-            .collect();
+        let active: BTreeSet<_> = asset.versions.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(
             active,
-            BTreeMap::from([(t1.0.as_str(), 2), (t2.0.as_str(), 0)]),
+            BTreeSet::from([t1.0.as_str(), t2.0.as_str()]),
             "restored takes in {}",
             dir.display()
         );
@@ -830,4 +863,468 @@ fn stage_clone_handles_bare_relative_path_and_guards_before_creating_dirs() {
     let err = stage_clone(&missing_parent.join(".cozy-clone-bad")).unwrap_err();
     assert_eq!(err.code, "project_own_folder");
     assert!(!missing_parent.exists());
+}
+
+/// Strips `ROOT["assets"]` from `project.db`'s Automerge document (while preserving SQLite
+/// `lock_assets`/`versions` rows) to simulate a pre-`cl-1386` database on disk.
+fn strip_assets_namespace_for_legacy_db(dir: &FsPath) {
+    use automerge::transaction::Transactable;
+    let at = dir.join(db::DB);
+    let conn = db::open(&at).unwrap();
+    let mut doc = db::document(&conn, &at).unwrap();
+    doc.doc.delete(automerge::ROOT, "assets").unwrap();
+    doc.doc.commit();
+    let bytes = doc.doc.save();
+    let heads: Vec<String> = doc.doc.get_heads().iter().map(ToString::to_string).collect();
+    let heads_json = serde_json::to_string(&heads).unwrap();
+    conn.execute(
+        "UPDATE crdt_document SET snapshot = ?1, heads = ?2 WHERE id = 1",
+        rusqlite::params![bytes, heads_json],
+    )
+    .unwrap();
+    // Clear ROWS_AT so any subsequent load/integrity sees the exact state cleanly without stale digest.
+    conn.execute("DELETE FROM meta WHERE key = 'rows_at'", []).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lazy_migration_on_vault_sync_and_v2_envelope_omits_lock_assets() {
+    let f = Fixture::new().await;
+    let hash1 = format!("sha256:{}", write_media(&f.a, "png", b"legacy take 1"));
+    let hash2 = format!("sha256:{}", write_media(&f.a, "png", b"legacy take 2"));
+    edit(&f.a, |lock, _| {
+        let asset = lock.asset_mut("one", "image");
+        asset.list(folder::Version {
+            id: "legacy-v1".into(),
+            number: 1,
+            files: [("image".into(), hash1.clone())].into(),
+            text: Some("shared legacy prompt".into()),
+            ..Default::default()
+        });
+        asset.list(folder::Version {
+            id: "legacy-v2".into(),
+            number: 2,
+            files: [("image".into(), hash2.clone())].into(),
+            text: Some("shared legacy prompt".into()),
+            ..Default::default()
+        });
+        asset.numbered = 2;
+    });
+    strip_assets_namespace_for_legacy_db(&f.a);
+    assert!(
+        !db::read_sync_snapshot(&f.a.join(db::DB))
+            .unwrap()
+            .doc
+            .has_assets_namespace()
+    );
+
+    // Syncing lazily migrates SQLite lock_assets/versions into ROOT["assets"] and emits a v2 envelope.
+    let pushed = f.sync(&f.a).await;
+    assert_eq!(pushed.pushed_deltas, 1);
+    assert!(
+        db::read_sync_snapshot(&f.a.join(db::DB))
+            .unwrap()
+            .doc
+            .has_assets_namespace()
+    );
+
+    // Inspect the raw encrypted log entry on the peer: must be version = 2 with lock_assets = None!
+    let keys = f.keys();
+    let batch = f.client.get_vault_log(&keys.vault_id(), 0, 16).await.unwrap();
+    assert_eq!(batch.entries.len(), 1);
+    let sealed = super::super::wire_to_sealed(&batch.entries[0].envelope).unwrap();
+    let plaintext = keys.open_envelope(&sealed).unwrap();
+    let payload: super::super::SyncEnvelopePayload = serde_json::from_slice(&plaintext).unwrap();
+    assert_eq!(payload.version, 2);
+    assert!(
+        payload.lock_assets.is_none(),
+        "v2 envelopes must omit legacy lock_assets snapshots"
+    );
+
+    // Fresh clone reconstructs all takes purely from Automerge ROOT["assets"].
+    f.clone_to(&f.b).await;
+    let at_b = f.b.join(db::DB);
+    let conn_b = db::open(&at_b).unwrap();
+    let stored_b = db::load(&conn_b, &at_b).unwrap();
+    let asset_b = stored_b.lock.asset("one").unwrap();
+    assert_eq!(asset_b.versions.len(), 2);
+    assert_eq!(asset_b.version(1).unwrap().id, "legacy-v1");
+    assert_eq!(asset_b.version(2).unwrap().id, "legacy-v2");
+    assert_eq!(asset_b.text_of(1), Some("shared legacy prompt"));
+    assert_eq!(asset_b.text_of(2), Some("shared legacy prompt"));
+    assert!(db::integrity(&conn_b, &at_b).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pulling_legacy_v1_envelope_imports_lock_assets_once_into_crdt() {
+    use base64::Engine as _;
+    let f = Fixture::new().await;
+    let media1 = b"v1 envelope take 1";
+    let media2 = b"v1 envelope take 2 discarded";
+    let sha1 = write_media(&f.a, "png", media1);
+    let sha2 = write_media(&f.a, "png", media2);
+    let hash1 = format!("sha256:{sha1}");
+    let hash2 = format!("sha256:{sha2}");
+
+    edit(&f.a, |lock, _| {
+        let asset = lock.asset_mut("one", "image");
+        asset.list(folder::Version {
+            id: "v1-take-a".into(),
+            number: 1,
+            files: [("image".into(), hash1.clone())].into(),
+            text: Some("v1 prompt text".into()),
+            ..Default::default()
+        });
+        asset.list(folder::Version {
+            id: "v1-take-b".into(),
+            number: 2,
+            files: [("image".into(), hash2.clone())].into(),
+            text: Some("v1 prompt text".into()),
+            ..Default::default()
+        });
+        asset.discard(2);
+        asset.numbered = 2;
+    });
+    // Strip ROOT["assets"] to produce a genuine legacy v1 Automerge snapshot + lock_assets payload.
+    strip_assets_namespace_for_legacy_db(&f.a);
+    let mut snap = db::read_sync_snapshot(&f.a.join(db::DB)).unwrap();
+    assert!(!snap.doc.has_assets_namespace());
+    let keys = f.keys();
+    let vault_id = keys.vault_id();
+
+    // Publish keybag + encrypted blobs + a genuine legacy version = 1 envelope directly to the peer.
+    f.client
+        .put_vault_keybag(&vault_id, f.created.keybag.to_bytes().unwrap())
+        .await
+        .unwrap();
+    for (sha, ext) in [(&sha1, "png"), (&sha2, "png")] {
+        let blob_id = keys.opaque_blob_id(sha);
+        let plain_path = f.a.join(folder::FILES).join(format!("{sha}.{ext}"));
+        super::super::upload_encrypted_blob(
+            None,
+            &f.client,
+            "nas",
+            &vault_id,
+            &blob_id,
+            1,
+            &plain_path,
+            Arc::clone(&keys),
+        )
+        .await
+        .unwrap();
+    }
+    let legacy_payload = super::super::SyncEnvelopePayload {
+        version: 1,
+        project_code: snap.project_code.clone(),
+        project_key: snap.project_key.clone(),
+        automerge_b64: base64::engine::general_purpose::STANDARD.encode(snap.doc.doc.save()),
+        media_files: BTreeMap::from([(sha1.clone(), "png".into()), (sha2.clone(), "png".into())]),
+        lock_assets: Some(snap.lock.assets.clone()),
+        lock_files: Some(snap.lock.files.clone()),
+    };
+    let sealed = keys
+        .seal_envelope(
+            project_vault::sync::EnvelopeKind::Snapshot,
+            &serde_json::to_vec(&legacy_payload).unwrap(),
+        )
+        .unwrap();
+    f.client
+        .post_vault_log(&vault_id, &super::super::sealed_to_wire(sealed))
+        .await
+        .unwrap();
+
+    // 1. Fresh v2 clone pulls the v1 envelope and imports lock_assets into ROOT["assets"].
+    f.clone_to(&f.b).await;
+    let at_b = f.b.join(db::DB);
+    let conn_b = db::open(&at_b).unwrap();
+    assert!(db::document(&conn_b, &at_b).unwrap().has_assets_namespace());
+    let stored_b = db::load(&conn_b, &at_b).unwrap();
+    let asset_b = stored_b.lock.asset("one").unwrap();
+    assert_eq!(
+        asset_b.versions.iter().map(|v| (v.number, v.id.as_str())).collect::<Vec<_>>(),
+        vec![(1, "v1-take-a")]
+    );
+    assert_eq!(
+        asset_b.discarded.iter().map(|v| (v.number, v.id.as_str())).collect::<Vec<_>>(),
+        vec![(2, "v1-take-b")]
+    );
+    assert_eq!(asset_b.text_of(1), Some("v1 prompt text"));
+    assert_eq!(asset_b.text_of(2), Some("v1 prompt text"));
+    assert!(db::integrity(&conn_b, &at_b).unwrap().is_empty());
+    drop(conn_b);
+
+    // 2. Syncing the v2 clone publishes the migrated v2 delta (lock_assets: None), then reaches steady state.
+    let pushed = f.sync(&f.b).await;
+    assert_eq!(pushed.pushed_deltas, 1);
+    let steady = f.sync(&f.b).await;
+    assert_eq!((steady.pushed_deltas, steady.pulled_deltas), (0, 0));
+
+    // 3. Another v2 replica pulling the combined log (v1 + v2) uses Automerge as single source of truth.
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+    let at_c = c.join(db::DB);
+    let conn_c = db::open(&at_c).unwrap();
+    let stored_c = db::load(&conn_c, &at_c).unwrap();
+    let asset_c = stored_c.lock.asset("one").unwrap();
+    assert_eq!(asset_c.versions.len(), 1);
+    assert_eq!(asset_c.discarded.len(), 1);
+    assert_eq!(asset_c.text_of(2), Some("v1 prompt text"));
+    assert!(db::integrity(&conn_c, &at_c).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_wins_purged_tombstone_beats_concurrent_metadata_edit_and_never_reuses_number() {
+    let f = Fixture::new().await;
+    let t1 = import_on(&f.a, "one", b"keep take 1");
+    let t2 = import_on(&f.a, "one", b"discard and purge take 2");
+    edit(&f.a, |lock, _| {
+        lock.asset_mut("one", "image").discard(2);
+    });
+    f.replicas().await;
+
+    // Offline: Peer A purges discarded take 2 while Peer B edits metadata on take 2.
+    edit(&f.a, |lock, _| {
+        lock.asset_mut("one", "image").clear_discarded(None);
+    });
+    edit(&f.b, |lock, _| {
+        let asset = lock.asset_mut("one", "image");
+        asset.undiscard(2);
+        let v2 = asset.versions.iter_mut().find(|v| v.id == t2.0).unwrap();
+        v2.metadata.insert(
+            "image".into(),
+            serde_json::Map::from_iter([("note".into(), serde_json::json!("edited offline by B"))]),
+        );
+    });
+
+    for dir in [&f.a, &f.b, &f.a, &f.b] {
+        f.sync(dir).await;
+    }
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+
+    for dir in [&f.a, &f.b, &c] {
+        let at = dir.join(db::DB);
+        let conn = db::open(&at).unwrap();
+        let stored = db::load(&conn, &at).unwrap();
+        let asset = stored.lock.asset("one").unwrap();
+        assert_eq!(
+            asset.versions.iter().map(|v| (v.number, v.id.as_str())).collect::<Vec<_>>(),
+            vec![(1, t1.0.as_str())],
+            "purged take must stay gone in {}",
+            dir.display()
+        );
+        assert!(asset.discarded.is_empty(), "purged take must not reappear in {}", dir.display());
+        assert_eq!(asset.numbered, 2, "purged take number must stay reserved in {}", dir.display());
+        assert!(db::integrity(&conn, &at).unwrap().is_empty());
+    }
+
+    // Creating a new take on Peer B must take number 3, never reusing purged number 2.
+    let t3 = import_on(&f.b, "one", b"new take 3");
+    for dir in [&f.b, &f.a] {
+        f.sync(dir).await;
+    }
+    let d = f.home.path().join("D");
+    f.clone_to(&d).await;
+    for dir in [&f.a, &f.b, &d] {
+        let at = dir.join(db::DB);
+        let conn = db::open(&at).unwrap();
+        let stored = db::load(&conn, &at).unwrap();
+        let asset = stored.lock.asset("one").unwrap();
+        assert_eq!(
+            asset.versions.iter().map(|v| (v.number, v.id.as_str())).collect::<Vec<_>>(),
+            vec![(1, t1.0.as_str()), (3, t3.0.as_str())],
+            "number 2 must never be reused in {}",
+            dir.display()
+        );
+        assert_eq!(asset.numbered, 3);
+        assert!(db::integrity(&conn, &at).unwrap().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_way_concurrent_discard_restore_rename_reuse_collision_and_pin_stability() {
+    let f = Fixture::new().await;
+    let shared = import_on(&f.a, "one", b"shared take 1");
+    f.replicas().await;
+    let c = f.home.path().join("C");
+    f.clone_to(&c).await;
+
+    // 3-way offline divergence:
+    // - Replica A renames "one" -> "renamed_one", creates a brand-new box "one" with a take,
+    //   and discards `shared` on "renamed_one".
+    edit(&f.a, |lock, written| {
+        written.renamed("one", "renamed_one").unwrap();
+        crate::project::renamed(lock, "one", "renamed_one");
+        lock.asset_mut("renamed_one", "image").discard(1);
+    });
+    add_box(&f.a, "one", "reused box prompt");
+    let t_reused = import_on(&f.a, "one", b"reused box take");
+
+    // - Replica B and Replica C (both offline on the old name "one") import colliding take #2
+    //   with IDENTICAL media bytes! Replica C pins its take using `selected_version_id`.
+    let identical_media = b"identical media bytes for collision pin test";
+    let tb = import_on(&f.b, "one", identical_media);
+    let tc = import_on(&c, "one", identical_media);
+    assert_eq!(tb.1, tc.1, "both takes share identical media hash");
+    edit(&c, |_, written| {
+        written
+            .selected_version("one", 2, Some(&tc.0), &tc.1)
+            .unwrap();
+    });
+
+    // Converge all 3 replicas purely via Automerge CRDT.
+    for dir in [&f.a, &f.b, &c, &f.a, &f.b, &c] {
+        f.sync(dir).await;
+    }
+    let d = f.home.path().join("D");
+    f.clone_to(&d).await;
+
+    let mut colliding = [tb.0.clone(), tc.0.clone()];
+    colliding.sort();
+    let expected_tc_num: u32 = if colliding[0] == tc.0 { 2 } else { 3 };
+
+    for dir in [&f.a, &f.b, &c, &d] {
+        let at = dir.join(db::DB);
+        let conn = db::open(&at).unwrap();
+        let stored = db::load(&conn, &at).unwrap();
+        let renamed = stored.lock.asset("renamed_one").expect("renamed_one asset");
+        let reused = stored.lock.asset("one").expect("reused one asset");
+        assert_ne!(renamed.id, reused.id);
+        assert_eq!(
+            renamed.discarded.iter().map(|v| (v.number, v.id.as_str())).collect::<Vec<_>>(),
+            vec![(1, shared.0.as_str())],
+            "shared discarded in {}",
+            dir.display()
+        );
+        assert_eq!(
+            renamed.versions.iter().map(|v| (v.number, v.id.as_str())).collect::<Vec<_>>(),
+            vec![(2, colliding[0].as_str()), (3, colliding[1].as_str())],
+            "colliding takes in {}",
+            dir.display()
+        );
+        assert_eq!(
+            reused.versions.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+            vec![t_reused.0.as_str()],
+            "reused box takes in {}",
+            dir.display()
+        );
+        let boxed = stored.written.get("renamed_one").unwrap();
+        assert_eq!(
+            boxed.get("selected_version_id").and_then(serde_json::Value::as_str),
+            Some(tc.0.as_str()),
+            "selected_version_id preserved in {}",
+            dir.display()
+        );
+        assert_eq!(
+            boxed.get("selected_version").and_then(serde_json::Value::as_u64),
+            Some(u64::from(expected_tc_num)),
+            "selected_version reconciled unambiguously in {}",
+            dir.display()
+        );
+        assert!(db::integrity(&conn, &at).unwrap().is_empty());
+    }
+
+    // Concurrent metadata edits to distinct keys on `tb` + concurrent restore of `shared`!
+    edit(&f.a, |lock, _| {
+        let v = lock
+            .asset_mut("renamed_one", "image")
+            .versions
+            .iter_mut()
+            .find(|v| v.id == tb.0)
+            .unwrap();
+        v.metadata
+            .entry("image".into())
+            .or_default()
+            .insert("from_a".into(), serde_json::json!(true));
+    });
+    edit(&f.b, |lock, _| {
+        let v = lock
+            .asset_mut("renamed_one", "image")
+            .versions
+            .iter_mut()
+            .find(|v| v.id == tb.0)
+            .unwrap();
+        v.metadata
+            .entry("image".into())
+            .or_default()
+            .insert("from_b".into(), serde_json::json!("ok"));
+    });
+    edit(&c, |lock, _| {
+        lock.asset_mut("renamed_one", "image").undiscard(1);
+    });
+
+    for dir in [&f.a, &f.b, &c, &f.a, &f.b, &c] {
+        f.sync(dir).await;
+    }
+    let e = f.home.path().join("E");
+    f.clone_to(&e).await;
+
+    for dir in [&f.a, &f.b, &c, &e] {
+        let at = dir.join(db::DB);
+        let conn = db::open(&at).unwrap();
+        let stored = db::load(&conn, &at).unwrap();
+        let renamed = stored.lock.asset("renamed_one").unwrap();
+        assert!(renamed.discarded.is_empty(), "shared restored in {}", dir.display());
+        assert_eq!(renamed.versions.len(), 3);
+        let tb_ver = renamed.versions.iter().find(|v| v.id == tb.0).unwrap();
+        let img_meta = tb_ver.metadata.get("image").expect("merged image metadata");
+        assert_eq!(img_meta.get("from_a"), Some(&serde_json::json!(true)));
+        assert_eq!(img_meta.get("from_b"), Some(&serde_json::json!("ok")));
+        assert!(db::integrity(&conn, &at).unwrap().is_empty());
+    }
+
+    // Steady-state no-op across all 3 active replicas.
+    for dir in [&f.a, &f.b, &c] {
+        let res = f.sync(dir).await;
+        assert_eq!((res.pushed_deltas, res.pulled_deltas), (0, 0));
+    }
+}
+
+#[test]
+fn per_version_incremental_delta_is_o1_on_large_take_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("proj");
+    make_project(&dir, "proj-o1", "O1 Test", &[("hero", "prompt")]);
+    edit(&dir, |lock, _| {
+        let asset = lock.asset_mut("hero", "image");
+        for n in 1..=40u32 {
+            // Distinct pseudo-random hex prompt per take so full doc is non-trivial even compressed.
+            let mut prompt = String::new();
+            for chunk in 0..8u32 {
+                let digest = Sha256::digest(format!("take-{n}-chunk-{chunk}").as_bytes());
+                prompt.push_str(&hex::encode(digest));
+            }
+            asset.list(folder::Version {
+                id: format!("take-{n:03}"),
+                number: n,
+                files: [("image".into(), format!("sha256:{n:064x}"))].into(),
+                text: Some(prompt),
+                ..Default::default()
+            });
+        }
+        asset.numbered = 40;
+    });
+    let at = dir.join(db::DB);
+    let mut snap_before = db::read_sync_snapshot(&at).unwrap();
+    let full_bytes = snap_before.doc.doc.save().len();
+    let before_heads = snap_before.doc.doc.get_heads();
+    assert!(full_bytes > 8_000, "expected substantial full doc, got {full_bytes}");
+
+    // Toggle `discarded` on a single take: must emit a tiny O(1) Automerge delta (1 op).
+    edit(&dir, |lock, _| {
+        lock.asset_mut("hero", "image").discard(20);
+    });
+    let mut snap_after = db::read_sync_snapshot(&at).unwrap();
+    let delta_bytes = snap_after.doc.doc.save_after(&before_heads).len();
+    let changes = snap_after.doc.doc.get_changes(&before_heads);
+    assert_eq!(changes.len(), 1, "expected exactly 1 incremental Automerge change");
+    assert_eq!(
+        changes[0].len(),
+        1,
+        "toggling discarded on 1 of 40 takes must emit exactly 1 Automerge op, got {}",
+        changes[0].len()
+    );
+    assert!(
+        delta_bytes < 512,
+        "toggling discarded on 1 of 40 takes must produce O(1) Automerge delta (got {delta_bytes} bytes vs {full_bytes} full)"
+    );
 }

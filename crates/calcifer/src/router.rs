@@ -970,6 +970,7 @@ fn is_whitelisted_param(key: &str, tool: &CatalogTool) -> bool {
             | "approved"
             | "starred"
             | "selected_version"
+            | "selected_version_id"
     ) {
         return false;
     }

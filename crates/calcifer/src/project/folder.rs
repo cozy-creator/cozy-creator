@@ -267,10 +267,6 @@ pub(crate) struct Version {
     /// claim makes allocation independent of which subset a replica merged first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_number: Option<u32>,
-    /// Monotonic counter incremented on every discard/restore transition so concurrent
-    /// sync merges resolve discard state commutatively regardless of replay order.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub discard_rev: u64,
     /// Its key, 16 hex digits: what made it, blind to names. Empty for one whose inputs can't be known.
     #[serde(default)]
     pub inputs: String,
@@ -555,8 +551,7 @@ impl Asset {
     pub(crate) fn discard(&mut self, number: u32) {
         self.numbered = self.numbered.max(number);
         if let Some(at) = self.versions.iter().position(|version| version.number == number) {
-            let mut version = self.versions.remove(at);
-            version.discard_rev = version.discard_rev.saturating_add(1);
+            let version = self.versions.remove(at);
             self.discarded.push(version);
             self.discarded.sort_by_key(|version| version.number);
         }
@@ -565,8 +560,7 @@ impl Asset {
     /// What `discard` set aside of `number`, back in its place.
     pub(crate) fn undiscard(&mut self, number: u32) {
         if let Some(at) = self.discarded.iter().position(|version| version.number == number) {
-            let mut version = self.discarded.remove(at);
-            version.discard_rev = version.discard_rev.saturating_add(1);
+            let version = self.discarded.remove(at);
             self.versions.push(version);
             self.versions.sort_by_key(|version| version.number);
         }

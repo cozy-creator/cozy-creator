@@ -1993,7 +1993,8 @@ fn write(project: &Arc<Project>, folder: &Folder, name: &str, write: &Write, rea
             let lock = folder.lock()?;
             let version = lock.asset(name).and_then(|held| held.version(number)).ok_or_else(|| Error::new(Kind::Usage, "version_unknown", format!("{name} has no take {number}")))?;
             let sha256 = version.main().cloned().ok_or_else(|| Error::new(Kind::Usage, "version_unknown", format!("{name}'s take {number} has no file")))?;
-            folder.edit(|written| written.selected(name, number, &sha256))?;
+            let version_id = (!version.id.is_empty()).then(|| version.id.clone());
+            folder.edit(|written| written.selected_version(name, number, version_id.as_deref(), &sha256))?;
         }
     }
     Ok(())

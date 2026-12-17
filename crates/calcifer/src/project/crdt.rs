@@ -15,6 +15,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     db::{CardRow, OpRow, Stored},
+    folder::{self, Asset, File, Lock, TOMBSTONE, Version},
+    format::{SELECTED_VERSION, SELECTED_VERSION_ID},
     graph::name_key,
     written::{Boxed, Written},
 };
@@ -309,67 +311,233 @@ impl Document {
         Ok(true)
     }
 
-    /// A selected take is also pinned by content hash. If merging offline histories
-    /// moved its display number, persist the corrected selection in the document too.
+    /// Whether this document already contains the canonical `ROOT["assets"]` CRDT namespace.
+    pub(super) fn has_assets_namespace(&self) -> bool {
+        self.projection.contains_key("assets")
+    }
+
+    /// Projects canonical take/discard/purge metadata from `ROOT["assets"]` into `Lock.assets`,
+    /// overlaying host-local fields (`tried`, `failed`, `Version.run`, and local-only remnants)
+    /// from `local_assets`.
+    pub(super) fn project_assets(
+        &self,
+        local_assets: &BTreeMap<String, Asset>,
+    ) -> Result<BTreeMap<String, Asset>, Error> {
+        project_assets_from_doc(&self.doc, &self.projection, local_assets)
+    }
+
+    /// Imports legacy SQLite `lock_assets` snapshots (from a pre-`ROOT["assets"]` local DB or
+    /// legacy v1 sync envelopes) into `ROOT["assets"]` in a single Automerge commit.
+    ///
+    /// When `only_missing` is `true`, only asset/version IDs absent from `ROOT["assets"]` are
+    /// added (preserving canonical CRDT state already present in `self`).
+    pub(super) fn import_legacy_assets(
+        &mut self,
+        sources: &[&BTreeMap<String, Asset>],
+        files: &BTreeMap<String, File>,
+        only_missing: bool,
+    ) -> Result<bool, Error> {
+        let mut next = (*self.projection).clone();
+        let boxes_by_name: BTreeMap<String, String> = record_entries(&next, "boxes")
+            .filter(|(_, row)| present(row))
+            .map(|(id, row)| (name_key(&text(row, "name")), id.clone()))
+            .collect();
+        let assets = records_mut(&mut next, "assets");
+        let mut changed = !self.projection.contains_key("assets");
+
+        for source in sources {
+            for (key, asset) in *source {
+                if !has_canonical_content(asset) {
+                    continue;
+                }
+                let is_tombstone = key.contains(TOMBSTONE) || asset.deleted_ms.is_some();
+                let asset_id = if !asset.id.is_empty() {
+                    asset.id.clone()
+                } else if !is_tombstone {
+                    boxes_by_name
+                        .get(&name_key(&asset.name))
+                        .or_else(|| boxes_by_name.get(key))
+                        .cloned()
+                        .unwrap_or_else(super::new_key)
+                } else {
+                    super::new_key()
+                };
+
+                let existing_row = assets.get(&asset_id).map(|v| (**v).clone());
+                let mut row_map = existing_row
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let existing_versions = row_map
+                    .get("versions")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+
+                if !only_missing || existing_row.is_none() {
+                    row_map.insert("present".into(), Value::Bool(true));
+                    if !asset.name.is_empty() || !row_map.contains_key("name") {
+                        row_map.insert("name".into(), Value::String(asset.name.clone()));
+                    }
+                    if !asset.kind.is_empty() || !row_map.contains_key("kind") {
+                        row_map.insert("kind".into(), Value::String(asset.kind.clone()));
+                    }
+                    row_map.insert("deleted_ms".into(), json!(asset.deleted_ms));
+                    row_map.insert("held".into(), json!(asset.held));
+                    if key.contains(TOMBSTONE) && asset.deleted_ms.is_none() {
+                        row_map.insert("tombstone".into(), Value::Bool(true));
+                    } else {
+                        row_map.remove("tombstone");
+                    }
+                }
+
+                let mut versions_map = existing_versions;
+                for (version, is_discarded) in asset
+                    .versions
+                    .iter()
+                    .map(|v| (v, false))
+                    .chain(asset.discarded.iter().map(|v| (v, true)))
+                {
+                    let vid = if !version.id.is_empty() {
+                        version.id.clone()
+                    } else {
+                        super::new_key()
+                    };
+                    if only_missing && versions_map.contains_key(&vid) {
+                        continue;
+                    }
+                    let existing_v = versions_map.get(&vid);
+                    let claimed = version.original_number.unwrap_or(version.number).max(1);
+                    let original_number = existing_v
+                        .and_then(|v| v.get("original_number").and_then(Value::as_u64))
+                        .map(|n| (n as u32).max(1).min(claimed))
+                        .unwrap_or(claimed);
+                    let full_text = asset.text_of(version.number).map(str::to_owned);
+                    let vdoc = version_doc_value(
+                        version,
+                        &vid,
+                        original_number,
+                        is_discarded,
+                        false,
+                        full_text,
+                        files,
+                        existing_v,
+                    );
+                    if existing_v != Some(&vdoc) {
+                        versions_map.insert(vid, vdoc);
+                        changed = true;
+                    }
+                }
+                row_map.insert("versions".into(), Value::Object(versions_map));
+                let new_row = Value::Object(row_map);
+                if existing_row.as_ref() != Some(&new_row) {
+                    assets.insert(asset_id, Arc::new(new_row));
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            self.update_projection(next)?;
+        }
+        Ok(changed)
+    }
+
+    /// Coalesces container-level Automerge map conflicts under `ROOT["assets"]` (which can arise
+    /// if two offline peers concurrently add the very first take to a take-less box or
+    /// concurrently migrate a legacy pre-`ROOT["assets"]` database) without losing any takes.
+    pub(super) fn coalesce_asset_conflicts(&mut self) -> Result<bool, Error> {
+        if !has_asset_container_conflict(&self.doc) {
+            return Ok(false);
+        }
+        let merged_records = merged_asset_records_from_doc(&self.doc)?;
+        let mut next = (*self.projection).clone();
+        next.insert("assets".into(), Group::Records(Arc::new(merged_records)));
+        self.update_projection(next)?;
+        Ok(true)
+    }
+
+    /// A selected take is also pinned by immutable version ID and content hash. If merging
+    /// offline histories moved its display number, persist the corrected selection in the
+    /// document too.
     pub(super) fn reconcile_take_pins(&mut self, lock: &mut super::folder::Lock) -> Result<bool, Error> {
         let mut next = (*self.projection).clone();
         let boxes = records_mut(&mut next, "boxes");
         let mut changed = false;
-        // A rename keeps the same asset ID. Let the merged document determine its
-        // visible name even if we replayed a snapshot under its old name first.
-        // Never re-key tombstones onto live box keys, and disambiguate duplicate
-        // box names deterministically instead of failing sync.
-        let mut tombstones = Vec::new();
-        let mut present_assets = Vec::new();
-        let mut other_assets = Vec::new();
-        for (key, mut asset) in std::mem::take(&mut lock.assets) {
-            if key.contains(super::folder::TOMBSTONE) {
-                tombstones.push((key, asset));
-            } else if let Some(row) = boxes.get(&asset.id).filter(|row| present(row)) {
-                let name = text(row, "name");
-                if !name.is_empty() {
-                    asset.name = name;
-                }
-                let desired = name_key(&asset.name);
-                let preferred = if desired.is_empty() {
-                    super::db::base_display_key(&key, &asset.id).to_owned()
+        // When the document does not yet hold `ROOT["assets"]`, normalize non-tombstone
+        // asset display keys safely (never re-keying tombstones onto live box keys).
+        if !self.projection.contains_key("assets") {
+            let mut tombstones = Vec::new();
+            let mut present_assets = Vec::new();
+            let mut other_assets = Vec::new();
+            for (key, mut asset) in std::mem::take(&mut lock.assets) {
+                if key.contains(TOMBSTONE) {
+                    tombstones.push((key, asset));
+                } else if let Some(row) = boxes.get(&asset.id).filter(|row| present(row)) {
+                    let name = text(row, "name");
+                    if !name.is_empty() {
+                        asset.name = name;
+                    }
+                    let desired = name_key(&asset.name);
+                    let preferred = if desired.is_empty() {
+                        super::db::base_display_key(&key, &asset.id).to_owned()
+                    } else {
+                        desired
+                    };
+                    present_assets.push((preferred, asset));
                 } else {
-                    desired
-                };
-                present_assets.push((preferred, asset));
-            } else {
-                let preferred = super::db::base_display_key(&key, &asset.id).to_owned();
-                other_assets.push((preferred, asset));
+                    let preferred = super::db::base_display_key(&key, &asset.id).to_owned();
+                    other_assets.push((preferred, asset));
+                }
+            }
+            present_assets.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+            other_assets.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+            for (key, asset) in tombstones {
+                super::db::insert_asset_entry(&mut lock.assets, key, asset);
+            }
+            for (key, asset) in present_assets {
+                super::db::insert_asset_entry(&mut lock.assets, key, asset);
+            }
+            for (key, asset) in other_assets {
+                super::db::insert_asset_entry(&mut lock.assets, key, asset);
             }
         }
-        present_assets.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
-        other_assets.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
-        for (key, asset) in tombstones {
-            super::db::insert_asset_entry(&mut lock.assets, key, asset);
-        }
-        for (key, asset) in present_assets {
-            super::db::insert_asset_entry(&mut lock.assets, key, asset);
-        }
-        for (key, asset) in other_assets {
-            super::db::insert_asset_entry(&mut lock.assets, key, asset);
-        }
         for (key, asset) in &lock.assets {
-            if key.contains(super::folder::TOMBSTONE) {
+            if key.contains(TOMBSTONE) {
                 continue;
             }
             let Some(row) = boxes.get_mut(&asset.id).filter(|row| present(row)) else { continue };
             let fields = &row["fields"];
-            let Some(number) = fields["selected_version"].as_u64() else { continue };
+            if let Some(selected_id) = fields[SELECTED_VERSION_ID].as_str().filter(|id| !id.is_empty()) {
+                if let Some(take) = asset.on_record().find(|v| v.id == selected_id)
+                    && fields[SELECTED_VERSION].as_u64() != Some(u64::from(take.number))
+                {
+                    Arc::make_mut(row)["fields"][SELECTED_VERSION] = json!(take.number);
+                    changed = true;
+                }
+                continue;
+            }
+            let Some(number) = fields[SELECTED_VERSION].as_u64() else { continue };
             let Some(pin) = fields["approved"].as_str().filter(|p| !p.is_empty()) else { continue };
             let matching: Vec<_> = asset.on_record()
-                .filter(|v| v.main().is_some_and(|sha| super::folder::hex_of(sha).starts_with(pin)))
+                .filter(|v| v.main().is_some_and(|sha| folder::hex_of(sha).starts_with(pin)))
                 .collect();
             let Some(take) = matching.first() else { continue };
             if matching.iter().any(|other| u64::from(other.number) == number) { continue; }
             if matching.len() > 1 {
                 return Err(Error::conflict("vault_take_pin", "Several synced takes match a moved approval. Select the intended take before syncing."));
             }
-            Arc::make_mut(row)["fields"]["selected_version"] = json!(take.number);
+            let row_mut = Arc::make_mut(row);
+            row_mut["fields"][SELECTED_VERSION] = json!(take.number);
+            if !take.id.is_empty() {
+                row_mut["fields"][SELECTED_VERSION_ID] = json!(take.id);
+                if let Some(order) = row_mut.get_mut("field_order").and_then(Value::as_array_mut)
+                    && !order.iter().any(|k| k.as_str() == Some(SELECTED_VERSION_ID))
+                {
+                    order.push(json!(SELECTED_VERSION_ID));
+                }
+            }
             changed = true;
         }
         if changed { self.update_projection(next)?; }
@@ -754,8 +922,17 @@ pub(super) fn value(stored: &Stored, ops: &[OpRow], previous: &Value, identity: 
         record["uid"] = id.clone().into();
         history.insert(id, json!({ "present": true, "record": record }));
     }
+    let mut assets = tombstoned(previous, "assets");
+    for (key, held) in &stored.lock.assets {
+        if !has_canonical_content(held) || held.id.is_empty() {
+            continue;
+        }
+        let prev = assets.get(&held.id);
+        let doc_val = asset_doc_value(key, held, &stored.lock.files, prev);
+        assets.insert(held.id.clone(), doc_val);
+    }
     let (id, name) = identity.unwrap_or_else(|| (super::new_key(), String::new()));
-    json!({ "schema": FORMAT, "identity": { "id": id, "name": name }, "head": map_of(&stored.written.head), "head_order": keys_of(&stored.written.head), "boxes": boxes, "canvas": canvas, "history": history })
+    json!({ "schema": FORMAT, "identity": { "id": id, "name": name }, "head": map_of(&stored.written.head), "head_order": keys_of(&stored.written.head), "boxes": boxes, "assets": assets, "canvas": canvas, "history": history })
 }
 
 /// Share untouched roots and keep the encoded value of each unchanged record.
@@ -776,6 +953,28 @@ fn changed_projection(before: &Stored, after: &Stored, ops: &[OpRow], previous: 
                 boxes.insert(held.id.clone(), Arc::new(json!({"present":true,"name":held.name,"order":index,"fields":map_of(&held.fields),"field_order":keys_of(&held.fields)})));
             }
         }
+    }
+    let assets_missing = !previous.contains_key("assets");
+    if assets_missing
+        || (!Arc::ptr_eq(&before.lock, &after.lock) && canonical_assets_changed(&before.lock, &after.lock))
+    {
+        let assets = records_mut(&mut next, "assets");
+        let mut live_ids = BTreeSet::new();
+        for (key, held) in &after.lock.assets {
+            if held.id.is_empty() {
+                continue;
+            }
+            if !has_canonical_content(held) && !assets.contains_key(&held.id) {
+                continue;
+            }
+            live_ids.insert(held.id.clone());
+            let prev = assets.get(&held.id).map(Arc::as_ref);
+            let encoded_asset = asset_doc_value(key, held, &after.lock.files, prev);
+            if prev != Some(&encoded_asset) {
+                assets.insert(held.id.clone(), Arc::new(encoded_asset));
+            }
+        }
+        retire_asset_records(assets, live_ids.iter().map(String::as_str));
     }
     let identities = |stored: &Stored| -> BTreeMap<String, String> {
         stored.written.boxes.iter().map(|held| (name_key(&held.name), held.id.clone()))
@@ -867,11 +1066,17 @@ fn reconcile_projection(doc: &mut AutoCommit, before: &Projection, after: &Proje
                     Some(Group::Records(old)) => Some(old),
                     _ => None,
                 };
-                let object = match doc.get(ROOT, key.as_str()).map_err(invalid)? {
+                let root_conflict = key == "assets"
+                    && doc.get_all(ROOT, key.as_str()).map_err(invalid)?.len() > 1;
+                let object = match (!root_conflict)
+                    .then(|| doc.get(ROOT, key.as_str()).map_err(invalid))
+                    .transpose()?
+                    .flatten()
+                {
                     Some((AmValue::Object(ObjType::Map), object)) => object,
                     _ => {
                         // Keep an equal selected value in its original native shape.
-                        if old.is_some_and(|old| old.as_ref() == records.as_ref()) { continue; }
+                        if !root_conflict && old.is_some_and(|old| old.as_ref() == records.as_ref()) { continue; }
                         let object = doc.put_object(ROOT, key.as_str(), ObjType::Map).map_err(invalid)?;
                         for (id, value) in records.iter() {
                             put_record(doc, key, &object, id, None, value)?;
@@ -903,8 +1108,13 @@ fn reconcile_projection(doc: &mut AutoCommit, before: &Projection, after: &Proje
 }
 
 /// A record of `namespace`. A box's words are Automerge text, each change to them a splice, so concurrent typing merges by character;
-/// its other fields, and every other record, are values (cl-904).
+/// an asset diffs per `version_id` and per field so adding a take or toggling `discarded` is O(1); every other record is a value (cl-904, cl-1386).
 fn put_record(doc: &mut AutoCommit, namespace: &str, records: &ObjId, id: &str, before: Option<&Value>, after: &Value) -> Result<(), Error> {
+    if namespace == "assets"
+        && let Some(wanted) = after.as_object()
+    {
+        return put_asset_record(doc, records, id, before, wanted);
+    }
     let (true, Some(wanted)) = (namespace == "boxes", after.as_object()) else {
         return put_changed(doc, records, Prop::Map(id.to_owned()), before, after, false);
     };
@@ -1167,6 +1377,831 @@ fn put_changed(doc: &mut AutoCommit, parent: &ObjId, prop: Prop, before: Option<
         }
     }
     Ok(())
+}
+
+/// Whether `asset` carries canonical project state that belongs in Automerge `ROOT["assets"]`
+/// (as opposed to host-local-only `tried`/`failed`/`numbered` remnants).
+pub(super) fn has_canonical_content(asset: &Asset) -> bool {
+    !asset.versions.is_empty()
+        || !asset.discarded.is_empty()
+        || asset.deleted_ms.is_some()
+        || asset.held.is_some()
+}
+
+/// Canonical fingerprint of one version excluding host-local `run` and delta-compression layout.
+fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> Value {
+    json!({
+        "id": version.id,
+        "number": version.number,
+        "original_number": version.original_number.unwrap_or(version.number),
+        "discarded": discarded,
+        "inputs": version.inputs,
+        "files": version.files,
+        "metadata": version.metadata,
+        "seed": version.seed,
+        "imported": version.imported,
+        "seams": version.seams,
+        "run_id": version.run_id,
+        "execution_ms": version.execution_ms,
+        "tool": version.tool,
+        "pickup": version.pickup,
+        "clips": version.clips,
+        "fps": version.fps.to_bits(),
+        "without": version.without,
+        "warnings": version.warnings,
+        "text": asset.text_of(version.number),
+        "fields": version.fields,
+        "routed": version.routed,
+        "failure": version.failure,
+    })
+}
+
+fn canonical_asset_sig(key: &str, asset: &Asset) -> Value {
+    let mut versions: Vec<(String, Value)> = asset
+        .versions
+        .iter()
+        .map(|v| (v.id.clone(), canonical_version_sig(asset, v, false)))
+        .chain(
+            asset
+                .discarded
+                .iter()
+                .map(|v| (v.id.clone(), canonical_version_sig(asset, v, true))),
+        )
+        .collect();
+    versions.sort_by(|(a, _), (b, _)| a.cmp(b));
+    json!({
+        "id": asset.id,
+        "name": asset.name,
+        "kind": asset.kind,
+        "tombstone": key.contains(TOMBSTONE) || asset.deleted_ms.is_some(),
+        "deleted_ms": asset.deleted_ms,
+        "held": asset.held,
+        "versions": versions,
+    })
+}
+
+fn canonical_assets_map(assets: &BTreeMap<String, Asset>) -> BTreeMap<String, Value> {
+    assets
+        .iter()
+        .filter(|(_, asset)| has_canonical_content(asset))
+        .map(|(key, asset)| {
+            let id = if asset.id.is_empty() { key.clone() } else { asset.id.clone() };
+            (id, canonical_asset_sig(key, asset))
+        })
+        .collect()
+}
+
+/// Whether `before` and `after` differ in any canonical asset/version field that belongs in
+/// Automerge `ROOT["assets"]`. Pure host-local mutations (`tried`, `failed`, `numbered`,
+/// `Version.run`, non-canonical remnants) return `false`.
+pub(super) fn canonical_assets_changed(before: &Lock, after: &Lock) -> bool {
+    canonical_assets_map(&before.assets) != canonical_assets_map(&after.assets)
+}
+
+/// Compares SQLite `lock_assets`/`versions` against the canonical `ROOT["assets"]` projection
+/// for `db::integrity`, ignoring host-local fields (`tried`, `failed`, `numbered`, `Version.run`,
+/// and non-canonical local-only remnants).
+pub(super) fn canonical_assets_differ(
+    sql_assets: &BTreeMap<String, Asset>,
+    projected_assets: &BTreeMap<String, Asset>,
+) -> Vec<String> {
+    let sql_map = canonical_assets_map(sql_assets);
+    let doc_map = canonical_assets_map(projected_assets);
+    if sql_map == doc_map {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (id, sql_val) in &sql_map {
+        match doc_map.get(id) {
+            None => found.push(format!("assets[{id}]: present in rows, absent in document")),
+            Some(doc_val) if doc_val != sql_val => {
+                found.push(format!("assets[{id}]: rows {sql_val} | document {doc_val}"));
+            }
+            Some(_) => {}
+        }
+    }
+    for id in doc_map.keys().filter(|id| !sql_map.contains_key(*id)) {
+        found.push(format!("assets[{id}]: absent in rows, present in document"));
+    }
+    found
+}
+
+fn bare_ext_of(file: &File) -> Option<String> {
+    let raw = if !file.ext.is_empty() {
+        file.ext.trim_start_matches('.')
+    } else {
+        Path::new(&file.path).extension().and_then(|e| e.to_str()).unwrap_or("")
+    };
+    let ext = raw.to_ascii_lowercase();
+    (!ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some(ext)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn version_doc_value(
+    version: &Version,
+    vid: &str,
+    original_number: u32,
+    discarded: bool,
+    purged: bool,
+    full_text: Option<String>,
+    lock_files: &BTreeMap<String, File>,
+    existing: Option<&Value>,
+) -> Value {
+    let created_at_ms = existing
+        .and_then(|old| old.get("created_at_ms").and_then(Value::as_i64))
+        .unwrap_or_else(super::now_ms);
+    let mut file_exts = existing
+        .and_then(|old| old.get("file_exts").and_then(Value::as_object))
+        .cloned()
+        .unwrap_or_default();
+    for sha in version.files.values() {
+        if let Some(file) = lock_files.get(sha)
+            && let Some(ext) = bare_ext_of(file)
+        {
+            file_exts.insert(sha.clone(), Value::String(ext));
+        }
+    }
+    // Pre-create an empty inner map for every output key in `files` so concurrent edits
+    // to distinct metadata keys on the same output share one Automerge Map ObjId.
+    let mut metadata = Map::new();
+    for output in version.files.keys() {
+        metadata.insert(output.clone(), Value::Object(Map::new()));
+    }
+    for (output, entries) in &version.metadata {
+        metadata.insert(output.clone(), Value::Object(entries.clone()));
+    }
+    let mut map = Map::new();
+    map.insert("id".into(), Value::String(vid.to_owned()));
+    map.insert("original_number".into(), json!(original_number.max(1)));
+    map.insert("created_at_ms".into(), json!(created_at_ms));
+    map.insert("files".into(), encoded(&version.files));
+    map.insert("file_exts".into(), Value::Object(file_exts));
+    map.insert("inputs".into(), Value::String(version.inputs.clone()));
+    map.insert("seed".into(), json!(version.seed));
+    map.insert("imported".into(), Value::Bool(version.imported));
+    map.insert("seams".into(), encoded(&version.seams));
+    map.insert("run_id".into(), encoded(&version.run_id));
+    map.insert("execution_ms".into(), json!(version.execution_ms));
+    map.insert("tool".into(), encoded(&version.tool));
+    map.insert("pickup".into(), encoded(&version.pickup));
+    map.insert("clips".into(), encoded(&version.clips));
+    map.insert("fps".into(), json!(version.fps));
+    map.insert("without".into(), encoded(&version.without));
+    map.insert("warnings".into(), encoded(&version.warnings));
+    map.insert("text".into(), encoded(&full_text));
+    map.insert("fields".into(), encoded(&version.fields));
+    map.insert("routed".into(), encoded(&version.routed));
+    map.insert("failure".into(), encoded(&version.failure));
+    map.insert("discarded".into(), Value::Bool(discarded));
+    map.insert("purged".into(), Value::Bool(purged));
+    map.insert("metadata".into(), Value::Object(metadata));
+    Value::Object(map)
+}
+
+fn asset_doc_value(
+    key: &str,
+    asset: &Asset,
+    lock_files: &BTreeMap<String, File>,
+    previous: Option<&Value>,
+) -> Value {
+    let prev_versions = previous.and_then(|old| object(old, "versions"));
+    let mut versions = Map::new();
+    let mut live_vids = BTreeSet::new();
+
+    for (version, is_discarded) in asset
+        .versions
+        .iter()
+        .map(|v| (v, false))
+        .chain(asset.discarded.iter().map(|v| (v, true)))
+    {
+        if version.id.is_empty() {
+            continue;
+        }
+        live_vids.insert(version.id.clone());
+        let old_v = prev_versions.and_then(|map| map.get(&version.id));
+        let original_number = old_v
+            .and_then(|v| v.get("original_number").and_then(Value::as_u64))
+            .map(|n| (n as u32).max(1))
+            .unwrap_or_else(|| version.original_number.unwrap_or(version.number).max(1));
+        let full_text = asset.text_of(version.number).map(str::to_owned);
+        let vdoc = version_doc_value(
+            version,
+            &version.id,
+            original_number,
+            is_discarded,
+            false,
+            full_text,
+            lock_files,
+            old_v,
+        );
+        versions.insert(version.id.clone(), vdoc);
+    }
+
+    // Any version previously present in Automerge that is no longer in `versions`/`discarded`
+    // stays as a monotone `purged: true` tombstone retaining its `original_number` so display
+    // numbers are never reused.
+    if let Some(prev_versions) = prev_versions {
+        for (old_vid, old_v) in prev_versions {
+            if live_vids.contains(old_vid) {
+                continue;
+            }
+            let mut tomb = old_v.clone();
+            if let Some(obj) = tomb.as_object_mut() {
+                obj.insert("purged".into(), Value::Bool(true));
+            }
+            versions.insert(old_vid.clone(), tomb);
+        }
+    }
+
+    let mut map = Map::new();
+    map.insert("present".into(), Value::Bool(true));
+    map.insert("name".into(), Value::String(asset.name.clone()));
+    map.insert("kind".into(), Value::String(asset.kind.clone()));
+    map.insert("deleted_ms".into(), json!(asset.deleted_ms));
+    map.insert("held".into(), json!(asset.held));
+    if key.contains(TOMBSTONE) && asset.deleted_ms.is_none() {
+        map.insert("tombstone".into(), Value::Bool(true));
+    }
+    map.insert("versions".into(), Value::Object(versions));
+    Value::Object(map)
+}
+
+fn retire_asset_records<'a>(records: &mut Records, live: impl Iterator<Item = &'a str>) {
+    let live: BTreeSet<_> = live.collect();
+    for (id, row) in records.iter_mut() {
+        if live.contains(id.as_str()) {
+            continue;
+        }
+        let needs_retire = present(row)
+            || !row["deleted_ms"].is_null()
+            || !row["held"].is_null()
+            || object(row, "versions").is_some_and(|versions| {
+                versions.values().any(|v| !v["purged"].as_bool().unwrap_or(false))
+            });
+        if !needs_retire {
+            continue;
+        }
+        let row_mut = Arc::make_mut(row);
+        row_mut["present"] = Value::Bool(false);
+        row_mut["deleted_ms"] = Value::Null;
+        row_mut["held"] = Value::Null;
+        if let Some(versions) = row_mut.get_mut("versions").and_then(Value::as_object_mut) {
+            for v in versions.values_mut() {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("purged".into(), Value::Bool(true));
+                }
+            }
+        }
+    }
+}
+
+/// Incremental per-`asset_id`, per-`version_id`, and per-field Automerge writer for `ROOT["assets"]`.
+/// Unchanged versions are skipped completely so adding a take or toggling `discarded` is O(1).
+fn put_asset_record(
+    doc: &mut AutoCommit,
+    records: &ObjId,
+    id: &str,
+    before: Option<&Value>,
+    after: &Map<String, Value>,
+) -> Result<(), Error> {
+    let conflict = doc.get_all(records, id).map_err(invalid)?.len() > 1;
+    let (held, reused) = match (!conflict)
+        .then(|| doc.get(records, id).map_err(invalid))
+        .transpose()?
+        .flatten()
+    {
+        Some((AmValue::Object(ObjType::Map), held)) => (held, true),
+        _ => (doc.put_object(records, id, ObjType::Map).map_err(invalid)?, false),
+    };
+    let old_asset = before.filter(|_| reused).and_then(Value::as_object);
+    if let Some(old_map) = old_asset {
+        for key in old_map.keys().filter(|key| !after.contains_key(*key)) {
+            doc.delete(&held, key.as_str()).map_err(invalid)?;
+        }
+    } else {
+        let keys: Vec<String> = doc.keys(&held).collect();
+        for key in keys.iter().filter(|key| !after.contains_key(*key)) {
+            doc.delete(&held, key.as_str()).map_err(invalid)?;
+        }
+    }
+    for (key, value) in after {
+        let old_val = old_asset.and_then(|m| m.get(key));
+        if old_val == Some(value) {
+            continue;
+        }
+        if key == "versions"
+            && let Some(wanted_versions) = value.as_object()
+        {
+            let v_conflict = reused && doc.get_all(&held, "versions").map_err(invalid)?.len() > 1;
+            let (versions_obj, v_reused) = match (reused && !v_conflict)
+                .then(|| doc.get(&held, "versions").map_err(invalid))
+                .transpose()?
+                .flatten()
+            {
+                Some((AmValue::Object(ObjType::Map), obj)) => (obj, true),
+                _ => (doc.put_object(&held, "versions", ObjType::Map).map_err(invalid)?, false),
+            };
+            let old_versions = old_val.filter(|_| v_reused).and_then(Value::as_object);
+            if let Some(old_vmap) = old_versions {
+                for vid in old_vmap.keys().filter(|vid| !wanted_versions.contains_key(*vid)) {
+                    doc.delete(&versions_obj, vid.as_str()).map_err(invalid)?;
+                }
+            } else if v_reused {
+                let keys: Vec<String> = doc.keys(&versions_obj).collect();
+                for vid in keys.iter().filter(|vid| !wanted_versions.contains_key(*vid)) {
+                    doc.delete(&versions_obj, vid.as_str()).map_err(invalid)?;
+                }
+            }
+            for (vid, v_val) in wanted_versions {
+                let old_v = old_versions.and_then(|m| m.get(vid));
+                if old_v == Some(v_val) {
+                    continue;
+                }
+                put_version_record(doc, &versions_obj, vid, old_v, v_val)?;
+            }
+        } else {
+            put_changed(doc, &held, Prop::Map(key.clone()), old_val, value, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn put_version_record(
+    doc: &mut AutoCommit,
+    versions: &ObjId,
+    vid: &str,
+    before: Option<&Value>,
+    after: &Value,
+) -> Result<(), Error> {
+    let Some(wanted) = after.as_object() else {
+        return put_changed(doc, versions, Prop::Map(vid.to_owned()), before, after, false);
+    };
+    let conflict = doc.get_all(versions, vid).map_err(invalid)?.len() > 1;
+    let (ver_obj, reused) = match (!conflict)
+        .then(|| doc.get(versions, vid).map_err(invalid))
+        .transpose()?
+        .flatten()
+    {
+        Some((AmValue::Object(ObjType::Map), obj)) => (obj, true),
+        _ => (doc.put_object(versions, vid, ObjType::Map).map_err(invalid)?, false),
+    };
+    let old_map = before.filter(|_| reused).and_then(Value::as_object);
+    if let Some(old_map) = old_map {
+        for key in old_map.keys().filter(|key| !wanted.contains_key(*key)) {
+            doc.delete(&ver_obj, key.as_str()).map_err(invalid)?;
+        }
+    } else {
+        let keys: Vec<String> = doc.keys(&ver_obj).collect();
+        for key in keys.iter().filter(|key| !wanted.contains_key(*key)) {
+            doc.delete(&ver_obj, key.as_str()).map_err(invalid)?;
+        }
+    }
+    for (key, value) in wanted {
+        let old_val = old_map.and_then(|m| m.get(key));
+        if old_val == Some(value) {
+            continue;
+        }
+        put_changed(doc, &ver_obj, Prop::Map(key.clone()), old_val, value, false)?;
+    }
+    Ok(())
+}
+
+struct RawVersionDoc {
+    id: String,
+    original_number: u32,
+    discarded: bool,
+    purged: bool,
+    raw: Value,
+}
+
+struct RawAssetDoc {
+    id: String,
+    present: bool,
+    name: String,
+    kind: String,
+    deleted_ms: Option<i64>,
+    held: Option<String>,
+    tombstone: bool,
+    versions: BTreeMap<String, RawVersionDoc>,
+}
+
+fn map_objs_at(doc: &AutoCommit, parent: &ObjId, key: &str) -> Vec<ObjId> {
+    doc.get_all(parent, key)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|(val, obj)| matches!(val, AmValue::Object(ObjType::Map | ObjType::Table)).then_some(obj))
+        .collect()
+}
+
+fn has_asset_container_conflict(doc: &AutoCommit) -> bool {
+    let assets_objs = map_objs_at(doc, &ROOT, "assets");
+    if assets_objs.len() > 1 {
+        return true;
+    }
+    for assets_obj in &assets_objs {
+        let keys: Vec<String> = doc.keys(assets_obj).collect();
+        for asset_id in keys {
+            let asset_objs = map_objs_at(doc, assets_obj, &asset_id);
+            if asset_objs.len() > 1 {
+                return true;
+            }
+            for asset_obj in &asset_objs {
+                let versions_objs = map_objs_at(doc, asset_obj, "versions");
+                if versions_objs.len() > 1 {
+                    return true;
+                }
+                for versions_obj in &versions_objs {
+                    let vids: Vec<String> = doc.keys(versions_obj).collect();
+                    for vid in vids {
+                        let ver_objs = map_objs_at(doc, versions_obj, &vid);
+                        if ver_objs.len() > 1 {
+                            return true;
+                        }
+                        for ver_obj in &ver_objs {
+                            let meta_objs = map_objs_at(doc, ver_obj, "metadata");
+                            if meta_objs.len() > 1 {
+                                return true;
+                            }
+                            for meta_obj in &meta_objs {
+                                let outputs: Vec<String> = doc.keys(meta_obj).collect();
+                                for out in outputs {
+                                    if map_objs_at(doc, meta_obj, &out).len() > 1 {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Reads `ROOT["assets"]` directly from the Automerge document via `get_all` so add-wins
+/// monotone `purged` tombstones and any concurrently created maps are unioned losslessly.
+fn read_raw_assets_from_doc(doc: &AutoCommit) -> Result<BTreeMap<String, RawAssetDoc>, Error> {
+    let assets_objs = map_objs_at(doc, &ROOT, "assets");
+    let mut asset_ids = BTreeSet::new();
+    for obj in &assets_objs {
+        asset_ids.extend(doc.keys(obj));
+    }
+    let mut out = BTreeMap::new();
+    for asset_id in asset_ids {
+        let mut asset_objs = Vec::new();
+        for assets_obj in &assets_objs {
+            asset_objs.extend(map_objs_at(doc, assets_obj, &asset_id));
+        }
+        if asset_objs.is_empty() {
+            continue;
+        }
+        let mut materialized_assets = Vec::with_capacity(asset_objs.len());
+        for obj in &asset_objs {
+            materialized_assets.push(materialize(doc, obj, AmValue::Object(ObjType::Map), "", None)?);
+        }
+        // `get_all` returns alternatives in deterministic OpId order; the last entry matches `doc.get` winner.
+        let winner = materialized_assets.last().expect("non-empty");
+        let is_present = if materialized_assets.len() > 1 {
+            materialized_assets.iter().any(present)
+        } else {
+            present(winner)
+        };
+        let name = materialized_assets
+            .iter()
+            .rev()
+            .map(|v| text(v, "name"))
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        let kind = materialized_assets
+            .iter()
+            .rev()
+            .map(|v| text(v, "kind"))
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        let deleted_ms = materialized_assets
+            .iter()
+            .rev()
+            .find_map(|v| v.get("deleted_ms").and_then(Value::as_i64));
+        let held = materialized_assets
+            .iter()
+            .rev()
+            .find_map(|v| v.get("held").and_then(Value::as_str).map(str::to_owned));
+        let tombstone = materialized_assets
+            .iter()
+            .any(|v| v.get("tombstone").and_then(Value::as_bool).unwrap_or(false));
+
+        let mut versions_objs = Vec::new();
+        for obj in &asset_objs {
+            versions_objs.extend(map_objs_at(doc, obj, "versions"));
+        }
+        let mut vids = BTreeSet::new();
+        for obj in &versions_objs {
+            vids.extend(doc.keys(obj));
+        }
+
+        let mut versions = BTreeMap::new();
+        for vid in vids {
+            let mut ver_objs = Vec::new();
+            for versions_obj in &versions_objs {
+                ver_objs.extend(map_objs_at(doc, versions_obj, &vid));
+            }
+            if ver_objs.is_empty() {
+                continue;
+            }
+            // Add-wins monotone tombstone: if ANY concurrent alternative is `true`, stays `true`.
+            let purged = ver_objs.iter().any(|ver_obj| {
+                doc.get_all(ver_obj, "purged")
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .any(|(val, _)| {
+                        matches!(val, AmValue::Scalar(s) if matches!(s.as_ref(), ScalarValue::Boolean(true)))
+                    })
+            });
+            let mut mat_vers = Vec::with_capacity(ver_objs.len());
+            for obj in &ver_objs {
+                mat_vers.push(materialize(doc, obj, AmValue::Object(ObjType::Map), "", None)?);
+            }
+            let original_number = mat_vers
+                .iter()
+                .filter_map(|v| v.get("original_number").and_then(Value::as_u64))
+                .map(|n| (n as u32).max(1))
+                .min()
+                .unwrap_or(1);
+            let mut raw = mat_vers.pop().expect("non-empty");
+            let discarded = raw.get("discarded").and_then(Value::as_bool).unwrap_or(false);
+
+            // Union nested `metadata` maps across all concurrent `ver_obj` / `metadata` / `output` objects
+            // so concurrent edits to distinct keys always converge cleanly.
+            let mut merged_meta: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+            for ver_obj in &ver_objs {
+                for meta_obj in map_objs_at(doc, ver_obj, "metadata") {
+                    let outputs: Vec<String> = doc.keys(&meta_obj).collect();
+                    for output in outputs {
+                        let entry = merged_meta.entry(output.clone()).or_default();
+                        for out_obj in map_objs_at(doc, &meta_obj, &output) {
+                            if let Value::Object(map) =
+                                materialize(doc, &out_obj, AmValue::Object(ObjType::Map), "", None)?
+                            {
+                                for (k, v) in map {
+                                    entry.insert(k, v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(obj) = raw.as_object_mut() {
+                obj.insert("id".into(), Value::String(vid.clone()));
+                obj.insert("original_number".into(), json!(original_number));
+                obj.insert("purged".into(), Value::Bool(purged));
+                obj.insert(
+                    "metadata".into(),
+                    Value::Object(
+                        merged_meta
+                            .into_iter()
+                            .map(|(k, v)| (k, Value::Object(v)))
+                            .collect(),
+                    ),
+                );
+            }
+            versions.insert(
+                vid.clone(),
+                RawVersionDoc {
+                    id: vid,
+                    original_number,
+                    discarded,
+                    purged,
+                    raw,
+                },
+            );
+        }
+
+        out.insert(
+            asset_id.clone(),
+            RawAssetDoc {
+                id: asset_id,
+                present: is_present,
+                name,
+                kind,
+                deleted_ms,
+                held,
+                tombstone,
+                versions,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn merged_asset_records_from_doc(doc: &AutoCommit) -> Result<Records, Error> {
+    let raw_assets = read_raw_assets_from_doc(doc)?;
+    let mut records = Records::new();
+    for (id, asset) in raw_assets {
+        let mut versions = Map::new();
+        for (vid, v) in asset.versions {
+            versions.insert(vid, v.raw);
+        }
+        let mut map = Map::new();
+        map.insert("present".into(), Value::Bool(asset.present));
+        map.insert("name".into(), Value::String(asset.name));
+        map.insert("kind".into(), Value::String(asset.kind));
+        map.insert("deleted_ms".into(), json!(asset.deleted_ms));
+        map.insert("held".into(), json!(asset.held));
+        if asset.tombstone && asset.deleted_ms.is_none() {
+            map.insert("tombstone".into(), Value::Bool(true));
+        }
+        map.insert("versions".into(), Value::Object(versions));
+        records.insert(id, Arc::new(Value::Object(map)));
+    }
+    Ok(records)
+}
+
+fn decode_version_doc(raw: &Value, id: &str, local_run: Option<u64>) -> Result<Version, Error> {
+    let files: folder::Files = raw
+        .get("files")
+        .filter(|v| !v.is_null())
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default();
+    let raw_meta: folder::Metadata = raw
+        .get("metadata")
+        .filter(|v| !v.is_null())
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default();
+    let metadata = raw_meta
+        .into_iter()
+        .filter(|(_, map)| !map.is_empty())
+        .collect();
+    Ok(Version {
+        id: id.to_owned(),
+        number: 0,
+        original_number: None,
+        inputs: text(raw, "inputs"),
+        files,
+        metadata,
+        seed: raw.get("seed").and_then(Value::as_u64),
+        imported: raw.get("imported").and_then(Value::as_bool).unwrap_or(false),
+        seams: raw.get("seams").filter(|v| !v.is_null()).map(decode).transpose()?,
+        run: local_run,
+        run_id: raw.get("run_id").filter(|v| !v.is_null()).map(decode).transpose()?,
+        execution_ms: raw.get("execution_ms").and_then(Value::as_u64).unwrap_or(0),
+        tool: raw.get("tool").and_then(Value::as_str).map(str::to_owned),
+        pickup: raw.get("pickup").filter(|v| !v.is_null()).map(decode).transpose()?,
+        clips: raw.get("clips").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
+        fps: raw.get("fps").and_then(Value::as_f64).unwrap_or(0.0),
+        without: raw.get("without").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
+        warnings: raw.get("warnings").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
+        text: raw.get("text").and_then(Value::as_str).map(str::to_owned),
+        fields: raw.get("fields").filter(|v| !v.is_null()).map(decode).transpose()?,
+        routed: raw.get("routed").filter(|v| !v.is_null()).map(decode).transpose()?,
+        failure: raw.get("failure").filter(|v| !v.is_null()).map(decode).transpose()?,
+    })
+}
+
+/// Pure, deterministic display number allocation across all replicas and merge orders.
+/// Purged versions still participate in the walk so their display numbers are never reused.
+fn project_asset_numbers(
+    mut entries: Vec<RawVersionDoc>,
+    local_runs: &BTreeMap<String, u64>,
+) -> Result<(Vec<Version>, Vec<Version>, u32), Error> {
+    entries.sort_by(|a, b| (a.original_number, &a.id).cmp(&(b.original_number, &b.id)));
+    let mut prev = 0u32;
+    let mut last_text: Option<String> = None;
+    let mut versions = Vec::new();
+    let mut discarded = Vec::new();
+    for entry in entries {
+        let claimed = entry.original_number.max(1);
+        let assigned = claimed.max(
+            prev.checked_add(1)
+                .ok_or_else(|| Error::conflict("vault_take_number", "No free take number."))?,
+        );
+        prev = assigned;
+        if entry.purged {
+            continue;
+        }
+        let mut take = decode_version_doc(&entry.raw, &entry.id, local_runs.get(&entry.id).copied())?;
+        take.number = assigned;
+        take.original_number = (claimed != assigned).then_some(claimed);
+        let full_text = take.text.take();
+        take.text = full_text.clone().filter(|t| Some(t) != last_text.as_ref());
+        last_text = full_text.or(last_text);
+        if entry.discarded {
+            discarded.push(take);
+        } else {
+            versions.push(take);
+        }
+    }
+    Ok((versions, discarded, prev))
+}
+
+fn project_assets_from_doc(
+    doc: &AutoCommit,
+    projection: &Projection,
+    local_assets: &BTreeMap<String, Asset>,
+) -> Result<BTreeMap<String, Asset>, Error> {
+    let raw_assets = read_raw_assets_from_doc(doc)?;
+    let boxes = root_records(projection, "boxes");
+
+    // Index host-local state by immutable `asset.id` so local-only `tried`, `failed`,
+    // `numbered`, and `Version.run` survive projection intact.
+    let local_by_id: BTreeMap<&str, &Asset> = local_assets
+        .values()
+        .filter(|asset| !asset.id.is_empty())
+        .map(|asset| (asset.id.as_str(), asset))
+        .collect();
+
+    let mut tombstones: Vec<(String, Asset)> = Vec::new();
+    let mut live_assets: Vec<(String, Asset)> = Vec::new();
+    let mut other_assets: Vec<(String, Asset)> = Vec::new();
+
+    for (asset_id, raw) in raw_assets {
+        if !raw.present {
+            continue;
+        }
+        let local = local_by_id.get(asset_id.as_str()).copied();
+        let local_runs: BTreeMap<String, u64> = local
+            .into_iter()
+            .flat_map(Asset::on_record)
+            .filter_map(|v| Some((v.id.clone(), v.run?)))
+            .collect();
+        let entries: Vec<RawVersionDoc> = raw.versions.into_values().collect();
+        let (versions, discarded, numbered) = project_asset_numbers(entries, &local_runs)?;
+
+        let mut asset = Asset {
+            id: asset_id.clone(),
+            name: raw.name,
+            kind: raw.kind,
+            versions,
+            numbered: local.map_or(numbered, |l| numbered.max(l.numbered)),
+            discarded,
+            tried: local.and_then(|l| l.tried.clone()),
+            failed: local.and_then(|l| l.failed.clone()),
+            deleted_ms: raw.deleted_ms,
+            held: raw.held,
+        };
+
+        if asset.deleted_ms.is_some() || raw.tombstone {
+            let base = name_key(&asset.name);
+            let base = if base.is_empty() { asset.id.clone() } else { base };
+            tombstones.push((format!("{base}{TOMBSTONE}1"), asset));
+        } else if let Some(row) = boxes.and_then(|rows| rows.get(&asset.id)).filter(|row| present(row)) {
+            let live_name = text(row, "name");
+            if !live_name.is_empty() {
+                asset.name = live_name;
+            }
+            let desired = name_key(&asset.name);
+            let preferred = if desired.is_empty() { asset.id.clone() } else { desired };
+            live_assets.push((preferred, asset));
+        } else {
+            let desired = name_key(&asset.name);
+            let preferred = if desired.is_empty() { asset.id.clone() } else { desired };
+            other_assets.push((preferred, asset));
+        }
+    }
+
+    // Preserve pure local-only remnant assets (no canonical content, not in `ROOT["assets"]`).
+    let projected_ids: BTreeSet<String> = tombstones
+        .iter()
+        .chain(&live_assets)
+        .chain(&other_assets)
+        .map(|(_, a)| a.id.clone())
+        .collect();
+    let mut remnants = Vec::new();
+    for (key, local) in local_assets {
+        if has_canonical_content(local) {
+            continue;
+        }
+        if !local.id.is_empty() && projected_ids.contains(&local.id) {
+            continue;
+        }
+        remnants.push((key.clone(), local.clone()));
+    }
+
+    tombstones.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+    live_assets.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+    other_assets.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+
+    let mut result = BTreeMap::new();
+    for (key, asset) in tombstones {
+        super::db::insert_asset_entry(&mut result, key, asset);
+    }
+    for (key, asset) in live_assets {
+        super::db::insert_asset_entry(&mut result, key, asset);
+    }
+    for (key, asset) in other_assets {
+        super::db::insert_asset_entry(&mut result, key, asset);
+    }
+    for (key, asset) in remnants {
+        if !result.contains_key(&key) {
+            result.insert(key, asset);
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

@@ -49,7 +49,7 @@ use crate::{
 #[path = "vault_sync_tests.rs"]
 mod tests;
 
-const SYNC_PAYLOAD_VERSION: u32 = 1;
+const SYNC_PAYLOAD_VERSION: u32 = 2;
 const HELD_BATCH_LIMIT: usize = 10_000;
 const LOG_PAGE_LIMIT: u32 = 256;
 
@@ -110,8 +110,6 @@ pub(super) struct PeerSyncCursor {
     #[serde(default)]
     synced_heads: Vec<String>,
     #[serde(default)]
-    pub(super) synced_takes: BTreeMap<String, db::TakeState>,
-    #[serde(default)]
     // Only our own acknowledged appends beyond a gap need separate tracking.
     applied_envelopes: BTreeSet<String>,
     #[serde(default)]
@@ -165,7 +163,7 @@ struct SyncEnvelopePayload {
     /// Media files present in the project (`bare_64_hex_sha256` -> bare extension).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     media_files: BTreeMap<String, String>,
-    /// Project asset version metadata preserved across sync and clone.
+    /// Legacy v1 asset version metadata (v2 emits `None`; canonical assets live in Automerge `ROOT["assets"]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lock_assets: Option<BTreeMap<String, folder::Asset>>,
     /// Project file row metadata preserved across sync and clone.
@@ -650,8 +648,25 @@ async fn sync_project_dir_with_gate(
             "This backup has unread edits under the previous keys. Restore and reconcile that generation before rotating.",
         ));
     }
+    // Lazy one-time migration for a pre-`ROOT["assets"]` local `project.db` when there are
+    // no newer remote envelopes to pull (when pulling, `apply_synced_merge` migrates atomically).
+    if remote_latest_seq <= cursor.last_synced_seq
+        && !snapshot.doc.has_assets_namespace()
+        && !snapshot.lock.assets.is_empty()
+    {
+        let _read = admit_opt(gate_root).await?;
+        let db_for_migrate = db_path.clone();
+        if let Some(migrated) = tokio::task::spawn_blocking(move || {
+            db::migrate_assets_if_needed(&db_for_migrate)
+        })
+        .await
+        .map_err(|_| Error::internal("vault_sync_join", "vault sync migrate task stopped"))??
+        {
+            snapshot = migrated;
+        }
+    }
+
     let mut had_local_crdt_changes = cursor.heads_changed(&snapshot.doc);
-    let mut had_local_take_changes = cursor.synced_takes != db::take_states(&snapshot.lock);
     let pre_pull_media_digest = media_inventory_digest(&pre_pull_media);
     let had_local_media_changes =
         remote_latest_seq == 0 || pre_pull_media_digest != cursor.pushed_media_digest;
@@ -663,7 +678,8 @@ async fn sync_project_dir_with_gate(
         deltas_applied: pulled_deltas,
         am_chunks: pulled_am_chunks,
         media_files: pulled_media_files,
-        lock: pulled_lock,
+        legacy_lock_assets: pulled_legacy_assets,
+        lock_files: pulled_lock_files,
         project_code: pulled_project_code,
         project_key: pulled_project_key,
     } = if remote_latest_seq > cursor.last_synced_seq {
@@ -705,18 +721,18 @@ async fn sync_project_dir_with_gate(
 
     #[cfg(test)]
     tests::checkpoint(view_dir, tests::Step::Merge).await;
-    // 5. Commit pulled Automerge deltas + lock metadata into local `project.db` (bounded local gate).
+    // 5. Commit pulled Automerge deltas + file metadata into local `project.db` (bounded local gate).
     if pulled_deltas > 0 {
         let _read = admit_opt(gate_root).await?;
         let db_for_merge = db_path.clone();
         let merge_cursor = cursor.clone();
-        (snapshot, had_local_crdt_changes, had_local_take_changes) =
+        (snapshot, had_local_crdt_changes) =
             tokio::task::spawn_blocking(move || {
                 db::apply_synced_merge(
                     &db_for_merge,
                     &pulled_am_chunks,
-                    &pulled_lock.assets,
-                    &pulled_lock.files,
+                    &pulled_legacy_assets,
+                    &pulled_lock_files,
                     pulled_project_code.as_deref(),
                     pulled_project_key.as_deref(),
                     &merge_cursor,
@@ -826,7 +842,6 @@ async fn sync_project_dir_with_gate(
     let mut pushed_deltas = 0u64;
     let need_push = remote_latest_seq == 0
         || rotating
-        || had_local_take_changes
         || had_local_crdt_changes
         || had_local_media_changes
         || uploaded_blobs > 0;
@@ -854,7 +869,7 @@ async fn sync_project_dir_with_gate(
             project_key: snapshot.project_key.clone(),
             automerge_b64: STANDARD.encode(&am_bytes),
             media_files: local_media.clone(),
-            lock_assets: Some(snapshot.lock.assets.clone()),
+            lock_assets: None,
             lock_files: Some(snapshot.lock.files.clone()),
         };
         let payload_bytes = serde_json::to_vec(&payload)
@@ -923,7 +938,6 @@ async fn sync_project_dir_with_gate(
 
     cursor.generation = generation;
     cursor.synced_heads = snapshot.doc.heads();
-    cursor.synced_takes = db::take_states(&snapshot.lock);
     if need_push {
         cursor.pushed_media_digest = media_inventory_digest(&local_media);
     } else if !pulled_media_files.is_empty() {
@@ -1020,7 +1034,8 @@ struct PulledLog {
     deltas_applied: u64,
     am_chunks: Vec<Vec<u8>>,
     media_files: BTreeMap<String, String>,
-    lock: folder::Lock,
+    legacy_lock_assets: Vec<BTreeMap<String, folder::Asset>>,
+    lock_files: BTreeMap<String, folder::File>,
     project_code: Option<String>,
     project_key: Option<String>,
 }
@@ -1038,7 +1053,8 @@ async fn pull_log(
     let mut deltas_applied = 0;
     let mut am_chunks = Vec::new();
     let mut media_files = BTreeMap::new();
-    let mut lock = folder::Lock::default();
+    let mut legacy_lock_assets = Vec::new();
+    let mut lock_files = BTreeMap::new();
     let mut project_code = None;
     let mut project_key = None;
     loop {
@@ -1066,7 +1082,7 @@ async fn pull_log(
                     format!("corrupt decrypted sync envelope payload: {e}"),
                 )
             })?;
-            if payload.version != SYNC_PAYLOAD_VERSION {
+            if !matches!(payload.version, 1 | SYNC_PAYLOAD_VERSION) {
                 return Err(Error::validation(
                     "vault_sync_version",
                     format!(
@@ -1087,13 +1103,16 @@ async fn pull_log(
             for (sha, ext) in payload.media_files {
                 media_files.insert(sha, ext);
             }
-            if let Some(assets) = payload.lock_assets {
-                db::merge_assets(&mut lock.assets, &assets)?;
+            if payload.version == 1
+                && let Some(assets) = payload.lock_assets
+                && !assets.is_empty()
+            {
+                legacy_lock_assets.push(assets);
             }
             if let Some(files) = payload.lock_files {
                 for (k, v) in files {
                     if folder::valid_sha256(&k) && folder::valid_ext(&v.ext) {
-                        lock.files.insert(k, folder::File { row: true, ..v });
+                        lock_files.insert(k, folder::File { row: true, ..v });
                     }
                 }
             }
@@ -1121,7 +1140,8 @@ async fn pull_log(
         deltas_applied,
         am_chunks,
         media_files,
-        lock,
+        legacy_lock_assets,
+        lock_files,
         project_code,
         project_key,
     })
@@ -1148,7 +1168,8 @@ pub(crate) async fn materialize_cloned_view(
         deltas_applied,
         am_chunks,
         media_files,
-        mut lock,
+        legacy_lock_assets,
+        lock_files,
         project_code,
         project_key,
     } = pull_log(client, machine_name, &keys, &mut cursor).await?;
@@ -1204,6 +1225,18 @@ pub(crate) async fn materialize_cloned_view(
         }
         let mut doc = crdt::Document::from_automerge(am, &db_path)?;
         let heads = doc.heads();
+        let mut lock = folder::Lock {
+            files: lock_files,
+            ..Default::default()
+        };
+        if !doc.has_assets_namespace() && !legacy_lock_assets.is_empty() {
+            let sources: Vec<&BTreeMap<String, folder::Asset>> = legacy_lock_assets.iter().collect();
+            doc.import_legacy_assets(&sources, &lock.files, false)?;
+        }
+        if doc.has_assets_namespace() {
+            doc.coalesce_asset_conflicts()?;
+            lock.assets = doc.project_assets(&BTreeMap::new())?;
+        }
         doc.reconcile_take_pins(&mut lock)?;
         let synced_at_ms = now_ms();
         let mut peers = BTreeMap::new();
@@ -1213,7 +1246,6 @@ pub(crate) async fn materialize_cloned_view(
                 generation,
                 last_synced_seq: cursor.last_synced_seq,
                 synced_heads: heads,
-                synced_takes: db::take_states(&lock),
                 applied_envelopes: cursor.applied_envelopes,
                 pushed_media_digest: media_digest,
                 last_sync_at_ms: synced_at_ms,

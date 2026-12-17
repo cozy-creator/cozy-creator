@@ -137,3 +137,163 @@ fn native_corruption_and_missing_identity_never_fall_back_to_sql() {
     assert!(load(&fresh_conn, &fresh).is_ok(), "the native stream and its recorded heads still match");
     assert!(identity(&fresh_conn).is_none());
 }
+
+#[test]
+fn local_only_mutations_do_not_commit_automerge_or_break_integrity() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(DB);
+    let mut conn = current(&path);
+    let before = load(&conn, &path).unwrap();
+    let mut after = before.clone();
+    {
+        let lock = Arc::make_mut(&mut after.lock);
+        let asset = lock.asset_mut("art", "image");
+        asset.list(Version {
+            id: "v1-id".into(),
+            number: 1,
+            files: BTreeMap::from([("image".into(), "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into())]),
+            text: Some("initial prompt".into()),
+            run: Some(10),
+            ..Default::default()
+        });
+        asset.numbered = 1;
+    }
+    commit(&mut conn, &path, &before, &mut after, &Extra::default(), vec![], || (), || ()).unwrap();
+    assert!(integrity(&conn, &path).unwrap().is_empty());
+
+    let heads_before: String = conn.query_row("SELECT heads FROM crdt_document WHERE id = 1", [], |r| r.get(0)).unwrap();
+    let snap_before: Vec<u8> = conn.query_row("SELECT snapshot FROM crdt_document WHERE id = 1", [], |r| r.get(0)).unwrap();
+
+    // Mutate only local-only fields: Asset.tried, Asset.failed, Asset.numbered, Version.run,
+    // plus a pure local-only remnant asset with no versions.
+    let loaded = load(&conn, &path).unwrap();
+    let mut local_only = loaded.clone();
+    {
+        let lock = Arc::make_mut(&mut local_only.lock);
+        let asset = lock.asset_mut("art", "image");
+        asset.tried = Some(super::super::folder::Tried { inputs: "abc".into(), seed: 99 });
+        asset.failed = Some(super::super::folder::Failed {
+            inputs: Some("abc".into()),
+            error: Error::new(Kind::Unavailable, "render_failed", "gpu timeout"),
+            run: Some(11),
+        });
+        asset.numbered = 2;
+        asset.versions[0].run = Some(42);
+
+        let remnant = lock.asset_mut("draft_only", "image");
+        remnant.tried = Some(super::super::folder::Tried { inputs: "xyz".into(), seed: 7 });
+        remnant.numbered = 1;
+    }
+    commit(&mut conn, &path, &loaded, &mut local_only, &Extra::default(), vec![], || (), || ()).unwrap();
+
+    let heads_after: String = conn.query_row("SELECT heads FROM crdt_document WHERE id = 1", [], |r| r.get(0)).unwrap();
+    let snap_after: Vec<u8> = conn.query_row("SELECT snapshot FROM crdt_document WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(heads_after, heads_before, "local-only mutations must not advance Automerge heads");
+    assert_eq!(snap_after, snap_before, "local-only mutations must not append Automerge bytes");
+    assert!(integrity(&conn, &path).unwrap().is_empty(), "local-only mutations must not break db::integrity");
+
+    // Fast-path load preserves all local-only fields.
+    let reloaded = load(&conn, &path).unwrap();
+    let art = reloaded.lock.asset("art").unwrap();
+    assert_eq!(art.tried.as_ref().map(|t| t.seed), Some(99));
+    assert_eq!(art.failed.as_ref().map(|f| f.error.code.as_str()), Some("render_failed"));
+    assert_eq!(art.numbered, 2);
+    assert_eq!(art.versions[0].run, Some(42));
+    assert_eq!(reloaded.lock.asset("draft_only").and_then(|a| a.tried.as_ref()).map(|t| t.seed), Some(7));
+
+    // Document-fallback load (simulated by clearing ROWS_AT) also preserves local-only fields.
+    conn.execute("DELETE FROM meta WHERE key = ?1", [ROWS_AT]).unwrap();
+    let fallback = load(&conn, &path).unwrap();
+    let art_fb = fallback.lock.asset("art").unwrap();
+    assert_eq!(art_fb.tried.as_ref().map(|t| t.seed), Some(99));
+    assert_eq!(art_fb.failed.as_ref().map(|f| f.error.code.as_str()), Some("render_failed"));
+    assert_eq!(art_fb.numbered, 2);
+    assert_eq!(art_fb.versions[0].run, Some(42));
+    assert_eq!(fallback.lock.asset("draft_only").and_then(|a| a.tried.as_ref()).map(|t| t.seed), Some(7));
+}
+
+#[test]
+fn lazy_migration_of_legacy_db_expands_delta_text_on_first_write_and_keeps_load_non_mutating() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(DB);
+    let mut conn = current(&path);
+    let before = load(&conn, &path).unwrap();
+    let mut with_takes = before.clone();
+    {
+        let lock = Arc::make_mut(&mut with_takes.lock);
+        let asset = lock.asset_mut("art", "image");
+        asset.list(Version {
+            id: "v1".into(),
+            number: 1,
+            files: BTreeMap::from([("image".into(), "sha256:1111111111111111111111111111111111111111111111111111111111111111".into())]),
+            text: Some("shared fox prompt".into()),
+            ..Default::default()
+        });
+        asset.list(Version {
+            id: "v2".into(),
+            number: 2,
+            files: BTreeMap::from([("image".into(), "sha256:2222222222222222222222222222222222222222222222222222222222222222".into())]),
+            text: Some("shared fox prompt".into()),
+            ..Default::default()
+        });
+        asset.list(Version {
+            id: "v3".into(),
+            number: 3,
+            files: BTreeMap::from([("image".into(), "sha256:3333333333333333333333333333333333333333333333333333333333333333".into())]),
+            text: Some("second prompt".into()),
+            ..Default::default()
+        });
+        asset.numbered = 3;
+        // Confirm Asset::list delta-compressed v2.text to None in SQLite.
+        assert_eq!(asset.version(2).unwrap().text, None);
+    }
+    commit(&mut conn, &path, &before, &mut with_takes, &Extra::default(), vec![], || (), || ()).unwrap();
+
+    // Simulate a legacy pre-ROOT["assets"] project.db by removing ROOT["assets"] from the Automerge doc.
+    {
+        let mut legacy_doc = read_document(&conn, &path).unwrap();
+        legacy_doc.doc.delete(automerge::ROOT, "assets").unwrap();
+        legacy_doc.doc.commit();
+        let kept = rows_kept(&conn, &path).unwrap().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        save_document(&tx, &path, &mut legacy_doc, 10, None).unwrap();
+        keep_rows_at(&tx, &path, kept).unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(!read_document(&conn, &path).unwrap().has_assets_namespace());
+
+    // Read-only load() must succeed without mutating crdt_document.
+    let snap_before_load: Vec<u8> = conn.query_row("SELECT snapshot FROM crdt_document WHERE id = 1", [], |r| r.get(0)).unwrap();
+    let loaded = load(&conn, &path).unwrap();
+    assert_eq!(loaded.lock.asset("art").unwrap().versions.len(), 3);
+    assert_eq!(loaded.lock.asset("art").unwrap().text_of(2), Some("shared fox prompt"));
+    let snap_after_load: Vec<u8> = conn.query_row("SELECT snapshot FROM crdt_document WHERE id = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(snap_before_load, snap_after_load, "db::load must stay non-mutating");
+    assert!(!read_document(&conn, &path).unwrap().has_assets_namespace());
+
+    // First CRDT write (even a box edit that does not touch lock.assets) lazily migrates
+    // SQLite lock_assets/versions into ROOT["assets"] with full expanded text.
+    let mut edited = changed(&loaded, "updated box words");
+    commit(&mut conn, &path, &loaded, &mut edited, &Extra::default(), vec![], || (), || ()).unwrap();
+    let migrated_doc = read_document(&conn, &path).unwrap();
+    assert!(migrated_doc.has_assets_namespace());
+    assert!(integrity(&conn, &path).unwrap().is_empty());
+
+    // Verify v2 stored FULL expanded prompt text in Automerge, independent of v1.
+    let after_mig = load(&conn, &path).unwrap();
+    let mut purged_v1 = after_mig.clone();
+    {
+        let asset = Arc::make_mut(&mut purged_v1.lock).asset_mut("art", "image");
+        asset.discard(1);
+        asset.clear_discarded(None);
+    }
+    commit(&mut conn, &path, &after_mig, &mut purged_v1, &Extra::default(), vec![], || (), || ()).unwrap();
+    let doc_after_purge = read_document(&conn, &path).unwrap();
+    let projected = doc_after_purge.project_assets(&BTreeMap::new()).unwrap();
+    let art_proj = &projected["art"];
+    assert_eq!(art_proj.versions.iter().map(|v| v.number).collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(art_proj.text_of(2), Some("shared fox prompt"));
+    assert_eq!(art_proj.text_of(3), Some("second prompt"));
+    assert_eq!(art_proj.numbered, 3);
+    assert!(integrity(&conn, &path).unwrap().is_empty());
+}
