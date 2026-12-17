@@ -857,6 +857,9 @@ impl<'a> Binder<'a> {
             let Some(value) = self.effective_value(field) else { continue };
             let carried = self.overridden_original_prompt(field);
             let bound = match (field.ty.plain(), value.as_ref(), carried.as_deref()) {
+                (Type::Str, Value::String(_), _) if self.call.enhanced_value(field).is_some() => {
+                    Some(value.as_ref().clone())
+                }
                 (Type::Prompt(kinds), Value::String(text), Some(orig)) => {
                     Some(self.prompt_with_carried(at, &ptr, kinds, text, Some(orig)))
                 }
@@ -1020,8 +1023,13 @@ impl<'a> Binder<'a> {
     /// Words: each text box is in them already, a version of words goes as its words, a tag stays, and any other box goes as its name, left out.
     fn words(&mut self, at: &str, text: &str) -> String {
         let mut said = vec![];
+        // A multimodal ask receives positional image labels in its already
+        // formatted prompt and system instructions. It has a separate images
+        // argument. Such positions are never reads of same-named media boxes.
+        let multimodal = matches!(at, "prompt" | "system")
+            && self.call.fields.get("images").and_then(Value::as_array).is_some_and(|files| !files.is_empty());
         let text = mentions_replaced(text, &mut |inner| {
-            if self.tag(inner) {
+            if self.tag(inner) || (multimodal && crate::rewrite::native_image_label(inner)) {
                 return None;
             }
             let mention = self.mention_of(inner)?;
