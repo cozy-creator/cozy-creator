@@ -2,7 +2,7 @@
 """Visual parity runner: Cozy Strassen (`cozy run`) vs fal.ai Oracle side-by-side contact sheets."""
 from __future__ import annotations
 
-import argparse, base64, io, json, mimetypes, os, shutil, subprocess, sys, tempfile, textwrap, time, urllib.error, urllib.request
+import argparse, base64, io, json, mimetypes, os, re, shutil, subprocess, sys, tempfile, textwrap, time, urllib.error, urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -222,6 +222,58 @@ def _extract_ask_texts(obj: object) -> list[str]:
     return []
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _extract_cozy_error(stderr: str, stdout: str, fallback: str = "cozy run failed", max_len: int = 240) -> str:
+    """Extract the real failure reason from `cozy run` output, filtering `next:` / `hint:` noise."""
+    raw_lines: list[str] = []
+    for stream in (stderr, stdout):
+        if stream:
+            raw_lines.extend(_ANSI_RE.sub("", line) for line in stream.splitlines())
+
+    # 1. Prefer explicit `error[...]` / `error:` lines (plus indented continuations and `cause:`).
+    for idx, line in enumerate(raw_lines):
+        stripped = line.strip()
+        lower = stripped.lower()
+        if lower.startswith("error[") or lower.startswith("error:"):
+            parts = [stripped]
+            for cont in raw_lines[idx + 1:]:
+                cont_stripped = cont.strip()
+                if not cont_stripped:
+                    break
+                cont_lower = cont_stripped.lower()
+                if cont_lower.startswith(("next:", "hint:")):
+                    break
+                if cont.startswith((" ", "\t")) or cont_lower.startswith("cause:"):
+                    parts.append(cont_stripped)
+                else:
+                    break
+            return " ".join(parts)[:max_len]
+
+    # 2. Otherwise filter out `next:` / `hint:` blocks and return the last meaningful line.
+    meaningful: list[str] = []
+    skip_indented = False
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            skip_indented = False
+            continue
+        lower = stripped.lower()
+        if lower.startswith(("next:", "hint:")):
+            skip_indented = True
+            continue
+        if skip_indented and line.startswith((" ", "\t")):
+            continue
+        skip_indented = False
+        meaningful.append(stripped)
+
+    if meaningful:
+        return meaningful[-1][:max_len]
+    non_empty = [line.strip() for line in raw_lines if line.strip()]
+    return (non_empty[-1] if non_empty else fallback)[:max_len]
+
+
 def rewrite_prompt(prompt: str, refs: list[Path], model: str, spec: ModelSpec, proj_dir: Path, proj_id: str | None, machine: str, calcifer_url: str) -> str:
     if calcifer_url and proj_id and not refs:
         try:
@@ -247,8 +299,8 @@ def rewrite_prompt(prompt: str, refs: list[Path], model: str, spec: ModelSpec, p
                 if texts:
                     return texts[0]
         if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["qwen4/ask failed"]
-            print(f"[rewrite] qwen4/ask exited {proc.returncode}: {err[0][:160]}; using raw prompt", file=sys.stderr)
+            err = _extract_cozy_error(proc.stderr, proc.stdout, "qwen4/ask failed", max_len=200)
+            print(f"[rewrite] qwen4/ask exited {proc.returncode}: {err}; using raw prompt", file=sys.stderr)
         else:
             print("[rewrite] qwen4/ask returned no texts in JSON output; using raw prompt", file=sys.stderr)
     except Exception as e:
@@ -272,8 +324,8 @@ def run_cozy(spec: ModelSpec, prompt: str, refs: list[Path], out_png: Path, seed
     try:
         proc = subprocess.run(["cozy", "run", spec.cozy, "--on", machine, "--input", str(exp_dir / "req.json"), "-o", str(exp_dir)], cwd=proj_dir, capture_output=True, text=True, timeout=600)
         if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["cozy run failed"]
-            return {"status": "error", "note": err[0][:120], "sec": round(time.monotonic() - t0, 2)}
+            err = _extract_cozy_error(proc.stderr, proc.stdout, "cozy run failed", max_len=240)
+            return {"status": "error", "note": err, "sec": round(time.monotonic() - t0, 2)}
         imgs = sorted(p for p in exp_dir.iterdir() if p.suffix.lower() in {".png", ".webp", ".jpg", ".jpeg"})
         if not imgs:
             return {"status": "error", "note": "no image exported", "sec": round(time.monotonic() - t0, 2)}

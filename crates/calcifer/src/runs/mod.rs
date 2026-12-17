@@ -1115,7 +1115,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         For::Quote | For::Estimate(_) => Box::pin(target::foreseen(api, &hub, &ask.target, ask.code.as_ref(), &on)).await?,
     };
     if let Resolved::Release { package, card, release, wasm, .. } = &mut resolved
-        && let Some(builtin) = builtin_override_for(package, &card.release, release.as_deref(), wasm.is_some())
+        && let Some(builtin) = builtin_override_for_card(package, card, release.as_deref(), wasm.is_some())
     {
         merge_builtin_interface_fields(builtin, &mut card.interface);
     }
@@ -1136,6 +1136,14 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             let (digest, input) = target::stage_builtin_card(builtin)?;
             Some((digest, vec![input]))
         }
+        Resolved::Release { package, card, .. }
+            if purpose == For::Run
+                && api::builtins::is_builtin(package)
+                && !card.has_wasm_artifact() =>
+        {
+            let (digest, input) = target::stage_release_card(card)?;
+            Some((digest, vec![input]))
+        }
         _ => None,
     };
     let (package, function, code) = match &resolved {
@@ -1154,7 +1162,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                     card.digest().unwrap_or_default(),
                     card_ref,
                 ),
-                builtin_override: builtin_override_for(package, &card.release, release.as_deref(), wasm.is_some()),
+                builtin_override: builtin_override_for_card(package, card, release.as_deref(), wasm.is_some()),
                 files: extra_files,
                 on: on.clone(),
             };
@@ -1836,6 +1844,18 @@ pub(crate) fn builtin_override_for(
     }
     let builtin = api::builtins::find(package)?;
     release_at_most(hub_release, builtin.release).then_some(builtin)
+}
+
+/// Same as [`builtin_override_for`], but also respects card-level revision and timestamp
+/// tie-breakers so a newer cached TensorHub card is never overridden by an older embedded manifest.
+pub(crate) fn builtin_override_for_card(
+    package: &str,
+    card: &api::hub::cards::Card,
+    explicit_release: Option<&str>,
+    is_wasm: bool,
+) -> Option<&'static api::builtins::BuiltinPackage> {
+    let builtin = builtin_override_for(package, &card.release, explicit_release, is_wasm)?;
+    (!api::hub::cards::card_is_newer_than_builtin(card, builtin)).then_some(builtin)
 }
 
 /// Merge any request fields declared by a newer embedded built-in interface (`crates/api/builtins/*.json`)

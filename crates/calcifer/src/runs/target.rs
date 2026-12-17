@@ -397,29 +397,38 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
             });
         }
     }
-    // Resolve unpinned built-in Strassen/LLM packages directly from their embedded manifest
-    // before consulting TensorHub so stale Hub release cards cannot shadow updated defaults,
-    // `on_demand`/`needs` rules, or newly added model slots. If `owned` is also plausible
-    // (two-segment `a/b` where `b` is not a callable of built-in `_/a`), fall through so a
-    // third-party package `a/b` can still resolve on the Hub.
+    // Offline-first, version-ordered resolution for unpinned built-in Strassen/LLM packages:
+    // compare the embedded manifest against the newest locally cached TensorHub card with zero
+    // blocking network I/O, then kick off a rate-limited asynchronous background refresh so newer
+    // remote Hub cards populate the local cache for future runs without ever delaying or failing
+    // offline inference. If `owned` is also plausible (two-segment `a/b` where `b` is not a
+    // callable of the resolved built-in `_/a`), fall through so third-party `a/b` can resolve.
     if release.is_none()
-        && let Some((pkg, fn_name, Found { card, from, moved, cozy }, builtin)) =
-            builtin_fallback_for(&package, function.clone(), None)
-        && (owned.is_none()
-            || fn_name
-                .as_deref()
-                .is_none_or(|f| card.interface.callables.iter().any(|c| c.name == f)))
+        && let Some(builtin) = api::builtins::find(&package)
+        && let Some((card, source, fn_name)) = resolve_builtin_offline(
+            api.machines.hubs.home().root(),
+            hub,
+            builtin,
+            function.clone(),
+            owned.as_deref(),
+        )
     {
+        api.releases
+            .refresh_builtin_in_background(api, hub, builtin.package);
+        let (from, builtin_card) = match source {
+            cards::BuiltinCardSource::Embedded => (ReleaseFrom::Installed, Some(builtin)),
+            cards::BuiltinCardSource::CachedHub => (ReleaseFrom::Latest, None),
+        };
         return Ok(Resolved::Release {
-            package: pkg,
+            package: builtin.package.to_owned(),
             function: fn_name,
             card,
             release,
             from,
-            moved,
-            cozy,
+            moved: None,
+            cozy: None,
             wasm: None,
-            builtin_card: Some(builtin),
+            builtin_card,
         });
     }
     let held = match on {
@@ -469,9 +478,15 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
                 Err(e) => return Err(e),
             }
         }
-        (Err(e), None) if e.kind == Kind::NotFound && e.code == "package_not_found" => {
+        (Err(e), owned)
+            if (e.kind == Kind::NotFound && e.code == "package_not_found") || e.transient() =>
+        {
             if let Some((pkg, fn_name, found, builtin)) =
                 builtin_fallback_for(&package, function, release.as_deref())
+                && (owned.is_none()
+                    || fn_name
+                        .as_deref()
+                        .is_none_or(|f| found.card.interface.callables.iter().any(|c| c.name == f)))
             {
                 (pkg, fn_name, found, Some(builtin))
             } else {
@@ -485,6 +500,29 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
         crate::hub::held::keep_behind(api, hub, &package, &card.release);
     }
     Ok(Resolved::Release { package, function, card, release, from, moved, cozy, wasm: None, builtin_card })
+}
+
+/// Resolve an unpinned built-in package offline by comparing its embedded manifest against the
+/// newest locally cached TensorHub card on disk (`cards::pick_newest_builtin_card`).
+/// Returns `None` if `owned` is also plausible (`a/b` where `b` is not a callable of the resolved
+/// built-in card) so third-party `a/b` packages can fall through to Hub resolution.
+fn resolve_builtin_offline(
+    root: &Path,
+    hub: &str,
+    builtin: &'static api::builtins::BuiltinPackage,
+    function: Option<String>,
+    owned: Option<&str>,
+) -> Option<(Card, cards::BuiltinCardSource, Option<String>)> {
+    let cached = cards::newest_kept_card(root, hub, builtin.package);
+    let (card, source) = cards::pick_newest_builtin_card(Card::from_builtin(builtin), cached);
+    if owned.is_some()
+        && !function
+            .as_deref()
+            .is_none_or(|f| card.interface.callables.iter().any(|c| c.name == f))
+    {
+        return None;
+    }
+    Some((card, source, function))
 }
 
 fn builtin_fallback_for(
@@ -511,15 +549,31 @@ fn builtin_fallback_for(
     ))
 }
 
-/// Hold Engine's install card JSON for a built-in Strassen package that has no Hub release yet,
-/// returning `(card_digest, staged_input)` so local and remote machines can install its interface
-/// without consulting the Hub.
+/// Hold Engine's install card JSON for a native built-in package (embedded or locally cached from
+/// TensorHub), returning `(card_digest, staged_input)` so local and remote machines can install
+/// its interface offline without consulting the Hub.
+pub(crate) fn stage_release_card(
+    card: &Card,
+) -> Result<(String, crate::runs::StagedInput), Error> {
+    stage_interface_card(card.interface_document(), card.digest().unwrap_or_default())
+}
+
+/// Hold Engine's install card JSON for an embedded built-in Strassen/LLM package, returning
+/// `(card_digest, staged_input)` so local and remote machines can install its interface without
+/// consulting the Hub.
 pub(crate) fn stage_builtin_card(
     builtin: &api::builtins::BuiltinPackage,
 ) -> Result<(String, crate::runs::StagedInput), Error> {
+    stage_interface_card(&builtin.interface_value(), "")
+}
+
+fn stage_interface_card(
+    interface: &serde_json::Value,
+    digest: &str,
+) -> Result<(String, crate::runs::StagedInput), Error> {
     let card_doc = serde_json::json!({
-        "interface": builtin.interface_value(),
-        "digest": "",
+        "interface": interface,
+        "digest": digest,
     });
     let card_bytes = serde_json::to_vec(&card_doc)
         .map_err(|e| Error::internal("builtin_card_encode", e.to_string()))?;
@@ -676,7 +730,11 @@ fn canonical(hub: &str) -> String {
 /// use, behind the run, so a run makes no Hub read for it, a computer at rest makes none at all, and
 /// a yank made elsewhere reaches the next run after that read.
 #[derive(Default)]
-pub(crate) struct Releases(Mutex<HashMap<(String, String), (Instant, Arc<cards::Releases>)>>);
+pub(crate) struct Releases {
+    entries: Mutex<HashMap<(String, String), (Instant, Arc<cards::Releases>)>>,
+    /// Last time a background TensorHub card refresh was started for `(canonical_hub, package)`.
+    builtin_refreshed: Mutex<HashMap<(String, String), Instant>>,
+}
 
 /// A read this old is read again, behind the run that found it.
 const RECENT: Duration = Duration::from_secs(600);
@@ -685,6 +743,10 @@ const FRESH: Duration = Duration::from_secs(60);
 /// How long a run waits on a package's first read: it holds up a run, so a Hub slower than this
 /// leaves the run with what its machine holds.
 const LATE: Duration = Duration::from_secs(5);
+/// Minimum interval between background TensorHub card refreshes for the same `(hub, builtin_package)`.
+const BUILTIN_REFRESH_TTL: Duration = Duration::from_secs(15 * 60);
+/// Per-request timeout for background built-in card refresh calls so unreachable Hubs fail fast.
+const BUILTIN_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Releases {
     /// `package`'s releases at its Hub now, and kept.
@@ -692,7 +754,7 @@ impl Releases {
         let reader = api.machines.hubs.reader(hub)?;
         // A Hub that takes the request and never answers is the client's to end (`hub_slow`, after 30 s of nothing).
         let read = Arc::new(cards::releases(&reader, package).await.inspect_err(|e| tracing::warn!("{package}'s releases at {hub}: {e}"))?);
-        let mut kept = self.0.lock().expect("releases lock");
+        let mut kept = self.entries.lock().expect("releases lock");
         kept.insert((canonical(hub), package.to_owned()), (Instant::now(), read.clone()));
         Ok(read)
     }
@@ -701,7 +763,7 @@ impl Releases {
     async fn kept(&self, api: &Arc<Api>, hub: &str, package: &str) -> Result<Arc<cards::Releases>, Error> {
         let key = (canonical(hub), package.to_owned());
         let held = {
-            let mut kept = self.0.lock().expect("releases lock");
+            let mut kept = self.entries.lock().expect("releases lock");
             kept.get_mut(&key).map(|(at, read)| {
                 let stale = at.elapsed() >= RECENT;
                 if stale {
@@ -734,7 +796,7 @@ impl Releases {
     /// As read at most [`FRESH`] ago; else read now, and if the Hub doesn't answer in [`LATE`], as last read.
     async fn fresh(&self, api: &Arc<Api>, hub: &str, package: &str) -> Result<Arc<cards::Releases>, Error> {
         let key = (canonical(hub), package.to_owned());
-        let kept = self.0.lock().expect("releases lock").get(&key).map(|(at, read)| (at.elapsed() < FRESH, read.clone()));
+        let kept = self.entries.lock().expect("releases lock").get(&key).map(|(at, read)| (at.elapsed() < FRESH, read.clone()));
         if let Some((true, read)) = &kept {
             return Ok(read.clone());
         }
@@ -747,9 +809,95 @@ impl Releases {
         }
     }
 
+    /// Claim a rate-limited background refresh slot for `(hub, package)` at `now`, returning
+    /// `true` at most once per [`BUILTIN_REFRESH_TTL`].
+    fn claim_builtin_refresh(&self, hub: &str, package: &str, now: Instant) -> bool {
+        let key = (canonical(hub), package.to_owned());
+        let mut refreshed = self.builtin_refreshed.lock().expect("builtin refresh lock");
+        if refreshed
+            .get(&key)
+            .is_some_and(|last| now.saturating_duration_since(*last) < BUILTIN_REFRESH_TTL)
+        {
+            return false;
+        }
+        refreshed.insert(key, now);
+        true
+    }
+
+    /// Kick off an asynchronous, non-blocking TensorHub card refresh for built-in `package`
+    /// (at most once per [`BUILTIN_REFRESH_TTL`] per `(hub, package)`), populating the local
+    /// card cache for future runs while failing silently when offline or unreachable.
+    pub(crate) fn refresh_builtin_in_background(&self, api: &Arc<Api>, hub: &str, package: &str) {
+        if crate::private_io::current().is_some_and(|scope| !scope.storage.ordinary) {
+            return;
+        }
+        if !self.claim_builtin_refresh(hub, package, Instant::now()) {
+            return;
+        }
+        let api = api.clone();
+        let hub = hub.to_owned();
+        let package = package.to_owned();
+        tokio::spawn(async move {
+            let Ok(reader) = api.machines.hubs.reader(&hub) else {
+                tracing::debug!(package = %package, hub = %hub, "builtin card background refresh skipped: no Hub client");
+                return;
+            };
+            let read = match tokio::time::timeout(
+                BUILTIN_REFRESH_TIMEOUT,
+                cards::releases(&reader, &package),
+            )
+            .await
+            {
+                Ok(Ok(read)) => read,
+                Ok(Err(err)) => {
+                    tracing::debug!(package = %package, hub = %hub, error = %err, "builtin card background refresh offline/unavailable");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!(package = %package, hub = %hub, "builtin card background refresh timed out");
+                    return;
+                }
+            };
+            let Some(newest) = read.newest.as_deref() else {
+                return;
+            };
+            let root = api.machines.hubs.home().root().to_path_buf();
+            let fetch = cards::card_requiring(|| Ok(reader), &root, &hub, &package, newest);
+            match tokio::time::timeout(BUILTIN_REFRESH_TIMEOUT, fetch).await {
+                Ok(Ok(card)) => {
+                    tracing::debug!(
+                        package = %package,
+                        release = %card.release,
+                        hub = %hub,
+                        "builtin card cached in background for future runs"
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        package = %package,
+                        release = %newest,
+                        hub = %hub,
+                        error = %err,
+                        "builtin card background fetch skipped"
+                    );
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        package = %package,
+                        release = %newest,
+                        hub = %hub,
+                        "builtin card background fetch timed out"
+                    );
+                }
+            }
+        });
+    }
+
     /// Yanked, un-yanked or published here: the next run reads it, not one read later.
     pub(crate) fn forget(&self, hub: &str, package: &str) {
-        self.0.lock().expect("releases lock").remove(&(canonical(hub), package.to_owned()));
+        let key = (canonical(hub), package.to_owned());
+        self.entries.lock().expect("releases lock").remove(&key);
+        self.builtin_refreshed.lock().expect("builtin refresh lock").remove(&key);
     }
 }
 
@@ -865,6 +1013,109 @@ mod wasm_target_tests {
         // Mismatched release and non-builtin packages must return None.
         assert!(builtin_fallback_for("_/ideogram-4-6", None, Some("9.9.9")).is_none());
         assert!(builtin_fallback_for("alice/custom-pkg", None, None).is_none());
+    }
+
+    #[test]
+    fn resolve_builtin_offline_prefers_newer_cached_hub_card_and_falls_back_to_embedded() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = "https://tensorhub.com";
+        let qwen = api::builtins::find("qwen-image-2").expect("qwen-image-2 builtin");
+
+        // 1. Empty cache -> embedded wins immediately offline.
+        let (card, source, fn_name) =
+            resolve_builtin_offline(dir.path(), hub, qwen, Some("image".into()), Some("qwen-image-2/image"))
+                .expect("unpinned builtin resolves offline");
+        assert_eq!(source, cards::BuiltinCardSource::Embedded);
+        assert_eq!(card.release, qwen.release);
+        assert_eq!(fn_name.as_deref(), Some("image"));
+
+        // 2. Non-callable `owned` two-segment target falls through (returns None).
+        assert!(
+            resolve_builtin_offline(
+                dir.path(),
+                hub,
+                qwen,
+                Some("not_a_callable".into()),
+                Some("qwen-image-2/not_a_callable"),
+            )
+            .is_none()
+        );
+
+        // 3. Stale cached Hub card -> embedded still wins.
+        let cache_dir = dir
+            .path()
+            .join("cache")
+            .join("hub-cards")
+            .join("tensorhub.com")
+            .join("_")
+            .join("qwen-image-2");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let stale_doc = serde_json::json!({
+            "kept": 3,
+            "release": { "release": "0.16.0", "digest": "sha256:stale" },
+            "summary": "Stale Hub card",
+            "package_interface": qwen.interface_value(),
+        });
+        std::fs::write(cache_dir.join("0.16.0.json"), stale_doc.to_string()).unwrap();
+
+        let (card, source, _) =
+            resolve_builtin_offline(dir.path(), hub, qwen, Some("image".into()), None).unwrap();
+        assert_eq!(source, cards::BuiltinCardSource::Embedded);
+        assert_eq!(card.release, qwen.release);
+
+        // 4. Newer cached Hub card -> cached Hub card wins offline without any network check.
+        let newer_doc = serde_json::json!({
+            "kept": 3,
+            "release": {
+                "release": "0.99.0",
+                "digest": "sha256:newer",
+                "committed_at": "2026-12-18T00:00:00Z"
+            },
+            "summary": "Newer Hub card",
+            "package_interface": qwen.interface_value(),
+        });
+        std::fs::write(cache_dir.join("0.99.0.json"), newer_doc.to_string()).unwrap();
+
+        let (card, source, _) =
+            resolve_builtin_offline(dir.path(), hub, qwen, Some("image".into()), None).unwrap();
+        assert_eq!(source, cards::BuiltinCardSource::CachedHub);
+        assert_eq!(card.release, "0.99.0");
+    }
+
+    #[test]
+    fn builtin_background_refresh_debounces_per_ttl_and_clears_on_forget() {
+        let releases = Releases::default();
+        let hub = "https://tensorhub.com";
+        let pkg = "_/qwen-image-2";
+        let t0 = Instant::now();
+
+        // First call claims the refresh slot; immediate repeat is debounced.
+        assert!(releases.claim_builtin_refresh(hub, pkg, t0));
+        assert!(!releases.claim_builtin_refresh(hub, pkg, t0 + Duration::from_secs(60)));
+        assert!(!releases.claim_builtin_refresh(
+            hub,
+            pkg,
+            t0 + BUILTIN_REFRESH_TTL - Duration::from_secs(1),
+        ));
+
+        // Distinct package on same hub is independent.
+        assert!(releases.claim_builtin_refresh(hub, "_/flux-2", t0 + Duration::from_secs(1)));
+
+        // Once TTL elapses, another refresh may proceed.
+        assert!(releases.claim_builtin_refresh(hub, pkg, t0 + BUILTIN_REFRESH_TTL));
+        assert!(!releases.claim_builtin_refresh(
+            hub,
+            pkg,
+            t0 + BUILTIN_REFRESH_TTL + Duration::from_secs(5),
+        ));
+
+        // `forget` resets the debounce window immediately (e.g. after publish/yank).
+        releases.forget(hub, pkg);
+        assert!(releases.claim_builtin_refresh(
+            hub,
+            pkg,
+            t0 + BUILTIN_REFRESH_TTL + Duration::from_secs(6),
+        ));
     }
 
     #[test]

@@ -4655,6 +4655,58 @@ impl Walk {
         }
     }
 
+    /// Build `v1::Source::Release` for `renderer`, staging locally installed `.wasm`, embedded
+    /// built-in, or locally cached Hub built-in cards so Engine can run completely offline.
+    fn release_source(
+        &self,
+        hub: &str,
+        renderer: &Renderer,
+        staged: &mut Vec<StagedInput>,
+    ) -> Result<v1::Source, Error> {
+        let host_api = self.host.api();
+        if let Some(installed) = host_api.packages.resolve_installed(&renderer.package) {
+            let (card_digest, wasm_inputs) = installed.stage_card()?;
+            staged.extend(wasm_inputs);
+            return Ok(v1::Source::Release(v1::Release {
+                package: renderer.package.clone(),
+                release: installed.version,
+                digest: format!("sha256:{}", installed.sha256),
+                card: card_digest,
+            }));
+        }
+        if let Some(builtin) = renderer.builtin_card {
+            let (card_digest, card_input) = crate::runs::target::stage_builtin_card(builtin)?;
+            staged.push(card_input);
+            return Ok(v1::Source::Release(v1::Release {
+                package: renderer.package.clone(),
+                release: renderer.release.clone(),
+                digest: String::new(),
+                card: card_digest,
+            }));
+        }
+        let pinned = self.pinned(hub, renderer)?;
+        let mut card_digest = String::new();
+        if let Some(builtin) = api::builtins::find(&renderer.package) {
+            let hub_origin = crate::runs::hub(&host_api, hub);
+            let root = host_api.machines.hubs.home().root();
+            if let Some(cached) =
+                api::hub::cards::kept(root, &hub_origin, builtin.package, &renderer.release)
+                && !cached.has_wasm_artifact()
+                && (pinned.is_empty() || cached.digest().unwrap_or_default() == pinned)
+            {
+                let (digest, card_input) = crate::runs::target::stage_release_card(&cached)?;
+                staged.push(card_input);
+                card_digest = digest;
+            }
+        }
+        Ok(v1::Source::Release(v1::Release {
+            package: renderer.package.clone(),
+            release: renderer.release.clone(),
+            digest: pinned,
+            card: card_digest,
+        }))
+    }
+
     /// What has landed, measured: a cut and a function read those sizes, and a film is judged by its frames.
     fn measure(&self) -> Result<(), Error> {
         self.folder().measure(&mut self.folder().lock()?)
@@ -6774,32 +6826,7 @@ impl Walk {
             staged.push(StagedInput { path, digest, length });
         }
 
-        let source = if let Some(installed) = self.host.api().packages.resolve_installed(&renderer.package) {
-            let (card_digest, wasm_inputs) = installed.stage_card()?;
-            staged.extend(wasm_inputs);
-            v1::Source::Release(v1::Release {
-                package: renderer.package.clone(),
-                release: installed.version,
-                digest: format!("sha256:{}", installed.sha256),
-                card: card_digest,
-            })
-        } else if let Some(builtin) = renderer.builtin_card {
-            let (card_digest, card_input) = crate::runs::target::stage_builtin_card(builtin)?;
-            staged.push(card_input);
-            v1::Source::Release(v1::Release {
-                package: renderer.package.clone(),
-                release: renderer.release.clone(),
-                digest: String::new(),
-                card: card_digest,
-            })
-        } else {
-            v1::Source::Release(v1::Release {
-                package: renderer.package.clone(),
-                release: renderer.release.clone(),
-                digest: self.pinned(hub, &renderer)?,
-                ..Default::default()
-            })
-        };
+        let source = self.release_source(hub, &renderer, &mut staged)?;
 
         let spec = v1::RunSpec {
             kind: v1::RunKind::Call,
@@ -7120,30 +7147,7 @@ impl Walk {
         // Local code is made ready on the machine the call goes to, its files and manifest sent
         // with every call: a machine that dropped them installs them in the call.
         let source = match &renderer.local {
-            None => {
-                if let Some(installed) = self.host.api().packages.resolve_installed(&renderer.package) {
-                    let (card_digest, wasm_inputs) = installed.stage_card().map_err(named)?;
-                    staged.extend(wasm_inputs);
-                    v1::Source::Release(v1::Release {
-                        package: renderer.package.clone(),
-                        release: installed.version,
-                        digest: format!("sha256:{}", installed.sha256),
-                        card: card_digest,
-                    })
-                } else if let Some(builtin) = renderer.builtin_card {
-                    let (card_digest, card_input) =
-                        crate::runs::target::stage_builtin_card(builtin).map_err(named)?;
-                    staged.push(card_input);
-                    v1::Source::Release(v1::Release {
-                        package: renderer.package.clone(),
-                        release: renderer.release.clone(),
-                        digest: String::new(),
-                        card: card_digest,
-                    })
-                } else {
-                    v1::Source::Release(v1::Release { package: renderer.package.clone(), release: renderer.release.clone(), digest: self.pinned(&hub, &renderer).map_err(named)?, ..Default::default() })
-                }
-            }
+            None => self.release_source(&hub, &renderer, &mut staged).map_err(named)?,
             Some(path) => {
                 let began = std::time::Instant::now();
                 let prepared = self.again(|| async {

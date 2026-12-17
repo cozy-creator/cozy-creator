@@ -1006,25 +1006,34 @@ impl Publisher {
         };
         let alias = self.alias(service, actor, request, &expected_native)?;
         let held = service.engine.installation(actor, &alias)?;
-        let builtin_iface = if sent_card.is_none() && request.digest.is_empty() {
-            api::builtins::find(&request.package)
-                .filter(|b| {
-                    request.release.is_empty()
-                        || request.release.trim_start_matches('v')
-                            == b.release.trim_start_matches('v')
-                })
-                .map(api::builtins::BuiltinPackage::interface_value)
-        } else {
-            None
-        };
+        let builtin = (sent_card.is_none() && request.digest.is_empty())
+            .then(|| api::builtins::find(&request.package))
+            .flatten()
+            .filter(|b| {
+                request.release.is_empty()
+                    || request.release.trim_start_matches('v')
+                        == b.release.trim_start_matches('v')
+            });
         let matches_request = |held: &Installation| {
             let kept = kept_card(&service.catalog.root().join(&held.generation));
             let pinned_ok = request.installed.is_some()
                 || request.digest.is_empty()
                 || kept.as_ref().is_some_and(|card| card.digest == request.digest);
-            let card_ok = match (&sent_card, &builtin_iface) {
+            let card_ok = match (&sent_card, builtin) {
                 (Some(sent), _) => kept.as_ref().is_some_and(|card| card.interface == sent.interface),
-                (None, Some(iface)) => kept.as_ref().is_some_and(|card| card.interface == *iface),
+                (None, Some(b)) => {
+                    if request.release.is_empty()
+                        && matches!(
+                            api::hub::cards::compare_release_versions(&held.release, b.release),
+                            Some(std::cmp::Ordering::Greater)
+                        )
+                    {
+                        true
+                    } else {
+                        let iface = b.interface_value();
+                        kept.as_ref().is_some_and(|card| card.interface == iface)
+                    }
+                }
                 (None, None) => true,
             };
             pinned_ok && card_ok
