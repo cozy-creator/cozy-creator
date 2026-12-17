@@ -124,53 +124,6 @@ STRASSEN_EXPORT int strassen_attn_sol_bf16(
     float* next_k_mean,
     cudaStream_t stream);
 
-STRASSEN_EXPORT int strassen_sol_merge_prefix_keys_bf16(
-    const void* q,
-    const void* k_prefix,
-    const void* v_prefix,
-    void* out,
-    float* lse,
-    int batch,
-    int heads,
-    int seq_q,
-    int seq_prefix,
-    int head_dim,
-    int64_t q_seq_stride,
-    int64_t k_seq_stride,
-    int64_t v_seq_stride,
-    int64_t o_seq_stride,
-    float scale,
-    cudaStream_t stream);
-
-STRASSEN_EXPORT int strassen_sol_approx_merge_bf16(
-    const void* q,
-    const void* k_c,
-    const void* v_m,
-    const int8_t* pooled_mask,
-    void* out,
-    const float* lse,
-    int heads,
-    int tokens,
-    int num_blocks,
-    int q_tiles,
-    int k_tiles,
-    int tile_q_blocks,
-    int tile_k_blocks,
-    int head_dim,
-    float scale,
-    cudaStream_t stream);
-
-STRASSEN_EXPORT int strassen_attn_fp8_hadamard_quant_bf16(
-    const void* x,
-    void* out_fp8,
-    float* out_descale,
-    int batch,
-    int heads,
-    int seq_len,
-    int head_dim,
-    int64_t x_seq_stride,
-    cudaStream_t stream);
-
 #ifdef __cplusplus
 }  // extern "C"
 #endif

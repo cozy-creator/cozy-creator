@@ -1606,7 +1606,7 @@ impl LlmHiddenStateQuery {
     }
 
     /// Synthetic captured layer labels used only when `LlmClientConfig::allow_synthetic_fallback`
-    /// is explicitly enabled (e.g. `--cpu-smoke`).
+    /// is explicitly enabled in offline unit tests.
     fn synthetic_captured_layers(&self) -> Vec<String> {
         if self.gemma4_all_layers.is_some() {
             return vec!["gemma4_ltx2_normalized".to_owned()];

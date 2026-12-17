@@ -24,7 +24,7 @@ pub(crate) struct CompareArgs {
     /// Allow comparing reports with mismatched suite or lane (emits warning instead of error).
     #[arg(long)]
     allow_protocol_mismatch: bool,
-    /// Exit with non-zero code when the comparison verdict is `FAIL`.
+    /// Exit with non-zero code whenever the comparison verdict is not `PASS` (`FAIL`, `INDETERMINATE`, or `DEGENERATE`).
     #[arg(long)]
     fail_on_regression: bool,
 }
@@ -42,7 +42,7 @@ impl CompareArgs {
         let md = render_comparison_markdown(&cmp);
         self.out.write(&md, &cmp)?;
         print!("{md}");
-        if self.fail_on_regression && cmp.verdict == Verdict::Fail {
+        if self.fail_on_regression && cmp.verdict != Verdict::Pass {
             Ok(ExitCode::FAILURE)
         } else {
             Ok(ExitCode::SUCCESS)

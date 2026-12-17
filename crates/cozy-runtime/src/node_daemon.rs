@@ -1100,10 +1100,8 @@ pub struct NodeDaemon {
 impl NodeDaemon {
     pub fn new(config: ServerConfig, gpu_ids: &[i32]) -> Self {
         let state = NodeDaemonState::new(gpu_ids);
-        if !config.cpu_smoke_mode {
-            let filter = (!gpu_ids.is_empty()).then_some(gpu_ids);
-            state.discover_and_register_gpus(filter);
-        }
+        let filter = (!gpu_ids.is_empty()).then_some(gpu_ids);
+        state.discover_and_register_gpus(filter);
         Self {
             config,
             state,
@@ -1487,8 +1485,7 @@ mod tests {
         let ctrl_sock = dir.path().join("ctrl.sock");
         let ctrl_listener = LocalListener::bind(&ctrl_sock).expect("bind ctrl");
 
-        let mut cfg = ServerConfig::default();
-        cfg.cpu_smoke_mode = true;
+        let cfg = ServerConfig::default();
         let server_sock = ctrl_sock.clone();
         let daemon_thread = std::thread::spawn(move || {
             let _ = crate::server::serve_connect(&server_sock, cfg);
@@ -1561,7 +1558,6 @@ mod tests {
 
         // 3. Verify `disable_multi_lane: true` advertises `multi_lane == 0` and refuses `OpenLane`.
         let mut legacy_cfg = ServerConfig::default();
-        legacy_cfg.cpu_smoke_mode = true;
         legacy_cfg.disable_multi_lane = true;
         let mut legacy = ExecutorSession::new(legacy_cfg);
         let legacy_hello = legacy.handle_command(Command::Hello).expect("hello");
@@ -1658,8 +1654,7 @@ mod tests {
     #[test]
     fn open_lane_refuses_synchronously_when_target_socket_is_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut cfg = ServerConfig::default();
-        cfg.cpu_smoke_mode = true;
+        let cfg = ServerConfig::default();
         let mut session = ExecutorSession::new(cfg);
 
         // Dialing a non-existent listener path must fail synchronously inside `on_open_lane`
@@ -1710,8 +1705,7 @@ mod tests {
 
         // Gang Lane B releasing an unknown construction (`flux2-gpu0`) must NOT remove Lane A's
         // model from shared `vram_authority`!
-        let mut cfg = ServerConfig::default();
-        cfg.cpu_smoke_mode = true;
+        let cfg = ServerConfig::default();
         let mut lane_b = ExecutorSession::new_in_daemon(
             cfg,
             Arc::clone(&state),

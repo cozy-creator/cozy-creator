@@ -102,7 +102,7 @@ impl DistributionArgs {
                 self.subset_size,
             )?
         } else if let Some(ref weights) = self.clip_weights {
-            let scorer = NativeClipScorer::from_safetensors_files(weights, None, None, engine)?;
+            let scorer = NativeClipScorer::from_safetensors_file(weights, engine)?;
             let real_feats = extract_all(&real_paths, &load_rgb, |img| {
                 scorer.extract_image_features(img)
             })?;

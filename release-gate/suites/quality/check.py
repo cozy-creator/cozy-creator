@@ -63,6 +63,8 @@ def check(gate: GateHistory) -> tuple[list[str], list[str]]:
             for fr in vframes:
                 for issue in quality.image_signal_issues(fr):
                     fails.append(f'quality {name}: {os.path.basename(vid_path)} frame {issue}')
+            if quality.video_frames_frozen(vframes):
+                fails.append(f'quality {name}: {os.path.basename(vid_path)} frozen video frames (static output)')
         notes.append(f'quality {name}: {checked_outputs} clean output(s)')
 
     for scores_path in (os.path.join(out, 'cozy-eval', 'scores.json'), os.path.join(out, 'scores.json')):

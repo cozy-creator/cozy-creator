@@ -677,64 +677,6 @@ pub(crate) fn run_relayvsr_real_gpu_pipeline<W: Write>(
     res
 }
 
-/// Explicit opt-in CPU smoke/contract execution for `ServerConfig.cpu_smoke_mode` (never used in
-/// production GPU mode).
-pub fn run_relayvsr_synthetic_pipeline<W: Write>(
-    request_id: &str,
-    req: &RelayVsrRequest,
-    work_dir: &Path,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> Result<RelayVsrOutput> {
-    if cancel_flag.load(Ordering::Acquire) {
-        return Ok(RelayVsrOutput {
-            mp4_bytes: Vec::new(),
-            width: 0,
-            height: 0,
-            num_frames: 0,
-            fps: req.fps_override.unwrap_or(24.0),
-            keyframes_generated: 0,
-            warnings: Vec::new(),
-            seed: req.seed,
-            cancelled: true,
-            peak_vram_bytes: 0,
-        });
-    }
-
-    let (frames, src_fps, src_audio) = req.video.decode_frames_and_audio()?;
-    let fps = req.fps_override.unwrap_or(src_fps);
-    let first = frames
-        .first()
-        .ok_or_else(|| Error::Config("relayvsr input video contains zero frames".into()))?;
-    let (_fitted, _canvas) = output_sizes(first.width, first.height, req.resolution, req.aspect_ratio)?;
-
-    // Keep CPU smoke fast and bounded (max 128px side, even for H.264 yuv420p).
-    let out_w = ((first.width * 2).clamp(16, 128) & !1) as u32;
-    let out_h = ((first.height * 2).clamp(16, 128) & !1) as u32;
-    let mut up_frames = Vec::with_capacity(frames.len());
-    for f in &frames {
-        let resized = resize_rgb8(&f.rgb, f.width as u32, f.height as u32, out_w, out_h);
-        up_frames.push(RgbFrame::new(out_w as usize, out_h as usize, resized)?);
-    }
-    send_progress_frame(writer, request_id, "upscaling", 1, 2, 0.5, 1)?;
-    send_progress_frame(writer, request_id, "muxing", 1, 2, 0.0, 1)?;
-    let (mp4_bytes, width, height) = mux_relayvsr_mp4(work_dir, &up_frames, fps, src_audio.as_ref())?;
-    send_progress_frame(writer, request_id, "muxing", 2, 2, 0.5, 2)?;
-
-    Ok(RelayVsrOutput {
-        mp4_bytes,
-        width,
-        height,
-        num_frames: up_frames.len() as u32,
-        fps,
-        keyframes_generated: 1,
-        warnings: Vec::new(),
-        seed: req.seed,
-        cancelled: false,
-        peak_vram_bytes: 0,
-    })
-}
-
 /// Write `relayvsr` MP4 artifact into `<spool>/video-0` and canonical `result.canonical`,
 /// matching Engine's wire contract.
 pub fn write_relayvsr_spool_outputs(
@@ -923,19 +865,6 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let mut sink = Vec::new();
-        let out = run_relayvsr_synthetic_pipeline(
-            "req-rvsr-1",
-            &req,
-            dir.path(),
-            &AtomicBool::new(false),
-            &mut sink,
-        )
-        .unwrap();
-        assert!(!out.cancelled);
-        assert_eq!(out.num_frames, 2);
-        assert_eq!((out.width, out.height), (16, 16));
-        assert!(out.mp4_bytes.len() > 32);
 
         // Verify `execute_relayvsr_with_pipeline` emits `"upscaling"` (0/2) before upscaling and
         // `"muxing"` (1/2) before `mux_relayvsr_mp4` (separating decode, upscale, and mux stages).
@@ -1054,17 +983,11 @@ mod tests {
             &staged_av,
         )
         .unwrap();
-        let mut sink = Vec::new();
-        let av_out = run_relayvsr_synthetic_pipeline(
-            "req-rvsr-av",
-            &av_req,
-            dir.path(),
-            &AtomicBool::new(false),
-            &mut sink,
-        )
-        .unwrap();
+        let (av_frames, av_fps, av_audio) = av_req.video.decode_frames_and_audio().unwrap();
+        let (av_mp4, _, _) =
+            mux_relayvsr_mp4(dir.path(), &av_frames, av_fps, av_audio.as_ref()).unwrap();
         let av_out_path = dir.path().join("verified_av.mp4");
-        fs::write(&av_out_path, &av_out.mp4_bytes).unwrap();
+        fs::write(&av_out_path, &av_mp4).unwrap();
         let out_probe = Mp4Reader::probe(&av_out_path).unwrap();
         assert!(
             out_probe.has_audio,
@@ -1097,16 +1020,13 @@ mod tests {
             &staged_silent,
         )
         .unwrap();
-        let silent_out = run_relayvsr_synthetic_pipeline(
-            "req-rvsr-silent",
-            &silent_req,
-            dir.path(),
-            &AtomicBool::new(false),
-            &mut sink,
-        )
-        .unwrap();
+        let (silent_frames, silent_fps, silent_audio) =
+            silent_req.video.decode_frames_and_audio().unwrap();
+        let (silent_mp4, _, _) =
+            mux_relayvsr_mp4(dir.path(), &silent_frames, silent_fps, silent_audio.as_ref())
+                .unwrap();
         let silent_out_path = dir.path().join("verified_silent.mp4");
-        fs::write(&silent_out_path, &silent_out.mp4_bytes).unwrap();
+        fs::write(&silent_out_path, &silent_mp4).unwrap();
         let silent_probe = Mp4Reader::probe(&silent_out_path).unwrap();
         assert!(
             !silent_probe.has_audio,

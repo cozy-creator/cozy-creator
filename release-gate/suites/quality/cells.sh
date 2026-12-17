@@ -20,7 +20,9 @@ for qc in quality-sdxl quality-klein quality-qwen2; do
 done
 
 COZY_EVAL_BIN=${COZY_EVAL_BIN:-$(command -v cozy-eval 2>/dev/null || true)}
-if [ -n "$COZY_EVAL_BIN" ] && [ -x "$COZY_EVAL_BIN" ]; then
+if [ -z "$COZY_EVAL_BIN" ] || [ ! -x "$COZY_EVAL_BIN" ]; then
+  expect quality-cozy-eval FAIL "cozy-eval binary not found or not executable on runner PATH (COZY_EVAL_BIN=${COZY_EVAL_BIN:-unset})"
+else
   cozy_eval_dataset=${COZY_EVAL_DATASET:-}
   cozy_eval_manifest=${COZY_EVAL_MANIFEST:-}
   cozy_eval_tracks=${COZY_EVAL_TRACKS:-t2i}
@@ -44,10 +46,10 @@ if [ -n "$COZY_EVAL_BIN" ] && [ -x "$COZY_EVAL_BIN" ]; then
     else
       expect quality-cozy-eval FAIL "COZY_EVAL_MANIFEST not found: $cozy_eval_manifest"
     fi
-  elif [ "${QUALITY_COZY_EVAL:-0}" = 1 ]; then
-    expect quality-cozy-eval FAIL "QUALITY_COZY_EVAL=1 requires COZY_EVAL_DATASET (e.g. fidika/dpg-bench@1.0.0) or COZY_EVAL_MANIFEST"
+  else
+    expect quality-cozy-eval FAIL "quality suite requires COZY_EVAL_DATASET (e.g. fidika/dpg-bench@1.0.0) or COZY_EVAL_MANIFEST"
   fi
-  if [ "$manifest_ok" = 1 ] && [ "${QUALITY_COZY_EVAL:-0}" = 1 ]; then
+  if [ "$manifest_ok" = 1 ] && [ "${QUALITY_COZY_EVAL:-1}" = 1 ]; then
     cozy_eval_models=${COZY_EVAL_MODELS:-sdxl,flux-3-klein,qwen-image-2-turbo}
     cozy_eval_items=${COZY_EVAL_ITEMS:-}
     cozy_eval_proj=${QUALITY_DIR}/proj
@@ -57,23 +59,47 @@ if [ -n "$COZY_EVAL_BIN" ] && [ -x "$COZY_EVAL_BIN" ]; then
       expect quality-cozy-eval FAIL "cozy-eval run exited non-zero: $(tail -c 300 "$QUALITY_DIR/cozy-eval-run.log" | tr '\n' ' ')"
     fi
   fi
-  if [ "$manifest_ok" = 1 ] && find "$QUALITY_DIR/results" -mindepth 3 -maxdepth 3 -type f \( -name '*.png' -o -name '*.mp4' \) | grep -q .; then
-    score_args=(score "${manifest_args[@]}" --tracks "$cozy_eval_tracks" --results-dir "$QUALITY_DIR/results" --out-dir "$QUALITY_DIR" --no-sheets --gpu "$SKU" --seed "$R")
-    if "$COZY_EVAL_BIN" "${score_args[@]}" > "$QUALITY_DIR/cozy-eval.log" 2>&1; then
-      expect quality-cozy-eval PASS "cozy-eval score wrote $QUALITY_DIR/scores.json"
-      if [ -f "$B/cozy-eval-scores.json" ]; then
-        if "$COZY_EVAL_BIN" compare --baseline "$B/cozy-eval-scores.json" --candidate "$QUALITY_DIR/scores.json" --fail-on-regression > "$QUALITY_DIR/compare.log" 2>&1; then
-          expect quality-cozy-eval-compare PASS "cozy-eval compare matched baseline"
-        else
-          expect quality-cozy-eval-compare FAIL "cozy-eval compare detected regression: $(tail -c 300 "$QUALITY_DIR/compare.log" | tr '\n' ' ')"
-        fi
-      fi
+  if [ "$manifest_ok" = 1 ]; then
+    if ! find "$QUALITY_DIR/results" -mindepth 3 -maxdepth 3 -type f \( -name '*.png' -o -name '*.mp4' \) | grep -q .; then
+      expect quality-cozy-eval FAIL "cozy-eval produced no media results under $QUALITY_DIR/results"
     else
-      expect quality-cozy-eval FAIL "cozy-eval score failed: $(tail -c 300 "$QUALITY_DIR/cozy-eval.log" | tr '\n' ' ')"
+      score_args=(score "${manifest_args[@]}" --tracks "$cozy_eval_tracks" --results-dir "$QUALITY_DIR/results" --out-dir "$QUALITY_DIR" --no-sheets --gpu "$SKU" --seed "$R" --cozy-bin "$CLI")
+      if [ -n "${COZY_EVAL_VLM_URL:-}" ]; then
+        score_args+=(--vlm-url "$COZY_EVAL_VLM_URL")
+        [ -z "${COZY_EVAL_VLM_MODEL:-}" ] || score_args+=(--vlm-model "$COZY_EVAL_VLM_MODEL")
+      else
+        score_args+=(--vlm-machine "${COZY_EVAL_VLM_MACHINE:-$M}")
+        [ -z "${COZY_EVAL_VLM_TARGET:-}" ] || score_args+=(--vlm-target "$COZY_EVAL_VLM_TARGET")
+      fi
+      [ -z "${COZY_EVAL_VLM_PRESET:-}" ] || score_args+=(--vlm-preset "$COZY_EVAL_VLM_PRESET")
+      [ -z "${COZY_EVAL_DINOV2_WEIGHTS:-}" ] || score_args+=(--dinov2-weights "$COZY_EVAL_DINOV2_WEIGHTS")
+      [ -z "${COZY_EVAL_CLIP_VISION_MODEL:-}" ] || score_args+=(--clip-vision-model "$COZY_EVAL_CLIP_VISION_MODEL")
+
+      if "$COZY_EVAL_BIN" "${score_args[@]}" > "$QUALITY_DIR/cozy-eval.log" 2>&1; then
+        score_verdict=$(jq -r '.gate.verdict // "MISSING"' "$QUALITY_DIR/scores.json" 2>/dev/null || echo "UNREADABLE")
+        if [ "$score_verdict" != "PASS" ]; then
+          expect quality-cozy-eval FAIL "cozy-eval score verdict=$score_verdict (must be PASS): $(jq -r '(.gate.reasons // []) | join("; ")' "$QUALITY_DIR/scores.json" 2>/dev/null | head -c 300)"
+        else
+          expect quality-cozy-eval PASS "cozy-eval score verdict=PASS ($QUALITY_DIR/scores.json)"
+        fi
+        if [ ! -f "$B/cozy-eval-scores.json" ]; then
+          expect quality-cozy-eval-compare FAIL "cozy-eval baseline missing: $B/cozy-eval-scores.json"
+        else
+          if "$COZY_EVAL_BIN" compare --baseline "$B/cozy-eval-scores.json" --candidate "$QUALITY_DIR/scores.json" --out-json "$QUALITY_DIR/compare.json" --fail-on-regression > "$QUALITY_DIR/compare.log" 2>&1; then
+            cmp_verdict=$(jq -r '.verdict // "MISSING"' "$QUALITY_DIR/compare.json" 2>/dev/null || echo "UNREADABLE")
+            if [ "$cmp_verdict" = "PASS" ]; then
+              expect quality-cozy-eval-compare PASS "cozy-eval compare verdict=PASS"
+            else
+              expect quality-cozy-eval-compare FAIL "cozy-eval compare non-PASS verdict=$cmp_verdict: $(tail -c 300 "$QUALITY_DIR/compare.log" | tr '\n' ' ')"
+            fi
+          else
+            cmp_verdict=$(jq -r '.verdict // "ERROR"' "$QUALITY_DIR/compare.json" 2>/dev/null || echo "ERROR")
+            expect quality-cozy-eval-compare FAIL "cozy-eval compare failed (verdict=$cmp_verdict): $(tail -c 300 "$QUALITY_DIR/compare.log" | tr '\n' ' ')"
+          fi
+        fi
+      else
+        expect quality-cozy-eval FAIL "cozy-eval score failed: $(tail -c 300 "$QUALITY_DIR/cozy-eval.log" | tr '\n' ' ')"
+      fi
     fi
-  else
-    log "quality: no cozy-eval results layout produced; relying on quality.py + suite quality check"
   fi
-else
-  log "quality: cozy-eval binary not present on runner PATH; relying on quality.py + suite quality check"
 fi

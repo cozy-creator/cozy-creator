@@ -19,7 +19,7 @@
 //!   explicitly disabled.
 //!
 //! Automated judging always evaluates every arm against the **original raw user intent** (never
-//! the expanded prompt) using VIEScore / UnifiedReward / HPSv3, OCR exact-text verification,
+//! the expanded prompt) using VIEScore / VLM rubric presets, OCR exact-text verification,
 //! position-swap de-biased blind pairwise head-to-head matches, and Bradley-Terry Elo ratings to
 //! test `Arm 3 > Arm 2 > Arm 1`.
 //!
@@ -4107,6 +4107,63 @@ pub fn select_best_arm_for_track(
         .map(|(arm, _)| arm.clone())
 }
 
+/// Minimum VLM SC margin (on the 0–10 scale) required before an arm ordering gap can be
+/// declared [`OrderingVerdict::Confirmed`].
+pub const MIN_CONFIRMED_VLM_SC_MARGIN: f64 = 0.25;
+
+/// Minimum blind pairwise win rate required before an arm ordering gap can be declared
+/// [`OrderingVerdict::Confirmed`].
+pub const MIN_CONFIRMED_WIN_RATE: f64 = 0.55;
+
+/// Minimum matched items (scored across all active arms) required before an arm ordering can be
+/// declared [`OrderingVerdict::Confirmed`].
+pub const MIN_CONFIRMED_PAIRED_ITEMS: usize = 5;
+
+fn item_matched_for_arms(rec: &ItemComparisonRecord, has_official_pe: bool) -> bool {
+    let a1_ok = rec.arm1_raw.status.has_media() && rec.arm1_raw.vlm.is_some();
+    let a3_ok = rec.arm3_universal_qwen4.status.has_media() && rec.arm3_universal_qwen4.vlm.is_some();
+    let a2_ok = !has_official_pe
+        || (rec.arm2_official_pe.status.has_media() && rec.arm2_official_pe.vlm.is_some());
+    a1_ok && a2_ok && a3_ok
+}
+
+fn summarize_matched_arms(
+    recs: &[&ItemComparisonRecord],
+    has_official_pe: bool,
+) -> (BTreeMap<String, ArmSummaryStats>, usize) {
+    let matched: Vec<&ItemComparisonRecord> = recs
+        .iter()
+        .copied()
+        .filter(|r| item_matched_for_arms(r, has_official_pe))
+        .collect();
+    let a1: Vec<(EvalTrack, &ArmOutcome)> =
+        matched.iter().map(|r| (r.track, &r.arm1_raw)).collect();
+    let a2: Vec<(EvalTrack, &ArmOutcome)> = matched
+        .iter()
+        .map(|r| (r.track, &r.arm2_official_pe))
+        .collect();
+    let a3: Vec<(EvalTrack, &ArmOutcome)> = matched
+        .iter()
+        .map(|r| (r.track, &r.arm3_universal_qwen4))
+        .collect();
+    let mut stats = BTreeMap::new();
+    stats.insert(
+        PromptExpanderArm::Raw.as_str().to_owned(),
+        summarize_arm(PromptExpanderArm::Raw, &a1),
+    );
+    if has_official_pe {
+        stats.insert(
+            PromptExpanderArm::OfficialPe.as_str().to_owned(),
+            summarize_arm(PromptExpanderArm::OfficialPe, &a2),
+        );
+    }
+    stats.insert(
+        PromptExpanderArm::UniversalQwen4.as_str().to_owned(),
+        summarize_arm(PromptExpanderArm::UniversalQwen4, &a3),
+    );
+    (stats, matched.len())
+}
+
 fn build_track_summaries(
     records: &[&ItemComparisonRecord],
 ) -> Result<BTreeMap<String, TrackComparisonSummary>> {
@@ -4150,7 +4207,13 @@ fn build_track_summaries(
             .collect();
         let bias_diagnostics = compute_arena_bias_diagnostics(&track_matches);
         let (pairwise_matrix, elo_ratings) = build_arm_pairwise_matrix(&active_arms, &track_matches)?;
-        let best_arm = select_best_arm_for_track(&arm_stats, &elo_ratings);
+        // Rank arms strictly on the common matched items (never on each arm's own successes only).
+        let (matched_stats, matched_count) = summarize_matched_arms(&recs, any_arm2);
+        let best_arm = if matched_count > 0 || elo_ratings.iter().any(|r| r.total_matches > 0) {
+            select_best_arm_for_track(&matched_stats, &elo_ratings)
+        } else {
+            None
+        };
         out.insert(
             track.as_str().to_owned(),
             TrackComparisonSummary {
@@ -4336,6 +4399,14 @@ fn pairwise_win_rate(
 
 /// Evaluate whether the empirical results satisfy the `#4457` target ordering:
 /// `Arm 3 > Arm 2 > Arm 1` (for 3-arm models) or `Arm 3 > Arm 1` (for 2-arm models).
+///
+/// Requires:
+/// - Matched-item arm statistics (arms compared on the same items, never on each arm's own
+///   successes only),
+/// - Non-trivial margin (`>= MIN_CONFIRMED_VLM_SC_MARGIN` = 0.25 SC, `>= MIN_CONFIRMED_WIN_RATE`
+///   = 55% win rate),
+/// - Minimum sample count (`>= MIN_CONFIRMED_PAIRED_ITEMS` = 5 matched items) before returning
+///   [`OrderingVerdict::Confirmed`].
 pub fn evaluate_ordering_verdict(
     has_official_pe: bool,
     arm_stats: &BTreeMap<String, ArmSummaryStats>,
@@ -4343,15 +4414,28 @@ pub fn evaluate_ordering_verdict(
     win_rate_3_vs_1: Option<f64>,
     win_rate_2_vs_1: Option<f64>,
 ) -> (OrderingVerdict, String) {
-    let sc1 = arm_stats
-        .get(PromptExpanderArm::Raw.as_str())
-        .and_then(|s| s.mean_vlm_sc);
-    let sc2 = arm_stats
-        .get(PromptExpanderArm::OfficialPe.as_str())
-        .and_then(|s| s.mean_vlm_sc);
-    let sc3 = arm_stats
-        .get(PromptExpanderArm::UniversalQwen4.as_str())
-        .and_then(|s| s.mean_vlm_sc);
+    let a1 = arm_stats.get(PromptExpanderArm::Raw.as_str());
+    let a2 = arm_stats.get(PromptExpanderArm::OfficialPe.as_str());
+    let a3 = arm_stats.get(PromptExpanderArm::UniversalQwen4.as_str());
+
+    let sc1 = a1.and_then(|s| s.mean_vlm_sc);
+    let sc2 = a2.and_then(|s| s.mean_vlm_sc);
+    let sc3 = a3.and_then(|s| s.mean_vlm_sc);
+
+    let n1 = a1.map_or(0, |s| s.items_judged);
+    let n2 = a2.map_or(0, |s| s.items_judged);
+    let n3 = a3.map_or(0, |s| s.items_judged);
+    let matched_judged = if has_official_pe {
+        n1.min(n2).min(n3)
+    } else {
+        n1.min(n3)
+    };
+    let unmatched_coverage = if has_official_pe {
+        n1 != n2 || n2 != n3
+    } else {
+        n1 != n3
+    };
+    let sufficient_sample = matched_judged >= MIN_CONFIRMED_PAIRED_ITEMS;
 
     let has_pointwise = sc1.is_some() && sc3.is_some() && (!has_official_pe || sc2.is_some());
     let has_pairwise = win_rate_3_vs_1.is_some()
@@ -4360,32 +4444,52 @@ pub fn evaluate_ordering_verdict(
     if !has_pointwise && !has_pairwise {
         return (
             OrderingVerdict::Unjudged,
-            "No VLM pointwise or pairwise scores recorded yet.".to_owned(),
+            "No matched VLM pointwise or pairwise scores recorded yet.".to_owned(),
         );
     }
 
+    let cap_note = if unmatched_coverage {
+        " [capped: unequal arm coverage]"
+    } else if !sufficient_sample {
+        " [capped: insufficient matched items for Confirmed]"
+    } else {
+        ""
+    };
+
     if has_official_pe {
-        let pw_ok = match (sc1, sc2, sc3) {
-            (Some(v1), Some(v2), Some(v3)) => Some(v3 >= v2 && v2 >= v1 && v3 > v1),
+        let pw_confirmed = match (sc1, sc2, sc3) {
+            (Some(v1), Some(v2), Some(v3)) => Some(
+                (v3 - v2) >= MIN_CONFIRMED_VLM_SC_MARGIN
+                    && (v2 - v1) >= MIN_CONFIRMED_VLM_SC_MARGIN,
+            ),
             _ => None,
         };
-        let pair_ok = match (win_rate_3_vs_2, win_rate_2_vs_1, win_rate_3_vs_1) {
-            (Some(w32), Some(w21), Some(w31)) => Some(w32 >= 0.5 && w21 >= 0.5 && w31 > 0.5),
+        let pair_confirmed = match (win_rate_3_vs_2, win_rate_2_vs_1, win_rate_3_vs_1) {
+            (Some(w32), Some(w21), Some(w31)) => Some(
+                w32 >= MIN_CONFIRMED_WIN_RATE
+                    && w21 >= MIN_CONFIRMED_WIN_RATE
+                    && w31 >= MIN_CONFIRMED_WIN_RATE,
+            ),
             _ => None,
         };
         let beats_raw = sc3.zip(sc1).is_some_and(|(v3, v1)| v3 > v1)
             || win_rate_3_vs_1.is_some_and(|w| w > 0.5);
 
-        let verdict = match (pw_ok, pair_ok) {
+        let raw_verdict = match (pw_confirmed, pair_confirmed) {
             (Some(true), Some(true)) | (Some(true), None) | (None, Some(true)) => {
-                OrderingVerdict::Confirmed
+                if sufficient_sample && !unmatched_coverage {
+                    OrderingVerdict::Confirmed
+                } else {
+                    OrderingVerdict::Partial
+                }
             }
             (Some(true), Some(false)) | (Some(false), Some(true)) => OrderingVerdict::Partial,
             _ if beats_raw => OrderingVerdict::Partial,
             _ => OrderingVerdict::Failed,
         };
         let notes = format!(
-            "3-arm target `Arm 3 > Arm 2 > Arm 1`: VLM SC [A1={}, A2={}, A3={}]; Pairwise WR [3v2={}, 3v1={}, 2v1={}].",
+            "3-arm target `Arm 3 > Arm 2 > Arm 1` (matched n={matched_judged}, min_n={MIN_CONFIRMED_PAIRED_ITEMS}, min_margin={MIN_CONFIRMED_VLM_SC_MARGIN:.2}, min_wr={:.0}%): VLM SC [A1={}, A2={}, A3={}]; Pairwise WR [3v2={}, 3v1={}, 2v1={}].{cap_note}",
+            MIN_CONFIRMED_WIN_RATE * 100.0,
             fmt_opt2(sc1),
             fmt_opt2(sc2),
             fmt_opt2(sc3),
@@ -4393,24 +4497,35 @@ pub fn evaluate_ordering_verdict(
             fmt_pct(win_rate_3_vs_1),
             fmt_pct(win_rate_2_vs_1),
         );
-        (verdict, notes)
+        (raw_verdict, notes)
     } else {
-        let pw_ok = sc3.zip(sc1).map(|(v3, v1)| v3 > v1);
-        let pair_ok = win_rate_3_vs_1.map(|w| w > 0.5);
-        let verdict = match (pw_ok, pair_ok) {
+        let pw_confirmed = sc3
+            .zip(sc1)
+            .map(|(v3, v1)| (v3 - v1) >= MIN_CONFIRMED_VLM_SC_MARGIN);
+        let pair_confirmed = win_rate_3_vs_1.map(|w| w >= MIN_CONFIRMED_WIN_RATE);
+        let beats_raw = sc3.zip(sc1).is_some_and(|(v3, v1)| v3 > v1)
+            || win_rate_3_vs_1.is_some_and(|w| w > 0.5);
+
+        let raw_verdict = match (pw_confirmed, pair_confirmed) {
             (Some(true), Some(true)) | (Some(true), None) | (None, Some(true)) => {
-                OrderingVerdict::Confirmed
+                if sufficient_sample && !unmatched_coverage {
+                    OrderingVerdict::Confirmed
+                } else {
+                    OrderingVerdict::Partial
+                }
             }
             (Some(true), Some(false)) | (Some(false), Some(true)) => OrderingVerdict::Partial,
+            _ if beats_raw => OrderingVerdict::Partial,
             _ => OrderingVerdict::Failed,
         };
         let notes = format!(
-            "2-arm target `Arm 3 > Arm 1` (no official PE): VLM SC [A1={}, A3={}]; Pairwise WR [3v1={}].",
+            "2-arm target `Arm 3 > Arm 1` (no official PE; matched n={matched_judged}, min_n={MIN_CONFIRMED_PAIRED_ITEMS}, min_margin={MIN_CONFIRMED_VLM_SC_MARGIN:.2}, min_wr={:.0}%): VLM SC [A1={}, A3={}]; Pairwise WR [3v1={}].{cap_note}",
+            MIN_CONFIRMED_WIN_RATE * 100.0,
             fmt_opt2(sc1),
             fmt_opt2(sc3),
             fmt_pct(win_rate_3_vs_1),
         );
-        (verdict, notes)
+        (raw_verdict, notes)
     }
 }
 
@@ -4500,8 +4615,24 @@ pub fn build_prompt_expander_report(
             PromptExpanderArm::OfficialPe,
             PromptExpanderArm::Raw,
         );
-        let (ordering_verdict, ordering_notes) =
-            evaluate_ordering_verdict(has_official_pe, &arm_stats, wr_32, wr_31, wr_21);
+        let (matched_arm_stats, matched_count) = summarize_matched_arms(recs, has_official_pe);
+        let arm3_dropped = arm_stats
+            .get(PromptExpanderArm::UniversalQwen4.as_str())
+            .map_or(0, |s| s.items_judged)
+            < arm_stats
+                .get(PromptExpanderArm::Raw.as_str())
+                .map_or(0, |s| s.items_judged);
+        let (mut ordering_verdict, mut ordering_notes) =
+            evaluate_ordering_verdict(has_official_pe, &matched_arm_stats, wr_32, wr_31, wr_21);
+        if arm3_dropped && ordering_verdict == OrderingVerdict::Confirmed {
+            ordering_verdict = OrderingVerdict::Partial;
+        }
+        if matched_count < recs.len() {
+            ordering_notes.push_str(&format!(
+                " (evaluated strictly on {matched_count}/{} common matched items across active arms)",
+                recs.len()
+            ));
+        }
 
         models.push(ModelComparisonSummary {
             model: model_name.clone(),
@@ -4585,29 +4716,7 @@ pub fn build_prompt_expander_report(
         // into `overall_arm_stats`, while also enforcing `Arm 3 > Arm 1` across ALL records.
         let pe_records: Vec<&ItemComparisonRecord> =
             records.iter().filter(|r| r.has_official_pe).collect();
-        let pe_arm1: Vec<(EvalTrack, &ArmOutcome)> =
-            pe_records.iter().map(|r| (r.track, &r.arm1_raw)).collect();
-        let pe_arm2: Vec<(EvalTrack, &ArmOutcome)> = pe_records
-            .iter()
-            .map(|r| (r.track, &r.arm2_official_pe))
-            .collect();
-        let pe_arm3: Vec<(EvalTrack, &ArmOutcome)> = pe_records
-            .iter()
-            .map(|r| (r.track, &r.arm3_universal_qwen4))
-            .collect();
-        let mut pe_arm_stats = BTreeMap::new();
-        pe_arm_stats.insert(
-            PromptExpanderArm::Raw.as_str().to_owned(),
-            summarize_arm(PromptExpanderArm::Raw, &pe_arm1),
-        );
-        pe_arm_stats.insert(
-            PromptExpanderArm::OfficialPe.as_str().to_owned(),
-            summarize_arm(PromptExpanderArm::OfficialPe, &pe_arm2),
-        );
-        pe_arm_stats.insert(
-            PromptExpanderArm::UniversalQwen4.as_str().to_owned(),
-            summarize_arm(PromptExpanderArm::UniversalQwen4, &pe_arm3),
-        );
+        let (pe_arm_stats, pe_matched_count) = summarize_matched_arms(&pe_records, true);
         let pe_matches: Vec<ArenaMatchRecord> = pe_records
             .iter()
             .flat_map(|r| r.pairwise_matches.iter().cloned())
@@ -4628,13 +4737,38 @@ pub fn build_prompt_expander_report(
             PromptExpanderArm::OfficialPe,
             PromptExpanderArm::Raw,
         );
-        let (pe_verdict, pe_notes) =
+        let (mut pe_verdict, mut pe_notes) =
             evaluate_ordering_verdict(true, &pe_arm_stats, pe_32, pe_31, pe_21);
+        let pe_arm3_judged = pe_records
+            .iter()
+            .filter(|r| r.arm3_universal_qwen4.vlm.is_some())
+            .count();
+        let pe_arm1_judged = pe_records.iter().filter(|r| r.arm1_raw.vlm.is_some()).count();
+        if pe_arm3_judged < pe_arm1_judged && pe_verdict == OrderingVerdict::Confirmed {
+            pe_verdict = OrderingVerdict::Partial;
+        }
+        if pe_matched_count < pe_records.len() {
+            pe_notes.push_str(&format!(
+                " (matched {pe_matched_count}/{} 3-arm items)",
+                pe_records.len()
+            ));
+        }
 
         let has_2arm = records.iter().any(|r| !r.has_official_pe);
         if has_2arm {
-            let (all_3v1_verdict, all_3v1_notes) =
-                evaluate_ordering_verdict(false, &overall_arm_stats, None, ov_31, None);
+            let (all_matched_stats, all_matched_count) =
+                summarize_matched_arms(&all_rec_refs, false);
+            let (mut all_3v1_verdict, all_3v1_notes) =
+                evaluate_ordering_verdict(false, &all_matched_stats, None, ov_31, None);
+            let all_a3 = overall_arm_stats
+                .get(PromptExpanderArm::UniversalQwen4.as_str())
+                .map_or(0, |s| s.items_judged);
+            let all_a1 = overall_arm_stats
+                .get(PromptExpanderArm::Raw.as_str())
+                .map_or(0, |s| s.items_judged);
+            if all_a3 < all_a1 && all_3v1_verdict == OrderingVerdict::Confirmed {
+                all_3v1_verdict = OrderingVerdict::Partial;
+            }
             let combined = match (pe_verdict, all_3v1_verdict) {
                 (OrderingVerdict::Confirmed, OrderingVerdict::Confirmed | OrderingVerdict::Unjudged) => {
                     OrderingVerdict::Confirmed
@@ -4644,13 +4778,34 @@ pub fn build_prompt_expander_report(
                 }
                 (other, _) => other,
             };
-            let notes = format!("Matched 3-arm cohort: {pe_notes} All-records check: {all_3v1_notes}");
+            let notes = format!(
+                "Matched 3-arm cohort: {pe_notes} All-records check (matched {all_matched_count}/{}): {all_3v1_notes}",
+                all_rec_refs.len()
+            );
             (combined, notes)
         } else {
             (pe_verdict, pe_notes)
         }
     } else {
-        evaluate_ordering_verdict(false, &overall_arm_stats, ov_32, ov_31, ov_21)
+        let (all_matched_stats, all_matched_count) = summarize_matched_arms(&all_rec_refs, false);
+        let (mut verdict, mut notes) =
+            evaluate_ordering_verdict(false, &all_matched_stats, ov_32, ov_31, ov_21);
+        let all_a3 = overall_arm_stats
+            .get(PromptExpanderArm::UniversalQwen4.as_str())
+            .map_or(0, |s| s.items_judged);
+        let all_a1 = overall_arm_stats
+            .get(PromptExpanderArm::Raw.as_str())
+            .map_or(0, |s| s.items_judged);
+        if all_a3 < all_a1 && verdict == OrderingVerdict::Confirmed {
+            verdict = OrderingVerdict::Partial;
+        }
+        if all_matched_count < all_rec_refs.len() {
+            notes.push_str(&format!(
+                " (evaluated strictly on {all_matched_count}/{} common matched items)",
+                all_rec_refs.len()
+            ));
+        }
+        (verdict, notes)
     };
 
     let rewriter_str = rewriter_backend.into();
@@ -9036,25 +9191,41 @@ mod tests {
             ..m32.clone()
         };
 
-        let rec = ItemComparisonRecord {
-            model: "qwen-image-2".to_owned(),
-            target: "qwen-image-2/generate".to_owned(),
-            item_id: "pe_terse_01_ramen_shop".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "terse_draft".to_owned(),
-            seed: 4201,
-            raw_draft: "rainy tokyo ramen alley".to_owned(),
-            intent_plain: "rainy tokyo ramen alley".to_owned(),
-            reference_image: None,
-            extra_reference_images: Vec::new(),
-            has_official_pe: true,
-            arm1_raw: make_arm(PromptExpanderArm::Raw, 6.5, None),
-            arm2_official_pe: make_arm(PromptExpanderArm::OfficialPe, 8.0, None),
-            arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 9.2, Some(380)),
-            blind_mapping: deterministic_blind_order(4201, "qwen-image-2", "pe_terse_01_ramen_shop", true),
-            blind_strip_path: None,
-            pairwise_matches: vec![m32, m31, m21],
-        };
+        let recs: Vec<ItemComparisonRecord> = (0..MIN_CONFIRMED_PAIRED_ITEMS)
+            .map(|idx| {
+                let item_id = format!("pe_terse_{:02}_ramen_shop", idx + 1);
+                let mut m32_i = m32.clone();
+                m32_i.item_id = item_id.clone();
+                let mut m31_i = m31.clone();
+                m31_i.item_id = item_id.clone();
+                let mut m21_i = m21.clone();
+                m21_i.item_id = item_id.clone();
+                ItemComparisonRecord {
+                    model: "qwen-image-2".to_owned(),
+                    target: "qwen-image-2/generate".to_owned(),
+                    item_id: item_id.clone(),
+                    track: EvalTrack::TextToImage,
+                    category: "terse_draft".to_owned(),
+                    seed: 4201 + idx as u64,
+                    raw_draft: "rainy tokyo ramen alley".to_owned(),
+                    intent_plain: "rainy tokyo ramen alley".to_owned(),
+                    reference_image: None,
+                    extra_reference_images: Vec::new(),
+                    has_official_pe: true,
+                    arm1_raw: make_arm(PromptExpanderArm::Raw, 6.5, None),
+                    arm2_official_pe: make_arm(PromptExpanderArm::OfficialPe, 8.0, None),
+                    arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 9.2, Some(380)),
+                    blind_mapping: deterministic_blind_order(
+                        4201 + idx as u64,
+                        "qwen-image-2",
+                        &item_id,
+                        true,
+                    ),
+                    blind_strip_path: None,
+                    pairwise_matches: vec![m32_i, m31_i, m21_i],
+                }
+            })
+            .collect();
 
         let report = build_prompt_expander_report(
             "cozy-prompt-expander-bench-v1",
@@ -9065,7 +9236,7 @@ mod tests {
             "cozy-run:qwen4/ask@h100-pod",
             VlmRubricPreset::VieScore,
             true,
-            vec![rec],
+            recs,
         )
         .unwrap();
 
@@ -9208,82 +9379,94 @@ mod tests {
             strip_path: None,
         };
 
-        // 3-arm PE model: Arm 3 (8.5) > Arm 2 (8.2) > Arm 1 (7.0)
-        let pe_rec = ItemComparisonRecord {
-            model: "qwen-image-2".to_owned(),
-            target: "qwen-image-2/generate".to_owned(),
-            item_id: "pe_terse_01_ramen_shop".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "terse_draft".to_owned(),
-            seed: 4201,
-            raw_draft: "rainy tokyo ramen alley".to_owned(),
-            intent_plain: "rainy tokyo ramen alley".to_owned(),
-            reference_image: None,
-            extra_reference_images: Vec::new(),
-            has_official_pe: true,
-            arm1_raw: make_arm(PromptExpanderArm::Raw, 7.0),
-            arm2_official_pe: make_arm(PromptExpanderArm::OfficialPe, 8.2),
-            arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 8.5),
-            blind_mapping: deterministic_blind_order(
-                4201,
-                "qwen-image-2",
-                "pe_terse_01_ramen_shop",
-                true,
-            ),
-            blind_strip_path: None,
-            pairwise_matches: vec![
-                make_win(
-                    "pe_terse_01_ramen_shop",
-                    PromptExpanderArm::UniversalQwen4,
-                    PromptExpanderArm::OfficialPe,
-                ),
-                make_win(
-                    "pe_terse_01_ramen_shop",
-                    PromptExpanderArm::UniversalQwen4,
-                    PromptExpanderArm::Raw,
-                ),
-                make_win(
-                    "pe_terse_01_ramen_shop",
-                    PromptExpanderArm::OfficialPe,
-                    PromptExpanderArm::Raw,
-                ),
-            ],
-        };
+        // 3-arm PE model (5 matched items): Arm 3 (8.5) > Arm 2 (8.2) > Arm 1 (7.0)
+        let pe_recs: Vec<ItemComparisonRecord> = (0..MIN_CONFIRMED_PAIRED_ITEMS)
+            .map(|idx| {
+                let item_id = format!("pe_terse_{:02}_ramen_shop", idx + 1);
+                ItemComparisonRecord {
+                    model: "qwen-image-2".to_owned(),
+                    target: "qwen-image-2/generate".to_owned(),
+                    item_id: item_id.clone(),
+                    track: EvalTrack::TextToImage,
+                    category: "terse_draft".to_owned(),
+                    seed: 4201 + idx as u64,
+                    raw_draft: "rainy tokyo ramen alley".to_owned(),
+                    intent_plain: "rainy tokyo ramen alley".to_owned(),
+                    reference_image: None,
+                    extra_reference_images: Vec::new(),
+                    has_official_pe: true,
+                    arm1_raw: make_arm(PromptExpanderArm::Raw, 7.0),
+                    arm2_official_pe: make_arm(PromptExpanderArm::OfficialPe, 8.2),
+                    arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 8.5),
+                    blind_mapping: deterministic_blind_order(
+                        4201 + idx as u64,
+                        "qwen-image-2",
+                        &item_id,
+                        true,
+                    ),
+                    blind_strip_path: None,
+                    pairwise_matches: vec![
+                        make_win(
+                            &item_id,
+                            PromptExpanderArm::UniversalQwen4,
+                            PromptExpanderArm::OfficialPe,
+                        ),
+                        make_win(
+                            &item_id,
+                            PromptExpanderArm::UniversalQwen4,
+                            PromptExpanderArm::Raw,
+                        ),
+                        make_win(
+                            &item_id,
+                            PromptExpanderArm::OfficialPe,
+                            PromptExpanderArm::Raw,
+                        ),
+                    ],
+                }
+            })
+            .collect();
 
-        // 2-arm non-PE model: Arm 3 (6.8) > Arm 1 (5.5).
+        // 2-arm non-PE model (5 matched items): Arm 3 (6.8) > Arm 1 (5.5).
         // Naive pooled mean for Arm 3 would be (8.5 + 6.8) / 2 = 7.65 < Arm 2 (8.2)!
-        let two_arm_rec = ItemComparisonRecord {
-            model: "sdxl-pony".to_owned(),
-            target: "sdxl/generate".to_owned(),
-            item_id: "pe_sdxl_01_cyber_samurai".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "sdxl_dialect".to_owned(),
-            seed: 4219,
-            raw_draft: "cyberpunk fox samurai".to_owned(),
-            intent_plain: "cyberpunk fox samurai".to_owned(),
-            reference_image: None,
-            extra_reference_images: Vec::new(),
-            has_official_pe: false,
-            arm1_raw: make_arm(PromptExpanderArm::Raw, 5.5),
-            arm2_official_pe: ArmOutcome::not_applicable(
-                PromptExpanderArm::OfficialPe,
-                "no official PE",
-            ),
-            arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 6.8),
-            blind_mapping: deterministic_blind_order(
-                4219,
-                "sdxl-pony",
-                "pe_sdxl_01_cyber_samurai",
-                false,
-            ),
-            blind_strip_path: None,
-            pairwise_matches: vec![make_win(
-                "pe_sdxl_01_cyber_samurai",
-                PromptExpanderArm::UniversalQwen4,
-                PromptExpanderArm::Raw,
-            )],
-        };
+        let two_arm_recs: Vec<ItemComparisonRecord> = (0..MIN_CONFIRMED_PAIRED_ITEMS)
+            .map(|idx| {
+                let item_id = format!("pe_sdxl_{:02}_cyber_samurai", idx + 1);
+                ItemComparisonRecord {
+                    model: "sdxl-pony".to_owned(),
+                    target: "sdxl/generate".to_owned(),
+                    item_id: item_id.clone(),
+                    track: EvalTrack::TextToImage,
+                    category: "sdxl_dialect".to_owned(),
+                    seed: 4219 + idx as u64,
+                    raw_draft: "cyberpunk fox samurai".to_owned(),
+                    intent_plain: "cyberpunk fox samurai".to_owned(),
+                    reference_image: None,
+                    extra_reference_images: Vec::new(),
+                    has_official_pe: false,
+                    arm1_raw: make_arm(PromptExpanderArm::Raw, 5.5),
+                    arm2_official_pe: ArmOutcome::not_applicable(
+                        PromptExpanderArm::OfficialPe,
+                        "no official PE",
+                    ),
+                    arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 6.8),
+                    blind_mapping: deterministic_blind_order(
+                        4219 + idx as u64,
+                        "sdxl-pony",
+                        &item_id,
+                        false,
+                    ),
+                    blind_strip_path: None,
+                    pairwise_matches: vec![make_win(
+                        &item_id,
+                        PromptExpanderArm::UniversalQwen4,
+                        PromptExpanderArm::Raw,
+                    )],
+                }
+            })
+            .collect();
 
+        let mut combined_recs = pe_recs.clone();
+        combined_recs.extend(two_arm_recs);
         let report = build_prompt_expander_report(
             "cozy-prompt-expander-bench-v1",
             "abc1234",
@@ -9293,7 +9476,7 @@ mod tests {
             "cozy-run:qwen4/ask@h100-pod",
             VlmRubricPreset::VieScore,
             true,
-            vec![pe_rec.clone(), two_arm_rec],
+            combined_recs,
         )
         .unwrap();
 
@@ -9305,37 +9488,44 @@ mod tests {
         );
 
         // Guard: if 2-arm cohort regresses so overall Arm 3 <= Arm 1, overall must NOT be Confirmed.
-        let regressed_2arm = ItemComparisonRecord {
-            model: "sdxl-pony".to_owned(),
-            target: "sdxl/generate".to_owned(),
-            item_id: "pe_sdxl_01_cyber_samurai".to_owned(),
-            track: EvalTrack::TextToImage,
-            category: "sdxl_dialect".to_owned(),
-            seed: 4219,
-            raw_draft: "cyberpunk fox samurai".to_owned(),
-            intent_plain: "cyberpunk fox samurai".to_owned(),
-            reference_image: None,
-            extra_reference_images: Vec::new(),
-            has_official_pe: false,
-            arm1_raw: make_arm(PromptExpanderArm::Raw, 8.0),
-            arm2_official_pe: ArmOutcome::not_applicable(
-                PromptExpanderArm::OfficialPe,
-                "no official PE",
-            ),
-            arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 4.0),
-            blind_mapping: deterministic_blind_order(
-                4219,
-                "sdxl-pony",
-                "pe_sdxl_01_cyber_samurai",
-                false,
-            ),
-            blind_strip_path: None,
-            pairwise_matches: vec![make_win(
-                "pe_sdxl_01_cyber_samurai",
-                PromptExpanderArm::Raw,
-                PromptExpanderArm::UniversalQwen4,
-            )],
-        };
+        let regressed_2arm_recs: Vec<ItemComparisonRecord> = (0..MIN_CONFIRMED_PAIRED_ITEMS)
+            .map(|idx| {
+                let item_id = format!("pe_sdxl_{:02}_cyber_samurai", idx + 1);
+                ItemComparisonRecord {
+                    model: "sdxl-pony".to_owned(),
+                    target: "sdxl/generate".to_owned(),
+                    item_id: item_id.clone(),
+                    track: EvalTrack::TextToImage,
+                    category: "sdxl_dialect".to_owned(),
+                    seed: 4219 + idx as u64,
+                    raw_draft: "cyberpunk fox samurai".to_owned(),
+                    intent_plain: "cyberpunk fox samurai".to_owned(),
+                    reference_image: None,
+                    extra_reference_images: Vec::new(),
+                    has_official_pe: false,
+                    arm1_raw: make_arm(PromptExpanderArm::Raw, 8.0),
+                    arm2_official_pe: ArmOutcome::not_applicable(
+                        PromptExpanderArm::OfficialPe,
+                        "no official PE",
+                    ),
+                    arm3_universal_qwen4: make_arm(PromptExpanderArm::UniversalQwen4, 4.0),
+                    blind_mapping: deterministic_blind_order(
+                        4219 + idx as u64,
+                        "sdxl-pony",
+                        &item_id,
+                        false,
+                    ),
+                    blind_strip_path: None,
+                    pairwise_matches: vec![make_win(
+                        &item_id,
+                        PromptExpanderArm::Raw,
+                        PromptExpanderArm::UniversalQwen4,
+                    )],
+                }
+            })
+            .collect();
+        let mut regressed_recs = pe_recs;
+        regressed_recs.extend(regressed_2arm_recs);
         let regressed_report = build_prompt_expander_report(
             "cozy-prompt-expander-bench-v1",
             "abc1234",
@@ -9345,9 +9535,161 @@ mod tests {
             "cozy-run:qwen4/ask@h100-pod",
             VlmRubricPreset::VieScore,
             true,
-            vec![pe_rec, regressed_2arm],
+            regressed_recs,
         )
         .unwrap();
         assert_eq!(regressed_report.overall_ordering_verdict, OrderingVerdict::Partial);
+    }
+
+    #[test]
+    fn arm_ranking_compares_matched_items_and_rejects_tiny_gap_confirmed() {
+        let make_arm = |arm: PromptExpanderArm, sc: Option<f64>, status: ArmRunStatus| ArmOutcome {
+            arm,
+            status,
+            prompt_sent: format!("prompt {arm}"),
+            negative_prompt_sent: None,
+            expanded_prompt: None,
+            expander_label: None,
+            rewrite_latency_ms: None,
+            render_elapsed_s: Some(1.0),
+            output_image: status.has_media().then(|| format!("out/{}.png", arm.as_str())),
+            output_video: None,
+            output_size: Some([512, 512]),
+            contracts: None,
+            signal: None,
+            copy_paste: None,
+            video: None,
+            vlm: sc.map(|v| VieScore {
+                sc: v,
+                pq: None,
+                overall: v,
+                copy_paste_detected: false,
+                rationale: "ok".to_owned(),
+                raw_response: String::new(),
+            }),
+            vlm_components: BTreeMap::new(),
+            ocr: None,
+            geneval: None,
+            dpg: None,
+            absence: None,
+            dinov2_i: None,
+            error: String::new(),
+        };
+
+        // 1. Tiny positive gap (+0.05 SC on 5 items) must NOT be Confirmed.
+        let tiny_gap_recs: Vec<ItemComparisonRecord> = (0..MIN_CONFIRMED_PAIRED_ITEMS)
+            .map(|i| ItemComparisonRecord {
+                model: "sdxl-pony".to_owned(),
+                target: "sdxl/generate".to_owned(),
+                item_id: format!("tiny_{i}"),
+                track: EvalTrack::TextToImage,
+                category: "sdxl_dialect".to_owned(),
+                seed: 100 + i as u64,
+                raw_draft: "fox".to_owned(),
+                intent_plain: "fox".to_owned(),
+                reference_image: None,
+                extra_reference_images: Vec::new(),
+                has_official_pe: false,
+                arm1_raw: make_arm(PromptExpanderArm::Raw, Some(7.00), ArmRunStatus::Ok),
+                arm2_official_pe: ArmOutcome::not_applicable(PromptExpanderArm::OfficialPe, "none"),
+                arm3_universal_qwen4: make_arm(
+                    PromptExpanderArm::UniversalQwen4,
+                    Some(7.05),
+                    ArmRunStatus::Ok,
+                ),
+                blind_mapping: deterministic_blind_order(100 + i as u64, "sdxl-pony", &format!("tiny_{i}"), false),
+                blind_strip_path: None,
+                pairwise_matches: Vec::new(),
+            })
+            .collect();
+        let tiny_report = build_prompt_expander_report(
+            "corpus",
+            "sha",
+            "m",
+            "gpu",
+            "rw",
+            "judge",
+            VlmRubricPreset::VieScore,
+            true,
+            tiny_gap_recs,
+        )
+        .unwrap();
+        assert_ne!(
+            tiny_report.overall_ordering_verdict,
+            OrderingVerdict::Confirmed,
+            "tiny +0.05 SC gap must not be Confirmed"
+        );
+
+        // 2. Unmatched successes: Arm 3 fails on 5 hard items where Arm 1 scores 5.0,
+        // and loses on the 5 easy items (Arm 1 = 9.0, Arm 3 = 8.0).
+        // Naive per-arm averages would rank Arm 3 (8.0) > Arm 1 (7.0)!
+        // Matched-item comparison MUST see Arm 1 (9.0) > Arm 3 (8.0) and FAIL Arm 3.
+        let mut unmatched_recs = Vec::new();
+        for i in 0..5 {
+            unmatched_recs.push(ItemComparisonRecord {
+                model: "sdxl-pony".to_owned(),
+                target: "sdxl/generate".to_owned(),
+                item_id: format!("hard_{i}"),
+                track: EvalTrack::TextToImage,
+                category: "hard".to_owned(),
+                seed: 200 + i as u64,
+                raw_draft: "hard".to_owned(),
+                intent_plain: "hard".to_owned(),
+                reference_image: None,
+                extra_reference_images: Vec::new(),
+                has_official_pe: false,
+                arm1_raw: make_arm(PromptExpanderArm::Raw, Some(5.0), ArmRunStatus::Ok),
+                arm2_official_pe: ArmOutcome::not_applicable(PromptExpanderArm::OfficialPe, "none"),
+                arm3_universal_qwen4: make_arm(
+                    PromptExpanderArm::UniversalQwen4,
+                    None,
+                    ArmRunStatus::RenderFailed,
+                ),
+                blind_mapping: deterministic_blind_order(200 + i as u64, "sdxl-pony", &format!("hard_{i}"), false),
+                blind_strip_path: None,
+                pairwise_matches: Vec::new(),
+            });
+            unmatched_recs.push(ItemComparisonRecord {
+                model: "sdxl-pony".to_owned(),
+                target: "sdxl/generate".to_owned(),
+                item_id: format!("easy_{i}"),
+                track: EvalTrack::TextToImage,
+                category: "easy".to_owned(),
+                seed: 300 + i as u64,
+                raw_draft: "easy".to_owned(),
+                intent_plain: "easy".to_owned(),
+                reference_image: None,
+                extra_reference_images: Vec::new(),
+                has_official_pe: false,
+                arm1_raw: make_arm(PromptExpanderArm::Raw, Some(9.0), ArmRunStatus::Ok),
+                arm2_official_pe: ArmOutcome::not_applicable(PromptExpanderArm::OfficialPe, "none"),
+                arm3_universal_qwen4: make_arm(
+                    PromptExpanderArm::UniversalQwen4,
+                    Some(8.0),
+                    ArmRunStatus::Ok,
+                ),
+                blind_mapping: deterministic_blind_order(300 + i as u64, "sdxl-pony", &format!("easy_{i}"), false),
+                blind_strip_path: None,
+                pairwise_matches: Vec::new(),
+            });
+        }
+        let unmatched_report = build_prompt_expander_report(
+            "corpus",
+            "sha",
+            "m",
+            "gpu",
+            "rw",
+            "judge",
+            VlmRubricPreset::VieScore,
+            true,
+            unmatched_recs,
+        )
+        .unwrap();
+        assert_eq!(unmatched_report.overall_ordering_verdict, OrderingVerdict::Failed);
+        assert_eq!(
+            unmatched_report.models[0].best_arm_by_track.get("t2i").map(String::as_str),
+            Some("arm1_raw"),
+            "matched-item track winner must be arm1_raw (9.0 vs 8.0), not arm3_universal_qwen4"
+        );
     }
 }

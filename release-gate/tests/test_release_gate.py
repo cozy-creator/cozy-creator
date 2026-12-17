@@ -72,8 +72,8 @@ def _rust_eval_report(
     verdict: str = 'PASS',
     reasons: list[str] | None = None,
     eval_lane: str = 'quality-benchmark',
-    pick_score: float = 0.23,
-    clip_t_sim: float = 0.35,
+    vlm_overall: float | None = 8.0,
+    vlm_sc: float | None = 8.0,
     clip_i_sim: float = 0.80,
     dinov2_i: float = 0.84,
     ssim_luma: float | None = None,
@@ -90,15 +90,12 @@ def _rust_eval_report(
         'ok': 1 if item_status == 'ok' else 0,
         'passed': 1 if verdict == 'PASS' else 0,
         'pass_rate': 1.0 if verdict == 'PASS' else 0.0,
-        'vlm_sc': None,
-        'vlm_pq': None,
-        'vlm_overall': None,
+        'vlm_sc': _metric_stats(vlm_sc) if vlm_sc is not None else None,
+        'vlm_overall': _metric_stats(vlm_overall) if vlm_overall is not None else None,
         'face_id': None,
         'subject_sim': None,
-        'image_text_sim': _metric_stats(clip_t_sim),
+        'image_text_sim': None,
         'clip_i_sim': _metric_stats(clip_i_sim),
-        'clip_t_sim': _metric_stats(clip_t_sim),
-        'pick_score': _metric_stats(pick_score),
         'dinov2_i': _metric_stats(dinov2_i),
         'ssim_luma': _metric_stats(ssim_luma) if ssim_luma is not None else None,
         'psnr_db': _metric_stats(38.5) if eval_lane == 'paired-parity' else None,
@@ -165,15 +162,12 @@ def _rust_eval_report(
                 'ok': 1 if item_status == 'ok' else 0,
                 'passed': 1 if verdict == 'PASS' else 0,
                 'pass_rate': 1.0 if verdict == 'PASS' else 0.0,
-                'vlm_sc': None,
-                'vlm_pq': None,
-                'vlm_overall': None,
+                'vlm_sc': _metric_stats(vlm_sc) if vlm_sc is not None else None,
+                'vlm_overall': _metric_stats(vlm_overall) if vlm_overall is not None else None,
                 'face_id': None,
                 'subject_sim': None,
-                'image_text_sim': _metric_stats(clip_t_sim),
+                'image_text_sim': None,
                 'clip_i_sim': _metric_stats(clip_i_sim),
-                'clip_t_sim': _metric_stats(clip_t_sim),
-                'pick_score': _metric_stats(pick_score),
                 'dinov2_i': _metric_stats(dinov2_i),
                 'elapsed_s': _metric_stats(4.2),
                 'diversity': None,
@@ -311,23 +305,32 @@ class QualityRegressionTests(unittest.TestCase):
             self.assertLess(quality.compute_ssim(quality.rgb(str(good_a)), quality.rgb(str(shifted))), 0.85)
 
         fails, notes = quality.evaluate_quality_metrics(
-            {'pickscore': 0.225, 'clip_t': 0.34, 'dinov2_i': 0.84, 'ssim': 0.93},
-            {'pickscore': 0.23, 'clip_t': 0.35, 'dinov2_i': 0.85, 'ssim': 0.94},
+            {'vlm_overall_mean': 7.8, 'clip_i_mean': 0.79, 'dinov2_i': 0.84, 'ssim': 0.93},
+            {'vlm_overall_mean': 8.0, 'clip_i_mean': 0.80, 'dinov2_i': 0.85, 'ssim': 0.94},
             name='clean',
         )
         self.assertEqual(fails, [], notes)
 
         drop_fails, _ = quality.evaluate_quality_metrics(
-            {'pickscore': 0.18, 'clip_t': 0.25, 'dinov2_i': 0.72, 'ssim': 0.70},
-            {'pickscore': 0.23, 'clip_t': 0.35, 'dinov2_i': 0.85, 'ssim': 0.94},
+            {'vlm_overall_mean': 6.5, 'clip_i_mean': 0.65, 'dinov2_i': 0.72, 'ssim': 0.70},
+            {'vlm_overall_mean': 8.0, 'clip_i_mean': 0.80, 'dinov2_i': 0.85, 'ssim': 0.94},
             name='regressed',
         )
         self.assertEqual(len(drop_fails), 4)
         joined = '\n'.join(drop_fails)
-        self.assertIn('PickScore', joined)
-        self.assertIn('CLIP-T', joined)
+        self.assertIn('VIEScore O', joined)
+        self.assertIn('CLIP-I', joined)
         self.assertIn('DINOv2-I', joined)
         self.assertIn('SSIM', joined)
+
+        # Vanished metrics fail closed when fail_on_missing=True.
+        vanished_fails, _ = quality.evaluate_quality_metrics(
+            {'clip_i_mean': 0.80},
+            {'vlm_overall_mean': 8.0, 'clip_i_mean': 0.80},
+            name='vanished',
+            fail_on_missing=True,
+        )
+        self.assertTrue(any('vanished' in f for f in vanished_fails), vanished_fails)
 
     def test_quality_suite_and_real_cozy_eval_schema(self) -> None:
         suite_check = _load_quality_suite_check()
@@ -355,8 +358,8 @@ class QualityRegressionTests(unittest.TestCase):
             good_scores = _rust_eval_report(
                 verdict='PASS',
                 eval_lane='quality-benchmark',
-                pick_score=0.23,
-                clip_t_sim=0.35,
+                vlm_overall=8.1,
+                vlm_sc=8.1,
                 clip_i_sim=0.80,
                 dinov2_i=0.84,
                 ssim_luma=0.35,  # scene-change input similarity must NOT trigger paired-parity SSIM fail
@@ -373,8 +376,8 @@ class QualityRegressionTests(unittest.TestCase):
             parity_drop_scores = _rust_eval_report(
                 verdict='PASS',
                 eval_lane='paired-parity',
-                pick_score=0.23,
-                clip_t_sim=0.35,
+                vlm_overall=8.0,
+                vlm_sc=8.0,
                 clip_i_sim=0.80,
                 dinov2_i=0.84,
                 ssim_luma=0.72,
@@ -398,9 +401,9 @@ class QualityRegressionTests(unittest.TestCase):
             Image.new('RGB', (128, 128), (128, 128, 128)).save(img_path)
             bad_scores = _rust_eval_report(
                 verdict='FAIL',
-                reasons=['pickscore dropped below floor'],
-                pick_score=0.14,
-                clip_t_sim=0.22,
+                reasons=['vlm_overall dropped below floor'],
+                vlm_overall=5.2,
+                vlm_sc=5.2,
                 clip_i_sim=0.60,
                 dinov2_i=0.65,
                 item_status='missing',

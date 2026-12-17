@@ -7,30 +7,20 @@
 //!   fences cleanly before parsing, with deterministic clamping to `[0.0, 10.0]`.
 //! - Pluggable [`VlmJudgeBackend`] trait.
 //! - Built-in [`CozyLlamaJudge`] supporting:
-//!   1. Native batched `cozy run qwen3.5/ask` (also supports `qwen3/ask` and `qwen3.6/ask`) via
+//!   1. Native batched `cozy run qwen3.6/ask` (also supports `qwen3.5/ask` and `qwen3/ask`) via
 //!      [`VlmBackend::CozyRun`] — runs directly on any Cozy machine (`--vlm-machine`), packing
 //!      up to 16 multimodal prompts (images and/or native `.mp4` videos) per single GPU call!
-//!   2. Native `cozy-llama` `executor-api` IPC (`Hello -> Start -> [Load] -> PrepareRequest("generate")
-//!      -> Invoke`) over `platform::ipc::LocalStream` (Unix socket / Windows Named Pipe) with
-//!      `temperature = 0.0` — talks directly to `Qwen2.5-VL-7B` running in `cozy-llama`!
-//!   3. OpenAI-compatible HTTP (`POST <base_url>/chat/completions`, `temperature = 0.0`) via
+//!   2. OpenAI-compatible HTTP (`POST <base_url>/chat/completions`, `temperature = 0.0`) via
 //!      workspace `reqwest` for local `llama-server` / vLLM / remote judge endpoints.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
-use executor_api::{
-    Binding, Command, Frame, Invoke, Json, Load, PrepareRequest, RESULT_DOCUMENT, Start,
-    read_frame, write_frame,
-};
-use platform::ipc::LocalStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen_media::{RgbImage, RoundingMode, encode_png_rgb, resize_lanczos3_rgb8};
@@ -41,8 +31,6 @@ use crate::metrics::video::{
 };
 use crate::runner::{ensure_isolated_project, resolve_cozy_bin, run_command_with_timeout};
 use crate::{EvalError, Result};
-
-static IPC_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum image side (pixels) sent to the VLM judge (conserves visual token budget while
 /// preserving detail).
@@ -55,27 +43,30 @@ pub const DEFAULT_VLM_MAX_SIDE: usize = 768;
 pub const DEFAULT_COZY_VLM_TARGET: &str = "qwen3.6/ask";
 
 /// VLM evaluation rubric preset controlling prompt formatting and score parsing.
+///
+/// Every preset is a prompt rubric evaluated by the configured general VLM judge (never an
+/// external reward model checkpoint).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VlmRubricPreset {
     /// Track-specific VIEScore Semantic Consistency (`SC` 0–10 + scene-aware `copy_paste_detected`).
     #[default]
     VieScore,
-    /// `UnifiedReward-2.0-qwen` pointwise (`alignment`, `coherence`, `style`, `overall`) &
-    /// pairwise (`winner: 1|2|tie`) rubric across T2I, Ref-ID, Edit, and Video.
-    UnifiedReward,
-    /// `HPSv3` / `HPSv3++` wide-spectrum human-preference rubric (`preference_score` 0–10 +
+    /// Multi-dimensional VLM reward rubric (`alignment`, `coherence`, `style`, `overall`) &
+    /// pairwise (`winner: 1|2|tie`) prompt across T2I, Ref-ID, Edit, and Video.
+    VlmRewardRubric,
+    /// Multi-dimensional VLM aesthetic & preference rubric (`preference_score` 0–10 +
     /// `aesthetic` + `alignment` + `artifact_free`).
-    HpsV3,
+    VlmAestheticRubric,
 }
 
 impl VlmRubricPreset {
-    /// Canonical lowercase CLI slug (`"viescore"`, `"unified-reward"`, `"hpsv3"`).
+    /// Canonical lowercase CLI slug (`"viescore"`, `"vlm-reward-rubric"`, `"vlm-aesthetic-rubric"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::VieScore => "viescore",
-            Self::UnifiedReward => "unified-reward",
-            Self::HpsV3 => "hpsv3",
+            Self::VlmRewardRubric => "vlm-reward-rubric",
+            Self::VlmAestheticRubric => "vlm-aesthetic-rubric",
         }
     }
 }
@@ -92,20 +83,32 @@ impl FromStr for VlmRubricPreset {
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "viescore" | "vie" | "vie-score" | "vie_score" => Ok(Self::VieScore),
+            "vlm-reward-rubric" | "vlm_reward_rubric" => Ok(Self::VlmRewardRubric),
+            "vlm-aesthetic-rubric" | "vlm_aesthetic_rubric" => Ok(Self::VlmAestheticRubric),
             "unified-reward" | "unified_reward" | "unifiedreward" | "unified-reward-2.0" => {
-                Ok(Self::UnifiedReward)
+                Err(EvalError::Config(
+                    "`--vlm-preset unified-reward` has been renamed to `vlm-reward-rubric`: \
+                     this preset prompts a general VLM judge with a multi-dimensional rubric, \
+                     not the UnifiedReward-2.0 reward model."
+                        .into(),
+                ))
             }
-            "hpsv3" | "hps-v3" | "hps_v3" | "hpsv3++" => Ok(Self::HpsV3),
+            "hpsv3" | "hps-v3" | "hps_v3" | "hpsv3++" => Err(EvalError::Config(
+                "`--vlm-preset hpsv3` has been renamed to `vlm-aesthetic-rubric`: \
+                 this preset prompts a general VLM judge with an aesthetic preference rubric, \
+                 not the HPSv3 reward model."
+                    .into(),
+            )),
             other => Err(EvalError::Config(format!(
-                "unknown --vlm-preset `{other}` (expected: viescore, unified-reward, hpsv3)"
+                "unknown --vlm-preset `{other}` (expected: viescore, vlm-reward-rubric, vlm-aesthetic-rubric)"
             ))),
         }
     }
 }
 
-/// Structured `UnifiedReward-2.0-qwen` pointwise output (all dimensions in `[0.0, 10.0]`).
+/// Structured multi-dimensional VLM reward rubric output (all dimensions in `[0.0, 10.0]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UnifiedRewardScore {
+pub struct VlmRewardRubricScore {
     pub alignment: f64,
     pub coherence: f64,
     pub style: f64,
@@ -116,7 +119,7 @@ pub struct UnifiedRewardScore {
     pub raw_response: String,
 }
 
-impl UnifiedRewardScore {
+impl VlmRewardRubricScore {
     /// Convert to canonical [`VieScore`] (`sc = alignment`, `pq = Some(mean(coherence, style))`,
     /// `overall = overall`).
     pub fn to_viescore(&self) -> VieScore {
@@ -133,17 +136,17 @@ impl UnifiedRewardScore {
     /// Export named sub-component scores for `ItemEvalScore::extra_metrics`.
     pub fn to_components(&self) -> BTreeMap<String, f64> {
         let mut map = BTreeMap::new();
-        map.insert("unified_reward.alignment".to_owned(), self.alignment);
-        map.insert("unified_reward.coherence".to_owned(), self.coherence);
-        map.insert("unified_reward.style".to_owned(), self.style);
-        map.insert("unified_reward.overall".to_owned(), self.overall);
+        map.insert("vlm_reward_rubric.alignment".to_owned(), self.alignment);
+        map.insert("vlm_reward_rubric.coherence".to_owned(), self.coherence);
+        map.insert("vlm_reward_rubric.style".to_owned(), self.style);
+        map.insert("vlm_reward_rubric.overall".to_owned(), self.overall);
         map
     }
 }
 
-/// Structured `HPSv3` / `HPSv3++` wide-spectrum human-preference output (all dimensions in `[0.0, 10.0]`).
+/// Structured VLM aesthetic & preference rubric output (all dimensions in `[0.0, 10.0]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HpsV3Score {
+pub struct VlmAestheticRubricScore {
     pub preference_score: f64,
     pub aesthetic: f64,
     pub alignment: f64,
@@ -154,7 +157,7 @@ pub struct HpsV3Score {
     pub raw_response: String,
 }
 
-impl HpsV3Score {
+impl VlmAestheticRubricScore {
     /// Convert to canonical [`VieScore`] (`sc = alignment`, `pq = Some(mean(aesthetic, artifact_free))`,
     /// `overall = preference_score`).
     pub fn to_viescore(&self) -> VieScore {
@@ -172,12 +175,15 @@ impl HpsV3Score {
     pub fn to_components(&self) -> BTreeMap<String, f64> {
         let mut map = BTreeMap::new();
         map.insert(
-            "hpsv3.preference_score".to_owned(),
+            "vlm_aesthetic_rubric.preference_score".to_owned(),
             self.preference_score,
         );
-        map.insert("hpsv3.aesthetic".to_owned(), self.aesthetic);
-        map.insert("hpsv3.alignment".to_owned(), self.alignment);
-        map.insert("hpsv3.artifact_free".to_owned(), self.artifact_free);
+        map.insert("vlm_aesthetic_rubric.aesthetic".to_owned(), self.aesthetic);
+        map.insert("vlm_aesthetic_rubric.alignment".to_owned(), self.alignment);
+        map.insert(
+            "vlm_aesthetic_rubric.artifact_free".to_owned(),
+            self.artifact_free,
+        );
         map
     }
 }
@@ -217,7 +223,7 @@ pub struct VieScore {
     /// Optional legacy or preset-specific Perceptual Quality sub-score (`None` for SC-only VIEScore).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq: Option<f64>,
-    /// Primary summary score (`sc` for VIEScore; `preference_score` for HPSv3; `overall` for UnifiedReward).
+    /// Primary summary score (`sc` for VIEScore; `preference_score` for `vlm-aesthetic-rubric`; `overall` for `vlm-reward-rubric`).
     pub overall: f64,
     /// Whether the VLM judge explicitly flagged verbatim-copy or ignored-edit collapse.
     pub copy_paste_detected: bool,
@@ -449,27 +455,6 @@ pub fn build_viescore_prompt(item: &EvalItem) -> String {
     build_viescore_prompt_with_refs(item, item.all_reference_paths().len())
 }
 
-/// Format a VLM rubric prompt into Qwen3.5 / Qwen-VL ChatML with 1:1 `<__media__>` image markers
-/// inside the user turn and an empty `<think>\n\n</think>\n\n` block (`enable_thinking=False`) so
-/// reasoning-capable models such as `Qwen3.5-9B` emit the VIEScore JSON directly instead of
-/// exhausting `max_tokens` inside `<think>`.
-///
-/// Leaves prompts that already contain `<|im_start|>` untouched.
-pub fn format_ipc_vlm_chat_prompt(prompt: &str, image_count: usize) -> String {
-    const MEDIA_MARKER: &str = "<__media__>";
-    if prompt.contains("<|im_start|>") {
-        return prompt.to_owned();
-    }
-    let mut media_prefix = String::with_capacity(image_count * MEDIA_MARKER.len());
-    for _ in 0..image_count {
-        media_prefix.push_str(MEDIA_MARKER);
-    }
-    let clean_prompt = prompt.replace(MEDIA_MARKER, "");
-    format!(
-        "<|im_start|>user\n{media_prefix}{clean_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    )
-}
-
 /// Remove `<think>...</think>` reasoning blocks (case-insensitive, including any unclosed trailing
 /// `<think>` section) before JSON extraction.
 pub fn strip_think_blocks(raw: &str) -> String {
@@ -638,8 +623,8 @@ pub fn parse_viescore_response(raw: &str) -> Result<VieScore> {
     })))
 }
 
-/// Build the `UnifiedReward-2.0-qwen` pointwise evaluation prompt for `item` with `ref_count` references.
-pub fn build_unified_reward_prompt_with_refs(item: &EvalItem, ref_count: usize) -> String {
+/// Build the multi-dimensional VLM reward rubric prompt for `item` with `ref_count` references.
+pub fn build_vlm_reward_rubric_prompt_with_refs(item: &EvalItem, ref_count: usize) -> String {
     let prompt_plain = item.effective_prompt_plain();
     let n = ref_count.max(1);
     let out_idx = n + 1;
@@ -675,7 +660,7 @@ pub fn build_unified_reward_prompt_with_refs(item: &EvalItem, ref_count: usize) 
         }
     };
     format!(
-        "You are an expert multimodal quality evaluator using the UnifiedReward-2.0 rubric.\n\
+        "You are an expert multimodal quality evaluator using a multi-dimensional VLM quality rubric.\n\
          {media_intro}\n\
          Prompt: {prompt_plain}\n\n\
          Score FOUR dimensions on a 0 to 10 scale (integers or 0.5 increments):\n\
@@ -688,14 +673,14 @@ pub fn build_unified_reward_prompt_with_refs(item: &EvalItem, ref_count: usize) 
     )
 }
 
-/// Build the `UnifiedReward-2.0-qwen` pointwise evaluation prompt for `item` across T2I, Ref-ID,
+/// Build the multi-dimensional VLM reward rubric prompt for `item` across T2I, Ref-ID,
 /// ImageEdit, and Video tracks.
-pub fn build_unified_reward_prompt(item: &EvalItem) -> String {
-    build_unified_reward_prompt_with_refs(item, item.all_reference_paths().len())
+pub fn build_vlm_reward_rubric_prompt(item: &EvalItem) -> String {
+    build_vlm_reward_rubric_prompt_with_refs(item, item.all_reference_paths().len())
 }
 
-/// Build the `HPSv3` / `HPSv3++` wide-spectrum human-preference rubric prompt for `item` with `ref_count` references.
-pub fn build_hpsv3_prompt_with_refs(item: &EvalItem, ref_count: usize) -> String {
+/// Build the VLM aesthetic & preference rubric prompt for `item` with `ref_count` references.
+pub fn build_vlm_aesthetic_rubric_prompt_with_refs(item: &EvalItem, ref_count: usize) -> String {
     let prompt_plain = item.effective_prompt_plain();
     let n = ref_count.max(1);
     let out_idx = n + 1;
@@ -727,7 +712,7 @@ pub fn build_hpsv3_prompt_with_refs(item: &EvalItem, ref_count: usize) -> String
         }
     };
     format!(
-        "You are an expert human-preference evaluator following the HPSv3 / HPSv3++ wide-spectrum rubric.\n\
+        "You are an expert multimodal evaluator using a VLM aesthetic and human-preference rubric.\n\
          {task_note}\n\
          Prompt: {prompt_plain}\n\n\
          Score FOUR dimensions on a 0 to 10 scale (integers or 0.5 increments):\n\
@@ -740,9 +725,9 @@ pub fn build_hpsv3_prompt_with_refs(item: &EvalItem, ref_count: usize) -> String
     )
 }
 
-/// Build the `HPSv3` / `HPSv3++` wide-spectrum human-preference rubric prompt for `item`.
-pub fn build_hpsv3_prompt(item: &EvalItem) -> String {
-    build_hpsv3_prompt_with_refs(item, item.all_reference_paths().len())
+/// Build the VLM aesthetic & preference rubric prompt for `item`.
+pub fn build_vlm_aesthetic_rubric_prompt(item: &EvalItem) -> String {
+    build_vlm_aesthetic_rubric_prompt_with_refs(item, item.all_reference_paths().len())
 }
 
 /// Build the pointwise prompt for `item` under the selected [`VlmRubricPreset`] and `ref_count`.
@@ -753,8 +738,12 @@ pub fn build_rubric_prompt_with_refs(
 ) -> String {
     match preset {
         VlmRubricPreset::VieScore => build_viescore_prompt_with_refs(item, ref_count),
-        VlmRubricPreset::UnifiedReward => build_unified_reward_prompt_with_refs(item, ref_count),
-        VlmRubricPreset::HpsV3 => build_hpsv3_prompt_with_refs(item, ref_count),
+        VlmRubricPreset::VlmRewardRubric => {
+            build_vlm_reward_rubric_prompt_with_refs(item, ref_count)
+        }
+        VlmRubricPreset::VlmAestheticRubric => {
+            build_vlm_aesthetic_rubric_prompt_with_refs(item, ref_count)
+        }
     }
 }
 
@@ -801,11 +790,11 @@ pub fn build_pairwise_prompt_with_refs(
         VlmRubricPreset::VieScore => {
             "Compare Candidate A (1) and Candidate B (2) on Semantic Consistency (prompt/reference/edit fidelity, no verbatim copy-paste) AND overall visual realism, sharpness, anatomy, and absence of artifacts."
         }
-        VlmRubricPreset::UnifiedReward => {
-            "Compare Candidate A (1) and Candidate B (2) on UnifiedReward-2.0 criteria: prompt/instruction alignment, visual/temporal coherence, aesthetic style, and overall human preference."
+        VlmRubricPreset::VlmRewardRubric => {
+            "Compare Candidate A (1) and Candidate B (2) on multi-dimensional quality criteria: prompt/instruction alignment, visual/temporal coherence, aesthetic style, and overall human preference."
         }
-        VlmRubricPreset::HpsV3 => {
-            "Compare Candidate A (1) and Candidate B (2) on HPSv3 wide-spectrum human preference criteria: overall human preference, aesthetic appeal, prompt alignment, and freedom from AI artifacts."
+        VlmRubricPreset::VlmAestheticRubric => {
+            "Compare Candidate A (1) and Candidate B (2) on aesthetic preference criteria: overall human preference, aesthetic appeal, prompt alignment, and freedom from AI artifacts."
         }
     };
     let track_hint = match item.track {
@@ -854,13 +843,13 @@ pub fn build_pairwise_prompt(
     build_pairwise_prompt_with_refs(item, preset, ref_count, is_video)
 }
 
-/// Strictly parse a `UnifiedReward-2.0-qwen` pointwise JSON response.
-pub fn parse_unified_reward_response(raw: &str) -> Result<UnifiedRewardScore> {
+/// Strictly parse a multi-dimensional VLM reward rubric JSON response.
+pub fn parse_vlm_reward_rubric_response(raw: &str) -> Result<VlmRewardRubricScore> {
     let cleaned = strip_think_blocks(raw);
     let candidates = collect_json_candidates(&cleaned);
     if candidates.is_empty() {
         return Err(EvalError::Judge(format!(
-            "UnifiedReward response contained no JSON object: {}",
+            "vlm_reward_rubric response contained no JSON object: {}",
             truncate_chars(&cleaned, 240)
         )));
     }
@@ -870,26 +859,26 @@ pub fn parse_unified_reward_response(raw: &str) -> Result<UnifiedRewardScore> {
             Ok(v) => v,
             Err(e) => {
                 last_err = Some(format!(
-                    "failed to parse UnifiedReward JSON `{}`: {e}",
+                    "failed to parse vlm_reward_rubric JSON `{}`: {e}",
                     truncate_chars(candidate, 240)
                 ));
                 continue;
             }
         };
         let Some(obj) = val.as_object() else {
-            last_err = Some("UnifiedReward JSON root must be an object".to_owned());
+            last_err = Some("vlm_reward_rubric JSON root must be an object".to_owned());
             continue;
         };
         let Some(align_raw) = extract_numeric_field(obj, &["alignment", "prompt_alignment", "SC", "sc"]) else {
-            last_err = Some("UnifiedReward JSON missing numeric `alignment` field".to_owned());
+            last_err = Some("vlm_reward_rubric JSON missing numeric `alignment` field".to_owned());
             continue;
         };
         let Some(coh_raw) = extract_numeric_field(obj, &["coherence", "visual_coherence", "PQ", "pq"]) else {
-            last_err = Some("UnifiedReward JSON missing numeric `coherence` field".to_owned());
+            last_err = Some("vlm_reward_rubric JSON missing numeric `coherence` field".to_owned());
             continue;
         };
         let Some(style_raw) = extract_numeric_field(obj, &["style", "aesthetics", "aesthetic"]) else {
-            last_err = Some("UnifiedReward JSON missing numeric `style` field".to_owned());
+            last_err = Some("vlm_reward_rubric JSON missing numeric `style` field".to_owned());
             continue;
         };
         let overall_raw = extract_numeric_field(obj, &["overall", "overall_score", "score"])
@@ -901,7 +890,7 @@ pub fn parse_unified_reward_response(raw: &str) -> Result<UnifiedRewardScore> {
             || !overall_raw.is_finite()
         {
             return Err(EvalError::Judge(
-                "UnifiedReward scores must be finite numbers".into(),
+                "vlm_reward_rubric scores must be finite numbers".into(),
             ));
         }
 
@@ -922,7 +911,7 @@ pub fn parse_unified_reward_response(raw: &str) -> Result<UnifiedRewardScore> {
             .unwrap_or("")
             .to_owned();
 
-        return Ok(UnifiedRewardScore {
+        return Ok(VlmRewardRubricScore {
             alignment,
             coherence,
             style,
@@ -935,19 +924,19 @@ pub fn parse_unified_reward_response(raw: &str) -> Result<UnifiedRewardScore> {
 
     Err(EvalError::Judge(last_err.unwrap_or_else(|| {
         format!(
-            "UnifiedReward response contained no valid JSON object: {}",
+            "vlm_reward_rubric response contained no valid JSON object: {}",
             truncate_chars(&cleaned, 240)
         )
     })))
 }
 
-/// Strictly parse an `HPSv3` / `HPSv3++` JSON response.
-pub fn parse_hpsv3_response(raw: &str) -> Result<HpsV3Score> {
+/// Strictly parse a VLM aesthetic & preference rubric JSON response.
+pub fn parse_vlm_aesthetic_rubric_response(raw: &str) -> Result<VlmAestheticRubricScore> {
     let cleaned = strip_think_blocks(raw);
     let candidates = collect_json_candidates(&cleaned);
     if candidates.is_empty() {
         return Err(EvalError::Judge(format!(
-            "HPSv3 response contained no JSON object: {}",
+            "vlm_aesthetic_rubric response contained no JSON object: {}",
             truncate_chars(&cleaned, 240)
         )));
     }
@@ -957,33 +946,33 @@ pub fn parse_hpsv3_response(raw: &str) -> Result<HpsV3Score> {
             Ok(v) => v,
             Err(e) => {
                 last_err = Some(format!(
-                    "failed to parse HPSv3 JSON `{}`: {e}",
+                    "failed to parse vlm_aesthetic_rubric JSON `{}`: {e}",
                     truncate_chars(candidate, 240)
                 ));
                 continue;
             }
         };
         let Some(obj) = val.as_object() else {
-            last_err = Some("HPSv3 JSON root must be an object".to_owned());
+            last_err = Some("vlm_aesthetic_rubric JSON root must be an object".to_owned());
             continue;
         };
         let Some(pref_raw) = extract_numeric_field(
             obj,
-            &["preference_score", "preference", "hpsv3", "overall"],
+            &["preference_score", "preference", "overall"],
         ) else {
-            last_err = Some("HPSv3 JSON missing numeric `preference_score` field".to_owned());
+            last_err = Some("vlm_aesthetic_rubric JSON missing numeric `preference_score` field".to_owned());
             continue;
         };
         let Some(aes_raw) = extract_numeric_field(obj, &["aesthetic", "aesthetics"]) else {
-            last_err = Some("HPSv3 JSON missing numeric `aesthetic` field".to_owned());
+            last_err = Some("vlm_aesthetic_rubric JSON missing numeric `aesthetic` field".to_owned());
             continue;
         };
         let Some(align_raw) = extract_numeric_field(obj, &["alignment", "prompt_alignment"]) else {
-            last_err = Some("HPSv3 JSON missing numeric `alignment` field".to_owned());
+            last_err = Some("vlm_aesthetic_rubric JSON missing numeric `alignment` field".to_owned());
             continue;
         };
         let Some(art_raw) = extract_numeric_field(obj, &["artifact_free", "artifacts_free", "fidelity"]) else {
-            last_err = Some("HPSv3 JSON missing numeric `artifact_free` field".to_owned());
+            last_err = Some("vlm_aesthetic_rubric JSON missing numeric `artifact_free` field".to_owned());
             continue;
         };
 
@@ -993,7 +982,7 @@ pub fn parse_hpsv3_response(raw: &str) -> Result<HpsV3Score> {
             || !art_raw.is_finite()
         {
             return Err(EvalError::Judge(
-                "HPSv3 scores must be finite numbers".into(),
+                "vlm_aesthetic_rubric scores must be finite numbers".into(),
             ));
         }
 
@@ -1014,7 +1003,7 @@ pub fn parse_hpsv3_response(raw: &str) -> Result<HpsV3Score> {
             .unwrap_or("")
             .to_owned();
 
-        return Ok(HpsV3Score {
+        return Ok(VlmAestheticRubricScore {
             preference_score,
             aesthetic,
             alignment,
@@ -1027,7 +1016,7 @@ pub fn parse_hpsv3_response(raw: &str) -> Result<HpsV3Score> {
 
     Err(EvalError::Judge(last_err.unwrap_or_else(|| {
         format!(
-            "HPSv3 response contained no valid JSON object: {}",
+            "vlm_aesthetic_rubric response contained no valid JSON object: {}",
             truncate_chars(&cleaned, 240)
         )
     })))
@@ -1044,13 +1033,13 @@ pub fn parse_rubric_response_with_components(
 ) -> Result<ScoredWithComponents> {
     match preset {
         VlmRubricPreset::VieScore => Ok((parse_viescore_response(raw)?, BTreeMap::new())),
-        VlmRubricPreset::UnifiedReward => {
-            let ur = parse_unified_reward_response(raw)?;
+        VlmRubricPreset::VlmRewardRubric => {
+            let ur = parse_vlm_reward_rubric_response(raw)?;
             Ok((ur.to_viescore(), ur.to_components()))
         }
-        VlmRubricPreset::HpsV3 => {
-            let hps = parse_hpsv3_response(raw)?;
-            Ok((hps.to_viescore(), hps.to_components()))
+        VlmRubricPreset::VlmAestheticRubric => {
+            let aes = parse_vlm_aesthetic_rubric_response(raw)?;
+            Ok((aes.to_viescore(), aes.to_components()))
         }
     }
 }
@@ -1240,7 +1229,7 @@ pub struct VlmBatchItem<'a> {
     pub references: Vec<&'a RgbImage>,
 }
 
-/// High-level VIEScore / UnifiedReward / HPSv3 judge wrapping any [`VlmJudgeBackend`].
+/// High-level VIEScore / VLM rubric judge wrapping any [`VlmJudgeBackend`].
 pub struct VieScoreJudge<B: VlmJudgeBackend> {
     backend: B,
     preset: VlmRubricPreset,
@@ -1783,23 +1772,13 @@ pub fn parse_cozy_run_texts(stdout: &str, expected_count: usize) -> Result<Vec<S
 /// Transport / execution backend for [`CozyLlamaJudge`] and [`VieScoreJudge`].
 #[derive(Debug, Clone)]
 pub enum VlmBackend {
-    /// Native batched `cozy run qwen3.5/ask` (also supports `qwen3/ask` and `qwen3.6/ask`)
+    /// Native batched `cozy run qwen3.6/ask` (also supports `qwen3.5/ask` and `qwen3/ask`)
     /// executed inside an isolated scratch Cozy project on `--vlm-machine`.
     CozyRun {
         cozy_bin: PathBuf,
         machine: String,
         target: String,
         project_dir: PathBuf,
-    },
-    /// Direct native `cozy-llama` `executor-api` IPC over Unix domain socket / Windows Named Pipe.
-    ExecutorIpc {
-        endpoint: PathBuf,
-        construction: String,
-        devices: String,
-        model_snapshot: Option<PathBuf>,
-        model_store: Option<PathBuf>,
-        model_component: Option<String>,
-        timeout_secs: u64,
     },
     /// OpenAI-compatible HTTP endpoint (e.g. `http://127.0.0.1:8080/v1`, OpenRouter, OpenAI).
     OpenAiHttp {
@@ -1814,7 +1793,7 @@ pub enum VlmBackend {
 pub type CozyLlamaTransport = VlmBackend;
 
 /// Built-in deterministic (`temperature = 0.0`) VLM judge backend speaking native batched
-/// `cozy run qwen3.5/ask`, `cozy-llama` `executor-api` IPC, or OpenAI-compatible HTTP.
+/// `cozy run qwen3.6/ask` or OpenAI-compatible HTTP.
 #[derive(Debug, Clone)]
 pub struct CozyLlamaJudge {
     label: String,
@@ -1825,7 +1804,7 @@ pub struct CozyLlamaJudge {
 
 impl CozyLlamaJudge {
     /// Run VIEScore judging via native batched `cozy run <target> --on <machine>` (default target
-    /// `qwen3.5/ask`; supports `qwen3/ask` and `qwen3.6/ask`).
+    /// `qwen3.6/ask`; supports `qwen3.5/ask` and `qwen3/ask`).
     pub fn from_cozy_run(
         cozy_bin: impl Into<PathBuf>,
         machine: impl Into<String>,
@@ -1855,50 +1834,6 @@ impl CozyLlamaJudge {
         }
     }
 
-    /// Connect to a running `cozy-llama` IPC socket (`Qwen3.5-9B`, `Qwen2.5-VL-7B`, or any `libmtmd` VLM).
-    pub fn from_ipc(endpoint: impl Into<PathBuf>, devices: impl Into<String>) -> Self {
-        let endpoint = endpoint.into();
-        let label = format!("cozy-llama-ipc:{}", endpoint.display());
-        Self {
-            label,
-            transport: VlmBackend::ExecutorIpc {
-                endpoint,
-                construction: "default".to_owned(),
-                devices: devices.into(),
-                model_snapshot: None,
-                model_store: None,
-                model_component: None,
-                timeout_secs: 300,
-            },
-            batch_size: 1,
-            timeout_secs: 300,
-        }
-    }
-
-    /// Attach an optional checkpoint snapshot, TensorFS store directory, and component name to
-    /// load onto `VlmBackend::ExecutorIpc` via `Command::Load` before inference.
-    pub fn with_ipc_model(
-        mut self,
-        model_snapshot: Option<PathBuf>,
-        model_store: Option<PathBuf>,
-        model_component: Option<String>,
-    ) -> Self {
-        if let VlmBackend::ExecutorIpc {
-            model_snapshot: ref mut snap,
-            model_store: ref mut store,
-            model_component: ref mut comp,
-            ..
-        } = self.transport
-        {
-            *snap = model_snapshot;
-            *store = model_store;
-            *comp = model_component
-                .map(|c| c.trim().to_owned())
-                .filter(|c| !c.is_empty());
-        }
-        self
-    }
-
     /// Connect to an OpenAI-compatible multimodal HTTP endpoint (`POST <base_url>/chat/completions`).
     pub fn from_openai_http(
         base_url: impl Into<String>,
@@ -1925,8 +1860,7 @@ impl CozyLlamaJudge {
     pub fn with_transport(label: impl Into<String>, transport: VlmBackend) -> Self {
         let (batch_size, timeout_secs) = match &transport {
             VlmBackend::CozyRun { .. } => (DEFAULT_COZY_VLM_BATCH_SIZE, 300),
-            VlmBackend::ExecutorIpc { timeout_secs, .. }
-            | VlmBackend::OpenAiHttp { timeout_secs, .. } => (1, *timeout_secs),
+            VlmBackend::OpenAiHttp { timeout_secs, .. } => (1, *timeout_secs),
         };
         Self {
             label: label.into(),
@@ -1936,7 +1870,7 @@ impl CozyLlamaJudge {
         }
     }
 
-    /// Set the per-call prompt batch size (clamped to `1..=16` for `qwen3.5/ask`).
+    /// Set the per-call prompt batch size (clamped to `1..=16` for `qwen3.6/ask`).
     pub fn with_batch_size(mut self, batch_size: usize) -> Self {
         self.batch_size = batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
         self
@@ -1947,8 +1881,7 @@ impl CozyLlamaJudge {
         let secs = timeout_secs.max(1);
         self.timeout_secs = secs;
         match &mut self.transport {
-            VlmBackend::ExecutorIpc { timeout_secs, .. }
-            | VlmBackend::OpenAiHttp { timeout_secs, .. } => {
+            VlmBackend::OpenAiHttp { timeout_secs, .. } => {
                 *timeout_secs = secs;
             }
             VlmBackend::CozyRun { .. } => {}
@@ -2111,241 +2044,6 @@ impl CozyLlamaJudge {
         Ok(all_texts)
     }
 
-    fn complete_via_ipc(&self, req: &VlmRequest) -> Result<String> {
-        let CozyLlamaTransport::ExecutorIpc {
-            endpoint,
-            construction,
-            devices,
-            model_snapshot,
-            model_store,
-            model_component,
-            timeout_secs,
-        } = &self.transport
-        else {
-            unreachable!();
-        };
-
-        let stream = LocalStream::connect(endpoint).map_err(|e| {
-            EvalError::Judge(format!(
-                "failed to connect to cozy-llama IPC socket {}: {e}",
-                endpoint.display()
-            ))
-        })?;
-        #[cfg(unix)]
-        {
-            let timeout = Some(Duration::from_secs((*timeout_secs).max(1)));
-            stream
-                .set_read_timeout(timeout)
-                .map_err(|e| EvalError::Judge(format!("ipc set_read_timeout failed: {e}")))?;
-            stream
-                .set_write_timeout(timeout)
-                .map_err(|e| EvalError::Judge(format!("ipc set_write_timeout failed: {e}")))?;
-        }
-        let mut reader = BufReader::new(stream.try_clone()?);
-        let mut writer = stream;
-
-        let seq = IPC_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-        let req_id = format!("eval-vlm-{seq}");
-
-        // 1. Hello
-        write_frame(&mut writer, &Command::Hello)
-            .map_err(|e| EvalError::Judge(format!("ipc write Hello failed: {e}")))?;
-        read_reply(&mut reader, "hello")?;
-
-        // 2. Start
-        write_frame(
-            &mut writer,
-            &Command::Start(Start {
-                devices: devices.clone(),
-                application: "cozy-eval".to_owned(),
-                package_interface: PathBuf::new(),
-                import_only: false,
-                call_interfaces: Vec::new(),
-                constructions: Vec::new(),
-                memo: None,
-                gpu_memory_limit: None,
-                shared: false,
-                display_limit: Vec::new(),
-                display_pace: None,
-                dev: false,
-                wasm_module: None,
-                wasm_sha256: None,
-            }),
-        )
-        .map_err(|e| EvalError::Judge(format!("ipc write Start failed: {e}")))?;
-        read_reply(&mut reader, "start")?;
-
-        // 3. Optional Load when caller specifies a checkpoint snapshot
-        if let Some(snapshot) = model_snapshot {
-            let components = model_component
-                .as_deref()
-                .filter(|c| !c.is_empty())
-                .map(|c| vec![c.to_owned()])
-                .unwrap_or_default();
-            write_frame(
-                &mut writer,
-                &Command::Load(Box::new(Load {
-                    construction: construction.clone(),
-                    tensorfs: None,
-                    actor: String::new(),
-                    devices: devices.clone(),
-                    models: vec![Binding {
-                        model_class: "CozyLlama".to_owned(),
-                        snapshot: snapshot.to_string_lossy().into_owned(),
-                        store: model_store
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        components,
-                        ..Default::default()
-                    }],
-                    attention_pin: String::new(),
-                })),
-            )
-            .map_err(|e| EvalError::Judge(format!("ipc write Load failed: {e}")))?;
-            read_reply(&mut reader, "load")?;
-        }
-
-        // 4. PrepareRequest("generate") with exact `crates/llm/src/vision.rs` ImageInputPayload format
-        let images_json: Vec<Value> = req
-            .images
-            .iter()
-            .map(|img| {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&img.image.data);
-                json!({
-                    "width": img.image.width as u32,
-                    "height": img.image.height as u32,
-                    "rgb_base64": b64,
-                    "id": img.id,
-                })
-            })
-            .collect();
-
-        let chat_prompt = format_ipc_vlm_chat_prompt(&req.prompt, req.images.len());
-        let mut payload_obj = serde_json::Map::new();
-        payload_obj.insert("mode".into(), json!("generate"));
-        payload_obj.insert("prompt".into(), json!(chat_prompt));
-        payload_obj.insert("max_tokens".into(), json!(req.max_tokens));
-        payload_obj.insert("temperature".into(), json!(req.temperature));
-        payload_obj.insert("seed".into(), json!(req.seed));
-        payload_obj.insert("stop".into(), json!(["<|im_end|>", "<|endoftext|>"]));
-        if !images_json.is_empty() {
-            payload_obj.insert("images".into(), Value::Array(images_json));
-        }
-        let payload_json = Value::Object(payload_obj);
-
-        write_frame(
-            &mut writer,
-            &Command::PrepareRequest(PrepareRequest {
-                request_id: req_id.clone(),
-                construction: construction.clone(),
-                entrypoint: "generate".to_owned(),
-                payload: Json(payload_json),
-                attention_kernel: String::new(),
-                bits: 0,
-                input_metadata: BTreeMap::new(),
-            }),
-        )
-        .map_err(|e| EvalError::Judge(format!("ipc write PrepareRequest failed: {e}")))?;
-        read_reply(&mut reader, "prepare_request")?;
-
-        // 5. Invoke and collect streamed text deltas or `<spool>/result.canonical`
-        let spool_dir = tempfile::Builder::new()
-            .prefix("cozy_eval_vlm_spool_")
-            .tempdir()?;
-        let spool_path = spool_dir.path().to_path_buf();
-
-        write_frame(
-            &mut writer,
-            &Command::Invoke(Box::new(Invoke {
-                tensorfs: None,
-                max_output_bytes: 16 * 1024 * 1024,
-                request_id: req_id.clone(),
-                construction: construction.clone(),
-                entrypoint: "generate".to_owned(),
-                spool: spool_path.clone(),
-                deadline_s: Some((*timeout_secs).max(1) as f64),
-                attention_kernel: String::new(),
-                attention_capture: String::new(),
-                bits: 0,
-                inputs: BTreeMap::new(),
-                trees: BTreeMap::new(),
-                sources: BTreeMap::new(),
-                unbound: BTreeMap::new(),
-                weights: BTreeMap::new(),
-                destination: String::new(),
-                actor: String::new(),
-                operation: String::new(),
-                family: String::new(),
-                display_limit: Vec::new(),
-                scratch: None,
-                store: None,
-                target_devices: Vec::new(),
-            })),
-        )
-        .map_err(|e| EvalError::Judge(format!("ipc write Invoke failed: {e}")))?;
-
-        let mut accumulated = String::new();
-        loop {
-            let frame = read_next_frame(&mut reader, "invoke")?;
-            if let Some(ref tf) = frame.text {
-                accumulated.push_str(&tf.delta);
-            }
-            if frame.event.is_none() && !frame.ok {
-                let code = if !frame.code.is_empty() {
-                    frame.code.as_str()
-                } else {
-                    frame
-                        .outcome
-                        .as_ref()
-                        .map(|o| o.code.as_str())
-                        .unwrap_or("")
-                };
-                let detail = if !frame.detail.is_empty() {
-                    frame.detail.as_str()
-                } else {
-                    frame
-                        .outcome
-                        .as_ref()
-                        .map(|o| o.message.as_str())
-                        .unwrap_or("")
-                };
-                return Err(EvalError::Judge(format!(
-                    "cozy-llama IPC invoke failed (reply=`{}`, code=`{code}`): {detail}",
-                    frame.reply
-                )));
-            }
-            if frame.reply == "invoke" {
-                if let Some(ref outcome) = frame.outcome
-                    && !outcome.terminal.is_empty()
-                    && outcome.terminal != "succeeded"
-                {
-                    return Err(EvalError::Judge(format!(
-                        "cozy-llama IPC invoke terminated with `{}` (code=`{}`): {}",
-                        outcome.terminal, outcome.code, outcome.message
-                    )));
-                }
-                if !accumulated.is_empty() {
-                    return Ok(accumulated);
-                }
-                let result_path = spool_path.join(RESULT_DOCUMENT);
-                if result_path.is_file() {
-                    let raw_doc = std::fs::read_to_string(&result_path)?;
-                    if let Ok(doc) = serde_json::from_str::<Value>(&raw_doc)
-                        && let Some(txt) = doc.get("text").and_then(Value::as_str)
-                    {
-                        return Ok(txt.to_owned());
-                    }
-                    return Ok(raw_doc);
-                }
-                return Err(EvalError::Judge(
-                    "cozy-llama IPC invoke succeeded without emitting text deltas or result.canonical"
-                        .into(),
-                ));
-            }
-        }
-    }
-
     fn complete_via_http(&self, req: &VlmRequest) -> Result<String> {
         let CozyLlamaTransport::OpenAiHttp {
             base_url,
@@ -2451,34 +2149,6 @@ impl CozyLlamaJudge {
     }
 }
 
-fn read_next_frame<R: std::io::Read>(reader: &mut R, stage: &str) -> Result<Frame> {
-    let raw = read_frame(reader)
-        .map_err(|e| EvalError::Judge(format!("ipc read during {stage} failed: {e}")))?
-        .ok_or_else(|| {
-            EvalError::Judge(format!("cozy-llama IPC closed unexpectedly during {stage}"))
-        })?;
-    serde_json::from_slice::<Frame>(&raw)
-        .map_err(|e| EvalError::Judge(format!("invalid executor-api Frame during {stage}: {e}")))
-}
-
-pub(crate) fn read_reply<R: std::io::Read>(reader: &mut R, expected_reply: &str) -> Result<Frame> {
-    loop {
-        let frame = read_next_frame(reader, expected_reply)?;
-        if frame.event.is_some() {
-            continue;
-        }
-        if !frame.ok {
-            return Err(EvalError::Judge(format!(
-                "cozy-llama IPC `{expected_reply}` refused (reply=`{}`, code=`{}`): {}",
-                frame.reply, frame.code, frame.detail
-            )));
-        }
-        if frame.reply == expected_reply {
-            return Ok(frame);
-        }
-    }
-}
-
 impl VlmJudgeBackend for CozyLlamaJudge {
     fn name(&self) -> &str {
         &self.label
@@ -2496,7 +2166,6 @@ impl VlmJudgeBackend for CozyLlamaJudge {
                     EvalError::Judge("cozy run VLM returned empty texts vector".into())
                 })
             }
-            VlmBackend::ExecutorIpc { .. } => self.complete_via_ipc(request),
             VlmBackend::OpenAiHttp { .. } => self.complete_via_http(request),
         }
     }
@@ -2504,7 +2173,7 @@ impl VlmJudgeBackend for CozyLlamaJudge {
     fn complete_batch(&self, requests: &[VlmRequest]) -> Result<Vec<String>> {
         match &self.transport {
             VlmBackend::CozyRun { .. } => self.complete_batch_via_cozy_run(requests),
-            VlmBackend::ExecutorIpc { .. } | VlmBackend::OpenAiHttp { .. } => {
+            VlmBackend::OpenAiHttp { .. } => {
                 requests.iter().map(|r| self.complete(r)).collect()
             }
         }

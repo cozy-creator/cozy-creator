@@ -43,7 +43,12 @@ BUDGET, KEEP = 0.25, 5
 # Objective image signal & multi-metric parity tolerances (against baseline / cozy-eval reference).
 MIN_IMAGE_STD = 2.0
 MIN_DYNAMIC_RANGE = 8.0
-PICKSCORE_DROP_MAX = 0.02
+FROZEN_FRAME_L1_MAX = 0.004
+VLM_OVERALL_DROP_MAX = 0.5
+VLM_SC_DROP_MAX = 0.6
+FACE_ID_DROP_MAX = 0.05
+PASS_RATE_DROP_MAX = 0.05
+TEMPORAL_SSIM_DROP_MAX = 0.05
 CLIP_DROP_MAX = MARGIN
 DINOV2_DROP_MAX = 0.04
 SSIM_MIN = 0.85
@@ -264,25 +269,43 @@ def _as_float(v: object) -> float | None:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
+def video_frames_frozen(ims: list[Image.Image], *, threshold: float = FROZEN_FRAME_L1_MAX) -> bool:
+    """Return True when a multi-frame video clip is frozen (all adjacent frame L1 deltas <= threshold)."""
+    if len(ims) < 2:
+        return False
+    size = (64, 64)
+    prev = ims[0].convert('RGB').resize(size, Image.Resampling.BILINEAR).tobytes()
+    for fr in ims[1:]:
+        cur = fr.convert('RGB').resize(size, Image.Resampling.BILINEAR).tobytes()
+        l1 = sum(abs(a - b) for a, b in zip(prev, cur)) / (len(prev) * 255.0)
+        if l1 > threshold:
+            return False
+        prev = cur
+    return True
+
+
 def evaluate_quality_metrics(
     candidate_metrics: Mapping[str, float],
     reference_metrics: Mapping[str, float],
     *,
     tolerances: QualityTolerances | None = None,
     name: str = 'quality',
+    fail_on_missing: bool = False,
 ) -> tuple[list[str], list[str]]:
-    """Fail-loud parity check across PickScore, CLIP, DINOv2, adherence, and SSIM against reference baseline."""
+    """Fail-loud parity check across VLM, FaceID, pass rate, CLIP-I, DINOv2, adherence, and SSIM."""
     tol = tolerances or {}
     drops: dict[str, tuple[float, str]] = {
-        'pickscore': (float(tol.get('pickscore_drop_max', PICKSCORE_DROP_MAX)), 'PickScore'),
-        'pickscore_mean': (float(tol.get('pickscore_drop_max', PICKSCORE_DROP_MAX)), 'PickScore'),
-        'clip_t': (float(tol.get('clip_drop_max', CLIP_DROP_MAX)), 'CLIP-T'),
-        'clip_t_mean': (float(tol.get('clip_drop_max', CLIP_DROP_MAX)), 'CLIP-T'),
+        'vlm_overall_mean': (float(tol.get('vlm_overall_drop_max', VLM_OVERALL_DROP_MAX)), 'VIEScore O'),
+        'vlm_sc_mean': (float(tol.get('vlm_sc_drop_max', VLM_SC_DROP_MAX)), 'VIEScore SC'),
+        'face_id_mean': (float(tol.get('face_id_drop_max', FACE_ID_DROP_MAX)), 'FaceID'),
+        'pass_rate_mean': (float(tol.get('pass_rate_drop_max', PASS_RATE_DROP_MAX)), 'Pass rate'),
+        'temporal_ssim_mean': (float(tol.get('temporal_ssim_drop_max', TEMPORAL_SSIM_DROP_MAX)), 'Temporal SSIM'),
         'clip_i': (float(tol.get('clip_drop_max', CLIP_DROP_MAX)), 'CLIP-I'),
         'clip_i_mean': (float(tol.get('clip_drop_max', CLIP_DROP_MAX)), 'CLIP-I'),
         'adherence': (float(tol.get('clip_drop_max', CLIP_DROP_MAX)), 'CLIP adherence'),
         'dinov2_i': (float(tol.get('dinov2_drop_max', DINOV2_DROP_MAX)), 'DINOv2-I'),
         'dinov2_i_mean': (float(tol.get('dinov2_drop_max', DINOV2_DROP_MAX)), 'DINOv2-I'),
+        'dinov2_video_mean': (float(tol.get('dinov2_drop_max', DINOV2_DROP_MAX)), 'DINOv2 video'),
     }
     ssim_min = float(tol.get('ssim_min', SSIM_MIN))
     ssim_drop = float(tol.get('ssim_drop_max', SSIM_DROP_MAX))
@@ -290,9 +313,13 @@ def evaluate_quality_metrics(
     notes: list[str] = []
 
     for key, (max_drop, label) in drops.items():
-        cand_v = _as_float(candidate_metrics.get(key))
         ref_v = _as_float(reference_metrics.get(key))
-        if cand_v is None or ref_v is None:
+        if ref_v is None:
+            continue
+        cand_v = _as_float(candidate_metrics.get(key))
+        if cand_v is None:
+            if fail_on_missing:
+                fails.append(f'{name} {label}: baseline metric `{key}` ({ref_v:.4f}) vanished in candidate')
             continue
         delta = cand_v - ref_v
         msg = f'{name} {label}: {cand_v:.4f} vs baseline {ref_v:.4f} ({delta:+.4f}, max drop {max_drop:.4f})'
@@ -303,9 +330,11 @@ def evaluate_quality_metrics(
 
     for ssim_key in ('ssim', 'ssim_mean'):
         cand_s = _as_float(candidate_metrics.get(ssim_key))
-        if cand_s is None:
-            continue
         ref_s = _as_float(reference_metrics.get(ssim_key))
+        if cand_s is None:
+            if fail_on_missing and ref_s is not None:
+                fails.append(f'{name} SSIM: baseline metric `{ssim_key}` ({ref_s:.4f}) vanished in candidate')
+            continue
         if cand_s < ssim_min:
             fails.append(f'{name} SSIM: {cand_s:.4f} below minimum floor {ssim_min:.4f}')
         elif ref_s is not None and cand_s < ref_s - ssim_drop:
@@ -390,12 +419,31 @@ def evaluate_cozy_eval_report(
             vlm_obj = item.get('vlm')
             if isinstance(vlm_obj, Mapping) and vlm_obj.get('copy_paste_detected') is True:
                 fails.append(f'cozy-eval {item_id}: vlm copy_paste_detected=true')
+            vlm_err = item.get('vlm_error')
+            if isinstance(vlm_err, str) and vlm_err.strip():
+                fails.append(f'cozy-eval {item_id}: vlm_error={vlm_err.strip()}')
+            video_obj = item.get('video')
+            if isinstance(video_obj, Mapping):
+                frozen_r = _as_float(video_obj.get('frozen_frame_ratio'))
+                frame_cnt = _as_float(video_obj.get('frame_count'))
+                if frozen_r is not None and frame_cnt is not None and frame_cnt >= 2 and frozen_r >= 0.9:
+                    fails.append(f'cozy-eval {item_id}: frozen video (frozen_frame_ratio={frozen_r:.2f})')
             flags_obj = item.get('failure_flags')
             if isinstance(flags_obj, list) and flags_obj:
                 fails.append(f'cozy-eval {item_id}: failure_flags={", ".join(str(fl) for fl in flags_obj)}')
 
     # Real schema: `aggregates` is BTreeMap<String, ModelAggregate> keyed by model name.
-    metric_keys = ('pickscore_mean', 'clip_t_mean', 'clip_i_mean', 'dinov2_i_mean', 'ssim_mean')
+    metric_keys = (
+        'vlm_overall_mean',
+        'vlm_sc_mean',
+        'face_id_mean',
+        'pass_rate_mean',
+        'clip_i_mean',
+        'dinov2_i_mean',
+        'dinov2_video_mean',
+        'temporal_ssim_mean',
+        'ssim_mean',
+    )
     buckets: dict[str, list[float]] = {k: [] for k in metric_keys}
     input_ssim_vals: list[float] = []
     cand_means: dict[str, float] = {}
@@ -405,10 +453,13 @@ def evaluate_cozy_eval_report(
         fails.append('cozy-eval: malformed aggregates (expected object keyed by model name)')
     elif isinstance(agg_obj, Mapping):
         field_map = (
-            ('pick_score', 'pickscore_mean'),
-            ('clip_t_sim', 'clip_t_mean'),
+            ('vlm_overall', 'vlm_overall_mean'),
+            ('vlm_sc', 'vlm_sc_mean'),
+            ('face_id', 'face_id_mean'),
             ('clip_i_sim', 'clip_i_mean'),
             ('dinov2_i', 'dinov2_i_mean'),
+            ('dinov2_subject_consistency', 'dinov2_video_mean'),
+            ('temporal_ssim', 'temporal_ssim_mean'),
         )
         for model_name, model_agg in agg_obj.items():
             if not isinstance(model_agg, Mapping):
@@ -420,6 +471,8 @@ def evaluate_cozy_eval_report(
                 fails.append(f'cozy-eval {model_name}: total evaluated items is 0')
             if ok_val is not None and total_val is not None and total_val > 0 and ok_val <= 0:
                 fails.append(f'cozy-eval {model_name}: zero ok items (0/{int(total_val)})')
+            if (pr := _as_float(model_agg.get('pass_rate'))) is not None:
+                buckets['pass_rate_mean'].append(pr)
             for rust_field, cand_key in field_map:
                 if (v := _metric_stat_mean(model_agg, rust_field)) is not None:
                     buckets[cand_key].append(v)
@@ -448,8 +501,19 @@ def evaluate_cozy_eval_report(
         notes.append(f'cozy-eval quality-benchmark input ssim_luma mean={sum(input_ssim_vals) / len(input_ssim_vals):.4f}')
 
     if reference:
-        ref_floats = {k: v for k, raw_v in reference.items() if (v := _as_float(raw_v)) is not None}
-        mf, mn = evaluate_quality_metrics(cand_means, ref_floats, tolerances=tolerances, name='cozy-eval')
+        ref_floats = {
+            k: v
+            for k, raw_v in reference.items()
+            if (v := _as_float(raw_v)) is not None
+            and not (k == 'ssim_mean' and eval_lane == 'quality-benchmark')
+        }
+        mf, mn = evaluate_quality_metrics(
+            cand_means,
+            ref_floats,
+            tolerances=tolerances,
+            name='cozy-eval',
+            fail_on_missing=True,
+        )
         fails.extend(mf)
         notes.extend(mn)
 
@@ -576,6 +640,8 @@ def check(gate: GateHistory) -> tuple[list[str], list[str]]:
             for im in ims:
                 for issue in image_signal_issues(im):
                     fails.append(f'pixels {name}: {os.path.basename(f)} {issue}: a failed or non-finite decode')
+            if f.endswith('.mp4') and video_frames_frozen(ims):
+                fails.append(f'pixels {name}: {os.path.basename(f)} frozen video frames (static output)')
             if ref_file and ims and f.endswith(('.png', '.webp', '.jpg')):
                 cand_ref_path = ref_file if os.path.isabs(ref_file) else os.path.join(out, ref_file)
                 if os.path.exists(cand_ref_path):

@@ -152,6 +152,10 @@ pub enum FailureFlag {
     RenderError,
     /// Output is blank/constant/near-zero contrast (NO SIGNAL).
     DegenerateOutput,
+    /// Video clip is frozen / static across sampled keyframes.
+    FrozenVideo,
+    /// VLM judge failed or returned an unparseable response for this item.
+    JudgeError,
     /// Population outputs collapsed into near-identical structure/color across prompts.
     ModeCollapse,
 }
@@ -185,10 +189,16 @@ pub struct ItemEvalScore {
     pub video: Option<VideoQualityMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_paste: Option<CopyPasteReport>,
+    /// Candidate-output vs. baseline-output pixel parity report (populated only in `paired-parity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_parity: Option<CopyPasteReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_id: Option<FaceIdScore>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vlm: Option<VieScore>,
+    /// Recorded error when the VLM judge failed or produced an unparseable reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlm_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject_sim: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,6 +235,15 @@ impl ItemEvalScore {
         };
         if is_degenerate {
             flags.insert(FailureFlag::DegenerateOutput);
+        }
+        if let Some(ref v) = self.video
+            && v.frame_count >= 2
+            && v.frozen_frame_ratio >= thresholds.max_frozen_frame_ratio
+        {
+            flags.insert(FailureFlag::FrozenVideo);
+        }
+        if self.vlm_error.is_some() {
+            flags.insert(FailureFlag::JudgeError);
         }
         let cp_vlm = self.vlm.as_ref().is_some_and(|v| v.copy_paste_detected);
         if cp_vlm {
@@ -427,7 +446,11 @@ pub fn aggregate_report(
             *flag_counts.entry(FailureFlag::ModeCollapse).or_insert(0) += 1;
         }
 
-        let any_vlm_judged = ok_items.iter().any(|r| r.vlm.is_some());
+        let any_vlm_judged = ok_items
+            .iter()
+            .any(|r| r.vlm.is_some() || r.vlm_error.is_some());
+        let any_vlm_missing_when_active =
+            any_vlm_judged && ok_items.iter().any(|r| r.vlm.is_none());
 
         out.insert(
             model.clone(),
@@ -441,18 +464,26 @@ pub fn aggregate_report(
                 } else {
                     0.0
                 },
-                vlm_sc: MetricStats::from_values(
-                    &ok_items
-                        .iter()
-                        .filter_map(|r| r.vlm.as_ref().map(|v| v.sc))
-                        .collect::<Vec<_>>(),
-                ),
-                vlm_overall: MetricStats::from_values(
-                    &ok_items
-                        .iter()
-                        .filter_map(|r| r.vlm.as_ref().map(|v| v.overall))
-                        .collect::<Vec<_>>(),
-                ),
+                vlm_sc: if any_vlm_missing_when_active {
+                    None
+                } else {
+                    MetricStats::from_values(
+                        &ok_items
+                            .iter()
+                            .filter_map(|r| r.vlm.as_ref().map(|v| v.sc))
+                            .collect::<Vec<_>>(),
+                    )
+                },
+                vlm_overall: if any_vlm_missing_when_active {
+                    None
+                } else {
+                    MetricStats::from_values(
+                        &ok_items
+                            .iter()
+                            .filter_map(|r| r.vlm.as_ref().map(|v| v.overall))
+                            .collect::<Vec<_>>(),
+                    )
+                },
                 face_id: MetricStats::from_values(
                     &ok_items
                         .iter()
@@ -541,7 +572,12 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
     let total = slice.len();
     let ok_items: Vec<&ItemEvalScore> = slice.iter().copied().filter(|r| r.status == "ok").collect();
     let passed = slice.iter().filter(|r| r.passed()).count();
-    let any_vlm_judged = ok_items.iter().any(|r| r.vlm.is_some());
+    let any_vlm_judged = ok_items
+        .iter()
+        .any(|r| r.vlm.is_some() || r.vlm_error.is_some());
+    let any_vlm_missing_when_active =
+        any_vlm_judged && ok_items.iter().any(|r| r.vlm.is_none());
+    let has_paired_parity = ok_items.iter().any(|r| r.paired_parity.is_some());
     TrackAggregate {
         track,
         total,
@@ -552,18 +588,26 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
         } else {
             0.0
         },
-        vlm_sc: MetricStats::from_values(
-            &ok_items
-                .iter()
-                .filter_map(|r| r.vlm.as_ref().map(|v| v.sc))
-                .collect::<Vec<_>>(),
-        ),
-        vlm_overall: MetricStats::from_values(
-            &ok_items
-                .iter()
-                .filter_map(|r| r.vlm.as_ref().map(|v| v.overall))
-                .collect::<Vec<_>>(),
-        ),
+        vlm_sc: if any_vlm_missing_when_active {
+            None
+        } else {
+            MetricStats::from_values(
+                &ok_items
+                    .iter()
+                    .filter_map(|r| r.vlm.as_ref().map(|v| v.sc))
+                    .collect::<Vec<_>>(),
+            )
+        },
+        vlm_overall: if any_vlm_missing_when_active {
+            None
+        } else {
+            MetricStats::from_values(
+                &ok_items
+                    .iter()
+                    .filter_map(|r| r.vlm.as_ref().map(|v| v.overall))
+                    .collect::<Vec<_>>(),
+            )
+        },
         face_id: MetricStats::from_values(
             &ok_items
                 .iter()
@@ -599,19 +643,37 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
                 })
                 .collect::<Vec<_>>(),
         ),
-        ssim_luma: MetricStats::from_values(
-            &ok_items
-                .iter()
-                .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
-                .filter_map(|r| r.copy_paste.as_ref().map(|c| c.ssim_luma))
-                .collect::<Vec<_>>(),
-        ),
-        psnr_db: MetricStats::from_values(
-            &ok_items
-                .iter()
-                .filter_map(|r| r.copy_paste.as_ref().map(|c| c.psnr_db))
-                .collect::<Vec<_>>(),
-        ),
+        ssim_luma: if has_paired_parity {
+            MetricStats::from_values(
+                &ok_items
+                    .iter()
+                    .filter_map(|r| r.paired_parity.as_ref().map(|c| c.ssim_luma))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            MetricStats::from_values(
+                &ok_items
+                    .iter()
+                    .filter(|r| passes_preservation_gate(r.vlm.as_ref(), any_vlm_judged))
+                    .filter_map(|r| r.copy_paste.as_ref().map(|c| c.ssim_luma))
+                    .collect::<Vec<_>>(),
+            )
+        },
+        psnr_db: if has_paired_parity {
+            MetricStats::from_values(
+                &ok_items
+                    .iter()
+                    .filter_map(|r| r.paired_parity.as_ref().map(|c| c.psnr_db))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            MetricStats::from_values(
+                &ok_items
+                    .iter()
+                    .filter_map(|r| r.copy_paste.as_ref().map(|c| c.psnr_db))
+                    .collect::<Vec<_>>(),
+            )
+        },
         motion_energy: MetricStats::from_values(
             &ok_items
                 .iter()
@@ -762,6 +824,13 @@ pub struct GateThresholds {
     pub min_paired_psnr_db: f64,
     /// Minimum paired prompts required before a population verdict can rise above `Indeterminate`.
     pub min_population_items: usize,
+    /// Maximum tolerated adjacent-keyframe frozen ratio in `[0.0, 1.0]` before raising `FrozenVideo`.
+    #[serde(default = "default_max_frozen_frame_ratio")]
+    pub max_frozen_frame_ratio: f64,
+}
+
+fn default_max_frozen_frame_ratio() -> f64 {
+    0.9
 }
 
 impl Default for GateThresholds {
@@ -774,6 +843,7 @@ impl Default for GateThresholds {
             min_pass_rate: 0.85,
             min_paired_psnr_db: 36.0,
             min_population_items: 1,
+            max_frozen_frame_ratio: default_max_frozen_frame_ratio(),
         }
     }
 }
@@ -966,6 +1036,44 @@ pub fn evaluate_gate(
             ));
         }
 
+        let frozen_count = agg
+            .flag_counts
+            .get(&FailureFlag::FrozenVideo)
+            .copied()
+            .unwrap_or(0);
+        if frozen_count > 0 {
+            any_fail = true;
+            reasons.push(format!(
+                "{model}: {frozen_count} video item(s) flagged frozen (frozen_frame_ratio >= {:.2})",
+                thresholds.max_frozen_frame_ratio
+            ));
+        }
+
+        let judge_err_count = agg
+            .flag_counts
+            .get(&FailureFlag::JudgeError)
+            .copied()
+            .unwrap_or(0);
+        if judge_err_count > 0 {
+            any_fail = true;
+            reasons.push(format!(
+                "{model}: VLM judge failed/unparseable on {judge_err_count}/{} item(s); refusing parsed-only VIEScore average",
+                agg.ok
+            ));
+        } else if !protocol.vlm_judge.is_empty()
+            && protocol.vlm_judge != "disabled"
+            && agg.ok > 0
+            && agg.vlm_overall.as_ref().map_or(0, |s| s.count) < agg.ok
+        {
+            any_fail = true;
+            reasons.push(format!(
+                "{model}: VLM judge `{}` scored only {}/{} ok item(s); refusing incomplete VIEScore average",
+                protocol.vlm_judge,
+                agg.vlm_overall.as_ref().map_or(0, |s| s.count),
+                agg.ok
+            ));
+        }
+
         if !disregarded.contains("vlm_overall")
             && let Some(ref vlm_o) = agg.vlm_overall
             && vlm_o.mean < thresholds.min_mean_vlm_overall
@@ -990,7 +1098,13 @@ pub fn evaluate_gate(
 
         if protocol.eval_lane == EvalLane::PairedParity {
             for t in agg.tracks.values() {
-                if let Some(ref psnr) = t.psnr_db
+                if t.ok > 0 && t.psnr_db.is_none() {
+                    any_fail = true;
+                    reasons.push(format!(
+                        "{model}/{}: paired-parity lane missing baseline output PSNR comparison",
+                        t.track
+                    ));
+                } else if let Some(ref psnr) = t.psnr_db
                     && psnr.mean < thresholds.min_paired_psnr_db
                 {
                     any_fail = true;
@@ -1271,6 +1385,7 @@ pub fn compare_reports(
         .collect();
 
     if common_models.is_empty() {
+        warnings.push("no overlapping models between baseline and candidate".to_owned());
         return Ok(ComparisonReport {
             baseline_suite: baseline.protocol.suite_name.clone(),
             candidate_suite: candidate.protocol.suite_name.clone(),
@@ -1280,7 +1395,7 @@ pub fn compare_reports(
             models: Vec::new(),
             regressions: Vec::new(),
             improvements: Vec::new(),
-            warnings: vec!["no overlapping models between baseline and candidate".to_owned()],
+            warnings,
         });
     }
 
@@ -1305,10 +1420,37 @@ pub fn compare_reports(
     let (cand_samples, cand_dupes) = coverage(&candidate.items);
     let empty = BTreeSet::new();
     if common_models.len() != baseline.aggregates.len() || common_models.len() != candidate.aggregates.len() {
-        warnings.push(format!(
+        let missing_from_candidate: Vec<&str> = baseline
+            .aggregates
+            .keys()
+            .filter(|m| !candidate.aggregates.contains_key(*m))
+            .map(String::as_str)
+            .collect();
+        let extra_in_candidate: Vec<&str> = candidate
+            .aggregates
+            .keys()
+            .filter(|m| !baseline.aggregates.contains_key(*m))
+            .map(String::as_str)
+            .collect();
+        let mut msg = format!(
             "Incomplete model coverage: {} shared, {} baseline, {} candidate",
-            common_models.len(), baseline.aggregates.len(), candidate.aggregates.len(),
-        ));
+            common_models.len(),
+            baseline.aggregates.len(),
+            candidate.aggregates.len(),
+        );
+        if !missing_from_candidate.is_empty() {
+            msg.push_str(&format!(
+                "; missing in candidate: [{}]",
+                missing_from_candidate.join(", ")
+            ));
+        }
+        if !extra_in_candidate.is_empty() {
+            msg.push_str(&format!(
+                "; unexpected in candidate: [{}]",
+                extra_in_candidate.join(", ")
+            ));
+        }
+        warnings.push(msg);
     }
     for model in common_models {
         let before = base_samples.get(&model).unwrap_or(&empty);
@@ -1336,53 +1478,60 @@ pub fn compare_reports(
         let cand = &candidate.aggregates[&model];
 
         let pass_rate = MetricDelta::new(base.pass_rate, cand.pass_rate);
-        let vlm_overall = match (&base.vlm_overall, &cand.vlm_overall) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
-        let vlm_sc = match (&base.vlm_sc, &cand.vlm_sc) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
-        let face_id = match (&base.face_id, &cand.face_id) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
-        let clip_i_sim = match (&base.clip_i_sim, &cand.clip_i_sim) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
-        let dinov2_i = match (&base.dinov2_i, &cand.dinov2_i) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
-        let dinov2_subject_consistency = match (
+        let mut compare_opt_metric =
+            |name: &str, b_opt: &Option<MetricStats>, c_opt: &Option<MetricStats>| -> Option<MetricDelta> {
+                match (b_opt, c_opt) {
+                    (Some(b), Some(c)) => {
+                        if c.count < b.count {
+                            warnings.push(format!(
+                                "{model}: metric `{name}` sample count dropped ({} -> {})",
+                                b.count, c.count
+                            ));
+                        }
+                        Some(MetricDelta::new(b.mean, c.mean))
+                    }
+                    (Some(b), None) => {
+                        warnings.push(format!(
+                            "{model}: baseline metric `{name}` (n={}, mean={:.4}) vanished in candidate",
+                            b.count, b.mean
+                        ));
+                        None
+                    }
+                    _ => None,
+                }
+            };
+        let vlm_overall = compare_opt_metric("vlm_overall", &base.vlm_overall, &cand.vlm_overall);
+        let vlm_sc = compare_opt_metric("vlm_sc", &base.vlm_sc, &cand.vlm_sc);
+        let face_id = compare_opt_metric("face_id", &base.face_id, &cand.face_id);
+        let _subject_sim = compare_opt_metric("subject_sim", &base.subject_sim, &cand.subject_sim);
+        let _image_text_sim =
+            compare_opt_metric("image_text_sim", &base.image_text_sim, &cand.image_text_sim);
+        let clip_i_sim = compare_opt_metric("clip_i_sim", &base.clip_i_sim, &cand.clip_i_sim);
+        let dinov2_i = compare_opt_metric("dinov2_i", &base.dinov2_i, &cand.dinov2_i);
+        let dinov2_subject_consistency = compare_opt_metric(
+            "dinov2_subject_consistency",
             &base.dinov2_subject_consistency,
             &cand.dinov2_subject_consistency,
-        ) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
-        let face_id_consistency = match (&base.face_id_consistency, &cand.face_id_consistency) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
-        let motion_energy = match (&base.motion_energy, &cand.motion_energy) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
-        let temporal_ssim = match (&base.temporal_ssim, &cand.temporal_ssim) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
-        let temporal_flicker = match (&base.temporal_flicker, &cand.temporal_flicker) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
-        let audio_rms_dbfs = match (&base.audio_rms_dbfs, &cand.audio_rms_dbfs) {
-            (Some(b), Some(c)) => Some(MetricDelta::new(b.mean, c.mean)),
-            _ => None,
-        };
+        );
+        let face_id_consistency = compare_opt_metric(
+            "face_id_consistency",
+            &base.face_id_consistency,
+            &cand.face_id_consistency,
+        );
+        let motion_energy =
+            compare_opt_metric("motion_energy", &base.motion_energy, &cand.motion_energy);
+        let temporal_ssim =
+            compare_opt_metric("temporal_ssim", &base.temporal_ssim, &cand.temporal_ssim);
+        let temporal_flicker = compare_opt_metric(
+            "temporal_flicker",
+            &base.temporal_flicker,
+            &cand.temporal_flicker,
+        );
+        let audio_rms_dbfs = compare_opt_metric(
+            "audio_rms_dbfs",
+            &base.audio_rms_dbfs,
+            &cand.audio_rms_dbfs,
+        );
 
         let base_cp = base
             .flag_counts

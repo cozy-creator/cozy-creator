@@ -332,57 +332,6 @@ pub type FnStrassenConv8Quant = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-/// xs-234 Slice 3: Cross-platform (`STRASSEN_EXPORT`) wrapper around `norm/rms_rope.cu`'s
-/// `launch_rms_rope_kernel` returning `cudaGetLastError()`.
-pub type FnStrassenRmsRope = unsafe extern "C" fn(
-    q: *const c_void,
-    k: *const c_void,
-    freqs: *const c_void,
-    q_scale: *const c_void,
-    k_scale: *const c_void,
-    q_out: *mut c_void,
-    k_out: *mut c_void,
-    batch: i64,
-    dim1: i64,
-    dim2: i64,
-    head_dim: i64,
-    rot_dim: i64,
-    freqs_batch: i64,
-    freqs_dim1: i64,
-    freqs_dim2: i64,
-    q_s0: i64,
-    q_s1: i64,
-    q_s2: i64,
-    q_s3: i64,
-    k_s0: i64,
-    k_s1: i64,
-    k_s2: i64,
-    k_s3: i64,
-    qo_s0: i64,
-    qo_s1: i64,
-    qo_s2: i64,
-    qo_s3: i64,
-    ko_s0: i64,
-    ko_s1: i64,
-    ko_s2: i64,
-    ko_s3: i64,
-    f_s0: i64,
-    f_s1: i64,
-    f_s2: i64,
-    f_s3: i64,
-    f_s4: i64,
-    f_s5: i64,
-    qs_stride: i64,
-    ks_stride: i64,
-    epsilon: f32,
-    input_dtype_code: c_int,
-    freqs_dtype_code: c_int,
-    scale_dtype_code: c_int,
-    has_k: bool,
-    split_half: bool,
-    stream: CuStream,
-) -> CuResult;
-
 /// Unified C-ABI descriptor matching `StrassenAttnDesc` in `crates/strassen/csrc/attn/strassen_attn.h`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -500,59 +449,6 @@ pub type FnStrassenAttnSolBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-/// Category B: Exact LSE merge of protected prefix keys into existing `(out, lse)` (`sm_90` `_native_from`).
-pub type FnStrassenSolMergePrefixKeysBf16 = unsafe extern "C" fn(
-    q: *const c_void,
-    k_prefix: *const c_void,
-    v_prefix: *const c_void,
-    out: *mut c_void,
-    lse: *mut f32,
-    batch: c_int,
-    heads: c_int,
-    seq_q: c_int,
-    seq_prefix: c_int,
-    head_dim: c_int,
-    q_seq_stride: i64,
-    k_seq_stride: i64,
-    v_seq_stride: i64,
-    o_seq_stride: i64,
-    scale: f32,
-    stream: CuStream,
-) -> CuResult;
-
-/// Category B: Sol approximate branch merge into exact super-tile `(out, lse)` (`sm_100`/`sm_103`).
-pub type FnStrassenSolApproxMergeBf16 = unsafe extern "C" fn(
-    q: *const c_void,
-    k_c: *const c_void,
-    v_m: *const c_void,
-    pooled_mask: *const i8,
-    out: *mut c_void,
-    lse: *const f32,
-    heads: c_int,
-    tokens: c_int,
-    num_blocks: c_int,
-    q_tiles: c_int,
-    k_tiles: c_int,
-    tile_q_blocks: c_int,
-    tile_k_blocks: c_int,
-    head_dim: c_int,
-    scale: f32,
-    stream: CuStream,
-) -> CuResult;
-
-/// Category B: Warp-butterfly `H_128` + per-head E4M3 (`amax / 440.0`) FP8 quantizer.
-pub type FnStrassenAttnFp8HadamardQuantBf16 = unsafe extern "C" fn(
-    x: *const c_void,
-    out_fp8: *mut c_void,
-    out_descale: *mut f32,
-    batch: c_int,
-    heads: c_int,
-    seq_len: c_int,
-    head_dim: c_int,
-    x_seq_stride: i64,
-    stream: CuStream,
-) -> CuResult;
-
 /// Category B: Optional `cozy::attn4` INT4 QK^T attention (`sm_80`/`sm_86`/`sm_89`).
 pub type FnStrassenAttn4Fwd = unsafe extern "C" fn(
     device: c_int,
@@ -579,59 +475,6 @@ pub type FnStrassenAttn4Fwd = unsafe extern "C" fn(
     k_strides: *const i64,
     v_strides: *const i64,
     out_strides: *const i64,
-    stream: CuStream,
-) -> CuResult;
-
-/// Category B: Optional `cozy::sage3::quant` Blackwell FP4 quantizer (`sm_120`/`sm_121`).
-pub type FnStrassenSage3Quant = unsafe extern "C" fn(
-    kind: c_int,
-    device: c_int,
-    input: *const c_void,
-    output: *mut c_void,
-    output_sf: *mut c_void,
-    bf16: bool,
-    batch: c_int,
-    heads: c_int,
-    tokens: c_int,
-    head_dim: c_int,
-    in_strides: *const i64,
-    out_strides: *const i64,
-    sf_strides: *const i64,
-    stream: CuStream,
-) -> CuResult;
-
-/// Category B: Optional `cozy::sage3::fwd` Blackwell FP4 attention (`sm_120`/`sm_121`, `per_block_mean` MUST be `false`).
-pub type FnStrassenSage3Fwd = unsafe extern "C" fn(
-    device: c_int,
-    q: *const c_void,
-    k: *const c_void,
-    v: *const c_void,
-    sfq: *const c_void,
-    sfk: *const c_void,
-    sfv: *const c_void,
-    delta_s: *const c_void,
-    out: *mut c_void,
-    lse: *mut c_void,
-    semaphore: *mut c_void,
-    batch: c_int,
-    heads: c_int,
-    heads_k: c_int,
-    seqlen_q: c_int,
-    seqlen_k: c_int,
-    unpadded_k: c_int,
-    head_dim: c_int,
-    q_strides: *const i64,
-    k_strides: *const i64,
-    v_strides: *const i64,
-    sfq_strides: *const i64,
-    sfk_strides: *const i64,
-    sfv_strides: *const i64,
-    ds_strides: *const i64,
-    o_strides: *const i64,
-    scale: f32,
-    causal: bool,
-    per_block_mean: bool,
-    bf16: bool,
     stream: CuStream,
 ) -> CuResult;
 
@@ -730,6 +573,40 @@ pub type FnStrassenFlashSdpaBf16 = unsafe extern "C" fn(
     v_seq_stride: i64,
     o_seq_stride: i64,
     scale: f32,
+    stream: CuStream,
+) -> CuResult;
+
+/// Extended cuDNN 9 Composite Flash SDPA supporting GQA (`h_q % h_kv == 0`), custom batch strides,
+/// optional additive logit `row_bias` (`F32` or `BF16`), and optional caller workspace (`cr-360`).
+pub type FnStrassenCudnnSdpaBf16Ex = unsafe extern "C" fn(
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out: *mut c_void,
+    batch: c_int,
+    h_q: c_int,
+    h_kv: c_int,
+    seq_q: c_int,
+    seq_k: c_int,
+    head_dim: c_int,
+    q_batch_stride: i64,
+    q_seq_stride: i64,
+    k_batch_stride: i64,
+    k_seq_stride: i64,
+    v_batch_stride: i64,
+    v_seq_stride: i64,
+    o_batch_stride: i64,
+    o_seq_stride: i64,
+    scale: f32,
+    causal: c_int,
+    bias: *const c_void,
+    bias_b: c_int,
+    bias_h: c_int,
+    bias_q: c_int,
+    bias_k: c_int,
+    bias_is_f32: c_int,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
     stream: CuStream,
 ) -> CuResult;
 
@@ -2432,6 +2309,7 @@ pub(crate) struct StrassenCudnnBundle {
     pub(crate) sdpa_bf16: FnStrassenFlashSdpaBf16,
     pub(crate) sdpa_causal_prepare: Option<FnStrassenCudnnSdpaPrepare>,
     pub(crate) sdpa_causal_bf16: Option<FnStrassenFlashSdpaBf16>,
+    pub(crate) sdpa_bf16_ex: Option<FnStrassenCudnnSdpaBf16Ex>,
     pub(crate) scratch_generation: Option<FnStrassenCudnnScratchGeneration>,
     pub(crate) release_scratch: Option<FnStrassenCudnnReleaseScratch>,
     pub(crate) set_external_workspace: Option<FnStrassenCudnnSetExternalWorkspace>,
@@ -2471,6 +2349,10 @@ impl StrassenCudnnBundle {
                     .map(|s| *s),
                 sdpa_causal_bf16: lib
                     .get::<FnStrassenFlashSdpaBf16>(b"strassen_cudnn_sdpa_causal_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                sdpa_bf16_ex: lib
+                    .get::<FnStrassenCudnnSdpaBf16Ex>(b"strassen_cudnn_sdpa_bf16_ex\0")
                     .ok()
                     .map(|s| *s),
                 scratch_generation: lib
@@ -2557,7 +2439,6 @@ impl StrassenCudnnBundle {
 /// so resolved function pointers can never outlive the loaded `Library`.
 #[cfg(feature = "cuda")]
 pub(crate) struct StrassenQuantOpsBundle {
-    pub(crate) rms_rope_c: Option<FnStrassenRmsRope>,
     pub(crate) int8_rotate_quantize: Option<FnCozyInt8RotateQuantize>,
     pub(crate) int8_rotate_quantize_prologue: Option<FnCozyInt8RotateQuantize>,
     pub(crate) int8_mma_sync_gemm: Option<FnCozyInt8MmaSyncGemm>,
@@ -2573,11 +2454,9 @@ pub(crate) struct StrassenQuantOpsBundle {
     pub(crate) conv8: Option<FnStrassenConv8>,
     pub(crate) conv8_quant: Option<FnStrassenConv8Quant>,
     pub(crate) attn4_fwd: Option<FnStrassenAttn4Fwd>,
-    pub(crate) sage3_quant: Option<FnStrassenSage3Quant>,
-    pub(crate) sage3_fwd: Option<FnStrassenSage3Fwd>,
 }
 
-/// Optional Category B Sol / INT8 / FP8-Hadamard attention function table resolved from
+/// Optional Category B Sol / INT8 attention function table resolved from
 /// `crates/strassen/csrc/attn/`. All symbols are optional so older sidecars
 /// continue loading cleanly.
 #[cfg(feature = "cuda")]
@@ -2587,9 +2466,6 @@ pub(crate) struct StrassenAttnSolBundle {
     pub(crate) workspace_bytes: Option<FnStrassenAttnSolWorkspaceBytes>,
     pub(crate) int8_dense_bf16: Option<FnStrassenAttnInt8DenseBf16>,
     pub(crate) sol_bf16: Option<FnStrassenAttnSolBf16>,
-    pub(crate) merge_prefix_keys_bf16: Option<FnStrassenSolMergePrefixKeysBf16>,
-    pub(crate) approx_merge_bf16: Option<FnStrassenSolApproxMergeBf16>,
-    pub(crate) fp8_hadamard_quant_bf16: Option<FnStrassenAttnFp8HadamardQuantBf16>,
 }
 
 #[cfg(feature = "cuda")]
@@ -2616,22 +2492,6 @@ impl StrassenAttnSolBundle {
                     .map(|s| *s),
                 sol_bf16: lib
                     .get::<FnStrassenAttnSolBf16>(b"strassen_attn_sol_bf16\0")
-                    .ok()
-                    .map(|s| *s),
-                merge_prefix_keys_bf16: lib
-                    .get::<FnStrassenSolMergePrefixKeysBf16>(
-                        b"strassen_sol_merge_prefix_keys_bf16\0",
-                    )
-                    .ok()
-                    .map(|s| *s),
-                approx_merge_bf16: lib
-                    .get::<FnStrassenSolApproxMergeBf16>(b"strassen_sol_approx_merge_bf16\0")
-                    .ok()
-                    .map(|s| *s),
-                fp8_hadamard_quant_bf16: lib
-                    .get::<FnStrassenAttnFp8HadamardQuantBf16>(
-                        b"strassen_attn_fp8_hadamard_quant_bf16\0",
-                    )
                     .ok()
                     .map(|s| *s),
             }
@@ -2732,10 +2592,6 @@ impl StrassenQuantOpsBundle {
                         .map(|s| *s)
                 });
             Self {
-                rms_rope_c: lib
-                    .get::<FnStrassenRmsRope>(b"strassen_rms_rope\0")
-                    .ok()
-                    .map(|s| *s),
                 int8_rotate_quantize,
                 int8_rotate_quantize_prologue,
                 int8_mma_sync_gemm: lib
@@ -2761,14 +2617,6 @@ impl StrassenQuantOpsBundle {
                 conv8_quant,
                 attn4_fwd: lib
                     .get::<FnStrassenAttn4Fwd>(b"strassen_attn4_fwd\0")
-                    .ok()
-                    .map(|s| *s),
-                sage3_quant: lib
-                    .get::<FnStrassenSage3Quant>(b"strassen_sage3_quant\0")
-                    .ok()
-                    .map(|s| *s),
-                sage3_fwd: lib
-                    .get::<FnStrassenSage3Fwd>(b"strassen_sage3_fwd\0")
                     .ok()
                     .map(|s| *s),
             }
@@ -3157,18 +3005,10 @@ impl KernelSidecarBundle {
         self.quant.int8_rotate_quantize_prologue.is_some()
     }
 
-    /// Whether the loaded sidecar exports Cozy's fused `rms_rope` (`strassen_rms_rope`).
+    /// Whether the loaded sidecar exports `cozy_int8_gemv`, `cozy_fp8_quantize`, or `cozy_svdq_*`.
     #[inline]
-    pub fn has_rms_rope(&self) -> bool {
-        self.quant.rms_rope_c.is_some()
-    }
-
-    /// Whether the loaded sidecar exports `strassen_rms_rope`, `cozy_int8_gemv`,
-    /// `cozy_fp8_quantize`, or `cozy_svdq_*`.
-    #[inline]
-    pub fn has_optional_cozy_extensions(&self) -> (bool, bool, bool, bool) {
+    pub fn has_optional_cozy_extensions(&self) -> (bool, bool, bool) {
         (
-            self.has_rms_rope(),
             self.has_int8_gemv(),
             self.quant.fp8_quantize.is_some(),
             self.has_svdq(),
@@ -3345,25 +3185,13 @@ impl KernelSidecarBundle {
             || (self.attn_sol.workspace_bytes.is_some() && self.attn_sol.int8_dense_bf16.is_some())
     }
 
-    /// Whether the loaded sidecar exports Category B FP8 Hadamard-128 quantizer (`strassen_attn_fp8_hadamard_quant_bf16`).
-    #[inline]
-    pub fn has_fp8_attn_hadamard(&self) -> bool {
-        self.attn_sol.fp8_hadamard_quant_bf16.is_some()
-    }
-
     /// Whether the loaded sidecar exports optional `strassen_attn4_fwd` (`sm_80`/`sm_86`/`sm_89`).
     #[inline]
     pub fn has_attn4(&self) -> bool {
         self.quant.attn4_fwd.is_some()
     }
 
-    /// Whether the loaded sidecar exports optional `strassen_sage3_{quant,fwd}` (`sm_120`/`sm_121`).
-    #[inline]
-    pub fn has_sage3(&self) -> bool {
-        self.quant.sage3_quant.is_some() && self.quant.sage3_fwd.is_some()
-    }
-
-    /// Borrow the optional Category B Sol/INT8/FP8 attention function table tied to `&self`.
+    /// Borrow the optional Category B Sol/INT8 attention function table tied to `&self`.
     #[inline]
     pub(crate) fn attn_sol(&self) -> &StrassenAttnSolBundle {
         &self.attn_sol
@@ -3489,7 +3317,6 @@ mod tests {
         assert_eq!(size_of::<FnStrassenInt8TmaGemm>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenConv8>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenConv8Quant>(), size_of::<usize>());
-        assert_eq!(size_of::<FnStrassenRmsRope>(), size_of::<usize>());
         // xs-238 native CUDA runtime ops (H3 Video/Audio VAE & Tier 1/2)
         assert_eq!(size_of::<FnStrassenCastDtype>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenCopyStrided>(), size_of::<usize>());
@@ -3555,16 +3382,11 @@ mod tests {
         );
         assert_eq!(size_of::<FnStrassenW4A8Gemm>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenNvfp4Gemm>(), size_of::<usize>());
-        // Category B Sol / INT8 / FP8-Hadamard / Attn4 / Sage3 attention entrypoints
+        // Category B Sol / INT8 / Attn4 attention entrypoints
         assert_eq!(size_of::<FnStrassenAttnSolWorkspaceBytes>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenAttnInt8DenseBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenAttnSolBf16>(), size_of::<usize>());
-        assert_eq!(size_of::<FnStrassenSolMergePrefixKeysBf16>(), size_of::<usize>());
-        assert_eq!(size_of::<FnStrassenSolApproxMergeBf16>(), size_of::<usize>());
-        assert_eq!(size_of::<FnStrassenAttnFp8HadamardQuantBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenAttn4Fwd>(), size_of::<usize>());
-        assert_eq!(size_of::<FnStrassenSage3Quant>(), size_of::<usize>());
-        assert_eq!(size_of::<FnStrassenSage3Fwd>(), size_of::<usize>());
 
         let default_prologue = CozyInt8Prologue::default();
         assert_eq!(default_prologue.norm, CozyInt8Prologue::NORM_NONE);
@@ -3635,7 +3457,6 @@ mod tests {
             "STRASSEN_EXPORT int strassen_transpose_pack_1d_f32(",
             "STRASSEN_EXPORT int strassen_col2im_1d_f32(",
             "STRASSEN_EXPORT int strassen_conv1d_depthwise_f32(",
-            "STRASSEN_EXPORT int strassen_add_bias_f32(",
             "STRASSEN_EXPORT int strassen_add_nchw_bias_f32(",
         ] {
             assert!(
@@ -3652,6 +3473,7 @@ mod tests {
             "int64_t strassen_cudnn_sdpa_workspace_bytes(",
             "int strassen_cudnn_sdpa_causal_prepare(",
             "int strassen_cudnn_sdpa_causal_bf16(",
+            "int strassen_cudnn_sdpa_bf16_ex(",
             "int strassen_cudnn_conv2d_available(",
             "int64_t strassen_cudnn_conv2d_workspace_bytes(",
             "int strassen_cudnn_conv2d_prepare(",
@@ -3728,10 +3550,7 @@ mod tests {
             "STRASSEN_EXPORT int strassen_w4a8_gemm(",
             "STRASSEN_EXPORT int strassen_conv8(",
             "STRASSEN_EXPORT int strassen_conv8_quant(",
-            "STRASSEN_EXPORT int strassen_rms_rope(",
             "STRASSEN_EXPORT int strassen_attn4_fwd(",
-            "STRASSEN_EXPORT int strassen_sage3_quant(",
-            "STRASSEN_EXPORT int strassen_sage3_fwd(",
         ] {
             assert!(
                 shim_src.contains(sym),
@@ -3744,10 +3563,7 @@ mod tests {
             "#ifdef STRASSEN_HAVE_SVDQ",
             "#ifdef STRASSEN_HAVE_W4A8",
             "#ifdef STRASSEN_HAVE_CONV8",
-            "#ifdef STRASSEN_HAVE_RMS_ROPE",
             "#ifdef STRASSEN_HAVE_ATTN4",
-            "#ifdef STRASSEN_HAVE_SAGE3",
-            "kSafePerBlockMean = false",
             "cudaErrorInvalidValue",
             "catch (...)",
         ] {
@@ -3771,9 +3587,6 @@ mod tests {
             "STRASSEN_EXPORT int strassen_attn_sol_workspace_bytes(",
             "STRASSEN_EXPORT int strassen_attn_int8_dense_bf16(",
             "STRASSEN_EXPORT int strassen_attn_sol_bf16(",
-            "STRASSEN_EXPORT int strassen_sol_merge_prefix_keys_bf16(",
-            "STRASSEN_EXPORT int strassen_sol_approx_merge_bf16(",
-            "STRASSEN_EXPORT int strassen_attn_fp8_hadamard_quant_bf16(",
         ] {
             assert!(
                 attn_sm80.contains(sym),
@@ -3856,19 +3669,29 @@ mod tests {
             "svdq.cu",
             "w4a8.cu",
             "conv8.cu",
-            "rms_rope.cu",
             "-DSTRASSEN_HAVE_FP8_GEMM",
             "-DSTRASSEN_HAVE_TMA_GEMM",
             "-DSTRASSEN_HAVE_SVDQ",
             "-DSTRASSEN_HAVE_W4A8",
             "-DSTRASSEN_HAVE_CONV8",
-            "-DSTRASSEN_HAVE_RMS_ROPE",
             "-DSTRASSEN_HAVE_ATTN4",
-            "-DSTRASSEN_HAVE_SAGE3",
         ] {
             assert!(
                 build_sh.contains(token),
                 "build_sidecar.sh missing xs-234 Slice 3/4 build token `{token}`"
+            );
+        }
+        for removed in [
+            "rms_rope.cu",
+            "STRASSEN_HAVE_RMS_ROPE",
+            "STRASSEN_HAVE_SAGE3",
+            "strassen_sol_merge_prefix_keys_bf16",
+            "strassen_sol_approx_merge_bf16",
+            "strassen_attn_fp8_hadamard_quant_bf16",
+        ] {
+            assert!(
+                !build_sh.contains(removed),
+                "build_sidecar.sh must not reference removed cr-363 symbol/source `{removed}`"
             );
         }
 
@@ -3885,17 +3708,27 @@ mod tests {
             "svdq.cu",
             "w4a8.cu",
             "conv8.cu",
-            "rms_rope.cu",
             "-DSTRASSEN_HAVE_SVDQ",
             "-DSTRASSEN_HAVE_W4A8",
             "-DSTRASSEN_HAVE_CONV8",
-            "-DSTRASSEN_HAVE_RMS_ROPE",
             "-DSTRASSEN_HAVE_ATTN4",
-            "-DSTRASSEN_HAVE_SAGE3",
         ] {
             assert!(
                 build_ps1.contains(token),
                 "build_sidecar.ps1 missing xs-234 Slice 3/4 build token `{token}`"
+            );
+        }
+        for removed in [
+            "rms_rope.cu",
+            "STRASSEN_HAVE_RMS_ROPE",
+            "STRASSEN_HAVE_SAGE3",
+            "strassen_sol_merge_prefix_keys_bf16",
+            "strassen_sol_approx_merge_bf16",
+            "strassen_attn_fp8_hadamard_quant_bf16",
+        ] {
+            assert!(
+                !build_ps1.contains(removed),
+                "build_sidecar.ps1 must not reference removed cr-363 symbol/source `{removed}`"
             );
         }
     }
@@ -4036,12 +3869,8 @@ mod tests {
             assert!(attn_sol.workspace_bytes.is_none());
             assert!(attn_sol.int8_dense_bf16.is_none());
             assert!(attn_sol.sol_bf16.is_none());
-            assert!(attn_sol.merge_prefix_keys_bf16.is_none());
-            assert!(attn_sol.approx_merge_bf16.is_none());
-            assert!(attn_sol.fp8_hadamard_quant_bf16.is_none());
 
             let quant = StrassenQuantOpsBundle::from_library(&this_lib);
-            assert!(quant.rms_rope_c.is_none());
             assert!(quant.int8_rotate_quantize.is_none());
             assert!(quant.int8_rotate_quantize_prologue.is_none());
             assert!(quant.int8_mma_sync_gemm.is_none());
@@ -4057,8 +3886,6 @@ mod tests {
             assert!(quant.conv8.is_none());
             assert!(quant.conv8_quant.is_none());
             assert!(quant.attn4_fwd.is_none());
-            assert!(quant.sage3_quant.is_none());
-            assert!(quant.sage3_fwd.is_none());
 
             let bundle = KernelSidecarBundle {
                 _lib: this_lib,
@@ -4074,9 +3901,7 @@ mod tests {
             assert!(!bundle.has_attn_fwd());
             assert!(!bundle.has_sol_attn());
             assert!(!bundle.has_int8_attn());
-            assert!(!bundle.has_fp8_attn_hadamard());
             assert!(!bundle.has_attn4());
-            assert!(!bundle.has_sage3());
             assert!(!bundle.has_fused_tanh_gate_residual());
             assert!(!bundle.has_vae_3d());
             assert!(!bundle.has_audio_f32());
@@ -4101,11 +3926,7 @@ mod tests {
             assert!(!bundle.has_nvfp4());
             assert!(!bundle.has_conv8());
             assert!(!bundle.has_rotate_prologue());
-            assert!(!bundle.has_rms_rope());
-            assert_eq!(
-                bundle.has_optional_cozy_extensions(),
-                (false, false, false, false)
-            );
+            assert_eq!(bundle.has_optional_cozy_extensions(), (false, false, false));
         }
     }
 

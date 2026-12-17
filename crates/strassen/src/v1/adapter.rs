@@ -251,6 +251,8 @@ pub const RETIRED_ATTENTION_BACKENDS: &[&str] = &[
     "sageattention-fp16pv",
     "flashinfer-bf16-fp8",
     "sol-bf16-pv",
+    "sage3",
+    "sageattention3",
 ];
 
 /// Minimum sequence length crossover (`2048` tokens) at which automatic 8-bit `QuantizedDense`
@@ -641,8 +643,6 @@ pub enum AttentionBackend {
     SolFp8,
     /// Explicit-pin-only INT4 QK^T dense attention (`cozy::attn4`, `sm_80/86/89`; NEVER auto-selected).
     Attn4,
-    /// Explicit-pin-only NVFP4 dense attention (`cozy::sage3`, `sm_120/121`; NEVER auto-selected).
-    Sage3,
 }
 
 impl AttentionBackend {
@@ -654,7 +654,7 @@ impl AttentionBackend {
             if norm == retired {
                 return Err(Error::Config(format!(
                     "attention backend {trimmed:?} has been retired and is refused; use one of: \
-                     auto, cudnn9, fa2, int8-dense, sage2-fp8, fp8-dense, sol, sol-int8, sol-wgmma, sol-fp8, attn4, sage3"
+                     auto, cudnn9, fa2, int8-dense, sage2-fp8, fp8-dense, sol, sol-int8, sol-wgmma, sol-fp8, attn4"
                 )));
             }
         }
@@ -670,10 +670,9 @@ impl AttentionBackend {
             "sol-wgmma" | "sol-sage2" => Ok(Self::SolWgmma),
             "sol-fp8" => Ok(Self::SolFp8),
             "attn4" | "int4" => Ok(Self::Attn4),
-            "sage3" | "sageattention3" => Ok(Self::Sage3),
             other => Err(Error::Config(format!(
                 "unknown attention backend {other:?}; expected one of: \
-                 auto, cudnn9, fa2, int8-dense, sage2-fp8, fp8-dense, sol, sol-int8, sol-wgmma, sol-fp8, attn4, sage3"
+                 auto, cudnn9, fa2, int8-dense, sage2-fp8, fp8-dense, sol, sol-int8, sol-wgmma, sol-fp8, attn4"
             ))),
         }
     }
@@ -692,7 +691,6 @@ impl AttentionBackend {
             Self::SolWgmma => "sol-wgmma",
             Self::SolFp8 => "sol-fp8",
             Self::Attn4 => "attn4",
-            Self::Sage3 => "sage3",
         }
     }
 
@@ -708,7 +706,7 @@ impl AttentionBackend {
     /// Whether this backend uses 4-bit attention quantization (forbidden from all automatic defaults).
     #[inline]
     pub const fn is_4bit(self) -> bool {
-        matches!(self, Self::Attn4 | Self::Sage3)
+        matches!(self, Self::Attn4)
     }
 
     /// Whether this backend is lossy (quantized or block-sparse).
@@ -724,13 +722,12 @@ impl AttentionBackend {
                 | Self::SolWgmma
                 | Self::SolFp8
                 | Self::Attn4
-                | Self::Sage3
         )
     }
 
     /// Validate that `self` is hardware-supported on `arch`, failing loudly on mismatches
     /// (e.g. `Int8Dense`/`SolInt8` on `Sm103` B300, `Sage2Fp8`/`SolWgmma` off Hopper `Sm90`,
-    /// `Attn4` off Ampere/Ada, `Sage3` off `Sm120/121`).
+    /// `Attn4` off Ampere/Ada).
     pub fn validate_for_arch(self, arch: SmArch) -> Result<()> {
         let spec = arch.spec();
         match self {
@@ -771,15 +768,6 @@ impl AttentionBackend {
                 } else {
                     Err(Error::Config(format!(
                         "attention backend attn4 requires Ampere/Ada INT4 Tensor Cores (sm_80/sm_86/sm_89), refused on {arch:?}"
-                    )))
-                }
-            }
-            Self::Sage3 => {
-                if spec.has_sage3_fp4 {
-                    Ok(())
-                } else {
-                    Err(Error::Config(format!(
-                        "attention backend sage3 requires Blackwell consumer/prosumer NVFP4 Tensor Cores (sm_120/sm_121), refused on {arch:?}"
                     )))
                 }
             }
@@ -3046,7 +3034,7 @@ mod tests {
         );
 
         let ap = AttentionPolicy::auto()
-            .with_backend(AttentionBackend::Sage3)
+            .with_backend(AttentionBackend::SolInt8)
             .with_dense_windows(2, 1)
             .with_outlier_layers(vec![0, 19])
             .with_protected_prefix(512);
@@ -3708,7 +3696,18 @@ mod tests {
         assert_eq!(AttentionBackend::parse("sol-wgmma").unwrap(), AttentionBackend::SolWgmma);
         assert_eq!(AttentionBackend::parse("sol-fp8").unwrap(), AttentionBackend::SolFp8);
         assert_eq!(AttentionBackend::parse("attn4").unwrap(), AttentionBackend::Attn4);
-        assert_eq!(AttentionBackend::parse("sage3").unwrap(), AttentionBackend::Sage3);
+        assert!(
+            AttentionBackend::parse("sage3")
+                .unwrap_err()
+                .to_string()
+                .contains("retired")
+        );
+        assert!(
+            AttentionBackend::parse("sageattention3")
+                .unwrap_err()
+                .to_string()
+                .contains("retired")
+        );
     }
 
     #[test]
@@ -3940,9 +3939,6 @@ mod tests {
         assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm89).is_ok());
         assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm90).is_err());
         assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm120).is_err());
-        assert!(AttentionBackend::Sage3.validate_for_arch(SmArch::Sm120).is_ok());
-        assert!(AttentionBackend::Sage3.validate_for_arch(SmArch::Sm121).is_ok());
-        assert!(AttentionBackend::Sage3.validate_for_arch(SmArch::Sm89).is_err());
 
         // 6. Banked ImageDiT policy: block 0 exact, seq_len >= 2048 uses 8-bit dense (zero 4-bit!).
         for (arch, expected_dense) in [

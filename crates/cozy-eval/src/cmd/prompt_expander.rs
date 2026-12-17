@@ -176,6 +176,7 @@ impl PromptExpanderArgs {
             }
         }
         self.native_scorers.validate_retired_flags()?;
+        self.vlm.validate_retired_flags()?;
         Ok(())
     }
 

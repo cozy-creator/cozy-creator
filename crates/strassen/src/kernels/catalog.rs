@@ -128,7 +128,6 @@ pub struct ArchSpec {
     /// (`SolInt8` on `MmaSync`, `SolWgmma` on Hopper `sm_90a`, `SolFp8` on Blackwell `sm_100a/103a`).
     pub allows_auto_h3_sol: bool,
     pub has_attn4_int4: bool,
-    pub has_sage3_fp4: bool,
     /// Preferred `conv/conv8.cu` tile config (`None` => cuDNN 9 BF16 3D Conv wins or INT8 unsupported).
     pub conv8_tile_config: Option<i32>,
 
@@ -147,7 +146,6 @@ impl ArchSpec {
             "cozy_int8_rotate_quantize",
             "strassen_fp8_quantize",
             "strassen_int8_gemv",
-            "strassen_rms_rope",
         ];
         if self.has_int8_tc {
             syms.extend_from_slice(&[
@@ -158,9 +156,6 @@ impl ArchSpec {
                 "strassen_attn_sol_bf16",
                 "strassen_attn_int8_dense_bf16",
             ]);
-        }
-        if self.has_fp8_tc {
-            syms.push("strassen_attn_fp8_hadamard_quant_bf16");
         }
         if !is_windows && self.prefers_tma_int8 {
             syms.push("strassen_int8_tma_gemm");
@@ -206,7 +201,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_cudnn_sdpa: false,
         allows_auto_h3_sol: true,
         has_attn4_int4: true,
-        has_sage3_fp4: false,
         conv8_tile_config: Some(2),
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -231,7 +225,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_cudnn_sdpa: false,
         allows_auto_h3_sol: true,
         has_attn4_int4: true,
-        has_sage3_fp4: false,
         conv8_tile_config: Some(0),
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -256,7 +249,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_cudnn_sdpa: true,
         allows_auto_h3_sol: true,
         has_attn4_int4: true,
-        has_sage3_fp4: false,
         conv8_tile_config: Some(0),
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -284,7 +276,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_cudnn_sdpa: true,
         allows_auto_h3_sol: true,
         has_attn4_int4: false,
-        has_sage3_fp4: false,
         conv8_tile_config: None,
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -309,7 +300,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_cudnn_sdpa: true,
         allows_auto_h3_sol: true,
         has_attn4_int4: false,
-        has_sage3_fp4: false,
         conv8_tile_config: None,
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -334,7 +324,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_cudnn_sdpa: true,
         allows_auto_h3_sol: true,
         has_attn4_int4: false,
-        has_sage3_fp4: false,
         conv8_tile_config: None,
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -359,7 +348,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_cudnn_sdpa: true,
         allows_auto_h3_sol: true,
         has_attn4_int4: false,
-        has_sage3_fp4: true,
         conv8_tile_config: Some(0),
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -384,7 +372,6 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         prefers_cudnn_sdpa: true,
         allows_auto_h3_sol: true,
         has_attn4_int4: false,
-        has_sage3_fp4: true,
         conv8_tile_config: Some(0),
         ship_linux_x86_64: true,
         ship_linux_aarch64: true,
@@ -421,7 +408,6 @@ const _: () = {
                 spec.nvfp4_strategy,
                 Nvfp4Strategy::FusedDequantBf16
             ));
-            assert!(!spec.has_sage3_fp4);
         }
         assert!(!(spec.has_wgmma && spec.has_tcgen05));
         i += 1;
@@ -648,14 +634,6 @@ pub const fn cudnn_library_candidates() -> &'static [&'static str] {
     }
 }
 
-/// Ordered cuDNN 9 GQA SDPA DLL names loaded together on Windows (`cudnn_ops64_9.dll` before
-/// `cudnn_graph64_9.dll` to match Linux load order so ops symbols are resident first).
-const WINDOWS_CUDNN_GQA_DLLS: &[&str] = &[
-    "cudnn64_9.dll",
-    "cudnn_ops64_9.dll",
-    "cudnn_graph64_9.dll",
-];
-
 /// Ordered Windows search directories for CUDA / cuBLASLt / cuDNN runtime DLLs using explicit
 /// inputs (testable across OSes without mutating process environment variables):
 ///
@@ -732,42 +710,6 @@ pub fn windows_cublaslt_library_candidates() -> Vec<PathBuf> {
         exe_dir.as_deref(),
         cuda_path.as_deref(),
     )
-}
-
-/// Grouped Windows cuDNN 9 GQA DLL candidates (`cudnn64_9.dll`, `cudnn_ops64_9.dll`,
-/// `cudnn_graph64_9.dll`) per search directory, with a final bare-filename fallback group so split
-/// cuDNN 9 DLLs are loaded consistently from a single installation directory.
-pub fn windows_cudnn_gqa_candidate_groups_with(
-    exe_dir: Option<&Path>,
-    cuda_path: Option<&Path>,
-) -> Vec<Vec<PathBuf>> {
-    let mut groups: Vec<Vec<PathBuf>> = windows_cuda_dll_search_dirs(exe_dir, cuda_path)
-        .into_iter()
-        .map(|dir| {
-            WINDOWS_CUDNN_GQA_DLLS
-                .iter()
-                .map(|dll| dir.join(dll))
-                .collect()
-        })
-        .collect();
-    groups.push(
-        WINDOWS_CUDNN_GQA_DLLS
-            .iter()
-            .map(PathBuf::from)
-            .collect(),
-    );
-    groups
-}
-
-/// Grouped Windows cuDNN 9 GQA DLL candidates for the current host process.
-pub fn windows_cudnn_gqa_candidate_groups() -> Vec<Vec<PathBuf>> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let cuda_path = std::env::var_os("CUDA_PATH")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    windows_cudnn_gqa_candidate_groups_with(exe_dir.as_deref(), cuda_path.as_deref())
 }
 
 /// Build the ordered list of Strassen kernel sidecar search paths for `arch` using explicit
@@ -1057,27 +999,6 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
         notes: "Dense BF16/FP16/FP8 (rowwise & tensorwise) cuBLASLt GEMM for unquantized heads, BF16 lane, and SM89 FP8",
     },
     KernelDescriptor {
-        id: "attn.sage3_fp4",
-        category: KernelCategory::Attention,
-        csrc_files: &[
-            "kernels/csrc/sage3/fwd.cu",
-            "kernels/csrc/sage3/quant.cu",
-            "kernels/csrc/sage3/sage3.h",
-        ],
-        entrypoints: &["cozy_sage3_quant", "cozy_sage3_fwd"],
-        supported_arches: BLACKWELL_FP4_ARCHES,
-        lanes: &[
-            QuantLane::Nvfp4,
-            QuantLane::SvdqNvfp4,
-            QuantLane::Int8ConvRot,
-            QuantLane::Fp8Rowwise,
-            QuantLane::Bf16,
-        ],
-        estimated_fatbin_mib: 22,
-        estimated_per_sm_mib: 11,
-        notes: "SageAttention3 FP4 Q/K/V^T + E4M3 block-scale attention for Blackwell RTX 50 / DGX Spark",
-    },
-    KernelDescriptor {
         id: "attn.fa3_hopper",
         category: KernelCategory::Attention,
         csrc_files: &["kernels/csrc/fa3.cpp"],
@@ -1135,29 +1056,6 @@ pub const NATIVE_KERNEL_INVENTORY: &[KernelDescriptor] = &[
         estimated_fatbin_mib: 16,
         estimated_per_sm_mib: 6,
         notes: "INT4 Q/K + INT8 V quantized attention on Ampere/Ada SM80–SM89 (head_dim 128, Kitchen/Sage compatible)",
-    },
-    KernelDescriptor {
-        id: "norm.rms_rope_fused",
-        category: KernelCategory::NormRope,
-        csrc_files: &[
-            "kernels/csrc/norm/rms_rope.cu",
-            "kernels/csrc/norm/rope_device.cuh",
-            "kernels/csrc/norm/dtype_dispatch.cuh",
-        ],
-        entrypoints: &["launch_rms_rope_kernel"],
-        supported_arches: ALL_ARCHES,
-        lanes: &[
-            QuantLane::Bf16,
-            QuantLane::Fp16,
-            QuantLane::Fp8Rowwise,
-            QuantLane::Int8ConvRot,
-            QuantLane::Nvfp4,
-            QuantLane::SvdqNvfp4,
-            QuantLane::W4A8ConvRot,
-        ],
-        estimated_fatbin_mib: 4,
-        estimated_per_sm_mib: 2,
-        notes: "Fused Q/K RMSNorm + Split-Half/Interleaved 4D RoPE (comfy-kitchen derived, Apache-2.0)",
     },
     KernelDescriptor {
         id: "conv.vae_conv8",
@@ -1278,11 +1176,9 @@ impl KernelRegistry {
         lane: QuantLane,
     ) -> Result<&'static KernelDescriptor> {
         let spec = arch.spec();
-        let preferred_ids: &[&str] = if spec.has_tcgen05 {
-            // Datacenter Blackwell B200/B300: cuDNN 9 tcgen05 UMMA SDPA (~1,450–1,505 TF).
+        let preferred_ids: &[&str] = if spec.has_tcgen05 || spec.has_nvfp4_tc {
+            // Blackwell (B200/B300/RTX 50/Spark): cuDNN 9 SDPA (Sage3 removed in cr-363).
             &["attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
-        } else if spec.has_sage3_fp4 {
-            &["attn.sage3_fp4", "attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
         } else if spec.has_wgmma {
             &["attn.fa3_hopper", "attn.fa2_cudnn_sdpa", "attn.attn4_int4"]
         } else if matches!(
@@ -1307,14 +1203,6 @@ impl KernelRegistry {
         Err(Error::Kernel(format!(
             "no attention kernel for arch {arch:?} and lane {lane:?}"
         )))
-    }
-
-    /// Look up the fused RMSNorm + RoPE kernel.
-    pub fn norm_rope(&self) -> &'static KernelDescriptor {
-        self.descriptors
-            .iter()
-            .find(|d| d.id == "norm.rms_rope_fused")
-            .expect("norm.rms_rope_fused is always present in native inventory")
     }
 }
 
@@ -1375,7 +1263,7 @@ mod tests {
             reg.select_attention(SmArch::Sm120, QuantLane::Nvfp4)
                 .unwrap()
                 .id,
-            "attn.sage3_fp4"
+            "attn.fa2_cudnn_sdpa"
         );
         assert_eq!(
             reg.select_linear(SmArch::Sm90, QuantLane::Int8ConvRot)
@@ -1792,7 +1680,7 @@ mod tests {
             reg.select_attention(SmArch::Sm121, QuantLane::Nvfp4)
                 .unwrap()
                 .id,
-            "attn.sage3_fp4"
+            "attn.fa2_cudnn_sdpa"
         );
     }
 
@@ -1829,12 +1717,11 @@ mod tests {
                 assert!(!linux_syms.contains(&"strassen_attn_sol_bf16"));
             }
 
-            if spec.has_fp8_tc {
-                assert!(linux_syms.contains(&"strassen_attn_fp8_hadamard_quant_bf16"));
-                assert!(win_syms.contains(&"strassen_attn_fp8_hadamard_quant_bf16"));
-            } else {
-                assert!(!linux_syms.contains(&"strassen_attn_fp8_hadamard_quant_bf16"));
-            }
+            // cr-363: deleted unused wrappers are never required in per-SM sidecars.
+            assert!(!linux_syms.contains(&"strassen_rms_rope"));
+            assert!(!win_syms.contains(&"strassen_rms_rope"));
+            assert!(!linux_syms.contains(&"strassen_attn_fp8_hadamard_quant_bf16"));
+            assert!(!win_syms.contains(&"strassen_attn_fp8_hadamard_quant_bf16"));
 
             if spec.prefers_tma_int8 {
                 assert!(linux_syms.contains(&"strassen_int8_tma_gemm"));
@@ -1913,55 +1800,6 @@ mod tests {
                 PathBuf::from("cublasLt64_13.dll"),
                 PathBuf::from("cublasLt64_12.dll"),
             ]
-        );
-    }
-
-    #[test]
-    fn windows_cudnn_gqa_dll_candidate_groups_probe_exe_strassen_cuda_path_and_bare_fallback() {
-        let exe_dir = Path::new("/opt/cozy/bin");
-        let cuda_path = Path::new("/opt/cuda/v13.0");
-        let groups = windows_cudnn_gqa_candidate_groups_with(Some(exe_dir), Some(cuda_path));
-        assert_eq!(
-            groups,
-            vec![
-                vec![
-                    PathBuf::from("/opt/cozy/bin/cudnn64_9.dll"),
-                    PathBuf::from("/opt/cozy/bin/cudnn_ops64_9.dll"),
-                    PathBuf::from("/opt/cozy/bin/cudnn_graph64_9.dll"),
-                ],
-                vec![
-                    PathBuf::from("/opt/cozy/lib/cozy/strassen/cudnn64_9.dll"),
-                    PathBuf::from("/opt/cozy/lib/cozy/strassen/cudnn_ops64_9.dll"),
-                    PathBuf::from("/opt/cozy/lib/cozy/strassen/cudnn_graph64_9.dll"),
-                ],
-                vec![
-                    PathBuf::from("/opt/cuda/v13.0/bin/cudnn64_9.dll"),
-                    PathBuf::from("/opt/cuda/v13.0/bin/cudnn_ops64_9.dll"),
-                    PathBuf::from("/opt/cuda/v13.0/bin/cudnn_graph64_9.dll"),
-                ],
-                vec![
-                    PathBuf::from("/opt/cuda/v13.0/bin/x64/cudnn64_9.dll"),
-                    PathBuf::from("/opt/cuda/v13.0/bin/x64/cudnn_ops64_9.dll"),
-                    PathBuf::from("/opt/cuda/v13.0/bin/x64/cudnn_graph64_9.dll"),
-                ],
-                vec![
-                    PathBuf::from("cudnn64_9.dll"),
-                    PathBuf::from("cudnn_ops64_9.dll"),
-                    PathBuf::from("cudnn_graph64_9.dll"),
-                ],
-            ]
-        );
-
-        // Empty path inputs are ignored and fall back to bare DLL group only.
-        let bare_only =
-            windows_cudnn_gqa_candidate_groups_with(Some(Path::new("")), Some(Path::new("")));
-        assert_eq!(
-            bare_only,
-            vec![vec![
-                PathBuf::from("cudnn64_9.dll"),
-                PathBuf::from("cudnn_ops64_9.dll"),
-                PathBuf::from("cudnn_graph64_9.dll"),
-            ]]
         );
     }
 }

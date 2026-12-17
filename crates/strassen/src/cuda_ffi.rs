@@ -21,7 +21,7 @@ pub use crate::kernels::abi::{
     FnStrassenConv1dF32, FnStrassenConv8, FnStrassenConv8Quant, FnStrassenConvTranspose1dF32,
     FnStrassenFp8Gemm, FnStrassenFusedTanhGateResidualBf16, FnStrassenInt8TmaGemm,
     FnStrassenLayerScaleResidualBf16F32, FnStrassenNvfp4Gemm, FnStrassenRmsNormFp32,
-    FnStrassenRmsRope, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32, FnStrassenVitRopeNdF32Bf16,
+    FnStrassenSnake1dF32, FnStrassenSnakeBetaF32, FnStrassenVitRopeNdF32Bf16,
     FnStrassenW4A8Gemm, FnStrassenW4A8Unpack, KernelSidecarBundle, SIDECAR_ABI_VERSION,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
@@ -5274,12 +5274,6 @@ impl StrassenKernelOps {
         self.sidecar.has_rotate_prologue()
     }
 
-    /// Whether the loaded sidecar exports Cozy's fused `rms_rope` (`strassen_rms_rope` / `launch_rms_rope_kernel`).
-    #[inline]
-    pub fn has_rms_rope(&self) -> bool {
-        self.sidecar.has_rms_rope()
-    }
-
     /// Query the cuDNN workspace / NHWC scratch reallocation generation for `device`, or `None`
     /// if the loaded sidecar does not export `strassen_cudnn_scratch_generation`.
     pub fn cudnn_scratch_generation(&self, device: i32) -> Option<u64> {
@@ -7442,113 +7436,6 @@ impl StrassenKernelOps {
         Ok(true)
     }
 
-    /// Execute Cozy's fused `rms_rope.cu` Q/K RMSNorm + RoPE kernel (`strassen_rms_rope` or
-    /// legacy `launch_rms_rope_kernel`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn cozy_rms_rope(
-        &self,
-        q: CuDevicePtr,
-        k: Option<CuDevicePtr>,
-        freqs: CuDevicePtr,
-        q_scale: CuDevicePtr,
-        k_scale: Option<CuDevicePtr>,
-        q_out: CuDevicePtr,
-        k_out: Option<CuDevicePtr>,
-        batch: i64,
-        dim1: i64,
-        dim2: i64,
-        head_dim: i64,
-        rot_dim: i64,
-        freqs_batch: i64,
-        freqs_dim1: i64,
-        freqs_dim2: i64,
-        q_strides: [i64; 4],
-        k_strides: [i64; 4],
-        qo_strides: [i64; 4],
-        ko_strides: [i64; 4],
-        f_strides: [i64; 6],
-        qs_stride: i64,
-        ks_stride: i64,
-        epsilon: f32,
-        input_dtype_code: i32,
-        freqs_dtype_code: i32,
-        scale_dtype_code: i32,
-        split_half: bool,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let has_k = crate::ops::validate_rms_rope_params(
-            k.is_some(),
-            k_scale.is_some(),
-            k_out.is_some(),
-            head_dim,
-            rot_dim,
-            input_dtype_code,
-            freqs_dtype_code,
-            scale_dtype_code,
-        )?;
-        let k_ptr = k.map_or(std::ptr::null(), |p| p as *const c_void);
-        let ks_ptr = k_scale.map_or(std::ptr::null(), |p| p as *const c_void);
-        let ko_ptr = k_out.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
-        let quant = self.sidecar.quant();
-        if let Some(func) = quant.rms_rope_c {
-            // SAFETY: Caller supplies valid strided device buffers matching all dimension/stride parameters.
-            return check_cu("strassen_rms_rope", unsafe {
-                func(
-                    q as *const c_void,
-                    k_ptr,
-                    freqs as *const c_void,
-                    q_scale as *const c_void,
-                    ks_ptr,
-                    q_out as *mut c_void,
-                    ko_ptr,
-                    batch,
-                    dim1,
-                    dim2,
-                    head_dim,
-                    rot_dim,
-                    freqs_batch,
-                    freqs_dim1,
-                    freqs_dim2,
-                    q_strides[0],
-                    q_strides[1],
-                    q_strides[2],
-                    q_strides[3],
-                    k_strides[0],
-                    k_strides[1],
-                    k_strides[2],
-                    k_strides[3],
-                    qo_strides[0],
-                    qo_strides[1],
-                    qo_strides[2],
-                    qo_strides[3],
-                    ko_strides[0],
-                    ko_strides[1],
-                    ko_strides[2],
-                    ko_strides[3],
-                    f_strides[0],
-                    f_strides[1],
-                    f_strides[2],
-                    f_strides[3],
-                    f_strides[4],
-                    f_strides[5],
-                    qs_stride,
-                    ks_stride,
-                    epsilon,
-                    input_dtype_code,
-                    freqs_dtype_code,
-                    scale_dtype_code,
-                    has_k,
-                    split_half,
-                    stream.raw(),
-                )
-            });
-        }
-        Err(Error::Kernel(
-            "loaded sidecar does not export strassen_rms_rope; rebuild with COZY_RUNTIME_DIR"
-                .into(),
-        ))
-    }
-
     pub fn euler_step_bf16(
         &self,
         x: CuDevicePtr,
@@ -9510,7 +9397,7 @@ impl StrassenKernelOps {
     }
 
     // ========================================================================
-    // Category B Opt-In Sol / INT8 / FP8-Hadamard / Attn4 / Sage3 Attention
+    // Category B Opt-In Sol / INT8 / Attn4 Attention
     // ========================================================================
 
     /// Whether the loaded sidecar exports unified `strassen_attn_{workspace_bytes,fwd}`.
@@ -9531,22 +9418,10 @@ impl StrassenKernelOps {
         self.sidecar.has_int8_attn()
     }
 
-    /// Whether the loaded sidecar exports Category B FP8 Hadamard-128 quantizer.
-    #[inline]
-    pub fn has_fp8_attn_hadamard(&self) -> bool {
-        self.sidecar.has_fp8_attn_hadamard()
-    }
-
     /// Whether the loaded sidecar exports optional `strassen_attn4_fwd` (`sm_80`/`sm_86`/`sm_89`).
     #[inline]
     pub fn has_attn4(&self) -> bool {
         self.sidecar.has_attn4()
-    }
-
-    /// Whether the loaded sidecar exports optional `strassen_sage3_{quant,fwd}` (`sm_120`/`sm_121`).
-    #[inline]
-    pub fn has_sage3(&self) -> bool {
-        self.sidecar.has_sage3()
     }
 
     /// Compute deterministic scratch workspace bytes via unified `strassen_attn_workspace_bytes`.
@@ -9832,142 +9707,6 @@ impl StrassenKernelOps {
         })
     }
 
-    /// Merge exact BF16 attention over protected prefix keys into existing `(out, lse)` in-place.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sol_merge_prefix_keys_bf16(
-        &self,
-        q: CuDevicePtr,
-        k_prefix: CuDevicePtr,
-        v_prefix: CuDevicePtr,
-        out: CuDevicePtr,
-        lse: CuDevicePtr,
-        batch: i32,
-        heads: i32,
-        seq_q: i32,
-        seq_prefix: i32,
-        head_dim: i32,
-        q_seq_stride: i64,
-        k_seq_stride: i64,
-        v_seq_stride: i64,
-        o_seq_stride: i64,
-        scale: f32,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let Some(func) = self.sidecar.attn_sol().merge_prefix_keys_bf16 else {
-            return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_sol_merge_prefix_keys_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
-                    .into(),
-            ));
-        };
-        // SAFETY: Caller supplies valid BF16 Q/K/V/O and F32 LSE buffers matching geometry.
-        check_cu("strassen_sol_merge_prefix_keys_bf16", unsafe {
-            func(
-                q as *const c_void,
-                k_prefix as *const c_void,
-                v_prefix as *const c_void,
-                out as *mut c_void,
-                lse as *mut f32,
-                batch,
-                heads,
-                seq_q,
-                seq_prefix,
-                head_dim,
-                q_seq_stride,
-                k_seq_stride,
-                v_seq_stride,
-                o_seq_stride,
-                scale,
-                stream.raw(),
-            )
-        })
-    }
-
-    /// Merge Sol's approximate branch (`K_c/V_m` + `log2(length[j])`) into super-tile `(out, lse)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sol_approx_merge_bf16(
-        &self,
-        q: CuDevicePtr,
-        k_c: CuDevicePtr,
-        v_m: CuDevicePtr,
-        pooled_mask: CuDevicePtr,
-        out: CuDevicePtr,
-        lse: CuDevicePtr,
-        heads: i32,
-        tokens: i32,
-        num_blocks: i32,
-        q_tiles: i32,
-        k_tiles: i32,
-        tile_q_blocks: i32,
-        tile_k_blocks: i32,
-        head_dim: i32,
-        scale: f32,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let Some(func) = self.sidecar.attn_sol().approx_merge_bf16 else {
-            return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_sol_approx_merge_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
-                    .into(),
-            ));
-        };
-        // SAFETY: Caller supplies valid device buffers matching `[1, tokens, heads, 128]` and pooled mask.
-        check_cu("strassen_sol_approx_merge_bf16", unsafe {
-            func(
-                q as *const c_void,
-                k_c as *const c_void,
-                v_m as *const c_void,
-                pooled_mask as *const i8,
-                out as *mut c_void,
-                lse as *const f32,
-                heads,
-                tokens,
-                num_blocks,
-                q_tiles,
-                k_tiles,
-                tile_q_blocks,
-                tile_k_blocks,
-                head_dim,
-                scale,
-                stream.raw(),
-            )
-        })
-    }
-
-    /// Warp-butterfly `H_128` rotation + per-head E4M3 (`amax / 440.0`) FP8 quantization.
-    #[allow(clippy::too_many_arguments)]
-    pub fn attn_fp8_hadamard_quant_bf16(
-        &self,
-        x: CuDevicePtr,
-        out_fp8: CuDevicePtr,
-        out_descale: CuDevicePtr,
-        batch: i32,
-        heads: i32,
-        seq_len: i32,
-        head_dim: i32,
-        x_seq_stride: i64,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let Some(func) = self.sidecar.attn_sol().fp8_hadamard_quant_bf16 else {
-            return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_attn_fp8_hadamard_quant_bf16; rebuild with crates/strassen/scripts/build_sidecar.sh"
-                    .into(),
-            ));
-        };
-        // SAFETY: Caller supplies valid BF16 input, FP8 output, and per-head F32 descale buffers.
-        check_cu("strassen_attn_fp8_hadamard_quant_bf16", unsafe {
-            func(
-                x as *const c_void,
-                out_fp8 as *mut c_void,
-                out_descale as *mut f32,
-                batch,
-                heads,
-                seq_len,
-                head_dim,
-                x_seq_stride,
-                stream.raw(),
-            )
-        })
-    }
-
     /// Optional `cozy::attn4` INT4 QK^T attention (`sm_80`/`sm_86`/`sm_89`).
     #[allow(clippy::too_many_arguments)]
     pub fn attn4_fwd(
@@ -10031,135 +9770,6 @@ impl StrassenKernelOps {
                 k_strides.as_ptr(),
                 v_strides.as_ptr(),
                 out_strides.as_ptr(),
-                stream.raw(),
-            )
-        })
-    }
-
-    /// Optional `cozy::sage3::quant` Blackwell NVFP4 quantizer (`sm_120`/`sm_121`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn sage3_quant(
-        &self,
-        kind: i32,
-        device: i32,
-        input: CuDevicePtr,
-        output: CuDevicePtr,
-        output_sf: CuDevicePtr,
-        bf16: bool,
-        batch: i32,
-        heads: i32,
-        tokens: i32,
-        head_dim: i32,
-        in_strides: [i64; 3],
-        out_strides: [i64; 3],
-        sf_strides: [i64; 3],
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let Some(func) = self.sidecar.quant().sage3_quant else {
-            return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_sage3_quant; rebuild with COZY_RUNTIME_DIR on sm_120/121"
-                    .into(),
-            ));
-        };
-        // SAFETY: Caller supplies valid device buffers and 3-element stride arrays on `stream`.
-        check_cu("strassen_sage3_quant", unsafe {
-            func(
-                kind,
-                device,
-                input as *const c_void,
-                output as *mut c_void,
-                output_sf as *mut c_void,
-                bf16,
-                batch,
-                heads,
-                tokens,
-                head_dim,
-                in_strides.as_ptr(),
-                out_strides.as_ptr(),
-                sf_strides.as_ptr(),
-                stream.raw(),
-            )
-        })
-    }
-
-    /// Optional `cozy::sage3::fwd` Blackwell NVFP4 attention (`sm_120`/`sm_121`).
-    ///
-    /// Hard-enforces `per_block_mean = false` (cr-280 Xid 13 prevention on `sm_120`/`sm_121`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn sage3_fwd(
-        &self,
-        device: i32,
-        q: CuDevicePtr,
-        k: CuDevicePtr,
-        v: CuDevicePtr,
-        sfq: CuDevicePtr,
-        sfk: CuDevicePtr,
-        sfv: CuDevicePtr,
-        delta_s: CuDevicePtr,
-        out: CuDevicePtr,
-        lse: CuDevicePtr,
-        semaphore: CuDevicePtr,
-        batch: i32,
-        heads: i32,
-        heads_k: i32,
-        seqlen_q: i32,
-        seqlen_k: i32,
-        unpadded_k: i32,
-        head_dim: i32,
-        q_strides: [i64; 3],
-        k_strides: [i64; 3],
-        v_strides: [i64; 3],
-        sfq_strides: [i64; 3],
-        sfk_strides: [i64; 3],
-        sfv_strides: [i64; 3],
-        ds_strides: [i64; 3],
-        o_strides: [i64; 3],
-        scale: f32,
-        causal: bool,
-        bf16: bool,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let Some(func) = self.sidecar.quant().sage3_fwd else {
-            return Err(Error::Kernel(
-                "loaded sidecar is missing strassen_sage3_fwd; rebuild with COZY_RUNTIME_DIR on sm_120/121"
-                    .into(),
-            ));
-        };
-        // cr-280: NEVER pass `per_block_mean = true` on sm_120/sm_121 (causes Xid 13 MMU fault).
-        const SAFE_PER_BLOCK_MEAN: bool = false;
-        // SAFETY: Caller supplies valid device buffers and 3-element stride arrays on `stream`.
-        check_cu("strassen_sage3_fwd", unsafe {
-            func(
-                device,
-                q as *const c_void,
-                k as *const c_void,
-                v as *const c_void,
-                sfq as *const c_void,
-                sfk as *const c_void,
-                sfv as *const c_void,
-                delta_s as *const c_void,
-                out as *mut c_void,
-                lse as *mut c_void,
-                semaphore as *mut c_void,
-                batch,
-                heads,
-                heads_k,
-                seqlen_q,
-                seqlen_k,
-                unpadded_k,
-                head_dim,
-                q_strides.as_ptr(),
-                k_strides.as_ptr(),
-                v_strides.as_ptr(),
-                sfq_strides.as_ptr(),
-                sfk_strides.as_ptr(),
-                sfv_strides.as_ptr(),
-                ds_strides.as_ptr(),
-                o_strides.as_ptr(),
-                scale,
-                causal,
-                SAFE_PER_BLOCK_MEAN,
-                bf16,
                 stream.raw(),
             )
         })
@@ -13820,138 +13430,14 @@ fn plan_conv2d_im2col_fallback(
 }
 
 // ============================================================================
-// Runtime-loaded cuDNN 9 native GQA Composite Flash SDPA (`libcudnn.so.9`)
+// Sidecar-delegated cuDNN 9 GQA & Biased Composite Flash SDPA (`cr-360`)
 // ============================================================================
 //
-// Zero `.cu` sidecar edits: mirrors `crates/strassen/csrc/strassen_cudnn.cu`'s
-// canonical 10-op / causal Composite SDPA graph while passing `H_kv` directly
-// on `K^T [B, H_kv, D, S_k]` and `V [B, H_kv, S_k, D]` so cuDNN 9 executes
-// Grouped-Query Attention (`H_q != H_kv`, `H_q % H_kv == 0`) without allocating
-// or materializing repeated K/V buffers.
-
-type CudnnHandle = *mut c_void;
-type CudnnBackendDesc = *mut c_void;
-
-const CUDNN_STATUS_SUCCESS: c_int = 0;
-const CUDNN_DATA_FLOAT: c_int = 0;
-const CUDNN_DATA_INT32: c_int = 4;
-const CUDNN_DATA_BFLOAT16: c_int = 9;
-const CUDNN_DATA_BOOLEAN: c_int = 11;
-
-const CUDNN_POINTWISE_ADD: c_int = 0;
-const CUDNN_POINTWISE_MUL: c_int = 1;
-const CUDNN_POINTWISE_DIV: c_int = 6;
-const CUDNN_POINTWISE_SUB: c_int = 9;
-const CUDNN_POINTWISE_EXP: c_int = 13;
-const CUDNN_POINTWISE_LOG: c_int = 15;
-const CUDNN_POINTWISE_CMP_GE: c_int = 303;
-const CUDNN_POINTWISE_GEN_INDEX: c_int = 501;
-const CUDNN_POINTWISE_BINARY_SELECT: c_int = 601;
-
-const CUDNN_REDUCE_TENSOR_ADD: c_int = 0;
-const CUDNN_REDUCE_TENSOR_MAX: c_int = 3;
-
-const CUDNN_HEUR_MODE_FALLBACK: c_int = 2;
-const CUDNN_HEUR_MODE_A: c_int = 3;
-
-const CUDNN_BACKEND_POINTWISE_DESC: c_int = 0;
-const CUDNN_BACKEND_ENGINE_CFG_DESC: c_int = 3;
-const CUDNN_BACKEND_ENGINE_HEUR_DESC: c_int = 4;
-const CUDNN_BACKEND_EXECUTION_PLAN_DESC: c_int = 5;
-const CUDNN_BACKEND_OP_POINTWISE_DESC: c_int = 13;
-const CUDNN_BACKEND_OP_GRAPH_DESC: c_int = 15;
-const CUDNN_BACKEND_VARIANT_PACK_DESC: c_int = 16;
-const CUDNN_BACKEND_TENSOR_DESC: c_int = 17;
-const CUDNN_BACKEND_MATMUL_DESC: c_int = 18;
-const CUDNN_BACKEND_OP_MATMUL_DESC: c_int = 19;
-const CUDNN_BACKEND_REDUCTION_DESC: c_int = 21;
-const CUDNN_BACKEND_OP_REDUCTION_DESC: c_int = 22;
-
-const CUDNN_TYPE_HANDLE: c_int = 0;
-const CUDNN_TYPE_DATA_TYPE: c_int = 1;
-const CUDNN_TYPE_BOOLEAN: c_int = 2;
-const CUDNN_TYPE_INT64: c_int = 3;
-const CUDNN_TYPE_VOID_PTR: c_int = 6;
-const CUDNN_TYPE_HEUR_MODE: c_int = 8;
-const CUDNN_TYPE_POINTWISE_MODE: c_int = 14;
-const CUDNN_TYPE_BACKEND_DESC: c_int = 15;
-const CUDNN_TYPE_REDUCTION_OP: c_int = 18;
-
-const CUDNN_ATTR_POINTWISE_MODE: c_int = 0;
-const CUDNN_ATTR_POINTWISE_MATH_PREC: c_int = 1;
-const CUDNN_ATTR_POINTWISE_AXIS: c_int = 9;
-const CUDNN_ATTR_ENGINE_HEUR_MODE: c_int = 200;
-const CUDNN_ATTR_ENGINE_HEUR_OP_GRAPH: c_int = 201;
-const CUDNN_ATTR_ENGINE_HEUR_RESULTS: c_int = 202;
-const CUDNN_ATTR_EXEC_PLAN_HANDLE: c_int = 400;
-const CUDNN_ATTR_EXEC_PLAN_ENGINE_CONFIG: c_int = 401;
-const CUDNN_ATTR_EXEC_PLAN_WORKSPACE_SIZE: c_int = 402;
-const CUDNN_ATTR_OP_POINTWISE_PW_DESC: c_int = 750;
-const CUDNN_ATTR_OP_POINTWISE_X_DESC: c_int = 751;
-const CUDNN_ATTR_OP_POINTWISE_B_DESC: c_int = 752;
-const CUDNN_ATTR_OP_POINTWISE_Y_DESC: c_int = 753;
-const CUDNN_ATTR_OP_POINTWISE_T_DESC: c_int = 758;
-const CUDNN_ATTR_OP_GRAPH_HANDLE: c_int = 800;
-const CUDNN_ATTR_OP_GRAPH_OPS: c_int = 801;
-const CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT: c_int = 900;
-const CUDNN_ATTR_TENSOR_DATA_TYPE: c_int = 901;
-const CUDNN_ATTR_TENSOR_DIMENSIONS: c_int = 902;
-const CUDNN_ATTR_TENSOR_STRIDES: c_int = 903;
-const CUDNN_ATTR_TENSOR_UNIQUE_ID: c_int = 906;
-const CUDNN_ATTR_TENSOR_IS_VIRTUAL: c_int = 907;
-const CUDNN_ATTR_TENSOR_IS_BY_VALUE: c_int = 908;
-const CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS: c_int = 1000;
-const CUDNN_ATTR_VARIANT_PACK_DATA_PTRS: c_int = 1001;
-const CUDNN_ATTR_VARIANT_PACK_WORKSPACE: c_int = 1003;
-const CUDNN_ATTR_MATMUL_COMP_TYPE: c_int = 1500;
-const CUDNN_ATTR_OP_MATMUL_A_DESC: c_int = 1520;
-const CUDNN_ATTR_OP_MATMUL_B_DESC: c_int = 1521;
-const CUDNN_ATTR_OP_MATMUL_C_DESC: c_int = 1522;
-const CUDNN_ATTR_OP_MATMUL_DESC: c_int = 1523;
-const CUDNN_ATTR_REDUCTION_OPERATOR: c_int = 1600;
-const CUDNN_ATTR_REDUCTION_COMP_TYPE: c_int = 1601;
-const CUDNN_ATTR_OP_REDUCTION_X_DESC: c_int = 1610;
-const CUDNN_ATTR_OP_REDUCTION_Y_DESC: c_int = 1611;
-const CUDNN_ATTR_OP_REDUCTION_DESC: c_int = 1612;
-
-const CUDNN_UID_Q: i64 = 1;
-const CUDNN_UID_K: i64 = 2;
-const CUDNN_UID_V: i64 = 3;
-const CUDNN_UID_SCALE: i64 = 4;
-const CUDNN_UID_O: i64 = 5;
-const CUDNN_UID_NEG_INF: i64 = 6;
-const CUDNN_UID_SEQ_K: i64 = 7;
-const CUDNN_UID_SEQ_Q: i64 = 8;
-const CUDNN_UID_BIAS: i64 = 9;
-const CUDNN_UID_BMM1_OUT: i64 = 100;
-const CUDNN_UID_SCALED_OUT: i64 = 101;
-const CUDNN_UID_MAX_OUT: i64 = 102;
-const CUDNN_UID_SUB_OUT: i64 = 103;
-const CUDNN_UID_EXP_OUT: i64 = 104;
-const CUDNN_UID_SUM_OUT: i64 = 105;
-const CUDNN_UID_LOG_OUT: i64 = 106;
-const CUDNN_UID_STATS_OUT: i64 = 107;
-const CUDNN_UID_PROB_OUT: i64 = 108;
-const CUDNN_UID_ROW_IDX: i64 = 109;
-const CUDNN_UID_COL_IDX: i64 = 110;
-const CUDNN_UID_ROW_PLUS_SK: i64 = 111;
-const CUDNN_UID_ROW_SHIFTED: i64 = 112;
-const CUDNN_UID_CAUSAL_MASK: i64 = 113;
-const CUDNN_UID_MASKED_OUT: i64 = 114;
-const CUDNN_UID_BIASED_OUT: i64 = 115;
-
-type FnCudnnGetVersion = unsafe extern "C" fn() -> usize;
-type FnCudnnCreate = unsafe extern "C" fn(*mut CudnnHandle) -> c_int;
-type FnCudnnSetStream = unsafe extern "C" fn(CudnnHandle, CuStream) -> c_int;
-type FnCudnnBackendCreateDesc = unsafe extern "C" fn(c_int, *mut CudnnBackendDesc) -> c_int;
-type FnCudnnBackendDestroyDesc = unsafe extern "C" fn(CudnnBackendDesc) -> c_int;
-type FnCudnnBackendSetAttr =
-    unsafe extern "C" fn(CudnnBackendDesc, c_int, c_int, i64, *const c_void) -> c_int;
-type FnCudnnBackendGetAttr =
-    unsafe extern "C" fn(CudnnBackendDesc, c_int, c_int, i64, *mut i64, *mut c_void) -> c_int;
-type FnCudnnBackendFinalize = unsafe extern "C" fn(CudnnBackendDesc) -> c_int;
-type FnCudnnBackendExecute =
-    unsafe extern "C" fn(CudnnHandle, CudnnBackendDesc, CudnnBackendDesc) -> c_int;
+// Single cuDNN loader & single per-device `cudnnHandle_t` live in
+// `crates/strassen/csrc/strassen_cudnn.cu` (`strassen_cudnn_sdpa_bf16_ex`).
+// Rust performs alignment validation and maintains an LRU-bounded plan status
+// cache (bounded by BOTH entry count and tracked bytes) so host memory levels
+// off cleanly across arbitrary video lengths and resolutions.
 
 /// Optional additive attention logit bias descriptor for cuDNN 9 Composite Flash SDPA
 /// (`[bb, hb, qb, sk]` contiguous tensor in `F32` or `BF16`, broadcast across `[B, H_q, S_q, S_k]`).
@@ -13982,1106 +13468,18 @@ pub(crate) struct CudnnGqaSdpaPlanKey {
     pub bias: Option<CudnnSdpaBiasKey>,
 }
 
-#[derive(Clone, Copy)]
-struct CachedCudnnGqaPlan {
-    plan: CudnnBackendDesc,
-    workspace_bytes: usize,
-    supported: bool,
-}
+static CUDNN_SDPA_EX_PLAN_CACHE: OnceLock<
+    Mutex<crate::kernels::BoundedLruPlanCache<CudnnGqaSdpaPlanKey, bool>>,
+> = OnceLock::new();
 
-// SAFETY: cuDNN execution plans are immutable handles owned by the process-global singleton
-// and synchronized via `Mutex`.
-unsafe impl Send for CachedCudnnGqaPlan {}
-
-struct CudnnGqaApi {
-    _libs: Vec<Library>,
-    version: usize,
-    create: FnCudnnCreate,
-    set_stream: FnCudnnSetStream,
-    backend_create_desc: FnCudnnBackendCreateDesc,
-    backend_destroy_desc: FnCudnnBackendDestroyDesc,
-    backend_set_attr: FnCudnnBackendSetAttr,
-    backend_get_attr: FnCudnnBackendGetAttr,
-    backend_finalize: FnCudnnBackendFinalize,
-    backend_execute: FnCudnnBackendExecute,
-}
-
-// SAFETY: Dynamically loaded cuDNN 9 C-API function pointers and library handles are immutable
-// for process lifetime.
-unsafe impl Send for CudnnGqaApi {}
-// SAFETY: Function pointers have no interior mutability; handle access is guarded by `Mutex`.
-unsafe impl Sync for CudnnGqaApi {}
-
-struct CudnnGqaInner {
-    handles: HashMap<CuDevice, CudnnHandle>,
-    failed_devices: HashMap<CuDevice, bool>,
-    plans: HashMap<CudnnGqaSdpaPlanKey, CachedCudnnGqaPlan>,
-}
-
-// SAFETY: `CudnnGqaInner` is exclusively accessed behind a `Mutex` inside the process-global
-// `OnceLock` singleton.
-unsafe impl Send for CudnnGqaInner {}
-
-struct CudnnGqaRuntime {
-    api: CudnnGqaApi,
-    inner: Mutex<CudnnGqaInner>,
-}
-
-static CUDNN_GQA_RUNTIME: OnceLock<Option<CudnnGqaRuntime>> = OnceLock::new();
-
-impl CudnnGqaApi {
-    fn load_symbol<T: Copy>(libs: &[Library], name: &[u8]) -> Option<T> {
-        for lib in libs {
-            // SAFETY: Symbol names and signatures match the NVIDIA cuDNN 9 backend C ABI.
-            if let Ok(sym) = unsafe { lib.get::<T>(name) } {
-                return Some(*sym);
-            }
-        }
-        None
-    }
-
-    fn try_open(libs: &mut Vec<Library>, path: impl AsRef<std::path::Path>) {
-        if let Ok(lib) = open_dynamic_library(path.as_ref()) {
-            libs.push(lib);
-        }
-    }
-
-    fn try_load() -> Option<Self> {
-        let mut libs: Vec<Library> = Vec::new();
-
-        #[cfg(target_os = "windows")]
-        {
-            for group in crate::kernels::windows_cudnn_gqa_candidate_groups() {
-                for candidate in &group {
-                    Self::try_open(&mut libs, candidate);
-                }
-                if !libs.is_empty() {
-                    break;
-                }
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Self::try_open(&mut libs, "libcudnn.so.9");
-            if !libs.is_empty() {
-                Self::try_open(&mut libs, "libcudnn_ops.so.9");
-                Self::try_open(&mut libs, "libcudnn_graph.so.9");
-            } else {
-                let mut dirs: Vec<String> = Vec::new();
-                if let Ok(env_dir) = std::env::var("CUDNN_LIB_DIR")
-                    && !env_dir.is_empty()
-                {
-                    dirs.push(env_dir);
-                }
-                for dir in [
-                    "/usr/lib/x86_64-linux-gnu",
-                    "/usr/lib/aarch64-linux-gnu",
-                    "/usr/local/cuda/lib64",
-                    "/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib",
-                    "/usr/local/lib/python3.11/dist-packages/nvidia/cudnn/lib",
-                    "/usr/local/lib/python3.13/dist-packages/nvidia/cudnn/lib",
-                ] {
-                    dirs.push(dir.to_owned());
-                }
-                for dir in dirs {
-                    let base = dir.trim_end_matches('/');
-                    if base.is_empty() {
-                        continue;
-                    }
-                    Self::try_open(&mut libs, &format!("{base}/libcudnn.so.9"));
-                    if !libs.is_empty() {
-                        Self::try_open(&mut libs, &format!("{base}/libcudnn_ops.so.9"));
-                        Self::try_open(&mut libs, &format!("{base}/libcudnn_graph.so.9"));
-                        break;
-                    }
-                }
-            }
-            if libs.is_empty() {
-                Self::try_open(&mut libs, "libcudnn.so");
-                if !libs.is_empty() {
-                    Self::try_open(&mut libs, "libcudnn_graph.so.9");
-                    Self::try_open(&mut libs, "libcudnn_ops.so.9");
-                }
-            }
-        }
-
-        if libs.is_empty() {
-            return None;
-        }
-        let get_version: FnCudnnGetVersion = Self::load_symbol(&libs, b"cudnnGetVersion\0")?;
-        // SAFETY: `cudnnGetVersion` is a pure read-only version query.
-        let version = unsafe { get_version() };
-        if version < 90000 {
-            return None;
-        }
-        Some(Self {
-            create: Self::load_symbol(&libs, b"cudnnCreate\0")?,
-            set_stream: Self::load_symbol(&libs, b"cudnnSetStream\0")?,
-            backend_create_desc: Self::load_symbol(&libs, b"cudnnBackendCreateDescriptor\0")?,
-            backend_destroy_desc: Self::load_symbol(&libs, b"cudnnBackendDestroyDescriptor\0")?,
-            backend_set_attr: Self::load_symbol(&libs, b"cudnnBackendSetAttribute\0")?,
-            backend_get_attr: Self::load_symbol(&libs, b"cudnnBackendGetAttribute\0")?,
-            backend_finalize: Self::load_symbol(&libs, b"cudnnBackendFinalize\0")?,
-            backend_execute: Self::load_symbol(&libs, b"cudnnBackendExecute\0")?,
-            version,
-            _libs: libs,
-        })
-    }
-}
-
-struct CudnnDescScope<'a> {
-    api: &'a CudnnGqaApi,
-    descs: Vec<CudnnBackendDesc>,
-}
-
-impl<'a> CudnnDescScope<'a> {
-    fn new(api: &'a CudnnGqaApi) -> Self {
-        Self {
-            api,
-            descs: Vec::new(),
-        }
-    }
-
-    fn create(&mut self, desc_type: c_int) -> Option<CudnnBackendDesc> {
-        let mut d: CudnnBackendDesc = std::ptr::null_mut();
-        // SAFETY: Valid out-pointer and cuDNN 9 backend descriptor enum constant.
-        let rc = unsafe { (self.api.backend_create_desc)(desc_type, &mut d) };
-        if rc != CUDNN_STATUS_SUCCESS || d.is_null() {
-            return None;
-        }
-        self.descs.push(d);
-        Some(d)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn make_tensor(
-        &mut self,
-        uid: i64,
-        data_type: c_int,
-        dims: [i64; 4],
-        strides: [i64; 4],
-        alignment: i64,
-        is_virtual: bool,
-        is_by_value: bool,
-    ) -> Option<CudnnBackendDesc> {
-        let t = self.create(CUDNN_BACKEND_TENSOR_DESC)?;
-        // SAFETY: Setting tensor attributes matching cuDNN 9 backend attribute types and sizes.
-        unsafe {
-            if (self.api.backend_set_attr)(
-                t,
-                CUDNN_ATTR_TENSOR_UNIQUE_ID,
-                CUDNN_TYPE_INT64,
-                1,
-                (&uid as *const i64).cast(),
-            ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    t,
-                    CUDNN_ATTR_TENSOR_DATA_TYPE,
-                    CUDNN_TYPE_DATA_TYPE,
-                    1,
-                    (&data_type as *const c_int).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    t,
-                    CUDNN_ATTR_TENSOR_DIMENSIONS,
-                    CUDNN_TYPE_INT64,
-                    4,
-                    dims.as_ptr().cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    t,
-                    CUDNN_ATTR_TENSOR_STRIDES,
-                    CUDNN_TYPE_INT64,
-                    4,
-                    strides.as_ptr().cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    t,
-                    CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT,
-                    CUDNN_TYPE_INT64,
-                    1,
-                    (&alignment as *const i64).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-            {
-                return None;
-            }
-            if is_virtual {
-                let v = true;
-                if (self.api.backend_set_attr)(
-                    t,
-                    CUDNN_ATTR_TENSOR_IS_VIRTUAL,
-                    CUDNN_TYPE_BOOLEAN,
-                    1,
-                    (&v as *const bool).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                {
-                    return None;
-                }
-            }
-            if is_by_value {
-                let bv = true;
-                if (self.api.backend_set_attr)(
-                    t,
-                    CUDNN_ATTR_TENSOR_IS_BY_VALUE,
-                    CUDNN_TYPE_BOOLEAN,
-                    1,
-                    (&bv as *const bool).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                {
-                    return None;
-                }
-            }
-            if (self.api.backend_finalize)(t) != CUDNN_STATUS_SUCCESS {
-                return None;
-            }
-        }
-        Some(t)
-    }
-
-    fn make_matmul(
-        &mut self,
-        a: CudnnBackendDesc,
-        b: CudnnBackendDesc,
-        c: CudnnBackendDesc,
-    ) -> Option<CudnnBackendDesc> {
-        let mm = self.create(CUDNN_BACKEND_MATMUL_DESC)?;
-        let op = self.create(CUDNN_BACKEND_OP_MATMUL_DESC)?;
-        let comp = CUDNN_DATA_FLOAT;
-        // SAFETY: Valid finalized tensor descriptors and cuDNN 9 matmul descriptor attributes.
-        unsafe {
-            if (self.api.backend_set_attr)(
-                mm,
-                CUDNN_ATTR_MATMUL_COMP_TYPE,
-                CUDNN_TYPE_DATA_TYPE,
-                1,
-                (&comp as *const c_int).cast(),
-            ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_finalize)(mm) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    op,
-                    CUDNN_ATTR_OP_MATMUL_A_DESC,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    1,
-                    (&a as *const CudnnBackendDesc).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    op,
-                    CUDNN_ATTR_OP_MATMUL_B_DESC,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    1,
-                    (&b as *const CudnnBackendDesc).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    op,
-                    CUDNN_ATTR_OP_MATMUL_C_DESC,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    1,
-                    (&c as *const CudnnBackendDesc).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    op,
-                    CUDNN_ATTR_OP_MATMUL_DESC,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    1,
-                    (&mm as *const CudnnBackendDesc).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_finalize)(op) != CUDNN_STATUS_SUCCESS
-            {
-                return None;
-            }
-        }
-        Some(op)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn make_pointwise_ex(
-        &mut self,
-        mode: c_int,
-        math_prec: c_int,
-        axis: i64,
-        x: CudnnBackendDesc,
-        b_opt: Option<CudnnBackendDesc>,
-        t_opt: Option<CudnnBackendDesc>,
-        y: CudnnBackendDesc,
-    ) -> Option<CudnnBackendDesc> {
-        let pw = self.create(CUDNN_BACKEND_POINTWISE_DESC)?;
-        let op = self.create(CUDNN_BACKEND_OP_POINTWISE_DESC)?;
-        // SAFETY: Valid finalized tensor descriptors and cuDNN 9 pointwise attributes.
-        unsafe {
-            if (self.api.backend_set_attr)(
-                pw,
-                CUDNN_ATTR_POINTWISE_MODE,
-                CUDNN_TYPE_POINTWISE_MODE,
-                1,
-                (&mode as *const c_int).cast(),
-            ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    pw,
-                    CUDNN_ATTR_POINTWISE_MATH_PREC,
-                    CUDNN_TYPE_DATA_TYPE,
-                    1,
-                    (&math_prec as *const c_int).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-            {
-                return None;
-            }
-            if mode == CUDNN_POINTWISE_GEN_INDEX
-                && (self.api.backend_set_attr)(
-                    pw,
-                    CUDNN_ATTR_POINTWISE_AXIS,
-                    CUDNN_TYPE_INT64,
-                    1,
-                    (&axis as *const i64).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-            {
-                return None;
-            }
-            if (self.api.backend_finalize)(pw) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    op,
-                    CUDNN_ATTR_OP_POINTWISE_PW_DESC,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    1,
-                    (&pw as *const CudnnBackendDesc).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    op,
-                    CUDNN_ATTR_OP_POINTWISE_X_DESC,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    1,
-                    (&x as *const CudnnBackendDesc).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    op,
-                    CUDNN_ATTR_OP_POINTWISE_Y_DESC,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    1,
-                    (&y as *const CudnnBackendDesc).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-            {
-                return None;
-            }
-            if let Some(b) = b_opt
-                && (self.api.backend_set_attr)(
-                    op,
-                    CUDNN_ATTR_OP_POINTWISE_B_DESC,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    1,
-                    (&b as *const CudnnBackendDesc).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-            {
-                return None;
-            }
-            if let Some(t) = t_opt
-                && (self.api.backend_set_attr)(
-                    op,
-                    CUDNN_ATTR_OP_POINTWISE_T_DESC,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    1,
-                    (&t as *const CudnnBackendDesc).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-            {
-                return None;
-            }
-            if (self.api.backend_finalize)(op) != CUDNN_STATUS_SUCCESS {
-                return None;
-            }
-        }
-        Some(op)
-    }
-
-    fn make_pointwise(
-        &mut self,
-        mode: c_int,
-        x: CudnnBackendDesc,
-        b_opt: Option<CudnnBackendDesc>,
-        y: CudnnBackendDesc,
-    ) -> Option<CudnnBackendDesc> {
-        self.make_pointwise_ex(mode, CUDNN_DATA_FLOAT, -1, x, b_opt, None, y)
-    }
-
-    fn make_reduction(
-        &mut self,
-        op_mode: c_int,
-        x: CudnnBackendDesc,
-        y: CudnnBackendDesc,
-    ) -> Option<CudnnBackendDesc> {
-        let rd = self.create(CUDNN_BACKEND_REDUCTION_DESC)?;
-        let op = self.create(CUDNN_BACKEND_OP_REDUCTION_DESC)?;
-        let comp = CUDNN_DATA_FLOAT;
-        // SAFETY: Valid finalized tensor descriptors and cuDNN 9 reduction attributes.
-        unsafe {
-            if (self.api.backend_set_attr)(
-                rd,
-                CUDNN_ATTR_REDUCTION_OPERATOR,
-                CUDNN_TYPE_REDUCTION_OP,
-                1,
-                (&op_mode as *const c_int).cast(),
-            ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    rd,
-                    CUDNN_ATTR_REDUCTION_COMP_TYPE,
-                    CUDNN_TYPE_DATA_TYPE,
-                    1,
-                    (&comp as *const c_int).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_finalize)(rd) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    op,
-                    CUDNN_ATTR_OP_REDUCTION_X_DESC,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    1,
-                    (&x as *const CudnnBackendDesc).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    op,
-                    CUDNN_ATTR_OP_REDUCTION_Y_DESC,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    1,
-                    (&y as *const CudnnBackendDesc).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_set_attr)(
-                    op,
-                    CUDNN_ATTR_OP_REDUCTION_DESC,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    1,
-                    (&rd as *const CudnnBackendDesc).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (self.api.backend_finalize)(op) != CUDNN_STATUS_SUCCESS
-            {
-                return None;
-            }
-        }
-        Some(op)
-    }
-}
-
-impl Drop for CudnnDescScope<'_> {
-    fn drop(&mut self) {
-        for &d in self.descs.iter().rev() {
-            if !d.is_null() {
-                // SAFETY: Descriptor was created by `backend_create_desc` inside this scope.
-                let _ = unsafe { (self.api.backend_destroy_desc)(d) };
-            }
-        }
-    }
-}
-
-fn build_cudnn_gqa_sdpa_plan(
-    api: &CudnnGqaApi,
-    handle: CudnnHandle,
-    key: CudnnGqaSdpaPlanKey,
-    max_workspace_bytes: usize,
-) -> CachedCudnnGqaPlan {
-    let unsupported = CachedCudnnGqaPlan {
-        plan: std::ptr::null_mut(),
-        workspace_bytes: 0,
-        supported: false,
-    };
-    let b = i64::from(key.batch);
-    let h_q = i64::from(key.h_q);
-    let h_kv = i64::from(key.h_kv);
-    let sq = i64::from(key.seq_q);
-    let sk = i64::from(key.seq_k);
-    let d = i64::from(key.head_dim);
-    if b <= 0 || h_q <= 0 || h_kv <= 0 || h_q % h_kv != 0 || sq <= 0 || sk <= 0 || d <= 0 {
-        return unsupported;
-    }
-    if key.causal && sq > sk {
-        return unsupported;
-    }
-
-    let mut scope = CudnnDescScope::new(api);
-    let q_dims = [b, h_q, sq, d];
-    let q_strides = [key.q_batch_stride, d, key.q_seq_stride, 1];
-    let kt_dims = [b, h_kv, d, sk];
-    let kt_strides = [key.k_batch_stride, d, 1, key.k_seq_stride];
-    let v_dims = [b, h_kv, sk, d];
-    let v_strides = [key.v_batch_stride, d, key.v_seq_stride, 1];
-    let o_dims = [b, h_q, sq, d];
-    let o_strides = [key.o_batch_stride, d, key.o_seq_stride, 1];
-    let scalar_dims = [1, 1, 1, 1];
-    let scalar_strides = [1, 1, 1, 1];
-    let s_dims = [b, h_q, sq, sk];
-    let s_strides = [h_q * sq * sk, sq * sk, sk, 1];
-    let r_dims = [b, h_q, sq, 1];
-    let r_strides = [h_q * sq, sq, 1, 1];
-
-    let Some(t_q) = scope.make_tensor(
-        CUDNN_UID_Q,
-        CUDNN_DATA_BFLOAT16,
-        q_dims,
-        q_strides,
-        16,
-        false,
-        false,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_kt) = scope.make_tensor(
-        CUDNN_UID_K,
-        CUDNN_DATA_BFLOAT16,
-        kt_dims,
-        kt_strides,
-        16,
-        false,
-        false,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_v) = scope.make_tensor(
-        CUDNN_UID_V,
-        CUDNN_DATA_BFLOAT16,
-        v_dims,
-        v_strides,
-        16,
-        false,
-        false,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_scale) = scope.make_tensor(
-        CUDNN_UID_SCALE,
-        CUDNN_DATA_FLOAT,
-        scalar_dims,
-        scalar_strides,
-        4,
-        false,
-        true,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_o) = scope.make_tensor(
-        CUDNN_UID_O,
-        CUDNN_DATA_BFLOAT16,
-        o_dims,
-        o_strides,
-        16,
-        false,
-        false,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_bmm1) = scope.make_tensor(
-        CUDNN_UID_BMM1_OUT,
-        CUDNN_DATA_FLOAT,
-        s_dims,
-        s_strides,
-        16,
-        true,
-        false,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_scaled) = scope.make_tensor(
-        CUDNN_UID_SCALED_OUT,
-        CUDNN_DATA_FLOAT,
-        s_dims,
-        s_strides,
-        16,
-        true,
-        false,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_max) = scope.make_tensor(
-        CUDNN_UID_MAX_OUT,
-        CUDNN_DATA_FLOAT,
-        r_dims,
-        r_strides,
-        16,
-        true,
-        false,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_sub) = scope.make_tensor(
-        CUDNN_UID_SUB_OUT,
-        CUDNN_DATA_FLOAT,
-        s_dims,
-        s_strides,
-        16,
-        true,
-        false,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_exp) = scope.make_tensor(
-        CUDNN_UID_EXP_OUT,
-        CUDNN_DATA_FLOAT,
-        s_dims,
-        s_strides,
-        16,
-        true,
-        false,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_sum) = scope.make_tensor(
-        CUDNN_UID_SUM_OUT,
-        CUDNN_DATA_FLOAT,
-        r_dims,
-        r_strides,
-        16,
-        true,
-        false,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_log) = scope.make_tensor(
-        CUDNN_UID_LOG_OUT,
-        CUDNN_DATA_FLOAT,
-        r_dims,
-        r_strides,
-        16,
-        true,
-        false,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_stats) = scope.make_tensor(
-        CUDNN_UID_STATS_OUT,
-        CUDNN_DATA_FLOAT,
-        r_dims,
-        r_strides,
-        16,
-        true,
-        false,
-    ) else {
-        return unsupported;
-    };
-    let Some(t_prob) = scope.make_tensor(
-        CUDNN_UID_PROB_OUT,
-        CUDNN_DATA_BFLOAT16,
-        s_dims,
-        s_strides,
-        16,
-        true,
-        false,
-    ) else {
-        return unsupported;
-    };
-
-    let mut ops: Vec<CudnnBackendDesc> = Vec::with_capacity(16);
-    let Some(op_bmm1) = scope.make_matmul(t_q, t_kt, t_bmm1) else {
-        return unsupported;
-    };
-    ops.push(op_bmm1);
-    let Some(op_scale) = scope.make_pointwise(CUDNN_POINTWISE_MUL, t_bmm1, Some(t_scale), t_scaled)
-    else {
-        return unsupported;
-    };
-    ops.push(op_scale);
-
-    let mut t_softmax_in = t_scaled;
-    if let Some(bias) = key.bias {
-        let [bb, hb, qb, kb] = [
-            i64::from(bias.dims[0]),
-            i64::from(bias.dims[1]),
-            i64::from(bias.dims[2]),
-            i64::from(bias.dims[3]),
-        ];
-        if bb <= 0 || hb <= 0 || qb <= 0 || kb != sk {
-            return unsupported;
-        }
-        let bias_dims = [bb, hb, qb, kb];
-        let bias_strides = [hb * qb * kb, qb * kb, kb, 1];
-        let bias_dt = if bias.is_f32 {
-            CUDNN_DATA_FLOAT
-        } else {
-            CUDNN_DATA_BFLOAT16
-        };
-        let bias_align = cudnn_sdpa_bias_required_alignment(bias.dims[3], bias.is_f32) as i64;
-        let Some(t_bias) = scope.make_tensor(
-            CUDNN_UID_BIAS,
-            bias_dt,
-            bias_dims,
-            bias_strides,
-            bias_align,
-            false,
-            false,
-        ) else {
-            return unsupported;
-        };
-        let Some(t_biased) = scope.make_tensor(
-            CUDNN_UID_BIASED_OUT,
-            CUDNN_DATA_FLOAT,
-            s_dims,
-            s_strides,
-            16,
-            true,
-            false,
-        ) else {
-            return unsupported;
-        };
-        let Some(op_bias) =
-            scope.make_pointwise(CUDNN_POINTWISE_ADD, t_softmax_in, Some(t_bias), t_biased)
-        else {
-            return unsupported;
-        };
-        ops.push(op_bias);
-        t_softmax_in = t_biased;
-    }
-    if key.causal {
-        let Some(t_neg_inf) = scope.make_tensor(
-            CUDNN_UID_NEG_INF,
-            CUDNN_DATA_FLOAT,
-            scalar_dims,
-            scalar_strides,
-            4,
-            false,
-            true,
-        ) else {
-            return unsupported;
-        };
-        let Some(t_row_idx) = scope.make_tensor(
-            CUDNN_UID_ROW_IDX,
-            CUDNN_DATA_INT32,
-            s_dims,
-            s_strides,
-            16,
-            true,
-            false,
-        ) else {
-            return unsupported;
-        };
-        let Some(t_col_idx) = scope.make_tensor(
-            CUDNN_UID_COL_IDX,
-            CUDNN_DATA_INT32,
-            s_dims,
-            s_strides,
-            16,
-            true,
-            false,
-        ) else {
-            return unsupported;
-        };
-        let Some(t_mask) = scope.make_tensor(
-            CUDNN_UID_CAUSAL_MASK,
-            CUDNN_DATA_BOOLEAN,
-            s_dims,
-            s_strides,
-            16,
-            true,
-            false,
-        ) else {
-            return unsupported;
-        };
-        let Some(t_masked) = scope.make_tensor(
-            CUDNN_UID_MASKED_OUT,
-            CUDNN_DATA_FLOAT,
-            s_dims,
-            s_strides,
-            16,
-            true,
-            false,
-        ) else {
-            return unsupported;
-        };
-        let Some(op_row) = scope.make_pointwise_ex(
-            CUDNN_POINTWISE_GEN_INDEX,
-            CUDNN_DATA_INT32,
-            2,
-            t_scaled,
-            None,
-            None,
-            t_row_idx,
-        ) else {
-            return unsupported;
-        };
-        let Some(op_col) = scope.make_pointwise_ex(
-            CUDNN_POINTWISE_GEN_INDEX,
-            CUDNN_DATA_INT32,
-            3,
-            t_scaled,
-            None,
-            None,
-            t_col_idx,
-        ) else {
-            return unsupported;
-        };
-        ops.push(op_row);
-        ops.push(op_col);
-
-        let mut t_row_cmp = t_row_idx;
-        if sq < sk {
-            let Some(t_seq_k) = scope.make_tensor(
-                CUDNN_UID_SEQ_K,
-                CUDNN_DATA_INT32,
-                scalar_dims,
-                scalar_strides,
-                4,
-                false,
-                true,
-            ) else {
-                return unsupported;
-            };
-            let Some(t_seq_q) = scope.make_tensor(
-                CUDNN_UID_SEQ_Q,
-                CUDNN_DATA_INT32,
-                scalar_dims,
-                scalar_strides,
-                4,
-                false,
-                true,
-            ) else {
-                return unsupported;
-            };
-            let Some(t_row_plus_sk) = scope.make_tensor(
-                CUDNN_UID_ROW_PLUS_SK,
-                CUDNN_DATA_INT32,
-                s_dims,
-                s_strides,
-                16,
-                true,
-                false,
-            ) else {
-                return unsupported;
-            };
-            let Some(t_row_shifted) = scope.make_tensor(
-                CUDNN_UID_ROW_SHIFTED,
-                CUDNN_DATA_INT32,
-                s_dims,
-                s_strides,
-                16,
-                true,
-                false,
-            ) else {
-                return unsupported;
-            };
-            let Some(op_add) = scope.make_pointwise_ex(
-                CUDNN_POINTWISE_ADD,
-                CUDNN_DATA_INT32,
-                -1,
-                t_row_idx,
-                Some(t_seq_k),
-                None,
-                t_row_plus_sk,
-            ) else {
-                return unsupported;
-            };
-            let Some(op_sub) = scope.make_pointwise_ex(
-                CUDNN_POINTWISE_SUB,
-                CUDNN_DATA_INT32,
-                -1,
-                t_row_plus_sk,
-                Some(t_seq_q),
-                None,
-                t_row_shifted,
-            ) else {
-                return unsupported;
-            };
-            ops.push(op_add);
-            ops.push(op_sub);
-            t_row_cmp = t_row_shifted;
-        }
-        let Some(op_cmp) = scope.make_pointwise_ex(
-            CUDNN_POINTWISE_CMP_GE,
-            CUDNN_DATA_BOOLEAN,
-            -1,
-            t_row_cmp,
-            Some(t_col_idx),
-            None,
-            t_mask,
-        ) else {
-            return unsupported;
-        };
-        let Some(op_sel) = scope.make_pointwise_ex(
-            CUDNN_POINTWISE_BINARY_SELECT,
-            CUDNN_DATA_FLOAT,
-            -1,
-            t_softmax_in,
-            Some(t_neg_inf),
-            Some(t_mask),
-            t_masked,
-        ) else {
-            return unsupported;
-        };
-        ops.push(op_cmp);
-        ops.push(op_sel);
-        t_softmax_in = t_masked;
-    }
-
-    let Some(op_max) = scope.make_reduction(CUDNN_REDUCE_TENSOR_MAX, t_softmax_in, t_max) else {
-        return unsupported;
-    };
-    let Some(op_sub) = scope.make_pointwise(CUDNN_POINTWISE_SUB, t_softmax_in, Some(t_max), t_sub)
-    else {
-        return unsupported;
-    };
-    let Some(op_exp) = scope.make_pointwise(CUDNN_POINTWISE_EXP, t_sub, None, t_exp) else {
-        return unsupported;
-    };
-    let Some(op_sum) = scope.make_reduction(CUDNN_REDUCE_TENSOR_ADD, t_exp, t_sum) else {
-        return unsupported;
-    };
-    let Some(op_log) = scope.make_pointwise(CUDNN_POINTWISE_LOG, t_sum, None, t_log) else {
-        return unsupported;
-    };
-    let Some(op_stats) = scope.make_pointwise(CUDNN_POINTWISE_ADD, t_max, Some(t_log), t_stats)
-    else {
-        return unsupported;
-    };
-    let Some(op_div) = scope.make_pointwise(CUDNN_POINTWISE_DIV, t_exp, Some(t_sum), t_prob) else {
-        return unsupported;
-    };
-    let Some(op_bmm2) = scope.make_matmul(t_prob, t_v, t_o) else {
-        return unsupported;
-    };
-    ops.extend_from_slice(&[
-        op_max, op_sub, op_exp, op_sum, op_log, op_stats, op_div, op_bmm2,
-    ]);
-
-    let Some(op_graph) = scope.create(CUDNN_BACKEND_OP_GRAPH_DESC) else {
-        return unsupported;
-    };
-    // SAFETY: `handle` and `ops` are valid finalized cuDNN descriptors owned by this scope.
-    unsafe {
-        if (api.backend_set_attr)(
-            op_graph,
-            CUDNN_ATTR_OP_GRAPH_HANDLE,
-            CUDNN_TYPE_HANDLE,
-            1,
-            (&handle as *const CudnnHandle).cast(),
-        ) != CUDNN_STATUS_SUCCESS
-            || (api.backend_set_attr)(
-                op_graph,
-                CUDNN_ATTR_OP_GRAPH_OPS,
-                CUDNN_TYPE_BACKEND_DESC,
-                ops.len() as i64,
-                ops.as_ptr().cast(),
-            ) != CUDNN_STATUS_SUCCESS
-            || (api.backend_finalize)(op_graph) != CUDNN_STATUS_SUCCESS
-        {
-            return unsupported;
-        }
-    }
-
-    for mode in [CUDNN_HEUR_MODE_A, CUDNN_HEUR_MODE_FALLBACK] {
-        let mut heur_scope = CudnnDescScope::new(api);
-        let Some(heur) = heur_scope.create(CUDNN_BACKEND_ENGINE_HEUR_DESC) else {
-            continue;
-        };
-        let mut cfg_count: i64 = 0;
-        // SAFETY: Valid `op_graph` and `heur` descriptors; querying count with null out-buffer.
-        let heur_ok = unsafe {
-            (api.backend_set_attr)(
-                heur,
-                CUDNN_ATTR_ENGINE_HEUR_OP_GRAPH,
-                CUDNN_TYPE_BACKEND_DESC,
-                1,
-                (&op_graph as *const CudnnBackendDesc).cast(),
-            ) == CUDNN_STATUS_SUCCESS
-                && (api.backend_set_attr)(
-                    heur,
-                    CUDNN_ATTR_ENGINE_HEUR_MODE,
-                    CUDNN_TYPE_HEUR_MODE,
-                    1,
-                    (&mode as *const c_int).cast(),
-                ) == CUDNN_STATUS_SUCCESS
-                && (api.backend_finalize)(heur) == CUDNN_STATUS_SUCCESS
-                && (api.backend_get_attr)(
-                    heur,
-                    CUDNN_ATTR_ENGINE_HEUR_RESULTS,
-                    CUDNN_TYPE_BACKEND_DESC,
-                    0,
-                    &mut cfg_count,
-                    std::ptr::null_mut(),
-                ) == CUDNN_STATUS_SUCCESS
-                && cfg_count > 0
-        };
-        if !heur_ok {
-            continue;
-        }
-        let capped = cfg_count.min(16) as usize;
-        let mut cfgs: Vec<CudnnBackendDesc> = Vec::with_capacity(capped);
-        for _ in 0..capped {
-            match heur_scope.create(CUDNN_BACKEND_ENGINE_CFG_DESC) {
-                Some(cfg) => cfgs.push(cfg),
-                None => {
-                    cfgs.clear();
-                    break;
-                }
-            }
-        }
-        if cfgs.len() != capped {
-            continue;
-        }
-        let mut returned: i64 = 0;
-        // SAFETY: `cfgs` holds `capped` valid unfinalized engine config descriptors.
-        let got_cfgs = unsafe {
-            (api.backend_get_attr)(
-                heur,
-                CUDNN_ATTR_ENGINE_HEUR_RESULTS,
-                CUDNN_TYPE_BACKEND_DESC,
-                capped as i64,
-                &mut returned,
-                cfgs.as_mut_ptr().cast(),
-            ) == CUDNN_STATUS_SUCCESS
-        };
-        if !got_cfgs {
-            continue;
-        }
-        for &cfg in cfgs.iter().take(returned.max(0) as usize) {
-            let mut plan: CudnnBackendDesc = std::ptr::null_mut();
-            // SAFETY: Creating and finalizing an execution plan descriptor owned by the cache on success.
-            let plan_ok = unsafe {
-                (api.backend_create_desc)(CUDNN_BACKEND_EXECUTION_PLAN_DESC, &mut plan)
-                    == CUDNN_STATUS_SUCCESS
-                    && !plan.is_null()
-                    && (api.backend_set_attr)(
-                        plan,
-                        CUDNN_ATTR_EXEC_PLAN_HANDLE,
-                        CUDNN_TYPE_HANDLE,
-                        1,
-                        (&handle as *const CudnnHandle).cast(),
-                    ) == CUDNN_STATUS_SUCCESS
-                    && (api.backend_set_attr)(
-                        plan,
-                        CUDNN_ATTR_EXEC_PLAN_ENGINE_CONFIG,
-                        CUDNN_TYPE_BACKEND_DESC,
-                        1,
-                        (&cfg as *const CudnnBackendDesc).cast(),
-                    ) == CUDNN_STATUS_SUCCESS
-                    && (api.backend_finalize)(plan) == CUDNN_STATUS_SUCCESS
-            };
-            if !plan_ok {
-                if !plan.is_null() {
-                    // SAFETY: Destroy unfinalized/failed plan created above.
-                    let _ = unsafe { (api.backend_destroy_desc)(plan) };
-                }
-                continue;
-            }
-            let mut ws_bytes: i64 = 0;
-            let mut ws_cnt: i64 = 0;
-            // SAFETY: Querying workspace size of finalized execution plan.
-            let ws_rc = unsafe {
-                (api.backend_get_attr)(
-                    plan,
-                    CUDNN_ATTR_EXEC_PLAN_WORKSPACE_SIZE,
-                    CUDNN_TYPE_INT64,
-                    1,
-                    &mut ws_cnt,
-                    (&mut ws_bytes as *mut i64).cast(),
-                )
-            };
-            if ws_rc != CUDNN_STATUS_SUCCESS || ws_bytes < 0 {
-                ws_bytes = 0;
-            }
-            let ws_usize = ws_bytes as usize;
-            if ws_usize > max_workspace_bytes {
-                // SAFETY: Workspace exceeds reusable workspace capacity; destroy and try next engine.
-                let _ = unsafe { (api.backend_destroy_desc)(plan) };
-                continue;
-            }
-            return CachedCudnnGqaPlan {
-                plan,
-                workspace_bytes: ws_usize,
-                supported: true,
-            };
-        }
-    }
-    unsupported
+fn cudnn_sdpa_ex_plan_cache()
+-> &'static Mutex<crate::kernels::BoundedLruPlanCache<CudnnGqaSdpaPlanKey, bool>> {
+    CUDNN_SDPA_EX_PLAN_CACHE.get_or_init(|| {
+        Mutex::new(crate::kernels::BoundedLruPlanCache::new(
+            crate::kernels::DEFAULT_CUDNN_PLAN_CACHE_MAX_ENTRIES,
+            crate::kernels::DEFAULT_CUDNN_PLAN_CACHE_MAX_BYTES,
+        ))
+    })
 }
 
 /// Required byte alignment for a cuDNN 9 SDPA additive `row_bias` tensor of inner dimension
@@ -15136,302 +13534,225 @@ pub(crate) fn validate_cudnn_gqa_alignment(
         == 0
 }
 
-/// Execute native cuDNN 9 GQA BF16 Flash SDPA (`H_q != H_kv`, `H_q % H_kv == 0`) directly over
-/// `[B, S_q, H_q, D]` × `[B, S_k, H_kv, D]` without materializing repeated K/V buffers.
-///
-/// Returns `Ok(true)` if cuDNN 9 executed the GQA plan natively, or `Ok(false)` if `libcudnn.so.9`
-/// is unavailable, alignment/workspace constraints are not met, `capturing == true` before plan
-/// warmup, or cuDNN 9 declined the GQA shape (so the caller can fall back transparently).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn try_cudnn_gqa_sdpa_bf16(
-    device: CuDevice,
-    q: CuDevicePtr,
-    k: CuDevicePtr,
-    v: CuDevicePtr,
-    out: CuDevicePtr,
-    batch: i32,
-    h_q: i32,
-    h_kv: i32,
-    seq_q: i32,
-    seq_k: i32,
-    head_dim: i32,
-    q_batch_stride: i64,
-    q_seq_stride: i64,
-    k_batch_stride: i64,
-    k_seq_stride: i64,
-    v_batch_stride: i64,
-    v_seq_stride: i64,
-    o_batch_stride: i64,
-    o_seq_stride: i64,
-    scale: f32,
-    causal: bool,
-    capturing: bool,
-    workspace: &DeviceBuf,
-    stream: StreamHandle,
-) -> Result<bool> {
-    try_cudnn_sdpa_bf16_ex(
-        device,
-        q,
-        k,
-        v,
-        out,
-        batch,
-        h_q,
-        h_kv,
-        seq_q,
-        seq_k,
-        head_dim,
-        q_batch_stride,
-        q_seq_stride,
-        k_batch_stride,
-        k_seq_stride,
-        v_batch_stride,
-        v_seq_stride,
-        o_batch_stride,
-        o_seq_stride,
-        scale,
-        causal,
-        None,
-        capturing,
-        workspace,
-        stream,
-    )
-}
-
-/// Execute native cuDNN 9 Composite Flash SDPA (`H_q == H_kv` MHA or `H_q % H_kv == 0` GQA) with
-/// optional additive logit `row_bias` (`[bb, hb, qb, sk]` in `F32` or `BF16`) and optional causal
-/// masking. Returns `Ok(true)` if cuDNN 9 executed the plan natively, or `Ok(false)` if declined.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn try_cudnn_sdpa_bf16_ex(
-    device: CuDevice,
-    q: CuDevicePtr,
-    k: CuDevicePtr,
-    v: CuDevicePtr,
-    out: CuDevicePtr,
-    batch: i32,
-    h_q: i32,
-    h_kv: i32,
-    seq_q: i32,
-    seq_k: i32,
-    head_dim: i32,
-    q_batch_stride: i64,
-    q_seq_stride: i64,
-    k_batch_stride: i64,
-    k_seq_stride: i64,
-    v_batch_stride: i64,
-    v_seq_stride: i64,
-    o_batch_stride: i64,
-    o_seq_stride: i64,
-    scale: f32,
-    causal: bool,
-    bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
-    capturing: bool,
-    workspace: &DeviceBuf,
-    stream: StreamHandle,
-) -> Result<bool> {
-    if batch <= 0
-        || h_q <= 0
-        || h_kv <= 0
-        || h_q % h_kv != 0
-        || seq_q <= 0
-        || seq_k <= 0
-        || head_dim <= 0
-        || (causal && seq_q > seq_k)
-    {
-        return Ok(false);
+impl StrassenKernelOps {
+    /// Execute native cuDNN 9 GQA BF16 Flash SDPA (`H_q != H_kv`, `H_q % H_kv == 0`) through the
+    /// sidecar's single cuDNN handle (`strassen_cudnn_sdpa_bf16_ex`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_cudnn_gqa_sdpa_bf16(
+        &self,
+        device: CuDevice,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        h_q: i32,
+        h_kv: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_batch_stride: i64,
+        q_seq_stride: i64,
+        k_batch_stride: i64,
+        k_seq_stride: i64,
+        v_batch_stride: i64,
+        v_seq_stride: i64,
+        o_batch_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        causal: bool,
+        capturing: bool,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        self.try_cudnn_sdpa_bf16_ex(
+            device,
+            q,
+            k,
+            v,
+            out,
+            batch,
+            h_q,
+            h_kv,
+            seq_q,
+            seq_k,
+            head_dim,
+            q_batch_stride,
+            q_seq_stride,
+            k_batch_stride,
+            k_seq_stride,
+            v_batch_stride,
+            v_seq_stride,
+            o_batch_stride,
+            o_seq_stride,
+            scale,
+            causal,
+            None,
+            capturing,
+            workspace,
+            stream,
+        )
     }
-    if let Some((b_ptr, b_key)) = bias {
-        let req_align = cudnn_sdpa_bias_required_alignment(b_key.dims[3], b_key.is_f32);
-        if b_ptr == 0 || !b_ptr.is_multiple_of(req_align) || b_key.dims[3] != seq_k {
+
+    /// Execute native cuDNN 9 Composite Flash SDPA (`H_q == H_kv` MHA or `H_q % H_kv == 0` GQA)
+    /// with optional additive logit `row_bias` (`[bb, hb, qb, sk]` in `F32` or `BF16`) and
+    /// optional causal masking via the sidecar's single cuDNN loader & handle (`cr-360`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_cudnn_sdpa_bf16_ex(
+        &self,
+        device: CuDevice,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        h_q: i32,
+        h_kv: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_batch_stride: i64,
+        q_seq_stride: i64,
+        k_batch_stride: i64,
+        k_seq_stride: i64,
+        v_batch_stride: i64,
+        v_seq_stride: i64,
+        o_batch_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        causal: bool,
+        bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
+        capturing: bool,
+        workspace: &DeviceBuf,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        if batch <= 0
+            || h_q <= 0
+            || h_kv <= 0
+            || h_q % h_kv != 0
+            || seq_q <= 0
+            || seq_k <= 0
+            || head_dim <= 0
+            || (causal && seq_q > seq_k)
+        {
             return Ok(false);
         }
-    }
-    if !validate_cudnn_gqa_alignment(
-        q,
-        k,
-        v,
-        out,
-        q_batch_stride,
-        q_seq_stride,
-        k_batch_stride,
-        k_seq_stride,
-        v_batch_stride,
-        v_seq_stride,
-        o_batch_stride,
-        o_seq_stride,
-    ) {
-        return Ok(false);
-    }
-    let Some(rt) = CUDNN_GQA_RUNTIME.get_or_init(|| {
-        CudnnGqaApi::try_load().map(|api| CudnnGqaRuntime {
-            api,
-            inner: Mutex::new(CudnnGqaInner {
-                handles: HashMap::new(),
-                failed_devices: HashMap::new(),
-                plans: HashMap::new(),
-            }),
-        })
-    }) else {
-        return Ok(false);
-    };
-
-    let key = CudnnGqaSdpaPlanKey {
-        device,
-        batch,
-        h_q,
-        h_kv,
-        seq_q,
-        seq_k,
-        head_dim,
-        q_batch_stride,
-        q_seq_stride,
-        k_batch_stride,
-        k_seq_stride,
-        v_batch_stride,
-        v_seq_stride,
-        o_batch_stride,
-        o_seq_stride,
-        causal,
-        bias: bias.map(|(_, k)| k),
-    };
-
-    let mut guard = rt.inner.lock().unwrap_or_else(|e| e.into_inner());
-    let handle = if let Some(&h) = guard.handles.get(&device) {
-        h
-    } else {
-        if capturing || guard.failed_devices.get(&device).copied().unwrap_or(false) {
+        if let Some((b_ptr, b_key)) = bias {
+            let req_align = cudnn_sdpa_bias_required_alignment(b_key.dims[3], b_key.is_f32);
+            if b_ptr == 0 || !b_ptr.is_multiple_of(req_align) || b_key.dims[3] != seq_k {
+                return Ok(false);
+            }
+        }
+        if !validate_cudnn_gqa_alignment(
+            q,
+            k,
+            v,
+            out,
+            q_batch_stride,
+            q_seq_stride,
+            k_batch_stride,
+            k_seq_stride,
+            v_batch_stride,
+            v_seq_stride,
+            o_batch_stride,
+            o_seq_stride,
+        ) {
             return Ok(false);
         }
-        let mut h: CudnnHandle = std::ptr::null_mut();
-        // SAFETY: Creating a cuDNN handle on the active CUDA context outside capture.
-        let rc = unsafe { (rt.api.create)(&mut h) };
-        if rc != CUDNN_STATUS_SUCCESS || h.is_null() {
-            guard.failed_devices.insert(device, true);
+        let Some(sdpa_ex_fn) = self.sidecar.cudnn().and_then(|c| c.sdpa_bf16_ex) else {
             return Ok(false);
+        };
+
+        let key = CudnnGqaSdpaPlanKey {
+            device,
+            batch,
+            h_q,
+            h_kv,
+            seq_q,
+            seq_k,
+            head_dim,
+            q_batch_stride,
+            q_seq_stride,
+            k_batch_stride,
+            k_seq_stride,
+            v_batch_stride,
+            v_seq_stride,
+            o_batch_stride,
+            o_seq_stride,
+            causal,
+            bias: bias.map(|(_, k)| k),
+        };
+        {
+            let mut cache = cudnn_sdpa_ex_plan_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&supported) = cache.get(&key) {
+                if !supported {
+                    return Ok(false);
+                }
+            } else if capturing {
+                // Never finalize new cuDNN plans during CUDA Graph capture.
+                return Ok(false);
+            }
         }
-        guard.handles.insert(device, h);
-        h
-    };
 
-    let cached = if let Some(&plan) = guard.plans.get(&key) {
-        plan
-    } else {
-        if capturing {
-            // Never finalize new cuDNN plans during CUDA Graph capture.
-            return Ok(false);
+        let (bias_ptr, bias_b, bias_h, bias_q, bias_k, bias_is_f32) = match bias {
+            Some((ptr, b_key)) => (
+                ptr as *const c_void,
+                b_key.dims[0] as c_int,
+                b_key.dims[1] as c_int,
+                b_key.dims[2] as c_int,
+                b_key.dims[3] as c_int,
+                c_int::from(b_key.is_f32),
+            ),
+            None => (std::ptr::null(), 0, 0, 0, 0, 0),
+        };
+
+        // SAFETY: All device pointers, strides, optional bias, workspace, and stream have been
+        // validated above and are live for the duration of the sidecar call.
+        let rc = unsafe {
+            sdpa_ex_fn(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                batch as c_int,
+                h_q as c_int,
+                h_kv as c_int,
+                seq_q as c_int,
+                seq_k as c_int,
+                head_dim as c_int,
+                q_batch_stride,
+                q_seq_stride,
+                k_batch_stride,
+                k_seq_stride,
+                v_batch_stride,
+                v_seq_stride,
+                o_batch_stride,
+                o_seq_stride,
+                scale,
+                c_int::from(causal),
+                bias_ptr,
+                bias_b,
+                bias_h,
+                bias_q,
+                bias_k,
+                bias_is_f32,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        };
+        let executed = rc == 0;
+        if !capturing {
+            let entry_bytes = std::mem::size_of::<CudnnGqaSdpaPlanKey>() + 64;
+            let mut cache = cudnn_sdpa_ex_plan_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = cache.insert(key, executed, entry_bytes);
         }
-        let built = build_cudnn_gqa_sdpa_plan(&rt.api, handle, key, workspace.bytes());
-        guard.plans.insert(key, built);
-        built
-    };
-
-    if !cached.supported || cached.plan.is_null() || cached.workspace_bytes > workspace.bytes() {
-        return Ok(false);
+        Ok(executed)
     }
-
-    // SAFETY: `handle` is serialized by `guard` and `stream` is a live `StreamHandle`.
-    if unsafe { (rt.api.set_stream)(handle, stream.raw()) } != CUDNN_STATUS_SUCCESS {
-        return Ok(false);
-    }
-
-    let mut vpack: CudnnBackendDesc = std::ptr::null_mut();
-    // SAFETY: Creating a transient host-side variant pack descriptor destroyed before return.
-    if unsafe { (rt.api.backend_create_desc)(CUDNN_BACKEND_VARIANT_PACK_DESC, &mut vpack) }
-        != CUDNN_STATUS_SUCCESS
-        || vpack.is_null()
-    {
-        return Ok(false);
-    }
-
-    let mut eff_scale = if scale > 0.0 {
-        scale
-    } else {
-        1.0f32 / (head_dim as f32).sqrt()
-    };
-    let mut neg_inf = if rt.api.version < 91000 {
-        f32::MIN
-    } else {
-        f32::NEG_INFINITY
-    };
-    let mut seq_k_i32 = seq_k;
-    let mut seq_q_i32 = seq_q;
-    let mut uids = [
-        CUDNN_UID_Q,
-        CUDNN_UID_K,
-        CUDNN_UID_V,
-        CUDNN_UID_SCALE,
-        CUDNN_UID_O,
-        0,
-        0,
-        0,
-        0,
-    ];
-    let mut ptrs: [*mut c_void; 9] = [
-        q as *mut c_void,
-        k as *mut c_void,
-        v as *mut c_void,
-        (&mut eff_scale as *mut f32).cast(),
-        out as *mut c_void,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    ];
-    let mut num_ptrs: usize = 5;
-    if let Some((b_ptr, _)) = bias {
-        uids[num_ptrs] = CUDNN_UID_BIAS;
-        ptrs[num_ptrs] = b_ptr as *mut c_void;
-        num_ptrs += 1;
-    }
-    if causal {
-        uids[num_ptrs] = CUDNN_UID_NEG_INF;
-        ptrs[num_ptrs] = (&mut neg_inf as *mut f32).cast();
-        num_ptrs += 1;
-        if seq_q < seq_k {
-            uids[num_ptrs] = CUDNN_UID_SEQ_K;
-            ptrs[num_ptrs] = (&mut seq_k_i32 as *mut i32).cast();
-            num_ptrs += 1;
-            uids[num_ptrs] = CUDNN_UID_SEQ_Q;
-            ptrs[num_ptrs] = (&mut seq_q_i32 as *mut i32).cast();
-            num_ptrs += 1;
-        }
-    }
-    let ws_ptr: *mut c_void = if cached.workspace_bytes > 0 {
-        workspace.ptr() as *mut c_void
-    } else {
-        std::ptr::null_mut()
-    };
-
-    // SAFETY: All pointers, scalar by-value addresses, finalized plan, workspace, and stream are
-    // valid for the duration of `cudnnBackendExecute`; `vpack` is destroyed unconditionally below.
-    let executed = unsafe {
-        (rt.api.backend_set_attr)(
-            vpack,
-            CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS,
-            CUDNN_TYPE_INT64,
-            num_ptrs as i64,
-            uids.as_ptr().cast(),
-        ) == CUDNN_STATUS_SUCCESS
-            && (rt.api.backend_set_attr)(
-                vpack,
-                CUDNN_ATTR_VARIANT_PACK_DATA_PTRS,
-                CUDNN_TYPE_VOID_PTR,
-                num_ptrs as i64,
-                ptrs.as_ptr().cast(),
-            ) == CUDNN_STATUS_SUCCESS
-            && (rt.api.backend_set_attr)(
-                vpack,
-                CUDNN_ATTR_VARIANT_PACK_WORKSPACE,
-                CUDNN_TYPE_VOID_PTR,
-                1,
-                (&ws_ptr as *const *mut c_void).cast(),
-            ) == CUDNN_STATUS_SUCCESS
-            && (rt.api.backend_finalize)(vpack) == CUDNN_STATUS_SUCCESS
-            && (rt.api.backend_execute)(handle, cached.plan, vpack) == CUDNN_STATUS_SUCCESS
-    };
-    // SAFETY: `vpack` was created above and is owned locally.
-    let _ = unsafe { (rt.api.backend_destroy_desc)(vpack) };
-    Ok(executed)
 }
 
 #[cfg(test)]

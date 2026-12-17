@@ -825,7 +825,6 @@ dependencies = [
  "api",
  "base64",
  "clap",
- "executor-api",
  "face-detailer",
  "face-swap",
  "hex",

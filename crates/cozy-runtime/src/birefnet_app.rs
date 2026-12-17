@@ -378,72 +378,6 @@ pub(crate) fn run_birefnet_real_gpu_pipeline<W: Write>(
     res
 }
 
-/// Explicit opt-in CPU smoke/contract execution for `ServerConfig.cpu_smoke_mode` (never used in
-/// production GPU mode).
-pub fn run_birefnet_synthetic_pipeline<W: Write>(
-    request_id: &str,
-    req: &BiRefNetRequest,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> Result<BiRefNetOutput> {
-    if cancel_flag.load(Ordering::Acquire) {
-        return Ok(BiRefNetOutput {
-            bytes: Vec::new(),
-            media_type: req.output_format.media_type(),
-            width: 0,
-            height: 0,
-            has_alpha: false,
-            cancelled: true,
-            peak_vram_bytes: 0,
-        });
-    }
-    let (iw, ih, irgb) = req.image.decode_rgb()?;
-    let rgb_img = RgbImage::new(iw as usize, ih as usize, irgb)?;
-    // Deterministic center-foreground matte for CPU contract testing.
-    let alpha_f32: Vec<f32> = (0..(ih as usize))
-        .flat_map(|y| {
-            (0..(iw as usize)).map(move |x| {
-                let dx = (x as f32 + 0.5) / (iw as f32) - 0.5;
-                let dy = (y as f32 + 0.5) / (ih as f32) - 0.5;
-                if dx * dx + dy * dy <= 0.16 { 1.0 } else { 0.0 }
-            })
-        })
-        .collect();
-    let alpha = birefnet::AlphaMatte::from_f32(iw as usize, ih as usize, alpha_f32)?;
-    send_progress_frame(writer, request_id, "segmenting", 1, 1, 0.5, 1)?;
-    let (rgba, has_alpha) = match req.output_mode {
-        BiRefNetOutputMode::RgbaCutout => {
-            let cut = birefnet::composite_rgba_cutout(&rgb_img, &alpha)?;
-            (cut.data.clone(), true)
-        }
-        BiRefNetOutputMode::WhiteBackground => {
-            let w = birefnet::composite_on_white(&rgb_img, &alpha)?;
-            (strassen_media::image::rgb8_to_rgba8(&w.data), false)
-        }
-        BiRefNetOutputMode::CustomRgb(bg) => {
-            let c = composite_on_rgb(&rgb_img, &alpha, bg)?;
-            (strassen_media::image::rgb8_to_rgba8(&c.data), false)
-        }
-        BiRefNetOutputMode::AlphaMask => {
-            let mut mask_rgba = Vec::with_capacity((iw as usize) * (ih as usize) * 4);
-            for &a in &alpha.alpha_u8 {
-                mask_rgba.extend_from_slice(&[a, a, a, 255]);
-            }
-            (mask_rgba, false)
-        }
-    };
-    let bytes = encode_rgba_with_format(&rgba, iw, ih, req.output_format)?;
-    Ok(BiRefNetOutput {
-        bytes,
-        media_type: req.output_format.media_type(),
-        width: iw,
-        height: ih,
-        has_alpha,
-        cancelled: false,
-        peak_vram_bytes: 0,
-    })
-}
-
 /// Write `birefnet` cutout/composite artifact into `<spool>/image-0` and canonical `result.canonical`.
 pub fn write_birefnet_spool_outputs(
     invoke: &executor_api::Invoke,
@@ -576,10 +510,16 @@ mod tests {
         assert_eq!(req.output_mode, BiRefNetOutputMode::WhiteBackground);
         assert_eq!(req.output_format, ImageFormat::Webp);
 
+        let engine = Engine::cpu(SmArch::Sm120);
+        let wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 74);
+        let model = BiRefNet::from_loader(&wl, BiRefNetConfig::tiny_test()).unwrap();
+        let ctx = StepCtx::with_engine(engine, 32 * 1024 * 1024).unwrap();
         let mut sink = Vec::new();
-        let out = run_birefnet_synthetic_pipeline(
+        let out = execute_birefnet_with_model(
             "req-biref-default",
             &req,
+            &model,
+            &ctx,
             &AtomicBool::new(false),
             &mut sink,
         )

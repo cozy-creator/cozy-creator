@@ -321,69 +321,6 @@ pub(crate) fn run_upscale_dat2_real_gpu_pipeline<W: Write>(
     res
 }
 
-/// Explicit opt-in CPU smoke/contract execution for `ServerConfig.cpu_smoke_mode` (never used in
-/// production GPU mode).
-pub fn run_upscale_dat2_synthetic_pipeline<W: Write>(
-    request_id: &str,
-    req: &UpscaleDat2Request,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> Result<UpscaleDat2Output> {
-    if cancel_flag.load(Ordering::Acquire) {
-        return Ok(UpscaleDat2Output {
-            bytes: Vec::new(),
-            media_type: req.output_format.media_type(),
-            width: 0,
-            height: 0,
-            passes: 0,
-            has_alpha: false,
-            cancelled: true,
-            peak_vram_bytes: 0,
-        });
-    }
-    let (iw, ih, irgba) = req.image.decode_rgba()?;
-    let rgba_img = RgbaImage::new(iw as usize, ih as usize, irgba)?;
-    let (rgb, alpha_plane) = rgba_img.split_rgb_alpha();
-    let has_alpha = upscale_dat2::plane_extrema_u8(&alpha_plane) != Some((255, 255));
-    let out_w = (iw * 2).min(256);
-    let out_h = (ih * 2).min(256);
-    let up_rgb = upscale_dat2::resize_lanczos3_rgb8(
-        &rgb.data,
-        rgb.width,
-        rgb.height,
-        out_w as usize,
-        out_h as usize,
-    )?;
-    send_progress_frame(writer, request_id, "upscaling", 1, 1, 0.5, 1)?;
-    let bytes = if has_alpha {
-        let up_a = upscale_dat2::resize_lanczos3_plane_u8(
-            &alpha_plane,
-            rgb.width,
-            rgb.height,
-            out_w as usize,
-            out_h as usize,
-        )?;
-        let mut rgba = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
-        for (i, px) in up_rgb.as_chunks::<3>().0.iter().enumerate() {
-            rgba.extend_from_slice(px);
-            rgba.push(up_a[i]);
-        }
-        encode_rgba_with_format(&rgba, out_w, out_h, req.output_format)?
-    } else {
-        encode_rgb_with_format(&up_rgb, out_w, out_h, req.output_format)?
-    };
-    Ok(UpscaleDat2Output {
-        bytes,
-        media_type: req.output_format.media_type(),
-        width: out_w,
-        height: out_h,
-        passes: 1,
-        has_alpha,
-        cancelled: false,
-        peak_vram_bytes: 0,
-    })
-}
-
 /// Write `upscale-dat2` image artifact into `<spool>/image-0` and canonical `result.canonical`.
 pub fn write_upscale_dat2_spool_outputs(
     invoke: &executor_api::Invoke,
@@ -483,29 +420,14 @@ mod tests {
         // Missing image refused loudly.
         assert!(UpscaleDat2Request::from_payload(&json!({}), "upscale", &StagedInputs::empty()).is_err());
 
-        // Real tiny `Dat2Model` forward pass + RGBA PNG output.
+        // Real tiny `Dat2Model` forward pass.
         let engine = Engine::cpu(SmArch::Sm120);
         let wl = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 41);
         let cfg = Dat2Config::tiny_test();
         let model = Dat2Model::from_loader(&wl, cfg).unwrap();
         let ctx = StepCtx::with_engine(engine, 32 * 1024 * 1024).unwrap();
-        let mut sink = Vec::new();
-        // Use a tiny input -> `1080p` would run multi-pass to 1080x1080; verify synthetic pass &
-        // single-pass `upscale_rgb8_tiled` via real `Dat2Model` directly!
         let tiny_rgb = upscale_dat2::RgbImage::new(4, 4, vec![128u8; 4 * 4 * 3]).unwrap();
         let up = model.upscale_rgb8_tiled(&ctx, &tiny_rgb).unwrap();
         assert_eq!((up.width, up.height), (8, 8));
-
-        let smoke = run_upscale_dat2_synthetic_pipeline(
-            "req-dat2-1",
-            &req,
-            &AtomicBool::new(false),
-            &mut sink,
-        )
-        .unwrap();
-        assert!(!smoke.cancelled);
-        assert!(smoke.has_alpha);
-        assert_eq!(&smoke.bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-        assert_eq!(smoke.bytes[25], 6); // RGBA PNG preserved alpha!
     }
 }

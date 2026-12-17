@@ -1434,81 +1434,6 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
     res
 }
 
-/// Deterministic CPU smoke/contract execution for `ServerConfig.cpu_smoke_mode` (never used in
-/// production GPU mode).
-pub fn run_face_identity_synthetic_pipeline<W: Write>(
-    request_id: &str,
-    req: &FaceIdentityRequest,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> Result<FaceIdentityOutput> {
-    if cancel_flag.load(Ordering::Acquire) {
-        return Ok(FaceIdentityOutput {
-            bytes: Vec::new(),
-            extracted_images: Vec::new(),
-            media_type: req.output_format.media_type(),
-            width: 0,
-            height: 0,
-            faces_detected: 0,
-            faces_processed: 0,
-            cancelled: true,
-            peak_vram_bytes: 0,
-        });
-    }
-    for src in &req.references {
-        let _ = src.decode_rgb()?;
-    }
-    if req.entrypoint == FaceIdentityEntrypoint::ExtractFaces {
-        send_progress_frame(
-            writer,
-            request_id,
-            req.entrypoint.stage_label(),
-            1,
-            1,
-            0.5,
-            1,
-        )?;
-        return Ok(FaceIdentityOutput {
-            bytes: Vec::new(),
-            extracted_images: Vec::new(),
-            media_type: req.output_format.media_type(),
-            width: 0,
-            height: 0,
-            faces_detected: 0,
-            faces_processed: 0,
-            cancelled: false,
-            peak_vram_bytes: 0,
-        });
-    }
-    let Some(image_src) = req.image.as_ref() else {
-        return Err(Error::Config(
-            "Please provide an input `image` to process.".into(),
-        ));
-    };
-    let (iw, ih, irgb) = image_src.decode_rgb()?;
-    send_progress_frame(
-        writer,
-        request_id,
-        req.entrypoint.stage_label(),
-        1,
-        1,
-        0.5,
-        1,
-    )?;
-    let bytes = encode_rgb_with_format(&irgb, iw, ih, req.output_format)?;
-    Ok(FaceIdentityOutput {
-        bytes,
-        extracted_images: Vec::new(),
-        media_type: req.output_format.media_type(),
-        width: iw,
-        height: ih,
-        faces_detected: 0,
-        faces_processed: 0,
-        cancelled: false,
-        peak_vram_bytes: 0,
-    })
-}
-
 /// Write standalone `face-identity` output artifact(s) into `<spool>/image-{i}` and `result.canonical`.
 pub fn write_face_identity_spool_outputs(
     invoke: &executor_api::Invoke,
@@ -1772,19 +1697,7 @@ mod tests {
         assert_eq!(extract_req.references.len(), 1);
         assert_eq!(extract_req.target_size, 256);
 
-        // 3. Synthetic smoke execution returns empty list cleanly when no faces detected.
-        let mut sink = Vec::new();
-        let smoke = run_face_identity_synthetic_pipeline(
-            "req-extract-1",
-            &extract_req,
-            &AtomicBool::new(false),
-            &mut sink,
-        )
-        .unwrap();
-        assert!(!smoke.cancelled);
-        assert!(smoke.extracted_images.is_empty());
-
-        // 4. List spool output serialization writes `image-{idx}` and `images[{idx}]` outputs.
+        // 3. List spool output serialization writes `image-{idx}` and `images[{idx}]` outputs.
         let crop_bytes = encode_rgb_with_format(&rgb, 64, 64, ImageFormat::Png).unwrap();
         let out_with_crops = FaceIdentityOutput {
             bytes: Vec::new(),
@@ -2028,18 +1941,20 @@ mod tests {
         assert_eq!((out.width, out.height), (64, 64));
         assert_eq!(&out.bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
 
-        // 4. Synthetic smoke pipeline & spool output serialization.
+        // 4. Real model execution for `swap_face` (default WebP) & spool output serialization.
         let mut sink2 = Vec::new();
-        let smoke = run_face_identity_synthetic_pipeline(
+        let swap_out = execute_face_identity_with_models(
             "req-face-2",
             &swap_req,
+            &models,
+            0,
             &AtomicBool::new(false),
             &mut sink2,
         )
         .unwrap();
-        assert_eq!(smoke.media_type, "image/webp");
-        assert_eq!(&smoke.bytes[..4], b"RIFF");
-        assert_eq!(&smoke.bytes[8..12], b"WEBP");
+        assert_eq!(swap_out.media_type, "image/webp");
+        assert_eq!(&swap_out.bytes[..4], b"RIFF");
+        assert_eq!(&swap_out.bytes[8..12], b"WEBP");
 
         let dir = tempfile::tempdir().unwrap();
         let invoke: executor_api::Invoke = serde_json::from_value(json!({
@@ -2051,7 +1966,8 @@ mod tests {
         }))
         .unwrap();
         let (res_ref, outputs) =
-            write_face_identity_spool_outputs(&invoke, "face-identity", &swap_req, &smoke).unwrap();
+            write_face_identity_spool_outputs(&invoke, "face-identity", &swap_req, &swap_out)
+                .unwrap();
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].output_id, "image");
         assert!(res_ref.length > 0);

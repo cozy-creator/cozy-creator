@@ -1322,7 +1322,7 @@ impl MinimaxH3Request {
     }
 }
 
-/// Output produced by [`execute_minimax_h3_with_components`] / [`run_minimax_h3_synthetic_pipeline`].
+/// Output produced by [`execute_minimax_h3_with_components`].
 #[derive(Debug, Clone)]
 pub struct MinimaxH3Output {
     /// Playable BT.709 H.264+AAC MP4 bytes (empty if `cancelled == true`).
@@ -3265,63 +3265,6 @@ pub fn tiny_synthetic_h3_config() -> MinimaxH3Config {
     cfg.time_embed_dim = 64;
     cfg.rope_freq_dim = 4; // rotary_dim = 6 * 4 = 24 <= head_dim = 32
     cfg
-}
-
-/// Run a real end-to-end synthetic CPU MiniMax-H3 pipeline (real `MinimaxH3Pipeline::synthetic` +
-/// real `H3AudioVae::synthetic` + real `Ref2VaPackedPlan` + real `cozy-llama` IPC client + real
-/// `Mp4StreamWriter` + `AVContext` v3 export). Used by `cpu_smoke_mode` and deterministic E2E tests.
-#[allow(clippy::too_many_arguments)]
-pub fn run_minimax_h3_synthetic_pipeline<W: Write + Send>(
-    request_id: &str,
-    req: &MinimaxH3Request,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<MinimaxH3Output> {
-    let engine = Engine::cpu(SmArch::Sm120);
-    let cfg = tiny_synthetic_h3_config();
-    let mut pipeline =
-        MinimaxH3Pipeline::synthetic(Arc::clone(&engine), cfg, QuantLane::Bf16, req.seed, false)?;
-    let audio_ctx = StepCtx::new(32 * 1024 * 1024);
-    let audio_cfg = H3AudioVaeConfig {
-        sampling_rate: H3_AUDIO_SAMPLING_RATE,
-        encoder_dim: 1,
-        encoder_rates: vec![2, 4, 4, 5, 5],
-        latent_dim: 64,
-        latent_channels: 32,
-        num_attention_heads: 2,
-        mlp_ratio: 2,
-        decoder_dim: 32,
-        decoder_rates: vec![5, 5, 4, 4, 2],
-        decoder_kernel_sizes: vec![9, 9, 8, 8, 4],
-        resblock_kernel_sizes: vec![3],
-        resblock_dilation_sizes: vec![vec![1]],
-        activation_upsample_ratio: 2,
-        activation_kernel_size: 6,
-        latents_mean: minimax_h3::audio_vae::H3_AUDIO_LATENTS_MEAN.to_vec(),
-        latents_std: minimax_h3::audio_vae::H3_AUDIO_LATENTS_STD.to_vec(),
-    };
-    let audio_vae = H3AudioVae::synthetic(audio_cfg, req.seed, &audio_ctx)
-        .map_err(|e| Error::Config(format!("synthetic H3AudioVae failed: {e}")))?;
-
-    execute_minimax_h3_with_components(
-        request_id,
-        req,
-        &mut pipeline,
-        None,
-        None,
-        Some(&audio_vae),
-        &audio_ctx,
-        llm_cfg,
-        llm_cache,
-        None,
-        true,
-        work_dir,
-        cancel_flag,
-        writer,
-    )
 }
 
 /// Build the deterministic runtime adapter fingerprint list (PDD-8 Turbo overlay + caller/plate/
@@ -6556,43 +6499,6 @@ fn encode_upscale_draft_video(
         draft_w,
         v_channels,
         allow_synthetic_fallbacks,
-    )
-}
-
-/// Synthetic CPU pipeline for `minimax-h3/upscale` (used in `cpu_smoke_mode` and unit tests).
-#[allow(clippy::too_many_arguments)]
-pub fn run_minimax_h3_upscale_synthetic_pipeline<W: Write + Send>(
-    request_id: &str,
-    req: &MinimaxH3UpscaleRequest,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<MinimaxH3Output> {
-    let engine = Engine::cpu(SmArch::Sm120);
-    let mut cfg = tiny_synthetic_h3_config();
-    cfg.variant = MinimaxH3Variant::Fl2va;
-    let mut pipeline =
-        MinimaxH3Pipeline::synthetic(Arc::clone(&engine), cfg, QuantLane::Bf16, 42, false)?
-            .with_scratch_bytes(32 * 1024 * 1024);
-    let audio_ctx = build_audio_vae_step_ctx(&engine)?;
-    execute_minimax_h3_upscale_with_components(
-        request_id,
-        req,
-        &mut pipeline,
-        None,
-        None,
-        None,
-        None,
-        &audio_ctx,
-        llm_cfg,
-        llm_cache,
-        None,
-        true,
-        work_dir,
-        cancel_flag,
-        writer,
     )
 }
 
