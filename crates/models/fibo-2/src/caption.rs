@@ -7,7 +7,7 @@ use strassen::{Error, Result};
 use strassen_media::image::RgbImage;
 use strassen_media::resize::{RoundingMode, center_crop_rgb_u8, resize_lanczos3_rgb8};
 
-use crate::config::{FIBO2_MAX_EDIT_PICTURES, FIBO2_PIXEL_STRIDE, FIBO2_TEXT_ENCODER_IMAGE_SIZE};
+use crate::config::{FIBO2_PIXEL_STRIDE, FIBO2_TEXT_ENCODER_IMAGE_SIZE};
 
 /// Diffusers `DEFAULT_NEGATIVE_PROMPT` (null structured caption used for CFG on edits / fallback).
 pub const FIBO2_DEFAULT_NEGATIVE_PROMPT: &str = concat!(
@@ -382,74 +382,6 @@ pub fn clean_upsampler_caption_with_fallback(
 /// fallback.
 pub fn clean_upsampler_caption(raw_text: &str, is_edit: bool) -> Result<String> {
     clean_upsampler_caption_with_fallback(raw_text, is_edit, None)
-}
-
-/// Rewrite `<key>` prompt references into Fibo 2.0's `<image_1>..<image_4>` form (multi-image)
-/// or plain `key.replace('.', " ")` (single image) in one pass (`packages/fibo-2/fibo_2/__init__.py::_said`).
-///
-/// Returns `(rewritten_prompt, kept_keys, optional_warning)`.
-pub fn format_prompt_references(
-    text: &str,
-    ref_keys: &[String],
-) -> (String, Vec<String>, Option<String>) {
-    if ref_keys.is_empty() {
-        return (text.to_owned(), Vec::new(), None);
-    }
-    let warning = if ref_keys.len() > FIBO2_MAX_EDIT_PICTURES {
-        let dropped: Vec<String> = ref_keys[FIBO2_MAX_EDIT_PICTURES..]
-            .iter()
-            .map(|k| format!("<{k}>"))
-            .collect();
-        Some(format!(
-            "Fibo 2.0 edits {FIBO2_MAX_EDIT_PICTURES} pictures, so it goes without {}",
-            dropped.join(", ")
-        ))
-    } else {
-        None
-    };
-    let kept: Vec<String> = ref_keys
-        .iter()
-        .take(FIBO2_MAX_EDIT_PICTURES)
-        .cloned()
-        .collect();
-
-    let replacements: Vec<(String, String)> = kept
-        .iter()
-        .enumerate()
-        // Never reinterpret a native position as a same-named project box.
-        .filter(|(_, key)| !key.strip_prefix("image_").is_some_and(|n| {
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-        }))
-        .map(|(idx, key)| {
-            let token = format!("<{key}>");
-            let repl = if kept.len() > 1 {
-                format!("<image_{}>", idx + 1)
-            } else {
-                key.replace('.', " ")
-            };
-            (token, repl)
-        })
-        .collect();
-
-    // Single-pass left-to-right scan so an inserted `<image_1>` is never re-matched.
-    let mut out = String::with_capacity(text.len());
-    let mut pos = 0usize;
-    while pos < text.len() {
-        let rest = &text[pos..];
-        let matched = replacements
-            .iter()
-            .find(|(needle, _)| rest.starts_with(needle.as_str()));
-        if let Some((needle, repl)) = matched {
-            out.push_str(repl);
-            pos += needle.len();
-        } else {
-            let ch = rest.chars().next().expect("non-empty slice");
-            out.push(ch);
-            pos += ch.len_utf8();
-        }
-    }
-
-    (out, kept, warning)
 }
 
 /// Mark every non-empty `text_render[i].text` entry with `"image_tokens": marker` in-place.

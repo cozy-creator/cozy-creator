@@ -96,7 +96,7 @@ pub(crate) struct AutoRoutePlan {
     pub(crate) lora_override: Option<Value>,
     /// Whitelisted tool parameters (preserving user-set node params).
     pub(crate) params: BTreeMap<String, Value>,
-    /// Compiled model-native positive prompt (with LoRA triggers and native references).
+    /// Compiled model-native positive prompt (with LoRA triggers and preserved mentions).
     pub(crate) prompt: String,
     /// Optional compiled negative prompt (present ONLY when the chosen tool declares `negative_prompt`).
     pub(crate) negative_prompt: Option<String>,
@@ -813,7 +813,8 @@ pub(crate) fn build_catalog_digest(
 pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) -> (String, String) {
     let images = rewrite::ordered_image_refs(&input.mentions);
     let draft = crate::rewrite_native::replace_cozy_mentions_for_native(
-        &input.original_prompt, &input.mentions, images.len(), rewrite::ReferenceStyle::NaturalPositional,
+        &input.original_prompt, &input.mentions, images.len(),
+        crate::rewrite_native::ReferenceStyle::NaturalPositional,
     );
     let mut system = String::from(
         "You are Cozy's expert AI creative director and model router. \
@@ -1080,7 +1081,7 @@ fn contains_trigger_ci(prompt: &str, trigger: &str) -> bool {
 ///    `face_identity`) while preserving explicit user-set node params (never silently overriding
 ///    user `aspect_ratio` / `megapixels` / `face_identity` / `duration` / `seed`).
 /// 5. `negative_prompt` is stripped unless the chosen tool declares `negative_prompt`.
-/// 6. Clean the prompt independently from the Original media that the project binds.
+/// 6. Clean the model prompt independently from the project attachments.
 pub(crate) fn validate_and_finalize_plan(
     raw_output: &str,
     router_model: Option<String>,
@@ -1231,7 +1232,7 @@ pub(crate) fn validate_and_finalize_plan(
         }
     }
 
-    // 4. Sanitize `prompt` and inject missing required LoRA triggers. The binder reads attachments from Original.
+    // 4. Sanitize `prompt`, inject missing required LoRA triggers.
     let mut prompt = rewrite::clean_prompt_output(&raw.prompt);
     if prompt.is_empty() {
         prompt = input.original_prompt.trim().to_owned();
@@ -2101,8 +2102,9 @@ mod tests {
         // CFG-free `flux-2/image` MUST strip `negative_prompt`.
         assert_eq!(plan.negative_prompt, None);
         assert_eq!(plan.provenance.negative_prompt, None);
-        // Non-angle-mention tools (`flux-2/image`) MUST NOT prepend raw `<hero>` tokens.
-        assert!(!plan.prompt.contains("<hero>"));
+        // Under xs-253 single-path mention rendering, router preserves `<hero>` so Calcifer's
+        // binder renders it once using `flux-2`'s manifest label rules (`image 1`).
+        assert!(plan.prompt.contains("<hero>"));
         assert!(
             plan.provenance
                 .warnings
@@ -2122,8 +2124,7 @@ mod tests {
                 .any(|w| w.contains("incompatible LoRA"))
         );
         assert!(
-            !plan
-                .provenance
+            plan.provenance
                 .warnings
                 .iter()
                 .any(|w| w.contains("omitted original mention"))

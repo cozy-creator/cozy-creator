@@ -152,7 +152,7 @@ impl CustomKernelFunctionSignature {
 /// Declared data-only custom GPU kernel bundle attached to a `.wasm` package manifest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomKernelBundle {
-    /// Kernel payload format (`fatbin | ptx | metallib`).
+    /// Kernel payload format (`fatbin | cubin | ptx | metallib`).
     pub format: CustomKernelFormat,
     /// Lowercase 64-hex SHA-256 digest of the kernel bundle payload.
     pub sha256: String,
@@ -162,6 +162,9 @@ pub struct CustomKernelBundle {
     /// Optional download URL (empty when pushed directly via objects).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// Target GPU architectures supported by this bundle (e.g. `["sm_89", "sm_120a", "metal"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
     /// Declared kernel function signatures exposed by this bundle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kernels: Vec<CustomKernelFunctionSignature>,
@@ -207,22 +210,16 @@ impl CustomKernelBundle {
     }
 }
 
-/// Validate manifest trust-tier consistency (`uses_custom_gpu_kernels` vs `custom_kernel_bundles`)
-/// and return the resulting [`WasmTrustTier`].
+/// Validate custom GPU kernel bundles and return the resulting [`WasmTrustTier`].
 ///
-/// Fails closed if custom kernel bundles are declared while `uses_custom_gpu_kernels` is `false`,
-/// or if `uses_custom_gpu_kernels` is `true` with invalid bundle metadata.
+/// Under `cozy.package/1`, trust tier follows directly from the presence of kernel bundles
+/// (or a legacy explicit `uses_custom_gpu_kernels: true` flag): any non-empty `bundles`
+/// validates every bundle and routes to `IsolatedCustomGpuKernel`.
 pub fn validate_custom_kernel_declaration(
     uses_custom_gpu_kernels: bool,
     bundles: &[CustomKernelBundle],
 ) -> Result<WasmTrustTier, String> {
-    if !uses_custom_gpu_kernels && !bundles.is_empty() {
-        return Err(
-            "custom_kernel_bundles declared while uses_custom_gpu_kernels is false; set uses_custom_gpu_kernels: true explicitly"
-                .into(),
-        );
-    }
-    if !uses_custom_gpu_kernels {
+    if !uses_custom_gpu_kernels && bundles.is_empty() {
         return Ok(WasmTrustTier::PureStrassen);
     }
     for bundle in bundles {
@@ -241,6 +238,7 @@ mod tests {
             sha256: "a".repeat(64),
             length: Some(4096),
             url: String::new(),
+            targets: vec!["sm_89".into()],
             kernels: vec![CustomKernelFunctionSignature {
                 name: "fused_custom_op".into(),
                 params: vec![
@@ -270,48 +268,50 @@ mod tests {
     }
 
     #[test]
-    fn trust_tier_validation_fails_closed_on_undeclared_or_malformed_bundles() {
+    fn trust_tier_validation_derives_from_bundles_and_fails_on_malformed() {
         // Pure Strassen package
         assert_eq!(
             validate_custom_kernel_declaration(false, &[]).unwrap(),
             WasmTrustTier::PureStrassen
         );
-        // Valid isolated custom kernel package
+        // Valid isolated custom kernel package (tier follows from bundles directly under cozy.package/1)
         let valid = vec![sample_bundle(CustomKernelFormat::Fatbin)];
+        assert_eq!(
+            validate_custom_kernel_declaration(false, &valid).unwrap(),
+            WasmTrustTier::IsolatedCustomGpuKernel
+        );
         assert_eq!(
             validate_custom_kernel_declaration(true, &valid).unwrap(),
             WasmTrustTier::IsolatedCustomGpuKernel
         );
-        // Undeclared bundles with uses_custom_gpu_kernels=false MUST fail loudly
-        assert!(validate_custom_kernel_declaration(false, &valid).is_err());
 
         // Bad sha256 fails
         let mut bad_sha = sample_bundle(CustomKernelFormat::Ptx);
         bad_sha.sha256 = "not-a-sha".into();
-        assert!(validate_custom_kernel_declaration(true, &[bad_sha]).is_err());
+        assert!(validate_custom_kernel_declaration(false, &[bad_sha]).is_err());
 
         // Empty kernels list fails
         let mut no_kernels = sample_bundle(CustomKernelFormat::Metallib);
         no_kernels.kernels.clear();
-        assert!(validate_custom_kernel_declaration(true, &[no_kernels]).is_err());
+        assert!(validate_custom_kernel_declaration(false, &[no_kernels]).is_err());
 
         // Duplicate kernel function name fails
         let mut dup = sample_bundle(CustomKernelFormat::Fatbin);
         dup.kernels.push(dup.kernels[0].clone());
-        assert!(validate_custom_kernel_declaration(true, &[dup]).is_err());
+        assert!(validate_custom_kernel_declaration(false, &[dup]).is_err());
 
         // Invalid kernel name fails
         let mut bad_name = sample_bundle(CustomKernelFormat::Fatbin);
         bad_name.kernels[0].name = "bad name; rm -rf".into();
-        assert!(validate_custom_kernel_declaration(true, &[bad_name]).is_err());
+        assert!(validate_custom_kernel_declaration(false, &[bad_name]).is_err());
     }
 
     #[test]
     fn interface_parse_distinguishes_pure_strassen_from_custom_gpu_kernels() {
         let pure_doc = serde_json::json!({
-            "format": "cozy.package.interface/1",
-            "application": "pkg:app",
-            "entrypoints": []
+            "format": "cozy.package/1",
+            "family": "flux2",
+            "functions": []
         });
         assert!(!crate::interface::uses_custom_gpu_kernels(&pure_doc));
         let pure_iface = crate::interface::Interface::parse(&pure_doc).expect("parse pure");
@@ -320,11 +320,14 @@ mod tests {
         assert_eq!(pure_iface.trust_tier(), WasmTrustTier::PureStrassen);
 
         let custom_doc = serde_json::json!({
-            "format": "cozy.package.interface/1",
-            "application": "pkg:custom",
-            "uses_custom_gpu_kernels": true,
-            "custom_kernel_bundles": [sample_bundle(CustomKernelFormat::Fatbin)],
-            "entrypoints": []
+            "format": "cozy.package/1",
+            "module": {
+                "sha256": "b".repeat(64),
+                "length": 1024,
+                "world": "cozy:package/host@0.1.0"
+            },
+            "kernels": [sample_bundle(CustomKernelFormat::Fatbin)],
+            "functions": []
         });
         assert!(crate::interface::uses_custom_gpu_kernels(&custom_doc));
         let custom_iface = crate::interface::Interface::parse(&custom_doc).expect("parse custom");
@@ -335,28 +338,17 @@ mod tests {
             WasmTrustTier::IsolatedCustomGpuKernel
         );
 
-        // Fail-closed checks: malformed or contradictory custom_kernel_bundles MUST fail
-        // `Interface::parse` AND fail closed to `uses_custom_gpu_kernels == true`!
+        // Fail-closed checks: malformed kernel bundles MUST fail `Interface::parse`
+        // AND fail closed to `uses_custom_gpu_kernels == true`!
         let malformed_bundles = serde_json::json!({
-            "format": "cozy.package.interface/1",
-            "application": "pkg:malformed",
-            "custom_kernel_bundles": [{"format": "fatbin", "sha256": 12345}],
-            "entrypoints": []
+            "format": "cozy.package/1",
+            "kernels": [{"format": "fatbin", "sha256": 12345}],
+            "functions": []
         });
         assert!(crate::interface::uses_custom_gpu_kernels(
             &malformed_bundles
         ));
         assert!(crate::interface::Interface::parse(&malformed_bundles).is_err());
-
-        let contradictory = serde_json::json!({
-            "format": "cozy.package.interface/1",
-            "application": "pkg:contradictory",
-            "uses_custom_gpu_kernels": false,
-            "custom_kernel_bundles": [sample_bundle(CustomKernelFormat::Cubin)],
-            "entrypoints": []
-        });
-        assert!(crate::interface::uses_custom_gpu_kernels(&contradictory));
-        assert!(crate::interface::Interface::parse(&contradictory).is_err());
 
         let wrong_type_flag = serde_json::json!({
             "format": "cozy.package.interface/1",

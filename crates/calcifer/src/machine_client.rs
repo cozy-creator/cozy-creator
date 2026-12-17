@@ -9,13 +9,12 @@
 //! unanswered PING ends them, so its runs are attached again at the service after it.
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, Mutex, RwLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use ed25519_dalek::SigningKey;
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, header};
 use rustls::{
@@ -31,11 +30,10 @@ use url::Url;
 use api::{
     error::{Envelope, Kind},
     machine::{
-        CLIENT_KEM, Event, GpuUse, HELD, HeldAnswer, HeldBytes, HeldObject, HeldRequest, LogLines,
-        PREVIEW_STEP, PROJECT_SCOPE, RENTAL_VAULT_SCOPE, Ranges, RunBatch, RunBatchAnswer,
-        RunEvent, RunList, RunRequest, RunState, SERVER_NAME, SavedOutputsRequest,
-        SavedOutputsResponse, StatusFrame, VaultRecipientRequest, VaultScopeResponse,
-        VaultUnlockRequest, VaultWrappedSlot, WorkflowEvent, WorkflowList, WorkflowRequest,
+        Event, GpuUse, HELD, HeldAnswer, HeldBytes, HeldObject, HeldRequest, LogLines,
+        PREVIEW_STEP, PROJECT_SCOPE, Ranges, RunBatch, RunBatchAnswer, RunEvent, RunList,
+        RunRequest, RunState, SERVER_NAME, SavedOutputsRequest, SavedOutputsResponse, StatusFrame,
+        VaultScopeResponse, VaultUnlockRequest, WorkflowEvent, WorkflowList, WorkflowRequest,
         WorkflowState, capability, parse_held, path,
     },
 };
@@ -128,12 +126,12 @@ pub(crate) fn record_fingerprint_auth(pin: [u8; 32], supported: bool) {
 pub(crate) enum Auth {
     /// Nothing: `status` (on rentals) answers identity and the readiness receipt only; `pair_claim`.
     None,
-    /// A fresh machine-scope cap for every request, signed by `key` for the pinned machine.
-    /// `m` is ALWAYS `sha256:<pin>` for home/peer machines and new rentals; `legacy_rental_worker`
-    /// is `Some(hub_worker_id)` ONLY for rentals, used solely when the rental's `identity_frame`
-    /// lacks `FINGERPRINT_AUTH_V1`.
+    /// A fresh machine-scope cap for every request, signed by `key` (`ML-DSA-65`) for the pinned
+    /// machine. `m` is ALWAYS `sha256:<pin>` for home/peer machines and new rentals;
+    /// `legacy_rental_worker` is `Some(hub_worker_id)` ONLY for rentals when `FINGERPRINT_AUTH_V1`
+    /// is absent.
     Key {
-        key: Arc<SigningKey>,
+        key: Arc<capability::MlDsa65Keypair>,
         pin: [u8; 32],
         legacy_rental_worker: Option<String>,
     },
@@ -181,52 +179,70 @@ impl Auth {
     }
 }
 
-/// Per-home cached FIPS 203 ML-KEM-1024 device keypair used for post-quantum rental vault
-/// unlock across restarts (`<cozy_home>/keys/device_kem.json`).
-static DEVICE_KEMS: LazyLock<Mutex<HashMap<std::path::PathBuf, Arc<project_vault::wrap::MlKem1024Keypair>>>> =
-    LazyLock::new(Mutex::default);
+/// Per-home cached 32-byte local device scratch vault secret (`<cozy_home>/keys/scratch-vault.key`,
+/// mode `0o600`), used to derive SPKI-bound `scratch:<hex>` worker vaults for non-project runs.
+static SCRATCH_SECRETS: LazyLock<
+    Mutex<HashMap<std::path::PathBuf, Arc<project_vault::wrap::ScratchVaultSecret>>>,
+> = LazyLock::new(Mutex::default);
 
-/// Loads (or creates on first use with `0o600`) this device's FIPS 203 ML-KEM-1024 keypair at
-/// `<home>/keys/device_kem.json`.
-pub(crate) fn load_device_kem(
+/// Loads (or creates on first use with `0o600`) this device's 32-byte scratch vault secret at
+/// `<home>/keys/scratch-vault.key`.
+pub(crate) fn load_scratch_secret(
     home: &platform::paths::Home,
-) -> Option<Arc<project_vault::wrap::MlKem1024Keypair>> {
-    let path = home.keys().join("device_kem.json");
-    let mut cache = DEVICE_KEMS.lock().unwrap_or_else(|e| e.into_inner());
+) -> Option<Arc<project_vault::wrap::ScratchVaultSecret>> {
+    let path = home.keys().join("scratch-vault.key");
+    let mut cache = SCRATCH_SECRETS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = cache.get(&path) {
         return Some(existing.clone());
     }
-    match project_vault::wrap::MlKem1024Keypair::load_or_create(&path) {
-        Ok(kp) => {
-            let kp = Arc::new(kp);
-            cache.insert(path, kp.clone());
-            Some(kp)
+    match project_vault::wrap::ScratchVaultSecret::load_or_create(&path) {
+        Ok(secret) => {
+            let secret = Arc::new(secret);
+            cache.insert(path, secret.clone());
+            Some(secret)
         }
         Err(error) => {
-            tracing::warn!(path = %path.display(), "failed to load/create device ML-KEM-1024 keypair: {error}");
+            tracing::warn!(
+                path = %path.display(),
+                "failed to load/create local scratch vault secret: {error}"
+            );
             None
         }
     }
 }
 
+/// Process-wide in-memory cache mapping pinned leaf SHA-256 (`pin`) -> verified
+/// `worker_spki_id = SHA-256(SubjectPublicKeyInfo DER)`. Populated strictly inside
+/// [`Pinned::verify_server_cert`] after verifying `SHA-256(end_entity) == pin`.
+static PIN_SPKI_IDS: LazyLock<RwLock<HashMap<[u8; 32], [u8; 32]>>> = LazyLock::new(RwLock::default);
+
+fn record_pin_spki(pin: [u8; 32], spki_id: [u8; 32]) {
+    PIN_SPKI_IDS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(pin, spki_id);
+}
+
+/// Returns the verified `worker_spki_id` observed for `pin` in this Calcifer process, if any.
+pub(crate) fn cached_pin_spki(pin: [u8; 32]) -> Option<[u8; 32]> {
+    PIN_SPKI_IDS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pin)
+        .copied()
+}
+
 /// Remote `Cozy-Project-Scope` binding on a [`Machine`] handle.
 #[derive(Clone)]
 enum RemoteProjectScope {
-    /// Header-only scope ID without key material in RAM (e.g., when a project is locked locally).
-    /// Attaches `Cozy-Project-Scope` but NEVER auto-unlocks `423 project_locked`.
+    /// Header-only scope ID without key material in RAM (used in tests or locked-project checks).
+    /// Attaches `Cozy-Project-Scope` but NEVER auto-unlocks `423 vault_locked`.
+    #[cfg(test)]
     HeaderOnly(String),
-    /// Unlocked RAM-only scope derived from `ProjectSecret`. Attaches `Cozy-Project-Scope` and
-    /// auto-unlocks `423 project_locked` with `client_key_only: true` once per request.
+    /// Unlocked RAM-only encrypted project binder derived from `ProjectSecret`.
+    /// Lazily derives SPKI-bound `(project:<hex>, K_proj_worker_W)` in RAM and auto-unlocks
+    /// `423 vault_locked` once per request.
     Unlocked(crate::project::vault::ProjectWorkerScope),
-}
-
-impl RemoteProjectScope {
-    fn scope_id(&self) -> &str {
-        match self {
-            Self::HeaderOnly(id) => id.as_str(),
-            Self::Unlocked(scope) => scope.scope_id.as_str(),
-        }
-    }
 }
 
 /// One machine, reached at `address` (`host:port`) — or across multiple candidate peer addresses
@@ -236,10 +252,11 @@ pub(crate) struct Machine {
     origin: Arc<RwLock<Url>>,
     candidates: Arc<Vec<String>>,
     pin: [u8; 32],
+    spki_id: Arc<OnceLock<[u8; 32]>>,
     auth: Auth,
     control: reqwest::Client,
     private: Option<crate::private_io::Scope>,
-    kem: Option<Arc<project_vault::wrap::MlKem1024Keypair>>,
+    scratch_secret: Option<Arc<project_vault::wrap::ScratchVaultSecret>>,
     project_scope: Option<RemoteProjectScope>,
 }
 
@@ -283,15 +300,22 @@ impl Machine {
         let initial = candidates.first().map(String::as_str).unwrap_or(address);
         let origin = Url::parse(&format!("https://{initial}/"))
             .map_err(|e| Error::Unreachable(format!("the machine's address {initial}: {e}")))?;
-        let control = builder(pin, &[b"h2"]).build().map_err(transport)?;
+        let spki_id = Arc::new(OnceLock::new());
+        if let Some(cached) = cached_pin_spki(pin) {
+            let _ = spki_id.set(cached);
+        }
+        let control = builder(pin, &[b"h2"], spki_id.clone())
+            .build()
+            .map_err(transport)?;
         Ok(Self {
             origin: Arc::new(RwLock::new(origin)),
             candidates: Arc::new(candidates),
             pin,
+            spki_id,
             auth,
             control,
             private: None,
-            kem: None,
+            scratch_secret: None,
             project_scope: None,
         })
     }
@@ -319,8 +343,14 @@ impl Machine {
         Self { private: Some(scope), ..self.clone() }
     }
 
-    pub(crate) fn with_kem(&self, kem: Arc<project_vault::wrap::MlKem1024Keypair>) -> Self {
-        Self { kem: Some(kem), ..self.clone() }
+    pub(crate) fn with_scratch_secret(
+        &self,
+        secret: Arc<project_vault::wrap::ScratchVaultSecret>,
+    ) -> Self {
+        Self {
+            scratch_secret: Some(secret),
+            ..self.clone()
+        }
     }
 
     pub(crate) fn with_project_scope(
@@ -338,6 +368,75 @@ impl Machine {
         Self {
             project_scope: Some(RemoteProjectScope::HeaderOnly(scope.into())),
             ..self.clone()
+        }
+    }
+
+    /// Returns the verified `worker_spki_id` (`SHA-256(SubjectPublicKeyInfo DER)`) if already
+    /// captured from a pinned TLS handshake with this worker.
+    pub(crate) fn cached_spki_id(&self) -> Option<[u8; 32]> {
+        if let Some(&spki) = self.spki_id.get() {
+            return Some(spki);
+        }
+        if let Some(spki) = cached_pin_spki(self.pin) {
+            let _ = self.spki_id.set(spki);
+            return Some(spki);
+        }
+        None
+    }
+
+    /// Returns the verified `worker_spki_id` of this worker's pinned TLS leaf.
+    ///
+    /// Fast path returns immediately from `OnceLock` / process-wide pin cache (zero overhead).
+    /// Cold path completes one lightweight pinned-TLS `GET /v1/health` probe to populate the
+    /// verified leaf's SPKI digest and warm the HTTP/2 connection.
+    pub(crate) async fn ensure_spki_id(&self) -> Result<[u8; 32], Error> {
+        if let Some(spki) = self.cached_spki_id() {
+            return Ok(spki);
+        }
+        let req = self
+            .control
+            .get(self.url(path::HEALTH, &[]))
+            .timeout(STATUS_WAIT);
+        let _ = req.send().await.map_err(transport)?;
+        self.cached_spki_id().ok_or_else(|| {
+            Error::Transport(
+                "pinned TLS handshake completed without capturing worker SubjectPublicKeyInfo".into(),
+            )
+        })
+    }
+
+    /// Whether the active remote scope binder requires `worker_spki_id` to derive its
+    /// `Cozy-Project-Scope` header before issuing a data request.
+    fn active_scope_needs_spki(&self) -> bool {
+        if self.private.is_some() || !matches!(self.auth, Auth::Key { .. }) {
+            return false;
+        }
+        match &self.project_scope {
+            Some(RemoteProjectScope::Unlocked(_)) => true,
+            #[cfg(test)]
+            Some(RemoteProjectScope::HeaderOnly(_)) => false,
+            None => self.scratch_secret.is_some(),
+        }
+    }
+
+    /// Computes the active `Cozy-Project-Scope` header value from the currently cached
+    /// `worker_spki_id` (if known).
+    fn current_scope_header(&self) -> Option<String> {
+        if self.private.is_some() || !matches!(self.auth, Auth::Key { .. }) {
+            return None;
+        }
+        match &self.project_scope {
+            #[cfg(test)]
+            Some(RemoteProjectScope::HeaderOnly(id)) => Some(id.clone()),
+            Some(RemoteProjectScope::Unlocked(binder)) => {
+                let spki = self.cached_spki_id()?;
+                binder.scope_id_for_worker(&spki)
+            }
+            None => {
+                let secret = self.scratch_secret.as_ref()?;
+                let spki = self.cached_spki_id()?;
+                secret.scope_id(&spki).ok()
+            }
         }
     }
 
@@ -384,18 +483,36 @@ impl Machine {
         }
     }
 
-    /// Sends a request built by `build`, recording the response's `Date` header on every answer
-    /// (including `401`/`403` refusals). If refused with `401 capability_expired`, retries once
-    /// with a freshly minted capability on the target machine's observed clock. If refused with
-    /// `423 machine_locked` (default rental scope locked after worker restart), unwraps the
-    /// ML-KEM-1024 wrapped slot using this device's KEM keypair, calls `POST /v1/unlock`, and
-    /// retries once seamlessly. If refused with `423 project_locked` (or bodyless `HEAD` `423`)
-    /// AND this handle carries an unlocked RAM-only `ProjectWorkerScope`, automatically calls
-    /// `POST /v1/vault-scopes/{scope_id}/unlock` with `client_key_only: true` and retries once.
-    /// When no `ProjectWorkerScope` is active (local project locked), `423 project_locked` is
-    /// NEVER auto-unlocked and is surfaced cleanly.
+    /// Sends a data request built by `build`, ensuring `worker_spki_id` is captured first when a
+    /// remote scope binder (`ProjectWorkerScope` or `ScratchVaultSecret`) is active so
+    /// `Cozy-Project-Scope` is attached on the first attempt.
+    ///
+    /// - Records the response's `Date` header on every answer (including `401`/`403` refusals).
+    /// - Retries once on `401 capability_expired` with a freshly minted capability.
+    /// - On `423 vault_locked` (or bodyless `HEAD` `423`), derives the SPKI-bound
+    ///   `(scope_id_W, K_scope_worker_W)` in RAM when an unlockable scope binder is active,
+    ///   calls `POST /v1/vault-scopes/{scope_id_W}/unlock`, and retries once seamlessly.
+    /// - Never auto-unlocks a `HeaderOnly` / locked project scope.
     async fn send(&self, build: impl Fn() -> RequestBuilder) -> Result<Response, Error> {
+        self.send_inner(true, build).await
+    }
+
+    /// Sends a scope-independent control request (`GET /v1/status`, `GET /v1/health`,
+    /// `POST /v1/keepalive`, pairing, explicit vault lock/unlock) without running a separate
+    /// SPKI pre-probe first (its own pinned TLS handshake captures `worker_spki_id`).
+    async fn send_control(&self, build: impl Fn() -> RequestBuilder) -> Result<Response, Error> {
+        self.send_inner(false, build).await
+    }
+
+    async fn send_inner(
+        &self,
+        need_spki: bool,
+        build: impl Fn() -> RequestBuilder,
+    ) -> Result<Response, Error> {
         self.ensure_rental_audience().await;
+        if need_spki && self.active_scope_needs_spki() && self.cached_spki_id().is_none() {
+            self.ensure_spki_id().await?;
+        }
         let first = match send_with_pin(self.pin, build()).await {
             Err(Error::Refused { status: 401, error }) if error.code == "capability_expired" => {
                 send_with_pin(self.pin, build()).await
@@ -403,17 +520,13 @@ impl Machine {
             other => other,
         };
         match first {
-            Err(Error::Refused { status: 423, error }) if error.code == "machine_locked" => {
-                if self.try_auto_unlock_rental(&error).await? {
-                    send_with_pin(self.pin, build()).await
-                } else {
-                    Err(Error::Refused { status: 423, error })
-                }
-            }
             Err(Error::Refused { status: 423, error })
-                if error.code == "project_locked" || error.code == "http_423" =>
+                if matches!(
+                    error.code.as_str(),
+                    "vault_locked" | "project_locked" | "http_423"
+                ) =>
             {
-                if self.try_auto_unlock_project(&error).await? {
+                if self.try_auto_unlock_scope(&error).await? {
                     send_with_pin(self.pin, build()).await
                 } else {
                     Err(Error::Refused { status: 423, error })
@@ -423,14 +536,32 @@ impl Machine {
         }
     }
 
-    /// Attempts to auto-unlock the active `client_key_only` remote project scope when a worker
-    /// responds with `423 project_locked`.
+    /// Attempts to auto-unlock the active SPKI-bound worker vault scope (`project:<hex>` or
+    /// `scratch:<hex>`) when a worker responds with `423 vault_locked`.
     ///
-    /// Only unlocks when `self.project_scope` holds an unlocked RAM-only `ProjectWorkerScope`
-    /// derived from `ProjectSecret` (never via device KEM and never when the local project is
-    /// locked).
-    async fn try_auto_unlock_project(&self, error: &api::error::Error) -> Result<bool, Error> {
-        let Some(RemoteProjectScope::Unlocked(scope)) = self.project_scope.as_ref() else {
+    /// Only unlocks when an active RAM-only binder (`ProjectWorkerScope` or `ScratchVaultSecret`)
+    /// can deterministically derive `(scope_id_W, K_scope_worker_W)` for this worker's verified
+    /// TLS SPKI. Never auto-unlocks a locked/header-only project scope.
+    async fn try_auto_unlock_scope(&self, error: &api::error::Error) -> Result<bool, Error> {
+        if self.private.is_some() || !matches!(self.auth, Auth::Key { .. }) {
+            return Ok(false);
+        }
+        let derived = match &self.project_scope {
+            #[cfg(test)]
+            Some(RemoteProjectScope::HeaderOnly(_)) => return Ok(false),
+            Some(RemoteProjectScope::Unlocked(binder)) => {
+                let spki = self.ensure_spki_id().await?;
+                binder.for_worker(&spki)
+            }
+            None => match &self.scratch_secret {
+                Some(secret) => {
+                    let spki = self.ensure_spki_id().await?;
+                    secret.derive_scope(&spki).ok()
+                }
+                None => return Ok(false),
+            },
+        };
+        let Some((scope_id, key)) = derived else {
             return Ok(false);
         };
         if let Some(refused_scope) = error
@@ -438,116 +569,39 @@ impl Machine {
             .as_ref()
             .and_then(|meta| meta.get("scope"))
             .and_then(|v| v.as_str())
-            && refused_scope != scope.scope_id
+            && refused_scope != scope_id
         {
             return Ok(false);
         }
         let body = VaultUnlockRequest {
-            key_b64: STANDARD.encode(scope.key.as_bytes()),
-            client_key_only: true,
-            client_kem_pk_b64: None,
+            key_b64: STANDARD.encode(key.as_bytes()),
         };
-        let req = authorized(
-            self.control.request(
-                Method::POST,
-                self.url(path::VAULT_SCOPE_UNLOCK, &[&scope.scope_id]),
-            ),
-            &self.auth,
+        let first = send_with_pin(
+            self.pin,
+            self.request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[&scope_id])
+                .json(&body),
         )
-        .json(&body);
-        send_with_pin(self.pin, req).await?;
-        Ok(true)
-    }
-
-    /// Attempts to unwrap the `__rental__` scope key from a `423 machine_locked` refusal (or
-    /// fresh `GET /v1/status`) using this device's FIPS 203 ML-KEM-1024 keypair and call
-    /// `POST /v1/unlock`. Never touches `client_key_only` project vaults.
-    async fn try_auto_unlock_rental(&self, error: &api::error::Error) -> Result<bool, Error> {
-        let Some(kem) = self.kem.as_ref() else {
-            return Ok(false);
-        };
-        let slot_from_meta = error
-            .metadata
-            .as_ref()
-            .and_then(|meta| meta.get("slot"))
-            .and_then(|v| serde_json::from_value::<VaultWrappedSlot>(v.clone()).ok());
-        let slot = match slot_from_meta {
-            Some(slot) => Some(slot),
-            None => {
-                let req = self
-                    .request(Method::GET, path::STATUS, &[])
-                    .timeout(STATUS_WAIT)
-                    .header(header::ACCEPT, "application/json");
-                let resp = send_with_pin(self.pin, req).await?;
-                let frame: StatusFrame = json(resp).await?;
-                frame
-                    .vault_scopes
-                    .into_iter()
-                    .find(|s| s.scope == RENTAL_VAULT_SCOPE && !s.client_key_only && s.locked)
-                    .and_then(|s| s.slot)
+        .await;
+        match first {
+            Err(Error::Refused { status: 401, error }) if error.code == "capability_expired" => {
+                send_with_pin(
+                    self.pin,
+                    self.request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[&scope_id])
+                        .json(&body),
+                )
+                .await?;
             }
-        };
-        let Some(slot) = slot else {
-            return Ok(false);
-        };
-        self.unwrap_and_unlock_rental_slot(kem, &slot).await
-    }
-
-    /// Proactively unlocks the `__rental__` scope when a `StatusFrame` reports `vault_locked == true`
-    /// and carries a wrapped ML-KEM-1024 slot for this device.
-    pub(crate) async fn unlock_rental_from_frame(&self, frame: &StatusFrame) -> Result<bool, Error> {
-        if !frame.vault_locked {
-            return Ok(false);
+            other => {
+                other?;
+            }
         }
-        let Some(kem) = self.kem.as_ref() else {
-            return Ok(false);
-        };
-        let Some(slot) = frame
-            .vault_scopes
-            .iter()
-            .find(|s| s.scope == RENTAL_VAULT_SCOPE && !s.client_key_only && s.locked)
-            .and_then(|s| s.slot.as_ref())
-        else {
-            return Ok(false);
-        };
-        self.unwrap_and_unlock_rental_slot(kem, slot).await
-    }
-
-    async fn unwrap_and_unlock_rental_slot(
-        &self,
-        kem: &project_vault::wrap::MlKem1024Keypair,
-        slot: &VaultWrappedSlot,
-    ) -> Result<bool, Error> {
-        let wrapped = project_vault::wrap::WrappedSlot {
-            algorithm: slot.algorithm.clone(),
-            key_id: slot.key_id.clone(),
-            kem_ct_b64: slot.kem_ct_b64.clone(),
-            nonce_b64: slot.nonce_b64.clone(),
-            wrapped_b64: slot.wrapped_b64.clone(),
-        };
-        let aad = project_vault::wrap::WorkerKeybag::wrap_aad(RENTAL_VAULT_SCOPE);
-        let Ok(key) = project_vault::wrap::unwrap_key_mlkem1024(
-            &wrapped,
-            kem.secret_key(),
-            kem.public_key(),
-            &aad,
-        ) else {
-            return Ok(false);
-        };
-        let body = VaultUnlockRequest {
-            key_b64: STANDARD.encode(*key),
-            client_key_only: false,
-            client_kem_pk_b64: Some(STANDARD.encode(kem.public_key())),
-        };
-        let req = self.request(Method::POST, path::UNLOCK, &[]).json(&body);
-        send_with_pin(self.pin, req).await?;
         Ok(true)
     }
 
     /// Feature/authentication probe before any private file bytes cross the wire.
     pub(crate) async fn probe_private(&self) -> Result<(), Error> {
         let capability: api::machine::ProjectExecutionCapabilities =
-            json(self.send(|| self.request(Method::GET, path::HEALTH, &[])).await?).await?;
+            json(self.send_control(|| self.request(Method::GET, path::HEALTH, &[])).await?).await?;
         if !capability.ready() {
             return Err(Error::Refused { status: 409, error: Box::new(api::error::Error::new(
                 Kind::Conflict, "project_execution_unavailable", "This worker cannot protect project execution storage.",
@@ -581,20 +635,15 @@ impl Machine {
                 .header(api::machine::LOCAL_PRIVATE_DESCRIPTOR, scope.descriptor_header())
                 .header(api::machine::LOCAL_PRIVATE_TOKEN, token);
         }
-        if matches!(self.auth, Auth::Key { .. })
-            && let Some(kem) = &self.kem
-        {
-            request = request.header(CLIENT_KEM, STANDARD.encode(kem.public_key()));
-        }
-        if let Some(scope) = &self.project_scope {
-            request = request.header(PROJECT_SCOPE, scope.scope_id());
+        if let Some(scope_id) = self.current_scope_header() {
+            request = request.header(PROJECT_SCOPE, scope_id);
         }
         request
     }
 
     /// A bulk lane: HTTP/1.1 connections of its own. Dropping it closes them.
     pub(crate) fn bulk(&self) -> Result<Bulk, Error> {
-        let client = builder(self.pin, &[])
+        let client = builder(self.pin, &[], self.spki_id.clone())
             .http1_only()
             .build()
             .map_err(transport)?;
@@ -608,7 +657,7 @@ impl Machine {
     pub(crate) async fn status(&self) -> Result<StatusFrame, Error> {
         let first = async {
             let resp = self
-                .send(|| {
+                .send_control(|| {
                     self.request(Method::GET, path::STATUS, &[])
                         .timeout(STATUS_WAIT)
                         .header(header::ACCEPT, "application/json")
@@ -621,7 +670,7 @@ impl Machine {
             Err(Error::Unreachable(_)) if self.candidates.len() > 1 => {
                 self.select_reachable().await?;
                 let resp = self
-                    .send(|| {
+                    .send_control(|| {
                         self.request(Method::GET, path::STATUS, &[])
                             .timeout(STATUS_WAIT)
                             .header(header::ACCEPT, "application/json")
@@ -641,7 +690,7 @@ impl Machine {
             self.select_reachable().await?;
         }
         let resp = self
-            .send(|| {
+            .send_control(|| {
                 self.request(Method::GET, path::STATUS, &[])
                     .header(header::ACCEPT, "text/event-stream")
             })
@@ -658,11 +707,11 @@ impl Machine {
 
     /// Starts a rental's idle clock over; answers the frame with the new deadline.
     pub(crate) async fn keepalive(&self) -> Result<StatusFrame, Error> {
-        json(self.send(|| self.request(Method::POST, path::KEEPALIVE, &[])).await?).await
+        json(self.send_control(|| self.request(Method::POST, path::KEEPALIVE, &[])).await?).await
     }
 
     pub(crate) async fn remove_model(&self, asked: &api::machine::RemoveModel) -> Result<api::machine::RemovedModel, Error> {
-        json(self.send(|| self.request(Method::POST, path::MODELS_REMOVE, &[]).json(asked)).await?).await
+        json(self.send_control(|| self.request(Method::POST, path::MODELS_REMOVE, &[]).json(asked)).await?).await
     }
 
     /// Mints a short-lived single-use pairing offer on this machine (`POST /v1/pair/offer`).
@@ -670,13 +719,13 @@ impl Machine {
         &self,
         req: &api::machine::PairOfferRequest,
     ) -> Result<api::machine::PairOfferResponse, Error> {
-        json(self.send(|| self.request(Method::POST, path::PAIR_OFFER, &[]).json(req)).await?).await
+        json(self.send_control(|| self.request(Method::POST, path::PAIR_OFFER, &[]).json(req)).await?).await
     }
 
     /// Tells a paired peer machine to remove this computer's link key from its allowlist
     /// (`POST /v1/pair/leave`). Best-effort on `cozy machine end <peer>`.
     pub(crate) async fn pair_leave(&self) -> Result<(), Error> {
-        self.send(|| {
+        self.send_control(|| {
             self.request(Method::POST, path::PAIR_LEAVE, &[])
                 .timeout(Duration::from_secs(5))
         })
@@ -964,71 +1013,13 @@ impl Machine {
         }
     }
 
-    /// Unlocks (or initializes) a worker vault scope (`POST /v1/unlock` when `scope` is `None`,
-    /// or `POST /v1/vault-scopes/{scope}/unlock` when `Some`).
-    pub(crate) async fn unlock_vault(
-        &self,
-        scope: Option<&str>,
-        key: &[u8; 32],
-        client_key_only: bool,
-    ) -> Result<VaultScopeResponse, Error> {
-        let body = VaultUnlockRequest {
-            key_b64: STANDARD.encode(key),
-            client_key_only,
-            client_kem_pk_b64: (!client_key_only)
-                .then(|| self.kem.as_ref().map(|k| STANDARD.encode(k.public_key())))
-                .flatten(),
-        };
-        let resp = match scope {
-            None => {
-                self.send(|| self.request(Method::POST, path::UNLOCK, &[]).json(&body))
-                    .await?
-            }
-            Some(scope) => {
-                self.send(|| {
-                    self.request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[scope])
-                        .json(&body)
-                })
-                .await?
-            }
-        };
-        json(resp).await
-    }
-
-    /// Locks a worker vault scope (`POST /v1/lock` when `scope` is `None`, or
-    /// `POST /v1/vault-scopes/{scope}/lock` when `Some`), immediately zeroizing its key in RAM.
-    pub(crate) async fn lock_vault(&self, scope: Option<&str>) -> Result<VaultScopeResponse, Error> {
-        let resp = match scope {
-            None => self.send(|| self.request(Method::POST, path::LOCK, &[])).await?,
-            Some(scope) => {
-                self.send(|| self.request(Method::POST, path::VAULT_SCOPE_LOCK, &[scope]))
-                    .await?
-            }
-        };
-        json(resp).await
-    }
-
     /// Locks a specific remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`),
     /// flushing its `journal.czvb1`, dropping its SQLite handle, and zeroizing its key in RAM.
     pub(crate) async fn lock_vault_scope(&self, scope: &str) -> Result<VaultScopeResponse, Error> {
-        self.lock_vault(Some(scope)).await
-    }
-
-    /// Registers an ML-KEM-1024 public key as a recipient for a device-key-wrapped scope.
-    pub(crate) async fn register_vault_recipient(
-        &self,
-        scope: &str,
-        public_key: &[u8],
-    ) -> Result<(), Error> {
-        let body = VaultRecipientRequest {
-            public_key_b64: STANDARD.encode(public_key),
-        };
-        self.send(|| {
-            self.request(Method::POST, path::VAULT_SCOPE_RECIPIENTS, &[scope])
-                .json(&body)
-        })
-        .await
-        .map(|_| ())
+        let resp = self
+            .send_control(|| self.request(Method::POST, path::VAULT_SCOPE_LOCK, &[scope]))
+            .await?;
+        json(resp).await
     }
 
     /// Launches a detached sandboxed `.wasm` workflow (`POST /v1/workflows`).
@@ -1353,10 +1344,11 @@ pub(crate) struct Bulk {
 
 impl Bulk {
     async fn handle_bulk_locked(&self, error: &api::error::Error) -> Result<bool, Error> {
-        if error.code == "machine_locked" {
-            self.machine.try_auto_unlock_rental(error).await
-        } else if error.code == "project_locked" {
-            self.machine.try_auto_unlock_project(error).await
+        if matches!(
+            error.code.as_str(),
+            "vault_locked" | "project_locked" | "http_423"
+        ) {
+            self.machine.try_auto_unlock_scope(error).await
         } else {
             Ok(false)
         }
@@ -1372,6 +1364,9 @@ impl Bulk {
         background: bool,
     ) -> Result<Vec<HeldObject>, Error> {
         self.machine.ensure_rental_audience().await;
+        if self.machine.active_scope_needs_spki() && self.machine.cached_spki_id().is_none() {
+            self.machine.ensure_spki_id().await?;
+        }
         let body: reqwest::Body = body.into();
         let retry_body = body.as_bytes().map(|b| reqwest::Body::from(b.to_vec()));
         let build = |b: reqwest::Body| {
@@ -1411,6 +1406,9 @@ impl Bulk {
         background: bool,
     ) -> Result<Ranges, Error> {
         self.machine.ensure_rental_audience().await;
+        if self.machine.active_scope_needs_spki() && self.machine.cached_spki_id().is_none() {
+            self.machine.ensure_spki_id().await?;
+        }
         let body: reqwest::Body = body.into();
         let retry_body = body.as_bytes().map(|b| reqwest::Body::from(b.to_vec()));
         let build = |b: reqwest::Body| {
@@ -1592,8 +1590,12 @@ fn client_name() -> &'static str {
     })
 }
 
-fn builder(pin: [u8; 32], alpn: &[&[u8]]) -> reqwest::ClientBuilder {
-    let mut tls = tls(Arc::new(Pinned::new(pin)));
+fn builder(
+    pin: [u8; 32],
+    alpn: &[&[u8]],
+    spki_id: Arc<OnceLock<[u8; 32]>>,
+) -> reqwest::ClientBuilder {
+    let mut tls = tls(Arc::new(Pinned::with_spki_slot(pin, spki_id)));
     tls.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     // A machine's answer never sends this client anywhere else: a pod is not trusted that far.
     tensorfs::fetch::http(&[]).expect("the webpki roots alone")
@@ -1891,14 +1893,21 @@ struct Pinned {
     provider: Arc<CryptoProvider>,
     /// The leaf the peer presented last.
     seen: Mutex<Option<Vec<u8>>>,
+    /// Verified `SHA-256(SubjectPublicKeyInfo DER)` of the pinned TLS leaf certificate.
+    spki_id: Arc<OnceLock<[u8; 32]>>,
 }
 
 impl Pinned {
     fn new(pin: [u8; 32]) -> Self {
+        Self::with_spki_slot(pin, Arc::new(OnceLock::new()))
+    }
+
+    fn with_spki_slot(pin: [u8; 32], spki_id: Arc<OnceLock<[u8; 32]>>) -> Self {
         Self {
             pin,
-            provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            provider: api::tls::pq_crypto_provider(),
             seen: Mutex::default(),
+            spki_id,
         }
     }
 }
@@ -1914,6 +1923,13 @@ impl ServerCertVerifier for Pinned {
     ) -> Result<ServerCertVerified, rustls::Error> {
         *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(end_entity.to_vec());
         if Sha256::digest(end_entity.as_ref()).as_slice() == self.pin {
+            let spki = project_vault::wrap::x509_spki_sha256(end_entity.as_ref()).map_err(|err| {
+                rustls::Error::General(format!(
+                    "the machine's pinned TLS leaf has an invalid SubjectPublicKeyInfo: {err}"
+                ))
+            })?;
+            let _ = self.spki_id.set(spki);
+            record_pin_spki(self.pin, spki);
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
@@ -2163,41 +2179,14 @@ mod tests {
         use sha2::{Digest as _, Sha256};
         use std::sync::Arc;
 
-        let dir = tempfile::tempdir().unwrap();
-        let cert_path = dir.path().join("cert.pem");
-        let key_path = dir.path().join("key.pem");
-        let status = std::process::Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-subj",
-                "/CN=calcifer-test",
-                "-days",
-                "2",
-                "-keyout",
-                key_path.to_str().unwrap(),
-                "-out",
-                cert_path.to_str().unwrap(),
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("openssl req");
-        assert!(status.success(), "openssl cert generation failed");
-
-        let cert_pem = std::fs::read(&cert_path).unwrap();
-        let key_pem = std::fs::read(&key_path).unwrap();
-        let cert_der = CertificateDer::from_pem_slice(&cert_pem).unwrap();
+        let (cert_pem, key_pem) = api::tls::mint_mldsa65_leaf(api::machine::SERVER_NAME)
+            .expect("mint ML-DSA-65 leaf");
+        let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap();
         let pin: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
-        let key_der = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let key_der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        let provider = api::tls::pq_crypto_provider();
         let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der)
@@ -2238,14 +2227,14 @@ mod tests {
             response::{IntoResponse, Response},
             routing::get,
         };
-        use ed25519_dalek::SigningKey;
+        use api::machine::capability::MlDsa65Keypair;
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
 
         for skew_secs in [2700_i64, -2700_i64] {
-            let key = SigningKey::from_bytes(&[if skew_secs > 0 { 41_u8 } else { 42_u8 }; 32]);
+            let key = MlDsa65Keypair::from_seed(&[if skew_secs > 0 { 41_u8 } else { 42_u8 }; 32]).unwrap();
             let verifying = key.verifying_key();
             let attempts = Arc::new(AtomicUsize::new(0));
             let expected_pin = Arc::new(std::sync::OnceLock::<[u8; 32]>::new());
@@ -2368,11 +2357,11 @@ mod tests {
             response::{IntoResponse, Response},
             routing::get,
         };
-        use ed25519_dalek::SigningKey;
+        use api::machine::capability::MlDsa65Keypair;
         use std::sync::Arc;
 
         for modern in [true, false] {
-            let key = SigningKey::from_bytes(&[if modern { 43_u8 } else { 44_u8 }; 32]);
+            let key = MlDsa65Keypair::from_seed(&[if modern { 43_u8 } else { 44_u8 }; 32]).unwrap();
             let verifying = key.verifying_key();
             let expected_pin = Arc::new(std::sync::OnceLock::<[u8; 32]>::new());
             let hub_worker_id = "hub-worker-029";
@@ -2488,85 +2477,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn machine_client_auto_unlocks_mlkem1024_rental_and_never_auto_unlocks_project_scope() {
+    async fn machine_client_auto_unlocks_spki_scratch_scope_and_never_auto_unlocks_locked_project_scope() {
         use axum::{
             Router,
             body::Bytes,
+            extract::Path,
             http::{HeaderMap, StatusCode},
             response::IntoResponse,
             routing::{get, post},
         };
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        use ed25519_dalek::SigningKey;
+        use api::machine::capability::MlDsa65Keypair;
         use std::sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         };
 
-        let signing_key = SigningKey::from_bytes(&[77_u8; 32]);
-        let kem = Arc::new(project_vault::wrap::MlKem1024Keypair::generate().unwrap());
-        let rental_key: [u8; 32] = [0xAB; 32];
-        let aad = project_vault::wrap::WorkerKeybag::wrap_aad(api::machine::RENTAL_VAULT_SCOPE);
-        let wrapped = project_vault::wrap::wrap_key_mlkem1024(&rental_key, kem.public_key(), &aad)
-            .unwrap();
-        let api_slot = api::machine::VaultWrappedSlot {
-            algorithm: wrapped.algorithm,
-            key_id: wrapped.key_id,
-            kem_ct_b64: wrapped.kem_ct_b64,
-            nonce_b64: wrapped.nonce_b64,
-            wrapped_b64: wrapped.wrapped_b64,
-        };
+        let signing_key = MlDsa65Keypair::from_seed(&[77_u8; 32]).unwrap();
+        let scratch_secret = Arc::new(project_vault::wrap::ScratchVaultSecret::from_bytes([0xAB; 32]));
 
         let unlocked = Arc::new(AtomicBool::new(false));
         let unlock_calls = Arc::new(AtomicUsize::new(0));
-        let saw_kem_header = Arc::new(AtomicBool::new(false));
+        let saw_scope = Arc::new(std::sync::Mutex::new(Option::<String>::None));
 
         let router = Router::new()
+            .route("/v1/health", get(|| async { StatusCode::NO_CONTENT }))
             .route(
                 "/v1/runs",
                 get({
                     let unlocked = unlocked.clone();
-                    let api_slot = api_slot.clone();
-                    let saw_kem_header = saw_kem_header.clone();
+                    let saw_scope = saw_scope.clone();
                     move |headers: HeaderMap| {
                         let unlocked = unlocked.clone();
-                        let api_slot = api_slot.clone();
-                        let saw_kem_header = saw_kem_header.clone();
+                        let saw_scope = saw_scope.clone();
                         async move {
-                            if headers.contains_key(api::machine::CLIENT_KEM) {
-                                saw_kem_header.store(true, Ordering::SeqCst);
-                            }
-                            if headers.contains_key(api::machine::PROJECT_SCOPE) {
-                                // Encrypted project scope: client_key_only, slot: null -> NEVER auto-unlocked!
+                            let scope = headers
+                                .get(api::machine::PROJECT_SCOPE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default()
+                                .to_owned();
+                            if scope.starts_with("project:") {
                                 return (
                                     StatusCode::LOCKED,
                                     axum::Json(serde_json::json!({
                                         "error": {
                                             "kind": "conflict",
-                                            "code": "project_locked",
+                                            "code": "vault_locked",
                                             "message": "project scope locked",
                                             "metadata": {
-                                                "scope": "project:secret",
-                                                "client_key_only": true,
-                                                "slot": null
+                                                "scope": scope
                                             }
                                         }
                                     })),
                                 )
                                     .into_response();
                             }
+                            *saw_scope.lock().unwrap() = Some(scope.clone());
                             if !unlocked.load(Ordering::SeqCst) {
                                 return (
                                     StatusCode::LOCKED,
                                     axum::Json(serde_json::json!({
                                         "error": {
                                             "kind": "conflict",
-                                            "code": "machine_locked",
-                                            "message": "rental vault locked after restart",
+                                            "code": "vault_locked",
+                                            "message": "scratch scope locked",
                                             "metadata": {
-                                                "scope": api::machine::RENTAL_VAULT_SCOPE,
-                                                "client_key_only": false,
-                                                "slot": api_slot
+                                                "scope": scope
                                             }
                                         }
                                     })),
@@ -2586,27 +2562,26 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/unlock",
+                "/v1/vault-scopes/{scope}/unlock",
                 post({
                     let unlocked = unlocked.clone();
                     let unlock_calls = unlock_calls.clone();
-                    move |body: Bytes| {
+                    move |Path(scope): Path<String>, body: Bytes| {
                         let unlocked = unlocked.clone();
                         let unlock_calls = unlock_calls.clone();
                         async move {
                             let req: api::machine::VaultUnlockRequest =
                                 serde_json::from_slice(&body).unwrap();
                             let got = STANDARD.decode(&req.key_b64).unwrap();
-                            assert_eq!(got.as_slice(), &rental_key);
-                            assert!(!req.client_key_only);
+                            assert_eq!(got.len(), 32);
+                            assert!(scope.starts_with("scratch:"));
                             unlock_calls.fetch_add(1, Ordering::SeqCst);
                             unlocked.store(true, Ordering::SeqCst);
                             (
                                 StatusCode::OK,
                                 axum::Json(api::machine::VaultScopeResponse {
-                                    scope: api::machine::RENTAL_VAULT_SCOPE.into(),
+                                    scope,
                                     locked: false,
-                                    client_key_only: false,
                                 }),
                             )
                                 .into_response()
@@ -2626,25 +2601,28 @@ mod tests {
             },
         )
         .unwrap()
-        .with_kem(kem);
+        .with_scratch_secret(scratch_secret.clone());
 
-        // 1. Default rental scope auto-unwraps ML-KEM-1024 slot -> POST /v1/unlock -> retries seamlessly!
+        // 1. Non-project scratch scope captures SPKI -> sends Cozy-Project-Scope: scratch:<hex> ->
+        //    auto-unlocks via POST /v1/vault-scopes/{scope}/unlock -> retries seamlessly!
         let list = machine.runs(0, 10).await.expect("auto-unlock + retry should succeed");
         assert!(list.runs.is_empty());
         assert_eq!(unlock_calls.load(Ordering::SeqCst), 1);
-        assert!(saw_kem_header.load(Ordering::SeqCst));
+        let spki = machine.cached_spki_id().expect("SPKI must be captured after handshake");
+        let expected_scratch = scratch_secret.scope_id(&spki).unwrap();
+        assert_eq!(saw_scope.lock().unwrap().as_deref(), Some(expected_scratch.as_str()));
 
-        // 2. Project-scoped 423 project_locked is NEVER auto-unlocked by device KEM key!
+        // 2. Locked project (HeaderOnly) 423 vault_locked is NEVER auto-unlocked!
         let project_machine = machine.with_project_scope_id("project:secret");
         let err = project_machine
             .runs(0, 10)
             .await
-            .expect_err("project_locked must never be auto-unlocked with device key");
+            .expect_err("locked project scope must never be auto-unlocked");
         match err {
             super::Error::Refused { status: 423, error } => {
-                assert_eq!(error.code, "project_locked");
+                assert_eq!(error.code, "vault_locked");
             }
-            other => panic!("expected 423 project_locked, got {other:?}"),
+            other => panic!("expected 423 vault_locked, got {other:?}"),
         }
         assert_eq!(unlock_calls.load(Ordering::SeqCst), 1);
 
@@ -2652,9 +2630,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_to_end_real_engine_project_scope_auto_unlock_lock_and_cross_client_recovery() {
+    async fn end_to_end_real_engine_spki_bound_worker_vaults_multi_worker_isolation_and_cross_client_recovery() {
+        use api::machine::capability::MlDsa65Keypair;
         use bytes::Bytes;
-        use ed25519_dalek::SigningKey;
         use sha2::{Digest as _, Sha256};
         use std::sync::Arc;
 
@@ -2698,98 +2676,136 @@ mod tests {
             None
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let key_a = SigningKey::from_bytes(&[0x31u8; 32]);
-        let key_b = SigningKey::from_bytes(&[0x32u8; 32]);
-        let kem_a = Arc::new(project_vault::wrap::MlKem1024Keypair::generate().unwrap());
-        let kem_b = Arc::new(project_vault::wrap::MlKem1024Keypair::generate().unwrap());
+        let dir_1 = tempfile::tempdir().unwrap();
+        let dir_2 = tempfile::tempdir().unwrap();
+        let key_a = MlDsa65Keypair::from_seed(&[0x31u8; 32]).unwrap();
+        let key_b = MlDsa65Keypair::from_seed(&[0x32u8; 32]).unwrap();
+        let scratch_a = Arc::new(project_vault::wrap::ScratchVaultSecret::from_bytes([0x61; 32]));
+        let scratch_b = Arc::new(project_vault::wrap::ScratchVaultSecret::from_bytes([0x62; 32]));
 
-        let server = engine::in_process::SealedVaultWorkerServer::start(
-            dir.path(),
-            vec![
-                key_a.verifying_key().to_bytes(),
-                key_b.verifying_key().to_bytes(),
-            ],
+        let server_1 = engine::in_process::SealedVaultWorkerServer::start(
+            dir_1.path(),
+            vec![key_a.verifying_key(), key_b.verifying_key()],
         )
         .await
-        .expect("start real sealed-vault Engine HTTP server");
+        .expect("start real sealed-vault Engine HTTP server 1");
 
-        let client_a = super::Machine::new(
-            server.address(),
-            server.cert_pin(),
+        let server_2 = engine::in_process::SealedVaultWorkerServer::start(
+            dir_2.path(),
+            vec![key_a.verifying_key(), key_b.verifying_key()],
+        )
+        .await
+        .expect("start real sealed-vault Engine HTTP server 2");
+
+        assert_ne!(
+            server_1.spki_id(),
+            server_2.spki_id(),
+            "two distinct workers must have distinct TLS SubjectPublicKeyInfo digests"
+        );
+
+        let key_a = Arc::new(key_a);
+        let key_b = Arc::new(key_b);
+
+        let client_a_w1 = super::Machine::new(
+            server_1.address(),
+            server_1.cert_pin(),
             super::Auth::Key {
-                key: Arc::new(key_a),
-                pin: server.cert_pin(),
+                key: key_a.clone(),
+                pin: server_1.cert_pin(),
                 legacy_rental_worker: None,
             },
         )
         .unwrap()
-        .with_kem(kem_a);
+        .with_scratch_secret(scratch_a.clone());
 
-        let client_b = super::Machine::new(
-            server.address(),
-            server.cert_pin(),
+        let client_a_w2 = super::Machine::new(
+            server_2.address(),
+            server_2.cert_pin(),
             super::Auth::Key {
-                key: Arc::new(key_b),
-                pin: server.cert_pin(),
+                key: key_a.clone(),
+                pin: server_2.cert_pin(),
                 legacy_rental_worker: None,
             },
         )
         .unwrap()
-        .with_kem(kem_b);
+        .with_scratch_secret(scratch_a.clone());
 
-        // Create a real ProjectSecret (via Keybag) and derive ProjectWorkerScope in RAM.
+        let client_b_w1 = super::Machine::new(
+            server_1.address(),
+            server_1.cert_pin(),
+            super::Auth::Key {
+                key: key_b.clone(),
+                pin: server_1.cert_pin(),
+                legacy_rental_worker: None,
+            },
+        )
+        .unwrap()
+        .with_scratch_secret(scratch_b);
+
+        // Create a real ProjectSecret (via Keybag) and derive RAM-only ProjectWorkerScope binder.
         let created = project_vault::Keybag::create(
             "proj-e2e-alpha",
             project_vault::SecretString::from("correct horse battery staple".to_owned()),
         )
         .unwrap();
-        let scope_a = crate::project::vault::ProjectWorkerScope::derive(&created.secret)
-            .expect("derive worker scope from ProjectSecret");
-        assert!(scope_a.scope_id.starts_with("project:"));
-        assert!(!scope_a.scope_id.contains("proj-e2e-alpha"));
+        let binder_a = crate::project::vault::ProjectWorkerScope::derive(&created.secret)
+            .expect("derive worker scope binder from ProjectSecret");
 
-        // Debug representation must redact the symmetric key.
-        let debug_repr = format!("{scope_a:?}");
+        // Debug representation must redact the intermediate root.
+        let debug_repr = format!("{binder_a:?}");
         assert!(debug_repr.contains("[REDACTED]"));
-        assert!(!debug_repr.contains(&hex::encode(scope_a.key.as_bytes())));
+
+        // Same ProjectSecret MUST derive DIFFERENT scope_id AND DIFFERENT K_proj_worker on Worker 1 vs Worker 2!
+        let (scope_w1, key_w1) = binder_a.for_worker(&server_1.spki_id()).unwrap();
+        let (scope_w2, key_w2) = binder_a.for_worker(&server_2.spki_id()).unwrap();
+        assert!(scope_w1.starts_with("project:"));
+        assert!(scope_w2.starts_with("project:"));
+        assert!(!scope_w1.contains("proj-e2e-alpha"));
+        assert_ne!(scope_w1, scope_w2, "Worker 1 and Worker 2 MUST receive different scope_id");
+        assert_ne!(
+            key_w1.as_bytes(),
+            key_w2.as_bytes(),
+            "Worker 1 and Worker 2 MUST receive different K_proj_worker"
+        );
 
         // Unencrypted / locked local folder returns None from worker_scope_for_project.
-        assert!(crate::project::vault::worker_scope_for_project(dir.path()).is_none());
+        assert!(crate::project::vault::worker_scope_for_project(dir_1.path()).is_none());
 
-        let canary = b"CANARY_TRACK_A_SECRET_OBJECT_BYTES_991122334455";
+        let canary = b"CANARY_TRACK_D_SECRET_OBJECT_BYTES_991122334455";
         let digest_hex = hex::encode(Sha256::digest(canary));
         let digest = format!("sha256:{digest_hex}");
 
-        // 1. Client A with unlocked ProjectSecret sends PUT + GET + HEAD + held via
-        //    Machine::with_project_scope(Some(scope)) -> auto-unlocks `project:<opaque_id>`
-        //    with `client_key_only: true, slots: {}` on 423 project_locked and succeeds!
-        let scoped_a = client_a.with_project_scope(Some(scope_a.clone()));
-        let held_ranges = scoped_a
+        // 1. Client A talks to BOTH Worker 1 and Worker 2 with the SAME ProjectWorkerScope binder!
+        let scoped_a_w1 = client_a_w1.with_project_scope(Some(binder_a.clone()));
+        let scoped_a_w2 = client_a_w2.with_project_scope(Some(binder_a.clone()));
+
+        let held_ranges_1 = scoped_a_w1
             .put_object(&digest, Bytes::from_static(canary))
             .await
-            .expect("PUT /v1/objects/{digest} should auto-unlock project scope and succeed");
-        assert_eq!(api::machine::held_bytes(&held_ranges), canary.len() as u64);
+            .expect("PUT on Worker 1 should capture SPKI, auto-unlock scope_w1, and succeed");
+        assert_eq!(api::machine::held_bytes(&held_ranges_1), canary.len() as u64);
+        assert_eq!(scoped_a_w1.cached_spki_id(), Some(server_1.spki_id()));
 
-        let downloaded = scoped_a
-            .get_object(&digest)
+        let held_ranges_2 = scoped_a_w2
+            .put_object(&digest, Bytes::from_static(canary))
             .await
-            .expect("GET /v1/objects/{digest} should succeed inside unlocked scope");
-        assert_eq!(downloaded.as_ref(), canary);
-        assert_eq!(
-            scoped_a.head_object(&digest).await.expect("HEAD should succeed"),
-            canary.len() as u64
-        );
-        let held_list = scoped_a
+            .expect("PUT on Worker 2 should capture SPKI, auto-unlock scope_w2, and succeed");
+        assert_eq!(api::machine::held_bytes(&held_ranges_2), canary.len() as u64);
+        assert_eq!(scoped_a_w2.cached_spki_id(), Some(server_2.spki_id()));
+
+        assert_eq!(scoped_a_w1.get_object(&digest).await.unwrap().as_ref(), canary);
+        assert_eq!(scoped_a_w2.get_object(&digest).await.unwrap().as_ref(), canary);
+        assert_eq!(scoped_a_w1.head_object(&digest).await.unwrap(), canary.len() as u64);
+        let held_list = scoped_a_w1
             .held_many(std::slice::from_ref(&digest))
             .await
             .expect("POST /v1/objects/held should succeed");
         assert_eq!(api::machine::held_bytes(&held_list[0].ranges), canary.len() as u64);
 
-        // Verify Bulk::put also respects Cozy-Project-Scope and auto-unlocks!
-        let canary_bulk = b"CANARY_TRACK_A_BULK_OBJECT_BYTES_77889900";
+        // Verify Bulk::put also derives SPKI-bound Cozy-Project-Scope and succeeds!
+        let canary_bulk = b"CANARY_TRACK_D_BULK_OBJECT_BYTES_77889900";
         let bulk_digest = format!("sha256:{}", hex::encode(Sha256::digest(canary_bulk)));
-        let bulk_lane = scoped_a.bulk().unwrap();
+        let bulk_lane = scoped_a_w1.bulk().unwrap();
         let bulk_held = bulk_lane
             .put(
                 &bulk_digest,
@@ -2801,75 +2817,218 @@ mod tests {
             .expect("Bulk::put should succeed inside unlocked project scope");
         assert_eq!(api::machine::held_bytes(&bulk_held), canary_bulk.len() as u64);
 
-        // 2. Lock the remote project scope -> a Calcifer handle WITHOUT ProjectSecret
-        //    (local project locked) gets 423 project_locked and CANNOT auto-unlock!
-        let lock_resp = client_a
-            .lock_vault_scope(&scope_a.scope_id)
+        // 2. EVEN WHILE Client A has Worker 1 unlocked, Client B WITHOUT ProjectSecret
+        //    (HeaderOnly pointing at scope_w1) gets 423 vault_locked and CANNOT piggyback!
+        let err = client_b_w1
+            .with_project_scope_id(&scope_w1)
+            .get_object(&digest)
+            .await
+            .expect_err("Client B without ProjectSecret MUST get 423 vault_locked even while Client A has scope unlocked");
+        match err {
+            super::Error::Refused { status: 423, error } => {
+                assert_eq!(error.code, "vault_locked");
+                assert_eq!(
+                    error.metadata.as_ref().unwrap()["scope"],
+                    serde_json::json!(scope_w1)
+                );
+            }
+            other => panic!("expected 423 vault_locked for Client B without secret, got {other:?}"),
+        }
+
+        // 3. Non-project scratch run on Worker 1 uses SPKI-bound `scratch:<hex>` and is isolated!
+        let scratch_payload = b"CANARY_TRACK_D_SCRATCH_OBJECT_554433";
+        let scratch_digest = format!("sha256:{}", hex::encode(Sha256::digest(scratch_payload)));
+        client_a_w1
+            .put_object(&scratch_digest, Bytes::from_static(scratch_payload))
+            .await
+            .expect("non-project scratch PUT should auto-unlock scratch:<hex>");
+        assert_eq!(
+            client_a_w1.get_object(&scratch_digest).await.unwrap().as_ref(),
+            scratch_payload
+        );
+        // Project scope cannot see scratch scope's object.
+        assert!(matches!(
+            scoped_a_w1.get_object(&scratch_digest).await,
+            Err(super::Error::Refused { status: 404, .. })
+        ));
+
+        // 4. Lock Worker 1's project scope -> Client A without secret (HeaderOnly) gets 423!
+        let lock_resp = client_a_w1
+            .lock_vault_scope(&scope_w1)
             .await
             .expect("POST /v1/vault-scopes/{scope}/lock should succeed");
         assert!(lock_resp.locked);
-        assert!(lock_resp.client_key_only);
 
-        let locked_client_a = client_a.with_project_scope_id(&scope_a.scope_id);
-        let err = locked_client_a
+        let err = client_a_w1
+            .with_project_scope_id(&scope_w1)
             .get_object(&digest)
             .await
-            .expect_err("locked Calcifer handle without ProjectSecret must get 423 project_locked");
-        match err {
-            super::Error::Refused { status: 423, error } => {
-                assert_eq!(error.code, "project_locked");
-            }
-            other => panic!("expected 423 project_locked, got {other:?}"),
-        }
+            .expect_err("locked handle without ProjectSecret must get 423 vault_locked");
+        assert!(matches!(err, super::Error::Refused { status: 423, .. }));
 
-        // 3. A second Calcifer client (different Ed25519 key!) holding the same ProjectSecret
-        //    derives the exact same ProjectWorkerScope, auto-unlocks on 423 project_locked,
-        //    and downloads the exact bytes back!
+        // 5. Client B (different Ed25519 key!) holding the SAME ProjectSecret derives the exact
+        //    same SPKI-bound `(scope_w1, key_w1)`, auto-unlocks on 423 vault_locked, and recovers!
         let unlocked_secret_b = created
             .keybag
             .unlock(project_vault::Credential::Passphrase(
                 project_vault::SecretString::from("correct horse battery staple".to_owned()),
             ))
             .unwrap();
-        let scope_b = crate::project::vault::ProjectWorkerScope::derive(&unlocked_secret_b)
-            .expect("derive worker scope on client B");
-        assert_eq!(scope_a.scope_id, scope_b.scope_id);
-        assert_eq!(scope_a.key.as_bytes(), scope_b.key.as_bytes());
+        let binder_b = crate::project::vault::ProjectWorkerScope::derive(&unlocked_secret_b)
+            .expect("derive worker scope binder on client B");
+        let (scope_b_w1, key_b_w1) = binder_b.for_worker(&server_1.spki_id()).unwrap();
+        assert_eq!(scope_w1, scope_b_w1);
+        assert_eq!(key_w1.as_bytes(), key_b_w1.as_bytes());
 
-        let scoped_b = client_b.with_project_scope(Some(scope_b.clone()));
-        let got_from_b = scoped_b
-            .get_object(&digest)
-            .await
-            .expect("client B with ProjectSecret should auto-unlock on 423 and read object");
-        assert_eq!(got_from_b.as_ref(), canary);
-        let got_bulk_from_b = scoped_b
-            .get_object(&bulk_digest)
-            .await
-            .expect("client B should also read bulk-uploaded object");
-        assert_eq!(got_bulk_from_b.as_ref(), canary_bulk);
+        let scoped_b_w1 = client_b_w1.with_project_scope(Some(binder_b.clone()));
+        assert_eq!(
+            scoped_b_w1
+                .get_object(&digest)
+                .await
+                .expect("client B with ProjectSecret should auto-unlock on 423 and recover")
+                .as_ref(),
+            canary
+        );
+        assert_eq!(
+            scoped_b_w1
+                .get_object(&bulk_digest)
+                .await
+                .expect("client B should also recover bulk-uploaded object")
+                .as_ref(),
+            canary_bulk
+        );
 
-        // Lock again and verify DELETE auto-unlocks cleanly too when uploader's unlocked handle is used.
-        client_b.lock_vault_scope(&scope_b.scope_id).await.unwrap();
-        scoped_a
+        // Lock again and verify DELETE auto-unlocks cleanly too.
+        client_b_w1.lock_vault_scope(&scope_w1).await.unwrap();
+        scoped_a_w1
             .delete_object(&bulk_digest)
             .await
-            .expect("DELETE /v1/objects/{digest} should auto-unlock and succeed for uploader");
-        client_a.lock_vault_scope(&scope_a.scope_id).await.unwrap();
+            .expect("DELETE /v1/objects/{digest} should auto-unlock and succeed");
+        client_a_w1.lock_vault_scope(&scope_w1).await.unwrap();
+        client_a_w2.lock_vault_scope(&scope_w2).await.unwrap();
 
-        // 4. On-disk engine scan confirms ZERO plaintext canary bytes and
-        //    `"client_key_only": true`, `"slots": {}` in `keybag.json`!
-        let engine_dir = server.engine_dir();
-        assert!(
-            scan_dir_contains(engine_dir, canary).is_empty(),
-            "plaintext canary leaked on worker disk!"
+        // 6. On-disk audit on BOTH workers: ZERO plaintext canary bytes, ZERO key bytes,
+        //    and keybag.json is version 2 with ZERO `slots` and ZERO `client_key_only`!
+        for (engine_dir, scope_id, key) in [
+            (server_1.engine_dir(), &scope_w1, &key_w1),
+            (server_2.engine_dir(), &scope_w2, &key_w2),
+        ] {
+            assert!(
+                scan_dir_contains(engine_dir, canary).is_empty(),
+                "plaintext canary leaked on worker disk!"
+            );
+            assert!(
+                scan_dir_contains(engine_dir, canary_bulk).is_empty(),
+                "plaintext bulk canary leaked on worker disk!"
+            );
+            assert!(
+                scan_dir_contains(engine_dir, key.as_bytes()).is_empty(),
+                "raw vault key bytes leaked on worker disk!"
+            );
+            let keybag = find_keybag_json(engine_dir, scope_id)
+                .expect("expected version-2 keybag.json for SPKI-bound scope");
+            assert_eq!(keybag["version"], serde_json::json!(2));
+            assert_eq!(keybag["scope_id"], serde_json::json!(scope_id));
+            assert!(keybag.get("slots").is_none(), "keybag v2 must have ZERO slots field");
+            assert!(
+                keybag.get("client_key_only").is_none(),
+                "keybag v2 must have ZERO client_key_only field"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mldsa65_auth_and_pq_tls_negotiates_mlkem1024_and_mldsa65() {
+        use api::machine::{
+            StatusFrame,
+            capability::{MlDsa65Keypair, SCHEME, verify},
+            path,
+        };
+        use axum::{Json, Router, http::HeaderMap, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let kp = Arc::new(MlDsa65Keypair::from_seed(&[0x88u8; 32]).expect("ml-dsa-65 keypair"));
+        let expected_vk = kp.verifying_key();
+        let verified_mldsa = Arc::new(AtomicBool::new(false));
+        let verified_flag = verified_mldsa.clone();
+        let vk_for_route = expected_vk.clone();
+
+        let router = Router::new().route(
+            path::STATUS,
+            get(move |headers: HeaderMap| {
+                let verified_flag = verified_flag.clone();
+                let vk_for_route = vk_for_route.clone();
+                async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix(SCHEME))
+                        .expect("Cozy-Cap header");
+                    let payload_b64 = auth.split_once('.').unwrap().0;
+                    let payload = base64::Engine::decode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        payload_b64,
+                    )
+                    .unwrap();
+                    let grant: api::machine::capability::Grant =
+                        serde_json::from_slice(&payload).unwrap();
+                    assert!(grant.key.starts_with(api::machine::capability::ML_DSA_65_KEY_ID_PREFIX));
+                    let now = super::local_unix_secs();
+                    let (_g, signer) = verify(
+                        auth,
+                        &grant.machine,
+                        std::slice::from_ref(&vk_for_route),
+                        now,
+                        "",
+                    )
+                    .expect("ML-DSA-65 Cozy-Cap must verify");
+                    assert_eq!(signer, vk_for_route);
+                    verified_flag.store(true, Ordering::SeqCst);
+                    Json(StatusFrame::default())
+                }
+            }),
         );
-        assert!(
-            scan_dir_contains(engine_dir, canary_bulk).is_empty(),
-            "plaintext bulk canary leaked on worker disk!"
+
+        let (addr, pin, task) = spawn_pinned_tls_router(router).await;
+
+        // 1) Prove Calcifer's real `tls(Pinned::new(pin))` negotiates pure `NamedGroup::MLKEM1024`
+        //    against an ML-DSA-65 X.509 leaf (ZERO ECC!).
+        let tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from(api::machine::SERVER_NAME).unwrap();
+        let tls_stream = tokio_rustls::TlsConnector::from(Arc::new(super::tls(Arc::new(
+            super::Pinned::new(pin),
+        ))))
+        .connect(name, tcp)
+        .await
+        .expect("Calcifer pure PQ TLS handshake");
+        assert_eq!(
+            tls_stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name()),
+            Some(rustls::NamedGroup::MLKEM1024),
+            "Calcifer pinned TLS client must negotiate pure MLKEM1024"
         );
-        let keybag = find_keybag_json(engine_dir, &scope_a.scope_id)
-            .expect("expected keybag.json for remote project scope");
-        assert_eq!(keybag["client_key_only"], serde_json::json!(true));
-        assert_eq!(keybag["slots"], serde_json::json!({}));
+        drop(tls_stream);
+
+        // 2) Prove `Machine` with `Auth::Key` (`ML-DSA-65`) authenticates over HTTP/2 + pinned PQ TLS.
+        let machine = super::Machine::new(
+            &addr,
+            pin,
+            super::Auth::Key {
+                key: kp,
+                pin,
+                legacy_rental_worker: None,
+            },
+        )
+        .unwrap();
+        let _status = machine.status().await.expect("ML-DSA-65 status call");
+        assert!(verified_mldsa.load(Ordering::SeqCst));
+
+        task.abort();
     }
 }

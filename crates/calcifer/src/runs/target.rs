@@ -664,13 +664,13 @@ pub(crate) async fn installed_release(api: &Arc<Api>, hub: &str, package: &str, 
     Ok((card.release, moved, cozy))
 }
 
-/// The card of `release`, with its requirements: `v0.2.0` for the release named `0.2.0` too.
+/// The card of `release`: `v0.2.0` for the release named `0.2.0` too.
 async fn card_of(api: &Arc<Api>, hub: &str, package: &str, release: &str) -> Result<Card, Error> {
     let hubs = &api.machines.hubs;
     let root = hubs.home().root();
     let client = || hubs.reader(hub);
-    match (cards::card_requiring(client, root, hub, package, release).await, release.strip_prefix('v')) {
-        (Err(e), Some(bare)) if e.kind == Kind::NotFound => cards::card_requiring(client, root, hub, package, bare).await,
+    match (cards::card(client, root, hub, package, release).await, release.strip_prefix('v')) {
+        (Err(e), Some(bare)) if e.kind == Kind::NotFound => cards::card(client, root, hub, package, bare).await,
         (card, _) => card,
     }
 }
@@ -861,7 +861,7 @@ impl Releases {
                 return;
             };
             let root = api.machines.hubs.home().root().to_path_buf();
-            let fetch = cards::card_requiring(|| Ok(reader), &root, &hub, &package, newest);
+            let fetch = cards::card(|| Ok(reader), &root, &hub, &package, newest);
             match tokio::time::timeout(BUILTIN_REFRESH_TIMEOUT, fetch).await {
                 Ok(Ok(card)) => {
                     tracing::debug!(

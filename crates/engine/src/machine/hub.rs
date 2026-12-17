@@ -2,9 +2,11 @@
 //! plus the granted CA): rental authority, the speed report and release. Each request is signed by
 //! the machine's leaf key, which the Hub pinned when it reached the machine at its provider's address.
 use super::grant::HubGrant;
+use ::api::{
+    hub::{types, Credential, WorkerSigner},
+    machine::capability::MlDsa65VerifyingKey,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ed25519_dalek::VerifyingKey;
-use ::api::hub::{types, Credential, WorkerSigner};
 use std::{
     io,
     sync::{
@@ -82,8 +84,8 @@ impl Hub {
         })
     }
 
-    /// The rental's current authorized keys and their lease, and the floor it holds its first download to.
-    pub(crate) async fn authorized_keys(&self) -> Result<(Vec<VerifyingKey>, Duration, Option<types::WorkerLinkFloor>), Refusal> {
+    /// The rental's current authorized FIPS 204 `ML-DSA-65` keys and their lease, and the floor it holds its first download to.
+    pub(crate) async fn authorized_keys(&self) -> Result<(Vec<MlDsa65VerifyingKey>, Duration, Option<types::WorkerLinkFloor>), Refusal> {
         let answer = self.client.get_worker_authorized_keys().await;
         let document = self.heard(answer)?;
         let invalid = || Refusal::Transport("rental authority metadata is invalid".into(), None);
@@ -97,10 +99,9 @@ impl Hub {
         let keys = (document.authorized_keys.iter())
             .filter_map(|spelled| {
                 let key = (URL_SAFE_NO_PAD.decode(spelled).ok())
-                    .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
-                    .and_then(|raw| VerifyingKey::from_bytes(&raw).ok());
+                    .and_then(|raw| MlDsa65VerifyingKey::from_bytes(&raw).ok());
                 if key.is_none() {
-                    tracing::warn!("the Hub's lease names a key that is not an Ed25519 public key; it is not admitted: {spelled}");
+                    tracing::warn!("the Hub's lease names a key that is not an ML-DSA-65 public key; it is not admitted: {spelled}");
                 }
                 key
             })

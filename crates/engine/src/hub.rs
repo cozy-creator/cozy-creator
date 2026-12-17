@@ -708,16 +708,15 @@ impl Catalog {
         block(self.hub.get_model(org, name))
     }
 
-    /// The exact files of one committed release for this machine's CPU and selected Python:
-    /// its documents' bytes and its wheels behind presigned URLs, which expire.
+    /// The exact files of one committed release for this machine's CPU architecture:
+    /// its manifest and optional `.wasm`/kernel downloads behind presigned URLs.
     pub(crate) fn install_plan(
         &self,
         org: &str,
         name: &str,
         release: &str,
-        python_version: Option<&str>,
     ) -> Result<types::PackageInstallPlan, ::api::hub::Error> {
-        block(self.hub.get_package_download_plan(org, name, release, python_version, Some(std::env::consts::ARCH)))
+        block(self.hub.get_package_download_plan(org, name, release, Some(std::env::consts::ARCH)))
     }
 }
 

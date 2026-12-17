@@ -22,7 +22,7 @@ use api::{
     ids::RunId,
     machine as v1,
 };
-use ed25519_dalek::SigningKey;
+use api::machine::capability::MlDsa65Keypair;
 use ::api::hub::{Client, types};
 use sha2::{Digest as _, Sha256};
 use serde::{Deserialize, Serialize};
@@ -2634,16 +2634,16 @@ pub(crate) const DISK_GB: u32 = 300;
 /// What an order's name begins with: a handle Calcifer mints, shown as its [`placeholder`] until its Hub names the host.
 const HANDLE: &str = "rent-";
 
-/// The Hub's request for renting `sku` in `shape`, under a fresh alias and signing key.
-fn request(sku: &str, shape: Shape) -> (types::RentalRequest, String, SigningKey) {
-    let mut random = [0; 68];
+/// The Hub's request for renting `sku` in `shape`, under a fresh alias and FIPS 204 `ML-DSA-65` signing key.
+fn request(sku: &str, shape: Shape) -> (types::RentalRequest, String, MlDsa65Keypair) {
+    let mut random = [0; 36];
     getrandom::fill(&mut random).expect("the OS provides randomness");
     let alias = format!("{HANDLE}{}", hex::encode(&random[..4]));
-    let signer = SigningKey::from_bytes(random[36..].try_into().expect("32 bytes"));
+    let signer = MlDsa65Keypair::generate().expect("ML-DSA-65 rental signing key");
     let request = types::RentalRequest {
         accelerator_count: shape.gpus.map(i64::from),
         container_disk_gb: Some(i64::from(shape.disk_gb.unwrap_or(DISK_GB))),
-        creator_public_key: URL_SAFE_NO_PAD.encode(signer.verifying_key().to_bytes()),
+        creator_public_key: URL_SAFE_NO_PAD.encode(signer.public_key()),
         fallbacks: shape.fallbacks,
         // The Hub holds a media plane's token hash; machines serve bytes over Read instead.
         media_token_sha256: hex::encode(Sha256::digest(&random[4..36])),

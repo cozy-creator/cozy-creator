@@ -537,6 +537,7 @@ impl InProcessHost {
                 webrtc: None,
                 player: grant.webrtc_reach.clone(),
                 webrtc_bound,
+                webrtc_cert: std::sync::OnceLock::new(),
                 store_logs: store.root().join("logs"),
                 store: layout.store.clone(),
                 logs,
@@ -1351,7 +1352,7 @@ impl InProcessMachine {
     /// Fetches the machine's current status frame.
     pub async fn status(&self) -> Result<v1::StatusFrame, InProcessError> {
         self.scoped(async move {
-            let frame = machine_status::frame(&self.identity, &self.runs, self.actor, None).await?;
+            let frame = machine_status::frame(&self.identity, &self.runs, self.actor).await?;
             Ok(frame)
         })
         .await
@@ -1364,7 +1365,7 @@ impl InProcessMachine {
         let runs = self.runs.clone();
         let actor = self.actor;
         let frames = crate::private_io::request_optional(scope, async move {
-            machine_status::watch(identity, runs, actor, None)
+            machine_status::watch(identity, runs, actor)
         })
         .await;
         Ok(Box::pin(frames.map(|item| item.map_err(InProcessError::from))))
@@ -1381,7 +1382,7 @@ impl InProcessMachine {
         }
         let lifecycle = self.identity.lifecycle.clone();
         blocking(&self.runs, move |_| lifecycle.renew()).await?;
-        let frame = machine_status::frame(&self.identity, &self.runs, self.actor, None).await?;
+        let frame = machine_status::frame(&self.identity, &self.runs, self.actor).await?;
         Ok(frame)
     }
 
@@ -2003,15 +2004,14 @@ pub struct VaultPeerServer {
 
 impl VaultPeerServer {
     /// Starts an isolated pinned-TLS HTTP/2 Engine `/v1/vaults/*` peer server rooted at `root`.
-    /// `peers` lists each authorized controller's Ed25519 verifying key bytes and its [`v1::PeerTier`].
+    /// `peers` lists each authorized controller's FIPS 204 `ML-DSA-65` verifying key and its [`v1::PeerTier`].
     pub async fn start(
         root: &Path,
         _worker_id: &str,
         quota_bytes: u64,
-        peers: Vec<([u8; 32], v1::PeerTier)>,
+        peers: Vec<(::api::machine::capability::MlDsa65VerifyingKey, v1::PeerTier)>,
     ) -> io::Result<Self> {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-        use ed25519_dalek::VerifyingKey;
         use hyper_util::{
             rt::{TokioExecutor, TokioIo},
             server::conn::auto,
@@ -2027,9 +2027,7 @@ impl VaultPeerServer {
 
         let mut verifying = Vec::with_capacity(peers.len());
         let mut tiers = std::collections::HashMap::with_capacity(peers.len());
-        for (raw_key, tier) in peers {
-            let vk = VerifyingKey::from_bytes(&raw_key)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+        for (vk, tier) in peers {
             tiers.insert(URL_SAFE_NO_PAD.encode(vk.as_bytes()), tier);
             verifying.push(vk);
         }
@@ -2122,15 +2120,18 @@ impl Drop for VaultPeerServer {
 pub struct SealedVaultWorkerServer {
     address: String,
     cert_pin: [u8; 32],
+    spki_id: [u8; 32],
     engine_dir: PathBuf,
     task: tokio::task::AbortHandle,
 }
 
 impl SealedVaultWorkerServer {
     /// Starts an isolated pinned-TLS HTTP/2 + HTTP/1.1 Engine server rooted at `dir` accepting
-    /// machine capabilities signed by any Ed25519 verifying key in `client_keys`.
-    pub async fn start(dir: &Path, client_keys: Vec<[u8; 32]>) -> io::Result<Self> {
-        use ed25519_dalek::VerifyingKey;
+    /// machine capabilities signed by any FIPS 204 ML-DSA-65 verifying key in `client_keys`.
+    pub async fn start(
+        dir: &Path,
+        client_keys: Vec<::api::machine::capability::MlDsa65VerifyingKey>,
+    ) -> io::Result<Self> {
         use hyper_util::{
             rt::{TokioExecutor, TokioIo},
             server::conn::auto,
@@ -2142,6 +2143,8 @@ impl SealedVaultWorkerServer {
         let layout = crate::machine::grant::Layout::new(&root, None);
         let lifetime = crate::machine::identity::open(&layout)?;
         let cert_pin: [u8; 32] = Sha256::digest(&lifetime.cert_der).into();
+        let spki_id = project_vault::wrap::x509_spki_sha256(&lifetime.cert_der)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
         let tls_config = crate::api::tls(&lifetime.key_pem, &lifetime.cert_der)?;
         let acceptor = TlsAcceptor::from(Arc::new(tls_config));
 
@@ -2179,12 +2182,7 @@ impl SealedVaultWorkerServer {
             Some(origin),
         )?;
 
-        let mut verifying = Vec::with_capacity(client_keys.len());
-        for raw_key in client_keys {
-            let vk = VerifyingKey::from_bytes(&raw_key)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-            verifying.push(vk);
-        }
+        let verifying = client_keys;
         let fingerprint = ::api::ids::Digest::from_bytes(cert_pin).to_string();
         let authority = crate::api::auth::Authority {
             worker_id: fingerprint.clone(),
@@ -2206,6 +2204,7 @@ impl SealedVaultWorkerServer {
             webrtc: None,
             player: crate::machine::player::Reach::default(),
             webrtc_bound: None,
+            webrtc_cert: std::sync::OnceLock::new(),
             store: store_dir,
             store_logs,
             logs,
@@ -2264,6 +2263,7 @@ impl SealedVaultWorkerServer {
         Ok(Self {
             address: addr.to_string(),
             cert_pin,
+            spki_id,
             engine_dir,
             task,
         })
@@ -2275,6 +2275,10 @@ impl SealedVaultWorkerServer {
 
     pub fn cert_pin(&self) -> [u8; 32] {
         self.cert_pin
+    }
+
+    pub fn spki_id(&self) -> [u8; 32] {
+        self.spki_id
     }
 
     pub fn engine_dir(&self) -> &Path {
@@ -2298,7 +2302,7 @@ mod tests {
         published::Publisher,
         service::Service,
     };
-    use ed25519_dalek::SigningKey;
+    use ::api::machine::capability::MlDsa65Keypair;
 
     fn test_machine(dir: &Path) -> InProcessMachine {
         let root = dir.join("root");
@@ -2326,14 +2330,14 @@ mod tests {
         )
         .unwrap();
 
-        let key = SigningKey::from_bytes(&[7_u8; 32]);
+        let key = MlDsa65Keypair::from_seed(&[7_u8; 32]).unwrap();
         let verifying = key.verifying_key();
         let authority = Authority {
             worker_id: "local-test-worker".into(),
             fingerprint: "local-test-worker".into(),
             rental: false,
             boot_id: "boot-test-1".into(),
-            keys: Keys::fixed(vec![verifying]),
+            keys: Keys::fixed(vec![verifying.clone()]),
         };
         let identity = Arc::new(MachineIdentity {
             authority,
@@ -2348,6 +2352,7 @@ mod tests {
             webrtc: None,
             player: Reach::default(),
             webrtc_bound: None,
+            webrtc_cert: std::sync::OnceLock::new(),
             store: store_dir.clone(),
             store_logs: store_dir.join("logs"),
             logs,
@@ -2374,7 +2379,7 @@ mod tests {
             workflows: Arc::new(crate::workflows::WorkflowManager::new()),
             need_fetches: Default::default(),
         });
-        InProcessMachine::new(identity, runs, verifying.to_bytes())
+        InProcessMachine::new(identity, runs, verifying.actor_bytes())
     }
 
     #[tokio::test]
@@ -2519,8 +2524,8 @@ mod tests {
         config.machine.root = Some(root.clone());
         config.machine.store = Some(store_dir.clone());
         config.machine.visible_devices = Some(String::new());
-        let key = SigningKey::from_bytes(&[11_u8; 32]);
-        let actor_public_key = key.verifying_key().to_bytes();
+        let key = MlDsa65Keypair::from_seed(&[11_u8; 32]).unwrap();
+        let actor_public_key = key.verifying_key().actor_bytes();
 
         let host = InProcessMachine::boot_local(LocalBootOptions {
             home: home.clone(),
@@ -2603,8 +2608,8 @@ mod tests {
         config.machine.root = Some(root.clone());
         config.machine.store = Some(store_dir);
         config.machine.visible_devices = Some(String::new());
-        let key = SigningKey::from_bytes(&[13_u8; 32]);
-        let actor_public_key = key.verifying_key().to_bytes();
+        let key = MlDsa65Keypair::from_seed(&[13_u8; 32]).unwrap();
+        let actor_public_key = key.verifying_key().actor_bytes();
 
         let host = InProcessMachine::boot_local(LocalBootOptions {
             home: home.clone(),
@@ -2660,8 +2665,8 @@ mod tests {
         config.machine.root = Some(root.clone());
         config.machine.store = Some(store_dir);
         config.machine.visible_devices = Some(String::new());
-        let key = SigningKey::from_bytes(&[17_u8; 32]);
-        let actor_public_key = key.verifying_key().to_bytes();
+        let key = MlDsa65Keypair::from_seed(&[17_u8; 32]).unwrap();
+        let actor_public_key = key.verifying_key().actor_bytes();
 
         for cycle in 0..3 {
             let host = InProcessMachine::boot_local(LocalBootOptions {
@@ -2721,8 +2726,8 @@ mod tests {
         config.machine.root = Some(root.clone());
         config.machine.store = Some(store_dir);
         config.machine.visible_devices = Some(String::new());
-        let key = SigningKey::from_bytes(&[19_u8; 32]);
-        let actor_public_key = key.verifying_key().to_bytes();
+        let key = MlDsa65Keypair::from_seed(&[19_u8; 32]).unwrap();
+        let actor_public_key = key.verifying_key().actor_bytes();
 
         let logs_dir = root.join("var/lib/cozy/machine/logs");
         let layer = crate::config::log_layer(&logs_dir).expect("engine log_layer");
@@ -2779,8 +2784,8 @@ mod tests {
         config.machine.visible_devices = Some(String::new());
         config.machine.vault_enabled = true;
         config.machine.vault_quota_bytes = Some(16 << 20);
-        let key = SigningKey::from_bytes(&[23_u8; 32]);
-        let actor_public_key = key.verifying_key().to_bytes();
+        let key = MlDsa65Keypair::from_seed(&[23_u8; 32]).unwrap();
+        let actor_public_key = key.verifying_key().actor_bytes();
 
         let host = InProcessMachine::boot_local(LocalBootOptions {
             home,
@@ -2813,8 +2818,8 @@ mod tests {
         config.machine.root = Some(root);
         config.machine.store = Some(store_dir);
         config.machine.visible_devices = Some(String::new());
-        let key = SigningKey::from_bytes(&[29_u8; 32]);
-        let actor_public_key = key.verifying_key().to_bytes();
+        let key = MlDsa65Keypair::from_seed(&[29_u8; 32]).unwrap();
+        let actor_public_key = key.verifying_key().actor_bytes();
 
         let host = InProcessMachine::boot_local(LocalBootOptions {
             home,
@@ -2909,7 +2914,7 @@ mod tests {
         use http_body_util::BodyExt as _;
         use tower_service::Service;
 
-        fn mint_cap(key: &SigningKey, audience: &str, expires: u64) -> String {
+        fn mint_cap(key: &MlDsa65Keypair, audience: &str, expires: u64) -> String {
             let grant = ::api::machine::capability::Grant {
                 machine: audience.into(),
                 action: ::api::machine::capability::MACHINE.into(),
@@ -2961,13 +2966,12 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let owner_a = SigningKey::from_bytes(&[31_u8; 32]);
-        let owner_b = SigningKey::from_bytes(&[32_u8; 32]);
-        let link_b = SigningKey::from_bytes(&[33_u8; 32]);
+        let owner_a = MlDsa65Keypair::from_seed(&[31_u8; 32]).unwrap();
+        let owner_b = MlDsa65Keypair::from_seed(&[32_u8; 32]).unwrap();
+        let link_b = MlDsa65Keypair::from_seed(&[33_u8; 32]).unwrap();
 
-        let write_owner = |home: &Home, key: &SigningKey| {
-            use ed25519_dalek::pkcs8::{EncodePrivateKey as _, spki::der::pem::LineEnding};
-            let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let write_owner = |home: &Home, key: &MlDsa65Keypair| {
+            let pem = key.to_pkcs8_pem().unwrap();
             let path = home.owner_key();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, pem.as_bytes()).unwrap();
@@ -2986,7 +2990,7 @@ mod tests {
         let host_a = InProcessMachine::boot_local(LocalBootOptions {
             home: home_a.clone(),
             config: cfg_a,
-            actor_public_key: owner_a.verifying_key().to_bytes(),
+            actor_public_key: owner_a.verifying_key().actor_bytes(),
             enable_webrtc: false,
             enable_remote_listener: true,
             on_restart: None,
@@ -3013,7 +3017,7 @@ mod tests {
         let host_b = InProcessMachine::boot_local(LocalBootOptions {
             home: home_b.clone(),
             config: cfg_b,
-            actor_public_key: owner_b.verifying_key().to_bytes(),
+            actor_public_key: owner_b.verifying_key().actor_bytes(),
             enable_webrtc: false,
             enable_remote_listener: true,
             on_restart: None,
@@ -3148,7 +3152,7 @@ mod tests {
             v1::pair::sign_claim(&link_b, &parsed.worker_id, &parsed.fp, &secret_bytes);
         let claim_req = v1::PairClaimRequest {
             secret: parsed.secret.clone(),
-            public_key: URL_SAFE_NO_PAD.encode(link_b.verifying_key().to_bytes()),
+            public_key: URL_SAFE_NO_PAD.encode(link_b.public_key()),
             device_name: "peer-a".into(),
             signature: claim_sig,
         };
@@ -3293,7 +3297,7 @@ mod tests {
         let secret2 = parsed2.secret_bytes().unwrap();
         let claim2 = v1::PairClaimRequest {
             secret: parsed2.secret.clone(),
-            public_key: URL_SAFE_NO_PAD.encode(link_b.verifying_key().to_bytes()),
+            public_key: URL_SAFE_NO_PAD.encode(link_b.public_key()),
             device_name: "peer-a-2".into(),
             signature: v1::pair::sign_claim(&link_b, &parsed2.worker_id, &parsed2.fp, &secret2),
         };

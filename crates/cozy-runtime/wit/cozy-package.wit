@@ -14,10 +14,13 @@ interface host {
     /// `level` is one of `"debug"`, `"info"`, `"warning"`, or `"error"`.
     log: func(level: string, msg: string);
 
-    /// Delegate a sub-call to a built-in Strassen / LLM package (for example
+    /// Delegate a sub-call to another Cozy package function (built-in or `.wasm`, for example
     /// `"sdxl/generate"`, `"flux-2/generate"`, or `"birefnet/remove_background"`),
     /// passing a canonical JSON request string and returning the callee's JSON result.
-    call-builtin: func(target: string, request-json: string) -> result<string, string>;
+    call: func(function: string, request-json: string) -> result<string, string>;
+
+    /// Stream an intermediate preview image/frame (e.g. PNG/WebP/JPEG) to Engine / Calcifer.
+    report-preview: func(mime: string, bytes: list<u8>) -> result<_, string>;
 
     /// Read raw bytes of an allowlisted input handle passed to this invocation
     /// (by field path or digest). Unlisted handles and path traversals are refused.
@@ -28,7 +31,8 @@ interface host {
     write-output: func(name: string, mime: string, bytes: list<u8>) -> result<string, string>;
 }
 
-/// Core world implemented by every Cozy `.wasm` package component.
+/// Unified world implemented by every Cozy `.wasm` package component (`cozy:package/host@0.1.0`).
+/// Components may optionally export `describe: func() -> string` to emit `cozy.package/1` metadata.
 world plugin {
     import host;
     import cozy:media/ops@0.1.0;
@@ -36,20 +40,6 @@ world plugin {
     /// Invoke a declared tool entrypoint with a JSON request object string, returning
     /// a JSON result object string or an error message.
     export invoke: func(entrypoint: string, request-json: string) -> result<string, string>;
-}
-
-/// Extended world for `.wasm` package components that also export self-describing
-/// `cozy.package.interface/1` JSON metadata via `describe()`.
-world describable-plugin {
-    import host;
-    import cozy:media/ops@0.1.0;
-
-    /// Invoke a declared tool entrypoint with a JSON request object string, returning
-    /// a JSON result object string or an error message.
-    export invoke: func(entrypoint: string, request-json: string) -> result<string, string>;
-
-    /// Optional self-description returning a `cozy.package.interface/1` JSON document.
-    export describe: func() -> string;
 }
 
 /// Native-speed media operations backed by `strassen-media` so `.wasm` packages and

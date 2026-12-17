@@ -1,17 +1,29 @@
-//! A user's device key (Ed25519, AuthKit device keys): enrollment by emailed code, and silent
-//! login to a short Bearer.
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+//! A user's device key for external AuthKit (`open-rails/authkit`) enrollment & login:
+//! enrollment by emailed code, and silent login to a short Bearer.
+//!
+//! NOTE (2026-12-17): External `github.com/open-rails/authkit` (`v1.67.0`..`v1.74.0`) hardcodes
+//! `/v1/auth/v1/device-keys/{enroll,login}/{begin,finish}` and its DB schema
+//! (`CHECK (octet_length(public_key) = 32)`) to 32-byte Ed25519. This external AuthKit login
+//! boundary is therefore isolated here (using `aws-lc-rs::signature::Ed25519KeyPair`, zero
+//! `ed25519-dalek` crate), while ALL Cozy Creator machine, rental (`creator_public_key`),
+//! capability (`Cozy-Cap`), pairing, TLS 1.3 (`MLKEM1024` + `ML-DSA-65`), and workerauth crypto
+//! is 100% pure post-quantum FIPS 203/204 (`ML-KEM-1024` + `ML-DSA-65`).
+use aws_lc_rs::{
+    rand::{SecureRandom, SystemRandom},
+    signature::{Ed25519KeyPair, KeyPair as _},
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signer as _, SigningKey};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::hub::types::AuthResult;
 use crate::hub::{Client, Error};
-use platform::paths::Home;
 use crate::{config::Origin, error::Error as Refusal};
+use platform::paths::Home;
 
 const ENROLL_DOMAIN: &str = "authkit.device-key-enrollment/1";
 const LOGIN_DOMAIN: &str = "authkit.device-key-login/1";
@@ -28,7 +40,8 @@ pub struct DeviceKey {
     /// Installed from a file (`cozy login --key`), not enrolled here: other computers may hold
     /// it too, so signing out here forgets it rather than revoking it.
     pub installed: bool,
-    key: SigningKey,
+    seed: Zeroizing<[u8; 32]>,
+    key: Arc<Ed25519KeyPair>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -37,7 +50,7 @@ struct Kept {
     hub: String,
     email: String,
     device_key_id: String,
-    /// The Ed25519 seed, base64url.
+    /// The external AuthKit Ed25519 32-byte seed, unpadded base64url.
     private_key: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     installed: bool,
@@ -45,55 +58,62 @@ struct Kept {
 
 impl DeviceKey {
     pub(crate) fn load(path: &Path) -> Result<Self, Error> {
-        let raw = std::fs::read(path)
-            .map_err(|e| Error::Credential(format!("{}: {e}", path.display())))?;
+        let raw = Zeroizing::new(
+            std::fs::read(path)
+                .map_err(|e| Error::Credential(format!("{}: {e}", path.display())))?,
+        );
         Self::read(&raw, &path.display().to_string())
     }
 
     /// A key from its file's bytes (`document`); `what` names them in a refusal.
     pub fn read(raw: &[u8], what: &str) -> Result<Self, Error> {
-        let kept: Kept = serde_json::from_slice(raw)
+        let mut kept: Kept = serde_json::from_slice(raw)
             .map_err(|e| Error::Credential(format!("{what}: {e}")))?;
-        let seed: [u8; 32] = unb64(&kept.private_key)
+        let seed_res: Option<[u8; 32]> = unb64(&kept.private_key)
             .and_then(|seed| seed.try_into().ok())
-            .filter(|_| kept.version == 1 && !kept.device_key_id.is_empty())
-            .ok_or_else(|| Error::Credential(format!("{what}: not a device key")))?;
+            .filter(|_| kept.version == 1 && !kept.device_key_id.is_empty());
+        kept.private_key.zeroize();
+        let seed = Zeroizing::new(
+            seed_res.ok_or_else(|| Error::Credential(format!("{what}: not a device key")))?,
+        );
+        let key = Arc::new(
+            Ed25519KeyPair::from_seed_unchecked(seed.as_ref())
+                .map_err(|_| Error::Credential(format!("{what}: invalid device key")))?,
+        );
         Ok(Self {
             hub: kept.hub,
             email: kept.email,
             id: kept.device_key_id,
             installed: kept.installed,
-            key: SigningKey::from_bytes(&seed),
+            seed,
+            key,
         })
     }
 
     /// Writes the key to `path`, owner-only, replacing any key there.
     pub fn save(&self, path: &Path) -> Result<(), Error> {
-        write_private(path, &self.document())
+        let doc = Zeroizing::new(self.document());
+        write_private(path, &doc)
     }
 
     /// The key's file as bytes: what `save` writes and `read` reads.
     pub fn document(&self) -> Vec<u8> {
-        let kept = Kept {
+        let mut kept = Kept {
             version: 1,
             hub: self.hub.clone(),
             email: self.email.clone(),
             device_key_id: self.id.clone(),
-            private_key: b64(self.key.to_bytes()),
+            private_key: b64(self.seed.as_ref()),
             installed: self.installed,
         };
-        serde_json::to_vec(&kept).expect("a key serializes")
+        let bytes = serde_json::to_vec(&kept).expect("a key serializes");
+        kept.private_key.zeroize();
+        bytes
     }
 
-    /// The key itself: it also signs this computer's calls to the account's rentals, which the
-    /// Hub grants every device the account signed in on.
-    pub fn signing_key(&self) -> &SigningKey {
-        &self.key
-    }
-
-    /// The public key, unpadded base64url: what a rental's `creator_public_key` names.
+    /// The external AuthKit public key, unpadded base64url.
     pub fn public_key(&self) -> String {
-        b64(self.key.verifying_key().as_bytes())
+        b64(self.key.public_key().as_ref())
     }
 
     /// `claims` as a capability this key signs for its user (AuthKit's `devicekey.SignCapability`),
@@ -101,16 +121,23 @@ impl DeviceKey {
     pub fn capability(&self, claims: &serde_json::Value) -> String {
         let mut claims = claims.clone();
         claims["jti"] = crate::hub::workload::jti().into();
-        let header = crate::hub::workload::Header { typ: CAPABILITY_TYPE, alg: "EdDSA", jwk: None, kid: Some(&self.id) };
-        crate::hub::workload::jws(&header, &claims, |signed| self.key.sign(signed).to_bytes().to_vec())
+        let header = crate::hub::workload::Header {
+            typ: CAPABILITY_TYPE,
+            alg: "EdDSA",
+            jwk: None,
+            kid: Some(&self.id),
+        };
+        crate::hub::workload::jws(&header, &claims, |signed| {
+            self.key.sign(signed).as_ref().to_vec()
+        })
     }
 
-    fn sign_challenge(key: &SigningKey, domain: &str, challenge: &str) -> Result<String, Error> {
+    fn sign_challenge(key: &Ed25519KeyPair, domain: &str, challenge: &str) -> Result<String, Error> {
         let challenge = unb64(challenge)
             .filter(|bytes| bytes.len() == 32)
             .ok_or_else(|| Error::Answer("a malformed device-key challenge".into()))?;
         let message = [domain.as_bytes(), &[0], &challenge].concat();
-        Ok(b64(key.sign(&message).to_bytes()))
+        Ok(b64(key.sign(&message).as_ref()))
     }
 }
 
@@ -150,7 +177,6 @@ impl Bearer {
     fn live(&self) -> bool {
         self.expires > now() + MARGIN
     }
-
 }
 
 /// One user signed in by a device key: a Bearer kept in memory and, if given a path, beside
@@ -259,7 +285,8 @@ impl UserSession {
 pub struct Enrollment {
     id: String,
     challenge: String,
-    key: SigningKey,
+    seed: Zeroizing<[u8; 32]>,
+    key: Arc<Ed25519KeyPair>,
     email: String,
     hub: String,
 }
@@ -273,17 +300,25 @@ impl Enrollment {
         label: &str,
         existing: Option<&DeviceKey>,
     ) -> Result<Self, Error> {
-        let key = match existing {
-            Some(existing) => existing.key.clone(),
-            None => SigningKey::from_bytes(&random()),
+        let (seed, key) = match existing {
+            Some(existing) => (existing.seed.clone(), existing.key.clone()),
+            None => {
+                let seed = Zeroizing::new(random::<32>());
+                let key = Arc::new(
+                    Ed25519KeyPair::from_seed_unchecked(seed.as_ref())
+                        .map_err(|_| Error::Credential("device key generation failed".into()))?,
+                );
+                (seed, key)
+            }
         };
-        let public_key = b64(key.verifying_key().as_bytes());
+        let public_key = b64(key.public_key().as_ref());
         let begun = hub
             .begin_device_key_enrollment(email, &public_key, label)
             .await?;
         Ok(Self {
             id: begun.enrollment_id,
             challenge: begun.challenge,
+            seed,
             key,
             email: email.to_string(),
             hub: hub.origin().to_string(),
@@ -309,6 +344,7 @@ impl Enrollment {
             email: self.email.clone(),
             id: bearer.device_key_id.clone(),
             installed: false,
+            seed: self.seed.clone(),
             key: self.key.clone(),
         };
         Ok((key, bearer))

@@ -20,7 +20,6 @@ use axum::{
     routing::{delete, get, post, put},
     Json, Router,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures_util::{stream, Stream, StreamExt};
 use platform::durable;
 use serde::Deserialize;
@@ -92,9 +91,8 @@ impl VaultApi {
             )
             .into());
         };
-        let caller_key = URL_SAFE_NO_PAD.encode(actor.public_key);
         let allowed = self.authority.keys.owns(&actor.public_key)
-            || self.authority.keys.tier_for(&caller_key) == Some(PeerTier::VaultPeer);
+            || self.authority.keys.tier_for_actor(&actor.public_key) == Some(PeerTier::VaultPeer);
         if !allowed {
             return Err(Error::forbidden(
                 "vault_tier_required",
@@ -570,8 +568,11 @@ mod tests {
     use api::error::Envelope;
     use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
     use axum::http::{Method, Request};
-    use base64::engine::general_purpose::STANDARD;
-    use ed25519_dalek::SigningKey;
+    use base64::{
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        Engine as _,
+    };
+    use api::machine::capability::MlDsa65Keypair;
     use http_body_util::BodyExt;
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
@@ -579,7 +580,7 @@ mod tests {
 
     const WORKER_ID: &str = "vault-test-worker";
 
-    fn mint_machine_cap(key: &SigningKey) -> String {
+    fn mint_machine_cap(key: &MlDsa65Keypair) -> String {
         let token = capability::mint(
             key,
             capability::Grant {
@@ -592,7 +593,7 @@ mod tests {
         format!("{}{}", capability::SCHEME, token)
     }
 
-    fn build_keys(compute: &SigningKey, vault_peer: &SigningKey) -> Keys {
+    fn build_keys(compute: &MlDsa65Keypair, vault_peer: &MlDsa65Keypair) -> Keys {
         let c_vk = compute.verifying_key();
         let v_vk = vault_peer.verifying_key();
         let mut tiers = HashMap::new();
@@ -652,8 +653,8 @@ mod tests {
     #[tokio::test]
     async fn compute_tier_refused_403_and_vault_peer_allowed_full_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
-        let compute_key = SigningKey::from_bytes(&[1u8; 32]);
-        let vault_key = SigningKey::from_bytes(&[2u8; 32]);
+        let compute_key = MlDsa65Keypair::from_seed(&[1u8; 32]).unwrap();
+        let vault_key = MlDsa65Keypair::from_seed(&[2u8; 32]).unwrap();
         let keys = build_keys(&compute_key, &vault_key);
         let lifecycle =
             Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
@@ -920,8 +921,8 @@ mod tests {
     #[tokio::test]
     async fn disabled_or_rental_returns_404_vault_sync_disabled() {
         let dir = tempfile::tempdir().unwrap();
-        let compute_key = SigningKey::from_bytes(&[3u8; 32]);
-        let vault_key = SigningKey::from_bytes(&[4u8; 32]);
+        let compute_key = MlDsa65Keypair::from_seed(&[3u8; 32]).unwrap();
+        let vault_key = MlDsa65Keypair::from_seed(&[4u8; 32]).unwrap();
         let vault_auth = mint_machine_cap(&vault_key);
 
         // Case 1: Local machine with vault sync disabled (`vault_store: None`).
@@ -1002,8 +1003,8 @@ mod tests {
     async fn zero_knowledge_plaintext_canary_never_appears_on_disk_in_vaults_dir() {
         let dir = tempfile::tempdir().unwrap();
         let vaults_root = dir.path().join("vaults");
-        let compute_key = SigningKey::from_bytes(&[5u8; 32]);
-        let vault_key = SigningKey::from_bytes(&[6u8; 32]);
+        let compute_key = MlDsa65Keypair::from_seed(&[5u8; 32]).unwrap();
+        let vault_key = MlDsa65Keypair::from_seed(&[6u8; 32]).unwrap();
         let vault_auth = mint_machine_cap(&vault_key);
 
         let lifecycle =
@@ -1105,8 +1106,8 @@ mod tests {
     async fn put_blob_rejects_oversized_content_length_and_streams_without_tmp_leaks() {
         let dir = tempfile::tempdir().unwrap();
         let vaults_root = dir.path().join("vaults");
-        let compute_key = SigningKey::from_bytes(&[7u8; 32]);
-        let vault_key = SigningKey::from_bytes(&[8u8; 32]);
+        let compute_key = MlDsa65Keypair::from_seed(&[7u8; 32]).unwrap();
+        let vault_key = MlDsa65Keypair::from_seed(&[8u8; 32]).unwrap();
         let vault_auth = mint_machine_cap(&vault_key);
 
         let lifecycle =

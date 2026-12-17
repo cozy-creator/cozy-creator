@@ -78,29 +78,11 @@ struct Seat {
 
 impl Media {
     pub(super) fn new(identity: Arc<MachineIdentity>, runs: Arc<Runs>) -> io::Result<Arc<Self>> {
-        let invalid = |what: &str| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("the machine leaf's {what} is unreadable"),
-            )
-        };
-        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-        let certificate = CertificateDer::pem_slice_iter(identity.cert_pem.as_bytes())
-            .next()
-            .and_then(Result::ok)
-            .ok_or_else(|| invalid("certificate"))?
-            .to_vec();
-        let private_key = PrivateKeyDer::from_pem_slice(identity.key_pem.as_bytes())
-            .map_err(|_| invalid("key"))?
-            .secret_der()
-            .to_vec();
+        let cert = identity.webrtc_dtls_cert()?.clone();
         Ok(Arc::new(Self {
             identity,
             runs,
-            cert: DtlsCert {
-                certificate,
-                private_key,
-            },
+            cert,
             crypto: Arc::new(str0m::crypto::from_feature_flags()),
             admitted: Mutex::default(),
         }))

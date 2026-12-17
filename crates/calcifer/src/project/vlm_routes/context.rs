@@ -349,6 +349,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = Folder::at(dir.path());
         let cache = ModelTags::load(dir.path());
+        let pony_card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
+            "model": {
+                "org": "studio",
+                "name": "pony-v6",
+                "tags": ["dialect:pony", "sdxl"]
+            }
+        }))
+        .unwrap();
+        cache.record_card("https://tensorhub.com", &pony_card);
         let lock = Lock::default();
         for (tool, field, draft, profile, rule) in [
             (
@@ -496,6 +505,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = Folder::at(dir.path());
         let cache = ModelTags::load(dir.path());
+        let pony_card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
+            "model": {
+                "org": "studio",
+                "name": "pony-v6",
+                "tags": ["dialect:pony", "sdxl"]
+            }
+        }))
+        .unwrap();
+        cache.record_card("https://tensorhub.com", &pony_card);
         let lock = Lock::default();
         let written = Written {
             head: vec![],
@@ -558,6 +576,15 @@ mod tests {
         let folder = Folder::at(dir.path());
         let hub = "https://tensorhub.com";
         let cache = ModelTags::load(dir.path());
+        let pony_card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
+            "model": {
+                "org": "studio",
+                "name": "pony-v6",
+                "tags": ["dialect:pony", "sdxl"]
+            }
+        }))
+        .unwrap();
+        cache.record_card("https://tensorhub.com", &pony_card);
         let checkpoint_card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
             "model": {
                 "org": "studio",
@@ -735,6 +762,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = Folder::at(dir.path());
         let cache = ModelTags::load(dir.path());
+        let pony_card: ::api::hub::types::ModelCard = serde_json::from_value(json!({
+            "model": {
+                "org": "studio",
+                "name": "pony-v6",
+                "tags": ["dialect:pony", "sdxl"]
+            }
+        }))
+        .unwrap();
+        cache.record_card("https://tensorhub.com", &pony_card);
         let lock = Lock::default();
         let written = Written {
             head: vec![],

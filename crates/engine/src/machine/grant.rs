@@ -1,8 +1,14 @@
 //! The machine's launch grant: what a Hub (rental) or this computer's home (local) gives
 //! it, judged once from [`crate::config`]'s load.
-use api::{config::MachineConfig, machine::PeerTier};
+use api::{
+    config::MachineConfig,
+    machine::{
+        capability::{ML_DSA_65_ALG, MlDsa65Keypair, MlDsa65VerifyingKey},
+        pair::{decode_public_key, encode_public_key},
+        PeerTier,
+    },
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ed25519_dalek::VerifyingKey;
 use platform::paths::Home;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,6 +24,9 @@ use std::{
 #[allow(dead_code)]
 pub(crate) struct PeerEntry {
     pub(crate) public_key: String,
+    /// Signing algorithm (`"ml-dsa-65"` for FIPS 204 ML-DSA-65 peers; omitted or `"ed25519"` for legacy peers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) alg: Option<String>,
     #[serde(default)]
     pub(crate) name: String,
     #[serde(default)]
@@ -205,7 +214,7 @@ impl Grant {
     /// The keys this machine admits: on a rental the Hub's lease (`leased`, as last kept, replaced
     /// at each answer) and its home's, read again when a signer is unknown: a pod's own shell and
     /// the controllers it authorizes use it as a laptop's do.
-    pub(crate) fn keys(&self, leased: Vec<VerifyingKey>) -> io::Result<crate::api::auth::Keys> {
+    pub(crate) fn keys(&self, leased: Vec<MlDsa65VerifyingKey>) -> io::Result<crate::api::auth::Keys> {
         let (home, stamped) = (self.home.clone(), self.home.clone());
         let owner = self.home.clone();
         let keys = crate::api::auth::Keys::read(
@@ -241,11 +250,11 @@ fn home_stamp(home: &Home) -> crate::api::auth::Stamp {
 ///   (checked via [`crate::api::auth::Keys::owns`], NOT counted as a `PeerTier::VaultPeer`)
 /// - `keys/peers.json`: structured `PeerEntry` records with explicit `PeerTier`
 pub(crate) fn home_keys_with_tiers(home: &Home) -> io::Result<crate::api::auth::HomeKeys> {
-    let mut keys: Vec<VerifyingKey> = Vec::new();
+    let mut keys: Vec<MlDsa65VerifyingKey> = Vec::new();
     let mut tiers: HashMap<String, PeerTier> = HashMap::new();
 
     for entry in peer_entries(home)? {
-        let vk = public_key(entry.public_key.trim())?;
+        let vk = parse_peer_entry(&entry)?;
         let encoded = encode_public_key(&vk);
         tiers.insert(encoded, entry.tier);
         if !keys.contains(&vk) {
@@ -265,12 +274,15 @@ pub(crate) fn home_keys_with_tiers(home: &Home) -> io::Result<crate::api::auth::
     Ok(crate::api::auth::HomeKeys { keys, tiers })
 }
 
-/// The public half of the home's owner key (`keys/owner.pem`), when it has one.
-fn home_owner(home: &Home) -> io::Result<Option<VerifyingKey>> {
-    use ed25519_dalek::{pkcs8::DecodePrivateKey, SigningKey};
+/// The public half of the home's owner key (`keys/owner.pem`, ML-DSA-65 PKCS#8 PEM), when it has one.
+fn home_owner(home: &Home) -> io::Result<Option<MlDsa65VerifyingKey>> {
     let owner = home.keys().join("owner.pem");
     match fs::read_to_string(&owner) {
-        Ok(pem) => Ok(Some(SigningKey::from_pkcs8_pem(&pem).map_err(|e| invalid(&format!("{}: {e}", owner.display())))?.verifying_key())),
+        Ok(pem) => Ok(Some(
+            MlDsa65Keypair::from_pkcs8_pem(&pem)
+                .map_err(|e| invalid(&format!("{}: {e}", owner.display())))?
+                .verifying_key(),
+        )),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -290,7 +302,7 @@ pub(crate) fn peer_entries(home: &Home) -> io::Result<Vec<PeerEntry>> {
     let entries: Vec<PeerEntry> = serde_json::from_str(&text)
         .map_err(|e| invalid(&format!("{}: {e}", path.display())))?;
     for entry in &entries {
-        let _ = public_key(entry.public_key.trim())?;
+        let _ = parse_peer_entry(entry)?;
     }
     Ok(entries)
 }
@@ -312,21 +324,12 @@ pub(crate) fn authorized(home: &Home) -> bool {
     peer_entries(home).is_ok_and(|entries| !entries.is_empty())
 }
 
-fn encode_public_key(key: &VerifyingKey) -> String {
-    URL_SAFE_NO_PAD.encode(key.to_bytes())
-}
-
-fn public_key(spelled: &str) -> io::Result<VerifyingKey> {
-    let raw: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(spelled)
-        .ok()
-        .and_then(|raw| raw.try_into().ok())
-        .ok_or_else(|| {
-            invalid(&format!(
-                "{spelled:?} is not a 32-byte unpadded base64url Ed25519 key"
-            ))
-        })?;
-    VerifyingKey::from_bytes(&raw).map_err(|e| invalid(&e.to_string()))
+pub(crate) fn parse_peer_entry(entry: &PeerEntry) -> io::Result<MlDsa65VerifyingKey> {
+    let spelled = entry.public_key.trim();
+    match entry.alg.as_deref() {
+        None | Some(ML_DSA_65_ALG) => decode_public_key(spelled).map_err(|e| invalid(&e.to_string())),
+        Some(other) => Err(invalid(&format!("unsupported peer signing algorithm {other:?}"))),
+    }
 }
 
 fn origin(text: Option<&str>, name: &str) -> io::Result<Option<String>> {
@@ -361,10 +364,11 @@ fn invalid(detail: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
 
-    fn key_pair(seed: u8) -> (VerifyingKey, String) {
-        let vk = SigningKey::from_bytes(&[seed; 32]).verifying_key();
+    fn key_pair(seed: u8) -> (MlDsa65VerifyingKey, String) {
+        let vk = MlDsa65Keypair::from_seed(&[seed; 32])
+            .expect("ml-dsa-65 key")
+            .verifying_key();
         let encoded = encode_public_key(&vk);
         (vk, encoded)
     }
@@ -394,12 +398,14 @@ mod tests {
             &[
                 PeerEntry {
                     public_key: key_vault.clone(),
+                    alg: None,
                     name: "macbook".into(),
                     tier: PeerTier::VaultPeer,
                     added_at_ms: 1_700_000_000_000,
                 },
                 PeerEntry {
                     public_key: key_compute.clone(),
+                    alg: None,
                     name: "render-box".into(),
                     tier: PeerTier::Compute,
                     added_at_ms: 1_700_000_001_000,
@@ -435,12 +441,14 @@ mod tests {
             &[
                 PeerEntry {
                     public_key: key_vault.clone(),
+                    alg: None,
                     name: "macbook".into(),
                     tier: PeerTier::VaultPeer,
                     added_at_ms: 1_700_000_000_000,
                 },
                 PeerEntry {
                     public_key: key_legacy.clone(),
+                    alg: None,
                     name: "studio-laptop".into(),
                     tier: PeerTier::VaultPeer,
                     added_at_ms: 1_700_000_002_000,
@@ -466,6 +474,7 @@ mod tests {
             &home,
             &[PeerEntry {
                 public_key: key_peer,
+                alg: None,
                 name: "desktop".into(),
                 tier: PeerTier::VaultPeer,
                 added_at_ms: 1_700_000_000_000,
