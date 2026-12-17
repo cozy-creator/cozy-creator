@@ -267,6 +267,7 @@ fn context(
         },
         include_images: true,
         supports_negative: None,
+        rewriter: asset.rewriter.clone(),
     };
     let tool = inputs.tool(&request);
     let mut prepared = inputs.prepare(request, tool, schema);

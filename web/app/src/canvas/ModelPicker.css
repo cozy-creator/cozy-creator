@@ -52,6 +52,8 @@
 .model-picker-slots button { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; border: 0; border-radius: var(--round); background: none; padding: 10px 4px; color: var(--ink); text-align: left; cursor: pointer; }
 .model-picker-slots button:hover { background: var(--tint); }
 .model-picker-slots .icon { width: 14px; height: 14px; color: var(--mute); }
+.model-picker-slot-label { min-width: 0; }
+.model-picker-slot-label small { display: block; color: var(--mute); font-size: var(--small); }
 .model-picker-advanced { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); display: grid; gap: 4px; }
 .model-picker-advanced-toggle { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; border: 0; border-radius: var(--round); background: none; padding: 6px 4px; color: var(--mute); font-size: var(--small); text-align: left; cursor: pointer; }
 .model-picker-advanced-toggle:hover { background: var(--tint); color: var(--ink); }

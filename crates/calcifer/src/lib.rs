@@ -51,6 +51,7 @@ mod rentals;
 mod reports;
 mod responses;
 mod rewrite;
+mod rewrite_native;
 mod router;
 mod runs;
 pub mod serve;

@@ -1,6 +1,7 @@
 import { type FocusEvent, type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
+import { useSignal } from "../ui/signal"
 import { isAutoTool } from "./autoRoute"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
@@ -21,6 +22,7 @@ import {
   withoutEnhancedEntry,
 } from "./enhancedPrompts"
 import {
+  activeRewriterOverride,
   enhancedModelKey,
   inferAspectRatioForRewrite,
   inferModelForRewrite,
@@ -136,6 +138,9 @@ export function PromptRewriteField({
   const projectId = store.projectId ?? ""
   const nodeId = store.idOf(name) ?? name
   const modelsField = store.valueOf(name, "models")
+  const tools = useSignal(store.tools)
+  const activeTool = view.asset?.tool ? tools.get(view.asset.tool) : undefined
+  const activeRewriter = activeRewriterOverride(store.valueOf(name, "rewriter"), activeTool)
   const autoTool = isAutoTool(view.asset?.tool)
   const modelKey = isPrimary && !autoTool ? (enhancedModelKey(view.asset?.tool, modelsField) ?? "") : ""
   const accordionEnabled = Boolean(isPrimary && modelKey)
@@ -227,6 +232,10 @@ export function PromptRewriteField({
     const values = valuesOf(view)
     const model = inferModelForRewrite(store.valueOf(name, "models"), view.asset?.chosen)
     const aspectRatio = inferAspectRatioForRewrite(values, shapeField)
+    const rewriter = activeRewriterOverride(
+      store.valueOf(name, "rewriter"),
+      view.asset?.tool ? tools.get(view.asset.tool) : undefined,
+    )
     return {
       asset: store.servedName(name),
       ...(view.asset?.tool ? { tool: view.asset.tool } : {}),
@@ -236,6 +245,7 @@ export function PromptRewriteField({
       mode: "auto",
       ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}),
       include_images: true,
+      ...(rewriter ? { rewriter: rewriter.id } : {}),
     }
   }
 
@@ -500,7 +510,9 @@ export function PromptRewriteField({
                 title={
                   empty
                     ? "Write an original prompt first to regenerate"
-                    : "Regenerate enhanced prompt from original (Cmd/Ctrl+Shift+E)"
+                    : activeRewriter
+                      ? `Regenerate enhanced prompt with ${activeRewriter.label} (Cmd/Ctrl+Shift+E)`
+                      : "Regenerate enhanced prompt from original (Cmd/Ctrl+Shift+E)"
                 }
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => void startAccordionRewrite()}
@@ -605,7 +617,9 @@ export function PromptRewriteField({
                     title={
                       empty
                         ? "Write an original prompt first to regenerate"
-                        : "Regenerate enhanced prompt from original (Cmd/Ctrl+Shift+E)"
+                        : activeRewriter
+                          ? `Regenerate enhanced prompt with ${activeRewriter.label} (Cmd/Ctrl+Shift+E)`
+                          : "Regenerate enhanced prompt from original (Cmd/Ctrl+Shift+E)"
                     }
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={(event) => {
@@ -677,7 +691,9 @@ export function PromptRewriteField({
               title={
                 empty
                   ? "Write a draft prompt first to rewrite it"
-                  : "Rewrite prompt for this tool (Cmd/Ctrl+Shift+E)"
+                  : activeRewriter
+                    ? `Rewrite prompt with ${activeRewriter.label} (Cmd/Ctrl+Shift+E)`
+                    : "Rewrite prompt for this tool (Cmd/Ctrl+Shift+E)"
               }
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => void startAccordionRewrite()}
@@ -724,7 +740,13 @@ export function PromptRewriteField({
             className="prompt-rewrite-btn canvas-control"
             disabled={empty || !store.projectId}
             aria-label={`Rewrite ${label}`}
-            title={empty ? "Write a draft prompt first to rewrite it" : "Rewrite prompt for this tool"}
+            title={
+            empty
+              ? "Write a draft prompt first to rewrite it"
+              : activeRewriter
+                ? `Rewrite prompt with ${activeRewriter.label}`
+                : "Rewrite prompt for this tool"
+          }
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => void startInlineRewrite()}
           >

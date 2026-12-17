@@ -4,9 +4,12 @@
  *
  * Pure module with zero DOM or React dependencies so it can be unit-tested directly under Node 24.
  */
+import type { Tool, ToolRewriter } from "../api/calcifer"
 import { isAutoTool, isAuxiliaryModelSlot, PRIMARY_MODEL_SLOTS, slotLeaf, stripRelease } from "./autoRoute"
 
 export type RewriteMode = "auto" | "expand" | "polish" | "shorten"
+
+export const DEFAULT_REWRITER_LABEL = "Qwen-4"
 
 export interface RewritePromptRequest {
   tool?: string
@@ -18,6 +21,7 @@ export interface RewritePromptRequest {
   mode?: RewriteMode
   aspect_ratio?: string
   include_images?: boolean
+  rewriter?: string
 }
 
 export interface EnhancedEntry {
@@ -35,6 +39,8 @@ export interface RewriteDoneEvent {
   profile_label: string
   model_key?: string
   supports_negative?: boolean
+  rewriter?: string
+  rewriter_label?: string
   warnings: string[]
 }
 
@@ -142,6 +148,8 @@ function dispatchFrame(eventName: string, dataLines: string[]): RewriteSseEvent 
     }
     if (typeof obj.model_key === "string") done.model_key = obj.model_key
     if (typeof obj.supports_negative === "boolean") done.supports_negative = obj.supports_negative
+    if (typeof obj.rewriter === "string") done.rewriter = obj.rewriter
+    if (typeof obj.rewriter_label === "string") done.rewriter_label = obj.rewriter_label
     return { type: "done", done }
   }
 
@@ -424,4 +432,31 @@ export function isRewritablePromptField(
   if (NEGATIVE_FIELD.test(field.field)) return false
   if (field.type === "prompt") return true
   return field.type === "words" && Boolean(mainTextFieldName) && field.field === mainTextFieldName
+}
+
+/**
+ * Returns the active native rewriter metadata when `rewriterField` selects `tool`'s declared
+ * `native_rewriter`, or `null` when using Cozy's default Qwen-4 rewriter (or when `tool`
+ * declares no native rewriter).
+ */
+export function activeRewriterOverride(
+  rewriterField: unknown,
+  tool: Pick<Tool, "native_rewriter"> | undefined,
+): ToolRewriter | null {
+  const native = tool?.native_rewriter ?? null
+  if (!native || typeof rewriterField !== "string") return null
+  const normalized = rewriterField.trim().toLowerCase()
+  if (!normalized || normalized === "default" || normalized === "qwen4" || normalized === "qwen-4") {
+    return null
+  }
+  return normalized === native.id.toLowerCase() || normalized === "native" ? native : null
+}
+
+/** Human-readable label for a node's active prompt rewriter (defaulting to `Qwen-4 (default)`). */
+export function rewriterDisplayLabel(
+  rewriterField: unknown,
+  tool: Pick<Tool, "native_rewriter"> | undefined,
+): string {
+  const active = activeRewriterOverride(rewriterField, tool)
+  return active ? active.label : `${DEFAULT_REWRITER_LABEL} (default)`
 }

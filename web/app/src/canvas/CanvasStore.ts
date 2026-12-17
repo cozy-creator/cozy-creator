@@ -3787,6 +3787,9 @@ export class CanvasStore {
           sendFields.models = (addOns.models ?? null) as JsonValue
         }
       }
+      if (currentFields.rewriter != null && (!toTool.native_rewriter || fromTool?.package !== toTool.package)) {
+        sendFields.rewriter = null
+      }
     }
     const nextFields: Record<string, JsonValue> = {}
     for (const [field, value] of Object.entries({ ...currentFields, ...sendFields })) {
@@ -3837,6 +3840,7 @@ export class CanvasStore {
     Object.assign(sendFields, patch.fields)
     if (!("models" in sendFields) && currentFields.models != null) sendFields.models = null
     if (!("lora" in sendFields) && currentFields.lora != null) sendFields.lora = null
+    if (!("rewriter" in sendFields) && currentFields.rewriter != null) sendFields.rewriter = null
     const nextFields: Record<string, JsonValue> = {}
     for (const [field, value] of Object.entries({ ...currentFields, ...sendFields })) {
       if (value !== null && value !== undefined) nextFields[field] = value as JsonValue

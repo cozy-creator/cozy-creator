@@ -15,7 +15,7 @@ use crate::{
 /// The kinds of file a box can be.
 pub const MEDIA: [&str; 3] = ["image", "video", "audio"];
 /// The platform's words on any box, whatever made it: no tool's field goes by one.
-pub const PLATFORM: [&str; 12] = ["tool", "approved", "description", "models", "lora", "text", "node_kind", "asset_type", "selected_version", "selected_version_id", "starred", "enhanced"];
+pub const PLATFORM: [&str; 13] = ["tool", "approved", "description", "models", "lora", "text", "node_kind", "asset_type", "selected_version", "selected_version_id", "starred", "enhanced", "rewriter"];
 
 /// The Edit: what Calcifer makes itself, free, with no machine.
 pub const EDIT: &str = "cozy/edit";
@@ -326,6 +326,9 @@ pub struct Tool {
     /// Every declared model slot, including the full paths of slots in child calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ToolModel>,
+    /// Optional native prompt rewriter / expander exposed by this tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_rewriter: Option<ToolRewriter>,
 }
 
 impl Tool {
@@ -360,6 +363,22 @@ pub struct ToolModel {
     /// This slot reads raw weights rather than constructing a model.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub weights: bool,
+}
+
+/// A tool's native prompt rewriter / expander that can replace Cozy's default Qwen-4 rewriter.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ToolRewriter {
+    /// Stable selector value sent as `rewriter` (e.g. `"native"`).
+    pub id: String,
+    /// Human-readable label shown in Overrides (e.g. `"MiniMax-H3-Image PE"`).
+    pub label: String,
+    /// Concise description of what backs this native rewriter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Model slot(s) in `Tool.models` backing this native rewriter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<String>,
 }
 
 /// The control a box draws for a field.
@@ -515,6 +534,7 @@ pub fn edit() -> Tool {
         pickup: None,
         model: None,
         models: vec![],
+        native_rewriter: None,
         fields: vec![
             ToolField { field: "timeline".to_owned(), ty: FieldType::Timeline, label: "Video Timeline".to_owned(), ..ToolField::default() },
             edit_rates(),
@@ -642,6 +662,7 @@ pub fn auto_tool(kind: &str) -> Tool {
         pickup: None,
         model: None,
         models: vec![],
+        native_rewriter: None,
         fields,
     }
 }
@@ -762,15 +783,17 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         .collect();
     let called = interface.call_slots(callable);
     let mut seen = std::collections::BTreeSet::new();
-    let models = callable.models.iter().map(|slot| (&slot.param, slot))
+    let models: Vec<ToolModel> = callable.models.iter().map(|slot| (&slot.param, slot))
         .chain(called.iter().map(|slot| (&slot.path, *slot)))
         .filter(|(key, _)| seen.insert((*key).clone()))
         .map(|(key, slot)| model_slot(key, slot)).collect();
+    let package_title = title(&package, summary);
+    let native_rewriter = native_rewriter_of(&package, &package_title, callable, &models);
     Some(Tool {
         id: format!("{package}/{}", callable.name),
         name: box_name(&package, callable),
         label: if declared.label.is_empty() { capitalized(&words(&callable.name)) } else { declared.label.clone() },
-        package_title: title(&package, summary),
+        package_title,
         package,
         function: callable.name.clone(),
         release: release.to_owned(),
@@ -783,7 +806,118 @@ fn tool_of(package: &str, release: &str, interface: &Interface, callable: &Calla
         pickup: pickup(&callable.request),
         model: choices::main_model(&callable.models, &called).map(|slot| model_slot(&slot.param, slot)),
         models,
+        native_rewriter,
     })
+}
+
+/// Declarative single source of truth mapping a tool's package + declared manifest slots/fields
+/// to its optional native prompt rewriter / expander.
+pub fn native_rewriter_of(
+    package: &str,
+    package_title: &str,
+    callable: &Callable,
+    models: &[ToolModel],
+) -> Option<ToolRewriter> {
+    let pkg = canonical_package_name(package).to_ascii_lowercase();
+    let has_slot = |want: &str| {
+        models
+            .iter()
+            .any(|m| crate::model_ref::slot_leaf(&m.slot).eq_ignore_ascii_case(want))
+    };
+    let has_field = |want: &str| {
+        callable
+            .request
+            .fields
+            .iter()
+            .any(|f| f.name.eq_ignore_ascii_case(want))
+    };
+    let present_slots = |candidates: &[&str]| -> Vec<String> {
+        candidates
+            .iter()
+            .filter(|want| has_slot(want))
+            .map(|s| (*s).to_owned())
+            .collect()
+    };
+
+    match pkg.as_str() {
+        "minimax-h3-image" if has_slot("expander") => Some(ToolRewriter {
+            id: "native".to_owned(),
+            label: "MiniMax-H3-Image PE".to_owned(),
+            description: Some("MiniMax-H3-Image native prompt expander".to_owned()),
+            slots: present_slots(&["expander"]),
+        }),
+        "fibo-2" if has_slot("upsampler") || has_slot("edit_upsampler") => Some(ToolRewriter {
+            id: "native".to_owned(),
+            label: "Fibo-2 VLM".to_owned(),
+            description: Some("Bria Fibo-2 native JSON prompt expander".to_owned()),
+            slots: present_slots(&["upsampler", "edit_upsampler"]),
+        }),
+        "qwen-image-2" if has_slot("expander_t2i") || has_slot("expander_i2i") => Some(ToolRewriter {
+            id: "native".to_owned(),
+            label: "Qwen-Image 2.1 Enhancer".to_owned(),
+            description: Some("Qwen-Image 2.1 native T2I / I2I prompt enhancer".to_owned()),
+            slots: present_slots(&["expander_t2i", "expander_i2i"]),
+        }),
+        "flux.3-klein" | "flux-3-klein" if has_slot("expander") => Some(ToolRewriter {
+            id: "native".to_owned(),
+            label: "FLUX.3 Klein Upsampler".to_owned(),
+            description: Some("FLUX.3 Klein native Qwen3.5-9B prompt upsampler".to_owned()),
+            slots: present_slots(&["expander"]),
+        }),
+        "p-h3-image" if has_slot("expander") => Some(ToolRewriter {
+            id: "native".to_owned(),
+            label: "P-H3-Image Upsampler".to_owned(),
+            description: Some("P-H3-Image native Qwen3.5-9B prompt upsampler".to_owned()),
+            slots: present_slots(&["expander"]),
+        }),
+        "ideogram-4-6" if has_slot("magic_prompt_lora") => Some(ToolRewriter {
+            id: "native".to_owned(),
+            label: "Ideogram 4.6 Magic Prompt".to_owned(),
+            description: Some("Ideogram 4.6 native Qwen3-VL + Magic Prompt LoRA".to_owned()),
+            slots: present_slots(&["magic_prompt_lora", "text_encoder"]),
+        }),
+        "ltx-2.5" | "ltx-2-5" if has_field("prompt_upsampling") && has_slot("text_encoder") => {
+            Some(ToolRewriter {
+                id: "native".to_owned(),
+                label: "LTX-2.5 Gemma-4 Upsampler".to_owned(),
+                description: Some("LTX-2.5 native Gemma-4-12B video prompt upsampler".to_owned()),
+                slots: present_slots(&["text_encoder"]),
+            })
+        }
+        "kandinsky-6" if has_field("expand_prompts") && has_slot("text_encoder") => {
+            Some(ToolRewriter {
+                id: "native".to_owned(),
+                label: "Kandinsky 6.0 Expander".to_owned(),
+                description: Some("Kandinsky 6.0 native Qwen2.5-VL-7B prompt expander".to_owned()),
+                slots: present_slots(&["text_encoder"]),
+            })
+        }
+        _ => {
+            // Generic declarative fallback for custom/WASM tools that declare a dedicated expander/upsampler slot.
+            let generic_slots = present_slots(&[
+                "expander",
+                "expander_t2i",
+                "expander_i2i",
+                "upsampler",
+                "edit_upsampler",
+            ]);
+            if generic_slots.is_empty() {
+                None
+            } else {
+                let prefix = if package_title.trim().is_empty() {
+                    capitalized(&words(&pkg))
+                } else {
+                    package_title.trim().to_owned()
+                };
+                Some(ToolRewriter {
+                    id: "native".to_owned(),
+                    label: format!("{prefix} Native Rewriter"),
+                    description: Some("Model's native prompt expander".to_owned()),
+                    slots: generic_slots,
+                })
+            }
+        }
+    }
 }
 
 fn model_slot(key: &str, slot: &crate::interface::Slot) -> ToolModel {
@@ -1139,5 +1273,53 @@ mod tests {
         assert_eq!(aud.makes, "audio");
         assert!(aud.fields.iter().any(|f| f.field == "duration"));
         assert!(!aud.fields.iter().any(|f| f.field == "aspect_ratio"));
+    }
+
+    #[test]
+    fn native_rewriter_metadata_derives_declaratively_from_builtin_manifests() {
+        for (tool_id, expected_label, expected_slot) in [
+            ("minimax-h3-image/generate", "MiniMax-H3-Image PE", "expander"),
+            ("fibo-2/image", "Fibo-2 VLM", "upsampler"),
+            ("qwen-image-2/image", "Qwen-Image 2.1 Enhancer", "expander_t2i"),
+            ("flux.3-klein/image", "FLUX.3 Klein Upsampler", "expander"),
+            ("p-h3-image/generate", "P-H3-Image Upsampler", "expander"),
+            ("ideogram-4-6/image", "Ideogram 4.6 Magic Prompt", "magic_prompt_lora"),
+            ("ltx-2.5/generate", "LTX-2.5 Gemma-4 Upsampler", "text_encoder"),
+            ("kandinsky-6/generate", "Kandinsky 6.0 Expander", "text_encoder"),
+        ] {
+            let tool = crate::builtins::tool_of(tool_id)
+                .unwrap_or_else(|| panic!("expected built-in tool {tool_id}"));
+            let rw = tool
+                .native_rewriter
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected native_rewriter on {tool_id}"));
+            assert_eq!(rw.id, "native");
+            assert_eq!(rw.label, expected_label);
+            assert!(
+                rw.slots.iter().any(|s| s == expected_slot),
+                "expected slot {expected_slot} on {tool_id}, got {:?}",
+                rw.slots
+            );
+        }
+
+        for tool_id in [
+            "sdxl/image",
+            "anima/image",
+            "flux-2/image",
+            "qwen-image-2/upscale",
+            "flux.3-klein/upscale",
+            "ltx-2.5/retake",
+        ] {
+            let tool = crate::builtins::tool_of(tool_id)
+                .unwrap_or_else(|| panic!("expected built-in tool {tool_id}"));
+            assert!(
+                tool.native_rewriter.is_none(),
+                "expected no native_rewriter on {tool_id}, got {:?}",
+                tool.native_rewriter
+            );
+        }
+
+        assert!(edit().native_rewriter.is_none());
+        assert!(auto_tool("image").native_rewriter.is_none());
     }
 }

@@ -3653,7 +3653,11 @@ model?: ToolModel | null,
 /**
  * Every declared model slot, including the full paths of slots in child calls.
  */
-models?: Array<ToolModel>, };
+models?: Array<ToolModel>,
+/**
+ * Optional native prompt rewriter / expander exposed by this tool.
+ */
+native_rewriter?: ToolRewriter | null, };
 
 /**
  * One thing a box asks for: a field of its tool's struct.
@@ -3795,6 +3799,27 @@ class?: string | null,
  * This slot reads raw weights rather than constructing a model.
  */
 weights?: boolean, };
+
+/**
+ * A tool's native prompt rewriter / expander that can replace Cozy's default Qwen-4 rewriter.
+ */
+export type ToolRewriter = {
+/**
+ * Stable selector value sent as `rewriter` (e.g. `"native"`).
+ */
+id: string,
+/**
+ * Human-readable label shown in Overrides (e.g. `"MiniMax-H3-Image PE"`).
+ */
+label: string,
+/**
+ * Concise description of what backs this native rewriter.
+ */
+description?: string | null,
+/**
+ * Model slot(s) in `Tool.models` backing this native rewriter.
+ */
+slots?: Array<string>, };
 
 /**
  * `GET /v1/tools`: the same for every machine, and told changed on `/v1/events` (`tools.changed`).

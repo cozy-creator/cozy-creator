@@ -169,7 +169,7 @@ export const runName = (run: Run, boxes: Map<number, string>) => {
   const box = run.project_id ? boxes.get(run.number) : undefined
   if (box) return box
   const label = target(run)
-  if (label === "qwen4/ask") return "Prompt rewrite"
+  if (label === "qwen4/ask" || label === "qwen3.5/ask") return "Prompt rewrite"
   return label
 }
 

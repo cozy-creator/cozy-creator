@@ -9,7 +9,7 @@ import { useCanvasStore, useElement } from "./context"
 import { FaceIdentityControl } from "./FaceIdentityControl"
 import { MegapixelsBarControl } from "./MegapixelsControl"
 import { ModelPicker, visibleSlotsOf } from "./ModelPicker"
-import { ModelConfig, activeModelRows } from "./ModelConfig"
+import { ModelConfig, activeModelRows, activeRewriterFor } from "./ModelConfig"
 import { modelSwitcherOptions } from "./palette"
 import { useClosesInPlace } from "./RenderOnNew"
 import { toolName } from "./shown"
@@ -150,8 +150,8 @@ function ModelsButton({ name, open, onToggle }: { name: string; open: boolean; o
   const tools = useSignal(store.tools)
   if (isAutoTool(view?.asset?.tool)) return null
   const tool = tools.get(view?.asset?.tool ?? "")
-  if (!visibleSlotsOf(tool).length) return null
-  const count = activeModelRows(store, name, view, tool).length
+  if (!visibleSlotsOf(tool).length && !tool?.native_rewriter) return null
+  const count = activeModelRows(store, name, view, tool).length + (activeRewriterFor(store, name, tool) ? 1 : 0)
   return (
     <button
       type="button"
