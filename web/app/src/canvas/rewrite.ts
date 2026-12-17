@@ -260,6 +260,9 @@ export async function consumeRewriteStream(
       if (value) {
         const terminal = emit(parseRewriteSseChunk(state, decoder.decode(value, { stream: true }), false))
         if (terminal) {
+          if (handlers.signal?.aborted) {
+            throw handlers.signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
+          }
           void reader.cancel().catch(() => {})
           break
         }

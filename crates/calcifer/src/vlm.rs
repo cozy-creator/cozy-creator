@@ -1505,6 +1505,7 @@ struct CalciferRunStreamState {
     stop: watch::Receiver<bool>,
     cancel: Option<watch::Receiver<bool>>,
     timeout: CalciferRunTimeout,
+    next_poll: Instant,
     stripper: ThinkStripper,
     emitted_raw: String,
     pending: VecDeque<Result<String, Error>>,
@@ -1728,7 +1729,7 @@ where
     }
 }
 
-fn reconcile_run_snapshot(st: &mut CalciferRunStreamState) {
+fn reconcile_run_snapshot(st: &mut CalciferRunStreamState, include_live_text: bool) {
     let Ok(Some(row)) = st
         .guard
         .api
@@ -1743,7 +1744,9 @@ fn reconcile_run_snapshot(st: &mut CalciferRunStreamState) {
     };
     let now = Instant::now();
     st.timeout.on_run_snapshot(&run, now);
-    if let Some(first_text) = run.text.first()
+    let terminal = is_terminal_status(run.status);
+    if (include_live_text || terminal)
+        && let Some(first_text) = run.text.first()
         && let Some(rest) = first_text.text.strip_prefix(st.emitted_raw.as_str())
         && !rest.is_empty()
     {
@@ -1754,7 +1757,7 @@ fn reconcile_run_snapshot(st: &mut CalciferRunStreamState) {
             st.pending.push_back(Ok(visible));
         }
     }
-    if is_terminal_status(run.status) {
+    if terminal {
         st.guard.ended = true;
         st.done = true;
         if run.status == Status::Completed {
@@ -1957,6 +1960,7 @@ async fn stream_calcifer_run(
         stop,
         cancel,
         timeout,
+        next_poll: Instant::now() + RUN_POLL_INTERVAL,
         stripper,
         emitted_raw: String::new(),
         pending,
@@ -1975,7 +1979,7 @@ async fn stream_calcifer_run(
                 return None;
             }
             let deadline = st.timeout.deadline();
-            let poll_at = (Instant::now() + RUN_POLL_INTERVAL).min(deadline);
+            let poll_at = st.next_poll.min(deadline);
             let received = tokio::select! {
                 ev = st.tail.recv() => Some(ev),
                 () = tokio::time::sleep_until(poll_at), if poll_at < deadline => None,
@@ -1994,13 +1998,16 @@ async fn stream_calcifer_run(
             };
 
             let Some(received) = received else {
-                reconcile_run_snapshot(&mut st);
+                st.next_poll = Instant::now() + RUN_POLL_INTERVAL;
+                reconcile_run_snapshot(&mut st, false);
                 continue;
             };
 
             match received {
                 Ok((id, event)) if id == st.guard.id => {
-                    st.timeout.on_event(&event, Instant::now());
+                    let now = Instant::now();
+                    st.next_poll = now + RUN_POLL_INTERVAL;
+                    st.timeout.on_event(&event, now);
                     match event {
                         Event::OutputTextDelta { delta, .. } => {
                             if !delta.is_empty() {
@@ -2048,10 +2055,11 @@ async fn stream_calcifer_run(
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // Recover any missed deltas, progress, or terminal state from the run record.
-                    reconcile_run_snapshot(&mut st);
+                    st.next_poll = Instant::now() + RUN_POLL_INTERVAL;
+                    reconcile_run_snapshot(&mut st, true);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    reconcile_run_snapshot(&mut st);
+                    reconcile_run_snapshot(&mut st, true);
                     st.done = true;
                 }
             }
