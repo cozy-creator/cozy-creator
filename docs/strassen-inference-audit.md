@@ -1,0 +1,13 @@
+# Strassen inference audit
+
+This review covers [Creator 021f7c956a](https://github.com/cozy-creator/cozy-creator/tree/021f7c956a3326e875825651a79258f446123029) on the 0.29 release candidate, dated December 17, 2026. The links pin the source because the inference stack differs from master. These are implementation findings and proposed measurements. No throughput gain has been established by this review.
+
+## First make multi-GPU H3 complete
+
+The CUDA branch [selects multiple devices](https://github.com/cozy-creator/cozy-creator/blob/021f7c956a3326e875825651a79258f446123029/crates/cozy-runtime/src/minimax_h3_app.rs#L3969-L4001). After a successful denoise, [a follower clears its adapters before gathering video and audio](https://github.com/cozy-creator/cozy-creator/blob/021f7c956a3326e875825651a79258f446123029/crates/cozy-runtime/src/minimax_h3_app.rs#L2898-L2926). Even clearing an already empty LoRA set [drops the context](https://github.com/cozy-creator/cozy-creator/blob/021f7c956a3326e875825651a79258f446123029/crates/models/minimax-h3/src/runner.rs#L1002-L1007) through [set_loras](https://github.com/cozy-creator/cozy-creator/blob/021f7c956a3326e875825651a79258f446123029/crates/models/minimax-h3/src/runner.rs#L1053-L1057). On the non-cancelled path the subsequent [gather requires that context](https://github.com/cozy-creator/cozy-creator/blob/021f7c956a3326e875825651a79258f446123029/crates/models/minimax-h3/src/runner.rs#L1080-L1113) and will return a schedule error before the collective. [Rank zero calls gather before cleanup](https://github.com/cozy-creator/cozy-creator/blob/021f7c956a3326e875825651a79258f446123029/crates/cozy-runtime/src/minimax_h3_app.rs#L2825-L2836).
+
+Keep the context, adapters and process group alive until both gathers complete. Put cleanup on a shared exit path covering success, cancellation and errors. Confirm that a failure on one rank releases peers. Exercise one, two and four devices, assert actual ranks, check uneven sequence splits, compare gathered tensors and inspect a complete 15-second video with audio. Measure scaling only after these checks pass. This finding applies to the multi-device branch only.
+
+## Measure the right interval
+
+Keep cold start, repeated generation with changed prompts and seeds, and a return to model A after model B separate. Record device execution, worker time, settlement and local delivery independently. For a comparison with ComfyUI, use the same physical GPU, actual checkpoint and encoder, generation settings, input media, output format, cache conditions and timing boundary. Keep the output files and count failures. An attention profile is a request. Confirm the backend, layer overrides and fallback at execution.
