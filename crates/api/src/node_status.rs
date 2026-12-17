@@ -31,6 +31,9 @@ pub mod node_cap {
     /// Supports encrypted-at-rest worker vaults (`POST /v1/unlock`, `/v1/lock`, `/v1/vault-scopes/*`,
     /// `POST /v1/outputs/saved`, and `Cozy-Project-Scope` project-boundary isolation).
     pub const SEALED_VAULT_V1: &str = "sealed_vault_v1";
+    /// Supports native `cozy.package/1` install cards (`functions`, object `prompt` specs, `slot`).
+    /// Pods without this token receive a `cozy.package.interface/1` compatibility projection.
+    pub const PACKAGE_V1: &str = "package_v1";
 }
 
 /// Lifecycle phase of a node.

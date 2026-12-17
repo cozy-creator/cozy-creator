@@ -345,106 +345,20 @@ pub fn resolve_flux3_klein_canvas_dimensions(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Flux3MentionStyle {
-    /// Direct non-upsampled, non-layout Klein prompt (`image 1`, `image 2`, ...).
-    DirectImage,
-    /// Direct non-upsampled layout Klein prompt (`<ref_image_0>`, `<ref_image_1>`, ...).
-    DirectLayout,
-    /// Upstream `i2i` prompt upsampler (`the first image`, `the second image`, ...).
-    PupI2i,
-    /// Upstream `i2i_bbox` prompt upsampler (`ref_image_0`, `ref_image_1`, ... — no angle brackets).
-    PupI2iBbox,
-}
-
-fn flux3_ordinal_image_label(idx: usize) -> String {
-    match idx {
-        0 => "the first image".to_owned(),
-        1 => "the second image".to_owned(),
-        2 => "the third image".to_owned(),
-        3 => "the fourth image".to_owned(),
-        4 => "the fifth image".to_owned(),
-        5 => "the sixth image".to_owned(),
-        6 => "the seventh image".to_owned(),
-        7 => "the eighth image".to_owned(),
-        8 => "the ninth image".to_owned(),
-        9 => "the tenth image".to_owned(),
-        n => format!("image {}", n + 1),
-    }
-}
-
-fn rewrite_flux3_klein_mentions(
-    prompt: &str,
-    reference_keys: &[String],
-    style: Flux3MentionStyle,
-) -> String {
-    if reference_keys.is_empty() || !prompt.contains('<') {
-        return prompt.to_owned();
-    }
-    let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
-    for (idx, key) in reference_keys.iter().enumerate() {
-        let trimmed = key.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let replacement = match style {
-            Flux3MentionStyle::DirectImage => format!("image {}", idx + 1),
-            Flux3MentionStyle::DirectLayout => format!("<ref_image_{idx}>"),
-            Flux3MentionStyle::PupI2i => flux3_ordinal_image_label(idx),
-            Flux3MentionStyle::PupI2iBbox => format!("ref_image_{idx}"),
-        };
-        replacements.entry(trimmed).or_insert(replacement);
-    }
-    if replacements.is_empty() {
-        return prompt.to_owned();
-    }
-    let mut out = String::with_capacity(prompt.len());
-    let mut rest = prompt;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('>') {
-            let candidate = after_open[..close].trim();
-            let lookup = candidate
-                .get(..5)
-                .filter(|head| head.eq_ignore_ascii_case("edit:"))
-                .map_or(candidate, |_| candidate[5..].trim());
-            if let Some(replacement) = replacements.get(lookup) {
-                out.push_str(replacement);
-                rest = &after_open[close + 1..];
-                continue;
-            }
-        }
-        out.push('<');
-        rest = after_open;
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Rewrite `<key>` / `<edit:key>` mentions and compile any `boxes`/`regions` layout rows into
-/// FLUX.3 Klein's 0-1000 JSON layout caption format (matching verbatim upstream
-/// `packages/flux-3-klein/flux_3_klein/__init__.py` and `upsampler.py`).
+/// Compile any `boxes`/`regions` layout rows into FLUX.3 Klein's 0-1000 JSON layout caption
+/// format (prompts arrive with mentions already rendered by Calcifer's binder, `xs-253`).
 pub fn resolve_flux3_klein_effective_prompt(
     prompt: &str,
     extras: &Flux3KleinRequestExtras,
 ) -> String {
     let layout_rows = extras.build_layout_rows();
-    let has_layout = !layout_rows.is_empty();
-    let style = if has_layout {
-        Flux3MentionStyle::DirectLayout
-    } else {
-        Flux3MentionStyle::DirectImage
-    };
-    let rewritten = rewrite_flux3_klein_mentions(prompt, &extras.reference_keys, style);
-
-    if !has_layout {
-        return rewritten;
+    if layout_rows.is_empty() {
+        return prompt.to_owned();
     }
-    if detect_layout_table(&rewritten).is_some() {
-        reconcile_layout_table(&rewritten, &layout_rows)
+    if detect_layout_table(prompt).is_some() {
+        reconcile_layout_table(prompt, &layout_rows)
     } else {
-        with_layout_table(&rewritten, &layout_rows)
+        with_layout_table(prompt, &layout_rows)
     }
 }
 
@@ -872,16 +786,8 @@ fn maybe_expand_flux3_klein_prompt(
         return Ok(None);
     };
     let explicit_boxes = (!layout_rows.is_empty()).then_some(layout_rows.as_slice());
-    let has_layout_input = explicit_boxes.is_some() || detect_layout_table(raw_prompt).is_some();
-    let upsampler_prompt = if ref_images_rgb.is_empty() {
-        raw_prompt.to_owned()
-    } else if has_layout_input {
-        rewrite_flux3_klein_mentions(raw_prompt, &extras.reference_keys, Flux3MentionStyle::PupI2iBbox)
-    } else {
-        rewrite_flux3_klein_mentions(raw_prompt, &extras.reference_keys, Flux3MentionStyle::PupI2i)
-    };
     let plan = build_flux3_pup_plan(
-        &upsampler_prompt,
+        raw_prompt,
         ref_images_rgb.len(),
         explicit_boxes,
         ref_images_rgb.is_empty().then_some(target_canvas).flatten(),
@@ -1589,24 +1495,13 @@ mod tests {
         assert!(t2i.chat_prompt.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
         assert_eq!(t2i.mode.presence_penalty(), 1.5);
 
-        let keys = vec!["hero".to_owned(), "hat".to_owned()];
-        let i2i_text = rewrite_flux3_klein_mentions(
-            "Put <hat> on <edit:hero>",
-            &keys,
-            Flux3MentionStyle::PupI2i,
-        );
-        assert_eq!(i2i_text, "Put the second image on the first image");
-        let i2i = build_flux3_pup_plan(&i2i_text, 2, None, None, &sys);
+        let i2i_text = "Put the second image on the first image";
+        let i2i = build_flux3_pup_plan(i2i_text, 2, None, None, &sys);
         assert_eq!(i2i.mode, flux_3_klein::Flux3PupMode::I2i);
         assert!(i2i.chat_prompt.contains("<__media__><__media__>Reference images follow in order"));
         assert_eq!(i2i.mode.presence_penalty(), 0.0);
 
-        let i2i_bbox_text = rewrite_flux3_klein_mentions(
-            "Put <hat> on <edit:hero>",
-            &keys,
-            Flux3MentionStyle::PupI2iBbox,
-        );
-        assert_eq!(i2i_bbox_text, "Put ref_image_1 on ref_image_0");
+        let i2i_bbox_text = "Put ref_image_1 on ref_image_0";
         let parsed_boxes = flux_3_klein::parse_flux3_pup_boxes(&json!([
             {"id": "balloon_1", "bbox": [0.1, 0.2, 0.5, 0.6], "desc": "red balloon"}
         ]))
@@ -1616,7 +1511,7 @@ mod tests {
         assert!(t2i_bbox.chat_prompt.contains("TARGET CANVAS: 1:1\nORIGINAL PROMPT:\nparty scene"));
         assert!(t2i_bbox.chat_prompt.contains("LOCKED BOUNDING-BOX ANNOTATIONS"));
 
-        let i2i_bbox = build_flux3_pup_plan(&i2i_bbox_text, 2, Some(&parsed_boxes), None, &sys);
+        let i2i_bbox = build_flux3_pup_plan(i2i_bbox_text, 2, Some(&parsed_boxes), None, &sys);
         assert_eq!(i2i_bbox.mode, flux_3_klein::Flux3PupMode::I2iBbox);
         assert!(
             i2i_bbox
@@ -1626,10 +1521,10 @@ mod tests {
     }
 
     #[test]
-    fn flux3_klein_rewrites_mentions_and_edit_tokens_after_edit_promotion() {
+    fn flux3_klein_promotes_edit_reference_to_front_and_preserves_rendered_prompt() {
         let payload = json!({
             "prompt": {
-                "text": "Place <hat> on <edit:hero> in the park",
+                "text": "Place image 2 on image 1 in the park",
                 "references": [
                     {"key": "hat", "type": "image", "file": {"path": "/tmp/hat.png"}, "role": "reference"},
                     {"key": "hero", "type": "image", "file": {"path": "/tmp/hero.png"}, "role": "edit"}
@@ -1644,7 +1539,7 @@ mod tests {
             vec!["hero".to_owned(), "hat".to_owned()]
         );
         assert_eq!(
-            resolve_flux3_klein_effective_prompt("Place <hat> on <edit:hero> in the park", &extras),
+            resolve_flux3_klein_effective_prompt("Place image 2 on image 1 in the park", &extras),
             "Place image 2 on image 1 in the park"
         );
     }
@@ -1726,7 +1621,7 @@ mod tests {
             "placed reference elements must not override the output canvas size"
         );
         let eff_edit =
-            resolve_flux3_klein_effective_prompt("Place <mug> on the table with a title", &edit);
+            resolve_flux3_klein_effective_prompt("Place <ref_image_0> on the table with a title", &edit);
         let (edit_cap, edit_rows) =
             detect_layout_table(&eff_edit).expect("edit layout table must parse");
         assert_eq!(edit_cap, "Place <ref_image_0> on the table with a title");

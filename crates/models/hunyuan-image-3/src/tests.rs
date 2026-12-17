@@ -23,7 +23,7 @@ use crate::pipeline::{
     ConditionalSliceVocabProcessor, FlowMatchDiscreteScheduler, HUNYUAN_HIRES_TILE_LATENT,
     HUNYUAN_HIRES_TILE_OVERLAP_LATENT, HunyuanGenerateOptions, HunyuanImage3Pipeline,
     HunyuanPictureInput, SeededRng, StageTransitionProcessor, accumulate_tiled_velocity_f64,
-    compute_hires_canvas_size, extract_chw_tile, extract_recaption, render_picture_mentions,
+    compute_hires_canvas_size, extract_chw_tile, extract_recaption,
     sample_next_token,
 };
 use crate::siglip2::{
@@ -626,15 +626,8 @@ fn autoencoder_kl_conv3d_encoder_and_decoder_shapes_and_finite_outputs() {
 }
 
 #[test]
-fn think_logits_processors_mentions_recaption_and_scheduler() {
-    // 1. Picture mentions <Name> -> 图1..图3.
-    let rendered = render_picture_mentions(
-        "Put <Cat> next to <Dog> while <Cat> smiles",
-        &["Cat".into(), "Dog".into()],
-    );
-    assert_eq!(rendered, "Put 图1 next to 图2 while 图1 smiles");
-
-    // 2. Recaption extraction.
+fn think_logits_processors_recaption_and_scheduler() {
+    // 1. Recaption extraction.
     assert_eq!(
         extract_recaption(Some("<think>plan</think><recaption>  A crisp photo  </recaption>"), "orig"),
         "A crisp photo"

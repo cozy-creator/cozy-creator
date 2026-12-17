@@ -410,7 +410,7 @@ struct PreparedRewrite {
     request: RewriteRequest,
     preserve_prompt: String,
     model_key: String,
-    profile: &'static rewrite::PromptProfile,
+    profile: rewrite::PromptProfile,
     system: String,
     user: String,
     max_tokens: u32,
@@ -555,11 +555,11 @@ impl<'a> RewriteProject<'a> {
             request: rewrite_req,
             preserve_prompt,
             model_key,
+            max_tokens: rewrite::max_tokens_for(&profile, supports_negative),
             profile,
             system,
             user,
             image_targets,
-            max_tokens: rewrite::max_tokens_for(profile, supports_negative),
             rewriter,
             asset_models,
         }
@@ -629,7 +629,7 @@ pub(super) async fn rewrite_prompt(
         request.aspect_ratio.as_deref(),
         &system,
         &user,
-        profile,
+        &profile,
         max_tokens,
         request.supports_negative,
     )
@@ -718,7 +718,7 @@ pub(super) async fn rewrite_prompt(
 fn rewrite_sse_response(
     vlm_stream: futures_util::stream::BoxStream<'static, Result<String, Error>>,
     original_prompt: String,
-    profile: &'static rewrite::PromptProfile,
+    profile: rewrite::PromptProfile,
     model_key: String,
     supports_negative: bool,
     rewriter_id: String,
@@ -729,8 +729,8 @@ fn rewrite_sse_response(
     struct SseState {
         inner: Option<futures_util::stream::BoxStream<'static, Result<String, Error>>>,
         original_prompt: String,
-        profile_id: &'static str,
-        profile_label: &'static str,
+        profile_id: String,
+        profile_label: String,
         model_key: String,
         supports_negative: bool,
         rewriter_id: String,
@@ -799,8 +799,8 @@ fn rewrite_sse_response(
                     let done = rewrite_done_payload(
                         &st.original_prompt,
                         &unwrapped,
-                        st.profile_id,
-                        st.profile_label,
+                        &st.profile_id,
+                        &st.profile_label,
                         &st.model_key,
                         st.supports_negative,
                         &st.rewriter_id,
@@ -848,7 +848,9 @@ fn rewrite_done_payload(
 ) -> Value {
     let (pos, neg) =
         rewrite::parse_split_output_for_profile(accumulated, supports_negative, Some(profile_id));
-    let (pos, warnings) = if rewrite::profile_preserves_angle_mentions(profile_id) {
+    let (pos, warnings) = if !pos.trim_start().starts_with('{')
+        && rewrite::profile_preserves_angle_mentions(profile_id)
+    {
         let (restored, missing) = rewrite::restore_missing_mentions(original_prompt, &pos);
         let warnings = if missing.is_empty() {
             Vec::new()
@@ -1401,7 +1403,7 @@ mod tests {
             "dialect-pony"
         );
 
-        // Cold cache falls back gracefully to slug heuristics in `rewrite.rs`.
+        // Cold cache with no Hub tags falls back to default `sdxl` (zero slug heuristics, xs-251).
         let cold = resolve_model_tags_from(
             &cache,
             hub,
@@ -1411,7 +1413,7 @@ mod tests {
         assert!(cold.is_empty());
         assert_eq!(
             rewrite::profile_for("sdxl/image", Some("crody/nova-anime-xl@0.1.0"), &cold, false).id,
-            "dialect-illustrious"
+            "sdxl"
         );
     }
 
@@ -1504,12 +1506,12 @@ mod tests {
             Some("cyberdelia/cyberrealistic-pony")
         );
 
-        // Non-bracket models (Ideogram 4.6, Qwen-Image 2.1, FLUX.2, SDXL) never inject `<...>`
-        // brackets or emit false "omitted mention" warnings when the rewritten prompt uses native
-        // positional/natural references instead of Cozy angle-bracket tokens.
+        // Under xs-253 single-path mention rendering, the rewriter preserves `<...>` mentions
+        // verbatim for all image/video models (including Ideogram 4.6) so Calcifer's binder
+        // renders them once from the manifest's `labels` rules.
         let done_ideogram_ref = rewrite_done_payload(
             "Portrait of <alice> drinking espresso at a cafe",
-            "Warm natural-light portrait of the woman from the first image sipping espresso at a Parisian cafe.",
+            "Warm natural-light portrait of <alice> sipping espresso at a Parisian cafe.",
             "ideogram-4-6-edit",
             "Ideogram 4.6 (Edit)",
             "ideogram-4-6/image",
@@ -1519,9 +1521,28 @@ mod tests {
         );
         assert_eq!(
             done_ideogram_ref["prompt"],
-            json!("Warm natural-light portrait of the woman from the first image sipping espresso at a Parisian cafe.")
+            json!("Warm natural-light portrait of <alice> sipping espresso at a Parisian cafe.")
         );
         assert_eq!(done_ideogram_ref["warnings"], json!([]));
+
+        // Omitting `<alice>` during rewrite restores it cleanly with a transparent warning.
+        let done_ideogram_omitted = rewrite_done_payload(
+            "Portrait of <alice> drinking espresso at a cafe",
+            "Warm natural-light portrait sipping espresso at a Parisian cafe.",
+            "ideogram-4-6-edit",
+            "Ideogram 4.6 (Edit)",
+            "ideogram-4-6/image",
+            false,
+            "default",
+            "Qwen-4",
+        );
+        assert!(
+            done_ideogram_omitted["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("<alice>")
+        );
+        assert!(!done_ideogram_omitted["warnings"].as_array().unwrap().is_empty());
 
         // Native-bracket models (`minimax-h3`, `minimax-h3-edit`) still restore any omitted `<...>`
         // mention tokens cleanly and surface a transparent warning.

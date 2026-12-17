@@ -545,19 +545,13 @@ enum SubmittedRun {
 async fn send(
     ctx: &Context,
     mut ask: RunRequest,
-    package: Option<&Path>,
+    _package: Option<&Path>,
     previews: Option<&Path>,
     detach: bool,
 ) -> Result<SubmittedRun, Error> {
     let key = follow::mint_key();
     loop {
         let submitted = follow::submit_request(ctx, &mut ask, &key).await?;
-        if let (Some(lock), Some(dir)) = (&submitted.lock, package.filter(|package| package.is_dir()))
-            && std::fs::read_to_string(dir.join("uv.lock")).ok().as_deref() != Some(lock.as_str())
-        {
-            let path = crate::package::author::written(dir, lock)?;
-            output::say(ctx, &format!("wrote {}", path.display()));
-        }
         if !submitted.preparing {
             if detach {
                 return Ok(SubmittedRun::Detached(submitted.run));

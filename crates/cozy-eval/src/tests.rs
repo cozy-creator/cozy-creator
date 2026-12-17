@@ -2383,18 +2383,13 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
             )
         });
         let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let ep = doc["entrypoints"]
-            .as_array()
-            .expect("entrypoints array")
-            .iter()
-            .find(|e| e["name"].as_str() == Some(ep_name))
-            .unwrap_or_else(|| {
-                panic!(
-                    "entrypoint `{ep_name}` not found in {} for model `{}`",
-                    builtin_path.display(),
-                    spec.name
-                )
-            });
+        let ep = api::interface::entrypoint(&doc, ep_name).unwrap_or_else(|| {
+            panic!(
+                "entrypoint `{ep_name}` not found in {} for model `{}`",
+                builtin_path.display(),
+                spec.name
+            )
+        });
 
         // 1. Verify result modality (`image` vs `video`)
         let res_fields: Vec<&str> = ep["result"]["fields"]

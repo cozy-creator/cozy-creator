@@ -244,20 +244,12 @@ pub fn resolve_flux2_upscale_dimensions(
 
 /// Resolve the effective FLUX.2 prompt text:
 /// - When `extras.upscale` is true and `prompt` is empty, substitutes [`flux_2::UPSCALE_PROMPT`].
-/// - Otherwise, when `extras.reference_keys` is non-empty, rewrites `<key>` mentions into
-///   1-based `image N` labels via [`flux_2::rewrite_prompt_mentions`].
+/// - Otherwise returns `prompt` as already rendered by Calcifer's binder (`xs-253`).
 pub fn resolve_flux2_effective_prompt(prompt: &str, extras: &Flux2RequestExtras) -> String {
     if extras.upscale && prompt.trim().is_empty() {
         return flux_2::UPSCALE_PROMPT.to_owned();
     }
-    if extras.reference_keys.is_empty() {
-        return prompt.to_owned();
-    }
-    let rewritten = flux_2::rewrite_prompt_mentions(prompt, &extras.reference_keys);
-    for warn in &rewritten.warnings {
-        tracing::warn!("FLUX.2 prompt mention rewrite: {warn}");
-    }
-    rewritten.prompt
+    prompt.to_owned()
 }
 
 impl Flux2RequestExtras {
@@ -1753,11 +1745,11 @@ mod tests {
         inputs.insert("in0", PathBuf::from("/tmp/cat.png"));
         inputs.insert("in1", PathBuf::from("/tmp/sofa.png"));
 
-        // 1. Prompt references preserve keys and rewrite `<key>` -> `image N` via `flux_2::rewrite_prompt_mentions`.
+        // 1. Prompt references preserve keys and forward already-rendered prompt text (xs-253).
         let extras = Flux2RequestExtras::from_payload_with_entrypoint(
             &json!({
                 "instructions": {
-                    "text": "place <cat.1> sleeping on <sofa>",
+                    "text": "place image 1 sleeping on image 2",
                     "references": [
                         {"key": "cat.1", "type": "image", "file": "in0"},
                         {"key": "sofa", "type": "image", "file": "in1"}
@@ -1770,7 +1762,7 @@ mod tests {
         .unwrap();
         assert_eq!(extras.reference_keys, vec!["cat.1", "sofa"]);
         assert_eq!(
-            resolve_flux2_effective_prompt("place <cat.1> sleeping on <sofa>", &extras),
+            resolve_flux2_effective_prompt("place image 1 sleeping on image 2", &extras),
             "place image 1 sleeping on image 2"
         );
 

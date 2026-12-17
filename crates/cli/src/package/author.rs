@@ -1,42 +1,237 @@
-//! `cozy package publish|yank|delete`: authoring, through Calcifer (CALCIFER-API.md
-//! "Packages"). The package goes by content, and Calcifer locks and publishes its copy with uv:
-//! package code never runs, and the authored files never change but `uv.lock`, which the CLI writes.
-use std::process::ExitCode;
+//! `cozy package build|publish|yank|delete`: authoring for `cozy.package/1` packages (`xs-247`).
+//!
+//! `cozy package build` compiles `cozy.toml` (plus optional `cozy.lock` and `wasm32-wasip2`
+//! component) into a deterministic, statically validated `manifest.json`.
+//! `cozy package publish` sends the built package directory by content to Calcifer, which
+//! validates and uploads the content-addressed blobs to TensorHub.
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use api::{
-    error::{Error, Kind},
     calcifer::hub::{At, PackageDeleted, PackagePublish, PackageUnyanked, PackageYanked, Published, job},
-    calcifer::project::{Benchmarks, BenchmarksAsk},
+    error::{Error, Kind},
 };
+use cozy_package::author::{BuildInput, CozyToml, compile_cozy_toml};
 
 use super::PackageRef;
 use crate::{Context, calcifer_client::path, output, run};
 
-/// Send the current package directory by content for locking and publication. Publishing a project's package is an
-/// explicit export: it goes from that project, and its published copy is outside the project's protection.
-async fn sent(ctx: &Context) -> Result<(std::path::PathBuf, api::code::LocalCode, Option<String>), Error> {
-    let dir = std::env::current_dir().map_err(|e| Error::new(Kind::Internal, "cwd", format!("the working directory: {e}")))?;
+/// Build a `cozy.package/1` package directory (`cozy.toml` -> deterministic `manifest.json`).
+pub(crate) async fn build(
+    ctx: &Context,
+    dir: Option<PathBuf>,
+    out: Option<PathBuf>,
+    skip_cargo: bool,
+) -> Result<ExitCode, Error> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| Error::new(Kind::Internal, "cwd", format!("the working directory: {e}")))?;
+    let pkg_dir = dir.unwrap_or(cwd);
+    let out_dir = out.unwrap_or_else(|| pkg_dir.clone());
+    let toml_path = pkg_dir.join("cozy.toml");
+    let cozy_toml = fs::read_to_string(&toml_path).map_err(|e| {
+        Error::new(
+            Kind::NotFound,
+            "cozy_toml_missing",
+            format!("{}: {e}", toml_path.display()),
+        )
+        .remedy("Run `cozy package build` in a directory containing `cozy.toml`.")
+    })?;
+    let parsed_toml: CozyToml = toml::from_str(&cozy_toml).map_err(|e| {
+        Error::new(
+            Kind::Validation,
+            "cozy_toml_invalid",
+            format!("{}: {e}", toml_path.display()),
+        )
+    })?;
+
+    let lock_path = pkg_dir.join("cozy.lock");
+    let cozy_lock = fs::read_to_string(&lock_path).ok();
+
+    let mut module_wasm: Option<Vec<u8>> = None;
+    let cargo_toml = pkg_dir.join("Cargo.toml");
+    if cargo_toml.is_file() && !skip_cargo {
+        let dir_for_cargo = pkg_dir.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("cargo")
+                .args(["build", "--target", "wasm32-wasip2", "--release"])
+                .current_dir(&dir_for_cargo)
+                .status()
+        })
+        .await
+        .map_err(|e| {
+            Error::new(
+                Kind::Internal,
+                "cargo_build_failed",
+                format!("cargo build task panicked: {e}"),
+            )
+        })?
+        .map_err(|e| {
+            Error::new(
+                Kind::Unavailable,
+                "cargo_build_failed",
+                format!("failed to invoke `cargo build --target wasm32-wasip2 --release`: {e}"),
+            )
+        })?;
+        if !status.success() {
+            return Err(Error::new(
+                Kind::Validation,
+                "cargo_build_failed",
+                format!(
+                    "`cargo build --target wasm32-wasip2 --release` exited with status {status}"
+                ),
+            ));
+        }
+        if let Some(wasm_file) = discover_built_wasm(&pkg_dir) {
+            let bytes = fs::read(&wasm_file).map_err(|e| {
+                Error::new(
+                    Kind::Unavailable,
+                    "wasm_unreadable",
+                    format!("{}: {e}", wasm_file.display()),
+                )
+            })?;
+            module_wasm = Some(bytes);
+        }
+    } else if pkg_dir.join("module.wasm").is_file() {
+        module_wasm = Some(fs::read(pkg_dir.join("module.wasm")).map_err(|e| {
+            Error::new(
+                Kind::Unavailable,
+                "wasm_unreadable",
+                format!("{}: {e}", pkg_dir.join("module.wasm").display()),
+            )
+        })?);
+    }
+
+    let mut kernel_bytes = BTreeMap::new();
+    for kernel in &parsed_toml.kernels {
+        let kpath = pkg_dir.join(&kernel.path);
+        let bytes = fs::read(&kpath).map_err(|e| {
+            Error::new(
+                Kind::NotFound,
+                "kernel_bundle_missing",
+                format!("{}: {e}", kpath.display()),
+            )
+        })?;
+        kernel_bytes.insert(kernel.path.clone(), bytes);
+    }
+
+    let built = compile_cozy_toml(BuildInput {
+        cozy_toml,
+        cozy_lock,
+        described_json: None,
+        module_wasm: module_wasm.clone(),
+        kernel_bytes,
+    })
+    .map_err(|e| Error::new(Kind::Validation, "package_build_failed", e.to_string()))?;
+
+    fs::create_dir_all(&out_dir).map_err(|e| {
+        Error::new(
+            Kind::Unavailable,
+            "package_out_unwritable",
+            format!("{}: {e}", out_dir.display()),
+        )
+    })?;
+    let manifest_path = out_dir.join("manifest.json");
+    platform::durable::replace(&manifest_path, built.manifest_json.as_bytes(), 0o644).map_err(
+        |e| {
+            Error::new(
+                Kind::Unavailable,
+                "manifest_unwritable",
+                format!("{}: {e}", manifest_path.display()),
+            )
+        },
+    )?;
+
+    if let Some(bytes) = module_wasm {
+        let out_wasm = out_dir.join("module.wasm");
+        if out_wasm != pkg_dir.join("module.wasm") || !out_wasm.is_file() {
+            platform::durable::replace(&out_wasm, &bytes, 0o644).map_err(|e| {
+                Error::new(
+                    Kind::Unavailable,
+                    "wasm_unwritable",
+                    format!("{}: {e}", out_wasm.display()),
+                )
+            })?;
+        }
+    }
+
+    if let Some(lock_text) = &built.lock_toml {
+        platform::durable::replace(&lock_path, lock_text.as_bytes(), 0o644).map_err(|e| {
+            Error::new(
+                Kind::Unavailable,
+                "lock_unwritable",
+                format!("{}: {e}", lock_path.display()),
+            )
+        })?;
+    }
+
+    if ctx.json {
+        output::json(&serde_json::json!({
+            "package": built.manifest.package,
+            "release": built.manifest.release,
+            "manifest": manifest_path.display().to_string(),
+            "sha256": built.manifest_sha256,
+            "has_module": built.manifest.module.is_some(),
+        }));
+    } else {
+        output::Record::new()
+            .field("package", format!("{}@{}", built.manifest.package, built.manifest.release))
+            .field("manifest", manifest_path.display().to_string())
+            .field("sha256", &built.manifest_sha256)
+            .print(ctx);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn discover_built_wasm(pkg_dir: &Path) -> Option<PathBuf> {
+    let release_dir = pkg_dir
+        .join("target")
+        .join("wasm32-wasip2")
+        .join("release");
+    let entries = fs::read_dir(&release_dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "wasm"))
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+/// Send the package directory by content for publication.
+async fn sent(
+    ctx: &Context,
+    dir: Option<PathBuf>,
+) -> Result<(PathBuf, api::code::LocalCode, Option<String>), Error> {
+    let dir = match dir {
+        Some(d) => d,
+        None => std::env::current_dir().map_err(|e| {
+            Error::new(Kind::Internal, "cwd", format!("the working directory: {e}"))
+        })?,
+    };
     let (code, project) = crate::send::Sender::local_code(ctx, &dir).await?;
     Ok((dir, code, project))
 }
 
-/// The `uv.lock` Calcifer made, written into the package's folder `dir` whole: its path.
-pub(crate) fn written(dir: &std::path::Path, lock: &str) -> Result<std::path::PathBuf, Error> {
-    let path = dir.join("uv.lock");
-    platform::durable::replace(&path, lock.as_bytes(), 0o644)
-        .map_err(|e| Error::new(Kind::Unavailable, "lock_unwritable", format!("{}: {e}", path.display())))?;
-    Ok(path)
-}
-
-pub(crate) async fn publish(ctx: &Context, root: bool) -> Result<ExitCode, Error> {
-    let (dir, code, project) = sent(ctx).await?;
-    let going = run::job(ctx, job::PACKAGE_PUBLISH, &PackagePublish { root }, None, Some(code), project).await?;
+pub(crate) async fn publish(
+    ctx: &Context,
+    dir: Option<PathBuf>,
+    root: bool,
+) -> Result<ExitCode, Error> {
+    let (_dir, code, project) = sent(ctx, dir).await?;
+    let going = run::job(
+        ctx,
+        job::PACKAGE_PUBLISH,
+        &PackagePublish { root },
+        None,
+        Some(code),
+        project,
+    )
+    .await?;
     let result: Published = run::done(ctx, going).await?;
-    // Locked first, it holds the lock it was published with.
-    if let Some(lock) = &result.lock {
-        let path = written(&dir, lock)?;
-        output::say(ctx, &format!("wrote {}", path.display()));
-    }
     if ctx.json {
         output::json(&result);
     } else {
@@ -51,49 +246,10 @@ pub(crate) async fn publish(ctx: &Context, root: bool) -> Result<ExitCode, Error
         record.print(ctx);
     }
     if !result.changed {
-        output::say(ctx, "bump [project] version in pyproject.toml to publish a change");
-        output::next(ctx, &["cozy package publish"]);
+        output::say(ctx, "bump `version` in cozy.toml and run `cozy package build` to publish a new release");
+        output::next(ctx, &["cozy package build", "cozy package publish"]);
     }
     Ok(ExitCode::SUCCESS)
-}
-
-/// `cozy package benchmarks` (cl-1024): `package`'s benchmarks from this project's warm runs of its functions on GPUs, as Calcifer
-/// reads them (`GET /v1/projects/{id}/benchmarks`), written to `out` (default `benchmarks.json` here), which `cozy package publish`
-/// attaches to the next release. Nothing is run.
-pub(crate) async fn benchmarks(ctx: &Context, package: Option<String>, out: Option<std::path::PathBuf>) -> Result<ExitCode, Error> {
-    let dir = std::env::current_dir().map_err(|e| Error::new(Kind::Internal, "cwd", format!("the working directory: {e}")))?;
-    let package = match package {
-        Some(package) => package,
-        None => named_here(&dir)?,
-    };
-    let Some(project) = crate::project::here(ctx).await? else {
-        return Err(Error::new(Kind::Usage, "not_in_a_project", "benchmarks come from a project's runs: run this inside the project that ran them")
-            .next("cozy run ls"));
-    };
-    let at = path(&["v1", "projects", &project, "benchmarks"]);
-    let found: Benchmarks = ctx.calcifer().await?.get_query(&at, &BenchmarksAsk { package: package.clone() }).await?;
-    if found.benchmarks.is_empty() {
-        return Err(Error::new(Kind::NotFound, "no_benchmarks", format!("this project has no warm run of {package} on a GPU"))
-            .remedy("run each function to measure twice on the card, the second warm")
-            .next(format!("cozy run {package}/<function> … --on <machine>")));
-    }
-    let path = out.unwrap_or_else(|| dir.join("benchmarks.json"));
-    let text = serde_json::to_string_pretty(&found.benchmarks).expect("benchmarks serialize") + "\n";
-    platform::durable::replace(&path, text.as_bytes(), 0o644)
-        .map_err(|e| Error::new(Kind::Unavailable, "benchmarks_unwritable", format!("{}: {e}", path.display())))?;
-    match ctx.json {
-        true => output::json(&found),
-        false => output::say(ctx, &format!("wrote {} benchmarks of {package} to {}", found.benchmarks.len(), path.display())),
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-/// The package `dir` is: its pyproject.toml's `[project] name`.
-fn named_here(dir: &std::path::Path) -> Result<String, Error> {
-    let none = || Error::new(Kind::Usage, "package_unnamed", "no package here: name one, or run this in a package's folder").next("cozy package benchmarks <package>");
-    let text = std::fs::read_to_string(dir.join("pyproject.toml")).map_err(|_| none())?;
-    let document: toml::Table = text.parse().map_err(|_| none())?;
-    document.get("project").and_then(|project| project.get("name")).and_then(toml::Value::as_str).map(str::to_owned).ok_or_else(none)
 }
 
 pub(crate) async fn yank(ctx: &Context, package: &PackageRef, undo: bool) -> Result<ExitCode, Error> {
