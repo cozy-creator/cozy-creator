@@ -457,7 +457,8 @@ pub(crate) fn parse_manifest(
     }
     let normalized_prefix = expected_url_prefix
         .map(|p| format!("{}/", p.trim_end_matches('/')));
-    for (name, entry) in &mut manifest.binaries {
+    let mut kept_binaries = BTreeMap::new();
+    for (name, mut entry) in manifest.binaries {
         if name.contains(['/', '\\', '\0']) || name.contains("..") || name.starts_with('.') {
             return Err(AutoUpdateError::new(
                 "strassen_sidecar_protected",
@@ -465,23 +466,21 @@ pub(crate) fn parse_manifest(
             ));
         }
         let expected_kind = if let Some(&(_, kind)) =
-            ALLOWED_BINARIES.iter().find(|(n, _)| *n == name)
+            ALLOWED_BINARIES.iter().find(|(n, _)| *n == name.as_str())
         {
             kind
         } else if expected_target == "x86_64-unknown-linux-gnu"
-            && is_allowed_linux_cuda_sidecar(name)
+            && is_allowed_linux_cuda_sidecar(&name)
         {
             StrassenFileKind::Library
-        } else if release::is_strassen_sidecar_name(name) {
-            return Err(AutoUpdateError::new(
-                "strassen_sidecar_protected",
-                format!("manifest attempts to target protected or unsafe path `{name}`"),
-            ));
         } else {
-            return Err(AutoUpdateError::new(
-                "manifest_binary_disallowed",
-                format!("manifest contains disallowed binary `{name}`"),
-            ));
+            tracing::warn!(
+                target: crate::config::MACHINE,
+                binary = %name,
+                target_triple = %expected_target,
+                "ignoring unrecognized or non-matching binary in strassen-rc-dev manifest"
+            );
+            continue;
         };
         if !entry.kind.is_empty() {
             let kind_matches = match expected_kind {
@@ -528,7 +527,9 @@ pub(crate) fn parse_manifest(
             }
         }
         entry.url = url;
+        kept_binaries.insert(name, entry);
     }
+    manifest.binaries = kept_binaries;
     Ok(manifest)
 }
 
@@ -583,15 +584,14 @@ pub(crate) fn diff_binaries(
             })?;
             (StrassenFileKind::Library, lib_dir.join(name))
         } else {
-            let &(_, kind) = ALLOWED_BINARIES
-                .iter()
-                .find(|(n, _)| *n == name)
-                .ok_or_else(|| {
-                    AutoUpdateError::new(
-                        "manifest_binary_disallowed",
-                        format!("disallowed binary `{name}`"),
-                    )
-                })?;
+            let Some(&(_, kind)) = ALLOWED_BINARIES.iter().find(|(n, _)| *n == name.as_str()) else {
+                tracing::warn!(
+                    target: crate::config::MACHINE,
+                    binary = %name,
+                    "skipping unrecognized binary in strassen-rc-dev diff"
+                );
+                continue;
+            };
             let target = paths.strassen_target(name, kind).map_err(|e| {
                 AutoUpdateError::new(
                     "target_path_error",
@@ -719,17 +719,42 @@ where
     let _cleanup = StagingCleanup(staging_dir.clone());
 
     let mut swap_items = Vec::with_capacity(plan.changed.len());
+    let mut first_err: Option<AutoUpdateError> = None;
     for item in &plan.changed {
         let staged = staging_dir.join(&item.name);
-        let actual_sha256 = transport.download_to_file(&item.url, &staged)?;
+        let actual_sha256 = match transport.download_to_file(&item.url, &staged) {
+            Ok(sha) => sha,
+            Err(err) => {
+                let _ = fs::remove_file(&staged);
+                tracing::warn!(
+                    target: crate::config::MACHINE,
+                    item = %item.name,
+                    "skipping strassen-rc-dev item whose download failed during boot sync: {err}"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
+        };
         if actual_sha256 != item.expected_sha256 {
-            return Err(AutoUpdateError::new(
+            let _ = fs::remove_file(&staged);
+            let err = AutoUpdateError::new(
                 "sha256_mismatch",
                 format!(
                     "{}: downloaded sha256 {actual_sha256} does not match manifest {}",
                     item.name, item.expected_sha256
                 ),
-            ));
+            );
+            tracing::warn!(
+                target: crate::config::MACHINE,
+                item = %item.name,
+                "rejecting strassen-rc-dev item with sha256 mismatch during boot sync: {err}"
+            );
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+            continue;
         }
         #[cfg(unix)]
         {
@@ -765,7 +790,6 @@ where
     }
     let lib_dirs: Vec<&Path> = lib_dir_bufs.iter().map(PathBuf::as_path).collect();
     let mut valid_items = Vec::with_capacity(swap_items.len());
-    let mut first_err: Option<AutoUpdateError> = None;
     for swap_item in swap_items {
         match validate_binary(&swap_item, &lib_dirs) {
             Ok(()) => valid_items.push(swap_item),
@@ -1357,10 +1381,8 @@ mod tests {
         .unwrap();
         assert!(parsed_sidecar.binaries.contains_key("libstrassen_kernels_sm89.so"));
 
-        // Non-Linux / malformed / traversal sidecar names remain explicitly refused.
+        // Path-traversal sidecar names remain explicitly refused.
         for bad_sidecar in [
-            "strassen_kernels_sm89.dll",
-            "libstrassen_kernels_smBAD.so",
             "../libstrassen_kernels_sm89.so",
             "sub/libstrassen_kernels_sm89.so",
         ] {
@@ -1390,6 +1412,47 @@ mod tests {
                 "expected refusal for sidecar {bad_sidecar:?}"
             );
         }
+
+        // Unrecognized or non-matching binary/sidecar names in a Sigstore-attested manifest are
+        // ignored with a warning rather than aborting sync of recognized binaries.
+        let with_unknown = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "target": "x86_64-unknown-linux-gnu",
+            "binaries": {
+                "libvarena.so": {
+                    "sha256": sha,
+                    "url": format!("{pinned_prefix}/libvarena-abcdef12-linux-x86_64.so"),
+                    "kind": "library"
+                },
+                "strassen_kernels_sm89.dll": {
+                    "sha256": sha,
+                    "url": format!("{pinned_prefix}/strassen_kernels_sm89.dll"),
+                    "kind": "library"
+                },
+                "libstrassen_kernels_smBAD.so": {
+                    "sha256": sha,
+                    "url": format!("{pinned_prefix}/libstrassen_kernels_smBAD.so"),
+                    "kind": "library"
+                },
+                "cozy-future-helper": {
+                    "sha256": sha,
+                    "url": format!("{pinned_prefix}/cozy-future-helper"),
+                    "kind": "executable"
+                }
+            }
+        })
+        .to_string();
+        let parsed_unknown = parse_manifest(
+            &with_unknown,
+            "x86_64-unknown-linux-gnu",
+            None,
+            Some(&pinned_prefix),
+            false,
+        )
+        .unwrap();
+        assert_eq!(parsed_unknown.binaries.len(), 1);
+        assert!(parsed_unknown.binaries.contains_key("libvarena.so"));
 
         // Path traversal explicitly refused.
         let traversal = serde_json::json!({

@@ -348,7 +348,7 @@ impl Paths {
         if platform::release::is_strassen_sidecar_name(name) || name.contains(['/', '\\', '\0']) || name.contains("..") {
             return Err(io::Error::other(Coded {
                 code: "strassen_sidecar_protected",
-                message: format!("refusing to target protected or unsafe path `{name}`"),
+                message: format!("Cannot overwrite protected system file or unsafe path '{name}'."),
             }));
         }
         match kind {
@@ -357,7 +357,7 @@ impl Paths {
                     return Err(io::Error::other(Coded {
                         code: "standalone_runtime_retired",
                         message: format!(
-                            "standalone `{name}` is retired (cl-1359): update the embedded runtime via `--engine`"
+                            "Standalone '{name}' is no longer used because the Strassen runtime is now built into 'cozy'. Update it with --engine instead."
                         ),
                     }));
                 }
@@ -873,7 +873,7 @@ impl Updates {
         if file.contains(['/', '\\', '\0']) || file.contains("..") || platform::release::is_strassen_sidecar_name(file) {
             return Err((
                 400,
-                format!("strassen_sidecar_protected: refusing to stage protected or unsafe path `{file}`"),
+                format!("strassen_sidecar_protected: Cannot stage protected system file or unsafe path '{file}'."),
             ));
         }
         refuse_legacy_python_stage(file)?;
@@ -1490,7 +1490,7 @@ impl Updates {
                 {
                     return Err(io::Error::other(Coded {
                         code: "strassen_sidecar_protected",
-                        message: format!("refusing protected or unsafe Strassen file `{}`", choice.file),
+                        message: format!("Cannot install protected system file or unsafe path '{}'.", choice.file),
                     }));
                 }
                 let staged_path = self.resolve("strassen", choice)?;

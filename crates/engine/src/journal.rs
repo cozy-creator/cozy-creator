@@ -116,28 +116,6 @@ pub(crate) struct Installation {
     pub manifest: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum AdmissionError {
-    BindingConflict,
-}
-impl std::fmt::Display for AdmissionError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::BindingConflict => {
-                "This run or model setup conflicts with an existing record that has different settings. Retry the run to create a fresh request."
-            }
-        })
-    }
-}
-impl std::error::Error for AdmissionError {}
-
-fn admission(error: AdmissionError) -> io::Error {
-    let kind = match error {
-        AdmissionError::BindingConflict => io::ErrorKind::AlreadyExists,
-    };
-    io::Error::new(kind, error)
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum State {
@@ -1391,7 +1369,18 @@ impl Journal {
         let mut found = std::collections::BTreeMap::new();
         for row in rows {
             let (owner,alias,body) = row.map_err(db_error)?;
-            let body: Installation = decoded_metadata(&body,&format!("installation:{actor}:{alias}"))?;
+            let body: Installation = match decoded_metadata(&body, &format!("installation:{actor}:{alias}")) {
+                Ok(body) => body,
+                Err(error) => {
+                    tracing::warn!(
+                        actor = %actor,
+                        alias = %alias,
+                        %error,
+                        "skipping undecodable cached installation row"
+                    );
+                    continue;
+                }
+            };
             if scoped != actor && owner == actor && body.package.starts_with("local/") { continue; }
             found.insert(alias,body);
         }
@@ -1407,10 +1396,28 @@ impl Journal {
             .optional()
             .map_err(db_error)?;
         if let Some(prior) = prior {
-            let prior: Installation = decoded_metadata(&prior, &format!("installation:{}:{}", record.actor, record.alias))?;
-            if prior == record {
-                return Ok(prior);
-            }
+            let changed = match decoded_metadata::<Installation>(
+                &prior,
+                &format!("installation:{}:{}", record.actor, record.alias),
+            ) {
+                Ok(prior) => {
+                    if prior == record {
+                        return Ok(prior);
+                    }
+                    prior.generation != record.generation
+                        || prior.interface != record.interface
+                        || prior.package != record.package
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        actor = %record.actor,
+                        alias = %record.alias,
+                        %error,
+                        "overwriting undecodable cached installation row"
+                    );
+                    true
+                }
+            };
             let body = encoded_metadata(
                 &record,
                 scope.as_ref(),
@@ -1419,10 +1426,7 @@ impl Journal {
             )?;
             let scoped_actor = metadata_actor(&record.actor);
             let tx = self.connection.transaction().map_err(db_error)?;
-            if prior.generation != record.generation
-                || prior.interface != record.interface
-                || prior.package != record.package
-            {
+            if changed {
                 for statement in [
                     "DELETE FROM resolutions WHERE actor=?1 AND preparation IN
                         (SELECT id FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2)",
@@ -1782,7 +1786,18 @@ impl Journal {
             let(actor,position,body)=row.map_err(db_error)?;
             if actor.starts_with("local-private:") {
                 let Some(real)=prefix.as_ref().and_then(|prefix|actor.strip_prefix(prefix)) else {continue};
-                let value:Value=decoded_metadata(&body,&format!("warm:{real}:{position}"))?;
+                let value: Value = match decoded_metadata(&body, &format!("warm:{real}:{position}")) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::warn!(
+                            actor = %real,
+                            position,
+                            %error,
+                            "skipping undecodable cached warm set row"
+                        );
+                        continue;
+                    }
+                };
                 found.push((real.to_owned(),value.to_string()));
             } else {found.push((actor,body));}
         }
@@ -1793,7 +1808,23 @@ impl Journal {
     pub(crate) fn preparations_of(&self, actor: &str, installation: &str) -> io::Result<Vec<Preparation>> {
         let mut statement = self.connection.prepare("SELECT id,record FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2").map_err(db_error)?;
         let rows = statement.query_map(params![metadata_actor(actor),installation],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).map_err(db_error)?;
-        rows.map(|row|{let(id,body)=row.map_err(db_error)?;decoded_metadata(&body,&format!("preparation:{actor}:{id}"))}).collect()
+        let mut found = Vec::new();
+        for row in rows {
+            let (id, body) = row.map_err(db_error)?;
+            match decoded_metadata(&body, &format!("preparation:{actor}:{id}")) {
+                Ok(preparation) => found.push(preparation),
+                Err(error) => {
+                    tracing::warn!(
+                        actor = %actor,
+                        installation = %installation,
+                        preparation = %id,
+                        %error,
+                        "skipping undecodable cached preparation row"
+                    );
+                }
+            }
+        }
+        Ok(found)
     }
     pub(crate) fn bind_preparation(&mut self, record: Preparation) -> io::Result<Preparation> {
         validate_scope(&record.actor, &record.id, &record.installation)?;
@@ -1806,9 +1837,30 @@ impl Journal {
                 ),
             ));
         }
-        if let Some(prior) = self.preparation(&record.actor, &record.id)? {
-            if prior == record {
-                return Ok(prior);
+        let prior: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT record FROM preparations WHERE actor=?1 AND id=?2",
+                params![metadata_actor(&record.actor), record.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(prior) = prior {
+            match decoded_metadata::<Preparation>(
+                &prior,
+                &format!("preparation:{}:{}", record.actor, record.id),
+            ) {
+                Ok(prior) if prior == record => return Ok(prior),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        actor = %record.actor,
+                        preparation = %record.id,
+                        %error,
+                        "overwriting undecodable cached preparation row"
+                    );
+                }
             }
             let body = encoded_metadata(
                 &record,
@@ -1844,18 +1896,37 @@ impl Journal {
         Ok(actor.map(|actor| crate::private_io::unscoped_key(&actor)))
     }
     pub(crate) fn bind_native_output(&mut self, actor: &str, owner: &str, source: &[u8]) -> io::Result<()> {
-        let (actor,owner)=(metadata_actor(actor),metadata_actor(owner));
+        let (actor, owner) = (metadata_actor(actor), metadata_actor(owner));
         if self.native_owner(&owner)?.is_some_and(|held| metadata_actor(&held) != actor) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "This retained output belongs to a different account and cannot be overwritten.",
             ));
         }
-        if let Some(prior)=self.native_output(&actor,&owner)? {
-            return if prior==source {Ok(())} else {Err(admission(AdmissionError::BindingConflict))};
+        match self.native_output(&actor, &owner) {
+            Ok(Some(prior)) if prior == source => return Ok(()),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    actor = %actor,
+                    owner = %owner,
+                    %error,
+                    "overwriting undecodable cached native output row"
+                );
+            }
         }
-        let body=private_journal::write(crate::private_io::current().as_ref(),&format!("native:{actor}:{owner}"),source)?;
-        self.connection.execute("INSERT INTO native_outputs(actor,owner,source) VALUES(?1,?2,?3)",params![actor,owner,body]).map_err(db_error)?;
+        let body = private_journal::write(
+            crate::private_io::current().as_ref(),
+            &format!("native:{actor}:{owner}"),
+            source,
+        )?;
+        self.connection
+            .execute(
+                "INSERT INTO native_outputs(actor,owner,source) VALUES(?1,?2,?3)
+                 ON CONFLICT(actor,owner) DO UPDATE SET source=excluded.source",
+                params![actor, owner, body],
+            )
+            .map_err(db_error)?;
         Ok(())
     }
 

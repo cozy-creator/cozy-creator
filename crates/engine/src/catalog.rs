@@ -173,7 +173,7 @@ impl Catalog {
         let record = self.read(&directory, identity)?;
         let Some(native) = &record.native_executor else {
             return Err(invalid(
-                "legacy_python_executor_retired: generation has no native Strassen/LLM executor",
+                "This cached package installation uses the retired Python runtime and can no longer run. Retry the run to reinstall the native version.",
             ));
         };
         let binary = native.binary();

@@ -382,24 +382,52 @@ impl PackagesStore {
         let blob_dir = self.blob_dir(&sha256)?;
         check_not_symlink(&blob_dir)?;
 
-        if blob_dir.exists() {
+        let reuse_existing = if blob_dir.exists() {
             // Verify existing immutable content-addressed module matches its SHA-256 before reusing.
-            let existing = read_bounded_nofollow(&blob_dir.join(MODULE_FILE), MAX_WASM_BYTES)
-                .map_err(|e| {
-                    Error::unavailable(
-                        "package_store_corrupt",
-                        format!("existing package blob {sha256} is unreadable: {e}"),
-                    )
-                })?;
-            let existing_sha = compute_sha256(&existing);
-            if existing_sha != sha256 {
-                return Err(Error::unavailable(
-                    "package_store_corrupt",
-                    format!(
-                        "existing package blob {sha256} failed integrity check (got {existing_sha})"
-                    ),
-                ));
+            // If missing, unreadable, or hash-mismatched (partial/corrupt cache dir), remove it
+            // and fall through to atomic stage-and-rename with the already-verified `input.wasm_bytes`.
+            match read_bounded_nofollow(&blob_dir.join(MODULE_FILE), MAX_WASM_BYTES) {
+                Ok(existing) => {
+                    let existing_sha = compute_sha256(&existing);
+                    if existing_sha == sha256 {
+                        true
+                    } else {
+                        tracing::warn!(
+                            sha256 = %sha256,
+                            existing_sha = %existing_sha,
+                            "existing package blob failed integrity check; removing and reinstalling"
+                        );
+                        if blob_dir.is_dir() {
+                            fs::remove_dir_all(&blob_dir)
+                        } else {
+                            fs::remove_file(&blob_dir)
+                        }
+                        .map_err(|e| Error::unavailable("package_store_io", e.to_string()))?;
+                        let _ = durable::sync_dir(&self.root);
+                        false
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        sha256 = %sha256,
+                        %error,
+                        "existing package blob is missing or unreadable; removing and reinstalling"
+                    );
+                    if blob_dir.is_dir() {
+                        fs::remove_dir_all(&blob_dir)
+                    } else {
+                        fs::remove_file(&blob_dir)
+                    }
+                    .map_err(|e| Error::unavailable("package_store_io", e.to_string()))?;
+                    let _ = durable::sync_dir(&self.root);
+                    false
+                }
             }
+        } else {
+            false
+        };
+
+        if reuse_existing {
             self.write_package_metadata(
                 &blob_dir,
                 &package,

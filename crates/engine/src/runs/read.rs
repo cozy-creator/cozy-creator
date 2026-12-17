@@ -87,7 +87,7 @@ impl Runs {
             .map(|held| {
                 stored::decode::<stored::LogPage>(&held)
                     .map(|page| page.head_sequence)
-                    .map_err(|_| Error::internal("custody_corrupt", "durable event projection corrupt"))
+                    .map_err(|_| Error::internal("custody_corrupt", "The saved run history on this machine could not be read."))
             })
             .transpose()?
             .unwrap_or(record.revision)
@@ -496,7 +496,7 @@ impl Runs {
             .map_err(problem)?
         {
             return stored::decode::<stored::LogPage>(&held)
-                .map_err(|_| Error::internal("custody_corrupt", "durable event projection is corrupt"));
+                .map_err(|_| Error::internal("custody_corrupt", "The saved run history on this machine could not be read."));
         }
         if !record.state.terminal() {
             return Err(Error::conflict("precondition_failed", "execution is not terminal"));
@@ -523,7 +523,7 @@ impl Runs {
             // Without either this is a refusal, never a 500 its controller asks about forever.
             let interface: Value = match held {
                 Some(held) => serde_json::from_slice(&held.interface)
-                    .map_err(|_| Error::internal("custody_corrupt", "held installation interface corrupt"))?,
+                    .map_err(|_| Error::internal("custody_corrupt", "The cached package interface on this machine could not be read. Retry the run to reinstall it."))?,
                 None => self.service.catalog.resolve(&record.invocation.generation)
                     .map(|generation| generation.record.interface.clone())
                     .map_err(|_| Error::conflict("result_unreadable",
@@ -541,7 +541,7 @@ impl Runs {
                     .artifacts
                     .iter()
                     .position(|a| a.name == binding.relative_path)
-                    .ok_or_else(|| Error::internal("custody_corrupt", "output binding artifact absent"))?;
+                    .ok_or_else(|| Error::internal("custody_corrupt", "A run output file is missing from local storage."))?;
                 let artifact = &result.artifacts[index];
                 let object = ObjectRef {
                     sha256: artifact.sha256.clone(),
@@ -569,7 +569,7 @@ impl Runs {
                         .read_to_end(&mut manifest).map_err(problem)?;
                     for api::tree::Member { sha256: sha, length, .. } in api::tree::parse(&manifest).map_err(problem)?.into_values() {
                         let member = result.artifacts.iter().position(|a| a.sha256 == sha && a.length == length)
-                            .ok_or_else(|| Error::internal("custody_corrupt", "a tree member is not held"))?;
+                            .ok_or_else(|| Error::internal("custody_corrupt", "A file inside the run's output bundle is missing from local storage."))?;
                         let owner = identity(&json!({"workspace":self.workspace_id(),"actor":context.actor,
                             "request":context.request_id,"asset":binding.asset_ref,"member":sha}))?;
                         crate::products::retain(&self.service.engine, &context.actor, &record.id, &owner,
@@ -586,7 +586,7 @@ impl Runs {
                 rewrite_assets(
                     value,
                     api::interface::result(declaration)
-                        .ok_or_else(|| Error::internal("custody_corrupt", "result schema absent"))?,
+                        .ok_or_else(|| Error::internal("custody_corrupt", "The package did not declare a result schema for this entrypoint."))?,
                     "",
                     stored::RunProductOp::Set,
                     0,
@@ -755,7 +755,7 @@ impl Runs {
             .commit_public_terminal(&record.id, stored::encode(&page))
             .map_err(problem)?;
         stored::decode::<stored::LogPage>(&committed)
-            .map_err(|_| Error::internal("custody_corrupt", "durable event projection is corrupt"))
+            .map_err(|_| Error::internal("custody_corrupt", "The saved run history on this machine could not be read."))
     }
     /// One output of `actor`'s run `id`: its current bytes. `index` is a list item's 1-based index.
     pub(crate) fn open_output(
@@ -792,7 +792,7 @@ impl Runs {
         let content = current
             .content
             .as_ref()
-            .ok_or_else(|| Error::internal("custody_corrupt", "product content absent"))?;
+            .ok_or_else(|| Error::internal("custody_corrupt", "The run's output metadata is missing its content reference."))?;
         let refs: Vec<&stored::Ref> = if current.parts.is_empty() {
             vec![content]
         } else {
@@ -840,7 +840,7 @@ impl Runs {
             file.take(length).read_to_end(&mut manifest).map_err(problem)?;
         }
         let document = crate::trees::parse(&manifest)
-            .map_err(|_| Error::internal("custody_corrupt", "tree manifest is invalid"))?;
+            .map_err(|_| Error::internal("custody_corrupt", "The run's output bundle manifest could not be read."))?;
         let object = document
             .get(member)
             .ok_or_else(|| Error::not_found("output_not_found", "the tree has no such member"))?;
@@ -925,7 +925,15 @@ impl Runs {
             let record = match self.service.catalog.record(&installed.generation) {
                 Ok(record) => record,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(problem(error)),
+                Err(error) => {
+                    tracing::warn!(
+                        generation = %installed.generation,
+                        installation = %installed.alias,
+                        %error,
+                        "skipping environment with unreadable generation record"
+                    );
+                    continue;
+                }
             };
             // `downloaded`: the store still holds every model of a preparation bound to it, read off its files (cl-1202).
             let bound = self
@@ -943,8 +951,18 @@ impl Runs {
             let level = held
                 .get(&(installed.generation.clone(), record.application))
                 .map_or(base, |held| base.max(*held));
-            let interface: Value = serde_json::from_slice(&installed.interface)
-                .map_err(|_| Error::internal("custody_corrupt", "held interface corrupt"))?;
+            let interface: Value = match serde_json::from_slice(&installed.interface) {
+                Ok(interface) => interface,
+                Err(error) => {
+                    tracing::warn!(
+                        installation = %installed.alias,
+                        package = %installed.package,
+                        %error,
+                        "skipping environment with undecodable cached interface"
+                    );
+                    continue;
+                }
+            };
             let mut entrypoints = api::interface::entrypoints(&interface)
                 .filter_map(|e| api::interface::name(e).map(str::to_string))
                 .collect::<Vec<_>>();
@@ -992,18 +1010,35 @@ impl Runs {
             .map_err(problem)?;
         let holds = self.service.gpu().map(|gpu| gpu.members(&actor));
         let mut items: Vec<v1::WarmItem> = vec![];
-        fn corrupt<E>(_: E) -> Error {
-            Error::internal("custody_corrupt", "kept warm set corrupt")
-        }
         // An item an orchestrator's callees joined is several members in a row: one item, at
         // its lowest member's level.
         let mut last: Option<(String, Level)> = None;
         for (position, (_, record)) in kept.iter().filter(|(of, _)| *of == actor).enumerate() {
-            let kept: KeptMember = serde_json::from_str(record).map_err(corrupt)?;
+            let kept: KeptMember = match serde_json::from_str(record) {
+                Ok(kept) => kept,
+                Err(error) => {
+                    tracing::warn!(
+                        position,
+                        %error,
+                        "skipping undecodable cached warm set member"
+                    );
+                    continue;
+                }
+            };
             // Before the pool has taken the set up (a restart in progress) it holds its code.
             let (level, held_back) = match &holds {
                 Some(holds) => holds.get(position).copied().unwrap_or((Level::Installed, "")),
-                None => without_gpus(Level::named(&kept.level).ok_or_else(|| corrupt(()))?),
+                None => match Level::named(&kept.level) {
+                    Some(level) => without_gpus(level),
+                    None => {
+                        tracing::warn!(
+                            position,
+                            level = %kept.level,
+                            "skipping cached warm set member with unknown level"
+                        );
+                        continue;
+                    }
+                },
             };
             if let (Some((sent, lowest)), Some(item)) = (&mut last, items.last_mut()) {
                 if *sent == kept.item {
@@ -1014,8 +1049,28 @@ impl Runs {
                     continue;
                 }
             }
-            let sent = STANDARD.decode(&kept.item).map_err(corrupt)?;
-            let mut item: v1::WarmItem = serde_json::from_slice(&sent).map_err(corrupt)?;
+            let sent = match STANDARD.decode(&kept.item) {
+                Ok(sent) => sent,
+                Err(error) => {
+                    tracing::warn!(
+                        position,
+                        %error,
+                        "skipping cached warm set member with invalid base64 payload"
+                    );
+                    continue;
+                }
+            };
+            let mut item: v1::WarmItem = match serde_json::from_slice(&sent) {
+                Ok(item) => item,
+                Err(error) => {
+                    tracing::warn!(
+                        position,
+                        %error,
+                        "skipping cached warm set member with undecodable warm item"
+                    );
+                    continue;
+                }
+            };
             (item.holds, item.held_back) = (level.name().into(), held_back.into());
             items.push(item);
             last = Some((kept.item, level));
@@ -1160,14 +1215,14 @@ fn identity(value: &Value) -> Result<String, Error> {
 fn digest_bytes(value: &str) -> Result<Vec<u8>, Error> {
     let value = value
         .strip_prefix("sha256:")
-        .ok_or_else(|| Error::internal("custody_corrupt", "digest algorithm differs"))?;
+        .ok_or_else(|| Error::internal("custody_corrupt", "An output file digest uses an unsupported algorithm."))?;
     if value.len() != 64 {
-        return Err(Error::internal("custody_corrupt", "digest length differs"));
+        return Err(Error::internal("custody_corrupt", "An output file digest has an invalid length."));
     }
     (0..32)
         .map(|i| {
             u8::from_str_radix(&value[2 * i..2 * i + 2], 16)
-                .map_err(|_| Error::internal("custody_corrupt", "digest spelling differs"))
+                .map_err(|_| Error::internal("custody_corrupt", "An output file digest is not valid hexadecimal."))
         })
         .collect()
 }
@@ -1235,7 +1290,7 @@ fn rewrite_assets(
     if schema.get("asset").is_some() || schema["input"] == "tree" {
         let object = value
             .as_object_mut()
-            .ok_or_else(|| Error::internal("custody_corrupt", "file result differs from declared schema"))?;
+            .ok_or_else(|| Error::internal("custody_corrupt", "The run returned a file output that does not match the package's declared schema."))?;
         if let Some(reference) = object.get("asset_ref").and_then(Value::as_str) {
             let (artifact, mime, source) = sources.get(reference).ok_or_else(|| {
                 Error::conflict("precondition_failed",
@@ -1259,17 +1314,17 @@ fn rewrite_assets(
                 ..Default::default()
             });
         } else {
-            return Err(Error::internal("custody_corrupt", "declared file has no reference"));
+            return Err(Error::internal("custody_corrupt", "The run returned a file output without a stored file reference."));
         }
     } else if let Some(fields) = schema.get("fields").and_then(Value::as_array) {
         let object = value
             .as_object_mut()
-            .ok_or_else(|| Error::internal("custody_corrupt", "result record differs from declared schema"))?;
+            .ok_or_else(|| Error::internal("custody_corrupt", "The run returned an object output that does not match the package's declared schema."))?;
         for field in fields {
             let name = field
                 .get("name")
                 .and_then(Value::as_str)
-                .ok_or_else(|| Error::internal("custody_corrupt", "result field name absent"))?;
+                .ok_or_else(|| Error::internal("custody_corrupt", "The package's result schema is missing a field name."))?;
             if let Some(child) = object.get_mut(name) {
                 let path = if path.is_empty() {
                     name.to_string()
@@ -1280,7 +1335,7 @@ fn rewrite_assets(
                     child,
                     field
                         .get("type")
-                        .ok_or_else(|| Error::internal("custody_corrupt", "result field type absent"))?,
+                        .ok_or_else(|| Error::internal("custody_corrupt", "The package's result schema is missing a field type."))?,
                     &path,
                     op,
                     index,
@@ -1292,7 +1347,7 @@ fn rewrite_assets(
     } else if let Some(element) = schema.get("list") {
         let items = value
             .as_array_mut()
-            .ok_or_else(|| Error::internal("custody_corrupt", "result list differs from declared schema"))?;
+            .ok_or_else(|| Error::internal("custody_corrupt", "The run returned a list output that does not match the package's declared schema."))?;
         for (position, child) in items.iter_mut().enumerate() {
             if element.get("asset").is_some() {
                 rewrite_assets(
@@ -1324,7 +1379,7 @@ fn rewrite_assets(
 fn product_document(product: &stored::RunProduct) -> Result<Vec<u8>, Error> {
     canonical(
         &crate::products::document(product)
-            .map_err(|_| Error::internal("custody_corrupt", "product reference absent"))?,
+            .map_err(|_| Error::internal("custody_corrupt", "An output file reference is missing from the run's stored results."))?,
     )
 }
 
@@ -1348,7 +1403,7 @@ fn output_entries(products: &[stored::RunProduct]) -> Result<Vec<Value>, Error> 
             "native_tree":document["source"]["source"]
         }) };
         if entries.insert(output_id, entry).is_some() {
-            return Err(Error::internal("custody_corrupt", "output binding path is ambiguous"));
+            return Err(Error::internal("custody_corrupt", "An output file path conflicts with another output in the same run."));
         }
     }
     Ok(entries.into_values().collect())
