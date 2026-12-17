@@ -3390,10 +3390,23 @@ mod tests {
         assert_eq!(req.seed, 77);
         assert!(req.decode_audio);
 
-        // Reject misaligned dimensions loudly.
+        // Unaligned positive dimensions snap to `LTX25_TWO_STAGE_SPATIAL_ALIGN` with a warning (`cr-366`),
+        // while non-positive dimensions are still rejected loudly.
+        let snapped = Ltx25Request::from_payload(
+            &json!({"width": 100, "height": 100}),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert_eq!(snapped.width % LTX25_TWO_STAGE_SPATIAL_ALIGN, 0);
+        assert_eq!(snapped.height % LTX25_TWO_STAGE_SPATIAL_ALIGN, 0);
+        assert!(
+            !snapped.warnings.is_empty(),
+            "snapping unaligned explicit dimensions must emit a warning"
+        );
         assert!(
             Ltx25Request::from_payload(
-                &json!({"width": 100, "height": 100}),
+                &json!({"width": 0, "height": 100}),
                 "generate",
                 &StagedInputs::empty()
             )

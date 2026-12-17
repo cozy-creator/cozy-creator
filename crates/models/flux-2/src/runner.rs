@@ -641,7 +641,7 @@ pub mod gpu {
             })
         }
 
-        /// Destroy any captured CUDA `StepGraph` and release all persistent non-VMM `DeviceBuf`
+        /// Destroy any captured CUDA `StepGraph` and release all persistent device buffer
         /// allocations in `Flux2StepState` (e.g. on `Map(Level::Ram)` / host-RAM demotion).
         /// Subsequent `ensure_geometry` / `set_inputs_*` / `run_*` calls lazily reallocate step
         /// state and recapture graphs without reloading base DiT weights.
@@ -946,7 +946,7 @@ pub mod gpu {
             };
 
             let vmm = self.engine.vmm_telemetry();
-            let streaming_mode = "continuous_varena_plan";
+            let streaming_mode = "continuous_vmm_plan";
             let report = Flux2BenchReport {
                 variant: Flux2Model::new(self.transformer.config.clone()).variant_name(),
                 sm_code: self.engine.arch().sm_code(),

@@ -1211,13 +1211,13 @@ impl Ltx25Pipeline {
         &self.engine
     }
 
-    /// Deactivate the DiT `StreamedBlocks` `varena::Plan` and drain lookahead prefetching without
+    /// Deactivate the DiT `StreamedBlocks` streaming plan and drain lookahead prefetching without
     /// discarding host-RAM weight regions.
     pub fn deactivate_plan(&mut self) {
         self.weights.blocks.deactivate_plan();
     }
 
-    /// Release ephemeral DiT GPU scratch buffers, deactivate the streamed-block `varena::Plan`,
+    /// Release ephemeral DiT GPU scratch buffers, deactivate the streamed-block streaming plan,
     /// and reclaim idle physical VRAM pages back to CUDA while keeping host-RAM `PackedHostRegion`
     /// weight buffers intact for fast warm reuse.
     ///

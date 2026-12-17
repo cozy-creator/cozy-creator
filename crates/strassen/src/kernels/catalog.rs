@@ -719,10 +719,9 @@ pub fn windows_cublaslt_library_candidates() -> Vec<PathBuf> {
 /// 2. Executable directory (`<exe_dir>/<sidecar_filename>`)
 /// 3. Adjacent library directory (`<exe_dir>/../lib/cozy/strassen/<sidecar_filename>`)
 /// 4. System library directory on Unix (`/usr/local/lib/cozy/strassen/<sidecar_filename>`)
-/// 5. Canonical Cozy user bin directory (`<home>/.cozy/bin/<sidecar_filename>`)
-/// 6. Versioned Cozy user sidecar directory (`<home>/.cozy/sidecars/v<CARGO_PKG_VERSION>/<sidecar_filename>`)
-/// 7. User runtime cache (`<home>/.cozy/runtime/strassen/<sidecar_filename>`)
-/// 8. Workspace checkout (`crates/strassen/kernels/<sidecar_filename>`)
+/// 5. Versioned Cozy user sidecar directory (`<home>/.cozy/sidecars/v<CARGO_PKG_VERSION>/<sidecar_filename>`)
+/// 6. User runtime cache (`<home>/.cozy/runtime/strassen/<sidecar_filename>`)
+/// 7. Workspace checkout (`crates/strassen/kernels/<sidecar_filename>`)
 pub fn sidecar_search_candidates_with(
     arch: SmArch,
     is_windows: bool,
@@ -799,7 +798,7 @@ pub fn sidecar_search_candidates_with(
 
 /// Ordered candidate filesystem paths for locating `arch`'s Strassen kernel sidecar on the
 /// current host (exe directory, `<exe_dir>/../lib/cozy/strassen/`, `/usr/local/lib/cozy/strassen/`
-/// on Unix, `~/.cozy/bin/`, `~/.cozy/sidecars/v<version>/`, `~/.cozy/runtime/strassen/`, and
+/// on Unix, `~/.cozy/sidecars/v<version>/`, `~/.cozy/runtime/strassen/`, and
 /// `crates/strassen/kernels/`). Never reads `STRASSEN_SIDECAR_PATH` from env (`cl-1379`); callers
 /// pass explicit paths via `--sidecar` argv.
 pub fn sidecar_search_candidates(arch: SmArch) -> Vec<PathBuf> {
@@ -1486,10 +1485,6 @@ mod tests {
                     .join("lib")
                     .join("cozy")
                     .join("strassen")
-                    .join("strassen_kernels_sm89.dll"),
-                win_home
-                    .join(".cozy")
-                    .join("bin")
                     .join("strassen_kernels_sm89.dll"),
                 win_home
                     .join(".cozy")
