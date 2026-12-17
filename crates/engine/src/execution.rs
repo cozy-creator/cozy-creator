@@ -632,7 +632,7 @@ impl Engine {
     /// At start: every project journaled here none of whose folders holds it any more is forgotten (cl-1031), as Calcifer
     /// asks when it finds a folder gone and this machine wasn't running to hear it.
     pub(crate) fn forget_gone_projects(&self) {
-        if self.sealed_vault.as_ref().is_some_and(|v| v.is_rental_locked()) {
+        if self.sealed_vault.is_some() {
             return;
         }
         let projects = match self.read_journal(|j| j.project_roots()) {
@@ -3017,6 +3017,13 @@ mod tests {
         let objects = Arc::new(crate::objects::Objects::new(engine.clone()));
         let actor = "actor-lease-a";
         let other_actor = "actor-lease-b";
+        let scope_id = "scratch:0123456789abcdef0123456789abcdef";
+        engine
+            .sealed_vault()
+            .unwrap()
+            .unlock_scope(scope_id, [0x42u8; 32], actor)
+            .unwrap();
+        crate::sealed_vault::within_scope(scope_id.to_owned(), || {
         let payload = b"REMOTE_ARTIFACT_LEASE_PAYLOAD_ZERO_TRACE";
         let hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(payload));
         let digest = format!("sha256:{hex}");
@@ -3076,6 +3083,7 @@ mod tests {
             "artifact must be unlinked once zero active leases remain"
         );
         assert!(!engine.active_scope().unwrap().has_sealed(&hex));
+        });
     }
 
     #[test]
@@ -3099,6 +3107,19 @@ mod tests {
 
         let actor_a = "actor-multi-a";
         let actor_b = "actor-multi-b";
+        let scope_id = "scratch:fedcba9876543210fedcba9876543210";
+        let scope_key = [0x55u8; 32];
+        engine
+            .sealed_vault()
+            .unwrap()
+            .unlock_scope(scope_id, scope_key, actor_a)
+            .unwrap();
+        engine
+            .sealed_vault()
+            .unwrap()
+            .unlock_scope(scope_id, scope_key, actor_b)
+            .unwrap();
+        crate::sealed_vault::within_scope(scope_id.to_owned(), || {
         let payload = b"SHARED_MULTI_ACTOR_ARTIFACT_PAYLOAD";
         let hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(payload));
         let digest = format!("sha256:{hex}");
@@ -3144,5 +3165,6 @@ mod tests {
         ));
         assert!(objects.stat(actor_b, &digest).unwrap().is_none());
         assert!(!engine.active_scope().unwrap().has_sealed(&hex));
+        });
     }
 }

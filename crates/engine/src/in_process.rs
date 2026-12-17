@@ -1352,7 +1352,7 @@ impl InProcessMachine {
     /// Fetches the machine's current status frame.
     pub async fn status(&self) -> Result<v1::StatusFrame, InProcessError> {
         self.scoped(async move {
-            let frame = machine_status::frame(&self.identity, &self.runs, self.actor, None).await?;
+            let frame = machine_status::frame(&self.identity, &self.runs, self.actor).await?;
             Ok(frame)
         })
         .await
@@ -1365,7 +1365,7 @@ impl InProcessMachine {
         let runs = self.runs.clone();
         let actor = self.actor;
         let frames = crate::private_io::request_optional(scope, async move {
-            machine_status::watch(identity, runs, actor, None)
+            machine_status::watch(identity, runs, actor)
         })
         .await;
         Ok(Box::pin(frames.map(|item| item.map_err(InProcessError::from))))
@@ -1382,7 +1382,7 @@ impl InProcessMachine {
         }
         let lifecycle = self.identity.lifecycle.clone();
         blocking(&self.runs, move |_| lifecycle.renew()).await?;
-        let frame = machine_status::frame(&self.identity, &self.runs, self.actor, None).await?;
+        let frame = machine_status::frame(&self.identity, &self.runs, self.actor).await?;
         Ok(frame)
     }
 
@@ -2120,6 +2120,7 @@ impl Drop for VaultPeerServer {
 pub struct SealedVaultWorkerServer {
     address: String,
     cert_pin: [u8; 32],
+    spki_id: [u8; 32],
     engine_dir: PathBuf,
     task: tokio::task::AbortHandle,
 }
@@ -2142,6 +2143,8 @@ impl SealedVaultWorkerServer {
         let layout = crate::machine::grant::Layout::new(&root, None);
         let lifetime = crate::machine::identity::open(&layout)?;
         let cert_pin: [u8; 32] = Sha256::digest(&lifetime.cert_der).into();
+        let spki_id = project_vault::wrap::x509_spki_sha256(&lifetime.cert_der)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
         let tls_config = crate::api::tls(&lifetime.key_pem, &lifetime.cert_der)?;
         let acceptor = TlsAcceptor::from(Arc::new(tls_config));
 
@@ -2260,6 +2263,7 @@ impl SealedVaultWorkerServer {
         Ok(Self {
             address: addr.to_string(),
             cert_pin,
+            spki_id,
             engine_dir,
             task,
         })
@@ -2271,6 +2275,10 @@ impl SealedVaultWorkerServer {
 
     pub fn cert_pin(&self) -> [u8; 32] {
         self.cert_pin
+    }
+
+    pub fn spki_id(&self) -> [u8; 32] {
+        self.spki_id
     }
 
     pub fn engine_dir(&self) -> &Path {

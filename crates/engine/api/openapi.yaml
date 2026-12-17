@@ -529,44 +529,13 @@ paths:
           description: '`invalid_request`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '423':
-          description: '`vault_locked` or `project_locked`'
-          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
-  /v1/unlock:
-    post:
-      summary: Unlocks the default encrypted rental vault scope (`__rental__`) after restart or explicit lock.
-      operationId: unlock_rental
-      requestBody:
-        required: true
-        content: {application/json: {schema: {type: object}}}
-      responses:
-        '200':
-          description: Rental vault scope unlocked
-          content: {application/json: {schema: {type: object}}}
-        '400':
-          description: '`invalid_request` or `invalid_project_scope`'
-          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
-        '403':
-          description: '`vault_key_invalid`'
-          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
-  /v1/lock:
-    post:
-      summary: Locks the default encrypted rental vault scope (`__rental__`), flushing `journal.czvb1`, dropping SQLite, and zeroizing RAM keys.
-      operationId: lock_rental
-      responses:
-        '200':
-          description: Rental vault scope locked
-          content: {application/json: {schema: {type: object}}}
-        '404':
-          description: '`vault_scope_not_found`'
-          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
-        '409':
-          description: '`vault_not_sealed` or `vault_scope_busy`'
+          description: '`vault_locked`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/vault-scopes/{scope}/unlock:
     parameters:
-      - {name: scope, in: path, required: true, description: '`__rental__` or `project:<opaque_id>`', schema: {type: string}}
+      - {name: scope, in: path, required: true, description: '`project:<opaque_id>` or `scratch:<opaque_id>`', schema: {type: string}}
     post:
-      summary: Unlocks or initializes an encrypted worker vault scope (`__rental__` or `project:<opaque_id>`).
+      summary: Unlocks or initializes a client-key-only encrypted worker vault scope (`project:<opaque_id>` or `scratch:<opaque_id>`).
       operationId: unlock_vault_scope
       requestBody:
         required: true
@@ -583,7 +552,7 @@ paths:
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/vault-scopes/{scope}/lock:
     parameters:
-      - {name: scope, in: path, required: true, description: '`__rental__` or `project:<opaque_id>`', schema: {type: string}}
+      - {name: scope, in: path, required: true, description: '`project:<opaque_id>` or `scratch:<opaque_id>`', schema: {type: string}}
     post:
       summary: Locks an encrypted worker vault scope, flushing `journal.czvb1`, dropping SQLite, and zeroizing RAM keys.
       operationId: lock_vault_scope
@@ -599,21 +568,6 @@ paths:
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
         '409':
           description: '`vault_not_sealed` or `vault_scope_busy`'
-          content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
-  /v1/vault-scopes/{scope}/recipients:
-    parameters:
-      - {name: scope, in: path, required: true, description: '`__rental__` or `project:<opaque_id>`', schema: {type: string}}
-    post:
-      summary: Registers an authorized client's FIPS 203 ML-KEM-1024 public key for a device-wrapped worker vault scope.
-      operationId: register_vault_recipient
-      requestBody:
-        required: true
-        content: {application/json: {schema: {type: object}}}
-      responses:
-        '204':
-          description: Recipient public key registered
-        '400':
-          description: '`invalid_request` or `invalid_project_scope`'
           content: {application/json: {schema: {$ref: '#/components/schemas/Envelope'}}}
   /v1/runs/{id}/events:
     get:

@@ -247,11 +247,8 @@ fn run_machine(
         encrypt_objects,
         true,
     )?;
-    let rental_locked = service
-        .engine
-        .sealed_vault()
-        .is_some_and(|v| v.is_rental_locked());
-    if !rental_locked {
+    let sealed_boot = service.engine.sealed_vault().is_some();
+    if !sealed_boot {
         crate::objects::restore(&service.engine)?;
     }
     // A short store admit frees the machine's garbage before the store evicts a model.
@@ -259,7 +256,7 @@ fn run_machine(
     store.on_short(move |incoming| reclaimer.upgrade().is_some_and(|service| service.reclaim_for(incoming)));
     // The jobs this root held (a preparation the restart ended counts as ended now): Status
     // reports the true deadline from the first frame.
-    let (working, ended_ms) = if rental_locked {
+    let (working, ended_ms) = if sealed_boot {
         (false, 0)
     } else {
         service.engine.jobs(0)?
@@ -615,11 +612,7 @@ pub(crate) fn wire_runs(
         }
     }));
     crate::calls::Calls::configure(service, machine.clone(), Some(&runs))?;
-    if !service
-        .engine
-        .sealed_vault()
-        .is_some_and(|v| v.is_rental_locked())
-    {
+    if service.engine.sealed_vault().is_none() {
         runs.restore_warm_sets()?;
         crate::runs::resume(&runs)?;
     }
