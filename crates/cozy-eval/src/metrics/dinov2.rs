@@ -382,6 +382,128 @@ fn convert_float_tensors_to_bf16(map: &mut TensorMap) {
     }
 }
 
+/// Keep F32 weights intact on CPU and upcast any BF16/FP16 tensors to F32 so CPU embeddings match
+/// upstream FP32 precision without unnecessary BF16 truncation.
+fn convert_float_tensors_to_f32(map: &mut TensorMap) {
+    for (bytes, _shape, dtype) in map.values_mut() {
+        match *dtype {
+            DType::Bf16 => {
+                let mut f32_bytes = Vec::with_capacity(bytes.len() * 2);
+                for &chunk in bytes.as_chunks::<2>().0 {
+                    let v = f32::from_bits(u32::from(u16::from_le_bytes(chunk)) << 16);
+                    f32_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                *bytes = f32_bytes;
+                *dtype = DType::F32;
+            }
+            DType::Fp16 => {
+                let mut f32_bytes = Vec::with_capacity(bytes.len() * 2);
+                for &chunk in bytes.as_chunks::<2>().0 {
+                    let v = f16_bits_to_f32(u16::from_le_bytes(chunk));
+                    f32_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                *bytes = f32_bytes;
+                *dtype = DType::F32;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn load_linear_dtype(
+    w: &WeightLoader,
+    name: &str,
+    in_features: usize,
+    out_features: usize,
+    has_bias: bool,
+    dtype: DType,
+) -> strassen::Result<Linear> {
+    if dtype == DType::Bf16 {
+        return if has_bias {
+            w.linear_bias(name, in_features, out_features)
+        } else {
+            w.linear(name, in_features, out_features)
+        };
+    }
+    let sub = w.pp(name);
+    let weight = sub.tensor_dtype("weight", [out_features, in_features], dtype)?;
+    let bias = if has_bias {
+        Some(sub.tensor_dtype("bias", [out_features], dtype)?)
+    } else {
+        None
+    };
+    Ok(Linear {
+        weight,
+        bias,
+        in_features,
+        out_features,
+        quantizable: false,
+        lora_target: name.to_owned(),
+    })
+}
+
+fn load_conv2d_dtype(
+    w: &WeightLoader,
+    name: &str,
+    cfg: Conv2dConfig,
+    dtype: DType,
+) -> strassen::Result<Conv2d> {
+    if dtype == DType::Bf16 {
+        return w.conv2d(name, cfg);
+    }
+    let sub = w.pp(name);
+    let weight = sub.tensor_dtype(
+        "weight",
+        [
+            cfg.out_channels,
+            cfg.in_channels / cfg.groups,
+            cfg.kernel.0,
+            cfg.kernel.1,
+        ],
+        dtype,
+    )?;
+    let bias = if cfg.bias {
+        Some(sub.tensor_dtype("bias", [cfg.out_channels], dtype)?)
+    } else {
+        None
+    };
+    Ok(Conv2d {
+        weight,
+        bias,
+        config: cfg,
+        lora_target: name.to_owned(),
+    })
+}
+
+fn load_layer_norm_dtype(
+    w: &WeightLoader,
+    name: &str,
+    dim: usize,
+    eps: f32,
+    affine: bool,
+    dtype: DType,
+) -> strassen::Result<LayerNorm> {
+    if dtype == DType::Bf16 {
+        return w.layer_norm(name, dim, eps, affine);
+    }
+    let sub = w.pp(name);
+    let (weight, bias) = if affine {
+        (
+            Some(sub.tensor_dtype("weight", [dim], dtype)?),
+            Some(sub.tensor_dtype("bias", [dim], dtype)?),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(LayerNorm {
+        weight,
+        bias,
+        dim,
+        eps,
+        affine,
+    })
+}
+
 fn f32_slice_to_host_tensor(
     values: &[f32],
     shape: DimVec,
@@ -756,21 +878,22 @@ impl Dinov2Attention {
         hidden_size: usize,
         num_heads: usize,
         qkv_bias: bool,
+        dtype: DType,
     ) -> strassen::Result<Self> {
         let head_dim = hidden_size / num_heads;
         let qkv = w.pp("attention");
-        let load_proj = |loader: &WeightLoader, name: &str| {
-            if qkv_bias {
-                loader.linear_bias(name, hidden_size, hidden_size)
-            } else {
-                loader.linear(name, hidden_size, hidden_size)
-            }
-        };
         Ok(Self {
-            query: load_proj(&qkv, "query")?,
-            key: load_proj(&qkv, "key")?,
-            value: load_proj(&qkv, "value")?,
-            out_proj: w.pp("output").linear_bias("dense", hidden_size, hidden_size)?,
+            query: load_linear_dtype(&qkv, "query", hidden_size, hidden_size, qkv_bias, dtype)?,
+            key: load_linear_dtype(&qkv, "key", hidden_size, hidden_size, qkv_bias, dtype)?,
+            value: load_linear_dtype(&qkv, "value", hidden_size, hidden_size, qkv_bias, dtype)?,
+            out_proj: load_linear_dtype(
+                &w.pp("output"),
+                "dense",
+                hidden_size,
+                hidden_size,
+                true,
+                dtype,
+            )?,
             attn: Attention::new(num_heads, head_dim),
         })
     }
@@ -812,16 +935,31 @@ impl Dinov2Mlp {
         hidden_size: usize,
         intermediate_size: usize,
         use_swiglu_ffn: bool,
+        dtype: DType,
     ) -> strassen::Result<Self> {
         if use_swiglu_ffn {
             Ok(Self::SwiGlu {
-                weights_in: w.linear_bias("weights_in", hidden_size, 2 * intermediate_size)?,
-                weights_out: w.linear_bias("weights_out", intermediate_size, hidden_size)?,
+                weights_in: load_linear_dtype(
+                    w,
+                    "weights_in",
+                    hidden_size,
+                    2 * intermediate_size,
+                    true,
+                    dtype,
+                )?,
+                weights_out: load_linear_dtype(
+                    w,
+                    "weights_out",
+                    intermediate_size,
+                    hidden_size,
+                    true,
+                    dtype,
+                )?,
             })
         } else {
             Ok(Self::Gelu {
-                fc1: w.linear_bias("fc1", hidden_size, intermediate_size)?,
-                fc2: w.linear_bias("fc2", intermediate_size, hidden_size)?,
+                fc1: load_linear_dtype(w, "fc1", hidden_size, intermediate_size, true, dtype)?,
+                fc2: load_linear_dtype(w, "fc2", intermediate_size, hidden_size, true, dtype)?,
             })
         }
     }
@@ -863,20 +1001,36 @@ struct Dinov2EncoderLayer {
 impl Dinov2EncoderLayer {
     fn load(cfg: &Dinov2Config, dtype: DType, w: &WeightLoader) -> strassen::Result<Self> {
         Ok(Self {
-            norm1: w.layer_norm("norm1", cfg.hidden_size, cfg.layer_norm_eps, true)?,
+            norm1: load_layer_norm_dtype(
+                w,
+                "norm1",
+                cfg.hidden_size,
+                cfg.layer_norm_eps,
+                true,
+                dtype,
+            )?,
             attention: Dinov2Attention::load(
                 &w.pp("attention"),
                 cfg.hidden_size,
                 cfg.num_attention_heads,
                 cfg.qkv_bias,
+                dtype,
             )?,
             layer_scale1: w.layer_scale_dtype("layer_scale1.lambda1", cfg.hidden_size, dtype)?,
-            norm2: w.layer_norm("norm2", cfg.hidden_size, cfg.layer_norm_eps, true)?,
+            norm2: load_layer_norm_dtype(
+                w,
+                "norm2",
+                cfg.hidden_size,
+                cfg.layer_norm_eps,
+                true,
+                dtype,
+            )?,
             mlp: Dinov2Mlp::load(
                 &w.pp("mlp"),
                 cfg.hidden_size,
                 cfg.intermediate_size,
                 cfg.use_swiglu_ffn,
+                dtype,
             )?,
             layer_scale2: w.layer_scale_dtype("layer_scale2.lambda1", cfg.hidden_size, dtype)?,
         })
@@ -919,7 +1073,8 @@ impl Dinov2Inner {
         } else {
             None
         };
-        let patch_embedding = emb.pp("patch_embeddings").conv2d(
+        let patch_embedding = load_conv2d_dtype(
+            &emb.pp("patch_embeddings"),
             "projection",
             Conv2dConfig::new(
                 cfg.num_channels,
@@ -928,6 +1083,7 @@ impl Dinov2Inner {
             )
             .with_stride((cfg.patch_size, cfg.patch_size))
             .with_bias(cfg.patch_bias),
+            dtype,
         )?;
         let pos_tokens = 1 + cfg.pos_grid_size * cfg.pos_grid_size;
         let position_embeddings =
@@ -942,7 +1098,14 @@ impl Dinov2Inner {
                 &enc.pp(format!("layer.{i}")),
             )?);
         }
-        let layernorm = w.layer_norm("layernorm", cfg.hidden_size, cfg.layer_norm_eps, true)?;
+        let layernorm = load_layer_norm_dtype(
+            w,
+            "layernorm",
+            cfg.hidden_size,
+            cfg.layer_norm_eps,
+            true,
+            dtype,
+        )?;
 
         Ok(Self {
             cls_token,
@@ -1169,19 +1332,33 @@ impl NativeDinov2Scorer {
             let new_tokens = 1 + dst_grid * dst_grid;
             let new_shape = DimVec::from_slice(&[1, new_tokens, cfg.hidden_size])
                 .map_err(|e| EvalError::Config(format!("invalid interpolated pos shape: {e}")))?;
-            let bf16_bytes = encode_f32_to_bf16_bytes(&interp_f32);
+            let mut f32_bytes = Vec::with_capacity(interp_f32.len() * 4);
+            for &v in &interp_f32 {
+                f32_bytes.extend_from_slice(&v.to_le_bytes());
+            }
             map.insert(
                 "embeddings.position_embeddings".to_owned(),
-                (bf16_bytes, new_shape, DType::Bf16),
+                (f32_bytes, new_shape, DType::F32),
             );
             cfg.pos_grid_size = dst_grid;
         }
 
-        convert_float_tensors_to_bf16(&mut map);
+        // Keep full F32 precision on CPU so CPU embeddings match upstream FP32 references;
+        // downcast to BF16 only when running on CUDA BF16.
+        if engine.is_cuda() {
+            convert_float_tensors_to_bf16(&mut map);
+        } else {
+            convert_float_tensors_to_f32(&mut map);
+        }
+        let default_dtype = if engine.is_cuda() {
+            DType::Bf16
+        } else {
+            DType::F32
+        };
         let dtype = map
             .get("embeddings.patch_embeddings.projection.weight")
             .map(|(_, _, dt)| *dt)
-            .unwrap_or(DType::Bf16);
+            .unwrap_or(default_dtype);
         let wl = WeightLoader::from_host_bytes_on_engine(engine.clone(), map)
             .map_err(|e| EvalError::Metric(format!("failed to load DINOv2 weights: {e}")))?;
         Self::from_strassen_weights(&wl, cfg, dtype, engine)

@@ -30,7 +30,9 @@ use strassen_media::{
 
 use crate::metrics::face_id::FaceIdScorer;
 use crate::metrics::similarity::rgb_histogram_similarity;
-use crate::metrics::ssim::{compute_image_signal_stats, compute_ssim_luma};
+use crate::metrics::ssim::{
+    DEFAULT_SSIM_WINDOW, compute_image_signal_stats, compute_ssim_luma,
+};
 use crate::{EvalError, Result};
 
 /// Default number of evenly spaced keyframes sampled per video clip.
@@ -57,7 +59,7 @@ pub struct VideoEvalConfig {
     pub max_frame_side: usize,
     /// Subprocess wall-clock timeout in seconds for `ffprobe` / `ffmpeg` (default `30`).
     pub ffmpeg_timeout_secs: u64,
-    /// Sample rate (Hz) used when decoding mono PCM audio (default `16_000`).
+    /// Sample rate (Hz) used when decoding PCM audio (default `16_000`).
     pub audio_sample_rate: u32,
     /// Maximum audio duration in seconds decoded per clip (default `120.0`).
     pub max_audio_seconds: f64,
@@ -67,9 +69,9 @@ pub struct VideoEvalConfig {
     /// Absolute normalized PCM sample magnitude at or above which a sample counts as clipped
     /// (default `0.99`).
     pub clipping_threshold: f32,
-    /// Window RMS dBFS below which a 50ms audio window counts as silent (default `-50.0`).
+    /// Window RMS dBFS below which a 50ms audio window counts as silent (default `-60.0`).
     pub silence_dbfs_threshold: f64,
-    /// SSIM block size for adjacent-frame temporal SSIM (default `8`).
+    /// SSIM window size for adjacent-frame temporal SSIM (default `11`, Wang 2004 Gaussian).
     pub ssim_block: usize,
 }
 
@@ -83,8 +85,8 @@ impl Default for VideoEvalConfig {
             max_audio_seconds: 120.0,
             frozen_l1_threshold: 0.004,
             clipping_threshold: 0.99,
-            silence_dbfs_threshold: -50.0,
-            ssim_block: 8,
+            silence_dbfs_threshold: -60.0,
+            ssim_block: DEFAULT_SSIM_WINDOW,
         }
     }
 }
@@ -103,9 +105,12 @@ pub struct VideoProbeInfo {
     pub has_audio: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_duration_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_channels: Option<u32>,
 }
 
-/// Deterministic pure-Rust audio quality and A/V sync metrics computed on decoded mono PCM.
+/// Deterministic pure-Rust audio quality and container duration-delta metrics (not A/V onset sync)
+/// computed on decoded PCM (preserving mono or stereo channels).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioQualityMetrics {
     /// Whether the media file contains an audio stream.
@@ -113,7 +118,8 @@ pub struct AudioQualityMetrics {
     /// Measured audio stream duration in seconds (when `has_audio` is true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_duration_s: Option<f64>,
-    /// Absolute duration difference `|audio_duration_s - video_duration_s|` in seconds.
+    /// Absolute container stream duration difference `|audio_duration_s - video_duration_s|` in
+    /// seconds (container duration delta, NOT audio-video onset sync).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub av_duration_delta_s: Option<f64>,
     /// Root-mean-square loudness in dBFS (`<= 0.0`, floored at `-120.0` for silence).
@@ -128,6 +134,12 @@ pub struct AudioQualityMetrics {
     /// Fraction of 50ms windows whose RMS dBFS falls below `silence_dbfs_threshold` in `[0.0, 1.0]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silence_ratio: Option<f64>,
+    /// Longest contiguous silent run in seconds (using 50ms windows below `silence_dbfs_threshold`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_silence_run_s: Option<f64>,
+    /// Number of decoded PCM channels analyzed (`1` = mono, `2` = stereo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_channels: Option<u32>,
 }
 
 impl AudioQualityMetrics {
@@ -141,6 +153,8 @@ impl AudioQualityMetrics {
             peak_dbfs: None,
             clipping_ratio: None,
             silence_ratio: None,
+            max_silence_run_s: None,
+            audio_channels: None,
         }
     }
 }
@@ -189,6 +203,7 @@ pub struct ExtractedVideoData {
     pub keyframes: Vec<RgbImage>,
     pub audio_pcm: Vec<f32>,
     pub audio_sample_rate: u32,
+    pub audio_channels: u32,
 }
 
 /// Graceful outcome when attempting to extract & score a video file via `ffmpeg`/`ffprobe`.
@@ -363,6 +378,36 @@ pub fn compute_video_face_id_consistency<D: FaceDetector, E: FaceEmbedder>(
     }
 }
 
+/// Compute optional temporal FaceID consistency across video keyframes against ALL input reference
+/// images in `anchor_refs` (falling back to frame `0` vs `frames[1..]` when `anchor_refs` is empty).
+pub fn compute_video_face_id_consistency_multi_ref<D: FaceDetector, E: FaceEmbedder>(
+    frames: &[RgbImage],
+    anchor_refs: &[RgbImage],
+    scorer: &FaceIdScorer<D, E>,
+) -> Option<f64> {
+    if anchor_refs.is_empty() {
+        return compute_video_face_id_consistency(frames, None, scorer);
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    let mut sims = Vec::new();
+    for frame in frames {
+        let score = scorer.score_multi_ref(anchor_refs, frame);
+        if let Some(sim) = score.similarity
+            && sim.is_finite()
+        {
+            sims.push(sim);
+        }
+    }
+    if sims.is_empty() {
+        None
+    } else {
+        let mean = sims.iter().sum::<f64>() / (sims.len() as f64);
+        Some(round4(mean))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pure-Rust Deterministic Audio Metrics
 // ---------------------------------------------------------------------------
@@ -375,12 +420,36 @@ pub fn compute_audio_metrics(
     probed_audio_duration_s: Option<f64>,
     cfg: &VideoEvalConfig,
 ) -> AudioQualityMetrics {
+    compute_audio_metrics_with_channels(
+        samples,
+        sample_rate,
+        1,
+        video_duration_s,
+        probed_audio_duration_s,
+        cfg,
+    )
+}
+
+/// Compute deterministic pure-Rust audio metrics on interleaved PCM samples in `[-1.0, 1.0]` with
+/// explicit channel count (`1` for mono, `2` for stereo), preserving stereo energy rather than
+/// cancelling out-of-phase channels via mono downmix.
+pub fn compute_audio_metrics_with_channels(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u32,
+    video_duration_s: Option<f64>,
+    probed_audio_duration_s: Option<f64>,
+    cfg: &VideoEvalConfig,
+) -> AudioQualityMetrics {
     if samples.is_empty() && probed_audio_duration_s.is_none() {
         return AudioQualityMetrics::absent();
     }
 
     let sr = sample_rate.max(1);
-    let computed_duration = (samples.len() as f64) / (sr as f64);
+    let ch = channels.max(1);
+    let ch_usize = ch as usize;
+    let total_frames = samples.len() / ch_usize;
+    let computed_duration = (total_frames as f64) / (sr as f64);
     let audio_duration_s = probed_audio_duration_s
         .filter(|d| d.is_finite() && *d >= 0.0)
         .unwrap_or(computed_duration);
@@ -397,6 +466,8 @@ pub fn compute_audio_metrics(
             peak_dbfs: None,
             clipping_ratio: None,
             silence_ratio: None,
+            max_silence_run_s: None,
+            audio_channels: Some(ch),
         };
     }
 
@@ -438,6 +509,8 @@ pub fn compute_audio_metrics(
             peak_dbfs: None,
             clipping_ratio,
             silence_ratio: None,
+            max_silence_run_s: None,
+            audio_channels: Some(ch),
         };
     }
 
@@ -445,11 +518,14 @@ pub fn compute_audio_metrics(
     let rms_dbfs = linear_to_dbfs(rms);
     let peak_dbfs = linear_to_dbfs(peak);
 
-    // 50ms non-overlapping windows for silence ratio (excluding non-finite samples).
-    let win_len = ((sr as usize) / 20).max(1).min(samples.len());
+    // 50ms non-overlapping multichannel windows for silence ratio and longest contiguous silent run.
+    let win_frames = ((sr as usize) / 20).max(1);
+    let win_samples = win_frames.saturating_mul(ch_usize).min(samples.len()).max(1);
     let mut silent_windows = 0usize;
     let mut total_windows = 0usize;
-    for chunk in samples.chunks(win_len) {
+    let mut cur_silent_frames = 0usize;
+    let mut max_silent_frames = 0usize;
+    for chunk in samples.chunks(win_samples) {
         let mut w_sq = 0.0_f64;
         let mut w_valid = 0usize;
         for &s in chunk {
@@ -462,14 +538,23 @@ pub fn compute_audio_metrics(
         if w_valid == 0 {
             continue;
         }
+        let chunk_frames = (chunk.len() / ch_usize).max(1);
         let w_rms = (w_sq / (w_valid as f64)).sqrt();
         if linear_to_dbfs(w_rms) < cfg.silence_dbfs_threshold {
             silent_windows += 1;
+            cur_silent_frames += chunk_frames;
+            if cur_silent_frames > max_silent_frames {
+                max_silent_frames = cur_silent_frames;
+            }
+        } else {
+            cur_silent_frames = 0;
         }
         total_windows += 1;
     }
     let silence_ratio = (total_windows > 0)
         .then(|| round4((silent_windows as f64) / (total_windows as f64)));
+    let max_silence_run_s = (total_windows > 0)
+        .then(|| round4((max_silent_frames as f64) / (sr as f64)));
 
     AudioQualityMetrics {
         has_audio: true,
@@ -479,6 +564,8 @@ pub fn compute_audio_metrics(
         peak_dbfs: Some(round4(peak_dbfs)),
         clipping_ratio,
         silence_ratio,
+        max_silence_run_s,
+        audio_channels: Some(ch),
     }
 }
 
@@ -681,6 +768,7 @@ pub fn probe_video_file(path: &Path, timeout_secs: u64) -> Result<Option<VideoPr
     let mut fps = None;
     let mut has_audio = false;
     let mut audio_dur = None;
+    let mut audio_channels = None;
 
     for s in &streams {
         let codec_type = s.get("codec_type").and_then(Value::as_str).unwrap_or("");
@@ -704,6 +792,11 @@ pub fn probe_video_file(path: &Path, timeout_secs: u64) -> Result<Option<VideoPr
         } else if codec_type == "audio" && !has_audio {
             has_audio = true;
             audio_dur = s.get("duration").and_then(parse_json_f64).filter(|d| *d > 0.0);
+            audio_channels = s
+                .get("channels")
+                .and_then(parse_json_u64)
+                .filter(|&c| c > 0)
+                .map(|c| c as u32);
         }
     }
 
@@ -729,10 +822,12 @@ pub fn probe_video_file(path: &Path, timeout_secs: u64) -> Result<Option<VideoPr
         fps,
         has_audio,
         audio_duration_s,
+        audio_channels,
     }))
 }
 
-/// Extract bounded, evenly spaced RGB keyframes + optional mono f32le PCM audio from `path`.
+/// Extract bounded, evenly spaced RGB keyframes (explicitly including frame `0` and the last /
+/// near-end frame) + optional PCM audio (preserving mono or stereo channels) from `path`.
 ///
 /// Gracefully returns [`VideoExtractionOutcome::ToolUnavailable`] if `ffprobe` or `ffmpeg` is not
 /// installed on `PATH`.
@@ -753,20 +848,46 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
     let scale_expr = format!(
         "scale='min({max_side},iw)':'min({max_side},ih)':force_original_aspect_ratio=decrease"
     );
-    let vf = if effective_n > 1
+    // Sample evenly spaced endpoints across `[0, last_frame]` (or `[0, dur - frame_dt]` when
+    // `nb_frames` is unavailable) so frame 0 and the clip ending are always inspected rather than
+    // skipped by `fps=N/dur` bin centers.
+    let (vf, use_vfr) = if effective_n > 1
+        && let Some(total) = probe.nb_frames
+        && total > effective_n as u64
+    {
+        let mut expr_terms = Vec::with_capacity(effective_n);
+        let mut last_idx = None;
+        for k in 0..effective_n {
+            let idx = (((k as f64) * ((total - 1) as f64)) / ((effective_n - 1) as f64))
+                .round() as u64;
+            if last_idx != Some(idx) {
+                expr_terms.push(format!("eq(n,{idx})"));
+                last_idx = Some(idx);
+            }
+        }
+        (
+            format!("select='{}',{scale_expr}", expr_terms.join("+")),
+            true,
+        )
+    } else if effective_n > 1
+        && probe.nb_frames.is_none()
         && let Some(dur) = probe.video_duration_s
         && dur > 0.05
     {
-        let mut sample_fps = (effective_n as f64) / dur;
-        if let Some(src_fps) = probe.fps
-            && src_fps > 0.0
-        {
-            sample_fps = sample_fps.min(src_fps);
-        }
-        sample_fps = sample_fps.max(1e-4);
-        format!("fps={sample_fps:.6},{scale_expr}")
+        let frame_dt = probe
+            .fps
+            .filter(|f| *f > 0.0 && f.is_finite())
+            .map_or(1.0 / 24.0, |f| 1.0 / f);
+        let span = (dur - frame_dt).max(dur * 0.90).max(0.01);
+        let step = (span / ((effective_n - 1) as f64) - 1e-4).max(1e-4);
+        (
+            format!(
+                "setpts=PTS-STARTPTS,select='eq(n,0)+gte(t,selected_n*{step:.6})',{scale_expr}"
+            ),
+            true,
+        )
     } else {
-        scale_expr
+        (scale_expr, false)
     };
 
     let tmp_dir = tempfile::Builder::new()
@@ -775,7 +896,7 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
     let frame_pattern = tmp_dir.path().join("frame_%03d.png");
     let safe_input = safe_ffmpeg_input_path(path);
 
-    let frame_args: Vec<OsString> = vec![
+    let mut frame_args: Vec<OsString> = vec![
         OsString::from("-v"),
         OsString::from("error"),
         OsString::from("-nostdin"),
@@ -786,12 +907,18 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
         OsString::from("-i"),
         safe_input.clone(),
         OsString::from("-an"),
+    ];
+    if use_vfr {
+        frame_args.push(OsString::from("-vsync"));
+        frame_args.push(OsString::from("vfr"));
+    }
+    frame_args.extend([
         OsString::from("-vf"),
         OsString::from(vf),
         OsString::from("-frames:v"),
         OsString::from(effective_n.to_string()),
         frame_pattern.into_os_string(),
-    ];
+    ]);
 
     let timeout = Duration::from_secs(cfg.ffmpeg_timeout_secs.max(1));
     let frame_res = match run_tool_bounded("ffmpeg", &frame_args, timeout)? {
@@ -839,6 +966,7 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
 
     let sr = cfg.audio_sample_rate.clamp(8_000, 48_000);
     let max_secs = cfg.max_audio_seconds.clamp(1.0, 600.0);
+    let audio_channels = probe.audio_channels.unwrap_or(1).clamp(1, 2);
     let mut audio_pcm = Vec::new();
 
     if probe.has_audio {
@@ -855,7 +983,7 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
             safe_input,
             OsString::from("-vn"),
             OsString::from("-ac"),
-            OsString::from("1"),
+            OsString::from(audio_channels.to_string()),
             OsString::from("-ar"),
             OsString::from(sr.to_string()),
             OsString::from("-t"),
@@ -889,7 +1017,9 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
                 path.display()
             )));
         }
-        let max_bytes = ((sr as f64 * (max_secs + 1.0)).ceil() as usize).saturating_mul(4);
+        let max_bytes = ((sr as f64 * (max_secs + 1.0)).ceil() as usize)
+            .saturating_mul(audio_channels as usize)
+            .saturating_mul(4);
         let raw = read_file_capped(&pcm_path, max_bytes)?;
         audio_pcm.reserve(raw.len() / 4);
         for &chunk in raw.as_chunks::<4>().0 {
@@ -902,6 +1032,7 @@ pub fn extract_video_data(path: &Path, cfg: &VideoEvalConfig) -> Result<VideoExt
         keyframes,
         audio_pcm,
         audio_sample_rate: sr,
+        audio_channels,
     }))
 }
 
@@ -924,9 +1055,10 @@ pub fn evaluate_video_file(
                 cfg,
             )?;
             metrics.audio = Some(if data.probe.has_audio {
-                compute_audio_metrics(
+                compute_audio_metrics_with_channels(
                     &data.audio_pcm,
                     data.audio_sample_rate,
+                    data.audio_channels,
                     data.probe.video_duration_s,
                     data.probe.audio_duration_s,
                     cfg,

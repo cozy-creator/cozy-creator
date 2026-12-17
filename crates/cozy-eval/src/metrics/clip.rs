@@ -123,21 +123,6 @@ pub enum ClipActivation {
 }
 
 #[inline]
-fn erf_f64(x: f64) -> f64 {
-    if x == 0.0 {
-        return 0.0;
-    }
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let ax = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * ax);
-    let poly = (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736)
-        * t
-        + 0.254_829_592)
-        * t;
-    sign * (1.0 - poly * (-ax * ax).exp())
-}
-
-#[inline]
 fn quick_gelu_f32(x: f32) -> f32 {
     let xf = f64::from(x);
     let z = 1.702 * xf;
@@ -148,12 +133,6 @@ fn quick_gelu_f32(x: f32) -> f32 {
         e / (1.0 + e)
     };
     (xf * sig) as f32
-}
-
-#[inline]
-fn gelu_erf_f32(x: f32) -> f32 {
-    let xf = f64::from(x);
-    (0.5 * xf * (1.0 + erf_f64(xf * std::f64::consts::FRAC_1_SQRT_2))) as f32
 }
 
 fn f32_slice_to_host_tensor(
@@ -182,33 +161,30 @@ fn apply_clip_activation(
     activation: ClipActivation,
 ) -> strassen::Result<Tensor> {
     x.validate_live()?;
-    if ctx.engine().is_cuda() && x.dtype() == DType::Bf16 {
-        return match activation {
-            ClipActivation::GeluErf => nn::gelu_tanh(ctx, x),
-            ClipActivation::QuickGelu => {
+    match activation {
+        // Exact GELU(erf) via strassen::nn::gelu (UnaryOp::GeluErf on both CPU and CUDA for BF16/F32).
+        ClipActivation::GeluErf => nn::gelu(ctx, x),
+        ClipActivation::QuickGelu => {
+            if ctx.engine().is_cuda() && x.dtype() == DType::Bf16 {
                 let mut gate = ctx.alloc_like(x)?;
                 nn::copy_into(ctx, x, &mut gate)?;
                 nn::scale_in_place(ctx, &mut gate, 1.702)?;
-                nn::sigmoid_mul(ctx, x, &gate)
+                return nn::sigmoid_mul(ctx, x, &gate);
             }
-        };
+            let x_c = x.contiguous(ctx)?;
+            let dtype = x_c.dtype();
+            let shape = x_c.dim_vec();
+            ctx.scoped_out(shape, dtype, |s, out| {
+                let vals = s.to_host_f32(&x_c)?;
+                let activated: Vec<f32> = vals.into_iter().map(quick_gelu_f32).collect();
+                let host = f32_slice_to_host_tensor(&activated, shape, dtype)?;
+                nn::copy_into(s, &host, out)
+            })
+        }
     }
-    let x_c = x.contiguous(ctx)?;
-    let dtype = x_c.dtype();
-    let shape = x_c.dim_vec();
-    ctx.scoped_out(shape, dtype, |s, out| {
-        let vals = s.to_host_f32(&x_c)?;
-        let activated: Vec<f32> = match activation {
-            ClipActivation::QuickGelu => vals.into_iter().map(quick_gelu_f32).collect(),
-            ClipActivation::GeluErf => vals.into_iter().map(gelu_erf_f32).collect(),
-        };
-        let host = f32_slice_to_host_tensor(&activated, shape, dtype)?;
-        nn::copy_into(s, &host, out)
-    })
 }
 
-/// Convert F32 and FP16 weight tensors in `map` to little-endian BF16 so HuggingFace F32/FP16
-/// and native BF16 CLIP `.safetensors` checkpoints all match Strassen's `WeightLoader` BF16 layout.
+/// Convert F32 and FP16 weight tensors in `map` to little-endian BF16 for CUDA BF16 execution.
 fn convert_float_tensors_to_bf16(map: &mut TensorMap) {
     for (bytes, _shape, dtype) in map.values_mut() {
         match *dtype {
@@ -233,6 +209,128 @@ fn convert_float_tensors_to_bf16(map: &mut TensorMap) {
             _ => {}
         }
     }
+}
+
+/// Keep F32 weights intact on CPU and upcast any BF16/FP16 tensors to F32 so CPU embeddings match
+/// upstream FP32 precision without unnecessary BF16 truncation.
+fn convert_float_tensors_to_f32(map: &mut TensorMap) {
+    for (bytes, _shape, dtype) in map.values_mut() {
+        match *dtype {
+            DType::Bf16 => {
+                let mut f32_bytes = Vec::with_capacity(bytes.len() * 2);
+                for &chunk in bytes.as_chunks::<2>().0 {
+                    let v = f32::from_bits(u32::from(u16::from_le_bytes(chunk)) << 16);
+                    f32_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                *bytes = f32_bytes;
+                *dtype = DType::F32;
+            }
+            DType::Fp16 => {
+                let mut f32_bytes = Vec::with_capacity(bytes.len() * 2);
+                for &chunk in bytes.as_chunks::<2>().0 {
+                    let v = f16_bits_to_f32(u16::from_le_bytes(chunk));
+                    f32_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                *bytes = f32_bytes;
+                *dtype = DType::F32;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn load_linear_dtype(
+    w: &WeightLoader,
+    name: &str,
+    in_features: usize,
+    out_features: usize,
+    has_bias: bool,
+    dtype: DType,
+) -> strassen::Result<Linear> {
+    if dtype == DType::Bf16 {
+        return if has_bias {
+            w.linear_bias(name, in_features, out_features)
+        } else {
+            w.linear_no_quant(name, in_features, out_features)
+        };
+    }
+    let sub = w.pp(name);
+    let weight = sub.tensor_dtype("weight", [out_features, in_features], dtype)?;
+    let bias = if has_bias {
+        Some(sub.tensor_dtype("bias", [out_features], dtype)?)
+    } else {
+        None
+    };
+    Ok(Linear {
+        weight,
+        bias,
+        in_features,
+        out_features,
+        quantizable: false,
+        lora_target: name.to_owned(),
+    })
+}
+
+fn load_conv2d_dtype(
+    w: &WeightLoader,
+    name: &str,
+    cfg: Conv2dConfig,
+    dtype: DType,
+) -> strassen::Result<Conv2d> {
+    if dtype == DType::Bf16 {
+        return w.conv2d(name, cfg);
+    }
+    let sub = w.pp(name);
+    let weight = sub.tensor_dtype(
+        "weight",
+        [
+            cfg.out_channels,
+            cfg.in_channels / cfg.groups,
+            cfg.kernel.0,
+            cfg.kernel.1,
+        ],
+        dtype,
+    )?;
+    let bias = if cfg.bias {
+        Some(sub.tensor_dtype("bias", [cfg.out_channels], dtype)?)
+    } else {
+        None
+    };
+    Ok(Conv2d {
+        weight,
+        bias,
+        config: cfg,
+        lora_target: name.to_owned(),
+    })
+}
+
+fn load_layer_norm_dtype(
+    w: &WeightLoader,
+    name: &str,
+    dim: usize,
+    eps: f32,
+    affine: bool,
+    dtype: DType,
+) -> strassen::Result<LayerNorm> {
+    if dtype == DType::Bf16 {
+        return w.layer_norm(name, dim, eps, affine);
+    }
+    let sub = w.pp(name);
+    let (weight, bias) = if affine {
+        (
+            Some(sub.tensor_dtype("weight", [dim], dtype)?),
+            Some(sub.tensor_dtype("bias", [dim], dtype)?),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(LayerNorm {
+        weight,
+        bias,
+        dim,
+        eps,
+        affine,
+    })
 }
 
 // ============================================================================
@@ -612,13 +710,18 @@ struct ClipVisionAttention {
 }
 
 impl ClipVisionAttention {
-    fn load(w: &WeightLoader, hidden_size: usize, num_heads: usize) -> strassen::Result<Self> {
+    fn load(
+        w: &WeightLoader,
+        hidden_size: usize,
+        num_heads: usize,
+        dtype: DType,
+    ) -> strassen::Result<Self> {
         let head_dim = hidden_size / num_heads;
         Ok(Self {
-            q_proj: w.linear_bias("q_proj", hidden_size, hidden_size)?,
-            k_proj: w.linear_bias("k_proj", hidden_size, hidden_size)?,
-            v_proj: w.linear_bias("v_proj", hidden_size, hidden_size)?,
-            out_proj: w.linear_bias("out_proj", hidden_size, hidden_size)?,
+            q_proj: load_linear_dtype(w, "q_proj", hidden_size, hidden_size, true, dtype)?,
+            k_proj: load_linear_dtype(w, "k_proj", hidden_size, hidden_size, true, dtype)?,
+            v_proj: load_linear_dtype(w, "v_proj", hidden_size, hidden_size, true, dtype)?,
+            out_proj: load_linear_dtype(w, "out_proj", hidden_size, hidden_size, true, dtype)?,
             attn: Attention::new(num_heads, head_dim),
         })
     }
@@ -655,10 +758,11 @@ impl ClipVisionMlp {
         hidden_size: usize,
         intermediate_size: usize,
         activation: ClipActivation,
+        dtype: DType,
     ) -> strassen::Result<Self> {
         Ok(Self {
-            fc1: w.linear_bias("fc1", hidden_size, intermediate_size)?,
-            fc2: w.linear_bias("fc2", intermediate_size, hidden_size)?,
+            fc1: load_linear_dtype(w, "fc1", hidden_size, intermediate_size, true, dtype)?,
+            fc2: load_linear_dtype(w, "fc2", intermediate_size, hidden_size, true, dtype)?,
             activation,
         })
     }
@@ -681,20 +785,36 @@ struct ClipVisionEncoderLayer {
 }
 
 impl ClipVisionEncoderLayer {
-    fn load(cfg: &ClipVisionConfig, w: &WeightLoader) -> strassen::Result<Self> {
+    fn load(cfg: &ClipVisionConfig, dtype: DType, w: &WeightLoader) -> strassen::Result<Self> {
         Ok(Self {
-            layer_norm1: w.layer_norm("layer_norm1", cfg.hidden_size, cfg.layer_norm_eps, true)?,
+            layer_norm1: load_layer_norm_dtype(
+                w,
+                "layer_norm1",
+                cfg.hidden_size,
+                cfg.layer_norm_eps,
+                true,
+                dtype,
+            )?,
             self_attn: ClipVisionAttention::load(
                 &w.pp("self_attn"),
                 cfg.hidden_size,
                 cfg.num_attention_heads,
+                dtype,
             )?,
-            layer_norm2: w.layer_norm("layer_norm2", cfg.hidden_size, cfg.layer_norm_eps, true)?,
+            layer_norm2: load_layer_norm_dtype(
+                w,
+                "layer_norm2",
+                cfg.hidden_size,
+                cfg.layer_norm_eps,
+                true,
+                dtype,
+            )?,
             mlp: ClipVisionMlp::load(
                 &w.pp("mlp"),
                 cfg.hidden_size,
                 cfg.intermediate_size,
                 cfg.activation,
+                dtype,
             )?,
         })
     }
@@ -725,11 +845,12 @@ struct ClipVisionInner {
 }
 
 impl ClipVisionInner {
-    fn load(cfg: &ClipVisionConfig, w: &WeightLoader) -> strassen::Result<Self> {
+    fn load(cfg: &ClipVisionConfig, dtype: DType, w: &WeightLoader) -> strassen::Result<Self> {
         let vm = w.pp("vision_model");
         let emb = vm.pp("embeddings");
-        let class_embedding = emb.tensor("class_embedding", [cfg.hidden_size])?;
-        let patch_embedding = emb.conv2d(
+        let class_embedding = emb.tensor_dtype("class_embedding", [cfg.hidden_size], dtype)?;
+        let patch_embedding = load_conv2d_dtype(
+            &emb,
             "patch_embedding",
             Conv2dConfig::new(
                 cfg.num_channels,
@@ -738,22 +859,47 @@ impl ClipVisionInner {
             )
             .with_stride((cfg.patch_size, cfg.patch_size))
             .with_bias(false),
+            dtype,
         )?;
-        let position_embedding =
-            emb.tensor("position_embedding.weight", [cfg.num_tokens(), cfg.hidden_size])?;
-        let pre_layrnorm = vm.layer_norm("pre_layrnorm", cfg.hidden_size, cfg.layer_norm_eps, true)?;
+        let position_embedding = emb.tensor_dtype(
+            "position_embedding.weight",
+            [cfg.num_tokens(), cfg.hidden_size],
+            dtype,
+        )?;
+        let pre_layrnorm = load_layer_norm_dtype(
+            &vm,
+            "pre_layrnorm",
+            cfg.hidden_size,
+            cfg.layer_norm_eps,
+            true,
+            dtype,
+        )?;
         let enc = vm.pp("encoder");
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             layers.push(ClipVisionEncoderLayer::load(
                 cfg,
+                dtype,
                 &enc.pp(format!("layers.{i}")),
             )?);
         }
-        let post_layernorm =
-            vm.layer_norm("post_layernorm", cfg.hidden_size, cfg.layer_norm_eps, true)?;
+        let post_layernorm = load_layer_norm_dtype(
+            &vm,
+            "post_layernorm",
+            cfg.hidden_size,
+            cfg.layer_norm_eps,
+            true,
+            dtype,
+        )?;
         let visual_projection = if cfg.with_projection {
-            Some(w.linear_no_quant("visual_projection", cfg.hidden_size, cfg.projection_dim)?)
+            Some(load_linear_dtype(
+                w,
+                "visual_projection",
+                cfg.hidden_size,
+                cfg.projection_dim,
+                false,
+                dtype,
+            )?)
         } else {
             None
         };
@@ -780,7 +926,9 @@ impl ClipVisionTower {
     fn load(config: ClipVisionConfig, dtype: DType, w: &WeightLoader) -> Result<Self> {
         config.validate()?;
         let inner = w
-            .pinned_group("clip_vision_tower", |g| ClipVisionInner::load(&config, g))
+            .pinned_group("clip_vision_tower", |g| {
+                ClipVisionInner::load(&config, dtype, g)
+            })
             .map_err(|e| EvalError::Metric(format!("failed to load CLIP vision weights: {e}")))?;
         let _ = w.finish_manifest();
         Ok(Self {
@@ -880,6 +1028,11 @@ impl NativeClipScorer {
         vision_dtype: DType,
         engine: Arc<Engine>,
     ) -> Result<Self> {
+        if engine.is_cuda() && vision_dtype != DType::Bf16 {
+            return Err(EvalError::Config(format!(
+                "CUDA CLIP execution requires BF16 weights, got {vision_dtype}"
+            )));
+        }
         let vision = ClipVisionTower::load(vision_cfg, vision_dtype, vision_wl)?;
         let label = format!(
             "strassen:clip-i(vit-p{}-h{})",
@@ -895,19 +1048,31 @@ impl NativeClipScorer {
 
     /// Load CLIP vision weights directly from a `.safetensors` file on `engine`, reusing hardened
     /// safetensors bounds.
+    ///
+    /// Keeps full `F32` weights on CPU so CPU embeddings match upstream FP32 references, and casts
+    /// floating-point weights to `BF16` only when running on CUDA.
     pub fn from_safetensors_file(vision_path: &Path, engine: Arc<Engine>) -> Result<Self> {
         let mut raw_vision =
             parse_safetensors_file_with_limit(vision_path, None, MAX_CLIP_SAFETENSORS_BYTES)?;
         let vision_config_json = load_sibling_config_json(vision_path);
-        convert_float_tensors_to_bf16(&mut raw_vision);
+        if engine.is_cuda() {
+            convert_float_tensors_to_bf16(&mut raw_vision);
+        } else {
+            convert_float_tensors_to_f32(&mut raw_vision);
+        }
 
         let vision_map = extract_clip_vision_keys(raw_vision);
         let vision_cfg =
             ClipVisionConfig::infer_from_tensors(&vision_map, vision_config_json.as_ref())?;
+        let default_dtype = if engine.is_cuda() {
+            DType::Bf16
+        } else {
+            DType::F32
+        };
         let vision_dtype = vision_map
             .get("vision_model.embeddings.patch_embedding.weight")
             .map(|(_, _, dt)| *dt)
-            .unwrap_or(DType::Bf16);
+            .unwrap_or(default_dtype);
         let vision_wl = WeightLoader::from_host_bytes_on_engine(engine.clone(), vision_map)
             .map_err(|e| EvalError::Metric(format!("failed to load CLIP vision weights: {e}")))?;
 

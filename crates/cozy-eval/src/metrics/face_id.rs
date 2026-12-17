@@ -393,6 +393,231 @@ impl<D: FaceDetector, E: FaceEmbedder> FaceIdScorer<D, E> {
             matched_pairs,
         }
     }
+
+    /// Score facial identity preservation across ALL reference images in `references` against
+    /// `output`.
+    ///
+    /// - When `references.len() == 1`, delegates directly to [`Self::score_pair`] for exact
+    ///   single-reference parity.
+    /// - When `references.len() > 1`, evaluates every reference image that contains a detectable
+    ///   face against `output` and returns the mean best-matched face cosine similarity across all
+    ///   references that contain a face. Only reports [`FaceIdStatus::MissingFaceInRef`] if *no*
+    ///   reference image contains a detectable face.
+    pub fn score_multi_ref(&self, references: &[RgbImage], output: &RgbImage) -> FaceIdScore {
+        if references.is_empty() {
+            return FaceIdScore {
+                similarity: None,
+                ref_faces_detected: 0,
+                out_faces_detected: 0,
+                status: FaceIdStatus::MissingFaceInRef,
+                matched_pairs: Vec::new(),
+            };
+        }
+        if references.len() == 1 {
+            return self.score_pair(&references[0], output);
+        }
+
+        let mut refs_with_faces: Vec<(usize, Vec<DetectedFace>, Vec<Vec<f32>>)> = Vec::new();
+        let mut total_ref_faces = 0usize;
+        let mut first_err: Option<String> = None;
+
+        for (ref_idx, ref_img) in references.iter().enumerate() {
+            match self.extract_face_embeddings(ref_img) {
+                Ok((faces, embs)) => {
+                    if !faces.is_empty() {
+                        total_ref_faces += faces.len();
+                        refs_with_faces.push((ref_idx, faces, embs));
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.to_string());
+                    }
+                }
+            }
+        }
+
+        if refs_with_faces.is_empty() {
+            return FaceIdScore {
+                similarity: None,
+                ref_faces_detected: 0,
+                out_faces_detected: 0,
+                status: match first_err {
+                    Some(msg) => FaceIdStatus::Error(msg),
+                    None => FaceIdStatus::MissingFaceInRef,
+                },
+                matched_pairs: Vec::new(),
+            };
+        }
+
+        let (out_faces, out_embs) = match self.extract_face_embeddings(output) {
+            Ok(res) => res,
+            Err(err) => {
+                return FaceIdScore {
+                    similarity: None,
+                    ref_faces_detected: total_ref_faces,
+                    out_faces_detected: 0,
+                    status: FaceIdStatus::Error(err.to_string()),
+                    matched_pairs: Vec::new(),
+                };
+            }
+        };
+        if out_faces.is_empty() {
+            return FaceIdScore {
+                similarity: None,
+                ref_faces_detected: total_ref_faces,
+                out_faces_detected: 0,
+                status: FaceIdStatus::MissingFaceInOutput,
+                matched_pairs: Vec::new(),
+            };
+        }
+
+        let matcher_cfg = MatcherConfig {
+            min_similarity: -1.0,
+            ..MatcherConfig::default()
+        };
+        let mut per_ref_sims: Vec<f64> = Vec::with_capacity(refs_with_faces.len());
+        let mut matched_pairs: Vec<MatchedFacePair> = Vec::new();
+
+        for (ref_idx, ref_faces, ref_embs) in &refs_with_faces {
+            if ref_embs.len() == 1 {
+                let mut best: Option<(usize, f64)> = None;
+                for (o_idx, o_emb) in out_embs.iter().enumerate() {
+                    let sim_f32 = match cosine_similarity(&ref_embs[0], o_emb) {
+                        Ok(v) if v.is_finite() => v,
+                        Ok(_) => {
+                            return FaceIdScore {
+                                similarity: None,
+                                ref_faces_detected: total_ref_faces,
+                                out_faces_detected: out_faces.len(),
+                                status: FaceIdStatus::Error(
+                                    "non-finite multi-ref face cosine similarity".into(),
+                                ),
+                                matched_pairs: Vec::new(),
+                            };
+                        }
+                        Err(err) => {
+                            return FaceIdScore {
+                                similarity: None,
+                                ref_faces_detected: total_ref_faces,
+                                out_faces_detected: out_faces.len(),
+                                status: FaceIdStatus::Error(err.to_string()),
+                                matched_pairs: Vec::new(),
+                            };
+                        }
+                    };
+                    let sim = f64::from(sim_f32);
+                    if best.is_none_or(|(_, b)| sim > b) {
+                        best = Some((o_idx, sim));
+                    }
+                }
+                if let Some((best_o, best_sim)) = best {
+                    let rounded = (best_sim * 10_000.0).round() / 10_000.0;
+                    per_ref_sims.push(rounded);
+                    matched_pairs.push(MatchedFacePair {
+                        ref_index: *ref_idx,
+                        out_index: best_o,
+                        cosine_similarity: rounded,
+                    });
+                }
+            } else {
+                match match_faces_with_embeddings(ref_embs, &out_embs, None, None, &matcher_cfg) {
+                    Err(err) => {
+                        return FaceIdScore {
+                            similarity: None,
+                            ref_faces_detected: total_ref_faces,
+                            out_faces_detected: out_faces.len(),
+                            status: FaceIdStatus::Error(err.to_string()),
+                            matched_pairs: Vec::new(),
+                        };
+                    }
+                    Ok(report) if !report.matches.is_empty() => {
+                        let mut sum = 0.0_f64;
+                        let mut count = 0usize;
+                        for m in report.matches {
+                            if !m.similarity.is_finite() {
+                                return FaceIdScore {
+                                    similarity: None,
+                                    ref_faces_detected: total_ref_faces,
+                                    out_faces_detected: out_faces.len(),
+                                    status: FaceIdStatus::Error(
+                                        "non-finite matched multi-ref face cosine similarity"
+                                            .into(),
+                                    ),
+                                    matched_pairs: Vec::new(),
+                                };
+                            }
+                            let rounded = (f64::from(m.similarity) * 10_000.0).round() / 10_000.0;
+                            sum += rounded;
+                            count += 1;
+                            matched_pairs.push(MatchedFacePair {
+                                ref_index: *ref_idx,
+                                out_index: m.target_index,
+                                cosine_similarity: rounded,
+                            });
+                        }
+                        if count > 0 {
+                            per_ref_sims.push((sum / (count as f64) * 10_000.0).round() / 10_000.0);
+                        }
+                    }
+                    Ok(_) => {
+                        let (ri, _) = select_primary_face(ref_faces).expect("non-empty ref faces");
+                        let mut best: Option<(usize, f64)> = None;
+                        for (o_idx, o_emb) in out_embs.iter().enumerate() {
+                            if let Ok(v) = cosine_similarity(&ref_embs[ri], o_emb)
+                                && v.is_finite()
+                            {
+                                let sim = f64::from(v);
+                                if best.is_none_or(|(_, b)| sim > b) {
+                                    best = Some((o_idx, sim));
+                                }
+                            }
+                        }
+                        if let Some((best_o, best_sim)) = best {
+                            let rounded = (best_sim * 10_000.0).round() / 10_000.0;
+                            per_ref_sims.push(rounded);
+                            matched_pairs.push(MatchedFacePair {
+                                ref_index: *ref_idx,
+                                out_index: best_o,
+                                cosine_similarity: rounded,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if per_ref_sims.is_empty() {
+            return FaceIdScore {
+                similarity: None,
+                ref_faces_detected: total_ref_faces,
+                out_faces_detected: out_faces.len(),
+                status: FaceIdStatus::Error("no valid multi-ref face matches produced".into()),
+                matched_pairs: Vec::new(),
+            };
+        }
+
+        let mean_sim = per_ref_sims.iter().sum::<f64>() / (per_ref_sims.len() as f64);
+        if !mean_sim.is_finite() {
+            return FaceIdScore {
+                similarity: None,
+                ref_faces_detected: total_ref_faces,
+                out_faces_detected: out_faces.len(),
+                status: FaceIdStatus::Error(
+                    "non-finite mean multi-ref face cosine similarity".into(),
+                ),
+                matched_pairs: Vec::new(),
+            };
+        }
+
+        FaceIdScore {
+            similarity: Some((mean_sim * 10_000.0).round() / 10_000.0),
+            ref_faces_detected: total_ref_faces,
+            out_faces_detected: out_faces.len(),
+            status: FaceIdStatus::Scored,
+            matched_pairs,
+        }
+    }
 }
 
 /// Wrapper around [`ArcFaceEmbedder`] that invokes [`ArcFaceEmbedder::embed_aligned`] directly
