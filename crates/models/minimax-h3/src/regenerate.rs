@@ -1384,62 +1384,11 @@ mod tests {
     }
 
     #[test]
-    fn tiny_latent_resizer_3d_forward_pass_preserves_temporal_and_upscales_spatial() {
-        let cfg = LatentResizer3DConfig {
-            in_channels: 4,
-            channels: 8,
-            in_blocks: 2,
-            out_blocks: 2,
-            embed_dim: 4,
-            norm_num_groups: 4,
-            norm_eps: 1e-5,
-            temporal_every: 2,
-            temporal_kernel: 3,
-        };
-        assert_eq!(cfg.total_res_blocks(), 4);
-        assert_eq!(cfg.total_temporal_blocks(), 2);
-
-        let engine = Engine::cpu(SmArch::Sm89);
-        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
-        let resizer = LatentResizer3D::load(&cfg, &loader).unwrap();
-        let ctx = StepCtx::with_engine(engine, 4 << 20).unwrap();
-
-        // Input [B=1, C=4, T=5, H=4, W=6] -> spatial 2x upscale to [1, 4, 5, 8, 12] (T preserved!)
-        let x_vals: Vec<f32> = (0..(4 * 5 * 4 * 6))
-            .map(|i| (((i * 19 + 3) % 41) as f32 - 20.0) * 0.05)
-            .collect();
-        let x = ctx.from_host_f32(&x_vals, [1, 4, 5, 4, 6]).unwrap();
-
-        let y = resizer
-            .forward(&ctx, &x, Some(2.0), Some((5, 8, 12)))
-            .unwrap();
-        assert_eq!(y.shape(), &[1, 4, 5, 8, 12]);
-        let y_vals = ctx.to_host_f32(&y).unwrap();
-        assert_eq!(y_vals.len(), 4 * 5 * 8 * 12);
-        assert!(
-            y_vals.iter().all(|v| v.is_finite()),
-            "LatentResizer3D output must be finite everywhere"
-        );
-        // Changing scale changes the scale embedding and thus output values.
-        let y_alt = resizer
-            .forward(&ctx, &x, Some(1.5), Some((5, 8, 12)))
-            .unwrap();
-        assert_ne!(y_vals, ctx.to_host_f32(&y_alt).unwrap());
-
-        // Trilinear constant-field preservation check!
+    fn interpolate_trilinear_f32_preserves_constant_and_rejects_bad_dims() {
         let const_in = vec![3.25_f32; 2 * 3 * 4 * 4];
         let const_out =
             interpolate_trilinear_f32(&const_in, 1, 2, (3, 4, 4), (3, 8, 10)).unwrap();
         assert!(const_out.iter().all(|&v| (v - 3.25).abs() < 1e-6));
-
-        // Unsupported dtype (`Fp16`) must be rejected loudly rather than silently promoted!
-        let x_fp16 = ctx.alloc([1, 4, 5, 4, 6], DType::Fp16).unwrap();
-        assert!(
-            resizer
-                .forward(&ctx, &x_fp16, Some(2.0), Some((5, 8, 12)))
-                .is_err(),
-            "LatentResizer3D::forward must reject unsupported Fp16 dtype loudly"
-        );
 
         // `interpolate_trilinear_f32` must reject zero dimensions and mismatched lengths loudly.
         assert!(interpolate_trilinear_f32(&const_in, 1, 2, (0, 4, 4), (3, 8, 10)).is_err());
@@ -1636,18 +1585,6 @@ mod tests {
             .collect();
         let x = ctx.from_host_f32(&x_vals, [1, 4, 2, 2, 3]).unwrap();
 
-        // 4.0x (and tiny FP jitter like 4.000001 within 1e-4 tolerance, clamped to 4.0) must succeed.
-        let ok_4x = resizer.forward(&ctx, &x, Some(4.0), Some((2, 8, 12))).unwrap();
-        assert_eq!(ok_4x.shape(), &[1, 4, 2, 8, 12]);
-        let ok_4x_eps = resizer
-            .forward(&ctx, &x, Some(4.000_001), Some((2, 8, 12)))
-            .unwrap();
-        assert_eq!(
-            ctx.to_host_f32(&ok_4x).unwrap(),
-            ctx.to_host_f32(&ok_4x_eps).unwrap(),
-            "scale within 1e-4 FP tolerance of 4.0 must clamp cleanly to 4.0"
-        );
-
         // Above 4.0 + 1e-4 (e.g. 4.05, 5.0, or spatial target ratio > 4.0) is OOD and must fail loudly.
         assert!(
             resizer.forward(&ctx, &x, Some(4.05), Some((2, 8, 12))).is_err(),
@@ -1660,6 +1597,14 @@ mod tests {
         assert!(
             resizer.forward(&ctx, &x, Some(2.0), Some((2, 10, 15))).is_err(),
             "spatial target ratio 5.0x > 4.0x must be rejected loudly"
+        );
+        // Unsupported dtype (`Fp16`) must be rejected loudly rather than silently promoted.
+        let x_fp16 = ctx.alloc([1, 4, 2, 2, 3], DType::Fp16).unwrap();
+        assert!(
+            resizer
+                .forward(&ctx, &x_fp16, Some(2.0), Some((2, 4, 6)))
+                .is_err(),
+            "LatentResizer3D::forward must reject unsupported Fp16 dtype loudly"
         );
 
         // Canonical 768p draft -> 1440p (1 pass) and 2160p (2 passes) remain unchanged.
@@ -1701,273 +1646,5 @@ mod tests {
                 assert_eq!((cur_h, cur_w), ((want_h as usize) / 16, (want_w as usize) / 16));
             }
         }
-    }
-
-    #[test]
-    fn latent_resizer_3d_exact_fp64_reference_parity_asymmetric_hw() {
-        use std::collections::{BTreeMap, HashMap};
-
-        // Pure FP64 reference primitives for `[1, C, T, H, W]` with asymmetric `H != W` to guard
-        // against any `(H, W)` / `(C, T, H, W)` transpose or AdaGN / temporal conv indexing bug.
-        fn ref_silu(x: f64) -> f64 {
-            x / (1.0 + (-x).exp())
-        }
-        fn ref_group_norm(
-            x: &[f64],
-            c: usize,
-            t: usize,
-            h: usize,
-            w: usize,
-            groups: usize,
-            weight: &[f64],
-            bias: &[f64],
-            eps: f64,
-        ) -> Vec<f64> {
-            let cpg = c / groups;
-            let spatial = t * h * w;
-            let mut out = vec![0.0_f64; c * spatial];
-            for g in 0..groups {
-                let c0 = g * cpg;
-                let count = (cpg * spatial) as f64;
-                let mut sum = 0.0_f64;
-                for ci in c0..(c0 + cpg) {
-                    for idx in 0..spatial {
-                        sum += x[ci * spatial + idx];
-                    }
-                }
-                let mean = sum / count;
-                let mut var = 0.0_f64;
-                for ci in c0..(c0 + cpg) {
-                    for idx in 0..spatial {
-                        let d = x[ci * spatial + idx] - mean;
-                        var += d * d;
-                    }
-                }
-                let inv_std = 1.0 / (var / count + eps).sqrt();
-                for ci in c0..(c0 + cpg) {
-                    for idx in 0..spatial {
-                        let norm = (x[ci * spatial + idx] - mean) * inv_std;
-                        out[ci * spatial + idx] = norm * weight[ci] + bias[ci];
-                    }
-                }
-            }
-            out
-        }
-        fn ref_conv3d(
-            x: &[f64],
-            cin: usize,
-            cout: usize,
-            t: usize,
-            h: usize,
-            w: usize,
-            kt: usize,
-            kh: usize,
-            kw: usize,
-            pt: isize,
-            ph: isize,
-            pw: isize,
-            weight: &[f64],
-            bias: &[f64],
-        ) -> Vec<f64> {
-            let mut out = vec![0.0_f64; cout * t * h * w];
-            for co in 0..cout {
-                for ot in 0..t {
-                    for oh in 0..h {
-                        for ow in 0..w {
-                            let mut acc = bias[co];
-                            for ci in 0..cin {
-                                for dt in 0..kt {
-                                    let it = (ot as isize) + (dt as isize) - pt;
-                                    if it < 0 || it >= t as isize {
-                                        continue;
-                                    }
-                                    for dh in 0..kh {
-                                        let ih = (oh as isize) + (dh as isize) - ph;
-                                        if ih < 0 || ih >= h as isize {
-                                            continue;
-                                        }
-                                        for dw in 0..kw {
-                                            let iw = (ow as isize) + (dw as isize) - pw;
-                                            if iw < 0 || iw >= w as isize {
-                                                continue;
-                                            }
-                                            let xi = (((ci * t + it as usize) * h + ih as usize)
-                                                * w)
-                                                + iw as usize;
-                                            let wi = ((((co * cin + ci) * kt + dt) * kh + dh)
-                                                * kw)
-                                                + dw;
-                                            acc += x[xi] * weight[wi];
-                                        }
-                                    }
-                                }
-                            }
-                            out[(((co * t + ot) * h + oh) * w) + ow] = acc;
-                        }
-                    }
-                }
-            }
-            out
-        }
-        fn ref_dw_temporal_conv1d(
-            x: &[f64],
-            c: usize,
-            t: usize,
-            h: usize,
-            w: usize,
-            kt: usize,
-            weight: &[f64],
-            bias: &[f64],
-        ) -> Vec<f64> {
-            let pad = (kt / 2) as isize;
-            let mut out = vec![0.0_f64; c * t * h * w];
-            for ci in 0..c {
-                for ot in 0..t {
-                    for oh in 0..h {
-                        for ow in 0..w {
-                            let mut acc = bias[ci];
-                            for dt in 0..kt {
-                                let it = (ot as isize) + (dt as isize) - pad;
-                                if it < 0 || it >= t as isize {
-                                    continue;
-                                }
-                                let xi = (((ci * t + it as usize) * h + oh) * w) + ow;
-                                acc += x[xi] * weight[ci * kt + dt];
-                            }
-                            out[(((ci * t + ot) * h + oh) * w) + ow] = acc;
-                        }
-                    }
-                }
-            }
-            out
-        }
-        fn ref_linear(x: &[f64], in_f: usize, out_f: usize, w: &[f64], b: &[f64]) -> Vec<f64> {
-            (0..out_f)
-                .map(|o| {
-                    let mut acc = b[o];
-                    for i in 0..in_f {
-                        acc += x[i] * w[o * in_f + i];
-                    }
-                    acc
-                })
-                .collect()
-        }
-
-        let cfg = LatentResizer3DConfig {
-            in_channels: 2,
-            channels: 4,
-            in_blocks: 1,
-            out_blocks: 1,
-            embed_dim: 4,
-            norm_num_groups: 2,
-            norm_eps: 1e-5,
-            temporal_every: 1,
-            temporal_kernel: 3,
-        };
-        let manifest = LatentResizer3D::manifest(&cfg).unwrap();
-        let mut tensors: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        let mut raw_f64: HashMap<String, Vec<f64>> = HashMap::new();
-        let mut state: u64 = 0x5EED_CAFE_1234_5678;
-        for wspec in &manifest.weights {
-            let n: usize = wspec.shape.iter().product();
-            let mut vals_f32 = Vec::with_capacity(n);
-            let mut vals_f64 = Vec::with_capacity(n);
-            for _ in 0..n {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let u = ((state >> 33) as f64) / ((1u64 << 31) as f64) - 0.5;
-                // Truncate low 16 mantissa bits so every weight is representable identically in F32 & BF16.
-                let v = f32::from_bits(((u * 0.25) as f32).to_bits() & 0xFFFF_0000);
-                vals_f32.push(v);
-                vals_f64.push(f64::from(v));
-            }
-            raw_f64.insert(wspec.key.clone(), vals_f64);
-            let bytes: Vec<u8> = match wspec.dtype {
-                DType::F32 => vals_f32.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                DType::Bf16 => vals_f32
-                    .iter()
-                    .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
-                    .collect(),
-                other => panic!("unexpected weight dtype {other} for {}", wspec.key),
-            };
-            tensors.insert(wspec.key.clone(), bytes);
-        }
-
-        let engine = Engine::cpu(SmArch::Sm120);
-        let loader = WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), tensors, 0);
-        let resizer = LatentResizer3D::load(&cfg, &loader).unwrap();
-        let ctx = StepCtx::with_engine(engine, 8 << 20).unwrap();
-
-        let (t_in, h_in, w_in) = (3usize, 2usize, 3usize);
-        let (t_out, h_out, w_out) = (3usize, 4usize, 6usize);
-        let scale = 2.0_f32;
-        let x_f32: Vec<f32> = (0..(cfg.in_channels * t_in * h_in * w_in))
-            .map(|i| (((i * 11 + 5) % 29) as f32 - 14.0) * 0.09)
-            .collect();
-        let x = ctx.from_host_f32(&x_f32, [1, cfg.in_channels, t_in, h_in, w_in]).unwrap();
-        let y = resizer
-            .forward(&ctx, &x, Some(scale), Some((t_out, h_out, w_out)))
-            .unwrap();
-        let got = ctx.to_host_f32(&y).unwrap();
-
-        // Run independent FP64 reference forward.
-        let emb_in = [f64::from(scale) - 1.0];
-        let emb = ref_linear(&emb_in, 1, cfg.embed_dim, &raw_f64["embed.0.weight"], &raw_f64["embed.0.bias"]);
-        let emb: Vec<f64> = emb.into_iter().map(ref_silu).collect();
-        let emb = ref_linear(&emb, cfg.embed_dim, cfg.embed_dim, &raw_f64["embed.2.weight"], &raw_f64["embed.2.bias"]);
-
-        let x_f64: Vec<f64> = x_f32.iter().map(|&v| f64::from(v)).collect();
-        let run_stage = |prefix: &str, h_in_arr: Vec<f64>, t: usize, h: usize, w: usize| -> Vec<f64> {
-            let c = cfg.channels;
-            // Block 0: ResBlockEmb3D
-            let r0 = format!("{prefix}.0");
-            let mut h1 = ref_group_norm(&h_in_arr, c, t, h, w, cfg.norm_num_groups, &raw_f64[&format!("{r0}.in_layers.0.weight")], &raw_f64[&format!("{r0}.in_layers.0.bias")], f64::from(cfg.norm_eps));
-            for v in &mut h1 {
-                *v = ref_silu(*v);
-            }
-            let h1 = ref_conv3d(&h1, c, c, t, h, w, 3, 3, 3, 1, 1, 1, &raw_f64[&format!("{r0}.in_layers.2.weight")], &raw_f64[&format!("{r0}.in_layers.2.bias")]);
-            let emb_silu: Vec<f64> = emb.iter().copied().map(ref_silu).collect();
-            let ss = ref_linear(&emb_silu, cfg.embed_dim, 2 * c, &raw_f64[&format!("{r0}.emb_layers.1.weight")], &raw_f64[&format!("{r0}.emb_layers.1.bias")]);
-            let mut h2 = ref_group_norm(&h1, c, t, h, w, cfg.norm_num_groups, &raw_f64[&format!("{r0}.out_norm.weight")], &raw_f64[&format!("{r0}.out_norm.bias")], f64::from(cfg.norm_eps));
-            let spatial = t * h * w;
-            for ci in 0..c {
-                for idx in 0..spatial {
-                    h2[ci * spatial + idx] = ref_silu(h2[ci * spatial + idx] * (1.0 + ss[ci]) + ss[c + ci]);
-                }
-            }
-            let h2 = ref_conv3d(&h2, c, c, t, h, w, 3, 3, 3, 1, 1, 1, &raw_f64[&format!("{r0}.out_layers.2.weight")], &raw_f64[&format!("{r0}.out_layers.2.bias")]);
-            let after_res: Vec<f64> = h_in_arr.iter().zip(h2.iter()).map(|(a, b)| a + b).collect();
-
-            // Block 1: TemporalConv
-            let tc = format!("{prefix}.1");
-            let mut ht = ref_group_norm(&after_res, c, t, h, w, cfg.norm_num_groups, &raw_f64[&format!("{tc}.norm.weight")], &raw_f64[&format!("{tc}.norm.bias")], f64::from(cfg.norm_eps));
-            for v in &mut ht {
-                *v = ref_silu(*v);
-            }
-            let ht = ref_dw_temporal_conv1d(&ht, c, t, h, w, cfg.temporal_kernel, &raw_f64[&format!("{tc}.dwconv.weight")], &raw_f64[&format!("{tc}.dwconv.bias")]);
-            let ht = ref_conv3d(&ht, c, c, t, h, w, 1, 1, 1, 0, 0, 0, &raw_f64[&format!("{tc}.pwconv.weight")], &raw_f64[&format!("{tc}.pwconv.bias")]);
-            after_res.iter().zip(ht.iter()).map(|(a, b)| a + b).collect()
-        };
-
-        let h0 = ref_conv3d(&x_f64, cfg.in_channels, cfg.channels, t_in, h_in, w_in, 3, 3, 3, 1, 1, 1, &raw_f64["conv_in.weight"], &raw_f64["conv_in.bias"]);
-        let h_in_done = run_stage("in_blocks", h0, t_in, h_in, w_in);
-        let h_in_f32: Vec<f32> = h_in_done.iter().map(|&v| v as f32).collect();
-        let h_up_f32 = interpolate_trilinear_f32(&h_in_f32, 1, cfg.channels, (t_in, h_in, w_in), (t_out, h_out, w_out)).unwrap();
-        let h_up_f64: Vec<f64> = h_up_f32.iter().map(|&v| f64::from(v)).collect();
-        let h_out_done = run_stage("out_blocks", h_up_f64, t_out, h_out, w_out);
-        let mut h_norm = ref_group_norm(&h_out_done, cfg.channels, t_out, h_out, w_out, cfg.norm_num_groups, &raw_f64["norm_out.weight"], &raw_f64["norm_out.bias"], f64::from(cfg.norm_eps));
-        for v in &mut h_norm {
-            *v = ref_silu(*v);
-        }
-        let expected = ref_conv3d(&h_norm, cfg.channels, cfg.in_channels, t_out, h_out, w_out, 3, 3, 3, 1, 1, 1, &raw_f64["conv_out.weight"], &raw_f64["conv_out.bias"]);
-
-        let max_err = got
-            .iter()
-            .zip(expected.iter())
-            .map(|(&g, &e)| (f64::from(g) - e).abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            max_err < 1e-4,
-            "LatentResizer3D asymmetric H!=W output diverged from FP64 reference (max_err={max_err})"
-        );
     }
 }

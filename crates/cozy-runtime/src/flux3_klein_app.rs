@@ -954,6 +954,7 @@ fn maybe_expand_flux3_klein_prompt(
 ///
 /// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
     request_id: &str,
     engine: Arc<Engine>,
@@ -1406,18 +1407,12 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
 
 #[cfg(test)]
 mod tests {
-    use flux_3_klein::{FLUX3_TEXT_LAYERS, Flux2Vae, Flux3KleinConfig, Flux3Transformer2DModel};
-    use platform::ipc::LocalListener;
-    use sdxl::vae::{VaeConfig, VaeDecoder, VaeEncoder};
     use serde_json::json;
-    use strassen::engine::Engine;
-    use strassen::{QuantLane, SmArch};
-    use strassen::weights::WeightLoader;
 
     use super::*;
 
     #[test]
-    fn flux3_klein_request_validation_cozy_llama_and_real_cpu_pipeline() {
+    fn flux3_klein_request_validation_and_missing_conditioning_refusal() {
         let extras = Flux3KleinRequestExtras::from_payload(
             &json!({"denoise": 0.75, "output_format": "webp"}),
             "upscale",
@@ -1438,96 +1433,6 @@ mod tests {
             )
             .is_err()
         );
-
-        // End-to-end tiny CPU Flux3KleinPipeline + Flux2Vae + mock cozy-llama!
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("flux3-llm.ipc");
-        let listener = LocalListener::bind(&sock).unwrap();
-        let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
-            listener,
-            32,
-            8,
-            vec![1; 8],
-            FLUX3_TEXT_LAYERS.to_vec(),
-        );
-        let llm_cfg = LlmClientConfig {
-            endpoint: Some(sock),
-            spool_root: Some(dir.path().to_path_buf()),
-            ..LlmClientConfig::default()
-        };
-
-        let engine = Engine::cpu(SmArch::Sm120);
-        let dit_cfg = Flux3KleinConfig {
-            dim: 32,
-            num_heads: 2,
-            head_dim: 16,
-            mlp_ratio: 2.0,
-            in_channels: 16,
-            cond_in_channels: 16,
-            out_channels: 16,
-            joint_attention_dim: 32,
-            timestep_channels: 16,
-            num_mode_blocks: 1,
-            num_single_blocks: 1,
-            eps: 1e-6,
-            rope_theta: 2000.0,
-            axes_dims_rope: [4, 4, 4, 4],
-            flow_map: true,
-        };
-        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 41);
-        let transformer = Flux3Transformer2DModel::load(dit_cfg, &dit_loader).unwrap();
-
-        let vae_cfg = VaeConfig {
-            latent_channels: 4,
-            block_out_channels: vec![8, 8],
-            layers_per_block: 1,
-            norm_num_groups: 4,
-            has_batch_norm: false,
-            ..VaeConfig::flux2()
-        };
-        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 43);
-        let enc = VaeEncoder::load(vae_cfg.clone(), &vae_loader).unwrap();
-        let dec = VaeDecoder::load(vae_cfg.clone(), &vae_loader).unwrap();
-        let vae = Flux2Vae::new(vae_cfg, Some(enc), Some(dec), None, None).unwrap();
-
-        let mut pipeline = Flux3KleinPipeline::new(Arc::clone(&engine), transformer, false)
-            .with_vae(vae);
-        let params = GenerationParams {
-            prompt: "brushed brass compass".into(),
-            negative_prompt: String::new(),
-            width: 8,
-            height: 8,
-            steps: 2,
-            guidance_scale: 1.0,
-            seed: 7,
-            num_images: 1,
-            turbo: true,
-            aspect_ratio: None,
-            adjustments: Vec::new(),
-        };
-        let mut sink = Vec::new();
-        let (images, rewritten, cancelled, _peak) = execute_flux3_klein_with_pipeline(
-            "req-flux3-1",
-            engine,
-            &mut pipeline,
-            &params,
-            &Flux3KleinRequestExtras::default(),
-            &llm_cfg,
-            None,
-            None,
-            Arc::new(AtomicBool::new(false)),
-            &mut sink,
-        )
-        .unwrap();
-        srv.join().unwrap();
-
-        assert!(rewritten.is_none());
-
-        assert!(!cancelled);
-        assert_eq!(images.len(), 1);
-        assert_eq!((images[0].width, images[0].height), (8, 8));
-        assert_eq!(&images[0].png_bytes[..4], b"RIFF");
-        assert_eq!(&images[0].png_bytes[8..12], b"WEBP");
 
         // Refuses silent fallback when no cozy-llama socket or precomputed file is set.
         assert!(

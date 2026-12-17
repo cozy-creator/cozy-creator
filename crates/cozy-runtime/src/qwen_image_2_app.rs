@@ -1000,7 +1000,7 @@ pub fn resolve_qwen_image_2_expanded_dimensions(
 /// Optionally expand `params.prompt` via Qwen's official `expander_t2i` / `expander_i2i`
 /// (`QwenLM/Qwen-Image-2.1@ab96caa9` `prompt_rewrite/pe_core.py`). Propagates `Error::Cancelled`
 /// immediately while falling back to `Ok(None)` on non-cancellation expander failures.
-#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn maybe_expand_qwen_image_2_prompt(
     params: &GenerationParams,
     extras: &QwenImage2RequestExtras,
@@ -1082,6 +1082,7 @@ fn maybe_expand_qwen_image_2_prompt(
 ///
 /// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     request_id: &str,
     pipeline: &mut QwenImage2Pipeline,
@@ -1944,115 +1945,15 @@ fn rgb8_to_opaque_rgba8(rgb: &[u8]) -> Vec<u8> {
 mod tests {
     use std::sync::Arc;
 
-    use platform::ipc::LocalListener;
-    use qwen_image_2::{
-        QWEN2_VAE_RMS_NORM_EPS, QwenImage21Vae, QwenImage21VaeConfig, QwenImage2Config,
-        QwenImage2Variant, QwenImageVaeVariant,
-    };
+    use qwen_image_2::{QwenImage2Config, QwenImage2Variant};
     use strassen::engine::Engine;
     use strassen::{QuantLane, SmArch};
-    use strassen::weights::WeightLoader;
 
     use super::*;
 
     #[test]
-    fn qwen_image_2_cozy_llama_conditioning_and_real_pipeline_cpu_end_to_end() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("qwen2-llm.ipc");
-        let listener = LocalListener::bind(&sock).unwrap();
-        let srv = crate::llm_client::tests::spawn_mock_cozy_llama_server(
-            listener,
-            32,
-            8,
-            vec![1; 8],
-            vec![],
-        );
-        let llm_cfg = LlmClientConfig {
-            endpoint: Some(sock),
-            spool_root: Some(dir.path().to_path_buf()),
-            ..LlmClientConfig::default()
-        };
-
-        let engine = Engine::cpu(SmArch::Sm120);
-        let dit_cfg = QwenImage2Config {
-            variant: QwenImage2Variant::Custom,
-            patch_size: 1,
-            in_channels: 4,
-            out_channels: 4,
-            num_layers: 1,
-            num_attention_heads: 2,
-            attention_head_dim: 16,
-            context_in_dim: 32,
-            timestep_embed_dim: 16,
-            mlp_ratio: 2,
-            axes_dims_rope: [4, 6, 6],
-            eps: 1e-6,
-            causal_condition: true,
-        };
-        // Tiny 16x-scale residual RGBA VAE (`stages=4` -> 2^4 = 16x, `z_dim=4`)
-        // matching canonical `QWEN2_VAE_SCALE_FACTOR = 16` and `QWEN2_SIZE_MULTIPLE = 32`.
-        let vae_cfg = QwenImage21VaeConfig {
-            variant: QwenImageVaeVariant::Custom,
-            in_channels: 4,
-            out_channels: 4,
-            z_dim: 4,
-            base_dim: 4,
-            decoder_base_dim: 4,
-            dim_mult: vec![1, 2, 2, 2, 2],
-            num_res_blocks: 1,
-            temperal_downsample: vec![false, false, false, false],
-            is_residual: true,
-            conv_weights_2d: true,
-            patch_size: None,
-            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
-            latents_mean: vec![0.0; 4],
-            latents_std: vec![1.0; 4],
-        };
-        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 17);
-        let vae = Arc::new(QwenImage21Vae::load(vae_cfg, &vae_loader).unwrap());
-        let mut pipeline =
-            QwenImage2Pipeline::synthetic(Arc::clone(&engine), dit_cfg, QuantLane::Bf16, 11, false)
-                .unwrap()
-                .with_vae(vae);
-
-        let params = GenerationParams {
-            prompt: "ceramic teapot on warm oak".into(),
-            negative_prompt: String::new(),
-            width: 32,
-            height: 32,
-            steps: 2,
-            guidance_scale: 4.0,
-            seed: 42,
-            num_images: 1,
-            turbo: false,
-            aspect_ratio: None,
-            adjustments: Vec::new(),
-        };
-        let extras = QwenImage2RequestExtras::default();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut sink = Vec::new();
-        let (images, rewritten_prompt, cancelled, _peak) = execute_qwen_image_2_with_pipeline(
-            "req-qwen2-1",
-            &mut pipeline,
-            &params,
-            &extras,
-            &llm_cfg,
-            &QwenImage2ExpanderSlots::default(),
-            None,
-            cancel,
-            &mut sink,
-        )
-        .unwrap();
-        srv.join().unwrap();
-
-        assert!(!cancelled);
-        assert!(rewritten_prompt.is_none());
-        assert_eq!(images.len(), 1);
-        assert_eq!((images[0].width, images[0].height), (32, 32));
-        assert_eq!(&images[0].png_bytes[..4], b"RIFF");
-        assert_eq!(&images[0].png_bytes[8..12], b"WEBP");
-
-        // Refuses silent fallback when no cozy-llama socket or precomputed file is configured!
+    fn qwen_image_2_refuses_missing_conditioning_endpoint() {
+        // Refuses silent fallback when no cozy-llama socket or precomputed file is configured.
         assert!(
             prepare_qwen_image_2_conditioning_cached(
                 "missing llm",

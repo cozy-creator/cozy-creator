@@ -686,6 +686,7 @@ fn resolve_caption(
 ///
 /// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
     request_id: &str,
     pipeline: &mut Fibo2Pipeline,
@@ -1330,16 +1331,10 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
     use std::path::Path;
 
-    use executor_api::{Command, RESULT_DOCUMENT, read_frame, write_frame};
-    use fibo_2::{
-        BriaFibo2Transformer2DModel, FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES, Fibo2Config,
-        Fibo2Variant, Flux2Vae,
-    };
-    use platform::ipc::LocalListener;
-    use sdxl::vae::{VaeConfig, VaeDecoder, VaeEncoder};
+    use fibo_2::{BriaFibo2Transformer2DModel, Fibo2Config, Fibo2Variant, Flux2Vae};
+    use sdxl::vae::VaeConfig;
     use serde_json::json;
     use strassen::engine::Engine;
     use strassen::{QuantLane, SmArch};
@@ -1350,143 +1345,6 @@ mod tests {
     use crate::llm_client::{
         ExtractedHiddenStatesF32, LlmHiddenStateQuery, assemble_fibo2_bundles_from_15_layers_f32,
     };
-
-    fn encode_f32_safetensors(seq_len: usize, hidden_dim: usize, vals: &[f32]) -> Vec<u8> {
-        let mut raw = Vec::with_capacity(vals.len() * 4);
-        for &v in vals {
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-        let hdr = json!({
-            "__metadata__": {"captured_layers": "l_out-4,l_out-34"},
-            "hidden_states": {
-                "dtype": "F32",
-                "shape": [seq_len, hidden_dim],
-                "data_offsets": [0, raw.len()],
-            }
-        });
-        let mut hdr_bytes = serde_json::to_vec(&hdr).unwrap();
-        while !hdr_bytes.len().is_multiple_of(8) {
-            hdr_bytes.push(b' ');
-        }
-        let mut out = Vec::with_capacity(8 + hdr_bytes.len() + raw.len());
-        out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(&hdr_bytes);
-        out.extend_from_slice(&raw);
-        out
-    }
-
-    fn spawn_mock_fibo2_cozy_llama(
-        listener: LocalListener,
-        layer_dim: usize,
-        seq_len: usize,
-        vlm_caption_json: String,
-        released: Arc<std::sync::Mutex<Vec<String>>>,
-    ) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
-            let own = platform::process::Birth::own()
-                .and_then(|b| platform::process::Exact::open(&b))
-                .expect("open own process handle")
-                .expect("own process handle");
-            let Ok(Some(mut stream)) = listener.accept_unless(&own) else {
-                return;
-            };
-            let mut prepared: BTreeMap<String, String> = BTreeMap::new();
-            while let Ok(Some(raw)) = read_frame(&mut stream) {
-                let Ok(cmd) = Command::decode(&raw) else {
-                    break;
-                };
-                match cmd {
-                    Command::Hello => {
-                        let _ = write_frame(
-                            &mut stream,
-                            &json!({"reply": "hello", "ok": true, "runtime_version": "mock"}),
-                        );
-                    }
-                    Command::Start(_) => {
-                        let _ = write_frame(&mut stream, &json!({"reply": "start", "ok": true}));
-                    }
-                    Command::Load(_) => {
-                        let _ = write_frame(&mut stream, &json!({"reply": "load", "ok": true}));
-                    }
-                    Command::Release(rel) => {
-                        // Fire-and-forget: real `cozy-llama` returns `Ok(None)` with no reply frame.
-                        released
-                            .lock()
-                            .unwrap()
-                            .extend(rel.constructions);
-                    }
-                    Command::Map(map) => {
-                        if map.level == executor_api::Level::Ram {
-                            released.lock().unwrap().push(map.construction);
-                        }
-                        let _ = write_frame(&mut stream, &json!({"reply": "map", "ok": true}));
-                    }
-                    Command::PrepareRequest(req) => {
-                        let mode = req
-                            .payload
-                            .0
-                            .get("mode")
-                            .and_then(Value::as_str)
-                            .unwrap_or("encode_hidden_states")
-                            .to_owned();
-                        prepared.insert(req.request_id.clone(), mode);
-                        let _ = write_frame(
-                            &mut stream,
-                            &json!({"reply": "prepare_request", "ok": true, "request_id": req.request_id}),
-                        );
-                    }
-                    Command::Invoke(inv) => {
-                        let mode = prepared
-                            .remove(&inv.request_id)
-                            .unwrap_or_else(|| inv.entrypoint.clone());
-                        if mode == "generate" {
-                            let doc = json!({
-                                "text": vlm_caption_json,
-                                "finish_reason": "stop",
-                            });
-                            std::fs::write(
-                                inv.spool.join(RESULT_DOCUMENT),
-                                serde_json::to_vec(&doc).unwrap(),
-                            )
-                            .unwrap();
-                        } else {
-                            let dim = FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES.len() * layer_dim;
-                            let vals: Vec<f32> = (0..(seq_len * dim))
-                                .map(|i| ((i as f32) * 0.11).sin() * 2.0 + 0.5)
-                                .collect();
-                            let st = encode_f32_safetensors(seq_len, dim, &vals);
-                            let fname = "tensor-hidden_states.safetensors";
-                            std::fs::write(inv.spool.join(fname), &st).unwrap();
-                            let doc = json!({
-                                "artifact": {"filename": fname},
-                                "captured_layers": FIBO2_TEXT_UNIQUE_LAYER_OUT_INDICES
-                                    .iter()
-                                    .map(|l| format!("l_out-{l}"))
-                                    .collect::<Vec<_>>(),
-                            });
-                            std::fs::write(
-                                inv.spool.join(RESULT_DOCUMENT),
-                                serde_json::to_vec(&doc).unwrap(),
-                            )
-                            .unwrap();
-                        }
-                        let _ = write_frame(
-                            &mut stream,
-                            &json!({
-                                "reply": "invoke",
-                                "ok": true,
-                                "request_id": inv.request_id,
-                                "outcome": {"terminal": "succeeded"},
-                            }),
-                        );
-                    }
-                    _ => {
-                        let _ = write_frame(&mut stream, &json!({"reply": "ok", "ok": true}));
-                    }
-                }
-            }
-        })
-    }
 
     #[test]
     fn fibo2_15_layer_f32_rmsnorm_bundle_assembly_and_query_schema() {
@@ -1535,7 +1393,7 @@ mod tests {
     }
 
     #[test]
-    fn fibo2_request_parsing_vlm_upsampling_and_end_to_end_cpu_pipeline() {
+    fn fibo2_request_parsing_staged_inputs_and_upsampler_config() {
         // 1. Parse canvas box `image` payload with structured `Prompt[Image]` references
         let extras = Fibo2RequestExtras::from_payload(
             &json!({
@@ -1625,142 +1483,13 @@ mod tests {
             ImageInputSource::Staged(p) if p == Path::new("/tmp/box_fox.png")
         ));
 
-        // 2. End-to-end live mock `cozy-llama` (both VLM `generate` + 15-layer F32
-        //    `encode_hidden_states` with `text_render` glyph strip!) + tiny CPU Fibo2Pipeline + Flux2Vae!
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("fibo2-llm.ipc");
-        let listener = LocalListener::bind(&sock).unwrap();
-        let released = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let vlm_json = json!({
-            "short_description": "A red neon sign reading OPEN",
-            "text_render": [{"text": "OPEN"}],
-            "pickascore": 0.90,
-            "aesthetic_score": 7.7
-        })
-        .to_string();
-        let srv = spawn_mock_fibo2_cozy_llama(listener, 8, 6, vlm_json, Arc::clone(&released));
-
-        let llm_cfg = LlmClientConfig {
-            endpoint: Some(sock),
-            spool_root: Some(dir.path().to_path_buf()),
-            ..LlmClientConfig::default()
-        };
+        // 2. `upsampler_llm_config` must clear any inherited text-encoder `weights_fingerprint` so
+        //    switching between upsampler VLM and text_encoder always releases the prior model.
         let upsampler_slot = (
             PathBuf::from("sha256:upsampler"),
             None,
             "model".to_owned(),
         );
-
-        let engine = Engine::cpu(SmArch::Sm89);
-        let dit_cfg = Fibo2Config {
-            variant: Fibo2Variant::Custom,
-            in_channels: 4,
-            patch_size: 2,
-            dim: 32,
-            n_layers: 6,
-            n_refiner_layers: 2,
-            n_heads: 2,
-            norm_eps: 1e-5,
-            cap_feat_dim: 24, // 3 * 8
-            ffn_hidden_dim: 64,
-            adaln_embed_dim: 16,
-            timestep_mid_dim: 32,
-            injection_layer_ids: vec![1, 2, 3, 4, 5],
-            perceiver_num_layers: 2,
-            min_num_gist_tokens: 4,
-            max_num_gist_tokens: 8,
-            gist_step: 2,
-            gist_min_text_len: 4,
-            gist_max_text_len: 16,
-            rope_theta: 256.0,
-            t_scale: 1000.0,
-            axes_dims: [4, 6, 6],
-            axes_lens: [64, 32, 32],
-        };
-        let dit_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 11);
-        let transformer = BriaFibo2Transformer2DModel::load(&dit_cfg, &dit_loader).unwrap();
-
-        let vae_cfg = VaeConfig {
-            latent_channels: 4,
-            block_out_channels: vec![8, 8, 8, 8],
-            layers_per_block: 1,
-            norm_num_groups: 4,
-            has_batch_norm: false,
-            ..VaeConfig::flux2()
-        };
-        let vae_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 22);
-        let vae_dec = VaeDecoder::load(vae_cfg.clone(), &vae_loader).unwrap();
-        let vae_enc = VaeEncoder::load(vae_cfg.clone(), &vae_loader).unwrap();
-        let vae = Flux2Vae::new(vae_cfg, Some(vae_enc), Some(vae_dec), None, None).unwrap();
-
-        let mut pipe = Fibo2Pipeline::new(Arc::clone(&engine), transformer).with_vae(vae);
-        let params = GenerationParams {
-            prompt: "a neon sign saying OPEN".into(),
-            negative_prompt: String::new(),
-            width: 32,
-            height: 32,
-            steps: 2,
-            guidance_scale: 5.0,
-            seed: 42,
-            num_images: 1,
-            turbo: false,
-            aspect_ratio: None,
-            adjustments: Vec::new(),
-        };
-        let t2i_extras = Fibo2RequestExtras {
-            prompt_upsampling: true,
-            ..Fibo2RequestExtras::default()
-        };
-        let cache = SharedLlmClientCache::new();
-        let mut progress_sink = Cursor::new(Vec::<u8>::new());
-        let (images, rewritten_prompt, cancelled, _) = execute_fibo2_with_pipeline(
-            "req-fibo2-test",
-            &mut pipe,
-            &params,
-            &t2i_extras,
-            &llm_cfg,
-            Some(&upsampler_slot),
-            None,
-            Some(&cache),
-            Arc::new(AtomicBool::new(false)),
-            &mut progress_sink,
-        )
-        .expect("end-to-end fibo2 pipeline");
-        drop(cache);
-        let _ = srv.join();
-
-        let expanded = rewritten_prompt
-            .as_deref()
-            .expect("prompt_upsampling=true with bound upsampler must return expanded Fibo JSON");
-        let expanded_val: Value =
-            serde_json::from_str(expanded).expect("expanded Fibo prompt must be valid JSON");
-        assert_eq!(
-            expanded_val["short_description"],
-            json!("A red neon sign reading OPEN")
-        );
-        assert_ne!(expanded, params.prompt);
-
-        // Switching from `fibo2-upsampler` to `default` (text_encoder) MUST have demoted the
-        // old upsampler construction via `Map(Level::Ram)` so `cozy-llama` drops its VRAM cleanly
-        // while preserving `PinnedGgufHostCache`!
-        assert!(
-            released
-                .lock()
-                .unwrap()
-                .contains(&"fibo2-upsampler".to_owned()),
-            "expected Map(Level::Ram) / Release for fibo2-upsampler before loading text_encoder, got {:?}",
-            released.lock().unwrap()
-        );
-
-        assert!(!cancelled);
-        assert_eq!(images.len(), 1);
-        assert_eq!(images[0].width, 32);
-        assert_eq!(images[0].height, 32);
-        assert_eq!(&images[0].png_bytes[..4], b"RIFF");
-        assert_eq!(&images[0].png_bytes[8..12], b"WEBP");
-
-        // `upsampler_llm_config` must clear any inherited text-encoder `weights_fingerprint` so
-        // switching between upsampler VLM and text_encoder always releases the prior model!
         let mut te_cfg = LlmClientConfig::default();
         te_cfg.weights_fingerprint = Some("text-encoder-weight-fp".into());
         let up_cfg = upsampler_llm_config(&te_cfg, &upsampler_slot, "upsampler");

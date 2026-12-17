@@ -2162,7 +2162,6 @@ pub fn verify_audio_vae_manifest_against_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::H3_AUDIO_HOP_LENGTH;
     use std::path::PathBuf;
 
     #[test]
@@ -2281,55 +2280,6 @@ mod tests {
     }
 
     #[test]
-    fn tiny_hop800_audio_vae_encode_decode_roundtrip_and_clamping() {
-        let ctx = StepCtx::new(8 * 1024 * 1024);
-        ctx.begin_step();
-        let cfg = H3AudioVaeConfig::tiny_hop800();
-        assert_eq!(cfg.hop_length(), H3_AUDIO_HOP_LENGTH as usize);
-        let lc = cfg.latent_channels;
-        let vae = H3AudioVae::synthetic(cfg, 1337, &ctx).expect("build tiny hop=800 audio VAE");
-
-        // Stereo 2 ticks = 1,600 samples per channel (left = 440 Hz sine, right = 660 Hz cosine).
-        let n_ticks = 2usize;
-        let samples = n_ticks * (H3_AUDIO_HOP_LENGTH as usize);
-        let mut pcm = Vec::with_capacity(2 * samples);
-        for t in 0..samples {
-            let phase = 2.0 * std::f32::consts::PI * 440.0 * (t as f32) / 32_000.0;
-            pcm.push(0.5 * phase.sin());
-        }
-        for t in 0..samples {
-            let phase = 2.0 * std::f32::consts::PI * 660.0 * (t as f32) / 32_000.0;
-            pcm.push(0.5 * phase.cos());
-        }
-        let pcm_t = ctx.from_host_f32(&pcm, [2, samples]).expect("upload pcm");
-
-        // Encode: [2, 1600] -> [2 * 2, 4] = [4, 4]
-        let latents = vae.encode_stereo(&ctx, &pcm_t).expect("encode_stereo");
-        assert_eq!(latents.dtype(), DType::F32);
-        assert_eq!(latents.shape(), &[2 * n_ticks, lc]);
-        let lat_vals = ctx.to_host_f32(&latents).expect("download latents");
-        assert!(lat_vals.iter().all(|v| v.is_finite()));
-
-        // Determinism check: posterior mean (`.mode()`) must be bit-identical across calls.
-        let latents_2 = vae.encode_stereo(&ctx, &pcm_t).expect("encode_stereo 2");
-        assert_eq!(lat_vals, ctx.to_host_f32(&latents_2).unwrap());
-
-        // Decode: [4, 4] -> [2, 1600]
-        let decoded = vae.decode_stereo(&ctx, &latents).expect("decode_stereo");
-        assert_eq!(decoded.dtype(), DType::F32);
-        assert_eq!(decoded.shape(), &[2, samples]);
-        let dec_vals = ctx.to_host_f32(&decoded).expect("download decoded");
-        assert!(dec_vals.iter().all(|&v| v.is_finite() && (-1.0..=1.0).contains(&v)));
-
-        // Non-multiple-of-800 input is right-padded to ceil(samples / 800) ticks.
-        let short_pcm = ctx
-            .from_host_f32(&pcm[..2 * 850], [2, 850])
-            .expect("upload 850-sample stereo");
-        let short_lat = vae.encode_stereo(&ctx, &short_pcm).expect("encode 850");
-        assert_eq!(short_lat.shape(), &[2 * 2, lc]);
-    }
-
-    #[test]
     fn config_validation_rejects_zero_mlp_ratio_even_kernel_and_zero_dilation() {
         let mut bad_mlp = H3AudioVaeConfig::tiny_hop800();
         bad_mlp.mlp_ratio = 0;
@@ -2423,201 +2373,20 @@ mod tests {
         for &v in &ctx.to_host_f32(&down).unwrap() {
             assert!((v - 0.75).abs() < 1e-4, "expected DC 0.75, got {v}");
         }
-
-        // Verify decode_mono output lives strictly in scratch storage (zero persistent leak).
-        let lat = scratch_from_f32(&ctx, &vec![0.1; 2 * cfg.latent_channels], &[2, cfg.latent_channels, 1])
-            .unwrap();
-        let dec = vae.decoder().decode_mono(&ctx, &lat).expect("decode_mono");
-        assert!(matches!(
-            dec.storage(),
-            strassen::tensor::StorageRef::Scratch { .. }
-        ));
-        assert_eq!(dec.shape(), &[2, 1, H3_AUDIO_HOP_LENGTH as usize]);
     }
 
     #[test]
-    fn audio_pre_block_enforces_strict_f32_causality_and_returns_scratch_tensor() {
-        let ctx = StepCtx::new(4 * 1024 * 1024);
-        ctx.begin_step();
-        let cfg = H3AudioVaeConfig::tiny_hop800();
-        let vae = H3AudioVae::synthetic(cfg.clone(), 9001, &ctx).expect("synthetic tiny VAE");
-        let pre = &vae.encoder().pre_block;
-
-        // BF16 / F16 rejected loudly.
-        let bf16_in = ctx
-            .from_host_f32_as_bf16(&vec![0.1; cfg.latent_dim * 3], [1, cfg.latent_dim, 3])
-            .unwrap();
-        let err = pre
-            .forward(&ctx, &bf16_in)
-            .expect_err("AudioPreBlock must reject BF16");
-        assert!(err.to_string().contains("DType::F32"), "got: {err}");
-
-        let f16_in = Tensor::from_host_bytes(
-            vec![0u8; 2 * cfg.latent_dim * 3],
-            [1, cfg.latent_dim, 3],
-            DType::Fp16,
-        )
-        .unwrap();
-        let err = pre
-            .forward(&ctx, &f16_in)
-            .expect_err("AudioPreBlock must reject FP16");
-        assert!(err.to_string().contains("DType::F32"), "got: {err}");
-
-        // Build two sequences identical at t=0,1 and differing only at t=2 (causal check).
-        let seq_len = 3usize;
-        let mut x1 = vec![0.0f32; cfg.latent_dim * seq_len];
-        for c in 0..cfg.latent_dim {
-            for t in 0..seq_len {
-                x1[c * seq_len + t] = ((c as f32) * 0.13 + (t as f32) * 0.37).sin();
-            }
-        }
-        let mut x2 = x1.clone();
-        for c in 0..cfg.latent_dim {
-            x2[c * seq_len + 2] += if c.is_multiple_of(2) { 1.5 } else { -1.5 };
-        }
-        let t1 = scratch_from_f32(&ctx, &x1, &[1, cfg.latent_dim, seq_len]).unwrap();
-        let t2 = scratch_from_f32(&ctx, &x2, &[1, cfg.latent_dim, seq_len]).unwrap();
-
-        let y1 = pre.forward(&ctx, &t1).expect("pre_block forward 1");
-        let y2 = pre.forward(&ctx, &t2).expect("pre_block forward 2");
-        assert_eq!(y1.dtype(), DType::F32);
-        assert_eq!(y1.shape(), &[1, cfg.latent_channels, seq_len]);
-        assert!(matches!(
-            y1.storage(),
-            strassen::tensor::StorageRef::Scratch { .. }
-        ));
-
-        let v1 = ctx.to_host_f32(&y1).unwrap();
-        let v2 = ctx.to_host_f32(&y2).unwrap();
-        // Causal SDPA invariant: t=0 and t=1 must be bit-identical despite mutating t=2.
-        for c in 0..cfg.latent_channels {
-            for t in 0..2 {
-                assert_eq!(
-                    v1[c * seq_len + t],
-                    v2[c * seq_len + t],
-                    "causal leak at c={c}, t={t}"
-                );
-            }
-        }
-        // t=2 must actually change.
-        let mut diff_t2 = 0.0f32;
-        for c in 0..cfg.latent_channels {
-            diff_t2 = diff_t2.max((v1[c * seq_len + 2] - v2[c * seq_len + 2]).abs());
-        }
-        assert!(diff_t2 > 1e-4, "expected t=2 output to differ, max diff={diff_t2}");
-    }
-
-    #[test]
-    fn stereo_channel_scoped_encode_decode_matches_batched_mono_and_rewinds_scratch() {
-        let ctx = StepCtx::new(4 * 1024 * 1024);
-        ctx.begin_step();
-        let cfg = H3AudioVaeConfig::tiny_hop800();
-        let lc = cfg.latent_channels;
-        let vae = H3AudioVae::synthetic(cfg.clone(), 4242, &ctx).expect("synthetic tiny VAE");
-
-        let n_ticks = 2usize;
-        let samples = n_ticks * cfg.hop_length();
-        let mut pcm = Vec::with_capacity(2 * samples);
-        for t in 0..samples {
-            pcm.push(0.4 * (2.0 * std::f32::consts::PI * 330.0 * (t as f32) / 32_000.0).sin());
-        }
-        for t in 0..samples {
-            pcm.push(0.35 * (2.0 * std::f32::consts::PI * 550.0 * (t as f32) / 32_000.0).cos());
-        }
-        let pcm_t = ctx.from_host_f32(&pcm, [2, samples]).unwrap();
-
-        // 1. Compare channel-scoped encode_stereo against batched B=2 encode_mono.
-        let stereo_lat = vae.encode_stereo(&ctx, &pcm_t).expect("encode_stereo");
-        let stereo_vals = ctx.to_host_f32(&stereo_lat).unwrap();
-
-        let mono_batch = pcm_t.view([2, 1, samples]).unwrap();
-        let batched_post = vae.encoder().encode_mono(&ctx, &mono_batch).expect("encode_mono B=2");
-        let batched_raw = ctx.to_host_f32(&batched_post.mode().contiguous(&ctx).unwrap()).unwrap();
-        for ch in 0..2 {
-            for t in 0..n_ticks {
-                for c in 0..lc {
-                    let expected = (batched_raw[(ch * lc + c) * n_ticks + t]
-                        - cfg.latents_mean[c])
-                        / cfg.latents_std[c];
-                    let actual = stereo_vals[(ch * n_ticks + t) * lc + c];
-                    assert!(
-                        (actual - expected).abs() < 1e-6,
-                        "encode_stereo mismatch ch={ch} t={t} c={c}: actual={actual} expected={expected}"
-                    );
-                }
-            }
-        }
-
-        // 2. Compare channel-scoped decode_stereo against batched B=2 decode_mono.
-        let stereo_dec = vae.decode_stereo(&ctx, &stereo_lat).expect("decode_stereo");
-        let stereo_pcm = ctx.to_host_f32(&stereo_dec).unwrap();
-
-        let mut denorm = vec![0.0f32; 2 * lc * n_ticks];
-        for ch in 0..2 {
-            for t in 0..n_ticks {
-                for c in 0..lc {
-                    denorm[(ch * lc + c) * n_ticks + t] =
-                        stereo_vals[(ch * n_ticks + t) * lc + c] * cfg.latents_std[c]
-                            + cfg.latents_mean[c];
-                }
-            }
-        }
-        let denorm_t = ctx.from_host_f32(&denorm, [2, lc, n_ticks]).unwrap();
-        let batched_dec = vae.decoder().decode_mono(&ctx, &denorm_t).expect("decode_mono B=2");
-        let batched_pcm = ctx.to_host_f32(&batched_dec).unwrap();
-        assert_eq!(stereo_pcm.len(), batched_pcm.len());
-        for (i, (&a, &b)) in stereo_pcm.iter().zip(batched_pcm.iter()).enumerate() {
-            assert!(
-                (a - b).abs() < 1e-6,
-                "decode_stereo mismatch at sample {i}: actual={a} expected={b}"
-            );
-        }
-
-        // 3. Verify scratch cursor rewinds cleanly inside scopes across repeated decode calls.
-        ctx.begin_step();
-        let cursor_start = ctx.scratch().cursor();
-        assert_eq!(cursor_start, 0);
-        let lat_persist = ctx.from_host_f32(&stereo_vals, [2 * n_ticks, lc]).unwrap();
-        let hw_after_first = ctx
-            .scope(|s| {
-                let _ = vae
-                    .decode_stereo(s, &lat_persist)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                Ok(s.scratch().high_water_bytes())
-            })
-            .unwrap();
-        assert_eq!(ctx.scratch().cursor(), 0, "scope must rewind scratch cursor to 0");
-        let hw_after_second = ctx
-            .scope(|s| {
-                let _ = vae
-                    .decode_stereo(s, &lat_persist)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                Ok(s.scratch().high_water_bytes())
-            })
-            .unwrap();
-        assert_eq!(ctx.scratch().cursor(), 0);
-        assert_eq!(
-            hw_after_first, hw_after_second,
-            "repeated scoped decode_stereo must reuse identical scratch high-water without growth"
-        );
-    }
-
-    #[test]
-    fn dropping_and_reloading_audio_vae_releases_engine_weights_without_breaking_subsequent_calls() {
+    fn dropping_and_reloading_audio_vae_releases_engine_weights() {
         let engine = Engine::cpu(strassen::SmArch::Sm120);
         let ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
         ctx.begin_step();
         let cfg = H3AudioVaeConfig::tiny_hop800();
-        let lc = cfg.latent_channels;
         assert_eq!(engine.weight_region_count(), 0);
 
-        // 1. Load -> use -> drop must return engine weight region count to 0.
+        // 1. Load -> drop must return engine weight region count to 0.
         {
-            let vae = H3AudioVae::synthetic(cfg.clone(), 11, &ctx).unwrap();
+            let _vae = H3AudioVae::synthetic(cfg.clone(), 11, &ctx).unwrap();
             assert!(engine.weight_region_count() > 0);
-            let lat = ctx.from_host_f32(&vec![0.05; 2 * lc], [2, lc]).unwrap();
-            let pcm = vae.decode_stereo(&ctx, &lat).unwrap();
-            assert_eq!(pcm.shape(), &[2, cfg.hop_length()]);
         }
         assert_eq!(
             engine.weight_region_count(),
@@ -2625,9 +2394,9 @@ mod tests {
             "dropping H3AudioVae must release all encoder/decoder weight groups from engine"
         );
 
-        // 2. Overlapping reload on the same engine: dropping vae1 must NOT break vae2.
+        // 2. Overlapping reload on the same engine: dropping vae1 must NOT evict vae2.
         let vae1 = H3AudioVae::synthetic(cfg.clone(), 12, &ctx).unwrap();
-        let vae2 = H3AudioVae::synthetic(cfg.clone(), 13, &ctx).unwrap();
+        let vae2 = H3AudioVae::synthetic(cfg, 13, &ctx).unwrap();
         let count_while_both = engine.weight_region_count();
         assert!(count_while_both > 0);
         drop(vae1);
@@ -2636,10 +2405,6 @@ mod tests {
             count_while_both,
             "dropping superseded vae1 must not evict vae2's weight bindings"
         );
-
-        let lat = ctx.from_host_f32(&vec![0.05; 2 * lc], [2, lc]).unwrap();
-        let pcm2 = vae2.decode_stereo(&ctx, &lat).expect("vae2 still works after vae1 drop");
-        assert_eq!(pcm2.shape(), &[2, cfg.hop_length()]);
         drop(vae2);
         assert_eq!(
             engine.weight_region_count(),

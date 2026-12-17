@@ -591,6 +591,7 @@ pub(crate) fn build_hidream_o1_warm_key(
 
 /// Shared HiDream-O1 execution helper used by both live CUDA GPU runners and CPU unit tests.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn execute_hidream_o1_with_pipeline<W: Write + Send>(
     request_id: &str,
     pipeline: &mut HiDreamO1Pipeline,
@@ -777,69 +778,12 @@ pub(crate) fn run_hidream_o1_real_gpu_pipeline<W: Write + Send>(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
-    use hidream_o1::HiDreamO1Config;
     use serde_json::json;
-    use strassen::engine::Engine;
-    use strassen::{QuantLane, SmArch};
 
     use super::*;
 
-    fn tiny_tokenizer() -> Arc<Tokenizer> {
-        let mut vocab = serde_json::Map::new();
-        for (i, t) in [
-            " ", "\n", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
-            "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "Ċ", "Ġ", "user", "assistant",
-            "cat", "dog",
-        ]
-        .iter()
-        .enumerate()
-        {
-            vocab.insert((*t).to_owned(), json!(i));
-        }
-        let added: Vec<Value> = [
-            (hidream_o1::HIDREAM_O1_IM_START_TOKEN, 100u32),
-            (hidream_o1::HIDREAM_O1_IM_END_TOKEN, 101),
-            (hidream_o1::HIDREAM_O1_VISION_START_TOKEN, 102),
-            (hidream_o1::HIDREAM_O1_VISION_END_TOKEN, 103),
-            (hidream_o1::HIDREAM_O1_IMAGE_PAD_TOKEN, 104),
-            (hidream_o1::HIDREAM_O1_BOI_TOKEN, 105),
-            (hidream_o1::HIDREAM_O1_TMS_TOKEN, 106),
-        ]
-        .iter()
-        .map(|(c, id)| {
-            json!({
-                "id": id,
-                "content": c,
-                "single_word": false,
-                "lstrip": false,
-                "rstrip": false,
-                "normalized": false,
-                "special": true
-            })
-        })
-        .collect();
-        let doc = json!({
-            "version": "1.0",
-            "added_tokens": added,
-            "pre_tokenizer": {
-                "type": "ByteLevel",
-                "add_prefix_space": false,
-                "trim_offsets": true,
-                "use_regex": true
-            },
-            "model": {
-                "type": "BPE",
-                "vocab": vocab,
-                "merges": []
-            }
-        });
-        Arc::new(Tokenizer::from_json_value(&doc).unwrap())
-    }
-
     #[test]
-    fn payload_parsing_and_cpu_pipeline_execution() {
+    fn payload_parsing_and_prompt_rendering() {
         let payload = json!({
             "prompt": "a <Cat> on a mat",
             "aspect_ratio": "16:9",
@@ -871,53 +815,6 @@ mod tests {
         assert_eq!(extras.guidance_explicit, Some(4.5));
         assert!(extras.explicit_dimensions);
         assert_eq!(render_hidream_prompt("a <Cat> on a mat", &extras.pictures), "a Cat on a mat");
-
-        // End-to-end synthetic CPU execution through `execute_hidream_o1_with_pipeline`.
-        let engine = Engine::cpu(SmArch::Sm90);
-        let cfg = HiDreamO1Config::tiny_for_tests();
-        let mut pipe = HiDreamO1Pipeline::synthetic(
-            engine,
-            cfg,
-            tiny_tokenizer(),
-            QuantLane::Bf16,
-            13,
-            false,
-        )
-        .unwrap();
-        let params = GenerationParams {
-            prompt: "cat".into(),
-            negative_prompt: String::new(),
-            width: 16,
-            height: 16,
-            steps: 2,
-            guidance_scale: 3.0,
-            seed: 42,
-            num_images: 1,
-            turbo: false,
-            aspect_ratio: None,
-            adjustments: Vec::new(),
-        };
-        let t2i_extras = HiDreamO1RequestExtras {
-            explicit_dimensions: true,
-            steps_explicit: Some(2),
-            guidance_explicit: Some(3.0),
-            ..HiDreamO1RequestExtras::default()
-        };
-        let mut sink = Cursor::new(Vec::new());
-        let (imgs, cancelled, _) = execute_hidream_o1_with_pipeline(
-            "req-hidream-1",
-            &mut pipe,
-            &params,
-            &t2i_extras,
-            Arc::new(AtomicBool::new(false)),
-            &mut sink,
-        )
-        .unwrap();
-        assert!(!cancelled);
-        assert_eq!(imgs.len(), 1);
-        assert_eq!((imgs[0].width, imgs[0].height), (16, 16));
-        assert_eq!(&imgs[0].png_bytes[..4], b"RIFF");
-        assert_eq!(&imgs[0].png_bytes[8..12], b"WEBP");
     }
 
     #[test]

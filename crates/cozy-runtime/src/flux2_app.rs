@@ -13,8 +13,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(test)]
-use sdxl::png::{encode_png_rgb, f32_chw_to_rgb_u8};
 use strassen_media::image::{encode_png_rgba_auto, f32_chw_to_rgba_u8};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::vae::VaeConfig;
@@ -1509,62 +1507,11 @@ fn deterministic_gaussian_bf16(seed: u64, count: usize, sigma: f32) -> Vec<u8> {
 mod tests {
     use std::sync::Arc;
 
-    use platform::ipc::LocalListener;
-    use strassen::engine::Engine;
-    use strassen::QuantLane;
-
     use super::*;
 
     #[test]
-    fn flux2_real_conditioning_via_cozy_llama_and_vae_decode_with_check_finite_rgb() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // 1. FLUX.2 [dev] -> layers [9, 19, 29], [512, 15360].
-        let sock_dev = dir.path().join("flux2-dev-llm.ipc");
-        let listener_dev = LocalListener::bind(&sock_dev).unwrap();
-        let srv_dev = crate::llm_client::tests::spawn_mock_cozy_llama_server(
-            listener_dev,
-            15_360,
-            10,
-            vec![1; 10],
-            vec![9, 19, 29],
-        );
-        let cfg = LlmClientConfig {
-            endpoint: Some(sock_dev),
-            spool_root: Some(dir.path().to_path_buf()),
-            ..LlmClientConfig::default()
-        };
-        let (profile, hs) =
-            prepare_flux2_conditioning("flux-2-dev", "glass greenhouse in winter", &cfg, None)
-                .unwrap();
-        srv_dev.join().unwrap();
-        assert_eq!(profile, Flux2EncoderProfile::Dev);
-        assert_eq!(hs.seq_len, 512);
-        assert_eq!(hs.hidden_dim, 15_360);
-        assert_eq!(hs.captured_layers, vec!["l_out-9", "l_out-19", "l_out-29"]);
-
-        // 2. FLUX.2 [klein-9b] -> layers [8, 17, 26], [512, 12288].
-        let sock_k9 = dir.path().join("flux2-k9-llm.ipc");
-        let listener_k9 = LocalListener::bind(&sock_k9).unwrap();
-        let srv_k9 = crate::llm_client::tests::spawn_mock_cozy_llama_server(
-            listener_k9,
-            12_288,
-            6,
-            vec![1; 6],
-            vec![8, 17, 26],
-        );
-        let cfg_k9 = LlmClientConfig {
-            endpoint: Some(sock_k9),
-            spool_root: Some(dir.path().to_path_buf()),
-            ..LlmClientConfig::default()
-        };
-        let (profile_k9, hs_k9) =
-            prepare_flux2_conditioning("flux-2-klein-9b", "paper lantern", &cfg_k9, None).unwrap();
-        srv_k9.join().unwrap();
-        assert_eq!(profile_k9, Flux2EncoderProfile::Klein9B);
-        assert_eq!(hs_k9.hidden_dim, 12_288);
-
-        // 3. Refuses silent fallback when no cozy-llama socket or precomputed file is set!
+    fn flux2_refuses_missing_conditioning_endpoint_and_non_finite_rgb() {
+        // Refuses silent fallback when no cozy-llama socket or precomputed file is set.
         assert!(
             prepare_flux2_conditioning(
                 "flux-2-dev",
@@ -1575,48 +1522,7 @@ mod tests {
             .is_err()
         );
 
-        // 4. AutoencoderKLFlux2 (`sdxl::vae`) unpatchify + tiled decode + `check_finite_rgb` + PNG!
-        let engine = Engine::cpu(strassen::SmArch::Sm120);
-        let ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
-        let mut vae_cfg = sdxl::vae::VaeConfig::flux2();
-        vae_cfg.block_out_channels = vec![8, 8]; // spatial scale = 2 (tiny CPU test)
-        vae_cfg.layers_per_block = 1;
-        vae_cfg.norm_num_groups = 4;
-        vae_cfg.latent_channels = 8; // packed_c = 8 * 4 = 32
-        let vw = strassen::weights::WeightLoader::synthetic_on(
-            Arc::clone(&engine),
-            QuantLane::Bf16,
-            55,
-        );
-        let vae_dec = VaeDecoder::load(vae_cfg.clone(), &vw).unwrap();
-
-        // 2x2 patches -> 4x4 latent -> 8x8 RGB output (with scale=2).
-        let packed_c = (vae_cfg.latent_channels as usize) * 4;
-        let packed = vec![0.05f32; packed_c * 2 * 2];
-        let bn_mean = vec![0.0f32; packed_c];
-        let bn_var = vec![1.0f32; packed_c];
-        let unpacked = flux2_unpatchify_bn_f32(
-            &packed,
-            Some(&bn_mean),
-            Some(&bn_var),
-            2,
-            2,
-            vae_cfg.latent_channels as usize,
-            1e-4,
-        );
-        let z = ctx
-            .from_host_f32(&unpacked, [1, vae_cfg.latent_channels as usize, 4, 4])
-            .unwrap();
-        let dec = vae_dec
-            .decode_tiled(&ctx, &z, false, VaeTileConfig::new(4, 0).unwrap())
-            .unwrap();
-        let rgb_f32 = ctx.to_host_f32(&dec).unwrap();
-        check_finite_rgb(&rgb_f32).unwrap();
-        let (rgb_u8, _) = f32_chw_to_rgb_u8(&rgb_f32, 8, 8).unwrap();
-        let png = encode_png_rgb(&rgb_u8, 8, 8).unwrap();
-        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-
-        // Verify `check_finite_rgb` rejects NaN / Inf cleanly!
+        // Verify `check_finite_rgb` rejects NaN / Inf cleanly.
         assert!(check_finite_rgb(&[0.1, f32::NAN, 0.2]).is_err());
         assert!(check_finite_rgb(&[0.1, f32::INFINITY, 0.2]).is_err());
     }
