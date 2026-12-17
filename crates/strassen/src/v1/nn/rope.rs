@@ -11,6 +11,9 @@ use std::ops::Range;
 
 use crate::v1::ctx::StepCtx;
 use crate::v1::nn::norm::RMSNorm;
+use crate::v1::nn::ops::contiguous;
+#[cfg(feature = "cuda")]
+use crate::v1::nn::ops::fused_blocks_enabled;
 use crate::v1::tensor::{DType, Tensor};
 use crate::{Error, Result};
 #[cfg(feature = "metal")]
@@ -24,6 +27,22 @@ pub enum RopeLayout {
     Interleaved,
     /// Split-half pairs `(i, i + rotary_dim / 2)` (LTX-2.5, Llama, Wan).
     SplitHalf,
+}
+
+/// Output bundle of [`RopeTable::split_qkv_norm_rope_quant_int8`] (`cr-369` INT8 variant),
+/// matching Strassen Class-A INT8 attention layouts (`crates/strassen/csrc/attn/quant_prep.cu`).
+#[derive(Debug, Clone)]
+pub struct QuantizedQkvInt8 {
+    /// Quantized queries of shape `[B, H_q, seq_q_pad, D]` (`DType::I8`, `seq_q_pad = ceil_div(S, 128) * 128`).
+    pub q_i8: Tensor,
+    /// Per-16-row query scales of shape `[B * H_q, ceil_div(S, 128) * 8]` (`DType::F32`).
+    pub q_scale: Tensor,
+    /// Quantized keys of shape `[B, H_kv, seq_k_pad, D]` (`DType::I8`, `seq_k_pad = ceil_div(S, 64) * 64`).
+    pub k_i8: Tensor,
+    /// Per-64-row key scales of shape `[B * H_kv, ceil_div(S, 64)]` (`DType::F32`).
+    pub k_scale: Tensor,
+    /// Contiguous values of shape `[B, S, H_kv, D]` (`DType::Bf16`).
+    pub v: Tensor,
 }
 
 /// Precomputed FP32 cosine/sine RoPE table with zero-copy slicing and fused QK-RMSNorm + RoPE.
@@ -288,6 +307,487 @@ impl RopeTable {
         norm: Option<&RMSNorm>,
     ) -> Result<()> {
         self.apply_inner(ctx, x, None, norm, None)
+    }
+
+    /// Split a packed QKV projection (`[B, S, total]` or `[S, total]` with
+    /// `total >= (heads_q + 2 * heads_kv) * head_dim`) into contiguous `[B, S, H_q, D]` /
+    /// `[B, S, H_kv, D]` Q, K, V tensors while applying optional per-head QK-RMSNorm and RoPE.
+    ///
+    /// On CUDA uses `strassen_fused_qkv_norm_rope` when exported by the sidecar.
+    /// `strassen_fused_qkv_norm_rope_bf16` (`cr-369`), reads `qkv` ONCE and executes split +
+    /// QK-RMSNorm + RoPE in a single kernel launch. Otherwise falls back transparently to
+    /// unfused contiguous split + [`Self::apply_qk_in_place`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_qkv_norm_rope(
+        &self,
+        ctx: &StepCtx,
+        qkv: &Tensor,
+        heads_q: usize,
+        heads_kv: usize,
+        head_dim: usize,
+        norm_q: Option<&RMSNorm>,
+        norm_k: Option<&RMSNorm>,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        qkv.validate_live()?;
+        self.cos.validate_live()?;
+        self.sin.validate_live()?;
+        if heads_q == 0 || heads_kv == 0 || head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err(Error::Config(format!(
+                "RopeTable::split_qkv_norm_rope invalid geometry: heads_q={heads_q}, heads_kv={heads_kv}, head_dim={head_dim}"
+            )));
+        }
+        let (batch, seq, qkv_cols, is_2d) = match qkv.ndim() {
+            2 => (1usize, qkv.dim(0)?, qkv.dim(1)?, true),
+            3 => (qkv.dim(0)?, qkv.dim(1)?, qkv.dim(2)?, false),
+            r => {
+                return Err(Error::Config(format!(
+                    "RopeTable::split_qkv_norm_rope expects 2D [S, C] or 3D [B, S, C] qkv, got rank {r}"
+                )));
+            }
+        };
+        let min_cols = (heads_q + 2 * heads_kv) * head_dim;
+        if qkv_cols < min_cols {
+            return Err(Error::Config(format!(
+                "RopeTable::split_qkv_norm_rope qkv last dim {qkv_cols} < (heads_q + 2*heads_kv)*head_dim ({min_cols})"
+            )));
+        }
+        if seq > self.seq_len {
+            return Err(Error::Config(format!(
+                "RopeTable seq length {} < input seq {seq}",
+                self.seq_len
+            )));
+        }
+        if self.rotary_dim > head_dim {
+            return Err(Error::Config(format!(
+                "RopeTable rotary_dim {} > head_dim {head_dim}",
+                self.rotary_dim
+            )));
+        }
+        validate_rope_norm_dim("norm_q", norm_q, heads_q, head_dim)?;
+        validate_rope_norm_dim("norm_k", norm_k, heads_kv, head_dim)?;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() && fused_blocks_enabled() && !self.per_head && qkv.dtype() == DType::Bf16 && head_dim <= 256 {
+            let norm_spec = match (norm_q, norm_k) {
+                (None, None) => Some((0i32, None, None, 1e-6f32)),
+                (Some(nq), Some(nk))
+                    if nq.dim == head_dim
+                        && nk.dim == head_dim
+                        && nq.zero_center == nk.zero_center
+                        && (nq.eps - nk.eps).abs() <= f32::EPSILON
+                        && nq.weight.as_ref().is_none_or(|w| w.dtype == DType::Bf16)
+                        && nk.weight.as_ref().is_none_or(|w| w.dtype == DType::Bf16) =>
+                {
+                    let mode = if nq.zero_center { 2 } else { 1 };
+                    Some((mode, nq.weight.as_ref(), nk.weight.as_ref(), nq.eps))
+                }
+                _ => None,
+            };
+            let cuda = ctx.engine().cuda_inner()?;
+            if let Some((norm_mode, qw, kw, eps)) = norm_spec
+                && cuda.ops().has_fused_blocks()
+            {
+                let inner_packed = if is_2d {
+                    qkv.strides()[1] == 1
+                } else {
+                    qkv.strides()[2] == 1
+                        && (batch == 1 || qkv.strides()[0] == seq * qkv.strides()[1])
+                };
+                let qkv_src = if inner_packed {
+                    qkv.clone()
+                } else {
+                    contiguous(ctx, qkv)?
+                };
+                let qkv_seq_stride = if is_2d {
+                    qkv_src.strides()[0] as i64
+                } else {
+                    qkv_src.strides()[1] as i64
+                };
+                let q_out = ctx.alloc([batch, seq, heads_q, head_dim], DType::Bf16)?;
+                let k_out = ctx.alloc([batch, seq, heads_kv, head_dim], DType::Bf16)?;
+                let v_out = ctx.alloc([batch, seq, heads_kv, head_dim], DType::Bf16)?;
+                // Resolve VAs strictly AFTER all scratch allocations.
+                let qkv_va = cuda.resolve_va(&qkv_src)?;
+                let qw_va = match qw {
+                    Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
+                    None => None,
+                };
+                let kw_va = match kw {
+                    Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
+                    None => None,
+                };
+                let cos_va = cuda.resolve_va(&self.cos)?;
+                let sin_va = cuda.resolve_va(&self.sin)?;
+                let q_va = cuda.resolve_va(&q_out)?;
+                let k_va = cuda.resolve_va(&k_out)?;
+                let v_va = cuda.resolve_va(&v_out)?;
+                cuda.ops().fused_qkv_norm_rope_bf16(
+                    qkv_va,
+                    qw_va,
+                    kw_va,
+                    Some(cos_va),
+                    Some(sin_va),
+                    q_va,
+                    k_va,
+                    Some(v_va),
+                    batch as i32,
+                    seq as i32,
+                    heads_q as i32,
+                    heads_kv as i32,
+                    head_dim as i32,
+                    self.rotary_dim as i32,
+                    qkv_seq_stride,
+                    norm_mode,
+                    self.layout == RopeLayout::Interleaved,
+                    eps,
+                    cuda.compute_stream(),
+                )?;
+                return Ok((q_out, k_out, v_out));
+            }
+        }
+
+        // Unfused fallback: narrow -> contiguous -> view -> QK-RMSNorm + RoPE.
+        let axis = if is_2d { 1 } else { 2 };
+        let q_dim = heads_q * head_dim;
+        let kv_dim = heads_kv * head_dim;
+        let mut q = contiguous(ctx, &qkv.narrow(axis, 0, q_dim)?)?
+            .view([batch, seq, heads_q, head_dim])?;
+        let mut k = contiguous(ctx, &qkv.narrow(axis, q_dim, kv_dim)?)?
+            .view([batch, seq, heads_kv, head_dim])?;
+        let v = contiguous(ctx, &qkv.narrow(axis, q_dim + kv_dim, kv_dim)?)?
+            .view([batch, seq, heads_kv, head_dim])?;
+
+        let has_zero_center =
+            norm_q.is_some_and(|n| n.zero_center) || norm_k.is_some_and(|n| n.zero_center);
+        if has_zero_center {
+            if let Some(nq) = norm_q {
+                q = nq.forward(ctx, &q)?;
+            }
+            if let Some(nk) = norm_k {
+                k = nk.forward(ctx, &k)?;
+            }
+            self.apply_qk_in_place(ctx, &mut q, &mut k, None, None)?;
+        } else {
+            self.apply_qk_in_place(ctx, &mut q, &mut k, norm_q, norm_k)?;
+        }
+        Ok((q, k, v))
+    }
+
+    /// Split a packed QKV projection, apply optional per-head QK-RMSNorm + RoPE, and quantize Q/K
+    /// into Class-A INT8 attention blocks (`Q`: 16-row blocks padded to 128, `K`: 64-row blocks
+    /// padded to 64) alongside contiguous BF16 `V` in a single CUDA launch (`cr-369` INT8).
+    ///
+    /// On CUDA requires a sidecar exporting `strassen_fused_qkv_norm_rope_quant_int8`.
+    /// On CPU executes the exact matching reference.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_qkv_norm_rope_quant_int8(
+        &self,
+        ctx: &StepCtx,
+        qkv: &Tensor,
+        heads_q: usize,
+        heads_kv: usize,
+        head_dim: usize,
+        norm_q: Option<&RMSNorm>,
+        norm_k: Option<&RMSNorm>,
+        k_mean: Option<&Tensor>,
+    ) -> Result<QuantizedQkvInt8> {
+        qkv.validate_live()?;
+        self.cos.validate_live()?;
+        self.sin.validate_live()?;
+        if !matches!(head_dim, 64 | 128 | 256) {
+            return Err(Error::Unsupported(format!(
+                "RopeTable::split_qkv_norm_rope_quant_int8 requires head_dim in {{64, 128, 256}}, got {head_dim}"
+            )));
+        }
+        if heads_q == 0 || heads_kv == 0 {
+            return Err(Error::Config(format!(
+                "RopeTable::split_qkv_norm_rope_quant_int8 requires positive heads_q ({heads_q}) and heads_kv ({heads_kv})"
+            )));
+        }
+        if self.per_head {
+            return Err(Error::Unsupported(
+                "RopeTable::split_qkv_norm_rope_quant_int8 requires a shared 2D [seq, half_rot] RoPE table"
+                    .into(),
+            ));
+        }
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        let (batch, seq, qkv_cols, is_2d) = match qkv.ndim() {
+            2 => (1usize, qkv.dim(0)?, qkv.dim(1)?, true),
+            3 => (qkv.dim(0)?, qkv.dim(1)?, qkv.dim(2)?, false),
+            r => {
+                return Err(Error::Config(format!(
+                    "RopeTable::split_qkv_norm_rope_quant_int8 expects 2D or 3D qkv, got rank {r}"
+                )));
+            }
+        };
+        let min_cols = (heads_q + 2 * heads_kv) * head_dim;
+        if qkv_cols < min_cols {
+            return Err(Error::Config(format!(
+                "RopeTable::split_qkv_norm_rope_quant_int8 qkv last dim {qkv_cols} < {min_cols}"
+            )));
+        }
+        if seq > self.seq_len {
+            return Err(Error::Config(format!(
+                "RopeTable seq length {} < input seq {seq}",
+                self.seq_len
+            )));
+        }
+        if self.rotary_dim > head_dim {
+            return Err(Error::Config(format!(
+                "RopeTable rotary_dim {} > head_dim {head_dim}",
+                self.rotary_dim
+            )));
+        }
+        if let Some(km) = k_mean {
+            km.validate_live()?;
+            if km.dtype() != DType::F32 || km.numel() != batch * heads_kv * head_dim {
+                return Err(Error::Config(format!(
+                    "RopeTable::split_qkv_norm_rope_quant_int8 k_mean must be F32 with {} elements (got dtype={}, shape={:?})",
+                    batch * heads_kv * head_dim,
+                    km.dtype(),
+                    km.shape()
+                )));
+            }
+        }
+
+        let num_q_cta = seq.div_ceil(128);
+        let seq_q_pad = num_q_cta * 128;
+        let num_q_scales = num_q_cta * 8;
+        let num_k_blk = seq.div_ceil(64);
+        let seq_k_pad = num_k_blk * 64;
+
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            if !fused_blocks_enabled() {
+                return Err(Error::Unsupported(
+                    "CUDA split_qkv_norm_rope_quant_int8 is unavailable".into(),
+                ));
+            }
+            if qkv.dtype() != DType::Bf16 {
+                return Err(Error::Unsupported(format!(
+                    "CUDA split_qkv_norm_rope_quant_int8 requires BF16 qkv (got {})",
+                    qkv.dtype()
+                )));
+            }
+            let (norm_mode, qw, kw, eps) = match (norm_q, norm_k) {
+                (None, None) => (0i32, None, None, 1e-6f32),
+                (Some(nq), Some(nk))
+                    if nq.dim == head_dim
+                        && nk.dim == head_dim
+                        && nq.zero_center == nk.zero_center
+                        && (nq.eps - nk.eps).abs() <= f32::EPSILON =>
+                {
+                    let mode = if nq.zero_center { 2 } else { 1 };
+                    (mode, nq.weight.as_ref(), nk.weight.as_ref(), nq.eps)
+                }
+                _ => {
+                    return Err(Error::Unsupported(
+                        "CUDA split_qkv_norm_rope_quant_int8 requires matching per-head norm_q/norm_k (or both None)"
+                            .into(),
+                    ));
+                }
+            };
+            let cuda = ctx.engine().cuda_inner()?;
+            if !cuda.ops().has_fused_blocks() {
+                return Err(Error::Kernel(
+                    "loaded sidecar does not export strassen_fused_qkv_norm_rope_quant_int8; rebuild sidecar"
+                        .into(),
+                ));
+            }
+            let inner_packed = if is_2d {
+                qkv.strides()[1] == 1
+            } else {
+                qkv.strides()[2] == 1
+                    && (batch == 1 || qkv.strides()[0] == seq * qkv.strides()[1])
+            };
+            let qkv_src = if inner_packed {
+                qkv.clone()
+            } else {
+                contiguous(ctx, qkv)?
+            };
+            let qkv_seq_stride = if is_2d {
+                qkv_src.strides()[0] as i64
+            } else {
+                qkv_src.strides()[1] as i64
+            };
+            let km_c = match k_mean {
+                Some(km) => Some(contiguous(ctx, km)?),
+                None => None,
+            };
+            let q_i8 = ctx.alloc([batch, heads_q, seq_q_pad, head_dim], DType::I8)?;
+            let q_scale = ctx.alloc([batch * heads_q, num_q_scales], DType::F32)?;
+            let k_i8 = ctx.alloc([batch, heads_kv, seq_k_pad, head_dim], DType::I8)?;
+            let k_scale = ctx.alloc([batch * heads_kv, num_k_blk], DType::F32)?;
+            let v = ctx.alloc([batch, seq, heads_kv, head_dim], DType::Bf16)?;
+
+            let qkv_va = cuda.resolve_va(&qkv_src)?;
+            let qw_va = match qw {
+                Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
+                None => None,
+            };
+            let kw_va = match kw {
+                Some(w) => Some(cuda.resolve_va(w.as_tensor())?),
+                None => None,
+            };
+            let cos_va = cuda.resolve_va(&self.cos)?;
+            let sin_va = cuda.resolve_va(&self.sin)?;
+            let km_va = match &km_c {
+                Some(km) => Some(cuda.resolve_va(km)?),
+                None => None,
+            };
+            let qi8_va = cuda.resolve_va(&q_i8)?;
+            let qs_va = cuda.resolve_va(&q_scale)?;
+            let ki8_va = cuda.resolve_va(&k_i8)?;
+            let ks_va = cuda.resolve_va(&k_scale)?;
+            let v_va = cuda.resolve_va(&v)?;
+
+            cuda.ops().fused_qkv_norm_rope_quant_int8(
+                qkv_va,
+                qw_va,
+                kw_va,
+                Some(cos_va),
+                Some(sin_va),
+                km_va,
+                qi8_va,
+                qs_va,
+                ki8_va,
+                ks_va,
+                Some(v_va),
+                batch as i32,
+                seq as i32,
+                heads_q as i32,
+                heads_kv as i32,
+                head_dim as i32,
+                self.rotary_dim as i32,
+                qkv_seq_stride,
+                norm_mode,
+                self.layout == RopeLayout::Interleaved,
+                eps,
+                cuda.compute_stream(),
+            )?;
+            return Ok(QuantizedQkvInt8 {
+                q_i8,
+                q_scale,
+                k_i8,
+                k_scale,
+                v,
+            });
+        }
+
+        #[cfg(feature = "metal")]
+        if ctx.engine().is_metal() {
+            return Err(Error::Unsupported(
+                "Metal backend does not support fused INT8 QKV quantization; use split_qkv_norm_rope"
+                    .into(),
+            ));
+        }
+
+        // Exact CPU reference path.
+        let (q_bf, k_bf, v) =
+            self.split_qkv_norm_rope(ctx, qkv, heads_q, heads_kv, head_dim, norm_q, norm_k)?;
+        let q_vals = ctx.engine().read_tensor_f32_cpu(&q_bf)?;
+        let k_vals = ctx.engine().read_tensor_f32_cpu(&k_bf)?;
+        let km_vals = match k_mean {
+            Some(km) => Some(ctx.engine().read_tensor_f32_cpu(km)?),
+            None => None,
+        };
+
+        let mut q_i8_bytes = vec![0u8; batch * heads_q * seq_q_pad * head_dim];
+        let mut q_scales = vec![1e-8f32; batch * heads_q * num_q_scales];
+        for b in 0..batch {
+            for h in 0..heads_q {
+                let bh = b * heads_q + h;
+                for blk in 0..num_q_scales {
+                    let r0 = blk * 16;
+                    let mut amax = 0.0f32;
+                    for dr in 0..16 {
+                        let r = r0 + dr;
+                        if r < seq {
+                            let src_base = ((b * seq + r) * heads_q + h) * head_dim;
+                            for d in 0..head_dim {
+                                amax = amax.max(q_vals[src_base + d].abs());
+                            }
+                        }
+                    }
+                    let scale = (amax / 127.0f32).max(1e-8f32);
+                    let inv = 1.0f32 / scale;
+                    q_scales[bh * num_q_scales + blk] = scale;
+                    for dr in 0..16 {
+                        let r = r0 + dr;
+                        if r < seq {
+                            let src_base = ((b * seq + r) * heads_q + h) * head_dim;
+                            let dst_base = (bh * seq_q_pad + r) * head_dim;
+                            for d in 0..head_dim {
+                                let qv = (q_vals[src_base + d] * inv)
+                                    .round_ties_even()
+                                    .clamp(-127.0, 127.0) as i8;
+                                q_i8_bytes[dst_base + d] = qv as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut k_i8_bytes = vec![0u8; batch * heads_kv * seq_k_pad * head_dim];
+        let mut k_scales = vec![1e-8f32; batch * heads_kv * num_k_blk];
+        for b in 0..batch {
+            for h in 0..heads_kv {
+                let bh = b * heads_kv + h;
+                for blk in 0..num_k_blk {
+                    let r0 = blk * 64;
+                    let mut amax = 0.0f32;
+                    for dr in 0..64 {
+                        let r = r0 + dr;
+                        if r < seq {
+                            let src_base = ((b * seq + r) * heads_kv + h) * head_dim;
+                            for d in 0..head_dim {
+                                let km = km_vals
+                                    .as_ref()
+                                    .map_or(0.0f32, |m| m[bh * head_dim + d]);
+                                amax = amax.max((k_vals[src_base + d] - km).abs());
+                            }
+                        }
+                    }
+                    let scale = (amax / 127.0f32).max(1e-8f32);
+                    let inv = 1.0f32 / scale;
+                    k_scales[bh * num_k_blk + blk] = scale;
+                    for dr in 0..64 {
+                        let r = r0 + dr;
+                        if r < seq {
+                            let src_base = ((b * seq + r) * heads_kv + h) * head_dim;
+                            let dst_base = (bh * seq_k_pad + r) * head_dim;
+                            for d in 0..head_dim {
+                                let km = km_vals
+                                    .as_ref()
+                                    .map_or(0.0f32, |m| m[bh * head_dim + d]);
+                                let kv = ((k_vals[src_base + d] - km) * inv)
+                                    .round_ties_even()
+                                    .clamp(-127.0, 127.0) as i8;
+                                k_i8_bytes[dst_base + d] = kv as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let q_i8 = ctx.alloc([batch, heads_q, seq_q_pad, head_dim], DType::I8)?;
+        let q_scale = ctx.alloc([batch * heads_q, num_q_scales], DType::F32)?;
+        let k_i8 = ctx.alloc([batch, heads_kv, seq_k_pad, head_dim], DType::I8)?;
+        let k_scale = ctx.alloc([batch * heads_kv, num_k_blk], DType::F32)?;
+        ctx.engine().upload_into_tensor_bytes(&q_i8, &q_i8_bytes)?;
+        ctx.engine().write_tensor_f32_cpu(&q_scale, &q_scales)?;
+        ctx.engine().upload_into_tensor_bytes(&k_i8, &k_i8_bytes)?;
+        ctx.engine().write_tensor_f32_cpu(&k_scale, &k_scales)?;
+
+        Ok(QuantizedQkvInt8 {
+            q_i8,
+            q_scale,
+            k_i8,
+            k_scale,
+            v,
+        })
     }
 
     /// Apply 2D/3D ViT partial RoPE in-place on 4D `[B, S, H, D]` Q (and optional K) tensors,

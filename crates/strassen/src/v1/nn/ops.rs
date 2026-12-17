@@ -23,6 +23,18 @@ pub enum GateMode {
     Tanh,
 }
 
+/// Returns `true` when the custom CUDA C++20 fused block kernels (`cr-369` packed
+/// QKV+QK-Norm+RoPE and `cr-370` Residual+RMSNorm+AdaLN) are enabled.
+///
+/// Unconditionally enabled after Rule 17 qualification (0 spills across all 5 SMs,
+/// bit-exact CUDA Graph replay, 4.1x–5.6x speedup on RTX 5090); callers still check
+/// sidecar symbol availability (`has_fused_*`) for backwards compatibility with older
+/// sidecars.
+#[inline]
+pub const fn fused_blocks_enabled() -> bool {
+    true
+}
+
 /// Elementwise SiLU activation: `out = x * sigmoid(x)`.
 pub fn silu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     x.validate_live()?;

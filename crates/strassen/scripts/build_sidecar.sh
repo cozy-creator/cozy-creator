@@ -111,6 +111,12 @@ COMMON_FLAGS=(
     "-O3"
     "-Xcompiler" "-fPIC"
 )
+COMMON_CXX20_FLAGS=(
+    "-arch=sm_${ARCH}"
+    "-std=c++20"
+    "-O3"
+    "-Xcompiler" "-fPIC"
+)
 COMMON_A_FLAGS=(
     "-gencode=arch=compute_${ARCH}a,code=sm_${ARCH}a"
     "-std=c++17"
@@ -166,6 +172,14 @@ if [[ -f "${CSRC_DIR}/strassen_moe.cu" ]]; then
         -c "${CSRC_DIR}/strassen_moe.cu" \
         -o "${BUILD_TMP}/strassen_moe.o"
     OBJS+=("${BUILD_TMP}/strassen_moe.o")
+fi
+
+if [[ -f "${CSRC_DIR}/strassen_fused_blocks.cu" ]]; then
+    echo "[strassen-kernels] compiling strassen_fused_blocks.cu for sm_${ARCH} (CUDA C++20 cr-369/cr-370 fused QKV+RoPE & Residual+RMSNorm+AdaLN, exact IEEE fp32 — NO --use_fast_math)..."
+    "${NVCC}" "${COMMON_CXX20_FLAGS[@]}" \
+        -c "${CSRC_DIR}/strassen_fused_blocks.cu" \
+        -o "${BUILD_TMP}/strassen_fused_blocks.o"
+    OBJS+=("${BUILD_TMP}/strassen_fused_blocks.o")
 fi
 
 if [[ -d "${CSRC_DIR}/attn" ]]; then
@@ -419,6 +433,21 @@ if [[ -d "${CSRC_DIR}/attn" ]] && command -v nm >/dev/null 2>&1; then
         strassen_attn_sol_bf16; do
         if ! printf '%s\n' "${EXPORTED_ATTN_SYMS}" | grep -qx "${sym}"; then
             echo "error: ${OUT_PATH} missing expected attention C-ABI symbol '${sym}'" >&2
+            exit 1
+        fi
+    done
+fi
+
+if [[ -f "${CSRC_DIR}/strassen_fused_blocks.cu" ]] && command -v nm >/dev/null 2>&1; then
+    EXPORTED_FUSED_SYMS="$(nm -D --defined-only "${OUT_PATH}" | awk '$2 == "T" { print $3 }')"
+    for sym in \
+        strassen_fused_blocks_workspace_bytes \
+        strassen_fused_qkv_norm_rope_bf16 \
+        strassen_fused_qkv_norm_rope_quant_int8 \
+        strassen_fused_residual_rmsnorm_adaln_bf16 \
+        strassen_fused_residual_rmsnorm_adaln_fp8; do
+        if ! printf '%s\n' "${EXPORTED_FUSED_SYMS}" | grep -qx "${sym}"; then
+            echo "error: ${OUT_PATH} missing expected fused-blocks C-ABI symbol '${sym}'" >&2
             exit 1
         fi
     done

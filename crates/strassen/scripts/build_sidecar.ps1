@@ -98,6 +98,14 @@ try {
         "-Xcompiler", "/MD",
         "-Xcompiler", "/EHsc"
     )
+    $CommonCxx20Flags = @(
+        "-arch=sm_$NormArch",
+        "-std=c++20",
+        "-O3",
+        "-Xcompiler", "/MD",
+        "-Xcompiler", "/EHsc",
+        "-Xcompiler", "/Zc:__cplusplus"
+    )
     $CommonAFlags = @(
         "-gencode=arch=compute_${NormArch}a,code=sm_${NormArch}a",
         "-std=c++17",
@@ -150,6 +158,14 @@ try {
         $ObjMoe = Join-Path $BuildTmp "strassen_moe.obj"
         Invoke-Nvcc ($CommonFlags + @("-c", $MoeSrc, "-o", $ObjMoe))
         $Objs.Add($ObjMoe)
+    }
+
+    $FusedBlocksSrc = Join-Path $CsrcDir "strassen_fused_blocks.cu"
+    if (Test-Path -LiteralPath $FusedBlocksSrc -PathType Leaf) {
+        Write-Host "[strassen-kernels] compiling strassen_fused_blocks.cu for sm_$NormArch (CUDA C++20 cr-369/cr-370 fused QKV+RoPE & Residual+RMSNorm+AdaLN, exact IEEE fp32)..."
+        $ObjFusedBlocks = Join-Path $BuildTmp "strassen_fused_blocks.obj"
+        Invoke-Nvcc ($CommonCxx20Flags + @("-c", $FusedBlocksSrc, "-o", $ObjFusedBlocks))
+        $Objs.Add($ObjFusedBlocks)
     }
 
     $AttnDir = Join-Path $CsrcDir "attn"
@@ -394,6 +410,21 @@ try {
         )) {
             if ($ExportLines -notmatch "\b$([regex]::Escape($Sym))\b") {
                 throw "$Out is missing expected attention C-ABI export '$Sym'"
+            }
+        }
+    }
+
+    if ((Test-Path -LiteralPath $FusedBlocksSrc -PathType Leaf) -and $DumpbinCmd) {
+        $ExportLines = (& dumpbin /NOLOGO /EXPORTS $Out) -join "`n"
+        foreach ($Sym in @(
+            "strassen_fused_blocks_workspace_bytes",
+            "strassen_fused_qkv_norm_rope_bf16",
+            "strassen_fused_qkv_norm_rope_quant_int8",
+            "strassen_fused_residual_rmsnorm_adaln_bf16",
+            "strassen_fused_residual_rmsnorm_adaln_fp8"
+        )) {
+            if ($ExportLines -notmatch "\b$([regex]::Escape($Sym))\b") {
+                throw "$Out is missing expected fused-blocks C-ABI export '$Sym'"
             }
         }
     }
