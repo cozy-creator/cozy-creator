@@ -264,47 +264,6 @@ pub fn resolve_qwen_image_2_upscale_dimensions(
     Ok((params_w, params_h))
 }
 
-/// Rewrite `<key>` prompt mentions to 1-based `<imageN>` labels in a single pass so keys cannot
-/// collide, matching Qwen3-VL's `<image1><__media__> ... <imageN><__media__>` prefix for both
-/// single-reference and multi-reference edits.
-pub fn rewrite_qwen_image_2_prompt_mentions(prompt: &str, reference_keys: &[String]) -> String {
-    if reference_keys.is_empty() || !prompt.contains('<') {
-        return prompt.to_owned();
-    }
-    let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
-    for (idx, key) in reference_keys.iter().enumerate() {
-        let trimmed = key.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        replacements
-            .entry(trimmed)
-            .or_insert_with(|| format!("<image{}>", idx + 1));
-    }
-    if replacements.is_empty() {
-        return prompt.to_owned();
-    }
-
-    let mut out = String::with_capacity(prompt.len());
-    let mut rest = prompt;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('>') {
-            let candidate = &after_open[..close];
-            if let Some(replacement) = replacements.get(candidate) {
-                out.push_str(replacement);
-                rest = &after_open[close + 1..];
-                continue;
-            }
-        }
-        out.push('<');
-        rest = after_open;
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Official Qwen-Image 2.1 transparency prompt prefix (`Qwen/Qwen-Image-2.1/README.md`).
 pub const QWEN2_TRANSPARENT_PROMPT_PREFIX: &str = "This is an RGBA image with transparency. ";
 
@@ -360,7 +319,7 @@ pub fn format_qwen_image_2_effective_prompt(
     prompt: &str,
     extras: &QwenImage2RequestExtras,
 ) -> String {
-    let mut text = rewrite_qwen_image_2_prompt_mentions(prompt, &extras.reference_keys);
+    let mut text = prompt.to_owned();
     if !extras.reference_descriptions.is_empty() && !extras.reference_keys.is_empty() {
         let mut desc_lines = Vec::new();
         for (idx, key) in extras.reference_keys.iter().enumerate() {
@@ -1023,7 +982,7 @@ fn maybe_expand_qwen_image_2_prompt(
         );
         return Ok(None);
     };
-    let asked = rewrite_qwen_image_2_prompt_mentions(&params.prompt, &extras.reference_keys);
+    let asked = params.prompt.as_str();
     let mut pe_images = Vec::with_capacity(ref_decoded_rgba.len());
     for (w, h, rgba) in ref_decoded_rgba {
         let (pw, ph) = qwen_image_2::bound_qwen2_pe_image_size(*w, *h);
@@ -2031,7 +1990,7 @@ mod tests {
         assert!(!ref_only.has_edit_target);
         assert_eq!(ref_only.reference_keys, vec!["hero"]);
         let framed = format_qwen_image_2_effective_prompt(
-            "place <hero> in a sunlit alpine meadow",
+            "place <image1> in a sunlit alpine meadow",
             &ref_only,
         );
         assert_eq!(
@@ -2040,11 +1999,11 @@ mod tests {
         );
 
         // 3. `<edit:name>` run (`role == "edit"`) at index 1 promotes to index 0, sets
-        //    `has_edit_target == true`, and keeps prompt untouched except label rewrite.
+        //    `has_edit_target == true`, and keeps already-rendered prompt untouched (xs-253).
         let edit_req = QwenImage2RequestExtras::from_payload(
             &serde_json::json!({
                 "prompt": {
-                    "text": "add <hat> onto <scene>",
+                    "text": "add <image2> onto <image1>",
                     "references": [
                         { "key": "hat", "type": "image", "file": "hat.png", "role": "reference", "description": "felt hat" },
                         { "key": "scene", "type": "image", "file": "scene.png", "role": "edit" }
@@ -2057,7 +2016,7 @@ mod tests {
         assert!(edit_req.has_edit_target);
         assert_eq!(edit_req.reference_keys, vec!["scene", "hat"]);
         let edit_prompt =
-            format_qwen_image_2_effective_prompt("add <hat> onto <scene>", &edit_req);
+            format_qwen_image_2_effective_prompt("add <image2> onto <image1>", &edit_req);
         assert_eq!(edit_prompt, "add <image2> onto <image1>\n\n<image2>: felt hat");
 
         // 4. Rule-2 retired-key refusal: `keep_unchanged` fails loudly even when `false` or `null`!
@@ -2546,17 +2505,15 @@ mod tests {
     }
 
     #[test]
-    fn qwen_image_2_preserves_reference_keys_and_rewrites_mentions_single_and_multi() {
+    fn qwen_image_2_preserves_reference_keys_single_and_multi() {
         let mut inputs = StagedInputs::empty();
         inputs.insert("in0", PathBuf::from("/tmp/kyogre.png"));
         inputs.insert("in1", PathBuf::from("/tmp/beach.png"));
 
-        // Single reference: `<image_1>`, `<hero>`, and dotted `<kyogre.2>` all rewrite to `<image1>`
-        // so the prompt matches Qwen3-VL's `<image1><__media__>` vision prefix.
         let single_img = QwenImage2RequestExtras::from_payload(
             &serde_json::json!({
                 "instructions": {
-                    "text": "make <image_1> wear sunglasses",
+                    "text": "make <image1> wear sunglasses",
                     "references": [
                         {"key": "image_1", "type": "image", "file": "in0"}
                     ]
@@ -2566,62 +2523,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(single_img.reference_keys, vec!["image_1"]);
-        assert_eq!(
-            rewrite_qwen_image_2_prompt_mentions(
-                "make <image_1> wear sunglasses",
-                &single_img.reference_keys,
-            ),
-            "make <image1> wear sunglasses"
-        );
 
-        let single_hero = QwenImage2RequestExtras::from_payload(
-            &serde_json::json!({
-                "instructions": {
-                    "text": "place <hero> in golden hour light",
-                    "references": [
-                        {"key": "hero", "type": "image", "file": "in0"}
-                    ]
-                }
-            }),
-            &inputs,
-        )
-        .unwrap();
-        assert_eq!(single_hero.reference_keys, vec!["hero"]);
-        assert_eq!(
-            rewrite_qwen_image_2_prompt_mentions(
-                "place <hero> in golden hour light",
-                &single_hero.reference_keys,
-            ),
-            "place <image1> in golden hour light"
-        );
-
-        let single_dotted = QwenImage2RequestExtras::from_payload(
-            &serde_json::json!({
-                "instructions": {
-                    "text": "paint <kyogre.2> swimming",
-                    "references": [
-                        {"key": "kyogre.2", "type": "image", "file": "in0"}
-                    ]
-                }
-            }),
-            &inputs,
-        )
-        .unwrap();
-        assert_eq!(single_dotted.reference_keys, vec!["kyogre.2"]);
-        assert_eq!(
-            rewrite_qwen_image_2_prompt_mentions(
-                "paint <kyogre.2> swimming",
-                &single_dotted.reference_keys,
-            ),
-            "paint <image1> swimming"
-        );
-
-        // Multi reference: `<hero>`/`<bg>` -> `<image1>`/`<image2>`, and `<image2>`/`<beach>` ->
-        // single-pass `<image1>`/`<image2>` without collision!
         let multi_named = QwenImage2RequestExtras::from_payload(
             &serde_json::json!({
                 "prompt": {
-                    "text": "composite <hero> into <bg>",
+                    "text": "composite <image1> into <image2>",
                     "references": [
                         {"key": "hero", "type": "image", "file": "in0"},
                         {"key": "bg", "type": "image", "file": "in1"}
@@ -2632,32 +2538,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(multi_named.reference_keys, vec!["hero", "bg"]);
-        assert_eq!(
-            rewrite_qwen_image_2_prompt_mentions(
-                "composite <hero> into <bg>",
-                &multi_named.reference_keys,
-            ),
-            "composite <image1> into <image2>"
-        );
-
-        let multi = QwenImage2RequestExtras::from_payload(
-            &serde_json::json!({
-                "prompt": {
-                    "text": "put <image2> on <beach>",
-                    "references": [
-                        {"key": "image2", "type": "image", "file": "in0"},
-                        {"key": "beach", "type": "image", "file": "in1"}
-                    ]
-                }
-            }),
-            &inputs,
-        )
-        .unwrap();
-        assert_eq!(multi.reference_keys, vec!["image2", "beach"]);
-        assert_eq!(
-            rewrite_qwen_image_2_prompt_mentions("put <image2> on <beach>", &multi.reference_keys),
-            "put <image1> on <image2>"
-        );
     }
 
     #[test]

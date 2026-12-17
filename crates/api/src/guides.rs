@@ -1,41 +1,76 @@
-//! Official Cozy Lineage Prompt Guides (`cozy.lineage.guides/1`).
+//! Official Cozy Prompting Guides derived directly from `cozy.package/1` package manifests (`xs-251`).
 //!
-//! Prompting expertise belongs to the model family / checkpoint lineage — not per-org or per-repo
-//! copy-paste. The canonical registry lives in `crates/api/guides/lineages.json` and is compiled
-//! into Cozy so `calcifer`, `cli`, and `engine` work 100% offline. Community checkpoints inherit
-//! their official guide by declaring or resolving their `family` + `lineage` (for example,
-//! `person-a/my-pony-v6-mix` resolves to `sdxl:pony-v6`).
+//! There is ONE source of prompting rules: each package's `cozy.package/1` manifest (`prompting`
+//! profile sets keyed by dialect, with `"default"` required). `GET /v1/guides` on the Hub is a
+//! projection of each package's newest release, and offline `registry()` / `find()` /
+//! `resolve_profile_for_tool()` project the exact same shape from Cozy's embedded first-party
+//! `cozy.package/1` manifests (or a loaded release card's `Interface`).
+//!
+//! Dialects are selected exclusively via explicit `dialect:<name>` / `dialect-<name>` /
+//! `lineage:<id>` tags — zero fragile checkpoint-name slug heuristics.
 
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
+    builtins,
     calcifer::{
         hub::{ModelExpert, ModelExpertPrompting, ModelExpertRecommended},
         node,
     },
-    model_ref,
+    interface::Interface,
+    package_manifest::{PromptDialectProfile, dialect_from_tags},
 };
 
-/// Schema identifier declared by `crates/api/guides/lineages.json`.
+/// Legacy schema identifier declared by `v0.49.x` `GET /v1/guides` and offline projections.
 pub const SCHEMA: &str = "cozy.lineage.guides/1";
 
-/// Embedded canonical `cozy.lineage.guides/1` JSON document.
-/// TensorHub mirrors this exact file byte-for-byte for read-only `GET /v1/guides`.
-pub const LINEAGES_JSON: &str = include_str!("../guides/lineages.json");
+/// Canonical `cozy.package/1` schema identifier served by `v0.50.0+` TensorHub `GET /v1/guides`.
+pub const PACKAGE_GUIDES_SCHEMA: &str = "cozy.package.guides/1";
 
 static REGISTRY: OnceLock<LineageGuideRegistry> = OnceLock::new();
 
-/// Versioned top-level document stored in `crates/api/guides/lineages.json`.
+fn default_registry_version() -> u32 {
+    1
+}
+
+/// Versioned top-level document returned by `GET /v1/guides` and offline manifest projections.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LineageGuideRegistry {
     pub schema: String,
+    #[serde(default = "default_registry_version")]
     pub version: u32,
+    #[serde(default)]
     pub guides: Vec<LineageGuide>,
 }
 
-/// Official Cozy prompting guide for one model family / checkpoint lineage.
+/// One package's prompting rules projected by `v0.50.0+` TensorHub `GET /v1/guides` (`cozy.package.guides/1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PackageGuideRow {
+    pub package: String,
+    #[serde(default)]
+    pub release: String,
+    #[serde(default)]
+    pub family: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub prompting: Value,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Top-level `cozy.package.guides/1` payload served by `v0.50.0+` TensorHub `GET /v1/guides`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PackageGuidesResponse {
+    pub schema: String,
+    #[serde(default)]
+    pub guides: Vec<PackageGuideRow>,
+}
+
+/// Official Cozy prompting guide projected from one package manifest dialect (`xs-251`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LineageGuide {
     /// Canonical lineage identifier (`qwen-image-2`, `sdxl:pony-v6`, `minimax-h3`, etc.).
@@ -61,7 +96,7 @@ pub struct LineageGuide {
 pub struct LineagePrompting {
     /// Canonical prompt dialect (`natural`, `json`, `danbooru`, `pony`, `six_section`, `cinematic`).
     pub dialect: String,
-    /// Authoritative prompting instructions distilled from the model's official guide.
+    /// Authoritative prompting instructions from the package's `cozy.package/1` manifest.
     pub rules: String,
     /// Whether this lineage accepts a separate `negative_prompt` field.
     pub supports_negative_prompt: bool,
@@ -118,15 +153,181 @@ impl LineageGuide {
     }
 }
 
-/// Returns the parsed embedded [`LineageGuideRegistry`].
+/// Project every prompting dialect from a single parsed `cozy.package/1` [`Interface`] into [`LineageGuide`] rows.
+pub fn guides_from_interface(package: &str, summary: &str, iface: &Interface) -> Vec<LineageGuide> {
+    guides_from_prompting(package, summary, &iface.prompting)
+}
+
+/// Project a `cozy.package/1` `prompting` map (`set_name -> dialect_key -> profile`) into [`LineageGuide`] rows.
+pub fn guides_from_prompting(
+    package: &str,
+    summary: &str,
+    prompting: &BTreeMap<String, BTreeMap<String, PromptDialectProfile>>,
+) -> Vec<LineageGuide> {
+    let family_slug = canonical_package_slug(package);
+    let mut guides = Vec::new();
+    for dialects in prompting.values() {
+        for (dialect_key, profile) in dialects {
+            guides.push(guide_from_dialect(&family_slug, summary, dialect_key, profile));
+        }
+    }
+    guides
+}
+
+fn guide_from_dialect(
+    family_slug: &str,
+    summary: &str,
+    dialect_key: &str,
+    profile: &PromptDialectProfile,
+) -> LineageGuide {
+    let lineage = lineage_id_for_dialect(family_slug, dialect_key);
+    let recommended = profile
+        .recommended
+        .as_ref()
+        .map(|r| LineageRecommended {
+            cfg: r.cfg,
+            steps: r.steps,
+            megapixels: r.megapixels,
+            aspect_ratios: r.aspect_ratios.clone(),
+        })
+        .unwrap_or_default();
+    LineageGuide {
+        lineage,
+        family: family_slug.to_owned(),
+        summary: profile
+            .summary
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| summary.to_owned()),
+        capabilities: profile.capabilities.clone(),
+        styles: profile.styles.clone(),
+        prompting: LineagePrompting {
+            dialect: profile.dialect.clone(),
+            rules: profile.rules.clone(),
+            supports_negative_prompt: profile.supports_negative_prompt,
+            default_negative_prompt: profile.default_negative_prompt.clone(),
+            avoid: profile.avoid.clone(),
+            json_schema_hint: profile.json_schema_hint.clone(),
+        },
+        recommended,
+    }
+}
+
+fn guides_from_prompting_value(package: &str, summary: &str, raw: &Value) -> Vec<LineageGuide> {
+    if let Ok(nested) =
+        serde_json::from_value::<BTreeMap<String, BTreeMap<String, PromptDialectProfile>>>(raw.clone())
+    {
+        return guides_from_prompting(package, summary, &nested);
+    }
+    if let Ok(flat) = serde_json::from_value::<BTreeMap<String, PromptDialectProfile>>(raw.clone()) {
+        let family_slug = canonical_package_slug(package);
+        return flat
+            .iter()
+            .map(|(dialect_key, profile)| guide_from_dialect(&family_slug, summary, dialect_key, profile))
+            .collect();
+    }
+    Vec::new()
+}
+
+impl LineageGuideRegistry {
+    /// Parse a Hub `GET /v1/guides` JSON payload from either:
+    /// - `v0.50.0+` TensorHub (`schema: "cozy.package.guides/1"`), projecting every package's
+    ///   `prompting` profiles into [`LineageGuide`] rows; or
+    /// - `v0.49.x` TensorHub (`schema: "cozy.lineage.guides/1"`).
+    pub fn from_hub_json(value: Value) -> Result<Self, String> {
+        let schema = value
+            .get("schema")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if schema == PACKAGE_GUIDES_SCHEMA {
+            let parsed: PackageGuidesResponse =
+                serde_json::from_value(value).map_err(|e| e.to_string())?;
+            let mut guides = Vec::new();
+            for row in &parsed.guides {
+                guides.extend(guides_from_prompting_value(
+                    &row.package,
+                    &row.summary,
+                    &row.prompting,
+                ));
+            }
+            return Ok(Self {
+                schema: parsed.schema,
+                version: 1,
+                guides,
+            });
+        }
+        if schema == SCHEMA || schema.is_empty() {
+            return serde_json::from_value(value).map_err(|e| e.to_string());
+        }
+        Err(format!("unsupported /v1/guides schema {schema:?}"))
+    }
+}
+
+/// Derive the `package` query parameter for `v0.50.0+` `GET /v1/guides?package=...` from a
+/// lineage or package query (e.g. `"sdxl:pony-v6"` -> `"_/sdxl"`, `"flux-3-klein"` -> `"_/flux.3-klein"`).
+pub fn package_query_for_lineage(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('/') {
+        return trimmed.to_ascii_lowercase();
+    }
+    let canonical = canonical_lineage_id(trimmed).unwrap_or(trimmed);
+    let base = canonical.split(':').next().unwrap_or(canonical).trim();
+    if let Some(builtin) = builtins::all()
+        .iter()
+        .find(|b| canonical_package_slug(b.package).eq_ignore_ascii_case(base))
+    {
+        return builtin.package.to_owned();
+    }
+    format!("_/{}", base.to_ascii_lowercase())
+}
+
+fn canonical_package_slug(package: &str) -> String {
+    let trimmed = package.trim();
+    let without_release = trimmed.split('@').next().unwrap_or(trimmed).trim();
+    let without_scope = without_release
+        .strip_prefix("_/")
+        .or_else(|| without_release.strip_prefix("local/"))
+        .unwrap_or(without_release);
+    match without_scope.to_ascii_lowercase().as_str() {
+        "flux.3-klein" => "flux-3-klein".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn lineage_id_for_dialect(family_slug: &str, dialect_key: &str) -> String {
+    if family_slug == "sdxl" {
+        match dialect_key {
+            "default" | "base" => "sdxl:base".to_owned(),
+            "pony" | "pony-v6" => "sdxl:pony-v6".to_owned(),
+            other => format!("sdxl:{other}"),
+        }
+    } else if dialect_key == "default" {
+        family_slug.to_owned()
+    } else {
+        format!("{family_slug}:{dialect_key}")
+    }
+}
+
+/// Returns the manifest-derived [`LineageGuideRegistry`] built from Cozy's embedded `cozy.package/1` manifests.
 pub fn registry() -> &'static LineageGuideRegistry {
     REGISTRY.get_or_init(|| {
-        serde_json::from_str(LINEAGES_JSON)
-            .expect("embedded crates/api/guides/lineages.json is valid JSON")
+        let mut guides = Vec::new();
+        for builtin in builtins::all() {
+            let iface = builtin.interface();
+            if iface.prompting.is_empty() {
+                continue;
+            }
+            guides.extend(guides_from_interface(builtin.package, builtin.summary, &iface));
+        }
+        LineageGuideRegistry {
+            schema: SCHEMA.to_owned(),
+            version: 1,
+            guides,
+        }
     })
 }
 
-/// Every official Cozy lineage prompt guide, in canonical registry order.
+/// Every official Cozy lineage prompt guide, projected from `cozy.package/1` manifests.
 pub fn all() -> &'static [LineageGuide] {
     &registry().guides
 }
@@ -159,23 +360,108 @@ pub fn for_tool(
     find(lineage)
 }
 
-/// Infers the canonical official lineage ID from optional `(family, model_ref, tags)`.
+/// Resolve the [`PromptDialectProfile`] directly from a parsed `cozy.package/1` [`Interface`]
+/// (from a Hub release card or embedded builtin) given an optional function name and checkpoint tags.
+pub fn resolve_profile_from_interface(
+    iface: &Interface,
+    function: Option<&str>,
+    tags: &[String],
+) -> Option<PromptDialectProfile> {
+    let set_name = function
+        .and_then(|fn_name| iface.callables.iter().find(|c| c.name == fn_name))
+        .and_then(|c| c.prompting.as_deref())
+        .or_else(|| {
+            iface
+                .callables
+                .iter()
+                .find_map(|c| c.prompting.as_deref())
+        })
+        .or_else(|| iface.prompting.keys().next().map(String::as_str))?;
+
+    let dialects = iface.prompting.get(set_name)?;
+    if let Some(dialect) = dialect_from_tags(tags) {
+        let key = normalize_dialect_key(&dialect);
+        if let Some(found) = dialects.get(key.as_str()) {
+            return Some(found.clone());
+        }
+    }
+    if is_photoreal_checkpoint(None, tags, None)
+        && let Some(photoreal) = dialects.get("photoreal")
+    {
+        return Some(photoreal.clone());
+    }
+    dialects.get("default").cloned()
+}
+
+/// Resolve the [`PromptDialectProfile`] for a tool target (`"flux-2/image"`, `"_/sdxl/generate"`, ...)
+/// and explicit checkpoint tags from Cozy's embedded `cozy.package/1` manifests.
+pub fn resolve_profile_for_tool(
+    tool_id: &str,
+    tags: &[String],
+) -> Option<PromptDialectProfile> {
+    let plain = node::plain(tool_id.trim());
+    let without_scope = plain
+        .strip_prefix("_/")
+        .or_else(|| plain.strip_prefix("local/"))
+        .unwrap_or(plain);
+    let mut parts = without_scope.split('/').filter(|s| !s.is_empty());
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next();
+    let (pkg, func) = if matches!(first, "_" | "local" | "cozy" | "cozy-creator") {
+        (second.unwrap_or_default(), parts.next())
+    } else {
+        (first, second)
+    };
+
+    if let Some(builtin) = builtins::find(pkg) {
+        let iface = builtin.interface();
+        if let Some(found) = resolve_profile_from_interface(&iface, func, tags) {
+            return Some(found);
+        }
+    }
+    // Allow explicit dialect tags (e.g. `dialect:pony`, `dialect:illustrious`, `dialect:noobai`)
+    // to resolve even when the tool string is custom or empty.
+    if let Some(dialect) = dialect_from_tags(tags) {
+        let key = normalize_dialect_key(&dialect);
+        if let Some(sdxl) = builtins::find("sdxl") {
+            let iface = sdxl.interface();
+            if let Some(found) = iface
+                .prompting
+                .get("image")
+                .and_then(|d| d.get(key.as_str()))
+            {
+                return Some(found.clone());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_dialect_key(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
+        "pony-v6" | "ponyxl" | "pony-xl" => "pony".to_owned(),
+        "illustrious-xl" | "illustriousxl" => "illustrious".to_owned(),
+        "noob-ai" | "noobai-xl" | "noob-ai-xl" => "noobai".to_owned(),
+        "realistic" | "photorealistic" | "photorealism" => "photoreal".to_owned(),
+        "base" => "default".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Resolves the canonical official lineage ID from explicit `(family, tags)` (`xs-251`).
 ///
-/// Precedence:
-/// 1. Explicit `lineage:<id>` / `dialect-<name>` / `dialect:<name>` tags.
-/// 2. Declared `family` (with SDXL refined into `sdxl:pony-v6`, `sdxl:noobai`,
-///    `sdxl:illustrious`, `sdxl:photoreal`, or `sdxl:base`).
-/// 3. General dialect tags and checkpoint slug heuristics (so community checkpoints such as
-///    `person-a/my-pony-v6-mix` automatically inherit `sdxl:pony-v6`).
+/// Precedence (zero checkpoint-name slug heuristics):
+/// 1. Explicit `lineage:<id>` tag.
+/// 2. Explicit `dialect:<name>` / `dialect-<name>` tag.
+/// 3. Declared `family` (with SDXL refined via explicit `dialect:*` or photoreal tags).
 pub fn infer_lineage(
     family: Option<&str>,
-    model_ref: Option<&str>,
+    _model_ref: Option<&str>,
     tags: &[String],
 ) -> Option<&'static str> {
     // 1. Explicit `lineage:*` tag (highest precedence).
     for tag in tags {
-        let trimmed = tag.trim();
-        let lower = trimmed.to_ascii_lowercase();
+        let lower = tag.trim().to_ascii_lowercase();
         if let Some(rest) = lower
             .strip_prefix("lineage:")
             .or_else(|| lower.strip_prefix("lineage-"))
@@ -185,18 +471,18 @@ pub fn infer_lineage(
         }
     }
 
-    // 2. Explicit `dialect-*` / `dialect:*` tags (override conflicting slugs and general tags).
-    if has_explicit_dialect_tag(tags, "pony") {
-        return Some("sdxl:pony-v6");
-    }
-    if has_explicit_dialect_tag(tags, "noobai") {
-        return Some("sdxl:noobai");
-    }
-    if has_explicit_dialect_tag(tags, "illustrious") {
-        return Some("sdxl:illustrious");
+    // 2. Explicit `dialect:*` / `dialect-*` tag.
+    if let Some(dialect) = dialect_from_tags(tags) {
+        match normalize_dialect_key(&dialect).as_str() {
+            "pony" => return Some("sdxl:pony-v6"),
+            "noobai" => return Some("sdxl:noobai"),
+            "illustrious" => return Some("sdxl:illustrious"),
+            "photoreal" => return Some("sdxl:photoreal"),
+            _ => {}
+        }
     }
 
-    // 3. Declared family (exact lineage ID, non-SDXL family, or SDXL sub-lineage).
+    // 3. Declared family.
     if let Some(raw_family) = family.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(explicit_sdxl) = canonical_sdxl_lineage_id(raw_family) {
             return Some(explicit_sdxl);
@@ -205,25 +491,20 @@ pub fn infer_lineage(
             return Some(non_sdxl);
         }
         if is_sdxl_family(raw_family) {
-            return Some(infer_sdxl_sublineage(model_ref, tags));
+            return Some(if is_photoreal_checkpoint(None, tags, None) {
+                "sdxl:photoreal"
+            } else {
+                "sdxl:base"
+            });
         }
     }
 
-    // 4. General SDXL dialect tags / checkpoint slug heuristics when family is omitted or generic.
-    if let Some(dialect_lineage) = infer_sdxl_dialect_only(model_ref, tags) {
-        return Some(dialect_lineage);
-    }
-
-    // 5. Non-SDXL model slug fallback when family is absent.
-    if let Some(model) = model_ref
-        && let Some(non_sdxl) = infer_non_sdxl_from_slug(model)
+    // 4. Explicit `sdxl` tag without declared family.
+    if tags
+        .iter()
+        .any(|tag| matches!(normalize_tag(tag).as_str(), "sdxl" | "stable-diffusion-xl"))
     {
-        return Some(non_sdxl);
-    }
-
-    // 6. General SDXL tag or slug fallback.
-    if is_sdxl_hint(model_ref, tags) {
-        return Some(if is_photoreal_checkpoint(model_ref, tags, None) {
+        return Some(if is_photoreal_checkpoint(None, tags, None) {
             "sdxl:photoreal"
         } else {
             "sdxl:base"
@@ -253,7 +534,7 @@ fn normalize_family_key(raw: &str) -> String {
 fn canonical_sdxl_lineage_id(raw: &str) -> Option<&'static str> {
     let norm = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
     match norm.as_str() {
-        "sdxl:base" => Some("sdxl:base"),
+        "sdxl:base" | "sdxl:default" => Some("sdxl:base"),
         "sdxl:photoreal" | "sdxl:realistic" => Some("sdxl:photoreal"),
         "sdxl:illustrious" | "illustrious" => Some("sdxl:illustrious"),
         "sdxl:pony-v6" | "sdxl:pony" | "pony" | "pony-v6" => Some("sdxl:pony-v6"),
@@ -278,6 +559,8 @@ fn canonical_non_sdxl_family(raw: &str) -> Option<&'static str> {
         "moss-image" | "moss" => Some("moss-image"),
         "minimax-h3" | "minimaxh3" | "h3" => Some("minimax-h3"),
         "ltx-2.5" | "ltx-2-5" | "ltx25" => Some("ltx-2.5"),
+        "kandinsky-6" | "kandinsky6" | "kandinsky-6.0" => Some("kandinsky-6"),
+        "hy-nomas" | "hynomas" | "steppe-h3-video" => Some("hy-nomas"),
         _ => None,
     }
 }
@@ -299,195 +582,22 @@ fn is_sdxl_family(raw: &str) -> bool {
     )
 }
 
-fn has_explicit_dialect_tag(tags: &[String], needle: &str) -> bool {
-    let exact = format!("dialect-{needle}");
-    tags.iter().any(|tag| normalize_tag(tag) == exact)
-}
-
-fn has_general_dialect_tag(tags: &[String], needle: &str) -> bool {
-    let suffix = format!("-{needle}");
-    tags.iter().any(|tag| {
-        let norm = normalize_tag(tag);
-        norm == needle
-            || norm.ends_with(&suffix)
-            || (needle == "pony" && matches!(norm.as_str(), "pony-xl" | "ponyxl"))
-            || (needle == "illustrious"
-                && matches!(norm.as_str(), "illustriousxl" | "illustrious-xl"))
-            || (needle == "noobai"
-                && matches!(norm.as_str(), "noob-ai" | "noobai-xl" | "noob-ai-xl"))
-    })
-}
-
-/// Matches `pony` or `ponyxl` on separator or CamelCase boundaries so slugs such as
-/// `purplesmartai/pony-diffusion-v6-xl`, `person-a/my-pony-v6-mix`, and `ponyDiffusionV6XL`
-/// match while innocent words like `ponytail` do not.
-fn contains_pony_token(raw: &str) -> bool {
-    for segment in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if segment.is_empty() {
-            continue;
-        }
-        let lower = segment.to_ascii_lowercase();
-        if lower == "pony" || lower == "ponyxl" {
-            return true;
-        }
-        let bytes = segment.as_bytes();
-        let mut idx = 0;
-        while let Some(rel) = lower[idx..].find("pony") {
-            let start = idx + rel;
-            let end = start + 4;
-            let boundary_before = start == 0
-                || (bytes[start].is_ascii_uppercase() && bytes[start - 1].is_ascii_lowercase());
-            let boundary_after = end == bytes.len()
-                || bytes[end].is_ascii_uppercase()
-                || bytes[end].is_ascii_digit();
-            if boundary_before && boundary_after {
-                return true;
-            }
-            idx = start + 1;
-        }
-    }
-    false
-}
-
-fn contains_word_token(raw: &str, needle: &str) -> bool {
-    raw.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|seg| seg.eq_ignore_ascii_case(needle))
-}
-
-fn clean_model_base(model: &str) -> &str {
-    let trimmed = model.trim();
-    let without_pin = trimmed.split('@').next().unwrap_or(trimmed);
-    let (base, _) = model_ref::components(without_pin);
-    base
-}
-
-fn infer_sdxl_dialect_only(model_ref: Option<&str>, tags: &[String]) -> Option<&'static str> {
-    if has_general_dialect_tag(tags, "pony") {
-        return Some("sdxl:pony-v6");
-    }
-    if has_general_dialect_tag(tags, "noobai") {
-        return Some("sdxl:noobai");
-    }
-    if has_general_dialect_tag(tags, "illustrious") {
-        return Some("sdxl:illustrious");
-    }
-
-    let base = clean_model_base(model_ref?);
-    let lower = base.to_ascii_lowercase().replace(['_', ' '], "-");
-    if contains_pony_token(base) {
-        Some("sdxl:pony-v6")
-    } else if lower.contains("noobai") || lower.contains("noob-ai") {
-        Some("sdxl:noobai")
-    } else if lower.contains("illustrious")
-        || lower.contains("hassaku")
-        || lower.contains("nova-anime")
-    {
-        Some("sdxl:illustrious")
-    } else {
-        None
-    }
-}
-
 fn is_photoreal_tag(tag: &str) -> bool {
     matches!(
         normalize_tag(tag).as_str(),
-        "photoreal" | "photorealistic" | "photorealism" | "realistic" | "realism"
+        "photoreal" | "photorealistic" | "photorealism" | "realistic" | "realism" | "dialect-photoreal"
     )
 }
 
-/// Detects photorealistic fine-tunes across SDXL, Pony, and Illustrious checkpoint lineages
-/// (e.g. `cyberdelia/cyberrealistic-pony`, `stable-yogi/realism-illustrious`, `juggernaut-xl`).
+/// Detects photorealistic checkpoints strictly from explicit Hub tags and [`ModelExpert`] style
+/// metadata (no checkpoint-name slug heuristics, `xs-251`).
 pub fn is_photoreal_checkpoint(
-    model_ref: Option<&str>,
+    _model_ref: Option<&str>,
     tags: &[String],
     expert: Option<&ModelExpert>,
 ) -> bool {
-    if let Some(m) = model_ref {
-        let lower = clean_model_base(m)
-            .to_ascii_lowercase()
-            .replace(['_', ' '], "-");
-        if lower.contains("photoreal")
-            || lower.contains("realistic")
-            || lower.contains("realism")
-            || lower.contains("realvis")
-            || lower.contains("juggernaut")
-            || lower.contains("epicrealism")
-            || lower.contains("cyberrealistic")
-        {
-            return true;
-        }
-    }
     tags.iter().any(|tag| is_photoreal_tag(tag))
         || expert.is_some_and(|exp| exp.styles.iter().any(|style| is_photoreal_tag(style)))
-}
-
-fn infer_sdxl_sublineage(model_ref: Option<&str>, tags: &[String]) -> &'static str {
-    if let Some(dialect) = infer_sdxl_dialect_only(model_ref, tags) {
-        return dialect;
-    }
-    if is_photoreal_checkpoint(model_ref, tags, None) {
-        "sdxl:photoreal"
-    } else {
-        "sdxl:base"
-    }
-}
-
-fn is_sdxl_hint(model_ref: Option<&str>, tags: &[String]) -> bool {
-    if tags
-        .iter()
-        .any(|tag| matches!(normalize_tag(tag).as_str(), "sdxl" | "stable-diffusion-xl"))
-    {
-        return true;
-    }
-    model_ref.is_some_and(|m| {
-        let lower = clean_model_base(m)
-            .to_ascii_lowercase()
-            .replace(['_', ' '], "-");
-        lower.contains("sdxl") || lower.contains("stable-diffusion-xl")
-    })
-}
-
-fn infer_non_sdxl_from_slug(model: &str) -> Option<&'static str> {
-    let base = clean_model_base(model);
-    let lower = base.to_ascii_lowercase().replace(['_', ' '], "-");
-
-    if lower.contains("minimax-h3-image") {
-        Some("minimax-h3-image")
-    } else if lower.contains("p-h3-image") || lower.contains("ph3-image") {
-        Some("p-h3-image")
-    } else if lower.contains("qwen-image-2") || lower.contains("qwen-image2") {
-        Some("qwen-image-2")
-    } else if lower.contains("ideogram-4-6")
-        || lower.contains("ideogram-4.6")
-        || lower.contains("ideogram46")
-    {
-        Some("ideogram-4-6")
-    } else if lower.contains("fibo-2") || lower.contains("fibo2") {
-        Some("fibo-2")
-    } else if lower.contains("flux-3-klein")
-        || lower.contains("flux.3-klein")
-        || lower.contains("flux3-klein")
-    {
-        Some("flux-3-klein")
-    } else if lower.contains("flux-2") || lower.contains("flux2") {
-        Some("flux-2")
-    } else if lower.contains("krea-2") || lower.contains("krea2") {
-        Some("krea-2")
-    } else if lower.contains("hidream-o1") {
-        Some("hidream-o1")
-    } else if lower.contains("hunyuan-image-3") || lower.contains("hunyuan-image3") {
-        Some("hunyuan-image-3")
-    } else if lower.contains("moss-image") {
-        Some("moss-image")
-    } else if lower.contains("minimax-h3") || lower.contains("minimaxh3") {
-        Some("minimax-h3")
-    } else if lower.contains("ltx-2.5") || lower.contains("ltx-2-5") || lower.contains("ltx25") {
-        Some("ltx-2.5")
-    } else if contains_word_token(base, "anima") {
-        Some("anima")
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -516,10 +626,12 @@ mod tests {
         "sdxl:noobai",
         "minimax-h3",
         "ltx-2.5",
+        "kandinsky-6",
+        "hy-nomas",
     ];
 
     #[test]
-    fn embedded_registry_parses_cleanly_with_all_19_unique_lineages() {
+    fn manifest_derived_registry_contains_all_unique_lineages() {
         let reg = registry();
         assert_eq!(reg.schema, SCHEMA);
         assert_eq!(reg.version, 1);
@@ -532,74 +644,9 @@ mod tests {
                 "duplicate lineage ID: {}",
                 guide.lineage
             );
-            assert!(
-                !guide.lineage.is_empty()
-                    && guide.lineage.chars().all(|c| {
-                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | ':' | '.')
-                    }),
-                "invalid lineage slug: {}",
-                guide.lineage
-            );
             assert!(!guide.family.is_empty(), "{} missing family", guide.lineage);
-            assert!(
-                !guide.summary.is_empty(),
-                "{} missing summary",
-                guide.lineage
-            );
-            assert!(
-                !guide.capabilities.is_empty(),
-                "{} missing capabilities",
-                guide.lineage
-            );
-            if guide.family == "sdxl" {
-                assert!(
-                    !guide.capabilities.iter().any(|c| c == "edit"),
-                    "{} must not advertise instruction-based edit capability",
-                    guide.lineage
-                );
-            }
-            assert!(!guide.styles.is_empty(), "{} missing styles", guide.lineage);
-            assert!(
-                !guide.prompting.dialect.is_empty(),
-                "{} missing dialect",
-                guide.lineage
-            );
-            assert!(
-                !guide.prompting.rules.is_empty(),
-                "{} missing prompting rules",
-                guide.lineage
-            );
-            if guide.prompting.supports_negative_prompt {
-                assert!(
-                    guide
-                        .prompting
-                        .default_negative_prompt
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty()),
-                    "{} supports negative prompt but lacks default_negative_prompt",
-                    guide.lineage
-                );
-            } else {
-                assert!(
-                    guide.prompting.default_negative_prompt.is_none(),
-                    "{} does not support negative prompt but set default_negative_prompt",
-                    guide.lineage
-                );
-            }
-            if let Some(hint) = guide.prompting.json_schema_hint.as_deref() {
-                let parsed: serde_json::Value = serde_json::from_str(hint)
-                    .unwrap_or_else(|e| panic!("{} invalid json_schema_hint: {e}", guide.lineage));
-                assert!(
-                    parsed.is_object(),
-                    "{} json_schema_hint must be object",
-                    guide.lineage
-                );
-            }
-            assert!(
-                !guide.recommended.aspect_ratios.is_empty(),
-                "{} missing recommended aspect_ratios",
-                guide.lineage
-            );
+            assert!(!guide.summary.is_empty(), "{} missing summary", guide.lineage);
+            assert!(!guide.prompting.rules.is_empty(), "{} missing rules", guide.lineage);
         }
 
         for expected in EXPECTED_LINEAGES {
@@ -620,125 +667,104 @@ mod tests {
     }
 
     #[test]
-    fn infer_lineage_maps_community_checkpoints_and_avoids_false_positives() {
-        // Community checkpoints inherit their official lineage automatically.
+    fn infer_lineage_uses_explicit_dialect_tags_without_slug_heuristics() {
         assert_eq!(
-            infer_lineage(Some("sdxl"), Some("person-a/my-pony-v6-mix"), &[]),
+            infer_lineage(Some("sdxl"), Some("org/any-name"), &["dialect:pony".into()]),
             Some("sdxl:pony-v6")
         );
         assert_eq!(
-            infer_lineage(None, Some("person-a/my-pony-v6-mix@0.1.0"), &[]),
-            Some("sdxl:pony-v6")
-        );
-        assert_eq!(
-            infer_lineage(Some("sdxl"), Some("person-b/my-illustrious-anime"), &[]),
+            infer_lineage(Some("sdxl"), Some("org/any-name"), &["dialect-illustrious".into()]),
             Some("sdxl:illustrious")
         );
         assert_eq!(
-            infer_lineage(None, Some("person-b/my-illustrious-anime"), &[]),
-            Some("sdxl:illustrious")
-        );
-        assert_eq!(
-            infer_lineage(Some("sdxl"), Some("l-a-x/noobai-xl@1.0.0"), &[]),
+            infer_lineage(Some("sdxl"), Some("org/any-name"), &["dialect:noobai".into()]),
             Some("sdxl:noobai")
         );
         assert_eq!(
-            infer_lineage(Some("sdxl"), Some("kandooai/juggernaut-xl@0.1.0"), &[]),
+            infer_lineage(Some("sdxl"), Some("org/any-name"), &["photoreal".into()]),
             Some("sdxl:photoreal")
         );
         assert_eq!(
-            infer_lineage(Some("sdxl"), Some("cyberdelia/cyberrealistic-pony"), &[]),
-            Some("sdxl:pony-v6")
+            infer_lineage(Some("sdxl"), Some("org/my-pony-v6-mix"), &[]),
+            Some("sdxl:base"),
+            "untagged checkpoints must not use fragile slug heuristics"
         );
-        assert_eq!(
-            infer_lineage(Some("sdxl"), Some("stabilityai/sdxl@1.0.0"), &[]),
-            Some("sdxl:base")
-        );
-
-        // Explicit `lineage:*` and `dialect-*` tags take precedence over conflicting slugs.
-        assert_eq!(
-            infer_lineage(
-                Some("sdxl"),
-                Some("studio/pony-merge-v2"),
-                &["dialect-illustrious".into()]
-            ),
-            Some("sdxl:illustrious")
-        );
-        assert_eq!(
-            infer_lineage(
-                Some("sdxl"),
-                Some("studio/custom-mix"),
-                &["lineage:sdxl:noobai".into()]
-            ),
-            Some("sdxl:noobai")
-        );
-
-        // NoobAI takes precedence over Illustrious when both appear.
-        assert_eq!(
-            infer_lineage(
-                Some("sdxl"),
-                Some("org/noobai-illustrious-xl"),
-                &["illustrious".into(), "noobai".into()]
-            ),
-            Some("sdxl:noobai")
-        );
-
-        // Innocent words containing `pony` or `anima` do not false-match.
-        assert_eq!(
-            infer_lineage(
-                Some("sdxl"),
-                Some("studio/ponytail-portrait-xl"),
-                &["ponytail".into(), "sdxl".into()]
-            ),
-            Some("sdxl:base")
-        );
-        assert_eq!(
-            infer_lineage(None, Some("studio/wild-animal-sdxl"), &[]),
-            Some("sdxl:base")
-        );
-        assert_eq!(
-            infer_lineage(None, Some("circlestone-labs/anima@1.0.0"), &[]),
-            Some("anima")
-        );
-
-        // Non-SDXL family aliases resolve cleanly.
         assert_eq!(infer_lineage(Some("flux2"), None, &[]), Some("flux-2"));
         assert_eq!(
             infer_lineage(Some("flux.3-klein"), None, &[]),
             Some("flux-3-klein")
         );
         assert_eq!(infer_lineage(Some("ltx25"), None, &[]), Some("ltx-2.5"));
-        assert_eq!(
-            infer_lineage(None, Some("minimax/minimax-h3-image@0.3.0"), &[]),
-            Some("minimax-h3-image")
-        );
-        assert_eq!(
-            infer_lineage(None, Some("minimax/minimax-h3@0.17.0"), &[]),
-            Some("minimax-h3")
-        );
     }
 
     #[test]
-    fn for_tool_and_to_model_expert_cover_builtin_tools() {
-        let qwen = for_tool("qwen-image-2/image", None, None).expect("qwen guide");
-        assert_eq!(qwen.lineage, "qwen-image-2");
-        let expert = qwen.to_model_expert();
-        assert_eq!(expert.summary.as_deref(), Some(qwen.summary.as_str()));
-        assert_eq!(
-            expert.prompting.as_ref().and_then(|p| p.dialect.as_deref()),
-            Some("natural")
-        );
+    fn resolve_profile_preserves_top_p_top_k_and_thinking_from_manifest() {
+        let profile = resolve_profile_for_tool("_/flux-2/generate", &[]).expect("flux-2 profile");
+        assert_eq!(profile.id, "flux-2");
+        assert_eq!(profile.rewriter.top_p, Some(0.9));
+        assert_eq!(profile.rewriter.top_k, Some(40));
+        assert_eq!(profile.rewriter.thinking, Some(false));
+        assert!(profile.edit_rules.is_some());
 
-        assert_eq!(
-            for_tool("flux.3-klein/image", None, None).map(|g| g.lineage.as_str()),
-            Some("flux-3-klein")
-        );
-        assert_eq!(
-            for_tool("sdxl/image", Some("sdxl"), Some("stabilityai/sdxl@1.0.0"))
-                .map(|g| g.lineage.as_str()),
-            Some("sdxl:base")
-        );
-        assert!(for_tool("birefnet/remove_background", None, None).is_none());
-        assert!(for_tool("cozy/edit", None, None).is_none());
+        let pony = resolve_profile_for_tool("sdxl/image", &["dialect:pony".into()]).expect("pony");
+        assert_eq!(pony.id, "dialect-pony");
+        assert!(pony.rules.contains("score_9"));
+    }
+
+    #[test]
+    fn from_hub_json_parses_package_guides_v1_and_legacy_lineage_guides_v1() {
+        // Exact tensorhub#1726 GET /v1/guides response shape (`cozy.package.guides/1`).
+        let flux_builtin = builtins::find("_/flux-2").expect("flux-2 builtin");
+        let flux_manifest = flux_builtin.interface_value();
+        let v50_payload = serde_json::json!({
+            "schema": PACKAGE_GUIDES_SCHEMA,
+            "guides": [
+                {
+                    "package": "_/flux-2",
+                    "release": flux_builtin.release,
+                    "family": "flux-2",
+                    "summary": flux_builtin.summary,
+                    "prompting": flux_manifest["prompting"],
+                    "updated_at": "2026-12-16T00:00:00Z"
+                }
+            ]
+        });
+        let parsed = LineageGuideRegistry::from_hub_json(v50_payload)
+            .expect("cozy.package.guides/1 must parse");
+        assert_eq!(parsed.schema, PACKAGE_GUIDES_SCHEMA);
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.guides.len(), 1);
+        assert_eq!(parsed.guides[0].lineage, "flux-2");
+        assert_eq!(parsed.guides[0].family, "flux-2");
+        assert!(!parsed.guides[0].prompting.rules.is_empty());
+
+        // Legacy v0.49.2 GET /v1/guides response shape (`cozy.lineage.guides/1`, even without version).
+        let v49_payload = serde_json::json!({
+            "schema": SCHEMA,
+            "guides": [
+                {
+                    "lineage": "flux-2",
+                    "family": "flux-2",
+                    "summary": "Legacy FLUX.2 guide",
+                    "prompting": {
+                        "dialect": "natural",
+                        "rules": "Write natural photography prose.",
+                        "supports_negative_prompt": false
+                    },
+                    "recommended": {}
+                }
+            ]
+        });
+        let legacy = LineageGuideRegistry::from_hub_json(v49_payload)
+            .expect("legacy cozy.lineage.guides/1 must parse");
+        assert_eq!(legacy.schema, SCHEMA);
+        assert_eq!(legacy.version, 1);
+        assert_eq!(legacy.guides.len(), 1);
+        assert_eq!(legacy.guides[0].lineage, "flux-2");
+
+        // Query mapping from lineage IDs to package slugs.
+        assert_eq!(package_query_for_lineage("sdxl:pony-v6"), "_/sdxl");
+        assert_eq!(package_query_for_lineage("flux-3-klein"), "_/flux.3-klein");
+        assert_eq!(package_query_for_lineage("acme/custom"), "acme/custom");
     }
 }

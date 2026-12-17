@@ -32,7 +32,6 @@ struct Watching {
     identity: Arc<MachineIdentity>,
     runs: Arc<Runs>,
     actor: VerifiedActor,
-    caller_kem_key_id: Option<String>,
     private: Option<api::machine::LocalPrivateStorage>,
     read: Arc<Mutex<Option<(u64, Held)>>>,
     changes: tokio::sync::watch::Receiver<u64>,
@@ -52,13 +51,11 @@ pub(crate) fn watch(
     identity: Arc<MachineIdentity>,
     runs: Arc<Runs>,
     actor: VerifiedActor,
-    caller_kem_key_id: Option<String>,
 ) -> impl Stream<Item = Result<v1::StatusFrame, Error>> + Send {
     let watching = Watching {
         identity,
         runs,
         actor,
-        caller_kem_key_id,
         private: crate::private_io::current(),
         read: Arc::default(),
         changes: crate::activity::status_changes(),
@@ -138,12 +135,11 @@ fn machine_log(dir: &std::path::Path, seen: Option<LogStamp>) -> (Option<LogStam
 
 /// One read of the whole picture.
 async fn look(watching: &Watching) -> Result<v1::StatusFrame, Error> {
-    let (identity, runs, read, actor, caller_kem_key_id) = (
+    let (identity, runs, read, actor) = (
         watching.identity.clone(),
         watching.runs.clone(),
         watching.read.clone(),
         watching.actor,
-        watching.caller_kem_key_id.clone(),
     );
     crate::private_io::request_optional(watching.private.clone(), async move {
         if let Some(scope) = crate::private_io::current() {
@@ -163,7 +159,7 @@ async fn look(watching: &Watching) -> Result<v1::StatusFrame, Error> {
                 held
             }
         };
-        pictured(identity, &runs, held, actor, caller_kem_key_id).await
+        pictured(identity, &runs, held, actor).await
     }).await
 }
 
@@ -189,6 +185,7 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
         v1::node_cap::REMOTE_ARTIFACTS_V1.into(),
         v1::node_cap::FINGERPRINT_AUTH_V1.into(),
         v1::node_cap::SEALED_VAULT_V1.into(),
+        v1::node_cap::PACKAGE_V1.into(),
     ];
     #[cfg(feature = "wasm")]
     capabilities.push(v1::node_cap::WORKFLOWS_V1.into());
@@ -247,11 +244,12 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
     blocking(runs, move |runs| {
         let service = &runs.service;
         let machine = service.publisher().map(|publisher| publisher.machine().clone());
-        let rental_locked = service
-            .engine
-            .sealed_vault()
-            .is_some_and(|v| v.is_rental_locked());
-        if rental_locked {
+        let reader = crate::runs::actor_id(actor);
+        let sealed_unavailable = service.engine.sealed_vault().is_some_and(|v| {
+            crate::sealed_vault::current_scope()
+                .is_none_or(|scope| !v.is_scope_accessible(&scope, &reader))
+        });
+        if sealed_unavailable {
             return Ok(Held {
                 queue: Vec::new(),
                 times: Vec::new(),
@@ -272,7 +270,6 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
             });
         }
         let problem = |error: std::io::Error| Error::internal("status_unreadable", error.to_string());
-        let reader = crate::runs::actor_id(actor);
         let roots = crate::estimate::roots(service).map_err(problem)?;
         let busy = roots.iter().any(|root| !crate::ahead::hidden(&root.caller_id));
         let queue = (roots.into_iter())
@@ -332,14 +329,12 @@ pub(crate) async fn frame(
     identity: &Arc<MachineIdentity>,
     runs: &Arc<Runs>,
     actor: VerifiedActor,
-    caller_kem_key_id: Option<String>,
 ) -> Result<v1::StatusFrame, Error> {
     pictured(
         identity.clone(),
         runs,
         held_now(identity, runs, actor).await?,
         actor,
-        caller_kem_key_id,
     )
     .await
 }
@@ -351,14 +346,12 @@ async fn pictured(
     runs: &Arc<Runs>,
     held: Held,
     actor: VerifiedActor,
-    caller_kem_key_id: Option<String>,
 ) -> Result<v1::StatusFrame, Error> {
     blocking(runs, move |runs| {
         let resident = runs.service.pool().map(|pool| pool.resident()).unwrap_or_default();
         let mut frame = picture(&identity, held, resident);
         if let Some(vault) = runs.service.engine.sealed_vault() {
-            frame.vault_locked = vault.is_rental_locked();
-            frame.vault_scopes = vault.scope_statuses(caller_kem_key_id.as_deref());
+            frame.vault_scopes = vault.scope_statuses();
         }
         if identity.authority.keys.owns(&actor.public_key) && identity.updates.accepts_source() {
             apply_remote_build_fields(
@@ -510,7 +503,11 @@ fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) 
         disk: disk(&identity.store),
         models: models.models,
         webrtc: identity.webrtc_bound.map(|bound| {
-            crate::machine::player::endpoint(bound, &identity.player, &identity.cert_der)
+            let cert_der = identity
+                .webrtc_dtls_cert()
+                .map(|cert| cert.certificate.as_slice())
+                .unwrap_or(&identity.cert_der);
+            crate::machine::player::endpoint(bound, &identity.player, cert_der)
         }),
         engine_pid: std::process::id(),
         broken: identity.broken.clone(),

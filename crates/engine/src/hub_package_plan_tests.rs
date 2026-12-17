@@ -32,7 +32,7 @@ fn package_plan_names_this_machines_cpu() {
         }
         let request = String::from_utf8(bytes).unwrap();
         assert!(request.starts_with("POST "));
-        let body = r#"{"release":"1.0","downloads":[],"package_interface":{},"pyproject":{},"uv_lock":{}}"#;
+        let body = r#"{"release":"1.0","downloads":[],"package_interface":{}}"#;
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
         request
     });
@@ -44,7 +44,7 @@ fn package_plan_names_this_machines_cpu() {
     let catalog = Catalog::new(&source).unwrap();
     assert_eq!(
         catalog
-            .install_plan("author", "example", "1.0", Some("3.12.12"))
+            .install_plan("author", "example", "1.0")
             .unwrap()
             .release,
         "1.0"
@@ -64,9 +64,6 @@ fn package_plan_names_this_machines_cpu() {
         query.get("cpu_arch").map(|v| v.as_ref()),
         Some(std::env::consts::ARCH)
     );
-    assert_eq!(
-        query.get("python_version").map(|v| v.as_ref()),
-        Some("3.12.12")
-    );
+    assert!(!query.contains_key("python_version"));
     assert_eq!(query.get("release").map(|v| v.as_ref()), Some("1.0"));
 }

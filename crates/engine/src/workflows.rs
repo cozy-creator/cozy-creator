@@ -3607,6 +3607,7 @@ mod tests {
             webrtc: None,
             player: crate::machine::player::Reach::default(),
             webrtc_bound: None,
+            webrtc_cert: std::sync::OnceLock::new(),
             store: store_dir,
             store_logs,
             logs,
@@ -3764,18 +3765,18 @@ mod tests {
     #[test]
     fn call_tool_chaining_resolves_run_outputs_and_artifacts_and_rejects_cross_workflow() {
         let dir = tempfile::tempdir().unwrap();
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
-        let key_b = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]);
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[11u8; 32]).unwrap();
+        let key_b = api::machine::capability::MlDsa65Keypair::from_seed(&[22u8; 32]).unwrap();
         let keys =
             crate::api::auth::Keys::fixed(vec![key_a.verifying_key(), key_b.verifying_key()]);
         let (_identity, runs) = test_runs_and_identity(dir.path(), "wf-worker-1", keys);
 
         let actor_a = VerifiedActor {
-            public_key: key_a.verifying_key().to_bytes(),
+            public_key: key_a.verifying_key().actor_bytes(),
             owner: false,
         };
         let actor_b = VerifiedActor {
-            public_key: key_b.verifying_key().to_bytes(),
+            public_key: key_b.verifying_key().actor_bytes(),
             owner: false,
         };
 
@@ -3940,18 +3941,18 @@ mod tests {
     #[test]
     fn emit_output_normalizes_refs_and_preserves_artifact_child_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[31u8; 32]);
-        let key_b = ed25519_dalek::SigningKey::from_bytes(&[32u8; 32]);
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[31u8; 32]).unwrap();
+        let key_b = api::machine::capability::MlDsa65Keypair::from_seed(&[32u8; 32]).unwrap();
         let keys =
             crate::api::auth::Keys::fixed(vec![key_a.verifying_key(), key_b.verifying_key()]);
         let (_identity, runs) = test_runs_and_identity(dir.path(), "wf-worker-2", keys);
 
         let actor_a = VerifiedActor {
-            public_key: key_a.verifying_key().to_bytes(),
+            public_key: key_a.verifying_key().actor_bytes(),
             owner: false,
         };
         let actor_b = VerifiedActor {
-            public_key: key_b.verifying_key().to_bytes(),
+            public_key: key_b.verifying_key().actor_bytes(),
             owner: false,
         };
 
@@ -4033,15 +4034,15 @@ mod tests {
         use tower_service::Service;
 
         let dir = tempfile::tempdir().unwrap();
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[41u8; 32]);
-        let key_b = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[41u8; 32]).unwrap();
+        let key_b = api::machine::capability::MlDsa65Keypair::from_seed(&[42u8; 32]).unwrap();
         let vk_a = key_a.verifying_key();
         let vk_b = key_b.verifying_key();
         let keys = crate::api::auth::Keys::read(
             vec![],
             move || {
                 Ok(crate::api::auth::HomeKeys {
-                    keys: vec![vk_a, vk_b],
+                    keys: vec![vk_a.clone(), vk_b.clone()],
                     tiers: HashMap::new(),
                 })
             },
@@ -4052,7 +4053,7 @@ mod tests {
         let worker_id = "wf-http-worker";
         let (identity, runs) = test_runs_and_identity(dir.path(), worker_id, keys);
         let actor_a = VerifiedActor {
-            public_key: vk_a.to_bytes(),
+            public_key: key_a.verifying_key().actor_bytes(),
             owner: false,
         };
 
@@ -4121,7 +4122,7 @@ mod tests {
             store.records.insert(wf_id.into(), record);
         }
 
-        let mint_cap = |key: &ed25519_dalek::SigningKey| -> String {
+        let mint_cap = |key: &api::machine::capability::MlDsa65Keypair| -> String {
             let token = crate::api::capability::mint(
                 key,
                 crate::api::capability::Grant {
@@ -4320,11 +4321,11 @@ mod tests {
     fn zero_trace_workflow_leases_preserve_shared_inputs_and_intermediates_until_exit_and_eviction()
     {
         let dir = tempfile::tempdir().unwrap();
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[51u8; 32]);
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[51u8; 32]).unwrap();
         let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
         let (_identity, runs) = test_runs_and_identity_mode(dir.path(), "wf-zt-worker", keys, true);
         let actor_a = VerifiedActor {
-            public_key: key_a.verifying_key().to_bytes(),
+            public_key: key_a.verifying_key().actor_bytes(),
             owner: false,
         };
         let owner = actor_id(actor_a);
@@ -4483,13 +4484,13 @@ mod tests {
     #[test]
     fn non_zero_trace_workflow_completion_and_eviction_preserves_persistent_objects() {
         let dir = tempfile::tempdir().unwrap();
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[61u8; 32]);
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[61u8; 32]).unwrap();
         let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
         let (_identity, runs) =
             test_runs_and_identity_mode(dir.path(), "wf-persist-worker", keys, false);
         assert!(!runs.service.engine.is_zero_trace());
         let actor_a = VerifiedActor {
-            public_key: key_a.verifying_key().to_bytes(),
+            public_key: key_a.verifying_key().actor_bytes(),
             owner: false,
         };
         let owner = actor_id(actor_a);

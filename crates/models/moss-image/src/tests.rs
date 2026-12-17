@@ -27,7 +27,6 @@ use crate::{
     LayoutRegion, MOSS_EDIT_DEFAULT_GUIDANCE, MOSS_EDIT_DEFAULT_STEPS, MOSS_MAX_REFERENCES,
     compile_layout_prompt, load_moss_composed_view_loras, load_moss_lora_from_checkpoint,
     load_moss_loras_from_checkpoint, pixel_box, resolve_moss_edit_dimensions,
-    rewrite_moss_prompt_mentions,
 };
 
 const MOSS_FAMILY_JSON: &str = include_str!("../../../tensorfs/families/moss.json");
@@ -691,49 +690,10 @@ fn prepare_moss_reference_rgb_scales_to_512_without_upscaling_or_cropping() {
 }
 
 #[test]
-fn rewrite_moss_prompt_mentions_matches_python_said_parity() {
+fn moss_edit_defaults_match_contract() {
     assert_eq!(MOSS_MAX_REFERENCES, 4);
     assert_eq!(MOSS_EDIT_DEFAULT_STEPS, 30);
     assert_eq!(MOSS_EDIT_DEFAULT_GUIDANCE, 4.0);
-
-    // 0 references -> unchanged.
-    assert_eq!(
-        rewrite_moss_prompt_mentions("a red <lantern>", &[]),
-        "a red <lantern>"
-    );
-
-    // 1 reference -> replace `<key>` with `key.replace('.', " ")`.
-    assert_eq!(
-        rewrite_moss_prompt_mentions("Put a party hat on <cat.1>", &["cat.1".into()]),
-        "Put a party hat on cat 1"
-    );
-    assert_eq!(
-        rewrite_moss_prompt_mentions(
-            "Make <my.pet.fox> jump over <my.pet.fox>'s shadow",
-            &["my.pet.fox".into()]
-        ),
-        "Make my pet fox jump over my pet fox's shadow"
-    );
-    assert_eq!(
-        rewrite_moss_prompt_mentions("Keep <other> untouched for <fox>", &["fox".into()]),
-        "Keep <other> untouched for fox"
-    );
-
-    // 2+ references -> replace `<key>` with 1-based `image {idx + 1}`.
-    assert_eq!(
-        rewrite_moss_prompt_mentions(
-            "Place <cat.1> onto <sofa.2> in sunlight",
-            &["cat.1".into(), "sofa.2".into()]
-        ),
-        "Place image 1 onto image 2 in sunlight"
-    );
-    assert_eq!(
-        rewrite_moss_prompt_mentions(
-            "Blend <a>, <b>, and <c> (leave <d>)",
-            &["a".into(), "b".into(), "c".into()]
-        ),
-        "Blend image 1, image 2, and image 3 (leave <d>)"
-    );
 }
 
 #[test]

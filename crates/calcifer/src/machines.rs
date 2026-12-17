@@ -40,10 +40,7 @@ use api::{
     ids::RunId,
     machine as v1,
 };
-use ed25519_dalek::{
-    SigningKey,
-    pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _},
-};
+use api::machine::capability::MlDsa65Keypair;
 use futures_util::StreamExt as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -822,11 +819,9 @@ impl Machines {
             )
         })?;
 
-        // Mint a fresh per-peer Ed25519 link key (`keys/links/<fingerprint>.pem`), never `owner.pem`.
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed).expect("the OS provides randomness");
-        let signing_key = SigningKey::from_bytes(&seed);
-        let public_key = URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes());
+        // Mint a fresh per-peer FIPS 204 ML-DSA-65 link key (`keys/links/<fingerprint>.pem`), never `owner.pem`.
+        let signing_key = MlDsa65Keypair::generate().map_err(|e| internal(e.to_string()))?;
+        let public_key = URL_SAFE_NO_PAD.encode(signing_key.public_key());
         let host_id = parsed.fp.to_string();
         let signature =
             v1::pair::sign_claim(&signing_key, &parsed.worker_id, &parsed.fp, &secret_bytes);
@@ -908,8 +903,14 @@ impl Machines {
             reason: None,
             tier: Some(claimed.tier),
         };
-        let kem = crate::machine_client::load_device_kem(&self.home);
-        let link = Link::new(row.endpoint.as_ref().expect("set"), signing_key, false, kem).map_err(|e| {
+        let scratch_secret = crate::machine_client::load_scratch_secret(&self.home);
+        let link = Link::new(
+            row.endpoint.as_ref().expect("set"),
+            signing_key,
+            false,
+            scratch_secret,
+        )
+        .map_err(|e| {
             Error::new(
                 Kind::Unavailable,
                 "machine_unreachable",
@@ -1384,53 +1385,55 @@ impl Machines {
         rows.into_iter().filter(|row| row.state != MachineState::Ended).map(|row| row.name).collect()
     }
 
-    /// Whether any non-local live machine is currently registered.
-    pub(crate) fn has_live_remote_machines(&self) -> bool {
-        self.store()
-            .live_machines()
-            .unwrap_or_default()
-            .into_iter()
-            .any(|row| row.name != "local" && row.state != MachineState::Ended)
-    }
-
-    /// Best-effort concurrent fan-out of `POST /v1/vault-scopes/{scope_id}/lock` across all known
-    /// live remote machines with a short bounded timeout so remote workers immediately flush
-    /// `journal.czvb1`, drop the project's SQLite connection, and zeroize `K_proj_remote` from RAM
-    /// without blocking local locking when a remote machine is offline/unreachable.
-    pub(crate) async fn lock_project_scope(&self, scope_id: &str, timeout: Duration) {
-        let rows = match self.store().live_machines() {
-            Ok(rows) => rows,
-            Err(_) => return,
+    /// Returns `(machine_name, worker_spki_id)` for every known live remote machine whose verified
+    /// TLS `SubjectPublicKeyInfo` digest has been observed in memory.
+    pub(crate) fn live_remote_spki_ids(&self) -> Vec<(String, [u8; 32])> {
+        let Ok(rows) = self.store().live_machines() else {
+            return Vec::new();
         };
-        let targets: Vec<(String, Link)> = rows
-            .into_iter()
+        rows.into_iter()
             .filter(|row| row.name != "local" && row.state != MachineState::Ended)
             .filter_map(|row| {
-                let link = self.calcifer.link(&row.name).ok().flatten()?;
-                Some((row.name, link))
+                let endpoint = row.endpoint?;
+                let spki_id = crate::machine_client::cached_pin_spki(endpoint.pin)?;
+                Some((row.name, spki_id))
+            })
+            .collect()
+    }
+
+    /// Best-effort concurrent fan-out of `POST /v1/vault-scopes/{scope_id_W}/lock` across the
+    /// given `(machine_name, scope_id_W)` targets with a short bounded timeout so remote workers
+    /// immediately flush `journal.czvb1`, drop the project's SQLite connection, and zeroize
+    /// `K_proj_worker_W` from RAM without blocking local locking when a remote machine is offline.
+    pub(crate) async fn lock_project_scopes(
+        &self,
+        targets: Vec<(String, String)>,
+        timeout: Duration,
+    ) {
+        let resolved: Vec<(String, Link, String)> = targets
+            .into_iter()
+            .filter_map(|(name, scope_id)| {
+                let link = self.calcifer.link(&name).ok().flatten()?;
+                Some((name, link, scope_id))
             })
             .collect();
-        if targets.is_empty() {
+        if resolved.is_empty() {
             return;
         }
-        let scope = scope_id.to_owned();
-        let futs = targets.into_iter().map(|(name, link)| {
-            let scope = scope.clone();
-            async move {
-                match tokio::time::timeout(timeout, link.lock_vault_scope(&scope)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(LinkError::NotFound)) => {}
-                    Ok(Err(LinkError::Refused { ref code, .. }))
-                        if matches!(
-                            code.as_str(),
-                            "vault_scope_not_found" | "vault_not_sealed" | "route_not_found"
-                        ) => {}
-                    Ok(Err(error)) => {
-                        tracing::debug!(machine = %name, scope = %scope, "remote project vault lock skipped: {error}");
-                    }
-                    Err(_) => {
-                        tracing::debug!(machine = %name, scope = %scope, "remote project vault lock timed out");
-                    }
+        let futs = resolved.into_iter().map(|(name, link, scope)| async move {
+            match tokio::time::timeout(timeout, link.lock_vault_scope(&scope)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(LinkError::NotFound)) => {}
+                Ok(Err(LinkError::Refused { ref code, .. }))
+                    if matches!(
+                        code.as_str(),
+                        "vault_scope_not_found" | "vault_not_sealed" | "route_not_found"
+                    ) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(machine = %name, scope = %scope, "remote project vault lock skipped: {error}");
+                }
+                Err(_) => {
+                    tracing::debug!(machine = %name, scope = %scope, "remote project vault lock timed out");
                 }
             }
         });
@@ -2074,23 +2077,6 @@ impl Machines {
                     warn!(machine = name, "updating peer addresses: {e}");
                 }
             }
-        }
-        if frame.vault_locked
-            && let Ok((_, Some(link), _, _)) = self.calcifer.machine(name)
-        {
-            let frame_for_unlock = frame.clone();
-            let machine_name = name.to_owned();
-            self.calcifer.spawn_task(async move {
-                match link.unlock_rental_from_frame(&frame_for_unlock).await {
-                    Ok(true) => {
-                        tracing::info!(machine = %machine_name, "auto-unlocked sealed rental vault after worker restart");
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(machine = %machine_name, "auto-unlocking sealed rental vault failed: {error}");
-                    }
-                }
-            });
         }
         self.calcifer.observe_warm(name, frame.warm.clone());
         self.calcifer.observe_downloads(name, &frame.activity);
@@ -3483,32 +3469,28 @@ pub(crate) fn valid_name(name: &str) -> Result<(), Error> {
     }
 }
 
-/// Mints an Ed25519 key at `path`.
-pub(crate) fn mint_key(path: &Path) -> Result<SigningKey, Error> {
-    let mut seed = [0; 32];
-    getrandom::fill(&mut seed).expect("the OS provides randomness");
-    let key = SigningKey::from_bytes(&seed);
+/// Mints a FIPS 204 `ML-DSA-65` key at `path`.
+pub(crate) fn mint_key(path: &Path) -> Result<MlDsa65Keypair, Error> {
+    let key = MlDsa65Keypair::generate().map_err(|e| internal(e.to_string()))?;
     write_key(path, &key)?;
     Ok(key)
 }
 
 /// Keeps `key` at `path`: PKCS#8 PEM, owner-only.
-pub(crate) fn write_key(path: &Path, key: &SigningKey) -> Result<(), Error> {
-    let pem = key
-        .to_pkcs8_pem(Default::default())
-        .map_err(|e| internal(e.to_string()))?;
+pub(crate) fn write_key(path: &Path, key: &MlDsa65Keypair) -> Result<(), Error> {
+    let pem = key.to_pkcs8_pem().map_err(|e| internal(e.to_string()))?;
     let dir = path.parent().unwrap_or(Path::new("."));
     durable::private_dir(dir)
         .and_then(|()| durable::replace(path, pem.as_bytes(), 0o600))
         .map_err(|e| internal(e.to_string()))
 }
 
-/// The key a machine's calls are signed with: a PKCS#8 PEM (this controller's owner key, a rental
-/// it ordered), or this computer's device key at a Hub (a rental another client ordered).
-pub(crate) fn signer(path: &Path) -> Result<SigningKey, Error> {
+/// The `ML-DSA-65` key a machine's calls are signed with: a PKCS#8 PEM (this controller's owner key,
+/// a per-peer link key, or a rental it ordered).
+pub(crate) fn signer(path: &Path) -> Result<MlDsa65Keypair, Error> {
     let raw = std::fs::read(path).ok();
-    let pem = raw.as_deref().and_then(|raw| SigningKey::from_pkcs8_pem(std::str::from_utf8(raw).ok()?).ok());
-    pem.or_else(|| Some(::api::hub::DeviceKey::read(raw.as_deref()?, "").ok()?.signing_key().clone()))
+    raw.as_deref()
+        .and_then(|raw| MlDsa65Keypair::from_pkcs8_pem(std::str::from_utf8(raw).ok()?).ok())
         .ok_or_else(|| {
             Error::new(
                 Kind::Credential,
@@ -3823,21 +3805,20 @@ mod fitting_tests {
 
     #[tokio::test]
     async fn join_uses_dedicated_link_key_and_end_removes_it_without_touching_owner() {
+        use api::machine::capability::MlDsa65Keypair;
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use ed25519_dalek::SigningKey;
         use engine::in_process::{InProcessMachine, LocalBootOptions};
-        use ed25519_dalek::pkcs8::{EncodePrivateKey as _, spki::der::pem::LineEnding};
 
         let dir = tempfile::tempdir().unwrap();
 
         // Host B: real home machine with remote listener enabled.
         let home_b = platform::paths::Home::under(&dir.path().join("home-b"));
         home_b.open().unwrap();
-        let owner_b = SigningKey::from_bytes(&[51_u8; 32]);
+        let owner_b = MlDsa65Keypair::from_seed(&[51_u8; 32]).unwrap();
         std::fs::create_dir_all(home_b.owner_key().parent().unwrap()).unwrap();
         std::fs::write(
             home_b.owner_key(),
-            owner_b.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes(),
+            owner_b.to_pkcs8_pem().unwrap().as_bytes(),
         )
         .unwrap();
         let mut cfg_b = api::config::Config::default();
@@ -3848,7 +3829,7 @@ mod fitting_tests {
         let host_b = InProcessMachine::boot_local(LocalBootOptions {
             home: home_b.clone(),
             config: cfg_b,
-            actor_public_key: owner_b.verifying_key().to_bytes(),
+            actor_public_key: owner_b.verifying_key().actor_bytes(),
             enable_webrtc: false,
             enable_remote_listener: true,
             on_restart: None,
@@ -3880,14 +3861,14 @@ mod fitting_tests {
         let home_a = platform::paths::Home::under(&dir.path().join("home-a"));
         home_a.open().unwrap();
         std::fs::create_dir_all(home_a.calcifer()).unwrap();
-        let owner_a = SigningKey::from_bytes(&[52_u8; 32]);
+        let owner_a = MlDsa65Keypair::from_seed(&[52_u8; 32]).unwrap();
         std::fs::create_dir_all(home_a.owner_key().parent().unwrap()).unwrap();
         std::fs::write(
             home_a.owner_key(),
-            owner_a.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes(),
+            owner_a.to_pkcs8_pem().unwrap().as_bytes(),
         )
         .unwrap();
-        let owner_a_pub = URL_SAFE_NO_PAD.encode(owner_a.verifying_key().to_bytes());
+        let owner_a_pub = URL_SAFE_NO_PAD.encode(owner_a.public_key());
         let calcifer_a = crate::Calcifer::open(&home_a.calcifer()).unwrap();
         let cfg_a = api::config::Config {
             hub_url: api::config::Origin::parse("http://127.0.0.1:9").unwrap(),
@@ -3909,7 +3890,7 @@ mod fitting_tests {
         let link_key_path = home_a.link_key(&host_b.cert_pin());
         assert!(link_key_path.is_file(), "link key file must be created");
         let link_signer = super::signer(&link_key_path).expect("load link key");
-        let link_pub = URL_SAFE_NO_PAD.encode(link_signer.verifying_key().to_bytes());
+        let link_pub = URL_SAFE_NO_PAD.encode(link_signer.public_key());
         assert_ne!(
             link_pub, owner_a_pub,
             "peer link key must NEVER equal owner.pem"

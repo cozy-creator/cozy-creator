@@ -1,18 +1,20 @@
 //! One-command home-farm pairing wire contract: single-use `cozy-pair://v1/...` tokens,
-//! offer/claim request & response envelopes, and Ed25519 claim proof of possession bound to
-//! `worker_id`, pinned TLS leaf `fingerprint`, and the pairing `secret`.
+//! offer/claim request & response envelopes, and pure FIPS 204 `ML-DSA-65` claim proof of
+//! possession bound to `worker_id`, pinned TLS leaf `fingerprint`, and the pairing `secret`.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
+use super::capability::{
+    ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_65_SIGNATURE_BYTES, MlDsa65Keypair, MlDsa65VerifyingKey,
+};
 use crate::{ids::Digest, node_status::PeerTier};
 
 /// URI prefix for single-use pairing tokens (`cozy-pair://v1/<base64url JSON>`).
 pub const PAIR_TOKEN_PREFIX: &str = "cozy-pair://v1/";
 
-/// Domain separation prefix for Ed25519 claim signatures:
-/// `"cozy-pair-claim/1\0" || worker_id || "\0" || fingerprint || "\0" || secret_bytes`.
-pub const PAIR_CLAIM_DOMAIN: &[u8] = b"cozy-pair-claim/1\0";
+/// Domain separation prefix for NIST FIPS 204 `ML-DSA-65` claim signatures:
+/// `"cozy-pair-claim-mldsa65/1\0" || worker_id || "\0" || fingerprint || "\0" || secret_bytes`.
+pub const PAIR_CLAIM_DOMAIN: &[u8] = b"cozy-pair-claim-mldsa65/1\0";
 
 /// Default pairing offer time-to-live (5 minutes).
 pub const DEFAULT_TTL_SECS: u64 = 300;
@@ -23,14 +25,14 @@ pub const MAX_TTL_SECS: u64 = 900;
 /// Maximum serialized token length accepted by [`PairingToken::decode`].
 pub const MAX_TOKEN_BYTES: usize = 8192;
 
-/// Why a pairing token or Ed25519 claim proof was rejected.
+/// Why a pairing token or `ML-DSA-65` claim proof was rejected.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PairError {
     #[error("invalid pairing token: {0}")]
     InvalidToken(String),
     #[error("pairing secret must be 32 bytes of unpadded base64url")]
     InvalidSecret,
-    #[error("public key must be 32 bytes of unpadded base64url Ed25519")]
+    #[error("public key must be {ML_DSA_65_PUBLIC_KEY_BYTES} bytes of unpadded base64url ML-DSA-65")]
     InvalidPublicKey,
     #[error("pairing claim signature is invalid")]
     InvalidSignature,
@@ -145,17 +147,18 @@ pub struct PairOfferResponse {
     pub worker_id: String,
 }
 
-/// `POST /v1/pair/claim`: unauthenticated over pinned TLS, verified by single-use secret + Ed25519 signature.
+/// `POST /v1/pair/claim`: unauthenticated over pinned PQ TLS, verified by single-use secret +
+/// FIPS 204 `ML-DSA-65` proof of possession.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairClaimRequest {
     /// Unpadded base64url 32-byte secret from the pairing token.
     pub secret: String,
-    /// Unpadded base64url 32-byte Ed25519 verifying key of the joining controller.
+    /// Unpadded base64url 1952-byte FIPS 204 `ML-DSA-65` verifying key of the joining controller.
     pub public_key: String,
     /// Human-readable device name persisted in `peers.json`.
     #[serde(default)]
     pub device_name: String,
-    /// Unpadded base64url 64-byte Ed25519 signature over [`claim_signing_payload`].
+    /// Unpadded base64url 3309-byte `ML-DSA-65` signature over [`claim_signing_payload`].
     pub signature: String,
 }
 
@@ -181,22 +184,21 @@ pub fn encode_secret(secret: &[u8; 32]) -> String {
     URL_SAFE_NO_PAD.encode(secret)
 }
 
-/// Decodes an unpadded base64url 32-byte Ed25519 verifying key.
-pub fn decode_public_key(encoded: &str) -> Result<VerifyingKey, PairError> {
+/// Decodes an unpadded base64url 1952-byte FIPS 204 `ML-DSA-65` verifying key.
+pub fn decode_public_key(encoded: &str) -> Result<MlDsa65VerifyingKey, PairError> {
     let raw = URL_SAFE_NO_PAD
         .decode(encoded.trim())
         .map_err(|_| PairError::InvalidPublicKey)?;
-    let bytes = <[u8; 32]>::try_from(raw).map_err(|_| PairError::InvalidPublicKey)?;
-    VerifyingKey::from_bytes(&bytes).map_err(|_| PairError::InvalidPublicKey)
+    MlDsa65VerifyingKey::from_bytes(&raw).map_err(|_| PairError::InvalidPublicKey)
 }
 
-/// Encodes an Ed25519 verifying key as unpadded base64url.
-pub fn encode_public_key(key: &VerifyingKey) -> String {
-    URL_SAFE_NO_PAD.encode(key.to_bytes())
+/// Encodes a FIPS 204 `ML-DSA-65` verifying key as unpadded base64url.
+pub fn encode_public_key(key: &MlDsa65VerifyingKey) -> String {
+    URL_SAFE_NO_PAD.encode(key.as_bytes())
 }
 
-/// Builds the canonical Ed25519 claim signing message:
-/// `"cozy-pair-claim/1\0" || worker_id || "\0" || fingerprint || "\0" || secret_bytes`.
+/// Builds the canonical FIPS 204 `ML-DSA-65` claim signing message:
+/// `"cozy-pair-claim-mldsa65/1\0" || worker_id || "\0" || fingerprint || "\0" || secret_bytes`.
 pub fn claim_signing_payload(
     worker_id: &str,
     fingerprint: &Digest,
@@ -215,19 +217,22 @@ pub fn claim_signing_payload(
     msg
 }
 
-/// Signs a pairing claim using `key`, returning the unpadded base64url Ed25519 signature.
+/// Signs a pairing claim using `key` (`ML-DSA-65`), returning the unpadded base64url signature
+/// (3309 raw bytes).
 pub fn sign_claim(
-    key: &SigningKey,
+    key: &MlDsa65Keypair,
     worker_id: &str,
     fingerprint: &Digest,
     secret_bytes: &[u8; 32],
 ) -> String {
     let payload = claim_signing_payload(worker_id, fingerprint, secret_bytes);
-    let sig = key.sign(&payload);
-    URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    let sig = key
+        .sign(&payload)
+        .expect("ML-DSA-65 signing with a valid keypair succeeds");
+    URL_SAFE_NO_PAD.encode(sig)
 }
 
-/// Verifies a pairing claim's Ed25519 signature strictly against `public_key`, bound to
+/// Verifies a pairing claim's `ML-DSA-65` signature strictly against `public_key`, bound to
 /// `worker_id`, `fingerprint`, and `secret_bytes`.
 pub fn verify_claim(
     public_key: &str,
@@ -235,15 +240,17 @@ pub fn verify_claim(
     worker_id: &str,
     fingerprint: &Digest,
     secret_bytes: &[u8; 32],
-) -> Result<VerifyingKey, PairError> {
+) -> Result<MlDsa65VerifyingKey, PairError> {
     let verifying = decode_public_key(public_key)?;
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(signature.trim())
         .map_err(|_| PairError::InvalidSignature)?;
-    let sig = Signature::from_slice(&sig_bytes).map_err(|_| PairError::InvalidSignature)?;
+    if sig_bytes.len() != ML_DSA_65_SIGNATURE_BYTES {
+        return Err(PairError::InvalidSignature);
+    }
     let payload = claim_signing_payload(worker_id, fingerprint, secret_bytes);
     verifying
-        .verify_strict(&payload, &sig)
+        .verify_strict(&payload, &sig_bytes)
         .map_err(|_| PairError::InvalidSignature)?;
     Ok(verifying)
 }
@@ -285,13 +292,11 @@ mod tests {
         assert_eq!(decoded.name.as_deref(), Some("studio-box"));
         assert_eq!(decoded.expires_at_ms, 1_700_000_300_000);
 
-        // Reject invalid prefix.
         assert!(matches!(
             PairingToken::decode("https://example.com"),
             Err(PairError::InvalidToken(_))
         ));
 
-        // Reject empty addresses.
         let mut empty_addrs = token.clone();
         empty_addrs.addrs.clear();
         assert!(matches!(
@@ -299,7 +304,6 @@ mod tests {
             Err(PairError::InvalidToken(_))
         ));
 
-        // Reject unknown tier.
         let mut unknown_tier = token.clone();
         unknown_tier.tier = PeerTier::Unknown;
         assert!(matches!(
@@ -307,7 +311,6 @@ mod tests {
             Err(PairError::InvalidToken(_))
         ));
 
-        // Reject wrong secret length.
         let mut short_secret = token;
         short_secret.secret = URL_SAFE_NO_PAD.encode([1u8; 16]);
         assert!(matches!(
@@ -318,9 +321,9 @@ mod tests {
 
     #[test]
     fn claim_signature_binds_worker_id_fingerprint_and_secret() {
-        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let key = MlDsa65Keypair::from_seed(&[7u8; 32]).unwrap();
         let pub_b64 = encode_public_key(&key.verifying_key());
-        let other_key = SigningKey::from_bytes(&[9u8; 32]);
+        let other_key = MlDsa65Keypair::from_seed(&[9u8; 32]).unwrap();
         let other_pub = encode_public_key(&other_key.verifying_key());
 
         let fp = Digest::of(b"leaf-a");
@@ -332,28 +335,26 @@ mod tests {
         let verified = verify_claim(&pub_b64, &sig, "local", &fp, &secret).unwrap();
         assert_eq!(verified, key.verifying_key());
 
-        // Wrong fingerprint must fail.
-        assert!(matches!(
+        assert_eq!(
             verify_claim(&pub_b64, &sig, "local", &wrong_fp, &secret),
             Err(PairError::InvalidSignature)
-        ));
-
-        // Wrong worker_id must fail.
-        assert!(matches!(
+        );
+        assert_eq!(
             verify_claim(&pub_b64, &sig, "other-worker", &fp, &secret),
             Err(PairError::InvalidSignature)
-        ));
-
-        // Wrong secret must fail.
-        assert!(matches!(
+        );
+        assert_eq!(
             verify_claim(&pub_b64, &sig, "local", &fp, &wrong_secret),
             Err(PairError::InvalidSignature)
-        ));
-
-        // Wrong public key must fail.
-        assert!(matches!(
+        );
+        assert_eq!(
             verify_claim(&other_pub, &sig, "local", &fp, &secret),
             Err(PairError::InvalidSignature)
-        ));
+        );
+        // Legacy 32-byte public key rejected.
+        assert_eq!(
+            verify_claim(&URL_SAFE_NO_PAD.encode([1u8; 32]), &sig, "local", &fp, &secret),
+            Err(PairError::InvalidPublicKey)
+        );
     }
 }

@@ -10,7 +10,7 @@ use std::{
 };
 
 use api::{ids::Digest, machine as v1};
-use ed25519_dalek::SigningKey;
+use api::machine::capability::MlDsa65Keypair;
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
 
 use crate::{
@@ -101,12 +101,15 @@ impl Link {
     /// rental lacks `FINGERPRINT_AUTH_V1`); peers and home machines always use `sha256:<pin>`.
     pub(crate) fn new(
         endpoint: &store::Endpoint,
-        key: SigningKey,
+        key: MlDsa65Keypair,
         is_rental: bool,
-        kem: Option<Arc<project_vault::wrap::MlKem1024Keypair>>,
+        scratch_secret: Option<Arc<project_vault::wrap::ScratchVaultSecret>>,
     ) -> Result<Self, LinkError> {
         Ok(Self::from_machine(Arc::new(RemoteMachine::new(
-            endpoint, key, is_rental, kem,
+            endpoint,
+            key,
+            is_rental,
+            scratch_secret,
         )?)))
     }
 
@@ -299,15 +302,6 @@ impl Link {
         req: &v1::SavedOutputsRequest,
     ) -> Result<v1::SavedOutputsResponse, LinkError> {
         Ok(self.machine.mark_outputs_saved(req).await?)
-    }
-
-    /// Proactively unlocks the `__rental__` scope when a `StatusFrame` reports `vault_locked` and
-    /// carries a wrapped ML-KEM-1024 slot for this device.
-    pub(crate) async fn unlock_rental_from_frame(
-        &self,
-        frame: &v1::StatusFrame,
-    ) -> Result<bool, LinkError> {
-        Ok(self.machine.unlock_rental_from_frame(frame).await?)
     }
 
     /// Locks a remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`).

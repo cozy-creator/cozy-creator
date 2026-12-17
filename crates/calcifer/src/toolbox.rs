@@ -782,7 +782,8 @@ fn resolve_hub_wasm_metadata(
         .map(str::to_owned)
         .or_else(|| {
             wasm_meta
-                .get("wit_version")
+                .get("world")
+                .or_else(|| wasm_meta.get("wit_version"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -797,7 +798,7 @@ fn resolve_hub_wasm_metadata(
 
 fn discover_sibling_interface(wasm_path: &Path) -> Result<PathBuf, Error> {
     let parent = wasm_path.parent().unwrap_or_else(|| Path::new("."));
-    for candidate in ["interface.json", "package_interface.json"] {
+    for candidate in ["manifest.json", "interface.json", "package_interface.json"] {
         let path = parent.join(candidate);
         if path.exists() {
             return Ok(path);
@@ -806,7 +807,7 @@ fn discover_sibling_interface(wasm_path: &Path) -> Result<PathBuf, Error> {
     Err(Error::validation(
         "package_interface_missing",
         format!(
-            "No interface.json or package_interface.json found next to {}; pass `interface_path` or `package_interface`.",
+            "No manifest.json, interface.json, or package_interface.json found next to {}; pass `interface_path` or `package_interface`.",
             wasm_path.display()
         ),
     ))
