@@ -662,20 +662,6 @@ __global__ void conv1d_depthwise_halo_f32_kernel(
     }
 }
 
-__global__ void add_bias_f32_kernel(
-    float* __restrict__ y,
-    const float* __restrict__ bias,
-    int64_t rows,
-    int cols) {
-    const int64_t total = rows * cols;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         idx < total;
-         idx += stride) {
-        y[idx] += bias[idx % cols];
-    }
-}
-
 __global__ void add_nchw_bias_f32_kernel(
     float* __restrict__ y,
     const float* __restrict__ bias,
@@ -1211,27 +1197,6 @@ STRASSEN_EXPORT int strassen_conv1d_depthwise_f32(
     return strassen_conv1d_f32(
         x, weight, bias, out, batch, channels, l_in, channels, kernel, stride,
         pad_left, pad_right, dilation, channels, pad_mode, stream);
-}
-
-STRASSEN_EXPORT int strassen_add_bias_f32(
-    float* y,
-    const float* bias,
-    int64_t rows,
-    int cols,
-    cudaStream_t stream) {
-    if (rows < 0 || cols <= 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    if (rows == 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    if (y == nullptr || bias == nullptr) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    constexpr int kThreads = 256;
-    const unsigned int blocks = strassen_audio::grid_1d(rows * cols, kThreads);
-    strassen_audio::add_bias_f32_kernel<<<blocks, kThreads, 0, stream>>>(y, bias, rows, cols);
-    return static_cast<int>(cudaGetLastError());
 }
 
 STRASSEN_EXPORT int strassen_add_nchw_bias_f32(

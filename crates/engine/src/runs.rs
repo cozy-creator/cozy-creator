@@ -1808,7 +1808,7 @@ impl Runs {
             return None;
         }
         let asker = self.asker(id, spec);
-        let mut request = self.request(id, None, Some((package.clone(), release.clone(), digest.clone(), card.clone())), hub.clone(), &asker, "", &[], "");
+        let mut request = self.request(id, None, Some((package.clone(), release.clone(), digest.clone(), card.clone())), hub.clone(), &asker, "", &[], "", &Value::Null);
         request.card = self.sent_card(actor, card).ok()?;
         request.wasm_object = self.sent_wasm(actor, request.card.as_deref()).ok().flatten();
         if self.publisher.held_installation(&self.service, actor, &request).ok()?.is_some() {
@@ -2472,7 +2472,7 @@ impl Runs {
                         None => None,
                     };
                     let (hub, models) = (spec.hub.clone(), spec.models.clone());
-                    runs.resolve(&actor, "", held, None, hub, &runs.asker("", &spec), &spec.entrypoint, &models, &spec.lane, None, None)
+                    runs.resolve(&actor, "", held, None, hub, &runs.asker("", &spec), &spec.entrypoint, &models, &spec.lane, &Value::Null, None, None)
                 })();
             match prepared {
                 Ok(crate::published::Prepared { installation, plan: Some(plan), held: resolved, leases: prepared_leases, .. }) if plan.degree > 0 && !plan.slots.is_empty() => {
