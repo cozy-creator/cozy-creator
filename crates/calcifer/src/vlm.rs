@@ -17,7 +17,7 @@ use std::{
 };
 
 use ::api::{
-    calcifer::{Agreed, Event, GpuWait, On, Progress, Run, RunRequest, Status},
+    calcifer::{Agreed, Event, On, Run, RunRequest, Status},
     error::{Error, Kind},
     ids::RunId,
 };
@@ -52,12 +52,9 @@ pub(crate) fn default_qwen4_checkpoint() -> &'static str {
         })
         .as_str()
 }
-/// Default upper bound for active generation stall timeout on a Calcifer VLM run.
+/// Default timeout field kept for caller compatibility; `qwen4/ask` runs are judged by engine
+/// liveness evidence rather than a Calcifer wall-clock timeout (cl-1375, design/liveness.md §2).
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
-/// Maximum cumulative cold-start budget while a remote GPU run is queued, downloading weights
-/// (such as the default Qwen4-35B checkpoint on a fresh pod), or starting its executor before
-/// emitting its first output token.
-pub(crate) const COLD_START_TIMEOUT: Duration = Duration::from_secs(600);
 /// Fallback run-store poll interval while streaming a Calcifer VLM run so terminal status is
 /// observed promptly even if a broadcast lifecycle event was missed or delayed.
 const RUN_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -378,183 +375,11 @@ impl Drop for CalciferRunGuard {
     }
 }
 
-/// Tracks the furthest real forward progress observed on a remote Calcifer VLM run so pure
-/// local ETA countdown ticks (`Event::Progress` with unchanged stage/bytes/steps/timestamp)
-/// cannot mask a genuinely stalled download or generation.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ProgressWatermark {
-    stage: String,
-    bytes_done: u64,
-    completed: u64,
-    at_ms: i64,
-}
-
-impl ProgressWatermark {
-    fn advance(&mut self, progress: &Progress) -> bool {
-        if self.stage != progress.stage {
-            self.stage.clone_from(&progress.stage);
-            self.bytes_done = progress.bytes_done;
-            self.completed = progress.completed;
-            self.at_ms = self.at_ms.max(progress.at_ms);
-            return true;
-        }
-        let moved = progress.bytes_done > self.bytes_done
-            || progress.completed > self.completed
-            || (progress.at_ms > 0 && progress.at_ms > self.at_ms);
-        if moved {
-            self.bytes_done = self.bytes_done.max(progress.bytes_done);
-            self.completed = self.completed.max(progress.completed);
-            self.at_ms = self.at_ms.max(progress.at_ms);
-        }
-        moved
-    }
-}
-
-fn is_healthy_wait_reason(reason: &str) -> bool {
-    let lower = reason.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return true;
-    }
-    !(lower.contains("hasn't answered")
-        || lower.contains("has been failing")
-        || lower.contains("is ending")
-        || lower.contains("shut itself down")
-        || lower.contains("can't start"))
-}
-
-/// Two-phase timeout tracker for remote Calcifer `qwen4/ask` runs:
-/// - **Cold-start phase** (before the first output token): starts with an idle stall window of
-///   `stall_timeout` (default 90s) and resets that window whenever real forward progress arrives
-///   (lifecycle transitions, advancing download/load progress, healthy queue/GPU wait updates, or
-///   startup logs), bounded by a hard `cold_start_timeout` ceiling (default 600s).
-/// - **Active generation phase** (after the first output token): resets the `stall_timeout`
-///   window on every non-empty token delta or advancing progress event, bounded by a hard
-///   `generation_ceiling` from the first token so a stalled generator still fails after 90s.
-#[derive(Clone, Debug)]
-struct CalciferRunTimeout {
-    stall_timeout: Duration,
-    generation_ceiling: Duration,
-    cold_start_deadline: Instant,
-    generation_deadline: Option<Instant>,
-    stall_deadline: Instant,
-    saw_output: bool,
-    watermark: ProgressWatermark,
-    last_lifecycle: Option<(Status, Option<String>)>,
-    last_waiting: Option<(String, Option<GpuWait>)>,
-}
-
-impl CalciferRunTimeout {
-    fn new(now: Instant, stall_timeout: Duration, cold_start_timeout: Duration) -> Self {
-        let cold_cap = cold_start_timeout.max(stall_timeout);
-        Self {
-            stall_timeout,
-            generation_ceiling: cold_cap,
-            cold_start_deadline: now + cold_cap,
-            generation_deadline: None,
-            stall_deadline: now + stall_timeout,
-            saw_output: false,
-            watermark: ProgressWatermark::default(),
-            last_lifecycle: None,
-            last_waiting: None,
-        }
-    }
-
-    fn seed_from_run(&mut self, run: &Run) {
-        self.last_lifecycle = Some((run.status, run.machine_state.clone()));
-        if let Some(progress) = run.progress.as_ref() {
-            let _ = self.watermark.advance(progress);
-        }
-        if let Some(waiting) = run.waiting.as_ref() {
-            self.last_waiting = Some((waiting.clone(), None));
-        }
-    }
-
-    fn deadline(&self) -> Instant {
-        match self.generation_deadline {
-            Some(gen_cap) => self.stall_deadline.min(gen_cap),
-            None => self.stall_deadline.min(self.cold_start_deadline),
-        }
-    }
-
-    fn in_cold_start(&self) -> bool {
-        !self.saw_output
-    }
-
-    fn on_output_delta(&mut self, now: Instant) {
-        if !self.saw_output {
-            self.saw_output = true;
-            self.generation_deadline = Some(now + self.generation_ceiling);
-        }
-        self.stall_deadline = now + self.stall_timeout;
-    }
-
-    fn on_run_snapshot(&mut self, run: &Run, now: Instant) {
-        let state_key = (run.status, run.machine_state.clone());
-        let state_changed = self.last_lifecycle.as_ref() != Some(&state_key);
-        if state_changed {
-            self.last_lifecycle = Some(state_key);
-        }
-        let progress_moved = run
-            .progress
-            .as_ref()
-            .is_some_and(|progress| self.watermark.advance(progress));
-        if progress_moved || (state_changed && !self.saw_output) {
-            self.stall_deadline = now + self.stall_timeout;
-        }
-    }
-
-    fn on_event(&mut self, event: &Event, now: Instant) {
-        match event {
-            Event::OutputTextDelta { delta, .. } => {
-                if !delta.is_empty() {
-                    self.on_output_delta(now);
-                }
-            }
-            Event::Progress { progress } => {
-                if self.watermark.advance(progress) {
-                    self.stall_deadline = now + self.stall_timeout;
-                }
-            }
-            Event::Created { run, .. }
-            | Event::Queued { run, .. }
-            | Event::InProgress { run, .. } => {
-                self.on_run_snapshot(run, now);
-            }
-            Event::Waiting { reason, gpus } => {
-                if !self.saw_output {
-                    let wait_key = (reason.clone(), *gpus);
-                    let changed = self.last_waiting.as_ref() != Some(&wait_key);
-                    self.last_waiting = Some(wait_key);
-                    if changed && is_healthy_wait_reason(reason) {
-                        self.stall_deadline = now + self.stall_timeout;
-                    }
-                }
-            }
-            Event::Log { text, .. } => {
-                if !self.saw_output && !text.trim().is_empty() {
-                    self.stall_deadline = now + self.stall_timeout;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn timeout_error(&self) -> Error {
-        let message = if self.in_cold_start() {
-            "Timed out waiting for VLM model download or startup on GPU machine."
-        } else {
-            "Timed out waiting for VLM tokens from GPU machine."
-        };
-        Error::new(Kind::Unavailable, "vlm_timeout", message)
-    }
-}
-
 struct CalciferRunStreamState {
     guard: CalciferRunGuard,
     tail: broadcast::Receiver<(RunId, Event)>,
     stop: watch::Receiver<bool>,
     cancel: Option<watch::Receiver<bool>>,
-    timeout: CalciferRunTimeout,
     next_poll: Instant,
     stripper: ThinkStripper,
     emitted_raw: String,
@@ -637,23 +462,6 @@ fn vlm_preparing_error(run: &Run) -> Error {
         .remedy("Wait for preparation to complete and retry.")
 }
 
-fn prep_timeout_error(run: Option<&Run>) -> Error {
-    let message = match run {
-        Some(run) => match run.machine.as_deref().filter(|m| !m.trim().is_empty()) {
-            Some(m) => format!(
-                "Timed out waiting for machine {m} preparation ({}) to finish.",
-                run.target
-            ),
-            None => format!(
-                "Timed out waiting for Calcifer preparation ({}) to finish.",
-                run.target
-            ),
-        },
-        None => "Timed out waiting for preparation to finish before starting VLM.".to_owned(),
-    };
-    Error::new(Kind::Unavailable, "vlm_timeout", message)
-}
-
 fn prep_stream_closed_error(run: &Run) -> Error {
     let target = match run.machine.as_deref().filter(|m| !m.trim().is_empty()) {
         Some(m) => format!("machine {m} preparation ({})", run.target),
@@ -711,7 +519,6 @@ async fn wait_for_preparing_run<F>(
     tail: &mut broadcast::Receiver<(RunId, Event)>,
     stop: &mut watch::Receiver<bool>,
     mut cancel: Option<&mut watch::Receiver<bool>>,
-    prep_deadline: Instant,
     lookup_run: F,
 ) -> Result<(), Error>
 where
@@ -723,6 +530,8 @@ where
         PrepareOutcome::Pending => {}
     }
 
+    // Cl-1375: rely on the preparation run's own lifecycle/liveness events and user cancel,
+    // never a 600 s wall-clock `prep_deadline` that kills a slow package install or update.
     loop {
         let received = tokio::select! {
             biased;
@@ -739,9 +548,6 @@ where
                     "canceled",
                     "VLM request was canceled.",
                 ));
-            }
-            () = tokio::time::sleep_until(prep_deadline) => {
-                return Err(prep_timeout_error(Some(run)));
             }
             ev = tail.recv() => ev,
         };
@@ -789,15 +595,12 @@ fn reconcile_run_snapshot(st: &mut CalciferRunStreamState, include_live_text: bo
     let Ok(run) = st.guard.api.calcifer.record(&row) else {
         return;
     };
-    let now = Instant::now();
-    st.timeout.on_run_snapshot(&run, now);
     let terminal = is_terminal_status(run.status);
     if (include_live_text || terminal)
         && let Some(first_text) = run.text.first()
         && let Some(rest) = first_text.text.strip_prefix(st.emitted_raw.as_str())
         && !rest.is_empty()
     {
-        st.timeout.on_output_delta(now);
         st.emitted_raw.push_str(rest);
         let visible = st.stripper.push(rest);
         if !visible.is_empty() {
@@ -845,7 +648,6 @@ async fn stream_calcifer_run(
     checkpoint: &str,
     req: ChatRequest,
 ) -> Result<BoxStream<'static, Result<String, Error>>, Error> {
-    let req_timeout = req.timeout;
     let mut image_digests = Vec::with_capacity(req.images.len());
     for img in &req.images {
         if let Some(sha) = &img.file_sha256 {
@@ -904,7 +706,6 @@ async fn stream_calcifer_run(
     let mut stop = api.stop_signal();
     let mut cancel = req.cancel;
     let mut prepare_state = PrepareRetryState::new(MAX_PREPARE_ATTEMPTS);
-    let prep_deadline = Instant::now() + COLD_START_TIMEOUT.max(req_timeout);
 
     let (submitted, tail) = loop {
         if *stop.borrow() {
@@ -920,9 +721,6 @@ async fn stream_calcifer_run(
                 "canceled",
                 "VLM request was canceled.",
             ));
-        }
-        if Instant::now() >= prep_deadline {
-            return Err(prep_timeout_error(None));
         }
 
         let mut tail = api.calcifer.subscribe();
@@ -940,7 +738,7 @@ async fn stream_calcifer_run(
             PrepareStep::WaitAndRetry => {
                 // Preparation runs are shared machine/daemon maintenance runs, NOT owned by this
                 // single VLM request. Intentionally do NOT attach `CalciferRunGuard`, so caller
-                // cancellation or timeout simply stops waiting without canceling the shared update.
+                // cancellation simply stops waiting without canceling the shared update.
                 tracing::info!(
                     run = %submitted.run.id,
                     machine = submitted.run.machine.as_deref().unwrap_or(""),
@@ -954,7 +752,6 @@ async fn stream_calcifer_run(
                     &mut tail,
                     &mut stop,
                     cancel.as_mut(),
-                    prep_deadline,
                     |run_id| {
                         api.calcifer
                             .run_store(run_id.as_str())
@@ -968,11 +765,6 @@ async fn stream_calcifer_run(
             }
         }
     };
-
-    // Give the actual `qwen4/ask` run its own fresh cold-start/stall timeout budget independent of
-    // any time spent waiting for machine or daemon preparation above.
-    let mut timeout = CalciferRunTimeout::new(Instant::now(), req_timeout, COLD_START_TIMEOUT);
-    timeout.seed_from_run(&submitted.run);
 
     let mut pending = VecDeque::new();
     let mut stripper = ThinkStripper::default();
@@ -1010,7 +802,6 @@ async fn stream_calcifer_run(
         tail,
         stop,
         cancel,
-        timeout,
         next_poll: Instant::now() + RUN_POLL_INTERVAL,
         stripper,
         emitted_raw: String::new(),
@@ -1029,15 +820,12 @@ async fn stream_calcifer_run(
             if st.done {
                 return None;
             }
-            let deadline = st.timeout.deadline();
-            let poll_at = st.next_poll.min(deadline);
+            // Cl-1375: rely on the machine's liveness/hang evidence and user cancel, never a
+            // Calcifer 90 s / 600 s wall-clock kill during cold 35B downloads or slow token streams.
+            let poll_at = st.next_poll;
             let received = tokio::select! {
                 ev = st.tail.recv() => Some(ev),
-                () = tokio::time::sleep_until(poll_at), if poll_at < deadline => None,
-                () = tokio::time::sleep_until(deadline) => {
-                    st.done = true;
-                    return Some((Err(st.timeout.timeout_error()), st));
-                }
+                () = tokio::time::sleep_until(poll_at) => None,
                 () = wait_canceled(Some(&mut st.stop)) => {
                     st.done = true;
                     return Some((Err(Error::new(Kind::Unavailable, "calcifer_stopping", "Calcifer is stopping.")), st));
@@ -1056,9 +844,7 @@ async fn stream_calcifer_run(
 
             match received {
                 Ok((id, event)) if id == st.guard.id => {
-                    let now = Instant::now();
-                    st.next_poll = now + RUN_POLL_INTERVAL;
-                    st.timeout.on_event(&event, now);
+                    st.next_poll = Instant::now() + RUN_POLL_INTERVAL;
                     match event {
                         Event::OutputTextDelta { delta, .. } => {
                             if !delta.is_empty() {
@@ -1180,7 +966,6 @@ mod tests {
     // Note: select_vlm_machine and its tests were removed in cl-1382; VLM runs are now
     // submitted unpinned and placed through Calcifer's unified soonest-finish placement path.
 
-    const GIB: u64 = 1024 * 1024 * 1024;
 
     #[tokio::test]
     async fn vlm_resolve_is_unpinned_and_never_refuses_vlm_unavailable_cl1382() {
@@ -1211,172 +996,6 @@ mod tests {
 
         machines.close();
         calcifer.close();
-    }
-
-    fn test_run_snapshot(status: &str, machine_state: Option<&str>) -> Run {
-        serde_json::from_value(json!({
-            "id": "run-vlm-cold-1",
-            "number": 1,
-            "kind": "call",
-            "target": "qwen4/ask",
-            "hub": "https://tensorhub.com",
-            "machine": "kanao",
-            "status": status,
-            "machine_state": machine_state,
-            "created_at_ms": 1_000,
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn calcifer_run_timeout_extends_through_cold_download_and_enforces_stall_and_cap() {
-        let t0 = Instant::now();
-        let mut tracker = CalciferRunTimeout::new(t0, DEFAULT_TIMEOUT, COLD_START_TIMEOUT);
-        assert!(tracker.in_cold_start());
-        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(90));
-
-        // Seed queued state; duplicate queued event does not extend the deadline.
-        tracker.seed_from_run(&test_run_snapshot("queued", Some("queued")));
-        tracker.on_event(
-            &Event::Queued {
-                sequence_number: 1,
-                run: test_run_snapshot("queued", Some("queued")),
-            },
-            t0 + Duration::from_secs(30),
-        );
-        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(90));
-
-        // Transition into downloading + advancing bytes pushes the 90s stall window past 90s!
-        tracker.on_event(
-            &Event::InProgress {
-                sequence_number: 2,
-                run: test_run_snapshot("in_progress", Some("downloading")),
-            },
-            t0 + Duration::from_secs(40),
-        );
-        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(130));
-
-        // Actively downloading 36.9 GB across 240s succeeds without hitting the 90s timeout.
-        tracker.on_event(
-            &Event::Progress {
-                progress: Progress {
-                    stage: "downloading weights".into(),
-                    bytes_done: 10 * GIB,
-                    bytes_total: 37 * GIB,
-                    at_ms: 100_000,
-                    ..Default::default()
-                },
-            },
-            t0 + Duration::from_secs(100),
-        );
-        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(190));
-
-        // Pure local ETA countdown ticks with unchanged stage/bytes/steps/at_ms must NOT extend!
-        tracker.on_event(
-            &Event::Progress {
-                progress: Progress {
-                    stage: "downloading weights".into(),
-                    bytes_done: 10 * GIB,
-                    bytes_total: 37 * GIB,
-                    at_ms: 100_000,
-                    eta_s: Some(120),
-                    ..Default::default()
-                },
-            },
-            t0 + Duration::from_secs(150),
-        );
-        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(190));
-
-        // Unhealthy machine wait ("hasn't answered") must NOT extend the stall window.
-        tracker.on_event(
-            &Event::Waiting {
-                reason: "kanao hasn't answered for 30s".into(),
-                gpus: None,
-            },
-            t0 + Duration::from_secs(170),
-        );
-        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(190));
-
-        // Advancing bytes again extends the stall window cleanly.
-        tracker.on_event(
-            &Event::Progress {
-                progress: Progress {
-                    stage: "downloading weights".into(),
-                    bytes_done: 37 * GIB,
-                    bytes_total: 37 * GIB,
-                    at_ms: 180_000,
-                    ..Default::default()
-                },
-            },
-            t0 + Duration::from_secs(180),
-        );
-        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(270));
-
-        // Stage change into startup resets per-stage byte counters so later progress still counts.
-        tracker.on_event(
-            &Event::Progress {
-                progress: Progress {
-                    stage: "starting the executor".into(),
-                    at_ms: 240_000,
-                    ..Default::default()
-                },
-            },
-            t0 + Duration::from_secs(240),
-        );
-        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(330));
-
-        // Cold-start cumulative budget is still hard-capped at COLD_START_TIMEOUT (600s).
-        tracker.on_event(
-            &Event::Log {
-                sequence_number: 3,
-                at_ms: 560_000,
-                level: "info".into(),
-                text: "loading model shards".into(),
-            },
-            t0 + Duration::from_secs(560),
-        );
-        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(600));
-        let cold_err = tracker.timeout_error();
-        assert_eq!(cold_err.kind, Kind::Unavailable);
-        assert_eq!(cold_err.code, "vlm_timeout");
-
-        // Once the first output token arrives, active generation gets a fresh 90s stall window,
-        // and idle logs no longer extend it.
-        tracker.on_event(
-            &Event::OutputTextDelta {
-                output_index: 0,
-                item_id: "text".into(),
-                delta: "A cinematic".into(),
-            },
-            t0 + Duration::from_secs(570),
-        );
-        assert!(!tracker.in_cold_start());
-        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(660));
-
-        tracker.on_event(
-            &Event::Log {
-                sequence_number: 4,
-                at_ms: 600_000,
-                level: "info".into(),
-                text: "debug noise".into(),
-            },
-            t0 + Duration::from_secs(600),
-        );
-        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(660));
-
-        // Another token resets the active generation 90s stall timer.
-        tracker.on_event(
-            &Event::OutputTextDelta {
-                output_index: 0,
-                item_id: "text".into(),
-                delta: " shot".into(),
-            },
-            t0 + Duration::from_secs(610),
-        );
-        assert_eq!(tracker.deadline(), t0 + Duration::from_secs(700));
-        let gen_err = tracker.timeout_error();
-        assert_eq!(gen_err.kind, Kind::Unavailable);
-        assert_eq!(gen_err.code, "vlm_timeout");
     }
 
     fn test_prep_run_snapshot(
@@ -1443,28 +1062,12 @@ mod tests {
         assert_eq!(daemon_err.code, "vlm_preparing");
         assert!(daemon_err.message.contains("Calcifer"));
         assert!(!daemon_err.message.contains("kyouko"));
-
-        let timeout_machine = prep_timeout_error(Some(&machine_prep));
-        assert_eq!(timeout_machine.kind, Kind::Unavailable);
-        assert_eq!(timeout_machine.code, "vlm_timeout");
-        assert!(
-            timeout_machine
-                .message
-                .contains("machine kyouko preparation")
-        );
-        assert!(!timeout_machine.message.contains("VLM model download"));
-
-        let timeout_daemon = prep_timeout_error(Some(&daemon_prep));
-        assert_eq!(timeout_daemon.code, "vlm_timeout");
-        assert!(timeout_daemon.message.contains("Calcifer preparation"));
-        assert!(!timeout_daemon.message.contains("kyouko"));
     }
 
     #[tokio::test]
     async fn wait_for_preparing_run_handles_already_terminal_runs() {
         let (_tx, mut tail) = broadcast::channel::<(RunId, Event)>(4);
         let (_stop_tx, mut stop_rx) = watch::channel(false);
-        let deadline = Instant::now() + Duration::from_secs(60);
 
         let completed = test_prep_run_snapshot(
             "run-prep-done",
@@ -1474,7 +1077,7 @@ mod tests {
             None,
         );
         assert!(
-            wait_for_preparing_run(&completed, &mut tail, &mut stop_rx, None, deadline, |_| {
+            wait_for_preparing_run(&completed, &mut tail, &mut stop_rx, None, |_| {
                 None
             })
             .await
@@ -1489,7 +1092,7 @@ mod tests {
             Some(("install_failed", "wheel hash mismatch")),
         );
         let err =
-            wait_for_preparing_run(&failed, &mut tail, &mut stop_rx, None, deadline, |_| None)
+            wait_for_preparing_run(&failed, &mut tail, &mut stop_rx, None, |_| None)
                 .await
                 .expect_err("failed prep run must return error");
         assert_eq!(err.kind, Kind::Unavailable);
@@ -1512,7 +1115,6 @@ mod tests {
             &mut tail,
             &mut stop_rx,
             None,
-            deadline,
             |_| None,
         )
         .await
@@ -1530,7 +1132,7 @@ mod tests {
             Some(("superseded", "superseded by newer release")),
         );
         let err =
-            wait_for_preparing_run(&canceled, &mut tail, &mut stop_rx, None, deadline, |_| None)
+            wait_for_preparing_run(&canceled, &mut tail, &mut stop_rx, None, |_| None)
                 .await
                 .expect_err("canceled prep run must return error");
         assert_eq!(err.kind, Kind::Unavailable);
@@ -1540,7 +1142,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_for_preparing_run_tracks_events_cancel_timeout_lag_and_closed() {
+    async fn wait_for_preparing_run_tracks_events_cancel_lag_and_closed() {
         let queued = test_prep_run_snapshot(
             "run-prep-live",
             "machine/update",
@@ -1549,7 +1151,6 @@ mod tests {
             None,
         );
         let other_id = RunId::try_from("run-unrelated-1".to_owned()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
 
         // 1. Live prep run progresses and completes on broadcast stream.
         let (tx, mut tail) = broadcast::channel::<(RunId, Event)>(8);
@@ -1600,7 +1201,6 @@ mod tests {
                 &mut tail,
                 &mut stop_rx,
                 Some(&mut cancel_rx),
-                deadline,
                 |_| None,
             )
             .await
@@ -1627,7 +1227,6 @@ mod tests {
             &mut tail,
             &mut stop_rx,
             Some(&mut cancel_rx),
-            deadline,
             |_| None,
         )
         .await
@@ -1645,7 +1244,6 @@ mod tests {
             &mut tail,
             &mut stop_rx,
             Some(&mut cancel_rx),
-            deadline,
             |_| None,
         )
         .await
@@ -1661,7 +1259,6 @@ mod tests {
             &mut tail,
             &mut stop_rx_stopping,
             None,
-            deadline,
             |_| None,
         )
         .await
@@ -1669,25 +1266,7 @@ mod tests {
         assert_eq!(err.kind, Kind::Unavailable);
         assert_eq!(err.code, "calcifer_stopping");
 
-        // 5. Dedicated prep_deadline expiry returns a preparation-specific vlm_timeout error.
-        let (_tx, mut quiet_tail) = broadcast::channel::<(RunId, Event)>(4);
-        let short_deadline = Instant::now() + Duration::from_millis(5);
-        let err = wait_for_preparing_run(
-            &queued,
-            &mut quiet_tail,
-            &mut stop_rx,
-            None,
-            short_deadline,
-            |_| None,
-        )
-        .await
-        .expect_err("expired prep_deadline must return vlm_timeout");
-        assert_eq!(err.kind, Kind::Unavailable);
-        assert_eq!(err.code, "vlm_timeout");
-        assert!(err.message.contains("machine kyouko preparation"));
-        assert!(!err.message.contains("VLM model download"));
-
-        // 6. Broadcast lag recovers completion from the store lookup callback.
+        // 5. Broadcast lag recovers completion from the store lookup callback.
         let (lag_tx, mut lag_tail) = broadcast::channel::<(RunId, Event)>(1);
         let _ = lag_tx.send((
             other_id.clone(),
@@ -1715,14 +1294,14 @@ mod tests {
             None,
         );
         assert!(
-            wait_for_preparing_run(&queued, &mut lag_tail, &mut stop_rx, None, deadline, |id| {
+            wait_for_preparing_run(&queued, &mut lag_tail, &mut stop_rx, None, |id| {
                 (id == &queued.id).then(|| completed.clone())
             })
             .await
             .is_ok()
         );
 
-        // 7. Broadcast channel closing recovers terminal completion/failure via snapshot lookup,
+        // 6. Broadcast channel closing recovers terminal completion/failure via snapshot lookup,
         // and returns an error when no terminal state is present.
         let (closed_ok_tx, mut closed_ok_tail) = broadcast::channel::<(RunId, Event)>(1);
         drop(closed_ok_tx);
@@ -1732,7 +1311,6 @@ mod tests {
                 &mut closed_ok_tail,
                 &mut stop_rx,
                 None,
-                deadline,
                 |id| (id == &queued.id).then(|| completed.clone()),
             )
             .await
@@ -1753,7 +1331,6 @@ mod tests {
             &mut closed_fail_tail,
             &mut stop_rx,
             None,
-            deadline,
             |id| (id == &queued.id).then(|| failed.clone()),
         )
         .await
@@ -1769,7 +1346,6 @@ mod tests {
             &mut closed_lost_tail,
             &mut stop_rx,
             None,
-            deadline,
             |_| None,
         )
         .await

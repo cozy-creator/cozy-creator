@@ -258,6 +258,58 @@ pub(crate) fn ask_idle_peers(device: i32, bytes: usize) -> bool {
     service(device).is_some_and(|service| service.table.ask_idle_peers(service.row, bytes as u64, Instant::now() + PEER_WAIT))
 }
 
+/// Snapshot of other live Cozy holders on `device` from its shared ledger (`cr-364`).
+#[cfg(target_os = "linux")]
+pub(crate) fn peer_holders(device: i32) -> Vec<crate::ledger::PeerHolder> {
+    service(device).map_or_else(Vec::new, |service| service.table.peer_holders(service.row))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn peer_holders(_device: i32) -> Vec<PeerHolderFallback> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeerHolderFallback {
+    pub pid: u32,
+    pub held: u64,
+    pub idle: u64,
+    pub running: bool,
+    pub waiting: bool,
+}
+
+/// RAII guard marking this process's ledger row as waiting for `bytes` outside its own reclaim
+/// levers so peer waiters detect wait cycles immediately (`cr-364`).
+pub(crate) struct WaitingGuard {
+    #[cfg(target_os = "linux")]
+    device: i32,
+}
+
+impl WaitingGuard {
+    pub(crate) fn enter(device: i32, bytes: usize) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Some(service) = service(device) {
+            service.table.set_waiting(service.row, (bytes as u64).max(1));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (device, bytes);
+        Self {
+            #[cfg(target_os = "linux")]
+            device,
+        }
+    }
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(service) = service(self.device) {
+            service.table.set_waiting(service.row, 0);
+        }
+    }
+}
+
 /// Ensure at least `needed_bytes` of VRAM are free on `device` by reclaiming local external
 /// donors (such as an idle `cozy-llama` sidecar registered via [`register_external_vram_donor`])
 /// and asking idle cross-process peers on Linux before a non-`varena` GPU allocation (`cuMemAlloc_v2`,

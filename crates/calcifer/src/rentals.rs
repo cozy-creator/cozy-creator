@@ -615,9 +615,6 @@ impl Machines {
             let alias = ask.machine.clone().unwrap_or_default();
             let mut check_pause = Duration::ZERO;
             loop {
-                if self.past_open(ask)? {
-                    self.stop_order(ask.clone())?;
-                }
                 if self.withdrawn(ask)? {
                     let stopped = self.withdraw(ask).await;
                     tell(&stopped);
@@ -673,9 +670,6 @@ impl Machines {
             }
         }
         loop {
-            if self.past_open(ask)? {
-                self.stop_order(ask.clone())?;
-            }
             if self.withdrawn(ask)? {
                 let stopped = self.withdraw(ask).await;
                 tell(&stopped);
@@ -817,13 +811,8 @@ impl Machines {
         matches!(self.calcifer.run_store(run.as_str()), Ok(crate::store::RunStore::Project(_)))
     }
 
-    /// Whether `ask` was made longer than [`ORDER_OPEN_FOR`] ago.
-    fn past_open(&self, ask: &Ask) -> Result<bool, Error> {
-        let asked_at = self.store().ask_made_at(&ask.key).map_err(internal)?;
-        Ok(asked_at.is_some_and(|at| crate::store::now_ms() - at > ORDER_OPEN_FOR.as_millis() as i64))
-    }
-
     /// Whether `ask` is to buy nothing more: stopped by `cozy machine end`, or its run has ended.
+    /// Cl-1375: `ORDER_OPEN_FOR` (1 h wall-clock order abort) is deleted; `withdrawn()` is the signal.
     fn withdrawn(&self, ask: &Ask) -> Result<bool, Error> {
         let stopped = (self.store().ask(&ask.key).map_err(internal)?)
             .is_none_or(|now| RentBody::of(&now).is_ok_and(|body| body.stopped));
@@ -2253,7 +2242,6 @@ fn is_project_order(ask: &Ask) -> bool {
 
 /// How long an order stays open while its Hub doesn't answer. Past it nobody is waiting on the
 /// order, and an outage's end should not buy a pod for it.
-const ORDER_OPEN_FOR: Duration = Duration::from_secs(3600);
 
 /// Why a stopped order ended.
 const STOPPED: &str = "The order was stopped before the Hub answered (you ended it, its run ended, or the Hub didn't answer for an hour). Nothing is billed for it.";

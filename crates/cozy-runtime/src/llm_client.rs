@@ -53,7 +53,6 @@ pub const ENV_COZY_LLAMA_SHARED_DIR: &str = "COZY_LLAMA_SHARED_DIR";
 const DEFAULT_SHARED_DAEMON_IDLE_TIMEOUT_SECS: u64 = 600;
 
 /// Default maximum wait for an auto-spawned companion `cozy-llama` process to open its IPC socket.
-const DEFAULT_AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum length (bytes) for an auto-spawned Unix domain socket path (`SUN_LEN` is 104 on macOS).
 #[cfg(unix)]
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 90;
@@ -3078,7 +3077,7 @@ pub(crate) fn terminate_shared_daemon_pid(pid: u32, endpoint: Option<&Path>) -> 
         let exited = proc_pid_exited_or_zombie(&proc_dir);
         if exited && let Some(ep) = endpoint {
             let lock_path = ep.with_extension("lock");
-            if let Ok(_lock) = SharedDaemonSpawnLock::acquire(&lock_path, Duration::from_secs(2))
+            if let Ok(_lock) = SharedDaemonSpawnLock::acquire(&lock_path, Some(Duration::from_secs(2)))
                 && connect_local_stream(ep).is_err()
             {
                 let _ = fs::remove_file(ep);
@@ -8046,11 +8045,19 @@ impl SharedDaemonSpawnLock {
         false
     }
 
-    fn acquire(lock_path: &Path, timeout: Duration) -> io::Result<Self> {
-        let deadline = Instant::now() + timeout;
-        // Strictly shorter than `DEFAULT_AUTO_SPAWN_TIMEOUT` (15s) so a crashed holder never
-        // causes waiters to time out before stale recovery runs.
-        let stale_after = Duration::from_secs(10);
+    fn lock_holder_pid(lock_path: &Path) -> Option<u32> {
+        fs::read_to_string(lock_path)
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&pid| pid > 0)
+    }
+
+    fn acquire(lock_path: &Path, max_wait: Option<Duration>) -> io::Result<Self> {
+        let deadline = max_wait.map(|d| Instant::now() + d);
+        let mut watcher: Option<(u32, platform::liveness::PidWatcher)> = None;
+        let mut last_sample = Instant::now();
         loop {
             match fs::OpenOptions::new()
                 .write(true)
@@ -8064,17 +8071,16 @@ impl SharedDaemonSpawnLock {
                     });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    let is_stale = Self::lock_holder_is_dead(lock_path)
-                        || fs::metadata(lock_path)
-                            .and_then(|meta| meta.modified())
-                            .is_ok_and(|modified| {
-                                modified.elapsed().unwrap_or(Duration::ZERO) >= stale_after
-                            });
-                    if is_stale {
+                    // Cr-364: never declare a spawn lock stale by mtime while its holder PID is
+                    // alive (holder may be inside multi-round VRAM reclaim before spawning).
+                    if Self::lock_holder_is_dead(lock_path) {
                         let _ = fs::remove_file(lock_path);
+                        watcher = None;
                         continue;
                     }
-                    if Instant::now() >= deadline {
+                    if let Some(dl) = deadline
+                        && Instant::now() >= dl
+                    {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!(
@@ -8082,6 +8088,38 @@ impl SharedDaemonSpawnLock {
                                 lock_path.display()
                             ),
                         ));
+                    }
+                    if deadline.is_none()
+                        && last_sample.elapsed() >= platform::liveness::SAMPLE_INTERVAL
+                    {
+                        last_sample = Instant::now();
+                        if let Some(pid) = Self::lock_holder_pid(lock_path) {
+                            let need_new = watcher.as_ref().is_none_or(|(p, _)| *p != pid);
+                            if need_new {
+                                watcher = Some((
+                                    pid,
+                                    platform::liveness::PidWatcher::new(pid, last_sample),
+                                ));
+                            }
+                            if let Some((_, w)) = watcher.as_mut() {
+                                let report = w.check(last_sample, 0);
+                                if report.is_stalled() {
+                                    if report.evidence == Some(platform::liveness::Evidence::Exited) {
+                                        let _ = fs::remove_file(lock_path);
+                                        watcher = None;
+                                        continue;
+                                    }
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        format!(
+                                            "shared cozy-llama startup lock {} holder pid {pid} stalled ({})",
+                                            lock_path.display(),
+                                            report.summary()
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
@@ -8159,14 +8197,12 @@ fn connect_or_spawn_shared_llama(
     }
 
     let lock_path = socket_path.with_extension("lock");
-    let _lock = SharedDaemonSpawnLock::acquire(&lock_path, DEFAULT_AUTO_SPAWN_TIMEOUT).map_err(
-        |e| {
-            Error::TextEncoder(format!(
-                "failed to acquire shared cozy-llama startup lock {}: {e}",
-                lock_path.display()
-            ))
-        },
-    )?;
+    let _lock = SharedDaemonSpawnLock::acquire(&lock_path, None).map_err(|e| {
+        Error::TextEncoder(format!(
+            "failed to acquire shared cozy-llama startup lock {}: {e}",
+            lock_path.display()
+        ))
+    })?;
 
     // Double-check after acquiring startup lock: a sibling `cozy-runtime` may have just spawned it.
     if let Ok(stream) = connect_local_stream(&socket_path) {
@@ -8255,7 +8291,10 @@ fn connect_or_spawn_shared_llama(
     })?;
     drop(cmd);
 
-    let deadline = Instant::now() + DEFAULT_AUTO_SPAWN_TIMEOUT;
+    // Cr-364: wait on socket readiness, child exit, or liveness stall evidence (never kill a
+    // cold-disk cozy-llama loading CUDA/ggml libraries at 15 s).
+    let mut watcher = platform::liveness::PidWatcher::new(child.id(), Instant::now());
+    let mut last_sample = Instant::now();
     let stream = loop {
         if config.cancel_flag.is_cancelled() {
             let _ = std::thread::Builder::new()
@@ -8299,17 +8338,23 @@ fn connect_or_spawn_shared_llama(
                 )));
             }
         }
-        if Instant::now() >= deadline {
-            let stderr_excerpt = read_stderr_excerpt(&stderr_path);
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::TextEncoder(format!(
-                "timed out after {}s waiting for shared cozy-llama daemon ({}) to listen on {} (last connect error: {last_connect_err}){}",
-                DEFAULT_AUTO_SPAWN_TIMEOUT.as_secs(),
-                bin.display(),
-                socket_path.display(),
-                stderr_excerpt,
-            )));
+        if last_sample.elapsed() >= platform::liveness::SAMPLE_INTERVAL {
+            last_sample = Instant::now();
+            let report = watcher.check(last_sample, 0);
+            if report.is_stalled()
+                && report.evidence != Some(platform::liveness::Evidence::Exited)
+            {
+                let stderr_excerpt = read_stderr_excerpt(&stderr_path);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::TextEncoder(format!(
+                    "shared cozy-llama daemon ({}) stalled ({}) before listening on {} (last connect error: {last_connect_err}){}",
+                    bin.display(),
+                    report.summary(),
+                    socket_path.display(),
+                    stderr_excerpt,
+                )));
+            }
         }
         std::thread::sleep(Duration::from_millis(25));
     };
@@ -8340,7 +8385,7 @@ fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, Manag
         &bin,
         config.companion_root.as_deref(),
         config.spool_root.as_deref(),
-        DEFAULT_AUTO_SPAWN_TIMEOUT,
+        None,
         child_cuda_visible.as_deref(),
     )
 }
@@ -8411,7 +8456,7 @@ fn spawn_companion_llama_with(
     bin: &Path,
     root_override: Option<&Path>,
     spool_root: Option<&Path>,
-    startup_timeout: Duration,
+    startup_timeout: Option<Duration>,
     cuda_visible_device: Option<&str>,
 ) -> Result<(LocalStream, ManagedLlamaProcess)> {
     let (socket_dir, socket_path) = create_companion_socket_dir(spool_root)?;
@@ -8472,7 +8517,9 @@ fn spawn_companion_llama_with(
         binary: bin.to_path_buf(),
     };
 
-    let deadline = Instant::now() + startup_timeout;
+    let deadline = startup_timeout.map(|d| Instant::now() + d);
+    let mut watcher = platform::liveness::PidWatcher::new(managed.child.id(), Instant::now());
+    let mut last_sample = Instant::now();
     let stream = loop {
         let last_connect_err = match connect_local_stream(&socket_path) {
             Ok(stream) => break stream,
@@ -8498,16 +8545,35 @@ fn spawn_companion_llama_with(
                 )));
             }
         }
-        if Instant::now() >= deadline {
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
             let stderr_excerpt = read_stderr_excerpt(&stderr_path);
             drop(managed);
             return Err(Error::TextEncoder(format!(
                 "timed out after {}s waiting for companion cozy-llama ({}) to listen on {} (last connect error: {last_connect_err}){}",
-                startup_timeout.as_secs(),
+                startup_timeout.unwrap_or_default().as_secs(),
                 bin.display(),
                 socket_path.display(),
                 stderr_excerpt,
             )));
+        }
+        if deadline.is_none() && last_sample.elapsed() >= platform::liveness::SAMPLE_INTERVAL {
+            last_sample = Instant::now();
+            let report = watcher.check(last_sample, 0);
+            if report.is_stalled()
+                && report.evidence != Some(platform::liveness::Evidence::Exited)
+            {
+                let stderr_excerpt = read_stderr_excerpt(&stderr_path);
+                drop(managed);
+                return Err(Error::TextEncoder(format!(
+                    "companion cozy-llama ({}) stalled ({}) before listening on {} (last connect error: {last_connect_err}){}",
+                    bin.display(),
+                    report.summary(),
+                    socket_path.display(),
+                    stderr_excerpt,
+                )));
+            }
         }
         std::thread::sleep(Duration::from_millis(25));
     };
@@ -9365,7 +9431,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock_path = dir.path().join("test.lock");
         fs::write(&lock_path, "99999999\n").unwrap();
-        let acquired = SharedDaemonSpawnLock::acquire(&lock_path, Duration::from_secs(2));
+        let acquired = SharedDaemonSpawnLock::acquire(&lock_path, Some(Duration::from_secs(2)));
         assert!(acquired.is_ok(), "stale dead-PID lock must be reclaimed: {acquired:?}");
         drop(acquired);
         assert!(!lock_path.exists());

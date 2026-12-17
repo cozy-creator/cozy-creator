@@ -59,25 +59,163 @@ pub(crate) struct Protect<'a> {
     pub(crate) outside: bool,
 }
 
-/// How long a demand with no lever left of its own waits for memory outside this process to come
-/// back (a game's, a browser's), re-reading the room every `OUTSIDE_POLL` and trying every lever
-/// again once it grew: Paul 11-07, keep trying while any lever can make it fit, give up last.
-/// retained-pressure's game holds 18 GiB of a 4090 for 120 s; Qwen's K/V refill failed at once (run
-/// 43123). Only in a request (`Device::in_request`): idle work gives up at once. An idle graph
-/// recording slept here on the thread that orders commands, and the next request waited 293 s
-/// behind it (SDXL at 6 GiB, run 43986).
-const OUTSIDE_WAIT: Duration = Duration::from_secs(300);
+/// Sampling cadence while waiting for another live Cozy request or active release to free VRAM
+/// (resolution, never a kill deadline).
 const OUTSIDE_POLL: Duration = Duration::from_millis(250);
 
-/// Whether at least `want` more bytes came free on the card than at `start` before `deadline`.
-fn outside_gave(gpu: &Device, want: usize, start: usize, deadline: Instant) -> Result<bool> {
-    while Instant::now() < deadline {
-        std::thread::sleep(OUTSIDE_POLL);
-        if free_now(gpu)? >= start.saturating_add(want) {
-            return Ok(true);
+/// View of one peer holder on the same GPU for evidence-based outside-wait decisions (`cr-364`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutsidePeer {
+    pid: u32,
+    running: bool,
+    waiting: bool,
+}
+
+/// Decision made on one tick of [`OutsideWaitEvaluator`] (`cr-364`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OutsideWaitDecision {
+    /// Enough free bytes appeared on the card — retry allocation levers.
+    RoomAvailable,
+    /// A live `running` Cozy holder is working (even with constant VRAM) or VRAM is actively freeing.
+    KeepWaiting,
+    /// Confirmed evidence that waiting cannot succeed: fail OOM immediately.
+    Stop {
+        evidence: platform::liveness::Evidence,
+        detail: String,
+    },
+}
+
+/// Pure, testable evaluator for evidence-based `OUTSIDE_WAIT` (`cr-364`, `design/liveness.md` §2):
+/// - Keeps waiting while any Cozy holder's ledger row is `running` AND its process is live (per
+///   `platform::liveness`) with no wait cycle — **does NOT require `held` or `free` bytes to
+///   keep changing** (steady-state denoise holds constant VRAM!).
+/// - Fails immediately on:
+///   1. **Wait cycle (`Evidence::Deadlock`)**: every `running` Cozy holder on the card is itself
+///      waiting short for VRAM.
+///   2. **Dead or hung Cozy holder (`Evidence::Hung` / `Evidence::Flat` / `Evidence::Exited`)**:
+///      no live running Cozy holder remains.
+///   3. **Static hold by non-Cozy PID or idle holder refusing trim (`Evidence::Flat`)**: no live
+///      `running` Cozy holder exists and free VRAM is static (not increasing).
+struct OutsideWaitEvaluator {
+    target_free: usize,
+    best_free: usize,
+    static_non_cozy_ticks: u32,
+}
+
+impl OutsideWaitEvaluator {
+    fn new(start_free: usize, want: usize) -> Self {
+        Self {
+            target_free: start_free.saturating_add(want),
+            best_free: start_free,
+            static_non_cozy_ticks: 0,
         }
     }
-    Ok(false)
+
+    fn step(
+        &mut self,
+        free_bytes: usize,
+        peers: &[OutsidePeer],
+        mut peer_liveness: impl FnMut(u32) -> platform::liveness::Report,
+    ) -> OutsideWaitDecision {
+        if free_bytes >= self.target_free {
+            return OutsideWaitDecision::RoomAvailable;
+        }
+
+        let running_peers: Vec<&OutsidePeer> = peers.iter().filter(|p| p.running).collect();
+        if !running_peers.is_empty() {
+            // Rule 2: Wait cycle — every running Cozy holder is itself waiting for VRAM.
+            if running_peers.iter().all(|p| p.waiting) {
+                let pids: Vec<String> = running_peers.iter().map(|p| p.pid.to_string()).collect();
+                return OutsideWaitDecision::Stop {
+                    evidence: platform::liveness::Evidence::Deadlock,
+                    detail: format!(
+                        "VRAM wait cycle: every running Cozy holder on this GPU (pids {}) is also waiting for memory",
+                        pids.join(", ")
+                    ),
+                };
+            }
+
+            // Check liveness of non-waiting running Cozy holders: do NOT require VRAM bytes to
+            // move (steady-state denoise holds constant VRAM!).
+            let mut last_stall: Option<(platform::liveness::Evidence, String)> = None;
+            for holder in running_peers.iter().filter(|p| !p.waiting) {
+                let report = peer_liveness(holder.pid);
+                if report.is_live() {
+                    self.static_non_cozy_ticks = 0;
+                    return OutsideWaitDecision::KeepWaiting;
+                }
+                let ev = report
+                    .evidence
+                    .unwrap_or(platform::liveness::Evidence::Flat);
+                last_stall = Some((
+                    ev,
+                    format!("running Cozy holder pid {} stalled ({})", holder.pid, report.summary()),
+                ));
+            }
+            let (evidence, detail) = last_stall.unwrap_or((
+                platform::liveness::Evidence::HolderGone,
+                "no live running Cozy holder remains on this GPU".into(),
+            ));
+            return OutsideWaitDecision::Stop { evidence, detail };
+        }
+
+        // No running Cozy holders (only non-Cozy PIDs or idle holders that already refused trim).
+        // If free VRAM is actively increasing, wait for it to finish releasing; if static, fail
+        // immediately instead of sitting on a 300 s clock.
+        if free_bytes > self.best_free {
+            self.best_free = free_bytes;
+            self.static_non_cozy_ticks = 0;
+            return OutsideWaitDecision::KeepWaiting;
+        }
+        self.static_non_cozy_ticks += 1;
+        if self.static_non_cozy_ticks >= 2 {
+            return OutsideWaitDecision::Stop {
+                evidence: platform::liveness::Evidence::Flat,
+                detail: "VRAM is statically held by a non-Cozy process or idle holder with no running Cozy request".into(),
+            };
+        }
+        OutsideWaitDecision::KeepWaiting
+    }
+}
+
+/// Wait on evidence until at least `want` more bytes come free on the card than at `start`, or
+/// return `Ok(false)` once evidence proves waiting cannot succeed (wait cycle, hung/dead Cozy
+/// holder, or static hold by non-Cozy PID / idle holder refusing trim; `cr-364`).
+fn outside_gave(gpu: &Device, want: usize, start: usize) -> Result<bool> {
+    let _waiting = crate::cooperative::WaitingGuard::enter(gpu.ordinal, want);
+    let mut eval = OutsideWaitEvaluator::new(start, want);
+    let mut watchers: std::collections::BTreeMap<u32, platform::liveness::PidWatcher> =
+        std::collections::BTreeMap::new();
+    loop {
+        std::thread::sleep(OUTSIDE_POLL);
+        let free = free_now(gpu)?;
+        let peers: Vec<OutsidePeer> = crate::cooperative::peer_holders(gpu.ordinal)
+            .into_iter()
+            .map(|p| OutsidePeer {
+                pid: p.pid,
+                running: p.running,
+                waiting: p.waiting,
+            })
+            .collect();
+        let now = Instant::now();
+        watchers.retain(|pid, _| peers.iter().any(|p| p.pid == *pid));
+        match eval.step(free, &peers, |pid| {
+            watchers
+                .entry(pid)
+                .or_insert_with(|| platform::liveness::PidWatcher::new(pid, now))
+                .check(now, 0)
+        }) {
+            OutsideWaitDecision::RoomAvailable => return Ok(true),
+            OutsideWaitDecision::KeepWaiting => continue,
+            OutsideWaitDecision::Stop { evidence, detail } => {
+                eprintln!(
+                    "varena: GPU {}: stopping outside wait on evidence `{evidence}`: {detail}",
+                    gpu.ordinal,
+                );
+                return Ok(false);
+            }
+        }
+    }
 }
 
 /// The driver's free bytes now, the room's outside share sampled with them.
@@ -478,19 +616,18 @@ pub(crate) fn acquire<T>(
                 if came >= want {
                     if waiting.is_none() {
                         eprintln!(
-                            "varena: GPU {device}: {need} bytes wait up to {} s for the {came} bytes other programs \
-                             took since this process began: {start} bytes free",
-                            OUTSIDE_WAIT.as_secs(),
+                            "varena: GPU {device}: {need} bytes waiting on liveness evidence for the {came} bytes \
+                             held outside this process: {start} bytes free",
                         );
                     }
                     let began = *waiting.get_or_insert_with(Instant::now);
-                    if outside_gave(sequence.gpu, want, start, began + OUTSIDE_WAIT)? {
+                    if outside_gave(sequence.gpu, want, start)? {
                         sequence = Sequence::new(device, usize::MAX, wait, protect, ReclaimReason::Allocator)?;
                         continue;
                     }
                     eprintln!(
                         "varena: GPU {device}: {need} bytes found no room after every lever and {} s waiting \
-                         for the {came} bytes other programs took: {start} bytes free",
+                         for the {came} bytes held outside this process: {start} bytes free",
                         began.elapsed().as_secs(),
                     );
                 }
@@ -1068,6 +1205,104 @@ mod tests {
         let first = recovery.cache_limit(t0);
         let second = recovery.cache_limit(t0 + Duration::from_millis(250));
         assert_eq!(first, second);
+    }
+
+    fn live_working_report() -> platform::liveness::Report {
+        platform::liveness::Report {
+            state: platform::liveness::State::Working,
+            since_ms: 0,
+            waits_on: None,
+            evidence: None,
+            detail: None,
+            busy_without_progress: false,
+        }
+    }
+
+    fn hung_report() -> platform::liveness::Report {
+        platform::liveness::Report {
+            state: platform::liveness::State::Stalled,
+            since_ms: 0,
+            waits_on: None,
+            evidence: Some(platform::liveness::Evidence::Hung),
+            detail: Some("all threads stopped (T)".into()),
+            busy_without_progress: false,
+        }
+    }
+
+    #[test]
+    fn outside_wait_keeps_waiting_for_live_running_cozy_holder_with_constant_vram() {
+        let mut eval = OutsideWaitEvaluator::new(1 << 30, 4 << 30);
+        let peers = [OutsidePeer {
+            pid: 4242,
+            running: true,
+            waiting: false,
+        }];
+        // Steady-state denoise holds constant VRAM (free_bytes never changes for 2000 ticks > 300s).
+        for _ in 0..2000 {
+            let decision = eval.step(1 << 30, &peers, |_| live_working_report());
+            assert_eq!(decision, OutsideWaitDecision::KeepWaiting);
+        }
+        // Once the holder finishes and frees memory, RoomAvailable is returned immediately.
+        let ready = eval.step(6 << 30, &peers, |_| live_working_report());
+        assert_eq!(ready, OutsideWaitDecision::RoomAvailable);
+    }
+
+    #[test]
+    fn outside_wait_fails_immediately_on_wait_cycle() {
+        let mut eval = OutsideWaitEvaluator::new(1 << 30, 4 << 30);
+        let peers = [
+            OutsidePeer {
+                pid: 1001,
+                running: true,
+                waiting: true,
+            },
+            OutsidePeer {
+                pid: 1002,
+                running: true,
+                waiting: true,
+            },
+        ];
+        match eval.step(1 << 30, &peers, |_| live_working_report()) {
+            OutsideWaitDecision::Stop { evidence, .. } => {
+                assert_eq!(evidence, platform::liveness::Evidence::Deadlock);
+            }
+            other => panic!("expected immediate Deadlock stop on wait cycle, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn outside_wait_fails_immediately_on_hung_holder_or_non_cozy_static_hold() {
+        // Hung Cozy holder -> immediate Stop(Hung)
+        let mut eval = OutsideWaitEvaluator::new(1 << 30, 4 << 30);
+        let peers = [OutsidePeer {
+            pid: 7777,
+            running: true,
+            waiting: false,
+        }];
+        match eval.step(1 << 30, &peers, |_| hung_report()) {
+            OutsideWaitDecision::Stop { evidence, .. } => {
+                assert_eq!(evidence, platform::liveness::Evidence::Hung);
+            }
+            other => panic!("expected immediate Hung stop, got {other:?}"),
+        }
+
+        // Non-Cozy static hold (no running Cozy peers, constant free bytes) -> stops immediately on Flat
+        let mut non_cozy = OutsideWaitEvaluator::new(1 << 30, 4 << 30);
+        let idle_only = [OutsidePeer {
+            pid: 8888,
+            running: false,
+            waiting: false,
+        }];
+        assert_eq!(
+            non_cozy.step(1 << 30, &idle_only, |_| live_working_report()),
+            OutsideWaitDecision::KeepWaiting
+        );
+        match non_cozy.step(1 << 30, &idle_only, |_| live_working_report()) {
+            OutsideWaitDecision::Stop { evidence, .. } => {
+                assert_eq!(evidence, platform::liveness::Evidence::Flat);
+            }
+            other => panic!("expected immediate Flat stop on static non-Cozy hold, got {other:?}"),
+        }
     }
 }
 

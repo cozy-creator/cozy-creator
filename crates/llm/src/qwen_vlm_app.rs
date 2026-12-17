@@ -55,7 +55,6 @@ const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_VIDEO_STREAM_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FFPROBE_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SUBPROCESS_STDERR_BYTES: usize = 1024 * 1024;
-const MEDIA_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CALC_SEED: u64 = 9_007_199_254_740_991; // JS Number.MAX_SAFE_INTEGER
 
 /// Returns `true` when `entrypoint` targets one of the Qwen VLM application entrypoints
@@ -1443,11 +1442,12 @@ struct BoundedToolOutput {
 fn run_media_tool_bounded(
     program: &str,
     args: &[OsString],
-    timeout: Duration,
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<BoundedToolOutput, String> {
+    use std::sync::atomic::AtomicU64;
+
     if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
         return Err(format!("{program} aborted: request cancelled"));
     }
@@ -1461,15 +1461,31 @@ fn run_media_tool_bounded(
 
     let stdout_exceeded = Arc::new(AtomicBool::new(false));
     let stdout_flag = Arc::clone(&stdout_exceeded);
+    let stdout_bytes = Arc::new(AtomicU64::new(0));
+    let stdout_bytes_reader = Arc::clone(&stdout_bytes);
     let (tx_out, rx_out) = mpsc::channel();
-    if let Some(pipe) = child.stdout.take() {
+    if let Some(mut pipe) = child.stdout.take() {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let limit = (max_stdout_bytes as u64).saturating_add(1);
-            let _ = pipe.take(limit).read_to_end(&mut buf);
-            if buf.len() > max_stdout_bytes {
-                stdout_flag.store(true, Ordering::Release);
-                buf.truncate(max_stdout_bytes);
+            let mut chunk = [0u8; 64 * 1024];
+            let limit = max_stdout_bytes.saturating_add(1);
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let remaining = limit.saturating_sub(buf.len());
+                        let take = n.min(remaining);
+                        buf.extend_from_slice(&chunk[..take]);
+                        stdout_bytes_reader.fetch_add(take as u64, Ordering::Release);
+                        if buf.len() > max_stdout_bytes {
+                            stdout_flag.store(true, Ordering::Release);
+                            buf.truncate(max_stdout_bytes);
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
             }
             let _ = tx_out.send(buf);
         });
@@ -1490,7 +1506,10 @@ fn run_media_tool_bounded(
         let _ = tx_err.send(Vec::new());
     }
 
-    let start = Instant::now();
+    // Cr-364: supervise ffmpeg/ffprobe on OS/stdout liveness evidence rather than a 30 s clock
+    // (a 3-min 4K HEVC decode on 4 vCPUs actively advances CPU/I/O/stdout for 90-270 s).
+    let mut watcher = platform::liveness::PidWatcher::new(child.id(), Instant::now());
+    let mut last_sample = Instant::now();
     loop {
         if stdout_exceeded.load(Ordering::Acquire) {
             let _ = child.kill();
@@ -1503,14 +1522,6 @@ fn run_media_tool_bounded(
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("{program} aborted: request cancelled"));
-        }
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "{program} timed out after {}s",
-                timeout.as_secs()
-            ));
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1533,7 +1544,21 @@ fn run_media_tool_bounded(
                 }
                 return Ok(BoundedToolOutput { stdout });
             }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                if last_sample.elapsed() >= platform::liveness::SAMPLE_INTERVAL {
+                    last_sample = Instant::now();
+                    let progress = stdout_bytes.load(Ordering::Acquire);
+                    let report = watcher.check(last_sample, progress);
+                    if report.is_stalled()
+                        && report.evidence != Some(platform::liveness::Evidence::Exited)
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("{program} stalled ({})", report.summary()));
+                    }
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1691,7 +1716,6 @@ fn decode_image_rgb_via_ffmpeg(
     let out = run_media_tool_bounded(
         "ffmpeg",
         &args,
-        MEDIA_SUBPROCESS_TIMEOUT,
         MAX_DECODED_IMAGE_BYTES + 4096,
         MAX_SUBPROCESS_STDERR_BYTES,
         cancel_flag,
@@ -1726,7 +1750,6 @@ fn probe_video_duration_secs(
     let out = run_media_tool_bounded(
         "ffprobe",
         &args,
-        MEDIA_SUBPROCESS_TIMEOUT,
         MAX_FFPROBE_STDOUT_BYTES,
         MAX_SUBPROCESS_STDERR_BYTES,
         cancel_flag,
@@ -1829,7 +1852,6 @@ fn decode_video_file_keyframes(
     let out = run_media_tool_bounded(
         "ffmpeg",
         &args,
-        MEDIA_SUBPROCESS_TIMEOUT,
         MAX_VIDEO_STREAM_BYTES,
         MAX_SUBPROCESS_STDERR_BYTES,
         cancel_flag,

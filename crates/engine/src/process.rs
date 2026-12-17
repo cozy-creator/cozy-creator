@@ -108,23 +108,86 @@ pub(crate) enum Supervised {
 /// linked file counts no byte), and its group is killed when `stop` is canceled. The second is
 /// resolution, never a verdict.
 pub(crate) fn supervise(child: &mut Child, stop: Option<&crate::stop::Stop>, wrote: &dyn Fn(u64)) -> io::Result<Supervised> {
-    watch(child, stop, wrote, None, false)
+    watch(child, stop, wrote, false)
 }
 
 /// `supervise` for an install's step (uv): each second, what its group's own sockets received goes to TensorFS
 /// (`tensorfs::fetch::install_received`), whose weights leave the link to it while it downloads (cl-1007).
 pub(crate) fn supervise_install(child: &mut Child, stop: Option<&crate::stop::Stop>, wrote: &dyn Fn(u64)) -> io::Result<Supervised> {
-    watch(child, stop, wrote, None, true)
+    watch(child, stop, wrote, true)
 }
 
-/// `supervise` for work no run waits on, an update's staging (cl-977): its group is also killed once it shows no progress at
-/// all (no CPU used or owed, no byte read or written: `platform::process::meter`) for `platform::contain::STALL`, answered as a
-/// `TimedOut` error saying so. An update never hangs on a resolver or an install that stopped moving.
+/// `supervise` for work no run waits on, an update's staging or binary probe (cl-977, xs-254):
+/// delegates to [`platform::liveness::supervise_progressing`] so the child is killed only on
+/// cancellation or named stall evidence (never a magic wall-clock deadline).
 pub(crate) fn supervise_progressing(child: &mut Child, stop: Option<&crate::stop::Stop>) -> io::Result<Supervised> {
-    watch(child, stop, &|_| (), Some(platform::contain::STALL), false)
+    let canceled = std::sync::atomic::AtomicBool::new(false);
+    let _watcher = stop.map(|stop| {
+        let stop = stop.clone();
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (stop, flag)
+    });
+    // Use `watch` when a tokio CancellationToken `stop` is supplied so stop cancellation is
+    // checked on every sample tick, backed by `platform::liveness::Tracker`.
+    if stop.is_some() {
+        return watch_liveness(child, stop, platform::liveness::DEFAULT_FLOOR);
+    }
+    let _ = canceled;
+    match platform::liveness::supervise_progressing(child, None, None, platform::liveness::DEFAULT_FLOOR)? {
+        platform::liveness::Supervised::Exited(status) => Ok(Supervised::Exited(status)),
+        platform::liveness::Supervised::Canceled => Ok(Supervised::Canceled),
+        platform::liveness::Supervised::Stalled(report) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "Stalled ({}): {}",
+                report.evidence.map_or("flat", |e| e.as_str()),
+                report.summary()
+            ),
+        )),
+    }
 }
 
-fn watch(child: &mut Child, stop: Option<&crate::stop::Stop>, wrote: &dyn Fn(u64), stall: Option<Duration>, install: bool) -> io::Result<Supervised> {
+fn watch_liveness(child: &mut Child, stop: Option<&crate::stop::Stop>, floor: Duration) -> io::Result<Supervised> {
+    let birth = match Birth::of(child.id()).map_err(io::Error::from) {
+        Ok(birth) => birth,
+        Err(error) if gone(&error) => return child.wait().map(Supervised::Exited),
+        Err(error) => return Err(error),
+    };
+    let Some(exact) = Exact::open(&birth)? else {
+        return child.wait().map(Supervised::Exited);
+    };
+    let mut sampler = platform::liveness::ProcessSampler::new(birth);
+    let mut tracker = platform::liveness::Tracker::with_floor(std::time::Instant::now(), floor);
+    let initial = sampler.sample(0);
+    let _ = tracker.observe(&initial, std::time::Instant::now());
+    while !exact.wait_for(platform::liveness::SAMPLE_INTERVAL)? {
+        if stop.is_some_and(|stop| stop.is_cancelled()) {
+            let _ = exact.kill();
+            let _ = child.wait();
+            return Ok(Supervised::Canceled);
+        }
+        let obs = sampler.sample(0);
+        let report = tracker.observe(&obs, std::time::Instant::now());
+        if report.is_stalled() {
+            if report.evidence == Some(platform::liveness::Evidence::Exited) {
+                return child.wait().map(Supervised::Exited);
+            }
+            let _ = exact.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "Stalled ({}): {}",
+                    report.evidence.map_or("flat", |e| e.as_str()),
+                    report.summary()
+                ),
+            ));
+        }
+    }
+    child.wait().map(Supervised::Exited)
+}
+
+fn watch(child: &mut Child, stop: Option<&crate::stop::Stop>, wrote: &dyn Fn(u64), install: bool) -> io::Result<Supervised> {
     let exact = match Birth::of(child.id()).map_err(io::Error::from) {
         Ok(birth) => Exact::open(&birth)?,
         Err(error) if gone(&error) => None,
@@ -136,8 +199,6 @@ fn watch(child: &mut Child, stop: Option<&crate::stop::Stop>, wrote: &dyn Fn(u64
     let mut canceled = false;
     // What each process of the group wrote so far: a gone member keeps what it wrote.
     let mut writes = std::collections::HashMap::new();
-    // What the group showed of progress, and since when it showed nothing new (`stall` only).
-    let (mut shown, mut still) = (std::collections::HashMap::new(), std::time::Instant::now());
     let mut received = platform::net::Received::default();
     while !exact.wait_for(Duration::from_secs(1))? {
         if canceled {
@@ -151,24 +212,6 @@ fn watch(child: &mut Child, stop: Option<&crate::stop::Stop>, wrote: &dyn Fn(u64
         wrote(writes.values().sum());
         if install {
             tensorfs::fetch::install_received(received.read(&group));
-        }
-        if let Some(stall) = stall {
-            // A member whose meter can't be read decides nothing: it counts as moving.
-            let mut moved = false;
-            for pid in &group {
-                match platform::process::meter(*pid) {
-                    Some(now) => moved |= shown.insert(*pid, now) != Some(now),
-                    None => moved = true,
-                }
-            }
-            if moved {
-                still = std::time::Instant::now();
-            } else if still.elapsed() >= stall {
-                exact.kill()?;
-                let _ = child.wait();
-                return Err(io::Error::new(io::ErrorKind::TimedOut, format!(
-                    "It made no progress (no CPU use, nothing read or written) for {}, so Cozy ended it.", api::calcifer::clock(stall.as_millis() as i64))));
-            }
         }
         if stop.is_some_and(|stop| stop.is_cancelled()) {
             exact.kill()?;

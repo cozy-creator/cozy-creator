@@ -195,14 +195,7 @@ fn known(name: &str) -> bool {
         || crate::native_executor::KNOWN_ENV_NAMES.contains(&name)
         || crate::machine::rc_autoupdate::KNOWN_ENV_NAMES.contains(&name)
         || crate::machine::local_sidecars::KNOWN_ENV_NAMES.contains(&name)
-        || matches!(
-            name,
-            shared::HOME_ENV
-                | crate::device_executor::ENV_EXEC_SILENCE_TIMEOUT_S
-                | crate::device_executor::ENV_CUSTOM_KERNEL_WATCHDOG_S
-                | crate::service::ENV_GPU_FENCE_TIMEOUT_S
-                | crate::machine::lifecycle::ENV_KEEPALIVE_MAX_EXTENSION_S
-        )
+        || matches!(name, shared::HOME_ENV)
 }
 
 /// A load refusal naming a `machine.*` key also names the variable a pod sets it with.

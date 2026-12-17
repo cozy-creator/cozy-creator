@@ -23,8 +23,6 @@ const PAGE: usize = 4096;
 const CADENCE: Duration = Duration::from_millis(500);
 /// How often a waiter rechecks what no futex wake can report: a killed peer.
 const TICK: Duration = Duration::from_millis(50);
-/// Engine always answers a short asker; this bounds an engine that cannot.
-const SUPERVISOR_ANSWER: Duration = Duration::from_secs(30);
 const REFUSED: u64 = u64::MAX;
 /// Asking for less just means asking again: every small allocation of a full card would cost a
 /// round trip through every peer.
@@ -69,6 +67,17 @@ const _: () = assert!(size_of::<Page>() <= PAGE);
 /// A row this process owns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Row(usize);
+
+/// Snapshot of another live Cozy process holding memory on the same GPU (`cr-364`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerHolder {
+    pub pid: u32,
+    pub held: u64,
+    pub idle: u64,
+    pub running: bool,
+    /// True when this peer is itself waiting for GPU memory (asking or marked short).
+    pub waiting: bool,
+}
 
 /// What an allocator does after an ask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,6 +442,40 @@ impl Table {
         self.page.rows.iter().map(|row| row.pid.load(Acquire) as u32).filter(|pid| *pid != 0).collect()
     }
 
+    /// Snapshot of every other live Cozy holder on this GPU (reaping dead rows first).
+    pub fn peer_holders(&self, self_row: Row) -> Vec<PeerHolder> {
+        self.reap();
+        self.page
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, words)| {
+                if index == self_row.0 {
+                    return None;
+                }
+                let pid = words.pid.load(Acquire) as u32;
+                if pid == 0 {
+                    return None;
+                }
+                let short = words.short.load(Acquire);
+                let want = words.want.load(Acquire);
+                Some(PeerHolder {
+                    pid,
+                    held: words.held.load(Acquire),
+                    idle: words.idle.load(Acquire),
+                    running: words.running.load(Acquire) != 0,
+                    waiting: want != 0 || (short != 0 && short != REFUSED),
+                })
+            })
+            .collect()
+    }
+
+    /// Publish or clear that `row` is waiting for `bytes` outside its own reclaim levers so peer
+    /// waiters can detect wait cycles immediately (`design/liveness.md` §2 Rule 2, cr-364).
+    pub fn set_waiting(&self, row: Row, bytes: u64) {
+        self.page.rows[row.0].want.store(bytes, Release);
+    }
+
     /// Ask every donor to work out its share of `bytes`. The want stays up until cleared.
     pub fn ask(&self, row: Row, bytes: u64) -> u64 {
         self.page.rows[row.0].want.store(bytes, Release);
@@ -526,23 +569,35 @@ impl Table {
         result
     }
 
-    fn recover_inner(&self, row: Row, bytes: u64, deadline: Instant) -> Recovery {
+    fn recover_inner(&self, row: Row, bytes: u64, mut deadline: Instant) -> Recovery {
         let page = &*self.page;
         let before = page.released.load(Acquire);
         let bytes = bytes.max(SMALLEST_ASK);
+        let peer_patience = deadline.saturating_duration_since(Instant::now());
         let mut generation = self.ask(row, bytes);
-        let mut supervisor: Option<Instant> = None;
+        let mut supervisor = false;
         let mut idle = u64::MAX;
+        let mut prev_peer_held = self.held_elsewhere_bytes(row);
         loop {
             let seen = page.answers.load(Acquire);
             self.reap();
             if page.released.load(Acquire) != before { return Recovery::Retry; }
             let now = Instant::now();
-            if let Some(limit) = supervisor {
+            // Cr-364: while a peer's published `held` bytes are actively falling (e.g. moving an
+            // 8 GB sidecar to host RAM over PCIe), keep waiting rather than escalating to `end_idle`.
+            let current_peer_held = self.held_elsewhere_bytes(row);
+            if current_peer_held < prev_peer_held {
+                prev_peer_held = current_peer_held;
+                deadline = now + peer_patience;
+            }
+            if supervisor {
                 // Another thread of this process finishing its own recovery clears the row's word.
                 let short = &page.rows[row.0].short;
                 let _ = short.compare_exchange(0, before + 1, AcqRel, Acquire);
-                if short.load(Acquire) == REFUSED || now >= limit || !self.held_elsewhere(0) {
+                // Cr-364: judge supervisor liveness by its OFD lock byte 0 (`held_elsewhere(0)`),
+                // never a magic 30 s `SUPERVISOR_ANSWER` clock. Standalone processes with no
+                // supervisor return `Recovery::Final` immediately instead of paying 30 s.
+                if short.load(Acquire) == REFUSED || !self.held_elsewhere(0) {
                     return Recovery::Final;
                 }
             } else {
@@ -563,11 +618,11 @@ impl Table {
                     if !self.held_elsewhere(0) { return Recovery::Final; }
                     page.rows[row.0].short.store(before + 1, Release);
                     self.changed();
-                    supervisor = Some(now + SUPERVISOR_ANSWER);
+                    supervisor = true;
                     continue;
                 }
             }
-            let limit = if supervisor.is_some() { TICK } else { TICK.min(deadline.saturating_duration_since(now)) };
+            let limit = if supervisor { TICK } else { TICK.min(deadline.saturating_duration_since(now)) };
             wait(&page.answers, seen, Some(limit));
         }
     }
@@ -585,9 +640,12 @@ impl Table {
     }
 
     /// Before this process evicts its own weights: one ask, and whether memory came back. Nothing
-    /// final hangs on it, so no re-asking and no supervisor.
-    pub fn ask_idle_peers(&self, row: Row, bytes: u64, deadline: Instant) -> bool {
+    /// final hangs on it, so no re-asking and no supervisor. Keeps waiting while peers' published
+    /// `held` bytes are actively falling (cr-364).
+    pub fn ask_idle_peers(&self, row: Row, bytes: u64, mut deadline: Instant) -> bool {
         let before = self.page.released.load(Acquire);
+        let peer_patience = deadline.saturating_duration_since(Instant::now());
+        let mut prev_peer_held = self.held_elsewhere_bytes(row);
         let generation = self.ask(row, bytes.max(SMALLEST_ASK));
         let gave = loop {
             let seen = self.page.answers.load(Acquire);
@@ -595,6 +653,11 @@ impl Table {
             if self.page.released.load(Acquire) != before { break true; }
             let live = |words: &Words| words.pid.load(Acquire) != 0;
             let now = Instant::now();
+            let current_peer_held = self.held_elsewhere_bytes(row);
+            if current_peer_held < prev_peer_held {
+                prev_peer_held = current_peer_held;
+                deadline = now + peer_patience;
+            }
             if now >= deadline || self.page.rows.iter().all(|words| !live(words) || words.answered.load(Acquire) >= generation) {
                 break false;
             }

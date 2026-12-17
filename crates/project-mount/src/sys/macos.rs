@@ -1,7 +1,7 @@
 //! macOS native encrypted APFS (`hdiutil`) backend for `project-mount` (absorbs `apfs.rs`).
 use super::{NativeDetachedRequest, NativeServeRequest, unix_common};
 use crate::{
-    APFS_MARKER, CONTROL_ACK, Error, Heard, Missing, MountOptions, Provider, Result, STARTUP,
+    APFS_MARKER, CONTROL_ACK, Error, Heard, Missing, MountOptions, Provider, Result,
     SessionControl, acknowledge, clean_command, control_process, control_status, detached,
     io_error, listen, requirements, tail_of,
 };
@@ -25,12 +25,9 @@ pub(crate) const REQUIREMENTS: &str = "macOS with its built-in hdiutil encrypted
 
 const MAGIC: &[u8] = b"cozy-encrypted-apfs-sparsebundle-v1\n";
 const IMAGE: &str = "project.sparsebundle";
-const NORMAL_DETACH_ACK: Duration = Duration::from_secs(2);
 // EOF can arrive during a control probe. A detach pass can then use its initial
-// probe, normal detach, confirmation probe, forced detach and final probe.
-const SHUTDOWN_ACK: Duration = CONTROL_ACK
-    .saturating_mul(5)
-    .saturating_add(NORMAL_DETACH_ACK);
+// probe, confirmation probe, forced detach and final probe (cl-1377: normal detach waits on hdiutil's exit).
+const SHUTDOWN_ACK: Duration = CONTROL_ACK.saturating_mul(5);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProviderExt {
@@ -107,7 +104,7 @@ pub(crate) fn create_native(provider: &Provider, backing: &Path, secret: &[u8]) 
         command,
         "create native encrypted image",
         Some(secret),
-        Duration::from_secs(300),
+        None,
     )?;
     encrypted(provider, &image)?;
     let mut marker = OpenOptions::new()
@@ -458,7 +455,7 @@ fn encrypted(provider: &Provider, image: &Path) -> Result<()> {
         command,
         "verify image encryption",
         None,
-        CONTROL_ACK,
+        Some(CONTROL_ACK),
     )?)?;
     let encrypted = value.as_boolean().unwrap_or(false)
         || value.as_dictionary().is_some_and(|dictionary| {
@@ -484,7 +481,7 @@ fn run(
     mut command: Command,
     operation: &'static str,
     secret: Option<&[u8]>,
-    budget: Duration,
+    budget: Option<Duration>,
 ) -> Result<Vec<u8>> {
     // Ensure hdiutil helpers spawned from a detached supervisor never inherit a blocked signal mask.
     platform::process::reset_child_signals(&mut command);
@@ -522,14 +519,16 @@ fn run(
         let mut bytes = Vec::new();
         output.read_to_end(&mut bytes).map(|_| bytes)
     });
-    let status = if secret.is_some() {
-        // Creating/attaching sends an OS mutation. Killing its client on a timer can leave a
-        // late attachment behind; retain ownership until it actually completes, then cleanup.
-        child
-            .wait()
-            .map_err(io_error("wait for native image mutation"))?
-    } else {
-        control_process(child, operation, budget)?.0
+    let status = match (secret.is_some(), budget) {
+        (true, _) | (false, None) => {
+            // Creating/attaching/normal-detaching sends an OS mutation. Killing its client on a
+            // timer can leave a late attachment behind or cut off a flush to a slow external disk
+            // (cl-1377); wait on hdiutil's own exit.
+            child
+                .wait()
+                .map_err(io_error("wait for native image mutation"))?
+        }
+        (false, Some(budget)) => control_process(child, operation, budget)?.0,
     };
     let said = said
         .map(|said| said.join().unwrap_or_default())
@@ -570,7 +569,7 @@ fn current_device(provider: &Provider, image: &Path) -> Result<Option<String>> {
         command,
         "read attached native images",
         None,
-        CONTROL_ACK,
+        Some(CONTROL_ACK),
     )?)?;
     let images = info
         .as_dictionary()
@@ -606,7 +605,7 @@ fn mount_points(provider: &Provider, device: &str) -> Result<Vec<PathBuf>> {
         command,
         "read attached native images",
         None,
-        CONTROL_ACK,
+        Some(CONTROL_ACK),
     )?)?;
     let images = info
         .as_dictionary()
@@ -703,6 +702,9 @@ impl Lease {
             self.attached = false;
             return Ok(true);
         }
+        // Wait for normal `hdiutil detach` to flush and exit on its own (cl-1377: never replace a
+        // slow flush with `umount -f` / `detach -force` after 2 s); only escalate when hdiutil
+        // itself exits with an error (e.g. busy or moved mountpoint).
         let mut normal = self.provider.command("detach");
         normal.arg(&current);
         if run(
@@ -710,7 +712,7 @@ impl Lease {
             normal,
             "close owned encrypted image",
             None,
-            NORMAL_DETACH_ACK,
+            None,
         )
         .is_err()
             && current_device(&self.provider, &self.image)?.as_deref() == Some(current.as_str())
@@ -728,7 +730,7 @@ impl Lease {
                 forced,
                 "abort owned encrypted image",
                 None,
-                CONTROL_ACK,
+                Some(CONTROL_ACK),
             );
         }
         let remains =
@@ -787,7 +789,7 @@ fn attach_apfs(
         command,
         "attach encrypted image",
         Some(&secret[..43]),
-        STARTUP,
+        None,
     )?;
     drop(secret);
     // APFS attach output may name its synthesized container rather than the backing disk.

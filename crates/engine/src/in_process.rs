@@ -451,7 +451,6 @@ impl InProcessHost {
                     "gpu_samples": gpu_samples,
                     "dev": dev,
                     "broken": broken.as_ref().map(|b| format!("broken: {}", b.message)),
-                    "exit_wait_s": crate::gpu_service::Pool::IN_PROCESS_EXIT_WAIT.as_secs(),
                 });
                 let gpu_cfg = serde_json::from_value::<crate::gpu_service::GpuConfig>(gpu_cfg)
                     .map_err(io::Error::other)?
@@ -2484,12 +2483,6 @@ mod tests {
             .unwrap_or_else(|e| panic!("cycle {cycle} boot_local failed: {e}"));
 
             let pool = host.machine.runs.service.pool().expect("in-process pool configured");
-            assert_eq!(
-                pool.exit_wait(),
-                crate::gpu_service::Pool::IN_PROCESS_EXIT_WAIT,
-                "in-process pool must use shorter exit wait than Calcifer's 15 s STOP_WITHIN"
-            );
-            assert!(pool.exit_wait() < std::time::Duration::from_secs(15));
 
             let frame = host.machine().status().await.unwrap();
             assert_eq!(frame.node.phase, v1::NodePhase::Ready);

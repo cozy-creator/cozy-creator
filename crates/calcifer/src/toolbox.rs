@@ -66,7 +66,8 @@ pub(crate) const HUB_LATE: Duration = Duration::from_secs(5);
 /// Body limit for `POST /v1/packages/install` (accommodates 32 MiB `.wasm` base64-encoded + JSON metadata).
 pub(crate) const MAX_INSTALL_BODY: usize = 48 << 20;
 /// Timeout for downloading a `.wasm` artifact from TensorHub during `POST /v1/packages/install`.
-const WASM_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+// Category (a): per-read silence bound for `.wasm` downloads; resets on every byte (cl-1375).
+const WASM_READ_SILENCE: Duration = tensorfs::fetch::STALL;
 
 #[derive(Default, Deserialize)]
 pub(crate) struct Asked {
@@ -852,7 +853,7 @@ async fn download_wasm_bounded(url: &str) -> Result<Vec<u8>, Error> {
     });
 
     let client = reqwest::Client::builder()
-        .timeout(WASM_DOWNLOAD_TIMEOUT)
+        .read_timeout(WASM_READ_SILENCE)
         .redirect(redirect_policy)
         .build()
         .map_err(|e| Error::internal("wasm_http_client", e.to_string()))?;

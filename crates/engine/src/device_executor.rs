@@ -60,6 +60,8 @@ fn spool(command: &Command) -> Option<(&str, &Path)> {
 
 pub(crate) trait Services {
     fn progress(&mut self, _: &Frame) {}
+    /// Evidence-based liveness verdict for the active command (`design/liveness.md` §2, xs-254).
+    fn liveness(&mut self, _: &platform::liveness::Report) {}
     fn request(
         &mut self,
         frame: &Frame,
@@ -202,95 +204,38 @@ impl std::fmt::Display for AbandonedPreparation {
 }
 impl std::error::Error for AbandonedPreparation {}
 
-/// Environment variable overriding the no-progress silence watchdog (in seconds) for executor
-/// commands.
-pub(crate) const ENV_EXEC_SILENCE_TIMEOUT_S: &str = "COZY_EXEC_SILENCE_TIMEOUT_S";
-/// Default silence window (20 minutes) before a silent executor is considered wedged and stopped.
-const DEFAULT_EXEC_SILENCE_TIMEOUT_S: u64 = 20 * 60;
-/// Minimum allowed configured silence window (60 seconds) so cold loads are not prematurely killed.
-const MIN_EXEC_SILENCE_TIMEOUT_S: u64 = 60;
-
-fn parse_silence_timeout(raw: Option<&str>) -> Duration {
-    let secs = raw
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .map_or(DEFAULT_EXEC_SILENCE_TIMEOUT_S, |secs| {
-            secs.max(MIN_EXEC_SILENCE_TIMEOUT_S)
-        });
-    Duration::from_secs(secs)
-}
-
-fn exec_silence_timeout() -> Duration {
-    parse_silence_timeout(std::env::var(ENV_EXEC_SILENCE_TIMEOUT_S).ok().as_deref())
-}
-
-/// Environment variable configuring the hard wall-clock execution watchdog (seconds) for
-/// process-isolated custom-GPU-kernel `.wasm` workers (`cozy __cozy_wasm_gpu_worker`, `#4591`).
-pub(crate) const ENV_CUSTOM_KERNEL_WATCHDOG_S: &str = "COZY_WASM_GPU_KERNEL_WATCHDOG_S";
-/// Default hard wall-clock execution watchdog (5 minutes) for isolated custom-GPU-kernel workers.
-const DEFAULT_CUSTOM_KERNEL_WATCHDOG_S: u64 = 5 * 60;
-/// Minimum allowed configured custom-kernel watchdog (5 seconds).
-const MIN_CUSTOM_KERNEL_WATCHDOG_S: u64 = 5;
-
-fn parse_custom_kernel_watchdog_timeout(raw: Option<&str>) -> Duration {
-    let secs = raw
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .map_or(DEFAULT_CUSTOM_KERNEL_WATCHDOG_S, |secs| {
-            secs.max(MIN_CUSTOM_KERNEL_WATCHDOG_S)
-        });
-    Duration::from_secs(secs)
-}
-
-pub(crate) fn custom_kernel_watchdog_timeout() -> Duration {
-    parse_custom_kernel_watchdog_timeout(std::env::var(ENV_CUSTOM_KERNEL_WATCHDOG_S).ok().as_deref())
-}
-
-/// Hard execution watchdog fired on a process-isolated custom-GPU-kernel `.wasm` worker
-/// (`cozy __cozy_wasm_gpu_worker`), immediately terminating the child process with `SIGKILL`
-/// to reset its dedicated GPU context and reclaim 100% of its VRAM without disturbing sibling
-/// `cozy-runtime` or `cozy-llama` processes (`#4591`).
+/// Owner decision (2026-12-16, Q19): "We don't want a buggy kernel to bill forever, ideally we
+/// have some safeguard. But I also don't like magic-number timeouts."
+///
+/// Both the 20-minute frame-silence kill and the magic 5-minute whole-invoke SIGKILL watchdog
+/// on custom `.wasm` GPU kernels are removed (cl-1376). Executors are supervised on OS/GPU
+/// evidence via [`platform::liveness`]: progressing or GPU-busy executors are never killed by a
+/// silence clock, `busy_without_progress` is surfaced loudly in status/events, and isolated
+/// custom-kernel `.wasm` workers receive immediate `SIGKILL` on user cancel (never waiting for
+/// the GPU).
+///
+/// Returned when an executor stops on named liveness evidence (`hung`, `flat`, `driver_fault`,
+/// `stuck_in_kernel`).
 #[derive(Debug)]
-pub(crate) struct CustomKernelWatchdogTimeout {
-    pub(crate) timeout: Duration,
+pub(crate) struct ExecutorStalled {
     pub(crate) pid: u32,
+    pub(crate) report: platform::liveness::Report,
 }
-impl std::fmt::Display for CustomKernelWatchdogTimeout {
+impl std::fmt::Display for ExecutorStalled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let evidence = self
+            .report
+            .evidence
+            .map_or("flat", platform::liveness::Evidence::as_str);
         write!(
             f,
-            "This run stopped because its isolated custom GPU kernel worker (pid {}) exceeded the {} s hard execution watchdog and was terminated with SIGKILL to reclaim GPU memory.",
+            "Ended: {evidence}. Executor pid {} stalled ({}). Outputs so far are kept.",
             self.pid,
-            self.timeout.as_secs()
+            self.report.summary()
         )
     }
 }
-impl std::error::Error for CustomKernelWatchdogTimeout {}
-
-/// The executor emitted no progress, request, or reply frame within the silence window and was
-/// terminated to prevent an indefinite stall.
-#[derive(Debug)]
-pub(crate) struct ExecutorSilenceTimeout {
-    pub(crate) timeout: Duration,
-}
-impl std::fmt::Display for ExecutorSilenceTimeout {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let secs = self.timeout.as_secs();
-        if secs >= 60 && secs.is_multiple_of(60) {
-            let minutes = secs / 60;
-            write!(
-                f,
-                "This run stopped because the executor made no progress for {minutes} minutes. Try running it again, or check the machine logs if it repeats."
-            )
-        } else {
-            write!(
-                f,
-                "This run stopped because the executor made no progress for {secs} seconds. Try running it again, or check the machine logs if it repeats."
-            )
-        }
-    }
-}
-impl std::error::Error for ExecutorSilenceTimeout {}
+impl std::error::Error for ExecutorStalled {}
 
 /// `command`'s wire bytes. Only the typed TensorFS options may carry supplied access: the bytes
 /// keep the token, every other field is scanned.
@@ -416,6 +361,9 @@ pub(crate) struct Cancellation {
     /// always sends cooperative `Command::Cancel` first so cancelling one GPU lane never kills
     /// sibling GPU lanes running in the same daemon process.
     lane_attached: bool,
+    /// Owner decision (2026-12-16, Q19): when true (isolated custom-GPU-kernel `.wasm` worker),
+    /// user cancel sends immediate `SIGKILL` without waiting for cooperative cancel grace or GPU.
+    immediate_kill_on_cancel: Arc<AtomicBool>,
 }
 /// Maximum wall-clock grace after asking an executor to cancel before force-stopping it,
 /// regardless of how long prior steps took or whether non-terminal frames keep arriving.
@@ -454,6 +402,12 @@ impl Cancellation {
         let serving = self.serving.lock().unwrap();
         if *serving != request || self.killed.load(Ordering::Acquire) {
             return Ok(());
+        }
+        // Owner decision (2026-12-16, Q19): isolated custom-GPU-kernel `.wasm` workers receive
+        // immediate SIGKILL on user cancel (never waiting for the GPU or cancel grace).
+        if self.immediate_kill_on_cancel.load(Ordering::Acquire) && !self.lane_attached {
+            drop(serving);
+            return self.kill();
         }
         let mut stopping = self.stopping.lock().unwrap();
         if (stopping.request == request && stopping.stepped) || self.lane_attached {
@@ -991,6 +945,7 @@ impl DeviceExecutor {
             line: Arc::default(),
             stopping: Arc::default(),
             lane_attached: false,
+            immediate_kill_on_cancel: Arc::default(),
         };
         on_birth(&birth, &cancellation)?;
         // Wait for connection OR observed process death. No elapsed-time startup kill.
@@ -1117,7 +1072,8 @@ impl DeviceExecutor {
             }
         }
 
-        let Some(stream) = listener.accept_unless_timeout(&self.exact, Duration::from_secs(10)).map_err(|err| {
+        // Wait for the opened lane connection OR node daemon exit (cl-1376: no magic 10 s clock).
+        let Some(stream) = listener.accept_unless(&self.exact).map_err(|err| {
             let _ = fs::remove_file(&socket);
             io::Error::from(err)
         })? else {
@@ -1149,6 +1105,7 @@ impl DeviceExecutor {
             line: Arc::default(),
             stopping: Arc::default(),
             lane_attached: true,
+            immediate_kill_on_cancel: Arc::default(),
         };
         let token = self.lane_streams.register(stream.try_clone()?);
         let mut lane = Self {
@@ -1292,20 +1249,32 @@ impl DeviceExecutor {
         result
     }
 
-    /// One command bounded by a **hard wall-clock execution watchdog** (`hard_deadline`).
+    /// Mark whether user cancel should send immediate `SIGKILL` without cooperative grace
+    /// (Owner decision 2026-12-16, Q19: isolated custom-GPU-kernel `.wasm` workers).
+    pub(crate) fn set_immediate_kill_on_cancel(&self, immediate: bool) {
+        self.cancellation
+            .immediate_kill_on_cancel
+            .store(immediate, Ordering::Release);
+    }
+
+    /// One command supervised on OS and GPU liveness evidence (`design/liveness.md` §2, cl-1376).
     ///
-    /// Unlike the cooperative silence timeout (which resets on progress frames), `hard_deadline`
-    /// cannot be extended by progress spam or a hung GPU kernel. On expiry, parent Engine sends
-    /// immediate `SIGKILL` (`self.exact.kill()`) to tear down the isolated child's dedicated
-    /// CUDA/Metal context and reclaim 100% of its VRAM (`#4591`).
-    pub(crate) fn command_with_hard_deadline(
+    /// Frames are progress only; a progressing, CPU-active, I/O-active, or GPU-busy executor is
+    /// never killed by a silence clock. Only named stall evidence (`hung`, `flat`, `driver_fault`,
+    /// `stuck_in_kernel`) ends the executor.
+    pub(crate) fn command_observed(
         &mut self,
         command: &Command,
         services: &mut impl Services,
-        hard_deadline: Duration,
+        gpu_entries: &[String],
     ) -> io::Result<Frame> {
-        let result =
-            self.exchange_with_deadlines(command, services, exec_silence_timeout(), Some(hard_deadline));
+        let result = self.exchange_observed(
+            command,
+            services,
+            gpu_entries,
+            platform::liveness::SAMPLE_INTERVAL,
+            platform::liveness::DEFAULT_FLOOR,
+        );
         if let (Some(memo), Some((run, _))) = (&self.memo, spool(command)) {
             memo.release(run);
         }
@@ -1317,76 +1286,52 @@ impl DeviceExecutor {
         command: &Command,
         services: &mut impl Services,
     ) -> io::Result<Frame> {
-        self.exchange_with_deadlines(command, services, exec_silence_timeout(), None)
+        self.exchange_observed(
+            command,
+            services,
+            &[],
+            platform::liveness::SAMPLE_INTERVAL,
+            platform::liveness::DEFAULT_FLOOR,
+        )
     }
 
-    #[cfg(test)]
-    fn exchange_with_timeout(
+    fn exchange_observed(
         &mut self,
         command: &Command,
         services: &mut impl Services,
-        silence_timeout: Duration,
+        gpu_entries: &[String],
+        sample_interval: Duration,
+        liveness_floor: Duration,
     ) -> io::Result<Frame> {
-        self.exchange_with_deadlines(command, services, silence_timeout, None)
-    }
-
-    fn exchange_with_deadlines(
-        &mut self,
-        command: &Command,
-        services: &mut impl Services,
-        silence_timeout: Duration,
-        hard_deadline: Option<Duration>,
-    ) -> io::Result<Frame> {
-        let result = self.exchange_inner(command, services, silence_timeout, hard_deadline);
+        let result =
+            self.exchange_inner(command, services, gpu_entries, sample_interval, liveness_floor);
         let _ = self.stream.set_read_timeout(None);
         result
     }
 
-    fn hard_watchdog_timed_out(
+    fn executor_stalled(
         &self,
         request: Option<&str>,
         command_name: &str,
-        hard_deadline: Duration,
+        report: platform::liveness::Report,
     ) -> io::Error {
         let pid = self.birth.pid;
+        let evidence = report
+            .evidence
+            .map_or("flat", platform::liveness::Evidence::as_str);
         tracing::warn!(
             request = request.unwrap_or(""),
             command = command_name,
             pid,
-            watchdog_ms = hard_deadline.as_millis() as u64,
-            "isolated custom GPU kernel worker exceeded hard execution watchdog; sending SIGKILL"
-        );
-        self.cancellation.killed.store(true, Ordering::Release);
-        let _ = self.exact.kill();
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            CustomKernelWatchdogTimeout {
-                timeout: hard_deadline,
-                pid,
-            },
-        )
-    }
-
-    fn silence_timed_out(
-        &self,
-        request: Option<&str>,
-        command_name: &str,
-        silence_timeout: Duration,
-    ) -> io::Error {
-        tracing::warn!(
-            request = request.unwrap_or(""),
-            command = command_name,
-            silent_s = silence_timeout.as_secs(),
+            evidence,
+            detail = %report.summary(),
             lane_attached = self.lane_attached,
-            "executor produced no progress or reply frames within silence watchdog; stopping"
+            "executor stalled on liveness evidence; stopping"
         );
         let _ = self.cancellation.kill();
         io::Error::new(
             io::ErrorKind::TimedOut,
-            ExecutorSilenceTimeout {
-                timeout: silence_timeout,
-            },
+            ExecutorStalled { pid, report },
         )
     }
 
@@ -1394,8 +1339,9 @@ impl DeviceExecutor {
         &mut self,
         command: &Command,
         services: &mut impl Services,
-        silence_timeout: Duration,
-        hard_deadline: Option<Duration>,
+        gpu_entries: &[String],
+        sample_interval: Duration,
+        liveness_floor: Duration,
     ) -> io::Result<Frame> {
         let request = match command {
             Command::PrepareRequest(c) => Some(c.request_id.as_str()),
@@ -1426,32 +1372,20 @@ impl DeviceExecutor {
             let bytes = command_bytes(command)?;
             seam::write_body(&mut self.writer.lock().unwrap(), &bytes)?;
         }
-        let started = Instant::now();
-        let mut last_activity = Instant::now();
+        let mut sampler = if gpu_entries.is_empty() {
+            platform::liveness::ProcessSampler::new(self.birth.clone())
+        } else {
+            platform::liveness::ProcessSampler::with_gpus(self.birth.clone(), gpu_entries)
+        };
+        let mut tracker = platform::liveness::Tracker::with_floor(Instant::now(), liveness_floor);
+        let mut progress_count = 0u64;
+        // Prime baseline OS/GPU meters before entering the frame loop.
+        let initial_obs = sampler.sample(progress_count);
+        let initial_report = tracker.observe(&initial_obs, Instant::now());
+        services.liveness(&initial_report);
+        // Sample cadence is resolution for OS/GPU meter reads, never a timeout verdict.
+        self.stream.set_read_timeout(Some(sample_interval))?;
         loop {
-            let hard_remaining = match hard_deadline {
-                Some(limit) => match limit.checked_sub(started.elapsed()).filter(|r| !r.is_zero()) {
-                    Some(rem) => Some(rem),
-                    None => {
-                        return Err(self.hard_watchdog_timed_out(request, command.name(), limit));
-                    }
-                },
-                None => None,
-            };
-            let silence_remaining = match silence_timeout
-                .checked_sub(last_activity.elapsed())
-                .filter(|remaining| !remaining.is_zero())
-            {
-                Some(rem) => rem,
-                None => {
-                    return Err(self.silence_timed_out(request, command.name(), silence_timeout));
-                }
-            };
-            let remaining = match hard_remaining {
-                Some(hard_rem) => silence_remaining.min(hard_rem),
-                None => silence_remaining,
-            };
-            self.stream.set_read_timeout(Some(remaining))?;
             let frame = match read_frame(&mut self.stream) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
@@ -1467,22 +1401,25 @@ impl DeviceExecutor {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    if let Some(limit) = hard_deadline {
-                        if started.elapsed() >= limit {
-                            return Err(
-                                self.hard_watchdog_timed_out(request, command.name(), limit)
-                            );
-                        }
-                        if silence_timeout
-                            .checked_sub(last_activity.elapsed())
-                            .is_some_and(|rem| !rem.is_zero())
-                        {
-                            // Kernel socket timer rounded early before `hard_deadline` while
-                            // silence budget remains; loop and re-check cleanly.
-                            continue;
-                        }
+                    if self.cancellation.killed.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "executor was canceled and terminated",
+                        ));
                     }
-                    return Err(self.silence_timed_out(request, command.name(), silence_timeout));
+                    let obs = sampler.sample(progress_count);
+                    let report = tracker.observe(&obs, Instant::now());
+                    services.liveness(&report);
+                    if report.is_stalled() {
+                        if report.evidence == Some(platform::liveness::Evidence::Exited) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "executor exited before reply",
+                            ));
+                        }
+                        return Err(self.executor_stalled(request, command.name(), report));
+                    }
+                    continue;
                 }
                 Err(error) => return Err(error),
             };
@@ -1492,6 +1429,7 @@ impl DeviceExecutor {
                     .is_some_and(|queued| queued.command.request_id == frame.request_id);
             let outside = pending
                 || request.is_some_and(|id| !frame.request_id.is_empty() && frame.request_id != id);
+            let mut noted_progress = false;
             match frame.event {
                 Some(Event::Request) if !frame.malformed.is_empty() => {
                     refuse_malformed(&mut self.writer.lock().unwrap(), &frame)?
@@ -1499,18 +1437,18 @@ impl DeviceExecutor {
                 Some(Event::Progress) if !frame.malformed.is_empty() => (),
                 Some(Event::Progress) if outside => (),
                 Some(Event::Progress) => {
-                    last_activity = Instant::now();
+                    noted_progress = true;
                     services.progress(&frame);
                 }
                 Some(Event::Request) if outside => {
                     // A queued preflight has no current attempt's spool or child-call grants.
-                    last_activity = Instant::now();
+                    noted_progress = true;
                     self.answer(&frame, &mut Baseline)?;
                 }
                 Some(Event::Request)
                     if matches!(frame.request, Some(Request::StageMemoLookup(_) | Request::StageMemoStore(_))) =>
                 {
-                    last_activity = Instant::now();
+                    noted_progress = true;
                     let answer = match (&self.memo, spool(command)) {
                         (Some(memo), Some((run, spool))) => memo.answer(run, spool, frame.seq, frame.request.as_ref().expect("a memo request")),
                         _ => Answer::unavailable(frame.seq),
@@ -1518,7 +1456,7 @@ impl DeviceExecutor {
                     write_frame(&mut self.writer.lock().unwrap(), &answer)?;
                 }
                 Some(Event::Request) => {
-                    last_activity = Instant::now();
+                    noted_progress = true;
                     self.answer(&frame, services)?;
                 }
                 Some(Event::Unknown) => (),
@@ -1532,7 +1470,7 @@ impl DeviceExecutor {
                     return Ok(frame);
                 }
                 None if frame.reply == "prepare_request" => {
-                    last_activity = Instant::now();
+                    noted_progress = true;
                     let mut state = self.lookahead.lock().unwrap();
                     let Some(queued) = state.queued.as_mut().filter(|q| q.command.request_id == frame.request_id) else {
                         return Err(io::Error::other(format!(
@@ -1561,6 +1499,15 @@ impl DeviceExecutor {
                     frame.code,
                     frame.detail,
                 ))),
+            }
+            if noted_progress {
+                progress_count = progress_count.saturating_add(1);
+                let obs = platform::liveness::Observation {
+                    progress: progress_count,
+                    ..Default::default()
+                };
+                let report = tracker.observe(&obs, Instant::now());
+                services.liveness(&report);
             }
         }
     }
@@ -1648,6 +1595,7 @@ impl DeviceExecutor {
             line: Arc::default(),
             stopping: Arc::default(),
             lane_attached: false,
+            immediate_kill_on_cancel: Arc::default(),
         };
         Ok(Self {
             child: Some(child),
@@ -2144,6 +2092,7 @@ mod tests {
                     longest: Duration::from_millis(10),
                 })),
                 lane_attached: true,
+                immediate_kill_on_cancel: Arc::default(),
             };
 
             cancellation
@@ -2178,6 +2127,7 @@ mod tests {
                     longest: Duration::from_millis(50),
                 })),
                 lane_attached: true,
+                immediate_kill_on_cancel: Arc::default(),
             };
 
             let step_frame = Frame {
@@ -2231,6 +2181,7 @@ mod tests {
                     longest: Duration::from_millis(10),
                 })),
                 lane_attached: true,
+                immediate_kill_on_cancel: Arc::default(),
             };
 
             cancellation.cancel("req-reset-heard").expect("cancel ok");
@@ -2278,6 +2229,7 @@ mod tests {
                     longest: Duration::from_secs(300),
                 })),
                 lane_attached: true,
+                immediate_kill_on_cancel: Arc::default(),
             };
 
             let stop_pumper = Arc::new(AtomicBool::new(false));
@@ -2363,6 +2315,7 @@ mod tests {
                     longest: Duration::from_secs(300),
                 })),
                 lane_attached: true,
+                immediate_kill_on_cancel: Arc::default(),
             };
 
             cancellation.cancel("req-cancel-api").expect("cancel ok");
@@ -2400,6 +2353,7 @@ mod tests {
             line: line_lock,
             stopping: Arc::new(Mutex::new(Stopping::default())),
             lane_attached: true,
+            immediate_kill_on_cancel: Arc::default(),
         };
         let executor = DeviceExecutor {
             child: None,
@@ -2426,69 +2380,60 @@ mod tests {
         (executor, exec_stream)
     }
 
-    #[test]
-    fn parse_silence_timeout_defaults_floors_and_overrides() {
-        assert_eq!(
-            parse_silence_timeout(None),
-            Duration::from_secs(DEFAULT_EXEC_SILENCE_TIMEOUT_S)
-        );
-        assert_eq!(
-            parse_silence_timeout(Some("")),
-            Duration::from_secs(DEFAULT_EXEC_SILENCE_TIMEOUT_S)
-        );
-        assert_eq!(
-            parse_silence_timeout(Some("0")),
-            Duration::from_secs(DEFAULT_EXEC_SILENCE_TIMEOUT_S)
-        );
-        assert_eq!(
-            parse_silence_timeout(Some("not-a-number")),
-            Duration::from_secs(DEFAULT_EXEC_SILENCE_TIMEOUT_S)
-        );
-        assert_eq!(
-            parse_silence_timeout(Some("5")),
-            Duration::from_secs(MIN_EXEC_SILENCE_TIMEOUT_S)
-        );
-        assert_eq!(
-            parse_silence_timeout(Some("1800")),
-            Duration::from_secs(1800)
-        );
+    #[cfg(unix)]
+    fn child_executor_for_liveness_test(
+        child: Child,
+        request_id: &str,
+        immediate_kill_on_cancel: bool,
+    ) -> (DeviceExecutor, LocalStream) {
+        let birth = Birth::of(child.id()).expect("child birth");
+        let exact = Exact::open(&birth).expect("open child").expect("exact");
+        let cancel_exact = Arc::new(exact.try_clone().expect("clone exact"));
+        let (engine_stream, exec_stream) = platform::ipc::pair().expect("ipc pair");
+        let writer_stream = engine_stream.try_clone().expect("clone stream");
+        let writer = Arc::new(Mutex::new(writer_stream));
+        let line_lock = Arc::new(OnceLock::new());
+        let _ = line_lock.set(Line(Arc::downgrade(&writer)));
+        let cancellation = Cancellation {
+            enabled: Arc::new(Mutex::new(true)),
+            exact: cancel_exact,
+            serving: Arc::new(Mutex::new(request_id.to_owned())),
+            killed: Arc::new(AtomicBool::new(false)),
+            line: line_lock,
+            stopping: Arc::new(Mutex::new(Stopping::default())),
+            lane_attached: false,
+            immediate_kill_on_cancel: Arc::new(AtomicBool::new(immediate_kill_on_cancel)),
+        };
+        let executor = DeviceExecutor {
+            child: Some(child),
+            lane_attached: false,
+            lane_streams: LaneStreamRegistry::default(),
+            lane_registration: None,
+            exact,
+            stream: engine_stream,
+            writer,
+            birth,
+            hello: Hello {
+                runtime_version: "cozy-wasm-gpu-worker/0.29.0".into(),
+                ..Hello::default()
+            },
+            root: PathBuf::new(),
+            stderr_root: PathBuf::new(),
+            socket: PathBuf::new(),
+            _generation_hold: None,
+            retained: vec![],
+            cancellation,
+            log_from: 0,
+            call_log: None,
+            memo: None,
+            lookahead: Arc::new(Mutex::new(LookaheadState::default())),
+            ephemeral_logs: false,
+        };
+        (executor, exec_stream)
     }
 
     #[test]
-    fn exchange_kills_silent_executor_after_silence_timeout() {
-        let (mut executor, mut exec_stream) = lane_executor_for_exchange_test("req-silent");
-        let cmd = Command::Map(Map {
-            request_id: "req-silent".into(),
-            ..Map::default()
-        });
-        let err = executor
-            .exchange_with_timeout(&cmd, &mut Baseline, Duration::from_millis(80))
-            .expect_err("silent executor must time out");
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        let timeout = err
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<ExecutorSilenceTimeout>())
-            .expect("typed ExecutorSilenceTimeout");
-        assert_eq!(timeout.timeout, Duration::from_millis(80));
-        assert!(executor.killed(), "silence timeout must kill the wedged executor");
-
-        // Drain the initial Map command and confirm the lane stream was shut down after kill.
-        let _ = executor_api::read_frame(&mut exec_stream);
-        let mut saw_eof = false;
-        for _ in 0..4 {
-            match executor_api::read_frame(&mut exec_stream) {
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => {
-                    saw_eof = true;
-                    break;
-                }
-            }
-        }
-        assert!(saw_eof, "lane stream must close on silence timeout");
-    }
-
-    #[test]
-    fn exchange_resets_silence_watchdog_on_progress_frames_and_succeeds() {
+    fn exchange_never_kills_progressing_executor_without_silence_clock() {
         let (mut executor, mut exec_stream) = lane_executor_for_exchange_test("req-progress");
         let cmd = Command::Map(Map {
             request_id: "req-progress".into(),
@@ -2517,77 +2462,75 @@ mod tests {
                 .expect("write reply");
         });
 
-        // Total duration (~200ms) exceeds the 120ms silence window, yet each gap (~50ms) resets it.
         let reply = executor
-            .exchange_with_timeout(&cmd, &mut Baseline, Duration::from_millis(120))
-            .expect("progress frames must reset silence watchdog");
+            .exchange_observed(
+                &cmd,
+                &mut Baseline,
+                &[],
+                Duration::from_millis(40),
+                Duration::from_millis(120),
+            )
+            .expect("progressing executor must never be killed by a silence clock");
         peer.join().unwrap();
         assert!(reply.ok);
         assert!(!executor.killed());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn exchange_ignores_unknown_frames_for_silence_watchdog() {
-        let (mut executor, mut exec_stream) = lane_executor_for_exchange_test("req-unknown");
-        let cmd = Command::Map(Map {
-            request_id: "req-unknown".into(),
-            ..Map::default()
-        });
-
-        let peer = std::thread::spawn(move || {
-            let _ = executor_api::read_frame(&mut exec_stream);
-            for _ in 0..8 {
-                std::thread::sleep(Duration::from_millis(25));
-                let noise = serde_json::json!({
-                    "event": "bogus_event",
-                    "request_id": "req-unknown",
-                });
-                if seam::write_body(&mut exec_stream, &serde_json::to_vec(&noise).unwrap()).is_err() {
-                    break;
-                }
-            }
-        });
-
-        let err = executor
-            .exchange_with_timeout(&cmd, &mut Baseline, Duration::from_millis(100))
-            .expect_err("unknown events must not reset silence watchdog");
-        peer.join().unwrap();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(executor.killed());
-    }
-
-    #[test]
-    fn parse_custom_kernel_watchdog_timeout_defaults_floors_and_overrides() {
-        assert_eq!(
-            parse_custom_kernel_watchdog_timeout(None),
-            Duration::from_secs(DEFAULT_CUSTOM_KERNEL_WATCHDOG_S)
-        );
-        assert_eq!(
-            parse_custom_kernel_watchdog_timeout(Some("0")),
-            Duration::from_secs(DEFAULT_CUSTOM_KERNEL_WATCHDOG_S)
-        );
-        assert_eq!(
-            parse_custom_kernel_watchdog_timeout(Some("1")),
-            Duration::from_secs(MIN_CUSTOM_KERNEL_WATCHDOG_S)
-        );
-        assert_eq!(
-            parse_custom_kernel_watchdog_timeout(Some("45")),
-            Duration::from_secs(45)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn custom_kernel_hard_watchdog_sigkills_hung_child_without_disturbing_sibling() {
-        // Spawn a real isolated child OS process representing a hung custom-GPU-kernel worker,
-        // plus an independent sibling OS process representing `cozy-runtime` / `cozy-llama`.
+    fn exchange_kills_sigstopped_executor_with_hung_evidence() {
         let child = std::process::Command::new("sleep")
             .arg("60")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn hung child");
+            .expect("spawn child");
+        let child_pid = child.id();
+        // SIGSTOP the child so Linux Rule 3 sees all threads in state 'T'.
+        let _ = rustix::process::kill_process(
+            rustix::process::Pid::from_raw(child_pid as i32).unwrap(),
+            rustix::process::Signal::STOP,
+        );
+        let (mut executor, _exec_stream) =
+            child_executor_for_liveness_test(child, "req-stopped", false);
+        let cmd = Command::Map(Map {
+            request_id: "req-stopped".into(),
+            ..Map::default()
+        });
+        let err = executor
+            .exchange_observed(
+                &cmd,
+                &mut Baseline,
+                &[],
+                Duration::from_millis(30),
+                Duration::from_secs(60),
+            )
+            .expect_err("SIGSTOPped executor must be ended with hung evidence");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let stalled = err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<ExecutorStalled>())
+            .expect("typed ExecutorStalled");
+        assert_eq!(stalled.pid, child_pid);
+        assert_eq!(stalled.report.evidence, Some(platform::liveness::Evidence::Hung));
+        assert!(executor.killed(), "stalled executor must be killed");
+        let _ = executor.terminate();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_kernel_worker_cancels_with_immediate_sigkill_and_no_magic_watchdog() {
+        // Owner decision (2026-12-16, Q19): isolated custom-GPU-kernel `.wasm` workers have no
+        // magic 5-min wall-clock kill; on user cancel, parent Engine sends immediate SIGKILL
+        // (never waiting for the GPU or cooperative cancel grace) without disturbing siblings.
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn isolated custom-kernel child");
         let mut sibling = std::process::Command::new("sleep")
             .arg("60")
             .stdin(Stdio::null())
@@ -2596,60 +2539,26 @@ mod tests {
             .spawn()
             .expect("spawn sibling");
 
-        let child_pid = child.id();
-        let birth = Birth::of(child_pid).expect("child birth");
-        let exact = Exact::open(&birth).expect("open child").expect("exact");
-        let cancel_exact = Arc::new(exact.try_clone().expect("clone exact"));
-        let (engine_stream, mut exec_stream) = platform::ipc::pair().expect("ipc pair");
-        let writer_stream = engine_stream.try_clone().expect("clone stream");
-        let writer = Arc::new(Mutex::new(writer_stream));
-        let line_lock = Arc::new(OnceLock::new());
-        let _ = line_lock.set(Line(Arc::downgrade(&writer)));
-        let cancellation = Cancellation {
-            enabled: Arc::new(Mutex::new(true)),
-            exact: cancel_exact,
-            serving: Arc::new(Mutex::new("req-hung-kernel".into())),
-            killed: Arc::new(AtomicBool::new(false)),
-            line: line_lock,
-            stopping: Arc::new(Mutex::new(Stopping::default())),
-            lane_attached: false,
-        };
-        let mut executor = DeviceExecutor {
-            child: Some(child),
-            lane_attached: false,
-            lane_streams: LaneStreamRegistry::default(),
-            lane_registration: None,
-            exact,
-            stream: engine_stream,
-            writer,
-            birth,
-            hello: Hello {
-                runtime_version: "cozy-wasm-gpu-worker/0.29.0".into(),
-                ..Hello::default()
-            },
-            root: PathBuf::new(),
-            stderr_root: PathBuf::new(),
-            socket: PathBuf::new(),
-            _generation_hold: None,
-            retained: vec![],
-            cancellation,
-            log_from: 0,
-            call_log: None,
-            memo: None,
-            lookahead: Arc::new(Mutex::new(LookaheadState::default())),
-            ephemeral_logs: false,
-        };
+        let (mut executor, mut exec_stream) =
+            child_executor_for_liveness_test(child, "req-custom-kernel", true);
+        // Simulate that the worker already emitted a step (which normally triggers cooperative
+        // cancel grace on regular executors). Immediate SIGKILL must still bypass grace!
+        {
+            let mut stopping = executor.cancellation.stopping.lock().unwrap();
+            stopping.request = "req-custom-kernel".into();
+            stopping.stepped = true;
+            stopping.longest = Duration::from_secs(300);
+        }
 
-        // Even if the peer emits frequent progress frames (which would reset a silence watchdog),
-        // the hard wall-clock watchdog MUST still fire and SIGKILL the isolated child!
+        let cancel_handle = executor.cancellation();
         let peer = std::thread::spawn(move || {
             let _ = executor_api::read_frame(&mut exec_stream);
-            for step in 1..=20 {
+            for step in 1..=3 {
                 std::thread::sleep(Duration::from_millis(25));
                 let progress = serde_json::json!({
                     "event": "progress",
-                    "request_id": "req-hung-kernel",
-                    "stage": format!("hung-gpu-step-{step}"),
+                    "request_id": "req-custom-kernel",
+                    "stage": format!("custom-kernel-step-{step}"),
                 });
                 if seam::write_body(&mut exec_stream, &serde_json::to_vec(&progress).unwrap())
                     .is_err()
@@ -2657,35 +2566,37 @@ mod tests {
                     break;
                 }
             }
+            // User cancels the run while the kernel is active: must trigger immediate SIGKILL.
+            let t_cancel = Instant::now();
+            cancel_handle.cancel("req-custom-kernel").expect("immediate SIGKILL cancel");
+            assert!(
+                t_cancel.elapsed() < Duration::from_millis(500),
+                "custom-kernel cancel must SIGKILL immediately without waiting for cancel grace"
+            );
         });
 
         let cmd = Command::Map(Map {
-            request_id: "req-hung-kernel".into(),
+            request_id: "req-custom-kernel".into(),
             ..Map::default()
         });
-        let err = executor
-            .command_with_hard_deadline(&cmd, &mut Baseline, Duration::from_millis(120))
-            .expect_err("hung isolated worker must hit hard watchdog");
-        let _ = peer.join();
+        let _err = executor
+            .exchange_observed(
+                &cmd,
+                &mut Baseline,
+                &[],
+                Duration::from_millis(30),
+                Duration::from_secs(60),
+            )
+            .expect_err("canceled custom-kernel worker must terminate");
+        peer.join().unwrap();
 
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        let watchdog = err
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<CustomKernelWatchdogTimeout>())
-            .expect("typed CustomKernelWatchdogTimeout");
-        assert_eq!(watchdog.pid, child_pid);
-        assert_eq!(watchdog.timeout, Duration::from_millis(120));
-        assert!(executor.killed(), "hard watchdog must mark executor killed");
-
-        // Reap the isolated child and confirm it was killed by SIGKILL.
+        assert!(executor.killed(), "cancel must immediately mark custom-kernel worker killed");
         let ended = executor.terminate().expect("reap sigkilled child");
         assert_eq!(
             ended.status.signal(),
             Some(libc::SIGKILL),
-            "hard watchdog must terminate isolated custom-kernel child with SIGKILL"
+            "isolated custom-kernel worker must be terminated with immediate SIGKILL on cancel"
         );
-
-        // Confirm the independent sibling process was completely undisturbed, then clean it up.
         assert!(
             sibling.try_wait().expect("check sibling").is_none(),
             "sibling process (cozy-runtime / cozy-llama) must remain undisturbed"

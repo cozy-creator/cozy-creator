@@ -354,7 +354,7 @@ impl Said {
 /// told to stop, it has `GRACE_S`; then it is killed, and a killed one that shows no progress for `STALL_S` is stuck.
 #[cfg(unix)]
 fn wait_service(child: Pid, signals: &SupervisorSignals, said: &mut Said) -> io::Result<(Ended, bool)> {
-    use super::stuck::{GRACE_S, STALLS, STALL_S};
+    use super::stuck::{GRACE_S, STALL_S};
     let pid = child.as_raw_pid() as u32;
     let progress = || (platform::process::meter(pid), platform::process::threads(pid).len());
     let (mut stopping, mut leaving) = (false, false);
@@ -383,10 +383,11 @@ fn wait_service(child: Pid, signals: &SupervisorSignals, said: &mut Said) -> io:
                     killed = Some((now_ms(), progress(), 0));
                     signals.alarm(STALL_S);
                 }
-                Some((at, seen, stalls)) => {
+                Some((at, seen, _)) => {
                     let now = progress();
-                    *stalls += 1;
-                    if now != *seen && *stalls < STALLS {
+                    // Flat progress only (cl-1376): a killed service still unpinning memory
+                    // continues to be waited on until it exits or goes completely flat.
+                    if now != *seen {
                         *seen = now;
                         signals.alarm(STALL_S);
                         continue;
@@ -464,10 +465,10 @@ impl Said {
 }
 
 /// The service's exit code, or `Err` stuck: once it says it is leaving it has `GRACE_S`, is then terminated, and one still there
-/// with no progress for `STALL_S` (at most `STALLS` of them) is stuck, as on Linux (cl-977). Until it says so it serves, unbounded.
+/// with no progress for `STALL_S` is stuck, as on Linux (cl-977, cl-1376). Until it says so it serves, unbounded.
 #[cfg(windows)]
 fn wait_service(service: &mut platform::process::Tree, process: &Exact, said: &Said) -> io::Result<Result<i32, Stuck>> {
-    use super::stuck::{GRACE_S, STALLS, STALL_S};
+    use super::stuck::{GRACE_S, STALL_S};
     use std::{os::windows::io::AsHandle, time::Duration};
     platform::signal::wait_any(&[process.as_handle(), said.leaving.waitable()]).map_err(io::Error::other)?;
     let pid = process.birth().pid;
@@ -476,11 +477,9 @@ fn wait_service(service: &mut platform::process::Tree, process: &Exact, said: &S
         let _ = service.kill();
         let killed = super::lifecycle::now_ms();
         let mut seen = platform::process::meter(pid);
-        let mut stalls = 0;
         while !process.wait_for(Duration::from_secs(STALL_S.into())).map_err(io::Error::other)? {
             let now = platform::process::meter(pid);
-            stalls += 1;
-            if now == seen || stalls >= STALLS {
+            if now == seen {
                 return Ok(Err(Stuck { birth: process.birth().clone(), killed_unix_ms: killed, threads: vec![], code: said.code() }));
             }
             seen = now;

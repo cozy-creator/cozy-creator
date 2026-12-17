@@ -7,7 +7,7 @@
 //! never an error).
 use crate::{
     device_executor::{Answer, Request, StageMemoStore},
-    reclaim::{self, TTL},
+    reclaim,
 };
 use platform::durable::Mode;
 use std::{
@@ -256,25 +256,22 @@ impl Memo {
         let Ok(homes) = fs::read_dir(&self.root) else {
             return (0, 0);
         };
-        let now = SystemTime::now();
         let (mut kept, mut total, mut dropped, mut freed) = (vec![], 0u64, 0, 0);
         for home in homes.flatten() {
             let path = home.path();
             let entry = home.file_name().to_str().and_then(|key| self.entry(key));
             let facts = entry.and_then(|e| fs::metadata(&e.path).ok());
-            // Written when its home appeared; used when its file was last touched.
-            let written = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .unwrap_or(UNIX_EPOCH);
+            // Keep valid entries regardless of age (design/liveness.md §5, cl-1376); evict LRU
+            // only when exceeding `STORE_BYTES` or under disk pressure.
             match facts {
-                Some(facts) if now.duration_since(written).is_ok_and(|age| age <= TTL) => {
+                Some(facts) => {
                     total += facts.len();
                     kept.push((facts.modified().unwrap_or(UNIX_EPOCH), facts.len(), path));
                 }
-                // Expired, or a home left without its entry (an interrupted store).
-                _ => {
+                // A home left without its entry (an interrupted store).
+                None => {
                     if fs::remove_dir_all(&path).is_ok() {
-                        (dropped, freed) = (dropped + 1, freed + facts.map_or(0, |f| f.len()));
+                        dropped += 1;
                     }
                 }
             }

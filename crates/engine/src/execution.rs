@@ -168,6 +168,8 @@ pub(crate) struct Engine {
     texts: Mutex<HashMap<String, BTreeMap<(String, u32), String>>>,
     /// Per-run cooperative stop signals for in-flight on-demand `model_need` fetches (`cr-358`).
     run_stops: Mutex<HashMap<String, Cancel>>,
+    /// Evidence-based liveness verdict for each live run (`design/liveness.md` §2, xs-254).
+    liveness: Mutex<HashMap<String, platform::liveness::Report>>,
 }
 
 /// One run's preparation, registered while it lasts: its cancel stops `stop`, which ends the
@@ -372,11 +374,43 @@ impl Engine {
             previews: Mutex::new(HashMap::new()),
             texts: Mutex::new(HashMap::new()),
             run_stops: Mutex::new(HashMap::new()),
+            liveness: Mutex::new(HashMap::new()),
         }))
     }
 
     pub(crate) fn is_zero_trace(&self) -> bool {
         self.zero_trace
+    }
+
+    /// Update or clear the evidence-based liveness verdict for `id`, notifying status watchers
+    /// whenever the state, evidence, or `busy_without_progress` flag changes.
+    pub(crate) fn set_liveness(&self, id: &str, report: Option<platform::liveness::Report>) {
+        let mut map = self.liveness.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = match report {
+            Some(report) => {
+                let prev = map.insert(id.to_owned(), report.clone());
+                prev.as_ref().is_none_or(|old| {
+                    old.state != report.state
+                        || old.evidence != report.evidence
+                        || old.busy_without_progress != report.busy_without_progress
+                        || old.waits_on != report.waits_on
+                })
+            }
+            None => map.remove(id).is_some(),
+        };
+        drop(map);
+        if changed {
+            crate::activity::status_changed();
+        }
+    }
+
+    /// Latest evidence-based liveness verdict for `id`, if active.
+    pub(crate) fn liveness_of(&self, id: &str) -> Option<platform::liveness::Report> {
+        self.liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned()
     }
 
     pub(crate) fn is_encrypted_fallback(&self) -> bool {

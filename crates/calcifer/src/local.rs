@@ -29,7 +29,8 @@ use crate::store::Endpoint;
 
 /// How long an already-running external Engine holding this computer's machine root may take to
 /// publish its `api-ready.json` before `local` refuses it as not answering (cl-977).
-pub(crate) const START: Duration = Duration::from_secs(300);
+/// Sampling cadence while waiting for an external Engine to write `api-ready.json` (resolution, never a deadline).
+const SERVING_CHECK: Duration = Duration::from_secs(1);
 
 /// How long the look at what's stuck may take: a read on a filesystem that stopped answering waits for good.
 const LOOK: Duration = Duration::from_secs(2);
@@ -169,8 +170,9 @@ impl Local {
         ready.reach.into_iter().collect()
     }
 
-    /// Where an already-running external Engine serves; none when none runs externally. One that
-    /// holds the root and hasn't written where yet is waited for at most `START`, by its answer's file.
+    /// Where an already-running external Engine serves; none when none runs externally.
+    /// Cl-1375: wait on `api-ready.json`, external engine exit, or liveness stall evidence
+    /// (never refuse `machine_not_answering` on a 300 s wall clock while large GPUs/arenas boot).
     pub(crate) async fn serving(&self) -> Result<Option<Endpoint>, Error> {
         if !self.external_running() {
             return Ok(None);
@@ -182,19 +184,43 @@ impl Local {
         let watched = woke.clone();
         let _watch = self.watch(move || watched.notify_one())?;
         let began = Instant::now();
-        let answered = async {
-            loop {
-                if let Ok(endpoint) = self.endpoint() {
-                    return Some(endpoint);
-                }
-                woke.notified().await;
+        let mut watcher: Option<(u32, platform::liveness::PidWatcher)> = None;
+        loop {
+            if let Ok(endpoint) = self.endpoint() {
+                return Ok(Some(endpoint));
             }
-        };
-        match tokio::time::timeout(START, answered).await {
-            Ok(endpoint) => Ok(endpoint),
-            Err(_) if !self.external_running() => Ok(None),
-            Err(_) => Err(not_answering(began, &self.stuck(None))),
+            if !self.external_running() {
+                return Ok(None);
+            }
+            if let Some(pid) = self.external_pid() {
+                let now = Instant::now();
+                let need_new = watcher.as_ref().is_none_or(|(p, _)| *p != pid);
+                if need_new {
+                    watcher = Some((pid, platform::liveness::PidWatcher::new(pid, now)));
+                }
+                if let Some((_, w)) = watcher.as_mut() {
+                    let report = w.check(now, 0);
+                    if report.is_stalled() {
+                        if report.evidence == Some(platform::liveness::Evidence::Exited) {
+                            return Ok(None);
+                        }
+                        return Err(not_answering(
+                            began,
+                            &format!("{}; {}", report.summary(), self.stuck(Some(pid))),
+                        ));
+                    }
+                }
+            }
+            let _ = tokio::time::timeout(SERVING_CHECK, woke.notified()).await;
         }
+    }
+
+    fn external_pid(&self) -> Option<u32> {
+        let lock = platform::lock::LockFile::new(self.root.join("state").join("agent.lock"));
+        let record = lock.holder().ok().flatten()?;
+        serde_json::from_slice::<platform::process::Birth>(&record)
+            .ok()
+            .map(|b| b.pid)
     }
 
     /// Wakes `woke` as an external Engine writes where it serves.

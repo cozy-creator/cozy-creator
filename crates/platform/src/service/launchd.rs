@@ -110,8 +110,10 @@ fn render(spec: &ServiceSpec) -> String {
         let log = string(&log.to_string_lossy());
         format!("<key>StandardOutPath</key>{log}<key>StandardErrorPath</key>{log}")
     });
+    // Let Calcifer's own stop decide (cl-1377): launchd's default 20 s ExitTimeOut is shorter
+    // than Calcifer's own vault lock/flush sequence; 0 means infinity in launchd.plist(5).
     let abandon = if spec.name == "calcifer" {
-        "<key>AbandonProcessGroup</key><true/>"
+        "<key>AbandonProcessGroup</key><true/><key>ExitTimeOut</key><integer>0</integer>"
     } else {
         ""
     };

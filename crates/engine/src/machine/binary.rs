@@ -101,20 +101,14 @@ pub(crate) fn check_metallib_header(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Timeout for cold `--version` / `--check-sidecar-abi` probes on staged Strassen binaries.
-///
-/// `cozy-llama` dynamically links `libggml-cuda.so` (~211 MB) and per-SM CUDA sidecars are
-/// similarly large; on a fresh pod under cold disk/CPU contention, 5s can spuriously time out
-/// and leave stale baked-in binaries behind.
-const STRASSEN_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-
 /// Verifies a staged Strassen executable (`cozy-llama`) before drain:
-/// host OS/arch + glibc compatibility, then `<staged> --version` with `Stdio::null()` stdin and a
-/// 20-second timeout. `lib_dirs` are prepended to the dynamic loader path so single-binary updates
-/// can resolve already-installed sibling libraries (e.g. `libllama.so`, `libggml.so`).
+/// host OS/arch + glibc compatibility, then `<staged> --version` supervised on OS liveness
+/// evidence via [`platform::liveness::supervise_progressing`] (cl-1376: never a magic 5/20 s clock).
+/// `lib_dirs` are prepended to the dynamic loader path so single-binary updates can resolve
+/// already-installed sibling libraries (e.g. `libllama.so`, `libggml.so`).
 pub(crate) fn check_strassen_executable(path: &Path, lib_dirs: &[&Path]) -> Result<String, String> {
     check_native_header(path)?;
-    probe_version_bounded(path, lib_dirs, STRASSEN_PROBE_TIMEOUT).map_err(|e| {
+    probe_command_progressing(path, &[std::ffi::OsStr::new("--version")], lib_dirs).map_err(|e| {
         match glibc_needed(path) {
             Some((need, have)) => format!("needs glibc {need}, this machine has {have}"),
             None => format!("{} does not answer --version: {e}", path.display()),
@@ -138,7 +132,7 @@ pub(crate) fn check_cozy_llama_self_check(
     if require_gpu {
         args.push(std::ffi::OsStr::new("--require-gpu"));
     }
-    probe_command_bounded(path, &args, lib_dirs, STRASSEN_PROBE_TIMEOUT).map_err(|e| {
+    probe_command_progressing(path, &args, lib_dirs).map_err(|e| {
         match glibc_needed(path) {
             Some((need, have)) => format!("needs glibc {need}, this machine has {have}"),
             None => format!("{} failed --self-check: {e}", path.display()),
@@ -151,12 +145,12 @@ pub(crate) fn check_cozy_llama_self_check(
 /// `__cozy_runtime --check-sidecar-abi <path>` probe with `lib_dirs` on the loader search path.
 ///
 /// Fails closed if `cozy_kernels_abi_version()` does not match `SIDECAR_ABI_VERSION`, if the
-/// library cannot be loaded, or if the probe times out.
+/// library cannot be loaded, or if the probe stalls on liveness evidence.
 pub(crate) fn check_strassen_sidecar_abi(path: &Path, lib_dirs: &[&Path]) -> Result<(), String> {
     let exe = platform::exe::running()
         .or_else(|_| std::env::current_exe())
         .map_err(|e| format!("cannot locate current cozy executable for ABI probe: {e}"))?;
-    probe_command_bounded(
+    probe_command_progressing(
         &exe,
         &[
             std::ffi::OsStr::new(crate::native_executor::RUNTIME_SUBCOMMAND),
@@ -164,25 +158,15 @@ pub(crate) fn check_strassen_sidecar_abi(path: &Path, lib_dirs: &[&Path]) -> Res
             path.as_os_str(),
         ],
         lib_dirs,
-        STRASSEN_PROBE_TIMEOUT,
     )
     .map(drop)
     .map_err(|e| format!("sidecar ABI check failed for {}: {e}", path.display()))
 }
 
-fn probe_version_bounded(
-    path: &Path,
-    lib_dirs: &[&Path],
-    timeout: std::time::Duration,
-) -> io::Result<String> {
-    probe_command_bounded(path, &[std::ffi::OsStr::new("--version")], lib_dirs, timeout)
-}
-
-fn probe_command_bounded(
+fn probe_command_progressing(
     path: &Path,
     args: &[&std::ffi::OsStr],
     lib_dirs: &[&Path],
-    timeout: std::time::Duration,
 ) -> io::Result<String> {
     use std::io::Read as _;
     let mut cmd = Command::new(path);
@@ -226,20 +210,22 @@ fn probe_command_bounded(
             }
             buf
         });
-        let deadline = std::time::Instant::now() + timeout;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+        let status = match platform::liveness::supervise_progressing(
+            &mut child,
+            None,
+            None,
+            platform::liveness::DEFAULT_FLOOR,
+        )? {
+            platform::liveness::Supervised::Exited(status) => status,
+            platform::liveness::Supervised::Stalled(report) => {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("timed out after {}s", timeout.as_secs()),
+                    format!("probe stalled ({})", report.summary()),
                 ));
             }
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            platform::liveness::Supervised::Canceled => {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "probe canceled"));
+            }
         };
         Ok((
             status,

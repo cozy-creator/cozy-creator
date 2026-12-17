@@ -44,10 +44,9 @@ pub const ENV_COZY_PRE_ENCODE: &str = "COZY_PRE_ENCODE";
 pub const DEFAULT_MAX_ENTRIES: usize = 16;
 
 /// Default maximum cumulative raw tensor bytes kept in [`PreEncodeCache`] (`256 MiB`).
+/// Cr-364: entries are freed on consumer `take`, request cancel, or LRU byte/count eviction —
+/// never evicted by an arbitrary 120 s wall-clock TTL while a long video renders.
 pub const DEFAULT_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
-
-/// Default entry time-to-live (`120 s`) after which unconsumed pre-encoded tensors are evicted.
-pub const DEFAULT_TTL: Duration = Duration::from_secs(120);
 
 /// Feature toggle parsed from [`ENV_COZY_PRE_ENCODE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -110,7 +109,7 @@ pub struct PreEncodeCacheConfig {
     /// Maximum cumulative payload bytes retained across all ready entries.
     pub max_total_bytes: usize,
     /// Maximum age of an unconsumed ready entry before TTL eviction.
-    pub ttl: Duration,
+    pub ttl: Option<Duration>,
 }
 
 impl Default for PreEncodeCacheConfig {
@@ -118,7 +117,7 @@ impl Default for PreEncodeCacheConfig {
         Self {
             max_entries: DEFAULT_MAX_ENTRIES,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
-            ttl: DEFAULT_TTL,
+            ttl: None,
         }
     }
 }
@@ -444,7 +443,10 @@ impl CacheState {
         }
     }
 
-    fn evict_expired(&mut self, ttl: Duration, now: Instant) -> usize {
+    fn evict_expired(&mut self, ttl: Option<Duration>, now: Instant) -> usize {
+        let Some(ttl) = ttl else {
+            return 0;
+        };
         if self.entries.is_empty() {
             return 0;
         }
@@ -1497,7 +1499,7 @@ mod tests {
         let cache = PreEncodeCache::with_config(PreEncodeCacheConfig {
             max_entries: 3,
             max_total_bytes: one_bytes * 2,
-            ttl: Duration::from_secs(60),
+            ttl: None,
         });
 
         let k1 = PreEncodeKey::from_request_digest("m", "p1", None, &[]);
@@ -1530,7 +1532,7 @@ mod tests {
         let cap_cache = PreEncodeCache::with_config(PreEncodeCacheConfig {
             max_entries: 2,
             max_total_bytes: 1024 * 1024,
-            ttl: Duration::from_secs(60),
+            ttl: None,
         });
         assert!(cap_cache.put(k1, sample_hs(4, 4, 1), None));
         assert!(cap_cache.put(k2, sample_hs(4, 4, 2), None));
@@ -1539,11 +1541,11 @@ mod tests {
         assert_eq!(cap_cache.stats().lru_evictions, 1);
         assert!(cap_cache.try_take(k1).is_none());
 
-        // 3. TTL eviction expires stale entries and reclaims bytes.
+        // 3. Explicit optional TTL eviction (when caller configures one) expires stale entries.
         let ttl_cache = PreEncodeCache::with_config(PreEncodeCacheConfig {
             max_entries: 16,
             max_total_bytes: 1024 * 1024,
-            ttl: Duration::from_millis(25),
+            ttl: Some(Duration::from_millis(25)),
         });
         assert!(ttl_cache.put(k1, sample_hs(8, 8, 7), Some("req-ttl".into())));
         assert_eq!(ttl_cache.stats().current_entries, 1);

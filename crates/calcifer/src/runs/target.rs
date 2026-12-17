@@ -740,9 +740,8 @@ pub(crate) struct Releases {
 const RECENT: Duration = Duration::from_secs(600);
 /// How old a read of a package's releases an unversioned run takes: newer releases reach it within this.
 const FRESH: Duration = Duration::from_secs(60);
-/// How long a run waits on a package's first read: it holds up a run, so a Hub slower than this
-/// leaves the run with what its machine holds.
-const LATE: Duration = Duration::from_secs(5);
+/// Soft refresh preference when cached releases already exist (never refuses a cold read; cl-1375).
+const CACHED_REFRESH_PREFERENCE: Duration = Duration::from_secs(5);
 /// Minimum interval between background TensorHub card refreshes for the same `(hub, builtin_package)`.
 const BUILTIN_REFRESH_TTL: Duration = Duration::from_secs(15 * 60);
 /// Per-request timeout for background built-in card refresh calls so unreachable Hubs fail fast.
@@ -786,26 +785,26 @@ impl Releases {
                 }
                 Ok(read)
             }
-            None => match tokio::time::timeout(LATE, self.now(api, hub, package)).await {
-                Ok(read) => read,
-                Err(_) => Err(Error::new(Kind::Unavailable, "hub_slow", format!("The Hub didn't list {package}'s releases within {}s.", LATE.as_secs())).remedy("Try again, or pick a release.")),
-            },
+            // Cl-1375: when no cached releases exist, wait for the Hub's answer (bounded by the Hub
+            // client's 30 s per-read silence bound) instead of refusing `hub_slow` at 5 s.
+            None => self.now(api, hub, package).await,
         }
     }
 
-    /// As read at most [`FRESH`] ago; else read now, and if the Hub doesn't answer in [`LATE`], as last read.
+    /// As read at most [`FRESH`] ago; else read now (falling back to cached releases if slow;
+    /// when nothing is cached, wait for the Hub's answer without a 5 s refusal, cl-1375).
     async fn fresh(&self, api: &Arc<Api>, hub: &str, package: &str) -> Result<Arc<cards::Releases>, Error> {
         let key = (canonical(hub), package.to_owned());
         let kept = self.entries.lock().expect("releases lock").get(&key).map(|(at, read)| (at.elapsed() < FRESH, read.clone()));
         if let Some((true, read)) = &kept {
             return Ok(read.clone());
         }
-        match (tokio::time::timeout(LATE, self.now(api, hub, package)).await, kept) {
-            (Ok(Ok(read)), _) => Ok(read),
-            (_, Some((_, read))) => Ok(read),
-            (Ok(Err(e)), None) => Err(e),
-            (Err(_), None) => Err(Error::new(Kind::Unavailable, "hub_slow", format!("The Hub didn't list {package}'s releases within {}s.", LATE.as_secs()))
-                .remedy("Try again, or pick a release.")),
+        match kept {
+            Some((_, cached)) => match tokio::time::timeout(CACHED_REFRESH_PREFERENCE, self.now(api, hub, package)).await {
+                Ok(Ok(read)) => Ok(read),
+                _ => Ok(cached),
+            },
+            None => self.now(api, hub, package).await,
         }
     }
 
