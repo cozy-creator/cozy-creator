@@ -83,12 +83,70 @@ pub fn resolve_moss_size(
         .map_err(|e| e.to_string())
 }
 
+/// Supported MOSS-Image control map kinds (`moss-image.json` `control[].kind` + `mask`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MossControlKind {
+    Canny,
+    Depth,
+    Lineart,
+    Pose,
+    Sketch,
+    Mask,
+}
+
+impl MossControlKind {
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "canny" => Ok(Self::Canny),
+            "depth" => Ok(Self::Depth),
+            "lineart" => Ok(Self::Lineart),
+            "pose" => Ok(Self::Pose),
+            "sketch" | "scribble" => Ok(Self::Sketch),
+            "mask" | "plate_mask" => Ok(Self::Mask),
+            other => Err(format!(
+                "unsupported MOSS-Image control kind {other:?} (expected canny, depth, lineart, pose, sketch, or mask)"
+            )),
+        }
+    }
+
+    pub const fn slot_leaf(self) -> &'static str {
+        match self {
+            Self::Canny => "canny",
+            Self::Depth => "depth",
+            Self::Lineart => "lineart",
+            Self::Pose => "pose",
+            Self::Sketch => "sketch",
+            Self::Mask => "mask",
+        }
+    }
+
+    /// Map each MOSS control kind to its canonical [`ReferenceRole`] so
+    /// [`MossImagePipeline::resolve_endpoint`] selects [`moss_image::MossEndpoint::Control`].
+    pub const fn reference_role(self) -> ReferenceRole {
+        match self {
+            Self::Depth => ReferenceRole::Depth,
+            Self::Canny | Self::Lineart | Self::Pose | Self::Sketch => ReferenceRole::Canny,
+            Self::Mask => ReferenceRole::Mask,
+        }
+    }
+}
+
+/// Validated MOSS-Image control map entry parsed from `control[]` or control-roled `references[]`.
+#[derive(Debug, Clone)]
+pub struct MossControlInput {
+    pub kind: MossControlKind,
+    pub image: ImageInputSource,
+    pub strength: f32,
+}
+
 /// MOSS-Image request extensions parsed alongside [`GenerationParams`].
 #[derive(Debug, Clone)]
 pub struct MossImageRequestExtras {
     /// Ordered `(key, source)` reference conditioning images (up to [`MOSS_MAX_REFERENCES`] = 4).
     /// Preserves each reference's `<key>` identifier for [`rewrite_moss_prompt_mentions`].
     pub references: Vec<(String, ImageInputSource)>,
+    /// Active control map inputs (`strength > 0.0`) routed to `MossEndpoint::Control` + control LoRA slots.
+    pub controls: Vec<MossControlInput>,
     /// `true` strictly when an `<edit:name>` (`role == "edit"`) reference is present on a
     /// non-`upscale` run.
     pub has_edit_target: bool,
@@ -114,6 +172,7 @@ impl Default for MossImageRequestExtras {
     fn default() -> Self {
         Self {
             references: Vec::new(),
+            controls: Vec::new(),
             has_edit_target: false,
             init_image: None,
             denoise: 1.0,
@@ -165,6 +224,7 @@ impl MossImageRequestExtras {
         };
 
         let mut references: Vec<(String, ImageInputSource)> = Vec::new();
+        let mut controls: Vec<MossControlInput> = Vec::new();
         let mut edit_ref_index: Option<usize> = None;
         if let Some(arr_val) = obj
             .get("references")
@@ -182,6 +242,28 @@ impl MossImageRequestExtras {
                 ));
             }
             for (i, item) in arr.iter().enumerate() {
+                let raw_role = item
+                    .as_object()
+                    .and_then(|o| o.get("role"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let src_val = item
+                    .as_object()
+                    .and_then(|o| o.get("file").or_else(|| o.get("image")))
+                    .filter(|v| !v.is_null())
+                    .unwrap_or(item);
+                let src =
+                    ImageInputSource::from_json(src_val, staged, &format!("references[{i}]"))?;
+                if let Some(ref role_str) = raw_role
+                    && let Ok(ctrl_kind) = MossControlKind::parse(role_str)
+                {
+                    controls.push(MossControlInput {
+                        kind: ctrl_kind,
+                        image: src,
+                        strength: 1.0,
+                    });
+                    continue;
+                }
                 let role = parse_reference_role_field(item)?;
                 let key = item
                     .as_object()
@@ -191,13 +273,6 @@ impl MossImageRequestExtras {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("image_{}", i + 1));
-                let src_val = item
-                    .as_object()
-                    .and_then(|o| o.get("file").or_else(|| o.get("image")))
-                    .filter(|v| !v.is_null())
-                    .unwrap_or(item);
-                let src =
-                    ImageInputSource::from_json(src_val, staged, &format!("references[{i}]"))?;
                 let idx = references.len();
                 record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                 references.push((key, src));
@@ -224,6 +299,57 @@ impl MossImageRequestExtras {
             for (key, src) in extracted.image_references {
                 references.push((key, src));
             }
+        }
+
+        if let Some(ctrl_val) = obj.get("control").filter(|v| !v.is_null()) {
+            let arr = ctrl_val
+                .as_array()
+                .ok_or_else(|| "MOSS-Image `control` must be a JSON array".to_owned())?;
+            for (i, item) in arr.iter().enumerate() {
+                let cobj = item
+                    .as_object()
+                    .ok_or_else(|| format!("MOSS-Image `control[{i}]` must be a JSON object"))?;
+                let kind_str = cobj
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("MOSS-Image `control[{i}].kind` must be a string"))?;
+                let kind = MossControlKind::parse(kind_str)?;
+                let strength = match cobj.get("strength").filter(|v| !v.is_null()) {
+                    None => 1.0_f32,
+                    Some(v) => {
+                        let s = v.as_f64().ok_or_else(|| {
+                            format!("MOSS-Image `control[{i}].strength` must be a finite number in [0, 2]")
+                        })? as f32;
+                        if !s.is_finite() || !(0.0..=2.0).contains(&s) {
+                            return Err(format!(
+                                "MOSS-Image `control[{i}].strength` ({s}) must be finite and in [0.0, 2.0]"
+                            ));
+                        }
+                        s
+                    }
+                };
+                if strength == 0.0 {
+                    continue;
+                }
+                let img_val = cobj
+                    .get("image")
+                    .or_else(|| cobj.get("file"))
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| format!("MOSS-Image `control[{i}].image` is required"))?;
+                let image =
+                    ImageInputSource::from_json(img_val, staged, &format!("control[{i}].image"))?;
+                controls.push(MossControlInput {
+                    kind,
+                    image,
+                    strength,
+                });
+            }
+        }
+        if references.len() + controls.len() > MOSS_MAX_REFERENCES {
+            return Err(format!(
+                "MOSS-Image supports at most {MOSS_MAX_REFERENCES} combined reference and control images (got {})",
+                references.len() + controls.len()
+            ));
         }
         let has_edit_target = !upscale && edit_ref_index.is_some();
 
@@ -295,6 +421,7 @@ impl MossImageRequestExtras {
 
         Ok(Self {
             references,
+            controls,
             has_edit_target,
             init_image,
             denoise,
@@ -317,16 +444,26 @@ impl MossImageRequestExtras {
         for (_, r) in &mut self.references {
             r.resolve_inputs(staged)?;
         }
+        for c in &mut self.controls {
+            c.image.resolve_inputs(staged)?;
+        }
         if let Some(ref mut src) = self.init_image {
             src.resolve_inputs(staged)?;
         }
         Ok(())
     }
 
-    /// Returns `true` when this invocation carries reference images (MOSS-Image-Edit mode).
+    /// Returns `true` when this invocation carries active control map(s) (`MossEndpoint::Control`).
+    #[inline]
+    pub fn is_control(&self) -> bool {
+        !self.controls.is_empty()
+    }
+
+    /// Returns `true` when this invocation carries reference images without active control maps
+    /// (MOSS-Image-Edit mode, matching `moss-image.json`'s `edit_lora` rule).
     #[inline]
     pub fn is_edit(&self) -> bool {
-        !self.references.is_empty()
+        !self.references.is_empty() && self.controls.is_empty()
     }
 
     /// Default text-to-image step count (`50`).
@@ -389,34 +526,68 @@ impl MossImageRequestExtras {
 }
 
 #[inline]
-fn is_edit_lora_slot(slot_name: &str) -> bool {
-    let leaf = slot_name
+fn normalized_slot_leaf(slot_name: &str) -> String {
+    slot_name
         .rsplit('.')
         .next()
         .unwrap_or(slot_name)
         .trim()
         .to_ascii_lowercase()
-        .replace('-', "_");
-    leaf == "edit_lora"
+        .replace('-', "_")
+}
+
+#[inline]
+fn is_edit_lora_slot(slot_name: &str) -> bool {
+    normalized_slot_leaf(slot_name) == "edit_lora"
+}
+
+fn match_active_control_slot(slot_name: &str, controls: &[MossControlInput]) -> Option<f32> {
+    let leaf = normalized_slot_leaf(slot_name);
+    let kind = match leaf.as_str() {
+        "canny" | "control_canny" | "canny_control" => MossControlKind::Canny,
+        "depth" | "control_depth" | "depth_control" => MossControlKind::Depth,
+        "lineart" | "control_lineart" | "lineart_control" => MossControlKind::Lineart,
+        "pose" | "control_pose" | "pose_control" => MossControlKind::Pose,
+        "sketch" | "scribble" | "control_sketch" | "sketch_control" => MossControlKind::Sketch,
+        _ => return None,
+    };
+    controls
+        .iter()
+        .find(|c| c.kind == kind && c.strength > 0.0)
+        .map(|c| c.strength)
+}
+
+/// Extract active MOSS-Image LoRA checkpoint slots `(slot_name, checkpoint, strength)` for the
+/// given request (`edit_lora` in edit mode, active control LoRA slots `depth`/`canny`/`pose`/
+/// `lineart`/`sketch` with their requested `strength` when present in `extras.controls`, and any
+/// caller LoRA / composed view).
+pub fn extract_moss_image_lora_slots_for_request<'a>(
+    primary_checkpoint: &Arc<Checkpoint>,
+    extras: &MossImageRequestExtras,
+    slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
+) -> Vec<(String, Arc<Checkpoint>, f32)> {
+    extract_moss_image_lora_slots_inner(
+        primary_checkpoint,
+        extras.is_edit(),
+        &extras.controls,
+        slots,
+    )
 }
 
 /// Extract active MOSS-Image LoRA checkpoint slots `(slot_name, checkpoint, strength)` from
-/// `primary_checkpoint` (when it is a Cozy composed `--lora` adapter view carrying
-/// `transformer/model_adapters.json`) and bound `Load.models` slots.
-///
-/// - Explicitly selects `"edit_lora"` (`chinoll/moss-image-edit`) when `is_edit == true`
-///   (`!extras.references.is_empty()`), even though [`crate::server::is_optional_companion_slot`]
-///   returns `true` for `"edit_lora"`, and excludes `"edit_lora"` when `is_edit == false`.
-/// - Includes any non-optional caller LoRA slot whose resolved LoRA component (`"transformer"` or
-///   `"model"`, e.g. `chinoll/moss-image-edit@0.1.0` stores its 504 `moss-edit-lora` factors under
-///   `"model"`) holds PEFT/Diffusers/moss-edit-lora factors or `model_adapters.json`, skipping the
-///   primary checkpoint and other optional companion slots.
-///
-/// Callers in `server.rs` should filter out unbound slots (`!is_slot_unbound(invoke, k)`) before
-/// passing `slots`.
+/// `primary_checkpoint` and bound `Load.models` slots (without active control maps).
 pub fn extract_moss_image_lora_slots<'a>(
     primary_checkpoint: &Arc<Checkpoint>,
     is_edit: bool,
+    slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
+) -> Vec<(String, Arc<Checkpoint>, f32)> {
+    extract_moss_image_lora_slots_inner(primary_checkpoint, is_edit, &[], slots)
+}
+
+fn extract_moss_image_lora_slots_inner<'a>(
+    primary_checkpoint: &Arc<Checkpoint>,
+    is_edit: bool,
+    controls: &[MossControlInput],
     slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
 ) -> Vec<(String, Arc<Checkpoint>, f32)> {
     let primary_sha = &primary_checkpoint.id().sha256;
@@ -437,16 +608,22 @@ pub fn extract_moss_image_lora_slots<'a>(
             continue;
         }
         let is_edit_slot = is_edit_lora_slot(slot_name);
-        if is_edit_slot {
-            if !is_edit {
+        let control_strength = match_active_control_slot(slot_name, controls);
+        let strength = if let Some(s) = control_strength {
+            s
+        } else if is_edit_slot {
+            if !is_edit || !controls.is_empty() {
                 continue;
             }
+            1.0
         } else if crate::server::is_optional_companion_slot(slot_name) {
             continue;
-        }
+        } else {
+            1.0
+        };
 
         let Some(_comp) = resolve_moss_lora_component(ck) else {
-            if is_edit_slot {
+            if is_edit_slot || control_strength.is_some() {
                 let comp_names: Vec<&str> = ck
                     .header()
                     .components()
@@ -457,12 +634,12 @@ pub fn extract_moss_image_lora_slots<'a>(
                     slot = slot_name,
                     sha256 = %ck.id().sha256,
                     components = ?comp_names,
-                    "MOSS-Image edit_lora slot has no recognized LoRA component (expected 'transformer' or 'model' with LoRA factors)"
+                    "MOSS-Image companion LoRA slot has no recognized LoRA component (expected 'transformer' or 'model' with LoRA factors)"
                 );
             }
             continue;
         };
-        out.push((slot_name.to_owned(), Arc::clone(ck), 1.0));
+        out.push((slot_name.to_owned(), Arc::clone(ck), strength));
     }
 
     out.sort_by(|a, b| {
@@ -591,10 +768,12 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
     let cfg = pipeline.transformer().config.clone();
     let expected_dim = cfg.text_dim;
 
-    // 1. Decode optional StartFrame & reference images first so edit-mode dimension defaults
-    //    can fit the first reference's aspect ratio cleanly on the 16px grid.
+    // 1. Decode optional StartFrame, reference images, and control maps first so edit/control
+    //    dimension defaults can fit the first reference/control aspect ratio cleanly on the 16px grid.
     let mut ref_media: Vec<ReferenceMedia> = Vec::with_capacity(
-        extras.references.len() + usize::from(extras.init_image.is_some()),
+        extras.references.len()
+            + extras.controls.len()
+            + usize::from(extras.init_image.is_some()),
     );
     let mut init_dims: Option<(u32, u32)> = None;
     if let Some(ref init_src) = extras.init_image {
@@ -619,12 +798,25 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
         }
         ref_media.push(ReferenceMedia::image(ReferenceRole::Subject, rgb, w, h));
     }
+    for ctrl in &extras.controls {
+        let (w, h, rgb) = ctrl.image.decode_rgb()?;
+        if first_ref_dims.is_none() {
+            first_ref_dims = Some((w, h));
+        }
+        let mut media = ReferenceMedia::image(ctrl.kind.reference_role(), rgb, w, h);
+        media.weight = ctrl.strength;
+        ref_media.push(media);
+    }
 
     let is_edit = extras.is_edit();
+    let is_control = extras.is_control();
     let (effective_width, effective_height) = if !extras.explicit_dimensions {
-        if is_edit {
+        if is_edit || is_control {
             let (ref0_w, ref0_h) = first_ref_dims.ok_or_else(|| {
-                Error::Config("MOSS-Image edit mode requires at least one reference image".into())
+                Error::Config(
+                    "MOSS-Image edit/control mode requires at least one reference or control image"
+                        .into(),
+                )
             })?;
             MossImageRequestExtras::resolve_edit_dimensions(ref0_w, ref0_h, extras.megapixels)?
         } else if let Some((iw, ih)) = init_dims {
@@ -1504,5 +1696,142 @@ mod tests {
         assert_eq!(t2i.megapixels, Some(2.0));
         assert_eq!(resolve_moss_size(1, 1, 2.0).unwrap(), (1456, 1456));
         assert_eq!(resolve_moss_size(1, 1, 4.0).unwrap(), (2048, 2048));
+    }
+
+    #[test]
+    fn moss_image_control_maps_route_to_control_endpoint_and_bind_control_lora_slots() {
+        use moss_image::MossEndpoint;
+        use strassen_components::fixture::f32_to_bf16_bytes;
+        use tensorfs::format::{
+            Body, ClassRef, Component, Config, Dtype as TfDtype, Header, Location, Metadata,
+            Tensor as TfTensor,
+        };
+        use tensorfs::store::Store;
+
+        let mut staged = StagedInputs::empty();
+        staged.insert("control.0.image", PathBuf::from("/spool/depth.png"));
+
+        // 1. Parse `control[]` depth map with strength 0.85; inactive strength=0 entry ignored.
+        let extras = MossImageRequestExtras::from_payload(
+            &json!({
+                "prompt": "brutalist concrete gallery",
+                "control": [
+                    { "kind": "depth", "image": "control.0.image", "strength": 0.85 },
+                    { "kind": "canny", "image": "control.0.image", "strength": 0.0 }
+                ]
+            }),
+            "generate",
+            &staged,
+        )
+        .unwrap();
+        assert!(extras.is_control());
+        assert!(!extras.is_edit());
+        assert_eq!(extras.controls.len(), 1);
+        assert_eq!(extras.controls[0].kind, MossControlKind::Depth);
+        assert!((extras.controls[0].strength - 0.85).abs() < 1e-6);
+
+        // 2. Verify `MossImagePipeline::resolve_endpoint` chooses `MossEndpoint::Control`!
+        let mut gen_req = GenerateRequest::text_to_image(1024, 1024, 30);
+        gen_req.references.push(ReferenceMedia::image(
+            extras.controls[0].kind.reference_role(),
+            vec![0u8; 16 * 16 * 3],
+            16,
+            16,
+        ));
+        assert_eq!(
+            MossImagePipeline::resolve_endpoint(&gen_req),
+            MossEndpoint::Control
+        );
+
+        // 3. Verify `extract_moss_image_lora_slots_for_request` binds `depth` at strength 0.85,
+        //    skips inactive `canny`, and excludes `edit_lora` while controls are active.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (d, r) = (8usize, 2usize);
+        let mut chunk = Vec::<u8>::new();
+        let mut push_bf16 = |vals: &[f32]| -> (u64, u64) {
+            let rem = chunk.len() % 4096;
+            if rem != 0 {
+                chunk.resize(chunk.len() + (4096 - rem), 0);
+            }
+            let off = chunk.len() as u64;
+            let raw = f32_to_bf16_bytes(vals);
+            chunk.extend_from_slice(&raw);
+            (off, raw.len() as u64)
+        };
+        let (base_off, base_len) = push_bf16(&vec![0.0_f32; d * d]);
+        let (a_off, a_len) = push_bf16(&vec![0.1_f32; r * d]);
+        let (b_off, b_len) = push_bf16(&vec![0.2_f32; d * r]);
+        let obj = store.put_bytes(&chunk).unwrap();
+        let make_ck = |comp: Component| -> Arc<Checkpoint> {
+            let hdr = Header::new(vec![obj.clone()], None, vec![comp], Metadata::new()).unwrap();
+            let rf = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(store.checkpoint_by_digest(&rf.sha256).unwrap())
+        };
+        let primary_ck = make_ck(Component {
+            name: "transformer".into(),
+            class: ClassRef::new("moss.dit", "1", "MOSSImageTransformer"),
+            config: Config::default(),
+            tensors: vec![TfTensor {
+                key: "layers.0.proj.q.weight".into(),
+                dtype: TfDtype::BF16,
+                shape: vec![d as u64, d as u64],
+                body: Body::Data(Location { chunk: 0, offset: base_off, length: base_len }),
+            }],
+            assets: BTreeMap::new(),
+            ..Default::default()
+        });
+        let make_lora_ck = |tag: &str| {
+            let mut cfg = Config::new();
+            cfg.insert("format".into(), json!("moss-edit-lora"));
+            cfg.insert("lora_alpha".into(), json!(4.0));
+            cfg.insert("r".into(), json!(2));
+            cfg.insert("tag".into(), json!(tag));
+            make_ck(Component {
+                name: "model".into(),
+                class: ClassRef::new("", "", ""),
+                config: cfg,
+                tensors: vec![
+                    TfTensor {
+                        key: "layers.0.proj.q.lora_A.weight".into(),
+                        dtype: TfDtype::BF16,
+                        shape: vec![r as u64, d as u64],
+                        body: Body::Data(Location { chunk: 0, offset: a_off, length: a_len }),
+                    },
+                    TfTensor {
+                        key: "layers.0.proj.q.lora_B.weight".into(),
+                        dtype: TfDtype::BF16,
+                        shape: vec![d as u64, r as u64],
+                        body: Body::Data(Location { chunk: 0, offset: b_off, length: b_len }),
+                    },
+                ],
+                assets: BTreeMap::new(),
+                ..Default::default()
+            })
+        };
+        let depth_ck = make_lora_ck("depth");
+        let canny_ck = make_lora_ck("canny");
+        let edit_ck = make_lora_ck("edit");
+
+        let bound = [
+            ("generate.models.model", &primary_ck),
+            ("generate.models.depth", &depth_ck),
+            ("generate.models.canny", &canny_ck),
+            ("generate.models.edit_lora", &edit_ck),
+        ];
+        let active = extract_moss_image_lora_slots_for_request(&primary_ck, &extras, bound);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].0, "generate.models.depth");
+        assert!((active[0].2 - 0.85).abs() < 1e-6);
+
+        // 4. Unsupported control kind fails loudly.
+        assert!(
+            MossImageRequestExtras::from_payload(
+                &json!({"control": [{"kind": "normal_map", "image": "control.0.image"}]}),
+                "generate",
+                &staged,
+            )
+            .is_err()
+        );
     }
 }

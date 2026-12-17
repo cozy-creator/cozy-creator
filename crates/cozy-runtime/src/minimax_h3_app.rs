@@ -29,8 +29,8 @@ use std::time::Instant;
 
 use minimax_h3::audio_vae::{H3AudioVae, H3AudioVaeConfig};
 use minimax_h3::continuation::{
-    AVContext, Carry, ContinuationPlan, RenderProvenance, RetakePlan, align_context_rows, carries,
-    export_context, unprotect_carried,
+    AVContext, AVContextAudio, AVContextVideo, Carry, ContinuationPlan, Rational, RenderProvenance,
+    RetakePlan, align_context_rows, carries, export_context, unprotect_carried,
 };
 use minimax_h3::mux::splice_retake_mp4;
 use strassen_media::mux::{
@@ -204,6 +204,17 @@ pub struct RetakeRequest {
     pub suffix_context: Option<MediaSource>,
 }
 
+/// Validated `minimax-h3/generate` `pickup` continuation (`{ take: { file, latents, own }, out_frame, beats_from }`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickupRequest {
+    pub take_video: Option<MediaSource>,
+    pub latents: Option<MediaSource>,
+    pub own: bool,
+    pub out_frame: u32,
+    pub beats_from: Option<f64>,
+    pub carry_frames: u32,
+}
+
 /// Normalized, validated MiniMax-H3 video+audio generation request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MinimaxH3Request {
@@ -216,6 +227,7 @@ pub struct MinimaxH3Request {
     pub plate: Option<PlateMode>,
     pub guide_video: Option<MediaSource>,
     pub continuation: Option<ContinuationRequest>,
+    pub pickup: Option<PickupRequest>,
     pub retake: Option<RetakeRequest>,
     pub turbo: bool,
     pub duration_s: u32,
@@ -721,13 +733,40 @@ impl MinimaxH3Request {
             .map(|v| parse_media_source(v, MediaKindHint::Image, staged_inputs, "last_frame"))
             .transpose()?;
 
-        // Continuation (`AVContext` v3).
-        let continuation = obj
+        // Continuation (`AVContext` v3) and `pickup` (`minimax-h3.json` `generate.pickup`).
+        let mut continuation = obj
             .get("continuation")
             .or_else(|| obj.get("av_context"))
             .filter(|v| !v.is_null())
             .map(|v| parse_continuation_request(v, staged_inputs))
             .transpose()?;
+
+        let pickup = if let Some(pickup_val) = obj.get("pickup").filter(|v| !v.is_null()) {
+            if continuation.is_some() {
+                return Err(
+                    "minimax-h3 cannot combine `pickup` and `continuation`/`av_context` in the same request"
+                        .into(),
+                );
+            }
+            let carry_frames_default = obj
+                .get("carried_frames")
+                .or_else(|| obj.get("carry_frames"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(22);
+            let parsed_pickup =
+                parse_pickup_request(pickup_val, carry_frames_default, staged_inputs)?;
+            if let Some(ref lat) = parsed_pickup.latents {
+                continuation = Some(ContinuationRequest {
+                    source: lat.clone(),
+                    carry_frames: parsed_pickup.carry_frames,
+                    carry_audio: true,
+                });
+            }
+            Some(parsed_pickup)
+        } else {
+            None
+        };
 
         // Wire any `kind: "anchor_video" | "plate"` entry from `references[]` into `guide_video`
         // (refusing duplicate plates loudly so an anchor video is never silently dropped).
@@ -795,7 +834,7 @@ impl MinimaxH3Request {
                 retained: BTreeMap::new(),
                 added: BTreeSet::new(),
                 keyframes: first_frame.is_some() || last_frame.is_some(),
-                continues: continuation.is_some(),
+                continues: continuation.is_some() || pickup.is_some(),
             };
             let call = h3_story::segment_call(&story_base_text, &story_refs, &opts);
             warnings.extend(call.warnings);
@@ -826,11 +865,14 @@ impl MinimaxH3Request {
                 let kinds: Vec<RefKind> = final_refs.iter().map(|r| r.kind).collect();
                 validate_reference_policy(&kinds).map_err(|e| e.to_string())?;
             }
-            let is_fl2va = final_refs.is_empty() && !is_plate_edit && continuation.is_none();
+            let is_fl2va = final_refs.is_empty()
+                && !is_plate_edit
+                && continuation.is_none()
+                && pickup.is_none();
             let enc = h3_story::encoder_prompt(is_fl2va, &call.prompt);
             (final_refs, enc)
         } else {
-            let is_fl2va = continuation.is_none();
+            let is_fl2va = continuation.is_none() && pickup.is_none();
             let base = if used_beats_schema
                 || !soundscape_txt.is_empty()
                 || !music_txt.is_empty()
@@ -1072,6 +1114,7 @@ impl MinimaxH3Request {
             plate,
             guide_video,
             continuation,
+            pickup,
             retake,
             turbo,
             duration_s,
@@ -1173,6 +1216,7 @@ impl MinimaxH3Request {
             plate: None,
             guide_video: None,
             continuation: None,
+            pickup: None,
             retake: None,
             turbo,
             duration_s,
@@ -1213,12 +1257,22 @@ impl MinimaxH3Request {
         }
     }
 
+    /// Resolve the decoder [`AttentionPolicy`] (`ModelWorkload::VaeOrDecoder` + explicit pin if set).
+    pub fn resolve_decoder_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
+        let base = AttentionPolicy::from_table(ModelWorkload::VaeOrDecoder, self.profile, arch);
+        match self.attention_backend {
+            Some(backend) => base.with_validated_backend(backend, arch),
+            None => Ok(base),
+        }
+    }
+
     /// Which Qwen3-VL prompt presentation mode this request uses.
     pub fn qwen3vl_mode(&self) -> Qwen3VlMode {
         if !self.references.is_empty()
             || self.plate.is_some()
             || (self.guide_video.is_some() && self.retake.is_none())
             || self.continuation.is_some()
+            || self.pickup.is_some()
         {
             Qwen3VlMode::Ref2va
         } else if self.first_frame.is_some() || self.last_frame.is_some() {
@@ -1234,6 +1288,7 @@ impl MinimaxH3Request {
             || self.plate.is_some()
             || self.guide_video.is_some()
             || self.continuation.is_some()
+            || self.pickup.is_some()
             || self.retake.is_some()
         {
             MinimaxH3Variant::Ref2va
@@ -1263,6 +1318,13 @@ impl MinimaxH3Request {
         f.insert("has_last_frame".into(), json!(self.last_frame.is_some()));
         f.insert("has_guide_video".into(), json!(self.guide_video.is_some()));
         f.insert("has_continuation".into(), json!(self.continuation.is_some()));
+        f.insert("has_pickup".into(), json!(self.pickup.is_some()));
+        if let Some(ref pick) = self.pickup {
+            f.insert("pickup_out_frame".into(), json!(pick.out_frame));
+            if let Some(bf) = pick.beats_from {
+                f.insert("pickup_beats_from".into(), json!(bf));
+            }
+        }
         f.insert("has_retake".into(), json!(self.retake.is_some()));
         f.insert("lora_count".into(), json!(self.loras.len()));
         if let Some(mode) = self.plate {
@@ -1309,6 +1371,14 @@ impl MinimaxH3Request {
         }
         if let Some(ref mut cont) = self.continuation {
             cont.source.resolve_inputs(staged_inputs)?;
+        }
+        if let Some(ref mut pick) = self.pickup {
+            if let Some(ref mut vid) = pick.take_video {
+                vid.resolve_inputs(staged_inputs)?;
+            }
+            if let Some(ref mut lat) = pick.latents {
+                lat.resolve_inputs(staged_inputs)?;
+            }
         }
         if let Some(ref mut retake) = self.retake {
             if let Some(ref mut src) = retake.source_video {
@@ -2299,7 +2369,68 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
                     .map_err(|e| Error::Config(format!("invalid AVContext v3: {e}")))?,
             )
         }
-        None => None,
+        None => match req.pickup.as_ref().and_then(|p| p.take_video.as_ref().map(|v| (p, v))) {
+            Some((pick, take_video)) => {
+                let decoded = decode_video_source(take_video, req.width, req.height, true, true)?;
+                let end = (pick.out_frame as usize).min(decoded.num_frames);
+                if end == 0 {
+                    return Err(Error::Config(
+                        "minimax-h3 pickup take decoded 0 frames before `out_frame`".into(),
+                    ));
+                }
+                let carry_n = (pick.carry_frames as usize).min(end).max(1);
+                let start = end - carry_n;
+                let frame_bytes = (decoded.width as usize) * (decoded.height as usize) * 3;
+                let carried_rgb = &decoded.rgb_frames[start * frame_bytes..end * frame_bytes];
+                let (v_shape, v_lat) = encode_visual_condition_latents(
+                    video_encoder,
+                    &device_ctx,
+                    carried_rgb,
+                    carry_n,
+                    decoded.height,
+                    decoded.width,
+                    v_channels,
+                    allow_synthetic_fallbacks,
+                )?;
+                let carried_audio = if let Some((ref l, ref r)) = decoded.audio_stereo {
+                    let sr = H3_AUDIO_SAMPLING_RATE as usize;
+                    let a_start = (start * sr) / (H3_FPS as usize);
+                    let a_end = ((end * sr) / (H3_FPS as usize)).min(l.len().min(r.len()));
+                    if a_end > a_start {
+                        let a_data = encode_audio_condition_rows(
+                            audio_vae,
+                            audio_ctx,
+                            &l[a_start..a_end],
+                            &r[a_start..a_end],
+                            a_channels,
+                            allow_synthetic_fallbacks,
+                        )?;
+                        let a_rows = a_data.len() / a_channels;
+                        Some(AVContextAudio {
+                            shape: [a_rows, a_channels],
+                            data: a_data,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Some(
+                    AVContext::new(
+                        Some(AVContextVideo {
+                            shape: v_shape,
+                            data: v_lat,
+                        }),
+                        carried_audio,
+                        Rational::new(0, 1).expect("0/1 rational"),
+                        "pickup_video",
+                    )
+                    .map_err(|e| Error::Config(format!("failed to build pickup AVContext: {e}")))?,
+                )
+            }
+            None => None,
+        },
     };
 
     let suffix_context: Option<AVContext> = match req
@@ -3062,13 +3193,14 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
 
     if let Some(ref mut vdec) = video_decoder {
         let latent_shape = [1, v_channels, decode_f_lat, decode_h_lat, decode_w_lat];
+        let decode_attn_policy = req.resolve_decoder_attention_policy(engine.arch())?;
         let mut stream_state = ();
         decode_h3_video_with_canonical_tiling_and_oom_retry(
             &engine,
             vdec,
             decode_video_ref,
             latent_shape,
-            req.profile,
+            decode_attn_policy,
             llm_cache,
             &mp4_cfg,
             &mut mp4_writer,
@@ -4407,6 +4539,79 @@ fn parse_continuation_request(
     })
 }
 
+fn parse_pickup_request(
+    val: &Value,
+    default_carry_frames: u32,
+    staged_inputs: &StagedInputs,
+) -> std::result::Result<PickupRequest, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "minimax-h3 `pickup` must be an object `{ take, out_frame }`".to_owned())?;
+    let take_val = obj
+        .get("take")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| "minimax-h3 `pickup.take` is required".to_owned())?;
+    let (take_video, latents, own) = if let Some(tobj) = take_val.as_object() {
+        let latents = tobj
+            .get("latents")
+            .filter(|v| !v.is_null())
+            .map(|v| parse_media_source(v, MediaKindHint::Binary, staged_inputs, "pickup.take.latents"))
+            .transpose()?;
+        let take_video = if let Some(f) = tobj.get("file").or_else(|| tobj.get("video")).filter(|v| !v.is_null()) {
+            Some(parse_media_source(f, MediaKindHint::Video, staged_inputs, "pickup.take.file")?)
+        } else if latents.is_none() {
+            Some(parse_media_source(take_val, MediaKindHint::Video, staged_inputs, "pickup.take.file")?)
+        } else {
+            None
+        };
+        let own = tobj.get("own").and_then(Value::as_bool).unwrap_or(false);
+        (take_video, latents, own)
+    } else {
+        let take_video = Some(parse_media_source(
+            take_val,
+            MediaKindHint::Video,
+            staged_inputs,
+            "pickup.take.file",
+        )?);
+        (take_video, None, false)
+    };
+    if take_video.is_none() && latents.is_none() {
+        return Err("minimax-h3 `pickup.take` must provide a staged video `file` or `latents`".into());
+    }
+    let out_frame = obj
+        .get("out_frame")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| {
+            "minimax-h3 `pickup.out_frame` must be an integer >= 1".to_owned()
+        })?;
+    let beats_from = match obj.get("beats_from").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let b = v
+                .as_f64()
+                .ok_or_else(|| "minimax-h3 `pickup.beats_from` must be a number".to_owned())?;
+            if !b.is_finite() || b < 0.0 {
+                return Err(format!(
+                    "minimax-h3 `pickup.beats_from` ({b}) must be finite and >= 0"
+                ));
+            }
+            Some(b)
+        }
+    };
+    Carry::new(default_carry_frames, true)
+        .map_err(|e| format!("invalid pickup carry_frames: {e}"))?;
+    Ok(PickupRequest {
+        take_video,
+        latents,
+        own,
+        out_frame,
+        beats_from,
+        carry_frames: default_carry_frames,
+    })
+}
+
 fn parse_retake_request(
     val: &Value,
     fallback_video: Option<&MediaSource>,
@@ -5395,6 +5600,14 @@ impl MinimaxH3UpscaleRequest {
         }
     }
 
+    pub fn resolve_decoder_attention_policy(&self, arch: SmArch) -> Result<AttentionPolicy> {
+        let base = AttentionPolicy::from_table(ModelWorkload::VaeOrDecoder, self.profile, arch);
+        match self.attention_backend {
+            Some(backend) => base.with_validated_backend(backend, arch),
+            None => Ok(base),
+        }
+    }
+
     pub fn resolve_inputs(
         &mut self,
         staged_inputs: &StagedInputs,
@@ -6301,12 +6514,13 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     let mut delivered = 0usize;
     if let Some(ref mut vdec) = video_decoder {
         let latent_shape = [1, v_channels, latent_frames, target_lat_h, target_lat_w];
+        let decode_attn_policy = req.resolve_decoder_attention_policy(engine.arch())?;
         decode_h3_video_with_canonical_tiling_and_oom_retry(
             &engine,
             vdec,
             &refined_ncthw,
             latent_shape,
-            req.profile,
+            decode_attn_policy,
             llm_cache,
             &mp4_cfg,
             &mut mp4_writer,
@@ -6726,14 +6940,14 @@ fn run_h3_video_decode_attempt<S>(
     vdec: &mut H3ViTDecoder,
     z_host_f32: &[f32],
     latent_shape: [usize; 5],
-    profile: InferenceProfile,
+    attn_policy: AttentionPolicy,
     plan: H3SpatialDecodePlan,
     mp4_writer_slot: &mut Option<Mp4StreamWriter>,
     state: &mut S,
     on_frames: &mut impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> minimax_h3::Result<()>,
 ) -> Result<usize> {
     let mut dec_ctx = StepCtx::with_engine(Arc::clone(engine), 128 * 1024 * 1024)?
-        .with_attn_policy(AttentionPolicy::auto().with_profile(profile));
+        .with_attn_policy(attn_policy);
     let z_tensor = if engine.is_cuda() {
         dec_ctx.from_host_f32_as_bf16(z_host_f32, latent_shape)?
     } else {
@@ -6766,7 +6980,7 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S>(
     vdec: &mut H3ViTDecoder,
     z_host_f32: &[f32],
     latent_shape: [usize; 5],
-    profile: InferenceProfile,
+    attn_policy: AttentionPolicy,
     llm_cache: Option<&SharedLlmClientCache>,
     mp4_cfg: &Mp4StreamWriterConfig,
     mp4_writer_slot: &mut Option<Mp4StreamWriter>,
@@ -6807,7 +7021,7 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S>(
         vdec,
         z_host_f32,
         latent_shape,
-        profile,
+        attn_policy.clone(),
         plan,
         mp4_writer_slot,
         state,
@@ -6837,7 +7051,7 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S>(
                 vdec,
                 z_host_f32,
                 latent_shape,
-                profile,
+                attn_policy,
                 plan,
                 mp4_writer_slot,
                 state,
@@ -9445,5 +9659,79 @@ mod tests {
         );
         assert_eq!(req.references.len(), 1, "anchor video must be excluded from Qwen3-VL references");
         assert_eq!(req.references[0].kind, RefKind::Image);
+    }
+
+    #[test]
+    fn minimax_h3_pickup_with_latents_and_video_only_and_decoder_attention_pin() {
+        let mut staged = StagedInputs::empty();
+        staged.insert("pickup.take.file", PathBuf::from("/spool/prev.mp4"));
+        staged.insert("pickup.take.latents", PathBuf::from("/spool/prev_ctx.safetensors"));
+
+        // 1. Pickup with cached `take.latents` populates `continuation` + `pickup` and routes to Ref2va.
+        let with_lat = MinimaxH3Request::from_payload(
+            &json!({
+                "summary": "The runner leaps across the rooftop",
+                "pickup": {
+                    "take": {
+                        "file": "pickup.take.file",
+                        "latents": "pickup.take.latents",
+                        "own": true
+                    },
+                    "out_frame": 124,
+                    "beats_from": 5.0
+                },
+                "carried_frames": 39,
+                "attention_backend": "int8-dense"
+            }),
+            "generate",
+            &staged,
+        )
+        .unwrap();
+        let p = with_lat.pickup.as_ref().expect("pickup parsed");
+        assert_eq!(p.out_frame, 124);
+        assert_eq!(p.beats_from, Some(5.0));
+        assert!(p.own);
+        assert_eq!(p.carry_frames, 39);
+        assert!(with_lat.continuation.is_some());
+        assert_eq!(with_lat.continuation.as_ref().unwrap().carry_frames, 39);
+        assert_eq!(with_lat.target_trunk(), MinimaxH3Variant::Ref2va);
+        assert_eq!(with_lat.qwen3vl_mode(), Qwen3VlMode::Ref2va);
+        let dec_pol = with_lat.resolve_decoder_attention_policy(SmArch::Sm120).unwrap();
+        assert_eq!(dec_pol.backend, AttentionBackend::Int8Dense);
+
+        // 2. Video-only pickup (without `take.latents`) still routes to Ref2va and retains `take_video`.
+        let vid_only = MinimaxH3Request::from_payload(
+            &json!({
+                "summary": "Continue smoothly",
+                "pickup": {
+                    "take": { "file": "pickup.take.file" },
+                    "out_frame": 141
+                }
+            }),
+            "generate",
+            &staged,
+        )
+        .unwrap();
+        assert!(vid_only.continuation.is_none());
+        let vp = vid_only.pickup.as_ref().expect("video-only pickup");
+        assert!(vp.take_video.is_some());
+        assert_eq!(vp.out_frame, 141);
+        assert_eq!(vid_only.target_trunk(), MinimaxH3Variant::Ref2va);
+        assert_eq!(vid_only.qwen3vl_mode(), Qwen3VlMode::Ref2va);
+
+        // 3. Raw filesystem path inside `pickup.take` is refused by `resolve_inputs` (`input_not_staged`).
+        let mut raw_pickup = MinimaxH3Request::from_payload(
+            &json!({
+                "summary": "Continue",
+                "pickup": { "take": { "file": "/etc/passwd" }, "out_frame": 124 }
+            }),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert!(
+            raw_pickup.resolve_inputs(&staged).is_err(),
+            "unstaged raw path in pickup.take.file must fail resolve_inputs"
+        );
     }
 }

@@ -2983,6 +2983,7 @@ impl ExecutorSession {
             crate::ulysses_runtime::compiled_parallel_capabilities()
         };
         let dedicated_te_gpus = self.node_state.te_placement_router().dedicated_te_gpus();
+        let previews = u32::from(self.supports_live_previews());
         Frame {
             reply: "hello".into(),
             ok: true,
@@ -2994,7 +2995,7 @@ impl ExecutorSession {
                 runtime_version,
                 tensorfs_version: tensorfs::VERSION.to_owned(),
                 sealed,
-                previews: 1,
+                previews,
                 releases: 1,
                 prewarms: 1,
                 multi_lane,
@@ -3003,6 +3004,12 @@ impl ExecutorSession {
             },
             ..Frame::default()
         }
+    }
+
+    /// Returns `true` only when the active runtime/module actually emits live preview frames
+    /// (cr-356: never advertise `previews: 1` when nothing sends frames).
+    fn supports_live_previews(&self) -> bool {
+        false
     }
 
     fn on_start(&mut self, start: executor_api::Start) -> Frame {
@@ -5099,7 +5106,9 @@ impl ExecutorSession {
             ModelFamily::Fibo2 => fibo2_extras.images.len() as u32,
             ModelFamily::Ideogram46 => ideogram46_extras.references.len() as u32,
             ModelFamily::Krea2 => krea2_extras.reference_images.len() as u32,
-            ModelFamily::MossImage => moss_image_extras.references.len() as u32,
+            ModelFamily::MossImage => {
+                (moss_image_extras.references.len() + moss_image_extras.controls.len()) as u32
+            }
             ModelFamily::HiDreamO1 => hidream_o1_extras.pictures.len() as u32,
             ModelFamily::HunyuanImage3 => hunyuan_image_3_extras.pictures.len() as u32,
             ModelFamily::QwenImage2 => qwen_image_2_extras.reference_images.len() as u32,
@@ -5255,6 +5264,12 @@ impl ExecutorSession {
                 "reference_count".into(),
                 Value::from(moss_image_extras.references.len()),
             );
+            if !moss_image_extras.controls.is_empty() {
+                features.insert(
+                    "control_count".into(),
+                    Value::from(moss_image_extras.controls.len()),
+                );
+            }
             if !moss_image_extras.regions.is_empty() {
                 features.insert("region_count".into(), Value::from(moss_image_extras.regions.len()));
             }
@@ -5889,10 +5904,16 @@ impl ExecutorSession {
     }
 
     fn on_preview(&mut self, request_id: &str, for_ms: u64) {
-        self.preview_deadlines.insert(
-            request_id.to_owned(),
-            Instant::now() + Duration::from_millis(for_ms),
-        );
+        let now = Instant::now();
+        self.preview_deadlines.retain(|_, dl| *dl > now);
+        if for_ms == 0 {
+            self.preview_deadlines.remove(request_id);
+        } else {
+            self.preview_deadlines.insert(
+                request_id.to_owned(),
+                now + Duration::from_millis(for_ms),
+            );
+        }
     }
 
     fn has_active_gpu_construction(&self) -> bool {
@@ -6901,6 +6922,17 @@ impl ExecutorSession {
     }
 
     fn on_invoke<W: Write + Send>(
+        &mut self,
+        invoke: executor_api::Invoke,
+        writer: &mut W,
+    ) -> io::Result<Frame> {
+        let request_id = invoke.request_id.clone();
+        let res = self.on_invoke_inner(invoke, writer);
+        self.preview_deadlines.remove(&request_id);
+        res
+    }
+
+    fn on_invoke_inner<W: Write + Send>(
         &mut self,
         invoke: executor_api::Invoke,
         writer: &mut W,
@@ -12018,9 +12050,9 @@ fn run_gpu_pipeline<W: Write + Send>(
                 loaded.store_root.as_deref(),
             )
             .map_err(map_strassen_invoke_err)?;
-            let lora_slots = crate::moss_image_app::extract_moss_image_lora_slots(
+            let lora_slots = crate::moss_image_app::extract_moss_image_lora_slots_for_request(
                 &loaded.primary_checkpoint,
-                moss_image_extras.is_edit(),
+                moss_image_extras,
                 loaded
                     .slots
                     .iter()
@@ -14428,7 +14460,8 @@ mod tests {
         assert_eq!(replies.len(), 6);
         assert_eq!(replies[0].reply, "hello");
         assert!(replies[0].ok);
-        assert_eq!(replies[0].hello.previews, 1);
+        // cr-356: hello advertises previews only when frames are actually emitted.
+        assert_eq!(replies[0].hello.previews, 0);
         assert_eq!(replies[0].hello.releases, 1);
 
         assert_eq!(replies[1].reply, "start");
@@ -20698,6 +20731,30 @@ mod tests {
         assert_eq!(
             outcome_ok.code, "cuda_kernels_unavailable",
             "expected staged invoke to reach GPU dispatch: {outcome_ok:?}"
+        );
+    }
+
+    #[test]
+    fn preview_deadlines_cleans_up_on_invoke_exit_and_hello_reports_zero_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ExecutorSession::new(ServerConfig::default());
+        let hello = state.on_hello();
+        assert_eq!(hello.hello.previews, 0, "must not advertise previews when nothing emits frames");
+
+        state.on_preview("req-live", 60_000);
+        state.on_preview("req-expired", 0);
+        assert!(state.preview_deadlines.contains_key("req-live"));
+        assert!(!state.preview_deadlines.contains_key("req-expired"));
+
+        let mut sink = Vec::<u8>::new();
+        let invoke = match sample_invoke_command("req-live", dir.path()) {
+            Command::Invoke(inv) => *inv,
+            _ => unreachable!(),
+        };
+        let _ = state.on_invoke(invoke, &mut sink).unwrap();
+        assert!(
+            !state.preview_deadlines.contains_key("req-live"),
+            "preview_deadlines must remove request_id on every on_invoke exit"
         );
     }
 }

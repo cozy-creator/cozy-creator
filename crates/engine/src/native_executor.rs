@@ -1776,7 +1776,8 @@ mod tests {
         assert!(saw_birth);
         assert!(executor.hello.runtime_version.starts_with("cozy-runtime/"));
         assert_eq!(executor.hello.releases, 1);
-        assert_eq!(executor.hello.previews, 1);
+        // cr-356: hello advertises previews only when frames are actually emitted.
+        assert_eq!(executor.hello.previews, 0);
 
         // Start
         let start = executor

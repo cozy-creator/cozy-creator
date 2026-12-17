@@ -35,7 +35,7 @@ use minimax_h3::ref2va::{DeterministicNormalRng, Ref2VaPackedPlan};
 use minimax_h3::runner::MinimaxH3Pipeline;
 use minimax_h3::{H3DualSchedule, MinimaxH3Scheduler};
 use serde_json::Value;
-use strassen::adapter::{AttentionPolicy, QuantPolicy};
+use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, QuantPolicy};
 use strassen::ctx::StepCtx;
 use crate::dispatch::ModelFamily;
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
@@ -96,6 +96,8 @@ pub struct PH3ImageRequest {
     pub seed: u64,
     pub num_images: u32,
     pub output_format: ImageFormat,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 /// Optional lazy `PrunaAI/P-Image-OSS` Qwen3.5-9B `prompt_upsampler` (`generate.models.expander`
@@ -448,6 +450,7 @@ impl PH3ImageRequest {
         }
 
         let edit_frame = EditFrame::parse_field(obj)?;
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
             prompt,
@@ -465,7 +468,13 @@ impl PH3ImageRequest {
             seed,
             num_images,
             output_format,
+            profile,
+            attention_backend,
         })
+    }
+
+    pub fn resolve_attention_policy(&self, arch: strassen::SmArch) -> Result<AttentionPolicy> {
+        crate::resolve_image_attention_policy(self.profile, self.attention_backend, arch)
     }
 
     pub fn resolve_inputs(
@@ -1134,13 +1143,14 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
             Arc::clone(&cancel_flag),
             writer,
         );
+        let attn_policy = req.resolve_attention_policy(engine.arch())?;
         let denoise_res = pipeline.denoise_ref2va(
             &mut plan,
             None,
             &schedule,
             &projected_prompt_bf16,
             QuantPolicy::auto(),
-            AttentionPolicy::auto(),
+            attn_policy,
             &mut cbs,
         );
         if let Some(io_err) = cbs.take_io_error() {
@@ -2112,6 +2122,32 @@ mod tests {
         assert_eq!(
             rewrite_picture_mentions("Relight <EDIT:ash5> softly", &keys),
             "Relight <Picture 1> softly"
+        );
+    }
+
+    #[test]
+    fn ph3_image_honors_profile_and_attention_backend_pin() {
+        let req = PH3ImageRequest::from_payload(
+            &serde_json::json!({
+                "prompt": "minimalist glass sculpture",
+                "profile": "fast",
+                "attention_backend": "int8-dense"
+            }),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert_eq!(req.profile, InferenceProfile::Fast);
+        assert_eq!(req.attention_backend, Some(AttentionBackend::Int8Dense));
+        let pol = req.resolve_attention_policy(strassen::SmArch::Sm120).unwrap();
+        assert_eq!(pol.backend, AttentionBackend::Int8Dense);
+        assert!(
+            PH3ImageRequest::from_payload(
+                &serde_json::json!({"prompt": "x", "attention_backend": "flash-attn3-fp8"}),
+                "generate",
+                &StagedInputs::empty(),
+            )
+            .is_err()
         );
     }
 }

@@ -1635,4 +1635,47 @@ mod tests {
             assert!(api::interface::models(swap).iter().any(|m| m["path"] == format!("swap_face.models.{slot}")));
         }
     }
+
+    #[test]
+    fn all_builtin_interfaces_pass_needs_and_estimate_static_checks() {
+        for builtin in api::builtins::all() {
+            let doc = builtin.interface_value();
+            let rule_faults = faults(&doc);
+            assert!(
+                rule_faults.is_empty(),
+                "builtin `{}` failed static `needs` rule check: {rule_faults:?}",
+                builtin.package
+            );
+            let est_faults = estimate_faults(&doc);
+            assert!(
+                est_faults.is_empty(),
+                "builtin `{}` failed static `estimate` check: {est_faults:?}",
+                builtin.package
+            );
+        }
+
+        // cr-356 contract checks on cleaned builtins:
+        // 1. Anima no longer advertises unwired `reference_strength`, image prompt mentions, or dead companion slots.
+        let anima = api::builtins::find("anima").expect("anima builtin").interface_value();
+        for ep_name in ["generate", "image"] {
+            let entry = api::interface::entrypoint(&anima, ep_name).unwrap();
+            let fields = entry["request"]["fields"].as_array().unwrap();
+            assert!(!fields.iter().any(|f| f["name"] == "reference_strength"), "anima/{ep_name} must not advertise reference_strength");
+            let models = api::interface::models(entry);
+            for dead in ["image_encoder", "ip_adapter", "depth", "pose", "lineart", "sketch"] {
+                assert!(
+                    !models.iter().any(|m| m["path"] == format!("{ep_name}.models.{dead}")),
+                    "anima/{ep_name} must not declare unwired slot {dead}"
+                );
+            }
+        }
+
+        // 2. FLUX.2 distilled Klein (`generate_turbo`) does not advertise `guidance`.
+        let flux2 = api::builtins::find("flux-2").expect("flux-2 builtin").interface_value();
+        let turbo_ep = api::interface::entrypoint(&flux2, "generate_turbo").unwrap();
+        assert!(
+            !turbo_ep["request"]["fields"].as_array().unwrap().iter().any(|f| f["name"] == "guidance"),
+            "flux-2/generate_turbo (distilled Klein) must not advertise guidance"
+        );
+    }
 }

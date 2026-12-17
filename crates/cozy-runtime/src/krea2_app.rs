@@ -25,8 +25,8 @@ use krea_2::{
 };
 use serde_json::Value;
 use strassen::adapter::{
-    AttentionPolicy, LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, QuantPolicy,
-    parse_lora_key,
+    AttentionBackend, AttentionPolicy, InferenceProfile, LoraAdapter, LoraFormat, LoraLayerDelta,
+    LoraSet, LoraTensorRole, QuantPolicy, parse_lora_key,
 };
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -173,6 +173,8 @@ pub struct Krea2RequestExtras {
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
     pub output_format: ImageFormat,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 impl Default for Krea2RequestExtras {
@@ -190,6 +192,8 @@ impl Default for Krea2RequestExtras {
             megapixels: None,
             explicit_dimensions: true,
             output_format: ImageFormat::Webp,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
         }
     }
 }
@@ -922,6 +926,7 @@ impl Krea2RequestExtras {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
         };
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
         Ok(Self {
             control_mode,
@@ -936,7 +941,13 @@ impl Krea2RequestExtras {
             megapixels,
             explicit_dimensions,
             output_format,
+            profile,
+            attention_backend,
         })
+    }
+
+    pub fn resolve_attention_policy(&self, arch: strassen::SmArch) -> Result<AttentionPolicy> {
+        crate::resolve_image_attention_policy(self.profile, self.attention_backend, arch)
     }
 
     pub fn resolve_inputs(
@@ -1603,11 +1614,13 @@ fn execute_krea2_with_ctx<W: Write + Send>(
     let (grid_h, grid_w) = krea_params.patch_grid(stride);
     let img_tokens = grid_h * grid_w;
 
+    let attn_policy = extras.resolve_attention_policy(engine.arch())?;
+
     // Keep VAE encode/decode & input upload on a separate `vae_ctx` so VAE scratch growth
     // never reallocates the warm denoising `StepCtx` scratch slab (preserving captured graphs!).
     let vae_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?
         .with_quant_policy(QuantPolicy::auto())
-        .with_attn_policy(AttentionPolicy::auto())
+        .with_attn_policy(attn_policy.clone())
         .with_cancel(Arc::clone(&cancel_flag));
 
     // 1. Decode & VAE-encode reference/control/init images (each scoped in `vae_ctx.scope` with
@@ -1646,14 +1659,20 @@ fn execute_krea2_with_ctx<W: Write + Send>(
         Some(
             StepCtx::with_engine(Arc::clone(&engine), 256 * 1024 * 1024)?
                 .with_quant_policy(QuantPolicy::auto())
-                .with_attn_policy(AttentionPolicy::auto())
+                .with_attn_policy(attn_policy.clone())
                 .with_cancel(Arc::clone(&cancel_flag)),
         )
     } else {
         None
     };
     let denoise_ctx: &mut StepCtx = match warm_denoise_ctx {
-        Some(c) => c,
+        Some(c) => {
+            if *c.attn_policy() != attn_policy {
+                c.replace_attn_policy(attn_policy);
+                pipeline.clear_graph_cache();
+            }
+            c
+        }
         None => local_denoise_ctx.as_mut().expect("created above"),
     };
 
@@ -2113,9 +2132,10 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
                 .map_err(|e| Error::Weights(format!("Krea 2 VAE load failed: {e}")))?;
 
             let pipeline = Krea2Pipeline::new(transformer, Some(vae));
+            let init_attn_policy = extras.resolve_attention_policy(engine.arch())?;
             let denoise_ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024 * 1024)?
                 .with_quant_policy(QuantPolicy::auto())
-                .with_attn_policy(AttentionPolicy::auto())
+                .with_attn_policy(init_attn_policy)
                 .with_loras(lora_set);
             Ok(WarmKrea2Runner {
                 pipeline,
@@ -2611,5 +2631,31 @@ mod tests {
         assert_eq!(w16 % krea_2::KREA2_PIXEL_STRIDE, 0);
         assert_eq!(h16 % krea_2::KREA2_PIXEL_STRIDE, 0);
         assert!(u64::from(w16) * u64::from(h16) <= 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn krea2_honors_profile_and_attention_backend_pin() {
+        let extras = Krea2RequestExtras::from_payload(
+            &serde_json::json!({
+                "prompt": "editorial portrait",
+                "profile": "fast",
+                "attention_backend": "int8-dense"
+            }),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert_eq!(extras.profile, InferenceProfile::Fast);
+        assert_eq!(extras.attention_backend, Some(AttentionBackend::Int8Dense));
+        let pol = extras.resolve_attention_policy(strassen::SmArch::Sm120).unwrap();
+        assert_eq!(pol.backend, AttentionBackend::Int8Dense);
+        assert!(
+            Krea2RequestExtras::from_payload(
+                &serde_json::json!({"prompt": "x", "attention_backend": "flash-attn3-fp8"}),
+                "generate",
+                &StagedInputs::empty(),
+            )
+            .is_err()
+        );
     }
 }

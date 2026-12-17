@@ -163,6 +163,8 @@ pub struct Flux2RequestExtras {
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
+    /// Whether the request explicitly provided `guidance` or `guidance_scale`.
+    pub explicit_guidance: bool,
     pub output_format: ImageFormat,
     /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
     pub edit_frame: Option<EditFrame>,
@@ -178,10 +180,32 @@ impl Default for Flux2RequestExtras {
             upscale: false,
             megapixels: None,
             explicit_dimensions: true,
+            explicit_guidance: false,
             output_format: ImageFormat::Webp,
             edit_frame: None,
         }
     }
+}
+
+/// Resolve the effective `guidance` forwarded to [`flux_2::runner::Flux2BenchConfig`] (cr-356):
+/// - FLUX.2 Klein distilled checkpoints have `guidance_embeds == false`: omit guidance (`None`)
+///   when unrequested, and fail loudly if the caller explicitly passed a non-1.0 `guidance`.
+/// - FLUX.2 `[dev]` (`guidance_embeds == true`) forwards `Some(guidance_scale)`.
+pub fn resolve_flux2_guidance_for_variant(
+    variant_name: &str,
+    explicit_guidance: bool,
+    guidance_scale: f32,
+) -> std::result::Result<Option<f32>, String> {
+    let variant = flux_2::Flux2Variant::from_variant_name(variant_name);
+    if variant.is_distilled_klein() {
+        if explicit_guidance && (guidance_scale - 1.0).abs() > 1e-6 {
+            return Err(format!(
+                "FLUX.2 Klein distilled ({variant_name}) has guidance_embeds=false and does not support `guidance`={guidance_scale} (use FLUX.2 [dev] for embedded guidance)"
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(Some(guidance_scale))
 }
 
 /// Preserve the input image's aspect ratio when `width`, `height`, and `aspect_ratio` were omitted:
@@ -394,6 +418,10 @@ impl Flux2RequestExtras {
                 .get("aspect_ratio")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
+        let explicit_guidance = obj
+            .get("guidance")
+            .or_else(|| obj.get("guidance_scale"))
+            .is_some_and(|v| !v.is_null());
 
         let output_format = match obj.get("output_format").and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
@@ -420,6 +448,7 @@ impl Flux2RequestExtras {
             upscale,
             megapixels,
             explicit_dimensions,
+            explicit_guidance,
             output_format,
             edit_frame,
         })
@@ -839,6 +868,9 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
     };
     let coresident_vae = flux2_allows_coresident_vae(vram_budget_bytes);
 
+    let bench_guidance =
+        resolve_flux2_guidance_for_variant(variant_name, extras.explicit_guidance, params.guidance_scale)
+            .map_err(Error::Config)?;
     let make_bench_cfg = |img_seed: u64| Flux2BenchConfig {
         variant: bench_variant,
         store_path: None,
@@ -851,7 +883,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         text_tokens: txt_tokens,
         steps: params.steps,
         turbo: params.turbo,
-        guidance: Some(params.guidance_scale),
+        guidance: bench_guidance,
         seed: img_seed,
         vram_limit_bytes: vram_cap_bytes,
         use_vmm: true,
@@ -2262,7 +2294,19 @@ mod tests {
             assert!(!kt);
             assert_eq!(ks, 4);
             assert!((kg - 1.0).abs() < 1e-6);
+            // cr-356: distilled Klein takes no guidance when omitted, and refuses explicit non-1.0 guidance.
+            assert_eq!(resolve_flux2_guidance_for_variant(v, false, 1.0).unwrap(), None);
+            assert!(resolve_flux2_guidance_for_variant(v, true, 8.0).is_err());
         }
+        // FLUX.2 [dev] forwards explicit embedded guidance cleanly (e.g. 1.0 vs 8.0).
+        assert_eq!(
+            resolve_flux2_guidance_for_variant("flux-2-dev", true, 1.0).unwrap(),
+            Some(1.0)
+        );
+        assert_eq!(
+            resolve_flux2_guidance_for_variant("flux-2-dev", true, 8.0).unwrap(),
+            Some(8.0)
+        );
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {
