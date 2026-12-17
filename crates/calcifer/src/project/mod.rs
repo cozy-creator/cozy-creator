@@ -928,6 +928,15 @@ impl Holding {
             let digest = sha256.parse().map_err(|why: &str| Error::new(Kind::Internal, "digest", why))?;
             files.push(crate::runs::bind::InputFile { order: order_of(&field), shown: sha256.clone(), field, path, digest, length: sniffed.length, media_type: sniffed.media_type, remote: None });
         }
+        // The binder also applies field conditions and list limits. Check the files remaining
+        // after those adjustments, before a direct run can send a partial request.
+        for (named, _) in inline {
+            if !files.iter().any(|file| file.digest.to_string() == named.file) {
+                return Err(Error::new(Kind::Validation, "reference_unbound",
+                    format!("{target}: supplied reference {} was excluded by this tool's input constraints.", named.name))
+                    .remedy("Use a supported reference type and check the number of attachments."));
+            }
+        }
         files.sort_by(|a, b| a.field.cmp(&b.field));
         Ok((payload.as_object().cloned().unwrap_or_default(), files, bound.warnings, bound.unused))
     }

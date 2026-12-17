@@ -74,7 +74,7 @@ pub(crate) struct CleanCandidate {
 }
 
 /// A file a direct run names in its own `references` (`[{name, image|video|audio}]`): `<name>` in its prompts sends it, as a
-/// box's file would go.
+/// box's file would go. Without named mentions, the primary prompt receives the files in caller order.
 #[derive(Clone, Debug)]
 pub(crate) struct Inline {
     pub name: String,
@@ -178,6 +178,10 @@ struct Binder<'a> {
     foreseen: bool,
     /// True once at least one usable `<name>` image reference has been bound in any prompt field.
     has_prompt_image_ref: bool,
+    /// Names that reached a typed prompt or slot, including explicit slot mentions.
+    used_inline: BTreeSet<String>,
+    /// A named run must fail if the prompt's limit would discard an attachment.
+    inline_overflow: Option<String>,
 }
 
 impl<'a> Binder<'a> {
@@ -202,6 +206,8 @@ impl<'a> Binder<'a> {
             edited_versions: BTreeSet::new(),
             foreseen,
             has_prompt_image_ref: false,
+            used_inline: BTreeSet::new(),
+            inline_overflow: None,
         }
     }
 }
@@ -773,6 +779,73 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// A model-native rewrite can keep positional references while removing all Cozy mentions.
+    /// Bind this unambiguous case in caller order, leaving the prompt text (often JSON) untouched.
+    /// Never guess where an extra file belongs when the caller already chose an order or a slot.
+    fn bind_inline(&mut self) -> Result<(), Error> {
+        let call = self.call;
+        if call.inline.is_empty() {
+            return Ok(());
+        }
+        if let Some(message) = self.inline_overflow.take() {
+            return Err(Error::new(Kind::Validation, "reference_unbound", message)
+                .remedy("Remove excess references or use a tool that accepts more attachments."));
+        }
+        let mut names = BTreeSet::new();
+        for file in call.inline {
+            if !names.insert(name_key(&file.name)) || call.doc.find(&file.name).is_some() {
+                return Err(Error::new(
+                    Kind::Validation,
+                    "reference_name_conflict",
+                    format!("{}: reference {} repeats a reference or project name.", call.name, file.name),
+                ).remedy("Give each attached file a unique name distinct from project assets."));
+            }
+        }
+        let missing: Vec<_> = call.inline.iter()
+            .filter(|file| !self.used_inline.contains(&file.name))
+            .map(|file| file.name.as_str())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let refused = || Error::new(
+            Kind::Validation,
+            "reference_unbound",
+            format!("{}: could not bind the supplied references: {}.", call.name, missing.join(", ")),
+        ).remedy("Mention each attachment as <name> in a supported prompt or slot, or remove unused files from references.");
+        if !self.used_inline.is_empty() {
+            return Err(refused());
+        }
+        let at = primary_prompt_field(call.callable).ok_or_else(refused)?;
+        let field = call.callable.request.fields.iter().find(|f| f.name == at).ok_or_else(refused)?;
+        let Type::Prompt(spec) = field.ty.plain() else { return Err(refused()) };
+        if let Some(max) = spec.max && call.inline.len() > max {
+            return Err(Error::new(Kind::Validation, "reference_unbound",
+                format!("{}: {at} takes at most {max} references, got {}.", call.name, call.inline.len()))
+                .remedy("Remove excess references or use a tool that accepts more attachments."));
+        }
+        let takes: Vec<_> = spec.kinds().iter().map(String::as_str).collect();
+        if call.inline.iter().any(|file| self.unusable(&takes, &file.kind).is_some()) {
+            return Err(refused());
+        }
+        let prompt = self.bound.payload.get_mut(at).and_then(Value::as_object_mut).ok_or_else(refused)?;
+        if prompt.get("references").is_some_and(|refs| !refs.as_array().is_some_and(Vec::is_empty)) {
+            return Err(refused());
+        }
+        let refs = call.inline.iter().map(|file| json!({
+            "key": file.name, "type": file.kind, "file": file.file, "description": "", "role": "reference"
+        })).collect();
+        prompt.insert("references".into(), Value::Array(refs));
+        self.has_prompt_image_ref |= call.inline.iter().any(|file| file.kind == "image");
+        Ok(())
+    }
+
+    fn record_inline(&mut self, named: &Named) {
+        if self.call.inline.iter().any(|file| file.name == named.key && file.file == named.file) {
+            self.used_inline.insert(named.key.clone());
+        }
+    }
+
     /// Each declared field, as it's written.
     fn fields(&mut self) -> Result<(), Error> {
         let call = self.call;
@@ -812,6 +885,7 @@ impl<'a> Binder<'a> {
                 self.bound.payload.insert(at.to_owned(), value);
             }
         }
+        self.bind_inline()?;
         if !self.bound.payload.contains_key(EDIT_FRAME_FIELD)
             && let Some(value) = call.fields.get(EDIT_FRAME_FIELD).filter(|v| !v.is_null())
         {
@@ -862,6 +936,7 @@ impl<'a> Binder<'a> {
 
     fn tag(&self, inner: &str) -> bool {
         self.call.reserved.iter().any(|tag| name_key(tag) == name_key(inner))
+            && !self.call.inline.iter().any(|file| name_key(&file.name) == name_key(inner))
     }
 
     /// `value`, written at `at`, as `ty` takes it. None: it's empty, and absent is its default.
@@ -1121,6 +1196,7 @@ impl<'a> Binder<'a> {
                 );
                 return PromptAction::Keep;
             }
+            self.record_inline(&named);
             // Slot attachments ALWAYS use the original full asset (`named.file`), never a `.cleaned` cutout.
             let value = match slot_extras {
                 Some(extras) => self.media(&named, extras),
@@ -1233,6 +1309,7 @@ impl<'a> Binder<'a> {
             }
             return PromptAction::Words(words.unwrap_or_else(|| mention.name.to_owned()));
         }
+        self.record_inline(&named);
         match state.keys.get(&named.key).copied() {
             Some(idx) => {
                 if is_edited {
@@ -1312,6 +1389,20 @@ impl<'a> Binder<'a> {
             }
         }
         let segments = tokenize_prompt_mentions(text, &mut |inner| {
+            // A direct run may already carry native positional labels. Only recognize
+            // positions backed by its attachments, and let real asset names win.
+            if !self.call.inline.is_empty()
+                && self.mention_of(inner).is_some_and(|m| self.box_of(&m).is_none() && self.inline(&m).is_none())
+                && spec.labels.iter().any(|rule| {
+                    rule.template.starts_with('<')
+                        && (rule.template.contains("{n}") || rule.template.contains("{i}"))
+                        && (0..self.call.inline.len()).any(|idx| {
+                            spec.render_rule(rule, idx, "", "") == format!("<{inner}>")
+                        })
+                })
+            {
+                return PromptAction::Keep;
+            }
             self.bind_prompt_mention(at, ptr, &takes, inner, false, &mut state)
         });
 
@@ -1340,12 +1431,17 @@ impl<'a> Binder<'a> {
                 .map(|k| format!("<{k}>"))
                 .collect();
             if !dropped_labels.is_empty() {
-                state.said.push(format!(
+                let message = format!(
                     "{}: {} takes at most {max_refs} references, so it goes without {}.",
                     self.call.name,
                     self.call.title,
                     dropped_labels.join(", ")
-                ));
+                );
+                if !self.call.inline.is_empty() {
+                    self.inline_overflow = Some(message);
+                } else {
+                    state.said.push(message);
+                }
             }
         }
 
@@ -1710,6 +1806,9 @@ impl<'a> Binder<'a> {
         if !many && found.len() > 1 {
             self.warn(format!("{}'s {at} takes one file, but {} were given, so Cozy used the first.", self.call.name, found.len()));
             found.truncate(1);
+        }
+        for named in &found {
+            self.record_inline(named);
         }
         Ok(found)
     }
