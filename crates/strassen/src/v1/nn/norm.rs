@@ -22,24 +22,6 @@ use crate::{Error, Result};
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalBufSlice, MetalDType};
 
-/// Optional runtime A/B toggle (`STRASSEN_CK_ADALN=1|0`) for routing non-affine BF16 AdaLN
-/// (`LayerNorm::forward_adaln` and `RMSNorm::forward_adaln`) through `comfy-kitchen v0.2.44`
-/// `ops/adaln.cu` (#349). Defaults to `true` when the sidecar exports `strassen_ck_adaln_bf16`;
-/// set `STRASSEN_CK_ADALN=0` to force the legacy `strassen_fused_adaln_*_bf16` path.
-#[cfg(feature = "cuda")]
-fn ck_adaln_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let Ok(raw) = std::env::var("STRASSEN_CK_ADALN") else {
-            return true;
-        };
-        !matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
-}
-
 /// Root-Mean-Square normalization (`[... , dim] -> [..., dim]`), supporting optional affine
 /// `weight`, Gemma/Qwen-style `zero_center` (`1 + weight`), and fused AdaLN modulation
 /// (`forward_adaln`) in both BF16 and FP32.
@@ -826,7 +808,6 @@ impl RMSNorm {
                     && cols <= i32::MAX as usize
                     && rows_per_mod > 0
                     && rows_per_mod <= i32::MAX as i64
-                    && ck_adaln_enabled()
                     && cuda.ops().has_ck_adaln_bf16()
                 {
                     cuda.ops().ck_rms_adaln_bf16(
@@ -1515,7 +1496,6 @@ impl LayerNorm {
                     && cols <= i32::MAX as usize
                     && rows_per_mod > 0
                     && rows_per_mod <= i32::MAX as i64
-                    && ck_adaln_enabled()
                     && cuda.ops().has_ck_adaln_bf16()
                 {
                     cuda.ops().ck_adaln_bf16(

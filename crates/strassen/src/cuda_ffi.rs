@@ -6905,8 +6905,6 @@ impl StrassenKernelOps {
     }
 
     /// Execute `cozy-runtime` SM80+ `int8.convrot` MMA GEMM `out[m, n] = (q @ w^T) * scales * w_scale`.
-    /// When `STRASSEN_CK_INT8_GEMM=1` is set and the sidecar exports `strassen_ck_int8_gemm`,
-    /// dispatches to `comfy-kitchen v0.2.44` `ops/cutlass_gemm_int8.cu` (#351) first.
     #[allow(clippy::too_many_arguments)]
     pub fn int8_mma_sync_gemm(
         &self,
@@ -6931,9 +6929,9 @@ impl StrassenKernelOps {
     /// Execute SM80+ `int8.convrot` MMA GEMM with optional row-broadcast bias:
     /// `out[m, n] = (q[m, k] @ w[n, k]^T) * scales[m] * w_scale[n] + bias[n]`.
     ///
-    /// Set `STRASSEN_CK_INT8_GEMM=1` to route through `comfy-kitchen v0.2.44`
-    /// `ops/cutlass_gemm_int8.cu` (`strassen_ck_int8_gemm`, #351 L2 `prefer_bands`/`cache_band`
-    /// swizzle) for A/B benchmarking against `cozy_int8_mma_sync_gemm` (`gemm_sm80.cu`).
+    /// Uses `varena`-backed `cozy_int8_mma_sync_gemm` (`gemm_sm80.cu`) as the zero-alloc default;
+    /// `comfy-kitchen v0.2.44` `strassen_ck_int8_gemm` remains exported directly via
+    /// [`Self::ck_int8_gemm`] for benchmarks.
     #[allow(clippy::too_many_arguments)]
     pub fn int8_mma_sync_gemm_with_bias(
         &self,
@@ -6954,36 +6952,6 @@ impl StrassenKernelOps {
         stream: StreamHandle,
     ) -> Result<()> {
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
-        if ck_int8_gemm_enabled()
-            && let Some(ck_func) = self.sidecar.quant().ck_int8_gemm
-        {
-            // SAFETY: Caller supplies valid INT8/F32/FP16-or-BF16 device pointers and live stream.
-            let rc = unsafe {
-                ck_func(
-                    q as *const i8,
-                    w as *const i8,
-                    scales as *const f32,
-                    w_scale as *const f32,
-                    bias_ptr,
-                    out as *mut c_void,
-                    ldo,
-                    out_half,
-                    m,
-                    n,
-                    k,
-                    config,
-                    stream.raw(),
-                )
-            };
-            if rc == 0 {
-                return Ok(());
-            }
-            // Fall back to `cozy_int8_mma_sync_gemm` only when upstream declined the shape/config
-            // (`cudaErrorNotSupported == 801`); propagate real CUDA launch errors.
-            if rc != 801 {
-                return check_cu("strassen_ck_int8_gemm", rc);
-            }
-        }
         let func = self.sidecar.quant().int8_mma_sync_gemm.ok_or_else(|| {
             Error::Kernel(
                 "loaded sidecar does not export cozy_int8_mma_sync_gemm; rebuild with COZY_RUNTIME_DIR + CUTLASS_DIR"
@@ -11612,22 +11580,6 @@ fn check_cu(op: &'static str, code: CuResult) -> Result<()> {
 
 fn check_cublas(op: &'static str, code: c_int) -> Result<()> {
     crate::cuda_errors::check_cublas(op, code)
-}
-
-/// Optional A/B toggle (`STRASSEN_CK_INT8_GEMM=1|0`) for routing SM80+ INT8 `mma.sync` GEMMs
-/// through `comfy-kitchen v0.2.44` `ops/cutlass_gemm_int8.cu` (#351 L2 `prefer_bands`/`cache_band`).
-/// Defaults to `false` (preserving `varena`-backed `cozy_int8_mma_sync_gemm` until A/B verified).
-fn ck_int8_gemm_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let Ok(raw) = std::env::var("STRASSEN_CK_INT8_GEMM") else {
-            return false;
-        };
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
 }
 
 // ============================================================================

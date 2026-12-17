@@ -1545,10 +1545,6 @@ impl Attention {
         // runtime/driver call (multi-lane warm reuse can execute on a fresh OS thread).
         ctx.engine().bind_current_thread_context()?;
         let mut ran_native_gqa = false;
-        let gqa_backend = match resolved_backend {
-            AttentionBackend::Auto => sdpa_backend_env_override().unwrap_or(AttentionBackend::Auto),
-            other => other,
-        };
         if should_try_native_cudnn_gqa(
             h_q,
             h_kv,
@@ -1556,7 +1552,7 @@ impl Attention {
             s_q,
             s_k,
             spec.causal,
-            gqa_backend,
+            resolved_backend,
             cuda.ops().cudnn_sdpa_available(),
         ) {
             let q_va = cuda.resolve_va(q)?;
@@ -2381,23 +2377,9 @@ fn resolve_row_bias_dims(
     Ok((bb, hb, qb, kb))
 }
 
-/// Optional runtime env override (`STRASSEN_SDPA_BACKEND=cudnn|fa2|auto`) for A/B timing of
-/// cuDNN 9 vs FA2 on `AttentionBackend::Auto` dense BF16 SDPA paths without changing code.
-#[cfg(feature = "cuda")]
-fn sdpa_backend_env_override() -> Option<AttentionBackend> {
-    static OVERRIDE: std::sync::OnceLock<Option<AttentionBackend>> = std::sync::OnceLock::new();
-    *OVERRIDE.get_or_init(|| {
-        let raw = std::env::var("STRASSEN_SDPA_BACKEND").ok()?;
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "cudnn" | "cudnn9" => Some(AttentionBackend::Cudnn9),
-            "fa2" | "flash" | "flash2" => Some(AttentionBackend::Fa2),
-            _ => None,
-        }
-    })
-}
-
-/// Centralized dense BF16 SDPA backend selection (`Cudnn9` vs `Fa2`), honoring
-/// `STRASSEN_SDPA_BACKEND` when `backend == AttentionBackend::Auto`.
+/// Centralized dense BF16 SDPA backend selection (`Cudnn9` vs `Fa2`), honoring explicit
+/// `--attention-kernel` pins (`Cudnn9` / `Fa2`) and falling back to the per-`SmArch`
+/// capability table ([`select_sdpa_backend`]) for `AttentionBackend::Auto`.
 #[cfg(feature = "cuda")]
 fn use_cudnn_for_dense_sdpa(
     backend: AttentionBackend,
@@ -2405,11 +2387,7 @@ fn use_cudnn_for_dense_sdpa(
     head_dim: usize,
     has_cudnn_sdpa: bool,
 ) -> bool {
-    let eff = match backend {
-        AttentionBackend::Auto => sdpa_backend_env_override().unwrap_or(AttentionBackend::Auto),
-        other => other,
-    };
-    match eff {
+    match backend {
         AttentionBackend::Cudnn9 => has_cudnn_sdpa,
         AttentionBackend::Fa2 => false,
         _ => select_sdpa_backend(arch, head_dim, has_cudnn_sdpa) == SdpaBackend::Cudnn9Flash,

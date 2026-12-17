@@ -18,9 +18,6 @@
 #include "strassen_attn.h"
 
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
-#include <cstdlib>
-#include <cstring>
-
 extern "C" int strassen_comfy_kitchen_sol_workspace_bytes(
     int batch,
     int heads,
@@ -82,25 +79,6 @@ extern "C" int strassen_comfy_kitchen_sage_int8_bf16(
 
 namespace strassen_attn {
 namespace {
-
-#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
-// Cached once at process init (zero per-call overhead, 100% CUDA Graph safe).
-// Set `STRASSEN_ATTN_COMFY_KITCHEN=0` to force the legacy `attn_int8_sm80` path for A/B benchmarks.
-inline bool use_comfy_kitchen_attn() {
-    static const bool enabled = []() -> bool {
-        const char* env = std::getenv("STRASSEN_ATTN_COMFY_KITCHEN");
-        if (env == nullptr || env[0] == '\0') {
-            return true;
-        }
-        return std::strcmp(env, "0") != 0 &&
-               std::strcmp(env, "false") != 0 &&
-               std::strcmp(env, "FALSE") != 0 &&
-               std::strcmp(env, "off") != 0 &&
-               std::strcmp(env, "OFF") != 0;
-    }();
-    return enabled;
-}
-#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 1030
 
@@ -1111,7 +1089,6 @@ STRASSEN_EXPORT int strassen_attn_fwd(
         case STRASSEN_ATTN_INT8_DENSE:
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
             if (!ret_lse && desc->prev_k_mean == nullptr && desc->next_k_mean == nullptr &&
-                strassen_attn::use_comfy_kitchen_attn() &&
                 strassen_attn::check_int8_tensor_core_arch() == cudaSuccess) {
                 const int ck_rc = strassen_comfy_kitchen_sage_int8_bf16(
                     desc->q, desc->k, desc->v, desc->out, workspace, workspace_bytes,
@@ -1141,7 +1118,6 @@ STRASSEN_EXPORT int strassen_attn_fwd(
         case STRASSEN_ATTN_SOL_INT8:
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
             if (!ret_lse && desc->prev_k_mean == nullptr && desc->next_k_mean == nullptr &&
-                strassen_attn::use_comfy_kitchen_attn() &&
                 strassen_attn::check_int8_tensor_core_arch() == cudaSuccess) {
                 const int ck_rc = strassen_comfy_kitchen_sol_bf16(
                     desc->q, desc->k, desc->v, desc->out, workspace, workspace_bytes,
@@ -1252,7 +1228,6 @@ STRASSEN_EXPORT int strassen_attn_int8_dense_bf16(
     // Always execute the native full-rate INT8 QK + INT8 PV fast path.
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
     if (lse_out == nullptr && prev_k_mean == nullptr && next_k_mean == nullptr &&
-        strassen_attn::use_comfy_kitchen_attn() &&
         strassen_attn::check_int8_tensor_core_arch() == cudaSuccess) {
         const int ck_rc = strassen_comfy_kitchen_sage_int8_bf16(
             q, k, v, out, workspace, workspace_bytes,
@@ -1311,7 +1286,6 @@ STRASSEN_EXPORT int strassen_attn_sol_bf16(
     // Explicit prefix-row skipping (`q_start_row`) is exposed via `strassen_attn_fwd(StrassenAttnDesc*)`.
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
     if (lse_out == nullptr && prev_k_mean == nullptr && next_k_mean == nullptr &&
-        strassen_attn::use_comfy_kitchen_attn() &&
         strassen_attn::check_int8_tensor_core_arch() == cudaSuccess) {
         const int ck_rc = strassen_comfy_kitchen_sol_bf16(
             q, k, v, out, workspace, workspace_bytes,

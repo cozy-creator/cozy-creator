@@ -4792,20 +4792,10 @@ pub fn deform_conv2d_cuda_if_supported(
     }
 }
 
-#[cfg(feature = "cuda")]
-fn na3d_disabled_by_env() -> bool {
-    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DISABLED.get_or_init(|| {
-        std::env::var("STRASSEN_DISABLE_NA3D")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-    })
-}
-
 /// Fused 3D windowed / local grouped-query attention over stacked key planes (`comfy-kitchen`
 /// `ops/na3d.cu` via `strassen_window_attention_na3d`), returning `Ok(None)` on CPU/Metal, when
-/// `STRASSEN_DISABLE_NA3D=1`, when the loaded sidecar lacks `strassen_window_attention_na3d`, or
-/// when dtype/head_dim/window parameters fall outside the kernel's native support.
+/// the loaded sidecar lacks `strassen_window_attention_na3d`, or when dtype/head_dim/window
+/// parameters fall outside the kernel's native support.
 ///
 /// Layout:
 /// - `q`: `[B, Tq * H * W, NH, D]` (viewed as contiguous `[B, Tq, H, W, NH, D]`)
@@ -4848,7 +4838,7 @@ pub fn window_attention_na3d_cuda_if_supported(
     }
     #[cfg(feature = "cuda")]
     {
-        if !ctx.engine().is_cuda() || na3d_disabled_by_env() {
+        if !ctx.engine().is_cuda() {
             return Ok(None);
         }
         q.validate_live()?;
