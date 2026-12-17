@@ -1146,96 +1146,44 @@ impl<T> Drop for WarmRunnerCache<T> {
     }
 }
 
+/// Unified resident GPU runner cached on `LoadedConstruction` under `--features cuda` or
+/// `--features metal` (`cr-362`: 100% of model families now run through `ModelApp`).
 #[cfg(any(feature = "cuda", feature = "metal"))]
-macro_rules! define_warm_runner {
-    (
-        $(
-            $(#[$meta:meta])*
-            $variant:ident($ty:ty)
-        ),* $(,)?
-    ) => {
-        /// Unified resident GPU runner enum cached on `LoadedConstruction` under `--features cuda`
-        /// or `--features metal`.
-        pub(crate) enum WarmRunner {
-            $(
-                $(#[$meta])*
-                $variant(Box<$ty>),
-            )*
-        }
-
-        impl WarmRunner {
-            /// Release non-`varena` GPU ephemeral activation caches, scratch slabs (`cuMemAlloc`),
-            /// conv/LoRA scratch buffers, and captured `CUgraphExec`s across EVERY warm runner
-            /// variant when demoting to host RAM, so `varena::reclaim_idle` returns ~100% of GPU
-            /// VRAM while pre-packed weight regions (`CheckpointRegionSource`) remain resident in
-            /// host RAM.
-            pub(crate) fn release_gpu_ephemera(&mut self) {
-                match self {
-                    $(
-                        $(#[$meta])*
-                        Self::$variant(r) => r.release_gpu_ephemera(),
-                    )*
-                }
-            }
-
-            /// Return all `strassen::engine::Engine` instances owned by this warm runner so
-            /// `GpuMemoryAuthority` can register their `VmmScratchPool`s and read live `varena`
-            /// weight residency bytes.
-            #[cfg_attr(
-                not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
-                allow(dead_code)
-            )]
-            pub(crate) fn engines(&self) -> Vec<Arc<strassen::engine::Engine>> {
-                match self {
-                    $(
-                        $(#[$meta])*
-                        Self::$variant(r) => r.engines(),
-                    )*
-                }
-            }
-
-            /// Bind this warm runner's owning CUDA primary context onto the calling thread
-            /// (no-op on CPU/Metal).
-            pub(crate) fn bind_current_thread_context(&self) {
-                if let Some(engine) = self.engines().first() {
-                    let _ = engine.bind_current_thread_context();
-                }
-            }
-        }
-
-        impl WarmCacheValue for WarmRunner {
-            fn on_checkout(&self) {
-                self.bind_current_thread_context();
-            }
-
-            fn warm_engines(&self) -> Vec<Arc<strassen::engine::Engine>> {
-                self.engines()
-            }
-
-            fn release_ephemera(&mut self) {
-                self.release_gpu_ephemera();
-            }
-        }
-    };
-}
-
-#[cfg(any(feature = "cuda", feature = "metal"))]
-define_warm_runner! {
-    ModelApp(crate::model_app::WarmModelAppRunner),
-    #[cfg(feature = "cuda")]
-    HyNomas(crate::hy_nomas_app::WarmHyNomasRunner),
-    #[cfg(feature = "cuda")]
-    MinimaxH3(crate::minimax_h3_app::WarmMinimaxH3Runner),
-    #[cfg(feature = "cuda")]
-    Ltx25(crate::ltx25_app::WarmLtx25Runner),
-    #[cfg(feature = "cuda")]
-    Kandinsky6(crate::kandinsky_6_app::WarmKandinsky6Runner),
-    #[cfg(feature = "cuda")]
-    RelayVsr(crate::relayvsr_app::WarmRelayVsrRunner),
+pub(crate) enum WarmRunner {
+    ModelApp(Box<crate::model_app::WarmModelAppRunner>),
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 impl WarmRunner {
+    /// Release non-`varena` GPU ephemeral activation caches, scratch slabs (`cuMemAlloc`),
+    /// conv/LoRA scratch buffers, and captured `CUgraphExec`s when demoting to host RAM, so
+    /// `varena::reclaim_idle` returns ~100% of GPU VRAM while pre-packed weight regions
+    /// (`CheckpointRegionSource`) remain resident in host RAM.
+    pub(crate) fn release_gpu_ephemera(&mut self) {
+        let Self::ModelApp(r) = self;
+        r.release_gpu_ephemera();
+    }
+
+    /// Return all `strassen::engine::Engine` instances owned by this warm runner so
+    /// `GpuMemoryAuthority` can register their `VmmScratchPool`s and read live `varena` weight
+    /// residency bytes.
+    #[cfg_attr(
+        not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn engines(&self) -> Vec<Arc<strassen::engine::Engine>> {
+        let Self::ModelApp(r) = self;
+        r.engines()
+    }
+
+    /// Bind this warm runner's owning CUDA primary context onto the calling thread (no-op on
+    /// CPU/Metal).
+    pub(crate) fn bind_current_thread_context(&self) {
+        if let Some(engine) = self.engines().first() {
+            let _ = engine.bind_current_thread_context();
+        }
+    }
+
     /// Returns `true` when this warm runner's primary weights are VMM-backed and can be cleanly
     /// unmapped to host RAM (`Map(Level::Ram)`) leaving 0 resident GPU weight bytes.
     ///
@@ -1243,19 +1191,23 @@ impl WarmRunner {
     /// VMM engines return `false` so demotion drops the runner instead of stranding un-evictable
     /// non-VMM GPU allocations under `WarmResidency::HostRam`.
     pub(crate) fn supports_host_ram_demotion(&self) -> bool {
-        match self {
-            Self::ModelApp(r) => r.supports_host_ram_demotion(),
-            _ => {
-                #[cfg(feature = "cuda")]
-                {
-                    self.engines().iter().any(|e| e.use_vmm_streaming())
-                }
-                #[cfg(not(feature = "cuda"))]
-                {
-                    false
-                }
-            }
-        }
+        let Self::ModelApp(r) = self;
+        r.supports_host_ram_demotion()
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "metal"))]
+impl WarmCacheValue for WarmRunner {
+    fn on_checkout(&self) {
+        self.bind_current_thread_context();
+    }
+
+    fn warm_engines(&self) -> Vec<Arc<strassen::engine::Engine>> {
+        self.engines()
+    }
+
+    fn release_ephemera(&mut self) {
+        self.release_gpu_ephemera();
     }
 }
 

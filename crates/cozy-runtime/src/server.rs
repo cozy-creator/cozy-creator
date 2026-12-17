@@ -40,14 +40,12 @@ use crate::fibo2_app::Fibo2RequestExtras;
 use crate::flux3_klein_app::Flux3KleinRequestExtras;
 use crate::hidream_o1_app::HiDreamO1RequestExtras;
 use crate::ideogram_4_6_app::Ideogram46RequestExtras;
-use crate::hy_nomas_app::{HyNomasRequest, write_hy_nomas_spool_outputs};
 use crate::flux2_app::default_flux2_guidance;
 use crate::hunyuan_image_3_app::HunyuanImage3RequestExtras;
-use crate::kandinsky_6_app::{Kandinsky6Request, write_kandinsky6_spool_outputs};
 use crate::krea2_app::Krea2RequestExtras;
 use crate::llm_client::{
-    CancelFlag, LlmClientConfig, LlmHiddenStateQuery, ModelNeedRelay, Qwen3VlMode,
-    SharedLlmClientCache, extract_checkpoint_digest,
+    CancelFlag, LlmClientConfig, LlmHiddenStateQuery, ModelNeedRelay, SharedLlmClientCache,
+    extract_checkpoint_digest,
 };
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use crate::llm_client::{CozyLlamaClient, LlmMemorySnapshot, WarmLoadedTeEntry};
@@ -56,12 +54,11 @@ use crate::llm_client::{
     SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, shared_daemon_socket_path,
     soft_unload_verified_freed_with_rpc, terminate_shared_daemon_pid,
 };
-use crate::ltx25_app::{Ltx25Request, write_ltx25_spool_outputs};
+#[cfg(test)]
+use crate::ltx25_app::Ltx25Request;
 use crate::media_io::ImageFormat;
-use crate::minimax_h3_app::{
-    MinimaxH3Request, MinimaxH3UpscaleRequest, is_minimax_h3_upscale_entrypoint,
-    write_minimax_h3_spool_outputs,
-};
+#[cfg(test)]
+use crate::minimax_h3_app::{MinimaxH3Request, MinimaxH3UpscaleRequest};
 #[cfg(test)]
 use crate::minimax_h3_image_app::MinimaxH3ImageRequest;
 use crate::model_app::{
@@ -70,13 +67,13 @@ use crate::model_app::{
 use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
 use crate::moss_image_app::MossImageRequestExtras;
 use crate::node_daemon::{DemotableLaneModel, GpuLaneScheduler, NodeDaemonState};
-use crate::orbit_app::{OrbitRequest, is_orbit_request, write_orbit_spool_outputs};
+#[cfg(test)]
+use crate::orbit_app::OrbitRequest;
 #[cfg(test)]
 use crate::p_h3_image_app::PH3ImageRequest;
 use crate::pre_encode::PreEncodeRequestGuard;
 use crate::quantize::{self, QuantizeRequest};
 use crate::qwen_image_2_app::QwenImage2RequestExtras;
-use crate::relayvsr_app::{RelayVsrRequest, write_relayvsr_spool_outputs};
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::vram_authority::{
     AdmissionAction, AdmissionPolicy, CudnnAndGraphPool, LlmSidecarResidency, SharedFlux2VaePool,
@@ -724,6 +721,13 @@ impl Drop for LoadedConstruction {
 /// Resolve the user-facing MiniMax-H3 variant name for the active `Invoke` trunk so `Ref2va`
 /// errors and spool outputs report `"minimax-h3-ref2va"` instead of the construction's default
 /// `"minimax-h3-fl2va"` label.
+pub(crate) fn minimax_h3_active_variant_name_pub(
+    fallback: &str,
+    trunk: minimax_h3::MinimaxH3Variant,
+) -> String {
+    minimax_h3_active_variant_name(fallback, trunk)
+}
+
 fn minimax_h3_active_variant_name(
     fallback: &str,
     trunk: minimax_h3::MinimaxH3Variant,
@@ -760,25 +764,7 @@ struct PreparedModelAppCall {
     geometry: Option<DenoiseGeometry>,
     adjustments: Vec<Value>,
     pre_encode_query: Option<LlmHiddenStateQuery>,
-    #[allow(dead_code)]
-    cancelled: Arc<AtomicBool>,
-}
-
-struct PreparedCall {
-    construction: String,
-    #[allow(dead_code)]
-    params: GenerationParams,
-    geometry: DenoiseGeometry,
-    #[cfg_attr(not(test), allow(dead_code))]
-    timesteps: Vec<f64>,
-    minimax_h3: Option<MinimaxH3Request>,
-    minimax_h3_upscale: Option<MinimaxH3UpscaleRequest>,
-    orbit: Option<OrbitRequest>,
-    ltx25: Option<Ltx25Request>,
-    kandinsky6: Option<Kandinsky6Request>,
-    hy_nomas: Option<HyNomasRequest>,
-    relayvsr: Option<RelayVsrRequest>,
-    #[allow(dead_code)]
+    variant_name: Option<String>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -2085,7 +2071,6 @@ pub struct ExecutorSession {
     shared_gpu: bool,
     constructions: BTreeMap<String, LoadedConstruction>,
     weightless_constructions: BTreeMap<String, WeightlessConstruction>,
-    prepared: BTreeMap<String, PreparedCall>,
     prepared_apps: BTreeMap<String, PreparedModelAppCall>,
     prepared_quantize: BTreeMap<String, PreparedQuantize>,
     app_registry: AppRegistry,
@@ -2292,7 +2277,6 @@ impl ExecutorSession {
             shared_gpu: false,
             constructions: BTreeMap::new(),
             weightless_constructions: BTreeMap::new(),
-            prepared: BTreeMap::new(),
             prepared_apps: BTreeMap::new(),
             prepared_quantize: BTreeMap::new(),
             app_registry: AppRegistry::default_builtin(),
@@ -2751,7 +2735,6 @@ impl ExecutorSession {
     /// `ncclCommDestroy` hang on a poisoned context).
     fn poison_cuda_context(&mut self, reason: &str) {
         self.node_state.mark_cuda_poisoned(reason);
-        self.prepared.clear();
         self.prepared_apps.clear();
         self.prepared_quantize.clear();
         self.prewarm.stop_without_join();
@@ -4083,408 +4066,17 @@ impl ExecutorSession {
                     geometry: prep_req.geometry,
                     adjustments: prep_req.adjustments,
                     pre_encode_query: prep_req.pre_encode_query,
+                    variant_name: prep_req.variant_name,
                     cancelled,
                 },
             );
             return make_prepare_ok(prep.request_id, prep_req.features);
         }
 
-        if family == ModelFamily::MinimaxH3
-            && is_orbit_request(construction_app, &prep.entrypoint, &prep.payload.0)
-        {
-            let orbit_req = match OrbitRequest::from_payload(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(r) => r,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            };
-            let geometry = DenoiseGeometry::video(
-                orbit_req.width,
-                orbit_req.height,
-                minimax_h3::ORBIT_GENERATED_FRAMES,
-            )
-            .with_reference_tokens(1);
-            let timesteps = loaded
-                .model
-                .as_dit()
-                .map(|a| a.default_schedule(&geometry, if orbit_req.turbo { 8 } else { 50 }, orbit_req.turbo))
-                .unwrap_or_default();
-            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            let mut features = orbit_req.summary_features();
-            features.insert("block_count".into(), Value::from(block_count));
-            if let Some(mode) = residency_mode {
-                features.insert("residency_mode".into(), mode);
-            }
-            let params = GenerationParams {
-                prompt: orbit_req.instructions.clone(),
-                negative_prompt: String::new(),
-                width: orbit_req.width,
-                height: orbit_req.height,
-                steps: if orbit_req.turbo { 8 } else { 50 },
-                guidance_scale: 1.0,
-                seed: orbit_req.seed,
-                num_images: 1,
-                turbo: orbit_req.turbo,
-                aspect_ratio: orbit_req.aspect_ratio.clone(),
-                adjustments: Vec::new(),
-            };
-            self.prepared.insert(
-                prep.request_id.clone(),
-                PreparedCall {
-                    construction: prep.construction,
-                    params,
-                    geometry,
-                    timesteps,
-                    minimax_h3: None,
-                    minimax_h3_upscale: None,
-                    orbit: Some(orbit_req),
-                    ltx25: None,
-                    kandinsky6: None,
-                    hy_nomas: None,
-                    relayvsr: None,
-                    cancelled,
-                },
-            );
-            return make_prepare_ok(prep.request_id, features);
-        }
-
-        if family == ModelFamily::MinimaxH3
-            && is_minimax_h3_upscale_entrypoint(&prep.entrypoint)
-        {
-            let up_req =
-                match MinimaxH3UpscaleRequest::from_payload(&prep.payload.0, &empty_staged) {
-                    Ok(r) => r,
-                    Err(detail) => return make_prepare_err(prep.request_id, detail),
-                };
-            let (comp_h, comp_w, _kept_h) = up_req.resolution.canonical_16_9();
-            let geometry = DenoiseGeometry::video(comp_w, comp_h, minimax_h3::H3_MIN_FRAMES);
-            let timesteps = minimax_h3::regenerate::regenerate_sigmas(up_req.strength)
-                .unwrap_or_default();
-            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            let mut features = up_req.summary_features();
-            features.insert("block_count".into(), Value::from(block_count));
-            if let Some(mode) = residency_mode {
-                features.insert("residency_mode".into(), mode);
-            }
-            let params = GenerationParams {
-                prompt: up_req.prompt.clone(),
-                negative_prompt: String::new(),
-                width: comp_w,
-                height: comp_h,
-                steps: timesteps.len().max(1),
-                guidance_scale: 1.0,
-                seed: up_req.effective_seed(),
-                num_images: 1,
-                turbo: false,
-                aspect_ratio: None,
-                adjustments: Vec::new(),
-            };
-            self.prepared.insert(
-                prep.request_id.clone(),
-                PreparedCall {
-                    construction: prep.construction,
-                    params,
-                    geometry,
-                    timesteps,
-                    minimax_h3: None,
-                    minimax_h3_upscale: Some(up_req),
-                    orbit: None,
-                    ltx25: None,
-                    kandinsky6: None,
-                    hy_nomas: None,
-                    relayvsr: None,
-                    cancelled,
-                },
-            );
-            return make_prepare_ok(prep.request_id, features);
-        }
-
-        if family == ModelFamily::MinimaxH3 {
-            let h3_req = match MinimaxH3Request::from_payload(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(r) => r,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            };
-            let geometry =
-                DenoiseGeometry::video(h3_req.width, h3_req.height, h3_req.num_frames)
-                    .with_reference_tokens(h3_req.references.len() as u32);
-            let timesteps = loaded
-                .model
-                .as_dit()
-                .map(|a| a.default_schedule(&geometry, h3_req.steps, h3_req.turbo))
-                .unwrap_or_default();
-            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            let mut features = h3_req.summary_features();
-            features.insert("block_count".into(), Value::from(block_count));
-            if let Some(mode) = residency_mode {
-                features.insert("residency_mode".into(), mode);
-            }
-            let params = GenerationParams {
-                prompt: h3_req.effective_prompt.clone(),
-                negative_prompt: String::new(),
-                width: h3_req.width,
-                height: h3_req.height,
-                steps: h3_req.steps,
-                guidance_scale: 1.0,
-                seed: h3_req.seed,
-                num_images: 1,
-                turbo: h3_req.turbo,
-                aspect_ratio: h3_req.aspect_ratio.clone(),
-                adjustments: Vec::new(),
-            };
-            self.prepared.insert(
-                prep.request_id.clone(),
-                PreparedCall {
-                    construction: prep.construction,
-                    params,
-                    geometry,
-                    timesteps,
-                    minimax_h3: Some(h3_req),
-                    minimax_h3_upscale: None,
-                    orbit: None,
-                    ltx25: None,
-                    kandinsky6: None,
-                    hy_nomas: None,
-                    relayvsr: None,
-                    cancelled,
-                },
-            );
-            return make_prepare_ok(prep.request_id, features);
-        }
-
-        if family == ModelFamily::Ltx25 {
-            let ltx_req = match Ltx25Request::from_payload(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(r) => r,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            };
-            let ref_count = u32::from(ltx_req.first_frame.is_some())
-                + u32::from(ltx_req.last_frame.is_some())
-                + (ltx_req.keyframes.len() as u32)
-                + u32::from(ltx_req.video_input.is_some());
-            let geometry =
-                DenoiseGeometry::video(ltx_req.width, ltx_req.height, ltx_req.num_frames)
-                    .with_reference_tokens(ref_count);
-            let timesteps = loaded
-                .model
-                .as_dit()
-                .map(|a| a.default_schedule(&geometry, ltx_req.stage1_steps, true))
-                .unwrap_or_default();
-            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            let mut features = ltx_req.summary_features();
-            features.insert("block_count".into(), Value::from(block_count));
-            if let Some(mode) = residency_mode {
-                features.insert("residency_mode".into(), mode);
-            }
-            let params = GenerationParams {
-                prompt: ltx_req.prompt.clone(),
-                negative_prompt: String::new(),
-                width: ltx_req.width,
-                height: ltx_req.height,
-                steps: ltx_req.stage1_steps + ltx_req.stage2_steps,
-                guidance_scale: 1.0,
-                seed: ltx_req.seed,
-                num_images: 1,
-                turbo: true,
-                aspect_ratio: ltx_req.aspect_ratio.clone(),
-                adjustments: Vec::new(),
-            };
-            self.prepared.insert(
-                prep.request_id.clone(),
-                PreparedCall {
-                    construction: prep.construction,
-                    params,
-                    geometry,
-                    timesteps,
-                    minimax_h3: None,
-                    minimax_h3_upscale: None,
-                    orbit: None,
-                    ltx25: Some(ltx_req),
-                    kandinsky6: None,
-                    hy_nomas: None,
-                    relayvsr: None,
-                    cancelled,
-                },
-            );
-            return make_prepare_ok(prep.request_id, features);
-        }
-
-        if family == ModelFamily::Kandinsky6 {
-            let k6_req = match Kandinsky6Request::from_payload(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(r) => r,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            };
-            let geometry = DenoiseGeometry::video(k6_req.width, k6_req.height, k6_req.num_frames)
-                .with_reference_tokens(
-                    u32::from(k6_req.first_frame.is_some()) + u32::from(k6_req.last_frame.is_some()),
-                );
-            let steps = k6_req.steps.unwrap_or(if k6_req.upscale {
-                kandinsky_6::KANDINSKY6_SR_DEFAULT_STEPS
-            } else {
-                10
-            });
-            let timesteps = loaded
-                .model
-                .as_dit()
-                .map(|a| a.default_schedule(&geometry, steps, true))
-                .unwrap_or_default();
-            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            let mut features = k6_req.summary_features();
-            features.insert("block_count".into(), Value::from(block_count));
-            if let Some(mode) = residency_mode {
-                features.insert("residency_mode".into(), mode);
-            }
-            let params = GenerationParams {
-                prompt: k6_req.prompt.clone(),
-                negative_prompt: k6_req.negative_prompt.clone(),
-                width: k6_req.width,
-                height: k6_req.height,
-                steps,
-                guidance_scale: k6_req.guidance_scale.unwrap_or(1.0),
-                seed: k6_req.seed,
-                num_images: 1,
-                turbo: true,
-                aspect_ratio: k6_req.aspect_ratio.clone(),
-                adjustments: Vec::new(),
-            };
-            self.prepared.insert(
-                prep.request_id.clone(),
-                PreparedCall {
-                    construction: prep.construction,
-                    params,
-                    geometry,
-                    timesteps,
-                    minimax_h3: None,
-                    minimax_h3_upscale: None,
-                    orbit: None,
-                    ltx25: None,
-                    kandinsky6: Some(k6_req),
-                    hy_nomas: None,
-                    relayvsr: None,
-                    cancelled,
-                },
-            );
-            return make_prepare_ok(prep.request_id, features);
-        }
-
-        if family == ModelFamily::HyNomas {
-            let hn_req = match HyNomasRequest::from_payload(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(r) => r,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            };
-            let geometry = DenoiseGeometry::video(hn_req.width, hn_req.height, hn_req.num_frames)
-                .with_reference_tokens(u32::from(hn_req.first_frame.is_some()));
-            let timesteps = loaded
-                .model
-                .as_dit()
-                .map(|a| a.default_schedule(&geometry, hn_req.steps, true))
-                .unwrap_or_default();
-            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            let mut features = hn_req.summary_features();
-            features.insert("block_count".into(), Value::from(block_count));
-            if let Some(mode) = residency_mode {
-                features.insert("residency_mode".into(), mode);
-            }
-            let params = GenerationParams {
-                prompt: hn_req.prompt.clone(),
-                negative_prompt: String::new(),
-                width: hn_req.width,
-                height: hn_req.height,
-                steps: hn_req.steps,
-                guidance_scale: 1.0,
-                seed: hn_req.seed,
-                num_images: 1,
-                turbo: true,
-                aspect_ratio: None,
-                adjustments: Vec::new(),
-            };
-            self.prepared.insert(
-                prep.request_id.clone(),
-                PreparedCall {
-                    construction: prep.construction,
-                    params,
-                    geometry,
-                    timesteps,
-                    minimax_h3: None,
-                    minimax_h3_upscale: None,
-                    orbit: None,
-                    ltx25: None,
-                    kandinsky6: None,
-                    hy_nomas: Some(hn_req),
-                    relayvsr: None,
-                    cancelled,
-                },
-            );
-            return make_prepare_ok(prep.request_id, features);
-        }
-
-        if family == ModelFamily::RelayVsr {
-            let rvsr_req = match RelayVsrRequest::from_payload(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(r) => r,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            };
-            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            let mut features = rvsr_req.summary_features();
-            features.insert("block_count".into(), Value::from(block_count));
-            if let Some(mode) = residency_mode {
-                features.insert("residency_mode".into(), mode);
-            }
-            self.prepared.insert(
-                prep.request_id.clone(),
-                PreparedCall {
-                    construction: prep.construction,
-                    params: GenerationParams {
-                        prompt: String::new(),
-                        negative_prompt: String::new(),
-                        width: 0,
-                        height: 0,
-                        steps: 1,
-                        guidance_scale: 1.0,
-                        seed: rvsr_req.seed,
-                        num_images: 1,
-                        turbo: false,
-                        aspect_ratio: rvsr_req.aspect_ratio.map(|_| "16:9".to_owned()),
-                        adjustments: Vec::new(),
-                    },
-                    geometry: DenoiseGeometry::image_1024(),
-                    timesteps: Vec::new(),
-                    minimax_h3: None,
-                    minimax_h3_upscale: None,
-                    orbit: None,
-                    ltx25: None,
-                    kandinsky6: None,
-                    hy_nomas: None,
-                    relayvsr: Some(rvsr_req),
-                    cancelled,
-                },
-            );
-            return make_prepare_ok(prep.request_id, features);
-        }
-
         make_prepare_err(
             prep.request_id,
             format!(
-                "family `{}` ({variant}) is not registered on AppRegistry or legacy video prepare",
+                "family `{}` ({variant}) is not registered on AppRegistry",
                 family.as_str()
             ),
         )
@@ -4999,7 +4591,6 @@ impl ExecutorSession {
     /// set the live cancel flag, so a Cancel arriving mid-invoke never re-inserts a stale flag
     /// after `on_invoke` has cleared it).
     fn on_cancel_cleanup(&mut self, request_id: &str) {
-        self.prepared.remove(request_id);
         self.prepared_apps.remove(request_id);
         self.prepared_quantize.remove(request_id);
         self.wasm_prepared.remove(request_id);
@@ -5815,7 +5406,6 @@ impl ExecutorSession {
             }
             self.weightless_constructions.remove(name);
             self.wasm_constructions.remove(name);
-            self.prepared.retain(|_, p| p.construction != *name);
             self.prepared_apps.retain(|_, p| p.construction != *name);
             self.prepared_quantize.retain(|_, p| p.construction != *name);
             self.wasm_prepared.retain(|_, p| p.construction != *name);
@@ -6096,7 +5686,6 @@ impl ExecutorSession {
         ) {
             Ok(resolved) => resolved,
             Err(err) => {
-                self.prepared.remove(&invoke.request_id);
                 self.prepared_apps.remove(&invoke.request_id);
                 self.prepared_quantize.remove(&invoke.request_id);
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
@@ -6128,7 +5717,6 @@ impl ExecutorSession {
             return self.on_invoke_wasm(plugin, invoke, writer);
         }
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
-        let prepared = self.prepared.remove(&invoke.request_id);
         let prepared_app = self.prepared_apps.remove(&invoke.request_id);
         let prepared_quantize = self.prepared_quantize.remove(&invoke.request_id);
         if was_cancelled {
@@ -6273,7 +5861,7 @@ impl ExecutorSession {
             ));
         }
 
-        let cancel_flag = prepared
+        let cancel_flag = prepared_app
             .as_ref()
             .map(|p| Arc::clone(&p.cancelled))
             .unwrap_or_else(|| acquire_cancel_flag(&self.cancelled_ids, &invoke.request_id));
@@ -6318,22 +5906,9 @@ impl ExecutorSession {
                 && !scheduler.has_pending_gang_overlapping(&[dit_gpu])
                 && let Some(loaded) = self.constructions.get(&invoke.construction)
             {
-                let app = if loaded.application.is_empty() {
-                    self.application.as_str()
-                } else {
-                    loaded.application.as_str()
-                };
                 let pre_query = prepared_app
                     .as_ref()
-                    .and_then(|p| p.pre_encode_query.clone())
-                    .or_else(|| {
-                        build_opportunistic_pre_encode_query(
-                            loaded,
-                            prepared.as_ref(),
-                            &invoke.entrypoint,
-                            app,
-                        )
-                    });
+                    .and_then(|p| p.pre_encode_query.clone());
                 if let Some(query) = pre_query {
                     let mut pre_llm_cfg = resolve_llm_client_config(
                         &self.config.llm_client,
@@ -6351,10 +5926,7 @@ impl ExecutorSession {
                     }
                     let dit_required_vram = loaded
                         .effective_verified_peak_vram_for_geometry(
-                            prepared
-                                .as_ref()
-                                .map(|p| &p.geometry)
-                                .or_else(|| prepared_app.as_ref().and_then(|p| p.geometry.as_ref())),
+                            prepared_app.as_ref().and_then(|p| p.geometry.as_ref()),
                         );
                     let dit_warm_vram =
                         if loaded.warm_runner.residency() == Some(WarmResidency::Gpu) {
@@ -6449,10 +6021,7 @@ impl ExecutorSession {
         let _te_reclaim_guards: Vec<_> = if !target_devs.is_empty() {
             let router = self.node_state.te_placement_router();
             let is_gang = target_devs.len() > 1;
-            let invoke_geom = prepared
-                .as_ref()
-                .map(|p| &p.geometry)
-                .or_else(|| prepared_app.as_ref().and_then(|p| p.geometry.as_ref()));
+            let invoke_geom = prepared_app.as_ref().and_then(|p| p.geometry.as_ref());
             let incoming_metrics = self.constructions.get(&invoke.construction).map(|c| {
                 (
                     c.effective_verified_peak_vram_for_geometry(invoke_geom),
@@ -6522,10 +6091,7 @@ impl ExecutorSession {
                 .get(&invoke.construction)
                 .map(|c| {
                     c.effective_verified_peak_vram_for_geometry(
-                        prepared
-                            .as_ref()
-                            .map(|p| &p.geometry)
-                            .or_else(|| prepared_app.as_ref().and_then(|p| p.geometry.as_ref())),
+                        prepared_app.as_ref().and_then(|p| p.geometry.as_ref()),
                     )
                 })
                 .unwrap_or(0);
@@ -6575,10 +6141,7 @@ impl ExecutorSession {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         let (_post_te_headroom_guard, _active_model_leases) =
             if !target_devs.is_empty() {
-                let invoke_geom = prepared
-                    .as_ref()
-                    .map(|p| &p.geometry)
-                    .or_else(|| prepared_app.as_ref().and_then(|p| p.geometry.as_ref()));
+                let invoke_geom = prepared_app.as_ref().and_then(|p| p.geometry.as_ref());
                 let (required_headroom, effective_total_vram, incoming_engines) = self
                     .relieve_vram_pressure_for_invoke(
                         &invoke.construction,
@@ -6686,11 +6249,11 @@ impl ExecutorSession {
 
         let staged_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
 
-        // Unified `ModelApp` host invoke dispatch (`cr-362`): replaces per-family invoke branches
-        // with one host-owned lease, cancel/error policy, and spool custody path.
+        // Unified `ModelApp` host invoke dispatch (`cr-362`): replaces all per-family invoke
+        // branches with one host-owned lease, cancel/error policy, and spool custody path.
         if let Some(app) = self.app_registry.get(family.as_str()) {
-            let (mut typed_req, mut adjustments) = match prepared_app {
-                Some(p) => (p.request, p.adjustments),
+            let (mut typed_req, mut adjustments, active_variant_override) = match prepared_app {
+                Some(p) => (p.request, p.adjustments, p.variant_name),
                 None => {
                     let meta = PrepareMeta {
                         application: &construction_application,
@@ -6701,7 +6264,7 @@ impl ExecutorSession {
                     };
                     match app.parse_prepared(&invoke.entrypoint, &json!({}), &staged_inputs, &meta)
                     {
-                        Ok(p) => (p.request, p.adjustments),
+                        Ok(p) => (p.request, p.adjustments, p.variant_name),
                         Err(detail) => {
                             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                             return Ok(refusal("invoke", "invalid_request", &detail));
@@ -6709,6 +6272,8 @@ impl ExecutorSession {
                     }
                 }
             };
+            let effective_variant_name =
+                active_variant_override.unwrap_or_else(|| variant_name.clone());
             if let Err(err) = app.resolve_prepared_inputs(&mut *typed_req, &staged_inputs) {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                 return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
@@ -6726,7 +6291,7 @@ impl ExecutorSession {
                     return invoke_error_to_frame(
                         err,
                         invoke.request_id,
-                        &variant_name,
+                        &effective_variant_name,
                         block_count,
                         verified_peak_vram,
                         t0,
@@ -6755,11 +6320,19 @@ impl ExecutorSession {
                 primary_checkpoint: Arc::clone(&loaded.primary_checkpoint),
                 vae_checkpoint: loaded.vae_checkpoint.clone(),
                 vae_explicit: loaded.vae_explicit,
+                audio_vae_checkpoint: loaded.audio_vae_checkpoint.clone(),
+                vocoder_checkpoint: loaded.vocoder_checkpoint.clone(),
+                connectors_checkpoint: loaded.connectors_checkpoint.clone(),
+                latent_upsampler_checkpoint: loaded.latent_upsampler_checkpoint.clone(),
+                pdd8_checkpoint: loaded.pdd8_checkpoint.clone(),
+                regenerate_lora_checkpoint: loaded.regenerate_lora_checkpoint.clone(),
+                flash_vsr_checkpoint: loaded.flash_vsr_checkpoint.clone(),
                 text_connector_checkpoint: loaded.text_connector_checkpoint.clone(),
                 slots: slots_view,
                 slot_store_paths,
                 slot_snapshot_paths,
                 unbound_slots,
+                invoke_unbound: &invoke.unbound,
                 tokenizer: loaded.tokenizer.clone(),
                 tokenizer_2: loaded.tokenizer_2.clone(),
                 face_identity_bindings: &loaded.face_identity_bindings,
@@ -6770,6 +6343,7 @@ impl ExecutorSession {
                 store_root: loaded.store_root.as_deref(),
                 invoke_sources: &invoke.sources,
                 invoke_store: invoke.store.as_deref(),
+                object_fetcher: Some(Arc::clone(&self.active_fetcher) as Arc<dyn ObjectFetcher>),
             };
             let load_ctx = LoadCtx {
                 device: device_ordinal,
@@ -6787,6 +6361,7 @@ impl ExecutorSession {
                 attention_backend: None,
                 quant_policy: strassen::adapter::QuantPolicy::auto(),
             };
+            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
             let mut run_ctx = RunCtx::new(
                 &invoke.request_id,
                 &invoke.entrypoint,
@@ -6796,6 +6371,7 @@ impl ExecutorSession {
                 &binding,
             )
             .with_target_devices(&target_devs)
+            .with_scratch_base(work_base)
             .with_llm(&llm_client_cfg, Some(llm_cache), None);
             #[cfg(feature = "cuda")]
             {
@@ -6822,7 +6398,7 @@ impl ExecutorSession {
                     return invoke_error_to_frame(
                         err,
                         invoke.request_id,
-                        &variant_name,
+                        &effective_variant_name,
                         block_count,
                         verified_peak_vram,
                         t0,
@@ -6835,7 +6411,12 @@ impl ExecutorSession {
             let peak_vram = app_out.peak_vram_bytes().max(verified_peak_vram);
             return Ok(attach_frame_adjustments(
                 finalize_spool_result(
-                    write_model_app_spool_outputs(&invoke, &output_schema, &variant_name, &app_out),
+                    write_model_app_spool_outputs(
+                        &invoke,
+                        &output_schema,
+                        &effective_variant_name,
+                        &app_out,
+                    ),
                     &invoke,
                     peak_vram,
                     !devices.is_empty(),
@@ -6845,546 +6426,10 @@ impl ExecutorSession {
             ));
         }
 
-        if family == ModelFamily::MinimaxH3
-            && (prepared.as_ref().is_some_and(|p| p.orbit.is_some())
-                || is_orbit_request(&construction_application, &invoke.entrypoint, &json!({})))
-        {
-            let mut orbit_req = match prepared.and_then(|p| p.orbit) {
-                Some(r) => r,
-                None => match OrbitRequest::from_payload(
-                    &json!({}),
-                    &invoke.entrypoint,
-                    &staged_inputs,
-                ) {
-                    Ok(r) => r,
-                    Err(detail) => {
-                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        return Ok(refusal("invoke", "invalid_request", &detail));
-                    }
-                },
-            };
-            if let Err(err) = orbit_req.resolve_inputs(&staged_inputs) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
-            }
-            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
-            let work_dir = match create_unique_work_dir(work_base) {
-                Ok(dir) => dir,
-                Err(err) => {
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(refusal(
-                        "invoke",
-                        "invalid_request",
-                        &format!("failed to create isolated orbit work dir: {err}"),
-                    ));
-                }
-            };
-            let orbit_res = run_orbit_gpu_dispatch(
-                loaded,
-                &invoke,
-                &devices,
-                &target_devs,
-                self.node_state.ulysses_runtime(),
-                vram_budget_bytes,
-                vram_cap_bytes,
-                target_arch,
-                target_arch_explicit,
-                sidecar_override.as_deref(),
-                &orbit_req,
-                &llm_client_cfg,
-                Some(llm_cache),
-                &work_dir,
-                Arc::clone(&cancel_flag),
-                writer,
-            );
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let _ = fs::remove_dir_all(&work_dir);
-            let active_variant_name =
-                minimax_h3_active_variant_name(&variant_name, minimax_h3::MinimaxH3Variant::Ref2va);
-            let orbit_out = match orbit_res {
-                Ok(out) => out,
-                Err(err) => {
-                    return invoke_error_to_frame(
-                        err,
-                        invoke.request_id,
-                        &active_variant_name,
-                        block_count,
-                        verified_peak_vram,
-                        t0,
-                    );
-                }
-            };
-            if orbit_out.cancelled {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
-            }
-            return Ok(finalize_spool_result(
-                write_orbit_spool_outputs(&invoke, &active_variant_name, &orbit_out),
-                &invoke,
-                orbit_out.peak_vram_bytes.max(verified_peak_vram),
-                !devices.is_empty(),
-                t0,
-            ));
-        }
-
-        if family == ModelFamily::MinimaxH3
-            && (prepared
-                .as_ref()
-                .is_some_and(|p| p.minimax_h3_upscale.is_some())
-                || is_minimax_h3_upscale_entrypoint(&invoke.entrypoint))
-        {
-            let mut up_req = match prepared.and_then(|p| p.minimax_h3_upscale) {
-                Some(r) => r,
-                None => match MinimaxH3UpscaleRequest::from_payload(&json!({}), &staged_inputs) {
-                    Ok(r) => r,
-                    Err(detail) => {
-                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        return Ok(refusal("invoke", "invalid_request", &detail));
-                    }
-                },
-            };
-            if let Err(err) = up_req.resolve_inputs(&staged_inputs) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
-            }
-            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
-            let work_dir = match create_unique_work_dir(work_base) {
-                Ok(dir) => dir,
-                Err(err) => {
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(refusal(
-                        "invoke",
-                        "invalid_request",
-                        &format!("failed to create isolated H3 upscale work dir: {err}"),
-                    ));
-                }
-            };
-            let up_res = run_minimax_h3_upscale_gpu_dispatch(
-                loaded,
-                &invoke,
-                &devices,
-                vram_budget_bytes,
-                vram_cap_bytes,
-                target_arch,
-                target_arch_explicit,
-                sidecar_override.as_deref(),
-                &up_req,
-                &llm_client_cfg,
-                Some(llm_cache),
-                &work_dir,
-                Arc::clone(&cancel_flag),
-                writer,
-            );
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let _ = fs::remove_dir_all(&work_dir);
-
-            let up_out = match up_res {
-                Ok(out) => out,
-                Err(err) => {
-                    return invoke_error_to_frame(
-                        err,
-                        invoke.request_id,
-                        &variant_name,
-                        block_count,
-                        verified_peak_vram,
-                        t0,
-                    );
-                }
-            };
-
-            if up_out.cancelled {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
-            }
-
-            return Ok(finalize_spool_result(
-                write_minimax_h3_spool_outputs(&invoke, &variant_name, &up_out),
-                &invoke,
-                up_out.peak_vram_bytes.max(verified_peak_vram),
-                !devices.is_empty(),
-                t0,
-            ));
-        }
-
-        if family == ModelFamily::MinimaxH3 {
-            let mut h3_req = match prepared.and_then(|p| p.minimax_h3) {
-                Some(r) => r,
-                None => match MinimaxH3Request::from_payload(
-                    &json!({}),
-                    &invoke.entrypoint,
-                    &staged_inputs,
-                ) {
-                    Ok(r) => r,
-                    Err(detail) => {
-                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        return Ok(refusal("invoke", "invalid_request", &detail));
-                    }
-                },
-            };
-            if let Err(err) = h3_req.resolve_inputs(&staged_inputs) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
-            }
-            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
-            let work_dir = match create_unique_work_dir(work_base) {
-                Ok(dir) => dir,
-                Err(err) => {
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(refusal(
-                        "invoke",
-                        "invalid_request",
-                        &format!("failed to create isolated H3 work dir: {err}"),
-                    ));
-                }
-            };
-            let h3_res = run_minimax_h3_gpu_dispatch(
-                loaded,
-                &invoke,
-                self.active_fetcher.clone(),
-                &devices,
-                &target_devs,
-                self.node_state.ulysses_runtime(),
-                vram_budget_bytes,
-                vram_cap_bytes,
-                target_arch,
-                target_arch_explicit,
-                sidecar_override.as_deref(),
-                &h3_req,
-                &llm_client_cfg,
-                Some(llm_cache),
-                &work_dir,
-                Arc::clone(&cancel_flag),
-                writer,
-            );
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let _ = fs::remove_dir_all(&work_dir);
-
-            let active_variant_name =
-                minimax_h3_active_variant_name(&variant_name, h3_req.target_trunk());
-            let h3_out = match h3_res {
-                Ok(out) => out,
-                Err(err) => {
-                    return invoke_error_to_frame(
-                        err,
-                        invoke.request_id,
-                        &active_variant_name,
-                        block_count,
-                        verified_peak_vram,
-                        t0,
-                    );
-                }
-            };
-
-            if h3_out.cancelled {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
-            }
-
-            return Ok(finalize_spool_result(
-                write_minimax_h3_spool_outputs(&invoke, &active_variant_name, &h3_out),
-                &invoke,
-                h3_out.peak_vram_bytes.max(verified_peak_vram),
-                !devices.is_empty(),
-                t0,
-            ));
-        }
-
-        if family == ModelFamily::Ltx25 {
-            let mut ltx_req = match prepared.and_then(|p| p.ltx25) {
-                Some(r) => r,
-                None => match Ltx25Request::from_payload(
-                    &json!({}),
-                    &invoke.entrypoint,
-                    &staged_inputs,
-                ) {
-                    Ok(r) => r,
-                    Err(detail) => {
-                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        return Ok(refusal("invoke", "invalid_request", &detail));
-                    }
-                },
-            };
-            if let Err(err) = ltx_req.resolve_inputs(&staged_inputs) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
-            }
-            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
-            let work_dir = match create_unique_work_dir(work_base) {
-                Ok(dir) => dir,
-                Err(err) => {
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(refusal(
-                        "invoke",
-                        "invalid_request",
-                        &format!("failed to create isolated LTX-2.5 work dir: {err}"),
-                    ));
-                }
-            };
-            let ltx_res = run_ltx25_gpu_dispatch(
-                loaded,
-                &invoke,
-                &devices,
-                &target_devs,
-                self.node_state.ulysses_runtime(),
-                vram_budget_bytes,
-                vram_cap_bytes,
-                target_arch,
-                target_arch_explicit,
-                sidecar_override.as_deref(),
-                &ltx_req,
-                &llm_client_cfg,
-                Some(llm_cache),
-                &work_dir,
-                Arc::clone(&cancel_flag),
-                writer,
-            );
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let _ = fs::remove_dir_all(&work_dir);
-            let ltx_out = match ltx_res {
-                Ok(out) => out,
-                Err(err) => {
-                    return invoke_error_to_frame(
-                        err,
-                        invoke.request_id,
-                        &variant_name,
-                        block_count,
-                        verified_peak_vram,
-                        t0,
-                    );
-                }
-            };
-            if ltx_out.cancelled {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
-            }
-            return Ok(finalize_spool_result(
-                write_ltx25_spool_outputs(&invoke, &variant_name, &ltx_out),
-                &invoke,
-                ltx_out.peak_vram_bytes.max(verified_peak_vram),
-                !devices.is_empty(),
-                t0,
-            ));
-        }
-
-        if family == ModelFamily::Kandinsky6 {
-            let mut k6_req = match prepared.and_then(|p| p.kandinsky6) {
-                Some(r) => r,
-                None => match Kandinsky6Request::from_payload(
-                    &json!({}),
-                    &invoke.entrypoint,
-                    &staged_inputs,
-                ) {
-                    Ok(r) => r,
-                    Err(detail) => {
-                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        return Ok(refusal("invoke", "invalid_request", &detail));
-                    }
-                },
-            };
-            if let Err(err) = k6_req.resolve_inputs(&staged_inputs) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
-            }
-            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
-            let work_dir = match create_unique_work_dir(work_base) {
-                Ok(dir) => dir,
-                Err(err) => {
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(refusal(
-                        "invoke",
-                        "invalid_request",
-                        &format!("failed to create isolated Kandinsky 6.0 work dir: {err}"),
-                    ));
-                }
-            };
-            let k6_res = run_kandinsky6_gpu_dispatch(
-                loaded,
-                &invoke,
-                &devices,
-                &target_devs,
-                self.node_state.ulysses_runtime(),
-                vram_budget_bytes,
-                vram_cap_bytes,
-                target_arch,
-                target_arch_explicit,
-                sidecar_override.as_deref(),
-                &k6_req,
-                &llm_client_cfg,
-                Some(llm_cache),
-                &work_dir,
-                Arc::clone(&cancel_flag),
-                writer,
-            );
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let _ = fs::remove_dir_all(&work_dir);
-            let k6_out = match k6_res {
-                Ok(out) => out,
-                Err(err) => {
-                    return invoke_error_to_frame(
-                        err,
-                        invoke.request_id,
-                        &variant_name,
-                        block_count,
-                        verified_peak_vram,
-                        t0,
-                    );
-                }
-            };
-            if k6_out.cancelled {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
-            }
-            return Ok(finalize_spool_result(
-                write_kandinsky6_spool_outputs(&invoke, &variant_name, &k6_out),
-                &invoke,
-                k6_out.peak_vram_bytes.max(verified_peak_vram),
-                !devices.is_empty(),
-                t0,
-            ));
-        }
-
-        if family == ModelFamily::HyNomas {
-            let mut hn_req = match prepared.and_then(|p| p.hy_nomas) {
-                Some(r) => r,
-                None => match HyNomasRequest::from_payload(
-                    &json!({}),
-                    &invoke.entrypoint,
-                    &staged_inputs,
-                ) {
-                    Ok(r) => r,
-                    Err(detail) => {
-                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        return Ok(refusal("invoke", "invalid_request", &detail));
-                    }
-                },
-            };
-            if let Err(err) = hn_req.resolve_inputs(&staged_inputs) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
-            }
-            let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
-            let work_dir = match create_unique_work_dir(work_base) {
-                Ok(dir) => dir,
-                Err(err) => {
-                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return Ok(refusal(
-                        "invoke",
-                        "invalid_request",
-                        &format!("failed to create isolated Hy-Nomas work dir: {err}"),
-                    ));
-                }
-            };
-            let hn_res = run_hy_nomas_gpu_dispatch(
-                loaded,
-                &invoke,
-                &devices,
-                vram_budget_bytes,
-                vram_cap_bytes,
-                target_arch,
-                target_arch_explicit,
-                sidecar_override.as_deref(),
-                &hn_req,
-                &llm_client_cfg,
-                Some(llm_cache),
-                &work_dir,
-                Arc::clone(&cancel_flag),
-                writer,
-            );
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let _ = fs::remove_dir_all(&work_dir);
-            let hn_out = match hn_res {
-                Ok(out) => out,
-                Err(err) => {
-                    return invoke_error_to_frame(
-                        err,
-                        invoke.request_id,
-                        &variant_name,
-                        block_count,
-                        verified_peak_vram,
-                        t0,
-                    );
-                }
-            };
-            if hn_out.cancelled {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
-            }
-            return Ok(finalize_spool_result(
-                write_hy_nomas_spool_outputs(&invoke, &variant_name, &hn_out),
-                &invoke,
-                hn_out.peak_vram_bytes.max(verified_peak_vram),
-                !devices.is_empty(),
-                t0,
-            ));
-        }
-
-        if family == ModelFamily::RelayVsr {
-            let mut rvsr_req = match prepared.and_then(|p| p.relayvsr) {
-                Some(r) => r,
-                None => match RelayVsrRequest::from_payload(
-                    &json!({}),
-                    &invoke.entrypoint,
-                    &staged_inputs,
-                ) {
-                    Ok(r) => r,
-                    Err(detail) => {
-                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        return Ok(refusal("invoke", "invalid_request", &detail));
-                    }
-                },
-            };
-            if let Err(err) = rvsr_req.resolve_inputs(&staged_inputs) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
-            }
-            let work_dir = invoke.spool.join(format!("relayvsr-work-{}", invoke.request_id));
-            if let Err(e) = fs::create_dir_all(&work_dir) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(refusal(
-                    "invoke",
-                    "spool_error",
-                    &format!("failed to create relayvsr work dir: {e}"),
-                ));
-            }
-            let rvsr_res = run_relayvsr_gpu_dispatch(
-                loaded,
-                &invoke,
-                &devices,
-                vram_budget_bytes,
-                vram_cap_bytes,
-                target_arch,
-                target_arch_explicit,
-                sidecar_override.as_deref(),
-                &rvsr_req,
-                &work_dir,
-                Arc::clone(&cancel_flag),
-                writer,
-            );
-            let _ = fs::remove_dir_all(&work_dir);
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let rvsr_out = match rvsr_res {
-                Ok(out) => out,
-                Err(err) => {
-                    return invoke_error_to_frame(
-                        err,
-                        invoke.request_id,
-                        &variant_name,
-                        block_count,
-                        verified_peak_vram,
-                        t0,
-                    );
-                }
-            };
-            if rvsr_out.cancelled {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
-            }
-            return Ok(finalize_spool_result(
-                write_relayvsr_spool_outputs(&invoke, &variant_name, &rvsr_req, &rvsr_out),
-                &invoke,
-                rvsr_out.peak_vram_bytes.max(verified_peak_vram),
-                !devices.is_empty(),
-                t0,
-            ));
-        }
-
         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
         invoke_error_to_frame(
             InvokeError::CudaUnavailable(format!(
-                "live GPU invoke runner for {family:?} ({variant_name}) is not wired"
+                "live GPU invoke runner for {family:?} ({variant_name}) is not registered on AppRegistry"
             )),
             invoke.request_id,
             &variant_name,
@@ -7526,44 +6571,6 @@ fn llm_construction_name(
         crate::llm_client::llm_construction_key_for_weights(fp, component)
     } else {
         crate::llm_client::llm_construction_key(snapshot, component)
-    }
-}
-
-/// Construct the exact [`LlmHiddenStateQuery`] for an arriving invoke BEFORE acquiring `dit_gpu`
-/// so pipelined `PreEncodeText` overlap can run on an idle peer/dedicated TE GPU while `R_i`
-/// finishes denoising.
-///
-/// Returns `None` whenever pre-encoding cannot deterministically match the consumer's exact query
-/// (e.g. prompt upsamplers enabled, multimodal reference media requiring decode/resize, explicit
-/// precomputed `.safetensors` override, or non-LLM model families).
-fn build_opportunistic_pre_encode_query(
-    loaded: &LoadedConstruction,
-    prepared: Option<&PreparedCall>,
-    invoke_entrypoint: &str,
-    construction_application: &str,
-) -> Option<LlmHiddenStateQuery> {
-    let prep = prepared?;
-    match loaded.family() {
-        ModelFamily::MinimaxH3 => {
-            if prep.orbit.is_some()
-                || prep.minimax_h3_upscale.is_some()
-                || is_orbit_request(construction_application, invoke_entrypoint, &json!({}))
-                || is_minimax_h3_upscale_entrypoint(invoke_entrypoint)
-            {
-                return None;
-            }
-            let req = prep.minimax_h3.as_ref()?;
-            if req.qwen3vl_mode() != Qwen3VlMode::T2va || !req.references.is_empty() {
-                return None;
-            }
-            Some(LlmHiddenStateQuery::minimax_h3_qwen3_vl(
-                &req.effective_prompt,
-                Qwen3VlMode::T2va,
-                Vec::new(),
-                None,
-            ))
-        }
-        _ => None,
     }
 }
 
@@ -7990,6 +6997,7 @@ pub(crate) fn estimate_reference_tokens(width: u32, height: u32, ref_image_count
 ///
 /// Utility runners (`BiRefNet`, `UpscaleDat2`, `FaceIdentity`) drop to `Cold` on demotion
 /// rather than staging host-RAM demotion snapshots.
+#[cfg_attr(any(feature = "cuda", feature = "metal"), allow(dead_code))]
 fn family_supports_host_ram_demotion(family: ModelFamily) -> bool {
     !matches!(
         family,
@@ -8621,42 +7629,94 @@ fn probe_cuda_runtime_ready(
     Ok((device_ordinal, sidecar_path))
 }
 
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
-fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
-    loaded: &mut LoadedConstruction,
-    _invoke: &executor_api::Invoke,
-    _fetcher: Arc<dyn ObjectFetcher>,
-    _devices: &str,
-    _target_devices: &[i32],
-    _ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
-    _vram_budget_bytes: u64,
-    _vram_cap_bytes: Option<u64>,
-    _target_arch: SmArch,
-    _target_arch_explicit: bool,
-    _sidecar_override: Option<&Path>,
-    _req: &MinimaxH3Request,
-    _llm_cfg: &LlmClientConfig,
-    _llm_cache: Option<&SharedLlmClientCache>,
-    _work_dir: &Path,
-    _cancel_flag: Arc<AtomicBool>,
-    _writer: &mut W,
-) -> std::result::Result<crate::minimax_h3_app::MinimaxH3Output, InvokeError> {
-    #[cfg(feature = "metal")]
-    {
-        Err(unsupported_on_metal_err(loaded.family()))
+/// H3 edit modes are per-invoke Weights parameters, not persistent construction slots.
+/// Only the requested parameter may supply the adapter, even on a warm construction.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) fn resolve_h3_plate_lora_from_binding(
+    bind: &AppBinding<'_>,
+    mode: Option<minimax_h3::plates::PlateMode>,
+    has_explicit_plate_lora: bool,
+) -> Result<Option<Arc<Checkpoint>>> {
+    fn normalize_digest(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        trimmed.strip_prefix("sha256:").unwrap_or(trimmed)
     }
-    #[cfg(not(feature = "metal"))]
-    Err(InvokeError::CudaUnavailable(format!(
-        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
-        minimax_h3_active_variant_name(&loaded.variant_name(), _req.target_trunk()),
-        loaded.block_count(),
+
+    let Some(mode) = mode else { return Ok(None) };
+    let slot = mode.as_str();
+    let full = format!("edit.models.{slot}");
+    if let Some((code, reason)) = bind
+        .invoke_unbound
+        .get(slot)
+        .or_else(|| bind.invoke_unbound.get(&full))
+    {
+        return Err(Error::Weights(format!(
+            "H3 edit adapter {slot:?} is unbound ({code}): {reason}"
+        )));
+    }
+    let digest = match (
+        bind.invoke_sources.get(slot).map(|s| normalize_digest(s)),
+        bind.invoke_sources.get(&full).map(|s| normalize_digest(s)),
+    ) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(Error::Weights(format!(
+                "conflicting H3 edit adapter sources for {slot:?}"
+            )));
+        }
+        (Some(d), _) | (_, Some(d)) => d,
+        _ if has_explicit_plate_lora => return Ok(None),
+        _ => {
+            return Err(Error::Weights(format!(
+                "missing H3 edit adapter source {slot:?}"
+            )));
+        }
+    };
+    if !tensorfs::format::is_digest(digest) {
+        return Err(Error::Weights(format!(
+            "invalid H3 edit adapter digest for {slot:?}"
+        )));
+    }
+    let mut candidate_stores: Vec<PathBuf> = Vec::new();
+    let mut push_store = |p: &Path| {
+        if !p.as_os_str().is_empty()
+            && p.is_dir()
+            && p.join("format").is_file()
+            && !candidate_stores.iter().any(|existing| existing == p)
+        {
+            candidate_stores.push(p.to_path_buf());
+        }
+    };
+    for p in bind.slot_store_paths.values().copied().flatten() {
+        push_store(p);
+    }
+    if let Some(inv_store) = bind.invoke_store {
+        push_store(inv_store);
+    }
+    if let Some(root) = bind.store_root {
+        push_store(root);
+    }
+    let mut last_error = "no TensorFS store available".to_owned();
+    for path in candidate_stores {
+        match Store::open(&path).and_then(|store| store.checkpoint_by_digest(digest)) {
+            Ok(ck) => {
+                let ck = if let Some(ref fetcher) = bind.object_fetcher {
+                    ck.with_fetcher(Arc::clone(fetcher))
+                } else {
+                    ck
+                };
+                return Ok(Some(Arc::new(ck)));
+            }
+            Err(err) => last_error = err.to_string(),
+        }
+    }
+    Err(Error::Weights(format!(
+        "could not open H3 edit adapter {slot:?} (sha256:{digest}): {last_error}"
     )))
 }
 
 /// H3 edit modes are per-invoke Weights parameters, not persistent construction slots.
 /// Only the requested parameter may supply the adapter, even on a warm construction.
-#[cfg(any(feature = "cuda", test))]
+#[cfg(test)]
 fn resolve_h3_plate_lora(
     invoke: &executor_api::Invoke,
     loaded_slots: &BTreeMap<String, LoadedSlot>,
@@ -8721,7 +7781,7 @@ fn resolve_h3_plate_lora(
 /// if present and bound, falling back cleanly to `loaded.primary_checkpoint` / `pdd8_checkpoint`.
 /// When `ref2va_segment_base_model` resolves to a distinct checkpoint carrying its own `vae` /
 /// `audio_vae`, align implicitly inherited VAE checkpoints to that active checkpoint as well.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg(test)]
 fn select_minimax_h3_checkpoints(
     loaded: &LoadedConstruction,
     invoke: &executor_api::Invoke,
@@ -8782,192 +7842,10 @@ fn select_minimax_h3_checkpoints(
     }
 }
 
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
-    loaded: &mut LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    fetcher: Arc<dyn ObjectFetcher>,
-    devices: &str,
-    target_devices: &[i32],
-    ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    target_arch: SmArch,
-    target_arch_explicit: bool,
-    sidecar_override: Option<&Path>,
-    req: &MinimaxH3Request,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> std::result::Result<crate::minimax_h3_app::MinimaxH3Output, InvokeError> {
-    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
-        loaded,
-        devices,
-        target_arch,
-        target_arch_explicit,
-        sidecar_override,
-    )?;
-    let effective_devices = if target_devices.is_empty() {
-        vec![device_ordinal]
-    } else {
-        target_devices.to_vec()
-    };
-    let mut checkpoints = select_minimax_h3_checkpoints(loaded, invoke, req.target_trunk());
-    let has_explicit_plate_lora = req.plate.is_some_and(|mode| {
-        req.loras
-            .iter()
-            .any(|lora| lora.kind == minimax_h3::plates::H3AdapterKind::Plate(mode))
-    });
-    checkpoints.plate_lora = resolve_h3_plate_lora(
-        invoke,
-        &loaded.slots,
-        loaded.store_root.as_deref(),
-        req.plate,
-        has_explicit_plate_lora,
-        fetcher,
-    )
-    .map_err(map_strassen_invoke_err)?;
-    crate::minimax_h3_app::run_minimax_h3_gpu_pipeline_cached(
-        &invoke.request_id,
-        req,
-        &checkpoints,
-        Some(&loaded.warm_runner),
-        device_ordinal,
-        &effective_devices,
-        Some(ulysses_runtime),
-        vram_budget_bytes,
-        vram_cap_bytes,
-        &sidecar_path,
-        llm_cfg,
-        llm_cache,
-        None,
-        work_dir,
-        cancel_flag,
-        writer,
-    )
-    .map_err(map_strassen_invoke_err)
-}
-
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
-fn run_minimax_h3_upscale_gpu_dispatch<W: Write + Send>(
-    loaded: &mut LoadedConstruction,
-    _invoke: &executor_api::Invoke,
-    _devices: &str,
-    _vram_budget_bytes: u64,
-    _vram_cap_bytes: Option<u64>,
-    _target_arch: SmArch,
-    _target_arch_explicit: bool,
-    _sidecar_override: Option<&Path>,
-    _req: &MinimaxH3UpscaleRequest,
-    _llm_cfg: &LlmClientConfig,
-    _llm_cache: Option<&SharedLlmClientCache>,
-    _work_dir: &Path,
-    _cancel_flag: Arc<AtomicBool>,
-    _writer: &mut W,
-) -> std::result::Result<crate::minimax_h3_app::MinimaxH3Output, InvokeError> {
-    #[cfg(feature = "metal")]
-    {
-        Err(unsupported_on_metal_err(loaded.family()))
-    }
-    #[cfg(not(feature = "metal"))]
-    Err(InvokeError::CudaUnavailable(format!(
-        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} upscale ({} blocks verified)",
-        loaded.variant_name(),
-        loaded.block_count(),
-    )))
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn run_minimax_h3_upscale_gpu_dispatch<W: Write + Send>(
-    loaded: &mut LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    devices: &str,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    target_arch: SmArch,
-    target_arch_explicit: bool,
-    sidecar_override: Option<&Path>,
-    req: &MinimaxH3UpscaleRequest,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> std::result::Result<crate::minimax_h3_app::MinimaxH3Output, InvokeError> {
-    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
-        loaded,
-        devices,
-        target_arch,
-        target_arch_explicit,
-        sidecar_override,
-    )?;
-    let checkpoints = crate::minimax_h3_app::MinimaxH3Checkpoints {
-        plate_lora: None,
-        primary: Some(Arc::clone(&loaded.primary_checkpoint)),
-        video_vae: loaded.vae_checkpoint.clone(),
-        audio_vae: loaded.audio_vae_checkpoint.clone(),
-        pdd8_overlay_bytes: None,
-        pdd8_checkpoint: loaded.pdd8_checkpoint.clone(),
-        regenerate_lora: loaded.regenerate_lora_checkpoint.clone(),
-        latent_upscaler: loaded.latent_upsampler_checkpoint.clone(),
-    };
-    crate::minimax_h3_app::run_minimax_h3_upscale_gpu_pipeline_cached(
-        &invoke.request_id,
-        req,
-        &checkpoints,
-        device_ordinal,
-        vram_budget_bytes,
-        vram_cap_bytes,
-        &sidecar_path,
-        llm_cfg,
-        llm_cache,
-        work_dir,
-        cancel_flag,
-        writer,
-    )
-    .map_err(map_strassen_invoke_err)
-}
-
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
-fn run_orbit_gpu_dispatch<W: Write + Send>(
-    loaded: &mut LoadedConstruction,
-    _invoke: &executor_api::Invoke,
-    _devices: &str,
-    _target_devices: &[i32],
-    _ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
-    _vram_budget_bytes: u64,
-    _vram_cap_bytes: Option<u64>,
-    _target_arch: SmArch,
-    _target_arch_explicit: bool,
-    _sidecar_override: Option<&Path>,
-    _req: &OrbitRequest,
-    _llm_cfg: &LlmClientConfig,
-    _llm_cache: Option<&SharedLlmClientCache>,
-    _work_dir: &Path,
-    _cancel_flag: Arc<AtomicBool>,
-    _writer: &mut W,
-) -> std::result::Result<crate::orbit_app::OrbitOutput, InvokeError> {
-    #[cfg(feature = "metal")]
-    {
-        Err(unsupported_on_metal_err(loaded.family()))
-    }
-    #[cfg(not(feature = "metal"))]
-    Err(InvokeError::CudaUnavailable(format!(
-        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute orbit over {}",
-        minimax_h3_active_variant_name(&loaded.variant_name(), minimax_h3::MinimaxH3Variant::Ref2va),
-    )))
-}
-
 /// Materialize the `orbit.models.lora` (`matlowai/orb360@0.1.1`) `weights: true` checkpoint
 /// delivered in `Invoke.sources` (or in `loaded.slots`) into a temporary `.safetensors` file
 /// inside `work_dir`.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg(test)]
 fn resolve_orbit_orb360_lora_path(
     loaded: &LoadedConstruction,
     invoke: &executor_api::Invoke,
@@ -9009,7 +7887,7 @@ fn resolve_orbit_orb360_lora_path(
 /// `Invoke.sources["lora"]` (or `loaded.slots["lora"]`) into `work_dir/orb360_lora.safetensors`,
 /// and explicitly refuses when no `orb360` LoRA is bound so Orbit never silently renders a
 /// non-orbit video or opens an untrusted request path.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg(test)]
 fn require_orbit_orb360_lora_path(
     loaded: &LoadedConstruction,
     invoke: &executor_api::Invoke,
@@ -9022,490 +7900,6 @@ fn require_orbit_orb360_lora_path(
                 .into(),
         ))
     })
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn run_orbit_gpu_dispatch<W: Write + Send>(
-    loaded: &mut LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    devices: &str,
-    target_devices: &[i32],
-    ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    target_arch: SmArch,
-    target_arch_explicit: bool,
-    sidecar_override: Option<&Path>,
-    req: &OrbitRequest,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> std::result::Result<crate::orbit_app::OrbitOutput, InvokeError> {
-    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
-        loaded,
-        devices,
-        target_arch,
-        target_arch_explicit,
-        sidecar_override,
-    )?;
-    let effective_devices = if target_devices.is_empty() {
-        vec![device_ordinal]
-    } else {
-        target_devices.to_vec()
-    };
-    let checkpoints =
-        select_minimax_h3_checkpoints(loaded, invoke, minimax_h3::MinimaxH3Variant::Ref2va);
-    let mut effective_req = req.clone();
-    effective_req.orb360_lora_path =
-        Some(require_orbit_orb360_lora_path(loaded, invoke, req, work_dir)?);
-    crate::orbit_app::run_orbit_real_gpu_pipeline(
-        &invoke.request_id,
-        &effective_req,
-        &checkpoints,
-        Some(&loaded.warm_runner),
-        device_ordinal,
-        &effective_devices,
-        Some(ulysses_runtime),
-        vram_budget_bytes,
-        vram_cap_bytes,
-        &sidecar_path,
-        llm_cfg,
-        llm_cache,
-        work_dir,
-        cancel_flag,
-        writer,
-    )
-    .map_err(map_strassen_invoke_err)
-}
-
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
-fn run_ltx25_gpu_dispatch<W: Write + Send>(
-    loaded: &mut LoadedConstruction,
-    _invoke: &executor_api::Invoke,
-    _devices: &str,
-    _target_devices: &[i32],
-    _ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
-    _vram_budget_bytes: u64,
-    _vram_cap_bytes: Option<u64>,
-    _target_arch: SmArch,
-    _target_arch_explicit: bool,
-    _sidecar_override: Option<&Path>,
-    _req: &Ltx25Request,
-    _llm_cfg: &LlmClientConfig,
-    _llm_cache: Option<&SharedLlmClientCache>,
-    _work_dir: &Path,
-    _cancel_flag: Arc<AtomicBool>,
-    _writer: &mut W,
-) -> std::result::Result<crate::ltx25_app::Ltx25Output, InvokeError> {
-    #[cfg(feature = "metal")]
-    {
-        Err(unsupported_on_metal_err(loaded.family()))
-    }
-    #[cfg(not(feature = "metal"))]
-    Err(InvokeError::CudaUnavailable(format!(
-        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
-        loaded.variant_name(),
-        loaded.block_count(),
-    )))
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn run_ltx25_gpu_dispatch<W: Write + Send>(
-    loaded: &mut LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    devices: &str,
-    target_devices: &[i32],
-    ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    target_arch: SmArch,
-    target_arch_explicit: bool,
-    sidecar_override: Option<&Path>,
-    req: &Ltx25Request,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> std::result::Result<crate::ltx25_app::Ltx25Output, InvokeError> {
-    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
-        loaded,
-        devices,
-        target_arch,
-        target_arch_explicit,
-        sidecar_override,
-    )?;
-    let effective_devices = if target_devices.is_empty() {
-        vec![device_ordinal]
-    } else {
-        target_devices.to_vec()
-    };
-    let is_detailing_slot = |k: &str| {
-        matches!(
-            slot_leaf_name(k)
-                .trim()
-                .to_ascii_lowercase()
-                .replace('-', "_")
-                .as_str(),
-            "detailing_lora" | "dfr_lora" | "pixel_spatial_upscaler"
-        )
-    };
-    let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
-        &loaded.primary_checkpoint,
-        loaded
-            .slots
-            .iter()
-            .filter(|(k, _)| {
-                !is_slot_unbound(invoke, k)
-                    && !matches!(slot_leaf_name(k), "full" | "model")
-                    && !is_detailing_slot(k)
-            })
-            .map(|(k, s)| (k.as_str(), &s.checkpoint)),
-    );
-    let detailing_lora = loaded
-        .slots
-        .iter()
-        .find(|(k, _)| !is_slot_unbound(invoke, k) && is_detailing_slot(k))
-        .map(|(_, s)| Arc::clone(&s.checkpoint));
-    let checkpoints = crate::ltx25_app::Ltx25Checkpoints {
-        primary: Arc::clone(&loaded.primary_checkpoint),
-        connectors: loaded.connectors_checkpoint.clone(),
-        latent_upsampler: loaded.latent_upsampler_checkpoint.clone(),
-        video_vae: loaded.vae_checkpoint.clone(),
-        audio_vae: loaded.audio_vae_checkpoint.clone(),
-        vocoder: loaded.vocoder_checkpoint.clone(),
-        detailing_lora,
-    };
-    crate::ltx25_app::run_ltx25_real_gpu_pipeline(
-        &invoke.request_id,
-        req,
-        &checkpoints,
-        &lora_slots,
-        &loaded.warm_runner,
-        &effective_devices,
-        Some(ulysses_runtime),
-        vram_budget_bytes,
-        vram_cap_bytes,
-        &sidecar_path,
-        llm_cfg,
-        llm_cache,
-        work_dir,
-        cancel_flag,
-        writer,
-    )
-    .map_err(map_strassen_invoke_err)
-}
-
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
-fn run_kandinsky6_gpu_dispatch<W: Write + Send>(
-    loaded: &mut LoadedConstruction,
-    _invoke: &executor_api::Invoke,
-    _devices: &str,
-    _target_devices: &[i32],
-    _ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
-    _vram_budget_bytes: u64,
-    _vram_cap_bytes: Option<u64>,
-    _target_arch: SmArch,
-    _target_arch_explicit: bool,
-    _sidecar_override: Option<&Path>,
-    _req: &Kandinsky6Request,
-    _llm_cfg: &LlmClientConfig,
-    _llm_cache: Option<&SharedLlmClientCache>,
-    _work_dir: &Path,
-    _cancel_flag: Arc<AtomicBool>,
-    _writer: &mut W,
-) -> std::result::Result<crate::kandinsky_6_app::Kandinsky6Output, InvokeError> {
-    #[cfg(feature = "metal")]
-    {
-        Err(unsupported_on_metal_err(loaded.family()))
-    }
-    #[cfg(not(feature = "metal"))]
-    Err(InvokeError::CudaUnavailable(format!(
-        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
-        loaded.variant_name(),
-        loaded.block_count(),
-    )))
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn run_kandinsky6_gpu_dispatch<W: Write + Send>(
-    loaded: &mut LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    devices: &str,
-    target_devices: &[i32],
-    ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    target_arch: SmArch,
-    target_arch_explicit: bool,
-    sidecar_override: Option<&Path>,
-    req: &Kandinsky6Request,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> std::result::Result<crate::kandinsky_6_app::Kandinsky6Output, InvokeError> {
-    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
-        loaded,
-        devices,
-        target_arch,
-        target_arch_explicit,
-        sidecar_override,
-    )?;
-    let effective_devices = if target_devices.is_empty() {
-        vec![device_ordinal]
-    } else {
-        target_devices.to_vec()
-    };
-    let clip_checkpoint = loaded
-        .slots
-        .values()
-        .find(|s| {
-            s.checkpoint.header().component("text_encoder_2").is_some()
-                || s.checkpoint.header().component("clip").is_some()
-        })
-        .map(|s| Arc::clone(&s.checkpoint));
-    let tokenizer_2_checkpoint = loaded
-        .slots
-        .values()
-        .find(|s| s.checkpoint.header().component("tokenizer_2").is_some())
-        .map(|s| Arc::clone(&s.checkpoint));
-    let latent_upscaler_checkpoint = loaded.latent_upsampler_checkpoint.clone().or_else(|| {
-        loaded
-            .slots
-            .values()
-            .find(|s| {
-                s.checkpoint
-                    .header()
-                    .component(kandinsky_6::KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT)
-                    .is_some()
-            })
-            .map(|s| Arc::clone(&s.checkpoint))
-    });
-    let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
-        &loaded.primary_checkpoint,
-        loaded
-            .slots
-            .iter()
-            .filter(|(k, _)| {
-                !is_slot_unbound(invoke, k) && !matches!(slot_leaf_name(k), "full" | "model")
-            })
-            .map(|(k, s)| (k.as_str(), &s.checkpoint)),
-    );
-    let checkpoints = crate::kandinsky_6_app::Kandinsky6Checkpoints {
-        primary: Arc::clone(&loaded.primary_checkpoint),
-        video_vae: loaded.vae_checkpoint.clone(),
-        audio_vae: loaded.audio_vae_checkpoint.clone(),
-        vocoder: loaded.vocoder_checkpoint.clone(),
-        clip: clip_checkpoint,
-        tokenizer_2: tokenizer_2_checkpoint,
-        latent_upscaler: latent_upscaler_checkpoint,
-    };
-    crate::kandinsky_6_app::run_kandinsky6_real_gpu_pipeline(
-        &invoke.request_id,
-        req,
-        &checkpoints,
-        &lora_slots,
-        &loaded.warm_runner,
-        &effective_devices,
-        Some(ulysses_runtime),
-        vram_budget_bytes,
-        vram_cap_bytes,
-        &sidecar_path,
-        llm_cfg,
-        llm_cache,
-        work_dir,
-        cancel_flag,
-        writer,
-    )
-    .map_err(map_strassen_invoke_err)
-}
-
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
-fn run_hy_nomas_gpu_dispatch<W: Write + Send>(
-    loaded: &mut LoadedConstruction,
-    _invoke: &executor_api::Invoke,
-    _devices: &str,
-    _vram_budget_bytes: u64,
-    _vram_cap_bytes: Option<u64>,
-    _target_arch: SmArch,
-    _target_arch_explicit: bool,
-    _sidecar_override: Option<&Path>,
-    _req: &HyNomasRequest,
-    _llm_cfg: &LlmClientConfig,
-    _llm_cache: Option<&SharedLlmClientCache>,
-    _work_dir: &Path,
-    _cancel_flag: Arc<AtomicBool>,
-    _writer: &mut W,
-) -> std::result::Result<crate::hy_nomas_app::HyNomasOutput, InvokeError> {
-    #[cfg(feature = "metal")]
-    {
-        Err(unsupported_on_metal_err(loaded.family()))
-    }
-    #[cfg(not(feature = "metal"))]
-    Err(InvokeError::CudaUnavailable(format!(
-        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {} ({} blocks verified)",
-        loaded.variant_name(),
-        loaded.block_count(),
-    )))
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn run_hy_nomas_gpu_dispatch<W: Write + Send>(
-    loaded: &mut LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    devices: &str,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    target_arch: SmArch,
-    target_arch_explicit: bool,
-    sidecar_override: Option<&Path>,
-    req: &HyNomasRequest,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> std::result::Result<crate::hy_nomas_app::HyNomasOutput, InvokeError> {
-    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
-        loaded,
-        devices,
-        target_arch,
-        target_arch_explicit,
-        sidecar_override,
-    )?;
-    let has_pixelumm = |ck: &Checkpoint| {
-        ck.header().component("decoder").is_some()
-            || ck.header().components().iter().any(|c| {
-                c.tensors
-                    .iter()
-                    .any(|t| t.key == "decoder.cond_proj.weight")
-            })
-    };
-    let decoder_ckpt = loaded
-        .slots
-        .iter()
-        .filter(|(k, _)| !is_slot_unbound(invoke, k))
-        .map(|(_, slot)| slot)
-        .find(|slot| has_pixelumm(&slot.checkpoint))
-        .map(|slot| Arc::clone(&slot.checkpoint))
-        .or_else(|| {
-            loaded
-                .vae_checkpoint
-                .as_ref()
-                .filter(|c| has_pixelumm(c))
-                .cloned()
-        })
-        .or_else(|| {
-            has_pixelumm(&loaded.primary_checkpoint).then(|| Arc::clone(&loaded.primary_checkpoint))
-        });
-    let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
-        &loaded.primary_checkpoint,
-        loaded
-            .slots
-            .iter()
-            .filter(|(k, _)| {
-                !is_slot_unbound(invoke, k)
-                    && !matches!(slot_leaf_name(k), "full" | "model")
-            })
-            .map(|(k, s)| (k.as_str(), &s.checkpoint)),
-    );
-    crate::hy_nomas_app::run_hy_nomas_real_gpu_pipeline(
-        &invoke.request_id,
-        Arc::clone(&loaded.primary_checkpoint),
-        loaded.vae_checkpoint.clone(),
-        decoder_ckpt,
-        &lora_slots,
-        &loaded.warm_runner,
-        device_ordinal,
-        vram_budget_bytes,
-        vram_cap_bytes,
-        &sidecar_path,
-        req,
-        llm_cfg,
-        llm_cache,
-        work_dir,
-        cancel_flag,
-        writer,
-    )
-    .map_err(map_strassen_invoke_err)
-}
-
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
-fn run_relayvsr_gpu_dispatch<W: Write>(
-    loaded: &LoadedConstruction,
-    _invoke: &executor_api::Invoke,
-    _devices: &str,
-    _vram_budget_bytes: u64,
-    _vram_cap_bytes: Option<u64>,
-    _target_arch: SmArch,
-    _target_arch_explicit: bool,
-    _sidecar_override: Option<&Path>,
-    _req: &RelayVsrRequest,
-    _work_dir: &Path,
-    _cancel_flag: Arc<AtomicBool>,
-    _writer: &mut W,
-) -> std::result::Result<crate::relayvsr_app::RelayVsrOutput, InvokeError> {
-    #[cfg(feature = "metal")]
-    {
-        Err(unsupported_on_metal_err(loaded.family()))
-    }
-    #[cfg(not(feature = "metal"))]
-    Err(InvokeError::CudaUnavailable(format!(
-        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {}",
-        loaded.variant_name(),
-    )))
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn run_relayvsr_gpu_dispatch<W: Write>(
-    loaded: &LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    devices: &str,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    target_arch: SmArch,
-    target_arch_explicit: bool,
-    sidecar_override: Option<&Path>,
-    req: &RelayVsrRequest,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> std::result::Result<crate::relayvsr_app::RelayVsrOutput, InvokeError> {
-    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
-        loaded,
-        devices,
-        target_arch,
-        target_arch_explicit,
-        sidecar_override,
-    )?;
-    crate::relayvsr_app::run_relayvsr_real_gpu_pipeline(
-        &invoke.request_id,
-        req,
-        Arc::clone(&loaded.primary_checkpoint),
-        loaded.flash_vsr_checkpoint.clone(),
-        &loaded.warm_runner,
-        device_ordinal,
-        vram_budget_bytes,
-        vram_cap_bytes,
-        &sidecar_path,
-        work_dir,
-        cancel_flag,
-        writer,
-    )
-    .map_err(map_strassen_invoke_err)
 }
 
 /// Emit a stage-only `Event::Progress` (`Kind::Progress`) frame with no step count or fraction,
@@ -9809,6 +8203,11 @@ fn discover_sidecar_path(override_path: Option<&Path>, arch: SmArch) -> Option<P
     let filename = arch.sidecar_filename();
     let cwd_candidate = PathBuf::from(&filename);
     cwd_candidate.is_file().then_some(cwd_candidate)
+}
+
+/// Crate-internal wrapper creating an isolated per-invoke working directory (reused by `RunCtx`).
+pub(crate) fn create_unique_work_dir_pub(base: &Path) -> io::Result<PathBuf> {
+    create_unique_work_dir(base)
 }
 
 /// Create an exclusively-owned, non-predictable working directory under a validated base dir.
@@ -10290,6 +8689,100 @@ fn write_model_app_spool_outputs(
                 images,
                 *format,
             )
+        }
+        AppOutputs::Video {
+            bytes,
+            media_type,
+            width,
+            height,
+            model_override,
+            video_fields,
+            sidecars,
+            extra_doc_fields,
+            ..
+        } => {
+            validate_spool_dir(&invoke.spool)?;
+            let video_size_bytes = bytes.len() as u64;
+            let total_bytes = sidecars
+                .iter()
+                .fold(video_size_bytes, |acc, s| acc.saturating_add(s.bytes.len() as u64));
+            if invoke.max_output_bytes > 0 && total_bytes > invoke.max_output_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "output bytes ({total_bytes}) exceed max_output_bytes ({})",
+                        invoke.max_output_bytes
+                    ),
+                ));
+            }
+            let asset_ref = format!("attempt:{}/video/0", invoke.request_id);
+            write_spool_file_checked(&invoke.spool.join("video-0"), bytes)?;
+            let digest = format!("sha256:{}", hex_digest(bytes));
+            let mut outputs = Vec::with_capacity(1 + sidecars.len());
+            outputs.push(Output {
+                output_id: "video".into(),
+                asset_ref: asset_ref.clone(),
+                kind: "video".into(),
+                media_type: (*media_type).into(),
+                size_bytes: Some(video_size_bytes),
+            });
+            let mut video_obj = serde_json::Map::new();
+            video_obj.insert("asset_ref".into(), json!(asset_ref));
+            video_obj.insert("kind".into(), json!("video"));
+            video_obj.insert("media_type".into(), json!(media_type));
+            video_obj.insert("width".into(), json!(width));
+            video_obj.insert("height".into(), json!(height));
+            video_obj.insert("digest".into(), json!(digest));
+            video_obj.insert("length".into(), json!(video_size_bytes));
+            for (k, v) in video_fields {
+                video_obj.insert(k.clone(), v.clone());
+            }
+            let mut doc = serde_json::Map::new();
+            doc.insert("video".into(), Value::Object(video_obj));
+            for sidecar in sidecars {
+                let sc_size = sidecar.bytes.len() as u64;
+                let sc_ref = format!(
+                    "attempt:{}/{}/{}",
+                    invoke.request_id, sidecar.kind, sidecar.ref_name
+                );
+                write_spool_file_checked(
+                    &invoke.spool.join(&sidecar.spool_filename),
+                    &sidecar.bytes,
+                )?;
+                let sc_digest = format!("sha256:{}", hex_digest(&sidecar.bytes));
+                outputs.push(Output {
+                    output_id: sidecar.output_id.clone(),
+                    asset_ref: sc_ref.clone(),
+                    kind: sidecar.kind.clone(),
+                    media_type: sidecar.media_type.clone(),
+                    size_bytes: Some(sc_size),
+                });
+                let mut sc_doc = serde_json::Map::new();
+                sc_doc.insert("asset_ref".into(), json!(sc_ref));
+                sc_doc.insert("kind".into(), json!(sidecar.kind));
+                sc_doc.insert("media_type".into(), json!(sidecar.media_type));
+                sc_doc.insert("digest".into(), json!(sc_digest));
+                sc_doc.insert("length".into(), json!(sc_size));
+                for (k, v) in &sidecar.extra_fields {
+                    sc_doc.insert(k.clone(), v.clone());
+                }
+                doc.insert(sidecar.output_id.clone(), Value::Object(sc_doc));
+            }
+            doc.insert(
+                "model".into(),
+                json!(model_override.as_deref().unwrap_or(variant_name)),
+            );
+            for (k, v) in extra_doc_fields {
+                doc.insert(k.clone(), v.clone());
+            }
+            let doc_bytes = serde_json::to_vec(&Value::Object(doc))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
+            let result_ref = ResultRef {
+                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
+                length: doc_bytes.len() as u64,
+            };
+            Ok((result_ref, outputs))
         }
         AppOutputs::Cancelled { .. } => Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -11240,7 +9733,7 @@ fn slot_leaf_name(slot: &str) -> &str {
     slot.rsplit('.').next().unwrap_or(slot)
 }
 
-#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+#[cfg(test)]
 fn is_slot_unbound(invoke: &executor_api::Invoke, slot_name: &str) -> bool {
     invoke.unbound.contains_key(slot_name)
         || invoke.unbound.contains_key(slot_leaf_name(slot_name))
@@ -11307,7 +9800,7 @@ fn binding_slot_name(binding: &executor_api::Binding, idx: usize) -> String {
     }
 }
 
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[cfg(test)]
 fn invoke_source_stores(
     invoke: &executor_api::Invoke,
     loaded_slots: &BTreeMap<String, LoadedSlot>,
@@ -11429,7 +9922,7 @@ pub(crate) fn open_invoke_source_checkpoints_from_binding(
 /// Open any bound per-invoke `weights: true` (`Weights[M]`) checkpoints delivered in
 /// `Invoke.sources` (such as `moss-image`'s `edit_lora = chinoll/moss-image-edit@0.1.0`),
 /// skipping slots already present in `loaded_slots` or marked unbound in `invoke.unbound`.
-#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[cfg(test)]
 fn open_invoke_source_checkpoints(
     invoke: &executor_api::Invoke,
     loaded_slots: &BTreeMap<String, LoadedSlot>,
@@ -13356,20 +11849,29 @@ mod tests {
             .unwrap();
         assert!(prep.ok, "prepare upscale failed: {prep:?}");
         let prepared = session
-            .prepared
+            .prepared_apps
             .get("req-h3-up-1")
             .expect("prepared upscale entry");
-        let up_req = prepared
-            .minimax_h3_upscale
-            .as_ref()
-            .expect("minimax_h3_upscale populated");
+        let up_req = match prepared
+            .request
+            .downcast_ref::<crate::minimax_h3_app::MinimaxH3AppRequest>()
+            .expect("MinimaxH3AppRequest populated")
+        {
+            crate::minimax_h3_app::MinimaxH3AppRequest::Upscale(req) => req,
+            other => panic!("expected MinimaxH3AppRequest::Upscale, got {other:?}"),
+        };
         assert_eq!(
             up_req.resolution,
             minimax_h3::regenerate::RegenerateResolution::R1080p
         );
         assert_eq!(up_req.strength, 0.7);
         assert_eq!(up_req.prompt, "Hero in neon rain");
-        assert_eq!(prepared.timesteps.len(), 2);
+        assert_eq!(
+            minimax_h3::regenerate::regenerate_sigmas(up_req.strength)
+                .unwrap()
+                .len(),
+            2
+        );
 
         // 2. PrepareRequest with entrypoint="upscale" rejects missing `video` loudly.
         let bad_prep = session
@@ -17239,17 +15741,26 @@ mod tests {
         let empty_store_paths = BTreeMap::new();
         let empty_snapshot_paths = BTreeMap::new();
         let empty_unbound = BTreeSet::new();
+        let empty_invoke_unbound = BTreeMap::new();
         let binding = AppBinding {
             variant_name: "minimax-h3-image",
             model: &loaded.model,
             primary_checkpoint: Arc::clone(&loaded.primary_checkpoint),
             vae_checkpoint: None,
             vae_explicit: false,
+            audio_vae_checkpoint: None,
+            vocoder_checkpoint: None,
+            connectors_checkpoint: None,
+            latent_upsampler_checkpoint: None,
+            pdd8_checkpoint: None,
+            regenerate_lora_checkpoint: None,
+            flash_vsr_checkpoint: None,
             text_connector_checkpoint: None,
             slots: empty_slots,
             slot_store_paths: empty_store_paths,
             slot_snapshot_paths: empty_snapshot_paths,
             unbound_slots: empty_unbound,
+            invoke_unbound: &empty_invoke_unbound,
             tokenizer: None,
             tokenizer_2: None,
             face_identity_bindings: &loaded.face_identity_bindings,
@@ -17260,6 +15771,7 @@ mod tests {
             store_root: loaded.store_root.as_deref(),
             invoke_sources: &invoke.sources,
             invoke_store: invoke.store.as_deref(),
+            object_fetcher: None,
         };
 
         // Disabled feature flags MUST return None with ZERO checkpoint asset fetches.

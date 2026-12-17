@@ -11,10 +11,13 @@
 //! - Streaming BT.709 H.264 + 48 kHz stereo AAC MP4 muxing via [`strassen_media::mux::Mp4StreamWriter`]
 //!   and canonical `result.canonical` + `ResultRef` spooling.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(feature = "cuda", test))]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,8 +25,10 @@ use std::time::Instant;
 
 use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
 use ltx_2_5::runner::Ltx25Pipeline;
+#[cfg(feature = "cuda")]
+use ltx_2_5::DFR_DETAILING_LORA_STRENGTH;
 use ltx_2_5::{
-    AudioSpliceSide, AutoencoderKLLTX2Audio, AutoencoderKLLTX2Video, DFR_DETAILING_LORA_STRENGTH,
+    AudioSpliceSide, AutoencoderKLLTX2Audio, AutoencoderKLLTX2Video,
     FrameEditCompositor, LTX25_AUDIO_CROSSFADE_SECS, LTX25_AUDIO_VAE_LATENT_DOWNSAMPLE_FACTOR,
     LTX25_CONNECTORS_DEFAULT_LEARNABLE_REGISTERS, LTX25_CONNECTORS_TEXT_PROJ_IN_FACTOR,
     LTX25_DISTILLED_SIGMAS, LTX25_FPS, LTX25_GEMMA4_ENHANCE_IMAGE_LONG_SIDE,
@@ -39,16 +44,18 @@ use ltx_2_5::{
     snap_duration_frames, splice_audio_waveform, temporal_subsample_video_frames,
     waveform_to_log_mel_tensor,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::tensor::{DType, Tensor};
-use strassen::{Error, Result};
+use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::mux::{
     Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, try_decode_wav_stereo_f32,
 };
 use tensorfs::sha256::hex_digest;
+use tensorfs::store::Checkpoint;
 
 use crate::dispatch::ModelFamily;
 use crate::llm_client::{
@@ -58,11 +65,15 @@ use crate::llm_client::{
 use crate::media_io::{
     ImageInputSource, IpcStepCallbacks, StagedFileRef, StagedInputError, StagedInputs,
 };
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
+};
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
 };
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
+use crate::warm_cache::WarmAdapterKey;
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
 use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
@@ -84,8 +95,6 @@ use strassen::engine::EngineConfig;
 use strassen::model::RunCallbacks;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
-#[cfg(feature = "cuda")]
-use tensorfs::store::Checkpoint;
 
 /// Default Gemma transformer layer count (`48` transformer layers + embedding = `49` stacked layers).
 pub const LTX25_GEMMA_NUM_LAYERS: usize = LTX25_CONNECTORS_TEXT_PROJ_IN_FACTOR - 1;
@@ -823,7 +832,6 @@ pub struct Ltx25Output {
 }
 
 /// Companion checkpoint bindings for live CUDA LTX-2.5 execution.
-#[cfg(feature = "cuda")]
 pub(crate) struct Ltx25Checkpoints {
     pub primary: Arc<Checkpoint>,
     pub connectors: Option<Arc<Checkpoint>>,
@@ -833,6 +841,87 @@ pub(crate) struct Ltx25Checkpoints {
     pub vocoder: Option<Arc<Checkpoint>>,
     /// Optional DFR detailing IC-LoRA checkpoint (`Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler`).
     pub detailing_lora: Option<Arc<Checkpoint>>,
+}
+
+fn is_ltx25_detailing_slot(slot: &str) -> bool {
+    matches!(
+        slot.rsplit('.')
+            .next()
+            .unwrap_or(slot)
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_")
+            .as_str(),
+        "detailing_lora" | "dfr_lora" | "pixel_spatial_upscaler"
+    )
+}
+
+fn resolve_ltx25_checkpoints_from_binding(bind: &AppBinding<'_>) -> Ltx25Checkpoints {
+    let detailing_lora = bind
+        .active_slots()
+        .find(|(k, _)| is_ltx25_detailing_slot(k))
+        .map(|(_, ck)| Arc::clone(ck));
+    Ltx25Checkpoints {
+        primary: Arc::clone(&bind.primary_checkpoint),
+        connectors: bind.connectors_checkpoint.clone(),
+        latent_upsampler: bind.latent_upsampler_checkpoint.clone(),
+        video_vae: bind.vae_checkpoint.clone(),
+        audio_vae: bind.audio_vae_checkpoint.clone(),
+        vocoder: bind.vocoder_checkpoint.clone(),
+        detailing_lora,
+    }
+}
+
+struct ResolvedLtx25Companions {
+    connectors: (Arc<Checkpoint>, String),
+    upsampler: (Arc<Checkpoint>, String),
+    video_vae: (Arc<Checkpoint>, String),
+    audio_vae: (Arc<Checkpoint>, String),
+    vocoder: (Arc<Checkpoint>, String),
+}
+
+fn resolve_ltx25_required_companions(
+    checkpoints: &Ltx25Checkpoints,
+) -> Result<ResolvedLtx25Companions> {
+    let find_comp = |opt_ck: Option<&Arc<Checkpoint>>,
+                     names: &[&str],
+                     label: &str|
+     -> Result<(Arc<Checkpoint>, String)> {
+        if let Some(ck) = opt_ck {
+            for &name in names {
+                if ck.header().component(name).is_some() {
+                    return Ok((Arc::clone(ck), name.to_owned()));
+                }
+            }
+        }
+        for &name in names {
+            if checkpoints.primary.header().component(name).is_some() {
+                return Ok((Arc::clone(&checkpoints.primary), name.to_owned()));
+            }
+        }
+        Err(Error::Config(format!(
+            "LTX-2.5 is missing required `{label}` component ({names:?}) in Load.models"
+        )))
+    };
+    Ok(ResolvedLtx25Companions {
+        connectors: find_comp(
+            checkpoints.connectors.as_ref(),
+            &["connectors", "text_connectors"],
+            "connectors",
+        )?,
+        upsampler: find_comp(
+            checkpoints.latent_upsampler.as_ref(),
+            &["latent_upsampler", "upsampler"],
+            "latent_upsampler",
+        )?,
+        video_vae: find_comp(
+            checkpoints.video_vae.as_ref(),
+            &["vae", "video_vae"],
+            "video_vae",
+        )?,
+        audio_vae: find_comp(checkpoints.audio_vae.as_ref(), &["audio_vae"], "audio_vae")?,
+        vocoder: find_comp(checkpoints.vocoder.as_ref(), &["vocoder"], "vocoder")?,
+    })
 }
 
 /// Fetch and validate real LTX-2.5 Gemma-3/4 packed hidden states (`[S, text_encoder_dim]`) via
@@ -1355,7 +1444,7 @@ struct OwnedKeyframeTensors {
 /// arbitrary multi-keyframe conditioning, `A2Vid`, `DFR` (1080p & 4K UHD), and optional Gemma-4
 /// prompt upsampling.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
+pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send + ?Sized>(
     request_id: &str,
     req: &Ltx25Request,
     connectors: &mut Ltx25TextConnectors,
@@ -1994,7 +2083,7 @@ fn slice_planar_audio_window(
 /// [`ltx_2_5::TemporalRegionMask::retake`], [`ltx_2_5::run_canvas_av`],
 /// [`ltx_2_5::FrameEditCompositor`], and [`ltx_2_5::splice_audio_waveform`].
 #[allow(clippy::too_many_arguments)]
-fn execute_ltx25_retake<W: Write + Send>(
+fn execute_ltx25_retake<W: Write + Send + ?Sized>(
     request_id: &str,
     req: &Ltx25Request,
     retake: &Ltx25RetakeRequest,
@@ -2318,7 +2407,7 @@ fn execute_ltx25_retake<W: Write + Send>(
 /// [`ltx_2_5::edits::plan_pickup`], [`ltx_2_5::TemporalRegionMask::retake`], and
 /// [`ltx_2_5::run_canvas_av`], returning the newly generated continuation frames from `out_frame`.
 #[allow(clippy::too_many_arguments)]
-fn execute_ltx25_pickup<W: Write + Send>(
+fn execute_ltx25_pickup<W: Write + Send + ?Sized>(
     request_id: &str,
     req: &Ltx25Request,
     pickup: &Ltx25PickupRequest,
@@ -2588,29 +2677,77 @@ pub(crate) fn build_ltx25_warm_key(
 }
 
 /// Resident GPU runner for `ModelFamily::Ltx25` cached across warm invokes.
-#[cfg(feature = "cuda")]
-pub(crate) struct WarmLtx25Runner {
+pub struct WarmLtx25Runner {
+    #[cfg(feature = "cuda")]
     connectors: Ltx25TextConnectors,
+    #[cfg(feature = "cuda")]
     pipeline: Ltx25Pipeline,
+    #[cfg(feature = "cuda")]
     upsampler: LTX2LatentUpsamplerModel,
+    #[cfg(feature = "cuda")]
     video_vae: AutoencoderKLLTX2Video,
+    #[cfg(feature = "cuda")]
     audio_vae: AutoencoderKLLTX2Audio,
+    #[cfg(feature = "cuda")]
     vocoder: LTX2VocoderWithBWE,
+    #[cfg(feature = "cuda")]
     active_adapters: Vec<WarmAdapterKey>,
+    #[cfg(feature = "cuda")]
     active_ic_meta: Ltx25IcLoraMetadata,
+    #[cfg(feature = "cuda")]
     active_non_ic_loras: Arc<LoraSet>,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmLtx25Runner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.pipeline.deactivate_plan();
-        self.pipeline.engine().release_ephemeral_buffers();
-        self.pipeline.engine().reclaim_own_vmm_weights();
+impl Runner for WarmLtx25Runner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            vec![Arc::clone(self.pipeline.engine())]
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(self.pipeline.engine())]
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline.engine().use_vmm_streaming()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline.set_loras(set.unwrap_or_else(LoraSet::empty_arc));
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = set;
+        }
+        Ok(())
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline.deactivate_plan();
+            self.pipeline.engine().release_ephemeral_buffers();
+            self.pipeline.engine().reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
@@ -2955,133 +3092,317 @@ impl Ltx25MultiRankDriver for UlyssesLtx25Driver {
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::Ltx25`.
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
-    request_id: &str,
-    req: &Ltx25Request,
-    checkpoints: &Ltx25Checkpoints,
-    lora_slots: &[(String, Arc<Checkpoint>, f32)],
-    warm_cache: &ConstructionWarmCache,
-    target_devices: &[i32],
-    ulysses_runtime: Option<Arc<UlyssesRuntime>>,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<Ltx25Output> {
-    let device = target_devices.first().copied().unwrap_or(0);
-    let find_comp = |opt_ck: Option<&Arc<Checkpoint>>, names: &[&str], label: &str| -> Result<(Arc<Checkpoint>, String)> {
-        if let Some(ck) = opt_ck {
-            for &name in names {
-                if ck.header().component(name).is_some() {
-                    return Ok((Arc::clone(ck), name.to_owned()));
-                }
-            }
+/// Strict serde wire schema for `ltx25` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct Ltx25WireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    negative_prompt: Option<Value>,
+    #[serde(default)]
+    first_frame: Option<Value>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    init_image: Option<Value>,
+    #[serde(default)]
+    last_frame: Option<Value>,
+    #[serde(default)]
+    end_frame: Option<Value>,
+    #[serde(default)]
+    keyframes: Option<Value>,
+    #[serde(default)]
+    duration_s: Option<Value>,
+    #[serde(default)]
+    duration: Option<Value>,
+    #[serde(default)]
+    num_frames: Option<Value>,
+    #[serde(default)]
+    fps: Option<Value>,
+    #[serde(default)]
+    resolution: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    steps: Option<Value>,
+    #[serde(default)]
+    num_inference_steps: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    audio: Option<Value>,
+    #[serde(default)]
+    audio_input: Option<Value>,
+    #[serde(default)]
+    audio_start_time: Option<Value>,
+    #[serde(default)]
+    audio_max_duration: Option<Value>,
+    #[serde(default)]
+    refine_audio: Option<Value>,
+    #[serde(default)]
+    video_input: Option<Value>,
+    #[serde(default)]
+    reference_video: Option<Value>,
+    #[serde(default)]
+    control_video: Option<Value>,
+    #[serde(default)]
+    video_conditioning: Option<Value>,
+    #[serde(default)]
+    video_conditioning_strength: Option<Value>,
+    #[serde(default)]
+    conditioning_attention_strength: Option<Value>,
+    #[serde(default)]
+    reference_downscale_factor: Option<Value>,
+    #[serde(default)]
+    reference_temporal_scale_factor: Option<Value>,
+    #[serde(default)]
+    stage_2_ic_lora: Option<Value>,
+    #[serde(default)]
+    dfr: Option<Value>,
+    #[serde(default)]
+    spatial_upscalings: Option<Value>,
+    #[serde(default)]
+    prompt_upsampling: Option<Value>,
+    #[serde(default)]
+    enhance_prompt: Option<Value>,
+    #[serde(default)]
+    pickup: Option<Value>,
+    #[serde(default)]
+    video: Option<Value>,
+    #[serde(default)]
+    start_s: Option<Value>,
+    #[serde(default)]
+    end_s: Option<Value>,
+    #[serde(default)]
+    redo: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for Ltx25Request {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["profile", "attention_backend", "attention_kernel"],
+        );
+        let _wire: Ltx25WireRequest =
+            serde_json::from_value(sanitized.clone()).map_err(serde::de::Error::custom)?;
+        Self::from_payload(&sanitized, "generate", &StagedInputs::empty())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// `ModelApp` implementation for `ltx25` (`cr-362`).
+pub struct Ltx25App;
+
+const LTX25_GENERATE_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "negative_prompt",
+    "first_frame",
+    "image",
+    "init_image",
+    "last_frame",
+    "end_frame",
+    "keyframes",
+    "duration_s",
+    "duration",
+    "num_frames",
+    "fps",
+    "resolution",
+    "aspect_ratio",
+    "width",
+    "height",
+    "steps",
+    "num_inference_steps",
+    "seed",
+    "audio",
+    "audio_input",
+    "audio_start_time",
+    "audio_max_duration",
+    "refine_audio",
+    "video_input",
+    "reference_video",
+    "control_video",
+    "video_conditioning",
+    "video_conditioning_strength",
+    "conditioning_attention_strength",
+    "reference_downscale_factor",
+    "reference_temporal_scale_factor",
+    "stage_2_ic_lora",
+    "dfr",
+    "spatial_upscalings",
+    "prompt_upsampling",
+    "enhance_prompt",
+    "pickup",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const LTX25_RETAKE_FIELDS: &[&str] = &[
+    "video",
+    "start_s",
+    "end_s",
+    "prompt",
+    "instructions",
+    "negative_prompt",
+    "redo",
+    "seed",
+    "steps",
+    "num_inference_steps",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const LTX25_ENTRYPOINTS: &[EntrypointSchema] = &[
+    EntrypointSchema {
+        name: "generate",
+        aliases: &[""],
+        fields: LTX25_GENERATE_FIELDS,
+    },
+    EntrypointSchema {
+        name: "retake",
+        aliases: &[],
+        fields: LTX25_RETAKE_FIELDS,
+    },
+];
+
+impl ModelApp for Ltx25App {
+    const FAMILY: &'static str = "ltx25";
+    type Request = Ltx25Request;
+    type Runner = WarmLtx25Runner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: LTX25_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1, 2, 3, 4, 7, 8],
+            latent_space: None,
         }
-        for &name in names {
-            if checkpoints.primary.header().component(name).is_some() {
-                return Ok((Arc::clone(&checkpoints.primary), name.to_owned()));
-            }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        _meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        let _wire: Ltx25WireRequest = serde_json::from_value(normalized.clone())
+            .map_err(|e| format!("invalid ltx25 request: {e}"))?;
+        let req = Ltx25Request::from_payload(&normalized, entrypoint, staged)?;
+        Ok((req, Vec::new(), None))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.resolve_inputs(staged)
+    }
+
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        let ref_count = u32::from(req.first_frame.is_some())
+            + u32::from(req.last_frame.is_some())
+            + (req.keyframes.len() as u32)
+            + u32::from(req.video_input.is_some());
+        Some(
+            DenoiseGeometry::video(req.width, req.height, req.num_frames)
+                .with_reference_tokens(ref_count),
+        )
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = req.summary_features();
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
         }
-        Err(Error::Config(format!(
-            "LTX-2.5 is missing required `{label}` component ({names:?}) in Load.models"
-        )))
-    };
+        features
+    }
 
-    let (conn_ck, conn_name) = find_comp(
-        checkpoints.connectors.as_ref(),
-        &["connectors", "text_connectors"],
-        "connectors",
-    )?;
-    let (up_ck, up_name) = find_comp(
-        checkpoints.latent_upsampler.as_ref(),
-        &["latent_upsampler", "upsampler"],
-        "latent_upsampler",
-    )?;
-    let (vvae_ck, vvae_name) = find_comp(
-        checkpoints.video_vae.as_ref(),
-        &["vae", "video_vae"],
-        "video_vae",
-    )?;
-    let (avae_ck, avae_name) = find_comp(
-        checkpoints.audio_vae.as_ref(),
-        &["audio_vae"],
-        "audio_vae",
-    )?;
-    let (voc_ck, voc_name) = find_comp(checkpoints.vocoder.as_ref(), &["vocoder"], "vocoder")?;
-
-    // Compute deterministic adapter fingerprint covering bound TensorFS transformer LoRA slots.
-    let requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
-
-    let load_user_loras = || -> Result<(Arc<LoraSet>, Arc<LoraSet>, Ltx25IcLoraMetadata)> {
-        let mut combined = LoraSet::empty();
-        let mut non_ic = LoraSet::empty();
-        let mut ic_meta = Ltx25IcLoraMetadata::default();
-        for slot in lora_slots {
-            let slot_meta = slot
-                .1
-                .component("transformer")
-                .map(read_ic_lora_metadata_from_component)
-                .unwrap_or_default();
-            ic_meta = ic_meta
-                .merge(slot_meta)
-                .map_err(|e| Error::Config(e.to_string()))?;
-            let slot_set = crate::lora_slots::load_transformer_lora_set(
-                "ltx-2.5",
-                std::slice::from_ref(slot),
-            )?;
-            let slot_is_ic = is_ic_lora_adapter(&slot.0, slot_meta);
-            for ad in slot_set.adapters() {
-                combined.push(ad.clone());
-                if !slot_is_ic && !is_ic_lora_adapter(&ad.name, Ltx25IcLoraMetadata::default()) {
-                    non_ic.push(ad.clone());
-                }
-            }
+    fn key(bind: &AppBinding<'_>, _req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        let checkpoints = resolve_ltx25_checkpoints_from_binding(bind);
+        match resolve_ltx25_required_companions(&checkpoints) {
+            Ok(comps) => build_ltx25_warm_key(
+                ctx.device,
+                ctx.vram_budget_bytes,
+                &checkpoints.primary.id().sha256,
+                &comps.connectors.0.id().sha256,
+                &comps.connectors.1,
+                &comps.upsampler.0.id().sha256,
+                &comps.upsampler.1,
+                &comps.video_vae.0.id().sha256,
+                &comps.video_vae.1,
+                &comps.audio_vae.0.id().sha256,
+                &comps.audio_vae.1,
+                &comps.vocoder.0.id().sha256,
+                &comps.vocoder.1,
+                QuantPolicy::auto(),
+            ),
+            Err(_) => build_ltx25_warm_key(
+                ctx.device,
+                ctx.vram_budget_bytes,
+                &checkpoints.primary.id().sha256,
+                &checkpoints.primary.id().sha256,
+                "missing",
+                &checkpoints.primary.id().sha256,
+                "missing",
+                &checkpoints.primary.id().sha256,
+                "missing",
+                &checkpoints.primary.id().sha256,
+                "missing",
+                &checkpoints.primary.id().sha256,
+                "missing",
+                QuantPolicy::auto(),
+            ),
         }
-        Ok((Arc::new(combined), Arc::new(non_ic), ic_meta))
-    };
+    }
 
-    let quant_policy = QuantPolicy::auto();
-    let warm_key = build_ltx25_warm_key(
-        device,
-        vram_budget_bytes,
-        &checkpoints.primary.id().sha256,
-        &conn_ck.id().sha256,
-        &conn_name,
-        &up_ck.id().sha256,
-        &up_name,
-        &vvae_ck.id().sha256,
-        &vvae_name,
-        &avae_ck.id().sha256,
-        &avae_name,
-        &voc_ck.id().sha256,
-        &voc_name,
-        quant_policy.clone(),
-    );
+    fn load(bind: &AppBinding<'_>, _key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            let checkpoints = resolve_ltx25_checkpoints_from_binding(bind);
+            // Fail fast on ALL 5 required companions BEFORE allocating 22B DiT GPU VRAM.
+            let ResolvedLtx25Companions {
+                connectors: (conn_ck, conn_name),
+                upsampler: (up_ck, up_name),
+                video_vae: (vvae_ck, vvae_name),
+                audio_vae: (avae_ck, avae_name),
+                vocoder: (voc_ck, voc_name),
+            } = resolve_ltx25_required_companions(&checkpoints)?;
 
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::Ltx25(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::Ltx25(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmLtx25Runner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
             )?;
+            let quant_policy = QuantPolicy::auto();
 
             let dit_comp = checkpoints
                 .primary
@@ -3097,9 +3418,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let dit_weights = Ltx25Weights::load(&dit_cfg, &dit_loader)?;
-            let (lora_set, non_ic_loras, ic_meta) = load_user_loras()?;
-            let pipeline =
-                Ltx25Pipeline::new(Arc::clone(&engine), dit_weights, true).with_loras(lora_set);
+            let pipeline = Ltx25Pipeline::new(Arc::clone(&engine), dit_weights, true);
 
             let conn_cfg = Ltx25ConnectorsConfig::from_component(
                 conn_ck
@@ -3111,7 +3430,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
                 Arc::clone(&engine),
                 conn_ck,
                 &conn_name,
-                quant_policy.clone(),
+                quant_policy,
             )?;
             let connectors = Ltx25TextConnectors::load(conn_cfg, &conn_loader)
                 .map_err(|e| Error::Config(e.to_string()))?;
@@ -3183,115 +3502,221 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
                 video_vae,
                 audio_vae,
                 vocoder,
-                active_adapters: requested_adapters.clone(),
-                active_ic_meta: ic_meta,
-                active_non_ic_loras: non_ic_loras,
+                active_adapters: Vec::new(),
+                active_ic_meta: Ltx25IcLoraMetadata::default(),
+                active_non_ic_loras: LoraSet::empty_arc(),
             })
-        },
-    )?;
-    if lease.active_adapters != requested_adapters {
-        let t_swap = Instant::now();
-        let (lora_set, non_ic_loras, ic_meta) = load_user_loras()?;
-        lease.pipeline.set_loras(lora_set);
-        lease.active_adapters = requested_adapters.clone();
-        lease.active_ic_meta = ic_meta;
-        lease.active_non_ic_loras = non_ic_loras;
-        tracing::info!(
-            tensorfs_lora_slots = lora_slots.len(),
-            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-            "ltx-2.5 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-        );
-    }
-    let warm = &mut *lease;
-
-    // Load required DFR detailing IC-LoRA (`Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler`
-    // at verbatim strength `0.5`) and compose with active user LoRAs for DFR Stage 2 + Epilogue.
-    // Fail loudly rather than silently running IC-LoRA guide conditioning against an unadapted base DiT.
-    let (detailing_loras, detailing_ic_meta) = if req.dfr {
-        if let Some(ref det_ck) = checkpoints.detailing_lora {
-            let extra = crate::lora_slots::load_transformer_lora_set(
-                "ltx-2.5-dfr",
-                &[(
-                    "detailing_lora".to_owned(),
-                    Arc::clone(det_ck),
-                    DFR_DETAILING_LORA_STRENGTH,
-                )],
-            )?;
-            let meta = det_ck
-                .component("transformer")
-                .map(read_ic_lora_metadata_from_component)
-                .unwrap_or_default();
-            (Some(compose_lora_sets(warm.pipeline.loras(), &extra)), meta)
-        } else {
-            tracing::warn!(
-                width = req.width,
-                height = req.height,
-                spatial_upscalings = req.spatial_upscalings,
-                "LTX-2.5 DFR requested without a detailing IC-LoRA bound; refusing silent unadapted run"
-            );
-            return Err(Error::Config(
-                "LTX-2.5 DFR (`dfr: true` / `resolution: \"4k\"`) requires the detailing IC-LoRA \
-                 (`Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler`); bind a \
-                 `detailing_lora`/`dfr_lora`/`pixel_spatial_upscaler` model slot"
-                    .into(),
-            ));
         }
-    } else {
-        (None, Ltx25IcLoraMetadata::default())
-    };
-
-    // Attach multi-rank Ulysses Sequence Parallelism driver when scheduled across >1 GPU.
-    if target_devices.len() > 1
-        && let Some(ulysses) = ulysses_runtime
-    {
-        tracing::info!(
-            target_devices = ?target_devices,
-            world_size = target_devices.len(),
-            "ltx-2.5 attaching multi-GPU Ulysses Sequence Parallelism driver"
-        );
-        warm.pipeline
-            .set_multi_rank_driver(Some(Arc::new(UlyssesLtx25Driver {
-                target_devices: target_devices.to_vec(),
-                ulysses_runtime: ulysses,
-                primary_checkpoint: Arc::clone(&checkpoints.primary),
-                vram_budget_bytes,
-                vram_cap_bytes,
-                sidecar_path: sidecar_path.to_path_buf(),
-                quant_policy,
-            })));
-    } else {
-        warm.pipeline.set_multi_rank_driver(None);
-        warm.pipeline.set_dist(None);
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, ctx);
+            Err(Error::Unsupported(
+                "ltx25 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
     }
 
-    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
-    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
-    let _incoming_engine_guard = llm_cache
-        .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.pipeline.engine())));
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let bind = ctx.binding();
+            let checkpoints = resolve_ltx25_checkpoints_from_binding(bind);
+            let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+                &bind.primary_checkpoint,
+                bind.active_slots().filter(|(k, _)| {
+                    !matches!(k.rsplit('.').next().unwrap_or(k), "full" | "model")
+                        && !is_ltx25_detailing_slot(k)
+                }),
+            );
+            let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let mut combined = LoraSet::empty();
+                let mut non_ic = LoraSet::empty();
+                let mut ic_meta = Ltx25IcLoraMetadata::default();
+                for slot in &lora_slots {
+                    let slot_meta = slot
+                        .1
+                        .component("transformer")
+                        .map(read_ic_lora_metadata_from_component)
+                        .unwrap_or_default();
+                    ic_meta = ic_meta
+                        .merge(slot_meta)
+                        .map_err(|e| Error::Config(e.to_string()))?;
+                    let slot_set = crate::lora_slots::load_transformer_lora_set(
+                        "ltx-2.5",
+                        std::slice::from_ref(slot),
+                    )?;
+                    let slot_is_ic = is_ic_lora_adapter(&slot.0, slot_meta);
+                    for ad in slot_set.adapters() {
+                        combined.push(ad.clone());
+                        if !slot_is_ic
+                            && !is_ic_lora_adapter(&ad.name, Ltx25IcLoraMetadata::default())
+                        {
+                            non_ic.push(ad.clone());
+                        }
+                    }
+                }
+                runner.pipeline.set_loras(Arc::new(combined));
+                runner.active_adapters = requested_adapters;
+                runner.active_ic_meta = ic_meta;
+                runner.active_non_ic_loras = Arc::new(non_ic);
+                tracing::info!(
+                    tensorfs_lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "ltx-2.5 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
 
-    let res = execute_ltx25_with_components_extended(
-        request_id,
-        req,
-        &mut warm.connectors,
-        &mut warm.pipeline,
-        &warm.upsampler,
-        &warm.video_vae,
-        &warm.audio_vae,
-        &warm.vocoder,
-        warm.active_ic_meta,
-        Some(Arc::clone(&warm.active_non_ic_loras)),
-        detailing_loras,
-        detailing_ic_meta,
-        llm_cfg,
-        llm_cache,
-        work_dir,
-        cancel_flag,
-        writer,
-    );
-    warm.pipeline.set_multi_rank_driver(None);
-    warm.pipeline.set_dist(None);
-    lease.finish_result(&res);
-    res
+            let (detailing_loras, detailing_ic_meta) = if req.dfr {
+                if let Some(ref det_ck) = checkpoints.detailing_lora {
+                    let extra = crate::lora_slots::load_transformer_lora_set(
+                        "ltx-2.5-dfr",
+                        &[(
+                            "detailing_lora".to_owned(),
+                            Arc::clone(det_ck),
+                            DFR_DETAILING_LORA_STRENGTH,
+                        )],
+                    )?;
+                    let meta = det_ck
+                        .component("transformer")
+                        .map(read_ic_lora_metadata_from_component)
+                        .unwrap_or_default();
+                    (Some(compose_lora_sets(runner.pipeline.loras(), &extra)), meta)
+                } else {
+                    tracing::warn!(
+                        width = req.width,
+                        height = req.height,
+                        spatial_upscalings = req.spatial_upscalings,
+                        "LTX-2.5 DFR requested without a detailing IC-LoRA bound; refusing silent unadapted run"
+                    );
+                    return Err(Error::Config(
+                        "LTX-2.5 DFR (`dfr: true` / `resolution: \"4k\"`) requires the detailing IC-LoRA \
+                         (`Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler`); bind a \
+                         `detailing_lora`/`dfr_lora`/`pixel_spatial_upscaler` model slot"
+                            .into(),
+                    ));
+                }
+            } else {
+                (None, Ltx25IcLoraMetadata::default())
+            };
+
+            let policies = ctx.policies().clone();
+            let target_devices = ctx.target_devices();
+            let effective_devices: Vec<i32> = if target_devices.is_empty() {
+                vec![policies.device]
+            } else {
+                target_devices.to_vec()
+            };
+            // Resolve `llm_cfg` and allocate `work_dir` BEFORE attaching the multi-rank driver so
+            // any early `?` error can never leave a stale driver attached on the warm runner.
+            let llm_cfg = ctx
+                .llm_cfg()
+                .ok_or_else(|| Error::Config("ltx25 RunCtx missing llm_cfg".into()))?
+                .clone();
+            let llm_cache = ctx.llm_cache();
+            let _incoming_engine_guard = llm_cache.map(|cache| {
+                cache.register_incoming_engine_scoped(Arc::clone(runner.pipeline.engine()))
+            });
+            let work_dir = ctx.create_work_dir()?;
+            let request_id = ctx.request_id().to_owned();
+            let cancel_flag = ctx.cancel_token();
+
+            if effective_devices.len() > 1
+                && let Some(ulysses) = ctx.ulysses_runtime()
+            {
+                tracing::info!(
+                    target_devices = ?effective_devices,
+                    world_size = effective_devices.len(),
+                    "ltx-2.5 attaching multi-GPU Ulysses Sequence Parallelism driver"
+                );
+                runner
+                    .pipeline
+                    .set_multi_rank_driver(Some(Arc::new(UlyssesLtx25Driver {
+                        target_devices: effective_devices,
+                        ulysses_runtime: ulysses,
+                        primary_checkpoint: Arc::clone(&checkpoints.primary),
+                        vram_budget_bytes: policies.vram_budget_bytes,
+                        vram_cap_bytes: policies.vram_cap_bytes,
+                        sidecar_path: policies.sidecar_path.clone(),
+                        quant_policy: QuantPolicy::auto(),
+                    })));
+            } else {
+                runner.pipeline.set_multi_rank_driver(None);
+                runner.pipeline.set_dist(None);
+            }
+
+            let res = execute_ltx25_with_components_extended(
+                &request_id,
+                &req,
+                &mut runner.connectors,
+                &mut runner.pipeline,
+                &runner.upsampler,
+                &runner.video_vae,
+                &runner.audio_vae,
+                &runner.vocoder,
+                runner.active_ic_meta,
+                Some(Arc::clone(&runner.active_non_ic_loras)),
+                detailing_loras,
+                detailing_ic_meta,
+                &llm_cfg,
+                llm_cache,
+                work_dir.path(),
+                cancel_flag,
+                ctx.writer_mut(),
+            );
+            runner.pipeline.set_multi_rank_driver(None);
+            runner.pipeline.set_dist(None);
+            let out = res?;
+
+            if out.cancelled {
+                return Ok(AppOutputs::Cancelled {
+                    peak_vram_bytes: out.peak_vram_bytes,
+                });
+            }
+
+            let mut video_fields = BTreeMap::new();
+            video_fields.insert("num_frames".into(), json!(out.num_frames));
+            video_fields.insert("fps".into(), json!(out.fps));
+            video_fields.insert("has_audio".into(), json!(out.has_audio));
+            video_fields.insert("audio_sample_rate".into(), json!(out.audio_sample_rate));
+            video_fields.insert("seed".into(), json!(out.seed));
+
+            let mut extra_doc_fields = BTreeMap::new();
+            extra_doc_fields.insert("width".into(), json!(out.width));
+            extra_doc_fields.insert("height".into(), json!(out.height));
+            extra_doc_fields.insert("num_frames".into(), json!(out.num_frames));
+            extra_doc_fields.insert("fps".into(), json!(out.fps));
+            extra_doc_fields.insert("has_audio".into(), json!(out.has_audio));
+            extra_doc_fields.insert("seed".into(), json!(out.seed));
+            if let Some(prompt) = out.effective_prompt {
+                extra_doc_fields.insert("prompt".into(), json!(prompt));
+            }
+
+            Ok(AppOutputs::Video {
+                bytes: out.mp4_bytes,
+                media_type: "video/mp4",
+                width: out.width,
+                height: out.height,
+                model_override: None,
+                video_fields,
+                sidecars: Vec::new(),
+                extra_doc_fields,
+                peak_vram_bytes: out.peak_vram_bytes,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "ltx25 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 }
 
 /// Write LTX-2.5 MP4 artifact into `<spool>/video-0` and canonical `result.canonical`,

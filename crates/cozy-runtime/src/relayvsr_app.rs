@@ -8,6 +8,7 @@
 //!   letterbox canvas, input MP4 frame decoding + MP4 H.264 muxing (`video-0`), and Engine
 //!   spool custody (`result.canonical`).
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
@@ -21,38 +22,38 @@ use strassen_media::mux::{
     DecodedAudioStereoF32, Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig,
 };
 use relayvsr::{
-    AspectRatio, DEFAULT_WINDOW_SIZE, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE, RelayVsrPipeline,
-    Resolution, RgbFrame, UpscaleOptions, output_sizes,
+    AspectRatio, DEFAULT_WINDOW_SIZE, FLASH_COMPONENT_NAME, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE,
+    RelayVsrPipeline, Resolution, RgbFrame, UpscaleOptions, looks_like_flash_vsr_component,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
-use strassen::{Error, Result};
+use strassen::{DenoiseGeometry, Error, Result};
 use tensorfs::sha256::hex_digest;
+use tensorfs::store::Checkpoint;
 
+use crate::llm_client::LlmHiddenStateQuery;
 use crate::media_io::{StagedInputError, StagedInputs};
-use crate::minimax_h3_app::resize_rgb8;
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
+};
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
 };
 use crate::warm_cache::WarmRunnerKey;
-#[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
-use relayvsr::{
-    FLASH_COMPONENT_NAME, FlashVsrConfig, RelayVsrConfig, WAN_COMPONENT_NAME, WanVsrConfig,
-    looks_like_flash_vsr_component,
-};
+use relayvsr::{FlashVsrConfig, RelayVsrConfig, WAN_COMPONENT_NAME, WanVsrConfig};
 #[cfg(feature = "cuda")]
-use strassen::engine::{Engine, EngineConfig};
+use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
 use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
-#[cfg(feature = "cuda")]
-use tensorfs::store::Checkpoint;
 
 /// Video input source supporting staged Engine `Invoke.inputs` files or in-process RGB8 frames
 /// (for tests; never parsed from untrusted request JSON).
@@ -414,7 +415,7 @@ fn mux_relayvsr_mp4(
 
 /// Execute `relayvsr` against a pre-loaded [`RelayVsrPipeline`] (works on both CPU and CUDA).
 #[allow(clippy::too_many_arguments)]
-pub fn execute_relayvsr_with_pipeline<W: Write>(
+pub fn execute_relayvsr_with_pipeline<W: Write + ?Sized>(
     request_id: &str,
     req: &RelayVsrRequest,
     pipeline: &mut RelayVsrPipeline,
@@ -511,47 +512,64 @@ pub(crate) fn build_relayvsr_warm_key(
 ///
 /// Field declaration order is safety-critical: `pipeline` (cached `StepGraph`s + fixed-VA
 /// staging tensors) drops BEFORE `ctx` (shared scratch arena) and `engine`.
-#[cfg(feature = "cuda")]
-pub(crate) struct WarmRelayVsrRunner {
+pub struct WarmRelayVsrRunner {
+    #[cfg(feature = "cuda")]
     pipeline: RelayVsrPipeline,
+    #[cfg(feature = "cuda")]
     ctx: Option<StepCtx>,
+    #[cfg(feature = "cuda")]
     engine: Arc<Engine>,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmRelayVsrRunner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        if self.engine.is_cuda() {
-            let _ = self.engine.sync_compute();
+impl Runner for WarmRelayVsrRunner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            vec![Arc::clone(&self.engine)]
         }
-        self.pipeline.clear_ephemera();
-        self.ctx = None;
-        self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engine.use_vmm_streaming()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            if self.engine.is_cuda() {
+                let _ = self.engine.sync_compute();
+            }
+            self.pipeline.clear_ephemera();
+            self.ctx = None;
+            self.engine.release_ephemeral_buffers();
+            self.engine.reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::RelayVsr`.
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_relayvsr_real_gpu_pipeline<W: Write>(
-    request_id: &str,
-    req: &RelayVsrRequest,
-    primary_checkpoint: Arc<Checkpoint>,
-    flash_vsr_checkpoint: Option<Arc<Checkpoint>>,
-    warm_cache: &ConstructionWarmCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    work_dir: &Path,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<RelayVsrOutput> {
+fn resolve_relayvsr_flash_component(
+    primary_checkpoint: &Arc<Checkpoint>,
+    flash_vsr_checkpoint: Option<&Arc<Checkpoint>>,
+) -> Result<(Arc<Checkpoint>, String)> {
     let find_flash = |ck: &Arc<Checkpoint>| -> Option<String> {
         if let Some(c) = ck.header().component(FLASH_COMPONENT_NAME)
             && looks_like_flash_vsr_component(c)
@@ -564,53 +582,166 @@ pub(crate) fn run_relayvsr_real_gpu_pipeline<W: Write>(
             .find(|c| looks_like_flash_vsr_component(c))
             .map(|c| c.name.clone())
     };
-
-    let (flash_ck, flash_comp_name) = if let Some(fck) = flash_vsr_checkpoint {
-        let name = find_flash(&fck).ok_or_else(|| {
+    if let Some(fck) = flash_vsr_checkpoint {
+        let name = find_flash(fck).ok_or_else(|| {
             Error::Config(
                 "relayvsr flash binding does not contain a valid `flash` (FlashVSR) component"
                     .into(),
             )
         })?;
-        (fck, name)
-    } else if let Some(name) = find_flash(&primary_checkpoint) {
-        (Arc::clone(&primary_checkpoint), name)
+        Ok((Arc::clone(fck), name))
+    } else if let Some(name) = find_flash(primary_checkpoint) {
+        Ok((Arc::clone(primary_checkpoint), name))
     } else {
-        return Err(Error::Config(
+        Err(Error::Config(
             "relayvsr is missing required companion `flash` (FlashVSR) component in Load.models"
                 .into(),
-        ));
-    };
+        ))
+    }
+}
 
-    let quant_policy = QuantPolicy::auto();
-    let warm_key = build_relayvsr_warm_key(
-        device,
-        vram_budget_bytes,
-        &primary_checkpoint.id().sha256,
-        &flash_ck.id().sha256,
-        &flash_comp_name,
-        quant_policy.clone(),
-    );
+/// Strict serde wire schema for `relay-vsr` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RelayVsrWireRequest {
+    #[serde(default)]
+    video: Option<Value>,
+    #[serde(default)]
+    input: Option<Value>,
+    #[serde(default)]
+    resolution: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    window_size: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    fps: Option<Value>,
+}
 
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::RelayVsr(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::RelayVsr(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmRelayVsrRunner> {
-            let engine = Engine::cuda(
-                EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+impl<'de> Deserialize<'de> for RelayVsrRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+        let _wire: RelayVsrWireRequest =
+            serde_json::from_value(sanitized.clone()).map_err(serde::de::Error::custom)?;
+        Self::from_payload(&sanitized, "upscale", &StagedInputs::empty())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// `ModelApp` implementation for `relay-vsr` (`cr-362`).
+pub struct RelayVsrApp;
+
+const RELAYVSR_FIELDS: &[&str] = &[
+    "video",
+    "input",
+    "resolution",
+    "aspect_ratio",
+    "window_size",
+    "seed",
+    "fps",
+];
+
+const RELAYVSR_ENTRYPOINTS: &[EntrypointSchema] = &[EntrypointSchema {
+    name: "upscale",
+    aliases: &[""],
+    fields: RELAYVSR_FIELDS,
+}];
+
+impl ModelApp for RelayVsrApp {
+    const FAMILY: &'static str = "relay-vsr";
+    type Request = RelayVsrRequest;
+    type Runner = WarmRelayVsrRunner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: RELAYVSR_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        _meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        let _wire: RelayVsrWireRequest = serde_json::from_value(normalized.clone())
+            .map_err(|e| format!("invalid relay-vsr request: {e}"))?;
+        let req = RelayVsrRequest::from_payload(&normalized, entrypoint, staged)?;
+        Ok((req, Vec::new(), None))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.resolve_inputs(staged)
+    }
+
+    fn denoise_geometry(_req: &Self::Request) -> Option<DenoiseGeometry> {
+        Some(DenoiseGeometry::image_1024())
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = req.summary_features();
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        features
+    }
+
+    fn key(bind: &AppBinding<'_>, _req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        match resolve_relayvsr_flash_component(
+            &bind.primary_checkpoint,
+            bind.flash_vsr_checkpoint.as_ref(),
+        ) {
+            Ok((flash_ck, flash_comp_name)) => build_relayvsr_warm_key(
+                ctx.device,
+                ctx.vram_budget_bytes,
+                &bind.primary_checkpoint.id().sha256,
+                &flash_ck.id().sha256,
+                &flash_comp_name,
+                QuantPolicy::auto(),
+            ),
+            Err(_) => build_relayvsr_warm_key(
+                ctx.device,
+                ctx.vram_budget_bytes,
+                &bind.primary_checkpoint.id().sha256,
+                &bind.primary_checkpoint.id().sha256,
+                "missing",
+                QuantPolicy::auto(),
+            ),
+        }
+    }
+
+    fn load(bind: &AppBinding<'_>, _key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            // Fail fast on missing companion `flash` (FlashVSR) BEFORE allocating WanVSR GPU VRAM.
+            let (flash_ck, flash_comp_name) = resolve_relayvsr_flash_component(
+                &bind.primary_checkpoint,
+                bind.flash_vsr_checkpoint.as_ref(),
             )?;
 
-            let wan_comp = primary_checkpoint
+            let wan_comp = bind
+                .primary_checkpoint
                 .component(WAN_COMPONENT_NAME)
                 .map_err(|e| Error::Weights(e.to_string()))?;
             let wan_cfg = WanVsrConfig::from_component(wan_comp)?;
@@ -626,9 +757,17 @@ pub(crate) fn run_relayvsr_real_gpu_pipeline<W: Write>(
             };
             cfg.validate()?;
 
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
+            )?;
+            let quant_policy = QuantPolicy::auto();
+
             let wan_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
-                Arc::clone(&primary_checkpoint),
+                Arc::clone(&bind.primary_checkpoint),
                 WAN_COMPONENT_NAME,
                 quant_policy,
             )?
@@ -646,35 +785,88 @@ pub(crate) fn run_relayvsr_real_gpu_pipeline<W: Write>(
                 ctx: None,
                 engine,
             })
-        },
-    )?;
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, ctx);
+            Err(Error::Unsupported(
+                "relay-vsr requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 
-    let res = {
-        let warm = &mut *lease;
-        let ctx = match warm.ctx.as_mut() {
-            Some(existing) => {
-                existing.set_cancel(Arc::clone(&cancel_flag));
-                existing.begin_step();
-                existing
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let work_dir = ctx.create_work_dir()?;
+            let request_id = ctx.request_id().to_owned();
+            let cancel_flag = ctx.cancel_token();
+            let step_ctx = match runner.ctx.as_mut() {
+                Some(existing) => {
+                    existing.set_cancel(Arc::clone(&cancel_flag));
+                    existing.begin_step();
+                    existing
+                }
+                None => {
+                    let fresh =
+                        StepCtx::with_engine(Arc::clone(&runner.engine), 64 * 1024 * 1024)?
+                            .with_cancel(Arc::clone(&cancel_flag));
+                    runner.ctx.insert(fresh)
+                }
+            };
+            let out = execute_relayvsr_with_pipeline(
+                &request_id,
+                &req,
+                &mut runner.pipeline,
+                step_ctx,
+                work_dir.path(),
+                &cancel_flag,
+                ctx.writer_mut(),
+            )?;
+            if out.cancelled {
+                return Ok(AppOutputs::Cancelled {
+                    peak_vram_bytes: out.peak_vram_bytes,
+                });
             }
-            None => {
-                let fresh = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?
-                    .with_cancel(Arc::clone(&cancel_flag));
-                warm.ctx.insert(fresh)
-            }
-        };
-        execute_relayvsr_with_pipeline(
-            request_id,
-            req,
-            &mut warm.pipeline,
-            ctx,
-            work_dir,
-            &cancel_flag,
-            writer,
-        )
-    };
-    lease.finish_result(&res);
-    res
+            let mut video_fields = BTreeMap::new();
+            video_fields.insert("num_frames".into(), json!(out.num_frames));
+            video_fields.insert("fps".into(), json!(out.fps));
+            video_fields.insert("seed".into(), json!(out.seed));
+
+            let mut extra_doc_fields = BTreeMap::new();
+            extra_doc_fields.insert("resolution".into(), json!(req.resolution.as_str()));
+            extra_doc_fields.insert("keyframes_generated".into(), json!(out.keyframes_generated));
+            extra_doc_fields.insert("warnings".into(), json!(out.warnings));
+            extra_doc_fields.insert("width".into(), json!(out.width));
+            extra_doc_fields.insert("height".into(), json!(out.height));
+            extra_doc_fields.insert("num_frames".into(), json!(out.num_frames));
+            extra_doc_fields.insert("fps".into(), json!(out.fps));
+            extra_doc_fields.insert("seed".into(), json!(out.seed));
+
+            Ok(AppOutputs::Video {
+                bytes: out.mp4_bytes,
+                media_type: "video/mp4",
+                width: out.width,
+                height: out.height,
+                model_override: None,
+                video_fields,
+                sidecars: Vec::new(),
+                extra_doc_fields,
+                peak_vram_bytes: out.peak_vram_bytes,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "relay-vsr requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 }
 
 /// Write `relayvsr` MP4 artifact into `<spool>/video-0` and canonical `result.canonical`,
