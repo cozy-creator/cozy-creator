@@ -165,6 +165,172 @@ pub fn normalize_gpu_id(raw: &str) -> String {
     }
 }
 
+/// Canonical reference exact attention kernel ID used as the quality & speedup baseline.
+pub const EXACT_REF_KERNEL_ID: &str = "cudnn9";
+
+/// Minimum luminance SSIM expected when comparing an exact kernel (`is_lossy == false`) against
+/// the `cudnn9` reference baseline; lower values flag unexpected numerical drift.
+pub const EXACT_KERNEL_MIN_SSIM: f64 = 0.995;
+
+/// Minimum luminance SSIM vs exact `cudnn9` reference required for a lossy kernel to pass the
+/// quality floor for Data-Driven Winner selection.
+pub const LOSSY_QUALITY_FLOOR_SSIM: f64 = 0.85;
+
+/// Minimum VIEScore Overall delta (`candidate - cudnn9_ref`) required for a lossy kernel to pass
+/// the quality floor when VLM judging is enabled.
+pub const LOSSY_QUALITY_FLOOR_VIE_DELTA: f64 = -0.3;
+
+/// Kernel setting specification swept across GPUs and models in `cozy-eval bench kernel-sweep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct KernelSettingSpec {
+    /// Canonical kernel setting identifier (e.g. `"cudnn9"`, `"fa2"`, `"fp16-accum"`, `"int8-dense"`).
+    pub id: &'static str,
+    /// Human-readable display label shown in tables and reports.
+    pub label: &'static str,
+    /// Explicit CLI value passed via `cozy run --attention-kernel <kernel>` (zero env vars).
+    pub cli_attention_kernel: Option<&'static str>,
+    /// Optional explicit CLI profile pin (`--attention-kernel profile=<profile>`).
+    pub cli_profile: Option<&'static str>,
+    /// Whether this kernel performs lossy/quantized computation (must be quality-scored vs `cudnn9`).
+    pub is_lossy: bool,
+    /// Supported CUDA SM architectures (`"sm_80"`, `"sm_86"`, `"sm_89"`, `"sm_90"`, `"sm_100"`, `"sm_120"`).
+    pub supported_arches: &'static [&'static str],
+    /// Concise technical notes surfaced in CLI summaries and Tab 5.
+    pub notes: &'static str,
+}
+
+impl KernelSettingSpec {
+    /// Whether this kernel setting is supported on the given CUDA SM arch string (e.g. `"sm_120"`).
+    pub fn supports_arch(&self, arch: &str) -> bool {
+        let norm = arch.trim().to_ascii_lowercase();
+        self.supported_arches
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&norm))
+    }
+
+    /// Resolve the explicit `--attention-kernel` CLI pin argument for this setting (zero env vars).
+    pub fn cli_pin_arg(&self) -> Option<String> {
+        if let Some(k) = self.cli_attention_kernel {
+            Some(k.to_owned())
+        } else {
+            self.cli_profile.map(|p| format!("profile={p}"))
+        }
+    }
+
+    /// Strassen telemetry kernel names that satisfy this kernel setting pin.
+    pub fn expected_observed_tokens(&self) -> &'static [&'static str] {
+        match self.id {
+            "cudnn9" => &["cudnn9", "cudnn9-gqa", "cudnn9-causal", "cudnn"],
+            "fa2" => &["fa2", "fa2-mma", "fa2-scalar", "flash-attn2"],
+            "fp16-accum" => &["fp16-accum", "fa2-fp16-accum", "fa2-mma-fp16"],
+            "int8-dense" => &["int8-dense"],
+            "sol-int8" => &["sol-int8"],
+            "sage2-fp8" => &["sage2-fp8", "sage2", "sage-attn"],
+            "sol-wgmma" => &["sol-wgmma", "sol-sage2"],
+            "sol-tcgen05" => &["sol-tcgen05", "sol-fp8"],
+            _ => &[],
+        }
+    }
+}
+
+/// Canonical catalog of exact and lossy attention kernel settings benchmarked for speed × quality.
+pub const KERNEL_SETTINGS: &[KernelSettingSpec] = &[
+    // Exact kernels (`is_lossy: false`)
+    KernelSettingSpec {
+        id: "cudnn9",
+        label: "cuDNN 9 (Exact Ref)",
+        cli_attention_kernel: Some("cudnn9"),
+        cli_profile: None,
+        is_lossy: false,
+        supported_arches: &["sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_120"],
+        notes: "Reference exact BF16/FP16 cuDNN 9 attention baseline",
+    },
+    KernelSettingSpec {
+        id: "fa2",
+        label: "FlashAttention-2 (Exact)",
+        cli_attention_kernel: Some("fa2"),
+        cli_profile: None,
+        is_lossy: false,
+        supported_arches: &["sm_80", "sm_86", "sm_89", "sm_120"],
+        notes: "Exact FlashAttention-2 MMA attention kernel",
+    },
+    KernelSettingSpec {
+        id: "fp16-accum",
+        label: "FP16-Accum (Exact GeForce)",
+        cli_attention_kernel: Some("fp16-accum"),
+        cli_profile: None,
+        is_lossy: false,
+        supported_arches: &["sm_86", "sm_89", "sm_120"],
+        notes: "Exact GeForce FP16-accum FlashAttention",
+    },
+    // Lossy / quantized kernels (`is_lossy: true` — quality-gated vs `cudnn9`)
+    KernelSettingSpec {
+        id: "int8-dense",
+        label: "INT8 Dense (Lossy)",
+        cli_attention_kernel: Some("int8-dense"),
+        cli_profile: None,
+        is_lossy: true,
+        supported_arches: &["sm_80", "sm_86", "sm_89", "sm_120"],
+        notes: "Quantized INT8 dense attention (lossy; quality-scored vs cudnn9)",
+    },
+    KernelSettingSpec {
+        id: "sol-int8",
+        label: "SOL INT8 (Lossy · H3 Video)",
+        cli_attention_kernel: Some("sol-int8"),
+        cli_profile: None,
+        is_lossy: true,
+        supported_arches: &["sm_80", "sm_86", "sm_89", "sm_120"],
+        notes: "SOL INT8 attention for H3 video (lossy; quality-scored vs cudnn9)",
+    },
+    KernelSettingSpec {
+        id: "sage2-fp8",
+        label: "SageAttention2 FP8 (Lossy)",
+        cli_attention_kernel: Some("sage2-fp8"),
+        cli_profile: None,
+        is_lossy: true,
+        supported_arches: &["sm_90", "sm_100"],
+        notes: "SageAttention2 FP8 quantized attention on Hopper/Blackwell DC (lossy)",
+    },
+    KernelSettingSpec {
+        id: "sol-wgmma",
+        label: "SOL WGMMA (Lossy · H3 Video)",
+        cli_attention_kernel: Some("sol-wgmma"),
+        cli_profile: None,
+        is_lossy: true,
+        supported_arches: &["sm_90"],
+        notes: "Hopper sm_90 WGMMA SOL attention for H3 video (lossy)",
+    },
+    KernelSettingSpec {
+        id: "sol-tcgen05",
+        label: "SOL tcgen05 (Lossy · H3 Video)",
+        cli_attention_kernel: Some("sol-tcgen05"),
+        cli_profile: None,
+        is_lossy: true,
+        supported_arches: &["sm_100"],
+        notes: "Blackwell sm_100 tcgen05 SOL attention for H3 video (lossy)",
+    },
+];
+
+/// Normalize a raw kernel setting ID (`_`/whitespace -> `-`, lowercase).
+pub fn normalize_kernel_setting_id(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace(['_', ' '], "-")
+}
+
+/// Look up a [`KernelSettingSpec`] by canonical ID or underscore/case variant.
+pub fn find_kernel_setting(id: &str) -> Option<&'static KernelSettingSpec> {
+    let norm = normalize_kernel_setting_id(id);
+    KERNEL_SETTINGS.iter().find(|k| k.id == norm)
+}
+
+/// Return all [`KERNEL_SETTINGS`] supported on `arch` (e.g. `"sm_86"`, `"sm_89"`, `"sm_90"`,
+/// `"sm_100"`, `"sm_120"`), preserving canonical order (`cudnn9` exact reference first).
+pub fn kernel_settings_for_arch(arch: &str) -> Vec<&'static KernelSettingSpec> {
+    KERNEL_SETTINGS
+        .iter()
+        .filter(|k| k.supports_arch(arch))
+        .collect()
+}
+
 /// A benchmark prompt case (image or video) with optional references, OCR targets, and sizing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PromptCase {
@@ -1010,18 +1176,23 @@ impl KernelTelemetry {
         let sources: Vec<&Value> = [
             Some(root),
             root.get("telemetry"),
+            root.get("strassen_telemetry"),
             root.get("diagnostics"),
             root.get("metrics"),
             root.get("execution"),
             root.get("run"),
             root.get("run").and_then(|r| r.get("telemetry")),
+            root.get("run").and_then(|r| r.get("strassen_telemetry")),
+            root.get("run").and_then(|r| r.get("execution")),
             root.get("result").and_then(|r| r.get("telemetry")),
+            root.get("result").and_then(|r| r.get("strassen_telemetry")),
+            root.get("result").and_then(|r| r.get("execution")),
         ]
         .into_iter()
         .flatten()
         .collect();
 
-        for src in sources {
+        for src in &sources {
             if let Some(arr) = src.get("attention_applied").and_then(Value::as_array) {
                 for item in arr {
                     if let Some(s) = item.as_str()
@@ -1043,6 +1214,65 @@ impl KernelTelemetry {
                 for (k, v) in obj {
                     if let Some(n) = v.as_u64() {
                         *tel.attention_selected.entry(k.clone()).or_insert(0) += n;
+                    }
+                }
+            }
+            // Also accept `strassen_telemetry.attention` as `{kernel: count}` or `[kernel, ...]`.
+            if let Some(attn_val) = src.get("attention") {
+                if let Some(obj) = attn_val.as_object() {
+                    if let Some(kernels) = obj.get("kernels").and_then(Value::as_array) {
+                        for kobj in kernels {
+                            if let Some(kname) = kobj.get("kernel").and_then(Value::as_str) {
+                                let served = kobj
+                                    .get("served")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or_else(|| {
+                                        kobj.get("state").and_then(Value::as_str) == Some("served")
+                                    });
+                                let count = kobj
+                                    .get("calls")
+                                    .and_then(Value::as_u64)
+                                    .or_else(|| {
+                                        kobj.get("detail")
+                                            .and_then(Value::as_str)
+                                            .and_then(parse_leading_u64)
+                                    })
+                                    .unwrap_or(1);
+                                if served {
+                                    let entry =
+                                        tel.attention_selected.entry(kname.to_owned()).or_insert(0);
+                                    if *entry == 0 {
+                                        *entry = count;
+                                    }
+                                } else if kobj.get("state").and_then(Value::as_str)
+                                    == Some("fallback")
+                                {
+                                    let entry =
+                                        tel.attention_fallback.entry(kname.to_owned()).or_insert(0);
+                                    if *entry == 0 {
+                                        *entry = count;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (k, v) in obj {
+                            if let Some(n) = v.as_u64() {
+                                let entry = tel.attention_selected.entry(k.clone()).or_insert(0);
+                                if *entry == 0 {
+                                    *entry = n;
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(arr) = attn_val.as_array() {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            let entry = tel.attention_selected.entry(s.to_owned()).or_insert(0);
+                            if *entry == 0 {
+                                *entry = 1;
+                            }
+                        }
                     }
                 }
             }
@@ -1114,6 +1344,99 @@ impl KernelTelemetry {
                     }
                 }
             }
+
+            // Parse `observations` emitted by Strassen/cozy-runtime (`attention.selected`,
+            // `attention.fallback`, `gemm.selected`, `kernel.step_graph`, `kernel.varena`).
+            if let Some(obs_arr) = src.get("observations").and_then(Value::as_array) {
+                ingest_observations_array(obs_arr, &mut tel);
+            }
+
+            // Parse `execution.gpus[].attention.kernels[]` emitted by cozy-runtime frames.
+            if let Some(gpus) = src.get("gpus").and_then(Value::as_array) {
+                for gpu in gpus {
+                    if let Some(kernels) = gpu
+                        .get("attention")
+                        .and_then(|a| a.get("kernels"))
+                        .and_then(Value::as_array)
+                    {
+                        for kobj in kernels {
+                            let Some(kname) = kobj.get("kernel").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let count = kobj
+                                .get("calls")
+                                .and_then(Value::as_u64)
+                                .or_else(|| {
+                                    kobj.get("detail")
+                                        .and_then(Value::as_str)
+                                        .and_then(parse_leading_u64)
+                                })
+                                .unwrap_or(1);
+                            let served = kobj
+                                .get("served")
+                                .and_then(Value::as_bool)
+                                .unwrap_or_else(|| {
+                                    kobj.get("state").and_then(Value::as_str) == Some("served")
+                                });
+                            if served {
+                                let entry =
+                                    tel.attention_selected.entry(kname.to_owned()).or_insert(0);
+                                if *entry == 0 {
+                                    *entry = count;
+                                }
+                            } else if kobj.get("state").and_then(Value::as_str) == Some("fallback")
+                            {
+                                let entry =
+                                    tel.attention_fallback.entry(kname.to_owned()).or_insert(0);
+                                if *entry == 0 {
+                                    *entry = count;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Parse `residency.{notes, graphs}` emitted by cozy-runtime frames.
+            if let Some(res) = src.get("residency").and_then(Value::as_object) {
+                if tel.varena.is_empty()
+                    && let Some(notes) = res.get("notes").and_then(Value::as_object)
+                {
+                    for (k, v) in notes {
+                        tel.varena.insert(k.clone(), v.clone());
+                    }
+                }
+                if tel.step_graph.is_empty()
+                    && let Some(graphs) = res.get("graphs").and_then(Value::as_object)
+                {
+                    for (k, v) in graphs {
+                        tel.step_graph.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            // Parse `logs` entries for engine warnings (e.g. `"attention pin <k> was never applied"`).
+            if let Some(logs) = src.get("logs").and_then(Value::as_array) {
+                for entry in logs {
+                    let level = entry
+                        .get("level")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let text = entry
+                        .get("text")
+                        .or_else(|| entry.get("message"))
+                        .and_then(Value::as_str)
+                        .or_else(|| entry.as_str());
+                    if let Some(t) = text
+                        && (level.eq_ignore_ascii_case("warning")
+                            || level.eq_ignore_ascii_case("warn")
+                            || t.contains("was never applied"))
+                        && !tel.warnings.iter().any(|x| x == t)
+                    {
+                        tel.warnings.push(t.to_owned());
+                    }
+                }
+            }
         }
 
         // Also scan event / measurement arrays if present in `--full --json`.
@@ -1142,6 +1465,45 @@ impl KernelTelemetry {
         tel
     }
 
+    /// Return the distinct observed attention kernel names recorded in Strassen telemetry.
+    pub fn observed_attention_kernels(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .attention_selected
+            .iter()
+            .filter(|(_, count)| **count > 0)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for name in &self.attention_applied {
+            if name != "applied" && !out.iter().any(|x| x == name) {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+
+    /// Verify that the run receipt's Strassen telemetry confirms the requested [`KernelSettingSpec`]
+    /// was actually applied/dispatched.
+    pub fn pin_matches_setting(&self, setting: &KernelSettingSpec) -> bool {
+        if self
+            .warnings
+            .iter()
+            .any(|w| w.to_ascii_lowercase().contains("was never applied"))
+        {
+            return false;
+        }
+        let expected = setting.expected_observed_tokens();
+        let observed = self.observed_attention_kernels();
+        if !observed.is_empty() {
+            return observed.iter().any(|raw| {
+                let norm = normalize_kernel_setting_id(raw);
+                norm == setting.id || expected.iter().any(|tok| *tok == norm)
+            });
+        }
+        // Fallback for runtimes that only emit boolean `attention_applied: true` without
+        // per-kernel counts.
+        self.attention_applied.iter().any(|x| x == "applied")
+    }
+
     /// Inspect telemetry for kernel fallbacks, StepGraph eager drops, throttling, or warnings.
     pub fn alerts(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -1157,6 +1519,7 @@ impl KernelTelemetry {
             .step_graph
             .get("eager_drops")
             .or_else(|| self.step_graph.get("fallbacks"))
+            .or_else(|| self.step_graph.get("capture_fallbacks"))
             .and_then(Value::as_u64)
             && drops > 0
         {
@@ -1170,6 +1533,132 @@ impl KernelTelemetry {
         }
         out
     }
+}
+
+fn parse_leading_u64(s: &str) -> Option<u64> {
+    let digits: String = s
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+fn ingest_observations_array(obs_arr: &[Value], tel: &mut KernelTelemetry) {
+    for obs in obs_arr {
+        let Some(name) = obs.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let fields = obs.get("fields").and_then(Value::as_object);
+        match name {
+            "attention.selected" => {
+                let kernel = fields
+                    .and_then(|f| f.get("served").and_then(Value::as_str))
+                    .or_else(|| obs.get("value").and_then(Value::as_str));
+                let calls = fields
+                    .and_then(|f| f.get("calls").and_then(Value::as_u64))
+                    .unwrap_or(1);
+                if let Some(k) = kernel {
+                    *tel.attention_selected.entry(k.to_owned()).or_insert(0) += calls;
+                }
+            }
+            "attention.fallback" => {
+                let reason = fields
+                    .and_then(|f| f.get("reason").and_then(Value::as_str))
+                    .or_else(|| obs.get("value").and_then(Value::as_str));
+                let calls = fields
+                    .and_then(|f| f.get("calls").and_then(Value::as_u64))
+                    .unwrap_or(1);
+                if let Some(r) = reason {
+                    *tel.attention_fallback.entry(r.to_owned()).or_insert(0) += calls;
+                }
+            }
+            "gemm.selected" => {
+                let kernel = fields
+                    .and_then(|f| f.get("served").and_then(Value::as_str))
+                    .or_else(|| obs.get("value").and_then(Value::as_str));
+                let calls = fields
+                    .and_then(|f| f.get("calls").and_then(Value::as_u64))
+                    .unwrap_or(1);
+                if let Some(k) = kernel {
+                    *tel.gemm_selected.entry(k.to_owned()).or_insert(0) += calls;
+                }
+            }
+            "kernel.step_graph" => {
+                if let Some(f) = fields {
+                    for (k, v) in f {
+                        if k != "component" {
+                            tel.step_graph.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            "kernel.varena" => {
+                if let Some(f) = fields {
+                    let key = f
+                        .get("gpu")
+                        .and_then(Value::as_i64)
+                        .map(|g| format!("varena_gpu_{g}"))
+                        .unwrap_or_else(|| "varena".to_owned());
+                    tel.varena.insert(key, Value::Object(f.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Paired structural & semantic quality comparison of a benchmarked kernel setting against the
+/// exact `cudnn9` reference output on the same `(gpu_sku, model, case_id)`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KernelRefComparison {
+    /// Exact reference kernel ID (typically `"cudnn9"`).
+    pub ref_kernel: String,
+    /// Reference record's `cache_key`.
+    pub ref_cache_key: String,
+    /// Reference output SHA-256.
+    pub ref_output_sha256: String,
+    /// Candidate output SHA-256.
+    pub cand_output_sha256: String,
+    /// Wang et al. (2004) luminance windowed SSIM vs exact `cudnn9` reference (`[-1, 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssim: Option<f64>,
+    /// 5-scale luminance MS-SSIM vs exact `cudnn9` reference (`[0, 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms_ssim: Option<f64>,
+    /// Peak signal-to-noise ratio in dB vs exact `cudnn9` reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psnr_db: Option<f64>,
+    /// Number of paired video keyframes compared (`None` for image outputs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_keyframes_compared: Option<usize>,
+    /// Candidate VIEScore SC minus exact `cudnn9` reference VIEScore SC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viescore_sc_delta: Option<f64>,
+    /// Candidate VIEScore PQ minus exact `cudnn9` reference VIEScore PQ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viescore_pq_delta: Option<f64>,
+    /// Candidate VIEScore Overall minus exact `cudnn9` reference VIEScore Overall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viescore_o_delta: Option<f64>,
+    /// Candidate OCR exact match accuracy minus exact `cudnn9` reference OCR exact accuracy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_exact_delta: Option<f64>,
+    /// Candidate OCR fuzzy similarity minus exact `cudnn9` reference OCR fuzzy similarity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_fuzzy_delta: Option<f64>,
+    /// `true` if this is an exact kernel (`is_lossy == false`) whose SSIM vs `cudnn9` fell
+    /// below [`EXACT_KERNEL_MIN_SSIM`] (`0.995`).
+    #[serde(default)]
+    pub exact_drift_flagged: bool,
+    /// `true` if this kernel meets the quality floor (`SSIM >= 0.85` and, when VIEScore is
+    /// present, `VIEScore O delta >= -0.3`).
+    #[serde(default)]
+    pub meets_quality_floor: bool,
 }
 
 /// Normalized quality evaluation score produced by `cozy-eval` for a cached output blob.
@@ -1265,6 +1754,11 @@ pub struct CacheRecord {
     /// Output image/video height in pixels.
     #[serde(default)]
     pub height: Option<u32>,
+    /// Optional explicit kernel setting pin ID (e.g. `"cudnn9"`, `"fa2"`, `"int8-dense"`,
+    /// `"sage2-fp8"`). `None` for default unpinned runs; `Some(...)` for kernel-sweep runs so
+    /// cached entries never overwrite default runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_setting: Option<String>,
     /// Precision/execution lane (`"fp8"`, `"int8"`, `"bf16"`, etc.).
     #[serde(default)]
     pub lane: Option<String>,
