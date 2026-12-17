@@ -1,5 +1,5 @@
 //! The one binder: a box's written fields, by its tool's types, as the call its function gets. The browser's Render and `cozy run`
-//! all use it. A prompt goes as its text, each mention spelled as its box is, with what that text mentions, and words as words: a Text
+//! all use it. Original supplies media and roles. Enhanced supplies only inference text. A Text
 //! box's (put in by `Doc::inline`) and a version of words' (its file's, xs-204), read as a picture's version is; a slot takes only what's
 //! written in it; a box's pickup comes only from the gesture, a run's as it writes it. What's past a bound is clamped and said. It knows
 //! no model. A mention its tool can't use where it's written is never sent: `unusable` is the one rule, and the page strikes it through
@@ -480,6 +480,7 @@ pub(crate) fn cleanable_refs(call: &Call) -> Vec<CleanCandidate> {
             && let Some(orig) = binder.overridden_original_prompt(field)
         {
             binder.collect_cleanable_text(spec.kinds(), &orig, &mut seen, &mut out);
+            continue;
         }
         let Some(value) = binder.effective_value(field) else { continue };
         binder.collect_cleanable(&field.ty, &value, &mut seen, &mut out);
@@ -536,7 +537,7 @@ impl<'a> Binder<'a> {
             return None;
         }
         self.call.enhanced_value(field)?;
-        let raw = self.call.fields.get(&field.name).and_then(Value::as_str)?;
+        let raw = self.call.fields.get(&field.name).and_then(Value::as_str).unwrap_or_default();
         Some(self.call.doc.expand_text_mentions(raw, self.call.reserved))
     }
     fn declared_slot(&self, slot_key: &str) -> Option<DeclaredSlot<'a>> {
@@ -634,6 +635,7 @@ impl<'a> Binder<'a> {
                 && let Some(orig) = self.overridden_original_prompt(field)
             {
                 self.collect_edited_text(&orig, &mut keys, &mut versions);
+                continue;
             }
             let Some(value) = self.effective_value(field) else { continue };
             self.collect_edited(&field.ty, &value, &mut keys, &mut versions);
@@ -876,6 +878,9 @@ impl<'a> Binder<'a> {
             let Some(value) = self.effective_value(field) else { continue };
             let carried = self.overridden_original_prompt(field);
             let bound = match (field.ty.plain(), value.as_ref(), carried.as_deref()) {
+                (Type::Str, Value::String(_), _) if self.call.enhanced_value(field).is_some() => {
+                    Some(value.as_ref().clone())
+                }
                 (Type::Prompt(spec), Value::String(text), Some(orig)) => {
                     Some(self.prompt_with_carried(at, &ptr, spec, text, Some(orig)))
                 }
@@ -935,7 +940,7 @@ impl<'a> Binder<'a> {
     }
 
     fn tag(&self, inner: &str) -> bool {
-        self.call.reserved.iter().any(|tag| name_key(tag) == name_key(inner))
+        self.call.doc.literal_tag(self.call.reserved, inner)
             && !self.call.inline.iter().any(|file| name_key(&file.name) == name_key(inner))
     }
 
@@ -1039,8 +1044,13 @@ impl<'a> Binder<'a> {
     /// Words: each text box is in them already, a version of words goes as its words, a tag stays, and any other box goes as its name, left out.
     fn words(&mut self, at: &str, text: &str) -> String {
         let mut said = vec![];
+        // A multimodal ask receives positional image labels in its already
+        // formatted prompt and system instructions. It has a separate images
+        // argument. Such positions are never reads of same-named media boxes.
+        let multimodal = matches!(at, "prompt" | "system")
+            && self.call.fields.get("images").and_then(Value::as_array).is_some_and(|files| !files.is_empty());
         let text = mentions_replaced(text, &mut |inner| {
-            if self.tag(inner) {
+            if self.tag(inner) || (multimodal && crate::rewrite::native_image_label(inner)) {
                 return None;
             }
             let mention = self.mention_of(inner)?;
@@ -1372,10 +1382,8 @@ impl<'a> Binder<'a> {
         carried: Option<&str>,
     ) -> Value {
         let takes: Vec<&str> = spec.kinds().iter().map(String::as_str).chain(["text"]).collect();
-        if let Some(orig) = carried {
-            self.check_malformed_prompt_roles(orig);
-        }
-        self.check_malformed_prompt_roles(text);
+        // Only Original can bind, reorder or promote an attachment.
+        self.check_malformed_prompt_roles(carried.unwrap_or(text));
         let mut state = PromptBindState {
             references: vec![],
             keys: HashMap::new(),
@@ -1383,28 +1391,43 @@ impl<'a> Binder<'a> {
             said: vec![],
             nothing: vec![],
         };
-        if let Some(orig) = carried {
-            for inner in mentions(orig) {
+        let segments = if let Some(original) = carried {
+            for inner in mentions(original) {
                 let _ = self.bind_prompt_mention(at, ptr, &takes, inner, true, &mut state);
             }
-        }
-        let segments = tokenize_prompt_mentions(text, &mut |inner| {
-            // A direct run may already carry native positional labels. Only recognize
-            // positions backed by its attachments, and let real asset names win.
-            if !self.call.inline.is_empty()
-                && self.mention_of(inner).is_some_and(|m| self.box_of(&m).is_none() && self.inline(&m).is_none())
-                && spec.labels.iter().any(|rule| {
-                    rule.template.starts_with('<')
-                        && (rule.template.contains("{n}") || rule.template.contains("{i}"))
-                        && (0..self.call.inline.len()).any(|idx| {
-                            spec.render_rule(rule, idx, "", "") == format!("<{inner}>")
-                        })
-                })
-            {
-                return PromptAction::Keep;
-            }
-            self.bind_prompt_mention(at, ptr, &takes, inner, false, &mut state)
-        });
+            // Previously saved rewrites can still contain the author's aliases.
+            // Resolve only those already bound by Original. A native positional
+            // label must survive even if a box happens to have that name.
+            tokenize_prompt_mentions(text, &mut |inner| {
+                if crate::rewrite::native_image_label(inner) {
+                    return PromptAction::Keep;
+                }
+                let Some(mention) = graph::mention(inner) else { return PromptAction::Keep };
+                let key = mention.spelled(&name_key(mention.name)).to_ascii_lowercase();
+                let Some(found) = state.keys.keys().find(|k| crate::rewrite::canonical_media_key(k) == key) else {
+                    return PromptAction::Keep;
+                };
+                PromptAction::BoundRef { key: found.clone(), fallback_name: mention.name.to_owned() }
+            })
+        } else {
+            tokenize_prompt_mentions(text, &mut |inner| {
+                // A direct run may already carry native positional labels. Only recognize
+                // positions backed by its attachments, and let real asset names win.
+                if !self.call.inline.is_empty()
+                    && self.mention_of(inner).is_some_and(|m| self.box_of(&m).is_none() && self.inline(&m).is_none())
+                    && spec.labels.iter().any(|rule| {
+                        rule.template.starts_with('<')
+                            && (rule.template.contains("{n}") || rule.template.contains("{i}"))
+                            && (0..self.call.inline.len()).any(|idx| {
+                                spec.render_rule(rule, idx, "", "") == format!("<{inner}>")
+                            })
+                    })
+                {
+                    return PromptAction::Keep;
+                }
+                self.bind_prompt_mention(at, ptr, &takes, inner, false, &mut state)
+            })
+        };
 
         // 1. Promote the first `<edit:...>` (`role == "edit"`) reference to index 0 BEFORE
         //    numbering and `max` truncation so the edit target is always reference 1 (xs-253).
@@ -1462,48 +1485,10 @@ impl<'a> Binder<'a> {
         for (idx, r) in state.references.iter().enumerate() {
             let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
             let display_name = state.names.get(key).map(String::as_str).unwrap_or(key);
-            let role = r.get("role").and_then(Value::as_str).unwrap_or("reference");
-            let kind = r.get("type").and_then(Value::as_str).unwrap_or("image");
-            let desc = r.get("description").and_then(Value::as_str).unwrap_or_default();
-            let current_ref = json!({
-                "n": idx + 1,
-                "i": idx,
-                "role": role,
-                "kind": kind,
-                "type": kind,
-                "name": display_name,
-                "key": key,
-                "description": desc,
-            });
-            let rendered = if spec.labels.is_empty() {
-                format!("<{key}>")
-            } else {
-                let matched = spec.labels.iter().find(|rule| match rule.when.as_deref() {
-                    None => true,
-                    Some(when_expr) => needs::eval_label_when(
-                        when_expr,
-                        &self.call.callable.request,
-                        &request_ctx,
-                        &state.references,
-                        &current_ref,
-                    )
-                    .unwrap_or(false),
-                });
-                match matched {
-                    Some(rule) => {
-                        // Avoid SDXL `{description}` double-description when the prompt rewriter
-                        // (`carried.is_some()`) already expanded reference descriptions into `text`
-                        // (`xs-253`).
-                        let effective_desc = if carried.is_some() && spec.renders_description() {
-                            ""
-                        } else {
-                            desc
-                        };
-                        spec.render_rule(rule, idx, display_name, effective_desc)
-                    }
-                    None => format!("<{key}>"),
-                }
-            };
+            let rendered = crate::rewrite::render_label(
+                spec, &self.call.callable.request, &request_ctx, &state.references,
+                idx, display_name, carried.is_some(),
+            );
             label_by_key.insert(key.to_owned(), rendered);
         }
 

@@ -309,6 +309,10 @@ pub(crate) fn replace_cozy_mentions_for_native(
     image_count: usize,
     style: ReferenceStyle,
 ) -> String {
+    if mentions.is_empty() {
+        // Enhanced text may already contain the expander's native labels.
+        return prompt.trim().to_owned();
+    }
     let ordered = ordered_image_mention_keys(mentions);
     let mut out = String::with_capacity(prompt.len());
     let mut rest = prompt;
@@ -345,7 +349,11 @@ pub(crate) fn replace_cozy_mentions_for_native(
                 };
                 out.push_str(&replacement);
             } else {
-                out.push_str(&parsed.name.replace(['_', '-'], " "));
+                if mentions.iter().any(|m| crate::rewrite::canonical_media_key(&m.key) == key) {
+                    out.push_str(&parsed.name.replace(['_', '-'], " "));
+                } else {
+                    out.push_str(&rest[open..open + close + 2]);
+                }
             }
         } else {
             out.push('<');
