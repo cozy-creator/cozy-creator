@@ -801,6 +801,27 @@ impl RMSNorm {
                         self.eps,
                         cuda.compute_stream(),
                     )?;
+                } else if w_va.is_none()
+                    && let (Some(sh), Some(sc)) = (sh_va, sc_va)
+                    && rows > 0
+                    && rows <= i32::MAX as usize
+                    && cols <= i32::MAX as usize
+                    && rows_per_mod > 0
+                    && rows_per_mod <= i32::MAX as i64
+                    && cuda.ops().has_ck_adaln_bf16()
+                {
+                    cuda.ops().ck_rms_adaln_bf16(
+                        x_va,
+                        sc,
+                        sh,
+                        out_va,
+                        rows as i64,
+                        cols as i64,
+                        rows_per_mod,
+                        rows_per_mod,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
                 } else {
                     cuda.ops().fused_adaln_rmsnorm_bf16(
                         out_va,
@@ -1460,6 +1481,32 @@ impl LayerNorm {
                         out_va,
                         rows,
                         cols,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(());
+                }
+                if w_va.is_none()
+                    && b_va.is_none()
+                    && let (Some(sh), Some(sc)) = (sh_va, sc_va)
+                    && sh_c.as_ref().is_some_and(|t| t.dtype() == DType::Bf16)
+                    && sc_c.as_ref().is_some_and(|t| t.dtype() == DType::Bf16)
+                    && rows > 0
+                    && rows <= i32::MAX as usize
+                    && cols <= i32::MAX as usize
+                    && rows_per_mod > 0
+                    && rows_per_mod <= i32::MAX as i64
+                    && cuda.ops().has_ck_adaln_bf16()
+                {
+                    cuda.ops().ck_adaln_bf16(
+                        x_va,
+                        sc,
+                        sh,
+                        out_va,
+                        rows as i64,
+                        cols as i64,
+                        rows_per_mod,
+                        rows_per_mod,
                         self.eps,
                         cuda.compute_stream(),
                     )?;

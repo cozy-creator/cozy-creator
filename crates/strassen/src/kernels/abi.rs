@@ -449,6 +449,177 @@ pub type FnStrassenAttnSolBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// Fused 3D neighborhood attention (`comfy-kitchen` `ops/na3d.cu`, NATTEN na3d semantics).
+pub type FnStrassenNa3d = unsafe extern "C" fn(
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out: *mut c_void,
+    batch: c_int,
+    t_size: c_int,
+    h_size: c_int,
+    w_size: c_int,
+    num_heads: c_int,
+    head_dim: c_int,
+    kt: c_int,
+    kh: c_int,
+    kw: c_int,
+    causal_t: c_int,
+    causal_h: c_int,
+    causal_w: c_int,
+    scale: f32,
+    dtype_code: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Fused windowed / local grouped-query attention over stacked key planes (`comfy-kitchen`
+/// `ops/na3d.cu`: shifted-inward `clamp = 1` for WanVSR, half-open `clamp = 0` for FlashVSR).
+pub type FnStrassenWindowAttentionNa3d = unsafe extern "C" fn(
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out: *mut c_void,
+    batch: c_int,
+    tq: c_int,
+    tk: c_int,
+    h_size: c_int,
+    w_size: c_int,
+    num_heads: c_int,
+    kv_heads: c_int,
+    head_dim: c_int,
+    kh: *const c_int,
+    kw: *const c_int,
+    n_windows: c_int,
+    temporal_window: c_int,
+    clamp: c_int,
+    scale: f32,
+    dtype_code: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Fused BF16 LayerNorm / RMSNorm AdaLN (`comfy-kitchen v0.2.44` `ops/adaln.cu`).
+pub type FnStrassenCkAdalnBf16 = unsafe extern "C" fn(
+    x: *const c_void,
+    scale: *const c_void,
+    shift: *const c_void,
+    out: *mut c_void,
+    n_rows: i64,
+    dim: i64,
+    scale_group: i64,
+    shift_group: i64,
+    eps: f32,
+    stream: CuStream,
+) -> CuResult;
+
+/// Deterministic workspace byte sizing for `comfy-kitchen v0.2.44` `ops/group_norm_pad3d.cu`.
+pub type FnStrassenCkGroupNormPad3dWorkspaceBytes = unsafe extern "C" fn(
+    batch: c_int,
+    channels: c_int,
+    t_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    groups: c_int,
+    out_bytes: *mut usize,
+) -> CuResult;
+
+/// Per-frame 3D GroupNorm statistics (`comfy-kitchen v0.2.44` `ops/group_norm_pad3d.cu`).
+pub type FnStrassenCkGroupNormStats3d = unsafe extern "C" fn(
+    x: *const c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    stats: *mut c_void,
+    batch: c_int,
+    channels: c_int,
+    t_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    groups: c_int,
+    eps: f32,
+    row_stride: i64,
+    dtype_code: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Fused per-frame 3D GroupNorm + optional SiLU + causal 3D pad (`comfy-kitchen v0.2.44` `ops/group_norm_pad3d.cu`).
+pub type FnStrassenCkGroupNormPad3d = unsafe extern "C" fn(
+    x: *const c_void,
+    gamma: *const c_void,
+    beta: *const c_void,
+    out: *mut c_void,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    stats_in: *const c_void,
+    batch: c_int,
+    channels: c_int,
+    t_in: c_int,
+    h_in: c_int,
+    w_in: c_int,
+    groups: c_int,
+    eps: f32,
+    pad_left: c_int,
+    pad_right: c_int,
+    pad_top: c_int,
+    pad_bottom: c_int,
+    pad_front: c_int,
+    silu: c_int,
+    zero_pad: c_int,
+    row_stride: i64,
+    dtype_code: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// CUTLASS FP16 NDHWC 3D convolution with fused bias & optional residual (`comfy-kitchen v0.2.44` `ops/cutlass_conv3d_fp16.cu`).
+pub type FnStrassenCkCutlassConv3dFp16 = unsafe extern "C" fn(
+    x: *const c_void,
+    w: *const c_void,
+    bias: *const c_void,
+    resid: *const c_void,
+    resid_full: c_int,
+    out: *mut c_void,
+    n: c_int,
+    d: c_int,
+    h: c_int,
+    w_in: c_int,
+    c: c_int,
+    k: c_int,
+    t: c_int,
+    r: c_int,
+    s: c_int,
+    z: c_int,
+    p: c_int,
+    q: c_int,
+    sd: c_int,
+    sh: c_int,
+    sw: c_int,
+    config: c_int,
+    xs_w: c_int,
+    xs_h: c_int,
+    xs_d: c_int,
+    xs_n: c_int,
+    os_w: c_int,
+    os_h: c_int,
+    os_d: c_int,
+    os_n: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// CUTLASS SM80+ INT8 EVT GEMM with #351 L2 `prefer_bands`/`cache_band` swizzle (`comfy-kitchen v0.2.44` `ops/cutlass_gemm_int8.cu`).
+pub type FnStrassenCkInt8Gemm = unsafe extern "C" fn(
+    q: *const i8,
+    w: *const i8,
+    scales: *const f32,
+    w_scale: *const f32,
+    bias: *const c_void,
+    out: *mut c_void,
+    ldo: i64,
+    out_half: bool,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    config: c_int,
+    stream: CuStream,
+) -> CuResult;
+
 /// Category B: Optional `cozy::attn4` INT4 QK^T attention (`sm_80`/`sm_86`/`sm_89`).
 pub type FnStrassenAttn4Fwd = unsafe extern "C" fn(
     device: c_int,
@@ -2275,6 +2446,9 @@ pub(crate) struct StrassenElementwiseBundle {
     // Optional xs-234 Slice 1 single-pass fused pre/post epilogue kernels (graceful fallback if absent).
     pub(crate) fused_adaln_rmsnorm_bf16: Option<FnStrassenFusedAdalnRmsNormBf16>,
     pub(crate) fused_adaln_layernorm_bf16: Option<FnStrassenFusedAdalnLayerNormBf16>,
+    // Optional `comfy-kitchen v0.2.44` `ops/adaln.cu` fused LayerNorm/RMSNorm AdaLN (#349).
+    pub(crate) ck_adaln_bf16: Option<FnStrassenCkAdalnBf16>,
+    pub(crate) ck_rms_adaln_bf16: Option<FnStrassenCkAdalnBf16>,
     pub(crate) fused_gate_residual_bf16: Option<FnStrassenFusedGateResidualBf16>,
     pub(crate) fused_tanh_gate_residual_bf16: Option<FnStrassenFusedTanhGateResidualBf16>,
     pub(crate) fused_qk_rmsnorm_rope_bf16: Option<FnStrassenFusedQkRmsNormRopeBf16>,
@@ -2343,6 +2517,14 @@ impl StrassenElementwiseBundle {
                     .map(|s| *s),
                 fused_adaln_layernorm_bf16: lib
                     .get::<FnStrassenFusedAdalnLayerNormBf16>(b"strassen_fused_adaln_layernorm_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                ck_adaln_bf16: lib
+                    .get::<FnStrassenCkAdalnBf16>(b"strassen_ck_adaln_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                ck_rms_adaln_bf16: lib
+                    .get::<FnStrassenCkAdalnBf16>(b"strassen_ck_rms_adaln_bf16\0")
                     .ok()
                     .map(|s| *s),
                 fused_gate_residual_bf16: lib
@@ -2595,11 +2777,17 @@ pub(crate) struct StrassenQuantOpsBundle {
     pub(crate) conv8: Option<FnStrassenConv8>,
     pub(crate) conv8_quant: Option<FnStrassenConv8Quant>,
     pub(crate) attn4_fwd: Option<FnStrassenAttn4Fwd>,
+    // Optional `comfy-kitchen v0.2.44` Wave 2 ops (resolved from `strassen_comfy_kitchen_shim.cu`).
+    pub(crate) ck_int8_gemm: Option<FnStrassenCkInt8Gemm>,
+    pub(crate) ck_group_norm_pad3d_workspace_bytes: Option<FnStrassenCkGroupNormPad3dWorkspaceBytes>,
+    pub(crate) ck_group_norm_stats3d: Option<FnStrassenCkGroupNormStats3d>,
+    pub(crate) ck_group_norm_pad3d: Option<FnStrassenCkGroupNormPad3d>,
+    pub(crate) ck_cutlass_conv3d_fp16: Option<FnStrassenCkCutlassConv3dFp16>,
 }
 
-/// Optional Category B Sol / INT8 attention function table resolved from
-/// `crates/strassen/csrc/attn/`. All symbols are optional so older sidecars
-/// continue loading cleanly.
+/// Optional Category B Sol / INT8 attention + `comfy-kitchen` NA3D window attention function table
+/// resolved from `crates/strassen/csrc/attn/` and `crates/strassen/csrc/strassen_comfy_kitchen_shim.cu`.
+/// All symbols are optional so older sidecars continue loading cleanly.
 #[cfg(feature = "cuda")]
 pub(crate) struct StrassenAttnSolBundle {
     pub(crate) attn_workspace_bytes: Option<FnStrassenAttnWorkspaceBytes>,
@@ -2607,12 +2795,15 @@ pub(crate) struct StrassenAttnSolBundle {
     pub(crate) workspace_bytes: Option<FnStrassenAttnSolWorkspaceBytes>,
     pub(crate) int8_dense_bf16: Option<FnStrassenAttnInt8DenseBf16>,
     pub(crate) sol_bf16: Option<FnStrassenAttnSolBf16>,
+    pub(crate) na3d: Option<FnStrassenNa3d>,
+    pub(crate) window_attention_na3d: Option<FnStrassenWindowAttentionNa3d>,
 }
 
 #[cfg(feature = "cuda")]
 impl StrassenAttnSolBundle {
     fn from_library(lib: &Library) -> Self {
-        // SAFETY: All optional symbols match exact `extern "C"` signatures in `crates/strassen/csrc/attn/strassen_attn.h`.
+        // SAFETY: All optional symbols match exact `extern "C"` signatures in
+        // `crates/strassen/csrc/attn/strassen_attn.h` and `strassen_comfy_kitchen_shim.cu`.
         unsafe {
             Self {
                 attn_workspace_bytes: lib
@@ -2633,6 +2824,14 @@ impl StrassenAttnSolBundle {
                     .map(|s| *s),
                 sol_bf16: lib
                     .get::<FnStrassenAttnSolBf16>(b"strassen_attn_sol_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                na3d: lib
+                    .get::<FnStrassenNa3d>(b"strassen_na3d\0")
+                    .ok()
+                    .map(|s| *s),
+                window_attention_na3d: lib
+                    .get::<FnStrassenWindowAttentionNa3d>(b"strassen_window_attention_na3d\0")
                     .ok()
                     .map(|s| *s),
             }
@@ -2758,6 +2957,28 @@ impl StrassenQuantOpsBundle {
                 conv8_quant,
                 attn4_fwd: lib
                     .get::<FnStrassenAttn4Fwd>(b"strassen_attn4_fwd\0")
+                    .ok()
+                    .map(|s| *s),
+                ck_int8_gemm: lib
+                    .get::<FnStrassenCkInt8Gemm>(b"strassen_ck_int8_gemm\0")
+                    .ok()
+                    .map(|s| *s),
+                ck_group_norm_pad3d_workspace_bytes: lib
+                    .get::<FnStrassenCkGroupNormPad3dWorkspaceBytes>(
+                        b"strassen_ck_group_norm_pad3d_workspace_bytes\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                ck_group_norm_stats3d: lib
+                    .get::<FnStrassenCkGroupNormStats3d>(b"strassen_ck_group_norm_stats3d\0")
+                    .ok()
+                    .map(|s| *s),
+                ck_group_norm_pad3d: lib
+                    .get::<FnStrassenCkGroupNormPad3d>(b"strassen_ck_group_norm_pad3d\0")
+                    .ok()
+                    .map(|s| *s),
+                ck_cutlass_conv3d_fp16: lib
+                    .get::<FnStrassenCkCutlassConv3dFp16>(b"strassen_ck_cutlass_conv3d_fp16\0")
                     .ok()
                     .map(|s| *s),
             }
@@ -3536,11 +3757,13 @@ mod tests {
         );
         assert_eq!(size_of::<FnStrassenW4A8Gemm>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenNvfp4Gemm>(), size_of::<usize>());
-        // Category B Sol / INT8 / Attn4 attention entrypoints
+        // Category B Sol / INT8 / Attn4 / NA3D attention entrypoints
         assert_eq!(size_of::<FnStrassenAttnSolWorkspaceBytes>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenAttnInt8DenseBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenAttnSolBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenAttn4Fwd>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenNa3d>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenWindowAttentionNa3d>(), size_of::<usize>());
         // cr-369 / cr-370 fused block entrypoints
         assert_eq!(
             size_of::<FnStrassenFusedBlocksWorkspaceBytes>(),
@@ -3935,6 +4158,10 @@ mod tests {
             ("strassen_audio_f32.cu", include_str!("../../csrc/strassen_audio_f32.cu")),
             ("attn/strassen_attn.h", include_str!("../../csrc/attn/strassen_attn.h")),
             ("strassen_cozy_shim.cu", include_str!("../../csrc/strassen_cozy_shim.cu")),
+            (
+                "strassen_comfy_kitchen_shim.cu",
+                include_str!("../../csrc/strassen_comfy_kitchen_shim.cu"),
+            ),
         ];
         for (name, src) in files {
             assert!(
@@ -4036,6 +4263,28 @@ mod tests {
                 "strassen_conv_vae.cu missing expected vision/FP32 export `{sym}`"
             );
         }
+
+        let ck_shim_src = include_str!("../../csrc/strassen_comfy_kitchen_shim.cu");
+        for sym in [
+            "STRASSEN_EXPORT int strassen_na3d(",
+            "STRASSEN_EXPORT int strassen_window_attention_na3d(",
+            "STRASSEN_EXPORT int strassen_comfy_kitchen_sol_workspace_bytes(",
+            "STRASSEN_EXPORT int strassen_comfy_kitchen_sol_bf16(",
+            "STRASSEN_EXPORT int strassen_comfy_kitchen_sage_workspace_bytes(",
+            "STRASSEN_EXPORT int strassen_comfy_kitchen_sage_int8_bf16(",
+            "STRASSEN_EXPORT int strassen_ck_adaln_bf16(",
+            "STRASSEN_EXPORT int strassen_ck_rms_adaln_bf16(",
+            "STRASSEN_EXPORT int strassen_ck_group_norm_pad3d_workspace_bytes(",
+            "STRASSEN_EXPORT int strassen_ck_group_norm_stats3d(",
+            "STRASSEN_EXPORT int strassen_ck_group_norm_pad3d(",
+            "STRASSEN_EXPORT int strassen_ck_cutlass_conv3d_fp16(",
+            "STRASSEN_EXPORT int strassen_ck_int8_gemm(",
+        ] {
+            assert!(
+                ck_shim_src.contains(sym),
+                "strassen_comfy_kitchen_shim.cu missing expected comfy-kitchen export `{sym}`"
+            );
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -4078,6 +4327,11 @@ mod tests {
             assert!(quant.conv8.is_none());
             assert!(quant.conv8_quant.is_none());
             assert!(quant.attn4_fwd.is_none());
+            assert!(quant.ck_int8_gemm.is_none());
+            assert!(quant.ck_group_norm_pad3d_workspace_bytes.is_none());
+            assert!(quant.ck_group_norm_stats3d.is_none());
+            assert!(quant.ck_group_norm_pad3d.is_none());
+            assert!(quant.ck_cutlass_conv3d_fp16.is_none());
 
             let bundle = KernelSidecarBundle {
                 _lib: this_lib,
