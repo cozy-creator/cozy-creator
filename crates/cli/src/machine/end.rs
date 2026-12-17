@@ -328,11 +328,9 @@ pub(crate) async fn update(
         (Some(_), Some(to)) => {
             let mut status = now.status.clone().unwrap_or_default();
             status.node.version = to["cozy"].as_str().unwrap_or_default().into();
-            status.node.executor_sha256 = to["executor_sha256"]
-                .as_str()
-                .or_else(|| to["strassen_sha256"].as_str())
-                .unwrap_or_default()
-                .into();
+            if let Some(sha) = to["executor_sha256"].as_str() {
+                status.node.executor_sha256 = sha.into();
+            }
             status
         }
         _ => now.status.clone().unwrap_or_default(),
@@ -344,7 +342,10 @@ pub(crate) async fn update(
         build["packing_ms"] = pack_ms.into();
         build["controller_stage_ms"] = stage_ms.into();
     }
-    updated(ctx, &m.name, &status, receipt.as_ref());
+    let sidecars = run.result.as_ref()
+        .filter(|_| !source_mode && ask.strassen.is_some())
+        .and_then(|result| result["to"]["strassen_sha256"].as_str());
+    updated(ctx, &m.name, &status, receipt.as_ref(), sidecars);
     // `local` runs the installed cozy, which just moved: Calcifer runs it too, so the CLI and
     // Calcifer stay one build.
     if named && m.kind == MachineKind::Local && (dev || was.as_ref() != Some(&status.node.commit)) {
@@ -676,7 +677,7 @@ fn build_engine(dir: &Path) -> Result<PathBuf, Error> {
 }
 
 /// The machine's components after an update.
-fn updated(ctx: &Context, name: &str, s: &MachineStatus, receipt: Option<&serde_json::Value>) {
+fn updated(ctx: &Context, name: &str, s: &MachineStatus, receipt: Option<&serde_json::Value>, sidecars: Option<&str>) {
     let executor = if s.node.executor_backend.is_empty() { "strassen" } else { s.node.executor_backend.as_str() };
     if ctx.json {
         let mut doc = serde_json::json!({
@@ -688,6 +689,9 @@ fn updated(ctx: &Context, name: &str, s: &MachineStatus, receipt: Option<&serde_
         if !s.node.executor_sha256.is_empty() {
             doc["executor_sha256"] = serde_json::Value::String(s.node.executor_sha256.clone());
         }
+        if let Some(sha) = sidecars {
+            doc["strassen_sha256"] = sha.into();
+        }
         if let Some(receipt) = receipt {
             doc["build"] = receipt.clone();
             doc["engine_sha256"] = s.node.engine_sha256.clone().into();
@@ -695,6 +699,9 @@ fn updated(ctx: &Context, name: &str, s: &MachineStatus, receipt: Option<&serde_
         }
         output::json(&doc);
     } else {
+        if let Some(sha) = sidecars {
+            output::say(ctx, &format!("Strassen sidecars {}", sha.get(..12).unwrap_or(sha)));
+        }
         if let Some(receipt) = receipt {
             let digest = receipt["source_sha256"].as_str().unwrap_or_default();
             let ms = receipt["compile_ms"].as_u64().unwrap_or_default();
