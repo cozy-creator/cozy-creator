@@ -9392,18 +9392,19 @@ mod tests {
         assert_eq!(default_turbo_4090.min_seq_len, 0);
         let default_pol_h100 = default_turbo_req.resolve_attention_policy(SmArch::Sm90).unwrap();
         assert_eq!(default_pol_h100.backend, AttentionBackend::SolWgmma);
-        assert_eq!(default_pol_h100.dense_step_backend, AttentionBackend::Sage2Fp8);
+        assert_eq!(default_pol_h100.dense_step_backend, AttentionBackend::Cudnn9);
         assert_eq!(
             default_pol_h100.min_seq_len,
             strassen::adapter::H3_DATACENTER_MIN_SOL_SEQ_LEN
         );
-        // Hopper H100 uses native WGMMA Sage2Fp8 on dense warmup / short sequences (< 16k),
-        // and native WGMMA SolWgmma on long 5s/15s clips (33k–99k tokens).
+        // Hopper H100 routes dense warmup / short sequences (< 16k) to `Cudnn9` BF16 (measured
+        // 37.4s/step vs 44.6s/step for `Sage2Fp8` on H100), and native WGMMA `SolWgmma` on long
+        // 5s/15s clips (33k–99k tokens).
         assert_eq!(
             default_pol_h100
                 .effective_backend(SmArch::Sm90, 5, 4, 8, 8_192, 512, false)
                 .unwrap(),
-            AttentionBackend::Sage2Fp8
+            AttentionBackend::Cudnn9
         );
         for seq_len in [33_000usize, 99_000] {
             assert_eq!(

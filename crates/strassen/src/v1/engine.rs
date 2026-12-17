@@ -59,14 +59,26 @@ pub const DEFAULT_CUBLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 /// Default maximum per-block/phase `CUgraphExec` slots managed by an [`Engine`].
 pub const DEFAULT_MAX_GRAPH_SLOTS: usize = 256;
 
-/// Default virtual address reservation size per stable-VA CUDA VMM scratch slab (16 GiB).
+/// Minimum virtual address reservation floor per stable-VA CUDA VMM scratch slab (16 GiB).
 ///
 /// Virtual address reservations via `cuMemAddressReserve` cost 0 bytes of physical VRAM;
 /// physical pages are mapped on demand in VMM granularity chunks (typically 2 MiB) and unmapped
-/// on `Map(Level::Ram)` while preserving the exact base virtual address. 16 GiB keeps long-sequence
-/// video workloads (e.g. 15s Orbit/H3 at ~9 GiB peak scratch) on stable-VA VMM without falling back
-/// to raw `DeviceBuf` reallocation or multi-GiB D2D copies.
+/// on `Map(Level::Ram)` while preserving the exact base virtual address. Live CUDA engines size
+/// their reservation via [`vmm_scratch_reserve_bytes`] (`max(16 GiB, total_gpu_vram)` rounded up
+/// to VMM granularity) so 24–192 GiB GPUs never hit a 16 GiB fallback cliff.
 pub const DEFAULT_VMM_SCRATCH_RESERVE_BYTES: usize = 16 * 1024 * 1024 * 1024;
+
+/// Compute the virtual address reservation size for a stable-VA CUDA VMM scratch slab:
+/// `max(DEFAULT_VMM_SCRATCH_RESERVE_BYTES, total_vram_bytes)` rounded up to `granularity`
+/// (minimum 2 MiB), eliminating any 16 GiB fallback cliff on 24–192 GiB GPUs while virtual
+/// reservations still consume 0 bytes of physical VRAM.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) fn vmm_scratch_reserve_bytes(total_vram_bytes: u64, granularity: usize) -> usize {
+    let gran = granularity.max(crate::v1::ctx::SCRATCH_VMM_GRANULARITY_BYTES);
+    let vram_usize = usize::try_from(total_vram_bytes).unwrap_or(usize::MAX);
+    let raw = vram_usize.max(DEFAULT_VMM_SCRATCH_RESERVE_BYTES);
+    vmm_round_up(raw, gran).unwrap_or(raw)
+}
 
 /// Checked round-up of `bytes` to a multiple of `granularity` (`granularity > 0`).
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
@@ -797,6 +809,7 @@ pub(crate) struct CudaEngineInner {
     device: CuDevice,
     context: ContextHandle,
     vmm_scratch_supported: bool,
+    vmm_scratch_reserve_bytes: usize,
     compute_stream: StreamHandle,
     copy_stream: StreamHandle,
     driver: Arc<CudaDriver>,
@@ -1123,13 +1136,15 @@ impl Engine {
         )?;
         let varena_upload = Arc::new(VarenaUploadContext::from_runtime(&runtime)?);
 
-        let vram_budget_bytes = match config.vram_budget_bytes {
-            Some(lim) => lim,
-            None => runtime
-                .mem_info()
-                .map(|(_, total)| total as u64)
-                .unwrap_or(DEFAULT_VRAM_BUDGET_BYTES),
-        };
+        let physical_total_vram_bytes = runtime
+            .mem_info()
+            .map(|(_, total)| total as u64)
+            .unwrap_or(DEFAULT_VRAM_BUDGET_BYTES);
+        let vram_budget_bytes = config.vram_budget_bytes.unwrap_or(physical_total_vram_bytes);
+        let vmm_scratch_reserve_bytes = vmm_scratch_reserve_bytes(
+            physical_total_vram_bytes.max(vram_budget_bytes),
+            crate::v1::ctx::SCRATCH_VMM_GRANULARITY_BYTES,
+        );
 
         Ok(Arc::new(Self {
             arch,
@@ -1167,6 +1182,7 @@ impl Engine {
                 device,
                 context,
                 vmm_scratch_supported,
+                vmm_scratch_reserve_bytes,
                 compute_stream,
                 copy_stream,
                 driver,
@@ -2628,15 +2644,15 @@ impl Engine {
                 }
 
                 // First allocation for `arena_id`: prefer stable-VA VMM slab when supported and
-                // within `DEFAULT_VMM_SCRATCH_RESERVE_BYTES`.
+                // within `cuda.vmm_scratch_reserve_bytes` (`max(16 GiB, total_gpu_vram)`).
                 let alloc_len = next_cuda_scratch_capacity(0, capacity_bytes);
                 if cuda.vmm_scratch_supported
-                    && alloc_len <= DEFAULT_VMM_SCRATCH_RESERVE_BYTES
+                    && alloc_len <= cuda.vmm_scratch_reserve_bytes
                     && let Ok(mut vmm) = VmmScratchSlab::reserve(
                         Arc::clone(&cuda.driver),
                         cuda.device,
                         cuda.context,
-                        DEFAULT_VMM_SCRATCH_RESERVE_BYTES,
+                        cuda.vmm_scratch_reserve_bytes,
                     )
                     && vmm.ensure_mapped(alloc_len)?
                 {
@@ -3731,12 +3747,12 @@ impl CudaEngineInner {
             }
             None => {
                 if self.vmm_scratch_supported
-                    && cap <= DEFAULT_VMM_SCRATCH_RESERVE_BYTES
+                    && cap <= self.vmm_scratch_reserve_bytes
                     && let Ok(mut vmm) = VmmScratchSlab::reserve(
                         Arc::clone(&self.driver),
                         self.device,
                         self.context,
-                        DEFAULT_VMM_SCRATCH_RESERVE_BYTES,
+                        self.vmm_scratch_reserve_bytes,
                     )
                     && vmm.ensure_mapped(cap)?
                 {
@@ -5074,15 +5090,22 @@ pub(crate) fn synthesize_weight_f32(key: &str, seed: u64, numel: usize, shape: &
     out
 }
 
-/// Compute the CUDA scratch slab byte size when allocating or growing a scratch arena:
+/// Compute the CUDA scratch slab byte size when allocating or growing a raw fallback slab:
 /// - Initial allocation (`prev_cap == 0`): respects requested `capacity_bytes` (minimum 256 B).
-/// - Reallocation growth (`prev_cap > 0`): doubles geometrically (`max(capacity_bytes, prev_cap * 2)`).
+/// - Small reallocations (`< 32 MiB`): doubles geometrically up to 32 MiB.
+/// - Large reallocations (`>= 32 MiB`): bounded linear cushion (`prev_cap + min(12.5%, 256 MiB)`),
+///   never doubling `4.1 GiB -> 8 GiB` or `8.1 GiB -> 16 GiB`.
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
 fn next_cuda_scratch_capacity(prev_cap: usize, capacity_bytes: usize) -> usize {
     if prev_cap == 0 {
         capacity_bytes.max(256)
-    } else {
+    } else if prev_cap < crate::v1::ctx::SCRATCH_GROWTH_QUANTUM_BYTES
+        && capacity_bytes < crate::v1::ctx::SCRATCH_GROWTH_QUANTUM_BYTES
+    {
         capacity_bytes.max(prev_cap.saturating_mul(2))
+    } else {
+        let cushion = (prev_cap / 8).min(crate::v1::ctx::SCRATCH_GROWTH_MAX_CUSHION_BYTES);
+        capacity_bytes.max(prev_cap.saturating_add(cushion))
     }
 }
 
@@ -5311,7 +5334,7 @@ mod tests {
             next_cuda_scratch_capacity(0, 64 * 1024 * 1024),
             64 * 1024 * 1024
         );
-        // Subsequent reallocations (`prev_cap > 0`) grow geometrically (at least 2x).
+        // Subsequent small reallocations (`prev_cap > 0`, `< 32 MiB`) grow geometrically.
         assert_eq!(
             next_cuda_scratch_capacity(64 * 1024, 70 * 1024),
             128 * 1024
@@ -5320,6 +5343,55 @@ mod tests {
             next_cuda_scratch_capacity(64 * 1024, 300 * 1024),
             300 * 1024
         );
+        // Large reallocations (`>= 32 MiB`) NEVER double `4.1 GiB -> 8 GiB` or `8.1 GiB -> 16 GiB`!
+        const GIB: usize = 1024 * 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
+        let grow_4_1 = next_cuda_scratch_capacity(4 * GIB, (41 * GIB) / 10);
+        assert_eq!(grow_4_1, 4 * GIB + 256 * MIB);
+        assert!(grow_4_1 >= (42 * GIB) / 10 && grow_4_1 <= (44 * GIB) / 10);
+        let grow_8_1 = next_cuda_scratch_capacity(8 * GIB, (81 * GIB) / 10);
+        assert_eq!(grow_8_1, 8 * GIB + 256 * MIB);
+        assert!(grow_8_1 >= (82 * GIB) / 10 && grow_8_1 <= (84 * GIB) / 10);
+    }
+
+    #[test]
+    fn vmm_scratch_reserve_scales_with_total_gpu_vram_without_16gib_cliff() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * 1024 * 1024;
+        const GRAN: usize = 2 * MIB;
+
+        // Small GPUs keep the 16 GiB VA reservation floor; 24–192 GiB GPUs reserve >= total VRAM.
+        assert_eq!(vmm_scratch_reserve_bytes(12 * GIB as u64, GRAN), 16 * GIB);
+        assert_eq!(vmm_scratch_reserve_bytes(16 * GIB as u64, GRAN), 16 * GIB);
+        assert_eq!(vmm_scratch_reserve_bytes(24 * GIB as u64, GRAN), 24 * GIB);
+        assert_eq!(vmm_scratch_reserve_bytes(32 * GIB as u64, GRAN), 32 * GIB);
+        assert_eq!(vmm_scratch_reserve_bytes(80 * GIB as u64, GRAN), 80 * GIB);
+        assert_eq!(vmm_scratch_reserve_bytes(96 * GIB as u64, GRAN), 96 * GIB);
+        assert_eq!(vmm_scratch_reserve_bytes(141 * GIB as u64, GRAN), 141 * GIB);
+        assert_eq!(vmm_scratch_reserve_bytes(192 * GIB as u64, GRAN), 192 * GIB);
+        // Non-granularity-aligned VRAM rounds up cleanly to granularity.
+        assert_eq!(
+            vmm_scratch_reserve_bytes(24 * GIB as u64 + 1, GRAN),
+            24 * GIB + GRAN
+        );
+
+        // On a 24 GiB GPU reservation, growing across 4.1 GiB -> 8.1 GiB -> 20 GiB stays in-place
+        // at the exact same VA with zero raw fallback and exact mapped physical bytes!
+        let reserve_24 = vmm_scratch_reserve_bytes(24 * GIB as u64, GRAN);
+        let ops = MockVmmOps::new(GRAN);
+        let mut slab = VmmSlabMachine::reserve(ops.clone(), reserve_24).unwrap();
+        let base_va = slab.ptr();
+        let cap_4_1 = crate::v1::ctx::next_scratch_capacity_bytes((41 * GIB) / 10);
+        let cap_8_1 = crate::v1::ctx::next_scratch_capacity_bytes((81 * GIB) / 10);
+        assert!(slab.ensure_mapped(cap_4_1).unwrap());
+        assert_eq!(slab.ptr(), base_va);
+        assert_eq!(slab.mapped_bytes(), cap_4_1);
+        assert!(slab.ensure_mapped(cap_8_1).unwrap());
+        assert_eq!(slab.ptr(), base_va);
+        assert_eq!(slab.mapped_bytes(), cap_8_1);
+        assert!(slab.ensure_mapped(20 * GIB).unwrap());
+        assert_eq!(slab.ptr(), base_va);
+        assert_eq!(slab.mapped_bytes(), 20 * GIB);
     }
 
     #[test]

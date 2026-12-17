@@ -320,8 +320,8 @@ pub struct ExpectedWeight {
     pub lane: QuantLane,
 }
 
-/// One logical weight group (either pinned shared or one streamed block) emitted by
-/// [`WeightLoader::pinned_group`] / [`WeightLoader::streamed_blocks`].
+/// One logical weight group (pinned shared, stage-scoped, or streamed block) emitted by
+/// [`WeightLoader::pinned_group`] / [`WeightLoader::stage_group`] / [`WeightLoader::streamed_blocks`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockGroupManifest {
     pub name: String,
@@ -330,6 +330,10 @@ pub struct BlockGroupManifest {
     pub sub_phases: Vec<String>,
     pub logical_bytes: u64,
     pub aligned_bytes: u64,
+    /// `true` for lazy, stage-scoped groups loaded via [`WeightLoader::stage_group`] that are NOT
+    /// eagerly uploaded, NOT marked `high` residency, and NOT counted in permanently pinned VRAM.
+    #[serde(default)]
+    pub stage_only: bool,
 }
 
 /// Complete single-source-of-truth manifest collected during a [`WeightLoader`] run.
@@ -365,11 +369,12 @@ impl WeightManifest {
             .collect()
     }
 
-    /// Total aligned bytes of all pinned shared groups.
+    /// Total aligned bytes of all permanently pinned shared groups (excluding lazy `stage_only`
+    /// stage groups that are only mapped on demand and evicted immediately after use).
     pub fn pinned_bytes(&self) -> u64 {
         self.groups
             .iter()
-            .filter(|g| g.kind == BlockGroupKind::PinnedShared)
+            .filter(|g| g.kind == BlockGroupKind::PinnedShared && !g.stage_only)
             .map(|g| g.aligned_bytes)
             .sum()
     }
@@ -724,6 +729,23 @@ impl<M> PinnedModule<M> {
         let _ = ctx;
         f(&self.inner)
     }
+
+    /// Explicitly unmap and release this module's idle physical VMM pages on CUDA while keeping
+    /// its stable VA reservation and checkpoint/host backing intact so future [`Self::with_pinned`]
+    /// calls reload transparently on demand. Safe no-op on CPU/Metal or when not resident.
+    ///
+    /// Returns exact physical VRAM bytes released.
+    pub fn evict_vram(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let (Some(reg), Some(engine)) = (&self.cuda_region, &self._engine)
+            && let Ok(cuda) = engine.cuda_inner()
+            && let Some(vr) = reg.varena_region()
+        {
+            let _ = engine.sync_compute();
+            return varena::reclaim_regions(cuda.device(), &[vr.id()], true).unwrap_or(0);
+        }
+        0
+    }
 }
 
 impl<M> Deref for PinnedModule<M> {
@@ -820,6 +842,7 @@ struct ActiveWeightEntry {
 struct ActiveGroup {
     name: String,
     kind: BlockGroupKind,
+    stage_only: bool,
     weights: Vec<String>,
     entries: Vec<ActiveWeightEntry>,
     sub_phases: Vec<String>,
@@ -851,7 +874,12 @@ struct GroupGuard {
 }
 
 impl GroupGuard {
-    fn enter(state: &Arc<Mutex<LoaderState>>, name: &str, kind: BlockGroupKind) -> Result<Self> {
+    fn enter(
+        state: &Arc<Mutex<LoaderState>>,
+        name: &str,
+        kind: BlockGroupKind,
+        stage_only: bool,
+    ) -> Result<Self> {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         if st.active_group.is_some() {
             return Err(Error::Config(format!(
@@ -862,6 +890,7 @@ impl GroupGuard {
         st.active_group = Some(ActiveGroup {
             name: name.to_owned(),
             kind,
+            stage_only,
             weights: Vec::new(),
             entries: Vec::new(),
             sub_phases: Vec::new(),
@@ -889,6 +918,7 @@ impl GroupGuard {
             sub_phases: grp.sub_phases,
             logical_bytes: grp.logical_bytes,
             aligned_bytes: grp.aligned_bytes,
+            stage_only: grp.stage_only,
         };
         st.groups.push(manifest.clone());
         self.committed = true;
@@ -2285,7 +2315,7 @@ impl WeightLoader {
         is_pinned: bool,
         build: impl FnOnce(&WeightLoader) -> Result<M>,
     ) -> Result<PinnedModule<M>> {
-        let guard = GroupGuard::enter(&self.state, name, BlockGroupKind::PinnedShared)?;
+        let guard = GroupGuard::enter(&self.state, name, BlockGroupKind::PinnedShared, !is_pinned)?;
         let inner = build(self)?;
         let (manifest, entries) = guard.commit()?;
 
@@ -2364,7 +2394,8 @@ impl WeightLoader {
         let mut all_entries = Vec::with_capacity(count);
         for idx in 0..count {
             let group_name = name_fn(idx);
-            let guard = GroupGuard::enter(&self.state, &group_name, BlockGroupKind::StreamedBlock)?;
+            let guard =
+                GroupGuard::enter(&self.state, &group_name, BlockGroupKind::StreamedBlock, false)?;
             let block = build(idx, self)?;
             let (manifest, entries) = guard.commit()?;
             blocks.push(block);
@@ -2377,7 +2408,7 @@ impl WeightLoader {
             let pinned: u64 = st
                 .groups
                 .iter()
-                .filter(|g| g.kind == BlockGroupKind::PinnedShared)
+                .filter(|g| g.kind == BlockGroupKind::PinnedShared && !g.stage_only)
                 .map(|g| g.aligned_bytes)
                 .sum();
             (
@@ -2478,8 +2509,12 @@ impl WeightLoader {
         for layer in 0..layers {
             for expert in 0..experts_per_layer {
                 let group_name = name_fn(layer, expert);
-                let guard =
-                    GroupGuard::enter(&self.state, &group_name, BlockGroupKind::StreamedBlock)?;
+                let guard = GroupGuard::enter(
+                    &self.state,
+                    &group_name,
+                    BlockGroupKind::StreamedBlock,
+                    false,
+                )?;
                 let item = build(layer, expert, self)?;
                 let (manifest, entries) = guard.commit()?;
                 experts.push(item);
@@ -2555,7 +2590,13 @@ impl WeightLoader {
             let rt = cuda.runtime().lock().unwrap_or_else(|e| e.into_inner());
             let vdev = cuda.varena_device();
             let upload = cuda.varena_upload();
-            let set_name = if is_pinned { "pinned" } else { "denoise" };
+            let set_name = if is_pinned {
+                "pinned"
+            } else if manifest.stage_only {
+                "stage"
+            } else {
+                "denoise"
+            };
             match &mode_snapshot {
                 LoaderMode::Checkpoint {
                     spec,
@@ -4673,6 +4714,7 @@ mod tests {
             aligned_bytes: 0,
             weights: Vec::new(),
             sub_phases: Vec::new(),
+            stage_only: false,
         };
 
         let bad_bf16_entry = ActiveWeightEntry {
@@ -4831,6 +4873,8 @@ mod tests {
         assert_eq!(st_manifest.groups.len(), 1);
         assert_eq!(st_manifest.groups[0].name, "stage_vae");
         assert_eq!(st_manifest.groups[0].kind, BlockGroupKind::PinnedShared);
+        assert!(st_manifest.groups[0].stage_only);
+        assert_eq!(st_manifest.pinned_bytes(), 0);
         let stage_ctx = StepCtx::new(64 * 1024);
         let k = stage
             .with_pinned(&stage_ctx, |l| Ok(l.weight.key.clone()))
@@ -5016,6 +5060,7 @@ mod tests {
             sub_phases: Vec::new(),
             logical_bytes: 0,
             aligned_bytes: 0,
+            stage_only: false,
         };
         let mk_entry = |key: &str, lane: QuantLane, gid: u64| ActiveWeightEntry {
             key: key.into(),
@@ -5114,6 +5159,7 @@ mod tests {
             sub_phases: Vec::new(),
             logical_bytes: 0,
             aligned_bytes: 0,
+            stage_only: false,
         };
         let mode = LoaderMode::Synthetic {
             lane: QuantLane::Int8ConvRot,

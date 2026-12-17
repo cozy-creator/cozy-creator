@@ -195,9 +195,10 @@ pub enum InferenceProfile {
     /// Lossless production profile (100% lossless 16-bit dense attention & VAE).
     #[default]
     Quality,
-    /// Fast profile: per-`ArchClass` 8-bit dense (`Int8Dense` / `Sage2Fp8` / `Fp8Dense`) and
-    /// H3 Sol `4+4` (Turbo) / `10+20` (Regular) / `1+rest` (Regenerate-2K) at `tau = 1.0`,
-    /// with exact 16-bit outlier layers and consumer INT8 H3 Video VAE.
+    /// Fast profile: per-`ArchClass` dense (`Int8Dense` on `MmaSync`, `Cudnn9` on Hopper `Wgmma`
+    /// until FA3-class 8-bit beats it, `Fp8Dense` on `Tcgen05`) and H3 Sol `4+4` (Turbo) /
+    /// `10+20` (Regular) / `1+rest` (Regenerate-2K) at `tau = 1.0`, with exact 16-bit outlier
+    /// layers and consumer INT8 H3 Video VAE.
     Fast,
     /// Opt-in aggressive profile: tighter H3 Sol window (`2+6` Turbo / `6+24` Regular / `0+all`
     /// `tau = 1.75` Regenerate-2K) and per-`ArchClass` 8-bit dense on image DiTs — strictly zero
@@ -417,7 +418,15 @@ impl AttentionTable {
             };
         }
 
-        let dense_8bit = arch_class.dense_8bit_backend();
+        // Hopper (`sm_90`, `ArchClass::Wgmma`) routes dense attention to `Cudnn9` BF16 until an
+        // FA3-class 8-bit kernel (TMA + warp specialization + 128-key tiles) beats it:
+        // H100 H3 dense-step measurement (`reports/strassen-perf-audit-2026-12-17.md`, A3):
+        //   `Cudnn9` BF16 = 37.4s/step vs `Sage2Fp8` (`attn_wgmma_sm90.cu`) = 44.6s/step
+        //   (~29s regression per 8-step H3 Turbo run). Sparse steps keep `SolWgmma`.
+        let dense_backend = match arch_class {
+            ArchClass::Wgmma => AttentionBackend::Cudnn9,
+            _ => arch_class.dense_8bit_backend(),
+        };
         let sol_8bit = arch_class.sol_sparse_backend();
         let sol_min_seq = arch_class.auto_sol_min_seq_len();
 
@@ -433,7 +442,7 @@ impl AttentionTable {
                     min_seq_len: sol_min_seq,
                 },
                 backend: sol_8bit,
-                dense_step_backend: dense_8bit,
+                dense_step_backend: dense_backend,
                 exact_backend: AttentionBackend::Auto,
                 outlier_layers: Self::EXACT_OUTLIERS_H3,
             },
@@ -448,7 +457,7 @@ impl AttentionTable {
                     min_seq_len: sol_min_seq,
                 },
                 backend: sol_8bit,
-                dense_step_backend: dense_8bit,
+                dense_step_backend: dense_backend,
                 exact_backend: AttentionBackend::Auto,
                 outlier_layers: Self::EXACT_OUTLIERS_H3,
             },
@@ -463,7 +472,7 @@ impl AttentionTable {
                     min_seq_len: sol_min_seq,
                 },
                 backend: sol_8bit,
-                dense_step_backend: dense_8bit,
+                dense_step_backend: dense_backend,
                 exact_backend: AttentionBackend::Auto,
                 outlier_layers: Self::EXACT_OUTLIERS_H3,
             },
@@ -478,7 +487,7 @@ impl AttentionTable {
                     min_seq_len: sol_min_seq,
                 },
                 backend: sol_8bit,
-                dense_step_backend: dense_8bit,
+                dense_step_backend: dense_backend,
                 exact_backend: AttentionBackend::Auto,
                 outlier_layers: Self::EXACT_OUTLIERS_H3,
             },
@@ -493,7 +502,7 @@ impl AttentionTable {
                     min_seq_len: sol_min_seq,
                 },
                 backend: sol_8bit,
-                dense_step_backend: dense_8bit,
+                dense_step_backend: dense_backend,
                 exact_backend: AttentionBackend::Auto,
                 outlier_layers: Self::EXACT_OUTLIERS_H3,
             },
@@ -508,11 +517,11 @@ impl AttentionTable {
                     min_seq_len: sol_min_seq,
                 },
                 backend: sol_8bit,
-                dense_step_backend: dense_8bit,
+                dense_step_backend: dense_backend,
                 exact_backend: AttentionBackend::Auto,
                 outlier_layers: Self::EXACT_OUTLIERS_H3,
             },
-            // Banked image DiTs: 8-bit QuantizedDense (block 0 exact) under both Fast and
+            // Banked image DiTs: per-ArchClass dense (block 0 exact) under both Fast and
             // Aggressive — strictly zero 4-bit (`Attn4`/`Sage3`) defaults.
             (ModelWorkload::ImageDit, InferenceProfile::Fast | InferenceProfile::Aggressive) => {
                 AttentionTableEntry {
@@ -522,8 +531,8 @@ impl AttentionTable {
                     mode: AttentionMode::QuantizedDense {
                         min_seq_len: IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN,
                     },
-                    backend: dense_8bit,
-                    dense_step_backend: dense_8bit,
+                    backend: dense_backend,
+                    dense_step_backend: dense_backend,
                     exact_backend: AttentionBackend::Auto,
                     outlier_layers: Self::EXACT_OUTLIERS_BLOCK0,
                 }
@@ -795,7 +804,7 @@ pub struct AttentionPolicy {
     pub backend: AttentionBackend,
     /// Dense warmup backend used on non-sparse steps (`step_idx < dense_first_steps`, prefix-heavy
     /// clips, or sequences below `min_seq_len`) inside a Sol sparse schedule (`Int8Dense` on
-    /// `MmaSync`, `Sage2Fp8` on `Wgmma`, `Fp8Dense` on `Tcgen05`).
+    /// `MmaSync`, `Cudnn9` on Hopper `Wgmma` until FA3-class 8-bit beats it, `Fp8Dense` on `Tcgen05`).
     #[serde(default)]
     pub dense_step_backend: AttentionBackend,
     /// Lossless 16-bit backend used for exact/outlier layers and protected prefix rows.
@@ -3828,23 +3837,24 @@ mod tests {
         assert!(reg_fast_4090.is_sparse_call(5, 10, 30, 10000, 1000, false));
 
         // On Hopper Sm90, native WGMMA Sol (`SolWgmma`) engages above `H3_DATACENTER_MIN_SOL_SEQ_LEN`
-        // (`16,384` tokens), while dense warmup steps and short sequences use `Sage2Fp8` and exact
-        // outlier layers stay on 16-bit lossless `Auto` (FA3).
+        // (`16,384` tokens), while dense warmup steps and short sequences route to `Cudnn9` BF16
+        // (measured 37.4s/step vs 44.6s/step for `Sage2Fp8` on H100) and exact outlier layers stay
+        // on 16-bit lossless `Auto` (FA3).
         let turbo_h100 = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm90);
         assert_eq!(turbo_h100.backend, AttentionBackend::SolWgmma);
-        assert_eq!(turbo_h100.dense_step_backend, AttentionBackend::Sage2Fp8);
+        assert_eq!(turbo_h100.dense_step_backend, AttentionBackend::Cudnn9);
         assert_eq!(turbo_h100.min_seq_len, H3_DATACENTER_MIN_SOL_SEQ_LEN);
         assert_eq!(
             turbo_h100
                 .effective_backend(SmArch::Sm90, 5, 2, 8, 33_000, 1000, false)
                 .unwrap(),
-            AttentionBackend::Sage2Fp8
+            AttentionBackend::Cudnn9
         );
         assert_eq!(
             turbo_h100
                 .effective_backend(SmArch::Sm90, 5, 4, 8, 8_192, 512, false)
                 .unwrap(),
-            AttentionBackend::Sage2Fp8
+            AttentionBackend::Cudnn9
         );
         for seq_len in [16_384usize, 33_000, 99_000] {
             assert!(turbo_h100.is_sparse_call(5, 4, 8, seq_len, 1000, false));
@@ -3940,11 +3950,12 @@ mod tests {
         assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm90).is_err());
         assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm120).is_err());
 
-        // 6. Banked ImageDiT policy: block 0 exact, seq_len >= 2048 uses 8-bit dense (zero 4-bit!).
+        // 6. Banked ImageDiT policy: block 0 exact, seq_len >= 2048 uses per-ArchClass dense
+        //    (`Cudnn9` on Hopper until FA3-class 8-bit beats it; strictly zero 4-bit!).
         for (arch, expected_dense) in [
             (SmArch::Sm89, AttentionBackend::Int8Dense),
             (SmArch::Sm120, AttentionBackend::Int8Dense),
-            (SmArch::Sm90, AttentionBackend::Sage2Fp8),
+            (SmArch::Sm90, AttentionBackend::Cudnn9),
             (SmArch::Sm100, AttentionBackend::Fp8Dense),
             (SmArch::Sm103, AttentionBackend::Fp8Dense),
         ] {
@@ -3956,12 +3967,18 @@ mod tests {
                     img.effective_backend(arch, 0, 0, 8, 4096, 0, false).unwrap(),
                     AttentionBackend::Auto
                 );
-                // Short sequences (< 2048) stay 16-bit lossless.
-                assert_eq!(
-                    img.effective_backend(arch, 1, 0, 8, 1024, 0, false).unwrap(),
-                    AttentionBackend::Auto
+                // Short sequences (< 2048) stay 16-bit lossless (`Auto` for lossy backends, `Cudnn9` on Sm90).
+                let short_eff = img.effective_backend(arch, 1, 0, 8, 1024, 0, false).unwrap();
+                assert!(
+                    !short_eff.is_lossy(),
+                    "short sequence (< 2048) must stay 16-bit lossless on {arch:?}, got {short_eff:?}"
                 );
-                // Long sequences (>= 2048) use per-ArchClass 8-bit dense (never 4-bit!).
+                if expected_dense.is_lossy() {
+                    assert_eq!(short_eff, AttentionBackend::Auto);
+                } else {
+                    assert_eq!(short_eff, expected_dense);
+                }
+                // Long sequences (>= 2048) use per-ArchClass dense (never 4-bit!).
                 assert_eq!(
                     img.effective_backend(arch, 1, 0, 8, 4096, 0, false).unwrap(),
                     expected_dense

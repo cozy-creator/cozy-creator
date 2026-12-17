@@ -1865,9 +1865,12 @@ impl MinimaxH3Model {
             },
         ]);
 
+        // Streamed block bytes EXCLUDE hoisted `adaln_proj` (520 MB BF16/block = 26.0 GB total),
+        // which is precomputed once per schedule in lazy stage groups and evicted before step 0.
         let weight_bytes: u64 = self
             .transformer_block_expected(block_index)
             .iter()
+            .filter(|t| !t.key.contains(".adaln_proj."))
             .map(|t| estimated_tensor_stored_bytes(&t.shape, minimax_h3_tensor_lane(lane, &t.key)))
             .sum();
 
@@ -2151,11 +2154,23 @@ mod tests {
         let grouped_count: usize = h3_groups.iter().map(|g| g.tensor_keys.len()).sum();
         assert_eq!(grouped_count, H3_CANONICAL_TENSOR_COUNT);
 
-        // Verify `DitArchitecture::block_groups` also partitions all 638 tensors cleanly.
+        // Verify `DitArchitecture::block_groups` also partitions all 638 tensors cleanly into
+        // 1 pinned_shared + 50 streamed blocks (excluding `adaln_proj`) + 50 hoisted `adaln_proj`
+        // stage groups.
         let dit_groups = DitArchitecture::block_groups(&model);
-        assert_eq!(dit_groups.len(), 1 + 50);
+        assert_eq!(dit_groups.len(), 1 + 50 + 50);
         let dit_grouped_count: usize = dit_groups.iter().map(|g| g.tensor_keys.len()).sum();
         assert_eq!(dit_grouped_count, H3_CANONICAL_TENSOR_COUNT);
+        for g in dit_groups
+            .iter()
+            .filter(|g| g.kind == BlockGroupKind::StreamedBlock)
+        {
+            assert!(
+                !g.tensor_keys.iter().any(|k| k.contains("adaln_proj")),
+                "streamed DitArchitecture block group {} must exclude adaln_proj",
+                g.name
+            );
+        }
     }
 
     #[test]
@@ -2423,6 +2438,15 @@ mod tests {
 
         let p32_bf16 = model.plan_vmm_streaming(32 * gib, &geom_5s, QuantLane::Bf16);
         assert!(p32_bf16.resident_block_slots > p24_bf16.resident_block_slots);
+
+        // With `adaln_proj` hoisted (26 GB removed from streamed blocks), all 50 INT8 blocks
+        // (~19.3 GB) fit 100% resident on a 32 GiB RTX 5090 (0 H2D per step)!
+        let p32_int8 = model.plan_vmm_streaming(32 * gib, &geom_5s, QuantLane::Int8ConvRot);
+        assert!(
+            p32_int8.full_resident,
+            "hoisted INT8 H3 (~19.3 GB) must fit 100% resident on 32 GiB GPU: {p32_int8:?}"
+        );
+        assert_eq!(p32_int8.estimated_h2d_bytes_per_step, 0);
 
         // 141 GiB H200 / 180 GiB B200 hold all 50 BF16 blocks fully resident (0 H2D per step).
         let p141_bf16 = model.plan_vmm_streaming(141 * gib, &geom_5s, QuantLane::Bf16);
