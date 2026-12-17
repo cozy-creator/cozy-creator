@@ -4,6 +4,7 @@
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs::OpenOptions,
     io,
@@ -65,13 +66,18 @@ pub fn tail(said: &str, lines: usize) -> String {
     kept[kept.len().saturating_sub(lines)..].join("\n")
 }
 
-/// Set a process environment value on Windows, whose OS environment operations
-/// are thread-safe. This interface is deliberately unavailable on Unix.
-#[cfg(windows)]
-pub fn set_environment(name: &std::ffi::OsStr, value: &std::ffi::OsStr) {
-    // SAFETY: std::env::set_var permits concurrent environment access on Windows;
-    // cfg(windows) excludes platforms where the caller must exclude other threads.
-    unsafe { std::env::set_var(name, value) }
+/// Returns the current Windows user's clean login environment block via `CreateEnvironmentBlock`
+/// (`bInherit = FALSE`), matching what the HKCU `Run` key receives at logon without any shell
+/// overrides. Returns `None` on non-Windows or if the OS call fails.
+pub fn login_environment() -> Option<BTreeMap<String, String>> {
+    #[cfg(windows)]
+    {
+        windows::login_environment()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// One process incarnation: no other process ever has the same birth. The field names are
@@ -542,6 +548,17 @@ pub fn effective_uid() -> u32 {
 /// `out=$(cozy status)` does, gets that end when the spawner exits. It starts in the home folder,
 /// never the one its spawner was in, which it would hold (on Windows, as a folder no one can rename).
 pub fn detach(program: &Path, args: &[OsString], log: Option<&Path>) -> Result<Detached> {
+    detach_with_env(program, args, log, None)
+}
+
+/// Like [`detach`], but replaces the child's environment with `environment` when `Some` (clearing
+/// any inherited shell variables first).
+pub fn detach_with_env(
+    program: &Path,
+    args: &[OsString],
+    log: Option<&Path>,
+    environment: Option<&BTreeMap<String, String>>,
+) -> Result<Detached> {
     let log = log
         .map(|path| {
             let opened = OpenOptions::new().create(true).append(true).open(path);
@@ -549,7 +566,7 @@ pub fn detach(program: &Path, args: &[OsString], log: Option<&Path>) -> Result<D
         })
         .transpose()?;
     let home = std::env::home_dir().filter(|home| home.is_dir()).unwrap_or_else(std::env::temp_dir);
-    let child = tree::detach(program, args, log, &home).map_err(Error::os("spawn"))?;
+    let child = tree::detach(program, args, log, &home, environment).map_err(Error::os("spawn"))?;
     Ok(Detached(child))
 }
 

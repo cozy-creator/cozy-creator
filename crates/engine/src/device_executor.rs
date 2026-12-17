@@ -43,6 +43,12 @@ pub(crate) struct ExecutorConfig {
     /// Delete executor `stdout.log` / `stderr.log` and root directory immediately on exit
     /// (zero-trace mode).
     pub ephemeral_logs: bool,
+    /// Verified provisioned sidecar directory passed to Strassen executors on argv (`--sidecar` /
+    /// `--metallib`) instead of via `STRASSEN_SIDECAR_PATH` / `STRASSEN_METALLIB_PATH` (`cl-1379`).
+    pub sidecar_dir: Option<PathBuf>,
+    /// Verified `cozy-llama` binary path passed to Strassen executors on argv (`--llm-bin`)
+    /// instead of via `COZY_NATIVE_LLM_BIN` (`cl-1379`).
+    pub llm_bin: Option<PathBuf>,
 }
 
 /// A refusal of one executor request, its detail bounded.
@@ -875,8 +881,50 @@ impl DeviceExecutor {
         let (listener, environment) = endpoint(&config)?;
         let scope = scope(&config)?;
         let mut command = crate::launch_identity::native_command(config.native.binary())?;
+        let mut args = config.native.spawn_args(&config.socket, &config.root);
+        // Pass Cozy's own paths and origins on argv instead of environment variables (`cl-1379`, `cl-1380`).
+        match &config.native {
+            crate::native_executor::NativeExecutor::Llm(_) => {
+                if let Some(store) = &config.seal.tensorfs_home {
+                    args.push("--tensorfs-store".into());
+                    args.push(store.as_os_str().to_os_string());
+                }
+                let origins = config.seal.local_origins();
+                if !origins.is_empty() {
+                    args.push("--local-origins".into());
+                    args.push(origins.join(",").into());
+                }
+            }
+            _ => {
+                if let Some(sidecar_dir) = &config.sidecar_dir {
+                    if cfg!(target_os = "macos") {
+                        args.push("--metallib".into());
+                    } else {
+                        args.push("--sidecar".into());
+                    }
+                    args.push(sidecar_dir.as_os_str().to_os_string());
+                }
+                if let Some(llm_bin) = &config.llm_bin {
+                    args.push("--llm-bin".into());
+                    args.push(llm_bin.as_os_str().to_os_string());
+                }
+                args.push("--home".into());
+                args.push(config.seal.home.as_os_str().to_os_string());
+                args.push("--kernel-cache".into());
+                args.push(config.seal.kernels.as_os_str().to_os_string());
+                if let Some(store) = &config.seal.tensorfs_home {
+                    args.push("--tensorfs-store".into());
+                    args.push(store.as_os_str().to_os_string());
+                }
+                let origins = config.seal.local_origins();
+                if !origins.is_empty() {
+                    args.push("--local-origins".into());
+                    args.push(origins.join(",").into());
+                }
+            }
+        }
         command
-            .args(config.native.spawn_args(&config.socket, &config.root))
+            .args(&args)
             .env_clear()
             .envs(&environment)
             .envs(scope.as_deref().and_then(platform::contain::Scope::environment))

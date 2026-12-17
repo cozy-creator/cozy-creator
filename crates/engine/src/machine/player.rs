@@ -30,19 +30,13 @@ pub(crate) fn listen(state: &Path, host: IpAddr, granted: Option<u16>, local: bo
     super::net::kept_listener(&state.join("webrtc-port"), host, granted).map(Some)
 }
 
-/// The launch environment's mapping of a granted port: `COZY_WEBRTC_PUBLIC_ADDRESS`, else
-/// RunPod's or vast.ai's public IP and external port for it.
+/// The rental provider's mapping of a granted port: RunPod's or vast.ai's public IP and external
+/// port for it. Only read on rentals (`cl-1380`).
 pub(crate) fn reach(granted: Option<u16>, env: &BTreeMap<String, String>) -> Reach {
     let ipv4 = |address: SocketAddr, what: &str| match address.is_ipv4() && address.port() != 0 {
         true => Reach::Mapped(address),
         false => Reach::Invalid(format!("{what} must name an IPv4 address and a nonzero port")),
     };
-    if let Some(address) = env.get("COZY_WEBRTC_PUBLIC_ADDRESS") {
-        return match address.parse() {
-            Ok(address) => ipv4(address, "COZY_WEBRTC_PUBLIC_ADDRESS"),
-            Err(_) => Reach::Invalid("COZY_WEBRTC_PUBLIC_ADDRESS must be host:port".into()),
-        };
-    }
     let Some(port) = granted else { return Reach::Interfaces };
     for (host, mapped) in [("RUNPOD_PUBLIC_IP", "RUNPOD_TCP_PORT"), ("PUBLIC_IPADDR", "VAST_TCP_PORT")] {
         let mapped = format!("{mapped}_{port}");

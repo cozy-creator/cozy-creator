@@ -28,9 +28,6 @@ use sha2::{Digest as _, Sha256};
 
 use crate::error::{Error, Kind};
 
-/// Optional environment variable pinning a specific verified Strassen release tag.
-pub const ENV_STRASSEN_RELEASE_TAG: &str = "COZY_STRASSEN_RELEASE_TAG";
-
 /// Filename of the universal Apple Silicon Metal shader library bundled in macOS Strassen releases.
 pub const STRASSEN_APPLE_METALLIB: &str = "strassen_kernels_apple.metallib";
 

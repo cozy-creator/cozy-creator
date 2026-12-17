@@ -251,14 +251,10 @@ pub fn compute_default_pinned_host_budget_bytes(
 static GLOBAL_PINNED_HOST_BUDGET: OnceLock<Arc<GlobalPinnedHostBudget>> = OnceLock::new();
 
 /// Process-wide singleton pinned host-RAM budget shared across every `WeightLoader` and
-/// background prewarm task.
+/// background prewarm task. Computed from measured host RAM only (no env override, `cr-365`).
 pub fn global_pinned_host_budget() -> &'static Arc<GlobalPinnedHostBudget> {
     GLOBAL_PINNED_HOST_BUDGET.get_or_init(|| {
-        let env_val = std::env::var(PINNED_HOST_BUDGET_ENV).ok();
-        let limit = compute_default_pinned_host_budget_bytes(
-            detect_host_ram_bytes(),
-            env_val.as_deref(),
-        );
+        let limit = compute_default_pinned_host_budget_bytes(detect_host_ram_bytes(), None);
         GlobalPinnedHostBudget::with_limit(limit)
     })
 }

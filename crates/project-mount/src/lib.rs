@@ -193,6 +193,28 @@ pub fn install_command(missing: Missing) -> Option<String> {
     sys::install_command(missing)
 }
 
+/// Optional diagnostics log file path set from Calcifer config (`dev = true` + `calcifer.diagnostics`,
+/// replacing `COZY_VAULT_PROVIDER_DIAGNOSTICS`, `cl-1380`).
+#[cfg(debug_assertions)]
+static DIAGNOSTICS_LOG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Configures the optional debug-build vault provider diagnostics log path (called by Calcifer
+/// when `dev = true` and `calcifer.diagnostics = true`).
+pub fn set_diagnostics_log(path: Option<PathBuf>) {
+    #[cfg(debug_assertions)]
+    if let Some(path) = path {
+        let _ = DIAGNOSTICS_LOG.set(path);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = path;
+}
+
+#[cfg(debug_assertions)]
+#[allow(dead_code)]
+pub(crate) fn diagnostics_log() -> Option<&'static Path> {
+    DIAGNOSTICS_LOG.get().map(PathBuf::as_path)
+}
+
 /// A release must embed its pinned provider; ordinary development builds need not.
 pub fn is_bundled() -> bool {
     !ARCHIVE.is_empty()
@@ -209,17 +231,23 @@ impl Provider {
     /// Installs the bundled helper without networking, else looks for an explicitly installed
     /// securefs. Nothing calls this for an ordinary project.
     pub fn discover(tools: &Path) -> Result<Self> {
+        Self::discover_with(tools, None)
+    }
+
+    /// Like [`Self::discover`], honoring an optional `machine.securefs` executable override from
+    /// `~/.cozy/config.toml` (`cl-1379`: replaces `COZY_SECUREFS_PROVIDER`).
+    pub fn discover_with(tools: &Path, configured: Option<&Path>) -> Result<Self> {
         let directory = tools.join("securefs").join(PROVIDER_VERSION);
-        let mut provider = Self::locate(&directory)?;
+        let mut provider = Self::locate(&directory, configured)?;
         sys::configure_discovered(&directory, &mut provider.ext)?;
         Ok(provider)
     }
 
-    fn locate(directory: &Path) -> Result<Self> {
-        // An explicit local override permits rebuilding the independently licensed provider,
-        // including relinking modified LGPL components. It is never supplied by the Hub.
-        if let Some(path) = std::env::var_os("COZY_SECUREFS_PROVIDER") {
-            return Self::from_path(PathBuf::from(path));
+    fn locate(directory: &Path, configured: Option<&Path>) -> Result<Self> {
+        // An explicit local config path (`machine.securefs`) permits rebuilding the independently
+        // licensed provider, including relinking modified LGPL components. Never read from env.
+        if let Some(path) = configured.filter(|p| !p.as_os_str().is_empty()) {
+            return Self::from_path(path.to_path_buf());
         }
         if let Some(native) = sys::locate_native() {
             return Self::from_path(native);
@@ -259,6 +287,9 @@ impl Provider {
         if cached.is_file() {
             return Self::from_path(cached);
         }
+        // PATH fallback is restricted to debug builds only (`cl-1379`): release builds never pick
+        // up an arbitrary `securefs` from a shell's PATH.
+        #[cfg(debug_assertions)]
         if let Some(paths) = std::env::var_os("PATH") {
             for directory in std::env::split_paths(&paths) {
                 let candidate = directory.join(name);
@@ -1301,10 +1332,6 @@ pub(crate) fn clean_command(program: &Path) -> Command {
         }
     }
     command.env("LC_ALL", "C");
-    #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("COZY_VAULT_PROVIDER_DIAGNOSTICS") {
-        command.env("COZY_VAULT_PROVIDER_DIAGNOSTICS", path);
-    }
     command
 }
 

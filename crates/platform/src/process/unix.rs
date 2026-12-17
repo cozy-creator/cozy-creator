@@ -153,9 +153,19 @@ pub(super) fn reset_child_signals(command: &mut Command) {
 }
 
 /// A session of its own: no terminal's hangup reaches it, and it leads its own group.
-pub(super) fn detach(program: &Path, args: &[OsString], log: Option<File>, dir: &Path) -> io::Result<Detached> {
+pub(super) fn detach(
+    program: &Path,
+    args: &[OsString],
+    log: Option<File>,
+    dir: &Path,
+    environment: Option<&std::collections::BTreeMap<String, String>>,
+) -> io::Result<Detached> {
     let mut command = Command::new(program);
     command.args(args).current_dir(dir).stdin(Stdio::null());
+    if let Some(env) = environment {
+        command.env_clear();
+        command.envs(env);
+    }
     match log {
         Some(log) => command.stdout(log.try_clone()?).stderr(log),
         None => command.stdout(Stdio::null()).stderr(Stdio::null()),

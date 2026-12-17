@@ -798,13 +798,11 @@ pub fn sidecar_search_candidates_with(
 }
 
 /// Ordered candidate filesystem paths for locating `arch`'s Strassen kernel sidecar on the
-/// current host (`STRASSEN_SIDECAR_PATH`, exe directory, `<exe_dir>/../lib/cozy/strassen/`,
-/// `/usr/local/lib/cozy/strassen/` on Unix, `~/.cozy/bin/`, `~/.cozy/sidecars/v<version>/`,
-/// `~/.cozy/runtime/strassen/`, and `crates/strassen/kernels/`).
+/// current host (exe directory, `<exe_dir>/../lib/cozy/strassen/`, `/usr/local/lib/cozy/strassen/`
+/// on Unix, `~/.cozy/bin/`, `~/.cozy/sidecars/v<version>/`, `~/.cozy/runtime/strassen/`, and
+/// `crates/strassen/kernels/`). Never reads `STRASSEN_SIDECAR_PATH` from env (`cl-1379`); callers
+/// pass explicit paths via `--sidecar` argv.
 pub fn sidecar_search_candidates(arch: SmArch) -> Vec<PathBuf> {
-    let env_override = std::env::var_os("STRASSEN_SIDECAR_PATH")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -817,7 +815,7 @@ pub fn sidecar_search_candidates(arch: SmArch) -> Vec<PathBuf> {
     sidecar_search_candidates_with(
         arch,
         is_windows,
-        env_override.as_deref(),
+        None,
         exe_dir.as_deref(),
         home_dir.as_deref(),
     )

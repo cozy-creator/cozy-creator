@@ -26,18 +26,19 @@ upstream's release workflow. It links in:
 
 Cozy does not modify or rebuild the executable. To relink it with a modified
 libfuse, rebuild securefs from the source above (upstream's `build-alpine` job
-in `.github/workflows/release.yml`) and point `COZY_SECUREFS_PROVIDER` at the
-result. The kernel's FUSE device and the system's `fusermount3` (or
-`fusermount`) setuid helper are separately installed, not bundled.
+in `.github/workflows/release.yml`) and set `machine.securefs` in
+`~/.cozy/config.toml` to the result. The kernel's FUSE device and the system's
+`fusermount3` (or `fusermount`) setuid helper are separately installed, not bundled.
 
 WinFsp is a separately installed Windows filesystem driver; its own license
 and installation terms apply. Native macOS storage uses Apple's system hdiutil
 and APFS implementation, not this bundled executable or a macFUSE driver. Cozy
 never silently changes boot/security policy.
 
-The optional `COZY_SECUREFS_PROVIDER` environment variable selects an explicit
+The optional `machine.securefs` key in `~/.cozy/config.toml` selects an explicit
 local securefs executable before the bundled one. It permits using a locally
 rebuilt provider, including one relinked with a modified libfuse; the supported
 securefs command/format version is still checked. It is a local executable
-choice, never a path supplied by TensorHub or a project invitation. No runtime
-network download of executable code is performed.
+choice in `config.toml`, never an environment variable or a path supplied by
+TensorHub or a project invitation. No runtime network download of executable
+code is performed.

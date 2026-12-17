@@ -49,37 +49,45 @@ pub fn bearer(token: impl Into<String>) -> Arc<dyn TokenProvider> {
 }
 
 /// Tensorhub, the default endpoint.
-const TENSORHUB: &str = "https://tensorhub.com";
+const DEFAULT_ENDPOINT: &str = "https://tensorhub.com";
 
-/// The endpoint a name resolves against when none is given: `TENSORFS_ENDPOINT`, else Tensorhub.
+/// The default TensorFS endpoint (`https://tensorhub.com`). Library callers pass explicit
+/// endpoints rather than reading `TENSORFS_ENDPOINT` from the process environment (`cr-365`).
 pub(crate) fn default_endpoint() -> String {
-    env("TENSORFS_ENDPOINT").unwrap_or_else(|| TENSORHUB.into())
+    DEFAULT_ENDPOINT.into()
 }
 
-/// The provider the default chain gives endpoint `url`: `TENSORFS_TOKEN` for the default
-/// endpoint's host, `HF_TOKEN` for huggingface.co, `CIVITAI_TOKEN` for civitai.com, `AWS_*` for
-/// `s3://`; else none (anonymous).
-pub(crate) fn default_for(url: &str) -> Option<Arc<dyn TokenProvider>> {
+/// Builds a [`TokenProvider`] for `url` from an explicit environment map (for `tfs` and SDK
+/// entrypoints ONLY; the TensorFS library never reads `std::env` implicitly, `cl-1379`).
+pub fn provider_from_env_map(
+    url: &str,
+    default_endpoint: &str,
+    env: &BTreeMap<String, String>,
+) -> Option<Arc<dyn TokenProvider>> {
+    let get = |var: &str| {
+        env.get(var)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
     if url.starts_with("s3://") {
-        return SigV4::from_env().map(|s| Arc::new(s) as Arc<dyn TokenProvider>);
+        let region = get("AWS_REGION")
+            .or_else(|| get("AWS_DEFAULT_REGION"))
+            .unwrap_or_else(|| "us-east-1".into());
+        return Some(Arc::new(SigV4::new(
+            &get("AWS_ACCESS_KEY_ID")?,
+            &get("AWS_SECRET_ACCESS_KEY")?,
+            get("AWS_SESSION_TOKEN"),
+            &region,
+        )));
     }
-    env_token(url).map(bearer)
-}
-
-/// The bearer token the environment holds for `url`'s host, and for no other host.
-pub(crate) fn env_token(url: &str) -> Option<String> {
     let host = base_host(url).ok()?;
     let var = match host.as_str() {
         "huggingface.co" | "hf.co" => "HF_TOKEN",
         "civitai.com" => "CIVITAI_TOKEN",
-        h if base_host(&default_endpoint()).is_ok_and(|d| d == h) => "TENSORFS_TOKEN",
+        h if base_host(default_endpoint).is_ok_and(|d| d == h) => "TENSORFS_TOKEN",
         _ => return None,
     };
-    env(var)
-}
-
-fn env(var: &str) -> Option<String> {
-    std::env::var(var).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+    get(var).map(bearer)
 }
 
 /// AWS Signature Version 4 for S3 and its kin (R2, MinIO): every header but `range` signed, the
@@ -92,15 +100,8 @@ pub struct SigV4 {
 }
 
 impl SigV4 {
-    pub(crate) fn new(access_key: &str, secret: &str, session: Option<String>, region: &str) -> SigV4 {
+    pub fn new(access_key: &str, secret: &str, session: Option<String>, region: &str) -> SigV4 {
         SigV4 { access_key: access_key.into(), secret: secret.into(), session, region: region.into() }
-    }
-
-    /// From `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and `AWS_REGION`
-    /// (else `AWS_DEFAULT_REGION`, else `us-east-1`).
-    pub(crate) fn from_env() -> Option<SigV4> {
-        let region = env("AWS_REGION").or_else(|| env("AWS_DEFAULT_REGION")).unwrap_or_else(|| "us-east-1".into());
-        Some(SigV4::new(&env("AWS_ACCESS_KEY_ID")?, &env("AWS_SECRET_ACCESS_KEY")?, env("AWS_SESSION_TOKEN"), &region))
     }
 
     /// The headers that sign `request` (all of its headers) at `now`, seconds since the epoch.
@@ -218,15 +219,28 @@ fn encode(text: &str) -> String {
         .collect()
 }
 
-/// The HTTP base of `s3://<bucket>[/<prefix>]`, path-style: at `AWS_ENDPOINT_URL_S3`, else
-/// `AWS_ENDPOINT_URL`, else AWS's regional endpoint.
+/// The HTTP base of `s3://<bucket>[/<prefix>]`, path-style, using AWS's standard regional
+/// endpoint (`us-east-1` default) without reading `AWS_*` from the process environment (`cl-1379`).
 pub(crate) fn s3_base(url: &str) -> Result<String> {
+    s3_base_with(url, None, None)
+}
+
+/// The HTTP base of `s3://<bucket>[/<prefix>]` with an optional caller-supplied S3 endpoint URL
+/// and region.
+fn s3_base_with(url: &str, endpoint_url: Option<&str>, region: Option<&str>) -> Result<String> {
     let Some(path) = url.strip_prefix("s3://").filter(|p| !p.is_empty() && !p.starts_with('/')) else {
         return refuse(Code::SOURCE_NOT_ALLOWED, format!("{url}: not s3://<bucket>[/<prefix>]"));
     };
-    let service = env("AWS_ENDPOINT_URL_S3").or_else(|| env("AWS_ENDPOINT_URL")).unwrap_or_else(|| {
-        let region = env("AWS_REGION").or_else(|| env("AWS_DEFAULT_REGION")).unwrap_or_else(|| "us-east-1".into());
-        format!("https://s3.{region}.amazonaws.com")
-    });
+    let service = endpoint_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let region = region
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("us-east-1");
+            format!("https://s3.{region}.amazonaws.com")
+        });
     Ok(format!("{}/{path}", service.trim_end_matches('/')))
 }

@@ -279,6 +279,13 @@ pub(crate) struct Paths {
 }
 impl Paths {
     pub(crate) fn new(engine: &Path, root: &Path) -> Self {
+        let cozy_home = std::env::home_dir()
+            .map(|u| platform::paths::Home::under(&u))
+            .unwrap_or_else(|| platform::paths::Home::under(root));
+        Self::new_in_home(engine, root, &cozy_home)
+    }
+
+    pub(crate) fn new_in_home(engine: &Path, root: &Path, home: &platform::paths::Home) -> Self {
         // A development image may vendor this machine's own executor SDK beside the Go agent's.
         let own = root.join("opt/cozy/machine/wheels");
         let image_wheels = if own.is_dir() {
@@ -286,12 +293,10 @@ impl Paths {
         } else {
             root.join("opt/cozy/wheels")
         };
-        let cozy_home = platform::paths::Home::from_env()
-            .unwrap_or_else(|| platform::paths::Home::under(root));
         Self {
             engine: engine.into(),
             image_wheels,
-            config: cozy_home.config(),
+            config: home.config(),
             strassen_bin: None,
             strassen_lib: None,
         }
@@ -355,23 +360,6 @@ impl Paths {
                             "standalone `{name}` is retired (cl-1359): update the embedded runtime via `--engine`"
                         ),
                     }));
-                }
-                if self.strassen_bin.is_none() {
-                    let override_env = match name {
-                        "cozy-llama" | "cozy-llama.exe" => Some(crate::native_executor::ENV_LLM_BIN),
-                        _ => None,
-                    };
-                    if let Some(env_name) = override_env {
-                        if let Ok(raw) = std::env::var(env_name) {
-                            let trimmed = raw.trim();
-                            if !trimmed.is_empty() {
-                                let p = PathBuf::from(trimmed);
-                                if p.file_name().and_then(|n| n.to_str()) == Some(name) {
-                                    return Ok(p);
-                                }
-                            }
-                        }
-                    }
                 }
                 let dir = self.strassen_bin_dir().ok_or_else(|| {
                     io::Error::other("cannot determine destination directory for Strassen binaries")
@@ -1799,31 +1787,21 @@ fn unlink(link: &Path) -> io::Result<()> {
     fs::remove_file(link)
 }
 
-/// Commit requested machine settings together, preserving other fields/comments. A config
-/// that the ordinary loader would refuse is never written. Zero removes the development cap.
+/// Commit requested machine settings together through the shared `api::config::set_key` writer,
+/// preserving other fields/comments (`cl-1380`). Zero removes `machine.gpu_memory_limit`.
 fn write_machine_settings(path: &Path, limit: Option<u64>, mode: Option<api::config::MachineMode>) -> io::Result<()> {
-    let text = match fs::read_to_string(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        read => read?,
-    };
-    let shown = path.display().to_string();
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| invalid(&format!("{shown}: {e}")))?;
-    if !doc.get("machine").is_some_and(toml_edit::Item::is_table) {
-        doc["machine"] = toml_edit::table();
-    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let home = platform::paths::Home::at(parent);
     if let Some(limit) = limit {
-        match limit {
-            0 => drop(doc["machine"].as_table_mut().and_then(|t| t.remove("gpu_memory_limit"))),
-            bytes => doc["machine"]["gpu_memory_limit"] = toml_edit::value(bytes as i64),
-        }
+        let value = (limit > 0).then(|| limit.to_string());
+        api::config::set_key(&home, "machine.gpu_memory_limit", value.as_deref())
+            .map_err(|e| invalid(&e.message))?;
     }
     if let Some(mode) = mode {
-        doc["machine"]["mode"] = toml_edit::value(mode.name());
+        api::config::set_key(&home, "machine.mode", Some(mode.name()))
+            .map_err(|e| invalid(&e.message))?;
     }
-    let text = doc.to_string();
-    api::config::Config::parse(&text, &shown).map_err(|e| invalid(&e.message))?;
-    fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-    platform::durable::replace(path, text.as_bytes(), 0o600).map_err(io::Error::other)
+    Ok(())
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {

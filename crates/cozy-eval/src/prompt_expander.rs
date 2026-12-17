@@ -2092,10 +2092,14 @@ pub fn find_live_calcifer_holder_in_paths(paths: &[PathBuf]) -> Option<CalciferH
     None
 }
 
+fn resolve_eval_cozy_home() -> Option<CozyHome> {
+    api::config::load().ok().map(|loaded| loaded.home)
+}
+
 /// Discover a running local Calcifer instance from `<runtime_dir>/calcifer.lock` or legacy
 /// `<home>/calcifer/calcifer.lock`.
 pub fn discover_calcifer_holder() -> Option<CalciferHolder> {
-    let home = CozyHome::from_env()?;
+    let home = resolve_eval_cozy_home()?;
     let primary = home.calcifer_lock();
     let legacy = home.legacy_calcifer_lock();
     let mut paths = vec![primary.clone()];
@@ -2106,7 +2110,7 @@ pub fn discover_calcifer_holder() -> Option<CalciferHolder> {
 }
 
 fn collect_live_calcifer_holders() -> Vec<CalciferHolder> {
-    let Some(home) = CozyHome::from_env() else {
+    let Some(home) = resolve_eval_cozy_home() else {
         return Vec::new();
     };
     let primary = home.calcifer_lock();
@@ -2495,13 +2499,7 @@ impl CalciferRewriteHttpClient {
         let (base_url, token) = match calcifer_url.map(str::trim).filter(|s| !s.is_empty()) {
             Some(explicit_url) => {
                 let clean = explicit_url.trim_end_matches('/').to_owned();
-                let tok = resolve_token_for_calcifer_url(&clean, calcifer_token, &holders)
-                    .or_else(|| {
-                        std::env::var("COZY_CALCIFER_TOKEN")
-                            .ok()
-                            .map(|s| s.trim().to_owned())
-                            .filter(|s| !s.is_empty())
-                    });
+                let tok = resolve_token_for_calcifer_url(&clean, calcifer_token, &holders);
                 (clean, tok)
             }
             None => {

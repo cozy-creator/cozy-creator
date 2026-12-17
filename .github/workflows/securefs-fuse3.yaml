@@ -98,7 +98,7 @@ jobs:
           cat > notes.md <<NOTES
           securefs v2.0.0 ([netheril96/securefs@c959a8f](https://github.com/netheril96/securefs/tree/v2.0.0)) ported to libfuse 3 and statically linked with libfuse $libfuse: Cozy's Linux filesystem provider. It needs glibc $glibc or newer, \`/dev/fuse\` and \`fusermount3\`, nothing else. Built by [this run]($run) from $GITHUB_SHA with \`scripts/build-securefs-fuse3.sh\`.
 
-          libfuse's library is licensed under the GNU LGPL 2.1 (\`licenses/libfuse.txt\` in each zip). \`securefs-2.0.0-fuse3-sources.tar.gz\` is the corresponding source: libfuse's release tarball, securefs's source, the patch, the build script and the source archive of every other library linked in. To relink with a modified libfuse: \`LIBFUSE_SOURCE=<its source> scripts/build-securefs-fuse3.sh <out-dir>\`, then \`COZY_SECUREFS_PROVIDER=<out-dir's securefs>\`.
+          libfuse's library is licensed under the GNU LGPL 2.1 (\`licenses/libfuse.txt\` in each zip). \`securefs-2.0.0-fuse3-sources.tar.gz\` is the corresponding source: libfuse's release tarball, securefs's source, the patch, the build script and the source archive of every other library linked in. To relink with a modified libfuse: \`LIBFUSE_SOURCE=<its source> scripts/build-securefs-fuse3.sh <out-dir>\`, then set \`machine.securefs = "<out-dir's securefs>"\` in \`~/.cozy/config.toml\`.
           NOTES
           # Prerelease and never Latest: Latest is the promoted cozy release.
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \

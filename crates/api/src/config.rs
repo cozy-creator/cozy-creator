@@ -8,7 +8,6 @@ use std::{
     collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
 
 use platform::paths::Home;
@@ -16,15 +15,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-use crate::error::{Error, Kind};
+use crate::{
+    calcifer::{ConfigEntry, ConfigSource},
+    env::{self, CLI_ENV, RENTAL_ENV},
+    error::{Error, Kind},
+};
 
 pub(crate) const DEFAULT_HUB_URL: &str = "https://tensorhub.com";
 pub const DEFAULT_CALCIFER_PORT: u16 = 8818;
-/// Environment variable overriding Cozy's home directory (`~/.cozy`).
+/// Environment variable overriding Cozy's home directory (`~/.cozy`) for CLI commands only.
+/// Daemons take `--home` on argv instead (`cl-1379`, `cl-1380`).
 pub const HOME_ENV: &str = "COZY_HOME";
-/// Environment variable providing a default worker container image override for rentals when
-/// `--image` / `NewMachine::Rent::image` is omitted.
-pub const ENV_RENTAL_IMAGE: &str = "COZY_RENTAL_IMAGE";
 /// Retired VLM endpoint/model environment variables (cl-1378).
 ///
 /// Setting any of these variables is explicitly refused (`config_retired`) rather than silently
@@ -38,31 +39,19 @@ pub const RETIRED_VLM_ENVS: [&str; 5] = [
     "COZY_LLAMA_API_KEY",
 ];
 
-/// Every environment variable the load reads, with its key: credentials for model sources, by the
-/// names their own tools use; the Hub (dev and CI point one command elsewhere with it) and the
-/// origins declared local beside it; where releases are downloaded from (dist's installers read the
-/// same one); and the machine's settings
-/// a pod's launcher gives (Tensorhub `podenv`, plus the devices the container may use). A pod's
-/// environment is public: none of its names is a credential.
-pub const ENV: [(&str, &str); 17] = [
-    ("HF_TOKEN", "huggingface_token"),
-    ("CIVITAI_TOKEN", "civitai_token"),
-    ("COZY_HUB_URL", "hub_url"),
-    ("COZY_LOCAL_ORIGINS", "local_origins"),
-    ("COZY_DOWNLOAD_URL", "download_url"),
-    ("COZY_MACHINE_ROOT", "machine.root"),
-    ("COZY_TENSORFS_ROOT", "machine.store"),
-    ("COZY_TENSORFS_CACHE", "machine.cache"),
-    ("COZY_LISTEN_HOST", "machine.listen_host"),
-    ("COZY_WORKER_ID", "machine.worker_id"),
-    ("COZY_WORKER_INTERNAL_PORT", "machine.port"),
-    ("COZY_WEBRTC_INTERNAL_PORT", "machine.webrtc_port"),
-    ("COZY_SSH_PUBLIC_KEY", "machine.ssh_public_key"),
-    ("TENSORHUB_ORIGIN", "machine.hub_origin"),
-    ("TENSORHUB_CA_DER_B64URL", "machine.hub_ca_der"),
-    ("TENSORHUB_OBJECT_STORAGE_HOSTS", "machine.object_storage_hosts"),
-    ("CUDA_VISIBLE_DEVICES", "machine.visible_devices"),
-];
+/// Which role is loading configuration (`cl-1379`, `cl-1380`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadMode {
+    /// Interactive CLI (`cozy ...`): honors `COZY_HOME`, `COZY_HUB_URL`, `COZY_DOWNLOAD_URL`,
+    /// `HF_TOKEN`, `CIVITAI_TOKEN`. Never reads rental contract or daemon security env vars.
+    Cli,
+    /// Local daemon (`cozy calcifer`, `cozy machine serve` without `--rental`): reads `config.toml`
+    /// only. Home comes from `--home` argv (or `<user_home>/.cozy`); never reads shell overrides.
+    Daemon,
+    /// Rental pod (`cozy machine serve --rental`): reads `config.toml` plus the rental contract
+    /// environment variables (`RENTAL_ENV`).
+    Rental,
+}
 
 /// The variables whose empty value is a value: `CUDA_VISIBLE_DEVICES=` is CUDA's "no GPUs". Every
 /// other one empty is unset.
@@ -113,10 +102,7 @@ pub struct CalciferConfig {
     pub send_performance_data: Option<bool>,
     /// Tests only: a shorter wait than the fixed 10 minutes from a run's report to its sending.
     pub report_seconds: Option<u32>,
-    /// Developer mode: unlocks dev-only features such as `use_ssh`.
-    #[serde(default)]
-    pub dev_mode: bool,
-    /// Automatically attach the local default SSH public key to every rental; requires `dev_mode = true`.
+    /// Automatically attach the local default SSH public key to every rental; requires top-level `dev = true`.
     #[serde(default)]
     pub use_ssh: bool,
 }
@@ -133,7 +119,7 @@ pub struct MachineConfig {
     #[serde(deserialize_with = "port")]
     pub webrtc_port: Option<u16>,
     /// The TensorFS store it fills; absent: a pod's `var/lib/tensorfs` under its root, this
-    /// computer's shared TensorFS cache (`TENSORFS_HOME`, else `~/.cache/tensorfs`).
+    /// computer's shared TensorFS cache (`~/.cache/tensorfs`).
     pub store: Option<PathBuf>,
     /// Tests only: a shorter idle window than the fixed 15 minutes after which a rental releases
     /// itself and this computer's machine exits (its executors at a third of it).
@@ -142,8 +128,19 @@ pub struct MachineConfig {
     pub root: Option<PathBuf>,
     /// The datacenter cache volume's mount.
     pub cache: Option<PathBuf>,
-    /// `0.0.0.0` or `127.0.0.1`.
+    /// Bind address (e.g. a Tailscale or LAN IP) used only when an authorized peer or pairing
+    /// offer opens the remote listener; never opens a listener on its own.
     pub listen_host: Option<String>,
+    /// Explicit path to a user-rebuilt `securefs` helper executable (replaces `COZY_SECUREFS_PROVIDER`,
+    /// satisfying LGPL relinking without allowing shell env overrides).
+    pub securefs: Option<PathBuf>,
+    /// Dev-only loopback origin for an e2e stand-in provider API (replaces `COZY_PROVIDER_API_ORIGIN`).
+    /// Read only when top-level `dev = true`.
+    #[serde(deserialize_with = "provider_api_origin")]
+    pub provider_api_origin: Option<String>,
+    /// Dev-only flag enabling executor CUDA-graph replay auditing (read only when `dev = true`).
+    #[serde(default)]
+    pub cuda_graph_replay_audit: bool,
     pub worker_id: Option<String>,
     /// A development rental's SSH key.
     pub ssh_public_key: Option<String>,
@@ -280,6 +277,33 @@ fn development_web<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<std:
     }
 }
 
+fn provider_api_origin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let raw = Option::<String>::deserialize(d)?;
+    let Some(text) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let url = Url::parse(text).map_err(|_| {
+        serde::de::Error::custom("machine.provider_api_origin must be an http(s) loopback URL")
+    })?;
+    let is_loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "::1" | "[::1]"))
+        || url
+            .host_str()
+            .and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback());
+    if !matches!(url.scheme(), "http" | "https")
+        || !is_loopback
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(serde::de::Error::custom(
+            "machine.provider_api_origin must be a loopback http(s) origin without credentials, query or fragment",
+        ));
+    }
+    Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
+}
+
 /// Persist a loopback port, or remove the explicit choice. Returns the previous setting.
 /// Other settings, unknown fields and authored comments stay in the config file.
 pub fn set_calcifer_port(home: &Home, port: Option<u16>) -> Result<Option<u16>, Error> {
@@ -289,15 +313,15 @@ pub fn set_calcifer_port(home: &Home, port: Option<u16>) -> Result<Option<u16>, 
     set_calcifer(home, "port", port.map(|port| toml_edit::value(i64::from(port))), |config| config.calcifer.port)
 }
 
-/// Enforces that `use_ssh = true` is only allowed when `dev_mode = true`.
-pub fn validate_dev_ssh(dev_mode: bool, use_ssh: bool) -> Result<(), Error> {
-    if use_ssh && !dev_mode {
+/// Enforces that `calcifer.use_ssh = true` is only allowed when top-level `dev = true`.
+pub fn validate_dev_ssh(dev: bool, use_ssh: bool) -> Result<(), Error> {
+    if use_ssh && !dev {
         return Err(Error::new(
             Kind::Usage,
             "use_ssh_requires_dev_mode",
-            "use_ssh requires dev_mode = true in ~/.cozy/config.toml",
+            "calcifer.use_ssh requires dev = true in ~/.cozy/config.toml",
         )
-        .remedy("Enable `dev_mode = true` first (`cozy config set dev_mode true`), or set `use_ssh = false`"));
+        .remedy("Enable `dev = true` first (`cozy config set dev true`), or set `calcifer.use_ssh = false`"));
     }
     Ok(())
 }
@@ -344,15 +368,15 @@ pub fn set_send_performance_data(home: &Home, send: bool) -> Result<Option<bool>
     set_calcifer(home, "send_performance_data", Some(toml_edit::value(send)), |config| config.calcifer.send_performance_data)
 }
 
-/// Atomically persist `[calcifer]` settings (`send_performance_data`, `dev_mode`, `use_ssh`) while
-/// preserving comments, unknown fields, and other sections. Enforces `use_ssh => dev_mode`.
+/// Atomically persist `dev` and `[calcifer]` settings (`send_performance_data`, `use_ssh`) while
+/// preserving comments, unknown fields, and other sections. Enforces `use_ssh => dev`.
 pub fn set_calcifer_settings(
     home: &Home,
     send_performance_data: bool,
-    dev_mode: bool,
+    dev: bool,
     use_ssh: bool,
 ) -> Result<(), Error> {
-    validate_dev_ssh(dev_mode, use_ssh)?;
+    validate_dev_ssh(dev, use_ssh)?;
     let path = home.config();
     let shown = path.display().to_string();
     let io = |error: platform::Error| Error::new(Kind::Unavailable, "config_write", error.to_string());
@@ -369,29 +393,25 @@ pub fn set_calcifer_settings(
     let mut document: toml_edit::DocumentMut =
         text.parse().map_err(|error| invalid(&shown, "", &format!("{error}")))?;
     let send_changed = prev.calcifer.send_performance_data != Some(send_performance_data);
-    let dev_changed = prev.calcifer.dev_mode != dev_mode;
+    let dev_changed = prev.dev != dev;
     let ssh_changed = prev.calcifer.use_ssh != use_ssh;
     if !send_changed && !dev_changed && !ssh_changed {
         return Ok(());
     }
-    if !document.contains_key("calcifer") {
-        document["calcifer"] = toml_edit::table();
-    }
-    let calcifer = document["calcifer"].as_table_like_mut().expect("validated Calcifer table");
-    if send_changed {
-        calcifer.insert("send_performance_data", toml_edit::value(send_performance_data));
-    }
     if dev_changed {
-        calcifer.insert("dev_mode", toml_edit::value(dev_mode));
+        document.insert("dev", toml_edit::value(dev));
     }
-    if ssh_changed {
-        calcifer.insert("use_ssh", toml_edit::value(use_ssh));
-    }
-    if dev_changed {
-        document.remove("dev_mode");
-    }
-    if ssh_changed {
-        document.remove("use_ssh");
+    if send_changed || ssh_changed {
+        if !document.contains_key("calcifer") {
+            document["calcifer"] = toml_edit::table();
+        }
+        let calcifer = document["calcifer"].as_table_like_mut().expect("validated Calcifer table");
+        if send_changed {
+            calcifer.insert("send_performance_data", toml_edit::value(send_performance_data));
+        }
+        if ssh_changed {
+            calcifer.insert("use_ssh", toml_edit::value(use_ssh));
+        }
     }
     let updated = document.to_string();
     let _ = Config::parse(&updated, &shown)?;
@@ -619,21 +639,55 @@ pub struct Loaded {
     pub warnings: Vec<String>,
 }
 
-/// The one read of the environment and the config file.
+/// The one read of the environment and the config file for the CLI ([`LoadMode::Cli`]).
 pub fn load() -> Result<Loaded, Error> {
-    let user_home = std::env::home_dir()
-        .ok_or_else(|| Error::new(Kind::Internal, "no_home", "this user has no home directory"))?;
-    load_from(environment(), user_home)
+    load_for(LoadMode::Cli, None)
 }
 
-/// The load over a given environment and user home (what tests drive).
+/// Loads configuration for a local daemon (`cozy calcifer`, `cozy machine serve`) from `config.toml`
+/// only, taking an optional explicit `--home` from argv instead of `COZY_HOME`.
+pub fn load_daemon(explicit_home: Option<&Path>) -> Result<Loaded, Error> {
+    load_for(LoadMode::Daemon, explicit_home)
+}
+
+/// Loads configuration for a rental pod (`cozy machine serve --rental`) from `config.toml` plus
+/// the rental contract environment variables (`RENTAL_ENV`).
+pub fn load_rental(explicit_home: Option<&Path>) -> Result<Loaded, Error> {
+    load_for(LoadMode::Rental, explicit_home)
+}
+
+/// Loads configuration for `mode` using the single process environment snapshot (`api::env::environment`).
+pub fn load_for(mode: LoadMode, explicit_home: Option<&Path>) -> Result<Loaded, Error> {
+    let user_home = std::env::home_dir()
+        .ok_or_else(|| Error::new(Kind::Internal, "no_home", "this user has no home directory"))?;
+    load_from_mode(environment(), user_home, mode, explicit_home)
+}
+
+/// The load over a given environment and user home in CLI mode (what tests drive).
+#[cfg(test)]
 pub(crate) fn load_from(environment: &BTreeMap<String, String>, user_home: PathBuf) -> Result<Loaded, Error> {
-    check_retired_vlm_env_in(environment)?;
-    let home = environment
-        .get(HOME_ENV)
-        .filter(|value| !value.is_empty())
-        .map(Home::at)
-        .unwrap_or_else(|| Home::under(&user_home));
+    load_from_mode(environment, user_home, LoadMode::Cli, None)
+}
+
+/// The load over a given environment, user home, role mode, and optional explicit `--home` path.
+pub fn load_from_mode(
+    environment: &BTreeMap<String, String>,
+    user_home: PathBuf,
+    mode: LoadMode,
+    explicit_home: Option<&Path>,
+) -> Result<Loaded, Error> {
+    env::check_retired_security_env_in(environment)?;
+    let home = if let Some(path) = explicit_home.filter(|p| !p.as_os_str().is_empty()) {
+        Home::at(path)
+    } else if mode == LoadMode::Cli {
+        environment
+            .get(HOME_ENV)
+            .filter(|value| !value.is_empty())
+            .map(Home::at)
+            .unwrap_or_else(|| Home::under(&user_home))
+    } else {
+        Home::under(&user_home)
+    };
     let path = home.config();
     let file = path.display().to_string();
     let mut table = match std::fs::read_to_string(&path) {
@@ -641,9 +695,14 @@ pub(crate) fn load_from(environment: &BTreeMap<String, String>, user_home: PathB
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
         Err(error) => return Err(invalid(&file, "", &error.to_string())),
     };
+    let env_map: &[(&str, &str)] = match mode {
+        LoadMode::Cli => CLI_ENV,
+        LoadMode::Daemon => &[],
+        LoadMode::Rental => RENTAL_ENV,
+    };
     // As spelled: a value is a string until its setting's type reads it (`"0"` stays a device).
     let mut set = vec![];
-    for (var, key) in ENV {
+    for &(var, key) in env_map {
         let given = |v: &&String| !v.is_empty() || EMPTY_IS_A_VALUE.contains(&var);
         if let Some(value) = environment.get(var).filter(given) {
             set.push((var, key));
@@ -659,7 +718,42 @@ pub(crate) fn load_from(environment: &BTreeMap<String, String>, user_home: PathB
             at.insert(name.into(), value.clone().into());
         }
     }
-    let (config, warnings) = extract(table, &file, &set)?;
+    #[cfg(windows)]
+    let (mut config, mut warnings) = extract(table, &file, &set)?;
+    #[cfg(not(windows))]
+    let (config, mut warnings) = extract(table, &file, &set)?;
+    // On Windows daemons, resolve relative config paths to absolute paths on the loaded struct
+    // (never via `std::env::set_var`, `cl-1380`).
+    #[cfg(windows)]
+    if matches!(mode, LoadMode::Daemon | LoadMode::Rental) {
+        let abs = |p: &mut Option<PathBuf>| -> Result<(), Error> {
+            if let Some(path) = p {
+                let target = if path.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    path.as_path()
+                };
+                *path = std::path::absolute(target).map_err(|e| {
+                    Error::new(Kind::Internal, "config_path", e.to_string())
+                })?;
+            }
+            Ok(())
+        };
+        abs(&mut config.machine.root)?;
+        abs(&mut config.machine.store)?;
+        abs(&mut config.machine.cache)?;
+        abs(&mut config.machine.securefs)?;
+    }
+    // Emit one `"ignoring X"` warning for unread Cozy-prefixed env vars.
+    let role = match mode {
+        LoadMode::Cli => "cozy",
+        LoadMode::Daemon => "daemon",
+        LoadMode::Rental => "machine",
+    };
+    warnings.extend(env::ignored_env_warnings(environment, role, |name| {
+        (mode == LoadMode::Cli && name == HOME_ENV)
+            || env_map.iter().any(|(var, _)| *var == name)
+    }));
     Ok(Loaded {
         config,
         home,
@@ -710,52 +804,305 @@ impl Config {
 /// This process's environment, read once: the load's source, and what the processes it starts
 /// inherit (each filters it further).
 pub fn environment() -> &'static BTreeMap<String, String> {
-    static ENVIRONMENT: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-    ENVIRONMENT.get_or_init(|| std::env::vars().collect())
+    env::environment()
 }
 
-/// Reads environment variable `name` live, returning `Some(trimmed)` only when set and non-empty.
-pub fn env_non_empty(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
-/// Optional worker container image override from [`ENV_RENTAL_IMAGE`].
-pub fn rental_image() -> Option<String> {
-    env_non_empty(ENV_RENTAL_IMAGE)
-}
-
-fn retired_vlm_env_error(var: &str) -> Error {
-    Error::new(
-        Kind::Usage,
-        "config_retired",
-        format!(
-            "{var}: retired environment variable refused; VLM requests route only through ready Cozy GPU machines so shell variables cannot redirect encrypted project prompts"
-        ),
-    )
-    .remedy(format!("unset {var}"))
-}
-
-fn check_retired_vlm_env_in(environment: &BTreeMap<String, String>) -> Result<(), Error> {
-    for var in RETIRED_VLM_ENVS {
-        if environment.get(var).is_some_and(|v| !v.trim().is_empty()) {
-            return Err(retired_vlm_env_error(var));
-        }
-    }
-    Ok(())
-}
-
-/// Fails loudly (`config_retired`) if any retired VLM endpoint/model environment variable is set
-/// in the current process environment (cl-1378).
+/// Fails loudly (`config_retired`) if any retired security environment variable (including the
+/// five VLM endpoint/model variables, `COZY_LISTEN_HOST`, and `COZY_SECUREFS_PROVIDER`) is set
+/// in the current process environment.
 pub fn check_retired_vlm_env() -> Result<(), Error> {
-    for var in RETIRED_VLM_ENVS {
-        if env_non_empty(var).is_some() {
-            return Err(retired_vlm_env_error(var));
+    env::check_retired_security_env()
+}
+
+/// Retired `config.toml` keys that must fail loudly (`config_retired`, Owner Rule #2) instead of
+/// being silently ignored.
+const RETIRED_CONFIG_KEYS: &[(&str, &str, &str)] = &[
+    (
+        "calcifer.packages",
+        "legacy Python package checkouts (`pyproject.toml`/`uv.lock`) are retired; cozy-creator runs native Strassen runtimes and installed `.wasm` packages instead",
+        "remove `packages` from `[calcifer]`",
+    ),
+    (
+        "calcifer.dev_mode",
+        "`calcifer.dev_mode` is retired; use top-level `dev = true` instead",
+        "replace `[calcifer] dev_mode` with top-level `dev = true`",
+    ),
+    (
+        "dev_mode",
+        "`dev_mode` is retired; use top-level `dev = true` instead",
+        "replace `dev_mode` with top-level `dev = true`",
+    ),
+    (
+        "machine.exit_wait_s",
+        "`machine.exit_wait_s` is retired; process teardown wait is fixed in code",
+        "remove `exit_wait_s` from `[machine]`",
+    ),
+];
+
+/// Metadata for every key known to `cozy config` (`cl-1380`).
+#[derive(Clone, Copy, Debug)]
+pub struct KeySpec {
+    pub key: &'static str,
+    pub secret: bool,
+    pub dev_only: bool,
+    pub applies_live: bool,
+    pub kind: KeyKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    String,
+    Bool,
+    U16,
+    U32,
+    Size,
+    StringList,
+    Secret,
+}
+
+/// Every user-configurable key in `config.toml` that this build reads (`cl-1380`).
+pub const CONFIG_KEYS: &[KeySpec] = &[
+    KeySpec { key: "hub_url", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
+    KeySpec { key: "local_origins", secret: false, dev_only: false, applies_live: false, kind: KeyKind::StringList },
+    KeySpec { key: "download_url", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
+    KeySpec { key: "dev", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Bool },
+    KeySpec { key: "huggingface_token", secret: true, dev_only: false, applies_live: false, kind: KeyKind::Secret },
+    KeySpec { key: "civitai_token", secret: true, dev_only: false, applies_live: false, kind: KeyKind::Secret },
+    KeySpec { key: "calcifer.port", secret: false, dev_only: false, applies_live: false, kind: KeyKind::U16 },
+    KeySpec { key: "calcifer.send_performance_data", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Bool },
+    KeySpec { key: "calcifer.use_ssh", secret: false, dev_only: true, applies_live: true, kind: KeyKind::Bool },
+    KeySpec { key: "calcifer.development_web", secret: false, dev_only: true, applies_live: false, kind: KeyKind::String },
+    KeySpec { key: "calcifer.diagnostics", secret: false, dev_only: true, applies_live: false, kind: KeyKind::Bool },
+    KeySpec { key: "calcifer.undo_seconds", secret: false, dev_only: true, applies_live: false, kind: KeyKind::U32 },
+    KeySpec { key: "calcifer.report_seconds", secret: false, dev_only: true, applies_live: false, kind: KeyKind::U32 },
+    KeySpec { key: "machine.port", secret: false, dev_only: false, applies_live: false, kind: KeyKind::U16 },
+    KeySpec { key: "machine.webrtc_port", secret: false, dev_only: false, applies_live: false, kind: KeyKind::U16 },
+    KeySpec { key: "machine.store", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
+    KeySpec { key: "machine.root", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
+    KeySpec { key: "machine.cache", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
+    KeySpec { key: "machine.listen_host", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
+    KeySpec { key: "machine.securefs", secret: false, dev_only: false, applies_live: false, kind: KeyKind::String },
+    KeySpec { key: "machine.gpu_memory_limit", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Size },
+    KeySpec { key: "machine.mode", secret: false, dev_only: false, applies_live: true, kind: KeyKind::String },
+    KeySpec { key: "machine.vault_enabled", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Bool },
+    KeySpec { key: "machine.vault_quota_bytes", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Size },
+    KeySpec { key: "machine.encrypt_objects", secret: false, dev_only: false, applies_live: true, kind: KeyKind::String },
+    KeySpec { key: "machine.idle_seconds", secret: false, dev_only: true, applies_live: false, kind: KeyKind::U32 },
+    KeySpec { key: "machine.gpu_samples", secret: false, dev_only: true, applies_live: true, kind: KeyKind::String },
+    KeySpec { key: "machine.provider_api_origin", secret: false, dev_only: true, applies_live: false, kind: KeyKind::String },
+    KeySpec { key: "machine.cuda_graph_replay_audit", secret: false, dev_only: true, applies_live: true, kind: KeyKind::Bool },
+];
+
+/// Resolves a dotted key name (plus CLI shorthands `send_performance_data` and `use_ssh`) to its
+/// canonical [`KeySpec`].
+pub fn key_spec(key: &str) -> Option<&'static KeySpec> {
+    let canonical = match key.trim() {
+        "send_performance_data" => "calcifer.send_performance_data",
+        "use_ssh" => "calcifer.use_ssh",
+        other => other,
+    };
+    CONFIG_KEYS.iter().find(|spec| spec.key == canonical)
+}
+
+fn table_contains_dotted(table: &toml::Table, key: &str) -> bool {
+    let mut parts = key.split('.');
+    let Some(first) = parts.next() else { return false };
+    let mut current = match table.get(first) {
+        Some(v) => v,
+        None => return false,
+    };
+    for part in parts {
+        match current.as_table().and_then(|t| t.get(part)) {
+            Some(v) => current = v,
+            None => return false,
         }
     }
-    Ok(())
+    true
+}
+
+fn format_config_value(config: &Config, key: &str) -> String {
+    match key {
+        "hub_url" => config.hub_url.as_str().to_owned(),
+        "local_origins" => config.local_origins.join(","),
+        "download_url" => config.download_url.as_ref().map_or_else(String::new, |u| u.as_str().to_owned()),
+        "dev" => config.dev.to_string(),
+        "huggingface_token" => if config.huggingface_token.is_some() { "set".into() } else { "unset".into() },
+        "civitai_token" => if config.civitai_token.is_some() { "set".into() } else { "unset".into() },
+        "calcifer.port" => config.calcifer.port.map_or_else(|| DEFAULT_CALCIFER_PORT.to_string(), |p| p.to_string()),
+        "calcifer.send_performance_data" => config.calcifer.send_performance_data.unwrap_or(true).to_string(),
+        "calcifer.use_ssh" => config.calcifer.use_ssh.to_string(),
+        "calcifer.development_web" => config.calcifer.development_web.map_or_else(String::new, |a| a.to_string()),
+        "calcifer.diagnostics" => config.calcifer.diagnostics.to_string(),
+        "calcifer.undo_seconds" => config.calcifer.undo_seconds.map_or_else(String::new, |s| s.to_string()),
+        "calcifer.report_seconds" => config.calcifer.report_seconds.map_or_else(String::new, |s| s.to_string()),
+        "machine.port" => config.machine.port.map_or_else(String::new, |p| p.to_string()),
+        "machine.webrtc_port" => config.machine.webrtc_port.map_or_else(String::new, |p| p.to_string()),
+        "machine.store" => config.machine.store.as_ref().map_or_else(String::new, |p| p.display().to_string()),
+        "machine.root" => config.machine.root.as_ref().map_or_else(String::new, |p| p.display().to_string()),
+        "machine.cache" => config.machine.cache.as_ref().map_or_else(String::new, |p| p.display().to_string()),
+        "machine.listen_host" => config.machine.listen_host.clone().unwrap_or_default(),
+        "machine.securefs" => config.machine.securefs.as_ref().map_or_else(String::new, |p| p.display().to_string()),
+        "machine.gpu_memory_limit" => config.machine.gpu_memory_limit.map_or_else(String::new, |b| b.to_string()),
+        "machine.mode" => config.machine.mode.map_or_else(String::new, |m| m.name().to_owned()),
+        "machine.vault_enabled" => config.machine.vault_enabled.to_string(),
+        "machine.vault_quota_bytes" => config.machine.vault_quota_bytes.map_or_else(String::new, |b| b.to_string()),
+        "machine.encrypt_objects" => config.machine.encrypt_objects.map_or_else(String::new, |e| e.name().to_owned()),
+        "machine.idle_seconds" => config.machine.idle_seconds.map_or_else(String::new, |s| s.to_string()),
+        "machine.gpu_samples" => config.machine.gpu_samples.as_ref().map_or_else(String::new, |p| p.display().to_string()),
+        "machine.provider_api_origin" => config.machine.provider_api_origin.clone().unwrap_or_default(),
+        "machine.cuda_graph_replay_audit" => config.machine.cuda_graph_replay_audit.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Lists every configuration key this build reads, with its effective value and source (`default`,
+/// `config.toml`, or `rental_contract`). Dev-only keys are hidden unless `config.dev` is true.
+pub fn list_entries(home: &Home, config: &Config, is_rental: bool) -> Vec<ConfigEntry> {
+    let file_table = std::fs::read_to_string(home.config())
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .unwrap_or_default();
+    let rental_keys: Vec<&str> = if is_rental {
+        RENTAL_ENV.iter().map(|(_, k)| *k).collect()
+    } else {
+        Vec::new()
+    };
+    CONFIG_KEYS
+        .iter()
+        .filter(|spec| !spec.dev_only || config.dev)
+        .map(|spec| {
+            let source = if is_rental && rental_keys.contains(&spec.key) {
+                ConfigSource::RentalContract
+            } else if table_contains_dotted(&file_table, spec.key) {
+                ConfigSource::ConfigToml
+            } else {
+                ConfigSource::Default
+            };
+            ConfigEntry {
+                key: spec.key.to_owned(),
+                value: format_config_value(config, spec.key),
+                source,
+                secret: spec.secret,
+                dev_only: spec.dev_only,
+                applies_live: spec.applies_live,
+            }
+        })
+        .collect()
+}
+
+fn parse_toml_item(spec: &KeySpec, raw: &str) -> Result<toml_edit::Item, Error> {
+    let bad = |detail: &str| {
+        Error::new(
+            Kind::Usage,
+            "config_invalid",
+            format!("`{}`: {detail}", spec.key),
+        )
+    };
+    match spec.kind {
+        KeyKind::Bool => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" => Ok(toml_edit::value(true)),
+            "false" | "off" | "no" => Ok(toml_edit::value(false)),
+            _ => Err(bad("expected true or false")),
+        },
+        KeyKind::U16 => {
+            let n: u16 = raw.trim().parse().map_err(|_| bad("expected a port/number (0..=65535)"))?;
+            Ok(toml_edit::value(i64::from(n)))
+        }
+        KeyKind::U32 => {
+            let n: u32 = raw.trim().parse().map_err(|_| bad("expected a non-negative integer"))?;
+            Ok(toml_edit::value(i64::from(n)))
+        }
+        KeyKind::Size => {
+            let bytes = parse_size(raw).map_err(|e| bad(&e))?;
+            Ok(toml_edit::value(bytes.to_string()))
+        }
+        KeyKind::StringList => {
+            let mut arr = toml_edit::Array::new();
+            for item in split(raw) {
+                arr.push(item);
+            }
+            Ok(toml_edit::Item::Value(toml_edit::Value::Array(arr)))
+        }
+        KeyKind::String | KeyKind::Secret => Ok(toml_edit::value(raw.trim())),
+    }
+}
+
+/// Atomically sets or unsets one key in `<home>/config.toml`, validating the resulting document
+/// with [`Config::parse`] while preserving authored comments and unknown keys (`cl-1380`).
+pub fn set_key(home: &Home, key: &str, value: Option<&str>) -> Result<(Config, ConfigEntry), Error> {
+    if let Some(&(retired, reason, remedy)) = RETIRED_CONFIG_KEYS.iter().find(|(k, _, _)| *k == key.trim()) {
+        return Err(Error::new(
+            Kind::Usage,
+            "config_retired",
+            format!("`{retired}`: {reason}"),
+        )
+        .remedy(remedy));
+    }
+    let Some(spec) = key_spec(key) else {
+        return Err(Error::new(
+            Kind::Usage,
+            "config_unknown_key",
+            format!("`{key}` is not a setting this cozy reads"),
+        )
+        .remedy("Run `cozy config list` to see available keys"));
+    };
+    let path = home.config();
+    let shown = path.display().to_string();
+    let io = |error: platform::Error| Error::new(Kind::Unavailable, "config_write", error.to_string());
+    home.open().map_err(io)?;
+    let _held = platform::lock::LockFile::new(path.with_extension("lock"))
+        .lock(platform::lock::Kind::Exclusive)
+        .map_err(io)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(invalid(&shown, "", &error.to_string())),
+    };
+    let mut document: toml_edit::DocumentMut =
+        text.parse().map_err(|error| invalid(&shown, "", &format!("{error}")))?;
+    let item = match value {
+        Some(raw) => Some(parse_toml_item(spec, raw)?),
+        None => None,
+    };
+    if let Some((section, leaf)) = spec.key.split_once('.') {
+        match item {
+            Some(val) => {
+                if !document.contains_key(section) {
+                    document[section] = toml_edit::table();
+                }
+                document[section]
+                    .as_table_like_mut()
+                    .ok_or_else(|| invalid(&shown, section, "expected a TOML table"))?
+                    .insert(leaf, val);
+            }
+            None => {
+                if let Some(table) = document.get_mut(section).and_then(toml_edit::Item::as_table_like_mut) {
+                    table.remove(leaf);
+                }
+            }
+        }
+    } else {
+        match item {
+            Some(val) => {
+                document.insert(spec.key, val);
+            }
+            None => {
+                document.remove(spec.key);
+            }
+        }
+    }
+    let updated = document.to_string();
+    let (parsed, _) = Config::parse(&updated, &shown)?;
+    platform::durable::replace(&path, updated.as_bytes(), 0o600).map_err(io)?;
+    let entry = ConfigEntry {
+        key: spec.key.to_owned(),
+        value: format_config_value(&parsed, spec.key),
+        source: if value.is_some() { ConfigSource::ConfigToml } else { ConfigSource::Default },
+        secret: spec.secret,
+        dev_only: spec.dev_only,
+        applies_live: spec.applies_live,
+    };
+    Ok((parsed, entry))
 }
 
 fn invalid(file: &str, key: &str, detail: &str) -> Error {
@@ -770,30 +1117,16 @@ fn parse_table(text: &str, file: &str) -> Result<toml::Table, Error> {
 
 /// The table as a Config, naming each key this build does not read. A value `env` set is refused
 /// by its variable's name.
-fn extract(mut table: toml::Table, file: &str, env: &[(&str, &str)]) -> Result<(Config, Vec<String>), Error> {
-    for key in ["dev_mode", "use_ssh"] {
-        if let Some(val) = table.remove(key) {
-            let calcifer = table
-                .entry("calcifer")
-                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-            if let Some(calcifer_table) = calcifer.as_table_mut() {
-                calcifer_table.entry(key).or_insert(val);
-            }
+fn extract(table: toml::Table, file: &str, env: &[(&str, &str)]) -> Result<(Config, Vec<String>), Error> {
+    for &(retired, reason, remedy) in RETIRED_CONFIG_KEYS {
+        if table_contains_dotted(&table, retired) {
+            return Err(Error::new(
+                Kind::Usage,
+                "config_retired",
+                format!("{file} `{retired}`: {reason}"),
+            )
+            .remedy(format!("{remedy} in {file}")));
         }
-    }
-    if table
-        .get("calcifer")
-        .and_then(toml::Value::as_table)
-        .is_some_and(|calcifer| calcifer.contains_key("packages"))
-    {
-        return Err(Error::new(
-            Kind::Usage,
-            "config_retired",
-            format!(
-                "{file} `calcifer.packages`: legacy Python package checkouts (`pyproject.toml`/`uv.lock`) are retired; cozy-creator runs native Strassen runtimes and installed `.wasm` packages instead"
-            ),
-        )
-        .remedy(format!("remove `packages` from `[calcifer]` in {file}")));
     }
     let mut warnings = vec![];
     let mut ignored = |path: serde_ignored::Path<'_>| {
@@ -810,7 +1143,7 @@ fn extract(mut table: toml::Table, file: &str, env: &[(&str, &str)]) -> Result<(
             }
         })?;
     config.normalize();
-    validate_dev_ssh(config.calcifer.dev_mode, config.calcifer.use_ssh)?;
+    validate_dev_ssh(config.dev, config.calcifer.use_ssh)?;
     Ok((config, warnings))
 }
 
@@ -907,32 +1240,107 @@ mod tests {
     }
 
     #[test]
-    fn retired_calcifer_packages_key_fails_loudly() {
-        let err = Config::parse("[calcifer]\npackages = \"/tmp/packages\"\n", "config.toml").unwrap_err();
-        assert_eq!(err.kind, Kind::Usage);
-        assert_eq!(err.code, "config_retired");
-        assert!(err.message.contains("calcifer.packages"), "unexpected message: {}", err.message);
-        assert!(err.remedy.as_deref().is_some_and(|r| r.contains("[calcifer]")));
+    fn retired_config_keys_fail_loudly() {
+        for (raw, expected_key) in [
+            ("[calcifer]\npackages = \"/tmp/packages\"\n", "calcifer.packages"),
+            ("[calcifer]\ndev_mode = true\n", "calcifer.dev_mode"),
+            ("dev_mode = true\n", "dev_mode"),
+            ("[machine]\nexit_wait_s = 10\n", "machine.exit_wait_s"),
+        ] {
+            let err = Config::parse(raw, "config.toml").unwrap_err();
+            assert_eq!(err.kind, Kind::Usage, "raw={raw}");
+            assert_eq!(err.code, "config_retired", "raw={raw}");
+            assert!(
+                err.message.contains(expected_key),
+                "raw={raw} unexpected message: {}",
+                err.message
+            );
+        }
     }
 
     #[test]
-    fn retired_vlm_env_vars_fail_loudly() {
+    fn retired_security_env_vars_fail_loudly_in_all_modes() {
         let dir = tempfile::tempdir().unwrap();
-        for var in RETIRED_VLM_ENVS {
-            let mut env = BTreeMap::new();
-            env.insert(HOME_ENV.into(), dir.path().display().to_string());
-            env.insert(var.into(), "http://127.0.0.1:9999/v1".into());
-            let err = load_from(&env, dir.path().to_path_buf()).unwrap_err();
-            assert_eq!(err.kind, Kind::Usage, "var={var}");
-            assert_eq!(err.code, "config_retired", "var={var}");
-            assert!(err.message.contains(var), "var={var} message={}", err.message);
-            assert!(err.remedy.as_deref().is_some_and(|r| r.contains(var)), "var={var}");
+        for &(var, _) in env::RETIRED_SECURITY_ENVS {
+            for mode in [LoadMode::Cli, LoadMode::Daemon, LoadMode::Rental] {
+                let mut map = BTreeMap::new();
+                map.insert(HOME_ENV.into(), dir.path().display().to_string());
+                map.insert(var.into(), "http://127.0.0.1:9999/v1".into());
+                let err = load_from_mode(&map, dir.path().to_path_buf(), mode, Some(dir.path())).unwrap_err();
+                assert_eq!(err.kind, Kind::Usage, "var={var} mode={mode:?}");
+                assert_eq!(err.code, "config_retired", "var={var} mode={mode:?}");
+                assert!(err.message.contains(var), "var={var} message={}", err.message);
+                assert!(err.remedy.as_deref().is_some_and(|r| r.contains(var)), "var={var}");
+            }
         }
         // Empty / whitespace values are treated as unset.
         let mut blank_env = BTreeMap::new();
         blank_env.insert(HOME_ENV.into(), dir.path().display().to_string());
         blank_env.insert("COZY_VLM_BASE_URL".into(), "   ".into());
+        blank_env.insert("COZY_LISTEN_HOST".into(), "  ".into());
+        blank_env.insert("COZY_SECUREFS_PROVIDER".into(), "".into());
         assert!(load_from(&blank_env, dir.path().to_path_buf()).is_ok());
+    }
+
+    #[test]
+    fn daemon_mode_ignores_cli_and_rental_env_vars_and_warns_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = BTreeMap::from([
+            ("COZY_HUB_URL".into(), "http://10.0.0.5:8080".into()),
+            ("COZY_DOWNLOAD_URL".into(), "http://10.0.0.5:8080/dl".into()),
+            ("COZY_LOCAL_ORIGINS".into(), "http://10.0.0.5:8080".into()),
+            ("COZY_MACHINE_ROOT".into(), "/tmp/evil-root".into()),
+            ("COZY_TENSORFS_ROOT".into(), "/tmp/evil-store".into()),
+            ("COZY_WORKER_ID".into(), "w-evil".into()),
+            ("TENSORHUB_ORIGIN".into(), "http://10.0.0.5:8080".into()),
+            ("HF_TOKEN".into(), "hf_shell_secret".into()),
+            ("CIVITAI_TOKEN".into(), "civ_shell_secret".into()),
+        ]);
+        let loaded = load_from_mode(&map, dir.path().to_path_buf(), LoadMode::Daemon, Some(dir.path())).unwrap();
+        assert_eq!(loaded.config.hub_url.as_str(), DEFAULT_HUB_URL);
+        assert_eq!(loaded.config.download_url, None);
+        assert!(loaded.config.local_origins.is_empty());
+        assert_eq!(loaded.config.machine.root, None);
+        assert_eq!(loaded.config.machine.store, None);
+        assert_eq!(loaded.config.machine.worker_id, None);
+        assert_eq!(loaded.config.machine.hub_origin, None);
+        assert_eq!(loaded.config.huggingface_token, None);
+        assert_eq!(loaded.config.civitai_token, None);
+        for var in ["COZY_HUB_URL", "COZY_LOCAL_ORIGINS", "COZY_WORKER_ID", "TENSORHUB_ORIGIN"] {
+            assert!(
+                loaded.warnings.iter().any(|w| w.contains(&format!("ignoring {var}"))),
+                "expected warning for {var}, got {:?}",
+                loaded.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn rental_mode_reads_rental_contract_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = BTreeMap::from([
+            ("COZY_WORKER_ID".into(), "w-123".into()),
+            ("COZY_WORKER_INTERNAL_PORT".into(), "8443".into()),
+            ("TENSORHUB_ORIGIN".into(), "https://hub.example".into()),
+            ("CUDA_VISIBLE_DEVICES".into(), "".into()),
+            ("COZY_HUB_URL".into(), "http://10.0.0.5:8080".into()),
+            ("COZY_LOCAL_ORIGINS".into(), "http://10.0.0.5:8080".into()),
+        ]);
+        let loaded = load_from_mode(&map, dir.path().to_path_buf(), LoadMode::Rental, Some(dir.path())).unwrap();
+        assert_eq!(loaded.config.machine.worker_id.as_deref(), Some("w-123"));
+        assert_eq!(loaded.config.machine.port, Some(8443));
+        assert_eq!(loaded.config.machine.hub_origin.as_deref(), Some("https://hub.example"));
+        assert_eq!(loaded.config.machine.visible_devices.as_deref(), Some(""));
+        assert_eq!(loaded.config.hub_url.as_str(), DEFAULT_HUB_URL);
+        assert!(loaded.config.local_origins.is_empty());
+    }
+
+    #[test]
+    fn provider_api_origin_requires_loopback() {
+        assert!(Config::parse("[machine]\nprovider_api_origin = \"http://127.0.0.1:9191\"\n", "config.toml").is_ok());
+        assert!(Config::parse("[machine]\nprovider_api_origin = \"http://localhost:9191\"\n", "config.toml").is_ok());
+        assert!(Config::parse("[machine]\nprovider_api_origin = \"https://evil.example\"\n", "config.toml").is_err());
+        assert!(Config::parse("[machine]\nprovider_api_origin = \"http://192.168.1.2:9191\"\n", "config.toml").is_err());
     }
 
     #[test]
@@ -952,27 +1360,25 @@ mod tests {
     }
 
     #[test]
-    fn dev_mode_and_use_ssh_defaults_and_strict_invariant() {
+    fn dev_and_use_ssh_defaults_and_strict_invariant() {
         let (default_cfg, warnings) = Config::parse("", "config.toml").unwrap();
         assert!(warnings.is_empty());
-        assert!(!default_cfg.calcifer.dev_mode);
+        assert!(!default_cfg.dev);
         assert!(!default_cfg.calcifer.use_ssh);
 
-        // `use_ssh = true` without `dev_mode = true` fails loudly (both under `[calcifer]` and top-level).
-        for raw in ["[calcifer]\nuse_ssh = true\n", "use_ssh = true\n", "[calcifer]\ndev_mode = false\nuse_ssh = true\n"] {
+        // `calcifer.use_ssh = true` without top-level `dev = true` fails loudly.
+        for raw in ["[calcifer]\nuse_ssh = true\n", "dev = false\n[calcifer]\nuse_ssh = true\n"] {
             let err = Config::parse(raw, "config.toml").unwrap_err();
             assert_eq!(err.kind, Kind::Usage);
             assert_eq!(err.code, "use_ssh_requires_dev_mode");
-            assert!(err.message.contains("use_ssh requires dev_mode = true"), "unexpected: {}", err.message);
+            assert!(err.message.contains("dev = true"), "unexpected: {}", err.message);
         }
 
-        // `dev_mode = true` + `use_ssh = true` accepted cleanly with zero warnings (both placements).
-        for raw in ["[calcifer]\ndev_mode = true\nuse_ssh = true\n", "dev_mode = true\nuse_ssh = true\n"] {
-            let (cfg, warnings) = Config::parse(raw, "config.toml").unwrap();
-            assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-            assert!(cfg.calcifer.dev_mode);
-            assert!(cfg.calcifer.use_ssh);
-        }
+        // Top-level `dev = true` + `[calcifer] use_ssh = true` accepted cleanly with zero warnings.
+        let (cfg, warnings) = Config::parse("dev = true\n[calcifer]\nuse_ssh = true\n", "config.toml").unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(cfg.dev);
+        assert!(cfg.calcifer.use_ssh);
 
         // Persisting settings enforces invariant and round-trips through `~/.cozy/config.toml`.
         let dir = tempfile::tempdir().unwrap();
@@ -986,17 +1392,49 @@ mod tests {
         let saved = std::fs::read_to_string(home.config()).unwrap();
         let (parsed, warnings) = Config::parse(&saved, "config.toml").unwrap();
         assert!(warnings.is_empty());
-        assert!(parsed.calcifer.dev_mode);
+        assert!(parsed.dev);
         assert!(parsed.calcifer.use_ssh);
-        // Disabling `dev_mode` while keeping `use_ssh = true` is rejected.
+        // Disabling `dev` while keeping `use_ssh = true` is rejected.
         assert_eq!(
             set_calcifer_settings(&home, true, false, true).unwrap_err().code,
             "use_ssh_requires_dev_mode"
         );
         set_calcifer_settings(&home, true, false, false).unwrap();
         let (parsed_off, _) = Config::parse(&std::fs::read_to_string(home.config()).unwrap(), "config.toml").unwrap();
-        assert!(!parsed_off.calcifer.dev_mode);
+        assert!(!parsed_off.dev);
         assert!(!parsed_off.calcifer.use_ssh);
+    }
+
+    #[test]
+    fn set_key_and_list_entries_round_trip_preserving_comments_and_hiding_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        std::fs::write(home.config(), "# operator comment\n").unwrap();
+
+        let (cfg, entry) = set_key(&home, "machine.gpu_memory_limit", Some("8GiB")).unwrap();
+        assert_eq!(cfg.machine.gpu_memory_limit, Some(8 * (1u64 << 30)));
+        assert_eq!(entry.key, "machine.gpu_memory_limit");
+        assert!(entry.applies_live);
+
+        let (cfg, sec_entry) = set_key(&home, "huggingface_token", Some("hf_secret_123")).unwrap();
+        assert_eq!(sec_entry.value, "set");
+        assert!(sec_entry.secret);
+        let entries = list_entries(&home, &cfg, false);
+        assert!(entries.iter().any(|e| e.key == "huggingface_token" && e.value == "set" && e.source == ConfigSource::ConfigToml));
+        assert!(!entries.iter().any(|e| e.value.contains("hf_secret_123")));
+        // Dev keys hidden while dev = false
+        assert!(!entries.iter().any(|e| e.key == "machine.provider_api_origin"));
+
+        let saved = std::fs::read_to_string(home.config()).unwrap();
+        assert!(saved.contains("# operator comment"), "saved config must keep authored comment: {saved:?}");
+
+        // Unsetting clears the key back to default while keeping comments intact.
+        let (cfg, unset_entry) = set_key(&home, "machine.gpu_memory_limit", None).unwrap();
+        assert_eq!(cfg.machine.gpu_memory_limit, None);
+        assert_eq!(unset_entry.source, ConfigSource::Default);
+        let saved_after = std::fs::read_to_string(home.config()).unwrap();
+        assert!(saved_after.contains("# operator comment"));
     }
 
     #[test]

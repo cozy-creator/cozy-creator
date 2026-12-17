@@ -3344,8 +3344,18 @@ export type Said = { level: NoteLevel, message: string, names?: Array<string>, }
  */
 export type Sent = { "file": Digest } | { "tree": Digest };
 
+export type ConfigSource = "default" | "config_toml" | "rental_contract";
+
+export type ConfigEntry = {
+key: string,
+value: string,
+source: ConfigSource,
+secret?: boolean,
+dev_only?: boolean,
+applies_live?: boolean, };
+
 /**
- * `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in config.toml's `[calcifer]`.
+ * `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
  */
 export type Settings = {
 /**
@@ -3354,13 +3364,17 @@ export type Settings = {
  */
 send_performance_data: boolean,
 /**
- * Developer mode: unlocks dev-only features such as `use_ssh`.
+ * Top-level `dev = true`: unhides dev-only CLI options, config keys, and `calcifer.use_ssh`.
  */
-dev_mode: boolean,
+dev: boolean,
 /**
- * Automatically attach the local default SSH public key to every rental; requires `dev_mode = true`.
+ * Automatically attach the local default SSH public key to every rental; requires `dev = true`.
  */
-use_ssh: boolean, };
+use_ssh: boolean,
+/**
+ * Full list of effective configuration keys known to this build (`cozy config`).
+ */
+entries?: Array<ConfigEntry>, };
 
 /**
  * `POST /v1/machines/share`: creates a single-use pairing token for this computer's machine.

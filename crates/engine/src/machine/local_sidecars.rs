@@ -40,18 +40,12 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     rc_autoupdate::{
-        file_sha256, is_rc_version, parse_manifest, ENV_STRASSEN_RC_DEV_URL,
+        file_sha256, is_rc_version, parse_manifest,
         MANIFEST_ASSET, MANIFEST_ASSET_OLD, MANIFEST_BUNDLES_ASSET, MANIFEST_BUNDLES_ASSET_OLD,
     },
     receipt::Gpu,
     update::{backup_strassen_targets, swap_strassen_items, Paths, StrassenSwapItem, Updates},
 };
-
-/// Optional pinned verified Strassen release tag (e.g. `strassen-v0.29.14`) bypassing release list lookup.
-pub(crate) const ENV_STRASSEN_RELEASE_TAG: &str = ::api::sidecars::ENV_STRASSEN_RELEASE_TAG;
-
-/// All environment variables read by local GPU sidecar provisioning (registered in `config::known`).
-pub(crate) const KNOWN_ENV_NAMES: &[&str] = &[ENV_STRASSEN_RELEASE_TAG];
 
 /// GitHub Releases list API endpoint used to discover the newest verified `strassen-v*` release.
 const RELEASES_API_URL: &str =
@@ -92,8 +86,8 @@ pub(crate) fn cuda_devices_visible() -> bool {
     if cfg!(target_os = "macos") {
         return false;
     }
-    match std::env::var("CUDA_VISIBLE_DEVICES") {
-        Ok(val) => {
+    match ::api::env::environment().get("CUDA_VISIBLE_DEVICES") {
+        Some(val) => {
             let trimmed = val.trim();
             !trimmed.is_empty()
                 && !trimmed.eq_ignore_ascii_case("-1")
@@ -101,7 +95,7 @@ pub(crate) fn cuda_devices_visible() -> bool {
                 && !trimmed.eq_ignore_ascii_case("void")
                 && !trimmed.eq_ignore_ascii_case("nodevfiles")
         }
-        Err(_) => true,
+        None => true,
     }
 }
 
@@ -997,7 +991,7 @@ where
                     ProvisionError::new(
                         "invalid_release_tag",
                         format!(
-                            "invalid {ENV_STRASSEN_RELEASE_TAG} value {explicit:?} (expected strassen-v* or strassen-rc-*)"
+                            "invalid Strassen release tag {explicit:?} (expected strassen-v* or strassen-rc-*)"
                         ),
                     )
                 })?,
@@ -1768,15 +1762,8 @@ pub(crate) fn ensure_on_boot(
         );
     }
 
-    let pinned_tag = std::env::var(ENV_STRASSEN_RELEASE_TAG)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let rc_dev_base = std::env::var(ENV_STRASSEN_RC_DEV_URL)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(release::strassen_rc_dev_dir);
+    let pinned_tag: Option<String> = None;
+    let rc_dev_base = release::strassen_rc_dev_dir();
     let staging_parent = paths.update("local-sidecars");
 
     let initial = check_completeness(&dirs, release::TARGET, &backend);
@@ -1918,7 +1905,7 @@ pub(crate) fn ensure_on_boot(
         Err(err) => {
             tracing::warn!(
                 target: crate::config::MACHINE,
-                "GPU sidecar provisioning skipped (offline or unavailable; set {ENV_STRASSEN_RELEASE_TAG}=strassen-v... to pin): {err}"
+                "GPU sidecar provisioning skipped (offline or unavailable): {err}"
             );
         }
     }
@@ -2033,27 +2020,18 @@ fn provision_local_blocking(
     }
 
     let channel = select_release_channel(::api::VERSION, opts.dev);
-    let env_tag = std::env::var(ENV_STRASSEN_RELEASE_TAG)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
     let pinned_tag = opts
         .target_tag
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(env_tag.as_deref());
+        .filter(|s| !s.is_empty());
     let hub_software_url = opts
         .hub_origin
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|origin| format!("{}/v1/software", origin.trim_end_matches('/')));
-    let rc_dev_base = std::env::var(ENV_STRASSEN_RC_DEV_URL)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(release::strassen_rc_dev_dir);
+    let rc_dev_base = release::strassen_rc_dev_dir();
     let staging_parent = home.tmp_dir();
     let transport = HttpTransport { runtime };
     let require_gpu = matches!(backend, GpuBackend::Cuda(_)) && cuda_devices_visible();
@@ -2325,80 +2303,44 @@ fn collect_sidecar_stamps(
     Some(stamps)
 }
 
-/// Wires the provisioned sidecar directory into the executor environment map so spawned
-/// `cozy __cozy_runtime`, `cozy-runtime`, and `cozy-llama` processes always find their per-SM
-/// CUDA sidecar / Apple `.metallib` and shared libraries on Linux, Windows, and macOS.
+/// Prepends the verified provisioned sidecar directory onto the OS dynamic loader search path
+/// (`LD_LIBRARY_PATH` on Linux, `DYLD_LIBRARY_PATH` on macOS, `PATH` on Windows) using the single
+/// process environment snapshot (`api::env::environment`). The sidecar path itself passes to
+/// executors on argv (`--sidecar` / `--metallib`), never via `STRASSEN_SIDECAR_PATH` (`cl-1379`).
 pub(crate) fn apply_executor_env(
     env: &mut BTreeMap<String, String>,
     provisioned: &ProvisionedEnv,
 ) {
-    let host_env: BTreeMap<String, String> = std::env::vars().collect();
-    apply_executor_env_inner(env, provisioned, &host_env, false);
+    apply_executor_env_inner(env, provisioned, ::api::env::environment());
 }
 
-/// Like [`apply_executor_env`], but refreshes any stale boot-baked `STRASSEN_SIDECAR_PATH` /
-/// `STRASSEN_METALLIB_PATH` inside `env` when the host process environment did not explicitly pin
-/// it, so JIT-healed sidecars installed into a different directory take effect immediately.
+/// Refreshes the OS dynamic loader search path with a newly healed sidecar directory.
 pub(crate) fn apply_executor_env_refresh(
     env: &mut BTreeMap<String, String>,
     provisioned: &ProvisionedEnv,
 ) {
-    let host_env: BTreeMap<String, String> = std::env::vars().collect();
-    apply_executor_env_inner(env, provisioned, &host_env, true);
+    apply_executor_env_inner(env, provisioned, ::api::env::environment());
 }
 
+#[cfg(test)]
 pub(crate) fn apply_executor_env_with(
     env: &mut BTreeMap<String, String>,
     provisioned: &ProvisionedEnv,
     host_env: &BTreeMap<String, String>,
 ) {
-    apply_executor_env_inner(env, provisioned, host_env, false);
+    apply_executor_env_inner(env, provisioned, host_env);
 }
 
 fn apply_executor_env_inner(
     env: &mut BTreeMap<String, String>,
     provisioned: &ProvisionedEnv,
     host_env: &BTreeMap<String, String>,
-    override_existing_env: bool,
 ) {
     let lib_str = provisioned.lib_dir.to_string_lossy().into_owned();
     if lib_str.is_empty() {
         return;
     }
     let is_windows = provisioned.target_os == "windows";
-    let has_host_var = |name: &str| {
-        if is_windows {
-            host_env
-                .iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case(name) && !v.is_empty())
-        } else {
-            host_env.get(name).is_some_and(|v| !v.is_empty())
-        }
-    };
-    let has_env_var = |env: &BTreeMap<String, String>, name: &str| {
-        if is_windows {
-            env.keys().any(|k| k.eq_ignore_ascii_case(name))
-        } else {
-            env.contains_key(name)
-        }
-    };
-
-    let sidecar_var = match provisioned.backend {
-        GpuBackend::Cuda(_) => "STRASSEN_SIDECAR_PATH",
-        GpuBackend::Metal => "STRASSEN_METALLIB_PATH",
-    };
-    if !has_host_var(sidecar_var) && (override_existing_env || !has_env_var(env, sidecar_var)) {
-        if is_windows {
-            if let Some(old_key) = env
-                .keys()
-                .find(|k| k.eq_ignore_ascii_case(sidecar_var))
-                .cloned()
-            {
-                env.remove(&old_key);
-            }
-        }
-        env.insert(sidecar_var.to_owned(), lib_str.clone());
-    }
 
     let (loader_var, sep) = match provisioned.target_os {
         "windows" => ("PATH", ';'),
@@ -2941,16 +2883,14 @@ mod tests {
             target_os: "linux",
         };
         apply_executor_env_with(&mut linux_env, &linux_prov, &linux_host);
-        assert_eq!(
-            linux_env.get("STRASSEN_SIDECAR_PATH").map(String::as_str),
-            Some("/home/u/.cozy/bin")
-        );
+        assert!(!linux_env.contains_key("STRASSEN_SIDECAR_PATH"));
         assert_eq!(
             linux_env.get("LD_LIBRARY_PATH").map(String::as_str),
             Some("/home/u/.cozy/bin:/usr/local/cuda/lib64")
         );
 
-        // Windows CUDA: preserves host Path case-insensitively and prepends lib_dir.
+        // Windows CUDA: preserves host Path case-insensitively and prepends lib_dir; sidecar dir
+        // goes on argv, never STRASSEN_SIDECAR_PATH (cr-365).
         let mut win_env = BTreeMap::new();
         let win_host = BTreeMap::from([("Path".into(), r"C:\Windows\System32".into())]);
         let win_prov = ProvisionedEnv {
@@ -2959,21 +2899,15 @@ mod tests {
             target_os: "windows",
         };
         apply_executor_env_with(&mut win_env, &win_prov, &win_host);
-        assert_eq!(
-            win_env.get("STRASSEN_SIDECAR_PATH").map(String::as_str),
-            Some(r"C:\Users\u\.cozy\bin")
-        );
+        assert!(!win_env.contains_key("STRASSEN_SIDECAR_PATH"));
         assert_eq!(
             win_env.get("PATH").map(String::as_str),
             Some(r"C:\Users\u\.cozy\bin;C:\Windows\System32")
         );
 
-        // macOS Metal: sets STRASSEN_METALLIB_PATH and DYLD_LIBRARY_PATH without clobbering overrides.
+        // macOS Metal: sets DYLD_LIBRARY_PATH; metallib goes on argv, never STRASSEN_METALLIB_PATH.
         let mut mac_env = BTreeMap::new();
-        let mac_host = BTreeMap::from([(
-            "STRASSEN_METALLIB_PATH".into(),
-            "/custom/override.metallib".into(),
-        )]);
+        let mac_host = BTreeMap::new();
         let mac_prov = ProvisionedEnv {
             lib_dir: PathBuf::from("/Users/u/.cozy/bin"),
             backend: GpuBackend::Metal,
@@ -2986,40 +2920,22 @@ mod tests {
             Some("/Users/u/.cozy/bin")
         );
 
-        // Refresh mode overrides stale boot-baked STRASSEN_SIDECAR_PATH in `env` while still
-        // respecting an explicit host_env override.
-        let mut healed_env = BTreeMap::from([
-            (
-                "STRASSEN_SIDECAR_PATH".into(),
-                "/usr/local/lib/cozy/strassen".into(),
-            ),
-            (
-                "LD_LIBRARY_PATH".into(),
-                "/usr/local/lib/cozy/strassen".into(),
-            ),
-        ]);
+        // Refresh prepends updated lib_dir to LD_LIBRARY_PATH without injecting STRASSEN_SIDECAR_PATH.
+        let mut healed_env = BTreeMap::from([(
+            "LD_LIBRARY_PATH".into(),
+            "/usr/local/lib/cozy/strassen".into(),
+        )]);
         let healed_prov = ProvisionedEnv {
             lib_dir: PathBuf::from("/home/u/.cozy/sidecars/0.29.0"),
             backend: GpuBackend::Cuda(vec!["sm90".into()]),
             target_os: "linux",
         };
-        apply_executor_env_inner(&mut healed_env, &healed_prov, &BTreeMap::new(), true);
-        assert_eq!(
-            healed_env.get("STRASSEN_SIDECAR_PATH").map(String::as_str),
-            Some("/home/u/.cozy/sidecars/0.29.0")
-        );
+        apply_executor_env_inner(&mut healed_env, &healed_prov, &BTreeMap::new());
+        assert!(!healed_env.contains_key("STRASSEN_SIDECAR_PATH"));
         assert_eq!(
             healed_env.get("LD_LIBRARY_PATH").map(String::as_str),
             Some("/home/u/.cozy/sidecars/0.29.0:/usr/local/lib/cozy/strassen")
         );
-        // Explicit host_env pin still takes precedence over refresh.
-        let mut pinned_env = BTreeMap::new();
-        let pinned_host = BTreeMap::from([(
-            "STRASSEN_SIDECAR_PATH".into(),
-            "/opt/custom-sidecars".into(),
-        )]);
-        apply_executor_env_inner(&mut pinned_env, &healed_prov, &pinned_host, true);
-        assert!(!pinned_env.contains_key("STRASSEN_SIDECAR_PATH"));
     }
 
     #[test]

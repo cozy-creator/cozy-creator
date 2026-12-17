@@ -48,8 +48,9 @@ cleanup acts only on the owned provider or image/device association.
 Release builds run `scripts/prepare-securefs.py`; Linux/Windows then require
 `COZY_SECUREFS_ARCHIVE` and `COZY_SECUREFS_REQUIRED=1`. The archive is verified
 against `helper/manifest.json`; extraction needs no runtime network. Mac builds
-use the OS-native provider. Explicit local `COZY_SECUREFS_PROVIDER` overrides
-permit compatible rebuilt securefs providers; see [notices](helper/NOTICE.md).
+use the OS-native provider. Explicit local `machine.securefs` paths in
+`~/.cozy/config.toml` permit compatible rebuilt securefs providers; see
+[notices](helper/NOTICE.md).
 
 The manual `dev-build` option `vault-provider` runs actual mounted file I/O,
 SQLite transactions, media seek, normal lock/busy states, remount parity and
@@ -62,6 +63,6 @@ The earlier FSKit route was exercised with signed modules explicitly enabled
 only in the disposable test user, then restored. It failed actual file creation
 with ENOSYS78 before write/fsync (run42804959021), so no fsync or data-durability
 check was waived to make it pass. Native APFS replaces that incompatible route.
-Debug builds alone can write explicitly requested provider stderr diagnostics
-with `COZY_VAULT_PROVIDER_DIAGNOSTICS=<private-log-file>`; release builds expose
-no diagnostic log channel.
+Debug builds alone can write explicitly requested provider diagnostics when
+`dev = true` and `calcifer.diagnostics = true` in `~/.cozy/config.toml`;
+release builds expose no diagnostic log channel.

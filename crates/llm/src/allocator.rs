@@ -984,12 +984,11 @@ pub fn compute_default_llm_pinned_host_budget_bytes(
     }
 }
 
-/// Compute `cozy-llama`'s pinned host-RAM cache budget from live host memory and
-/// `COZY_LLM_PINNED_HOST_BUDGET_MIB`.
+/// Compute `cozy-llama`'s pinned host-RAM cache budget from live host memory only
+/// (`COZY_LLM_PINNED_HOST_BUDGET_MIB` env override retired in `cr-365`).
 pub fn default_llm_pinned_host_budget_bytes() -> usize {
-    let env_val = std::env::var(LLM_PINNED_HOST_BUDGET_ENV).ok();
     let (host_total, _) = host_ram_budget_and_admission();
-    compute_default_llm_pinned_host_budget_bytes(host_total, env_val.as_deref())
+    compute_default_llm_pinned_host_budget_bytes(host_total, None)
 }
 
 #[cfg(feature = "cuda")]

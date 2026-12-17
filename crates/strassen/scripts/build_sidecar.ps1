@@ -29,12 +29,12 @@ Precision policy:
 
 [CmdletBinding()]
 param(
-    [string]$Arch = $(if ($env:STRASSEN_SM_ARCH) { $env:STRASSEN_SM_ARCH } else { "89" }),
+    [string]$Arch = "89",
     [string]$Out = "",
-    [string]$CozyRuntimeDir = $(if ($env:COZY_RUNTIME_DIR) { $env:COZY_RUNTIME_DIR } elseif ($env:COZY_RUNTIME_KERNELS) { $env:COZY_RUNTIME_KERNELS } else { "" }),
-    [string]$CutlassDir = $(if ($env:CUTLASS_DIR) { $env:CUTLASS_DIR } elseif ($env:CUTLASS) { $env:CUTLASS } else { "" }),
-    [string]$ComfyKitchenDir = $(if ($env:COMFY_KITCHEN_DIR) { $env:COMFY_KITCHEN_DIR } else { "" }),
-    [string]$Nvcc = $(if ($env:NVCC) { $env:NVCC } else { "nvcc" })
+    [string]$CozyRuntimeDir = "",
+    [string]$CutlassDir = "",
+    [string]$ComfyKitchenDir = "",
+    [string]$Nvcc = "nvcc"
 )
 
 Set-StrictMode -Version Latest
@@ -173,8 +173,7 @@ try {
         $Objs.Add($ObjAttnSm100)
     }
 
-    $EnableCozyKernels = if ($env:STRASSEN_INCLUDE_COZY_KERNELS) { $env:STRASSEN_INCLUDE_COZY_KERNELS } else { "auto" }
-    if (-not [string]::IsNullOrWhiteSpace($CozyRuntimeDir) -and $EnableCozyKernels -ne "0") {
+    if (-not [string]::IsNullOrWhiteSpace($CozyRuntimeDir)) {
         $CozyCsrc = Resolve-CozyCsrc -BasePath $CozyRuntimeDir
         if ([string]::IsNullOrWhiteSpace($CozyCsrc)) {
             throw "CozyRuntimeDir '$CozyRuntimeDir' does not contain kernels\csrc or gemm\ sources"

@@ -2744,19 +2744,74 @@ impl Appearance {
     }
 }
 
-/// `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in config.toml's `[calcifer]`.
+/// Where one effective configuration value came from (`cozy config`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigSource {
+    Default,
+    ConfigToml,
+    RentalContract,
+}
+
+impl ConfigSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            ConfigSource::Default => "default",
+            ConfigSource::ConfigToml => "config.toml",
+            ConfigSource::RentalContract => "rental contract",
+        }
+    }
+}
+
+/// One configuration key known to this build, with its effective value and source (`cl-1380`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ConfigEntry {
+    pub key: String,
+    pub value: String,
+    pub source: ConfigSource,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default)]
+    pub dev_only: bool,
+    #[serde(default)]
+    pub applies_live: bool,
+}
+
+/// `PATCH /v1/settings`: set or unset a single key in `~/.cozy/config.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ConfigSetRequest {
+    pub key: String,
+    /// `Some(raw)` sets the key; `None` removes it from `config.toml` (reverting to default).
+    pub value: Option<String>,
+}
+
+/// Response from `PATCH /v1/settings`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ConfigSetResponse {
+    pub entry: ConfigEntry,
+    pub applied_live: bool,
+}
+
+/// `GET` and `PUT /v1/settings`: this computer's settings Calcifer holds, in `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Settings {
     /// Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
     /// outputs or names, and nothing that says who ran it (cl-1006).
     pub send_performance_data: bool,
-    /// Developer mode: unlocks dev-only features such as `use_ssh`.
+    /// Top-level `dev = true`: unhides dev-only CLI options, config keys, and `calcifer.use_ssh`.
     #[serde(default)]
-    pub dev_mode: bool,
-    /// Automatically attach the local default SSH public key to every rental; requires `dev_mode = true`.
+    pub dev: bool,
+    /// Automatically attach the local default SSH public key to every rental; requires `dev = true`.
     #[serde(default)]
     pub use_ssh: bool,
+    /// Full list of effective configuration keys known to this build (`cozy config`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ConfigEntry>,
 }
 
 /// `GET /v1/status`: this Calcifer at a glance. It never waits on a Hub.

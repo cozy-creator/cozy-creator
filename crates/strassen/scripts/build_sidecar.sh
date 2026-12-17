@@ -21,14 +21,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CSRC_DIR="$(cd "${SCRIPT_DIR}/../csrc" && pwd)"
 
-ARCH="${STRASSEN_SM_ARCH:-89}"
+ARCH="89"
 OUT_PATH=""
-NVCC="${NVCC:-nvcc}"
-COZY_RUNTIME_DIR="${COZY_RUNTIME_DIR:-}"
-COZY_RUNTIME_KERNELS="${COZY_RUNTIME_KERNELS:-}"
-CUTLASS_DIR="${CUTLASS_DIR:-${CUTLASS:-}}"
-COMFY_KITCHEN_DIR="${COMFY_KITCHEN_DIR:-}"
-ENABLE_COZY_KERNELS="${STRASSEN_INCLUDE_COZY_KERNELS:-auto}"
+NVCC="nvcc"
+COZY_RUNTIME_DIR=""
+CUTLASS_DIR=""
+COMFY_KITCHEN_DIR=""
 
 usage() {
     cat <<'EOF'
@@ -39,6 +37,7 @@ Options:
   --out <PATH>                                              Output shared library path
   --cozy-runtime-dir <DIR>                                  Optional path to cozy-runtime repo or kernels/csrc
   --cutlass-dir <DIR>                                       Optional path to CUTLASS repo (needed for gemm_sm80/gemm_tma/gemm_fp8)
+  --comfy-kitchen-dir <DIR>                                 Optional explicit path to comfy-kitchen for INT4 QK^T attention
   --nvcc <PATH>                                             nvcc binary (default: nvcc)
   -h, --help                                                Show this help
 EOF
@@ -61,6 +60,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --cutlass-dir)
             CUTLASS_DIR="$2"
+            shift 2
+            ;;
+        --comfy-kitchen-dir)
+            COMFY_KITCHEN_DIR="$2"
             shift 2
             ;;
         --nvcc)
@@ -216,17 +219,10 @@ resolve_cozy_csrc() {
 }
 
 COZY_CSRC=""
-if [[ "${ENABLE_COZY_KERNELS}" != "0" ]]; then
-    if [[ -n "${COZY_RUNTIME_DIR}" ]]; then
-        if ! COZY_CSRC="$(resolve_cozy_csrc "${COZY_RUNTIME_DIR}")"; then
-            echo "error: COZY_RUNTIME_DIR='${COZY_RUNTIME_DIR}' does not contain kernels/csrc" >&2
-            exit 1
-        fi
-    elif [[ -n "${COZY_RUNTIME_KERNELS}" ]]; then
-        if ! COZY_CSRC="$(resolve_cozy_csrc "${COZY_RUNTIME_KERNELS}")"; then
-            echo "error: COZY_RUNTIME_KERNELS='${COZY_RUNTIME_KERNELS}' does not contain gemm/ kernel sources" >&2
-            exit 1
-        fi
+if [[ -n "${COZY_RUNTIME_DIR}" ]]; then
+    if ! COZY_CSRC="$(resolve_cozy_csrc "${COZY_RUNTIME_DIR}")"; then
+        echo "error: --cozy-runtime-dir '${COZY_RUNTIME_DIR}' does not contain kernels/csrc" >&2
+        exit 1
     fi
 fi
 
@@ -426,6 +422,12 @@ if [[ -d "${CSRC_DIR}/attn" ]] && command -v nm >/dev/null 2>&1; then
             exit 1
         fi
     done
+fi
+
+if command -v nm >/dev/null 2>&1; then
+    EXPORTED_KERNEL_SYMS="$(nm -D --defined-only "${OUT_PATH}" | awk '$2 == "T" && ($3 ~ /^strassen_/ || $3 ~ /^cozy_/) { print $3 }' | sort -u)"
+    printf '%s\n' "${EXPORTED_KERNEL_SYMS}" > "${OUT_PATH}.kernels.txt"
+    echo "[strassen-kernels] recorded $(printf '%s\n' "${EXPORTED_KERNEL_SYMS}" | grep -c . || true) exported kernel symbols in ${OUT_PATH}.kernels.txt"
 fi
 
 ls -lh "${OUT_PATH}"

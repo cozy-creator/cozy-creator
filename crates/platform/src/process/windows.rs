@@ -32,10 +32,11 @@ use windows_sys::Win32::{
         },
         Threading::{
             CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-            CREATE_SUSPENDED, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
-            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessIoCounters,
-            GetProcessTimes, INFINITE, IO_COUNTERS, InitializeProcThreadAttributeList,
-            OpenProcess, OpenThread, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+            GetExitCodeProcess, GetProcessIoCounters, GetProcessTimes, INFINITE, IO_COUNTERS,
+            InitializeProcThreadAttributeList, OpenProcess, OpenProcessToken, OpenThread,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
             ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, THREAD_SUSPEND_RESUME,
             TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
@@ -357,10 +358,85 @@ pub(super) fn wait_session_exit() -> io::Result<SessionExitGuard> {
     Ok(SessionExitGuard)
 }
 
+/// Reads the user's clean Windows login environment block (`CreateEnvironmentBlock(..., FALSE)`),
+/// matching what the HKCU `Run` key receives at logon without inheriting the current shell.
+pub(super) fn login_environment() -> Option<std::collections::BTreeMap<String, String>> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
+    #[link(name = "userenv")]
+    unsafe extern "system" {
+        fn CreateEnvironmentBlock(
+            lp_environment: *mut *mut c_void,
+            h_token: HANDLE,
+            b_inherit: i32,
+        ) -> i32;
+        fn DestroyEnvironmentBlock(lp_environment: *mut c_void) -> i32;
+    }
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: current process pseudo-handle and writable token pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) }
+        == 0
+    {
+        return None;
+    }
+    // SAFETY: fresh token handle returned by OpenProcessToken.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut block: *mut c_void = ptr::null_mut();
+    // SAFETY: live token handle with TOKEN_QUERY|TOKEN_DUPLICATE; bInherit = 0 prevents shell inheritance.
+    if unsafe { CreateEnvironmentBlock(&mut block, raw(&token), 0) } == 0 || block.is_null() {
+        return None;
+    }
+    let mut env = std::collections::BTreeMap::new();
+    // SAFETY: CreateEnvironmentBlock returns a double-NUL-terminated UTF-16 sequence valid until DestroyEnvironmentBlock.
+    unsafe {
+        let mut cursor = block as *const u16;
+        while *cursor != 0 {
+            let mut len = 0usize;
+            while *cursor.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(cursor, len);
+            let entry = String::from_utf16_lossy(slice);
+            if let Some((k, v)) = entry.split_once('=') {
+                if !k.is_empty() {
+                    env.insert(k.to_owned(), v.to_owned());
+                }
+            }
+            cursor = cursor.add(len + 1);
+        }
+        DestroyEnvironmentBlock(block);
+    }
+    Some(env)
+}
+
+fn encode_env_block(env: &std::collections::BTreeMap<String, String>) -> Vec<u16> {
+    // Windows requires the environment block to be sorted case-insensitively by key.
+    let mut pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    pairs.sort_by(|(a, _), (b, _)| a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase()));
+    let mut block = Vec::new();
+    for (k, v) in pairs {
+        block.extend(k.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(v.encode_utf16());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 /// std's spawn hands a child every inheritable handle this process holds, a pipe its caller reads
 /// to the end among them (`out=$(cozy status)`): a child that outlives this process would hold that
 /// end open forever. So CreateProcessW here, with a handle list of exactly the child's own.
-pub(super) fn detach(program: &Path, args: &[OsString], log: Option<File>, dir: &Path) -> io::Result<Detached> {
+pub(super) fn detach(
+    program: &Path,
+    args: &[OsString],
+    log: Option<File>,
+    dir: &Path,
+    environment: Option<&std::collections::BTreeMap<String, String>>,
+) -> io::Result<Detached> {
     let null = File::options().read(true).write(true).open("NUL")?;
     let out = log.as_ref().unwrap_or(&null);
     let mut handles = vec![null.as_raw_handle(), out.as_raw_handle()];
@@ -386,14 +462,21 @@ pub(super) fn detach(program: &Path, args: &[OsString], log: Option<File>, dir: 
     let dir: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str())
         .chain(iter::once(0))
         .collect();
+    let env_block = environment.map(encode_env_block);
+    let env_ptr = env_block
+        .as_ref()
+        .map_or(ptr::null(), |block| block.as_ptr().cast());
     let mut flags = CREATE_NEW_PROCESS_GROUP
         | DETACHED_PROCESS
         | CREATE_BREAKAWAY_FROM_JOB
         | EXTENDED_STARTUPINFO_PRESENT;
+    if env_block.is_some() {
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
     loop {
         let mut process = PROCESS_INFORMATION::default();
         // SAFETY: a writable, nul-terminated command line and a nul-terminated directory; the
-        // startup information and its attribute list outlive the call.
+        // startup information, its attribute list, and optional UTF-16 environment block outlive the call.
         let created = unsafe {
             CreateProcessW(
                 ptr::null(),
@@ -402,7 +485,7 @@ pub(super) fn detach(program: &Path, args: &[OsString], log: Option<File>, dir: 
                 ptr::null(),
                 1,
                 flags,
-                ptr::null(),
+                env_ptr,
                 dir.as_ptr(),
                 &info.StartupInfo,
                 &mut process,

@@ -55,15 +55,10 @@ pub fn declare_local<S: AsRef<str>>(origins: impl IntoIterator<Item = S>) -> Res
     Ok(())
 }
 
-/// The declared local origins, as a child process is given them (`TENSORFS_LOCAL_ORIGINS`).
+/// The declared local origins (empty unless the process entrypoint called [`declare_local`]).
+/// Never reads `TENSORFS_LOCAL_ORIGINS` implicitly from the environment (`cr-365`).
 pub fn local_origins() -> &'static [String] {
-    LOCAL.get_or_init(|| {
-        let text = std::env::var("TENSORFS_LOCAL_ORIGINS").unwrap_or_default();
-        let mut declared: Vec<String> = text.split(',').filter_map(|o| origin_of(o.trim())).collect();
-        declared.sort();
-        declared.dedup();
-        declared
-    })
+    LOCAL.get().map(Vec::as_slice).unwrap_or(&[])
 }
 
 /// Whether `url`'s origin is one the operator declared local.

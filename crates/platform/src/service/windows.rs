@@ -55,7 +55,12 @@ pub(super) fn start(dir: &Path, spec: &ServiceSpec) -> Result<Option<Detached>> 
     if running(dir, &spec.name)?.is_some() {
         return Ok(None);
     }
-    let child = process::detach(&spec.program, &spec.args, spec.log.as_deref())?;
+    let child = process::detach_with_env(
+        &spec.program,
+        &spec.args,
+        spec.log.as_deref(),
+        spec.environment.as_ref(),
+    )?;
     record(dir, &spec.name, &Birth::of(child.pid())?)?;
     Ok(Some(child))
 }

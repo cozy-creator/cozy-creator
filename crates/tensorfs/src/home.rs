@@ -22,16 +22,16 @@ enum Origin {
     Fallback,
 }
 
-/// Resolve an optional caller-supplied Store root.
-///
-/// Precedence is explicit argument, `TENSORFS_HOME`, `$HOME/.cache/tensorfs`, then on Windows
-/// `%USERPROFILE%\.cache\tensorfs` and `%LOCALAPPDATA%\tensorfs\cache`. This answers WHERE
-/// a Store would live; it neither requires nor creates one. `tfs home` prints exactly this.
+/// Resolve an optional caller-supplied Store root without reading `TENSORFS_HOME` from the
+/// environment (`cr-365`). Entrypoints such as `tfs` that honor `TENSORFS_HOME` pass it via
+/// [`resolve_with_env`].
 pub fn resolve(explicit: Option<&Path>) -> Result<PathBuf> {
-    Ok(resolve_env(explicit)?.0)
+    resolve_with_env(explicit, None)
 }
 
-fn resolve_env(explicit: Option<&Path>) -> Result<(PathBuf, Origin)> {
+/// Resolve an optional caller-supplied Store root with an explicit `TENSORFS_HOME` value supplied
+/// by a CLI/SDK entrypoint (`tfs`).
+pub fn resolve_with_env(explicit: Option<&Path>, tensorfs_home: Option<&Path>) -> Result<PathBuf> {
     #[cfg(windows)]
     let (user_profile, local_app_data) = (
         std::env::var_os("USERPROFILE").map(PathBuf::from),
@@ -39,13 +39,15 @@ fn resolve_env(explicit: Option<&Path>) -> Result<(PathBuf, Origin)> {
     );
     #[cfg(not(windows))]
     let (user_profile, local_app_data): (Option<PathBuf>, Option<PathBuf>) = (None, None);
-    resolve_values(
+    let user_home = std::env::home_dir();
+    Ok(resolve_values(
         explicit,
-        std::env::var_os(ENV).map(PathBuf::from).as_deref(),
-        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        tensorfs_home,
+        user_home.as_deref(),
         user_profile.as_deref(),
         local_app_data.as_deref(),
-    )
+    )?
+    .0)
 }
 
 fn resolve_values(

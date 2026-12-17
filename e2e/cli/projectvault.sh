@@ -393,7 +393,7 @@ vault_distros() (
   distro() {
     local name=$1 image=$2 install=$3 c=cozy-vault-$1-$$ as fusermount fusermount3 shim home
     containers+=("$c")
-    as=(docker exec --user "$uid:$gid" -e HOME=/home/prover -e COZY_VAULT_PROVIDER_DIAGNOSTICS=/home/prover/provider.log -w /home/prover "$c")
+    as=(docker exec --user "$uid:$gid" -e HOME=/home/prover -w /home/prover "$c")
     # Its home on the runner's disk, as a computer's is (run 43785258153: on the container's overlay, the read back was refused), and
     # outside $OUT: a locked view's underlay is sealed (mode 000), which the publish step can't walk (run 43793704152).
     home=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/vault-distro-$name.XXXXXX")
@@ -413,13 +413,13 @@ vault_distros() (
     # Mount, write, fsync, read back, lock. (The EACCES once blamed on Docker was the probe's read of the non-dumpable supervisor's
     # /proc environ, run 43795226170; reads themselves pass.)
     timeout 900 "${as[@]}" /usr/local/bin/vault-provider mount /opt/securefs/securefs /home/prover/proof > "$work/$name.out" 2> "$work/$name.err" \
-      || { check "vault $name: the probe's mount as uid $uid (home $(docker exec "$c" stat -c %u:%g /home/prover 2>&1)): $(tail -c 500 "$work/$name.err") provider: $(tail -c 800 "$home/provider.log" 2> /dev/null)"; return; }
+      || { check "vault $name: the probe's mount as uid $uid (home $(docker exec "$c" stat -c %u:%g /home/prover 2>&1)): $(tail -c 500 "$work/$name.err") provider: $(tail -c 800 "$home/proof/provider.log" 2> /dev/null)"; return; }
     shim=$(docker exec "$c" readlink /home/prover/proof/tools/securefs/2.0.0/bin/fusermount 2> /dev/null || true)
     [ -n "$fusermount" ] || [[ $shim == */fusermount3 ]] || { check "vault $name: no fusermount, and the provider made no fusermount link to fusermount3 (${shim:-none})"; return; }
     tail -n 1 "$work/$name.out" | jq -c --arg image "$image" --arg fusermount "$fusermount" --arg fusermount3 "$fusermount3" --arg shim "$shim" \
       '{image: $image, result: .result, wrote: .wrote, read_back: .read_back, fusermount: $fusermount, fusermount3: $fusermount3, shim: $shim, libfuse_so_2: false}' \
       | tee "$OUT/vault-distro-$name.json" | sed "s/^/vault $name: /" || check "vault $name: the probe printed no result: $(tail -c 300 "$work/$name.out")"
-    cp "$home/provider.log" "$work/$name-provider.log" 2> /dev/null || true
+    cp "$home/proof/provider.log" "$work/$name-provider.log" 2> /dev/null || true
     docker rm -f "$c" > /dev/null 2>&1 || true
   }
   distro ubuntu ubuntu:24.04 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends fuse3'

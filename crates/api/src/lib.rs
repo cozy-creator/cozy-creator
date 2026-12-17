@@ -14,6 +14,7 @@ pub mod config;
 pub mod contract;
 pub mod custom_kernels;
 pub mod digests;
+pub mod env;
 pub mod error;
 pub mod estimate;
 pub mod guides;

@@ -33,7 +33,7 @@ pub use net::{checked_dns, http, pem_roots, shown, Client, STALL};
 pub(crate) use net::GetError;
 pub use origin::{Boxed, Location, Origin};
 pub use policy::{check_origin, declare_local, is_local, local_origins, SourcePolicy};
-pub use token::{bearer, HeaderMap, Request, SigV4, TokenProvider};
+pub use token::{bearer, provider_from_env_map, HeaderMap, Request, SigV4, TokenProvider};
 pub use volume::VolumeOrigin;
 
 use crate::err::{refuse, Code, Refusal, Result};

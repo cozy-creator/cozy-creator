@@ -71,17 +71,9 @@ impl Default for Access {
 }
 
 impl Access {
-    /// Provider credentials as the environment holds them for each provider's host.
+    /// Empty default credentials (TensorFS library never reads tokens implicitly from env, `cl-1379`).
     pub fn from_env() -> Access {
-        let access = Access::default();
-        let bearer = |base: &str| {
-            crate::fetch::token::env_token(base).map_or_else(String::new, |t| format!("bearer {t}"))
-        };
-        Access {
-            huggingface_token: bearer(&access.huggingface),
-            civitai_token: bearer(&access.civitai),
-            ..access
-        }
+        Access::default()
     }
 }
 

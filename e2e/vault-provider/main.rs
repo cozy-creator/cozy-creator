@@ -51,6 +51,7 @@ fn run() -> Result<(), Failure> {
     let expected_helper = PathBuf::from(&arguments[1]);
     let artifacts = PathBuf::from(&arguments[2]);
     fs::create_dir_all(&artifacts)?;
+    project_mount::set_diagnostics_log(Some(artifacts.join("provider.log")));
     let provider = provider(&expected_helper, &artifacts)?;
     if let Some(bytes) = bytes {
         return throughput(&provider, &artifacts, bytes);

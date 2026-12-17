@@ -37,7 +37,9 @@ fn main() -> std::process::ExitCode {
     let words: Vec<&std::ffi::OsString> = args.iter().filter(|arg| *arg != "--json").collect();
     match words.as_slice() {
         [role] if *role == "calcifer" => calcifer::serve::main(),
-        // It takes nothing, so `--help` or a typo starts no daemon.
+        [role, flag, dir] if *role == "calcifer" && *flag == "--home" => {
+            calcifer::serve::main_with_home(Some(std::path::PathBuf::from(dir)))
+        }
         [role, rest @ ..] if *role == "calcifer" => {
             println!("Run the local controller. Cozy starts it automatically; use `cozy doctor` for repairs.");
             match rest.iter().all(|arg| *arg == "--help" || *arg == "-h") {

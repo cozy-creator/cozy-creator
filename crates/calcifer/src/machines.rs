@@ -109,8 +109,10 @@ pub(crate) struct Machines {
     pub(crate) arrivals: tokio::sync::watch::Sender<u64>,
     /// Anonymous performance data: whether it's sent, and the reports waiting (cl-1006).
     pub(crate) reports: crate::reports::Reports,
-    /// `(dev_mode, use_ssh)` from `[calcifer]`: updated atomically by `PUT /v1/settings` and read on every rental.
+    /// `(dev, use_ssh)` from `config.toml`: updated atomically by `PUT`/`PATCH /v1/settings` and read on every rental.
     pub(crate) dev_ssh: Mutex<(bool, bool)>,
+    /// Optional explicit `machine.securefs` executable override from `config.toml` (`cl-1379`).
+    pub(crate) securefs: Option<PathBuf>,
     /// In-flight rental key aliases being minted between `write_key` and `begin_ask`, protecting
     /// them from concurrent orphan key sweeps during `list_hubs()`.
     pub(crate) minting_rental_keys: Mutex<HashSet<String>>,
@@ -252,7 +254,8 @@ impl Machines {
             lists: crate::prefetch::Lists::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             reports,
-            dev_ssh: Mutex::new((config.calcifer.dev_mode, config.calcifer.use_ssh)),
+            dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
+            securefs: config.machine.securefs.clone(),
             minting_rental_keys: Mutex::default(),
             calcifer,
         });

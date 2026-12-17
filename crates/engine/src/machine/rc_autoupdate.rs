@@ -31,23 +31,6 @@ use super::update::{
     backup_strassen_targets, swap_strassen_items, Paths, StrassenSwapItem, Updates,
 };
 
-/// Explicit opt-in / opt-out for all pod boot RC auto-updates (`1`/`true` or `0`/`false`).
-pub(crate) const ENV_RC_AUTOUPDATE: &str = "COZY_RC_AUTOUPDATE";
-/// Explicit opt-in / opt-out for Strassen RC-dev auto-updates (`1`/`true` or `0`/`false`).
-pub(crate) const ENV_STRASSEN_AUTOUPDATE: &str = "COZY_STRASSEN_AUTOUPDATE";
-/// Optional override base URL for `strassen-rc-dev` assets (defaults to GitHub Releases).
-pub(crate) const ENV_STRASSEN_RC_DEV_URL: &str = "COZY_STRASSEN_RC_DEV_URL";
-/// Optional explicit RC minor version (e.g. `0.29.0`) for `cozy` boot auto-update.
-pub(crate) const ENV_RC_CHANNEL: &str = "COZY_RC_CHANNEL";
-
-/// All environment variables read by pod boot RC auto-update (registered in `config::known`).
-pub(crate) const KNOWN_ENV_NAMES: &[&str] = &[
-    ENV_RC_AUTOUPDATE,
-    ENV_STRASSEN_AUTOUPDATE,
-    ENV_STRASSEN_RC_DEV_URL,
-    ENV_RC_CHANNEL,
-];
-
 /// Manifest asset name on the `strassen-rc-dev` GitHub prerelease.
 pub(crate) const MANIFEST_ASSET: &str = "strassen-rc-dev-manifest.json";
 /// Fallback manifest asset name during atomic rename swap in `strassen-rc-dev.yaml`.
@@ -341,9 +324,7 @@ pub(crate) fn resolve_rc_minor(
         return minor_from_any_version(version).map(Some).ok_or_else(|| {
             AutoUpdateError::new(
                 "rc_channel_unparseable",
-                format!(
-                    "cannot derive RC minor channel from version {version:?}; set {ENV_RC_CHANNEL}=X.Y.0"
-                ),
+                format!("cannot derive RC minor channel from version {version:?}"),
             )
         });
     }
@@ -416,19 +397,8 @@ pub(crate) fn parse_bool_env(raw: &str) -> Option<bool> {
 }
 
 /// Whether pod boot RC auto-update should run for this process.
-pub(crate) fn should_autoupdate_on_boot(
-    rental: bool,
-    version: &str,
-    dev: bool,
-    env_override: Option<bool>,
-) -> bool {
-    if !rental {
-        return false;
-    }
-    match env_override {
-        Some(explicit) => explicit,
-        None => dev || is_rc_version(version),
-    }
+pub(crate) fn should_autoupdate_on_boot(rental: bool, version: &str) -> bool {
+    rental && is_rc_version(version)
 }
 
 /// Parses and strictly validates `strassen-rc-dev-manifest.json`.
@@ -1033,18 +1003,13 @@ pub(crate) fn sync_cozy_on_boot_entry(
     updates: &Updates,
     runtime: &tokio::runtime::Handle,
     rental: bool,
-    dev: bool,
+    _dev: bool,
 ) {
-    let rc_env = std::env::var(ENV_RC_AUTOUPDATE)
-        .ok()
-        .and_then(|v| parse_bool_env(&v));
-    if !should_autoupdate_on_boot(rental, ::api::VERSION, dev, rc_env) {
+    if !should_autoupdate_on_boot(rental, ::api::VERSION) {
         return;
     }
 
-    let env_channel = std::env::var(ENV_RC_CHANNEL).ok();
-    let opt_in = dev || rc_env == Some(true);
-    let resolved_minor = match resolve_rc_minor(::api::VERSION, opt_in, env_channel.as_deref()) {
+    let resolved_minor = match resolve_rc_minor(::api::VERSION, false, None) {
         Ok(minor) => minor,
         Err(err) => {
             tracing::warn!(
@@ -1099,21 +1064,13 @@ pub(crate) fn sync_strassen_on_boot(
     gpus: &[super::receipt::Gpu],
     runtime: &tokio::runtime::Handle,
     rental: bool,
-    dev: bool,
+    _dev: bool,
 ) {
-    let rc_env = std::env::var(ENV_RC_AUTOUPDATE)
-        .ok()
-        .and_then(|v| parse_bool_env(&v));
-    let strassen_env = std::env::var(ENV_STRASSEN_AUTOUPDATE)
-        .ok()
-        .and_then(|v| parse_bool_env(&v));
-    if !should_autoupdate_on_boot(rental, ::api::VERSION, dev, strassen_env.or(rc_env)) {
+    if !should_autoupdate_on_boot(rental, ::api::VERSION) {
         return;
     }
 
-    let env_channel = std::env::var(ENV_RC_CHANNEL).ok();
-    let opt_in = dev || rc_env == Some(true) || strassen_env == Some(true);
-    let resolved_minor = match resolve_rc_minor(::api::VERSION, opt_in, env_channel.as_deref()) {
+    let resolved_minor = match resolve_rc_minor(::api::VERSION, false, None) {
         Ok(minor) => minor,
         Err(err) => {
             tracing::warn!(
@@ -1146,18 +1103,8 @@ pub(crate) fn sync_strassen_on_boot(
     let transport = HttpTransport {
         runtime: runtime.clone(),
     };
-    let custom_base = std::env::var(ENV_STRASSEN_RC_DEV_URL)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let base_url = custom_base
-        .clone()
-        .unwrap_or_else(release::strassen_rc_dev_dir);
-    let pinned_prefix = if custom_base.is_some() {
-        base_url.clone()
-    } else {
-        release::strassen_rc_dev_dir()
-    };
+    let base_url = release::strassen_rc_dev_dir();
+    let pinned_prefix = release::strassen_rc_dev_dir();
     let detected_sidecars = detected_sidecar_names_for_gpus(gpus, release::TARGET);
     let result = sync_strassen_with(
         &base_url,
@@ -1854,21 +1801,17 @@ mod tests {
 
     #[test]
     fn rc_channel_gating_rules() {
-        // Never runs on local machines, even with dev=true or RC version or explicit env=true.
-        assert!(!should_autoupdate_on_boot(false, "0.29.0-dev+g12345678", true, Some(true)));
+        // Never runs on local machines, even on -dev or -rc versions.
+        assert!(!should_autoupdate_on_boot(false, "0.29.0-dev+g12345678"));
+        assert!(!should_autoupdate_on_boot(false, "0.29.0-rc.1"));
 
         // Runs on rented pods on -dev or -rc versions automatically.
-        assert!(should_autoupdate_on_boot(true, "0.29.0-dev+g12345678", false, None));
-        assert!(should_autoupdate_on_boot(true, "0.29.0-rc.1", false, None));
-        assert!(should_autoupdate_on_boot(true, "0.29.0+dev.g12345678", false, None));
+        assert!(should_autoupdate_on_boot(true, "0.29.0-dev+g12345678"));
+        assert!(should_autoupdate_on_boot(true, "0.29.0-rc.1"));
+        assert!(should_autoupdate_on_boot(true, "0.29.0+dev.g12345678"));
 
-        // Stable production release does NOT auto-update unless dev=true or explicit opt-in.
-        assert!(!should_autoupdate_on_boot(true, "0.29.0", false, None));
-        assert!(should_autoupdate_on_boot(true, "0.29.0", true, None));
-        assert!(should_autoupdate_on_boot(true, "0.29.0", false, Some(true)));
-
-        // Explicit opt-out disables even on RC dev version.
-        assert!(!should_autoupdate_on_boot(true, "0.29.0-dev+g12345678", true, Some(false)));
+        // Stable production release does NOT auto-update (`cl-1380`: no dev/env opt-in).
+        assert!(!should_autoupdate_on_boot(true, "0.29.0"));
 
         // Minor extraction for rc-<x.y.z>.
         assert_eq!(rc_minor_from_version("0.29.0-dev+g12345678").as_deref(), Some("0.29.0"));

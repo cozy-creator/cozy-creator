@@ -110,9 +110,9 @@ class Proof:
             raise ValueError("the fixture Calcifer is not the current candidate")
         config = row(cast(Json, tomllib.loads((self.home / "config.toml").read_text())))
         machine = row(config.get("machine", {}))
-        if machine.get("listen_host") or os.environ.get("COZY_LISTEN_HOST"):
+        if machine.get("listen_host"):
             raise ValueError("the rebind fixture needs the ordinary automatic listen address")
-        configured = os.environ.get("COZY_MACHINE_ROOT") or machine.get("root")
+        configured = machine.get("root")
         self.root = Path(text(configured)).resolve() if configured else self.home / "machine"
         if not self.root.is_relative_to(self.home.resolve()):
             raise ValueError("the fixture machine root must belong to this fresh runner's Cozy home")

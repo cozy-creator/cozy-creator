@@ -295,7 +295,7 @@ pub(crate) fn router(api: Arc<Api>) -> Router {
         .route("/v1/down", post(down))
         .route("/v1/status", get(status))
         .route("/v1/sidecars/provision", post(provision_sidecars))
-        .route("/v1/settings", get(crate::reports::show).put(crate::reports::change))
+        .route("/v1/settings", get(crate::reports::show).put(crate::reports::change).patch(crate::reports::patch))
         .route("/v1/appearance", get(appearance).put(set_appearance))
         .route("/v1/activity", get(activity))
         .route("/v1/machines", get(machines::list).post(machines::create))

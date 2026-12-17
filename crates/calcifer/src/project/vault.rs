@@ -1427,7 +1427,7 @@ fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &
     if held(root).is_none() { retire_orphaned_views(root)?; }
     let runtime = project_runtime(root)?;
     let view = project_mount::view_path(&runtime).map_err(provider)?;
-    let engine = Provider::discover(&api.machines.hubs.home().tools()).map_err(unusable)?;
+    let engine = Provider::discover_with(&api.machines.hubs.home().tools(), api.machines.securefs.as_deref()).map_err(unusable)?;
     let mounts_dir = api.machines.hubs.home().vault_mounts();
     platform::durable::private_dir(&mounts_dir).map_err(provider)?;
     let identity = MountIdentity::fresh();
@@ -1650,7 +1650,7 @@ pub(crate) fn adopt_live(api: &Arc<Api>) {
                 reap_if_dead(&record, &record_path, &mut live_nonces);
                 continue;
             }
-            let Ok(engine) = Provider::discover(&api.machines.hubs.home().tools()) else {
+            let Ok(engine) = Provider::discover_with(&api.machines.hubs.home().tools(), api.machines.securefs.as_deref()) else {
                 tracing::warn!("{}: cannot discover mount provider to adopt live vault", record.root.display());
                 live_nonces.insert(record.mount_nonce.clone());
                 continue;
@@ -2775,7 +2775,7 @@ pub(super) fn private(mut response: Response) -> Response {
 
 /// Refuse missing providers/drivers before creating a new project's directory or reserved storage.
 pub(super) fn preflight_creation(api: &Api) -> Result<Provider, Error> {
-    let engine = Provider::discover(&api.machines.hubs.home().tools()).map_err(unusable_for_creation)?;
+    let engine = Provider::discover_with(&api.machines.hubs.home().tools(), api.machines.securefs.as_deref()).map_err(unusable_for_creation)?;
     engine.check_driver().map_err(unusable_for_creation)?;
     Ok(engine)
 }
@@ -3652,7 +3652,7 @@ fn decrypt(api: &Arc<Api>, root: &FsPath, progress: &mut Progress, transition: &
         return Err(error("vault_identity", "the unlocked project does not match its keybag"));
     }
     no_nested(api, root)?;
-    let engine = Provider::discover(&api.machines.hubs.home().tools()).map_err(unusable)?;
+    let engine = Provider::discover_with(&api.machines.hubs.home().tools(), api.machines.securefs.as_deref()).map_err(unusable)?;
     if !CONVERTING.lock().expect("vault conversions").insert(root.to_owned()) { return Err(error("vault_busy", "the project is already being converted")); }
     let converting = Converting(root.to_owned());
     close(api, root, transition)?;
@@ -3775,7 +3775,7 @@ fn convert(api: &Arc<Api>, root: &FsPath, keybag: Keybag, secret: ProjectSecret,
         source_key: Keybag::load(&root.join(KEYBAG_FILE)).ok().map(|bag| bag.info().key_id),
         backing_id: None, plain: None };
     save_conversion(&receipt)?;
-    let engine = Provider::discover(&api.machines.hubs.home().tools()).map_err(unusable)?;
+    let engine = Provider::discover_with(&api.machines.hubs.home().tools(), api.machines.securefs.as_deref()).map_err(unusable)?;
     secret.with_bytes(|bytes| engine.create(&staged.join(BACKING), bytes)).map_err(mounting)?;
     keybag.save(&staged.join(KEYBAG_FILE)).map_err(key)?;
     receipt.backing_id = Some(directory_id(&staged.join(BACKING))?);

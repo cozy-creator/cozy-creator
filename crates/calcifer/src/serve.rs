@@ -7,6 +7,7 @@
 use std::{
     io::ErrorKind,
     net::Ipv4Addr,
+    path::PathBuf,
     process::ExitCode,
     sync::Arc,
     time::{Duration, Instant},
@@ -33,54 +34,8 @@ use crate::{
     machines::Machines,
 };
 
-#[cfg(not(windows))]
-use ::api::config::load as configuration;
-
-#[cfg(windows)]
-fn configuration() -> Result<Loaded, Error> {
-    let failed = |e: std::io::Error| Error::new(Kind::Internal, "calcifer_path", e.to_string());
-    // Capture relative path settings before the configuration's environment snapshot
-    // and before leaving the launching directory. Children inherit these paths too.
-    for name in [
-        "COZY_MACHINE_ROOT", "COZY_TENSORFS_ROOT", "COZY_TENSORFS_CACHE", "TENSORFS_HOME",
-        "COZY_SECUREFS_PROVIDER", "TMPDIR", "TEMP", "TMP", "XDG_CACHE_HOME",
-        "UV_CACHE_DIR", "UV_TOOL_DIR", "UV_PYTHON_INSTALL_DIR", "SSL_CERT_FILE",
-    ] {
-        if let Some(value) = std::env::var_os(name).filter(|value| !value.is_empty()) {
-            let path = std::path::absolute(value).map_err(failed)?;
-            process::set_environment(std::ffi::OsStr::new(name), path.as_os_str());
-        }
-    }
-    for (name, empty_is_current_directory) in [("PATH", true), ("SSL_CERT_DIR", false)] {
-        if let Some(value) = std::env::var_os(name) {
-            let paths = std::env::split_paths(&value)
-                .map(|path| {
-                    if path.as_os_str().is_empty() {
-                        if !empty_is_current_directory { return Ok(path); }
-                        return std::path::absolute(".");
-                    }
-                    std::path::absolute(path)
-                })
-                .collect::<std::io::Result<Vec<_>>>()
-                .map_err(failed)?;
-            let paths = std::env::join_paths(paths)
-                .map_err(|e| Error::new(Kind::Internal, "calcifer_path", e.to_string()))?;
-            process::set_environment(std::ffi::OsStr::new(name), &paths);
-        }
-    }
-    let mut loaded = config::load()?;
-    for (name, path) in [
-        ("COZY_MACHINE_ROOT", &mut loaded.config.machine.root),
-        ("COZY_TENSORFS_ROOT", &mut loaded.config.machine.store),
-        ("COZY_TENSORFS_CACHE", &mut loaded.config.machine.cache),
-    ] {
-        if let Some(path) = path {
-            let directory = if path.as_os_str().is_empty() { std::path::Path::new(".") } else { path.as_path() };
-            *path = std::path::absolute(directory).map_err(failed)?;
-            process::set_environment(std::ffi::OsStr::new(name), path.as_os_str());
-        }
-    }
-    Ok(loaded)
+fn configuration(explicit_home: Option<&std::path::Path>) -> Result<Loaded, Error> {
+    config::load_daemon(explicit_home)
 }
 
 /// Why `serve` returned.
@@ -97,6 +52,28 @@ pub(crate) enum Stopped {
 /// `cozy calcifer`: exits 0 unless Calcifer could not start, which `refused.json` then says.
 /// Its persistent diagnostics are the closed events in `health.log`.
 pub fn main() -> ExitCode {
+    main_with_home(None)
+}
+
+/// `cozy calcifer [--home <DIR>]`: daemon entrypoint accepting an explicit home on argv instead
+/// of `COZY_HOME` (`cl-1379`, `cl-1380`).
+pub fn main_with_home(explicit_home: Option<PathBuf>) -> ExitCode {
+    // Sanitize the daemon environment before any thread starts (cl-1379): retired security env
+    // vars fail loudly; on Unix, off-allowlist vars trigger one clean re-exec.
+    let pre_warnings = match ::api::env::sanitize_daemon_process("calcifer", false) {
+        Ok(warnings) => warnings,
+        Err(error) => {
+            eprintln!("{error}");
+            let fallback_home = explicit_home
+                .as_deref()
+                .map(Home::at)
+                .or_else(|| std::env::home_dir().map(|u| Home::under(&u)));
+            if let Some(home) = fallback_home {
+                let _ = refuse(&home, error);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
     // What Calcifer inherited never reaches its worker or helper children.
     #[cfg(unix)]
     platform::process::cloexec_from(3);
@@ -111,13 +88,22 @@ pub fn main() -> ExitCode {
     {
         warn!("{e}");
     }
-    let served = match configuration() {
+    let served = match configuration(explicit_home.as_deref()) {
         Ok(loaded) => match (loaded.config.declare_local())
             .and_then(|()| {
+                let diagnostics = loaded.config.dev && loaded.config.calcifer.diagnostics;
+                project_mount::set_diagnostics_log(
+                    diagnostics.then(|| loaded.home.logs_dir().join("vault-provider.log")),
+                );
                 let engine_logs = loaded.config.machine.root(&loaded.home).join("var/lib/cozy/machine/logs");
-                crate::health::install(&loaded.home, loaded.config.calcifer.diagnostics, Some(&engine_logs))
+                crate::health::install(&loaded.home, diagnostics, Some(&engine_logs))
             })
-            .and_then(|()| runtime(&loaded))
+            .and_then(|()| {
+                for warning in pre_warnings.iter().chain(loaded.warnings.iter()) {
+                    warn!("{warning}");
+                }
+                runtime(&loaded)
+            })
         {
             // Stopped, Calcifer exits now: nothing left on the runtime holds the process (or its
             // service) past `down`.
@@ -128,13 +114,19 @@ pub fn main() -> ExitCode {
             }
             Err(error) => Err(refuse(&loaded.home, error)),
         },
-        Err(error) => match Home::from_env() {
-            Some(home) => Err(refuse(&home, error)),
-            None => Err(error),
-        },
+        Err(error) => {
+            let fallback_home = explicit_home
+                .as_deref()
+                .map(Home::at)
+                .or_else(|| std::env::home_dir().map(|u| Home::under(&u)));
+            match fallback_home {
+                Some(home) => Err(refuse(&home, error)),
+                None => Err(error),
+            }
+        }
     };
     match served {
-        Ok(Stopped::Updated) => successor(),
+        Ok(Stopped::Updated) => successor(explicit_home.as_deref()),
         Ok(_) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
@@ -142,26 +134,39 @@ pub fn main() -> ExitCode {
 
 /// The installed cozy's Calcifer in this one's place, once it let go of the home (cl-978): on Unix this process becomes it, so its
 /// service manager (or none) holds the same process; on Windows it starts detached, as the CLI starts one, and this one exits.
-fn successor() -> ExitCode {
-    let binary = match configuration().map(|loaded| crate::cozy::installed(&loaded.home)) {
-        Ok(Ok(binary)) => binary,
-        Ok(Err(e)) | Err(e) => {
+fn successor(explicit_home: Option<&std::path::Path>) -> ExitCode {
+    let loaded = match configuration(explicit_home) {
+        Ok(loaded) => loaded,
+        Err(e) => {
             error!("the updated cozy: {e}; the next cozy command starts it");
             return ExitCode::SUCCESS;
         }
     };
+    let binary = match crate::cozy::installed(&loaded.home) {
+        Ok(binary) => binary,
+        Err(e) => {
+            error!("the updated cozy: {e}; the next cozy command starts it");
+            return ExitCode::SUCCESS;
+        }
+    };
+    let mut args: Vec<std::ffi::OsString> = vec!["calcifer".into()];
+    if let Some(dir) = explicit_home {
+        args.push("--home".into());
+        args.push(dir.as_os_str().to_owned());
+    }
     info!(binary = %binary.display(), "Calcifer starts on the updated cozy");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        let e = std::process::Command::new(&binary).arg("calcifer").exec();
+        let e = std::process::Command::new(&binary).args(&args).exec();
         error!("starting {}: {e}; the next cozy command starts it", binary.display());
         ExitCode::SUCCESS
     }
     #[cfg(not(unix))]
     {
-        let log = configuration().ok().map(|loaded| loaded.home.calcifer_log());
-        if let Err(e) = process::detach(&binary, &["calcifer".into()], log.as_deref()) {
+        let log = Some(loaded.home.calcifer_log());
+        let env = ::api::env::daemon_launch_environment(false);
+        if let Err(e) = process::detach_with_env(&binary, &args, log.as_deref(), Some(&env)) {
             error!("starting {}: {e}; the next cozy command starts it", binary.display());
         }
         ExitCode::SUCCESS
@@ -349,7 +354,10 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     // ::1 on the same port too, so no other account can take it and answer `localhost` there (loopback::LOCALHOST).
     let listener6 = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, address.port())).await.ok();
     crate::loopback::LOCALHOST.store(listener6.is_some(), std::sync::atomic::Ordering::Relaxed);
-    crate::loopback::TIMING.store(loaded.config.calcifer.diagnostics, std::sync::atomic::Ordering::Relaxed);
+    crate::loopback::TIMING.store(
+        loaded.config.dev && loaded.config.calcifer.diagnostics,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     steps.done("listen");
     let mut token = [0; 32];
     getrandom::fill(&mut token).expect("the OS provides randomness");
@@ -450,7 +458,8 @@ pub(crate) async fn serve(loaded: &Loaded) -> Result<Stopped, Error> {
     crate::project::vault::begin_shutdown();
     // What the stop waits for, each in order, is bounded by its deadline (`stop_deadline` ends what's left past it).
     let until = Instant::now() + STOP_WITHIN;
-    stop_deadline(api.clone());
+    let explicit_home = loaded.home.is_explicit().then(|| loaded.home.root().to_path_buf());
+    stop_deadline(api.clone(), explicit_home);
     stop_step(StopStep::Answers);
     if let Ok(Err(e)) = server.await {
         warn!("the API server ended: {e}");
@@ -503,7 +512,7 @@ fn stop_step(step: StopStep) {
 /// stopped (an update's successor starts in its place). Live detached vault supervisors remain
 /// running and self-enforce their own deadlines. Runs on its own thread so a wedged runtime
 /// cannot hold it.
-fn stop_deadline(api: Arc<Api>) {
+fn stop_deadline(api: Arc<Api>, explicit_home: Option<PathBuf>) {
     let spawned = std::thread::Builder::new().name("stop-deadline".into()).spawn(move || {
         std::thread::sleep(STOP_WITHIN);
         let step = match STOP_STEP.load(std::sync::atomic::Ordering::Relaxed) {
@@ -516,7 +525,7 @@ fn stop_deadline(api: Arc<Api>) {
         crate::health::stop_late(step);
         crate::health::service_health(crate::health::HealthEvent::Stopped);
         if api.updated() {
-            let _ = successor();
+            let _ = successor(explicit_home.as_deref());
         }
         std::process::exit(0);
     });

@@ -169,14 +169,65 @@ fn main() -> ExitCode {
 
 pub(crate) type Done = Result<Option<(Json, String)>>;
 
-fn config(args: &Args) -> Result<Config> {
-    let mut config = Config::from_env();
-    if let Some(dir) = args.get("store") {
-        config.cache_dir = PathBuf::from(dir);
+/// Host-scoped token provider built exclusively at the `tfs` CLI entrypoint (`cl-1379`, `cr-365`).
+struct TfsEnvTokenProvider {
+    default_endpoint: String,
+    env: std::collections::BTreeMap<String, String>,
+}
+
+impl tensorfs::TokenProvider for TfsEnvTokenProvider {
+    fn headers<'a>(
+        &'a self,
+        request: &'a tensorfs::Request<'a>,
+    ) -> tensorfs::Boxed<'a, Result<Vec<(String, String)>>> {
+        Box::pin(async move {
+            let Some(provider) = fetch::provider_from_env_map(
+                request.url,
+                &self.default_endpoint,
+                &self.env,
+            ) else {
+                return Ok(Vec::new());
+            };
+            let native = fetch::Request {
+                method: request.method,
+                url: request.url,
+                headers: request.headers,
+                payload: request.payload,
+            };
+            provider.headers(&native).await.map_err(Failure::from)
+        })
     }
+}
+
+fn config(args: &Args) -> Result<Config> {
+    if let Ok(raw) = std::env::var("TENSORFS_LOCAL_ORIGINS") {
+        let origins: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if !origins.is_empty() {
+            let _ = fetch::declare_local(origins);
+        }
+    }
+    let mut config = Config::from_env();
+    let tfs_home = std::env::var_os("TENSORFS_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    config.cache_dir = tensorfs::home::resolve_with_env(
+        args.get("store").map(Path::new),
+        tfs_home.as_deref(),
+    )
+    .unwrap_or_default();
     if let Some(url) = args.get("endpoint") {
         config.endpoint = url.to_owned();
+    } else if let Ok(url) = std::env::var("TENSORFS_ENDPOINT") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            config.endpoint = trimmed.to_owned();
+        }
     }
+    let env_map: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    config.token = Some(std::sync::Arc::new(TfsEnvTokenProvider {
+        default_endpoint: config.endpoint.clone(),
+        env: env_map,
+    }));
     Ok(config)
 }
 

@@ -254,6 +254,7 @@ impl InProcessHost {
                 gpu_samples,
                 hub_url,
                 dev,
+                cuda_graph_replay_audit,
                 vault_enabled,
                 vault_quota_bytes,
                 encrypt_objects,
@@ -307,7 +308,7 @@ impl InProcessHost {
             )?;
             let engine = layout.engine();
             let generations = engine.join("generations");
-            let paths = crate::machine::update::Paths::new(&engine, &layout.root);
+            let paths = crate::machine::update::Paths::new_in_home(&engine, &layout.root, &grant.home);
             let stuck = crate::machine::stuck::current(&paths);
             let holder = stuck
                 .first()
@@ -439,6 +440,10 @@ impl InProcessHost {
                         provisioned,
                     );
                 }
+                let llm_bin = crate::native_executor::NativeDiscovery::for_home(&grant.home)
+                    .llm_bin
+                    .ok()
+                    .flatten();
                 let gpu_cfg = serde_json::json!({
                     "devices": devices.join(","),
                     "inventory": gpus,
@@ -447,9 +452,12 @@ impl InProcessHost {
                     "gpu_memory_limit": gpu_memory_limit,
                     "display_pace": display_pace,
                     "environment": executor_env,
+                    "sidecar_dir": sidecar_env.as_ref().map(|p| p.lib_dir.clone()),
+                    "llm_bin": llm_bin,
                     "host": {"mode": mode.name()},
                     "gpu_samples": gpu_samples,
                     "dev": dev,
+                    "cuda_graph_replay_audit": cuda_graph_replay_audit,
                     "broken": broken.as_ref().map(|b| format!("broken: {}", b.message)),
                 });
                 let gpu_cfg = serde_json::from_value::<crate::gpu_service::GpuConfig>(gpu_cfg)

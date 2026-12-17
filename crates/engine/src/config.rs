@@ -7,7 +7,10 @@ use crate::machine::{
     grant::{Grant, Lifetime},
 };
 use executor_api::DisplayPace;
-use api::config::{self as shared, EncryptObjects, Loaded, MachineConfig, MachineMode, ENV};
+use api::{
+    config::{self as shared, EncryptObjects, Loaded, MachineConfig, MachineMode},
+    env::{self, RENTAL_ENV},
+};
 use std::{
     collections::BTreeMap,
     io,
@@ -15,11 +18,14 @@ use std::{
 };
 
 /// `cozy machine serve`: this computer's standalone machine, or with `--rental` a provider's pod.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::Args)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, clap::Args)]
 pub struct Flags {
     /// A provider's pod: Hub lease, readiness receipt, idle release.
     #[arg(long)]
     pub rental: bool,
+    /// Explicit Cozy home directory (argv handoff, replaces `COZY_HOME` for daemons).
+    #[arg(long, value_name = "DIR")]
+    pub home: Option<PathBuf>,
 }
 
 impl Flags {
@@ -30,19 +36,6 @@ impl Flags {
         }
     }
 }
-
-/// The provider's own names: where it maps this pod's ports, and its credential.
-const PROVIDER: &[&str] = &[
-    "COZY_WEBRTC_PUBLIC_ADDRESS",
-    "COZY_PROVIDER_API_ORIGIN",
-    "RUNPOD_PUBLIC_IP",
-    "RUNPOD_POD_ID",
-    "RUNPOD_API_KEY",
-    "PUBLIC_IPADDR",
-    "CONTAINER_ID",
-    "CONTAINER_API_KEY",
-];
-const PROVIDER_PREFIXES: &[&str] = &["RUNPOD_TCP_PORT_", "VAST_TCP_PORT_"];
 
 /// One machine's configuration.
 pub(crate) struct Config {
@@ -58,18 +51,25 @@ pub(crate) struct Config {
     pub display_pace: Option<DisplayPace>,
     /// The provider's public mapping of this pod's ports: where other computers reach it.
     pub endpoint: Option<Endpoint>,
-    /// The provider's names, for [`crate::machine::provider::ProviderSelf::take`].
+    /// The provider's names, for [`crate::machine::provider::ProviderSelf::take`] (rentals only).
     pub provider: BTreeMap<String, String>,
+    /// Dev-only loopback stand-in provider origin (`machine.provider_api_origin` when `dev = true`).
+    pub provider_api_origin: Option<String>,
+    /// Explicit `--home` path from argv, retained for `reread`.
+    pub explicit_home: Option<PathBuf>,
     /// Where this machine's own log rolls: `<root>/var/lib/cozy/machine/logs`.
     pub logs: PathBuf,
     /// What the load ignored, said once the log is up.
     pub warnings: Vec<String>,
-    /// Tests only: recorded GPU readings every call reads (`machine.gpu_samples`).
+    /// Tests only: recorded GPU readings every call reads (`machine.gpu_samples`, when `dev = true`).
     pub gpu_samples: Option<PathBuf>,
     /// Configured TensorHub origin (for `GET /v1/software` Strassen version lookup on local GPU boot).
     pub hub_url: String,
-    /// A dev machine (a top-level `dev = true`): its executors audit their CUDA graphs' replays.
+    /// Top-level `dev = true`: unhides dev-only config keys and features.
     pub dev: bool,
+    /// Dev-only opt-in (`dev = true` and `machine.cuda_graph_replay_audit = true`): executors audit
+    /// CUDA graph replays.
+    pub cuda_graph_replay_audit: bool,
     /// Whether this local machine serves zero-knowledge encrypted project vault sync (`machine.vault_enabled`).
     /// Always false on ephemeral rentals.
     pub vault_enabled: bool,
@@ -81,18 +81,22 @@ pub(crate) struct Config {
 }
 
 /// The one load, which declares the origins this machine fetches at a local address.
-pub(crate) fn load(lifetime: Lifetime) -> io::Result<Config> {
-    let loaded = shared::load().map_err(|e| invalid(&named(&e.message)))?;
+pub(crate) fn load(lifetime: Lifetime, explicit_home: Option<&Path>) -> io::Result<Config> {
+    let loaded = match lifetime {
+        Lifetime::Rental => shared::load_rental(explicit_home),
+        Lifetime::Local => shared::load_daemon(explicit_home),
+    }
+    .map_err(|e| invalid(&named(&e.message)))?;
     loaded.config.declare_local().map_err(|e| invalid(&e.message))?;
-    from_loaded(lifetime, loaded, shared::environment())
+    from_loaded(lifetime, loaded, shared::environment(), explicit_home.map(Path::to_path_buf))
 }
 
 /// Builds a local machine configuration from an already-loaded Cozy config and home,
 /// without reading process environment variables or touching global logging.
 pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -> io::Result<Config> {
     let machine = &config.machine;
-    let reach = crate::machine::player::reach(machine.webrtc_port, shared::environment());
-    let grant = Grant::new(Lifetime::Local, machine, reach, home)?;
+    let reach = crate::machine::player::Reach::Interfaces;
+    let grant = Grant::new(Lifetime::Local, machine, reach, home, config.dev)?;
     let mode = mode(Lifetime::Local, machine);
     Ok(Config {
         logs: grant.layout.state.join("logs"),
@@ -102,11 +106,14 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         display_pace: display_pace(mode, machine),
         endpoint: None,
         provider: BTreeMap::new(),
+        provider_api_origin: None,
+        explicit_home: home.is_explicit().then(|| home.root().to_path_buf()),
         grant,
         warnings: Vec::new(),
-        gpu_samples: machine.gpu_samples.clone(),
+        gpu_samples: config.dev.then(|| machine.gpu_samples.clone()).flatten(),
         hub_url: config.hub_url.as_str().to_owned(),
         dev: config.dev,
+        cuda_graph_replay_audit: config.dev && machine.cuda_graph_replay_audit,
         vault_enabled: machine.vault_enabled,
         vault_quota_bytes: machine.vault_quota_bytes,
         encrypt_objects: encrypt_objects(Lifetime::Local, machine),
@@ -117,13 +124,19 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
 /// them at each start: it is forked from a parent that loaded the config before an update wrote
 /// the limit or a hand edit the mode.
 pub(crate) fn reread(config: &mut Config) -> io::Result<()> {
-    let loaded = shared::load().map_err(|e| invalid(&named(&e.message)))?;
+    let loaded = match config.grant.lifetime {
+        Lifetime::Rental => shared::load_rental(config.explicit_home.as_deref()),
+        Lifetime::Local => shared::load_daemon(config.explicit_home.as_deref()),
+    }
+    .map_err(|e| invalid(&named(&e.message)))?;
     config.gpu_memory_limit = loaded.config.machine.gpu_memory_limit;
     config.mode = mode(config.grant.lifetime, &loaded.config.machine);
     config.display_pace = display_pace(config.mode, &loaded.config.machine);
-    config.gpu_samples.clone_from(&loaded.config.machine.gpu_samples);
+    config.gpu_samples = loaded.config.dev.then(|| loaded.config.machine.gpu_samples.clone()).flatten();
     config.hub_url = loaded.config.hub_url.as_str().to_owned();
     config.dev = loaded.config.dev;
+    config.cuda_graph_replay_audit =
+        loaded.config.dev && loaded.config.machine.cuda_graph_replay_audit;
     config.vault_enabled =
         config.grant.lifetime == Lifetime::Local && loaded.config.machine.vault_enabled;
     config.vault_quota_bytes = loaded.config.machine.vault_quota_bytes;
@@ -153,23 +166,30 @@ fn mode(lifetime: Lifetime, machine: &MachineConfig) -> MachineMode {
     })
 }
 
-fn from_loaded(lifetime: Lifetime, loaded: Loaded, environment: &BTreeMap<String, String>) -> io::Result<Config> {
-    let machine = &loaded.config.machine;
-    let provider: BTreeMap<String, String> = environment
-        .iter()
-        .filter(|(n, _)| PROVIDER.contains(&n.as_str()) || PROVIDER_PREFIXES.iter().any(|p| n.starts_with(p)))
-        .map(|(n, v)| (n.clone(), v.clone()))
-        .collect();
-    let reach = crate::machine::player::reach(machine.webrtc_port, &provider);
-    let grant = Grant::new(lifetime, machine, reach, &loaded.home)?;
-    let mut warnings = loaded.warnings;
-    warnings.extend(
-        environment
-            .keys()
-            .filter(|n| (n.starts_with("COZY_") || n.starts_with("TENSORHUB_")) && !known(n))
-            .map(|n| format!("ignoring {n}, which this machine does not read")),
-    );
+fn from_loaded(
+    lifetime: Lifetime,
+    loaded: Loaded,
+    environment: &BTreeMap<String, String>,
+    explicit_home: Option<PathBuf>,
+) -> io::Result<Config> {
     let rental = lifetime == Lifetime::Rental;
+    let machine = &loaded.config.machine;
+    let provider: BTreeMap<String, String> = if rental {
+        environment
+            .iter()
+            .filter(|(n, _)| env::is_rental_provider_var(n))
+            .map(|(n, v)| (n.clone(), v.clone()))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let reach = if rental {
+        crate::machine::player::reach(machine.webrtc_port, &provider)
+    } else {
+        crate::machine::player::Reach::Interfaces
+    };
+    let grant = Grant::new(lifetime, machine, reach, &loaded.home, loaded.config.dev)?;
+    let warnings = loaded.warnings;
     Ok(Config {
         logs: grant.layout.state.join("logs"),
         visible_devices: machine.visible_devices.clone(),
@@ -178,30 +198,24 @@ fn from_loaded(lifetime: Lifetime, loaded: Loaded, environment: &BTreeMap<String
         display_pace: display_pace(mode(lifetime, machine), machine),
         endpoint: rental.then(|| crate::machine::endpoint::from_env(provider.clone())).flatten(),
         provider,
+        provider_api_origin: loaded.config.dev.then(|| machine.provider_api_origin.clone()).flatten(),
+        explicit_home,
         grant,
         warnings,
-        gpu_samples: machine.gpu_samples.clone(),
+        gpu_samples: loaded.config.dev.then(|| machine.gpu_samples.clone()).flatten(),
         hub_url: loaded.config.hub_url.as_str().to_owned(),
         dev: loaded.config.dev,
+        cuda_graph_replay_audit: loaded.config.dev && machine.cuda_graph_replay_audit,
         vault_enabled: !rental && machine.vault_enabled,
         vault_quota_bytes: machine.vault_quota_bytes,
         encrypt_objects: encrypt_objects(lifetime, machine),
     })
 }
 
-fn known(name: &str) -> bool {
-    ENV.iter().any(|(n, _)| *n == name)
-        || PROVIDER.contains(&name)
-        || crate::native_executor::KNOWN_ENV_NAMES.contains(&name)
-        || crate::machine::rc_autoupdate::KNOWN_ENV_NAMES.contains(&name)
-        || crate::machine::local_sidecars::KNOWN_ENV_NAMES.contains(&name)
-        || matches!(name, shared::HOME_ENV)
-}
-
 /// A load refusal naming a `machine.*` key also names the variable a pod sets it with.
 fn named(message: &str) -> String {
     let mut message = message.to_owned();
-    for (name, key) in ENV {
+    for &(name, key) in RENTAL_ENV {
         message = message.replace(&format!("`{key}`"), &format!("`{key}` ({name})"));
     }
     message
@@ -392,20 +406,29 @@ fn invalid(detail: &str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::known;
+    use std::collections::BTreeMap;
 
     #[test]
-    fn known_recognizes_engine_runtime_timeout_env_vars() {
+    fn deleted_engine_timeout_env_vars_emit_ignoring_warnings() {
+        let env = BTreeMap::from([
+            ("COZY_EXEC_SILENCE_TIMEOUT_S".into(), "900".into()),
+            ("COZY_GPU_FENCE_TIMEOUT_S".into(), "900".into()),
+            ("COZY_KEEPALIVE_MAX_EXTENSION_S".into(), "7200".into()),
+            ("COZY_UNKNOWN_UNREAD_ENV_VAR".into(), "1".into()),
+        ]);
+        let warnings = ::api::env::ignored_env_warnings(&env, "machine", |name| {
+            ::api::env::is_daemon_allowed_var(name, cfg!(windows), false)
+        });
         for name in [
             "COZY_EXEC_SILENCE_TIMEOUT_S",
             "COZY_GPU_FENCE_TIMEOUT_S",
             "COZY_KEEPALIVE_MAX_EXTENSION_S",
+            "COZY_UNKNOWN_UNREAD_ENV_VAR",
         ] {
             assert!(
-                known(name),
-                "Engine actively reads {name} and must not emit false 'ignoring' warnings"
+                warnings.iter().any(|w| w.contains(name)),
+                "expected 'ignoring' warning for {name}, got {warnings:?}"
             );
         }
-        assert!(!known("COZY_UNKNOWN_UNREAD_ENV_VAR"));
     }
 }

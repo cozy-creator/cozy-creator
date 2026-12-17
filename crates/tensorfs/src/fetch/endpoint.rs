@@ -28,7 +28,7 @@ use super::grant::{self, Answer, Grant, Granted, Listing, Wanted};
 use super::net::{join, same_origin, shown, Body, Client, GetError, HeaderMap, Pulse};
 use super::origin::{Boxed, Location, Origin};
 use super::policy::is_local;
-use super::token::{default_for, s3_base, Request, TokenProvider};
+use super::token::{s3_base, Request, TokenProvider};
 use crate::err::{refuse, Code, Refusal, Result};
 use crate::format::{is_digest, model_name, Header, ObjectRef, Model, Tree};
 use crate::sha256::hex_digest;
@@ -166,7 +166,7 @@ impl Endpoint {
             At::Dir(path, OnceLock::new())
         };
         let token = match at {
-            At::Http(_) => token.or_else(|| default_for(&url)),
+            At::Http(_) => token,
             At::Dir(..) => None,
         };
         Ok(Endpoint { url, at, client: client.clone(), token, sent: Arc::default(), pulse: Pulse::new(), grant: None })

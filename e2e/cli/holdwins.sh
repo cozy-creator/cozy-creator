@@ -133,9 +133,11 @@ hw_image() {
 
 # hw_serve: the stood-in rental, booting, its own process group.
 hw_serve() {
-  env HOME="$HW_DIR/home" COZY_MACHINE_ROOT="$HW_DIR/root" COZY_WORKER_ID=holdwins COZY_WORKER_INTERNAL_PORT="$HW_PORT" \
-    COZY_LISTEN_HOST=127.0.0.1 TENSORHUB_ORIGIN="https://127.0.0.1:$HW_HUB" TENSORHUB_CA_DER_B64URL="$HW_CA" CUDA_VISIBLE_DEVICES= \
-    CONTAINER_ID=4242 CONTAINER_API_KEY=holdwins-standin-key COZY_PROVIDER_API_ORIGIN="http://127.0.0.1:$HW_PROVIDER" \
+  printf 'dev = true\n[machine]\nidle_seconds = 3600\nroot = "%s"\nlisten_host = "127.0.0.1"\nprovider_api_origin = "http://127.0.0.1:%s"\n' \
+    "$HW_DIR/root" "$HW_PROVIDER" > "$HW_DIR/home/.cozy/config.toml"
+  env HOME="$HW_DIR/home" COZY_WORKER_ID=holdwins COZY_WORKER_INTERNAL_PORT="$HW_PORT" \
+    TENSORHUB_ORIGIN="https://127.0.0.1:$HW_HUB" TENSORHUB_CA_DER_B64URL="$HW_CA" CUDA_VISIBLE_DEVICES= \
+    CONTAINER_ID=4242 CONTAINER_API_KEY=holdwins-standin-key \
     setsid "$HW_DIR/bin/cozy" machine serve --rental >> "$HW_DIR/machine.log" 2>&1 & HW_PID=$!
   echo "$HW_PID" > "$HW_DIR/machine.pid"
 }

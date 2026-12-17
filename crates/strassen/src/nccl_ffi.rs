@@ -8,7 +8,7 @@
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 #[cfg(not(target_os = "windows"))]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -808,7 +808,8 @@ fn validate_device_list(devices: &[c_int]) -> Result<()> {
     Ok(())
 }
 
-/// Build an ordered list of candidate `libnccl.so.2` names/paths without invoking any subprocess.
+/// Build an ordered list of candidate `libnccl.so.2` names/paths via the standard dynamic loader
+/// and system library directories only (no env overrides or retired Python/conda/venv paths, `cl-1379`).
 #[cfg(not(target_os = "windows"))]
 fn discover_nccl_candidates() -> Vec<String> {
     let mut out = Vec::new();
@@ -818,18 +819,11 @@ fn discover_nccl_candidates() -> Vec<String> {
         }
     };
 
-    // 1. Explicit environment override.
-    for var in ["STRASSEN_NCCL_PATH", "NCCL_LIB_PATH"] {
-        if let Ok(val) = std::env::var(var) {
-            push_unique(val);
-        }
-    }
-
-    // 2. Standard OS dynamic linker search (`LD_LIBRARY_PATH`, `/etc/ld.so.cache`).
+    // 1. Standard OS dynamic linker search (`/etc/ld.so.cache`, loader path).
     push_unique("libnccl.so.2".to_owned());
     push_unique("libnccl.so".to_owned());
 
-    // 3. Common system / CUDA / NGC container paths when `LD_LIBRARY_PATH` is unset.
+    // 2. Standard system / CUDA / NGC container paths.
     for static_path in [
         "/usr/lib/x86_64-linux-gnu/libnccl.so.2",
         "/usr/lib/aarch64-linux-gnu/libnccl.so.2",
@@ -840,53 +834,6 @@ fn discover_nccl_candidates() -> Vec<String> {
     ] {
         if Path::new(static_path).is_file() {
             push_unique(static_path.to_owned());
-        }
-    }
-
-    // 4. Common conda / virtualenv / system `nvidia/nccl/lib/libnccl.so.2` wheel locations
-    //    (pure filesystem probe, zero Python execution).
-    let mut env_roots: Vec<PathBuf> = Vec::new();
-    for var in ["CONDA_PREFIX", "VIRTUAL_ENV"] {
-        if let Ok(root) = std::env::var(var) {
-            env_roots.push(PathBuf::from(root));
-        }
-    }
-    for fixed_root in ["/opt/conda", "/usr/local", "/usr"] {
-        env_roots.push(PathBuf::from(fixed_root));
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        env_roots.push(PathBuf::from(home).join(".local"));
-    }
-
-    for root in env_roots {
-        let direct = root.join("lib").join("libnccl.so.2");
-        if direct.is_file()
-            && let Some(s) = direct.to_str()
-        {
-            push_unique(s.to_owned());
-        }
-        let lib_dir = root.join("lib");
-        if let Ok(entries) = std::fs::read_dir(&lib_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if !name_str.starts_with("python") {
-                    continue;
-                }
-                for pkgs in ["site-packages", "dist-packages"] {
-                    for rel in [
-                        "nvidia/nccl/lib/libnccl.so.2",
-                        "torch/lib/libnccl.so.2",
-                    ] {
-                        let candidate = entry.path().join(pkgs).join(rel);
-                        if candidate.is_file()
-                            && let Some(s) = candidate.to_str()
-                        {
-                            push_unique(s.to_owned());
-                        }
-                    }
-                }
-            }
         }
     }
 

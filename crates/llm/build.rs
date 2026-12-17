@@ -13,7 +13,6 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(cozy_llama_mtmd)");
     println!("cargo:rerun-if-env-changed=LLAMA_LIB_DIR");
     println!("cargo:rerun-if-env-changed=LLAMA_SRC_DIR");
-    println!("cargo:rerun-if-env-changed=LLAMA_MTMD");
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-env-changed=AR");
     println!("cargo:rerun-if-changed=csrc/llama_shim.cpp");
@@ -29,9 +28,16 @@ fn main() {
     }
 
     if std::env::var_os("CARGO_FEATURE_LLAMA").is_some() {
-        let mtmd_link = detect_libmtmd(llama_lib_dir.as_deref());
+        let mtmd_link = detect_libmtmd(llama_lib_dir.as_deref()).unwrap_or_else(|| {
+            panic!(
+                "libmtmd is required when building cozy-llm with `--features llama` (cr-365): \
+                 missing libmtmd.so/libmtmd.dylib/mtmd.dll/mtmd.lib/libmtmd.a in LLAMA_LIB_DIR={:?}; \
+                 refusing to ship a cozy-llama build without multimodal image support",
+                llama_lib_dir
+            )
+        });
         if let Some(src_dir) = std::env::var_os("LLAMA_SRC_DIR") {
-            compile_llama_shim(PathBuf::from(src_dir), mtmd_link.is_some());
+            compile_llama_shim(PathBuf::from(src_dir), true);
         }
 
         println!("cargo:rustc-link-lib=dylib=llama");
@@ -40,13 +46,11 @@ fn main() {
         if is_msvc && has_msvc_lib(llama_lib_dir.as_deref(), "ggml-cpu.lib") {
             println!("cargo:rustc-link-lib=dylib=ggml-cpu");
         }
-        if let Some(kind) = mtmd_link {
-            match kind {
-                MtmdLinkKind::Dylib => println!("cargo:rustc-link-lib=dylib=mtmd"),
-                MtmdLinkKind::Static => println!("cargo:rustc-link-lib=static=mtmd"),
-            }
-            println!("cargo:rustc-cfg=cozy_llama_mtmd");
+        match mtmd_link {
+            MtmdLinkKind::Dylib => println!("cargo:rustc-link-lib=dylib=mtmd"),
+            MtmdLinkKind::Static => println!("cargo:rustc-link-lib=static=mtmd"),
         }
+        println!("cargo:rustc-cfg=cozy_llama_mtmd");
         if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
             println!("cargo:rustc-link-lib=dylib=ggml-cuda");
         }
@@ -76,30 +80,9 @@ fn has_msvc_lib(llama_lib_dir: Option<&Path>, filename: &str) -> bool {
         .any(|candidate_dir| candidate_dir.join(filename).exists())
 }
 
-/// Probe for `libmtmd` in `LLAMA_LIB_DIR` (or `LLAMA_LIB_DIR/lib`) unless explicitly overridden via `LLAMA_MTMD=0|1|static`.
-///
-/// Emits `static=mtmd` when only `libmtmd.a` is present and `dylib=mtmd` when a shared library
-/// (`.so`/`.dylib`/`.dll`/`.lib`) is found, keeping `--features llama` builds compiling cleanly
-/// even when `libmtmd` is absent.
+/// Probe for `libmtmd` in `LLAMA_LIB_DIR` (or `LLAMA_LIB_DIR/lib`).
+/// `LLAMA_MTMD` env override is deleted (`cr-365`): a missing `libmtmd` fails the build.
 fn detect_libmtmd(llama_lib_dir: Option<&Path>) -> Option<MtmdLinkKind> {
-    if let Some(raw) = std::env::var_os("LLAMA_MTMD") {
-        let val = raw.to_string_lossy();
-        match val.trim() {
-            "0" | "false" | "FALSE" | "off" | "OFF" => return None,
-            "static" | "STATIC" => return Some(MtmdLinkKind::Static),
-            "1" | "true" | "TRUE" | "on" | "ON" => {
-                // Respect static archive if that is the only library present in LLAMA_LIB_DIR.
-                if let Some(dir) = llama_lib_dir
-                    && !has_shared_mtmd(dir)
-                    && has_static_mtmd(dir)
-                {
-                    return Some(MtmdLinkKind::Static);
-                }
-                return Some(MtmdLinkKind::Dylib);
-            }
-            _ => {}
-        }
-    }
     let dir = llama_lib_dir?;
     if has_shared_mtmd(dir) {
         Some(MtmdLinkKind::Dylib)

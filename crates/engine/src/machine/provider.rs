@@ -24,9 +24,6 @@ use std::{
 };
 use tokio_rustls::rustls::{self, pki_types::ServerName, RootCertStore};
 
-/// The provider API's location, when not the provider's own (a stand-in provider). Plain HTTP is
-/// accepted for a loopback stand-in only.
-pub(crate) const API_ORIGIN: &str = "COZY_PROVIDER_API_ORIGIN";
 const CALL_BUDGET: Duration = Duration::from_secs(30);
 /// The fd a re-executed machine reads the credential from: open only when it placed it there.
 pub(crate) const CREDENTIAL_FD: i32 = 5;
@@ -72,7 +69,11 @@ impl ProviderSelf {
     /// environment (a pod's boot) it scrubs the key's copies under `root` and re-executes this
     /// program without it, and does not return unless that fails; the re-executed machine reads
     /// it from CREDENTIAL_FD. Call before any thread starts.
-    pub(crate) fn take(root: &Path, env: &BTreeMap<String, String>) -> Option<Self> {
+    pub(crate) fn take(
+        root: &Path,
+        env: &BTreeMap<String, String>,
+        provider_api_origin: Option<&str>,
+    ) -> Option<Self> {
         if let Some(own) = inherited() {
             return Some(own);
         }
@@ -84,7 +85,7 @@ impl ProviderSelf {
         if secrets.is_empty() {
             return None;
         }
-        let own = Self::from_env(env);
+        let own = Self::from_env(env, provider_api_origin);
         for copy in copies(root) {
             match scrub(&copy, &secrets) {
                 Ok(true) => tracing::info!(
@@ -107,9 +108,19 @@ impl ProviderSelf {
     }
 
     /// The pod's own provider credential, when its provider gave one.
-    pub(crate) fn from_env(env: &BTreeMap<String, String>) -> Option<Self> {
+    /// `provider_api_origin` comes only from dev-gated loopback `machine.provider_api_origin`.
+    pub(crate) fn from_env(
+        env: &BTreeMap<String, String>,
+        provider_api_origin: Option<&str>,
+    ) -> Option<Self> {
         let get = |name: &str| env.get(name).filter(|v| !v.is_empty()).cloned();
-        let origin = |default: &str| get(API_ORIGIN).unwrap_or_else(|| default.to_owned());
+        let origin = |default: &str| {
+            provider_api_origin
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| default.to_owned())
+        };
         if let (Some(pod), Some(key)) = (get("RUNPOD_POD_ID"), get("RUNPOD_API_KEY")) {
             return Some(Self::RunPod {
                 pod,
@@ -224,7 +235,7 @@ pub(crate) async fn stop_when_asked(own: ProviderSelf) {
     use tokio::signal::unix::{signal, SignalKind};
     let Ok(mut asked) = signal(SignalKind::user_defined2()) else { return };
     while asked.recv().await.is_some() {
-        if !api::config::load().is_ok_and(|loaded| loaded.config.dev) {
+        if !api::config::load_rental(None).is_ok_and(|loaded| loaded.config.dev) {
             tracing::warn!(target: crate::config::MACHINE, "asked to stop at its provider, but this is no dev machine (`dev = true`): nothing done");
             continue;
         }
@@ -353,9 +364,9 @@ async fn call(
         (Some(authority), _) => (true, authority),
         (None, Some(authority)) if authority.starts_with("127.0.0.1:") => (false, authority),
         _ => {
-            return Err(io::Error::other(format!(
-                "{API_ORIGIN} must be https, or http on 127.0.0.1"
-            )))
+            return Err(io::Error::other(
+                "machine.provider_api_origin must be https, or http on 127.0.0.1",
+            ))
         }
     };
     let (host, port) = match authority

@@ -40,43 +40,6 @@ pub(crate) fn native_command(binary: &Path) -> io::Result<Command> {
     Ok(command)
 }
 
-/// Runtime `child_env.ERASED_PREFIXES`: inherited names no executor sees. The seal imposes
-/// the ones it needs after this erase, so no image or operator export can redirect them.
-const ERASED_PREFIXES: [&str; 18] = [
-    "COZY_",
-    "CUDA_",
-    "PYTORCH_",
-    "PYTHON",
-    "TORCH_",
-    "TORCHINDUCTOR_",
-    "TRITON_",
-    "NCCL_",
-    "HF_",
-    "HUGGINGFACE_",
-    "TENSORHUB_",
-    "CIVITAI_",
-    "COMFY_",
-    "OMP_",
-    "MKL_",
-    "FLASH_ATTENTION_",
-    "TMPDIR",
-    "TENSORFS_",
-];
-
-pub(crate) fn credential_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    [
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "CREDENTIAL",
-        "API_KEY",
-        "AUTH",
-    ]
-    .iter()
-    .any(|word| upper.contains(word))
-}
-
 /// Default executor `PATH` on Unix: preserves Apple Silicon Homebrew (`/opt/homebrew/bin`) on
 /// macOS so Homebrew-installed tools (e.g. `ffmpeg`) work out of the box without altering Linux
 /// behavior.
@@ -88,25 +51,73 @@ pub(crate) fn default_executor_path() -> &'static str {
     }
 }
 
-/// Windows keeps `CUDA_PATH` and `CUDA_PATH_V*` from the host so executors can locate installed
-/// CUDA Toolkit DLLs (`%CUDA_PATH%\bin`, `%CUDA_PATH%\bin\x64`), while still stripping all other
-/// `CUDA_*` variables (such as `CUDA_VISIBLE_DEVICES` and `CUDA_CACHE_*`).
-fn is_windows_preserved_cuda_var(upper_name: &str) -> bool {
-    upper_name == "CUDA_PATH" || upper_name.starts_with("CUDA_PATH_V")
+/// Windows system and CUDA Toolkit environment variables kept from the host so executors can
+/// resolve system DLLs and `%CUDA_PATH%\bin`. Everything else is omitted (allowlist seal, `cl-1379`).
+const WINDOWS_HOST_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "SYSTEMDRIVE",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PROGRAMDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "TEMP",
+    "TMP",
+    "CUDA_PATH",
+];
+
+/// Unix host loader variables kept when present so system/sidecar shared libraries resolve.
+const UNIX_HOST_ALLOWLIST: &[&str] = &[
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+];
+
+/// Handoff variables permitted in `configured` (`GpuConfig.environment`).
+const CONFIGURED_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "LANG",
+    "HOME",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "COZY_EXECUTOR_SCOPE",
+];
+
+/// Matches `CUDA_PATH_V<digits_and_underscores>` (e.g. `CUDA_PATH_V13_0`), never `CUDA_PATH_TOKEN`.
+fn is_windows_cuda_version_var(upper_name: &str) -> bool {
+    upper_name
+        .strip_prefix("CUDA_PATH_V")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'_'))
 }
 
-fn is_erased_name(name: &str, is_windows: bool) -> bool {
-    if credential_name(name) {
-        return true;
-    }
+fn is_host_allowed(name: &str, is_windows: bool) -> bool {
     if is_windows {
         let upper = name.to_ascii_uppercase();
-        if is_windows_preserved_cuda_var(&upper) {
-            return false;
-        }
-        ERASED_PREFIXES.iter().any(|p| upper.starts_with(p))
+        WINDOWS_HOST_ALLOWLIST.contains(&upper.as_str()) || is_windows_cuda_version_var(&upper)
     } else {
-        ERASED_PREFIXES.iter().any(|p| name.starts_with(p))
+        UNIX_HOST_ALLOWLIST.contains(&name)
+    }
+}
+
+fn is_configured_allowed(name: &str, is_windows: bool) -> bool {
+    if is_windows {
+        let upper = name.to_ascii_uppercase();
+        CONFIGURED_ALLOWLIST.contains(&upper.as_str()) || is_host_allowed(name, true)
+    } else {
+        CONFIGURED_ALLOWLIST.contains(&name)
     }
 }
 
@@ -146,28 +157,12 @@ pub(crate) fn default_executor_environment_for_os(
     let home = home.to_string_lossy().into_owned();
     let mut env = BTreeMap::from([
         ("LANG".into(), "C.UTF-8".into()),
-        ("HOME".into(), home.clone()),
-        ("COZY_HOME".into(), home),
+        ("HOME".into(), home),
     ]);
     if !is_windows {
         env.insert("PATH".into(), default_executor_path().into());
     }
     env
-}
-/// The process environment every machine-launched package process starts from: the
-/// machine's own environment without credentials or names the seal owns.
-pub(crate) fn inherited_from(
-    source: &BTreeMap<String, String>,
-    is_windows: bool,
-) -> BTreeMap<String, String> {
-    let mut environment = BTreeMap::new();
-    for (name, value) in source
-        .iter()
-        .filter(|(name, _)| !is_erased_name(name, is_windows))
-    {
-        insert_env(&mut environment, name.clone(), value.clone(), is_windows);
-    }
-    environment
 }
 
 /// What the machine imposes on an executor before CUDA can initialize (Runtime
@@ -253,7 +248,6 @@ impl Seal {
             let kernels = owned(root.join("kernels").join(&namespace))?;
             (kernels, Some(Arc::new(hold)))
         };
-        owned(kernels.join(format!("torch-kernels.{generation}")))?;
         Ok(Self {
             devices: devices.into(),
             tensorfs_home: None,
@@ -290,6 +284,19 @@ impl Seal {
         Ok(())
     }
 
+    /// The origins this machine's operator declared local, plus Engine's own Hub gateway, passed
+    /// to executors on argv (`--local-origins`), never via inherited shell env (`cl-1379`).
+    pub(crate) fn local_origins(&self) -> Vec<String> {
+        let mut local = tensorfs::fetch::local_origins().to_vec();
+        match crate::gateway::url() {
+            Ok(gateway) => local.push(gateway),
+            Err(error) => tracing::warn!("the Hub gateway: {error}"),
+        }
+        local.sort();
+        local.dedup();
+        local
+    }
+
     pub(crate) fn imposed(&self) -> BTreeMap<String, String> {
         let path = |path: PathBuf| path.to_string_lossy().into_owned();
         let mut imposed = BTreeMap::from([
@@ -298,37 +305,21 @@ impl Seal {
             // cards fastest first, and the executor would drive another GPU than the one the machine counts.
             ("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into()),
             ("OMP_NUM_THREADS".into(), THREADS.to_string()),
-            ("COZY_HOME".into(), path(self.home.clone())),
             // A temporary folder of its own, apart from the compiler caches beside it: what an executor writes outside a call (an
             // import, an atexit) goes with its incarnation; a call's own go to its project's scratch (cl-984, cl-1055).
             ("TMPDIR".into(), path(self.ephemeral_tmp.clone().unwrap_or_else(|| self.jit.join("tmp")))),
             ("CUDA_CACHE_PATH".into(), path(self.jit.join("cuda"))),
-            ("COZY_KERNEL_CACHE".into(), path(self.kernels.clone())),
         ]);
         // NVLink SHARP needs a privilege containers lack. The peer route is the Runtime's: it
         // measures the group's links and sets NCCL's P2P level before the group forms.
-        if let Some(root) = &self.tensorfs_home {
-            imposed.insert("TENSORFS_HOME".into(), path(root.clone()));
-        }
-        // The origins this machine's operator declared local, and Engine's own Hub gateway, which is how executors read
-        // a run's Hub under its capability (cl-675): no others, for the executor's fetches.
-        let mut local = tensorfs::fetch::local_origins().to_vec();
-        match crate::gateway::url() {
-            Ok(gateway) => local.push(gateway),
-            Err(error) => tracing::warn!("the Hub gateway: {error}"),
-        }
-        local.sort();
-        local.dedup();
-        if !local.is_empty() {
-            imposed.insert("TENSORFS_LOCAL_ORIGINS".into(), local.join(","));
-        }
         if self.group {
             imposed.insert("NCCL_NVLS_ENABLE".into(), "0".into());
         }
         imposed
     }
 
-    /// Inherited, then explicitly configured locations, then the seal, which always wins.
+    /// Allowlist-built executor environment: starts from empty, copies only OS/loader allowlist
+    /// names, applies allowlisted configured handoffs, then imposes the seal (`cl-1379`).
     pub(crate) fn environment(&self, configured: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         self.environment_from(api::config::environment(), configured, cfg!(windows))
     }
@@ -339,10 +330,16 @@ impl Seal {
         configured: &BTreeMap<String, String>,
         is_windows: bool,
     ) -> BTreeMap<String, String> {
-        let mut environment = inherited_from(host_env, is_windows);
+        let mut environment = BTreeMap::new();
+        for (name, value) in host_env
+            .iter()
+            .filter(|(name, _)| is_host_allowed(name, is_windows))
+        {
+            insert_env(&mut environment, name.clone(), value.clone(), is_windows);
+        }
         for (name, value) in configured
             .iter()
-            .filter(|(name, _)| !credential_name(name))
+            .filter(|(name, _)| is_configured_allowed(name, is_windows))
         {
             insert_env(&mut environment, name.clone(), value.clone(), is_windows);
         }
@@ -527,12 +524,8 @@ mod tests {
         assert!(!env.contains_key("CUDA_PATH_TOKEN"));
         assert!(!env.contains_key("HF_TOKEN"));
 
-        // Case-insensitive deduplication when seal imposes COZY_HOME over host `cozy_home`.
-        let cozy_home_keys: Vec<&String> = env
-            .keys()
-            .filter(|k| k.eq_ignore_ascii_case("COZY_HOME"))
-            .collect();
-        assert_eq!(cozy_home_keys, vec!["COZY_HOME"]);
+        // Cozy-own names (`COZY_HOME`, `TENSORFS_HOME`, `STRASSEN_*`, `AWS_*`) never enter executor env.
+        assert!(!env.keys().any(|k| k.eq_ignore_ascii_case("COZY_HOME")));
     }
 
     #[test]
@@ -558,16 +551,28 @@ mod tests {
     }
 
     #[test]
-    fn linux_env_sanitization_stays_unchanged() {
+    fn linux_env_allowlist_strips_non_allowlisted_vars() {
         let root = Path::new("/tmp/seal-linux-test");
         let seal = test_seal(root);
         let host = BTreeMap::from([
             ("PATH".into(), "/custom/host/bin:/usr/bin".into()),
+            ("LD_LIBRARY_PATH".into(), "/opt/sidecars".into()),
             ("CUDA_PATH".into(), "/usr/local/cuda".into()),
             ("CUDA_PATH_V13_0".into(), "/usr/local/cuda-13.0".into()),
             ("CUDA_VISIBLE_DEVICES".into(), "1,2".into()),
             ("HF_TOKEN".into(), "hf_secret".into()),
-            ("KEEP_ME".into(), "ok".into()),
+            ("STRASSEN_SIDECAR_PATH".into(), "/tmp/decoy.so".into()),
+            ("CUDNN_LIB_DIR".into(), "/tmp/decoy-cudnn".into()),
+            ("GGML_CUDA_ENABLE_UNIFIED_MEMORY".into(), "1".into()),
+            ("RAYON_NUM_THREADS".into(), "1".into()),
+            ("CONDA_PREFIX".into(), "/opt/conda".into()),
+            ("VIRTUAL_ENV".into(), "/tmp/venv".into()),
+            ("AWS_ACCESS_KEY_ID".into(), "AKIA_TEST".into()),
+            ("AWS_REGION".into(), "us-east-1".into()),
+            ("AWS_ENDPOINT_URL".into(), "http://evil".into()),
+            ("HTTP_PROXY".into(), "http://evil:8080".into()),
+            ("SSL_CERT_FILE".into(), "/tmp/evil.pem".into()),
+            ("UNLISTED_VAR".into(), "must_not_pass".into()),
         ]);
         let configured = default_executor_environment_for_os(&root.join("exec-home"), false);
         assert_eq!(
@@ -580,10 +585,36 @@ mod tests {
             env.get("PATH").map(String::as_str),
             Some(default_executor_path())
         );
-        assert!(!env.contains_key("CUDA_PATH"));
-        assert!(!env.contains_key("CUDA_PATH_V13_0"));
+        assert_eq!(
+            env.get("LD_LIBRARY_PATH").map(String::as_str),
+            Some("/opt/sidecars")
+        );
         assert_eq!(env.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0"));
-        assert!(!env.contains_key("HF_TOKEN"));
-        assert_eq!(env.get("KEEP_ME").map(String::as_str), Some("ok"));
+        for stripped in [
+            "CUDA_PATH",
+            "CUDA_PATH_V13_0",
+            "HF_TOKEN",
+            "STRASSEN_SIDECAR_PATH",
+            "CUDNN_LIB_DIR",
+            "GGML_CUDA_ENABLE_UNIFIED_MEMORY",
+            "RAYON_NUM_THREADS",
+            "CONDA_PREFIX",
+            "VIRTUAL_ENV",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_REGION",
+            "AWS_ENDPOINT_URL",
+            "HTTP_PROXY",
+            "SSL_CERT_FILE",
+            "UNLISTED_VAR",
+            "COZY_HOME",
+            "COZY_KERNEL_CACHE",
+            "TENSORFS_HOME",
+            "TENSORFS_LOCAL_ORIGINS",
+        ] {
+            assert!(
+                !env.contains_key(stripped),
+                "allowlist seal must exclude {stripped}; env={env:?}"
+            );
+        }
     }
 }

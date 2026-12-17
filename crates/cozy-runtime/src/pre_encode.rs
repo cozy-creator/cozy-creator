@@ -89,10 +89,9 @@ impl PreEncodeMode {
         }
     }
 
-    /// Read [`ENV_COZY_PRE_ENCODE`] from the process environment.
+    /// Returns the measured default (`Enabled`); `COZY_PRE_ENCODE` env override is retired (`cr-365`).
     pub fn from_env() -> Self {
-        let raw = std::env::var(ENV_COZY_PRE_ENCODE).ok();
-        Self::from_env_str(raw.as_deref())
+        Self::Enabled
     }
 
     /// Returns `true` when pipelined pre-encoding is enabled.

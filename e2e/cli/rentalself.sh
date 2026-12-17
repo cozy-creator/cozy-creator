@@ -20,18 +20,19 @@ rental_self_alive() { [ -r "/proc/$1/stat" ] && ! grep -qE '^[0-9]+ \(.*\) Z' "/
 
 # rental_self_case <case>: one machine against a fresh stand-in, in $OUT/rentalself-<case>.
 rental_self_case() {
-  local case=$1 dir=$OUT/rentalself-$1 standin pid hub provider ca port store=() line
+  local case=$1 dir=$OUT/rentalself-$1 standin pid hub provider ca port store_line='' line
   rm -rf "$dir" && mkdir -p "$dir/home/.cozy" "$dir/root"
-  printf '[machine]\nidle_seconds = 6\n' > "$dir/home/.cozy/config.toml"
   python3 "$here_rentalself/rentalself/standin.py" serve "$dir" "$case" > "$dir/standin.log" 2>&1 & standin=$!
   for _ in $(seq 60); do [ -s "$dir/ready" ] && break; kill -0 "$standin" 2> /dev/null || break; sleep 0.5; done
   read -r hub provider ca < "$dir/ready" 2> /dev/null || { check "rental_self $case: the stand-in didn't start: $(tail -c 400 "$dir/standin.log")"; return; }
   port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-  [ "$case" = cannot-start ] && store=(COZY_TENSORFS_ROOT=/dev/null/store)
+  [ "$case" = cannot-start ] && store_line='store = "/dev/null/store"'
+  printf 'dev = true\n[machine]\nidle_seconds = 6\nroot = "%s"\nlisten_host = "127.0.0.1"\nprovider_api_origin = "http://127.0.0.1:%s"\n%s\n' \
+    "$dir/root" "$provider" "$store_line" > "$dir/home/.cozy/config.toml"
   # Its own group (setsid), whose leader's pid the stand-in kills as a provider ends the container.
-  env HOME="$dir/home" COZY_MACHINE_ROOT="$dir/root" COZY_WORKER_ID="rentalself-$case" COZY_WORKER_INTERNAL_PORT="$port" \
-    COZY_LISTEN_HOST=127.0.0.1 TENSORHUB_ORIGIN="https://127.0.0.1:$hub" TENSORHUB_CA_DER_B64URL="$ca" CUDA_VISIBLE_DEVICES= \
-    CONTAINER_ID=4242 CONTAINER_API_KEY=rentalself-standin-key COZY_PROVIDER_API_ORIGIN="http://127.0.0.1:$provider" "${store[@]}" \
+  env HOME="$dir/home" COZY_WORKER_ID="rentalself-$case" COZY_WORKER_INTERNAL_PORT="$port" \
+    TENSORHUB_ORIGIN="https://127.0.0.1:$hub" TENSORHUB_CA_DER_B64URL="$ca" CUDA_VISIBLE_DEVICES= \
+    CONTAINER_ID=4242 CONTAINER_API_KEY=rentalself-standin-key \
     setsid "$COZY" machine serve --rental > "$dir/machine.log" 2>&1 & pid=$!
   echo "$pid" > "$dir/machine.pid"
   for _ in $(seq 240); do rental_self_alive "$pid" || break; sleep 0.5; done
@@ -95,9 +96,11 @@ slow_link_case() {
   for _ in $(seq 60); do [ -s "$d/ready" ] && break; kill -0 "$standin" 2> /dev/null || break; sleep 0.5; done
   read -r hub provider ca < "$d/ready" 2> /dev/null || { check "slow link $case: the stand-in Hub didn't start: $(tail -c 400 "$d/standin.log")"; slow_link_quit; return; }
   port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-  env HOME="$d/home" COZY_MACHINE_ROOT="$d/root" COZY_WORKER_ID="slowlink-$case" COZY_WORKER_INTERNAL_PORT="$port" \
-    COZY_LISTEN_HOST=127.0.0.1 TENSORHUB_ORIGIN="https://127.0.0.1:$hub" TENSORHUB_CA_DER_B64URL="$ca" CUDA_VISIBLE_DEVICES= \
-    CONTAINER_ID=4242 CONTAINER_API_KEY=slowlink-standin-key COZY_PROVIDER_API_ORIGIN="http://127.0.0.1:$provider" \
+  printf 'dev = true\n[machine]\nidle_seconds = 3600\nroot = "%s"\nlisten_host = "127.0.0.1"\nprovider_api_origin = "http://127.0.0.1:%s"\n' \
+    "$d/root" "$provider" > "$d/home/.cozy/config.toml"
+  env HOME="$d/home" COZY_WORKER_ID="slowlink-$case" COZY_WORKER_INTERNAL_PORT="$port" \
+    TENSORHUB_ORIGIN="https://127.0.0.1:$hub" TENSORHUB_CA_DER_B64URL="$ca" CUDA_VISIBLE_DEVICES= \
+    CONTAINER_ID=4242 CONTAINER_API_KEY=slowlink-standin-key \
     setsid "$COZY" machine serve --rental > "$d/machine.log" 2>&1 & pid=$!
   echo "$pid" > "$d/machine.pid"
   for _ in $(seq 240); do

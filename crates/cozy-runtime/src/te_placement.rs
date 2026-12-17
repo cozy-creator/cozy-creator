@@ -152,10 +152,9 @@ impl TePlacementMode {
         }
     }
 
-    /// Read [`ENV_COZY_TE_PLACEMENT`] from the process environment.
+    /// Returns the measured default (`Opportunistic`); `COZY_TE_PLACEMENT` env override is retired (`cr-365`).
     pub fn from_env() -> Self {
-        let raw = std::env::var(ENV_COZY_TE_PLACEMENT).ok();
-        Self::from_env_str(raw.as_deref())
+        Self::Opportunistic
     }
 }
 
@@ -229,10 +228,9 @@ impl TeGpuTopologyPolicy {
         }
     }
 
-    /// Read [`ENV_COZY_TE_GPUS`] from the process environment.
+    /// Returns the measured default (`Auto`); `COZY_TE_GPUS` env override is retired (`cr-365`).
     pub fn from_env() -> Self {
-        let raw = std::env::var(ENV_COZY_TE_GPUS).ok();
-        Self::from_env_str(raw.as_deref())
+        Self::Auto
     }
 }
 

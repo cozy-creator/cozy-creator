@@ -7,8 +7,8 @@ use crate::{
 use std::{io, process::ExitCode, sync::Arc};
 use crate::{origin::Machine, storage::Store};
 
-/// `cozy machine serve [--rental]`, from the arguments after `machine`: this computer's or a
-/// pod's machine, until it stops.
+/// `cozy machine serve [--rental] [--home <DIR>]`, from the arguments after `machine`: this
+/// computer's or a pod's machine, until it stops.
 pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
     #[derive(clap::Parser)]
     #[command(name = "cozy machine serve", about = "Run this computer's machine (Engine)")]
@@ -17,12 +17,16 @@ pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
         flags: Flags,
     }
     let serve = <Serve as clap::Parser>::parse_from(args);
-    machine(serve.flags.lifetime())
+    machine_with_home(serve.flags.lifetime(), serve.flags.home.as_deref())
 }
 
 /// The machine's stable parent and supervised service. Exits the process on failure.
 pub fn machine(lifetime: Lifetime) -> ExitCode {
-    if let Err(error) = run(lifetime) {
+    machine_with_home(lifetime, None)
+}
+
+fn machine_with_home(lifetime: Lifetime, explicit_home: Option<&std::path::Path>) -> ExitCode {
+    if let Err(error) = run(lifetime, explicit_home) {
         config::init_logs(None);
         tracing::error!("{error}");
         crate::machine::supervise::leave(1);
@@ -30,8 +34,12 @@ pub fn machine(lifetime: Lifetime) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run(lifetime: Lifetime) -> io::Result<()> {
+fn run(lifetime: Lifetime, explicit_home: Option<&std::path::Path>) -> io::Result<()> {
     use crate::machine::{identity, provider::ProviderSelf, ssh, supervise, update};
+    // Sanitize the daemon environment before any thread starts (cl-1379): retired security env
+    // vars fail loudly; on Unix, off-allowlist vars trigger one clean re-exec.
+    let pre_warnings = ::api::env::sanitize_daemon_process("machine", lifetime == Lifetime::Rental)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message.clone()))?;
     // Where this binary was started from, before anything can rename another over it.
     if let Err(error) = platform::exe::record(::api::VERSION) {
         eprintln!("cannot record this binary's launch path ({error}): it never activates another");
@@ -50,25 +58,29 @@ fn run(lifetime: Lifetime) -> io::Result<()> {
         platform::process::cloexec_from(3);
         platform::process::reserve_handed()?;
     }
-    let mut config = config::load(lifetime)?;
+    let mut config = config::load(lifetime, explicit_home)?;
     config::init_logs(Some(&config.logs));
-    for warning in &config.warnings {
+    for warning in pre_warnings.iter().chain(config.warnings.iter()) {
         tracing::warn!("{warning}");
     }
     // Windows forks nothing: this process is the stable parent until the service it starts as
     // this executable again returns here.
     #[cfg(windows)]
     let ready = supervise::supervise(
-        &update::Paths::new(&config.grant.layout.engine(), &config.grant.layout.root),
+        &update::Paths::new_in_home(&config.grant.layout.engine(), &config.grant.layout.root, &config.grant.home),
         None,
     )?;
     let grant = &mut config.grant;
     // A pod's provider credential, kept from everything this machine starts: on its first start
     // this re-executes the machine without the key in its environment, before any thread.
     if lifetime == Lifetime::Rental {
-        grant.provider = ProviderSelf::take(&grant.layout.root, &config.provider);
+        grant.provider = ProviderSelf::take(
+            &grant.layout.root,
+            &config.provider,
+            config.provider_api_origin.as_deref(),
+        );
     }
-    let paths = update::Paths::new(&grant.layout.engine(), &grant.layout.root);
+    let paths = update::Paths::new_in_home(&grant.layout.engine(), &grant.layout.root, &grant.home);
     // An engine before this one that can't exit (cl-977) holds nothing this one waits on.
     identity::hold(&grant.layout, &crate::machine::stuck::current(&paths))?;
     if let Some(key) = grant.developer_key.as_deref() {
@@ -149,6 +161,7 @@ fn run_machine(
         gpu_samples,
         hub_url,
         dev,
+        cuda_graph_replay_audit,
         vault_enabled,
         vault_quota_bytes,
         encrypt_objects,
@@ -358,6 +371,10 @@ fn run_machine(
         if let Some(ref provisioned) = sidecar_env {
             crate::machine::local_sidecars::apply_executor_env(&mut executor_env, provisioned);
         }
+        let llm_bin = crate::native_executor::NativeDiscovery::for_home(&grant.home)
+            .llm_bin
+            .ok()
+            .flatten();
         let config = serde_json::json!({
             "devices": devices.join(","),
             "inventory": gpus,
@@ -366,10 +383,13 @@ fn run_machine(
             "gpu_memory_limit": gpu_memory_limit,
             "display_pace": display_pace,
             "environment": executor_env,
+            "sidecar_dir": sidecar_env.as_ref().map(|p| p.lib_dir.clone()),
+            "llm_bin": llm_bin,
             // `machine.mode`, else a rented pod is the machine's alone and anywhere else it is a guest.
             "host": {"mode": mode.name()},
             "gpu_samples": gpu_samples,
             "dev": dev,
+            "cuda_graph_replay_audit": cuda_graph_replay_audit,
             "broken": broken.as_ref().map(|broken| format!("broken: {}", broken.message)),
             "zero_trace": zero_trace,
             "ephemeral_root": zero_trace.then(|| service.engine.run_data_root().to_path_buf()),

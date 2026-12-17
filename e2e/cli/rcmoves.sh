@@ -247,11 +247,14 @@ rm_rental() {
 
 # rm_serve <name>: the stood-in rental, booting, its own process group.
 rm_serve() {
-  local d=$RM_DIR/$1 hub provider ca
+  local d=$RM_DIR/$1 hub provider ca idle=3600
+  grep -q 'idle_seconds = 150' "$d/home/.cozy/config.toml" 2>/dev/null && idle=150
   read -r hub provider ca < "$d/ready"
-  env HOME="$d/home" COZY_MACHINE_ROOT="$d/root" COZY_WORKER_ID="rcmoves-$1" COZY_WORKER_INTERNAL_PORT="$(cat "$d/port")" \
-    COZY_LISTEN_HOST=127.0.0.1 TENSORHUB_ORIGIN="https://127.0.0.1:$hub" TENSORHUB_CA_DER_B64URL="$ca" CUDA_VISIBLE_DEVICES= \
-    CONTAINER_ID="$((4300 + ${#1} + RANDOM % 100))" CONTAINER_API_KEY=rcmoves-standin-key COZY_PROVIDER_API_ORIGIN="http://127.0.0.1:$provider" \
+  printf 'dev = true\n[machine]\nidle_seconds = %s\nroot = "%s"\nlisten_host = "127.0.0.1"\nprovider_api_origin = "http://127.0.0.1:%s"\n' \
+    "$idle" "$d/root" "$provider" > "$d/home/.cozy/config.toml"
+  env HOME="$d/home" COZY_WORKER_ID="rcmoves-$1" COZY_WORKER_INTERNAL_PORT="$(cat "$d/port")" \
+    TENSORHUB_ORIGIN="https://127.0.0.1:$hub" TENSORHUB_CA_DER_B64URL="$ca" CUDA_VISIBLE_DEVICES= \
+    CONTAINER_ID="$((4300 + ${#1} + RANDOM % 100))" CONTAINER_API_KEY=rcmoves-standin-key \
     setsid "$d/bin/cozy" machine serve --rental >> "$d/machine.log" 2>&1 & echo $! > "$d/machine.pid"
 }
 
