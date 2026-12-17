@@ -392,11 +392,11 @@ impl MediaHandleTable {
             let _ = self.check_image_budget(header.width, header.height, 4)?;
             let (rgba, w, h) = decode_webp_lossless_rgba(bytes)
                 .map_err(|e| format!("decode_image (webp): {e}"))?;
-            let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-            for px in rgba.chunks_exact(4) {
-                rgb.extend_from_slice(&px[..3]);
-            }
-            (w, h, rgb)
+            (
+                w,
+                h,
+                strassen_media::image::composite_rgba8_over_white_in_place(rgba),
+            )
         } else if bytes.starts_with(b"P6") {
             let (w, h) = precheck_ppm_header(bytes)?;
             let _ = self.check_image_budget(w, h, 3)?;

@@ -4804,34 +4804,14 @@ fn decode_image_source(src: &MediaSource) -> Result<(u32, u32, Vec<u8>)> {
             StagedInputError::new(field.clone(), value.clone()).to_string(),
         )),
         MediaSource::Staged(path) => {
-            let (w, h, rgba) = strassen_media::image::decode_image_file_rgba(path).map_err(|e| {
+            strassen_media::image::decode_image_file_rgb(path).map_err(|e| {
                 Error::Config(format!("failed to decode image {}: {e}", path.display()))
-            })?;
-            Ok((w, h, composite_rgba_over_white(&rgba)))
+            })
         }
         _ => Err(Error::Config(
             "image reference must be an image file path or inline RGB buffer".into(),
         )),
     }
-}
-
-/// Convert packed RGBA8 to RGB8, alpha-compositing any pixel with `alpha < 255` onto pure
-/// white `[255, 255, 255]` (`out = (rgb * a + 255 * (255 - a) + 127) / 255`).
-/// Opaque pixels (`alpha == 255`) remain bit-identical.
-fn composite_rgba_over_white(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.as_chunks::<4>().0 {
-        let a = u16::from(px[3]);
-        if a == 255 {
-            rgb.extend_from_slice(&px[..3]);
-        } else {
-            let inv = 255 - a;
-            rgb.push(((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8);
-            rgb.push(((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8);
-            rgb.push(((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8);
-        }
-    }
-    rgb
 }
 
 fn resolve_video_source_grid(
@@ -9365,7 +9345,10 @@ mod tests {
             255, 255, 255,
         ];
 
-        assert_eq!(composite_rgba_over_white(&rgba), expected_rgb);
+        assert_eq!(
+            strassen_media::image::composite_rgba8_over_white(&rgba),
+            expected_rgb
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let png_path = dir.path().join("cutout.png");

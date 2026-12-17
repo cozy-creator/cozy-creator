@@ -20,8 +20,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 command, pem, address, fingerprint, out, *rest = sys.argv[1:]
-key = load_pem_private_key(open(pem, "rb").read(), None)
-assert isinstance(key, Ed25519PrivateKey), f"{pem} is no Ed25519 key"
+raw_key = load_pem_private_key(open(pem, "rb").read(), None)
+assert isinstance(raw_key, Ed25519PrivateKey), f"{pem} is no Ed25519 key"
+key: Ed25519PrivateKey = raw_key
 host, port = address.split("://")[-1].rsplit(":", 1)
 tls = ssl.create_default_context()
 tls.check_hostname, tls.verify_mode = False, ssl.CERT_NONE

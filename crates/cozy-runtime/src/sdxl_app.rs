@@ -1399,13 +1399,11 @@ fn image_input_source_to_media_source(src: ImageInputSource) -> MediaSource {
             width,
             height,
             rgba,
-        } => {
-            let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-            for px in rgba.as_chunks::<4>().0 {
-                rgb.extend_from_slice(&px[..3]);
-            }
-            MediaSource::InlineRgb { width, height, rgb }
-        }
+        } => MediaSource::InlineRgb {
+            width,
+            height,
+            rgb: strassen_media::image::composite_rgba8_over_white_in_place(rgba),
+        },
     }
 }
 
