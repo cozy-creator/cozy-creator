@@ -829,12 +829,12 @@ impl Pool {
         };
         // A foreground call can return its warm executor between ranking and acquiring
         // the permit. Check the chosen lane again before any cross-executor retirement.
-        if item.predicted.caller.starts_with(crate::ahead::PREPARE)
-            && let Err(why) = self.room(item, start..start + degree, protected, level)
-        {
-            self.ahead.loading.lock().unwrap().take();
-            drop(permit);
-            return Err((why, false));
+        if item.predicted.caller.starts_with(crate::ahead::PREPARE) {
+            if let Err(why) = self.room(item, start..start + degree, protected, level) {
+                self.ahead.loading.lock().unwrap().take();
+                drop(permit);
+                return Err((why, false));
+            }
         }
         // Its slot is the load's to give back from here: a call that came while it was placed has it at once.
         let mut loading = self.ahead.loading.lock().unwrap();
@@ -1141,11 +1141,11 @@ impl Pool {
                 // including on the Host fallback. Leave the guess to stage_next instead.
                 // Same-daemon preparations can still share spare VRAM, and upcoming
                 // jobs, explicit warm sets and foreground calls retain their priorities.
-                if item.predicted.caller.starts_with(crate::ahead::PREPARE)
-                    && let Some(last) = session.user.as_ref().and_then(|usage| usage.last_invoked.as_ref())
-                    && constructions.contains(last)
-                {
-                    warm.insert(last.clone());
+                if item.predicted.caller.starts_with(crate::ahead::PREPARE) {
+                    let last = session.user.as_ref().and_then(|usage| usage.last_invoked.as_ref());
+                    if let Some(held) = last.filter(|key| constructions.contains(*key)) {
+                        warm.insert(held.clone());
+                    }
                 }
                 IdleSessionSnapshot {
                     env: session.env.as_str(),
