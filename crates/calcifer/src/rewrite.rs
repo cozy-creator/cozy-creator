@@ -404,7 +404,7 @@ Rules:
 2. Anti-reference-copy rule: when placing a referenced subject into a new scene or pose, describe ONLY the target scene, pose, and lighting in `short_description`, `objects`, and `background_setting` — NEVER copy the reference image's original background, room, lab/studio props, or pose into the new scene.
 3. `objects`: list ONLY the subject(s) and elements visible in the target edited or composed scene — NEVER invent or substitute unrequested clothing, outfits, accessories, extra props, or background clutter (if no wardrobe change is asked, keep clothing faithful to the reference image(s)).
 4. `edit_instruction`: clear, direct statement of what changed and what stays unchanged (subject identity, untouched regions, framing, background, and lighting continuity unless changed).
-5. Refer to a single attached image naturally as `the input image`, or strictly as `<image_1>`, `<image_2>`, ... when multiple images are attached (matching Fibo 2.0's official `<image_N>` edit syntax; NEVER emit raw Cozy `<name>` or `<edit:name>` tokens). Cite EVERY attached image (NEVER drop `<image_2>`, `<image_3>`, etc.) and visually compare them FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across <image_1>, <image_2>, and <image_3>`) with ONE corresponding entry in `objects` — NEVER split one subject into multiple entries or fabricate attribute transfers between photos of the same subject.
+5. Refer to a single attached image naturally as `the input image`, or strictly as `<image_1>`, `<image_2>`, ... when multiple images are attached (use only the listed positions, from `<image_1>` through at most `<image_4>`; NEVER emit raw Cozy `<name>` or `<edit:name>` tokens). Cite EVERY attached image (NEVER drop `<image_2>`, `<image_3>`, etc.) and visually compare them FIRST: if multiple images show the SAME person, character, or object, refer to ALL of them together as ONE single subject (e.g., `the woman shown across <image_1>, <image_2>, and <image_3>`) with ONE corresponding entry in `objects` — NEVER split one subject into multiple entries or fabricate attribute transfers between photos of the same subject.
 6. `text_render`: emit an empty array `[]` unless exact text is requested or visible text is being edited; keep every exact user-quoted text literal verbatim and NEVER invent unsolicited signage, extra taglines, or unsolicited text labels/captions (e.g., do NOT add `labeled as \"Angry\"` unless explicitly requested).",
     temperature: 0.3,
     max_tokens: 2048,
@@ -1878,6 +1878,23 @@ fn clean_section_output_with_profile(
     profile_id: Option<&str>,
 ) -> String {
     let no_think = crate::vlm::strip_think_blocks(raw);
+    // Fibo's four native positions are reserved in the tool. A guessed fifth tag or a
+    // Qwen-style spelling must never become an unintended project asset mention.
+    let no_think = if profile_id == Some("fibo-2-edit") {
+        graph::mentions_replaced(&no_think, &mut |token| {
+            let suffix = token.strip_prefix("image")?;
+            let digits = suffix.strip_prefix('_').unwrap_or(suffix);
+            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            match digits.parse::<u8>() {
+                Ok(i @ 1..=4) => Some(format!("<image_{i}>")),
+                _ => Some(format!("image {digits}")),
+            }
+        })
+    } else {
+        no_think
+    };
     let allow_extract = profile_expects_json(profile_id);
     let mut current = no_think.as_str().trim();
     for _ in 0..4 {

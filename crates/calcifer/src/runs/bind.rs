@@ -327,6 +327,11 @@ pub(crate) async fn bind(
         said.into_iter().for_each(|message| binder.warn(message));
         unused = left.iter().map(|one| one.line(target)).collect();
         binder.notes.extend(unused.iter().map(|message| Note { level: api::calcifer::NoteLevel::Info, message: message.clone() }));
+    } else if binder.document.contains_key("references")
+        && !callable.request.fields.iter().any(|field| field.name == "references")
+    {
+        return Err(usage("reference_unbound", "A run's own named references require a project.")
+            .remedy("Run from a project or send a structured prompt containing its references."));
     }
     let mut ignored = validate(target, release, callable, &mut binder.document)?;
     ignored.extend(std::mem::take(&mut binder.choices.dropped));
@@ -365,7 +370,7 @@ struct Binder<'a> {
 
 impl Binder<'_> {
     /// The run's own named files, `references: [{name, image|video|audio}]`, when its function reads no `references` of its own:
-    /// taken out of the payload, each a file sent with the run, which a `<name>` in its prompts sends.
+    /// taken out of the payload and bound by name or in caller order to the primary prompt.
     async fn inline_references(&mut self) -> Result<Vec<(crate::project::Inline, PathBuf)>, Error> {
         if self.callable.request.fields.iter().any(|field| field.name == "references") {
             return Ok(vec![]);
