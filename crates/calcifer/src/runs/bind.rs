@@ -327,6 +327,11 @@ pub(crate) async fn bind(
         said.into_iter().for_each(|message| binder.warn(message));
         unused = left.iter().map(|one| one.line(target)).collect();
         binder.notes.extend(unused.iter().map(|message| Note { level: api::calcifer::NoteLevel::Info, message: message.clone() }));
+    } else if binder.document.contains_key("references")
+        && !callable.request.fields.iter().any(|field| field.name == "references")
+    {
+        return Err(usage("reference_unbound", "A run's own named references require a project.")
+            .remedy("Run from a project or send a structured prompt containing its references."));
     }
     let mut ignored = validate(target, release, callable, &mut binder.document)?;
     ignored.extend(std::mem::take(&mut binder.choices.dropped));
@@ -365,7 +370,7 @@ struct Binder<'a> {
 
 impl Binder<'_> {
     /// The run's own named files, `references: [{name, image|video|audio}]`, when its function reads no `references` of its own:
-    /// taken out of the payload, each a file sent with the run, which a `<name>` in its prompts sends.
+    /// taken out of the payload and bound by name or in caller order to the primary prompt.
     async fn inline_references(&mut self) -> Result<Vec<(crate::project::Inline, PathBuf)>, Error> {
         if self.callable.request.fields.iter().any(|field| field.name == "references") {
             return Ok(vec![]);
@@ -376,10 +381,14 @@ impl Binder<'_> {
         let mut own = vec![];
         for row in &rows {
             let name = row.get("name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty()).ok_or_else(shape)?;
-            let (kind, text) = ["image", "video", "audio"]
+            let mut media = MEDIA
                 .into_iter()
-                .find_map(|kind| row.get(kind).and_then(Value::as_str).map(|text| (kind, text)))
-                .ok_or_else(shape)?;
+                .filter_map(|kind| row.get(kind).filter(|v| !v.is_null()).map(|value| (kind, value)));
+            let (kind, value) = media.next().ok_or_else(shape)?;
+            if media.next().is_some() {
+                return Err(shape());
+            }
+            let text = value.as_str().ok_or_else(shape)?;
             let Some((path, digest)) = self.terms.file(text).await? else {
                 return Err(usage("reference_file_missing", format!("references: {name}'s {kind}, {text}, isn't a file sent with this run or one Cozy has."))
                     .remedy("A relative path in an --input file starts at that file's folder; one on the command line starts at the working directory."));
@@ -1896,8 +1905,26 @@ fn check(ty: &Type, value: &mut Value, path: &str, ignored: &mut Vec<String>) ->
             vec![format!("{path}: {} isn't a ratio. Write it as 16:9 or 2.39:1.", shown(value))]
         }
         (Type::Seed, Value::Number(n)) if n.is_u64() => vec![],
-        // What the project's binder made of a prompt, a described file and a pickup.
-        (Type::Prompt(_) | Type::Media { .. } | Type::Pickup(_), Value::Object(_)) => vec![],
+        // Structured prompts can also arrive directly, bypassing the project's mention binder.
+        (Type::Prompt(spec), Value::Object(prompt)) => {
+            let refs: Vec<_> = match prompt.get("references") {
+                None | Some(Value::Null) => return vec![],
+                Some(Value::Array(items)) => items.iter().collect(),
+                Some(Value::Object(items)) => items.values().collect(),
+                _ => return vec![format!("{path}.references must be a list or a map of attachments.")],
+            };
+            if let Some(max) = spec.max && refs.len() > max {
+                return vec![format!("{path} takes at most {max} references, got {}.", refs.len())];
+            }
+            for item in refs {
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or("image");
+                if !spec.kinds().iter().any(|t| t == kind || (t == "file" && MEDIA.contains(&kind))) {
+                    return vec![format!("{path} does not accept {kind} references.")];
+                }
+            }
+            vec![]
+        }
+        (Type::Media { .. } | Type::Pickup(_), Value::Object(_)) => vec![],
         // A prompt where only words go: the Runtime takes its text and leaves its files out, saying so (cl-944).
         (Type::Str, Value::Object(prompt)) if prompt.get("text").is_some_and(Value::is_string) => vec![],
         (Type::Literal(members), value)

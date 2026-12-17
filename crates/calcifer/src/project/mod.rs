@@ -928,6 +928,15 @@ impl Holding {
             let digest = sha256.parse().map_err(|why: &str| Error::new(Kind::Internal, "digest", why))?;
             files.push(crate::runs::bind::InputFile { order: order_of(&field), shown: sha256.clone(), field, path, digest, length: sniffed.length, media_type: sniffed.media_type, remote: None });
         }
+        // The binder also applies field conditions and list limits. Check the files remaining
+        // after those adjustments, before a direct run can send a partial request.
+        for (named, _) in inline {
+            if !files.iter().any(|file| file.digest.to_string() == named.file) {
+                return Err(Error::new(Kind::Validation, "reference_unbound",
+                    format!("{target}: supplied reference {} was excluded by this tool's input constraints.", named.name))
+                    .remedy("Use a supported reference type and check the number of attachments."));
+            }
+        }
         files.sort_by(|a, b| a.field.cmp(&b.field));
         Ok((payload.as_object().cloned().unwrap_or_default(), files, bound.warnings, bound.unused))
     }
@@ -2857,7 +2866,8 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
             || lock.walk.numbered.contains_key(&from_key);
         let saved_reads = lock.assets.values().flat_map(|held| held.on_record())
             .chain(lock.pending.values().map(|pending| &pending.version)).filter_map(|version| version.fields.as_ref())
-            .any(|fields| fields.values().any(|value| graph::mentions_in(value).iter().any(|name| graph::mention_moved(name, &from, &to).is_some())));
+            .any(|fields| fields.iter().any(|(key, value)| key != format::ENHANCED
+                && graph::mentions_in(value).iter().any(|name| graph::mention_moved(name, &from, &to).is_some())));
         let stamps = restamps(folder, &doc, &back, &from, &to, &said);
         canvas::moved(folder, id, &from, &to)?;
         if follows || old.is_some() || has_lock_row || !stamps.is_empty() || saved_reads {
@@ -2947,7 +2957,7 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
     let key = name_key(from);
     let move_snapshot = |version: &mut Version| {
         if let Some(fields) = &mut version.fields {
-            fields.values_mut().for_each(|value| written::mentions_renamed(value, &|name| graph::mention_moved(name, from, to)));
+            fields.iter_mut().for_each(|(key, value)| written::rename_field_mentions(key, value, &|name| graph::mention_moved(name, from, to)));
         }
     };
     for version in lock.assets.values_mut().flat_map(|held| held.versions.iter_mut().chain(&mut held.discarded)) {

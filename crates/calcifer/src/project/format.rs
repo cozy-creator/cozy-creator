@@ -622,13 +622,12 @@ impl Doc {
             }
             let tags = self.tags(i).cloned().unwrap_or_default();
             let active_enh = self.assets[i].active_enhanced().cloned();
-            let override_pos = active_enh.as_ref().is_some_and(|ep| ep.prompt_non_empty().is_some());
             let override_neg = active_enh.as_ref().is_some_and(|ep| ep.negative_non_empty().is_some());
             let (mut inputs, mut took) = (self.assets[i].inputs.clone(), vec![]);
             for (field, value) in &mut inputs {
-                if (override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str()))
-                    || (override_neg && field == NEGATIVE_PROMPT_FIELD)
-                {
+                // Original owns attachments even when Enhanced supplies the rendered words.
+                // Expand text boxes here so nested references and slots join the same graph.
+                if override_neg && field == NEGATIVE_PROMPT_FIELD {
                     continue;
                 }
                 self.inline_in(value, &tags, &texts, &mut took, &mut said);
@@ -706,7 +705,7 @@ impl Doc {
     /// Expands plain `<text_box>` mentions inside `text` (cycle-safe, matching `Doc::inline`)
     /// without mutating `Doc` or emitting warnings, so carried-over Original prompts expose any
     /// nested media references, `<edit:...>` targets, and `<slot:...>` attachments wrapped inside
-    /// text boxes even when `Doc::inline` skipped `PRIMARY_PROMPT_FIELDS` for an active Enhanced prompt.
+    /// text boxes when called on a draft outside the document's expanded input fields.
     pub(crate) fn expand_text_mentions(&self, text: &str, tags: &[String]) -> String {
         let mut inside = Vec::new();
         self.expand_text_mentions_inner(text, tags, &mut inside)
@@ -742,51 +741,22 @@ impl Doc {
         })
     }
 
-    fn expand_text_mentions_in(&self, value: &Value, tags: &[String]) -> Value {
-        match value {
-            Value::String(text) => Value::String(self.expand_text_mentions(text, tags)),
-            Value::Array(items) => {
-                Value::Array(items.iter().map(|item| self.expand_text_mentions_in(item, tags)).collect())
-            }
-            Value::Object(fields) => Value::Object(
-                fields
-                    .iter()
-                    .map(|(k, v)| (k.clone(), self.expand_text_mentions_in(v, tags)))
-                    .collect(),
-            ),
-            other => other.clone(),
-        }
-    }
-
-    /// What graph resolution and preflight read for asset `i`, including Original primary-prompt
-    /// mentions (with any `<text_box>` wrappers expanded cycle-safely) alongside active Enhanced mentions.
+    /// The Original inputs (including expanded text boxes) own all media references,
+    /// edit targets and slots. Enhanced contains model text such as `<image1>`, which
+    /// must never invent a dependency, even if a project box has the same name.
     pub(super) fn effective_mentions_of(&self, i: usize) -> Vec<String> {
         let asset = &self.assets[i];
-        let active_enh = asset.active_enhanced_effective();
-        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
-        let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
-        let tags = self.tags(i).map_or(&[][..], Vec::as_slice);
-        let mut effective_mentions = vec![];
-        for (field, value) in &asset.inputs {
-            if override_neg && field == NEGATIVE_PROMPT_FIELD {
-                continue;
-            }
-            if override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str()) {
-                let expanded = self.expand_text_mentions_in(value, tags);
-                effective_mentions.extend(mentions_in(&expanded));
-            } else {
-                effective_mentions.extend(mentions_in(value));
-            }
-        }
-        if let Some(ep) = active_enh {
-            if let Some(prompt) = ep.prompt_non_empty() {
-                effective_mentions.extend(mentions(prompt).into_iter().map(str::to_owned));
-            }
-            if let Some(neg) = ep.negative_non_empty() {
-                effective_mentions.extend(mentions(neg).into_iter().map(str::to_owned));
-            }
-        }
-        effective_mentions
+        let override_neg = asset.active_enhanced_effective().is_some_and(|ep| ep.negative_non_empty().is_some());
+        asset.inputs.iter()
+            .filter(|(field, _)| !(override_neg && field.as_str() == NEGATIVE_PROMPT_FIELD))
+            .flat_map(|(_, value)| mentions_in(value))
+            .collect()
+    }
+
+    /// Reserved spellings in Original are literal only if they do not name media.
+    /// This also applies to projects opened with a previously cached reserved list.
+    pub(crate) fn literal_tag(&self, tags: &[String], mention: &str) -> bool {
+        is_tag(tags, mention) && self.find(mention).is_none_or(|j| self.assets[j].text.is_some())
     }
 
     /// Each asset's reads, and the order. A mention of nothing stays text; one that closes a cycle too.
@@ -803,15 +773,8 @@ impl Doc {
         for i in 0..n {
             let asset = &self.assets[i];
             let tags = self.tags(i);
-            for tag in tags.into_iter().flatten().filter(|tag| self.find(tag).is_some()) {
-                let line = Warning::of(&asset.name, format!("{tag} is also a tag of {}, so <{tag}> in its text means that tag, not this box. Rename {tag}.", self.target(i)));
-                if !said.contains(&line) {
-                    said.push(line);
-                }
-            }
             for mention in self.effective_mentions_of(i) {
-                // A tag of its package, in any case, stays text as written, whatever the project names.
-                if tags.is_some_and(|tags| is_tag(tags, &mention)) {
+                if tags.is_some_and(|tags| self.literal_tag(tags, &mention)) {
                     continue;
                 }
                 match self.mentioned(i, &mention) {
@@ -939,29 +902,24 @@ impl Doc {
     pub(crate) fn reads_of(&self, i: usize, now: &[ReadNow]) -> Vec<Read> {
         let asset = &self.assets[i];
         let mut said = vec![];
-        let active_enh_eff = asset.active_enhanced_effective();
-        let active_enh_raw = asset.active_enhanced();
-        let override_pos = active_enh_eff.is_some_and(|ep| ep.prompt_non_empty().is_some());
-        let override_neg = active_enh_eff.is_some_and(|ep| ep.negative_non_empty().is_some());
-        let tags = self.tags(i).map_or(&[][..], Vec::as_slice);
+        let active_enh = asset.active_enhanced();
+        let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
         for (field, value) in asset.inputs.iter().chain(asset.written.iter().flatten()) {
             if override_neg && field == NEGATIVE_PROMPT_FIELD {
                 continue;
             }
-            if override_pos && PRIMARY_PROMPT_FIELDS.contains(&field.as_str()) {
-                let expanded = self.expand_text_mentions_in(value, tags);
-                said_in(&expanded, field.clone(), &mut said);
-            } else {
-                said_in(value, field.clone(), &mut said);
-            }
+            said_in(value, field.clone(), &mut said);
         }
-        if let Some(model_key) = asset.active_model_key() {
-            for ep in active_enh_eff.into_iter().chain(active_enh_raw) {
-                if let Some(prompt) = ep.prompt_non_empty() {
-                    said_in(&Value::String(prompt.to_owned()), format!("{ENHANCED}.{model_key}.prompt"), &mut said);
-                }
-                if let Some(neg) = ep.negative_non_empty() {
-                    said_in(&Value::String(neg.to_owned()), format!("{ENHANCED}.{model_key}.negative_prompt"), &mut said);
+        // Show where Enhanced actually inlined a text box. Native labels and media-like
+        // words from the rewriter are never places where an attachment was authored.
+        if let (Some(model_key), Some(ep)) = (asset.active_model_key(), active_enh) {
+            for (field, text) in [("prompt", ep.prompt_non_empty()), (NEGATIVE_PROMPT_FIELD, ep.negative_non_empty())] {
+                if let Some(text) = text {
+                    for raw in mentions(text) {
+                        if self.find(raw).is_some_and(|j| asset.inlined.contains(&j)) {
+                            said.push((raw.to_owned(), format!("{ENHANCED}.{model_key}.{field}")));
+                        }
+                    }
                 }
             }
         }
@@ -1106,7 +1064,7 @@ impl Doc {
     fn near(&self, mention: &str, tags: &[String]) -> Option<&str> {
         const SHORTEST: usize = 4;
         let key = name_key(mention);
-        let names = self.assets.iter().filter(|asset| !is_tag(tags, &asset.name)).map(|asset| (name_key(&asset.name), asset.name.as_str()));
+        let names = self.assets.iter().filter(|asset| !self.literal_tag(tags, &asset.name)).map(|asset| (name_key(&asset.name), asset.name.as_str()));
         let close = names.filter(|(other, _)| key.chars().count() >= SHORTEST && other.chars().count() >= SHORTEST).map(|(other, name)| (edits(&key, &other), name));
         close.filter(|(apart, _)| *apart <= 2).min_by_key(|(apart, _)| *apart).map(|(_, name)| name)
     }
@@ -1244,7 +1202,7 @@ impl Doc {
         }
         // A tool's key holds what it reads of its inputs.
         let tool = self.tool(i).is_some();
-        let active_enh = (!tool).then(|| asset.active_enhanced()).flatten();
+        let active_enh = (!tool).then(|| asset.active_enhanced_effective()).flatten();
         let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
         let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
         let mut inputs: Value = Value::Object(
@@ -1261,13 +1219,12 @@ impl Doc {
         if override_pos {
             let tags = self.tags(i).cloned().unwrap_or_default();
             let mut carried_refs: Vec<Value> = Vec::new();
-            for (field, value) in asset.written.as_ref().unwrap_or(&asset.inputs) {
+            for (field, value) in &asset.inputs {
                 if !PRIMARY_PROMPT_FIELDS.contains(&field.as_str()) {
                     continue;
                 }
-                let expanded = self.expand_text_mentions_in(value, &tags);
-                for raw in mentions_in(&expanded) {
-                    if is_tag(&tags, &raw) {
+                for raw in mentions_in(value) {
+                    if self.literal_tag(&tags, &raw) {
                         continue;
                     }
                     if let Some((j, None)) = self.mentioned(i, &raw)
@@ -1285,9 +1242,8 @@ impl Doc {
             }
         }
         if let Some(ep) = active_enh {
-            let mut enhanced_val = ep.to_value();
-            self.numbered(i, &mut enhanced_val, &mut order);
-            own.insert(ENHANCED.into(), enhanced_val);
+            // Preserve model-native labels literally. Number only Original bindings above.
+            own.insert(ENHANCED.into(), ep.to_value());
         }
         let parts: String = self.parts(i, reads, &mut order).into_iter().map(|(_, part)| part).collect();
         format!("{}{parts}", &digest(&Value::Object(own))[..OWN_PART])
@@ -1299,7 +1255,7 @@ impl Doc {
         let tags = self.tags(i).cloned().unwrap_or_default();
         let mut walk = |text: &mut String| {
             *text = mentions_replaced(text, &mut |inner| {
-                if is_tag(&tags, inner) {
+                if self.literal_tag(&tags, inner) {
                     return None;
                 }
                 let (role, stripped) = graph::strip_role(inner);

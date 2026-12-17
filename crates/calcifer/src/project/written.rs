@@ -242,7 +242,7 @@ impl Written {
     /// Box `from` again at the end, called `name`: its fields as they are, each mention as `renamed` says.
     pub(crate) fn copied(&mut self, from: &str, name: &str, renamed: &dyn Fn(&str) -> Option<String>) -> Result<(), Error> {
         let mut fields = self.get(from).ok_or_else(|| unknown(from))?.fields.clone();
-        fields.iter_mut().for_each(|(_, value)| mentions_renamed(value, renamed));
+        fields.iter_mut().for_each(|(key, value)| rename_field_mentions(key, value, renamed));
         self.push(Boxed { id: super::new_key(), name: name.to_owned(), fields, at: None })
     }
 
@@ -306,8 +306,8 @@ impl Written {
             let (_, stripped) = super::graph::strip_role(name);
             mention_moved(name, from, to).filter(|_| name_key(stripped) == name_key(from) || !held.contains(&name_key(stripped)))
         };
-        for (_, value) in self.boxes.iter_mut().flat_map(|held| held.fields.iter_mut()).chain(self.head.iter_mut()) {
-            mentions_renamed(value, &renamed);
+        for (key, value) in self.boxes.iter_mut().flat_map(|held| held.fields.iter_mut()).chain(self.head.iter_mut()) {
+            rename_field_mentions(key, value, &renamed);
         }
         to.clone_into(&mut self.boxes[at].name);
         Ok(())
@@ -351,8 +351,16 @@ pub(crate) enum Start {
     Prompt(String),
 }
 
+/// Renames affect authored references only. A label like `<image1>` inside Enhanced
+/// identifies a position in the model's inputs, independent of the asset's name.
+pub(super) fn rename_field_mentions(key: &str, value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
+    if key != ENHANCED {
+        mentions_renamed(value, renamed);
+    }
+}
+
 /// `value` with each `<name>` in it as `renamed` says.
-pub(super) fn mentions_renamed(value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
+fn mentions_renamed(value: &mut Value, renamed: &dyn Fn(&str) -> Option<String>) {
     match value {
         Value::String(text) => *text = text_renamed(text, renamed),
         Value::Array(items) => items.iter_mut().for_each(|item| mentions_renamed(item, renamed)),

@@ -311,7 +311,9 @@ fn context(
         "profile_label": prepared.profile.label,
         "edit_mode": prepared.profile.edit_mode,
         "request": prepared.request,
-        "preserve": rewrite::extract_mention_tokens(draft),
+        // Keep the field for existing clients. Project aliases belong to
+        // Original and are never required in a rewriter's response.
+        "preserve": [],
         "image_digests": images, "image_limit": MAX_REWRITE_IMAGES,
         "messages": { "system": prepared.system, "user": prepared.user },
         "temperature": prepared.profile.temperature, "max_tokens": prepared.max_tokens,
@@ -843,7 +845,7 @@ mod tests {
             json!({"prompt": null, "negative_prompt": null})
         );
         assert_eq!(saved["effective"], saved["original"]);
-        assert_eq!(saved["preserve"], json!(["<hero>"]));
+        assert_eq!(saved["preserve"], json!([]));
         assert_eq!(saved["request"]["mentions"][0]["key"], "hero");
         assert_eq!(
             saved["request"]["mentions"][0]["description"],

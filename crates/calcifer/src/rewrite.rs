@@ -166,11 +166,6 @@ impl PromptProfile {
         }
     }
 
-    /// Whether the rewriter keeps Cozy `<name>` / `<edit:name>` mentions verbatim so Calcifer's
-    /// single binder path renders each package's native labels (`xs-253`).
-    pub(crate) fn preserves_angle_mentions(&self) -> bool {
-        !self.visual_traits_only
-    }
 }
 
 fn fallback_manifest_profile(has_edit: bool) -> PromptProfile {
@@ -390,7 +385,8 @@ fn canonical_mention_token(inner: &str) -> String {
 
 /// Verifies that EVERY `<name>` and `<edit:name>` token present in `original` survives in `rewritten`.
 /// Returns the original mention tokens (with angle brackets) that are missing from `rewritten`.
-pub(crate) fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<String> {
+#[cfg(test)]
+fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<String> {
     let rewritten_keys: HashSet<String> = graph::mentions(rewritten)
         .into_iter()
         .map(canonical_mention_token)
@@ -406,35 +402,6 @@ pub(crate) fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<
     missing
 }
 
-/// Whether `profile_id` preserves Cozy `<name>` / `<edit:name>` angle-bracket tokens verbatim in
-/// rewritten prompts so Calcifer's single binder renders each model's exact labels (`xs-253`).
-/// Only visual-traits-only dialects (SDXL / Pony / Illustrious / NoobAI / Anima) expand traits inline.
-pub(crate) fn profile_preserves_angle_mentions(profile_id: &str) -> bool {
-    !matches!(
-        profile_id,
-        "sdxl" | "anima" | "dialect-pony" | "dialect-illustrious" | "dialect-noobai"
-    )
-}
-
-/// Restores any omitted Cozy `<name>` / `<edit:name>` / `<slot:name>` tokens into `rewritten`
-/// for profiles whose native prompting template uses angle-bracket mentions (`minimax-h3`).
-/// Returns `(restored_prompt, restored_tokens)` where `restored_tokens` is empty when all tokens
-/// were already preserved.
-pub(crate) fn restore_missing_mentions(original: &str, rewritten: &str) -> (String, Vec<String>) {
-    let missing = verify_preserved_mentions(original, rewritten);
-    if missing.is_empty() {
-        return (rewritten.to_owned(), Vec::new());
-    }
-    let joined = missing.join(", ");
-    let trimmed = rewritten.trim();
-    let restored = if trimmed.is_empty() {
-        joined
-    } else {
-        format!("Featuring {joined}: {trimmed}")
-    };
-    (restored, missing)
-}
-
 fn format_mention_token(m: &RewriteMention) -> String {
     if m.role.eq_ignore_ascii_case("edit") {
         format!("<edit:{}>", m.key)
@@ -445,28 +412,133 @@ fn format_mention_token(m: &RewriteMention) -> String {
     }
 }
 
-fn canonical_media_key(key: &str) -> String {
+/// Native positions in Enhanced are never project lookups.
+pub(crate) fn native_image_label(inner: &str) -> bool {
+    let lower = inner.to_ascii_lowercase();
+    let Some(n) = lower.strip_prefix("image") else { return false; };
+    let n = n.strip_prefix('_').unwrap_or(n);
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Apply the package's ordered label rules to a reference after edit promotion.
+/// A label is model text. It does not establish a dependency on a project asset.
+pub(crate) fn render_label(
+    spec: &::api::interface::PromptSpec,
+    request: &::api::interface::Struct,
+    request_ctx: &serde_json::Value,
+    references: &[serde_json::Value],
+    idx: usize,
+    display_name: &str,
+    enhanced: bool,
+) -> String {
+    use serde_json::{Value, json};
+    let r = &references[idx];
+    let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
+    let role = r.get("role").and_then(Value::as_str).unwrap_or("reference");
+    let kind = r.get("type").and_then(Value::as_str).unwrap_or("image");
+    let desc = r.get("description").and_then(Value::as_str).unwrap_or_default();
+    let current_ref = json!({
+        "n": idx + 1,
+        "i": idx,
+        "role": role,
+        "kind": kind,
+        "type": kind,
+        "name": display_name,
+        "key": key,
+        "description": desc,
+    });
+    if spec.labels.is_empty() {
+        format!("<{key}>")
+    } else {
+        let matched = spec.labels.iter().find(|rule| match rule.when.as_deref() {
+            None => true,
+            Some(when_expr) => needs::eval_label_when(
+                when_expr,
+                request,
+                request_ctx,
+                references,
+                &current_ref,
+            )
+            .unwrap_or(false),
+        });
+        match matched {
+            Some(rule) => {
+                // Avoid SDXL `{description}` double-description when the prompt rewriter
+                // (`enhanced`) already expanded reference descriptions into `text`
+                // (`xs-253`).
+                let effective_desc = if enhanced && spec.renders_description() {
+                    ""
+                } else {
+                    desc
+                };
+                spec.render_rule(rule, idx, display_name, effective_desc)
+            }
+            None => format!("<{key}>"),
+        }
+    }
+}
+
+/// Render the VLM's ordered image list from the same package labels used by
+/// the image request. Native expanders have their own input dialect.
+fn image_labels(
+    iface: Option<&::api::interface::Interface>,
+    req: &RewriteRequest,
+    images: &[&RewriteMention],
+) -> Vec<String> {
+    use ::api::interface::Type;
+    use serde_json::json;
+    if images.is_empty() {
+        return Vec::new();
+    }
+    let (package, function) = parse_tool_parts(&req.tool);
+    let builtin = match iface {
+        Some(_) => None,
+        None => ::api::builtins::find(&package).map(|p| p.interface()),
+    };
+    let field = iface.or(builtin.as_ref()).and_then(|card| {
+        let call = card.callables.iter().find(|f| f.name == function)?;
+        let spec = call.request.fields.iter().find_map(|f| {
+            if !req.field.is_empty() && f.name != req.field { return None; }
+            match f.ty.plain() {
+                Type::Prompt(spec) => Some(spec),
+                _ => None,
+            }
+        })?;
+        Some((spec, &call.request))
+    });
+    let references: Vec<_> = images.iter().map(|m| json!({
+        "key": m.key, "role": m.role, "type": m.kind, "description": m.description,
+    })).collect();
+    let context = json!({"aspect_ratio": req.aspect_ratio});
+    images.iter().enumerate().map(|(idx, m)| {
+        if let Some((spec, request)) = field {
+            if !spec.labels.is_empty() && !spec.renders_description() {
+                let label = render_label(spec, request, &context, &references, idx, &m.key, false);
+                if !label.trim().is_empty() { return label; }
+            }
+        }
+        format!("image {}", idx + 1)
+    }).collect()
+}
+
+pub(crate) fn canonical_media_key(key: &str) -> String {
     match graph::mention(key) {
         Some(m) => m.spelled(&graph::name_key(m.name)).to_ascii_lowercase(),
         None => graph::name_key(key),
     }
 }
 
-fn is_positional_image_mention(m: &RewriteMention) -> bool {
+pub(crate) fn is_positional_image_mention(m: &RewriteMention) -> bool {
     (m.role.eq_ignore_ascii_case("reference")
         || m.role.eq_ignore_ascii_case("edit")
         || m.role.trim().is_empty())
         && m.kind.eq_ignore_ascii_case("image")
 }
 
-fn push_mention_line(out: &mut String, head: &str, token: Option<&str>, m: &RewriteMention) {
+pub(crate) fn push_mention_line(out: &mut String, head: &str, m: &RewriteMention) {
     out.push_str("- ");
     out.push_str(head);
     out.push_str(" (");
-    if let Some(tok) = token {
-        out.push_str(tok);
-        out.push_str(", ");
-    }
     out.push_str(&format!("kind={}, role={}", m.kind, m.role));
     if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!(", asset_type={asset_type}"));
@@ -486,7 +558,7 @@ fn push_mention_line(out: &mut String, head: &str, token: Option<&str>, m: &Rewr
 
 /// Deduplicates positional image mentions by canonical key (upgrading reference -> edit) and
 /// promotes the first `<edit:...>` image to slot 1 to match `cozy-runtime`'s `promote_edit_to_front()`.
-fn ordered_image_refs(mentions: &[RewriteMention]) -> Vec<&RewriteMention> {
+pub(crate) fn ordered_image_refs(mentions: &[RewriteMention]) -> Vec<&RewriteMention> {
     let mut refs: Vec<&RewriteMention> = Vec::new();
     let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for m in mentions.iter().filter(|m| is_positional_image_mention(m)) {
@@ -524,17 +596,10 @@ const T2I_FAITHFULNESS_RULE: &str = "- Creative faithfulness: do NOT invent unre
 /// Shared multi-photo same-subject grounding rule injected whenever 2+ reference images are
 /// attached so VLMs never drop attached images or split multiple photos of the same person/object
 /// into distinct subjects or bogus attribute transfers.
-fn same_subject_multi_ref_rule(profile: &PromptProfile, image_ref_count: usize) -> String {
-    let n = image_ref_count;
-    if profile.visual_traits_only {
-        format!(
-            "- Multi-photo same-subject check (mandatory): all {n} attached reference images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. If multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), synthesize their shared facial identity, hair, and body proportions into ONE single subject (e.g., `1girl`, not `3girls`) — NEVER duplicate the subject into multiple people/objects or blindly lock onto one arbitrary photo's conflicting incidental clothing.\n"
-        )
-    } else {
-        format!(
-            "- Multi-photo same-subject check (mandatory): all {n} attached reference images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. If multiple reference tokens show the SAME person, character, or object (different angles, poses, lighting, or outfits), group ALL of those tokens together as ONE single subject for their facial identity, hair, and body proportions (still preserving every `<name>` / `<edit:name>` token verbatim so Cozy renders the target model's native labels) — NEVER drop any token, NEVER split one subject into multiple people/objects, and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing.\n"
-        )
-    }
+fn same_subject_multi_ref_rule(image_ref_count: usize) -> String {
+    format!(
+        "- Compare all {image_ref_count} attached photographs. Use the draft to decide whether these are different people or views of the same person. Preserve each subject's identity. When the user specifies clothing or a pose, describe that choice consistently. Do not transfer attributes between different people.\n"
+    )
 }
 
 /// Assembles the `(system_prompt, user_prompt, profile)` tuple for a [`RewriteRequest`].
@@ -548,7 +613,15 @@ pub(crate) fn build_messages_for_manifest(
     iface: Option<&::api::interface::Interface>,
     req: &RewriteRequest,
 ) -> (String, String, PromptProfile) {
-    let original_tokens = extract_mention_tokens(&req.prompt);
+    build_messages_for_source(iface, req, false)
+}
+
+pub(crate) fn build_messages_for_source(
+    iface: Option<&::api::interface::Interface>,
+    req: &RewriteRequest,
+    enhanced: bool,
+) -> (String, String, PromptProfile) {
+    let original_tokens = if enhanced { vec![] } else { extract_mention_tokens(&req.prompt) };
     let is_ref_or_edit =
         |role: &str| role.eq_ignore_ascii_case("reference") || role.eq_ignore_ascii_case("edit");
     let has_edit = req
@@ -684,7 +757,7 @@ pub(crate) fn build_messages_for_manifest(
     // 2. Mode, target field, and aspect ratio.
     let mode_line = match req.mode {
         RewriteMode::Auto if has_edit => {
-            "Edit mode (`<edit:...>` present): describe the requested edits clearly while preserving all untouched parts."
+            "Edit mode: describe the requested edits clearly while preserving all untouched parts."
         }
         RewriteMode::Auto | RewriteMode::Expand => {
             "Expand the user's draft into a concrete, production-ready prompt faithful to their intent."
@@ -710,66 +783,45 @@ pub(crate) fn build_messages_for_manifest(
         system.push_str(&format!("\nASPECT RATIO: {ratio}."));
     }
 
-    // 3. Referenced project assets (with `<edit:...>` promoted to front to match Calcifer's binder).
-    let mut image_ref_count = 0usize;
-    if !req.mentions.is_empty() {
-        system.push_str("\n\nREFERENCED PROJECT ASSETS:\n");
-        let image_refs = ordered_image_refs(&req.mentions);
-        image_ref_count = image_refs.len();
-        for (idx, m) in image_refs.iter().enumerate() {
-            let tok = format_mention_token(m);
-            if profile.preserves_angle_mentions() {
-                push_mention_line(&mut system, &tok, None, m);
-            } else {
-                let label = format!("Image {}", idx + 1);
-                push_mention_line(&mut system, &label, Some(&tok), m);
-            }
-        }
-        for m in req
-            .mentions
-            .iter()
-            .filter(|m| !is_positional_image_mention(m))
-        {
-            let tok = format_mention_token(m);
-            push_mention_line(&mut system, &tok, None, m);
-        }
-    }
-    if image_ref_count == 0 && has_image_refs {
-        image_ref_count = token_image_ref_count;
-    }
-
-    // 4. Hard reference & output-format rules (xs-253: rewriter keeps `<name>` mentions so
-    //    Calcifer's single binder renders each package's native labels).
-    system.push_str("\nHARD RULES:\n");
-    if profile.preserves_angle_mentions() {
-        if !original_tokens.is_empty() {
-            system.push_str(&format!(
-                "- You MUST preserve EVERY one of these mention tokens verbatim (exact spelling, brackets, and any `edit:` or slot prefix): {}.\n\
-                 - Do NOT rename, remove, split, or invent any new `<...>` mention tokens.\n",
-                original_tokens.join(", ")
-            ));
-        } else if profile.id == "kandinsky-6" {
-            system.push_str(
-                "- Do NOT emit `<...>` mention tokens (ONLY official `<S>spoken words<E>` speech tags are allowed for spoken dialogue).\n",
-            );
-        } else {
-            system.push_str("- Do NOT invent any `<...>` mention tokens.\n");
-        }
+    let images = ordered_image_refs(&req.mentions);
+    let image_ref_count = if images.is_empty() { token_image_ref_count } else { images.len() };
+    let labels = image_labels(iface, req, &images);
+    let draft = if enhanced {
+        req.prompt.clone()
     } else {
-        if !original_tokens.is_empty() {
-            system.push_str(&format!(
-                "- Do NOT include raw Cozy box tokens ({}) in your output — referenced assets are attached automatically in the order listed above.\n",
-                original_tokens.join(", ")
-            ));
+        graph::mentions_replaced(&req.prompt, &mut |inner| {
+            let parsed = graph::mention(inner)?;
+            let key = parsed.spelled(&graph::name_key(parsed.name)).to_ascii_lowercase();
+            if let Some(i) = images.iter().position(|m| canonical_media_key(&m.key) == key) {
+                return Some(labels[i].clone());
+            }
+            let m = req.mentions.iter().find(|m| canonical_media_key(&m.key) == key)?;
+            if m.kind == "unknown" {
+                return None;
+            }
+            Some(m.key.clone())
+        })
+    };
+    if !req.mentions.is_empty() {
+        system.push_str("\n\nATTACHED MEDIA IN REQUEST ORDER:\n");
+        for (label, m) in labels.iter().zip(&images) {
+            push_mention_line(&mut system, label, m);
         }
-        if has_image_refs {
-            system.push_str(
-                "- Translate each referenced subject's appearance directly into concrete visual traits/tags using the provided images and descriptions.\n",
-            );
+        for m in req.mentions.iter().filter(|m| !is_positional_image_mention(m) && m.kind != "unknown") {
+            push_mention_line(&mut system, &m.kind, m);
         }
+    }
+    system.push_str("\nHARD RULES:\n");
+    if profile.visual_traits_only {
+        system.push_str("- Describe visual traits directly. Omit reference labels.\n");
+    } else if has_image_refs {
+        system.push_str("- The images are attached independently. Use only the target model's native reference notation where useful. Do not add project names or role prefixes.\n");
+    }
+    if profile.id == "kandinsky-6" {
+        system.push_str("- Use only official `<S>spoken words<E>` tags for spoken dialogue.\n");
     }
     if image_ref_count >= 2 {
-        system.push_str(&same_subject_multi_ref_rule(&profile, image_ref_count));
+        system.push_str(&same_subject_multi_ref_rule(image_ref_count));
     }
     if has_image_refs {
         system.push_str(REFERENCE_FAITHFULNESS_RULE);
@@ -781,19 +833,13 @@ pub(crate) fn build_messages_for_manifest(
     );
     if has_edit && !profile.edit_mode {
         system.push_str(
-            "- Specify what changes and what stays preserved on the `<edit:...>` asset.\n",
+            "- Specify what changes and what stays preserved on the edit target.\n",
         );
     }
 
     if req.supports_negative && !profile.json_output {
-        if profile.preserves_angle_mentions() && !original_tokens.is_empty() {
-            system.push_str(
-                "- Keep ALL `<...>` mention tokens strictly inside `POSITIVE:` (NEVER place `<...>` tokens inside `NEGATIVE:`).\n",
-            );
-        } else if !original_tokens.is_empty() {
-            system.push_str(
-                "- NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`.\n",
-            );
+        if has_refs {
+            system.push_str("- Keep reference labels out of the negative prompt.\n");
         }
         system.push_str(
             "\nOUTPUT FORMAT (POSITIVE + NEGATIVE SPLIT):\n\
@@ -836,7 +882,7 @@ pub(crate) fn build_messages_for_manifest(
         );
     }
 
-    let user = format!("Rewrite this prompt:\n\n{}", req.prompt.trim());
+    let user = format!("Rewrite this prompt:\n\n{}", draft.trim());
     (system, user, profile)
 }
 
@@ -2473,7 +2519,7 @@ mod tests {
             },
         ];
 
-        // 1. MiniMax-H3 (native angle-bracket template): keeps `<alice>` and `<edit:cafe>` verbatim.
+        // H3 retains native named labels without the project edit prefix.
         let h3_req = RewriteRequest {
             tool: "minimax-h3/generate".into(),
             model: None,
@@ -2486,42 +2532,33 @@ mod tests {
             aspect_ratio: Some("16:9".into()),
             supports_negative: false,
         };
-        let (sys_h3, _, prof_h3) = build_messages(&h3_req);
-        assert!(prof_h3.preserves_angle_mentions());
-        assert!(profile_preserves_angle_mentions(&prof_h3.id));
-        assert!(sys_h3.contains("You MUST preserve EVERY one of these mention tokens verbatim"));
-        assert!(sys_h3.contains("- <edit:cafe> (kind=image, role=edit"));
+        let (sys_h3, h3_draft, _) = build_messages(&h3_req);
+        assert!(h3_draft.contains("Place <alice> inside <cafe>"));
+        assert!(sys_h3.contains("- <cafe> (kind=image, role=edit"));
         assert!(sys_h3.contains("- <alice> (kind=image, role=reference"));
 
-        // 2. Qwen-Image 2.1: keeps `<name>` / `<edit:name>` mentions verbatim so Calcifer's
-        //    single binder path renders `<image1>`, `<image2>` (xs-253).
         let qwen_req = RewriteRequest {
             tool: "qwen-image-2/image".into(),
+            field: "instructions".into(),
             ..h3_req.clone()
         };
-        let (sys_qwen, _, prof_qwen) = build_messages(&qwen_req);
+        let (sys_qwen, draft, prof_qwen) = build_messages(&qwen_req);
         assert_eq!(prof_qwen.id, "qwen-image-2-edit");
-        assert!(prof_qwen.preserves_angle_mentions());
-        let edit_pos = sys_qwen
-            .find("- <edit:cafe>")
-            .expect("edit promoted to first asset");
-        let ref_pos = sys_qwen
-            .find("- <alice>")
-            .expect("ref placed second");
+        assert!(draft.contains("Place <image2> inside <image1>"));
+        assert!(!sys_qwen.contains("<edit:cafe>"));
+        let edit_pos = sys_qwen.find("- <image1> (kind=image, role=edit").unwrap();
+        let ref_pos = sys_qwen.find("- <image2> (kind=image, role=reference").unwrap();
         assert!(edit_pos < ref_pos);
-        assert!(sys_qwen.contains("You MUST preserve EVERY one of these mention tokens verbatim"));
 
-        // 3. MiniMax-H3-Image: keeps `<name>` / `<edit:name>` mentions verbatim so Calcifer's
-        //    single binder path renders `<Picture 1>`, `<Picture 2>` (xs-253).
         let h3_img_req = RewriteRequest {
             tool: "minimax-h3-image/generate".into(),
+            field: "instructions".into(),
             ..h3_req.clone()
         };
         let (sys_h3_img, _, prof_h3_img) = build_messages(&h3_img_req);
         assert_eq!(prof_h3_img.id, "minimax-h3-image-edit");
-        assert!(prof_h3_img.preserves_angle_mentions());
-        assert!(sys_h3_img.contains("- <edit:cafe>"));
-        assert!(sys_h3_img.contains("- <alice>"));
+        assert!(sys_h3_img.contains("- <Picture 1>"));
+        assert!(sys_h3_img.contains("- <Picture 2>"));
         assert!(sys_h3_img.contains("<Subject 1>"));
         assert!(sys_h3_img.contains("The target image shows"));
 
@@ -2533,25 +2570,14 @@ mod tests {
         };
         let (sys_sdxl, _, prof_sdxl) = build_messages(&sdxl_req);
         assert!(prof_sdxl.visual_traits_only);
-        assert!(!prof_sdxl.preserves_angle_mentions());
-        assert!(sys_sdxl.contains("Translate each referenced subject's appearance directly"));
-        assert!(sys_sdxl.contains("NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`"));
+        assert!(sys_sdxl.contains("Describe visual traits directly"));
+        assert!(sys_sdxl.contains("Keep reference labels out of the negative prompt"));
 
-        // 5. `restore_missing_mentions` restores omitted tokens cleanly for angle-mention profiles.
-        let (restored, missing) =
-            restore_missing_mentions("Follow <alice> inside <edit:cafe>", "Slow dolly in across the courtyard.");
-        assert_eq!(missing, vec!["<alice>".to_owned(), "<edit:cafe>".to_owned()]);
-        assert_eq!(
-            restored,
-            "Featuring <alice>, <edit:cafe>: Slow dolly in across the courtyard."
-        );
-        let (kept, none_missing) =
-            restore_missing_mentions("Follow <alice>", "[Shot 1] <alice> walks forward.");
-        assert!(none_missing.is_empty());
-        assert_eq!(kept, "[Shot 1] <alice> walks forward.");
+        // Polish starts with already compiled labels. It must not number those labels again.
+        let polished = RewriteRequest { prompt: "Place <image2> inside <image1>".into(), ..qwen_req };
+        let (_, user, _) = build_messages_for_source(None, &polished, true);
+        assert!(user.ends_with(&polished.prompt));
 
-        // 6. Non-image mentions (`video`, `unknown`) stay listed after promoted image refs,
-        //    and same-asset `<alice>` + `<edit:alice>` collapses into ONE edit entry promoted first.
         let mixed_kinds_req = RewriteRequest {
             tool: "ideogram-4-6/image".into(),
             model: None,
@@ -2602,14 +2628,14 @@ mod tests {
         };
         let (sys_mixed_kinds, _, _) = build_messages(&mixed_kinds_req);
         let alice_pos = sys_mixed_kinds
-            .find("- <edit:alice> (kind=image, role=edit")
+            .find("- image 1 (kind=image, role=edit")
             .expect("edit alice promoted first");
         let coast_pos = sys_mixed_kinds
-            .find("- <coast> (kind=image, role=reference")
+            .find("- image 2 (kind=image, role=reference")
             .expect("coast listed second");
         assert!(alice_pos < coast_pos);
-        assert!(sys_mixed_kinds.contains("- <clip> (kind=video, role=reference)"));
-        assert!(sys_mixed_kinds.contains("- <uncreated> (kind=unknown, role=reference)"));
+        assert!(sys_mixed_kinds.contains("- video (kind=video, role=reference)"));
+        assert!(!sys_mixed_kinds.contains("<uncreated>"));
     }
 
     #[test]
