@@ -785,9 +785,33 @@ enum Disposition {
     Unknown(Vec<Birth>),
     Cached,
     ProvenEnded(Vec<Birth>),
+    /// Wraps the settled disposition with a per-run sidecar error message so `Pool::run()` can
+    /// trigger JIT sidecar recovery after `finish_returned` without shared pool state.
+    SidecarError {
+        inner: Box<Disposition>,
+        message: String,
+    },
 }
 impl Default for Disposition {
     fn default() -> Self { Self::Unknown(vec![]) }
+}
+impl Disposition {
+    fn with_sidecar_error(self, message: Option<String>) -> Self {
+        match message {
+            Some(message) => Self::SidecarError {
+                inner: Box::new(self),
+                message,
+            },
+            None => self,
+        }
+    }
+
+    fn sidecar_error(&self) -> Option<&str> {
+        match self {
+            Self::SidecarError { message, .. } => Some(message.as_str()),
+            _ => None,
+        }
+    }
 }
 
 /// Quiescent GPU work has handed these host bytes to the managed worker. No executor or
@@ -1513,6 +1537,8 @@ pub(crate) struct Pool {
     ledger_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Predicted requests whose weights it puts on a GPU while none is wanted (cl-1123).
     ahead: load_ahead::Ahead,
+    /// Optional single-flight on-demand sidecar self-healer checked before spawning native GPU executors.
+    sidecar_healer: Mutex<Option<Arc<crate::machine::local_sidecars::SidecarHealer>>>,
     // Drop session/resource custody before ending the actual spawning thread.
     launcher: crate::child_launcher::ChildLauncher,
 }
@@ -1915,6 +1941,7 @@ impl Pool {
                 #[cfg(target_os = "linux")]
                 ledger_threads: Mutex::default(),
                 ahead: Default::default(),
+                sidecar_healer: Mutex::new(None),
             }
         });
         // Started once the pool is built: inside `new_cyclic` its first upgrade found no pool and it
@@ -3852,13 +3879,18 @@ impl Pool {
         &self, engine: &Arc<Engine>, id: &str, plan: &str, start: usize,
         disposition: &Disposition,
     ) -> io::Result<()> {
-        match disposition {
+        let mut settled = disposition;
+        while let Disposition::SidecarError { inner, .. } = settled {
+            settled = inner;
+        }
+        match settled {
             Disposition::Cached => (),
             Disposition::ProvenEnded(births) => {
                 if !births.is_empty() {
                     self.retire_returned(plan, start, births);
                 }
             }
+            Disposition::SidecarError { .. } => unreachable!(),
             Disposition::Unknown(owned) => {
                 // Registration may have failed before persisting these owned processes.
                 // A second journal error cannot authorize releasing their live lane.
@@ -5686,7 +5718,7 @@ impl Pool {
             }
         };
         let key = plan.executor.clone();
-        let result = self.call(engine, "", held, plan, &mut session, true, None, fetch, None);
+        let result = self.call(engine, "", held, plan, &mut session, true, None, fetch, None, None);
         if let Some(cancel) = cancellation.lock().unwrap().as_ref() { cancel.disable(); }
         drop(halt);
         match result {
@@ -5768,6 +5800,10 @@ impl Pool {
     /// (bounded 5s) for process exit and GPU memory release without stopping the pool.
     /// Called during live Strassen hot-swap after `Updates::drain()` has closed admission.
     pub(crate) fn retire_native_executors(&self) -> io::Result<()> {
+        self.retire_native_executors_inner(true)
+    }
+
+    fn retire_native_executors_inner(&self, retire_node_daemons: bool) -> io::Result<()> {
         let mut victims: Vec<Session> = Vec::new();
         {
             let mut sessions = self.sessions.lock().unwrap();
@@ -5812,18 +5848,23 @@ impl Pool {
                 retired.push((plan, start, births));
             }
         }
-        // Always terminate supervised node-wide daemons (even when `victims` is empty, e.g. an
-        // idle daemon with no cached lane sessions) BEFORE waiting for process exit so lane-attached
-        // handles never spin for 5s against a live daemon and hot-swap never leaves an old binary
-        // running.
-        let daemon_births = match self.terminate_all_node_daemons() {
-            Ok(births) => births,
-            Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(error);
+        // Terminate supervised node-wide daemons when permitted (`retire_node_daemons`) BEFORE
+        // waiting for process exit so lane-attached handles never spin for 5s against a live
+        // daemon and hot-swap never leaves an old binary running. During on-demand JIT sidecar
+        // healing while other GPU lanes are active, skip terminating live shared daemons so we
+        // never SIGTERM active jobs on sibling GPUs.
+        let daemon_births = if retire_node_daemons {
+            match self.terminate_all_node_daemons() {
+                Ok(births) => births,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    Vec::new()
                 }
-                Vec::new()
             }
+        } else {
+            Vec::new()
         };
         if retired.is_empty() && daemon_births.is_empty() {
             return match first_error {
@@ -6159,6 +6200,42 @@ impl Pool {
     /// scratch inside its project (cl-984). Its own files are with its code: a project's own code's executor keeps its JIT
     /// scope (bytecode, compiler caches, temporary files), home and working directory in that project, as it does its root;
     /// the kernel store is the machine's.
+    /// Registers an on-demand GPU sidecar self-healer consulted before spawning native executors
+    /// and after any sidecar missing/ABI failure.
+    pub(crate) fn set_sidecar_healer(
+        &self,
+        healer: Arc<crate::machine::local_sidecars::SidecarHealer>,
+    ) {
+        *self.sidecar_healer.lock().unwrap() = Some(healer);
+    }
+
+    fn executor_environment_with_sidecars(&self) -> BTreeMap<String, String> {
+        let mut environment = self.config.environment.clone();
+        let healer = self.sidecar_healer.lock().unwrap().clone();
+        if let Some(healer) = healer {
+            if let Some(provisioned) = healer.ensure_ready() {
+                crate::machine::local_sidecars::apply_executor_env_refresh(
+                    &mut environment,
+                    &provisioned,
+                );
+            }
+        }
+        environment
+    }
+
+    fn maybe_heal_sidecars_after_error(&self, message: &str) {
+        if !crate::machine::local_sidecars::is_sidecar_error(message) {
+            return;
+        }
+        let healer = self.sidecar_healer.lock().unwrap().clone();
+        if let Some(healer) = healer {
+            if healer.heal_after_error(message) {
+                let pool_idle = self.lanes.lock().unwrap().is_empty();
+                let _ = self.retire_native_executors_inner(pool_idle);
+            }
+        }
+    }
+
     fn executor_config(
         &self,
         held: &HeldGeneration,
@@ -6172,7 +6249,7 @@ impl Pool {
         seal.group = degree > 1;
         seal.tensorfs_home = Some(self.store.root().to_path_buf());
         seal.ephemeral_tmp = self.ephemeral_tmp()?;
-        let environment = self.config.environment.clone();
+        let environment = self.executor_environment_with_sidecars();
         let native = held.record.native_executor.clone().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -6231,6 +6308,19 @@ impl Pool {
         }
         self.finish_returned(engine, id, &key, start, &disposition)?;
         engine.drop_scratch(id);
+        let sidecar_msg = disposition
+            .sidecar_error()
+            .map(str::to_owned)
+            .or_else(|| {
+                result
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .filter(|m| crate::machine::local_sidecars::is_sidecar_error(m))
+            });
+        if let Some(msg) = sidecar_msg {
+            self.maybe_heal_sidecars_after_error(&msg);
+        }
         result
     }
 
@@ -6430,7 +6520,19 @@ impl Pool {
         let fetch = calls.map(|calls| engine.get(id).map(|record| calls.fetch(&record))).transpose()?;
         let error = {
             let mut session = session;
-            match self.call(engine, id, &held, plan, &mut session, false, calls, fetch.clone(), starting) {
+            let mut sidecar_error: Option<String> = None;
+            match self.call(
+                engine,
+                id,
+                &held,
+                plan,
+                &mut session,
+                false,
+                calls,
+                fetch.clone(),
+                starting,
+                Some(&mut sidecar_error),
+            ) {
                 Ok(post) => {
                     // Serialize against any old in-flight Halt before the executor becomes
                     // available to a new invocation. Late clones are harmless after this.
@@ -6438,12 +6540,13 @@ impl Pool {
                     // A caller can submit again as soon as finish publishes. Its predecessor
                     // must already be idle, or gone if it cannot be reused. A call that stopped when
                     // asked leaves its executor as a failure does (cl-1154).
-                    *disposition = if post.is_none() && degree > 0 && session.executor.killed() && engine.get(id)?.cancel_actor.is_some() {
+                    let settled = if post.is_none() && degree > 0 && session.executor.killed() && engine.get(id)?.cancel_actor.is_some() {
                         self.retire_canceled(engine, id, session)
                     } else {
                         engine.returned_managed(id, &session.executor.birth)?;
                         self.keep_idle(engine, session)?
                     };
+                    *disposition = settled.with_sidecar_error(sidecar_error);
                     return Ok(post);
                 }
                 Err(error) => {
@@ -6828,7 +6931,7 @@ impl Pool {
                 native,
                 root: root.clone(),
                 socket,
-                environment: self.config.environment.clone(),
+                environment: self.executor_environment_with_sidecars(),
                 seal: seal.clone(),
                 generation_hold: held.map(HeldGeneration::retention),
                 cgroup_namespace: Some(platform::contain::namespace(
@@ -7223,6 +7326,7 @@ impl Pool {
         calls: Option<&Arc<crate::calls::Calls>>,
         _fetch: Option<Arc<crate::access::Fetch>>,
         cold: Option<tensorfs::fetch::Starting>,
+        sidecar_error: Option<&mut Option<String>>,
     ) -> io::Result<Option<Postprocess>> {
         let (start, degree) = (session.start, plan.degree);
         // Weightless plans hold their GPUs in one process without forming a group.
@@ -7511,6 +7615,11 @@ impl Pool {
                 "",
             );
             defer_completion(engine, id, session, Outcome::Failed(failure))?;
+            if let Some(slot) = sidecar_error {
+                if crate::machine::local_sidecars::is_sidecar_error(&prepared.detail) {
+                    *slot = Some(prepared.detail.clone());
+                }
+            }
             return Ok(None);
         }
         let prepared = command_ok(prepared)?;
@@ -7699,12 +7808,18 @@ impl Pool {
             }
             _ => {
                 keep_triage(engine, id, &session.executor, outcome, "");
+                let sidecar_msg = outcome.message.clone();
                 defer_completion(engine, id, session, Outcome::Failed(Failure::executor(
                     &outcome.terminal,
                     &outcome.origin,
                     &outcome.code,
                     &outcome.message,
                 )))?;
+                if let Some(slot) = sidecar_error {
+                    if crate::machine::local_sidecars::is_sidecar_error(&sidecar_msg) {
+                        *slot = Some(sidecar_msg);
+                    }
+                }
             }
         }
         Ok(None)

@@ -351,6 +351,47 @@ pub(crate) fn resolve_rc_minor(
     Ok(None)
 }
 
+/// Whether `name` is an exact, safe single-segment Linux per-SM CUDA kernel sidecar filename
+/// (`libstrassen_kernels_sm{arch}.so` with 2–4 ASCII digit arch) eligible for attested
+/// `strassen-rc-dev` sync.
+pub(super) fn is_allowed_linux_cuda_sidecar(name: &str) -> bool {
+    if validate_safe_filename(name).is_err() || !release::is_strassen_sidecar_name(name) {
+        return false;
+    }
+    let Some(arch) = name
+        .strip_prefix("libstrassen_kernels_sm")
+        .and_then(|rest| rest.strip_suffix(".so"))
+    else {
+        return false;
+    };
+    (2..=4).contains(&arch.len()) && arch.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Returns the sorted, deduplicated per-SM CUDA sidecar filenames (e.g.
+/// `["libstrassen_kernels_sm90.so"]`) matching `gpus` on `target`.
+pub(super) fn detected_sidecar_names_for_gpus(
+    gpus: &[super::receipt::Gpu],
+    target: &str,
+) -> Vec<String> {
+    let target_os = if target.contains("windows") {
+        "windows"
+    } else if target.contains("darwin") {
+        "macos"
+    } else {
+        "linux"
+    };
+    let Some(super::local_sidecars::GpuBackend::Cuda(sms)) =
+        super::local_sidecars::detect_gpu_backend(gpus, target_os)
+    else {
+        return Vec::new();
+    };
+    sms.iter()
+        .filter_map(|sm| {
+            ::api::sidecars::sidecar_asset_and_local_name(target, sm).map(|(_, local)| local)
+        })
+        .collect()
+}
+
 /// Validates that an asset filename from `SHA256SUMS` is a single safe path segment.
 pub(crate) fn validate_safe_filename(name: &str) -> Result<(), AutoUpdateError> {
     if name.is_empty()
@@ -448,16 +489,26 @@ pub(crate) fn parse_manifest(
     let normalized_prefix = expected_url_prefix
         .map(|p| format!("{}/", p.trim_end_matches('/')));
     for (name, entry) in &mut manifest.binaries {
-        if release::is_strassen_sidecar_name(name)
-            || name.contains(['/', '\\', '\0'])
-            || name.contains("..")
-        {
+        if name.contains(['/', '\\', '\0']) || name.contains("..") || name.starts_with('.') {
             return Err(AutoUpdateError::new(
                 "strassen_sidecar_protected",
                 format!("manifest attempts to target protected or unsafe path `{name}`"),
             ));
         }
-        let Some(&(_, expected_kind)) = ALLOWED_BINARIES.iter().find(|(n, _)| *n == name) else {
+        let expected_kind = if let Some(&(_, kind)) =
+            ALLOWED_BINARIES.iter().find(|(n, _)| *n == name)
+        {
+            kind
+        } else if expected_target == "x86_64-unknown-linux-gnu"
+            && is_allowed_linux_cuda_sidecar(name)
+        {
+            StrassenFileKind::Library
+        } else if release::is_strassen_sidecar_name(name) {
+            return Err(AutoUpdateError::new(
+                "strassen_sidecar_protected",
+                format!("manifest attempts to target protected or unsafe path `{name}`"),
+            ));
+        } else {
             return Err(AutoUpdateError::new(
                 "manifest_binary_disallowed",
                 format!("manifest contains disallowed binary `{name}`"),
@@ -536,11 +587,15 @@ pub(crate) fn file_sha256(path: &Path) -> io::Result<Option<String>> {
 ///
 /// When `require_standalone_runtime` is `false` (unified multi-call `cozy __cozy_runtime` mode,
 /// `#4429` Phase 3), standalone `cozy-runtime` / `cozy-runtime.exe` entries are skipped so rented
-/// pods sync only external native sidecars (`libvarena.so`, `cozy-llama`).
+/// pods sync only external native sidecars (`libvarena.so`, `cozy-llama`, and per-SM CUDA sidecars).
+///
+/// Per-SM CUDA sidecars (`libstrassen_kernels_sm{arch}.so`) are filtered strictly to
+/// `detected_sidecars` so each host downloads only the sidecar matching its own GPU architecture(s).
 pub(crate) fn diff_binaries(
     manifest: &StrassenRcManifest,
     paths: &Paths,
     require_standalone_runtime: bool,
+    detected_sidecars: &[String],
 ) -> Result<DiffPlan, AutoUpdateError> {
     let mut changed = Vec::new();
     let mut up_to_date = Vec::new();
@@ -550,21 +605,35 @@ pub(crate) fn diff_binaries(
         {
             continue;
         }
-        let &(_, kind) = ALLOWED_BINARIES
-            .iter()
-            .find(|(n, _)| *n == name)
-            .ok_or_else(|| {
+        let (kind, target) = if is_allowed_linux_cuda_sidecar(name) {
+            if !detected_sidecars.iter().any(|allowed| allowed == name) {
+                continue;
+            }
+            let lib_dir = paths.strassen_lib_dir().ok_or_else(|| {
                 AutoUpdateError::new(
-                    "manifest_binary_disallowed",
-                    format!("disallowed binary `{name}`"),
+                    "target_path_error",
+                    format!("cannot resolve library directory for `{name}`"),
                 )
             })?;
-        let target = paths.strassen_target(name, kind).map_err(|e| {
-            AutoUpdateError::new(
-                "target_path_error",
-                format!("cannot resolve target path for `{name}`: {e}"),
-            )
-        })?;
+            (StrassenFileKind::Library, lib_dir.join(name))
+        } else {
+            let &(_, kind) = ALLOWED_BINARIES
+                .iter()
+                .find(|(n, _)| *n == name)
+                .ok_or_else(|| {
+                    AutoUpdateError::new(
+                        "manifest_binary_disallowed",
+                        format!("disallowed binary `{name}`"),
+                    )
+                })?;
+            let target = paths.strassen_target(name, kind).map_err(|e| {
+                AutoUpdateError::new(
+                    "target_path_error",
+                    format!("cannot resolve target path for `{name}`: {e}"),
+                )
+            })?;
+            (kind, target)
+        };
         let local_sha256 = file_sha256(&target).map_err(|e| {
             AutoUpdateError::new(
                 "local_hash_error",
@@ -628,6 +697,7 @@ fn sync_strassen_with<V, B>(
     expected_url_prefix: Option<&str>,
     allow_http_loopback: bool,
     require_standalone_runtime: bool,
+    detected_sidecars: &[String],
     paths: &Paths,
     transport: &dyn Transport,
     verify_manifest: V,
@@ -655,7 +725,7 @@ where
         expected_url_prefix,
         allow_http_loopback,
     )?;
-    let plan = diff_binaries(&manifest, paths, require_standalone_runtime)?;
+    let plan = diff_binaries(&manifest, paths, require_standalone_runtime, detected_sidecars)?;
     if plan.changed.is_empty() {
         return Ok(StrassenSyncReport {
             commit: manifest.commit,
@@ -747,7 +817,7 @@ where
     })
 }
 
-/// Production binary validator for Strassen executables and shared libraries.
+/// Production binary validator for Strassen executables, shared libraries, and per-SM CUDA sidecars.
 fn validate_native_strassen_binary(
     item: &StrassenSwapItem,
     lib_dirs: &[&Path],
@@ -760,9 +830,24 @@ fn validate_native_strassen_binary(
                     AutoUpdateError::new("binary_incompatible", format!("{}: {why}", item.name))
                 })
         }
-        StrassenFileKind::Library => super::binary::check_native_header(&item.staged).map_err(
-            |why| AutoUpdateError::new("binary_incompatible", format!("{}: {why}", item.name)),
-        ),
+        StrassenFileKind::Library => {
+            super::binary::check_native_header(&item.staged).map_err(|why| {
+                AutoUpdateError::new("binary_incompatible", format!("{}: {why}", item.name))
+            })?;
+            if release::is_strassen_sidecar_name(&item.name)
+                && crate::native_executor::is_multi_call_runtime_enabled()
+            {
+                super::binary::check_strassen_sidecar_abi(&item.staged, lib_dirs).map_err(
+                    |why| {
+                        AutoUpdateError::new(
+                            "sidecar_abi_mismatch",
+                            format!("{}: {why}", item.name),
+                        )
+                    },
+                )?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -861,11 +946,10 @@ fn sync_cozy_on_boot(
     Ok(Some(build.version))
 }
 
-/// Entrypoint called during `cozy machine serve --rental` startup before marking the pod ready.
-///
-/// Always fails open: any network/rate-limit/signature/hash error logs a clear warning and allows
-/// the pod to continue booting with its baked-in Docker image binaries.
-pub(crate) fn sync_on_boot(
+/// Phase 1 of pod-boot RC auto-update: checks `rc-<x.y.z>` `SHA256SUMS` for a newer `cozy`
+/// Engine binary and immediately re-execs before GPU discovery so the rest of boot runs on the
+/// newest binary. Always fails open.
+pub(crate) fn sync_cozy_on_boot_entry(
     paths: &Paths,
     updates: &Updates,
     runtime: &tokio::runtime::Handle,
@@ -875,23 +959,12 @@ pub(crate) fn sync_on_boot(
     let rc_env = std::env::var(ENV_RC_AUTOUPDATE)
         .ok()
         .and_then(|v| parse_bool_env(&v));
-    let strassen_env = std::env::var(ENV_STRASSEN_AUTOUPDATE)
-        .ok()
-        .and_then(|v| parse_bool_env(&v));
-
-    let run_cozy = should_autoupdate_on_boot(rental, ::api::VERSION, dev, rc_env);
-    let run_strassen =
-        should_autoupdate_on_boot(rental, ::api::VERSION, dev, strassen_env.or(rc_env));
-    if !run_cozy && !run_strassen {
+    if !should_autoupdate_on_boot(rental, ::api::VERSION, dev, rc_env) {
         return;
     }
 
-    let transport = HttpTransport {
-        runtime: runtime.clone(),
-    };
-
     let env_channel = std::env::var(ENV_RC_CHANNEL).ok();
-    let opt_in = dev || rc_env == Some(true) || strassen_env == Some(true);
+    let opt_in = dev || rc_env == Some(true);
     let resolved_minor = match resolve_rc_minor(::api::VERSION, opt_in, env_channel.as_deref()) {
         Ok(minor) => minor,
         Err(err) => {
@@ -903,98 +976,139 @@ pub(crate) fn sync_on_boot(
         }
     };
 
-    // 1. Check `cozy` Engine binary against `rc-<x.y.z>` first so an updated `cozy` immediately
-    //    re-execs and then runs Strassen auto-update with the newest manifest logic.
-    if run_cozy {
-        if updates.has_manual_engine_override() {
-            tracing::info!(
-                target: crate::config::MACHINE,
-                "rc-dev cozy boot auto-update skipped: manual --engine override is active"
-            );
-        } else if let Some(rc_minor) = resolved_minor.as_deref() {
-            match sync_cozy_on_boot(rc_minor, paths, updates, &transport) {
-                Ok(Some(version)) => {
-                    tracing::info!(
-                        target: crate::config::MACHINE,
-                        "rc-dev boot auto-update: swapped cozy to {version}; restarting service"
-                    );
-                    super::supervise::leave(super::binary::EXEC_EXIT);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        target: crate::config::MACHINE,
-                        "rc-dev cozy boot auto-update skipped, continuing with baked-in cozy {}: {err}",
-                        ::api::VERSION
-                    );
-                }
-            }
-        }
+    if updates.has_manual_engine_override() {
+        tracing::info!(
+            target: crate::config::MACHINE,
+            "rc-dev cozy boot auto-update skipped: manual --engine override is active"
+        );
+        return;
     }
 
-    // 2. Check Strassen binaries (`cozy-runtime`, `libvarena.so`, `cozy-llama`) against
-    //    `strassen-rc-dev-manifest.json` unless a manual `--strassen` hot-swap override is active.
-    if run_strassen {
-        if updates.has_manual_strassen_override() {
+    let Some(rc_minor) = resolved_minor.as_deref() else {
+        return;
+    };
+    let transport = HttpTransport {
+        runtime: runtime.clone(),
+    };
+    match sync_cozy_on_boot(rc_minor, paths, updates, &transport) {
+        Ok(Some(version)) => {
             tracing::info!(
                 target: crate::config::MACHINE,
-                "strassen-rc-dev boot auto-update skipped: manual --strassen override is active"
+                "rc-dev boot auto-update: swapped cozy to {version}; restarting service"
+            );
+            super::supervise::leave(super::binary::EXEC_EXIT);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                target: crate::config::MACHINE,
+                "rc-dev cozy boot auto-update skipped, continuing with baked-in cozy {}: {err}",
+                ::api::VERSION
+            );
+        }
+    }
+}
+
+/// Phase 2 of pod-boot RC auto-update (called after GPU discovery): syncs `cozy-llama`,
+/// `libvarena.so`, standalone `cozy-runtime` (when not multi-call), and ONLY the per-SM CUDA
+/// kernel sidecars (`libstrassen_kernels_sm{arch}.so`) matching `gpus` from attested
+/// `strassen-rc-dev-manifest.json`. Always fails open.
+pub(crate) fn sync_strassen_on_boot(
+    paths: &Paths,
+    updates: &Updates,
+    gpus: &[super::receipt::Gpu],
+    runtime: &tokio::runtime::Handle,
+    rental: bool,
+    dev: bool,
+) {
+    let rc_env = std::env::var(ENV_RC_AUTOUPDATE)
+        .ok()
+        .and_then(|v| parse_bool_env(&v));
+    let strassen_env = std::env::var(ENV_STRASSEN_AUTOUPDATE)
+        .ok()
+        .and_then(|v| parse_bool_env(&v));
+    if !should_autoupdate_on_boot(rental, ::api::VERSION, dev, strassen_env.or(rc_env)) {
+        return;
+    }
+
+    let env_channel = std::env::var(ENV_RC_CHANNEL).ok();
+    let opt_in = dev || rc_env == Some(true) || strassen_env == Some(true);
+    let resolved_minor = match resolve_rc_minor(::api::VERSION, opt_in, env_channel.as_deref()) {
+        Ok(minor) => minor,
+        Err(err) => {
+            tracing::warn!(
+                target: crate::config::MACHINE,
+                "strassen-rc-dev boot auto-update skipped, channel resolution failed: {err}"
             );
             return;
         }
-        let custom_base = std::env::var(ENV_STRASSEN_RC_DEV_URL)
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let base_url = custom_base
-            .clone()
-            .unwrap_or_else(release::strassen_rc_dev_dir);
-        let pinned_prefix = if custom_base.is_some() {
-            base_url.clone()
-        } else {
-            release::strassen_rc_dev_dir()
-        };
-        let require_standalone_runtime = !crate::native_executor::is_multi_call_runtime_enabled();
-        let result = sync_strassen_with(
-            &base_url,
-            release::TARGET,
-            resolved_minor.as_deref(),
-            Some(&pinned_prefix),
-            false,
-            require_standalone_runtime,
-            paths,
-            &transport,
-            |manifest, bundles_url, lines| {
-                release::strassen_rc_dev_manifest(manifest, bundles_url, lines)
-                    .map_err(|e| AutoUpdateError::new(e.code, e.message))
-            },
-            validate_native_strassen_binary,
+    };
+
+    if updates.has_manual_strassen_override() {
+        tracing::info!(
+            target: crate::config::MACHINE,
+            "strassen-rc-dev boot auto-update skipped: manual --strassen override is active"
         );
-        match result {
-            Ok(report) if !report.updated.is_empty() => {
-                updates.invalidate_strassen_sha256();
-                let short_commit = &report.commit[..8.min(report.commit.len())];
-                tracing::info!(
-                    target: crate::config::MACHINE,
-                    "strassen-rc-dev boot auto-update: updated [{}] (unchanged: [{}]) from commit {short_commit}",
-                    report.updated.join(", "),
-                    report.skipped.join(", ")
-                );
-            }
-            Ok(report) => {
-                let short_commit = &report.commit[..8.min(report.commit.len())];
-                tracing::info!(
-                    target: crate::config::MACHINE,
-                    "strassen-rc-dev boot auto-update: all binaries up to date ([{}], commit {short_commit})",
-                    report.skipped.join(", ")
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    target: crate::config::MACHINE,
-                    "strassen-rc-dev boot auto-update skipped, continuing with baked-in Docker binaries: {err}"
-                );
-            }
+        return;
+    }
+
+    let transport = HttpTransport {
+        runtime: runtime.clone(),
+    };
+    let custom_base = std::env::var(ENV_STRASSEN_RC_DEV_URL)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let base_url = custom_base
+        .clone()
+        .unwrap_or_else(release::strassen_rc_dev_dir);
+    let pinned_prefix = if custom_base.is_some() {
+        base_url.clone()
+    } else {
+        release::strassen_rc_dev_dir()
+    };
+    let require_standalone_runtime = !crate::native_executor::is_multi_call_runtime_enabled();
+    let detected_sidecars = detected_sidecar_names_for_gpus(gpus, release::TARGET);
+    let result = sync_strassen_with(
+        &base_url,
+        release::TARGET,
+        resolved_minor.as_deref(),
+        Some(&pinned_prefix),
+        false,
+        require_standalone_runtime,
+        &detected_sidecars,
+        paths,
+        &transport,
+        |manifest, bundles_url, lines| {
+            release::strassen_rc_dev_manifest(manifest, bundles_url, lines)
+                .map_err(|e| AutoUpdateError::new(e.code, e.message))
+        },
+        validate_native_strassen_binary,
+    );
+    match result {
+        Ok(report) if !report.updated.is_empty() => {
+            updates.invalidate_strassen_sha256();
+            let short_commit = &report.commit[..8.min(report.commit.len())];
+            tracing::info!(
+                target: crate::config::MACHINE,
+                "strassen-rc-dev boot auto-update: updated [{}] (unchanged: [{}]) from commit {short_commit}",
+                report.updated.join(", "),
+                report.skipped.join(", ")
+            );
+        }
+        Ok(report) => {
+            let short_commit = &report.commit[..8.min(report.commit.len())];
+            tracing::info!(
+                target: crate::config::MACHINE,
+                "strassen-rc-dev boot auto-update: all binaries up to date ([{}], commit {short_commit})",
+                report.skipped.join(", ")
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                target: crate::config::MACHINE,
+                "strassen-rc-dev boot auto-update skipped, continuing with baked-in Docker binaries: {err}"
+            );
         }
     }
 }
@@ -1159,7 +1273,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "manifest_unsupported_schema");
 
-        // Protected per-SM CUDA sidecar explicitly refused.
+        // Attested Linux per-SM CUDA sidecars are accepted as library entries on linux-x86_64.
         let sidecar_manifest = serde_json::json!({
             "schema_version": 1,
             "channel": "strassen-rc-dev",
@@ -1167,21 +1281,55 @@ mod tests {
             "binaries": {
                 "libstrassen_kernels_sm89.so": {
                     "sha256": sha,
-                    "url": format!("{pinned_prefix}/libstrassen_kernels_sm89.so"),
+                    "url": format!("{pinned_prefix}/libstrassen_kernels_sm89-abcdef12-linux-x86_64.so"),
                     "kind": "library"
                 }
             }
         })
         .to_string();
-        let err = parse_manifest(
+        let parsed_sidecar = parse_manifest(
             &sidecar_manifest,
             "x86_64-unknown-linux-gnu",
             None,
             Some(&pinned_prefix),
             false,
         )
-        .unwrap_err();
-        assert_eq!(err.code, "strassen_sidecar_protected");
+        .unwrap();
+        assert!(parsed_sidecar.binaries.contains_key("libstrassen_kernels_sm89.so"));
+
+        // Non-Linux / malformed / traversal sidecar names remain explicitly refused.
+        for bad_sidecar in [
+            "strassen_kernels_sm89.dll",
+            "libstrassen_kernels_smBAD.so",
+            "../libstrassen_kernels_sm89.so",
+            "sub/libstrassen_kernels_sm89.so",
+        ] {
+            let bad = serde_json::json!({
+                "schema_version": 1,
+                "channel": "strassen-rc-dev",
+                "target": "x86_64-unknown-linux-gnu",
+                "binaries": {
+                    bad_sidecar: {
+                        "sha256": sha,
+                        "url": format!("{pinned_prefix}/libstrassen_kernels_sm89.so"),
+                        "kind": "library"
+                    }
+                }
+            })
+            .to_string();
+            let err = parse_manifest(
+                &bad,
+                "x86_64-unknown-linux-gnu",
+                None,
+                Some(&pinned_prefix),
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code, "strassen_sidecar_protected",
+                "expected refusal for sidecar {bad_sidecar:?}"
+            );
+        }
 
         // Path traversal explicitly refused.
         let traversal = serde_json::json!({
@@ -1378,6 +1526,7 @@ mod tests {
             Some(&pinned),
             false,
             true,
+            &[],
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock-signer".into()),
@@ -1404,6 +1553,7 @@ mod tests {
             Some(&pinned),
             false,
             true,
+            &[],
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock-signer".into()),
@@ -1464,6 +1614,7 @@ mod tests {
             Some(&pinned),
             false,
             true,
+            &[],
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock-signer".into()),
@@ -1510,6 +1661,7 @@ mod tests {
             Some(&pinned),
             false,
             true,
+            &[],
             &paths,
             &rate_limited,
             |_m, _u, _l| Ok("mock".into()),
@@ -1528,6 +1680,7 @@ mod tests {
             Some(&pinned),
             false,
             true,
+            &[],
             &paths,
             &missing,
             |_m, _u, _l| Ok("mock".into()),
@@ -1562,6 +1715,7 @@ mod tests {
             Some(&pinned),
             false,
             true,
+            &[],
             &paths,
             &swap_window,
             |_m, _u, _l| Ok("mock".into()),
@@ -1604,6 +1758,7 @@ mod tests {
             Some(&pinned),
             false,
             true,
+            &[],
             &paths,
             &transport,
             |manifest, bundles_url, lines| {
@@ -1695,6 +1850,7 @@ mod tests {
             Some(&pinned),
             false,
             true,
+            &[],
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock".into()),
@@ -1754,6 +1910,7 @@ mod tests {
             Some(&pinned),
             false,
             true,
+            &[],
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock".into()),
@@ -1831,6 +1988,7 @@ mod tests {
             Some(&pinned),
             false,
             true,
+            &[],
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock".into()),
@@ -2018,14 +2176,14 @@ mod tests {
 
         // 1. `diff_binaries` in multi-call mode skips `cozy-runtime` even when absent on disk,
         //    while standalone mode still schedules `cozy-runtime` for download.
-        let mc_plan = diff_binaries(&manifest, &paths, false).unwrap();
+        let mc_plan = diff_binaries(&manifest, &paths, false, &[]).unwrap();
         assert_eq!(
             mc_plan.changed.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             vec!["libvarena.so"]
         );
         assert_eq!(mc_plan.up_to_date, vec!["cozy-llama"]);
 
-        let sa_plan = diff_binaries(&manifest, &paths, true).unwrap();
+        let sa_plan = diff_binaries(&manifest, &paths, true, &[]).unwrap();
         assert_eq!(
             sa_plan.changed.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             vec!["cozy-runtime", "libvarena.so"]
@@ -2056,6 +2214,7 @@ mod tests {
             Some(&pinned),
             false,
             false,
+            &[],
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock".into()),
@@ -2077,6 +2236,7 @@ mod tests {
             Some(&pinned),
             false,
             true,
+            &[],
             &paths,
             &transport,
             |_m, _u, _l| Ok("mock".into()),
@@ -2085,5 +2245,127 @@ mod tests {
         .unwrap();
         assert_eq!(sa_report.updated, vec!["cozy-runtime"]);
         assert_eq!(fs::read(bin_dir.join("cozy-runtime")).unwrap(), new_runtime);
+    }
+
+    #[test]
+    fn per_sm_sidecars_filter_to_detected_gpus_and_reject_abi_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let bin_dir = dir.path().join("usr/local/bin");
+        let lib_dir = dir.path().join("usr/local/lib/cozy/strassen");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let same_llama = b"same-llama";
+        let old_sm90 = b"baked-abi-v0-sm90";
+        let new_sm90 = b"new-abi-v1-sm90";
+        let unused_sm89 = b"unused-sm89";
+        fs::write(bin_dir.join("cozy-llama"), same_llama).unwrap();
+        fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), old_sm90).unwrap();
+
+        let pinned = release::strassen_rc_dev_dir();
+        let manifest_json = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "rc_branch": "rc/0.29.0",
+            "commit": "abcdef1234567890abcdef1234567890abcdef12",
+            "target": "x86_64-unknown-linux-gnu",
+            "binaries": {
+                "cozy-llama": {
+                    "sha256": sha256_bytes(same_llama),
+                    "url": format!("{pinned}/cozy-llama-abcdef12-linux-x86_64"),
+                    "kind": "executable"
+                },
+                "libstrassen_kernels_sm89.so": {
+                    "sha256": sha256_bytes(unused_sm89),
+                    "url": format!("{pinned}/libstrassen_kernels_sm89-abcdef12-linux-x86_64.so"),
+                    "kind": "library"
+                },
+                "libstrassen_kernels_sm90.so": {
+                    "sha256": sha256_bytes(new_sm90),
+                    "url": format!("{pinned}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
+                    "kind": "library"
+                }
+            }
+        })
+        .to_string();
+
+        let base = "https://example.invalid/strassen-rc-dev";
+        let transport = MockTransport::new();
+        transport.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(Some(manifest_json.clone())));
+        transport.set_text(
+            format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
+        );
+        transport.set_blob(
+            format!("{pinned}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
+            new_sm90.to_vec(),
+        );
+
+        let paths = Paths::new(&engine_dir, dir.path())
+            .with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
+        let detected = vec!["libstrassen_kernels_sm90.so".to_owned()];
+
+        // 1. ABI validation failure blocks swap and preserves baked sm90 sidecar.
+        let err = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            false,
+            &detected,
+            &paths,
+            &transport,
+            |_m, _u, _l| Ok("mock".into()),
+            |item, _libs| {
+                Err(AutoUpdateError::new(
+                    "sidecar_abi_mismatch",
+                    format!("{}: missing cozy_kernels_abi_version", item.name),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "sidecar_abi_mismatch");
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            old_sm90
+        );
+
+        // 2. Passing ABI validation downloads and swaps ONLY sm90, skipping sm89 completely.
+        let ok_transport = MockTransport::new();
+        ok_transport.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(Some(manifest_json)));
+        ok_transport.set_text(
+            format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
+        );
+        ok_transport.set_blob(
+            format!("{pinned}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
+            new_sm90.to_vec(),
+        );
+        let report = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            false,
+            &detected,
+            &paths,
+            &ok_transport,
+            |_m, _u, _l| Ok("mock".into()),
+            |_item, _libs| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(report.updated, vec!["libstrassen_kernels_sm90.so"]);
+        assert_eq!(report.skipped, vec!["cozy-llama"]);
+        assert_eq!(ok_transport.downloads().len(), 1);
+        assert!(ok_transport.downloads()[0].contains("sm90"));
+        assert!(!lib_dir.join("libstrassen_kernels_sm89.so").exists());
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            new_sm90
+        );
     }
 }

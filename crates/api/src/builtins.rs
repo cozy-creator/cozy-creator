@@ -648,12 +648,10 @@ mod tests {
         check_toggle("flux-2", "image", "prompt_upsampling", false);
         check_toggle("flux.3-klein", "image", "prompt_upsampling", false);
 
-        // Fibo 2.0 requires JSON structured prompts; its VLM upsampler remains default-on.
-        check_toggle("fibo-2", "image", "prompt_upsampling", true);
+        check_toggle("fibo-2", "generate", "prompt_upsampling", false);
+        check_toggle("fibo-2", "generate_turbo", "prompt_upsampling", false);
+        check_toggle("fibo-2", "image", "prompt_upsampling", false);
 
-        // Owner decision (2026-12-13): hide `prompt_upsampling` and `magic_prompt` toggles from
-        // the Focus UI across all 8 image models while keeping them callable as opt-in API/CLI
-        // parameters.
         for (tool_id, field_name, expected_default) in [
             ("ideogram-4-6/image", "magic_prompt", false),
             ("minimax-h3-image/generate", "prompt_upsampling", false),
@@ -662,7 +660,7 @@ mod tests {
             ("p-h3-image/generate", "prompt_upsampling", false),
             ("flux-2/image", "prompt_upsampling", false),
             ("flux.3-klein/image", "prompt_upsampling", false),
-            ("fibo-2/image", "prompt_upsampling", true),
+            ("fibo-2/image", "prompt_upsampling", false),
         ] {
             let tool = tool_of(tool_id).unwrap_or_else(|| panic!("missing builtin tool {tool_id}"));
             let field = tool

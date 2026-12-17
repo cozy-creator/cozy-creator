@@ -240,8 +240,30 @@ impl Catalog<'_> {
             package,
             function,
             release,
-            ..
+            owned,
         } = Published::parse(tool).ok()?;
+        if release.is_none()
+            && let Some(builtin) = api::builtins::find(&package)
+        {
+            let card = Card::from_builtin(builtin);
+            if owned.is_none()
+                || function
+                    .as_deref()
+                    .is_none_or(|f| card.interface.callables.iter().any(|c| c.name == f))
+            {
+                return Some((
+                    Package::of_card(
+                        builtin.package.into(),
+                        function,
+                        &card,
+                        None,
+                        false,
+                        Some(builtin),
+                    ),
+                    card,
+                ));
+            }
+        }
         if !self.offline {
             let kept = cards::kept_releases(self.home, &self.hub, &package);
             let version = release

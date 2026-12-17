@@ -1290,16 +1290,22 @@ mod tests {
             assert!(null_ans.unneeded.contains(slot), "{pkg}/{ep_name} null must not need `{slot}`");
         }
 
-        // Fibo 2.0 requires VLM JSON conversion; its upsampler remains needed by default.
+        // Fibo 2.0 VLM upsamplers are opt-in (off by default, needed only when explicitly enabled).
         let fibo = api::builtins::find("fibo-2").unwrap().interface_value();
         assert_eq!(faults(&fibo), Vec::<String>::new());
         for ep_name in ["generate", "generate_turbo", "image"] {
             let entry = api::interface::entrypoint(&fibo, ep_name).unwrap();
             let omitted = answers(entry, &json!({}));
             assert!(omitted.unanswered.is_empty());
-            assert!(omitted.needed.contains("upsampler"), "fibo-2/{ep_name} must keep default-on upsampler");
+            assert!(
+                omitted.unneeded.contains("upsampler") && omitted.unneeded.contains("edit_upsampler"),
+                "fibo-2/{ep_name} default must skip upsampler and edit_upsampler"
+            );
             let off = answers(entry, &json!({"prompt_upsampling": false}));
             assert!(off.unneeded.contains("upsampler"), "fibo-2/{ep_name} explicit false must disable upsampler");
+            let on = answers(entry, &json!({"prompt_upsampling": true}));
+            assert!(on.unanswered.is_empty());
+            assert!(on.needed.contains("upsampler"), "fibo-2/{ep_name} explicit true must enable upsampler");
         }
     }
 

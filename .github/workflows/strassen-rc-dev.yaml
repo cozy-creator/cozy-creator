@@ -1,13 +1,18 @@
 name: strassen-rc-dev
 # Moving Strassen RC-dev release bundle for rented pods on rc/<x.y.z> branches.
-# Publishes Linux x86_64 binaries (`cozy-runtime`, `cozy-llama`) and an attested
-# `strassen-rc-dev-manifest.json` (per-binary SHA-256 + immutable asset URLs) on the moving GitHub
-# prerelease `strassen-rc-dev` (--prerelease --latest=false).
+# Publishes Linux x86_64 binaries (`cozy-runtime`, `cozy-llama`, and per-SM CUDA sidecars
+# `libstrassen_kernels_sm*.so`) and an attested `strassen-rc-dev-manifest.json` (per-binary
+# SHA-256 + immutable asset URLs) on the moving GitHub prerelease `strassen-rc-dev`
+# (`--prerelease --latest=false`).
 #
-# Incremental speed: whenever `crates/varena` or `crates/llm` didn't change, `cozy-llama` is
-# reused directly from the prior `strassen-rc-dev` manifest (or seeded from the
-# latest immutable `strassen-v*` release), so routine `cozy-runtime` / `crates/strassen` /
-# `crates/models` updates only compile `cozy-runtime` (~6-7 min with warm rust-cache).
+# Incremental speed:
+# - Whenever `crates/varena` or `crates/llm` didn't change, `cozy-llama` is reused directly from
+#   the prior `strassen-rc-dev` manifest (or seeded from the latest immutable `strassen-v*` release).
+# - Whenever `crates/strassen/csrc/`, `crates/strassen/scripts/build_sidecar.sh`,
+#   `crates/strassen/linux-sm.txt`, and pinned kernel repos didn't change, per-SM CUDA sidecars are
+#   reused directly from the prior `strassen-rc-dev` manifest (or seeded from `strassen-v*`).
+# - Routine Rust-only `cozy-runtime` / `crates/strassen` / `crates/models` updates only compile
+#   `cozy-runtime` (~6-7 min with warm rust-cache).
 #
 # By hand:
 #   gh workflow run strassen-rc-dev.yaml -R cozy-creator/cozy-creator --ref rc/0.29.0
@@ -35,7 +40,7 @@ on:
   workflow_dispatch:
     inputs:
       force_rebuild:
-        description: "Rebuild all binaries (cozy-runtime, cozy-llama) even if unchanged"
+        description: "Rebuild all binaries (cozy-runtime, cozy-llama, per-SM CUDA sidecars) even if unchanged"
         type: boolean
         default: false
       sm_arches:
@@ -65,9 +70,12 @@ jobs:
     outputs:
       runtime_action: ${{ steps.plan.outputs.runtime_action }}
       llama_action: ${{ steps.plan.outputs.llama_action }}
+      sidecars_action: ${{ steps.plan.outputs.sidecars_action }}
       needs_publish: ${{ steps.plan.outputs.needs_publish }}
       sm_arches: ${{ steps.plan.outputs.sm_arches }}
       sm_arches_slug: ${{ steps.plan.outputs.sm_arches_slug }}
+      sidecar_sm_arches: ${{ steps.plan.outputs.sidecar_sm_arches }}
+      sidecar_sm_matrix: ${{ steps.plan.outputs.sidecar_sm_matrix }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -94,6 +102,15 @@ jobs:
             esac
           done
           sm_arches_slug="${arches//,/-}"
+
+          sidecar_arches="$(tr -d '[:space:]' < crates/strassen/linux-sm.txt)"
+          for sm in ${sidecar_arches//,/ }; do
+            case "$sm" in
+              80|86|89|90|100|103|120|121) ;;
+              *) echo "::error::unsupported sidecar SM architecture '$sm' in crates/strassen/linux-sm.txt"; exit 1 ;;
+            esac
+          done
+          sidecar_sm_matrix="$(python3 -c 'import json, sys; print(json.dumps([s for s in sys.argv[1].split(",") if s]))' "$sidecar_arches")"
 
           # Download prior moving manifest (or .old during a concurrent swap) and list existing assets.
           prev_manifest=""
@@ -179,20 +196,115 @@ jobs:
             echo "build"
           }
 
+          extract_kernel_pins() {
+            awk '
+              /^[[:space:]]*repository:[[:space:]]*(cozy-creator\/cozy-runtime|NVIDIA\/cutlass)([[:space:]]*(#.*)?)?$/ {
+                repo = $2
+                next
+              }
+              repo != "" && /^[[:space:]]*ref:[[:space:]]*/ {
+                ref = $2
+                gsub(/["\047]/, "", ref)
+                print repo "=" ref
+                repo = ""
+              }
+            ' | LC_ALL=C sort -u
+          }
+
+          decide_sidecars() {
+            if [ "$FORCE_REBUILD" = "true" ]; then
+              echo "build"
+              return 0
+            fi
+            local head_pins
+            head_pins="$(extract_kernel_pins < .github/workflows/strassen-rc-dev.yaml)"
+            if ! printf '%s\n' "$head_pins" | grep -q '^cozy-creator/cozy-runtime=' || \
+               ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cutlass='; then
+              echo "build"
+              return 0
+            fi
+
+            # Reuse from prior strassen-rc-dev manifest only if EVERY target SM exists, its asset
+            # is still present on the release, and neither csrc/scripts/linux-sm.txt nor pinned
+            # external kernel refs changed since the oldest sidecar commit.
+            local all_present="true"
+            local reuse_ok="true"
+            local sm from old_pins
+            for sm in ${sidecar_arches//,/ }; do
+              from="$(prev_commit "libstrassen_kernels_sm${sm}.so")"
+              if [ -z "$from" ] || ! git rev-parse -q --verify "$from^{commit}" >/dev/null 2>&1; then
+                all_present="false"
+                break
+              fi
+              if ! git diff --quiet "$from" HEAD -- \
+                crates/strassen/csrc/ \
+                crates/strassen/scripts/build_sidecar.sh \
+                crates/strassen/linux-sm.txt; then
+                reuse_ok="false"
+                break
+              fi
+              old_pins="$(git show "$from":.github/workflows/strassen-rc-dev.yaml 2>/dev/null | extract_kernel_pins || true)"
+              if [ "$old_pins" != "$head_pins" ]; then
+                reuse_ok="false"
+                break
+              fi
+            done
+            if [ "$all_present" = "true" ] && [ "$reuse_ok" = "true" ]; then
+              echo "reuse-rc-dev"
+              return 0
+            fi
+
+            # Otherwise seed directly from latest immutable strassen-v* release if all per-SM
+            # sidecars are present and neither csrc/scripts/linux-sm.txt nor pinned kernel refs drifted.
+            if [ -n "$latest_v_tag" ] && git rev-parse -q --verify "$latest_v_tag^{commit}" >/dev/null 2>&1; then
+              local seed_assets seed_ok="true"
+              seed_assets=$(gh release view "$latest_v_tag" -R "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)
+              if ! grep -qxF "STRASSEN-SHA256SUMS" <<< "$seed_assets" || \
+                 ! grep -qxF "STRASSEN-SHA256SUMS.sigstore.jsonl" <<< "$seed_assets"; then
+                seed_ok="false"
+              fi
+              if [ "$seed_ok" = "true" ]; then
+                for sm in ${sidecar_arches//,/ }; do
+                  if ! grep -qxF "libstrassen_kernels_sm${sm}-linux-x86_64.so" <<< "$seed_assets"; then
+                    seed_ok="false"
+                    break
+                  fi
+                done
+              fi
+              if [ "$seed_ok" = "true" ]; then
+                old_pins="$(git show "$latest_v_tag":.github/workflows/strassen-publish.yaml 2>/dev/null | extract_kernel_pins || true)"
+                if [ "$old_pins" = "$head_pins" ] && \
+                   git diff --quiet "$latest_v_tag" HEAD -- \
+                     crates/strassen/csrc/ \
+                     crates/strassen/scripts/build_sidecar.sh \
+                     crates/strassen/linux-sm.txt; then
+                  echo "seed-release:$latest_v_tag"
+                  return 0
+                fi
+              fi
+            fi
+
+            echo "build"
+          }
+
           runtime_action=$(decide "cozy-runtime" "cozy-runtime" "false")
           llama_action=$(decide "cozy-llama" "cozy-llm" "true")
+          sidecars_action=$(decide_sidecars)
 
           needs_publish="false"
-          if [ "$runtime_action" != "reuse-rc-dev" ] || [ "$llama_action" != "reuse-rc-dev" ]; then
+          if [ "$runtime_action" != "reuse-rc-dev" ] || [ "$llama_action" != "reuse-rc-dev" ] || [ "$sidecars_action" != "reuse-rc-dev" ]; then
             needs_publish="true"
           fi
 
           {
             echo "runtime_action=$runtime_action"
             echo "llama_action=$llama_action"
+            echo "sidecars_action=$sidecars_action"
             echo "needs_publish=$needs_publish"
             echo "sm_arches=$arches"
             echo "sm_arches_slug=$sm_arches_slug"
+            echo "sidecar_sm_arches=$sidecar_arches"
+            echo "sidecar_sm_matrix=$sidecar_sm_matrix"
           } >> "$GITHUB_OUTPUT"
 
           {
@@ -202,6 +314,7 @@ jobs:
             echo "|---|---|"
             echo "| \`cozy-runtime\` | \`$runtime_action\` |"
             echo "| \`cozy-llama\` | \`$llama_action\` |"
+            echo "| \`libstrassen_kernels_sm*.so\` (\`$sidecar_arches\`) | \`$sidecars_action\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build-native:
@@ -450,10 +563,117 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  build-sidecars:
+    name: build-sidecars (linux-x86_64 sm${{ matrix.sm }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.sidecars_action == 'build' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:13.2.0-devel-ubuntu24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        sm: ${{ fromJson(needs.plan.outputs.sidecar_sm_matrix) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned cozy-runtime kernels
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: cozy-creator/cozy-runtime
+          ref: b0aa48046191e42d6f70b10334f1e1b95dc15e3c
+          path: third_party/cozy-runtime
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout pinned NVIDIA CUTLASS
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: NVIDIA/cutlass
+          ref: 098de2a652cf8f00fd70b2df54051c7eccbb855a
+          path: third_party/cutlass
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Build per-SM Linux CUDA sidecar
+        shell: bash
+        env:
+          SM: ${{ matrix.sm }}
+        run: |
+          set -euo pipefail
+          nvcc --version
+          stage="dist/sidecars"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          out="$stage/libstrassen_kernels_sm${SM}.so"
+          bash ./crates/strassen/scripts/build_sidecar.sh \
+            --arch "sm${SM}" \
+            --out "$out" \
+            --cozy-runtime-dir "$PWD/third_party/cozy-runtime" \
+            --cutlass-dir "$PWD/third_party/cutlass"
+          chmod 0755 "$out"
+
+          # Verify ABI export and required quantized/CUTLASS/Sol symbols match strassen-publish.yaml.
+          exported_syms="$(nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }')"
+          required_syms=(
+            cozy_kernels_abi_version
+            cozy_int8_rotate_quantize
+            strassen_fp8_quantize
+            strassen_int8_gemv
+            strassen_rms_rope
+          )
+          if [ "$SM" != "103" ]; then
+            required_syms+=(
+              cozy_int8_mma_sync_gemm
+              strassen_w4a8_gemm
+              strassen_conv8
+              strassen_attn_sol_workspace_bytes
+              strassen_attn_sol_bf16
+              strassen_attn_int8_dense_bf16
+            )
+          fi
+          if [ "$SM" -ge 89 ]; then
+            required_syms+=(strassen_attn_fp8_hadamard_quant_bf16)
+          fi
+          case "$SM" in
+            90|100) required_syms+=(strassen_int8_tma_gemm) ;;
+          esac
+          case "$SM" in
+            90|100|103|120|121) required_syms+=(strassen_fp8_gemm) ;;
+          esac
+          case "$SM" in
+            100|103|120|121) required_syms+=(strassen_nvfp4_gemm) ;;
+          esac
+          case "$SM" in
+            120|121) required_syms+=(strassen_svdq_quantize strassen_svdq_gemm) ;;
+          esac
+          for sym in "${required_syms[@]}"; do
+            if ! printf '%s\n' "$exported_syms" | grep -qx "$sym"; then
+              echo "::error::$out is missing expected exported symbol '$sym' for sm${SM}"
+              exit 1
+            fi
+          done
+
+          ldd "$out" || true
+          if ldd "$out" 2>/dev/null | grep -iE 'libpython|libtorch'; then
+            echo "::error::$out unexpectedly links Python or PyTorch"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: strassen-rc-dev-sidecar-sm${{ matrix.sm }}-${{ github.sha }}
+          path: dist/sidecars/
+          if-no-files-found: error
+          retention-days: 3
+
   publish:
     name: publish (strassen-rc-dev)
-    needs: [plan, build-native, build-llama]
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.needs_publish == 'true' && (needs.build-native.result == 'success' || needs.build-native.result == 'skipped') && (needs.build-llama.result == 'success' || needs.build-llama.result == 'skipped') }}
+    needs: [plan, build-native, build-llama, build-sidecars]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.needs_publish == 'true' && (needs.build-native.result == 'success' || needs.build-native.result == 'skipped') && (needs.build-llama.result == 'success' || needs.build-llama.result == 'skipped') && (needs.build-sidecars.result == 'success' || needs.build-sidecars.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -474,11 +694,20 @@ jobs:
           name: strassen-rc-dev-llama-${{ github.sha }}
           path: built
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: ${{ needs.build-sidecars.result == 'success' }}
+        with:
+          pattern: strassen-rc-dev-sidecar-sm*-${{ github.sha }}
+          path: built
+          merge-multiple: true
+
       - id: prepare
         name: Assemble binaries and emit strassen-rc-dev-manifest.json
         env:
           RUNTIME_ACTION: ${{ needs.plan.outputs.runtime_action }}
           LLAMA_ACTION: ${{ needs.plan.outputs.llama_action }}
+          SIDECARS_ACTION: ${{ needs.plan.outputs.sidecars_action }}
+          SIDECAR_SM_ARCHES: ${{ needs.plan.outputs.sidecar_sm_arches }}
         run: |
           set -euo pipefail
           mkdir -p built up seed_cache
@@ -488,7 +717,7 @@ jobs:
           if ! gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" -R "$REPO" --target "$SHA" --prerelease --latest=false \
               --title "Strassen RC-dev builds" \
-              --notes "Moving Strassen RC-dev binaries (cozy-runtime, cozy-llama) for rented pods."
+              --notes "Moving Strassen RC-dev binaries (cozy-runtime, cozy-llama, per-SM CUDA sidecars) for rented pods."
           fi
           gh api -X PATCH "repos/$REPO/git/refs/tags/$RELEASE_TAG" -f sha="$SHA" -F force=true >/dev/null
 
@@ -517,7 +746,34 @@ jobs:
             chmod 0755 "built/$bin_name"
           }
 
+          seed_sidecars() {
+            local seed_tag="$1"
+            local dir="seed_cache/$seed_tag/sidecars"
+            mkdir -p "$dir"
+            local dl_args=(-p STRASSEN-SHA256SUMS -p STRASSEN-SHA256SUMS.sigstore.jsonl)
+            local sm asset
+            for sm in ${SIDECAR_SM_ARCHES//,/ }; do
+              dl_args+=(-p "libstrassen_kernels_sm${sm}-linux-x86_64.so")
+            done
+            gh release download "$seed_tag" -R "$REPO" -D "$dir" --clobber "${dl_args[@]}"
+            gh attestation verify "$dir/STRASSEN-SHA256SUMS" \
+              --repo "$REPO" \
+              --bundle "$dir/STRASSEN-SHA256SUMS.sigstore.jsonl" \
+              --signer-workflow "${REPO}/.github/workflows/strassen-publish.yaml"
+            for sm in ${SIDECAR_SM_ARCHES//,/ }; do
+              asset="libstrassen_kernels_sm${sm}-linux-x86_64.so"
+              local expected actual
+              expected=$(awk -v f="$asset" '{ gsub(/^\*/, "", $2); if ($2 == f) print $1 }' "$dir/STRASSEN-SHA256SUMS" | head -1)
+              [ -n "$expected" ] || { echo "::error::$seed_tag STRASSEN-SHA256SUMS missing $asset"; exit 1; }
+              actual=$(sha256sum "$dir/$asset" | awk '{print $1}')
+              [ "$actual" = "$expected" ] || { echo "::error::$seed_tag $asset sha256 mismatch: $actual != $expected"; exit 1; }
+              cp "$dir/$asset" "built/libstrassen_kernels_sm${sm}.so"
+              chmod 0755 "built/libstrassen_kernels_sm${sm}.so"
+            done
+          }
+
           case "$LLAMA_ACTION" in seed-release:*) seed_binary "${LLAMA_ACTION#seed-release:}" "cozy-llama" ;; esac
+          case "$SIDECARS_ACTION" in seed-release:*) seed_sidecars "${SIDECARS_ACTION#seed-release:}" ;; esac
 
           # Stage immutable commit-stamped asset names for every binary being uploaded this run.
           stage_upload() {
@@ -535,6 +791,9 @@ jobs:
 
           stage_upload "cozy-runtime" "$RUNTIME_ACTION" "$runtime_asset"
           stage_upload "cozy-llama" "$LLAMA_ACTION" "$llama_asset"
+          for sm in ${SIDECAR_SM_ARCHES//,/ }; do
+            stage_upload "libstrassen_kernels_sm${sm}.so" "$SIDECARS_ACTION" "libstrassen_kernels_sm${sm}-${sha8}-linux-x86_64.so"
+          done
 
           # Upload new immutable binary assets BEFORE swapping the manifest so every URL resolves immediately.
           shopt -s nullglob
@@ -547,6 +806,7 @@ jobs:
           PREV_MANIFEST="$prev_manifest" \
           RUNTIME_ASSET="$runtime_asset" \
           LLAMA_ASSET="$llama_asset" \
+          SHA8="$sha8" \
           BASE_URL="$base_url" \
           python3 - <<'PY' > strassen-rc-dev-manifest.json
           import datetime, hashlib, json, os, pathlib, sys
@@ -555,11 +815,20 @@ jobs:
           prev_bins = prev.get("binaries", {}) if isinstance(prev, dict) else {}
           base_url = os.environ["BASE_URL"]
           sha = os.environ["SHA"]
+          sha8 = os.environ["SHA8"]
 
           specs = [
               ("cozy-runtime", os.environ["RUNTIME_ACTION"], os.environ["RUNTIME_ASSET"], "executable"),
               ("cozy-llama", os.environ["LLAMA_ACTION"], os.environ["LLAMA_ASSET"], "executable"),
           ]
+          sidecars_action = os.environ["SIDECARS_ACTION"]
+          for sm in [s.strip() for s in os.environ["SIDECAR_SM_ARCHES"].split(",") if s.strip()]:
+              specs.append((
+                  f"libstrassen_kernels_sm{sm}.so",
+                  sidecars_action,
+                  f"libstrassen_kernels_sm{sm}-{sha8}-linux-x86_64.so",
+                  "library",
+              ))
 
           binaries = {}
           for name, action, asset_name, kind in specs:
@@ -681,6 +950,8 @@ jobs:
                   prefix = "cozy-llama"
               elif name.startswith("libvarena-"):
                   prefix = "libvarena"
+              elif name.startswith("libstrassen_kernels_sm"):
+                  prefix = name.split("-", 1)[0]
               counts[prefix] = counts.get(prefix, 0) + 1
               if counts[prefix] > keep_n:
                   print(name)
@@ -690,5 +961,5 @@ jobs:
           done
 
           gh release edit "$RELEASE_TAG" -R "$REPO" \
-            --notes "Moving Strassen RC-dev builds for $BRANCH at $SHA (cozy-runtime: ${{ needs.plan.outputs.runtime_action }}, cozy-llama: ${{ needs.plan.outputs.llama_action }})."
+            --notes "Moving Strassen RC-dev builds for $BRANCH at $SHA (cozy-runtime: ${{ needs.plan.outputs.runtime_action }}, cozy-llama: ${{ needs.plan.outputs.llama_action }}, sidecars: ${{ needs.plan.outputs.sidecars_action }})."
           echo "Published $RELEASE_TAG for $BRANCH @ ${SHA:0:8}" >> "$GITHUB_STEP_SUMMARY"
