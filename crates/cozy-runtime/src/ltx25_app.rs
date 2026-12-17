@@ -1825,6 +1825,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
             effective_prompt: enhanced_prompt,
         });
     }
+    let steps_executed = cbs.steps_executed;
     let ts_out = ts_res.map_err(|err| Error::Config(err.to_string()))?;
 
     let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
@@ -1870,7 +1871,7 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
         has_audio,
         audio_sample_rate: ts_out.audio_output_sample_rate,
         seed: req.seed,
-        generation: crate::generation::Generation::new(0, false, total_steps as usize, false),
+        generation: crate::generation::Generation::new(0, false, steps_executed, false),
         cancelled: false,
         peak_vram_bytes,
         effective_prompt: enhanced_prompt,
@@ -2111,6 +2112,7 @@ fn execute_ltx25_retake<W: Write + Send>(
     let mut compositor = FrameEditCompositor::new();
     let steps_per_piece = Ltx25CanvasScheduler::distilled_canvas(req.seed).total_steps() as u64;
     let total_steps = (pieces.len() as u64).saturating_mul(steps_per_piece).max(1);
+    let mut steps_executed = 0;
     let mut peak_vram_bytes = 0u64;
 
     for (piece_idx, piece) in pieces.iter().enumerate() {
@@ -2198,6 +2200,7 @@ fn execute_ltx25_retake<W: Write + Send>(
         if let Some(io_err) = cbs.take_io_error() {
             return Err(Error::Io(io_err));
         }
+        steps_executed += cbs.steps_executed;
         if let Some((used, _)) = engine.mem_info() {
             peak_vram_bytes = peak_vram_bytes.max(used);
         }
@@ -2315,7 +2318,7 @@ fn execute_ltx25_retake<W: Write + Send>(
         has_audio,
         audio_sample_rate: out_sr,
         seed: req.seed,
-        generation: crate::generation::Generation::new(0, false, total_steps as usize, false),
+        generation: crate::generation::Generation::new(0, false, steps_executed, false),
         cancelled: false,
         peak_vram_bytes,
         effective_prompt: enhanced_prompt,
@@ -2462,6 +2465,7 @@ fn execute_ltx25_pickup<W: Write + Send>(
     if let Some(io_err) = cbs.take_io_error() {
         return Err(Error::Io(io_err));
     }
+    let steps_executed = cbs.steps_executed;
     let out_sr = vocoder.config().output_sampling_rate;
     if cancel_flag.load(Ordering::Acquire) {
         return Ok(Ltx25Output {
@@ -2551,7 +2555,7 @@ fn execute_ltx25_pickup<W: Write + Send>(
         has_audio,
         audio_sample_rate: out_sr,
         seed: req.seed,
-        generation: crate::generation::Generation::new(0, false, total_steps as usize, false),
+        generation: crate::generation::Generation::new(0, false, steps_executed, false),
         cancelled: false,
         peak_vram_bytes,
         effective_prompt: enhanced_prompt,

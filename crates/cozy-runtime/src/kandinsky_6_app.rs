@@ -1595,7 +1595,7 @@ fn run_kandinsky6_sr_real_gpu_pipeline<W: Write + Send>(
             audio_sample_rate: audio_sr,
             seed: req.seed,
             prompt: req.prompt.clone(),
-            generation: crate::generation::Generation::new(0, false, steps, false),
+            generation: crate::generation::Generation::new(0, false, sr_out.tile_count * steps, false),
             cancelled: false,
             peak_vram_bytes,
         })

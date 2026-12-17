@@ -377,6 +377,7 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
         let total_img_steps = (steps + extra_hires_steps) as u64;
         let step_base = u64::from(img_idx) * total_img_steps;
 
+        let mut steps_executed = 0;
         let gen_res = pipeline.generate_image(
             &ctx,
             &opts,
@@ -399,6 +400,7 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
                 }
             },
             |step_idx, total, step_ms| {
+                steps_executed += 1;
                 let mut sink = progress_sink.borrow_mut();
                 if sink.1.is_none() {
                     if let Err(e) = send_progress_frame(
@@ -452,8 +454,8 @@ pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
             generation: crate::generation::Generation::new(
                 pictures.len(),
                 extras.has_edit_target,
-                total_img_steps as usize,
-                pipeline.config.use_meanflow,
+                steps_executed,
+                pipeline.config.cfg_distilled || pipeline.config.use_meanflow,
             ),
             png_bytes: encoded,
             width: out.width as u32,

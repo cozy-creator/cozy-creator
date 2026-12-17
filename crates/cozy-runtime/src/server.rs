@@ -706,6 +706,35 @@ impl LoadedConstruction {
         self.model.variant_name()
     }
 
+    /// A full/turbo or Ref2VA slot may switch the DiT without replacing this construction.
+    /// Use the load plan only for its own checkpoint and component. For an alternate checkpoint
+    /// inspect its header in memory, counting matrix lanes as the loader does.
+    fn weight_lane(&self, checkpoint: &Checkpoint, component: &str) -> Option<QuantLane> {
+        if checkpoint.id().sha256 == self.primary_checkpoint.id().sha256
+            && component == self.model.component_name()
+        {
+            return self.dit_plan.as_ref().map(|plan| plan.weights.dominant_lane);
+        }
+        let mut counts = BTreeMap::<QuantLane, usize>::new();
+        for tensor in &checkpoint.header().component(component)?.tensors {
+            if tensor.shape.len() == 2
+                && let Ok(lane) = strassen::internal::weights::quant_lane_from_tensor(tensor)
+            {
+                *counts.entry(lane).or_default() += 1;
+            }
+        }
+        counts.into_iter().max_by_key(|(_, n)| *n).map(|(lane, _)| lane)
+    }
+
+    fn h3_weight_lane(
+        &self,
+        invoke: &executor_api::Invoke,
+        trunk: minimax_h3::MinimaxH3Variant,
+    ) -> Option<QuantLane> {
+        let active = select_minimax_h3_checkpoints(self, invoke, trunk).primary?;
+        self.weight_lane(&active, trunk.component_name())
+    }
+
     fn block_count(&self) -> usize {
         self.dit_plan
             .as_ref()
@@ -7633,7 +7662,8 @@ impl ExecutorSession {
                     );
                 }
             };
-            orbit_out.generation.precision = precision;
+            orbit_out.generation.precision =
+                loaded.h3_weight_lane(&invoke, minimax_h3::MinimaxH3Variant::Ref2va);
             if orbit_out.cancelled {
                 return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
             }
@@ -7794,7 +7824,7 @@ impl ExecutorSession {
                 }
             };
 
-            h3_out.generation.precision = precision;
+            h3_out.generation.precision = loaded.h3_weight_lane(&invoke, h3_req.target_trunk());
             if h3_out.cancelled {
                 return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
             }
@@ -8255,7 +8285,7 @@ impl ExecutorSession {
             );
             let _ = fs::remove_dir_all(&work_dir);
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let rvsr_out = match rvsr_res {
+            let mut rvsr_out = match rvsr_res {
                 Ok(out) => out,
                 Err(err) => {
                     return invoke_error_to_frame(
@@ -8268,6 +8298,7 @@ impl ExecutorSession {
                     );
                 }
             };
+            rvsr_out.generation.precision = precision;
             if rvsr_out.cancelled {
                 return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
             }
@@ -8576,8 +8607,17 @@ impl ExecutorSession {
             params.prompt = rewritten;
         }
 
+        let active_lane = match family {
+            ModelFamily::Flux2 | ModelFamily::Flux3Klein | ModelFamily::QwenImage2
+            | ModelFamily::Krea2 | ModelFamily::HunyuanImage3 | ModelFamily::Fibo2
+            | ModelFamily::Ideogram46 => {
+                let (active, _) = select_active_dit_and_vae(loaded, &invoke, params.turbo);
+                loaded.weight_lane(&active, loaded.model.component_name())
+            }
+            _ => precision,
+        };
         for image in &mut outcome.images {
-            image.generation.precision = precision;
+            image.generation.precision = active_lane;
         }
 
         // Write generated WebP/PNG artifacts into `<spool>/image-{i}` and canonical `result.canonical`

@@ -1405,7 +1405,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         if cancel_flag.load(Ordering::Acquire) {
             return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
         }
-        let (denoised_latents, _step_ms, telemetry, _kv_spec) = denoise_res?;
+        let (denoised_latents, step_ms, telemetry, _kv_spec) = denoise_res?;
         peak_vram_bytes = peak_vram_bytes.max(telemetry.scratch_high_water_bytes as u64);
 
         if cancel_flag.load(Ordering::Acquire) {
@@ -1498,7 +1498,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
             generation: crate::generation::Generation::new(
                 ref_sources.len() + usize::from(extras.edit_from_init_image),
                 extras.has_edit_target,
-                steps_per_img as usize,
+                step_ms.len(),
                 params.turbo || pipeline.adapters().pdd_plan().is_some(),
             ),
             png_bytes: encoded_bytes,

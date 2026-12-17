@@ -998,6 +998,8 @@ pub(crate) struct IpcStepCallbacks<'a, W: Write + Send> {
     stage: &'static str,
     step_offset: u64,
     total_override: Option<u64>,
+    /// Actual callbacks from the active scheduler, before batch offsets or UI overrides.
+    pub(crate) steps_executed: usize,
     cancel: Arc<AtomicBool>,
     writer: &'a mut W,
     last_step_at: Instant,
@@ -1018,6 +1020,7 @@ impl<'a, W: Write + Send> IpcStepCallbacks<'a, W> {
             stage,
             step_offset,
             total_override,
+            steps_executed: 0,
             cancel,
             writer,
             last_step_at: Instant::now(),
@@ -1035,6 +1038,7 @@ impl<W: Write + Send> RunCallbacks for IpcStepCallbacks<'_, W> {
         if self.io_error.is_some() || self.cancel.load(Ordering::Acquire) {
             return;
         }
+        self.steps_executed += 1;
         let step_ms = self.last_step_at.elapsed().as_secs_f64() * 1000.0;
         self.last_step_at = Instant::now();
         let pos = self.step_offset + (step as u64);

@@ -347,6 +347,7 @@ impl RelayVsrRequest {
 /// Output produced by `relayvsr`.
 #[derive(Debug, Clone)]
 pub struct RelayVsrOutput {
+    pub(crate) generation: crate::generation::Generation,
     pub mp4_bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -433,6 +434,7 @@ pub fn execute_relayvsr_with_pipeline<W: Write>(
             keyframes_generated: 0,
             warnings: Vec::new(),
             seed: req.seed,
+            generation: Default::default(),
             cancelled: true,
             peak_vram_bytes: 0,
         });
@@ -458,6 +460,7 @@ pub fn execute_relayvsr_with_pipeline<W: Write>(
             keyframes_generated: up.keyframes_generated,
             warnings: up.warnings,
             seed: req.seed,
+            generation: Default::default(),
             cancelled: true,
             peak_vram_bytes: 0,
         });
@@ -481,6 +484,8 @@ pub fn execute_relayvsr_with_pipeline<W: Write>(
         keyframes_generated: up.keyframes_generated,
         warnings: up.warnings,
         seed: req.seed,
+        // The distilled WanVSR pass uses a single fixed diffusion timestep.
+        generation: crate::generation::Generation::new(0, false, 1, false),
         cancelled: false,
         peak_vram_bytes,
     })
@@ -724,7 +729,7 @@ pub fn write_relayvsr_spool_outputs(
             "seed": out.seed,
         },
         "model": variant_name,
-        "metadata": crate::generation::Generation::default().metadata(out.width, out.height),
+        "metadata": out.generation.metadata(out.width, out.height),
         "resolution": req.resolution.as_str(),
         "keyframes_generated": out.keyframes_generated,
         "warnings": out.warnings,

@@ -977,6 +977,7 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
             return Ok((Vec::new(), None, true, peak_vram_bytes));
         }
         let out = gen_res?;
+        let steps_executed = cbs.steps_executed;
         peak_vram_bytes = peak_vram_bytes.max(out.telemetry.scratch_high_water_bytes as u64);
         if let Some((used, _)) = engine.mem_info() {
             peak_vram_bytes = peak_vram_bytes.max(used);
@@ -1020,7 +1021,7 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
             generation: crate::generation::Generation::new(
                 extras.references.len(),
                 extras.has_edit_target,
-                steps_per_img as usize,
+                steps_executed,
                 false,
             ),
             png_bytes: encoded,
