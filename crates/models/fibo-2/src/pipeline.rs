@@ -265,13 +265,51 @@ pub struct Fibo2DenoiseOutput {
     pub cancelled: bool,
 }
 
-/// Output of [`Fibo2Pipeline::generate_rgb8`] / [`Fibo2Pipeline::generate_png`].
+/// Generated Fibo-2 pixels, optionally encoded as a PNG.
 #[derive(Debug, Clone)]
 pub struct Fibo2GenerateOutput {
     pub image: DecodedFlux2Image,
+    /// Empty on cancellation or when the caller requested raw pixels.
     pub png_bytes: Vec<u8>,
     pub steps_executed: usize,
     pub cancelled: bool,
+}
+
+impl Fibo2GenerateOutput {
+    fn cancelled(params: &Fibo2GenerateParams, steps_executed: usize) -> Self {
+        Self {
+            image: DecodedFlux2Image {
+                rgba8: Vec::new(),
+                width: params.width,
+                height: params.height,
+                stats: strassen_media::image::PixelIntegrityStats {
+                    width: params.width,
+                    height: params.height,
+                    elements: 0,
+                    non_finite: 0,
+                    min: 0.0,
+                    max: 0.0,
+                    mean: 0.0,
+                    std: 0.0,
+                },
+            },
+            png_bytes: Vec::new(),
+            steps_executed,
+            cancelled: true,
+        }
+    }
+
+    fn with_png(mut self) -> Result<Self> {
+        if !self.cancelled {
+            self.png_bytes = encode_image_png(&self.image)?;
+        }
+        Ok(self)
+    }
+}
+
+fn encode_image_png(image: &DecodedFlux2Image) -> Result<Vec<u8>> {
+    encode_png_rgba_auto(&image.rgba8, image.width, image.height)
+        .map_err(|e| Error::Kernel(format!("encode PNG failed: {e}")))
 }
 
 /// Strict-FP32 CFG + FlowMatch Euler update executed entirely on-device (GPU or CPU),
@@ -1256,8 +1294,7 @@ impl Fibo2Pipeline {
         cols: usize,
     ) -> Result<(DecodedFlux2Image, Vec<u8>)> {
         let decoded = self.decode_latents_to_rgb8(latents_f32, rows, cols)?;
-        let png = encode_png_rgba_auto(&decoded.rgba8, decoded.width, decoded.height)
-            .map_err(|e| Error::Kernel(format!("encode PNG failed: {e}")))?;
+        let png = encode_image_png(&decoded)?;
         Ok((decoded, png))
     }
 
@@ -1274,37 +1311,67 @@ impl Fibo2Pipeline {
         F: FnMut(usize, usize),
         C: FnMut() -> bool,
     {
+        self.generate_rgba8(params, cond, initial_latents_f32, on_step, is_cancelled)?
+            .with_png()
+    }
+
+    /// Denoise and decode to RGBA8 without encoding a container. The caller can apply
+    /// pixel edits before encoding in its requested format.
+    pub fn generate_rgba8<F, C>(
+        &mut self,
+        params: &Fibo2GenerateParams,
+        cond: &Fibo2DenoiseConditioning,
+        initial_latents_f32: Vec<f32>,
+        on_step: F,
+        is_cancelled: C,
+    ) -> Result<Fibo2GenerateOutput>
+    where
+        F: FnMut(usize, usize),
+        C: FnMut() -> bool,
+    {
         let denoise = self.denoise(params, cond, initial_latents_f32, on_step, is_cancelled)?;
         if denoise.cancelled {
-            return Ok(Fibo2GenerateOutput {
-                image: DecodedFlux2Image {
-                    rgba8: Vec::new(),
-                    width: params.width,
-                    height: params.height,
-                    stats: strassen_media::image::PixelIntegrityStats {
-                        width: params.width,
-                        height: params.height,
-                        elements: 0,
-                        non_finite: 0,
-                        min: 0.0,
-                        max: 0.0,
-                        mean: 0.0,
-                        std: 0.0,
-                    },
-                },
-                png_bytes: Vec::new(),
-                steps_executed: denoise.steps_executed,
-                cancelled: true,
-            });
+            return Ok(Fibo2GenerateOutput::cancelled(
+                params,
+                denoise.steps_executed,
+            ));
         }
-        let (image, png_bytes) =
-            self.decode_latents_to_png(&denoise.latents_f32, denoise.rows, denoise.cols)?;
+        let image =
+            self.decode_latents_to_rgb8(&denoise.latents_f32, denoise.rows, denoise.cols)?;
         Ok(Fibo2GenerateOutput {
             image,
-            png_bytes,
+            png_bytes: Vec::new(),
             steps_executed: denoise.steps_executed,
             cancelled: false,
         })
+    }
+
+    /// Run [`Self::generate_hires_rgba8`] and encode the final image as PNG.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_hires_png<F, C>(
+        &mut self,
+        params: &Fibo2GenerateParams,
+        turbo: bool,
+        base_dims: Option<(u32, u32)>,
+        cond: &Fibo2DenoiseConditioning,
+        pass1_initial_latents_f32: Vec<f32>,
+        on_progress: F,
+        is_cancelled: C,
+    ) -> Result<Fibo2GenerateOutput>
+    where
+        F: FnMut(&str, usize, usize),
+        C: FnMut() -> bool,
+    {
+        self.generate_hires_rgba8(
+            params,
+            turbo,
+            base_dims,
+            cond,
+            pass1_initial_latents_f32,
+            on_progress,
+            is_cancelled,
+        )?
+        .with_png()
     }
 
     /// Native training-free two-stage 2–4 MP high-resolution generation:
@@ -1316,12 +1383,12 @@ impl Fibo2Pipeline {
     ///   `z_{t_start} = (1 - t_start) * x_0_hi + t_start * eps` (`params.seed ^ 0x4849_5245_5302`),
     ///   NTK-by-parts 2D spatial RoPE, Esser log-SNR `mu` + `inverse_exp_shift_schedule`, and
     ///   HiFlow-Lite low-frequency velocity anchoring / HF acceleration.
-    /// - **Final decode:** tiled `Flux2Vae::decode_tokens_to_rgb8` + PNG encode.
+    /// - **Final decode:** tiled `Flux2Vae::decode_tokens_to_rgb8` without container encoding.
     ///
     /// `on_progress(stage, step, total)` emits `"denoising (1 MP)"`, `"upscaling"` (`total == 0`),
     /// and `"refining"`.
     #[allow(clippy::too_many_arguments)]
-    pub fn generate_hires_png<F, C>(
+    pub fn generate_hires_rgba8<F, C>(
         &mut self,
         params: &Fibo2GenerateParams,
         turbo: bool,
@@ -1337,7 +1404,7 @@ impl Fibo2Pipeline {
     {
         if self.vae.is_none() {
             return Err(Error::Unsupported(
-                "Fibo2Pipeline::generate_hires_png requires a loaded Flux2Vae".into(),
+                "Fibo2Pipeline hires generation requires a loaded Flux2Vae".into(),
             ));
         }
         if params.width == 0
@@ -1367,27 +1434,6 @@ impl Fibo2Pipeline {
         let target_rows = (params.height / FIBO2_PIXEL_STRIDE) as usize;
         let target_cols = (params.width / FIBO2_PIXEL_STRIDE) as usize;
 
-        let make_cancelled = |steps_executed: usize| Fibo2GenerateOutput {
-            image: DecodedFlux2Image {
-                rgba8: Vec::new(),
-                width: params.width,
-                height: params.height,
-                stats: strassen_media::image::PixelIntegrityStats {
-                    width: params.width,
-                    height: params.height,
-                    elements: 0,
-                    non_finite: 0,
-                    min: 0.0,
-                    max: 0.0,
-                    mean: 0.0,
-                    std: 0.0,
-                },
-            },
-            png_bytes: Vec::new(),
-            steps_executed,
-            cancelled: true,
-        };
-
         // Pass 1: native 1 MP generation with unmodified RoPE and full step count.
         let pass1_params = Fibo2GenerateParams {
             width: base_w,
@@ -1406,14 +1452,14 @@ impl Fibo2Pipeline {
             &mut is_cancelled,
         )?;
         if pass1.cancelled || is_cancelled() {
-            return Ok(make_cancelled(pass1.steps_executed));
+            return Ok(Fibo2GenerateOutput::cancelled(params, pass1.steps_executed));
         }
 
         // Pixel-space transition: 1 MP VAE decode -> Lanczos-3 RGBA8 upscale -> tiled VAE encode.
         on_progress("upscaling", 0, 0);
         let pass1_img = self.decode_latents_to_rgb8(&pass1.latents_f32, pass1.rows, pass1.cols)?;
         if is_cancelled() {
-            return Ok(make_cancelled(pass1.steps_executed));
+            return Ok(Fibo2GenerateOutput::cancelled(params, pass1.steps_executed));
         }
         let pass1_rgb = pass1_img.to_rgb8();
         let upscaled_rgb8 = resize_lanczos3_rgb8(
@@ -1458,7 +1504,7 @@ impl Fibo2Pipeline {
             )));
         }
         if is_cancelled() {
-            return Ok(make_cancelled(pass1.steps_executed));
+            return Ok(Fibo2GenerateOutput::cancelled(params, pass1.steps_executed));
         }
 
         // Pass 2: high-res refinement with NTK-by-parts RoPE, inverse-exp-shift schedule, and HiFlow-Lite.
@@ -1495,14 +1541,13 @@ impl Fibo2Pipeline {
         )?;
         let total_steps_executed = pass1.steps_executed + pass2.steps_executed;
         if pass2.cancelled || is_cancelled() {
-            return Ok(make_cancelled(total_steps_executed));
+            return Ok(Fibo2GenerateOutput::cancelled(params, total_steps_executed));
         }
 
-        let (image, png_bytes) =
-            self.decode_latents_to_png(&pass2.latents_f32, pass2.rows, pass2.cols)?;
+        let image = self.decode_latents_to_rgb8(&pass2.latents_f32, pass2.rows, pass2.cols)?;
         Ok(Fibo2GenerateOutput {
             image,
-            png_bytes,
+            png_bytes: Vec::new(),
             steps_executed: total_steps_executed,
             cancelled: false,
         })

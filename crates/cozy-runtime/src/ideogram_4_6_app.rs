@@ -880,7 +880,7 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
         }
 
         let mut last_step = Instant::now();
-        let out = pipeline.generate_rgb8(
+        let out = pipeline.generate_rgba8(
             &gen_params,
             &cond,
             init_latents,
@@ -908,21 +908,18 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>
 
         let out_w = out.image.width;
         let out_h = out.image.height;
-        let encoded = if use_shared_edit_preserve {
-            let rgba = maybe_preserve_edit_rgba8(
+        let rgba = if use_shared_edit_preserve {
+            maybe_preserve_edit_rgba8(
                 raw_edit_source.as_ref(),
                 out.image.rgba8,
                 out_w,
                 out_h,
                 "ideogram-4-6",
-            )?;
-            encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?
+            )?
         } else {
-            match extras.output_format {
-                ImageFormat::Png => out.png_bytes,
-                other => encode_rgba_with_format(&out.image.rgba8, out_w, out_h, other)?,
-            }
+            out.image.rgba8
         };
+        let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         images.push(GeneratedImage {
             png_bytes: encoded,
             width: out_w,
