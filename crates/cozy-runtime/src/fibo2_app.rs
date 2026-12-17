@@ -952,7 +952,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         };
         let mut last_step = Instant::now();
         let out = if use_hires {
-            pipeline.generate_hires_png(
+            pipeline.generate_hires_rgba8(
                 &gen_params,
                 params.turbo,
                 Some((pass1_w, pass1_h)),
@@ -1001,7 +1001,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
                     0,
                 );
             }
-            pipeline.generate_png(
+            pipeline.generate_rgba8(
                 &gen_params,
                 &cond,
                 init_noise,
@@ -1042,22 +1042,19 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
             });
             continue;
         }
-        let encoded = if raw_edit_source.is_some() {
-            let rgba = maybe_preserve_edit_rgba8_masked(
+        let rgba = if raw_edit_source.is_some() {
+            maybe_preserve_edit_rgba8_masked(
                 raw_edit_source.as_ref(),
                 outpaint_mask.as_deref(),
                 out.image.rgba8,
                 out_w,
                 out_h,
                 "fibo-2",
-            )?;
-            encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?
+            )?
         } else {
-            match extras.output_format {
-                ImageFormat::Png => out.png_bytes,
-                other => encode_rgba_with_format(&out.image.rgba8, out_w, out_h, other)?,
-            }
+            out.image.rgba8
         };
+        let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         images.push(GeneratedImage {
             png_bytes: encoded,
             width: out_w,

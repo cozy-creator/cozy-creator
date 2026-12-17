@@ -292,10 +292,11 @@ pub struct Ideogram46DenoiseOutput {
     pub cancelled: bool,
 }
 
-/// Output of [`Ideogram46Pipeline::generate_rgb8`].
+/// Generated Ideogram 4.6 pixels, optionally encoded as a PNG.
 #[derive(Debug, Clone)]
 pub struct Ideogram46GenerateOutput {
     pub image: DecodedFlux2Image,
+    /// Empty on cancellation or when the caller requested raw pixels.
     pub png_bytes: Vec<u8>,
     pub steps_executed: usize,
     pub cancelled: bool,
@@ -861,10 +862,42 @@ impl Ideogram46Pipeline {
         )
     }
 
-    /// Full end-to-end generation: denoise -> VAE decode -> optional resize to first reference's
-    /// original size -> optional pixel-space `diff_snapback` -> PNG encode.
+    /// Run [`Self::generate_rgba8`] and encode the final image as PNG.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_rgb8<F, C>(
+        &mut self,
+        params: &Ideogram46GenerateParams,
+        cond: &Ideogram46DenoiseConditioning,
+        initial_latents_f32: Vec<f32>,
+        first_reference: Option<&RgbImage>,
+        snapback_mask: Option<(&[u8], usize, usize)>,
+        on_step: F,
+        is_cancelled: C,
+    ) -> Result<Ideogram46GenerateOutput>
+    where
+        F: FnMut(usize, usize),
+        C: FnMut() -> bool,
+    {
+        let mut out = self.generate_rgba8(
+            params,
+            cond,
+            initial_latents_f32,
+            first_reference,
+            snapback_mask,
+            on_step,
+            is_cancelled,
+        )?;
+        if !out.cancelled {
+            out.png_bytes =
+                encode_png_rgba_auto(&out.image.rgba8, out.image.width, out.image.height)
+                    .map_err(|e| Error::Kernel(e.to_string()))?;
+        }
+        Ok(out)
+    }
+
+    /// Denoise, decode and apply optional pixel-space snapback without encoding a container.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_rgba8<F, C>(
         &mut self,
         params: &Ideogram46GenerateParams,
         cond: &Ideogram46DenoiseConditioning,
@@ -932,11 +965,9 @@ impl Ideogram46Pipeline {
             }
         }
 
-        let png_bytes = encode_png_rgba_auto(&decoded.rgba8, decoded.width, decoded.height)
-            .map_err(|e| Error::Kernel(e.to_string()))?;
         Ok(Ideogram46GenerateOutput {
             image: decoded,
-            png_bytes,
+            png_bytes: Vec::new(),
             steps_executed: denoise_out.steps_executed,
             cancelled: false,
         })
