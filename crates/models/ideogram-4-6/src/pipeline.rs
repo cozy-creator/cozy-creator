@@ -389,6 +389,13 @@ impl Ideogram46Pipeline {
         self
     }
 
+    /// Pre-configure optional Flux2 VAE batch-norm stats before attaching a shared [`Flux2Vae`]
+    /// via [`Self::set_shared_vae`].
+    pub fn with_vae_bn_stats(mut self, bn_stats: Ideogram46Flux2VaeBnStats) -> Self {
+        self.vae_bn_stats = bn_stats;
+        self
+    }
+
     /// Attach a shared resident [`Flux2Vae`] from `SharedFlux2VaeCache` with its optional BN stats.
     pub fn with_shared_vae(
         mut self,

@@ -10,6 +10,7 @@
 //! - Shared 4-for-1 [`minimax_h3::H3ImageVaeBridge`] (`H3VaeEncoder` + `H3ViTDecoder(Image2d)`) +
 //!   PNG / lossless WebP output encoding.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,11 +28,13 @@ use minimax_h3::image_h3::{
     unpatchify_h3_image_rows,
 };
 use minimax_h3::ref2va::DeterministicNormalRng;
-use serde_json::Value;
-use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, QuantPolicy};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
-use strassen::{Error, Result};
+use strassen::{DenoiseGeometry, Error, Result};
 
 use crate::edit_frame::{EditFrame, aspect_ratio_mismatches, prepare_edit_frame};
 use crate::llm_client::{
@@ -46,12 +49,16 @@ use crate::media_io::{
 };
 #[cfg(test)]
 use crate::media_io::is_vram_oom_error;
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
+};
+use crate::server::{GeneratedImage, OutputSchema, send_progress_frame, send_stage_frame};
 #[cfg(feature = "cuda")]
 use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
+use crate::warm_cache::WarmAdapterKey;
 
 #[cfg(feature = "cuda")]
 use minimax_h3::image_h3::MinimaxH3ImageWeights;
@@ -60,7 +67,7 @@ use minimax_h3::video_vae::decoder::{H3DecoderMode, H3ViTDecoder, H3ViTDecoderCo
 #[cfg(feature = "cuda")]
 use minimax_h3::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
 #[cfg(feature = "cuda")]
-use strassen::engine::{Engine, EngineConfig};
+use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
 use tensorfs::store::Checkpoint;
@@ -484,22 +491,6 @@ impl MinimaxH3ImageRequest {
         Ok(())
     }
 
-    pub(crate) fn to_generation_params(&self) -> GenerationParams {
-        GenerationParams {
-            prompt: self.prompt.clone(),
-            negative_prompt: String::new(),
-            width: self.width,
-            height: self.height,
-            steps: H3_IMAGE_STEPS,
-            guidance_scale: 1.0,
-            seed: self.seed,
-            num_images: self.num_images,
-            turbo: true,
-            aspect_ratio: self.aspect_ratio.clone(),
-            adjustments: Vec::new(),
-        }
-    }
-
     pub fn summary_features(&self) -> BTreeMap<String, Value> {
         let mut f = BTreeMap::new();
         f.insert("width".into(), Value::from(self.width));
@@ -736,7 +727,7 @@ fn apply_explicit_h3_image_edit_frame(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
+fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
     request_id: &str,
     req: &MinimaxH3ImageRequest,
     pipeline: &mut MinimaxH3ImagePipeline,
@@ -1298,104 +1289,381 @@ pub(crate) fn build_minimax_h3_image_warm_key(
 
 /// Resident GPU runner for `ModelFamily::MinimaxH3Image` cached across warm invokes.
 #[cfg(feature = "cuda")]
-pub(crate) struct WarmMinimaxH3ImageRunner {
+pub struct WarmMinimaxH3ImageRunner {
     pipeline: MinimaxH3ImagePipeline,
     vae_bridge: H3ImageVaeBridge,
     active_adapters: Vec<WarmAdapterKey>,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmMinimaxH3ImageRunner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.vae_bridge.clear_graph_state();
-        self.pipeline.engine().release_ephemeral_buffers();
-        self.pipeline.engine().reclaim_own_vmm_weights();
+#[cfg(not(feature = "cuda"))]
+pub struct WarmMinimaxH3ImageRunner {
+    _unused: (),
+}
+
+impl Runner for WarmMinimaxH3ImageRunner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            vec![Arc::clone(self.pipeline.engine())]
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(self.pipeline.engine())]
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engines().iter().any(|e| e.use_vmm_streaming())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline
+                .set_loras(set.unwrap_or_else(LoraSet::empty_arc));
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = set;
+        }
+        Ok(())
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.vae_bridge.clear_graph_state();
+            self.pipeline.engine().release_ephemeral_buffers();
+            self.pipeline.engine().reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::MinimaxH3Image`.
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
-    request_id: &str,
-    req: &MinimaxH3ImageRequest,
-    primary_checkpoint: Arc<Checkpoint>,
-    vae_checkpoint: Option<Arc<Checkpoint>>,
-    lora_slots: &[(String, Arc<Checkpoint>, f32)],
-    warm_cache: &ConstructionWarmCache,
-    device: i32,
-    target_devices: &[i32],
-    ulysses_runtime: Option<Arc<UlyssesRuntime>>,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    llm_cfg: &LlmClientConfig,
-    expander_slot: Option<&H3ImageExpanderSlot>,
-    llm_cache: Option<&SharedLlmClientCache>,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
-    let ResolvedH3ImageVae {
-        encoder: enc_source,
-        decoder_checkpoint: dec_ck,
-        decoder_component: dec_comp_name,
-    } = resolve_h3_image_vae_components(&primary_checkpoint, vae_checkpoint.as_ref())?;
+/// Resolve the optional `MiniMax-H3-Image-PE` (`expander`) slot from an [`AppBinding`] ONLY when
+/// `prompt_upsampling` is explicitly enabled, so cold `prompt_upsampling = false` runs never read
+/// checkpoint prompt assets and fire `Request::ModelNeed` for the 29 GB expander.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn resolve_minimax_h3_image_expander_from_binding(
+    bind: &AppBinding<'_>,
+    prompt_upsampling: bool,
+) -> Option<H3ImageExpanderSlot> {
+    if !prompt_upsampling || bind.is_slot_leaf_unbound("expander") {
+        return None;
+    }
+    let active_expander =
+        bind.expander_binding
+            .and_then(|(snap, store, comp, ck)| {
+                match H3ImageExpanderSlot::from_checkpoint(
+                    snap.clone(),
+                    store.clone(),
+                    comp.clone(),
+                    ck,
+                ) {
+                    Ok(slot) => Some(slot),
+                    Err(err) => {
+                        tracing::warn!(
+                            "minimax-h3-image expander asset load failed ({err}); rendering prompt as written"
+                        );
+                        None
+                    }
+                }
+            });
+    if active_expander.is_some() {
+        return active_expander;
+    }
+    match bind.open_invoke_source_checkpoints() {
+        Ok(source_slots) => {
+            for (param, ck) in source_slots {
+                if param.rsplit('.').next().unwrap_or(param.as_str()) != "expander" {
+                    continue;
+                }
+                let Some(manifest) = bind.invoke_sources.get(&param) else {
+                    continue;
+                };
+                let Some(comp) = ck
+                    .header()
+                    .component("model")
+                    .or_else(|| ck.header().components().first())
+                else {
+                    continue;
+                };
+                let store = bind
+                    .invoke_store
+                    .or_else(|| bind.any_slot_store_path())
+                    .or(bind.store_root)
+                    .map(Path::to_path_buf);
+                match H3ImageExpanderSlot::from_checkpoint(
+                    PathBuf::from(manifest.trim()),
+                    store,
+                    comp.name.clone(),
+                    &ck,
+                ) {
+                    Ok(slot) => return Some(slot),
+                    Err(err) => {
+                        tracing::warn!(
+                            "minimax-h3-image on_demand expander asset load failed ({err}); rendering prompt as written"
+                        );
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                "minimax-h3-image on_demand expander open failed ({err}); rendering prompt as written"
+            );
+        }
+    }
+    None
+}
 
-    let quant_policy = QuantPolicy::auto();
-    let requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
-    let warm_key = build_minimax_h3_image_warm_key(
-        device,
-        vram_budget_bytes,
-        &primary_checkpoint.id().sha256,
-        enc_source.as_ref().map(|(ck, _)| ck.id().sha256.as_str()),
-        enc_source.as_ref().map(|(_, name)| name.as_str()),
-        &dec_ck.id().sha256,
-        &dec_comp_name,
-        quant_policy.clone(),
-    );
+/// Strict serde wire schema for `minimax-h3-image` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct MinimaxH3ImageWireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    megapixels: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    num_images: Option<Value>,
+    #[serde(default)]
+    batch_size: Option<Value>,
+    #[serde(default)]
+    prompt_upsampling: Option<Value>,
+    #[serde(default)]
+    edit_frame: Option<Value>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    pictures: Option<Value>,
+    #[serde(default)]
+    references: Option<Value>,
+    #[serde(default)]
+    reference_images: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
+}
 
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::MinimaxH3Image(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::MinimaxH3Image(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmMinimaxH3ImageRunner> {
-            let _ = send_stage_frame(writer, request_id, &format!("loading transformer on GPU {device}"));
-            let engine = Engine::cuda(
-                EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+fn check_minimax_h3_image_retired_fields(payload: &Value) -> std::result::Result<(), String> {
+    if payload
+        .as_object()
+        .is_some_and(|o| o.contains_key("keep_unchanged"))
+    {
+        return Err(
+            "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for MinimaxH3ImageRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["edit_frame", "profile", "attention_backend", "attention_kernel"],
+        );
+        check_minimax_h3_image_retired_fields(&sanitized).map_err(serde::de::Error::custom)?;
+        let _wire: MinimaxH3ImageWireRequest = serde_json::from_value(sanitized.clone())
+            .map_err(serde::de::Error::custom)?;
+        Self::from_payload(&sanitized, "generate", &StagedInputs::empty())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// `ModelApp` implementation for `minimax-h3-image` (`cr-362`).
+pub struct MinimaxH3ImageApp;
+
+const MINIMAX_H3_IMAGE_COMMON_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "aspect_ratio",
+    "megapixels",
+    "width",
+    "height",
+    "seed",
+    "num_images",
+    "batch_size",
+    "prompt_upsampling",
+    "edit_frame",
+    "image",
+    "pictures",
+    "references",
+    "reference_images",
+    "output_format",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const MINIMAX_H3_IMAGE_ENTRYPOINTS: &[EntrypointSchema] = &[EntrypointSchema {
+    name: "generate",
+    aliases: &["", "image"],
+    fields: MINIMAX_H3_IMAGE_COMMON_FIELDS,
+}];
+
+impl ModelApp for MinimaxH3ImageApp {
+    const FAMILY: &'static str = "minimax-h3-image";
+    type Request = MinimaxH3ImageRequest;
+    type Runner = WarmMinimaxH3ImageRunner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: MINIMAX_H3_IMAGE_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1, 2, 4, 8],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        check_minimax_h3_image_retired_fields(&normalized)?;
+        let _wire: MinimaxH3ImageWireRequest = serde_json::from_value(normalized.clone())
+            .map_err(|e| format!("invalid minimax-h3-image request: {e}"))?;
+        let req = MinimaxH3ImageRequest::from_payload(&normalized, entrypoint, staged)?;
+        if matches!(meta.output_schema, Some(OutputSchema::Single(_))) && req.num_images > 1 {
+            return Err(format!(
+                "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                entrypoint, req.num_images
+            ));
+        }
+        let pre_encode_query = if !req.prompt_upsampling && req.references.is_empty() {
+            Some(LlmHiddenStateQuery::minimax_h3_image_qwen3_vl(
+                &req.prompt,
+                Vec::new(),
+                None,
+            ))
+        } else {
+            None
+        };
+        Ok((req, Vec::new(), pre_encode_query))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.resolve_inputs(staged)
+    }
+
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        Some(
+            DenoiseGeometry::image(req.width, req.height)
+                .with_text_tokens(128)
+                .with_reference_tokens(crate::server::estimate_reference_tokens(
+                    req.width,
+                    req.height,
+                    req.references.len() as u32,
+                )),
+        )
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = req.summary_features();
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        features
+    }
+
+    fn key(bind: &AppBinding<'_>, _req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        match resolve_h3_image_vae_components(&bind.primary_checkpoint, bind.vae_checkpoint.as_ref())
+        {
+            Ok(ResolvedH3ImageVae {
+                encoder,
+                decoder_checkpoint,
+                decoder_component,
+            }) => build_minimax_h3_image_warm_key(
+                ctx.device,
+                ctx.vram_budget_bytes,
+                &bind.primary_checkpoint.id().sha256,
+                encoder.as_ref().map(|(ck, _)| ck.id().sha256.as_str()),
+                encoder.as_ref().map(|(_, name)| name.as_str()),
+                &decoder_checkpoint.id().sha256,
+                &decoder_component,
+                QuantPolicy::auto(),
+            ),
+            Err(_) => build_minimax_h3_image_warm_key(
+                ctx.device,
+                ctx.vram_budget_bytes,
+                &bind.primary_checkpoint.id().sha256,
+                None,
+                None,
+                &bind.primary_checkpoint.id().sha256,
+                "missing",
+                QuantPolicy::auto(),
+            ),
+        }
+    }
+
+    fn load(bind: &AppBinding<'_>, _key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            // Fail fast on missing required 2D `vae_decoder`/`vae` BEFORE allocating GPU DiT VRAM.
+            let ResolvedH3ImageVae {
+                decoder_checkpoint: dec_ck,
+                decoder_component: dec_comp_name,
+                ..
+            } = resolve_h3_image_vae_components(
+                &bind.primary_checkpoint,
+                bind.vae_checkpoint.as_ref(),
             )?;
 
-            let dit_comp = primary_checkpoint
+            let dit_comp = bind
+                .primary_checkpoint
                 .component("transformer")
                 .map_err(|e| Error::Weights(e.to_string()))?;
             let cfg = MinimaxH3ImageConfig::from_component(dit_comp)
                 .map_err(|e| Error::Config(e.to_string()))?;
-            let dit_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(&primary_checkpoint),
-                "transformer",
-                quant_policy.clone(),
-            )?
-            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-            let weights = MinimaxH3ImageWeights::load(&cfg, &dit_loader)?;
-            let lora_set =
-                crate::lora_slots::load_transformer_lora_set("minimax-h3-image", lora_slots)?;
-            let pipeline =
-                MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights).with_loras(lora_set);
-
-            let _ = send_stage_frame(writer, request_id, &format!("loading decoder on GPU {device}"));
             let dec_comp = dec_ck
                 .component(&dec_comp_name)
                 .map_err(|e| Error::Weights(e.to_string()))?;
@@ -1403,6 +1671,24 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
                 .map_err(|e| {
                     Error::Config(format!("minimax-h3-image VAE 2D decoder config: {e}"))
                 })?;
+
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
+            )?;
+            let quant_policy = QuantPolicy::auto();
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&bind.primary_checkpoint),
+                "transformer",
+                quant_policy.clone(),
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let weights = MinimaxH3ImageWeights::load(&cfg, &dit_loader)?;
+            let pipeline = MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights);
+
             let dec_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
                 dec_ck,
@@ -1418,88 +1704,154 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
             Ok(WarmMinimaxH3ImageRunner {
                 pipeline,
                 vae_bridge,
-                active_adapters: requested_adapters.clone(),
+                active_adapters: Vec::new(),
             })
-        },
-    )?;
-    if lease.active_adapters != requested_adapters {
-        let t_swap = Instant::now();
-        let lora_set =
-            crate::lora_slots::load_transformer_lora_set("minimax-h3-image", lora_slots)?;
-        lease.pipeline.set_loras(lora_set);
-        lease.active_adapters = requested_adapters.clone();
-        tracing::info!(
-            lora_slots = lora_slots.len(),
-            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-            "minimax-h3-image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-        );
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, ctx);
+            Err(Error::Unsupported(
+                "minimax-h3-image requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
     }
 
-    // Lazily load `H3VaeEncoder` ONLY when reference images are supplied (pure T2I skips
-    // downloading `vae_encoder` weights in Calcifer).
-    if !req.references.is_empty() && !lease.vae_bridge.has_encoder() {
-        let (enc_ck, enc_comp_name) = enc_source.ok_or_else(|| {
-            Error::Config(
-                "minimax-h3-image reference request requires `vae_encoder` weights, but no `vae_encoder`/`vae` component was bound in Load.models"
-                    .into(),
-            )
-        })?;
-        let enc_loader = WeightLoader::from_checkpoint_live(
-            Arc::clone(lease.pipeline.engine()),
-            enc_ck,
-            &enc_comp_name,
-            QuantPolicy::force_bf16(),
-        )?;
-        let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &enc_loader).map_err(
-            |e| {
-                Error::Config(format!(
-                    "minimax-h3-image VAE encoder init for reference request (component `{enc_comp_name}`): {e}"
-                ))
-            },
-        )?;
-        lease.vae_bridge.set_encoder(encoder);
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let bind = ctx.binding();
+            let ResolvedH3ImageVae {
+                encoder: enc_source,
+                ..
+            } = resolve_h3_image_vae_components(
+                &bind.primary_checkpoint,
+                bind.vae_checkpoint.as_ref(),
+            )?;
+
+            let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+                &bind.primary_checkpoint,
+                bind.active_slots()
+                    .filter(|(k, _)| !matches!(k.rsplit('.').next().unwrap_or(k), "full" | "model")),
+            );
+            let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set =
+                    crate::lora_slots::load_transformer_lora_set("minimax-h3-image", &lora_slots)?;
+                runner.pipeline.set_loras(lora_set);
+                runner.active_adapters = requested_adapters;
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "minimax-h3-image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+
+            // Lazily load `H3VaeEncoder` ONLY when reference images are supplied (pure T2I skips
+            // downloading `vae_encoder` weights in Calcifer).
+            if !req.references.is_empty() && !runner.vae_bridge.has_encoder() {
+                let (enc_ck, enc_comp_name) = enc_source.ok_or_else(|| {
+                    Error::Config(
+                        "minimax-h3-image reference request requires `vae_encoder` weights, but no `vae_encoder`/`vae` component was bound in Load.models"
+                            .into(),
+                    )
+                })?;
+                let enc_loader = WeightLoader::from_checkpoint_live(
+                    Arc::clone(runner.pipeline.engine()),
+                    enc_ck,
+                    &enc_comp_name,
+                    QuantPolicy::force_bf16(),
+                )?;
+                let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &enc_loader)
+                    .map_err(|e| {
+                        Error::Config(format!(
+                            "minimax-h3-image VAE encoder init for reference request (component `{enc_comp_name}`): {e}"
+                        ))
+                    })?;
+                runner.vae_bridge.set_encoder(encoder);
+            }
+
+            let active_expander =
+                resolve_minimax_h3_image_expander_from_binding(bind, req.prompt_upsampling);
+            let llm_cfg = ctx
+                .llm_cfg()
+                .ok_or_else(|| Error::Config("minimax-h3-image RunCtx missing llm_cfg".into()))?
+                .clone();
+            let llm_cache = ctx.llm_cache();
+            let _incoming_engine_guard = llm_cache.map(|cache| {
+                cache.register_incoming_engine_scoped(Arc::clone(runner.pipeline.engine()))
+            });
+
+            let policies = ctx.policies().clone();
+            let target_devices = ctx.target_devices();
+            let effective_devices: Vec<i32> = if target_devices.is_empty() {
+                vec![policies.device]
+            } else {
+                target_devices.to_vec()
+            };
+            let multi_gpu_cfg = if effective_devices.len() > 1 {
+                ctx.ulysses_runtime().map(|rt| H3ImageMultiGpuConfig {
+                    target_devices: &effective_devices,
+                    ulysses_runtime: rt,
+                    primary_checkpoint: Arc::clone(&bind.primary_checkpoint),
+                    lora_slots: lora_slots.clone(),
+                    requested_adapters: runner.active_adapters.clone(),
+                    vram_budget_bytes: policies.vram_budget_bytes,
+                    vram_cap_bytes: policies.vram_cap_bytes,
+                    sidecar_path: &policies.sidecar_path,
+                    quant_policy: QuantPolicy::auto(),
+                })
+            } else {
+                runner.pipeline.set_dist(None);
+                None
+            };
+
+            let request_id = ctx.request_id().to_owned();
+            let cancel_flag = ctx.cancel_token();
+            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
+                execute_minimax_h3_image_with_components_inner(
+                    &request_id,
+                    &req,
+                    &mut runner.pipeline,
+                    &mut runner.vae_bridge,
+                    &llm_cfg,
+                    active_expander.as_ref(),
+                    llm_cache,
+                    multi_gpu_cfg.as_ref(),
+                    cancel_flag,
+                    ctx.writer_mut(),
+                )?;
+            if cancelled {
+                return Ok(AppOutputs::Cancelled { peak_vram_bytes });
+            }
+            let final_prompt = rewritten_prompt.unwrap_or(req.prompt);
+            let (out_w, out_h) = images
+                .first()
+                .map_or((req.width, req.height), |img| (img.width, img.height));
+            Ok(AppOutputs::GeneratedImages {
+                images,
+                format: req.output_format,
+                prompt: final_prompt,
+                width: out_w,
+                height: out_h,
+                steps: H3_IMAGE_STEPS,
+                guidance_scale: 1.0,
+                seed: req.seed,
+                peak_vram_bytes,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "minimax-h3-image requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
     }
-
-    // Register the active engine (including freshly built cold runners) while leased so
-    // `ensure_vram_for_llm_load` and `LlmClientCheckout::drop` account for its live VRAM across
-    // `cozy-llama` calls.
-    let _incoming_engine_guard = llm_cache
-        .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(lease.pipeline.engine())));
-
-    let multi_gpu_cfg = if target_devices.len() > 1 {
-        ulysses_runtime.map(|rt| H3ImageMultiGpuConfig {
-            target_devices,
-            ulysses_runtime: rt,
-            primary_checkpoint: Arc::clone(&primary_checkpoint),
-            lora_slots: lora_slots.to_vec(),
-            requested_adapters: lease.active_adapters.clone(),
-            vram_budget_bytes,
-            vram_cap_bytes,
-            sidecar_path,
-            quant_policy: QuantPolicy::auto(),
-        })
-    } else {
-        lease.pipeline.set_dist(None);
-        None
-    };
-
-    let res = {
-        let warm = &mut *lease;
-        execute_minimax_h3_image_with_components_inner(
-            request_id,
-            req,
-            &mut warm.pipeline,
-            &mut warm.vae_bridge,
-            llm_cfg,
-            expander_slot,
-            llm_cache,
-            multi_gpu_cfg.as_ref(),
-            cancel_flag,
-            writer,
-        )
-    };
-    lease.finish_result(&res);
-    res
 }
 
 #[cfg(test)]
