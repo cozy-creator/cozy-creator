@@ -6,8 +6,8 @@ name: strassen-publish
 # Usage:
 #   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref rc/0.29.0                                   # dry-run (artifacts only)
 #   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref rc/0.29.0 -f tag=strassen-rc-0.29.0         # rolling Strassen RC prerelease
-#   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref strassen-v0.29.0 -f tag=strassen-v0.29.0    # versioned candidate prerelease
-#   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref rc/0.29.0 -f tag=strassen-v0.29.5 -f reuse_sidecars_from=strassen-v0.29.4  # Rust-only fast release reusing verified sidecars
+#   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref strassen-v0.29.0 -f tag=strassen-v0.29.0    # versioned candidate prerelease (must run from refs/tags/strassen-v*)
+#   gh workflow run strassen-publish.yaml -R cozy-creator/cozy-creator --ref strassen-v0.29.5 -f tag=strassen-v0.29.5 -f reuse_sidecars_from=strassen-v0.29.4  # Rust-only fast release reusing verified sidecars
 #   git tag strassen-v0.29.0 && git push origin strassen-v0.29.0                                                         # candidate prerelease
 #
 # Releases created here use the isolated `strassen-v*` / `strassen-rc-*` tag namespace (matching
@@ -115,7 +115,24 @@ jobs:
           publishing="false"
           if [ -n "$tag" ]; then
             case "$tag" in
-              strassen-v* | strassen-rc-*) ;;
+              strassen-v*)
+                # xs-248: versioned strassen-v* releases are immutable and must be built/signed on their exact git tag.
+                if [ "$GITHUB_REF" != "refs/tags/$tag" ]; then
+                  echo "::error::versioned release '$tag' must run from refs/tags/$tag (got $GITHUB_REF); push the tag or dispatch with --ref $tag"
+                  exit 1
+                fi
+                tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" -q .sha 2>/dev/null || true)
+                if [ -z "$tag_commit" ] || [ "$tag_commit" != "$GITHUB_SHA" ]; then
+                  echo "::error::git tag '$tag' resolves to '${tag_commit:-<missing>}', expected GITHUB_SHA '$GITHUB_SHA'"
+                  exit 1
+                fi
+                if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                  echo "::error::release '$tag' already exists; versioned strassen-v* releases are immutable and cannot be overwritten"
+                  exit 1
+                fi
+                ;;
+              strassen-rc-*)
+                ;;
               *)
                 echo "::error::tag '$tag' must be in the isolated strassen-v* or strassen-rc-* namespace (v* and rc-* belong to cozy-publish.yaml and rc-dev.yaml)"
                 exit 1
@@ -1729,17 +1746,9 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            notes="Native zero-Python Rust Strassen runtime (cozy-runtime, cozy-llm) and per-SM CUDA sidecars built from $GITHUB_SHA (xs-235)."
-            if [ -n "${REUSE_TAG:-}" ]; then
-              notes="$notes CUDA sidecars reused (Sigstore + SHA-256 verified) from $REUSE_TAG."
-            fi
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --prerelease \
-              --latest=false \
-              --title "Strassen Native Runtime $TAG (candidate)" \
-              --notes "$notes"
+          notes="Native zero-Python Rust Strassen runtime (cozy-runtime, cozy-llm) and per-SM CUDA sidecars built from $GITHUB_SHA (xs-235)."
+          if [ -n "${REUSE_TAG:-}" ]; then
+            notes="$notes CUDA sidecars reused (Sigstore + SHA-256 verified) from $REUSE_TAG."
           fi
 
           # Upload binaries, sidecars, and per-asset checksums first; publish STRASSEN-SHA256SUMS last.
@@ -1751,11 +1760,45 @@ jobs:
               *) upload_files+=("$f") ;;
             esac
           done
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- "${upload_files[@]}"
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- STRASSEN-SHA256SUMS.sigstore.jsonl
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- STRASSEN-SHA256SUMS
 
           # Isolated strassen-v* / strassen-rc-* releases also expose standard SHA256SUMS.
           cp STRASSEN-SHA256SUMS SHA256SUMS
           cp STRASSEN-SHA256SUMS.sigstore.jsonl SHA256SUMS.sigstore.jsonl
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- SHA256SUMS.sigstore.jsonl SHA256SUMS
+
+          case "$TAG" in
+            strassen-v*)
+              # xs-248: versioned releases are strictly immutable — never overwrite an existing release or pass --clobber.
+              if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                echo "::error::release '$TAG' already exists; refusing to overwrite immutable strassen-v* release"
+                exit 1
+              fi
+              gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+                --target "$GITHUB_SHA" \
+                --prerelease \
+                --latest=false \
+                --title "Strassen Native Runtime $TAG (candidate)" \
+                --notes "$notes"
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" -- "${upload_files[@]}"
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" -- STRASSEN-SHA256SUMS.sigstore.jsonl
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" -- STRASSEN-SHA256SUMS
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" -- SHA256SUMS.sigstore.jsonl SHA256SUMS
+              ;;
+            strassen-rc-*)
+              if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+                  --target "$GITHUB_SHA" \
+                  --prerelease \
+                  --latest=false \
+                  --title "Strassen Native Runtime $TAG (candidate)" \
+                  --notes "$notes"
+              fi
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- "${upload_files[@]}"
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- STRASSEN-SHA256SUMS.sigstore.jsonl
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- STRASSEN-SHA256SUMS
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- SHA256SUMS.sigstore.jsonl SHA256SUMS
+              ;;
+            *)
+              echo "::error::unexpected Strassen release tag '$TAG'"
+              exit 1
+              ;;
+          esac

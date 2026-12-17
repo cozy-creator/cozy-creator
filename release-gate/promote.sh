@@ -1,8 +1,8 @@
 #!/bin/bash
-# promote.sh [--dry-run] [--phases LIST] [--images '<profile>=sha256:<hex> …'] <release-gate run id> | --record <URL> <gate dir>...:
-# Promote a verified release-gate candidate set (cozy, strassen, models, worker images) using release-gate/verify.sh.
+# promote.sh [--dry-run] [--phases LIST] [--images '<profile>=sha256:<hex> …'] <release-gate run id>...:
+# Promote a verified release-gate candidate set (cozy, strassen, models, worker images) using release-gate/verify.sh --release.
 # --phases cozy,models,images (default all). Retired legacy Python phases/flags (--packages, --packages-ref, pypi)
-# fail loudly (exit 2).
+# and the bare-URL --record bypass fail loudly (exit 2).
 set -euo pipefail
 DRY= IMAGES= ALL=cozy,models,images
 PHASES=$ALL
@@ -14,6 +14,9 @@ while [ $# -gt 0 ]; do
     --packages|--packages-ref)
       echo "error: $1 is retired; built-in packages ship directly inside unified Rust cozy + strassen" >&2
       exit 2 ;;
+    --record)
+      echo "error: --record <URL> bypass is retired (xs-249); pass numeric release-gate.yml run ID(s) verified by verify.sh --release" >&2
+      exit 2 ;;
     *) break ;;
   esac
 done
@@ -22,14 +25,12 @@ IFS=, read -r -a named <<< "$PHASES"
 [ ${#named[@]} -gt 0 ] || { echo "--phases takes $ALL: none named" >&2; exit 2; }
 for p in "${named[@]}"; do [[ ,$ALL, == *",$p,"* ]] || { echo "--phases takes $ALL (legacy pypi/packages/smoke retired): no '$p'" >&2; exit 2; }; done
 want() { [[ ,$PHASES, == *",$1,"* ]]; }
-if [ "${1:-}" = --record ]; then
-  gate=${2:-}; shift 2
-  [[ $gate == https://* ]] && [ $# -gt 0 ] || { echo "--record <URL> <gate dir>...: the hand gate's dirs and where their result is recorded" >&2; exit 2; }
-else
-  [ $# -eq 1 ] && [[ $1 =~ ^[0-9]+$ ]] || { sed -n '2,5s/^# \{0,1\}//p' "$0" >&2; exit 2; }
-  gate=$1
-fi
-set_=$("$HERE/verify.sh" "$@")
+[ $# -gt 0 ] || { sed -n '2,5s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+for id in "$@"; do
+  [[ $id =~ ^[0-9]+$ ]] || { echo "error: gate must be numeric release-gate.yml run ID(s), not '$id' (bare URLs are refused)" >&2; exit 2; }
+done
+gates="$*"
+set_=$("$HERE/verify.sh" --release "$@")
 field() { jq -r ".$1 // empty" <<< "$set_"; }
 mapfile -t models < <(jq -r '.models[]?' <<< "$set_")
 if want images && [ -n "$(field cozy_sha256)$(field strassen_sha256)" ] && [ -z "$IMAGES" ]; then
@@ -86,7 +87,7 @@ go() {
 run() { echo "+ $*"; [ -n "$DRY" ] || "$@"; }
 c=$(field cozy)
 if want cozy && [ -n "$(field cozy_sha256)" ] && [ "$(gh release view "v$c" -R cozy-creator/cozy-creator --json isPrerelease -q .isPrerelease 2>/dev/null)" = true ]; then
-  go cozy-creator/cozy-creator cozy-promote.yaml -f tag="v$c" -f gate="$gate"
+  go cozy-creator/cozy-creator cozy-promote.yaml -f tag="v$c" -f gate="$gates"
 fi
 if want models; then
   for m in "${models[@]}"; do

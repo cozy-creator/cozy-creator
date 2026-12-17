@@ -305,7 +305,7 @@ impl Machines {
                             .next(format!("cozy machine update {}", m.name)));
                     };
                     named.push(format!("{member} {version} (RC)"));
-                    (crate::rc::held_cozy(&build, &url).await?, "RC")
+                    (crate::rc::held_cozy(&sums.rc, &build, &url).await?, "RC")
                 }
                 Component::Version(version) => {
                     let version = release(&version)?;

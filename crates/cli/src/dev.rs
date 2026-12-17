@@ -68,7 +68,47 @@ pub(crate) fn admit(matches: &clap::ArgMatches, dev: bool) -> Result<(), Error> 
         return Err(Error::new(Kind::Usage, "dev_only", format!("`cozy {} {spelled}` is dev-only", path.join(" ")))
             .remedy("put `dev = true` at the top of ~/.cozy/config.toml"));
     }
+    // xs-248: `cozy machine update --engine/--strassen <path>` (local binaries, archives, or checkouts)
+    // is dev-only; signed release versions (`0.29.0`, `strassen-v0.29.15`) remain available to all users.
+    if let Some(update) = matches
+        .subcommand_matches("machine")
+        .and_then(|m| m.subcommand_matches("update"))
+    {
+        if let Some(val) = update.get_one::<String>("engine") {
+            if is_dev_engine_path(val) {
+                return Err(Error::new(
+                    Kind::Usage,
+                    "dev_only",
+                    "`cozy machine update --engine <path>` is dev-only".to_owned(),
+                )
+                .remedy("put `dev = true` at the top of ~/.cozy/config.toml"));
+            }
+        }
+        if let Some(val) = update.get_one::<String>("strassen") {
+            if is_dev_strassen_path(val) {
+                return Err(Error::new(
+                    Kind::Usage,
+                    "dev_only",
+                    "`cozy machine update --strassen <path>` is dev-only".to_owned(),
+                )
+                .remedy("put `dev = true` at the top of ~/.cozy/config.toml"));
+            }
+        }
+    }
     Ok(())
+}
+
+fn looks_like_local_path(val: &str) -> bool {
+    let p = std::path::Path::new(val);
+    p.exists() || val.contains(['/', '\\']) || val.starts_with('.') || val.starts_with('~')
+}
+
+fn is_dev_engine_path(val: &str) -> bool {
+    looks_like_local_path(val)
+}
+
+fn is_dev_strassen_path(val: &str) -> bool {
+    !platform::release::strassen_tag_valid(val) || std::path::Path::new(val).exists()
 }
 
 #[cfg(test)]
@@ -103,6 +143,34 @@ mod tests {
             .try_get_matches_from(["cozy", "machine", "update", "pod", "--engine", "0.29.0"])
             .unwrap();
         admit(&released, false).unwrap();
+        let released_strassen = hide(crate::Cli::command())
+            .try_get_matches_from([
+                "cozy",
+                "machine",
+                "update",
+                "pod",
+                "--strassen",
+                "strassen-v0.29.15",
+            ])
+            .unwrap();
+        admit(&released_strassen, false).unwrap();
+
+        for argv in [
+            vec!["cozy", "machine", "update", "pod", "--engine", "./target/release/cozy"],
+            vec!["cozy", "machine", "update", "pod", "--engine", "."],
+            vec!["cozy", "machine", "update", "pod", "--strassen", "./target/release"],
+            vec!["cozy", "machine", "update", "pod", "--strassen", "/tmp/cozy-runtime"],
+        ] {
+            let local_path = hide(crate::Cli::command())
+                .try_get_matches_from(argv.clone())
+                .unwrap();
+            assert_eq!(
+                admit(&local_path, false).unwrap_err().code,
+                "dev_only",
+                "expected dev_only refusal for {argv:?}"
+            );
+            admit(&local_path, true).unwrap();
+        }
     }
 
     #[test]

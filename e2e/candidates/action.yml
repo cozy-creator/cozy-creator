@@ -55,20 +55,20 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: astral-sh/setup-uv@v7
+    - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
     # e2e/hubcheck, which the suites put between cozy and the Hub (lib.sh).
-    - uses: actions/setup-go@v5
+    - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
       with:
         go-version-file: ${{ github.action_path }}/../hubcheck/go.mod
         cache-dependency-path: ${{ github.action_path }}/../hubcheck/go.sum
     - if: inputs.from == '' || inputs.repo == 'packages'
-      uses: actions/checkout@v5
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         repository: cozy-creator/${{ inputs.repo }}
         ref: ${{ inputs.ref }}
         path: .src
     - if: inputs.repo != 'packages'
-      uses: actions/checkout@v5
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         repository: cozy-creator/packages
         ref: ${{ inputs.packages_ref }}
@@ -77,24 +77,24 @@ runs:
       shell: bash
       run: echo "PACKAGES_MASTER=.pkgs" >> "$GITHUB_ENV"
     - if: inputs.from == 'artifacts'
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         pattern: candidate-*
         merge-multiple: true
         path: ${{ runner.temp }}/candidates
     - if: inputs.from == 'native-artifact' && inputs.engine == '' && inputs.release == ''
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         name: ${{ inputs.native_artifact }}
         path: ${{ runner.temp }}/candidates
     - if: inputs.from == '' && inputs.repo != 'cozy-creator'
-      uses: actions/checkout@v5
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         repository: cozy-creator/cozy-creator
         ref: ${{ inputs.stack_ref }}
         path: .stack
     - if: inputs.from == '' && inputs.repo != 'cozy-runtime'
-      uses: actions/checkout@v5
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         repository: cozy-creator/cozy-runtime
         ref: ${{ inputs.runtime_ref }}
@@ -105,7 +105,7 @@ runs:
     # Native-only CLI jobs still publish source packages into their isolated Hub.
     # Their reader uses the same Runtime source even though they run no models.
     - if: inputs.from == 'native-artifact' && inputs.runtime == ''
-      uses: actions/checkout@v5
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         repository: cozy-creator/cozy-runtime
         ref: ${{ inputs.repo == 'cozy-runtime' && inputs.ref || inputs.runtime_ref }}
@@ -124,17 +124,17 @@ runs:
         CREATOR: ${{ inputs.repo == 'cozy-creator' && '.src' || '.stack' }}
       run: bash "${{ github.action_path }}/build.sh" cozy "$CREATOR" "$RUNNER_TEMP/candidates" > /dev/null
     - if: inputs.from == '' && (steps.reuse.outputs.name == '' || runner.os == 'Linux')
-      uses: Swatinem/rust-cache@v2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         workspaces: ${{ inputs.repo == 'cozy-creator' && '.src' || '.stack' }} -> target
         save-if: ${{ github.ref == 'refs/heads/master' }}
     # The page cozy embeds; build.sh builds it. A ref from before web/app has none.
     - if: inputs.from == '' && inputs.engine == '' && inputs.release == '' && steps.reuse.outputs.name == '' && hashFiles(format('{0}/web/app/package.json', inputs.repo == 'cozy-creator' && '.src' || '.stack')) != ''
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
       with:
         node-version: 24
     - if: inputs.from == '' && inputs.engine == '' && inputs.release == '' && steps.reuse.outputs.name == '' && hashFiles(format('{0}/web/app/package.json', inputs.repo == 'cozy-creator' && '.src' || '.stack')) != ''
-      uses: pnpm/setup@v1
+      uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
       with:
         package-json-file: ${{ inputs.repo == 'cozy-creator' && '.src' || '.stack' }}/web/app/package.json
         install: false
@@ -146,7 +146,7 @@ runs:
         CREATOR: ${{ inputs.repo == 'cozy-creator' && '.src' || '.stack' }}
       run: bash "${{ github.action_path }}/build.sh" cozy "$CREATOR" "$RUNNER_TEMP/candidates" > /dev/null
     - if: steps.cozy.outputs.name != '' && runner.os != 'Linux'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: ${{ steps.cozy.outputs.name }}
         path: ${{ runner.temp }}/candidates
@@ -157,7 +157,7 @@ runs:
     # Where this OS runs no models, its rental (e2e/release) takes this run's Linux Engine: the candidate job's build.
     - if: runner.os != 'Linux' && inputs.engine == '' && inputs.release == ''
       continue-on-error: true
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         pattern: candidate-cozy-*
         merge-multiple: true

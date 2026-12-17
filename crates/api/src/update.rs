@@ -134,14 +134,21 @@ pub fn parse_rc_release(
 }
 
 /// Reads the rolling RC prerelease `SHA256SUMS` (falling back to `SHA256SUMS.old` while CI swaps
-/// the index) and returns the newest `cozy` build for this host platform.
+/// the index), verifies its Sigstore attestation bundle (`SHA256SUMS.sigstore.jsonl` signed by
+/// `rc-dev.yaml` on `refs/heads/rc/<rc>`), and returns the newest `cozy` build for this host
+/// platform (xs-248).
 pub async fn rc_release(dir: &str, rc_version: &str) -> Result<RcRelease, Error> {
+    let rc = normalize_rc_tag(rc_version)?;
     let (index, sums) = rc_sums_text(dir).await?;
-    parse_rc_release(rc_version, &sums, &index, &current_platform())
+    let (bundles_url, bundles_text) = rc_sums_bundles_text(dir).await?;
+    crate::prerelease::verify_rc_sums(&rc, &sums, &bundles_url, &bundles_text)?;
+    parse_rc_release(&rc, &sums, &index, &current_platform())
 }
 
-/// Downloads, SHA-256-verifies, probes (`--version`), and atomically swaps a rolling RC `cozy`
-/// binary into `binary`, keeping the previous binary beside it as `.cozy-previous`.
+/// Verifies the per-file Sigstore attestation bundle (`<file>.sigstore.jsonl`, signed by
+/// `rc-dev.yaml` on `refs/heads/rc/<rc>` at the build's `+g<sha8>` commit), downloads,
+/// SHA-256-verifies, probes (`--version`), and atomically swaps a rolling RC `cozy` binary into
+/// `binary`, keeping the previous binary beside it as `.cozy-previous` (xs-248).
 pub async fn install_rc(
     dir: &str,
     release: &RcRelease,
@@ -172,12 +179,30 @@ pub async fn install_rc(
         .tempfile_in(folder)
         .map_err(|e| unwritable(binary, "write next to", e))?;
     let url = format!("{dir}/{}", release.file);
+    let bundles_url = format!("{dir}/{}", crate::prerelease::rc_build_bundle_asset(&release.file));
+    let bundles_text = text(&bundles_url).await.map_err(|e| {
+        if e.code == "release_not_found" {
+            Error::new(
+                Kind::Validation,
+                "unattested",
+                format!("rolling RC build {} has no Sigstore bundle at {bundles_url}", release.file),
+            )
+        } else {
+            e
+        }
+    })?;
+    let build = crate::prerelease::Build {
+        file: release.file.clone(),
+        sha256: release.sha256.clone(),
+        version: release.version.clone(),
+    };
+    let verified = crate::prerelease::verify_rc_build(&release.rc, &build, &bundles_url, &bundles_text)?;
     let part =
         part_file(folder, &release.sha256).map_err(|e| unwritable(binary, "write next to", e))?;
     let (archive, sha256) = tensorfs::fetch::get_pinned_into(&url, &part, moved)
         .await
         .map_err(|e| unavailable(&url, e))?;
-    let installed = verify_and_install_rc_file(release, archive, &sha256, &url, binary);
+    let installed = verify_and_install_rc_file(release, archive, &sha256, &url, binary, &verified.signer);
     drop(part);
     installed
 }
@@ -375,6 +400,7 @@ fn verify_and_install_rc_file(
     actual_sha256: &str,
     url: &str,
     binary: &Path,
+    signer: &str,
 ) -> Result<Installed, Error> {
     if !actual_sha256.eq_ignore_ascii_case(&release.sha256) {
         drop(downloaded);
@@ -417,7 +443,7 @@ fn verify_and_install_rc_file(
         binary: binary.to_owned(),
         archive: release.file.clone(),
         sha256: actual_sha256.to_ascii_lowercase(),
-        signer: String::new(),
+        signer: signer.to_owned(),
     })
 }
 
@@ -436,6 +462,27 @@ async fn rc_sums_text(dir: &str) -> Result<(String, String), Error> {
         Kind::NotFound,
         "release_not_found",
         format!("Cozy couldn't find SHA256SUMS or SHA256SUMS.old at {dir}."),
+    ))
+}
+
+/// Reads an RC prerelease's `SHA256SUMS.sigstore.jsonl`, falling back to `.old` on 404 while
+/// `rc-dev.yaml` atomically rotates the bundle file. Missing bundles fail closed with `unattested`.
+async fn rc_sums_bundles_text(dir: &str) -> Result<(String, String), Error> {
+    for name in [
+        crate::prerelease::RC_SUMS_BUNDLES,
+        crate::prerelease::RC_SUMS_BUNDLES_OLD,
+    ] {
+        let url = format!("{dir}/{name}");
+        match text(&url).await {
+            Ok(body) => return Ok((url, body)),
+            Err(e) if e.code == "release_not_found" => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::new(
+        Kind::Validation,
+        "unattested",
+        format!("Cozy couldn't find SHA256SUMS.sigstore.jsonl at {dir}."),
     ))
 }
 
@@ -625,6 +672,7 @@ mod tests {
             &"b".repeat(64),
             "https://example.invalid/cozy",
             &target,
+            "rc-dev.yaml@refs/heads/rc/0.29.0",
         )
         .unwrap_err();
         assert_eq!(err.kind, Kind::Validation);
@@ -661,6 +709,7 @@ mod tests {
             &wrong_sha,
             "https://example.invalid/cozy",
             &target,
+            "rc-dev.yaml@refs/heads/rc/0.29.0",
         )
         .unwrap_err();
         assert_eq!(err.kind, Kind::Validation);
@@ -686,13 +735,14 @@ mod tests {
             &good_sha,
             "https://example.invalid/cozy",
             &target,
+            "rc-dev.yaml@refs/heads/rc/0.29.0",
         )
         .unwrap();
         assert_eq!(installed.to, "0.29.0-dev+gdeadbeef");
         assert_eq!(installed.binary, target);
         assert_eq!(installed.archive, "cozy-0.29.0-dev+gdeadbeef-linux-x86_64");
         assert_eq!(installed.sha256, good_sha);
-        assert!(installed.signer.is_empty());
+        assert_eq!(installed.signer, "rc-dev.yaml@refs/heads/rc/0.29.0");
         assert_eq!(std::fs::read(&target).unwrap(), good_script);
         assert_eq!(
             std::fs::read(dir.path().join(".cozy-previous")).unwrap(),

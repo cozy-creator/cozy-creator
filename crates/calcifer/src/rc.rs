@@ -113,7 +113,8 @@ impl Read {
             return Ok(sums.clone());
         }
         let rc = open();
-        let creator = text(&prerelease::rc("cozy-creator", &rc)).await?;
+        let base = prerelease::rc("cozy-creator", &rc);
+        let creator = verified_rc_sums(&base, &rc).await?;
         let sums = Arc::new(Sums { rc, creator });
         *read = Some((Instant::now(), sums.clone()));
         *self.last.lock().expect("rc lock") = Some(sums.clone());
@@ -159,21 +160,53 @@ fn client(timeout: Duration) -> Result<reqwest::Client, Error> {
     builder.timeout(timeout).build().map_err(|e| failed(e.to_string()))
 }
 
-/// A prerelease's SHA256SUMS; while rc-dev swaps it, by rename, its last one, SHA256SUMS.old; one with neither yet names nothing.
-async fn text(base: &str) -> Result<String, Error> {
-    for name in ["SHA256SUMS", "SHA256SUMS.old"] {
-        let failed = |e: reqwest::Error| Error::new(Kind::Unavailable, "rc_unreadable", format!("{base}/{name}: {e}"));
-        let answer = client(Duration::from_secs(30))?.get(format!("{base}/{name}")).send().await.map_err(failed)?;
+/// Fetches a rolling RC prerelease's `SHA256SUMS` (falling back to `SHA256SUMS.old` while
+/// `rc-dev.yaml` swaps the index) and verifies its Sigstore attestation bundle
+/// (`SHA256SUMS.sigstore.jsonl`, falling back to `.old`) signed by `rc-dev.yaml` on
+/// `refs/heads/rc/<rc>` (xs-248). One with neither index yet names nothing.
+async fn verified_rc_sums(base: &str, rc: &str) -> Result<String, Error> {
+    let sums = text_with_fallback(base, &["SHA256SUMS", "SHA256SUMS.old"]).await?;
+    if sums.is_empty() {
+        return Ok(String::new());
+    }
+    let (bundles_url, bundles_text) = text_with_fallback_url(
+        base,
+        &[prerelease::RC_SUMS_BUNDLES, prerelease::RC_SUMS_BUNDLES_OLD],
+    )
+    .await?
+    .ok_or_else(|| {
+        Error::new(
+            Kind::Validation,
+            "unattested",
+            format!("{base}/{}: missing Sigstore bundle for RC SHA256SUMS", prerelease::RC_SUMS_BUNDLES),
+        )
+    })?;
+    prerelease::verify_rc_sums(rc, &sums, &bundles_url, &bundles_text)?;
+    Ok(sums)
+}
+
+async fn text_with_fallback(base: &str, names: &[&str]) -> Result<String, Error> {
+    Ok(text_with_fallback_url(base, names).await?.map_or_else(String::new, |(_, body)| body))
+}
+
+async fn text_with_fallback_url(base: &str, names: &[&str]) -> Result<Option<(String, String)>, Error> {
+    for name in names {
+        let url = format!("{base}/{name}");
+        let failed = |e: reqwest::Error| Error::new(Kind::Unavailable, "rc_unreadable", format!("{url}: {e}"));
+        let answer = client(Duration::from_secs(30))?.get(&url).send().await.map_err(failed)?;
         if answer.status() == reqwest::StatusCode::NOT_FOUND {
             continue;
         }
-        return answer.error_for_status().map_err(failed)?.text().await.map_err(failed);
+        let body = answer.error_for_status().map_err(failed)?.text().await.map_err(failed)?;
+        return Ok(Some((url, body)));
     }
-    Ok(String::new())
+    Ok(None)
 }
 
-/// The RC's `cozy` for a machine, held here to stage with its update: fetched once, one fetch at a time, held to its sha256.
-pub(crate) async fn held_cozy(build: &Build, url: &str) -> Result<DevBuild, Error> {
+/// The RC's `cozy` for a machine, held here to stage with its update: fetched once, one fetch at a time,
+/// verified against its per-file Sigstore bundle (`<file>.sigstore.jsonl` signed by `rc-dev.yaml` on
+/// `refs/heads/rc/<rc>` at the build's `+g<sha8>` commit) and held to its sha256 (xs-248).
+pub(crate) async fn held_cozy(rc: &str, build: &Build, url: &str) -> Result<DevBuild, Error> {
     static FETCHING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(tokio::sync::Mutex::default);
     let refused = |why: String| Error::new(Kind::Unavailable, "rc_cozy_unfetched", format!("{url}: {why}"));
     let digest: Digest = format!("sha256:{}", build.sha256).parse().map_err(|e: &str| refused(e.into()))?;
@@ -185,6 +218,26 @@ pub(crate) async fn held_cozy(build: &Build, url: &str) -> Result<DevBuild, Erro
     if crate::runs::files::held(&digest).is_some() {
         return Ok(held);
     }
+    let bundles_url = format!("{url}.sigstore.jsonl");
+    let bundle_resp = client(Duration::from_secs(30))?
+        .get(&bundles_url)
+        .send()
+        .await
+        .map_err(|e| refused(format!("fetching {bundles_url}: {e}")))?;
+    if bundle_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(Error::new(
+            Kind::Validation,
+            "unattested",
+            format!("rolling RC build {} has no Sigstore bundle at {bundles_url}", build.file),
+        ));
+    }
+    let bundles_text = bundle_resp
+        .error_for_status()
+        .map_err(|e| refused(format!("fetching {bundles_url}: {e}")))?
+        .text()
+        .await
+        .map_err(|e| refused(format!("reading {bundles_url}: {e}")))?;
+    prerelease::verify_rc_build(rc, build, &bundles_url, &bundles_text)?;
     let began = Instant::now();
     let answer = client(Duration::from_secs(600))?.get(url).send().await.and_then(reqwest::Response::error_for_status);
     let bytes = answer.map_err(|e| refused(e.to_string()))?.bytes().await.map_err(|e| refused(e.to_string()))?;
@@ -203,7 +256,7 @@ pub(crate) async fn held_cozy(build: &Build, url: &str) -> Result<DevBuild, Erro
 /// The RC's `cozy` for a machine on `platform` held here (`held_cozy`); none to hold when the RC builds none for it.
 async fn rc_cozy(sums: &Sums, platform: &str) -> Result<(), Error> {
     match sums.build("engine", platform) {
-        Some((build, url)) => held_cozy(&build, &url).await.map(drop),
+        Some((build, url)) => held_cozy(&sums.rc, &build, &url).await.map(drop),
         None => Ok(()),
     }
 }

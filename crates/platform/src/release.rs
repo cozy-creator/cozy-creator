@@ -1,10 +1,10 @@
 //! A `cozy` release, as `cozy update` and a machine's update fetch one: its dist-manifest.json names
 //! this target's archive and its sha256, and one of the release's GitHub attestations of that digest
 //! (`<archive>.sigstore.jsonl`, one Sigstore bundle per line) must verify as this repo's release
-//! workflow run from master or from that release's own tag, pinned by GitHub repository id so a rename
-//! keeps verifying and a repo that takes an old name never does. The caller downloads, holding the
-//! archive to the sha256. A Runtime or TensorFS prerelease's `SHA256SUMS` is held to its publish
-//! workflow the same way (`Workflow::prerelease`).
+//! workflow run from that release's own tag, pinned by GitHub repository id so a rename keeps
+//! verifying and a repo that takes an old name never does. Rolling RC `cozy` builds (`rc-dev.yaml`)
+//! and Strassen releases (`strassen-publish.yaml`, `strassen-rc-dev.yaml`) are verified the same way
+//! (xs-248).
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -22,9 +22,6 @@ pub(crate) const RELEASES: &str = "https://github.com/cozy-creator/cozy-creator/
 const ISSUER: &str = "https://token.actions.githubusercontent.com";
 /// cozy-creator's GitHub id, which a rename keeps.
 const REPOSITORY_ID: &str = "1345607976";
-/// cozy-runtime's.
-const RUNTIME_REPOSITORY_ID: &str = "1345607927";
-const MASTER: &str = "refs/heads/master";
 
 /// Who may sign: a repository's workflow (`.github/workflows/<file>`), run from one of `refs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,48 +29,51 @@ pub struct Workflow {
     repository_id: &'static str,
     file: &'static str,
     refs: Vec<String>,
-    /// Also allow release-candidate branches `refs/heads/rc/<X.Y.Z>` of the pinned repository.
+    /// Also allow release-candidate branches `refs/heads/rc/<X.Y.Z>` of the pinned repository
+    /// (used only by moving `strassen-rc-dev` until sidecars fold into the `cozy` release).
     allow_rc_branches: bool,
 }
 
 impl Workflow {
-    /// cozy's release workflow, from master or the tag of release `version`. A hard cut (Paul 10-24): releases signed by
-    /// release.yml, before it, are refused.
+    /// cozy's release workflow, from the exact tag of release `version` (`refs/tags/v<version>`).
+    /// A hard cut (Paul 10-24, xs-248): releases signed by release.yml or branch refs are refused.
     pub fn cozy(version: &str) -> Self {
         Self {
             repository_id: REPOSITORY_ID,
             file: "cozy-publish.yaml",
-            refs: vec![MASTER.into(), format!("refs/tags/v{version}")],
+            refs: vec![format!("refs/tags/v{version}")],
             allow_rc_branches: false,
         }
     }
 
-    /// The workflow that publishes `distribution`'s (`cozy_runtime`, `tensorfs`) GitHub prerelease `version`.
-    pub fn prerelease(distribution: &str, version: &str) -> Self {
-        match distribution.replace('-', "_").as_str() {
-            "cozy_runtime" => Self {
-                repository_id: RUNTIME_REPOSITORY_ID,
-                file: "runtime-publish.yaml",
-                refs: vec![MASTER.into(), format!("refs/tags/v{version}")],
-                allow_rc_branches: false,
-            },
-            _ => Self {
-                repository_id: REPOSITORY_ID,
-                file: "tensorfs-publish.yaml",
-                refs: vec![MASTER.into(), format!("refs/tags/tensorfs-v{version}")],
-                allow_rc_branches: false,
-            },
+    /// The workflow that publishes rolling RC `cozy` builds (`rc-dev.yaml`) on exact branch
+    /// `refs/heads/rc/<rc_version>` in `cozy-creator/cozy-creator` (xs-248).
+    pub fn rc_dev(rc_version: &str) -> Self {
+        Self {
+            repository_id: REPOSITORY_ID,
+            file: "rc-dev.yaml",
+            refs: vec![format!("refs/heads/rc/{rc_version}")],
+            allow_rc_branches: false,
         }
     }
 
     /// The workflow that publishes Strassen native runtime releases (`strassen-v*` / `strassen-rc-*`)
-    /// in `cozy-creator/cozy-creator` (from master, the release tag, or an `rc/X.Y.Z` branch).
+    /// in `cozy-creator/cozy-creator`.
+    /// Versioned `strassen-v*` releases verify ONLY when signed at their exact `refs/tags/<tag>`
+    /// (xs-248); rolling `strassen-rc-<X.Y.Z>` releases verify at `refs/tags/<tag>` or their exact
+    /// matching `refs/heads/rc/<X.Y.Z>` branch.
     pub fn strassen(tag: &str) -> Self {
+        let mut refs = vec![format!("refs/tags/{tag}")];
+        if let Some(rc) = tag.strip_prefix("strassen-rc-") {
+            if is_rc_branch_version(rc) {
+                refs.push(format!("refs/heads/rc/{rc}"));
+            }
+        }
         Self {
             repository_id: REPOSITORY_ID,
             file: "strassen-publish.yaml",
-            refs: vec![MASTER.into(), format!("refs/tags/{tag}")],
-            allow_rc_branches: true,
+            refs,
+            allow_rc_branches: false,
         }
     }
 
@@ -220,9 +220,26 @@ impl Release {
     }
 }
 
+/// Verified Sigstore signer identity and source commit SHA (`source_repository_digest`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedBundle {
+    pub signer: String,
+    pub commit: String,
+}
+
 /// The workflow run that signed `sha256`: the first of `lines`, the bundles read from `bundles`, that attests it as
 /// `workflow`'s (Sigstore public good).
 pub fn attested(sha256: &str, bundles: &str, lines: &str, workflow: &Workflow) -> Result<String, Refused> {
+    attested_details(sha256, bundles, lines, workflow).map(|verified| verified.signer)
+}
+
+/// Like [`attested`], also returning the Fulcio certificate's signed commit SHA (`source_repository_digest`).
+pub fn attested_details(
+    sha256: &str,
+    bundles: &str,
+    lines: &str,
+    workflow: &Workflow,
+) -> Result<VerifiedBundle, Refused> {
     let unattested = |why: String| refused("unattested", format!("no bundle in {bundles} verifies as {}: {why}", workflow.said()));
     let digest = Sha256Hash::from_hex(sha256).map_err(|e| unattested(e.to_string()))?;
     let root = TrustedRoot::from_embedded(SigstoreInstance::PublicGood).map_err(|e| unattested(e.to_string()))?;
@@ -233,27 +250,66 @@ pub fn attested(sha256: &str, bundles: &str, lines: &str, workflow: &Workflow) -
             .and_then(|bundle| sigstore_verify::verify(Artifact::from_digest(digest), &bundle, &policy, &root).map_err(|e| e.to_string()))
             .and_then(|result| signed_by(&result, workflow));
         match verified {
-            Ok(signer) => return Ok(signer),
+            Ok(verified) => return Ok(verified),
             Err(e) => seen.push(e),
         }
     }
     Err(unattested(format!("[{}]", seen.join("; "))))
 }
 
-/// The run of `distribution`'s publish workflow that signed `sums`, the `SHA256SUMS` of its GitHub prerelease `version`, by the
-/// bundles `lines` read from `bundles` (`SHA256SUMS.sigstore.jsonl` beside it).
-pub fn prerelease_sums(distribution: &str, version: &str, sums: &str, bundles: &str, lines: &str) -> Result<String, Refused> {
+/// Verifies rolling RC `SHA256SUMS` against `SHA256SUMS.sigstore.jsonl` signed by `rc-dev.yaml`
+/// on `refs/heads/rc/<rc_version>` in `cozy-creator/cozy-creator` (xs-248).
+pub fn rc_dev_sums(
+    rc_version: &str,
+    sums: &str,
+    bundles: &str,
+    lines: &str,
+) -> Result<VerifiedBundle, Refused> {
     use sha2::Digest as _;
     let sha256 = hex::encode(sha2::Sha256::digest(sums.as_bytes()));
-    attested(&sha256, bundles, lines, &Workflow::prerelease(distribution, version))
+    attested_details(&sha256, bundles, lines, &Workflow::rc_dev(rc_version))
 }
 
-/// The signer, when the certificate is `workflow`'s repository (by id) and the signer is that workflow at one of its refs.
-fn signed_by(result: &VerificationResult, workflow: &Workflow) -> Result<String, String> {
+/// Verifies a rolling RC `cozy` binary's `sha256` against its `<file>.sigstore.jsonl` bundle signed
+/// by `rc-dev.yaml` on `refs/heads/rc/<rc_version>`, and checks that the certificate's signed commit
+/// (`source_repository_digest`) starts with `expected_commit_prefix` (`+g<sha8>`) (xs-248).
+pub fn rc_dev_build(
+    rc_version: &str,
+    sha256: &str,
+    expected_commit_prefix: &str,
+    bundles: &str,
+    lines: &str,
+) -> Result<VerifiedBundle, Refused> {
+    if expected_commit_prefix.len() < 7
+        || !expected_commit_prefix.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(refused(
+            "unattested",
+            format!("invalid RC build commit prefix {expected_commit_prefix:?}"),
+        ));
+    }
+    let verified = attested_details(sha256, bundles, lines, &Workflow::rc_dev(rc_version))?;
+    let expected_lower = expected_commit_prefix.to_ascii_lowercase();
+    let commit_lower = verified.commit.to_ascii_lowercase();
+    if commit_lower.len() != 40 || !commit_lower.starts_with(&expected_lower) {
+        return Err(refused(
+            "unattested",
+            format!(
+                "bundle in {bundles} signed commit {:?}, which does not match build commit +g{expected_lower}",
+                verified.commit
+            ),
+        ));
+    }
+    Ok(verified)
+}
+
+/// The signer and commit, when the certificate is `workflow`'s repository (by id) and the signer is that workflow at one of its refs.
+fn signed_by(result: &VerificationResult, workflow: &Workflow) -> Result<VerifiedBundle, String> {
     let signer = result.identity().map_or("", |id| id.as_str());
     let claims = result.certificate().map(|cert| &cert.ci_claims);
     let repository = claims.and_then(|c| c.source_repository_uri.as_deref()).unwrap_or_default();
     let id = claims.and_then(|c| c.source_repository_identifier.as_deref()).unwrap_or_default();
+    let commit = claims.and_then(|c| c.source_repository_digest.as_deref()).unwrap_or_default();
     let exact = workflow.refs.iter().any(|at| signer == format!("{repository}/.github/workflows/{}@{at}", workflow.file));
     let rc_branch = workflow.allow_rc_branches
         && signer
@@ -261,7 +317,10 @@ fn signed_by(result: &VerificationResult, workflow: &Workflow) -> Result<String,
             .is_some_and(is_rc_branch_version);
     let ours = !repository.is_empty() && (exact || rc_branch);
     if result.certificate_verified() && id == workflow.repository_id && ours {
-        Ok(signer.to_owned())
+        Ok(VerifiedBundle {
+            signer: signer.to_owned(),
+            commit: commit.to_owned(),
+        })
     } else {
         Err(format!("signed by {signer} (GitHub repository {id})"))
     }
@@ -926,6 +985,54 @@ mod tests {
         // Empty attestation lines must refuse with `unattested`.
         let err = strassen_rc_dev_manifest("{}", "bundles.jsonl", "").unwrap_err();
         assert_eq!(err.code, "unattested");
+
+        // xs-248: versioned releases verify ONLY at their own exact tag (no master, no wildcard rc/*).
+        let cozy_wf = Workflow::cozy("0.29.0");
+        assert_eq!(cozy_wf.file, "cozy-publish.yaml");
+        assert_eq!(cozy_wf.refs, vec!["refs/tags/v0.29.0"]);
+        assert!(!cozy_wf.allow_rc_branches);
+
+        let sv_wf = Workflow::strassen("strassen-v0.29.17");
+        assert_eq!(sv_wf.file, "strassen-publish.yaml");
+        assert_eq!(sv_wf.refs, vec!["refs/tags/strassen-v0.29.17"]);
+        assert!(!sv_wf.allow_rc_branches);
+
+        let src_wf = Workflow::strassen("strassen-rc-0.29.0");
+        assert_eq!(
+            src_wf.refs,
+            vec!["refs/tags/strassen-rc-0.29.0", "refs/heads/rc/0.29.0"]
+        );
+        assert!(!src_wf.allow_rc_branches);
+
+        let rc_wf = Workflow::rc_dev("0.29.0");
+        assert_eq!(rc_wf.file, "rc-dev.yaml");
+        assert_eq!(rc_wf.refs, vec!["refs/heads/rc/0.29.0"]);
+        assert!(!rc_wf.allow_rc_branches);
+
+        assert_eq!(
+            rc_dev_sums("0.29.0", "deadbeef  cozy\n", "SHA256SUMS.sigstore.jsonl", "")
+                .unwrap_err()
+                .code,
+            "unattested"
+        );
+        assert_eq!(
+            rc_dev_build(
+                "0.29.0",
+                &"a".repeat(64),
+                "deadbeef",
+                "cozy.sigstore.jsonl",
+                "{\"invalid\":true}\n"
+            )
+            .unwrap_err()
+            .code,
+            "unattested"
+        );
+        assert_eq!(
+            rc_dev_build("0.29.0", &"a".repeat(64), "short", "cozy.sigstore.jsonl", "{}")
+                .unwrap_err()
+                .code,
+            "unattested"
+        );
     }
 
     #[test]

@@ -297,12 +297,12 @@ jobs:
           echo "base=$BASE" >> "$GITHUB_OUTPUT"; echo "creator=$CREATOR" >> "$GITHUB_OUTPUT"
           echo "from_stack=$from_stack" >> "$GITHUB_OUTPUT"
           echo "github=cozy-creator/${REPO/#tensorhub/tensorhub-v2}" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ steps.what.outputs.creator }}
           path: .creator
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - name: Check browser fixture syntax before building candidates
@@ -383,7 +383,7 @@ jobs:
             echo "| runtime | $runtime_at | ${runtime:0:12} |"
             echo "| packages | ${packages_at:-the change} | ${packages:0:12} |"
             echo "| hub | tensorhub $hub_at | ${hub:0:12} |"; } | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: inputs.select == '' || inputs.select == 'affected'
         with:
           repository: ${{ steps.what.outputs.github }}
@@ -484,12 +484,12 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.creator }}
           path: .creator
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/${{ matrix.repo }}
           ref: ${{ needs.affected.outputs.repo == matrix.repo && needs.affected.outputs.ref || matrix.repo == 'cozy-runtime' && needs.affected.outputs.runtime || needs.affected.outputs.stack }}
@@ -497,7 +497,7 @@ jobs:
           # The Runtime's version counts the commit's first-parent history (build.sh): all of it, no trees.
           fetch-depth: ${{ matrix.what == 'cozy' && 1 || 0 }}
           filter: ${{ matrix.what != 'cozy' && 'tree:0' || '' }}
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       # A dispatch on cozy-creator's master always builds: its Rust caches are the ones merge groups restore.
       - id: reuse
         if: matrix.what != 'runtime' && matrix.take == '' && !(github.repository == 'cozy-creator/cozy-creator' && github.ref == 'refs/heads/master')
@@ -505,7 +505,7 @@ jobs:
           REUSE: 1
         run: bash .creator/e2e/candidates/build.sh ${{ matrix.what }} .build "$RUNNER_TEMP/candidates"
       - if: matrix.what != 'runtime' && matrix.take == '' && steps.reuse.outputs.name == ''
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: .build -> target
           key: ${{ matrix.what }}
@@ -513,16 +513,16 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       # The page cozy embeds; build.sh builds it. A ref from before web/app has none.
       - if: matrix.what == 'cozy' && matrix.take == '' && steps.reuse.outputs.name == '' && hashFiles('.build/web/app/package.json') != ''
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - if: matrix.what == 'cozy' && matrix.take == '' && steps.reuse.outputs.name == '' && hashFiles('.build/web/app/package.json') != ''
-        uses: pnpm/setup@v1
+        uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
         with:
           package-json-file: .build/web/app/package.json
           install: false
       - if: matrix.what == 'cozy' && (matrix.take != '' || steps.reuse.outputs.name == '')
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: .creator -> target
           key: stage-code
@@ -533,7 +533,7 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: bash .creator/e2e/candidates/build.sh ${{ matrix.what }} .build "$RUNNER_TEMP/candidates"
       - if: matrix.take == ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ steps.reuse.outputs.name || steps.build.outputs.name }}
           path: ${{ runner.temp }}/candidates
@@ -550,7 +550,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/candidates"
           cp .creator/target/release/examples/stage-code "$RUNNER_TEMP/candidates/stage-code"
       - if: matrix.what == 'cozy' && matrix.take != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: candidate-stage-code-${{ needs.affected.outputs.creator }}
           path: ${{ runner.temp }}/candidates/stage-code
@@ -569,7 +569,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/tensorhub
           ref: ${{ needs.affected.outputs.hub }}
@@ -584,24 +584,24 @@ jobs:
           echo "native=$RUNNERS" >> "$GITHUB_OUTPUT"
           echo "native_key=$(jq -r 'join("-")' <<< "$RUNNERS")" >> "$GITHUB_OUTPUT"
       - id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/fixture-hub
           key: fixture-hub-${{ steps.ref.outputs.hub }}
       - id: native
         if: steps.ref.outputs.native != '[]'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/fixture-hub-native
           key: fixture-hub-native-${{ steps.ref.outputs.hub }}-RELEASE.2025-09-07T16-13-09Z-${{ steps.ref.outputs.native_key }}
       # The skew jobs' MinIO.
       - id: minio
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/skew-tools
           key: skew-minio-RELEASE.2025-09-07T16-13-09Z
       - if: steps.cache.outputs.cache-hit != 'true' || steps.minio.outputs.cache-hit != 'true' || (steps.ref.outputs.native != '[]' && steps.native.outputs.cache-hit != 'true')
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: .tensorhub/go.mod
           cache-dependency-path: .tensorhub/go.sum
@@ -634,28 +634,28 @@ jobs:
             cp "$(go env GOPATH)/bin/${goos}_${goarch}/minio$exe" "$out/"
           done
           ls -la "$RUNNER_TEMP"/fixture-hub-native/*
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fixture-hub
           path: ${{ runner.temp }}/fixture-hub
           if-no-files-found: error
           retention-days: 3
       - if: contains(fromJSON(steps.ref.outputs.native), 'macos-15')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fixture-hub-macos-15
           path: ${{ runner.temp }}/fixture-hub-native/macos-15
           if-no-files-found: error
           retention-days: 3
       - if: contains(fromJSON(steps.ref.outputs.native), 'windows-2025')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fixture-hub-windows-2025
           path: ${{ runner.temp }}/fixture-hub-native/windows-2025
           if-no-files-found: error
           retention-days: 3
       - if: contains(fromJSON(steps.ref.outputs.native), 'windows-11-arm')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fixture-hub-windows-11-arm
           path: ${{ runner.temp }}/fixture-hub-native/windows-11-arm
@@ -676,7 +676,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.affected.outputs.creator }}
           path: .creator
@@ -736,23 +736,23 @@ jobs:
           pin=$(tr -d '\r\n' < .creator/ci/hub-ref)
           [ -n "$pin" ]
           echo "hub_ref=$pin" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/tensorhub
           ref: ${{ steps.archive.outputs.hub_ref }}
           ssh-key: ${{ secrets.TENSORHUB_READ_KEY }}
           persist-credentials: false
           path: .tensorhub
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: .tensorhub/go.mod
           cache-dependency-path: .tensorhub/go.sum
-      - uses: astral-sh/setup-uv@v7
-      - uses: actions/setup-node@v4
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
-      - uses: AnimMouse/setup-ffmpeg@v1
-      - uses: actions/cache@v4
+      - uses: AnimMouse/setup-ffmpeg@178e0b4a408f06ce40d896c3cd79f50fa6f8b0c3 # v1
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/skew-tools
           key: skew-minio-RELEASE.2025-09-07T16-13-09Z
@@ -816,7 +816,7 @@ jobs:
     env:
       BUILD: ${{ join(fromJSON(needs.affected.outputs.selection).build, ' ') }}
     steps: &cli-steps
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.creator }}
@@ -836,22 +836,22 @@ jobs:
           release: ${{ inputs.publish_run }}
       # The project part's fixtures and probes (e2e/cli/project.sh), llm_write's clip (xs-204), given_take's and pickup_grid's (cl-1317); Calcifer, a service, fetches its own.
       - if: (matrix.shard == 'commands' || startsWith(matrix.shard, 'commands@')) || (matrix.shard == 'runs' || startsWith(matrix.shard, 'runs@')) || matrix.shard == 'given-take' || matrix.shard == 'pickup-grid' || (matrix.shard == 'web' || startsWith(matrix.shard, 'web@')) || startsWith(matrix.shard, 'web-') || (matrix.shard == 'local-code' || startsWith(matrix.shard, 'local-code@')) || (matrix.shard == 'coming' || startsWith(matrix.shard, 'coming@')) || (matrix.shard == 'control' || startsWith(matrix.shard, 'control@')) || startsWith(matrix.shard, 'projectvault') || startsWith(matrix.shard, 'projectdb') || startsWith(matrix.shard, 'project-stream')
-        uses: AnimMouse/setup-ffmpeg@v1
+        uses: AnimMouse/setup-ffmpeg@178e0b4a408f06ce40d896c3cd79f50fa6f8b0c3 # v1
       # The HMR fixtures: containment's, web-access's dev mode through Calcifer (web/access.js) and web-playback's. Their Vite serves the web of the
       # cozy under test (the candidate's own commit), never the harness's: a harness from another commit would test another page.
       - if: startsWith(matrix.shard, 'containment') || (matrix.shard == 'web-access' || startsWith(matrix.shard, 'web-access@')) || (matrix.shard == 'web-playback' || startsWith(matrix.shard, 'web-playback@'))
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.repo == 'cozy-creator' && needs.affected.outputs.ref || needs.affected.outputs.stack }}
           path: .web-src
           sparse-checkout: web
       - if: startsWith(matrix.shard, 'containment') || (matrix.shard == 'web-access' || startsWith(matrix.shard, 'web-access@')) || (matrix.shard == 'web-playback' || startsWith(matrix.shard, 'web-playback@'))
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - if: startsWith(matrix.shard, 'containment') || (matrix.shard == 'web-access' || startsWith(matrix.shard, 'web-access@')) || (matrix.shard == 'web-playback' || startsWith(matrix.shard, 'web-playback@'))
-        uses: pnpm/setup@v1
+        uses: pnpm/setup@5d160c5bc68a09337ad0d5654e237e03253b5879 # v1
         with:
           package-json-file: .web-src/web/app/package.json
           install: false
@@ -885,14 +885,14 @@ jobs:
           cargo "+$toolchain" build --release --locked -p project-mount --example vault-provider --target-dir "$RUNNER_TEMP/vault-probe"
           echo "VAULT_PROBE=$RUNNER_TEMP/vault-probe/release/examples/vault-provider" >> "$GITHUB_ENV"
           bash e2e/cli/install-vault-driver.sh fuse3
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fixture-hub
           path: ${{ runner.temp }}/fixture-hub
       # Cache @playwright/test@1.55.0 and browser binaries across web and browser-checking shards (eliminating repeated live npm installs).
       - id: pw-pkg
         if: startsWith(matrix.shard, 'web') || startsWith(matrix.shard, 'commands') || startsWith(matrix.shard, 'disk-room') || startsWith(matrix.shard, 'prefetch') || startsWith(matrix.shard, 'projectdb') || startsWith(matrix.shard, 'runs') || matrix.shard == 'idle'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/playwright
           key: playwright-pkg-${{ runner.os }}-${{ runner.arch }}-1.55.0
@@ -901,7 +901,7 @@ jobs:
         run: npm install -s --prefix "$RUNNER_TEMP/playwright" @playwright/test@1.55.0
       - id: pw-browsers
         if: startsWith(matrix.shard, 'web-engines') || startsWith(matrix.shard, 'web-media')
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/playwright-browsers
           key: playwright-browsers-${{ runner.os }}-${{ runner.arch }}-1.55.0-firefox
@@ -909,13 +909,13 @@ jobs:
       # its own shard, so no other waits on it or fails with it; on a Rust cache of its own, saved by master's runs and restored
       # read-only elsewhere, so it builds what changed.
       - if: (matrix.shard == 'selfupdate' || startsWith(matrix.shard, 'selfupdate@'))
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.repo == 'cozy-creator' && needs.affected.outputs.ref || needs.affected.outputs.stack }}
           path: .before
       - if: (matrix.shard == 'selfupdate' || startsWith(matrix.shard, 'selfupdate@'))
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: .before -> target
           shared-key: cozy-before
@@ -927,7 +927,7 @@ jobs:
         run: echo "E2E_COZY_BEFORE=$(bash .creator/e2e/candidates/build.sh cozy-before .before "$RUNNER_TEMP/before")" >> "$GITHUB_ENV"
       # dev-start (cl-1069): the change's cozy built as scripts/dev-local.sh builds a dev home's, the dev profile (E2E_DEV_COZY).
       - if: (matrix.shard == 'dev-start' || startsWith(matrix.shard, 'dev-start@'))
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.repo == 'cozy-creator' && needs.affected.outputs.ref || needs.affected.outputs.stack }}
@@ -996,7 +996,7 @@ jobs:
           retention-days: 14
 
       - if: always() && startsWith(matrix.shard, 'containment')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: project-${{ matrix.shard }}-receipt
           path: ${{ runner.temp }}/e2e/containment/receipt.json
@@ -1045,7 +1045,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.creator }}
@@ -1071,7 +1071,7 @@ jobs:
             '{source: $source, os: $os, arch: $arch, artifact: $artifact, version: $version}' \
             > "$RUNNER_TEMP/candidates/native-candidate.json"
       - if: needs.affected.outputs.native_build == 'true' && inputs.engine == '' && inputs.publish_run == ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           # Outside candidate-*: Linux suites download that set whole.
           name: native-cozy-${{ matrix.runner }}
@@ -1102,7 +1102,7 @@ jobs:
     env:
       BUILD: ${{ join(fromJSON(needs.affected.outputs.selection).build, ' ') }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.creator }}
@@ -1131,13 +1131,13 @@ jobs:
           rustup toolchain install "$toolchain" --profile minimal
           cargo "+$toolchain" build --release --locked -p platform --example process-tree --target-dir "$RUNNER_TEMP/process-tree"
           echo "PROCESS_TREE=$RUNNER_TEMP/process-tree/release/examples/process-tree" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fixture-hub-${{ matrix.runner }}
           path: ${{ runner.temp }}/fixture-hub
       - id: pw-pkg
         if: startsWith(matrix.shard, 'web-')
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/playwright
           key: playwright-pkg-${{ runner.os }}-${{ runner.arch }}-1.55.0
@@ -1149,7 +1149,7 @@ jobs:
           npm install -s --prefix "$pw" @playwright/test@1.55.0
       - id: pw-browsers
         if: runner.os == 'macOS' && startsWith(matrix.shard, 'web-')
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/playwright-browsers
           key: playwright-browsers-${{ runner.os }}-${{ runner.arch }}-1.55.0-webkit
@@ -1187,7 +1187,7 @@ jobs:
     env:
       BUILD: ${{ join(fromJSON(needs.affected.outputs.selection).build, ' ') }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.creator }}
@@ -1205,18 +1205,18 @@ jobs:
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/tensorhub
           ref: ${{ needs.affected.outputs.hub }}
           ssh-key: ${{ secrets.TENSORHUB_READ_KEY }}
           persist-credentials: false
           path: .tensorhub
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: .tensorhub/go.mod
           cache-dependency-path: .tensorhub/go.sum
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/skew-tools
           key: skew-minio-RELEASE.2025-09-07T16-13-09Z
@@ -1263,7 +1263,7 @@ jobs:
     env:
       BUILD: ${{ join(fromJSON(needs.affected.outputs.selection).build, ' ') }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.creator }}
@@ -1281,7 +1281,7 @@ jobs:
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fixture-hub
           path: ${{ runner.temp }}/fixture-hub
@@ -1337,7 +1337,7 @@ jobs:
       CPU_KEEP: ${{ inputs.cpu_keep && 'true' || 'false' }}
       CPU_LOCK_FRESH: ${{ inputs.cpu_lock_fresh && 'true' || 'false' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.creator }}
@@ -1355,12 +1355,12 @@ jobs:
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fixture-hub
           path: ${{ runner.temp }}/fixture-hub
       # The locked wheels every package's environment takes (CPU torch included), by the locks that name them.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .uv-cache
           key: cpu-uv-${{ hashFiles('.pkgs/*/uv.lock', '.src/*/uv.lock') }}
@@ -1416,24 +1416,24 @@ jobs:
       matrix:
         client: ${{ fromJSON(needs.affected.outputs.skew_clients) }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.creator }}
           path: .creator
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/tensorhub
           ref: ${{ needs.affected.outputs.hub }}
           ssh-key: ${{ secrets.TENSORHUB_READ_KEY }}
           persist-credentials: false
           path: .tensorhub
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: .tensorhub/go.mod
           cache-dependency-path: .tensorhub/go.sum
-      - uses: astral-sh/setup-uv@v7
-      - uses: actions/cache@v4
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/skew-tools
           key: skew-minio-RELEASE.2025-09-07T16-13-09Z
@@ -1475,7 +1475,7 @@ jobs:
     env:
       BUILD: ${{ join(fromJSON(needs.affected.outputs.selection).build, ' ') }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.creator }}
@@ -1493,19 +1493,19 @@ jobs:
           tensorfs: ${{ inputs.tensorfs }}
           runtime: ${{ inputs.runtime }}
           release: ${{ inputs.publish_run }}
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/tensorhub
           ref: master
           ssh-key: ${{ secrets.TENSORHUB_READ_KEY }}
           persist-credentials: false
           path: .tensorhub
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: .tensorhub/go.mod
           cache-dependency-path: .tensorhub/go.sum
-      - uses: astral-sh/setup-uv@v7
-      - uses: actions/cache@v4
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/skew-tools
           key: skew-minio-RELEASE.2025-09-07T16-13-09Z
@@ -1537,18 +1537,18 @@ jobs:
       # A dispatch of some shards (`shards`) checks none.
       # A taken Engine is a release, not the CLI this checkout builds: no coverage.
       - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.engine == '' && inputs.publish_run == '' && inputs.shards == ''
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: cozy-creator/cozy-creator
           ref: ${{ needs.affected.outputs.creator }}
           path: .creator
       - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.engine == '' && inputs.publish_run == '' && inputs.shards == ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: e2e-cli-linux-*
           path: ${{ runner.temp }}/cli
       - if: (needs.cli.result == 'success' || needs.cli.result == 'failure') && inputs.engine == '' && inputs.publish_run == '' && inputs.shards == ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: candidate-cozy-*
           merge-multiple: true
