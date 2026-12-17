@@ -138,9 +138,14 @@ try {
 
     $Nvfp4Src = Join-Path $CsrcDir "strassen_nvfp4.cu"
     if (Test-Path -LiteralPath $Nvfp4Src -PathType Leaf) {
-        Write-Host "[strassen-kernels] compiling strassen_nvfp4.cu for sm_$NormArch (plain block-scaled NVFP4 GEMM/GEMV)..."
         $ObjNvfp4 = Join-Path $BuildTmp "strassen_nvfp4.obj"
-        Invoke-Nvcc ($CommonFlags + @("-c", $Nvfp4Src, "-o", $ObjNvfp4))
+        if (@("100", "103", "120", "121") -contains $NormArch) {
+            Write-Host "[strassen-kernels] compiling strassen_nvfp4.cu for sm_${NormArch}a (hardware Blackwell block-scaled NVFP4 GEMM/GEMV)..."
+            Invoke-Nvcc ($CommonAFlags + @("-c", $Nvfp4Src, "-o", $ObjNvfp4))
+        } else {
+            Write-Host "[strassen-kernels] compiling strassen_nvfp4.cu for sm_$NormArch (plain block-scaled NVFP4 GEMM/GEMV fallback)..."
+            Invoke-Nvcc ($CommonFlags + @("-c", $Nvfp4Src, "-o", $ObjNvfp4))
+        }
         $Objs.Add($ObjNvfp4)
     }
 
