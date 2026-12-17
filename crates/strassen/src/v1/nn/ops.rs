@@ -4792,6 +4792,191 @@ pub fn deform_conv2d_cuda_if_supported(
     }
 }
 
+#[cfg(feature = "cuda")]
+fn na3d_disabled_by_env() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        std::env::var("STRASSEN_DISABLE_NA3D")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    })
+}
+
+/// Fused 3D windowed / local grouped-query attention over stacked key planes (`comfy-kitchen`
+/// `ops/na3d.cu` via `strassen_window_attention_na3d`), returning `Ok(None)` on CPU/Metal, when
+/// `STRASSEN_DISABLE_NA3D=1`, when the loaded sidecar lacks `strassen_window_attention_na3d`, or
+/// when dtype/head_dim/window parameters fall outside the kernel's native support.
+///
+/// Layout:
+/// - `q`: `[B, Tq * H * W, NH, D]` (viewed as contiguous `[B, Tq, H, W, NH, D]`)
+/// - `k`, `v`: `[B, Tk * H * W, KVH, D]` (viewed as contiguous `[B, Tk, H, W, KVH, D]`)
+/// - `windows`: either 1 `[kh, kw]` pair shared across all planes or `tk` per-plane pairs (`<= 8`)
+/// - `clamp`: `true` = shifted-inward window (WanVSR), `false` = half-open truncated window (FlashVSR)
+/// - `scale`: defaults to `1 / sqrt(D)` when `None`
+#[allow(clippy::too_many_arguments)]
+pub fn window_attention_na3d_cuda_if_supported(
+    ctx: &StepCtx,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    height: usize,
+    width: usize,
+    tq: usize,
+    tk: usize,
+    windows: &[[usize; 2]],
+    temporal_window: usize,
+    clamp: bool,
+    scale: Option<f32>,
+) -> Result<Option<Tensor>> {
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (
+            ctx,
+            q,
+            k,
+            v,
+            height,
+            width,
+            tq,
+            tk,
+            windows,
+            temporal_window,
+            clamp,
+            scale,
+        );
+        Ok(None)
+    }
+    #[cfg(feature = "cuda")]
+    {
+        if !ctx.engine().is_cuda() || na3d_disabled_by_env() {
+            return Ok(None);
+        }
+        q.validate_live()?;
+        k.validate_live()?;
+        v.validate_live()?;
+        if q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 {
+            return Ok(None);
+        }
+        let dtype = q.dtype();
+        let dtype_code = match dtype {
+            DType::Fp16 => 1i32,
+            DType::Bf16 => 2i32,
+            _ => return Ok(None),
+        };
+        if k.dtype() != dtype || v.dtype() != dtype {
+            return Ok(None);
+        }
+        let (batch, s_q, num_heads, head_dim) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
+        let (bk, s_k, kv_heads, dk) = (k.dim(0)?, k.dim(1)?, k.dim(2)?, k.dim(3)?);
+        let (bv, s_v, vh, dv) = (v.dim(0)?, v.dim(1)?, v.dim(2)?, v.dim(3)?);
+        if bk != batch
+            || bv != batch
+            || s_v != s_k
+            || vh != kv_heads
+            || dk != head_dim
+            || dv != head_dim
+            || batch == 0
+            || tq == 0
+            || tk < tq
+            || height == 0
+            || width == 0
+            || num_heads == 0
+            || kv_heads == 0
+            || !num_heads.is_multiple_of(kv_heads)
+            || temporal_window == 0
+            || !matches!(head_dim, 16 | 32 | 48 | 64 | 128)
+            || windows.is_empty()
+            || windows.len() > 8
+            || (windows.len() != 1 && windows.len() != tk)
+        {
+            return Ok(None);
+        }
+        let Some(hw) = height.checked_mul(width) else {
+            return Ok(None);
+        };
+        if tq.checked_mul(hw) != Some(s_q) || tk.checked_mul(hw) != Some(s_k) {
+            return Ok(None);
+        }
+        let (
+            Ok(batch_i32),
+            Ok(tq_i32),
+            Ok(tk_i32),
+            Ok(h_i32),
+            Ok(w_i32),
+            Ok(nh_i32),
+            Ok(kvh_i32),
+            Ok(hd_i32),
+            Ok(tw_i32),
+        ) = (
+            i32::try_from(batch),
+            i32::try_from(tq),
+            i32::try_from(tk),
+            i32::try_from(height),
+            i32::try_from(width),
+            i32::try_from(num_heads),
+            i32::try_from(kv_heads),
+            i32::try_from(head_dim),
+            i32::try_from(temporal_window),
+        )
+        else {
+            return Ok(None);
+        };
+
+        let mut kh = [0i32; 8];
+        let mut kw = [0i32; 8];
+        for (i, &[wh, ww]) in windows.iter().enumerate() {
+            if wh == 0 || ww == 0 {
+                return Ok(None);
+            }
+            let (Ok(wh_i32), Ok(ww_i32)) = (i32::try_from(wh), i32::try_from(ww)) else {
+                return Ok(None);
+            };
+            kh[i] = wh_i32;
+            kw[i] = ww_i32;
+        }
+
+        let cuda = ctx.engine().cuda_inner()?;
+        if !cuda.ops().has_window_attention_na3d() {
+            return Ok(None);
+        }
+        let eff_scale = scale.unwrap_or_else(|| 1.0f32 / (head_dim as f32).sqrt());
+        let n_win = windows.len();
+        let out = ctx.scoped_out([batch, s_q, num_heads, head_dim], dtype, |s, out| {
+            let q_c = contiguous(s, q)?;
+            let k_c = contiguous(s, k)?;
+            let v_c = contiguous(s, v)?;
+            // Resolve all device VAs strictly after all scratch allocations.
+            let q_va = cuda.resolve_va(&q_c)?;
+            let k_va = cuda.resolve_va(&k_c)?;
+            let v_va = cuda.resolve_va(&v_c)?;
+            let out_va = cuda.resolve_va(out)?;
+            s.engine().bind_current_thread_context()?;
+            cuda.ops().window_attention_na3d(
+                q_va,
+                k_va,
+                v_va,
+                out_va,
+                batch_i32,
+                tq_i32,
+                tk_i32,
+                h_i32,
+                w_i32,
+                nh_i32,
+                kvh_i32,
+                hd_i32,
+                &kh[..n_win],
+                &kw[..n_win],
+                tw_i32,
+                clamp,
+                eff_scale,
+                dtype_code,
+                cuda.compute_stream(),
+            )
+        })?;
+        Ok(Some(out.with_layout(Layout::Bshd)))
+    }
+}
+
 /// Strict-FP32 row-wise L2 normalization along the last dimension (`x / max(||x||_2, eps)`).
 pub fn l2_normalize_rows_f32(ctx: &StepCtx, x: &Tensor, eps: f32) -> Result<Tensor> {
     x.validate_live()?;

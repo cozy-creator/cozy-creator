@@ -1163,22 +1163,11 @@ impl Attention {
                     None => None,
                 };
 
-                let use_cudnn_dense = match resolved_backend {
-                    AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
-                    AttentionBackend::Fa2 => false,
-                    _ => {
-                        select_sdpa_backend(arch, d, cuda.ops().cudnn_sdpa_available())
-                            == SdpaBackend::Cudnn9Flash
-                    }
-                };
-                let use_cudnn_pref = match policy.exact_backend {
-                    AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
-                    AttentionBackend::Fa2 => false,
-                    _ => {
-                        select_sdpa_backend(arch, d, cuda.ops().cudnn_sdpa_available())
-                            == SdpaBackend::Cudnn9Flash
-                    }
-                };
+                let cudnn_avail = cuda.ops().cudnn_sdpa_available();
+                let use_cudnn_dense =
+                    use_cudnn_for_dense_sdpa(resolved_backend, arch, d, cudnn_avail);
+                let use_cudnn_pref =
+                    use_cudnn_for_dense_sdpa(policy.exact_backend, arch, d, cudnn_avail);
                 let use_scalar_fallback =
                     select_sdpa_backend(arch, d, false) == SdpaBackend::StrassenFlashScalar;
                 let stream = cuda.compute_stream();
@@ -1556,6 +1545,10 @@ impl Attention {
         // runtime/driver call (multi-lane warm reuse can execute on a fresh OS thread).
         ctx.engine().bind_current_thread_context()?;
         let mut ran_native_gqa = false;
+        let gqa_backend = match resolved_backend {
+            AttentionBackend::Auto => sdpa_backend_env_override().unwrap_or(AttentionBackend::Auto),
+            other => other,
+        };
         if should_try_native_cudnn_gqa(
             h_q,
             h_kv,
@@ -1563,7 +1556,7 @@ impl Attention {
             s_q,
             s_k,
             spec.causal,
-            resolved_backend,
+            gqa_backend,
             cuda.ops().cudnn_sdpa_available(),
         ) {
             let q_va = cuda.resolve_va(q)?;
@@ -2073,17 +2066,12 @@ impl Attention {
                                     // with exact 16-bit lossless dense attention.
                                     if prefix_clamped > 0 {
                                         crate::v1::telemetry::inc_attn_prefix_exact();
-                                        let use_cudnn_pref = match policy.exact_backend {
-                                            AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
-                                            AttentionBackend::Fa2 => false,
-                                            _ => {
-                                                select_sdpa_backend(
-                                                    arch,
-                                                    d,
-                                                    cuda.ops().cudnn_sdpa_available(),
-                                                ) == SdpaBackend::Cudnn9Flash
-                                            }
-                                        };
+                                        let use_cudnn_pref = use_cudnn_for_dense_sdpa(
+                                            policy.exact_backend,
+                                            arch,
+                                            d,
+                                            cuda.ops().cudnn_sdpa_available(),
+                                        );
                                         let q_va = cuda.resolve_va(q)?;
                                         let k_va = cuda.resolve_va(&k_mha)?;
                                         let v_va = cuda.resolve_va(&v_mha)?;
@@ -2195,14 +2183,12 @@ impl Attention {
                 }
 
                 if !dispatched_cat_b {
-                    let use_cudnn = match resolved_backend {
-                        AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
-                        AttentionBackend::Fa2 => false,
-                        _ => {
-                            select_sdpa_backend(ctx.engine().arch(), d, cuda.ops().cudnn_sdpa_available())
-                                == SdpaBackend::Cudnn9Flash
-                        }
-                    };
+                    let use_cudnn = use_cudnn_for_dense_sdpa(
+                        resolved_backend,
+                        ctx.engine().arch(),
+                        d,
+                        cuda.ops().cudnn_sdpa_available(),
+                    );
                     let q_va = cuda.resolve_va(q)?;
                     let k_va = cuda.resolve_va(&k_mha)?;
                     let v_va = cuda.resolve_va(&v_mha)?;
@@ -2393,6 +2379,41 @@ fn resolve_row_bias_dims(
         )));
     }
     Ok((bb, hb, qb, kb))
+}
+
+/// Optional runtime env override (`STRASSEN_SDPA_BACKEND=cudnn|fa2|auto`) for A/B timing of
+/// cuDNN 9 vs FA2 on `AttentionBackend::Auto` dense BF16 SDPA paths without changing code.
+#[cfg(feature = "cuda")]
+fn sdpa_backend_env_override() -> Option<AttentionBackend> {
+    static OVERRIDE: std::sync::OnceLock<Option<AttentionBackend>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("STRASSEN_SDPA_BACKEND").ok()?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cudnn" | "cudnn9" => Some(AttentionBackend::Cudnn9),
+            "fa2" | "flash" | "flash2" => Some(AttentionBackend::Fa2),
+            _ => None,
+        }
+    })
+}
+
+/// Centralized dense BF16 SDPA backend selection (`Cudnn9` vs `Fa2`), honoring
+/// `STRASSEN_SDPA_BACKEND` when `backend == AttentionBackend::Auto`.
+#[cfg(feature = "cuda")]
+fn use_cudnn_for_dense_sdpa(
+    backend: AttentionBackend,
+    arch: crate::kernels::SmArch,
+    head_dim: usize,
+    has_cudnn_sdpa: bool,
+) -> bool {
+    let eff = match backend {
+        AttentionBackend::Auto => sdpa_backend_env_override().unwrap_or(AttentionBackend::Auto),
+        other => other,
+    };
+    match eff {
+        AttentionBackend::Cudnn9 => has_cudnn_sdpa,
+        AttentionBackend::Fa2 => false,
+        _ => select_sdpa_backend(arch, head_dim, has_cudnn_sdpa) == SdpaBackend::Cudnn9Flash,
+    }
 }
 
 /// Whether CUDA GQA (`h_kv != h_q`) should attempt native cuDNN 9 Composite Flash SDPA directly

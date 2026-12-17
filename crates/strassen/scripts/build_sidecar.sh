@@ -20,13 +20,17 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CSRC_DIR="$(cd "${SCRIPT_DIR}/../csrc" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+
+COMFY_KITCHEN_PINNED_REF="ab8e3cb3656344814806ef58622389ffbe0dbedf"
 
 ARCH="89"
 OUT_PATH=""
-NVCC="nvcc"
-COZY_RUNTIME_DIR=""
-CUTLASS_DIR=""
-COMFY_KITCHEN_DIR=""
+NVCC="${NVCC:-nvcc}"
+COZY_RUNTIME_DIR="${COZY_RUNTIME_DIR:-${COZY_RUNTIME_KERNELS:-}}"
+CUTLASS_DIR="${CUTLASS_DIR:-${CUTLASS:-}}"
+COMFY_KITCHEN_DIR="${COMFY_KITCHEN_DIR:-}"
+COMFY_KITCHEN_AUTO_CLONE="${COMFY_KITCHEN_AUTO_CLONE:-0}"
 
 usage() {
     cat <<'EOF'
@@ -35,11 +39,16 @@ Usage: build_sidecar.sh [OPTIONS]
 Options:
   --arch <sm80|sm86|sm89|sm90|sm100|sm103|sm120|sm121|89>   Target SM architecture (default: 89)
   --out <PATH>                                              Output shared library path
-  --cozy-runtime-dir <DIR>                                  Optional path to cozy-runtime repo or kernels/csrc
-  --cutlass-dir <DIR>                                       Optional path to CUTLASS repo (needed for gemm_sm80/gemm_tma/gemm_fp8)
-  --comfy-kitchen-dir <DIR>                                 Optional explicit path to comfy-kitchen for INT4 QK^T attention
+  --cozy-runtime-dir <DIR>                                  Optional path to cozy-runtime repo or kernels/csrc (or COZY_RUNTIME_DIR)
+  --cutlass-dir <DIR>                                       Optional path to CUTLASS repo (or CUTLASS_DIR)
+  --comfy-kitchen-dir <DIR>                                 Optional path to Comfy-Org/comfy-kitchen v0.2.44 (or COMFY_KITCHEN_DIR)
+  --fetch-comfy-kitchen                                     Clone/cache pinned comfy-kitchen v0.2.44 (ab8e3cb365) if not found locally
   --nvcc <PATH>                                             nvcc binary (default: nvcc)
   -h, --help                                                Show this help
+
+Environment variables:
+  NVCC_EXTRA_FLAGS                                          Optional extra nvcc flags (e.g. '--ptxas-options=-v')
+  COMFY_KITCHEN_AUTO_CLONE=1                                Same as --fetch-comfy-kitchen
 EOF
 }
 
@@ -65,6 +74,10 @@ while [[ $# -gt 0 ]]; do
         --comfy-kitchen-dir)
             COMFY_KITCHEN_DIR="$2"
             shift 2
+            ;;
+        --fetch-comfy-kitchen)
+            COMFY_KITCHEN_AUTO_CLONE="1"
+            shift
             ;;
         --nvcc)
             NVCC="$2"
@@ -123,6 +136,56 @@ COMMON_A_FLAGS=(
     "-O3"
     "-Xcompiler" "-fPIC"
 )
+if [[ -n "${NVCC_EXTRA_FLAGS:-}" ]]; then
+    # shellcheck disable=SC2206
+    EXTRA_NVCC_ARR=(${NVCC_EXTRA_FLAGS})
+    COMMON_FLAGS+=("${EXTRA_NVCC_ARR[@]}")
+    COMMON_A_FLAGS+=("${EXTRA_NVCC_ARR[@]}")
+fi
+
+# Auto-discover pinned `Comfy-Org/comfy-kitchen` checkout (or optionally clone when requested).
+if [[ -z "${COMFY_KITCHEN_DIR}" ]]; then
+    for candidate in \
+        "${REPO_ROOT}/third_party/comfy-kitchen" \
+        "/tmp/comfy-kitchen-0244" \
+        "/opt/comfy-kitchen"; do
+        if [[ -f "${candidate}/comfy_kitchen/backends/cuda/ops/na3d.cu" ]]; then
+            COMFY_KITCHEN_DIR="${candidate}"
+            break
+        fi
+    done
+fi
+if [[ -z "${COMFY_KITCHEN_DIR}" && "${COMFY_KITCHEN_AUTO_CLONE}" == "1" ]]; then
+    CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/strassen/comfy-kitchen-${COMFY_KITCHEN_PINNED_REF:0:10}"
+    if [[ ! -f "${CACHE_DIR}/comfy_kitchen/backends/cuda/ops/na3d.cu" ]]; then
+        echo "[strassen-kernels] fetching Comfy-Org/comfy-kitchen@${COMFY_KITCHEN_PINNED_REF} into ${CACHE_DIR}..."
+        mkdir -p "$(dirname "${CACHE_DIR}")"
+        rm -rf "${CACHE_DIR}"
+        git clone --filter=blob:none --no-checkout https://github.com/Comfy-Org/comfy-kitchen.git "${CACHE_DIR}"
+        git -C "${CACHE_DIR}" fetch --depth 1 origin "${COMFY_KITCHEN_PINNED_REF}"
+        git -C "${CACHE_DIR}" checkout "${COMFY_KITCHEN_PINNED_REF}"
+    fi
+    COMFY_KITCHEN_DIR="${CACHE_DIR}"
+fi
+
+KITCHEN_CUDA=""
+HAVE_COMFY_KITCHEN_NA3D="0"
+HAVE_COMFY_KITCHEN_SAGE_SOL="0"
+HAVE_QUANT_V_INT8="0"
+if [[ -n "${COMFY_KITCHEN_DIR}" && -d "${COMFY_KITCHEN_DIR}/comfy_kitchen/backends/cuda" ]]; then
+    KITCHEN_CUDA="${COMFY_KITCHEN_DIR}/comfy_kitchen/backends/cuda"
+    if [[ -f "${KITCHEN_CUDA}/ops/na3d.cu" ]]; then
+        HAVE_COMFY_KITCHEN_NA3D="1"
+    fi
+    if [[ "${ARCH}" != "103" \
+        && -f "${KITCHEN_CUDA}/sage_attention/sol_attn.cu" \
+        && -f "${KITCHEN_CUDA}/sage_attention/sol_attn_exact.cu" \
+        && -f "${KITCHEN_CUDA}/sage_attention/sage_attn_launcher.cu" \
+        && -f "${KITCHEN_CUDA}/sage_attention/quant_qk_int8.cu" \
+        && -f "${KITCHEN_CUDA}/sage_attention/quant_v_int8.cu" ]]; then
+        HAVE_COMFY_KITCHEN_SAGE_SOL="1"
+    fi
+fi
 
 OBJS=()
 
@@ -191,8 +254,17 @@ fi
 
 if [[ -d "${CSRC_DIR}/attn" ]]; then
     echo "[strassen-kernels] compiling attn/{quant_prep,sol_route,sol_approx_merge_tc,attn_int8_sm80,attn_wgmma_sm90,attn_tcgen05_sm100}.cu for sm_${ARCH} (Class-A/B/C quantized & Sol block-sparse attention, exact IEEE fp32 — NO --use_fast_math)..."
+    ATTN_SM80_EXTRA_FLAGS=()
+    if [[ "${HAVE_COMFY_KITCHEN_SAGE_SOL}" == "1" ]]; then
+        ATTN_SM80_EXTRA_FLAGS+=("-DSTRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL")
+    fi
     for attn_unit in quant_prep sol_route sol_approx_merge_tc attn_int8_sm80; do
+        UNIT_EXTRA=()
+        if [[ "${attn_unit}" == "attn_int8_sm80" && "${#ATTN_SM80_EXTRA_FLAGS[@]}" -gt 0 ]]; then
+            UNIT_EXTRA=("${ATTN_SM80_EXTRA_FLAGS[@]}")
+        fi
         "${NVCC}" "${COMMON_FLAGS[@]}" \
+            "${UNIT_EXTRA[@]}" \
             -I"${CSRC_DIR}/attn" \
             -c "${CSRC_DIR}/attn/${attn_unit}.cu" \
             -o "${BUILD_TMP}/attn_${attn_unit}.o"
@@ -224,6 +296,66 @@ if [[ -d "${CSRC_DIR}/attn" ]]; then
             -o "${BUILD_TMP}/attn_tcgen05_sm100.o"
     fi
     OBJS+=("${BUILD_TMP}/attn_tcgen05_sm100.o")
+fi
+
+# Compile pure-CUDA upstream `Comfy-Org/comfy-kitchen` kernels (zero Python, zero PyTorch):
+# - `ops/na3d.cu` (fused 3D neighborhood & RelayVSR window/local GQA attention, all SMs)
+# - `sage_attention/{sol_attn*,quant_qk_int8,quant_v_int8,sage_attn_launcher}.cu` (INT8 dense & Sol, non-sm103)
+if [[ -n "${KITCHEN_CUDA}" && ( "${HAVE_COMFY_KITCHEN_NA3D}" == "1" || "${HAVE_COMFY_KITCHEN_SAGE_SOL}" == "1" ) ]]; then
+    KITCHEN_NVCC_FLAGS=(
+        "--use_fast_math"
+        "--expt-relaxed-constexpr"
+        "--expt-extended-lambda"
+        "-U__CUDA_NO_HALF_OPERATORS__"
+        "-U__CUDA_NO_HALF_CONVERSIONS__"
+        "-U__CUDA_NO_BFLOAT16_OPERATORS__"
+        "-U__CUDA_NO_BFLOAT16_CONVERSIONS__"
+        "-U__CUDA_NO_BFLOAT162_OPERATORS__"
+        "-U__CUDA_NO_BFLOAT162_CONVERSIONS__"
+        "-I${KITCHEN_CUDA}"
+        "-I${KITCHEN_CUDA}/sage_attention"
+    )
+    KITCHEN_SHIM_FLAGS=()
+
+    if [[ "${HAVE_COMFY_KITCHEN_NA3D}" == "1" ]]; then
+        echo "[strassen-kernels] compiling comfy-kitchen ops/na3d.cu (RelayVSR window_attention + na3d, COMFY_KITCHEN=${COMFY_KITCHEN_DIR}) for sm_${ARCH}..."
+        "${NVCC}" "${COMMON_FLAGS[@]}" "${KITCHEN_NVCC_FLAGS[@]}" \
+            -c "${KITCHEN_CUDA}/ops/na3d.cu" \
+            -o "${BUILD_TMP}/comfy_kitchen_na3d.o"
+        OBJS+=("${BUILD_TMP}/comfy_kitchen_na3d.o")
+        KITCHEN_SHIM_FLAGS+=("-DSTRASSEN_HAVE_COMFY_KITCHEN_NA3D")
+    fi
+
+    if [[ "${HAVE_COMFY_KITCHEN_SAGE_SOL}" == "1" ]]; then
+        echo "[strassen-kernels] compiling comfy-kitchen sage_attention/{sol_attn*,quant_qk_int8,quant_v_int8,sage_attn_launcher}.cu for sm_${ARCH}..."
+        for ck_sage_unit in \
+            sol_attn \
+            sol_attn_preprocess \
+            sol_attn_producer \
+            sol_attn_vtranspose \
+            sol_attn_route \
+            sol_attn_exact \
+            sol_attn_token \
+            quant_qk_int8 \
+            quant_v_int8 \
+            sage_attn_launcher; do
+            "${NVCC}" "${COMMON_FLAGS[@]}" "${KITCHEN_NVCC_FLAGS[@]}" \
+                -c "${KITCHEN_CUDA}/sage_attention/${ck_sage_unit}.cu" \
+                -o "${BUILD_TMP}/comfy_kitchen_${ck_sage_unit}.o"
+            OBJS+=("${BUILD_TMP}/comfy_kitchen_${ck_sage_unit}.o")
+        done
+        HAVE_QUANT_V_INT8="1"
+        KITCHEN_SHIM_FLAGS+=("-DSTRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL")
+    fi
+
+    if [[ -f "${CSRC_DIR}/strassen_comfy_kitchen_shim.cu" ]]; then
+        echo "[strassen-kernels] compiling strassen_comfy_kitchen_shim.cu (${KITCHEN_SHIM_FLAGS[*]})..."
+        "${NVCC}" "${COMMON_FLAGS[@]}" \
+            "${KITCHEN_SHIM_FLAGS[@]}" \
+            -c "${CSRC_DIR}/strassen_comfy_kitchen_shim.cu" \
+            -o "${BUILD_TMP}/strassen_comfy_kitchen_shim.o"
+        OBJS+=("${BUILD_TMP}/strassen_comfy_kitchen_shim.o")
+    fi
 fi
 
 resolve_cozy_csrc() {
@@ -324,7 +456,7 @@ if [[ -n "${COZY_CSRC}" ]]; then
         && -f "${COMFY_KITCHEN_DIR}/comfy_kitchen/backends/cuda/sage_attention/quant_v_int8.cu" \
         && -f "${COZY_CSRC}/attn4/quant.cu" && -f "${COZY_CSRC}/attn4/fwd.cu" ]]; then
         KITCHEN_CUDA="${COMFY_KITCHEN_DIR}/comfy_kitchen/backends/cuda"
-        echo "[strassen-kernels] compiling cozy-runtime attn4/{quant,fwd}.cu + quant_v_int8.cu (INT4 QK^T attention, COMFY_KITCHEN=${COMFY_KITCHEN_DIR}) for sm_${ARCH}..."
+        echo "[strassen-kernels] compiling cozy-runtime attn4/{quant,fwd}.cu (INT4 QK^T attention, COMFY_KITCHEN=${COMFY_KITCHEN_DIR}) for sm_${ARCH}..."
         ATTN4_FLAGS=(
             "--use_fast_math"
             "--expt-relaxed-constexpr"
@@ -340,10 +472,14 @@ if [[ -n "${COZY_CSRC}" ]]; then
         "${NVCC}" "${COMMON_FLAGS[@]}" "${ATTN4_FLAGS[@]}" \
             -c "${COZY_CSRC}/attn4/fwd.cu" \
             -o "${BUILD_TMP}/attn4_fwd.o"
-        "${NVCC}" "${COMMON_FLAGS[@]}" "${ATTN4_FLAGS[@]}" \
-            -c "${KITCHEN_CUDA}/sage_attention/quant_v_int8.cu" \
-            -o "${BUILD_TMP}/attn4_quant_v_int8.o"
-        OBJS+=("${BUILD_TMP}/attn4_quant.o" "${BUILD_TMP}/attn4_fwd.o" "${BUILD_TMP}/attn4_quant_v_int8.o")
+        OBJS+=("${BUILD_TMP}/attn4_quant.o" "${BUILD_TMP}/attn4_fwd.o")
+        if [[ "${HAVE_QUANT_V_INT8}" != "1" ]]; then
+            "${NVCC}" "${COMMON_FLAGS[@]}" "${ATTN4_FLAGS[@]}" \
+                -c "${KITCHEN_CUDA}/sage_attention/quant_v_int8.cu" \
+                -o "${BUILD_TMP}/attn4_quant_v_int8.o"
+            OBJS+=("${BUILD_TMP}/attn4_quant_v_int8.o")
+            HAVE_QUANT_V_INT8="1"
+        fi
         SHIM_FLAGS+=("-DSTRASSEN_HAVE_ATTN4")
     fi
 
@@ -432,12 +568,25 @@ echo "[strassen-kernels] linking ${OUT_PATH}..."
 
 if [[ -d "${CSRC_DIR}/attn" ]] && command -v nm >/dev/null 2>&1; then
     EXPORTED_ATTN_SYMS="$(nm -D --defined-only "${OUT_PATH}" | awk '$2 == "T" { print $3 }')"
-    for sym in \
-        strassen_attn_workspace_bytes \
-        strassen_attn_fwd \
-        strassen_attn_sol_workspace_bytes \
-        strassen_attn_int8_dense_bf16 \
-        strassen_attn_sol_bf16; do
+    EXPECTED_SYMS=(
+        strassen_attn_workspace_bytes
+        strassen_attn_fwd
+        strassen_attn_sol_workspace_bytes
+        strassen_attn_int8_dense_bf16
+        strassen_attn_sol_bf16
+    )
+    if [[ "${HAVE_COMFY_KITCHEN_NA3D}" == "1" ]]; then
+        EXPECTED_SYMS+=(strassen_window_attention_na3d strassen_na3d)
+    fi
+    if [[ "${HAVE_COMFY_KITCHEN_SAGE_SOL}" == "1" ]]; then
+        EXPECTED_SYMS+=(
+            strassen_comfy_kitchen_sol_workspace_bytes
+            strassen_comfy_kitchen_sol_bf16
+            strassen_comfy_kitchen_sage_workspace_bytes
+            strassen_comfy_kitchen_sage_int8_bf16
+        )
+    fi
+    for sym in "${EXPECTED_SYMS[@]}"; do
         if ! printf '%s\n' "${EXPORTED_ATTN_SYMS}" | grep -qx "${sym}"; then
             echo "error: ${OUT_PATH} missing expected attention C-ABI symbol '${sym}'" >&2
             exit 1

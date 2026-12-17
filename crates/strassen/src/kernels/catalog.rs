@@ -146,6 +146,8 @@ impl ArchSpec {
             "cozy_int8_rotate_quantize",
             "strassen_fp8_quantize",
             "strassen_int8_gemv",
+            "strassen_window_attention_na3d",
+            "strassen_na3d",
         ];
         if self.has_int8_tc {
             syms.extend_from_slice(&[
@@ -155,6 +157,8 @@ impl ArchSpec {
                 "strassen_attn_sol_workspace_bytes",
                 "strassen_attn_sol_bf16",
                 "strassen_attn_int8_dense_bf16",
+                "strassen_comfy_kitchen_sol_bf16",
+                "strassen_comfy_kitchen_sage_int8_bf16",
             ]);
         }
         if !is_windows && self.prefers_tma_int8 {
@@ -1695,19 +1699,29 @@ mod tests {
             let win_syms = spec.required_sidecar_symbols(true);
             assert!(linux_syms.contains(&"strassen_fp8_quantize"));
             assert!(win_syms.contains(&"strassen_fp8_quantize"));
+            assert!(linux_syms.contains(&"strassen_window_attention_na3d"));
+            assert!(win_syms.contains(&"strassen_window_attention_na3d"));
+            assert!(linux_syms.contains(&"strassen_na3d"));
+            assert!(win_syms.contains(&"strassen_na3d"));
 
             if spec.has_int8_tc {
                 assert!(linux_syms.contains(&"cozy_int8_mma_sync_gemm"));
                 assert!(linux_syms.contains(&"strassen_attn_sol_bf16"));
                 assert!(linux_syms.contains(&"strassen_attn_int8_dense_bf16"));
+                assert!(linux_syms.contains(&"strassen_comfy_kitchen_sol_bf16"));
+                assert!(linux_syms.contains(&"strassen_comfy_kitchen_sage_int8_bf16"));
                 assert!(win_syms.contains(&"strassen_attn_sol_workspace_bytes"));
                 assert!(win_syms.contains(&"strassen_attn_sol_bf16"));
                 assert!(win_syms.contains(&"strassen_attn_int8_dense_bf16"));
+                assert!(win_syms.contains(&"strassen_comfy_kitchen_sol_bf16"));
+                assert!(win_syms.contains(&"strassen_comfy_kitchen_sage_int8_bf16"));
             } else {
                 assert!(!linux_syms.contains(&"cozy_int8_mma_sync_gemm"));
                 assert!(!linux_syms.contains(&"strassen_w4a8_gemm"));
                 assert!(!linux_syms.contains(&"strassen_conv8"));
                 assert!(!linux_syms.contains(&"strassen_attn_sol_bf16"));
+                assert!(!linux_syms.contains(&"strassen_comfy_kitchen_sol_bf16"));
+                assert!(!linux_syms.contains(&"strassen_comfy_kitchen_sage_int8_bf16"));
             }
 
             // cr-363: deleted unused wrappers are never required in per-SM sidecars.

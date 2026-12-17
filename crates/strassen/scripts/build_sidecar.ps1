@@ -42,6 +42,32 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $CsrcDir = (Resolve-Path (Join-Path $ScriptDir "..\csrc")).Path
+$RepoRoot = (Resolve-Path (Join-Path $ScriptDir "..\..\..")).Path
+
+if ([string]::IsNullOrWhiteSpace($CozyRuntimeDir)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:COZY_RUNTIME_DIR)) {
+        $CozyRuntimeDir = $env:COZY_RUNTIME_DIR
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:COZY_RUNTIME_KERNELS)) {
+        $CozyRuntimeDir = $env:COZY_RUNTIME_KERNELS
+    }
+}
+if ([string]::IsNullOrWhiteSpace($CutlassDir)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:CUTLASS_DIR)) {
+        $CutlassDir = $env:CUTLASS_DIR
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:CUTLASS)) {
+        $CutlassDir = $env:CUTLASS
+    }
+}
+if ([string]::IsNullOrWhiteSpace($ComfyKitchenDir)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:COMFY_KITCHEN_DIR)) {
+        $ComfyKitchenDir = $env:COMFY_KITCHEN_DIR
+    } else {
+        $DefaultKitchen = Join-Path $RepoRoot "third_party\comfy-kitchen"
+        if (Test-Path -LiteralPath (Join-Path $DefaultKitchen "comfy_kitchen\backends\cuda\ops\na3d.cu") -PathType Leaf) {
+            $ComfyKitchenDir = $DefaultKitchen
+        }
+    }
+}
 
 $NormArch = $Arch.Trim().ToLowerInvariant() -replace "^sm_?", ""
 $SupportedArches = @("80", "86", "89", "90", "100", "103", "120", "121")
@@ -173,13 +199,35 @@ try {
         $Objs.Add($ObjFusedBlocks)
     }
 
+    $KitchenCudaDir = if (-not [string]::IsNullOrWhiteSpace($ComfyKitchenDir)) { Join-Path $ComfyKitchenDir "comfy_kitchen\backends\cuda" } else { "" }
+    $HaveComfyKitchenNa3d = $false
+    $HaveComfyKitchenSageSol = $false
+    $HaveQuantVInt8 = $false
+    if (-not [string]::IsNullOrWhiteSpace($KitchenCudaDir) -and (Test-Path -LiteralPath $KitchenCudaDir -PathType Container)) {
+        if (Test-Path -LiteralPath (Join-Path $KitchenCudaDir "ops\na3d.cu") -PathType Leaf) {
+            $HaveComfyKitchenNa3d = $true
+        }
+        if ($NormArch -ne "103" `
+            -and (Test-Path -LiteralPath (Join-Path $KitchenCudaDir "sage_attention\sol_attn.cu") -PathType Leaf) `
+            -and (Test-Path -LiteralPath (Join-Path $KitchenCudaDir "sage_attention\sol_attn_exact.cu") -PathType Leaf) `
+            -and (Test-Path -LiteralPath (Join-Path $KitchenCudaDir "sage_attention\sage_attn_launcher.cu") -PathType Leaf) `
+            -and (Test-Path -LiteralPath (Join-Path $KitchenCudaDir "sage_attention\quant_qk_int8.cu") -PathType Leaf) `
+            -and (Test-Path -LiteralPath (Join-Path $KitchenCudaDir "sage_attention\quant_v_int8.cu") -PathType Leaf)) {
+            $HaveComfyKitchenSageSol = $true
+        }
+    }
+
     $AttnDir = Join-Path $CsrcDir "attn"
     if (Test-Path -LiteralPath $AttnDir -PathType Container) {
         Write-Host "[strassen-kernels] compiling attn\{quant_prep,sol_route,sol_approx_merge_tc,attn_int8_sm80,attn_wgmma_sm90,attn_tcgen05_sm100}.cu for sm_$NormArch (Class-A/B/C quantized & Sol block-sparse attention, exact IEEE fp32)..."
         foreach ($AttnUnit in @("quant_prep", "sol_route", "sol_approx_merge_tc", "attn_int8_sm80")) {
             $AttnSrc = Join-Path $AttnDir "$AttnUnit.cu"
             $ObjAttn = Join-Path $BuildTmp "attn_$AttnUnit.obj"
-            Invoke-Nvcc ($CommonFlags + @("-I$AttnDir", "-c", $AttnSrc, "-o", $ObjAttn))
+            $AttnUnitExtra = @()
+            if ($AttnUnit -eq "attn_int8_sm80" -and $HaveComfyKitchenSageSol) {
+                $AttnUnitExtra = @("-DSTRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL")
+            }
+            Invoke-Nvcc ($CommonFlags + $AttnUnitExtra + @("-I$AttnDir", "-c", $AttnSrc, "-o", $ObjAttn))
             $Objs.Add($ObjAttn)
         }
 
@@ -192,6 +240,68 @@ try {
         $Sm100Flags = if (@("100", "103") -contains $NormArch) { $CommonAFlags } else { $CommonFlags }
         Invoke-Nvcc ($Sm100Flags + @("-I$AttnDir", "-c", (Join-Path $AttnDir "attn_tcgen05_sm100.cu"), "-o", $ObjAttnSm100))
         $Objs.Add($ObjAttnSm100)
+    }
+
+    # Compile pure-CUDA upstream `Comfy-Org/comfy-kitchen` kernels (zero Python, zero PyTorch):
+    # - `ops\na3d.cu` (fused 3D neighborhood & RelayVSR window/local GQA attention, all SMs)
+    # - `sage_attention\{sol_attn*,quant_qk_int8,quant_v_int8,sage_attn_launcher}.cu` (INT8 dense & Sol, non-sm103)
+    if ($HaveComfyKitchenNa3d -or $HaveComfyKitchenSageSol) {
+        $KitchenSageDir = Join-Path $KitchenCudaDir "sage_attention"
+        $KitchenNvccFlags = @(
+            "--use_fast_math",
+            "--expt-relaxed-constexpr",
+            "--expt-extended-lambda",
+            "-U__CUDA_NO_HALF_OPERATORS__",
+            "-U__CUDA_NO_HALF_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+            "-U__CUDA_NO_BFLOAT162_CONVERSIONS__",
+            "-Xcompiler", "/Zc:__cplusplus",
+            "-Xcompiler", "/Zc:preprocessor",
+            "--diag-suppress=177",
+            "-I$KitchenCudaDir",
+            "-I$KitchenSageDir"
+        )
+        $KitchenShimFlags = New-Object System.Collections.Generic.List[string]
+
+        if ($HaveComfyKitchenNa3d) {
+            Write-Host "[strassen-kernels] compiling comfy-kitchen ops\na3d.cu (RelayVSR window_attention + na3d) for sm_$NormArch..."
+            $ObjNa3d = Join-Path $BuildTmp "comfy_kitchen_na3d.obj"
+            Invoke-Nvcc ($CommonFlags + $KitchenNvccFlags + @("-c", (Join-Path $KitchenCudaDir "ops\na3d.cu"), "-o", $ObjNa3d))
+            $Objs.Add($ObjNa3d)
+            $KitchenShimFlags.Add("-DSTRASSEN_HAVE_COMFY_KITCHEN_NA3D")
+        }
+
+        if ($HaveComfyKitchenSageSol) {
+            Write-Host "[strassen-kernels] compiling comfy-kitchen sage_attention\{sol_attn*,quant_qk_int8,quant_v_int8,sage_attn_launcher}.cu for sm_$NormArch..."
+            foreach ($CkUnit in @(
+                "sol_attn",
+                "sol_attn_preprocess",
+                "sol_attn_producer",
+                "sol_attn_vtranspose",
+                "sol_attn_route",
+                "sol_attn_exact",
+                "sol_attn_token",
+                "quant_qk_int8",
+                "quant_v_int8",
+                "sage_attn_launcher"
+            )) {
+                $ObjCk = Join-Path $BuildTmp "comfy_kitchen_$CkUnit.obj"
+                Invoke-Nvcc ($CommonFlags + $KitchenNvccFlags + @("-c", (Join-Path $KitchenSageDir "$CkUnit.cu"), "-o", $ObjCk))
+                $Objs.Add($ObjCk)
+            }
+            $HaveQuantVInt8 = $true
+            $KitchenShimFlags.Add("-DSTRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL")
+        }
+
+        $CkShimSrc = Join-Path $CsrcDir "strassen_comfy_kitchen_shim.cu"
+        if (Test-Path -LiteralPath $CkShimSrc -PathType Leaf) {
+            Write-Host "[strassen-kernels] compiling strassen_comfy_kitchen_shim.cu ($($KitchenShimFlags -join ' '))..."
+            $ObjCkShim = Join-Path $BuildTmp "strassen_comfy_kitchen_shim.obj"
+            Invoke-Nvcc ($CommonFlags + $KitchenShimFlags.ToArray() + @("-c", $CkShimSrc, "-o", $ObjCkShim))
+            $Objs.Add($ObjCkShim)
+        }
     }
 
     if (-not [string]::IsNullOrWhiteSpace($CozyRuntimeDir)) {
@@ -288,15 +398,13 @@ try {
         # Requires explicit `-ComfyKitchenDir` / `COMFY_KITCHEN_DIR` providing `qk_int_sv_i8_cuda.cuh` and `quant_v_int8.cu`.
         $Attn4QuantSrc = Join-Path $CozyCsrc "attn4\quant.cu"
         $Attn4FwdSrc = Join-Path $CozyCsrc "attn4\fwd.cu"
-        $KitchenCudaDir = if (-not [string]::IsNullOrWhiteSpace($ComfyKitchenDir)) { Join-Path $ComfyKitchenDir "comfy_kitchen\backends\cuda" } else { "" }
         $KitchenSageDir = if (-not [string]::IsNullOrWhiteSpace($KitchenCudaDir)) { Join-Path $KitchenCudaDir "sage_attention" } else { "" }
         $KitchenQuantVSrc = if (-not [string]::IsNullOrWhiteSpace($KitchenSageDir)) { Join-Path $KitchenSageDir "quant_v_int8.cu" } else { "" }
         $KitchenHeader = if (-not [string]::IsNullOrWhiteSpace($KitchenSageDir)) { Join-Path $KitchenSageDir "qk_int_sv_i8_cuda.cuh" } else { "" }
         if (@("80", "86", "89") -contains $NormArch -and -not [string]::IsNullOrWhiteSpace($ComfyKitchenDir) -and (Test-Path -LiteralPath $KitchenHeader -PathType Leaf) -and (Test-Path -LiteralPath $KitchenQuantVSrc -PathType Leaf) -and (Test-Path -LiteralPath $Attn4QuantSrc -PathType Leaf) -and (Test-Path -LiteralPath $Attn4FwdSrc -PathType Leaf)) {
-            Write-Host "[strassen-kernels] compiling cozy-runtime attn4\{quant,fwd}.cu + quant_v_int8.cu (INT4 QK^T attention) for sm_$NormArch..."
+            Write-Host "[strassen-kernels] compiling cozy-runtime attn4\{quant,fwd}.cu (INT4 QK^T attention) for sm_$NormArch..."
             $ObjAttn4Quant = Join-Path $BuildTmp "attn4_quant.obj"
             $ObjAttn4Fwd = Join-Path $BuildTmp "attn4_fwd.obj"
-            $ObjAttn4QuantV = Join-Path $BuildTmp "attn4_quant_v_int8.obj"
             $Attn4Flags = @(
                 "--use_fast_math",
                 "--expt-relaxed-constexpr",
@@ -310,10 +418,14 @@ try {
             )
             Invoke-Nvcc ($CommonFlags + $Attn4Flags + @("-c", $Attn4QuantSrc, "-o", $ObjAttn4Quant))
             Invoke-Nvcc ($CommonFlags + $Attn4Flags + @("-c", $Attn4FwdSrc, "-o", $ObjAttn4Fwd))
-            Invoke-Nvcc ($CommonFlags + $Attn4Flags + @("-c", $KitchenQuantVSrc, "-o", $ObjAttn4QuantV))
             $Objs.Add($ObjAttn4Quant)
             $Objs.Add($ObjAttn4Fwd)
-            $Objs.Add($ObjAttn4QuantV)
+            if (-not $HaveQuantVInt8) {
+                $ObjAttn4QuantV = Join-Path $BuildTmp "attn4_quant_v_int8.obj"
+                Invoke-Nvcc ($CommonFlags + $Attn4Flags + @("-c", $KitchenQuantVSrc, "-o", $ObjAttn4QuantV))
+                $Objs.Add($ObjAttn4QuantV)
+                $HaveQuantVInt8 = $true
+            }
             $ShimFlags.Add("-DSTRASSEN_HAVE_ATTN4")
         }
 
@@ -406,6 +518,7 @@ try {
     $DumpbinCmd = Get-Command "dumpbin" -ErrorAction SilentlyContinue
     if ((Test-Path -LiteralPath $AttnDir -PathType Container) -and $DumpbinCmd) {
         $ExportLines = (& dumpbin /NOLOGO /EXPORTS $Out) -join "`n"
+        $ExpectedSyms = New-Object System.Collections.Generic.List[string]
         foreach ($Sym in @(
             "strassen_attn_workspace_bytes",
             "strassen_attn_fwd",
@@ -413,6 +526,19 @@ try {
             "strassen_attn_int8_dense_bf16",
             "strassen_attn_sol_bf16"
         )) {
+            $ExpectedSyms.Add($Sym)
+        }
+        if ($HaveComfyKitchenNa3d) {
+            $ExpectedSyms.Add("strassen_window_attention_na3d")
+            $ExpectedSyms.Add("strassen_na3d")
+        }
+        if ($HaveComfyKitchenSageSol) {
+            $ExpectedSyms.Add("strassen_comfy_kitchen_sol_workspace_bytes")
+            $ExpectedSyms.Add("strassen_comfy_kitchen_sol_bf16")
+            $ExpectedSyms.Add("strassen_comfy_kitchen_sage_workspace_bytes")
+            $ExpectedSyms.Add("strassen_comfy_kitchen_sage_int8_bf16")
+        }
+        foreach ($Sym in $ExpectedSyms) {
             if ($ExportLines -notmatch "\b$([regex]::Escape($Sym))\b") {
                 throw "$Out is missing expected attention C-ABI export '$Sym'"
             }

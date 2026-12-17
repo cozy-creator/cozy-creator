@@ -22,10 +22,10 @@ pub use crate::kernels::abi::{
     FnStrassenFp8Gemm, FnStrassenFusedBlocksWorkspaceBytes, FnStrassenFusedQkvNormRopeBf16,
     FnStrassenFusedQkvNormRopeQuantInt8, FnStrassenFusedResidualRmsNormAdalnBf16,
     FnStrassenFusedResidualRmsNormAdalnFp8, FnStrassenFusedTanhGateResidualBf16,
-    FnStrassenInt8TmaGemm, FnStrassenLayerScaleResidualBf16F32, FnStrassenNvfp4Gemm,
-    FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
-    FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack, KernelSidecarBundle,
-    SIDECAR_ABI_VERSION,
+    FnStrassenInt8TmaGemm, FnStrassenLayerScaleResidualBf16F32, FnStrassenNa3d,
+    FnStrassenNvfp4Gemm, FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
+    FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
+    FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
 use libloading::Library;
@@ -10032,6 +10032,150 @@ impl StrassenKernelOps {
         })?;
         crate::v1::telemetry::inc_attn_sol_int8();
         Ok(())
+    }
+
+    /// Returns `true` if the loaded per-SM sidecar exports `strassen_window_attention_na3d`
+    /// (`comfy-kitchen` `ops/na3d.cu` fused 3D windowed / local GQA attention).
+    #[inline]
+    pub fn has_window_attention_na3d(&self) -> bool {
+        self.sidecar.attn_sol().window_attention_na3d.is_some()
+    }
+
+    /// Execute fused windowed / local grouped-query attention over stacked key planes
+    /// (`comfy-kitchen` `ops/na3d.cu` via `strassen_window_attention_na3d`).
+    ///
+    /// Layout:
+    /// - `q`, `out`: contiguous `(batch, tq, h_size, w_size, num_heads, head_dim)`
+    /// - `k`, `v`: contiguous `(batch, tk, h_size, w_size, kv_heads, head_dim)`
+    /// - `dtype_code`: `1 = FP16`, `2 = BF16`
+    /// - `clamp`: `true` = shifted-inward WanVSR window, `false` = half-open FlashVSR window
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_attention_na3d(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        tq: i32,
+        tk: i32,
+        h_size: i32,
+        w_size: i32,
+        num_heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        kh: &[i32],
+        kw: &[i32],
+        temporal_window: i32,
+        clamp: bool,
+        scale: f32,
+        dtype_code: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.attn_sol().window_attention_na3d else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_window_attention_na3d; rebuild with crates/strassen/scripts/build_sidecar.sh --comfy-kitchen-dir ..."
+                    .into(),
+            ));
+        };
+        if kh.is_empty() || kh.len() != kw.len() || kh.len() > 8 {
+            return Err(Error::Config(format!(
+                "strassen_window_attention_na3d invalid window table lengths: kh={}, kw={} (expected 1..=8 and equal)",
+                kh.len(),
+                kw.len()
+            )));
+        }
+        // SAFETY: Caller supplies valid contiguous FP16/BF16 Q/K/V/O device buffers matching
+        // `(batch, tq/tk, h_size, w_size, num_heads/kv_heads, head_dim)`; `kh` and `kw` are
+        // host slices copied synchronously into kernel-arg structs before launch returns.
+        check_cu("strassen_window_attention_na3d", unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                batch,
+                tq,
+                tk,
+                h_size,
+                w_size,
+                num_heads,
+                kv_heads,
+                head_dim,
+                kh.as_ptr() as *const c_int,
+                kw.as_ptr() as *const c_int,
+                kh.len() as c_int,
+                temporal_window,
+                i32::from(clamp),
+                scale,
+                dtype_code,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Returns `true` if the loaded per-SM sidecar exports `strassen_na3d`
+    /// (`comfy-kitchen` `ops/na3d.cu` fused 3D neighborhood attention).
+    #[inline]
+    pub fn has_na3d(&self) -> bool {
+        self.sidecar.attn_sol().na3d.is_some()
+    }
+
+    /// Execute fused 3D neighborhood attention (`comfy-kitchen` `ops/na3d.cu` via `strassen_na3d`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn na3d(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        t_size: i32,
+        h_size: i32,
+        w_size: i32,
+        num_heads: i32,
+        head_dim: i32,
+        kt: i32,
+        kh: i32,
+        kw: i32,
+        causal_t: bool,
+        causal_h: bool,
+        causal_w: bool,
+        scale: f32,
+        dtype_code: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.attn_sol().na3d else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_na3d; rebuild with crates/strassen/scripts/build_sidecar.sh --comfy-kitchen-dir ..."
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid contiguous FP16/BF16 Q/K/V/O device buffers matching
+        // `(batch, t_size, h_size, w_size, num_heads, head_dim)`.
+        check_cu("strassen_na3d", unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                batch,
+                t_size,
+                h_size,
+                w_size,
+                num_heads,
+                head_dim,
+                kt,
+                kh,
+                kw,
+                i32::from(causal_t),
+                i32::from(causal_h),
+                i32::from(causal_w),
+                scale,
+                dtype_code,
+                stream.raw(),
+            )
+        })
     }
 
     /// Optional `cozy::attn4` INT4 QK^T attention (`sm_80`/`sm_86`/`sm_89`).

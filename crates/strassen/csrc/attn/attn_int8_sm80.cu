@@ -17,8 +17,90 @@
 #include "common.cuh"
 #include "strassen_attn.h"
 
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
+#include <cstdlib>
+#include <cstring>
+
+extern "C" int strassen_comfy_kitchen_sol_workspace_bytes(
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    size_t* out_bytes);
+extern "C" int strassen_comfy_kitchen_sol_bf16(
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    void* workspace,
+    size_t workspace_bytes,
+    int batch,
+    int heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int q_start_row,
+    int sink_q_tokens,
+    int sink_k_tokens,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale,
+    float tau,
+    cudaStream_t stream);
+extern "C" int strassen_comfy_kitchen_sage_workspace_bytes(
+    int batch,
+    int heads,
+    int kv_heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    size_t* out_bytes);
+extern "C" int strassen_comfy_kitchen_sage_int8_bf16(
+    const void* q,
+    const void* k,
+    const void* v,
+    void* out,
+    void* workspace,
+    size_t workspace_bytes,
+    int batch,
+    int heads,
+    int kv_heads,
+    int seq_q,
+    int seq_k,
+    int head_dim,
+    int q_start_row,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int64_t v_seq_stride,
+    int64_t o_seq_stride,
+    float scale,
+    cudaStream_t stream);
+#endif
+
 namespace strassen_attn {
 namespace {
+
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
+// Cached once at process init (zero per-call overhead, 100% CUDA Graph safe).
+// Set `STRASSEN_ATTN_COMFY_KITCHEN=0` to force the legacy `attn_int8_sm80` path for A/B benchmarks.
+inline bool use_comfy_kitchen_attn() {
+    static const bool enabled = []() -> bool {
+        const char* env = std::getenv("STRASSEN_ATTN_COMFY_KITCHEN");
+        if (env == nullptr || env[0] == '\0') {
+            return true;
+        }
+        return std::strcmp(env, "0") != 0 &&
+               std::strcmp(env, "false") != 0 &&
+               std::strcmp(env, "FALSE") != 0 &&
+               std::strcmp(env, "off") != 0 &&
+               std::strcmp(env, "OFF") != 0;
+    }();
+    return enabled;
+}
+#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 1030
 
@@ -959,13 +1041,28 @@ STRASSEN_EXPORT int strassen_attn_workspace_bytes(
     switch (desc->mode) {
         case STRASSEN_ATTN_INT8_DENSE:
         case STRASSEN_ATTN_SOL_INT8: {
+            const bool is_sparse = (desc->mode == STRASSEN_ATTN_SOL_INT8);
             strassen_attn::WorkspaceLayout layout{};
             if (!strassen_attn::compute_workspace_layout(
                     desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
-                    (desc->mode == STRASSEN_ATTN_SOL_INT8) ? 1 : 0, &layout)) {
+                    is_sparse ? 1 : 0, &layout)) {
                 return static_cast<int>(cudaErrorInvalidValue);
             }
-            *out_bytes = layout.total_bytes;
+            size_t total = layout.total_bytes;
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
+            size_t ck_bytes = 0;
+            const int ck_rc = is_sparse
+                                  ? strassen_comfy_kitchen_sol_workspace_bytes(
+                                        desc->batch, desc->heads, desc->seq_q, desc->seq_k,
+                                        desc->head_dim, &ck_bytes)
+                                  : strassen_comfy_kitchen_sage_workspace_bytes(
+                                        desc->batch, desc->heads, desc->heads, desc->seq_q,
+                                        desc->seq_k, desc->head_dim, &ck_bytes);
+            if (ck_rc == static_cast<int>(cudaSuccess) && ck_bytes > total) {
+                total = ck_bytes;
+            }
+#endif
+            *out_bytes = total;
             return static_cast<int>(cudaSuccess);
         }
         case STRASSEN_ATTN_SAGE2_FP8:
@@ -1012,6 +1109,21 @@ STRASSEN_EXPORT int strassen_attn_fwd(
 
     switch (desc->mode) {
         case STRASSEN_ATTN_INT8_DENSE:
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
+            if (!ret_lse && desc->prev_k_mean == nullptr && desc->next_k_mean == nullptr &&
+                strassen_attn::use_comfy_kitchen_attn() &&
+                strassen_attn::check_int8_tensor_core_arch() == cudaSuccess) {
+                const int ck_rc = strassen_comfy_kitchen_sage_int8_bf16(
+                    desc->q, desc->k, desc->v, desc->out, workspace, workspace_bytes,
+                    desc->batch, desc->heads, desc->heads, desc->seq_q, desc->seq_k,
+                    desc->head_dim, desc->q_start_row,
+                    desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
+                    desc->scale, stream);
+                if (ck_rc != static_cast<int>(cudaErrorNotSupported)) {
+                    return ck_rc;
+                }
+            }
+#endif
             err = ret_lse
                       ? strassen_attn::launch_int8_sol_impl<false, true>(
                             qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
@@ -1027,6 +1139,21 @@ STRASSEN_EXPORT int strassen_attn_fwd(
                             desc->prev_k_mean, desc->next_k_mean, stream);
             break;
         case STRASSEN_ATTN_SOL_INT8:
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
+            if (!ret_lse && desc->prev_k_mean == nullptr && desc->next_k_mean == nullptr &&
+                strassen_attn::use_comfy_kitchen_attn() &&
+                strassen_attn::check_int8_tensor_core_arch() == cudaSuccess) {
+                const int ck_rc = strassen_comfy_kitchen_sol_bf16(
+                    desc->q, desc->k, desc->v, desc->out, workspace, workspace_bytes,
+                    desc->batch, desc->heads, desc->seq_q, desc->seq_k, desc->head_dim,
+                    desc->q_start_row, desc->sink_q_tokens, desc->sink_k_tokens,
+                    desc->q_seq_stride, desc->k_seq_stride, desc->v_seq_stride, desc->o_seq_stride,
+                    desc->scale, desc->tau, stream);
+                if (ck_rc != static_cast<int>(cudaErrorNotSupported)) {
+                    return ck_rc;
+                }
+            }
+#endif
             err = ret_lse
                       ? strassen_attn::launch_int8_sol_impl<true, true>(
                             qp, kp, vp, op, desc->lse_out, workspace, workspace_bytes,
@@ -1084,7 +1211,19 @@ STRASSEN_EXPORT int strassen_attn_sol_workspace_bytes(
             batch, heads, seq_q, seq_k, head_dim, sparse_mode, &layout)) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    *out_bytes = layout.total_bytes;
+    size_t total = layout.total_bytes;
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
+    size_t ck_bytes = 0;
+    const int ck_rc = (sparse_mode != 0)
+                          ? strassen_comfy_kitchen_sol_workspace_bytes(
+                                batch, heads, seq_q, seq_k, head_dim, &ck_bytes)
+                          : strassen_comfy_kitchen_sage_workspace_bytes(
+                                batch, heads, heads, seq_q, seq_k, head_dim, &ck_bytes);
+    if (ck_rc == static_cast<int>(cudaSuccess) && ck_bytes > total) {
+        total = ck_bytes;
+    }
+#endif
+    *out_bytes = total;
     return static_cast<int>(cudaSuccess);
 }
 
@@ -1111,6 +1250,20 @@ STRASSEN_EXPORT int strassen_attn_int8_dense_bf16(
     float* next_k_mean,
     cudaStream_t stream) {
     // Always execute the native full-rate INT8 QK + INT8 PV fast path.
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
+    if (lse_out == nullptr && prev_k_mean == nullptr && next_k_mean == nullptr &&
+        strassen_attn::use_comfy_kitchen_attn() &&
+        strassen_attn::check_int8_tensor_core_arch() == cudaSuccess) {
+        const int ck_rc = strassen_comfy_kitchen_sage_int8_bf16(
+            q, k, v, out, workspace, workspace_bytes,
+            batch, heads, heads, seq_q, seq_k, head_dim, 0,
+            q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride,
+            scale, stream);
+        if (ck_rc != static_cast<int>(cudaErrorNotSupported)) {
+            return ck_rc;
+        }
+    }
+#endif
     const auto* qp = static_cast<const __nv_bfloat16*>(q);
     const auto* kp = static_cast<const __nv_bfloat16*>(k);
     const auto* vp = static_cast<const __nv_bfloat16*>(v);
@@ -1156,6 +1309,20 @@ STRASSEN_EXPORT int strassen_attn_sol_bf16(
     cudaStream_t stream) {
     // Always execute the native full-rate INT8 QK + INT8 PV fast path over all rows [0..seq_q).
     // Explicit prefix-row skipping (`q_start_row`) is exposed via `strassen_attn_fwd(StrassenAttnDesc*)`.
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
+    if (lse_out == nullptr && prev_k_mean == nullptr && next_k_mean == nullptr &&
+        strassen_attn::use_comfy_kitchen_attn() &&
+        strassen_attn::check_int8_tensor_core_arch() == cudaSuccess) {
+        const int ck_rc = strassen_comfy_kitchen_sol_bf16(
+            q, k, v, out, workspace, workspace_bytes,
+            batch, heads, seq_q, seq_k, head_dim, 0, sink_q_tokens, sink_k_tokens,
+            q_seq_stride, k_seq_stride, v_seq_stride, o_seq_stride,
+            scale, tau, stream);
+        if (ck_rc != static_cast<int>(cudaErrorNotSupported)) {
+            return ck_rc;
+        }
+    }
+#endif
     const auto* qp = static_cast<const __nv_bfloat16*>(q);
     const auto* kp = static_cast<const __nv_bfloat16*>(k);
     const auto* vp = static_cast<const __nv_bfloat16*>(v);

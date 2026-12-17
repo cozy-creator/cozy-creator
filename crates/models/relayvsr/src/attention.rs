@@ -248,6 +248,25 @@ pub fn window_attention(
         );
     }
 
+    // Fused 3D windowed attention fast path (`comfy-kitchen` `ops/na3d.cu`): exact shifted-inward
+    // per-pixel windowing (`clamp = true`) in a single CUDA launch with zero gather/scatter copies.
+    if let Some(out) = nn::window_attention_na3d_cuda_if_supported(
+        ctx,
+        q,
+        k,
+        v,
+        height,
+        width,
+        1,
+        frames,
+        &[[eff_wh, eff_ww]],
+        frames,
+        true,
+        None,
+    )? {
+        return Ok(out);
+    }
+
     let mut y_groups = shifted_axis_groups(height, eff_wh);
     let mut x_groups = shifted_axis_groups(width, eff_ww);
     if ctx.engine().is_cuda() && y_groups.len().saturating_mul(x_groups.len()) > CUDA_EXACT_TILE_LIMIT {
@@ -563,6 +582,25 @@ pub fn local_attention(
             v,
             AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
         );
+    }
+
+    // Fused local GQA attention fast path (`comfy-kitchen` `ops/na3d.cu`): exact half-open
+    // per-plane windowing (`clamp = false`) with native GQA in a single CUDA launch.
+    if let Some(out) = nn::window_attention_na3d_cuda_if_supported(
+        ctx,
+        q,
+        k,
+        v,
+        height,
+        width,
+        1,
+        planes,
+        windows,
+        planes,
+        false,
+        None,
+    )? {
+        return Ok(out);
     }
 
     let run_wh: Vec<usize> = runs.iter().map(|r| r.wh).collect();

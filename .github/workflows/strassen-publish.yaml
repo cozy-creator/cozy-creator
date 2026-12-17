@@ -214,11 +214,11 @@ jobs:
             crates/strassen/scripts/build_sidecar.sh \
             crates/strassen/scripts/build_sidecar.ps1)"
 
-          # Also detect bumps to pinned external kernel repositories (cozy-runtime, NVIDIA/cutlass)
-          # without false-positiving on unrelated workflow edits.
+          # Also detect bumps to pinned external kernel repositories (cozy-runtime, NVIDIA/cutlass,
+          # Comfy-Org/comfy-kitchen) without false-positiving on unrelated workflow edits.
           extract_kernel_pins() {
             awk '
-              /^[[:space:]]*repository:[[:space:]]*(cozy-creator\/cozy-runtime|NVIDIA\/cutlass)([[:space:]]*(#.*)?)?$/ {
+              /^[[:space:]]*repository:[[:space:]]*(cozy-creator\/cozy-runtime|NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
                 repo = $2
                 next
               }
@@ -233,8 +233,9 @@ jobs:
           head_pins="$(extract_kernel_pins < .github/workflows/strassen-publish.yaml)"
           old_pins="$(git show "$REUSE_TAG":.github/workflows/strassen-publish.yaml | extract_kernel_pins)"
           if ! printf '%s\n' "$head_pins" | grep -q '^cozy-creator/cozy-runtime=' || \
-             ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cutlass='; then
-            echo "::error::failed to extract pinned cozy-creator/cozy-runtime and NVIDIA/cutlass refs from .github/workflows/strassen-publish.yaml"
+             ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cutlass=' || \
+             ! printf '%s\n' "$head_pins" | grep -q '^Comfy-Org/comfy-kitchen='; then
+            echo "::error::failed to extract pinned cozy-creator/cozy-runtime, NVIDIA/cutlass, and Comfy-Org/comfy-kitchen refs from .github/workflows/strassen-publish.yaml"
             exit 1
           fi
           if [ "$old_pins" != "$head_pins" ]; then
@@ -1202,6 +1203,15 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Checkout pinned Comfy-Org comfy-kitchen (v0.2.44)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Comfy-Org/comfy-kitchen
+          ref: ab8e3cb3656344814806ef58622389ffbe0dbedf
+          path: third_party/comfy-kitchen
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Build per-SM Linux CUDA sidecars
         shell: bash
         env:
@@ -1215,7 +1225,7 @@ jobs:
           mkdir -p "$bundle_dir"
 
           # Builds full per-SM CUDA sidecars (elementwise/cuDNN/VAE + pinned cozy-runtime
-          # quantized/Conv8/W4A8/SVDQ + CUTLASS INT8/TMA/FP8 GEMM kernels).
+          # quantized/Conv8/W4A8/SVDQ + CUTLASS INT8/TMA/FP8 GEMM + comfy-kitchen v0.2.44 na3d/Sol/Sage).
           # Invoke via `bash` in case actions/checkout REST fallback drops +x.
           for sm in ${SM_ARCHES//,/ }; do
             out="$bundle_dir/libstrassen_kernels_sm${sm}.so"
@@ -1223,15 +1233,18 @@ jobs:
               --arch "sm${sm}" \
               --out "$out" \
               --cozy-runtime-dir "$PWD/third_party/cozy-runtime" \
-              --cutlass-dir "$PWD/third_party/cutlass"
+              --cutlass-dir "$PWD/third_party/cutlass" \
+              --comfy-kitchen-dir "$PWD/third_party/comfy-kitchen"
             chmod 0755 "$out"
 
-            # Verify expected quantized/CUTLASS symbols were compiled into the sidecar.
+            # Verify expected quantized/CUTLASS/comfy-kitchen symbols were compiled into the sidecar.
             exported_syms="$(nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }')"
             required_syms=(
               cozy_int8_rotate_quantize
               strassen_fp8_quantize
               strassen_int8_gemv
+              strassen_window_attention_na3d
+              strassen_na3d
             )
             if [ "$sm" != "103" ]; then
               required_syms+=(
@@ -1241,6 +1254,8 @@ jobs:
                 strassen_attn_sol_workspace_bytes
                 strassen_attn_sol_bf16
                 strassen_attn_int8_dense_bf16
+                strassen_comfy_kitchen_sol_bf16
+                strassen_comfy_kitchen_sage_int8_bf16
               )
             fi
             case "$sm" in
@@ -1336,6 +1351,15 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Checkout pinned Comfy-Org comfy-kitchen (v0.2.44)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Comfy-Org/comfy-kitchen
+          ref: ab8e3cb3656344814806ef58622389ffbe0dbedf
+          path: third_party/comfy-kitchen
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Install CUDA 13.2 redistrib toolchain (SHA-256 verified)
         shell: pwsh
         run: |
@@ -1403,19 +1427,22 @@ jobs:
           New-Item -ItemType Directory -Force -Path $BundleDir | Out-Null
 
           # Builds full per-SM Windows CUDA sidecars (elementwise/cuDNN/VAE/NVFP4/MoE + pinned
-          # cozy-runtime quantized/Conv8/W4A8/SVDQ + CUTLASS mma.sync INT8 & MSVC-safe FP8 TMA GEMM).
+          # cozy-runtime quantized/Conv8/W4A8/SVDQ + CUTLASS mma.sync INT8 & MSVC-safe FP8 TMA GEMM
+          # + comfy-kitchen v0.2.44 na3d/Sol/Sage).
           $CozyRuntimeDir = Join-Path $PWD "third_party\cozy-runtime"
           $CutlassDir = Join-Path $PWD "third_party\cutlass"
+          $ComfyKitchenDir = Join-Path $PWD "third_party\comfy-kitchen"
           foreach ($Sm in ((Get-Content -Raw crates/strassen/windows-sm.txt).Trim() -split ',')) {
             $OutDll = Join-Path $BundleDir "strassen_kernels_sm$Sm.dll"
             & .\crates\strassen\scripts\build_sidecar.ps1 `
               -Arch "sm$Sm" `
               -Out $OutDll `
               -CozyRuntimeDir $CozyRuntimeDir `
-              -CutlassDir $CutlassDir
+              -CutlassDir $CutlassDir `
+              -ComfyKitchenDir $ComfyKitchenDir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            # Verify expected quantized/CUTLASS/Sol symbols were exported from the DLL
+            # Verify expected quantized/CUTLASS/Sol/comfy-kitchen symbols were exported from the DLL
             # (matching `ArchSpec::required_sidecar_symbols(is_windows = true)`).
             $ExportsText = (& dumpbin /EXPORTS $OutDll | Out-String)
             if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed for $OutDll" }
@@ -1428,7 +1455,11 @@ jobs:
               "strassen_conv8",
               "strassen_attn_sol_workspace_bytes",
               "strassen_attn_sol_bf16",
-              "strassen_attn_int8_dense_bf16"
+              "strassen_attn_int8_dense_bf16",
+              "strassen_window_attention_na3d",
+              "strassen_na3d",
+              "strassen_comfy_kitchen_sol_bf16",
+              "strassen_comfy_kitchen_sage_int8_bf16"
             )
             if ($Sm -eq "120" -or $Sm -eq "121") {
               $RequiredSyms += @(

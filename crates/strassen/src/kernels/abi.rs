@@ -449,6 +449,54 @@ pub type FnStrassenAttnSolBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// Fused 3D neighborhood attention (`comfy-kitchen` `ops/na3d.cu`, NATTEN na3d semantics).
+pub type FnStrassenNa3d = unsafe extern "C" fn(
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out: *mut c_void,
+    batch: c_int,
+    t_size: c_int,
+    h_size: c_int,
+    w_size: c_int,
+    num_heads: c_int,
+    head_dim: c_int,
+    kt: c_int,
+    kh: c_int,
+    kw: c_int,
+    causal_t: c_int,
+    causal_h: c_int,
+    causal_w: c_int,
+    scale: f32,
+    dtype_code: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Fused windowed / local grouped-query attention over stacked key planes (`comfy-kitchen`
+/// `ops/na3d.cu`: shifted-inward `clamp = 1` for WanVSR, half-open `clamp = 0` for FlashVSR).
+pub type FnStrassenWindowAttentionNa3d = unsafe extern "C" fn(
+    q: *const c_void,
+    k: *const c_void,
+    v: *const c_void,
+    out: *mut c_void,
+    batch: c_int,
+    tq: c_int,
+    tk: c_int,
+    h_size: c_int,
+    w_size: c_int,
+    num_heads: c_int,
+    kv_heads: c_int,
+    head_dim: c_int,
+    kh: *const c_int,
+    kw: *const c_int,
+    n_windows: c_int,
+    temporal_window: c_int,
+    clamp: c_int,
+    scale: f32,
+    dtype_code: c_int,
+    stream: CuStream,
+) -> CuResult;
+
 /// Category B: Optional `cozy::attn4` INT4 QK^T attention (`sm_80`/`sm_86`/`sm_89`).
 pub type FnStrassenAttn4Fwd = unsafe extern "C" fn(
     device: c_int,
@@ -2597,9 +2645,9 @@ pub(crate) struct StrassenQuantOpsBundle {
     pub(crate) attn4_fwd: Option<FnStrassenAttn4Fwd>,
 }
 
-/// Optional Category B Sol / INT8 attention function table resolved from
-/// `crates/strassen/csrc/attn/`. All symbols are optional so older sidecars
-/// continue loading cleanly.
+/// Optional Category B Sol / INT8 attention + `comfy-kitchen` NA3D window attention function table
+/// resolved from `crates/strassen/csrc/attn/` and `crates/strassen/csrc/strassen_comfy_kitchen_shim.cu`.
+/// All symbols are optional so older sidecars continue loading cleanly.
 #[cfg(feature = "cuda")]
 pub(crate) struct StrassenAttnSolBundle {
     pub(crate) attn_workspace_bytes: Option<FnStrassenAttnWorkspaceBytes>,
@@ -2607,12 +2655,15 @@ pub(crate) struct StrassenAttnSolBundle {
     pub(crate) workspace_bytes: Option<FnStrassenAttnSolWorkspaceBytes>,
     pub(crate) int8_dense_bf16: Option<FnStrassenAttnInt8DenseBf16>,
     pub(crate) sol_bf16: Option<FnStrassenAttnSolBf16>,
+    pub(crate) na3d: Option<FnStrassenNa3d>,
+    pub(crate) window_attention_na3d: Option<FnStrassenWindowAttentionNa3d>,
 }
 
 #[cfg(feature = "cuda")]
 impl StrassenAttnSolBundle {
     fn from_library(lib: &Library) -> Self {
-        // SAFETY: All optional symbols match exact `extern "C"` signatures in `crates/strassen/csrc/attn/strassen_attn.h`.
+        // SAFETY: All optional symbols match exact `extern "C"` signatures in
+        // `crates/strassen/csrc/attn/strassen_attn.h` and `strassen_comfy_kitchen_shim.cu`.
         unsafe {
             Self {
                 attn_workspace_bytes: lib
@@ -2633,6 +2684,14 @@ impl StrassenAttnSolBundle {
                     .map(|s| *s),
                 sol_bf16: lib
                     .get::<FnStrassenAttnSolBf16>(b"strassen_attn_sol_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                na3d: lib
+                    .get::<FnStrassenNa3d>(b"strassen_na3d\0")
+                    .ok()
+                    .map(|s| *s),
+                window_attention_na3d: lib
+                    .get::<FnStrassenWindowAttentionNa3d>(b"strassen_window_attention_na3d\0")
                     .ok()
                     .map(|s| *s),
             }
@@ -3536,11 +3595,13 @@ mod tests {
         );
         assert_eq!(size_of::<FnStrassenW4A8Gemm>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenNvfp4Gemm>(), size_of::<usize>());
-        // Category B Sol / INT8 / Attn4 attention entrypoints
+        // Category B Sol / INT8 / Attn4 / NA3D attention entrypoints
         assert_eq!(size_of::<FnStrassenAttnSolWorkspaceBytes>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenAttnInt8DenseBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenAttnSolBf16>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenAttn4Fwd>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenNa3d>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenWindowAttentionNa3d>(), size_of::<usize>());
         // cr-369 / cr-370 fused block entrypoints
         assert_eq!(
             size_of::<FnStrassenFusedBlocksWorkspaceBytes>(),
@@ -3935,6 +3996,10 @@ mod tests {
             ("strassen_audio_f32.cu", include_str!("../../csrc/strassen_audio_f32.cu")),
             ("attn/strassen_attn.h", include_str!("../../csrc/attn/strassen_attn.h")),
             ("strassen_cozy_shim.cu", include_str!("../../csrc/strassen_cozy_shim.cu")),
+            (
+                "strassen_comfy_kitchen_shim.cu",
+                include_str!("../../csrc/strassen_comfy_kitchen_shim.cu"),
+            ),
         ];
         for (name, src) in files {
             assert!(

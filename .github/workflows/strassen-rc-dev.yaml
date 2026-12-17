@@ -197,7 +197,7 @@ jobs:
 
           extract_kernel_pins() {
             awk '
-              /^[[:space:]]*repository:[[:space:]]*(cozy-creator\/cozy-runtime|NVIDIA\/cutlass)([[:space:]]*(#.*)?)?$/ {
+              /^[[:space:]]*repository:[[:space:]]*(cozy-creator\/cozy-runtime|NVIDIA\/cutlass|Comfy-Org\/comfy-kitchen)([[:space:]]*(#.*)?)?$/ {
                 repo = $2
                 next
               }
@@ -218,7 +218,8 @@ jobs:
             local head_pins
             head_pins="$(extract_kernel_pins < .github/workflows/strassen-rc-dev.yaml)"
             if ! printf '%s\n' "$head_pins" | grep -q '^cozy-creator/cozy-runtime=' || \
-               ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cutlass='; then
+               ! printf '%s\n' "$head_pins" | grep -q '^NVIDIA/cutlass=' || \
+               ! printf '%s\n' "$head_pins" | grep -q '^Comfy-Org/comfy-kitchen='; then
               echo "build"
               return 0
             fi
@@ -598,6 +599,15 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Checkout pinned Comfy-Org comfy-kitchen (v0.2.44)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Comfy-Org/comfy-kitchen
+          ref: ab8e3cb3656344814806ef58622389ffbe0dbedf
+          path: third_party/comfy-kitchen
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Build per-SM Linux CUDA sidecar
         shell: bash
         env:
@@ -613,16 +623,19 @@ jobs:
             --arch "sm${SM}" \
             --out "$out" \
             --cozy-runtime-dir "$PWD/third_party/cozy-runtime" \
-            --cutlass-dir "$PWD/third_party/cutlass"
+            --cutlass-dir "$PWD/third_party/cutlass" \
+            --comfy-kitchen-dir "$PWD/third_party/comfy-kitchen"
           chmod 0755 "$out"
 
-          # Verify ABI export and required quantized/CUTLASS/Sol symbols match strassen-publish.yaml.
+          # Verify ABI export and required quantized/CUTLASS/Sol/comfy-kitchen symbols match strassen-publish.yaml.
           exported_syms="$(nm -D --defined-only "$out" | awk '$2 == "T" { print $3 }')"
           required_syms=(
             cozy_kernels_abi_version
             cozy_int8_rotate_quantize
             strassen_fp8_quantize
             strassen_int8_gemv
+            strassen_window_attention_na3d
+            strassen_na3d
           )
           if [ "$SM" != "103" ]; then
             required_syms+=(
@@ -632,6 +645,8 @@ jobs:
               strassen_attn_sol_workspace_bytes
               strassen_attn_sol_bf16
               strassen_attn_int8_dense_bf16
+              strassen_comfy_kitchen_sol_bf16
+              strassen_comfy_kitchen_sage_int8_bf16
             )
           fi
           case "$SM" in
