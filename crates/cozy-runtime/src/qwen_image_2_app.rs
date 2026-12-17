@@ -274,7 +274,11 @@ pub fn rewrite_qwen_image_2_prompt_mentions(prompt: &str, reference_keys: &[Stri
     let mut replacements: BTreeMap<&str, String> = BTreeMap::new();
     for (idx, key) in reference_keys.iter().enumerate() {
         let trimmed = key.trim();
-        if trimmed.is_empty() {
+        // A bound key may itself be a native position (e.g. a box called
+        // image2). Calcifer has already translated the authoring syntax.
+        if trimmed.is_empty() || trimmed.strip_prefix("image").is_some_and(|n| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        }) {
             continue;
         }
         replacements

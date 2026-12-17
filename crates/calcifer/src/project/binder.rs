@@ -1,5 +1,5 @@
 //! The one binder: a box's written fields, by its tool's types, as the call its function gets. The browser's Render and `cozy run`
-//! all use it. A prompt goes as its text, each mention spelled as its box is, with what that text mentions, and words as words: a Text
+//! all use it. A prompt carries the author's attachments independently from model text. Words stay words: a Text
 //! box's (put in by `Doc::inline`) and a version of words' (its file's, xs-204), read as a picture's version is; a slot takes only what's
 //! written in it; a box's pickup comes only from the gesture, a run's as it writes it. What's past a bound is clamped and said. It knows
 //! no model. A mention its tool can't use where it's written is never sent: `unusable` is the one rule, and the page strikes it through
@@ -470,6 +470,7 @@ pub(crate) fn cleanable_refs(call: &Call) -> Vec<CleanCandidate> {
             && let Some(orig) = binder.overridden_original_prompt(field)
         {
             binder.collect_cleanable_text(kinds, &orig, &mut seen, &mut out);
+            continue;
         }
         let Some(value) = binder.effective_value(field) else { continue };
         binder.collect_cleanable(&field.ty, &value, &mut seen, &mut out);
@@ -526,7 +527,7 @@ impl<'a> Binder<'a> {
             return None;
         }
         self.call.enhanced_value(field)?;
-        let raw = self.call.fields.get(&field.name).and_then(Value::as_str)?;
+        let raw = self.call.fields.get(&field.name).and_then(Value::as_str).unwrap_or_default();
         Some(self.call.doc.expand_text_mentions(raw, self.call.reserved))
     }
     fn declared_slot(&self, slot_key: &str) -> Option<DeclaredSlot<'a>> {
@@ -624,6 +625,7 @@ impl<'a> Binder<'a> {
                 && let Some(orig) = self.overridden_original_prompt(field)
             {
                 self.collect_edited_text(&orig, &mut keys, &mut versions);
+                continue;
             }
             let Some(value) = self.effective_value(field) else { continue };
             self.collect_edited(&field.ty, &value, &mut keys, &mut versions);
@@ -914,7 +916,8 @@ impl<'a> Binder<'a> {
     }
 
     fn tag(&self, inner: &str) -> bool {
-        self.call.reserved.iter().any(|tag| name_key(tag) == name_key(inner))
+        self.call.doc.literal_tag(self.call.reserved, inner)
+            && !self.call.inline.iter().any(|file| name_key(&file.name) == name_key(inner))
     }
 
     /// `value`, written at `at`, as `ty` takes it. None: it's empty, and absent is its default.
@@ -1346,24 +1349,27 @@ impl<'a> Binder<'a> {
         carried: Option<&str>,
     ) -> Value {
         let takes: Vec<&str> = kinds.iter().map(String::as_str).chain(["text"]).collect();
-        if let Some(orig) = carried {
-            self.check_malformed_prompt_roles(orig);
-        }
-        self.check_malformed_prompt_roles(text);
+        // Only the author can attach media. An inference prompt is prose in
+        // the target dialect, even when a native position resembles a box.
+        let authored = carried.unwrap_or(text);
+        self.check_malformed_prompt_roles(authored);
         let mut state = PromptBindState {
             references: vec![],
             keys: HashMap::new(),
             said: vec![],
             nothing: vec![],
         };
-        if let Some(orig) = carried {
-            for inner in mentions(orig) {
+        let text = if carried.is_some() {
+            for inner in mentions(authored) {
                 let _ = self.bind_prompt_mention(at, ptr, &takes, inner, true, &mut state);
             }
-        }
-        let text = replace_prompt_mentions(text, &mut |inner| {
-            self.bind_prompt_mention(at, ptr, &takes, inner, false, &mut state)
-        });
+            text.to_owned()
+        } else {
+            replace_prompt_mentions(authored, &mut |inner| {
+                self.bind_prompt_mention(at, ptr, &takes, inner, false, &mut state)
+            })
+        };
+        let text = crate::rewrite::model_prompt(self.call.tool, &text, &state.references, carried.is_some());
         if state
             .references
             .iter()

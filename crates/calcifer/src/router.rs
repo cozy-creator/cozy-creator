@@ -96,7 +96,7 @@ pub(crate) struct AutoRoutePlan {
     pub(crate) lora_override: Option<Value>,
     /// Whitelisted tool parameters (preserving user-set node params).
     pub(crate) params: BTreeMap<String, Value>,
-    /// Compiled model-native positive prompt (with LoRA triggers and preserved mentions).
+    /// Compiled model-native positive prompt (with LoRA triggers and native references).
     pub(crate) prompt: String,
     /// Optional compiled negative prompt (present ONLY when the chosen tool declares `negative_prompt`).
     pub(crate) negative_prompt: Option<String>,
@@ -811,7 +811,10 @@ pub(crate) fn build_catalog_digest(
 
 /// Builds the `(system, user)` messages sent to Qwen4-35B for structured Auto routing.
 pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) -> (String, String) {
-    let original_tokens = rewrite::extract_mention_tokens(&input.original_prompt);
+    let images = rewrite::ordered_image_refs(&input.mentions);
+    let draft = crate::rewrite_native::replace_cozy_mentions_for_native(
+        &input.original_prompt, &input.mentions, images.len(), rewrite::ReferenceStyle::NaturalPositional,
+    );
     let mut system = String::from(
         "You are Cozy's expert AI creative director and model router. \
          Choose the single best installed tool, optional compatible checkpoint fine-tune, optional compatible LoRA(s), \
@@ -836,41 +839,24 @@ pub(crate) fn build_router_messages(input: &RouteInput, digest: &CatalogDigest) 
          - Set `negative_prompt` to null whenever the chosen tool has `neg:n`.\n\
          - Respect all USER-LOCKED PARAMETERS; never contradict them.\n",
     );
-    if !original_tokens.is_empty() {
-        system.push_str(&format!(
-            "- You MUST preserve EVERY one of these mention tokens verbatim in `prompt` (and NEVER place mentions in `negative_prompt`): {}.\n",
-            original_tokens.join(", ")
-        ));
-    } else {
-        system.push_str("- Do NOT invent any `<...>` mention tokens.\n");
-    }
+    system.push_str("- The media are already bound. Use the selected model's native reference notation in the positive prompt.\n");
     system.push('\n');
     system.push_str(&digest.text);
 
     let mut user = format!(
         "NODE KIND: {}\nORIGINAL PROMPT:\n{}\n",
         input.node_kind,
-        input.original_prompt.trim()
+        draft
     );
     if !input.mentions.is_empty() {
         user.push_str("\nREFERENCED ASSETS:\n");
+        for (i, m) in images.iter().enumerate() {
+            rewrite::push_mention_line(&mut user, &format!("Image {}", i + 1), m);
+        }
         for m in &input.mentions {
-            let token = if m.role.eq_ignore_ascii_case("edit") {
-                format!("<edit:{}>", m.key)
-            } else if m.role.eq_ignore_ascii_case("reference") || m.role.trim().is_empty() {
-                format!("<{}>", m.key)
-            } else {
-                format!("<{}:{}>", m.role.replace('_', "-"), m.key)
-            };
-            user.push_str(&format!("- {token} (kind={}, role={}", m.kind, m.role));
-            if let Some(at) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
-                user.push_str(&format!(", asset_type={at}"));
+            if !rewrite::is_positional_image_mention(m) {
+                rewrite::push_mention_line(&mut user, &m.kind, m);
             }
-            user.push(')');
-            if let Some(desc) = m.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                user.push_str(&format!(": {desc}"));
-            }
-            user.push('\n');
         }
     }
     if !input.user_params.is_empty() {
@@ -1094,10 +1080,7 @@ fn contains_trigger_ci(prompt: &str, trigger: &str) -> bool {
 ///    `face_identity`) while preserving explicit user-set node params (never silently overriding
 ///    user `aspect_ratio` / `megapixels` / `face_identity` / `duration` / `seed`).
 /// 5. `negative_prompt` is stripped unless the chosen tool declares `negative_prompt`.
-/// 6. `prompt` runs `rewrite::clean_prompt_output` and, for profiles whose native template uses
-///    Cozy `<...>` angle mentions (`minimax-h3`, `minimax-h3-edit`), runs
-///    `rewrite::verify_preserved_mentions` — recording a warning and preserving dropped mentions
-///    without corrupting JSON or positional-reference prompts.
+/// 6. Clean the prompt independently from the Original media that the project binds.
 pub(crate) fn validate_and_finalize_plan(
     raw_output: &str,
     router_model: Option<String>,
@@ -1248,7 +1231,7 @@ pub(crate) fn validate_and_finalize_plan(
         }
     }
 
-    // 4. Sanitize `prompt`, inject missing required LoRA triggers, and verify mention preservation.
+    // 4. Sanitize `prompt` and inject missing required LoRA triggers. The binder reads attachments from Original.
     let mut prompt = rewrite::clean_prompt_output(&raw.prompt);
     if prompt.is_empty() {
         prompt = input.original_prompt.trim().to_owned();
@@ -1272,17 +1255,6 @@ pub(crate) fn validate_and_finalize_plan(
         &[],
         false,
     );
-    if rewrite::profile_preserves_angle_mentions(chosen_profile.id) {
-        let missing_mentions = rewrite::verify_preserved_mentions(&input.original_prompt, &prompt);
-        if !missing_mentions.is_empty() {
-            warnings.push(format!(
-                "Router omitted original mention(s): {}; preserved them automatically.",
-                missing_mentions.join(", ")
-            ));
-            prompt = format!("{} {prompt}", missing_mentions.join(" "));
-        }
-    }
-
     // 5. Gate `negative_prompt` strictly on `chosen.supports_negative_prompt` (and skip plain-text
     //    negatives on structured JSON profiles like `fibo-2` / `ideogram-4-6`).
     let negative_prompt = if chosen.supports_negative_prompt && !chosen_profile.json_output {

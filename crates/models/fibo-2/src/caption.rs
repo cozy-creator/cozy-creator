@@ -416,6 +416,10 @@ pub fn format_prompt_references(
     let replacements: Vec<(String, String)> = kept
         .iter()
         .enumerate()
+        // Never reinterpret a native position as a same-named project box.
+        .filter(|(_, key)| !key.strip_prefix("image_").is_some_and(|n| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        }))
         .map(|(idx, key)| {
             let token = format!("<{key}>");
             let repl = if kept.len() > 1 {

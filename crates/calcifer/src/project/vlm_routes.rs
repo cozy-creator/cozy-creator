@@ -408,7 +408,7 @@ struct RewriteProject<'a> {
 
 struct PreparedRewrite {
     request: RewriteRequest,
-    preserve_prompt: String,
+    source_is_enhanced: bool,
     model_key: String,
     profile: &'static rewrite::PromptProfile,
     system: String,
@@ -488,21 +488,20 @@ impl<'a> RewriteProject<'a> {
                 asked.field.trim(),
                 format::INSTRUCTIONS | "prompt" | "summary"
             );
-        let original_for_refs = is_primary_field
-            .then_some(asset_idx)
-            .flatten()
-            .and_then(|i| {
-                let raw = original_prompt_of(&doc.inputs_of(i))?;
-                let tags = doc.tags(i).map_or(&[][..], Vec::as_slice);
-                Some(doc.expand_text_mentions(&raw, tags))
-            })
-            .filter(|orig| orig != asked.prompt.trim());
-        let mut prompt_sources: Vec<&str> = Vec::with_capacity(2);
-        if let Some(orig) = original_for_refs.as_deref() {
-            prompt_sources.push(orig);
-        }
-        prompt_sources.push(&asked.prompt);
-        let preserve_prompt = prompt_sources.join("\n");
+        let tags = asset_idx.and_then(|i| doc.tags(i)).map_or(&[][..], Vec::as_slice);
+        let original = asset_idx.filter(|_| is_primary_field)
+            .and_then(|i| original_prompt_of(&doc.inputs_of(i)));
+        let source_is_enhanced = is_primary_field && asset_idx
+            .and_then(|i| doc.active_enhanced(i))
+            .and_then(|ep| ep.prompt_non_empty())
+            .is_some_and(|text| text.trim() == asked.prompt.trim() || matches!(asked.mode, RewriteMode::Polish));
+        let source = if source_is_enhanced {
+            original.as_deref().unwrap_or_default()
+        } else {
+            asked.prompt.as_str()
+        };
+        let expanded = doc.expand_text_mentions(source, tags);
+        let prompt_sources = [expanded.as_str()];
         let (mentions, image_targets) = collect_rewrite_context_from_prompts(
             self.folder,
             doc,
@@ -531,13 +530,13 @@ impl<'a> RewriteProject<'a> {
             model_tags,
             expert,
             field: asked.field,
-            prompt: asked.prompt,
+            prompt: if source_is_enhanced { asked.prompt } else { expanded },
             mentions,
             mode: asked.mode,
             aspect_ratio,
             supports_negative,
         };
-        let (system, user, profile) = rewrite::build_messages(&rewrite_req);
+        let (system, user, profile) = rewrite::build_messages_for_source(&rewrite_req, source_is_enhanced);
         // Structured JSON profiles (`fibo-2`, `ideogram-4-6`) never emit plain-text `NEGATIVE:`
         // splits (e.g. `fibo-2/generate` uses structured JSON negatives internally).
         let supports_negative = supports_negative && !profile.json_output;
@@ -553,7 +552,7 @@ impl<'a> RewriteProject<'a> {
 
         PreparedRewrite {
             request: rewrite_req,
-            preserve_prompt,
+            source_is_enhanced,
             model_key,
             profile,
             system,
@@ -602,8 +601,8 @@ pub(super) async fn rewrite_prompt(
         .await
         .ok();
     let PreparedRewrite {
+        source_is_enhanced,
         request,
-        preserve_prompt,
         model_key,
         profile,
         system,
@@ -624,7 +623,7 @@ pub(super) async fn rewrite_prompt(
         resolved_tool.as_ref(),
         asset_models.as_ref(),
         &request.prompt,
-        &request.mentions,
+        if source_is_enhanced { &[] } else { &request.mentions },
         image_targets.len(),
         request.aspect_ratio.as_deref(),
         &system,
@@ -703,7 +702,6 @@ pub(super) async fn rewrite_prompt(
 
     Ok(rewrite_sse_response(
         vlm_stream,
-        preserve_prompt,
         profile,
         model_key,
         supports_negative,
@@ -717,7 +715,6 @@ pub(super) async fn rewrite_prompt(
 #[allow(clippy::too_many_arguments)]
 fn rewrite_sse_response(
     vlm_stream: futures_util::stream::BoxStream<'static, Result<String, Error>>,
-    original_prompt: String,
     profile: &'static rewrite::PromptProfile,
     model_key: String,
     supports_negative: bool,
@@ -728,7 +725,6 @@ fn rewrite_sse_response(
 ) -> Response {
     struct SseState {
         inner: Option<futures_util::stream::BoxStream<'static, Result<String, Error>>>,
-        original_prompt: String,
         profile_id: &'static str,
         profile_label: &'static str,
         model_key: String,
@@ -744,7 +740,6 @@ fn rewrite_sse_response(
 
     let state = SseState {
         inner: Some(vlm_stream),
-        original_prompt,
         profile_id: profile.id,
         profile_label: profile.label,
         model_key,
@@ -797,7 +792,6 @@ fn rewrite_sse_response(
                     let unwrapped =
                         rewrite_native::unwrap_native_output(&st.accumulated, st.unwrap_kind);
                     let done = rewrite_done_payload(
-                        &st.original_prompt,
                         &unwrapped,
                         st.profile_id,
                         st.profile_label,
@@ -837,7 +831,6 @@ fn sse_delta_event(chunk: StreamChunk) -> sse::Event {
 
 #[allow(clippy::too_many_arguments)]
 fn rewrite_done_payload(
-    original_prompt: &str,
     accumulated: &str,
     profile_id: &str,
     profile_label: &str,
@@ -848,20 +841,6 @@ fn rewrite_done_payload(
 ) -> Value {
     let (pos, neg) =
         rewrite::parse_split_output_for_profile(accumulated, supports_negative, Some(profile_id));
-    let (pos, warnings) = if rewrite::profile_preserves_angle_mentions(profile_id) {
-        let (restored, missing) = rewrite::restore_missing_mentions(original_prompt, &pos);
-        let warnings = if missing.is_empty() {
-            Vec::new()
-        } else {
-            vec![format!(
-                "Restored omitted mention(s): {}",
-                missing.join(", ")
-            )]
-        };
-        (restored, warnings)
-    } else {
-        (pos, Vec::new())
-    };
     json!({
         "text": pos,
         "prompt": pos,
@@ -872,7 +851,7 @@ fn rewrite_done_payload(
         "supports_negative": supports_negative,
         "rewriter": rewriter_id,
         "rewriter_label": rewriter_label,
-        "warnings": warnings,
+        "warnings": [],
     })
 }
 
@@ -1439,7 +1418,6 @@ mod tests {
         assert_eq!(neg_stream, "score_4, blurry");
 
         let done = rewrite_done_payload(
-            "<hero> under moonlight, no blur",
             "POSITIVE:\nscore_9, <hero>, moonlight\nNEGATIVE:\nscore_4, blurry",
             "dialect-pony",
             "SDXL (Pony v6)",
@@ -1458,7 +1436,6 @@ mod tests {
         assert_eq!(done["warnings"], json!([]));
 
         let done_single = rewrite_done_payload(
-            "a fox",
             "**Prompt:** A red fox in winter snow",
             "flux-2",
             "Natural Visual",
@@ -1476,7 +1453,6 @@ mod tests {
         assert_eq!(done_single["rewriter_label"], json!("FLUX.3 Klein Upsampler"));
 
         let done_ideogram = rewrite_done_payload(
-            "Poster reading \"ALPINE\"",
             "```json\n{\"compositional_deconstruction\":{\"elements\":[{\"desc\":\"Headline\",\"text\":\"ALPINE\",\"type\":\"text\"}],\"background\":\"Snowy peaks\"},\"high_level_description\":\"Mountain poster\"}\n```",
             "ideogram-4-6",
             "Ideogram 4.6",
@@ -1508,7 +1484,6 @@ mod tests {
         // brackets or emit false "omitted mention" warnings when the rewritten prompt uses native
         // positional/natural references instead of Cozy angle-bracket tokens.
         let done_ideogram_ref = rewrite_done_payload(
-            "Portrait of <alice> drinking espresso at a cafe",
             "Warm natural-light portrait of the woman from the first image sipping espresso at a Parisian cafe.",
             "ideogram-4-6-edit",
             "Ideogram 4.6 (Edit)",
@@ -1526,7 +1501,6 @@ mod tests {
         // Native-bracket models (`minimax-h3`, `minimax-h3-edit`) still restore any omitted `<...>`
         // mention tokens cleanly and surface a transparent warning.
         let done_h3_omitted = rewrite_done_payload(
-            "<hero> runs across <coast>",
             "[Shot 1] Wide tracking shot across basalt cliffs.",
             "minimax-h3",
             "MiniMax-H3 Video",
@@ -1595,7 +1569,6 @@ mod tests {
         let profile = rewrite::profile_for("flux.3-klein/image", None, &[], false);
         let response = rewrite_sse_response(
             delayed_vlm,
-            "a fox".to_owned(),
             profile,
             "flux.3-klein/image".to_owned(),
             false,

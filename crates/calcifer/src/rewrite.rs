@@ -75,9 +75,6 @@ pub(crate) struct RewriteRequest {
 /// enhanced prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReferenceStyle {
-    /// Keep Cozy `<name>` / `<edit:name>` / `<slot:name>` angle-bracket tokens verbatim
-    /// (`minimax-h3` / `minimax-h3-edit` story compiler & 6-section Ref2VA template).
-    CozyMentions,
     /// Positional `<Picture 1>`, `<Picture 2>`, ... without raw Cozy `<name>` / `<edit:name>`
     /// tokens (`minimax-h3-image`, `minimax-h3-image-edit`, `p-h3-image`, `p-h3-image-edit`).
     PictureNumbered,
@@ -99,9 +96,22 @@ pub(crate) enum ReferenceStyle {
 }
 
 impl ReferenceStyle {
-    /// Whether this model's prompting template natively uses Cozy `<name>` angle-bracket mentions.
+    pub(crate) fn image_label(self, pos: usize, count: usize) -> String {
+        let n = pos + 1;
+        match self {
+            Self::PictureNumbered => format!("<Picture {n}>"),
+            Self::ImageNumbered | Self::ImageUnderscoreNumbered if count == 1 => "the input image".into(),
+            Self::ImageNumbered => format!("<image{n}>"),
+            Self::ImageUnderscoreNumbered => format!("<image_{n}>"),
+            Self::NaturalPositional if count == 1 => "the image".into(),
+            Self::NaturalPositional => format!("image {n}"),
+            Self::VisualTraitsOnly => format!("the subject of image {n}"),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn preserves_angle_mentions(self) -> bool {
-        matches!(self, Self::CozyMentions)
+        false
     }
 }
 
@@ -132,7 +142,7 @@ const PROFILE_MINIMAX_H3: PromptProfile = PromptProfile {
     label: "MiniMax-H3 Video",
     edit_mode: false,
     json_output: false,
-    reference_style: ReferenceStyle::CozyMentions,
+    reference_style: ReferenceStyle::PictureNumbered,
     rules: "\
 You are an expert video prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE.
 Write vivid, physically grounded cinema prose describing concrete subject actions, expressions, lighting, materials, environment, camera framing, camera movement (motion type + amplitude + speed, e.g. 'slow medium dolly in', 'gentle pan right'), pacing, and synchronized audio/soundscape cues.
@@ -146,7 +156,7 @@ const PROFILE_MINIMAX_H3_EDIT: PromptProfile = PromptProfile {
     label: "MiniMax-H3 Video Edit",
     edit_mode: true,
     json_output: false,
-    reference_style: ReferenceStyle::CozyMentions,
+    reference_style: ReferenceStyle::PictureNumbered,
     rules: "\
 You are an expert video editing prompt writer for MiniMax-H3 following the official VIDEO_PROMPT_WRITING_GUIDE_ref_en.md.
 Clearly specify what changes on the edited subject/plate and what remains preserved (camera framing, timing, untouched subjects, background continuity). Use explicit timestamped continuity cues (`At MM:SS.mmm, ...`) when describing sequential edits over a clip, with concrete camera motion type + amplitude + speed, lighting integration, and synchronized audio/soundscape cues.
@@ -545,10 +555,10 @@ Write a crisp, direct, concise single-paragraph editing instruction (typically 1
 /// Official 6-section MiniMax-H3 Ref2VA / Edit template appended whenever `<asset>` references are present
 /// (`VIDEO_PROMPT_WRITING_GUIDE_ref_en.md`, owner decision 2026-12-13).
 const MINIMAX_H3_REF_TEMPLATE: &str = "\
-Because `<asset>` references are present, emit the official 6-section MiniMax-H3 Ref2VA template verbatim using these exact section headers:
-1. `subject_definitions:` — visually compare all attached reference images FIRST; if multiple `<asset>` tokens show the SAME person, character, or object from different angles, poses, lighting, or outfits, define them together as ONE single subject (still preserving every token verbatim) rather than splitting them into separate people; otherwise map each distinct `<asset>` token to its role and concise visual appearance (using provided descriptions/images).
-2. `summary:` — one concise overview line prefixed with `[reference generation]` (or `[video editing]` when editing a plate/`<edit:...>`).
-3. `retention_analysis:` — state `fully_preserved - ...`, `partially_preserved - ...`, or `attribute_transfer - ...` for each subject/`<asset>` (grouping multiple tokens of the same subject together and NEVER fabricating `attribute_transfer` between photos of the same subject) so MiniMax-H3 extracts subject identity into motion instead of freezing or copying the reference frame.
+When source media are attached, emit the official 6-section MiniMax-H3 Ref2VA template verbatim using these exact section headers:
+1. `subject_definitions:` — visually compare all attached reference images FIRST; if multiple source images show the SAME person, character, or object from different angles, poses, lighting, or outfits, define them together as ONE single subject rather than splitting them into separate people; otherwise map each distinct source to its role and concise visual appearance (using provided descriptions/images).
+2. `summary:` — one concise overview line prefixed with `[reference generation]` (or `[video editing]` when editing a plate).
+3. `retention_analysis:` — state `fully_preserved - ...`, `partially_preserved - ...`, or `attribute_transfer - ...` for each subject (grouping multiple tokens of the same subject together and NEVER fabricating `attribute_transfer` between photos of the same subject) so MiniMax-H3 extracts subject identity into motion instead of freezing or copying the reference frame.
 4. `detailed_description:` — beat-by-beat shots starting with `[Shot 1] ...`, `[Shot 2] At 00:05.000, ...` with concrete action, camera motion type + amplitude + speed, lighting, and pacing.
 5. `overall_soundscape:` — grounded diegetic ambient & foley sound cues.
 6. `non_diegetic_music:` — musical score/mood cues, or `N/A` if silent/diegetic only.";
@@ -654,7 +664,7 @@ pub(crate) fn max_tokens_for(profile: &PromptProfile, supports_negative: bool) -
 }
 
 /// Splits a Cozy tool target (`[org/]package[/function][@release]`) into lowercase `(package, function)`.
-fn parse_tool_parts(tool: &str) -> (String, String) {
+pub(crate) fn parse_tool_parts(tool: &str) -> (String, String) {
     let trimmed = tool.trim();
     let without_release = trimmed.split('@').next().unwrap_or(trimmed).trim();
     let segments: Vec<&str> = without_release
@@ -834,6 +844,7 @@ fn canonical_mention_token(inner: &str) -> String {
 
 /// Verifies that EVERY `<name>` and `<edit:name>` token present in `original` survives in `rewritten`.
 /// Returns the original mention tokens (with angle brackets) that are missing from `rewritten`.
+#[cfg(test)]
 pub(crate) fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<String> {
     let rewritten_keys: HashSet<String> = graph::mentions(rewritten)
         .into_iter()
@@ -850,16 +861,17 @@ pub(crate) fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<
     missing
 }
 
-/// Whether `profile_id` expects Cozy `<name>` / `<edit:name>` angle-bracket tokens verbatim in
-/// rewritten prompts (currently only `minimax-h3` and `minimax-h3-edit`).
-pub(crate) fn profile_preserves_angle_mentions(profile_id: &str) -> bool {
-    matches!(profile_id, "minimax-h3" | "minimax-h3-edit")
+/// Model-native image positions are distinct from user-authored asset names.
+#[cfg(test)]
+pub(crate) fn profile_preserves_angle_mentions(_profile_id: &str) -> bool {
+    false
 }
 
 /// Restores any omitted Cozy `<name>` / `<edit:name>` / `<slot:name>` tokens into `rewritten`
 /// for profiles whose native prompting template uses angle-bracket mentions (`minimax-h3`).
 /// Returns `(restored_prompt, restored_tokens)` where `restored_tokens` is empty when all tokens
 /// were already preserved.
+#[cfg(test)]
 pub(crate) fn restore_missing_mentions(original: &str, rewritten: &str) -> (String, Vec<String>) {
     let missing = verify_preserved_mentions(original, rewritten);
     if missing.is_empty() {
@@ -885,28 +897,66 @@ fn format_mention_token(m: &RewriteMention) -> String {
     }
 }
 
-fn canonical_media_key(key: &str) -> String {
+/// Resolve the display syntax once, after deduplication and role promotion.
+/// The keys stay on the structured references for the project and runtime.
+/// H3 video has a separate story compiler for mixed image, audio and video
+/// references spanning several fields. External packages own their syntax.
+pub(crate) fn model_prompt(tool: &str, text: &str, refs: &[serde_json::Value], enhanced: bool) -> String {
+    if refs.is_empty() || !text.contains('<') {
+        return text.to_owned();
+    }
+    let (package, _) = parse_tool_parts(tool);
+    if !matches!(package.as_str(),
+        "qwen-image-2" | "minimax-h3-image" | "p-h3-image" | "fibo-2"
+        | "ideogram-4-6" | "flux-2" | "flux.3-klein" | "moss-image" | "krea-2"
+        | "hunyuan-image-3" | "hidream-o1" | "sdxl" | "anima")
+    {
+        return text.to_owned();
+    }
+    let style = profile_for(tool, None, &[], true).reference_style;
+    let mut images: Vec<_> = refs.iter().filter(|r| r["type"] == "image").collect();
+    if let Some(index) = images.iter().position(|r| r["role"] == "edit") {
+        images[..=index].rotate_right(1);
+    }
+    graph::mentions_replaced(text, &mut |inner| {
+        if enhanced && native_image_label(inner) {
+            return None;
+        }
+        let mention = graph::mention(inner)?;
+        let key = mention.spelled(&graph::name_key(mention.name)).to_ascii_lowercase();
+        let pos = images.iter().position(|r| r["key"].as_str().is_some_and(|k| {
+            canonical_media_key(k) == key
+        }))?;
+        Some(style.image_label(pos, images.len()))
+    })
+}
+
+/// Native positions in Enhanced are never project lookups.
+pub(crate) fn native_image_label(inner: &str) -> bool {
+    let lower = inner.to_ascii_lowercase();
+    let Some(n) = lower.strip_prefix("image") else { return false; };
+    let n = n.strip_prefix('_').unwrap_or(n);
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn canonical_media_key(key: &str) -> String {
     match graph::mention(key) {
         Some(m) => m.spelled(&graph::name_key(m.name)).to_ascii_lowercase(),
         None => graph::name_key(key),
     }
 }
 
-fn is_positional_image_mention(m: &RewriteMention) -> bool {
+pub(crate) fn is_positional_image_mention(m: &RewriteMention) -> bool {
     (m.role.eq_ignore_ascii_case("reference")
         || m.role.eq_ignore_ascii_case("edit")
         || m.role.trim().is_empty())
         && m.kind.eq_ignore_ascii_case("image")
 }
 
-fn push_mention_line(out: &mut String, head: &str, token: Option<&str>, m: &RewriteMention) {
+pub(crate) fn push_mention_line(out: &mut String, head: &str, m: &RewriteMention) {
     out.push_str("- ");
     out.push_str(head);
     out.push_str(" (");
-    if let Some(tok) = token {
-        out.push_str(tok);
-        out.push_str(", ");
-    }
     out.push_str(&format!("kind={}, role={}", m.kind, m.role));
     if let Some(asset_type) = m.asset_type.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(&format!(", asset_type={asset_type}"));
@@ -926,7 +976,7 @@ fn push_mention_line(out: &mut String, head: &str, token: Option<&str>, m: &Rewr
 
 /// Deduplicates positional image mentions by canonical key (upgrading reference -> edit) and
 /// promotes the first `<edit:...>` image to slot 1 to match `cozy-runtime`'s `promote_edit_to_front()`.
-fn ordered_image_refs(mentions: &[RewriteMention]) -> Vec<&RewriteMention> {
+pub(crate) fn ordered_image_refs(mentions: &[RewriteMention]) -> Vec<&RewriteMention> {
     let mut refs: Vec<&RewriteMention> = Vec::new();
     let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for m in mentions.iter().filter(|m| is_positional_image_mention(m)) {
@@ -985,9 +1035,6 @@ fn same_subject_multi_ref_rule(profile: &PromptProfile, image_ref_count: usize) 
         ReferenceStyle::NaturalPositional => format!(
             "- Multi-photo same-subject check (mandatory): all {n} attached images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. You MUST cite EVERY attached image (NEVER drop `image 2`, `image 3`, etc.). If multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), cite ALL of them together as ONE single subject for their facial identity, hair, and body proportions (e.g., `the woman shown across images 1, 2, and 3`) — NEVER drop attached images, NEVER split one subject into multiple people/objects, and NEVER fabricate attribute transfers between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing or invent an unrequested outfit — keep clothing minimal/consistent with the request and stay focused on what the user asked for. Only treat images as separate entities when they genuinely depict different people, objects, or settings.\n"
         ),
-        ReferenceStyle::CozyMentions => format!(
-            "- Multi-photo same-subject check (mandatory): all {n} attached reference images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. If multiple reference tokens show the SAME person, character, or object (different angles, poses, lighting, or outfits), group ALL of those tokens together as ONE single subject for their facial identity, hair, and body proportions (still preserving every token verbatim) — NEVER drop any token, NEVER split one subject into multiple people/objects, and NEVER fabricate `attribute_transfer` entries between photos of the same subject. When multiple photos of the same subject show different outfits and the draft does not request a specific photo's outfit, do NOT blindly lock onto one arbitrary photo's conflicting incidental clothing.\n"
-        ),
         ReferenceStyle::VisualTraitsOnly => format!(
             "- Multi-photo same-subject check (mandatory): all {n} attached reference images were supplied by the user — visually compare ALL {n} FIRST and respect singular/plural draft intent. If multiple images show the SAME person, character, or object (different angles, poses, lighting, or outfits), synthesize their shared facial identity, hair, and body proportions into ONE single subject (e.g., `1girl`, not `3girls`) — NEVER duplicate the subject into multiple people/objects or blindly lock onto one arbitrary photo's conflicting incidental clothing.\n"
         ),
@@ -996,7 +1043,13 @@ fn same_subject_multi_ref_rule(profile: &PromptProfile, image_ref_count: usize) 
 
 /// Assembles the `(system_prompt, user_prompt, profile)` tuple for a [`RewriteRequest`].
 pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static PromptProfile) {
-    let original_tokens = extract_mention_tokens(&req.prompt);
+    build_messages_for_source(req, false)
+}
+
+/// A saved Enhanced value already speaks the target dialect. Never treat its
+/// positional labels as another set of project asset names.
+pub(crate) fn build_messages_for_source(req: &RewriteRequest, enhanced: bool) -> (String, String, &'static PromptProfile) {
+    let original_tokens = if enhanced { Vec::new() } else { extract_mention_tokens(&req.prompt) };
     let is_ref_or_edit =
         |role: &str| role.eq_ignore_ascii_case("reference") || role.eq_ignore_ascii_case("edit");
     let has_edit = req
@@ -1130,7 +1183,7 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     // 2. Mode, target field, and aspect ratio.
     let mode_line = match req.mode {
         RewriteMode::Auto if has_edit => {
-            "Edit mode (`<edit:...>` present): describe the requested edits clearly while preserving all untouched parts."
+            "Edit mode: describe the requested edits clearly while preserving all untouched parts."
         }
         RewriteMode::Auto | RewriteMode::Expand => {
             "Expand the user's draft into a concrete, production-ready prompt faithful to their intent."
@@ -1157,116 +1210,66 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     }
 
     // 3. Referenced project assets (with positional numbering matching `cozy-runtime`).
-    let mut image_ref_count = 0usize;
+    let images = ordered_image_refs(&req.mentions);
+    let image_ref_count = if images.is_empty() { token_image_ref_count } else { images.len() };
     if !req.mentions.is_empty() {
-        system.push_str("\n\nREFERENCED PROJECT ASSETS:\n");
-        if profile.reference_style.preserves_angle_mentions() {
-            image_ref_count = ordered_image_refs(&req.mentions).len();
-            for m in &req.mentions {
-                let tok = format_mention_token(m);
-                push_mention_line(&mut system, &tok, None, m);
-            }
-        } else {
-            let image_refs = ordered_image_refs(&req.mentions);
-            image_ref_count = image_refs.len();
-            for (idx, m) in image_refs.iter().enumerate() {
-                let tok = format_mention_token(m);
-                let label = match profile.reference_style {
-                    ReferenceStyle::PictureNumbered => format!("<Picture {}>", idx + 1),
-                    ReferenceStyle::ImageNumbered if image_refs.len() == 1 => {
-                        "the input image".to_owned()
-                    }
-                    ReferenceStyle::ImageNumbered => format!("<image{}>", idx + 1),
-                    ReferenceStyle::ImageUnderscoreNumbered if image_refs.len() == 1 => {
-                        "the input image".to_owned()
-                    }
-                    ReferenceStyle::ImageUnderscoreNumbered => format!("<image_{}>", idx + 1),
-                    _ => format!("Image {}", idx + 1),
-                };
-                push_mention_line(&mut system, &label, Some(&tok), m);
-            }
-            for m in req
-                .mentions
-                .iter()
-                .filter(|m| !is_positional_image_mention(m))
-            {
-                let tok = format_mention_token(m);
-                push_mention_line(&mut system, &tok, None, m);
-            }
+        system.push_str("\n\nATTACHED MEDIA:\n");
+        for (idx, m) in images.iter().enumerate() {
+            push_mention_line(&mut system, &profile.reference_style.image_label(idx, images.len()), m);
         }
-    }
-    if image_ref_count == 0 && has_image_refs {
-        image_ref_count = token_image_ref_count;
+        for m in req.mentions.iter().filter(|m| !is_positional_image_mention(m)) {
+            push_mention_line(&mut system, &m.kind, m);
+        }
     }
 
-    // 4. Hard reference & output-format rules.
     system.push_str("\nHARD RULES:\n");
-    if profile.reference_style.preserves_angle_mentions() {
-        if !original_tokens.is_empty() {
-            system.push_str(&format!(
-                "- You MUST preserve EVERY one of these mention tokens verbatim (exact spelling, brackets, and any `edit:` or slot prefix): {}.\n\
-                 - Do NOT rename, remove, split, or invent any new `<...>` mention tokens.\n",
-                original_tokens.join(", ")
-            ));
-        } else {
-            system.push_str("- Do NOT invent any `<...>` mention tokens.\n");
-        }
-    } else {
-        if !original_tokens.is_empty() {
-            system.push_str(&format!(
-                "- Do NOT include raw Cozy box tokens ({}) in your output — referenced assets are attached automatically in the order listed above.\n",
-                original_tokens.join(", ")
-            ));
-        }
-        let allows_native_angle_tags = has_image_refs
-            && (profile.reference_style == ReferenceStyle::PictureNumbered
-                || (matches!(
-                    profile.reference_style,
-                    ReferenceStyle::ImageNumbered | ReferenceStyle::ImageUnderscoreNumbered
-                ) && image_ref_count >= 2));
-        if profile.id == "kandinsky-6" {
-            system.push_str(
-                "- Do NOT emit `<...>` mention tokens (ONLY official `<S>spoken words<E>` speech tags are allowed for spoken dialogue).\n",
-            );
-        } else if !allows_native_angle_tags {
-            if original_tokens.is_empty() {
-                system.push_str("- Do NOT emit any `<...>` angle-bracket mention tokens.\n");
-            } else if matches!(
+    let allows_native_angle_tags = has_image_refs
+        && (profile.reference_style == ReferenceStyle::PictureNumbered
+            || (matches!(
                 profile.reference_style,
-                ReferenceStyle::NaturalPositional | ReferenceStyle::VisualTraitsOnly
-            ) {
-                system.push_str(
-                    "- Do NOT emit `<image1>`, `<Picture 1>`, or any `<...>` angle-bracket tags.\n",
-                );
+                ReferenceStyle::ImageNumbered | ReferenceStyle::ImageUnderscoreNumbered
+            ) && image_ref_count >= 2));
+    if profile.id == "kandinsky-6" {
+        system.push_str(
+            "- Do NOT emit `<...>` mention tokens (ONLY official `<S>spoken words<E>` speech tags are allowed for spoken dialogue).\n",
+        );
+    } else if !allows_native_angle_tags {
+        if original_tokens.is_empty() {
+            system.push_str("- Do NOT emit any `<...>` angle-bracket mention tokens.\n");
+        } else if matches!(
+            profile.reference_style,
+            ReferenceStyle::NaturalPositional | ReferenceStyle::VisualTraitsOnly
+        ) {
+            system.push_str(
+                "- Do NOT emit `<image1>`, `<Picture 1>`, or any `<...>` angle-bracket tags.\n",
+            );
+        }
+    }
+    if has_image_refs {
+        let ref_rule = match profile.reference_style {
+            ReferenceStyle::PictureNumbered => {
+                "- Refer to attached images strictly as `<Picture 1>`, `<Picture 2>`, ... in the order listed above (never raw Cozy `<name>` / `<edit:name>` tokens).\n"
             }
-        }
-        if has_image_refs {
-            let ref_rule = match profile.reference_style {
-                ReferenceStyle::PictureNumbered => {
-                    "- Refer to attached images strictly as `<Picture 1>`, `<Picture 2>`, ... in the order listed above (never raw Cozy `<name>` / `<edit:name>` tokens).\n"
-                }
-                ReferenceStyle::ImageNumbered if image_ref_count >= 2 => {
-                    "- Multiple images are attached: refer to them strictly as `<image1>`, `<image2>`, ... (never 'image 1', 'the first image', or raw Cozy `<name>` / `<edit:name>` tokens).\n"
-                }
-                ReferenceStyle::ImageNumbered => {
-                    "- A single image is attached: refer to it naturally as `the image` or `the input image` with NO `<image1>` tags (and never raw Cozy `<name>` / `<edit:name>` tokens).\n"
-                }
-                ReferenceStyle::ImageUnderscoreNumbered if image_ref_count >= 2 => {
-                    "- Multiple images are attached: refer to them strictly as `<image_1>`, `<image_2>`, ... (never '<image1>', 'image 1', or raw Cozy `<name>` / `<edit:name>` tokens).\n"
-                }
-                ReferenceStyle::ImageUnderscoreNumbered => {
-                    "- A single image is attached: refer to it naturally as `the image` or `the input image` with NO `<image_1>` tags (and never raw Cozy `<name>` / `<edit:name>` tokens).\n"
-                }
-                ReferenceStyle::NaturalPositional => {
-                    "- Refer to attached images naturally by order ('image 1', 'image 2', or subject description) and concrete visual traits.\n"
-                }
-                ReferenceStyle::VisualTraitsOnly => {
-                    "- Translate each referenced subject's appearance directly into concrete visual traits/tags using the provided images and descriptions.\n"
-                }
-                ReferenceStyle::CozyMentions => "",
-            };
-            system.push_str(ref_rule);
-        }
+            ReferenceStyle::ImageNumbered if image_ref_count >= 2 => {
+                "- Multiple images are attached: refer to them strictly as `<image1>`, `<image2>`, ... (never 'image 1', 'the first image', or raw Cozy `<name>` / `<edit:name>` tokens).\n"
+            }
+            ReferenceStyle::ImageNumbered => {
+                "- A single image is attached: refer to it naturally as `the image` or `the input image` with NO `<image1>` tags (and never raw Cozy `<name>` / `<edit:name>` tokens).\n"
+            }
+            ReferenceStyle::ImageUnderscoreNumbered if image_ref_count >= 2 => {
+                "- Multiple images are attached: refer to them strictly as `<image_1>`, `<image_2>`, ... (never '<image1>', 'image 1', or raw Cozy `<name>` / `<edit:name>` tokens).\n"
+            }
+            ReferenceStyle::ImageUnderscoreNumbered => {
+                "- A single image is attached: refer to it naturally as `the image` or `the input image` with NO `<image_1>` tags (and never raw Cozy `<name>` / `<edit:name>` tokens).\n"
+            }
+            ReferenceStyle::NaturalPositional => {
+                "- Refer to attached images naturally by order ('image 1', 'image 2', or subject description) and concrete visual traits.\n"
+            }
+            ReferenceStyle::VisualTraitsOnly => {
+                "- Translate each referenced subject's appearance directly into concrete visual traits/tags using the provided images and descriptions.\n"
+            }
+        };
+        system.push_str(ref_rule);
     }
     if image_ref_count >= 2 {
         system.push_str(&same_subject_multi_ref_rule(profile, image_ref_count));
@@ -1281,15 +1284,12 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
     );
     if has_edit && !profile.edit_mode {
         system.push_str(
-            "- Specify what changes and what stays preserved on the `<edit:...>` asset.\n",
+            "- Specify what changes and what stays preserved on the edit target.\n",
         );
     }
 
     if req.supports_negative && !profile.json_output {
         match profile.reference_style {
-            ReferenceStyle::CozyMentions if !original_tokens.is_empty() => system.push_str(
-                "- Keep ALL `<...>` mention tokens strictly inside `POSITIVE:` (NEVER place `<...>` tokens inside `NEGATIVE:`).\n",
-            ),
             ReferenceStyle::PictureNumbered if has_image_refs => system.push_str(
                 "- Keep native `<Picture 1>`, `<Picture 2>`, ..., and `<Subject 1>`, `<Subject 2>`, ... tags strictly inside the `POSITIVE:` section (NEVER emit raw Cozy `<name>` / `<edit:name>` tokens, and NEVER place any `<...>` tags inside `NEGATIVE:`).\n",
             ),
@@ -1348,7 +1348,10 @@ pub(crate) fn build_messages(req: &RewriteRequest) -> (String, String, &'static 
         );
     }
 
-    let user = format!("Rewrite this prompt:\n\n{}", req.prompt.trim());
+    let draft = crate::rewrite_native::replace_cozy_mentions_for_native(
+        &req.prompt, if enhanced { &[] } else { &req.mentions }, image_ref_count, profile.reference_style,
+    );
+    let user = format!("Rewrite this prompt:\n\n{draft}");
     (system, user, profile)
 }
 

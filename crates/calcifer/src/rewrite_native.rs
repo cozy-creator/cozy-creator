@@ -5,7 +5,6 @@
 //! rewritten text streams into UI for inspection/editing -> render) while dispatching to each
 //! tool's native prompt expander checkpoint over Calcifer's unified `VlmBackend` / `cozy-llama`
 //! path.
-use std::collections::HashMap;
 
 use ::api::{
     calcifer::tool::Tool,
@@ -253,40 +252,6 @@ fn resolve_slot_checkpoint(
     fallback.map(str::to_owned)
 }
 
-fn ordered_image_mention_keys(mentions: &[RewriteMention]) -> Vec<String> {
-    let mut keys: Vec<(String, bool)> = Vec::new();
-    let mut by_key: HashMap<String, usize> = HashMap::new();
-    for m in mentions {
-        let is_pos = (m.role.eq_ignore_ascii_case("reference")
-            || m.role.eq_ignore_ascii_case("edit")
-            || m.role.trim().is_empty())
-            && m.kind.eq_ignore_ascii_case("image");
-        if !is_pos {
-            continue;
-        }
-        let canon = match graph::mention(&m.key) {
-            Some(parsed) => parsed.spelled(&graph::name_key(parsed.name)).to_ascii_lowercase(),
-            None => graph::name_key(&m.key),
-        };
-        let is_edit = m.role.eq_ignore_ascii_case("edit");
-        if let Some(&idx) = by_key.get(&canon) {
-            if is_edit {
-                keys[idx].1 = true;
-            }
-        } else {
-            by_key.insert(canon.clone(), keys.len());
-            keys.push((canon, is_edit));
-        }
-    }
-    if let Some(pos) = keys.iter().position(|(_, is_edit)| *is_edit)
-        && pos > 0
-    {
-        let edit_item = keys.remove(pos);
-        keys.insert(0, edit_item);
-    }
-    keys.into_iter().map(|(k, _)| k).collect()
-}
-
 /// Replaces raw Cozy `<name>` / `<edit:name>` angle-bracket tokens with a native expander's own
 /// reference phrasing so native expanders never see raw Cozy box names.
 pub(crate) fn replace_cozy_mentions_for_native(
@@ -295,53 +260,34 @@ pub(crate) fn replace_cozy_mentions_for_native(
     image_count: usize,
     style: ReferenceStyle,
 ) -> String {
-    let ordered = ordered_image_mention_keys(mentions);
-    let mut out = String::with_capacity(prompt.len());
-    let mut rest = prompt;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find('>') else {
-            out.push_str(&rest[open..]);
-            return out;
-        };
-        let inner = &after_open[..close];
-        if let Some(parsed) = graph::mention(inner) {
-            let key = parsed
-                .spelled(&graph::name_key(parsed.name))
-                .to_ascii_lowercase();
-            if let Some(idx) = ordered.iter().position(|k| k == &key) {
-                let n = idx + 1;
-                let replacement = match style {
-                    ReferenceStyle::PictureNumbered => format!("<Picture {n}>"),
-                    ReferenceStyle::ImageNumbered if image_count <= 1 => {
-                        "the input image".to_owned()
-                    }
-                    ReferenceStyle::ImageNumbered => format!("<image{n}>"),
-                    ReferenceStyle::ImageUnderscoreNumbered if image_count <= 1 => {
-                        "the input image".to_owned()
-                    }
-                    ReferenceStyle::ImageUnderscoreNumbered => format!("<image_{n}>"),
-                    ReferenceStyle::NaturalPositional if image_count <= 1 => {
-                        "the image".to_owned()
-                    }
-                    ReferenceStyle::NaturalPositional => format!("image {n}"),
-                    ReferenceStyle::CozyMentions => format!("<{inner}>"),
-                    ReferenceStyle::VisualTraitsOnly => parsed.name.replace(['_', '-'], " "),
-                };
-                out.push_str(&replacement);
-            } else {
-                out.push_str(&parsed.name.replace(['_', '-'], " "));
+    let images = crate::rewrite::ordered_image_refs(mentions);
+    graph::mentions_replaced(prompt, &mut |inner| {
+        let m = graph::mention(inner)?;
+        let key = m.spelled(&graph::name_key(m.name)).to_ascii_lowercase();
+        let same_key = |item: &RewriteMention| crate::rewrite::canonical_media_key(&item.key) == key;
+        if m.role.is_reference() || m.is_edit() {
+            if let Some(pos) = images.iter().position(|item| same_key(item)) {
+                return Some(style.image_label(pos, image_count.max(images.len())));
             }
-        } else {
-            out.push('<');
-            out.push_str(inner);
-            out.push('>');
         }
-        rest = &after_open[close + 1..];
-    }
-    out.push_str(rest);
-    out.trim().to_owned()
+        let item = mentions.iter().find(|item| same_key(item))?;
+        if let Some(slot) = m.slot_key() {
+            return Some(slot.replace('_', " "));
+        }
+        // Text boxes were expanded by the project. Keep native tokens that
+        // have no corresponding project media (for example, MiniMax labels).
+        let kind = item.kind.as_str();
+        if !matches!(kind, "audio" | "video") {
+            return None;
+        }
+        let pos = mentions.iter().filter(|v| v.kind == kind).position(same_key)? + 1;
+        let label = if kind == "audio" { "Audio" } else { "Video" };
+        Some(if style == ReferenceStyle::PictureNumbered {
+            format!("<{label} {pos}>")
+        } else {
+            format!("{kind} {pos}")
+        })
+    }).trim().to_owned()
 }
 
 /// Resolves an optional `rewriter` override (`None` / `"default"` -> `Ok(None)`, `"native"` ->
