@@ -551,7 +551,7 @@ pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
     // without reclaiming dedicated TE GPUs (`<= compute_pool`), else widest candidate `<= compute_pool`.
     let idle_non_te = non_te_free
         .iter()
-        .filter(|free| matches!((free, input.ready_ms), (Some(f), Some(r)) if f <= r))
+        .filter(|free| matches!((free, input.ready_ms), (Some(f), Some(r)) if *f <= r))
         .count() as u32;
     let non_te: Vec<u32> = candidates
         .iter()

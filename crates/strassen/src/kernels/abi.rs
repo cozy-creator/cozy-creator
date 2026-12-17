@@ -1791,15 +1791,6 @@ pub type FnStrassenFlux2UnpatchifyBnBf16 = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
-/// Strict-FP32 row-major bias add: `x[r, c] += bias[c]`.
-pub type FnStrassenAddBiasF32 = unsafe extern "C" fn(
-    x: *mut c_void,
-    bias: *const c_void,
-    rows: i64,
-    cols: c_int,
-    stream: CuStream,
-) -> CuResult;
-
 /// Strict-FP32 affine LayerNorm: `out = ((x - mean) / sqrt(var + eps)) * weight + bias`.
 pub type FnStrassenLayerNormAffineF32 = unsafe extern "C" fn(
     x: *const c_void,
@@ -3396,6 +3387,12 @@ impl KernelSidecarBundle {
                     .into(),
             )
         })
+    }
+
+    /// Borrow the optional strict-FP32 Audio VAE / Vocoder function table tied to `&self`.
+    #[inline]
+    pub(crate) fn audio_f32(&self) -> Option<&StrassenAudioF32Bundle> {
+        self.audio_f32.as_ref()
     }
 
     /// Borrow the optional strict-FP32 Audio VAE / Vocoder function table tied to `&self`.
