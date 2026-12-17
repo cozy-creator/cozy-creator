@@ -226,6 +226,9 @@ pub struct MinimaxH3Request {
     pub last_frame: Option<MediaSource>,
     pub plate: Option<PlateMode>,
     pub guide_video: Option<MediaSource>,
+    /// A video edit reference is moved into `guide_video` during binding. A
+    /// dedicated plate or source video uses the same slot without being a reference.
+    pub has_ref_anchor: bool,
     pub continuation: Option<ContinuationRequest>,
     pub pickup: Option<PickupRequest>,
     pub retake: Option<RetakeRequest>,
@@ -1137,6 +1140,7 @@ impl MinimaxH3Request {
             last_frame,
             plate,
             guide_video,
+            has_ref_anchor,
             continuation,
             pickup,
             retake,
@@ -1239,6 +1243,7 @@ impl MinimaxH3Request {
             last_frame,
             plate: None,
             guide_video: None,
+            has_ref_anchor: false,
             continuation: None,
             pickup: None,
             retake: None,
@@ -3382,8 +3387,8 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
 
     Ok(MinimaxH3Output {
         generation: crate::generation::Generation::new(
-            req.references.len() + usize::from(req.guide_video.is_some()),
-            req.guide_video.is_some(),
+            req.references.len() + usize::from(req.has_ref_anchor),
+            req.has_ref_anchor,
             schedule.num_evaluations(),
             req.turbo,
         ),
@@ -5436,7 +5441,7 @@ impl MinimaxH3UpscaleRequest {
     /// Parse and validate a `minimax-h3/upscale` JSON payload (matching `UPSCALE.md` and `h3.py`):
     /// - `video` (required: staged asset ref string, media object, or `ShotVideo` `{file, latents, description}`)
     /// - `latents` (optional `.safetensors` latent input, overriding `video.latents`)
-    /// - `prompt` (optional string; falls back to `video.description`; strips `<Name>` mentions)
+    /// - `prompt` (optional text or text-only prompt object, falling back to `video.description`)
     /// - `to` / `resolution` (`768p` | `1080p` | `1440p` [default] | `2160p`)
     /// - `strength` (default `0.7`, snapped to `[0.7, 0.8, 0.909375]` with warning if snapped)
     /// - `quality` / `preset` (`full` | `standard` [default] | `draft`)
@@ -5491,6 +5496,24 @@ impl MinimaxH3UpscaleRequest {
             .transpose()?;
         let latents = top_latents.or(shot_latents);
 
+        // Older manifests advertised image attachments here. Regenerate only
+        // conditions on the source video and text. Refuse stale structured calls
+        // during preparation, before extracting just the text or invoking the GPU.
+        for field in [Some(payload), obj.get("prompt"), obj.get("instructions")]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(refs) = field.get("references") {
+                match refs {
+                    Value::Null => {}
+                    Value::Array(items) if items.is_empty() => {}
+                    Value::Object(items) if items.is_empty() => {}
+                    _ => return Err(
+                        "minimax-h3/upscale accepts only text in its prompt. Supply the source through `video` and remove prompt attachments.".into(),
+                    ),
+                }
+            }
+        }
         let raw_prompt = crate::media_io::extract_prompt_and_references(obj, staged_inputs)?.text;
 
         let mut warnings = Vec::new();
