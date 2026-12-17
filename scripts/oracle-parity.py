@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Visual parity runner: Cozy Strassen (`cozy run`) vs fal.ai Oracle side-by-side contact sheets."""
+"""Compare warm Cozy and fal renders, with optional Playwright Canvas rewrites.
+
+Run in a fresh output directory with Pillow installed. For --rewrite or
+--native also install Playwright and Chrome, and use the same named machine
+for the project and the renderer. Reports require visual review. Undisclosed
+provider settings count as unverified and --require-matched rejects them.
+"""
 from __future__ import annotations
 
 import argparse, base64, io, json, mimetypes, os, re, shutil, subprocess, tempfile, textwrap, time, urllib.error, urllib.request
@@ -294,7 +300,13 @@ def receipt(project: Path, run_id: str, model: str, refs: list[Path], seed: int,
     roles = meta["ref_roles"]
     require(type(meta["bound_refs"]) is int and meta["bound_refs"] == len(roles) == len(refs),
             f"{run_id}: reference count {meta.get('bound_refs')} != {len(refs)}")
-    require(all(role in ("edit", "reference") for role in roles), f"{run_id}: unexpected roles")
+    sent = run["request"]["input"]["instructions"].get("references", [])
+    expected_roles = [item.get("role", "reference") for item in sent]
+    # Runtime moves a specific edit target to the front.
+    if "edit" in expected_roles:
+        expected_roles.insert(0, expected_roles.pop(expected_roles.index("edit")))
+    require(roles == expected_roles and all(r in ("edit", "reference") for r in roles),
+            f"{run_id}: runtime changed attachment roles")
     require(type(meta["steps"]) is int and meta["steps"] > 0 and type(meta["turbo"]) is bool,
             f"{run_id}: missing sampler settings")
     if model in RECIPES:
@@ -346,13 +358,16 @@ def open_asset(page, name: str) -> None:
     board = page.get_by_role("region", name="Project canvas")
     page.locator(f'[role="option"][data-asset="{name}"]').wait_for(state="attached")
     board.focus()
-    for _ in range(page.get_by_role("option").count() + 1):
-        board.press("ArrowRight")
-        page.wait_for_timeout(180)
-        if page.locator(f'[data-asset="{name}"][aria-selected="true"]').count():
-            board.press("Enter")
-            page.locator(f'[data-focused-asset="{name}"]').wait_for()
-            return
+    target = page.locator(f'[role="option"][data-asset="{name}"][aria-selected="true"]')
+    # Back to canvas keeps the previous selection. Search in both directions.
+    for direction in ("ArrowRight", "ArrowLeft"):
+        for _ in range(board.get_by_role("option").count() + 1):
+            if target.count():
+                board.press("Enter")
+                page.locator(f'[data-focused-asset="{name}"]').wait_for()
+                return
+            board.press(direction)
+            page.wait_for_timeout(200)
     raise RuntimeError(f"Cannot focus {name} on Canvas")
 
 
@@ -406,11 +421,15 @@ def rewrite_prompt(page, project: Path, spec: ModelSpec, prompt: str, refs: list
                 "native rewriter was not selected")
     else:
         require("qwen4/ask" in run["target"], f"expected Qwen-4, received {run['target']}")
+    actual = cli(project, "run", "show", run["id"])["request"]["input"]
+    require(actual.get("images", []) == digests, "VLM received different source images")
     rewritten = entry["prompt"]
     require(rewritten.strip() and rewritten != prompt, "empty or unchanged rewrite")
     if spec.mode == "fibo" or rewritten.lstrip().startswith("{"):
         require(isinstance(json.loads(rewritten), dict), "invalid structured rewrite")
-    done = {**entry, "model_key": model_key, "profile": ctx["profile"],
+    if spec.mode == "fibo" and refs:
+        require(bool(json.loads(rewritten).get("edit_instruction")), "missing Fibo edit instruction")
+    done = {**entry, "model_key": model_key, "profile": ctx["profile"], "vlm_prompt": actual.get("prompt"),
             "rewriter": "native" if native else "default", "run": run["id"],
             "machine": run["machine"], "target": run["target"],
             "sec": round(time.monotonic() - started, 3), "image_digests": digests}
@@ -498,13 +517,13 @@ def render_contact_sheet(model: str, rows: list[ParityRow], out_path: Path, mach
     draw = ImageDraw.Draw(sheet)
     f_t, f_s, f_b = load_font(21, True), load_font(15, True), load_font(14)
     draw.rectangle([0, 0, w, hdr], fill=(26, 28, 34))
-    draw.text((pad, 18), f"Oracle Visual Parity — {model}  |  on={machine}  seed={seed}  {time.strftime('%Y-%m-%d %H:%M')}", fill=(242, 245, 250), font=f_t)
+    draw.text((pad, 18), f"Visual comparison — {model}  |  {machine}  requested seed {seed}  |  see summary for setting differences  {time.strftime('%Y-%m-%d %H:%M')}", fill=(242, 245, 250), font=f_t)
     for i, r in enumerate(rows):
         y, c, f = hdr + pad + i * (sub + tile + pad), r["cozy"], r["fal"]
         lbls = [
             f"{r['name']} — Ref(s)",
             f"Cozy Strassen ({c['w']}x{c['h']}, {c['sec']}s)" if c.get("status") == "ok" else f"Cozy Strassen ({c.get('status')})",
-            f"fal.ai Oracle ({f['w']}x{f['h']}, {f['sec']}s)" if f.get("status") == "ok" else f"fal.ai Oracle ({f.get('status')})",
+            f"fal.ai ({f['w']}x{f['h']}, {f['sec']}s)" if f.get("status") == "ok" else f"fal.ai ({f.get('status')})",
         ]
         for col, (lbl, im) in enumerate(zip(lbls, [refs_tile(r["refs"], tile, f_b), result_tile(c, tile, f_b), result_tile(f, tile, f_b)])):
             x = pad + col * (tile + pad)
@@ -596,6 +615,9 @@ def main() -> int:
                         match = compare_settings(row["cozy"], hosted)
                         require(not args.require_matched or match["matched"], f"unverified oracle: {match}")
                         row["comparison"] = match
+                if "cozy" in row:
+                    required = ["edit"] if edit else ["reference"] * len(refs)
+                    require(row["cozy"]["metadata"]["ref_roles"] == required, f"{model}/{key}: wrong roles")
                 rows.append(row)
             require(bool(rows), f"no applicable cases for {model}")
             raw_rows = list(rows)
@@ -626,6 +648,8 @@ def main() -> int:
                     for project, row, label, event in jobs:
                         print(model, label, "render", flush=True)
                         result = render_enhanced(project, model, row["refs"], args.seed, args.on, folder / f"{label}_cozy.png")
+                        require(result["metadata"]["ref_roles"] == row["cozy"]["metadata"]["ref_roles"],
+                                f"{model}/{label}: rewrite changed roles")
                         result.update(warmup=True, warmup_run=warm["run"])
                         rows.append({"name": label, "refs": row["refs"], "cozy": result, "rewrite": event,
                                      "cozy_prompt": event["prompt"], "original": row["cozy_prompt"]})
