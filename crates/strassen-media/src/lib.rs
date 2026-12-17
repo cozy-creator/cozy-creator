@@ -22,6 +22,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod aspect;
+pub mod fit;
 pub mod image;
 pub mod mask;
 pub mod mux;
@@ -63,6 +64,7 @@ pub use aspect::{
     AspectGridSpec, BINARY_MEGAPIXEL, ResolutionTier, bound_short_edge, parse_aspect_pair,
     picture_size, resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
 };
+pub use fit::{SizeRule, VideoCanvasRule, cover, video_canvas};
 pub use image::{
     ImageFormat, ImageHeader, ImageOutputFormat, MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS,
     PixelIntegrityStats, PixelLayout, RgbImage, RgbaImage, WEBP_VP8L_MAX_DIMENSION, WebpHeader,

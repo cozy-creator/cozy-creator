@@ -13,7 +13,6 @@ use strassen_components::rope::{
     rope_tables_alias,
 };
 use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
-use strassen_media::image::encode_png_rgba_auto;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -1567,32 +1566,6 @@ impl Flux3KleinPipeline {
 
     pub fn vae(&self) -> Option<&Flux2Vae> {
         self.vae.as_deref()
-    }
-
-    /// Execute [`Pipeline::generate`] and encode the decoded RGB8 image into PNG bytes.
-    pub fn generate_png(
-        &mut self,
-        req: &GenerateRequest,
-        cb: &mut dyn RunCallbacks,
-    ) -> strassen::Result<(GenerateOutput, Vec<u8>)> {
-        let output = self.generate(req, cb)?;
-        let img = output.images.first().ok_or_else(|| {
-            strassen::Error::Unsupported(
-                "Flux3KleinPipeline::generate_png requires a shared AutoencoderKLFlux2 (Flux2Vae) with a decoder attached".into(),
-            )
-        })?;
-        let shape = img.shape();
-        if shape.len() != 3 || shape[2] != 4 || img.dtype() != DType::U8 {
-            return Err(strassen::Error::Config(format!(
-                "expected [H, W, 4] U8 decoded RGBA image, got shape={shape:?} dtype={}",
-                img.dtype()
-            )));
-        }
-        let ctx = StepCtx::with_engine(Arc::clone(&self.engine), 64 * 1024)?;
-        let rgba = ctx.to_host_bytes(img)?;
-        let png = encode_png_rgba_auto(&rgba, shape[1] as u32, shape[0] as u32)
-            .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-        Ok((output, png))
     }
 
     fn effective_patch_px(&self) -> u32 {

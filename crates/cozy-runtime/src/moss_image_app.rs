@@ -930,26 +930,17 @@ pub(crate) fn run_moss_image_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let mut warm = match cached {
-        Some(WarmRunner::MossImage(mut runner)) => {
-            if runner.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let lora_set = load_moss_image_lora_set(lora_slots)?;
-                runner.pipeline.set_loras(lora_set);
-                runner.active_adapters = requested_adapters.clone();
-                tracing::info!(
-                    lora_slots = lora_slots.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "MOSS-Image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-                );
-            }
-            *runner
-        }
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::MossImage(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::MossImage(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmMossImageRunner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -985,33 +976,45 @@ pub(crate) fn run_moss_image_real_gpu_pipeline<W: Write + Send>(
                 );
                 pipeline = pipeline.with_loras(lora_set);
             }
-            WarmMossImageRunner {
+            Ok(WarmMossImageRunner {
                 pipeline,
                 active_adapters: requested_adapters.clone(),
                 engine,
-            }
-        }
-    };
+            })
+        },
+    )?;
+    if lease.active_adapters != requested_adapters {
+        let t_swap = Instant::now();
+        let lora_set = load_moss_image_lora_set(lora_slots)?;
+        lease.pipeline.set_loras(lora_set);
+        lease.active_adapters = requested_adapters.clone();
+        tracing::info!(
+            lora_slots = lora_slots.len(),
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "MOSS-Image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+        );
+    }
 
-    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // Register the active engine while leased so `ensure_vram_for_llm_load` and
     // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
     let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&lease.engine)));
 
-    let res = execute_moss_image_with_pipeline(
-        request_id,
-        Arc::clone(&warm.engine),
-        &mut warm.pipeline,
-        params,
-        extras,
-        llm_cfg,
-        llm_cache,
-        cancel_flag,
-        writer,
-    );
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::MossImage(Box::new(warm)));
-    }
+    let res = {
+        let warm = &mut *lease;
+        execute_moss_image_with_pipeline(
+            request_id,
+            Arc::clone(&warm.engine),
+            &mut warm.pipeline,
+            params,
+            extras,
+            llm_cfg,
+            llm_cache,
+            cancel_flag,
+            writer,
+        )
+    };
+    lease.finish_result(&res);
     res
 }
 
@@ -1133,6 +1136,7 @@ mod tests {
             num_images: 1,
             turbo: false,
             aspect_ratio: None,
+            adjustments: Vec::new(),
         };
         let mut sink = Vec::new();
         let (images, _rewritten_prompt, cancelled, _peak) = execute_moss_image_with_pipeline(

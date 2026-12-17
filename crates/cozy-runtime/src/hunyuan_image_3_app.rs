@@ -760,27 +760,17 @@ pub(crate) fn run_hunyuan_image_3_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-
-    let mut warm = match cached {
-        Some(WarmRunner::HunyuanImage3(mut runner)) => {
-            if runner.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let lora_set = load_hunyuan_image_3_lora_set(lora_slots)?;
-                runner.pipeline.set_loras(lora_set);
-                runner.active_adapters = requested_adapters.clone();
-                tracing::info!(
-                    lora_slots = lora_slots.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "Hunyuan-Image-3 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-                );
-            }
-            *runner
-        }
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::HunyuanImage3(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::HunyuanImage3(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmHunyuanImage3Runner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -806,26 +796,38 @@ pub(crate) fn run_hunyuan_image_3_real_gpu_pipeline<W: Write + Send>(
             if let Some(lora_set) = load_hunyuan_image_3_lora_set(lora_slots)? {
                 pipeline = pipeline.with_loras(lora_set);
             }
-            WarmHunyuanImage3Runner {
+            Ok(WarmHunyuanImage3Runner {
                 pipeline,
                 active_adapters: requested_adapters.clone(),
                 engine,
-            }
-        }
-    };
-
-    let res = execute_hunyuan_image_3_with_pipeline(
-        request_id,
-        Arc::clone(&warm.engine),
-        &mut warm.pipeline,
-        params,
-        extras,
-        cancel_flag,
-        writer,
-    );
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::HunyuanImage3(Box::new(warm)));
+            })
+        },
+    )?;
+    if lease.active_adapters != requested_adapters {
+        let t_swap = Instant::now();
+        let lora_set = load_hunyuan_image_3_lora_set(lora_slots)?;
+        lease.pipeline.set_loras(lora_set);
+        lease.active_adapters = requested_adapters.clone();
+        tracing::info!(
+            lora_slots = lora_slots.len(),
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "Hunyuan-Image-3 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+        );
     }
+
+    let res = {
+        let warm = &mut *lease;
+        execute_hunyuan_image_3_with_pipeline(
+            request_id,
+            Arc::clone(&warm.engine),
+            &mut warm.pipeline,
+            params,
+            extras,
+            cancel_flag,
+            writer,
+        )
+    };
+    lease.finish_result(&res);
     res
 }
 
@@ -1053,6 +1055,7 @@ mod tests {
             num_images: 1,
             turbo: true,
             aspect_ratio: None,
+            adjustments: Vec::new(),
         };
         let extras = HunyuanImage3RequestExtras {
             pictures: Vec::new(),

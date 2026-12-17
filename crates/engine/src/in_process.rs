@@ -2186,6 +2186,7 @@ mod tests {
             contexts: Default::default(),
             projection: Default::default(),
             workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            need_fetches: Default::default(),
         });
         InProcessMachine::new(identity, runs, verifying.to_bytes())
     }

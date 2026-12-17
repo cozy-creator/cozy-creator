@@ -131,6 +131,8 @@ pub enum Error {
     CudaUnavailable(String),
     #[error("GPU out of memory: {0}")]
     OutOfMemory(String),
+    #[error("sticky GPU/NCCL device fault: {0}")]
+    DeviceFault(String),
     #[error("text encoder error: {0}")]
     TextEncoder(String),
     #[error("media error: {0}")]
@@ -141,6 +143,20 @@ pub enum Error {
     Unsupported(String),
     #[error("cancelled")]
     Cancelled,
+}
+
+impl Error {
+    /// Returns `true` when this error is a typed sticky GPU or NCCL device fault (`cr-358`).
+    #[inline]
+    pub fn is_device_fault(&self) -> bool {
+        matches!(self, Self::DeviceFault(_))
+    }
+
+    /// Returns `true` when this error is a recoverable GPU / varena out-of-memory error.
+    #[inline]
+    pub fn is_oom(&self) -> bool {
+        matches!(self, Self::OutOfMemory(_))
+    }
 }
 
 /// Offline inspection report produced by `--inspect-plan` on a `tensorfs` checkpoint.

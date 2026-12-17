@@ -307,25 +307,22 @@ impl MinimaxH3ImageRequest {
             obj.get("height").filter(|v| !v.is_null()),
         ) {
             (Some(wv), Some(hv)) => {
-                let w = wv
+                let w_raw = wv
                     .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
                     .ok_or_else(|| "`width` must be a positive integer".to_owned())?;
-                let h = hv
+                let h_raw = hv
                     .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
                     .ok_or_else(|| "`height` must be a positive integer".to_owned())?;
-                if !(H3_IMAGE_MIN_SIDE..=H3_IMAGE_MAX_SIDE).contains(&w)
-                    || !(H3_IMAGE_MIN_SIDE..=H3_IMAGE_MAX_SIDE).contains(&h)
-                {
-                    return Err(format!(
-                        "minimax-h3-image dimensions ({w}x{h}) must be within {H3_IMAGE_MIN_SIDE}..={H3_IMAGE_MAX_SIDE}"
-                    ));
-                }
-                if !w.is_multiple_of(H3_IMAGE_GRID) || !h.is_multiple_of(H3_IMAGE_GRID) {
-                    return Err(format!(
-                        "minimax-h3-image dimensions ({w}x{h}) must be multiples of {H3_IMAGE_GRID}"
-                    ));
+                let rule = strassen_media::fit::SizeRule::new(
+                    H3_IMAGE_GRID,
+                    H3_IMAGE_MIN_SIDE,
+                    H3_IMAGE_MAX_SIDE,
+                );
+                let (w, h, warn) = rule.snap_explicit_size(w_raw, h_raw);
+                if let Some(msg) = warn {
+                    tracing::warn!(model = "minimax-h3-image", "{msg}");
                 }
                 (w, h, true)
             }
@@ -491,6 +488,7 @@ impl MinimaxH3ImageRequest {
             num_images: self.num_images,
             turbo: true,
             aspect_ratio: self.aspect_ratio.clone(),
+            adjustments: Vec::new(),
         }
     }
 
@@ -1376,29 +1374,17 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let mut warm = match cached {
-        Some(WarmRunner::MinimaxH3Image(mut runner)) => {
-            if runner.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let lora_set = crate::lora_slots::load_transformer_lora_set(
-                    "minimax-h3-image",
-                    lora_slots,
-                )?;
-                runner.pipeline.set_loras(lora_set);
-                runner.active_adapters = requested_adapters.clone();
-                tracing::info!(
-                    lora_slots = lora_slots.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "minimax-h3-image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-                );
-            }
-            *runner
-        }
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::MinimaxH3Image(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::MinimaxH3Image(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmMinimaxH3ImageRunner> {
             let _ = send_stage_frame(writer, request_id, &format!("loading transformer on GPU {device}"));
             let engine = Engine::cuda(
                 EngineConfig::new()
@@ -1445,17 +1431,29 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
             let vae_bridge =
                 H3ImageVaeBridge::decoder_only(decoder).map_err(|e| Error::Config(e.to_string()))?;
 
-            WarmMinimaxH3ImageRunner {
+            Ok(WarmMinimaxH3ImageRunner {
                 pipeline,
                 vae_bridge,
-                active_adapters: requested_adapters,
-            }
-        }
-    };
+                active_adapters: requested_adapters.clone(),
+            })
+        },
+    )?;
+    if lease.active_adapters != requested_adapters {
+        let t_swap = Instant::now();
+        let lora_set =
+            crate::lora_slots::load_transformer_lora_set("minimax-h3-image", lora_slots)?;
+        lease.pipeline.set_loras(lora_set);
+        lease.active_adapters = requested_adapters.clone();
+        tracing::info!(
+            lora_slots = lora_slots.len(),
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "minimax-h3-image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+        );
+    }
 
     // Lazily load `H3VaeEncoder` ONLY when reference images are supplied (pure T2I skips
     // downloading `vae_encoder` weights in Calcifer).
-    if !req.references.is_empty() && !warm.vae_bridge.has_encoder() {
+    if !req.references.is_empty() && !lease.vae_bridge.has_encoder() {
         let (enc_ck, enc_comp_name) = enc_source.ok_or_else(|| {
             Error::Config(
                 "minimax-h3-image reference request requires `vae_encoder` weights, but no `vae_encoder`/`vae` component was bound in Load.models"
@@ -1463,7 +1461,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
             )
         })?;
         let enc_loader = WeightLoader::from_checkpoint_live(
-            Arc::clone(warm.pipeline.engine()),
+            Arc::clone(lease.pipeline.engine()),
             enc_ck,
             &enc_comp_name,
             QuantPolicy::force_bf16(),
@@ -1475,14 +1473,14 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
                 ))
             },
         )?;
-        warm.vae_bridge.set_encoder(encoder);
+        lease.vae_bridge.set_encoder(encoder);
     }
 
-    // Register the active engine (including freshly built cold runners) while held out of
-    // `warm_cache` so `ensure_vram_for_llm_load` and `LlmClientCheckout::drop` account for its
-    // live VRAM across `cozy-llama` calls.
+    // Register the active engine (including freshly built cold runners) while leased so
+    // `ensure_vram_for_llm_load` and `LlmClientCheckout::drop` account for its live VRAM across
+    // `cozy-llama` calls.
     let _incoming_engine_guard = llm_cache
-        .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.pipeline.engine())));
+        .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(lease.pipeline.engine())));
 
     let multi_gpu_cfg = if target_devices.len() > 1 {
         ulysses_runtime.map(|rt| H3ImageMultiGpuConfig {
@@ -1490,32 +1488,33 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
             ulysses_runtime: rt,
             primary_checkpoint: Arc::clone(&primary_checkpoint),
             lora_slots: lora_slots.to_vec(),
-            requested_adapters: warm.active_adapters.clone(),
+            requested_adapters: lease.active_adapters.clone(),
             vram_budget_bytes,
             vram_cap_bytes,
             sidecar_path,
             quant_policy: QuantPolicy::auto(),
         })
     } else {
-        warm.pipeline.set_dist(None);
+        lease.pipeline.set_dist(None);
         None
     };
 
-    let res = execute_minimax_h3_image_with_components_inner(
-        request_id,
-        req,
-        &mut warm.pipeline,
-        &mut warm.vae_bridge,
-        llm_cfg,
-        expander_slot,
-        llm_cache,
-        multi_gpu_cfg.as_ref(),
-        cancel_flag,
-        writer,
-    );
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::MinimaxH3Image(Box::new(warm)));
-    }
+    let res = {
+        let warm = &mut *lease;
+        execute_minimax_h3_image_with_components_inner(
+            request_id,
+            req,
+            &mut warm.pipeline,
+            &mut warm.vae_bridge,
+            llm_cfg,
+            expander_slot,
+            llm_cache,
+            multi_gpu_cfg.as_ref(),
+            cancel_flag,
+            writer,
+        )
+    };
+    lease.finish_result(&res);
     res
 }
 

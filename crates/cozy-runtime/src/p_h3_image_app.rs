@@ -293,25 +293,22 @@ impl PH3ImageRequest {
             obj.get("height").filter(|v| !v.is_null()),
         ) {
             (Some(wv), Some(hv)) => {
-                let w = wv
+                let w_raw = wv
                     .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
                     .ok_or_else(|| "`width` must be a positive integer".to_owned())?;
-                let h = hv
+                let h_raw = hv
                     .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
                     .ok_or_else(|| "`height` must be a positive integer".to_owned())?;
-                if !(PH3_IMAGE_MIN_SIDE..=PH3_IMAGE_MAX_SIDE).contains(&w)
-                    || !(PH3_IMAGE_MIN_SIDE..=PH3_IMAGE_MAX_SIDE).contains(&h)
-                {
-                    return Err(format!(
-                        "p-h3-image dimensions ({w}x{h}) must be within {PH3_IMAGE_MIN_SIDE}..={PH3_IMAGE_MAX_SIDE}"
-                    ));
-                }
-                if !w.is_multiple_of(PH3_IMAGE_GRID) || !h.is_multiple_of(PH3_IMAGE_GRID) {
-                    return Err(format!(
-                        "p-h3-image dimensions ({w}x{h}) must be multiples of {PH3_IMAGE_GRID}"
-                    ));
+                let rule = strassen_media::fit::SizeRule::new(
+                    PH3_IMAGE_GRID,
+                    PH3_IMAGE_MIN_SIDE,
+                    PH3_IMAGE_MAX_SIDE,
+                );
+                let (w, h, warn) = rule.snap_explicit_size(w_raw, h_raw);
+                if let Some(msg) = warn {
+                    tracing::warn!(model = "p-h3-image", "{msg}");
                 }
                 (w, h, true)
             }
@@ -500,6 +497,7 @@ impl PH3ImageRequest {
             num_images: self.num_images,
             turbo: true,
             aspect_ratio: self.aspect_ratio.clone(),
+            adjustments: Vec::new(),
         }
     }
 
@@ -1404,29 +1402,17 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let mut warm = match cached {
-        Some(WarmRunner::PH3Image(mut runner)) => {
-            if runner.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let lora_set =
-                    crate::lora_slots::load_transformer_lora_set("p-h3-image", lora_slots)?;
-                runner
-                    .pipeline
-                    .set_loras((!lora_set.is_empty()).then_some(lora_set));
-                runner.active_adapters = requested_adapters.clone();
-                tracing::info!(
-                    lora_slots = lora_slots.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "p-h3-image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-                );
-            }
-            *runner
-        }
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::PH3Image(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::PH3Image(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmPH3ImageRunner> {
             let connector = TextConnector::from_checkpoint(&conn_ck, &conn_name).map_err(|e| {
                 Error::Weights(format!("p-h3-image TextConnector load failed: {e}"))
             })?;
@@ -1493,20 +1479,33 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
             let vae_bridge = PH3ImageVaeBridge::decoder_only(decoder)
                 .map_err(|e| Error::Config(e.to_string()))?;
 
-            WarmPH3ImageRunner {
+            Ok(WarmPH3ImageRunner {
                 connector,
                 pipeline,
                 vae_bridge,
-                active_adapters: requested_adapters,
-            }
-        }
-    };
+                active_adapters: requested_adapters.clone(),
+            })
+        },
+    )?;
+    if lease.active_adapters != requested_adapters {
+        let t_swap = Instant::now();
+        let lora_set = crate::lora_slots::load_transformer_lora_set("p-h3-image", lora_slots)?;
+        lease
+            .pipeline
+            .set_loras((!lora_set.is_empty()).then_some(lora_set));
+        lease.active_adapters = requested_adapters.clone();
+        tracing::info!(
+            lora_slots = lora_slots.len(),
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "p-h3-image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+        );
+    }
 
     // Lazily load `H3VaeEncoder` ONLY when reference/upscale images are supplied so pure T2I
     // never eagerly touches encoder weights.
-    if (!req.references.is_empty() || req.upscale) && !warm.vae_bridge.has_encoder() {
+    if (!req.references.is_empty() || req.upscale) && !lease.vae_bridge.has_encoder() {
         let enc_loader = WeightLoader::from_checkpoint_live(
-            Arc::clone(warm.pipeline.engine()),
+            Arc::clone(lease.pipeline.engine()),
             Arc::clone(&vae_ck),
             vae_comp_name,
             QuantPolicy::force_bf16(),
@@ -1518,29 +1517,30 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
                 ))
             },
         )?;
-        warm.vae_bridge.set_encoder(encoder);
+        lease.vae_bridge.set_encoder(encoder);
     }
 
     // Register the active engine (including freshly built cold runners) so `LlmClientCheckout::drop`
-    // and `ensure_vram_for_llm_load` count its live DiT + VAE VRAM while held out of `warm_cache`.
+    // and `ensure_vram_for_llm_load` count its live DiT + VAE VRAM while leased.
     let _incoming_engine_guard = llm_cache
-        .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.pipeline.engine())));
+        .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(lease.pipeline.engine())));
 
-    let res = execute_p_h3_image_with_components(
-        request_id,
-        req,
-        &mut warm.pipeline,
-        &warm.connector,
-        &mut warm.vae_bridge,
-        llm_cfg,
-        expander_slot,
-        llm_cache,
-        cancel_flag,
-        writer,
-    );
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::PH3Image(Box::new(warm)));
-    }
+    let res = {
+        let warm = &mut *lease;
+        execute_p_h3_image_with_components(
+            request_id,
+            req,
+            &mut warm.pipeline,
+            &warm.connector,
+            &mut warm.vae_bridge,
+            llm_cfg,
+            expander_slot,
+            llm_cache,
+            cancel_flag,
+            writer,
+        )
+    };
+    lease.finish_result(&res);
     res
 }
 

@@ -903,31 +903,40 @@ impl MinimaxH3Request {
             Some(ar) => resolve_h3_aspect_ratio(ar)?,
             None => (H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT),
         };
-        let width = match obj.get("width") {
-            None | Some(Value::Null) => default_w,
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "`width` must be a positive integer".to_owned())?,
+        let explicit_w = match obj.get("width") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "`width` must be a positive integer".to_owned())?,
+            ),
         };
-        let height = match obj.get("height") {
-            None | Some(Value::Null) => default_h,
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "`height` must be a positive integer".to_owned())?,
+        let explicit_h = match obj.get("height") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "`height` must be a positive integer".to_owned())?,
+            ),
         };
-        if width < H3_CANVAS_MULTIPLE
-            || height < H3_CANVAS_MULTIPLE
-            || width > 4096
-            || height > 4096
-            || !width.is_multiple_of(H3_CANVAS_MULTIPLE)
-            || !height.is_multiple_of(H3_CANVAS_MULTIPLE)
-        {
-            return Err(format!(
-                "MiniMax-H3 `width` ({width}) and `height` ({height}) must be multiples of {H3_CANVAS_MULTIPLE} within {H3_CANVAS_MULTIPLE}..=4096"
-            ));
-        }
+        let (width, height) = if explicit_w.is_some() || explicit_h.is_some() {
+            let rule = strassen_media::fit::SizeRule::new(
+                H3_CANVAS_MULTIPLE,
+                H3_CANVAS_MULTIPLE,
+                4096,
+            );
+            let (w, h, warn) = rule.snap_explicit_size(
+                explicit_w.unwrap_or(u64::from(default_w)),
+                explicit_h.unwrap_or(u64::from(default_h)),
+            );
+            if let Some(msg) = warn {
+                tracing::warn!(model = "minimax-h3", "{msg}");
+                warnings.push(msg);
+            }
+            (w, h)
+        } else {
+            (default_w, default_h)
+        };
 
         // Duration & aligned frame count (`17k + 5` grid).
         let explicit_frames = obj
@@ -3712,52 +3721,25 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         Ok(built)
     };
 
-    let cached = if let Some(cache) = warm_cache {
-        let (hit, evicted_device) = cache.take_matching_or_evict(&warm_key);
-        if let Some(ev_dev) = evicted_device {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+    enum H3WarmHolder<'a> {
+        Leased(crate::warm_cache::TypedWarmLease<'a, WarmRunner, WarmMinimaxH3Runner>),
+        Owned(Box<WarmMinimaxH3Runner>),
+    }
+    impl H3WarmHolder<'_> {
+        fn as_mut(&mut self) -> &mut WarmMinimaxH3Runner {
+            match self {
+                Self::Leased(l) => l,
+                Self::Owned(b) => b,
+            }
         }
-        hit
-    } else {
-        None
-    };
+        fn finish_result<R>(&mut self, res: &Result<R>) {
+            if let Self::Leased(l) = self {
+                l.finish_result(res);
+            }
+        }
+    }
 
-    let mut warm = match cached {
-        Some(WarmRunner::MinimaxH3(mut runner)) => {
-            if runner.active_turbo != req.turbo || runner.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let pre_adapters = build_runtime_h3_adapters(&runner.model_cfg)?;
-                runner.adapters = CachedH3Adapters::from_built(pre_adapters);
-                runner.active_turbo = req.turbo;
-                runner.active_adapters = requested_adapters.clone();
-                tracing::info!(
-                    turbo = req.turbo,
-                    adapters = requested_adapters.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "MiniMax-H3 hot-swapped runtime adapters/PDD-8 on warm base runner (0 base weight reload)"
-                );
-            }
-            let desired_vae_quant_policy = minimax_h3::video_vae::resolve_h3_vae_quant_policy(
-                minimax_h3::video_vae::H3DecoderMode::Video3d,
-                minimax_h3::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
-                req.profile,
-                runner.engine.arch(),
-            );
-            if runner.active_vae_quant_policy != desired_vae_quant_policy {
-                let v_dec_loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&runner.engine),
-                    Arc::clone(vae_ck),
-                    vae_comp_name,
-                    desired_vae_quant_policy.clone(),
-                )?;
-                runner.video_decoder =
-                    H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_dec_loader)
-                        .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?;
-                runner.active_vae_quant_policy = desired_vae_quant_policy;
-            }
-            *runner
-        }
-        _ => {
+    let build_fresh = || -> Result<WarmMinimaxH3Runner> {
             let _ = send_stage_frame(writer, request_id, &format!("loading transformer on GPU {device}"));
             let comp = primary_ck
                 .component(trunk_name)
@@ -3808,7 +3790,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
             let audio_ctx = build_audio_vae_step_ctx(&engine)?;
             let audio_vae = load_audio_vae_from_checkpoint(audio_vae_ck, &audio_ctx)?;
 
-            WarmMinimaxH3Runner {
+            Ok(WarmMinimaxH3Runner {
                 engine,
                 model_cfg: cfg,
                 pipeline,
@@ -3820,9 +3802,56 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
                 active_vae_quant_policy: vae_quant_policy,
                 active_adapters: requested_adapters.clone(),
                 adapters: CachedH3Adapters::from_built(pre_adapters),
-            }
-        }
+            })
     };
+
+    let mut warm_holder = if let Some(cache) = warm_cache {
+        H3WarmHolder::Leased(cache.acquire_typed_lease(
+            warm_key,
+            |r| match r {
+                WarmRunner::MinimaxH3(b) => Ok(*b),
+                other => Err(other),
+            },
+            |u| WarmRunner::MinimaxH3(Box::new(u)),
+            |ev_dev| {
+                let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+            },
+            build_fresh,
+        )?)
+    } else {
+        H3WarmHolder::Owned(Box::new(build_fresh()?))
+    };
+    let warm = warm_holder.as_mut();
+    if warm.active_turbo != req.turbo || warm.active_adapters != requested_adapters {
+        let t_swap = Instant::now();
+        let pre_adapters = build_runtime_h3_adapters(&warm.model_cfg)?;
+        warm.adapters = CachedH3Adapters::from_built(pre_adapters);
+        warm.active_turbo = req.turbo;
+        warm.active_adapters = requested_adapters.clone();
+        tracing::info!(
+            turbo = req.turbo,
+            adapters = requested_adapters.len(),
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "MiniMax-H3 hot-swapped runtime adapters/PDD-8 on warm base runner (0 base weight reload)"
+        );
+    }
+    let desired_vae_quant_policy = minimax_h3::video_vae::resolve_h3_vae_quant_policy(
+        minimax_h3::video_vae::H3DecoderMode::Video3d,
+        minimax_h3::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
+        req.profile,
+        warm.engine.arch(),
+    );
+    if warm.active_vae_quant_policy != desired_vae_quant_policy {
+        let v_dec_loader = WeightLoader::from_checkpoint_live(
+            Arc::clone(&warm.engine),
+            Arc::clone(vae_ck),
+            vae_comp_name,
+            desired_vae_quant_policy.clone(),
+        )?;
+        warm.video_decoder = H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_dec_loader)
+            .map_err(|e| Error::Config(format!("H3ViTDecoder::load failed: {e}")))?;
+        warm.active_vae_quant_policy = desired_vae_quant_policy;
+    }
 
     let plate_adapter = plate
         .map(|plate| plate.receipt(warm.adapters.lora_set.as_deref()))
@@ -3944,11 +3973,7 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         out
     });
 
-    if res.is_ok()
-        && let Some(cache) = warm_cache
-    {
-        cache.insert(warm_key, WarmRunner::MinimaxH3(Box::new(warm)));
-    }
+    warm_holder.finish_result(&res);
     res
 }
 
@@ -5022,7 +5047,8 @@ pub fn resize_rgb8(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -
 }
 
 /// Uniformly scale an RGB8 image (`src_w x src_h`) to cover `(dst_w, dst_h)` without aspect-ratio
-/// distortion, then center-crop to exact `(dst_w, dst_h)` (matching `official.py::_fitted`).
+/// distortion, then center-crop to exact `(dst_w, dst_h)` (`cr-357`, delegates to
+/// [`strassen_media::fit::cover`]).
 pub fn fit_cover_center_crop_rgb8(
     src: &[u8],
     src_w: u32,
@@ -5030,22 +5056,9 @@ pub fn fit_cover_center_crop_rgb8(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    assert!(
-        src_w > 0 && src_h > 0 && dst_w > 0 && dst_h > 0,
-        "fit_cover_center_crop_rgb8 requires positive dimensions: {src_w}x{src_h} -> {dst_w}x{dst_h}"
-    );
-    if src_w == dst_w && src_h == dst_h {
-        return src.to_vec();
-    }
-    let scale = (f64::from(dst_w) / f64::from(src_w)).max(f64::from(dst_h) / f64::from(src_h));
-    let rw = dst_w.max((f64::from(src_w) * scale).round() as u32);
-    let rh = dst_h.max((f64::from(src_h) * scale).round() as u32);
-    let resized = resize_rgb8(src, src_w, src_h, rw, rh);
-    if rw == dst_w && rh == dst_h {
-        return resized;
-    }
-    strassen_media::resize::center_crop_rgb_u8(&resized, rw, rh, dst_w, dst_h)
-        .expect("validated cover resize dimensions for center crop")
+    strassen_media::fit::cover(src, src_w, src_h, dst_w, dst_h).unwrap_or_else(|e| {
+        panic!("fit_cover_center_crop_rgb8 requires positive dimensions: {src_w}x{src_h} -> {dst_w}x{dst_h}: {e}")
+    })
 }
 
 fn cancelled_h3_output(req: &MinimaxH3Request) -> MinimaxH3Output {

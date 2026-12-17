@@ -53,7 +53,6 @@ use crate::llm_client::{
 use crate::media_io::{
     ImageInputSource, IpcStepCallbacks, StagedFileRef, StagedInputError, StagedInputs,
 };
-use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
 };
@@ -140,6 +139,9 @@ pub struct Ltx25Request {
     /// Opt-in Gemma-4 prompt enhancement (`base_encoder.py` + `gemma4_{t2v,i2v}_system_prompt.txt`).
     pub prompt_upsampling: bool,
     pub aspect_ratio: Option<String>,
+    pub resolution: Ltx25Resolution,
+    pub explicit_dimensions: bool,
+    pub warnings: Vec<String>,
 }
 
 impl Ltx25Request {
@@ -224,43 +226,65 @@ impl Ltx25Request {
             Some(_) => return Err("`aspect_ratio` must be a string like \"16:9\"".into()),
         };
 
+        let first_frame = obj
+            .get("first_frame")
+            .or_else(|| obj.get("image"))
+            .or_else(|| obj.get("init_image"))
+            .filter(|v| !v.is_null())
+            .map(|v| ImageInputSource::from_json(v, staged_inputs, "first_frame"))
+            .transpose()?;
+        let first_frame_wh = first_frame.as_ref().and_then(ImageInputSource::probe_dimensions);
+
         let (default_w, default_h) = if let Some(ref ar) = aspect_ratio {
             let (aw, ah) =
                 strassen_media::aspect::parse_aspect_pair(ar).map_err(|e| e.to_string())?;
-            resolve_canvas_dimensions(resolution, Some((aw, ah)), None)
+            resolve_canvas_dimensions(resolution, Some((aw, ah)), first_frame_wh)
         } else {
-            resolve_canvas_dimensions(resolution, None, None)
+            resolve_canvas_dimensions(resolution, None, first_frame_wh)
         };
 
-        let width = match obj.get("width").filter(|v| !v.is_null()) {
-            None => default_w,
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "`width` must be a positive integer".to_owned())?,
+        let explicit_w = match obj.get("width").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "`width` must be a positive integer".to_owned())?;
+                Some(n)
+            }
         };
-        let height = match obj.get("height").filter(|v| !v.is_null()) {
-            None => default_h,
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "`height` must be a positive integer".to_owned())?,
+        let explicit_h = match obj.get("height").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "`height` must be a positive integer".to_owned())?;
+                Some(n)
+            }
         };
+        let explicit_dimensions =
+            explicit_w.is_some() || explicit_h.is_some() || aspect_ratio.is_some();
         let required_align = if dfr && spatial_upscalings == 2 {
             Ltx25Resolution::P4K.spatial_align()
         } else {
             LTX25_TWO_STAGE_SPATIAL_ALIGN
         };
-        if width < required_align || height < required_align || width > 4096 || height > 4096 {
-            return Err(format!(
-                "LTX-2.5 dimensions ({width}x{height}) must be within {required_align}..=4096"
-            ));
-        }
-        if !width.is_multiple_of(required_align) || !height.is_multiple_of(required_align) {
-            return Err(format!(
-                "LTX-2.5 dimensions ({width}x{height}) must be multiples of {required_align}"
-            ));
-        }
+        let mut warnings = Vec::new();
+        let (width, height) = if explicit_w.is_some() || explicit_h.is_some() {
+            let rule = strassen_media::fit::SizeRule::new(required_align, required_align, 4096);
+            let (w, h, warn) = rule.snap_explicit_size(
+                explicit_w.unwrap_or(u64::from(default_w)),
+                explicit_h.unwrap_or(u64::from(default_h)),
+            );
+            if let Some(msg) = warn {
+                tracing::warn!(model = "ltx-2.5", "{msg}");
+                warnings.push(msg);
+            }
+            (w, h)
+        } else {
+            (default_w, default_h)
+        };
 
         let fps = match obj.get("fps").filter(|v| !v.is_null()) {
             None => LTX25_FPS,
@@ -338,14 +362,6 @@ impl Ltx25Request {
             .or_else(|| obj.get("audio"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-
-        let first_frame = obj
-            .get("first_frame")
-            .or_else(|| obj.get("image"))
-            .or_else(|| obj.get("init_image"))
-            .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, staged_inputs, "first_frame"))
-            .transpose()?;
 
         let last_frame = obj
             .get("last_frame")
@@ -571,6 +587,9 @@ impl Ltx25Request {
             spatial_upscalings,
             prompt_upsampling,
             aspect_ratio,
+            resolution,
+            explicit_dimensions,
+            warnings,
         })
     }
 
@@ -580,6 +599,13 @@ impl Ltx25Request {
     ) -> std::result::Result<(), StagedInputError> {
         if let Some(ref mut src) = self.first_frame {
             src.resolve_inputs(staged_inputs)?;
+            if !self.explicit_dimensions
+                && let Some(wh) = src.probe_dimensions()
+            {
+                let (w, h) = resolve_canvas_dimensions(self.resolution, None, Some(wh));
+                self.width = w;
+                self.height = h;
+            }
         }
         if let Some(ref mut src) = self.last_frame {
             src.resolve_inputs(staged_inputs)?;
@@ -860,7 +886,8 @@ fn resize_aspect_ratio_preserving_rgb8(
     let scale = f64::from(long_side) / f64::from(max_dim);
     let dst_w = ((f64::from(w) * scale).round() as u32).max(1);
     let dst_h = ((f64::from(h) * scale).round() as u32).max(1);
-    (dst_w, dst_h, resize_rgb8(rgb, w, h, dst_w, dst_h))
+    let resized = strassen_media::fit::cover(rgb, w, h, dst_w, dst_h).unwrap_or_else(|_| rgb.to_vec());
+    (dst_w, dst_h, resized)
 }
 
 fn parse_wav_sample_rate(bytes: &[u8]) -> Option<u32> {
@@ -1012,7 +1039,8 @@ fn decode_reference_video_5d_tensor(
     for idx in &indices {
         let start = idx * src_frame_bytes;
         let frame_rgb = &decoded.data[start..start + src_frame_bytes];
-        let resized = resize_rgb8(frame_rgb, decoded.width, decoded.height, dst_w, dst_h);
+        let resized = strassen_media::fit::cover(frame_rgb, decoded.width, decoded.height, dst_w, dst_h)
+            .map_err(|e| Error::Media(format!("LTX-2.5 video_input cover-crop failed: {e}")))?;
         resized_all.extend_from_slice(&resized);
     }
     rgb8_frames_to_5d_tensor(ctx, &resized_all, indices.len(), dst_w, dst_h)
@@ -1339,10 +1367,13 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
     drop(text_hs);
 
     let (first_low, first_s2, first_epi) = if let Some((iw, ih, ref irgb)) = decoded_first_frame {
-        let low_rgb = resize_rgb8(irgb, iw, ih, s1_w, s1_h);
-        let s2_rgb = resize_rgb8(irgb, iw, ih, s2_w, s2_h);
+        let low_rgb = strassen_media::fit::cover(irgb, iw, ih, s1_w, s1_h)
+            .map_err(|e| Error::Media(format!("LTX-2.5 first_frame cover-crop failed: {e}")))?;
+        let s2_rgb = strassen_media::fit::cover(irgb, iw, ih, s2_w, s2_h)
+            .map_err(|e| Error::Media(format!("LTX-2.5 first_frame cover-crop failed: {e}")))?;
         let epi_t = if let Some((ew, eh)) = epi_dims {
-            let epi_rgb = resize_rgb8(irgb, iw, ih, ew, eh);
+            let epi_rgb = strassen_media::fit::cover(irgb, iw, ih, ew, eh)
+                .map_err(|e| Error::Media(format!("LTX-2.5 first_frame cover-crop failed: {e}")))?;
             Some(rgb8_to_5d_tensor(&ctx, &epi_rgb, ew, eh)?)
         } else {
             None
@@ -1372,10 +1403,13 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
             )));
         }
         let (iw, ih, irgb) = kf.image.decode_rgb()?;
-        let s1_rgb = resize_rgb8(&irgb, iw, ih, s1_w, s1_h);
-        let s2_rgb = resize_rgb8(&irgb, iw, ih, s2_w, s2_h);
+        let s1_rgb = strassen_media::fit::cover(&irgb, iw, ih, s1_w, s1_h)
+            .map_err(|e| Error::Media(format!("LTX-2.5 keyframe cover-crop failed: {e}")))?;
+        let s2_rgb = strassen_media::fit::cover(&irgb, iw, ih, s2_w, s2_h)
+            .map_err(|e| Error::Media(format!("LTX-2.5 keyframe cover-crop failed: {e}")))?;
         let epi_t = if let Some((ew, eh)) = epi_dims {
-            let epi_rgb = resize_rgb8(&irgb, iw, ih, ew, eh);
+            let epi_rgb = strassen_media::fit::cover(&irgb, iw, ih, ew, eh)
+                .map_err(|e| Error::Media(format!("LTX-2.5 keyframe cover-crop failed: {e}")))?;
             Some(rgb8_to_5d_tensor(&ctx, &epi_rgb, ew, eh)?)
         } else {
             None
@@ -1391,10 +1425,13 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
     }
     if let Some(ref last_src) = req.last_frame {
         let (iw, ih, irgb) = last_src.decode_rgb()?;
-        let s1_rgb = resize_rgb8(&irgb, iw, ih, s1_w, s1_h);
-        let s2_rgb = resize_rgb8(&irgb, iw, ih, s2_w, s2_h);
+        let s1_rgb = strassen_media::fit::cover(&irgb, iw, ih, s1_w, s1_h)
+            .map_err(|e| Error::Media(format!("LTX-2.5 last_frame cover-crop failed: {e}")))?;
+        let s2_rgb = strassen_media::fit::cover(&irgb, iw, ih, s2_w, s2_h)
+            .map_err(|e| Error::Media(format!("LTX-2.5 last_frame cover-crop failed: {e}")))?;
         let epi_t = if let Some((ew, eh)) = epi_dims {
-            let epi_rgb = resize_rgb8(&irgb, iw, ih, ew, eh);
+            let epi_rgb = strassen_media::fit::cover(&irgb, iw, ih, ew, eh)
+                .map_err(|e| Error::Media(format!("LTX-2.5 last_frame cover-crop failed: {e}")))?;
             Some(rgb8_to_5d_tensor(&ctx, &epi_rgb, ew, eh)?)
         } else {
             None
@@ -2150,28 +2187,17 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let mut warm = match cached {
-        Some(WarmRunner::Ltx25(mut runner)) => {
-            if runner.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let (lora_set, non_ic_loras, ic_meta) = load_user_loras()?;
-                runner.pipeline.set_loras(lora_set);
-                runner.active_adapters = requested_adapters.clone();
-                runner.active_ic_meta = ic_meta;
-                runner.active_non_ic_loras = non_ic_loras;
-                tracing::info!(
-                    tensorfs_lora_slots = lora_slots.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "ltx-2.5 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-                );
-            }
-            *runner
-        }
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::Ltx25(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::Ltx25(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmLtx25Runner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -2272,19 +2298,33 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
             let vocoder = LTX2VocoderWithBWE::load(voc_cfg, &voc_loader)
                 .map_err(|e| Error::Config(e.to_string()))?;
 
-            WarmLtx25Runner {
+            Ok(WarmLtx25Runner {
                 connectors,
                 pipeline,
                 upsampler,
                 video_vae,
                 audio_vae,
                 vocoder,
-                active_adapters: requested_adapters,
+                active_adapters: requested_adapters.clone(),
                 active_ic_meta: ic_meta,
                 active_non_ic_loras: non_ic_loras,
-            }
-        }
-    };
+            })
+        },
+    )?;
+    if lease.active_adapters != requested_adapters {
+        let t_swap = Instant::now();
+        let (lora_set, non_ic_loras, ic_meta) = load_user_loras()?;
+        lease.pipeline.set_loras(lora_set);
+        lease.active_adapters = requested_adapters.clone();
+        lease.active_ic_meta = ic_meta;
+        lease.active_non_ic_loras = non_ic_loras;
+        tracing::info!(
+            tensorfs_lora_slots = lora_slots.len(),
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "ltx-2.5 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+        );
+    }
+    let warm = &mut *lease;
 
     // Load required DFR detailing IC-LoRA (`Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler`
     // at verbatim strength `0.5`) and compose with active user LoRAs for DFR Stage 2 + Epilogue.
@@ -2311,7 +2351,6 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
                 spatial_upscalings = req.spatial_upscalings,
                 "LTX-2.5 DFR requested without a detailing IC-LoRA bound; refusing silent unadapted run"
             );
-            warm_cache.insert(warm_key, WarmRunner::Ltx25(Box::new(warm)));
             return Err(Error::Config(
                 "LTX-2.5 DFR (`dfr: true` / `resolution: \"4k\"`) requires the detailing IC-LoRA \
                  (`Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler`); bind a \
@@ -2373,9 +2412,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
     );
     warm.pipeline.set_multi_rank_driver(None);
     warm.pipeline.set_dist(None);
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::Ltx25(Box::new(warm)));
-    }
+    lease.finish_result(&res);
     res
 }
 
@@ -2851,7 +2888,7 @@ mod tests {
         assert!(ignored_legacy.audio_input.is_none());
         assert!(ignored_legacy.video_input.is_none());
 
-        // 2. 4K with dfr=false or non-128px width is refused loudly.
+        // 2. 4K with dfr=false is refused loudly; non-128px width/height snaps to 128px grid with a warning (`cr-366`).
         assert!(
             Ltx25Request::from_payload(
                 &json!({"prompt": "test", "resolution": "4k", "dfr": false}),
@@ -2860,14 +2897,15 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            Ltx25Request::from_payload(
-                &json!({"prompt": "test", "resolution": "4k", "width": 1984, "height": 1088}),
-                "generate",
-                &StagedInputs::empty(),
-            )
-            .is_err()
-        );
+        let snapped_4k = Ltx25Request::from_payload(
+            &json!({"prompt": "test", "resolution": "4k", "width": 1984, "height": 1088}),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert_eq!(snapped_4k.width % 128, 0);
+        assert_eq!(snapped_4k.height % 128, 0);
+        assert!(!snapped_4k.warnings.is_empty());
 
         // 3. Pure-Rust WAV decoding with start_time + max_duration slicing.
         let dir = tempfile::tempdir().unwrap();
@@ -2933,5 +2971,62 @@ mod tests {
             "cinematic_style.safetensors",
             Ltx25IcLoraMetadata::default()
         ));
+    }
+
+    #[test]
+    fn cr357_ltx25_portrait_first_frame_resolves_portrait_9_16_canvas_without_aspect_ratio() {
+        let dir = tempfile::tempdir().unwrap();
+        let portrait_png = dir.path().join("portrait_1080x1920.png");
+        let rgb = vec![120u8; 1080 * 1920 * 3];
+        let png_bytes = strassen_media::image::encode_png_rgb(&rgb, 1080, 1920).unwrap();
+        fs::write(&portrait_png, png_bytes).unwrap();
+
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("first_frame", portrait_png);
+
+        let req = Ltx25Request::from_payload(
+            &json!({
+                "prompt": "a portrait fashion shot",
+                "first_frame": "first_frame"
+            }),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert!(
+            req.height > req.width,
+            "1080x1920 first_frame with no aspect_ratio must resolve to portrait canvas, got {}x{}",
+            req.width,
+            req.height
+        );
+        // Default LTX-2.5 resolution is 720p (1280x704 landscape -> 704x1280 portrait).
+        assert_eq!((req.width, req.height), (704, 1280));
+
+        // Explicit 1080p resolution tier with portrait first_frame -> 1088x1920.
+        let req_1080 = Ltx25Request::from_payload(
+            &json!({
+                "prompt": "a portrait fashion shot",
+                "resolution": "1080p",
+                "first_frame": "first_frame"
+            }),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!((req_1080.width, req_1080.height), (1088, 1920));
+
+        // Also test late `resolve_inputs` staging (first_frame path arrives at Invoke time).
+        let mut deferred = Ltx25Request::from_payload(
+            &json!({
+                "prompt": "a portrait fashion shot",
+                "first_frame": "first_frame"
+            }),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert_eq!((deferred.width, deferred.height), (1280, 704));
+        deferred.resolve_inputs(&inputs).unwrap();
+        assert_eq!((deferred.width, deferred.height), (704, 1280));
     }
 }

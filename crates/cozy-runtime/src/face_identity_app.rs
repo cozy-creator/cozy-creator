@@ -1395,13 +1395,17 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
     )
     .with_flag("load_embedder", if load_embedder { "1" } else { "0" })
     .with_flag("load_swapper", if load_swapper { "1" } else { "0" });
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let warm = match cached {
-        Some(WarmRunner::FaceIdentity(runner)) => *runner,
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::FaceIdentity(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::FaceIdentity(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmFaceIdentityRunner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -1414,21 +1418,19 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
                 load_embedder,
                 load_swapper,
             )?;
-            WarmFaceIdentityRunner { engine, models }
-        }
-    };
-    let peak_vram = warm.engine.mem_info().map_or(0, |(used, _)| used);
+            Ok(WarmFaceIdentityRunner { engine, models })
+        },
+    )?;
+    let peak_vram = lease.engine.mem_info().map_or(0, |(used, _)| used);
     let res = execute_face_identity_with_models(
         request_id,
         req,
-        &warm.models,
+        &lease.models,
         peak_vram,
         cancel_flag,
         writer,
     );
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::FaceIdentity(Box::new(warm)));
-    }
+    lease.finish_result(&res);
     res
 }
 

@@ -1105,26 +1105,17 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let mut warm = match cached {
-        Some(WarmRunner::Anima(mut runner)) => {
-            if runner.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let loras = load_anima_lora_set(lora_sources)?;
-                runner.pipeline.set_loras(loras);
-                runner.active_adapters = requested_adapters.clone();
-                tracing::info!(
-                    adapters = requested_adapters.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "Anima hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-                );
-            }
-            *runner
-        }
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::Anima(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::Anima(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmAnimaRunner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -1184,35 +1175,47 @@ pub(crate) fn run_anima_real_gpu_pipeline<W: Write + Send>(
                 cached_tokenizer_2,
             )?;
             let pipeline = AnimaPipeline::new(transformer, conditioner, Some(vae)).with_loras(loras);
-            WarmAnimaRunner {
+            Ok(WarmAnimaRunner {
                 engine,
                 pipeline,
                 active_adapters: requested_adapters.clone(),
                 t5_tokenizer,
-            }
-        }
-    };
+            })
+        },
+    )?;
+    if lease.active_adapters != requested_adapters {
+        let t_swap = Instant::now();
+        let loras = load_anima_lora_set(lora_sources)?;
+        lease.pipeline.set_loras(loras);
+        lease.active_adapters = requested_adapters.clone();
+        tracing::info!(
+            adapters = requested_adapters.len(),
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "Anima hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+        );
+    }
 
-    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // Register the active engine while leased so `ensure_vram_for_llm_load` and
     // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
     let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&lease.engine)));
 
-    let res = execute_anima_with_pipeline(
-        request_id,
-        Arc::clone(&warm.engine),
-        &mut warm.pipeline,
-        &warm.t5_tokenizer,
-        params,
-        extras,
-        llm_cfg,
-        llm_cache,
-        cancel_flag,
-        writer,
-    );
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::Anima(Box::new(warm)));
-    }
+    let res = {
+        let warm = &mut *lease;
+        execute_anima_with_pipeline(
+            request_id,
+            Arc::clone(&warm.engine),
+            &mut warm.pipeline,
+            &warm.t5_tokenizer,
+            params,
+            extras,
+            llm_cfg,
+            llm_cache,
+            cancel_flag,
+            writer,
+        )
+    };
+    lease.finish_result(&res);
     res
 }
 
@@ -1412,6 +1415,7 @@ mod tests {
             num_images: 1,
             turbo: false,
             aspect_ratio: None,
+            adjustments: Vec::new(),
         };
         let mut sink = Vec::new();
         let (images, cancelled, _peak) = execute_anima_with_pipeline(

@@ -78,10 +78,10 @@ const KREA2_VLM_EDIT_MAX_SIDE: u32 = 768;
 const KREA2_VLM_CONTROL_MAX_SIDE: u32 = 384;
 /// Default img2img denoise strength when `image` is supplied without explicit `denoise`.
 pub const KREA2_DEFAULT_IMG2IMG_DENOISE: f64 = 0.7;
-/// Default output megapixels for Krea 2 Raw (owner decision 2026-12-13: 2048² = 4 MP).
-pub const KREA2_RAW_DEFAULT_MEGAPIXELS: f64 = 4.0;
-/// Default output megapixels for Krea 2 Turbo (2048² = 4 MP).
-pub const KREA2_TURBO_DEFAULT_MEGAPIXELS: f64 = 4.0;
+/// Default output megapixels for Krea 2 Raw (Owner decision 2026-12-16: 2 MP default, 4 MP selectable).
+pub const KREA2_RAW_DEFAULT_MEGAPIXELS: f64 = 2.0;
+/// Default output megapixels for Krea 2 Turbo (Owner decision 2026-12-16: 2 MP default, 4 MP selectable).
+pub const KREA2_TURBO_DEFAULT_MEGAPIXELS: f64 = 2.0;
 
 /// Fit an aspect ratio `(aspect_w, aspect_h)` to `target_megapixels` (in `1024²` binary MiP units)
 /// on Krea 2's 16-pixel stride within `256..=4096` px sides and `0.25..=4.0 MiP`
@@ -2090,27 +2090,17 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let mut warm = match cached {
-        Some(WarmRunner::Krea2(mut runner)) => {
-            if runner.active_adapters != requested_adapters {
-                let dim = runner.pipeline.transformer.config.dim;
-                let (lora_set, img_in_override) =
-                    load_krea2_adapters(&runner.engine, dim, adapter_slots)?;
-                runner.denoise_ctx.set_loras(lora_set);
-                runner
-                    .pipeline
-                    .transformer
-                    .set_img_in_override(img_in_override)?;
-                runner.pipeline.clear_graph_cache();
-                runner.active_adapters = requested_adapters;
-            }
-            *runner
-        }
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::Krea2(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::Krea2(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmKrea2Runner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -2155,39 +2145,52 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
                 .with_quant_policy(QuantPolicy::auto())
                 .with_attn_policy(AttentionPolicy::auto())
                 .with_loras(lora_set);
-            WarmKrea2Runner {
+            Ok(WarmKrea2Runner {
                 pipeline,
                 denoise_ctx,
-                active_adapters: requested_adapters,
+                active_adapters: requested_adapters.clone(),
                 engine,
-            }
-        }
-    };
+            })
+        },
+    )?;
+    if lease.active_adapters != requested_adapters {
+        let warm = &mut *lease;
+        let dim = warm.pipeline.transformer.config.dim;
+        let (lora_set, img_in_override) =
+            load_krea2_adapters(&warm.engine, dim, adapter_slots)?;
+        warm.denoise_ctx.set_loras(lora_set);
+        warm.pipeline
+            .transformer
+            .set_img_in_override(img_in_override)?;
+        warm.pipeline.clear_graph_cache();
+        warm.active_adapters = requested_adapters;
+    }
 
     // Rebind the per-request cancellation token while preserving the exact same `ScratchArena`
     // (`arena_id` + scratch VA) so cached `StepGraph`s replay on Step 0 of warm requests!
-    warm.denoise_ctx = warm.denoise_ctx.with_cancel(Arc::clone(&cancel_flag));
+    lease.denoise_ctx.set_cancel(Arc::clone(&cancel_flag));
 
-    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // Register the active engine while leased so `ensure_vram_for_llm_load` and
     // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
     let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&lease.engine)));
 
-    let res = execute_krea2_with_ctx(
-        request_id,
-        Arc::clone(&warm.engine),
-        &mut warm.pipeline,
-        Some(&mut warm.denoise_ctx),
-        params,
-        extras,
-        llm_cfg,
-        llm_cache,
-        cancel_flag,
-        writer,
-    );
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::Krea2(Box::new(warm)));
-    }
+    let res = {
+        let warm = &mut *lease;
+        execute_krea2_with_ctx(
+            request_id,
+            Arc::clone(&warm.engine),
+            &mut warm.pipeline,
+            Some(&mut warm.denoise_ctx),
+            params,
+            extras,
+            llm_cfg,
+            llm_cache,
+            cancel_flag,
+            writer,
+        )
+    };
+    lease.finish_result(&res);
     res
 }
 
@@ -2288,6 +2291,7 @@ mod tests {
             num_images: 1,
             turbo: true,
             aspect_ratio: None,
+            adjustments: Vec::new(),
         };
         let mut sink = Vec::new();
         let (images, cancelled, _peak) = execute_krea2_with_pipeline(
@@ -2451,6 +2455,7 @@ mod tests {
             num_images: 1,
             turbo: true,
             aspect_ratio: None,
+            adjustments: Vec::new(),
         };
 
         // Helper to run one execute_krea2_with_pipeline call against a fresh mock cozy-llama.
@@ -2939,12 +2944,13 @@ mod tests {
         assert_eq!(resolve_krea2_size(1, 1, 2.0).unwrap(), (1456, 1456));
         assert_eq!(
             resolve_krea2_size(1, 1, KREA2_RAW_DEFAULT_MEGAPIXELS).unwrap(),
-            (2048, 2048)
+            (1456, 1456)
         );
         assert_eq!(
             resolve_krea2_size(1, 1, KREA2_TURBO_DEFAULT_MEGAPIXELS).unwrap(),
-            (2048, 2048)
+            (1456, 1456)
         );
+        assert_eq!(resolve_krea2_size(1, 1, 4.0).unwrap(), (2048, 2048));
         let (w16, h16) = resolve_krea2_size(16, 9, 4.0).unwrap();
         assert!(w16 > h16);
         assert_eq!(w16 % krea_2::KREA2_PIXEL_STRIDE, 0);

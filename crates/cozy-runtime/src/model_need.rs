@@ -154,6 +154,7 @@ enum FetchKey {
 enum FetchError {
     Absent(String),
     Full(String),
+    Cancelled { checkpoint_id: String },
     Io { checkpoint_id: String, message: String },
 }
 
@@ -164,6 +165,11 @@ impl FetchError {
             Self::Full(ckpt) => StoreError::Full {
                 op: "fetch",
                 path: PathBuf::from(ckpt),
+            },
+            Self::Cancelled { checkpoint_id } => StoreError::Io {
+                op: "fetch",
+                path: PathBuf::from(checkpoint_id),
+                source: io::Error::new(io::ErrorKind::Interrupted, "model_need cancelled"),
             },
             Self::Io {
                 checkpoint_id,
@@ -190,13 +196,26 @@ impl InFlight {
         }
     }
 
-    fn wait(&self) -> std::result::Result<(), FetchError> {
+    fn wait(
+        &self,
+        checkpoint_id: &str,
+        is_cancelled: &impl Fn() -> bool,
+    ) -> std::result::Result<(), FetchError> {
         let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(res) = guard.as_ref() {
                 return res.clone();
             }
-            guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+            if is_cancelled() {
+                return Err(FetchError::Cancelled {
+                    checkpoint_id: checkpoint_id.to_owned(),
+                });
+            }
+            let (next_guard, _) = self
+                .ready
+                .wait_timeout(guard, std::time::Duration::from_millis(15))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
         }
     }
 
@@ -245,12 +264,19 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+/// Shared mutable slot holding the currently active invoke's cancellation flag (`cr-358`).
+pub(crate) type ActiveCancelSlot = Arc<RwLock<Option<Arc<AtomicBool>>>>;
+
 /// [`ObjectFetcher`] implementation that sends `Request::ModelNeed` over the parent IPC stream
 /// and coalesces concurrent misses for the same `(checkpoint_id, component)` across threads.
+///
+/// Watches the active invoke's cancel flag (`cr-358`) so cancelling a run waiting on a large
+/// on-demand fetch unblocks immediately instead of stalling the GPU lane behind `rx.recv()`.
 pub(crate) struct IpcObjectFetcher {
     sink: Arc<dyn FrameSink>,
     demux: Arc<AnswerDemux>,
     request_seq: Arc<AtomicU64>,
+    cancel_slot: ActiveCancelSlot,
     in_flight: Mutex<BTreeMap<FetchKey, Arc<InFlight>>>,
 }
 
@@ -260,12 +286,31 @@ impl IpcObjectFetcher {
         demux: Arc<AnswerDemux>,
         request_seq: Arc<AtomicU64>,
     ) -> Self {
+        Self::with_cancel_slot(sink, demux, request_seq, Arc::new(RwLock::new(None)))
+    }
+
+    pub(crate) fn with_cancel_slot(
+        sink: Arc<dyn FrameSink>,
+        demux: Arc<AnswerDemux>,
+        request_seq: Arc<AtomicU64>,
+        cancel_slot: ActiveCancelSlot,
+    ) -> Self {
         Self {
             sink,
             demux,
             request_seq,
+            cancel_slot,
             in_flight: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancel_slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     fn run_rpc(
@@ -274,6 +319,11 @@ impl IpcObjectFetcher {
         component: Option<&str>,
         object: &str,
     ) -> std::result::Result<(), FetchError> {
+        if self.is_cancelled() {
+            return Err(FetchError::Cancelled {
+                checkpoint_id: checkpoint_id.to_owned(),
+            });
+        }
         let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
         let Some(rx) = self.demux.register(seq) else {
             return Err(FetchError::Io {
@@ -297,14 +347,31 @@ impl IpcObjectFetcher {
                 message: format!("failed to send model_need IPC frame: {err}"),
             });
         }
-        let answer = rx.recv().map_err(|_| FetchError::Io {
-            checkpoint_id: checkpoint_id.to_owned(),
-            message: "engine IPC closed while awaiting model_need answer".into(),
-        })?;
+        let answer = loop {
+            if self.is_cancelled() {
+                self.demux.cancel_waiter(seq);
+                return Err(FetchError::Cancelled {
+                    checkpoint_id: checkpoint_id.to_owned(),
+                });
+            }
+            match rx.recv_timeout(std::time::Duration::from_millis(15)) {
+                Ok(ans) => break ans,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(FetchError::Io {
+                        checkpoint_id: checkpoint_id.to_owned(),
+                        message: "engine IPC closed while awaiting model_need answer".into(),
+                    });
+                }
+            }
+        };
         if answer.ok {
             return Ok(());
         }
         match answer.code.as_str() {
+            "cancelled" | "canceled" => Err(FetchError::Cancelled {
+                checkpoint_id: checkpoint_id.to_owned(),
+            }),
             "capability_unavailable" | "unavailable" | "model_need_unsupported" => {
                 Err(FetchError::Absent(object.to_owned()))
             }
@@ -328,6 +395,12 @@ impl ObjectFetcher for IpcObjectFetcher {
         component: Option<&str>,
         object: &str,
     ) -> StoreResult<()> {
+        if self.is_cancelled() {
+            return Err(FetchError::Cancelled {
+                checkpoint_id: checkpoint_id.to_owned(),
+            }
+            .into_store_error());
+        }
         let key = match component.filter(|c| !c.is_empty()) {
             Some(comp) => FetchKey::Component {
                 checkpoint_id: checkpoint_id.to_owned(),
@@ -351,7 +424,9 @@ impl ObjectFetcher for IpcObjectFetcher {
         };
 
         if !is_leader {
-            return entry.wait().map_err(FetchError::into_store_error);
+            return entry
+                .wait(checkpoint_id, &|| self.is_cancelled())
+                .map_err(FetchError::into_store_error);
         }
 
         let guard = InFlightGuard {
@@ -372,11 +447,18 @@ impl ObjectFetcher for IpcObjectFetcher {
 #[derive(Default)]
 pub(crate) struct SwappableObjectFetcher {
     inner: RwLock<Option<Arc<dyn ObjectFetcher>>>,
+    cancel_slot: ActiveCancelSlot,
 }
 
 impl SwappableObjectFetcher {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Return the shared cancel-flag slot so [`IpcObjectFetcher::with_cancel_slot`] automatically
+    /// observes whichever invoke is currently executing on this session (`cr-358`).
+    pub(crate) fn cancel_slot(&self) -> ActiveCancelSlot {
+        Arc::clone(&self.cancel_slot)
     }
 
     pub(crate) fn set(&self, fetcher: Option<Arc<dyn ObjectFetcher>>) {
@@ -395,6 +477,30 @@ impl SwappableObjectFetcher {
             slot: Arc::clone(self),
             previous,
         }
+    }
+
+    /// Bind an invoke's cancel flag for the duration of an `Invoke` / `PrepareRequest`,
+    /// automatically restoring the previous flag on drop (`cr-358`).
+    pub(crate) fn scoped_cancel(&self, cancel: Arc<AtomicBool>) -> ActiveCancelGuard {
+        let previous = {
+            let mut guard = self.cancel_slot.write().unwrap_or_else(|e| e.into_inner());
+            guard.replace(cancel)
+        };
+        ActiveCancelGuard {
+            slot: Arc::clone(&self.cancel_slot),
+            previous,
+        }
+    }
+}
+
+pub(crate) struct ActiveCancelGuard {
+    slot: ActiveCancelSlot,
+    previous: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        *self.slot.write().unwrap_or_else(|e| e.into_inner()) = self.previous.take();
     }
 }
 
@@ -678,6 +784,82 @@ mod tests {
 
         let _ = runtime_shutdown.shutdown(std::net::Shutdown::Both);
         drop(runtime_shutdown);
+        drop(fetcher);
+        drop(shared_writer);
+        engine_thread.join().unwrap();
+        reader_thread.join().unwrap();
+    }
+
+    #[test]
+    fn cr358_ipc_model_need_unblocks_immediately_on_cancel_flag() {
+        let (mut engine_stream, runtime_stream) = platform::ipc::pair().unwrap();
+        let mut runtime_reader = runtime_stream.try_clone().unwrap();
+        let runtime_shutdown = runtime_stream.try_clone().unwrap();
+        let shared_writer = SharedWriter::new(runtime_stream);
+        let demux = Arc::new(AnswerDemux::new(None));
+        let swappable = Arc::new(SwappableObjectFetcher::new());
+        let fetcher = Arc::new(IpcObjectFetcher::with_cancel_slot(
+            shared_writer.frame_sink(),
+            Arc::clone(&demux),
+            Arc::new(AtomicU64::new(1)),
+            swappable.cancel_slot(),
+        ));
+        let _guard = swappable.scoped(Arc::clone(&fetcher) as Arc<dyn ObjectFetcher>);
+
+        let reader_demux = Arc::clone(&demux);
+        let reader_thread = std::thread::spawn(move || {
+            while let Ok(Some(raw)) = read_frame(&mut runtime_reader) {
+                if let Ok(val) = serde_json::from_slice::<Value>(&raw)
+                    && val.get("event").and_then(Value::as_str) == Some("answer")
+                    && let Ok(ans) = serde_json::from_value::<Answer>(val)
+                {
+                    reader_demux.deliver(ans);
+                }
+            }
+            reader_demux.close();
+        });
+
+        // Engine reads the request and intentionally never answers (simulating a stalled fetch).
+        let (got_req_tx, got_req_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let engine_thread = std::thread::spawn(move || {
+            let raw = read_frame(&mut engine_stream).unwrap().unwrap();
+            let _val: Value = serde_json::from_slice(&raw).unwrap();
+            let _ = got_req_tx.send(());
+            let _ = release_rx.recv();
+            drop(engine_stream);
+        });
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = swappable.scoped_cancel(Arc::clone(&cancel_flag));
+
+        let swappable_bg = Arc::clone(&swappable);
+        let started = std::time::Instant::now();
+        let waiter = std::thread::spawn(move || {
+            swappable_bg.ensure_component("deadbeef", Some("transformer"), "obj_slow")
+        });
+
+        got_req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let cancel_at = std::time::Instant::now();
+        cancel_flag.store(true, Ordering::Release);
+        let err = waiter.join().unwrap().unwrap_err();
+        let elapsed_after_cancel = cancel_at.elapsed();
+
+        assert!(
+            err.to_string().contains("cancelled"),
+            "expected cancelled error, got: {err}"
+        );
+        assert!(
+            elapsed_after_cancel < Duration::from_millis(500),
+            "model_need waiter must unblock promptly on cancel, took {elapsed_after_cancel:?} (total {:?})",
+            started.elapsed()
+        );
+
+        let _ = release_tx.send(());
+        let _ = runtime_shutdown.shutdown(std::net::Shutdown::Both);
+        drop(runtime_shutdown);
+        drop(_cancel_guard);
+        drop(_guard);
         drop(fetcher);
         drop(shared_writer);
         engine_thread.join().unwrap();

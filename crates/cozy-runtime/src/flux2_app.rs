@@ -96,18 +96,57 @@ pub fn prepare_flux2_conditioning(
     prepare_flux2_conditioning_cached(variant_name, prompt, llm_cfg, None, precomputed_override)
 }
 
-/// Default guidance scale for FLUX.2 variants:
+/// Default guidance scale for FLUX.2 variants via the authors' recipe table (`cm-003`):
 /// - `[klein]` (`4b` / `9b`): `1.0`
 /// - `[dev]` Turbo (`turbo == true`): `2.5` (`flux_2::FLUX2_TURBO_DEFAULT_GUIDANCE`)
 /// - `[dev]` Base (`turbo == false`): `4.0` (`flux_2::FLUX2_DEV_DEFAULT_GUIDANCE`)
 pub fn default_flux2_guidance(variant_name: &str, turbo: bool) -> f32 {
-    if variant_name.contains("klein") {
-        1.0
-    } else if turbo {
-        flux_2::FLUX2_TURBO_DEFAULT_GUIDANCE
-    } else {
-        flux_2::FLUX2_DEV_DEFAULT_GUIDANCE
+    flux_2::flux2_author_recipe(flux_2::Flux2Variant::from_variant_name(variant_name), turbo)
+        .guidance
+}
+
+/// Resolve the effective `(turbo, steps, guidance)` for FLUX.2 execution given the bound LoRA
+/// slots (`cm-003`):
+/// - FLUX.2 Klein 9B/4B always uses its distilled 4-step recipe (`turbo = false`).
+/// - FLUX.2 `[dev]` runs Turbo (8 steps, guidance 2.5) only when `turbo == true` AND a Turbo LoRA
+///   (or composed adapter view) is bound; without the Turbo LoRA it falls back to the authors'
+///   28-step / guidance 4.0 trade-off (never 50 steps and never un-adapted 8-step turbo sigmas).
+pub(crate) fn resolve_flux2_effective_sampling(
+    variant_name: &str,
+    turbo: bool,
+    steps: usize,
+    guidance_scale: f32,
+    lora_slots: &[Flux2LoraSlot],
+) -> (bool, usize, f32) {
+    let variant = flux_2::Flux2Variant::from_variant_name(variant_name);
+    if variant.is_distilled_klein() {
+        return (false, steps, guidance_scale);
     }
+    let has_turbo_lora = lora_slots.iter().any(|s| {
+        s.slot_name == "__composed_view__" || s.slot_name.to_ascii_lowercase().contains("turbo")
+    });
+    if turbo && !has_turbo_lora {
+        let fallback = flux_2::flux2_author_recipe(variant, false);
+        let eff_steps = if steps == flux_2::FLUX2_TURBO_DEFAULT_STEPS {
+            fallback.steps
+        } else {
+            steps
+        };
+        let eff_guidance = if (guidance_scale - flux_2::FLUX2_TURBO_DEFAULT_GUIDANCE).abs() < 1e-6 {
+            fallback.guidance
+        } else {
+            guidance_scale
+        };
+        tracing::warn!(
+            variant = variant_name,
+            requested_steps = steps,
+            effective_steps = eff_steps,
+            effective_guidance = eff_guidance,
+            "FLUX.2 [dev] turbo requested without a bound turbo_lora slot; falling back to authors' 28-step non-turbo recipe"
+        );
+        return (false, eff_steps, eff_guidance);
+    }
+    (turbo, steps, guidance_scale)
 }
 
 /// FLUX.2 request extensions parsed alongside [`crate::server::GenerationParams`]
@@ -766,9 +805,19 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
 
     let (decoded_refs, eff_w, eff_h, outpaint_mask) =
         prepare_flux2_decoded_references(params.width, params.height, extras)?;
+    let (eff_turbo, eff_steps, eff_guidance) = resolve_flux2_effective_sampling(
+        variant_name,
+        params.turbo,
+        params.steps,
+        params.guidance_scale,
+        lora_slots,
+    );
     let mut effective_params = params.clone();
     effective_params.width = eff_w;
     effective_params.height = eff_h;
+    effective_params.turbo = eff_turbo;
+    effective_params.steps = eff_steps;
+    effective_params.guidance_scale = eff_guidance;
     let params = &effective_params;
     let raw_edit_source = if extras.has_edit_target && !extras.upscale {
         decoded_refs
@@ -1084,42 +1133,47 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             lora_slots,
             QuantPolicy::auto(),
         );
-        let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-        if let Some(ev_dev) = evicted_device {
-            crate::server::reclaim_gpu_idle(ev_dev);
-        }
-        let mut warm = match cached {
-            Some(WarmRunner::Flux2(mut runner)) => {
-                if runner.active_adapters != requested_adapters {
-                    let t_swap = Instant::now();
-                    let lora_set = load_flux2_lora_set(lora_slots)?;
-                    runner.runner.set_loras(lora_set);
-                    runner.active_adapters = requested_adapters.clone();
-                    tracing::info!(
-                        lora_slots = lora_slots.len(),
-                        swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                        "FLUX.2 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-                    );
-                }
-                *runner
-            }
-            _ => WarmFlux2Runner {
-                runner: build_flux2_runner()?,
-                active_adapters: requested_adapters.clone(),
-                vae_engine: None,
-                vae_decoder: None,
-                shared_vae: None,
+        let mut lease = warm_cache.acquire_typed_lease(
+            warm_key,
+            |r| match r {
+                WarmRunner::Flux2(b) => Ok(*b),
+                other => Err(other),
             },
-        };
+            |u| WarmRunner::Flux2(Box::new(u)),
+            |ev_dev| {
+                crate::server::reclaim_gpu_idle(ev_dev);
+            },
+            || -> Result<WarmFlux2Runner> {
+                Ok(WarmFlux2Runner {
+                    runner: build_flux2_runner()?,
+                    active_adapters: requested_adapters.clone(),
+                    vae_engine: None,
+                    vae_decoder: None,
+                    shared_vae: None,
+                })
+            },
+        )?;
+        if lease.active_adapters != requested_adapters {
+            let t_swap = Instant::now();
+            let lora_set = load_flux2_lora_set(lora_slots)?;
+            lease.runner.set_loras(lora_set);
+            lease.active_adapters = requested_adapters.clone();
+            tracing::info!(
+                lora_slots = lora_slots.len(),
+                swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                "FLUX.2 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+            );
+        }
 
-        // Register all active engines while held out of `warm_cache` so `ensure_vram_for_llm_load`
+        // Register all active engines while leased so `ensure_vram_for_llm_load`
         // and `LlmClientCheckout::drop` account for live DiT/VAE VRAM across `cozy-llama` calls.
         let _incoming_engine_guard = llm_cache
-            .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.runner.engine())));
-        let _incoming_vae_guard = warm.vae_engine.as_ref().and_then(|ve| {
+            .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(lease.runner.engine())));
+        let _incoming_vae_guard = lease.vae_engine.as_ref().and_then(|ve| {
             llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(ve)))
         });
 
+        let warm = &mut *lease;
         let run_res = (|| -> Result<(Vec<GeneratedImage>, bool, u64)> {
             // Encode real prompt conditioning AFTER registering `warm.runner.engine()` with
             // `llm_cache` (matching `minimax_h3_image_app` / `moss_image_app` / `qwen_image_2_app`)
@@ -1272,9 +1326,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             Ok((images, false, peak_vram_bytes))
         })();
 
-        if run_res.is_ok() {
-            warm_cache.insert(warm_key, WarmRunner::Flux2(Box::new(warm)));
-        }
+        lease.finish_result(&run_res);
         let _ = VaeConfig::flux2();
         return run_res;
     }
@@ -1298,14 +1350,16 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         lora_slots,
         QuantPolicy::auto(),
     );
-    let (mut cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
+    let (mut cached_lease, evicted_device) = warm_cache.checkout_matching_or_evict(&warm_key);
     if let Some(ev_dev) = evicted_device {
         crate::server::reclaim_gpu_idle(ev_dev);
     }
 
     let (encoded_refs, start_latent_bf16): (Option<flux_2::EncodedReferences>, Option<Vec<u8>>) =
         if !decoded_refs.is_empty() {
-            if let Some(WarmRunner::Flux2(runner)) = cached.as_mut() {
+            if let Some(ref mut lease) = cached_lease
+                && let WarmRunner::Flux2(runner) = &mut **lease
+            {
                 runner.runner.engine().release_ephemeral_buffers();
                 runner.runner.engine().reclaim_own_vmm_weights();
                 crate::server::reclaim_gpu_idle(device);
@@ -1331,31 +1385,40 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
             (None, None)
         };
 
-    let mut warm = match cached {
-        Some(WarmRunner::Flux2(mut runner)) => {
-            if runner.active_adapters != requested_adapters {
-                let t_swap = Instant::now();
-                let lora_set = load_flux2_lora_set(lora_slots)?;
-                runner.runner.set_loras(lora_set);
-                runner.active_adapters = requested_adapters.clone();
-                tracing::info!(
-                    lora_slots = lora_slots.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "FLUX.2 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-                );
+    let mut lease = match cached_lease {
+        Some(lease) if matches!(&*lease, WarmRunner::Flux2(_)) => lease,
+        other => {
+            if let Some(mut wrong) = other {
+                wrong.discard();
             }
-            *runner
+            warm_cache.lease(
+                warm_key,
+                WarmRunner::Flux2(Box::new(WarmFlux2Runner {
+                    runner: build_flux2_runner()?,
+                    active_adapters: requested_adapters.clone(),
+                    vae_engine: None,
+                    vae_decoder: None,
+                    shared_vae: None,
+                })),
+            )
         }
-        _ => WarmFlux2Runner {
-            runner: build_flux2_runner()?,
-            active_adapters: requested_adapters.clone(),
-            vae_engine: None,
-            vae_decoder: None,
-            shared_vae: None,
-        },
     };
+    let WarmRunner::Flux2(warm) = &mut *lease else {
+        unreachable!();
+    };
+    if warm.active_adapters != requested_adapters {
+        let t_swap = Instant::now();
+        let lora_set = load_flux2_lora_set(lora_slots)?;
+        warm.runner.set_loras(lora_set);
+        warm.active_adapters = requested_adapters.clone();
+        tracing::info!(
+            lora_slots = lora_slots.len(),
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "FLUX.2 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+        );
+    }
 
-    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load`
+    // Register the active engine while leased so `ensure_vram_for_llm_load`
     // and `LlmClientCheckout::drop` account for its live DiT VRAM across `cozy-llama` calls.
     let _incoming_engine_guard = llm_cache
         .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.runner.engine())));
@@ -1406,9 +1469,7 @@ pub(crate) fn run_flux2_real_gpu_pipeline<W: Write>(
         Ok((images, false, peak_vram_bytes))
     })();
 
-    if run_res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::Flux2(Box::new(warm)));
-    }
+    lease.finish_result(&run_res);
     run_res
 }
 
@@ -2271,6 +2332,31 @@ mod tests {
             leaked.is_empty(),
             "inactive full/model DiT slots must never leak adapters onto active_dit"
         );
+    }
+
+    #[test]
+    fn cm003_flux2_dev_falls_back_to_28_steps_without_turbo_lora_and_klein_stays_4_steps() {
+        // [dev] without a bound turbo_lora slot falls back from 8-step turbo to 28-step / guidance 4.0 (never 50!).
+        let (eff_turbo, eff_steps, eff_g) =
+            resolve_flux2_effective_sampling("flux-2-dev", true, 8, 2.5, &[]);
+        assert!(!eff_turbo);
+        assert_eq!(eff_steps, 28);
+        assert!((eff_g - 4.0).abs() < 1e-6);
+
+        // [dev] with explicit turbo=false stays 28 steps / guidance 4.0.
+        let (eff_turbo_b, eff_steps_b, eff_g_b) =
+            resolve_flux2_effective_sampling("flux-2-dev", false, 28, 4.0, &[]);
+        assert!(!eff_turbo_b);
+        assert_eq!(eff_steps_b, 28);
+        assert!((eff_g_b - 4.0).abs() < 1e-6);
+
+        // Klein 9B & 4B stay at 4 distilled steps / guidance 1.0 regardless of turbo flag.
+        for v in ["flux-2-klein-9b", "flux-2-klein-4b"] {
+            let (kt, ks, kg) = resolve_flux2_effective_sampling(v, false, 4, 1.0, &[]);
+            assert!(!kt);
+            assert_eq!(ks, 4);
+            assert!((kg - 1.0).abs() < 1e-6);
+        }
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {

@@ -2284,6 +2284,7 @@ mod tests {
             contexts: Default::default(),
             projection: Default::default(),
             workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            need_fetches: Default::default(),
         });
         (router(identity, Arc::clone(&runs)), runs)
     }

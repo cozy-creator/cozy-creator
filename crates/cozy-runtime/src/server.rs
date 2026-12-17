@@ -351,7 +351,6 @@ struct LoadedConstruction {
     /// `edit_lora` slot).
     #[allow(dead_code)]
     store_root: Option<PathBuf>,
-    warm_level: Option<Level>,
     warm_runner: Arc<ConstructionWarmCache>,
 }
 
@@ -379,8 +378,7 @@ impl DemotableLaneModel for WarmCacheDemoter {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
             let mut devs: Vec<i32> = cache
-                .with_runner(WarmRunner::engines)
-                .unwrap_or_default()
+                .resident_engines()
                 .iter()
                 .map(|e| e.device_ordinal())
                 .collect();
@@ -476,7 +474,8 @@ impl LoadedConstruction {
                 WarmRunner::supports_host_ram_demotion,
                 WarmRunner::release_gpu_ephemera,
             );
-            if let Some(device) = outcome.device()
+            if outcome.is_changed()
+                && let Some(device) = outcome.device()
                 && reclaim_device_idle
             {
                 reclaim_gpu_idle(device);
@@ -780,6 +779,10 @@ pub(crate) struct GenerationParams {
     pub(crate) num_images: u32,
     pub(crate) turbo: bool,
     pub(crate) aspect_ratio: Option<String>,
+    /// Advisory adjustment rows (`field`, `kind`, `requested`, `applied`, `reason`, `source`)
+    /// recorded on the invoke reply `Frame.adjustments` (e.g. snapped explicit dimensions under
+    /// `cr-366` or ignored `turbo=false` on distilled FLUX.2 Klein under `cm-003`).
+    pub(crate) adjustments: Vec<Value>,
 }
 
 struct PreparedCall {
@@ -2406,15 +2409,12 @@ impl ExecutorSession {
             let tier = match c.warm_runner.residency() {
                 Some(WarmResidency::Gpu) => ResidencyTier::Gpu,
                 Some(WarmResidency::HostRam) => ResidencyTier::Ram,
-                None if c.warm_level == Some(Level::Gpu) => ResidencyTier::Gpu,
-                None if c.warm_level == Some(Level::Ram) => ResidencyTier::Ram,
                 None => ResidencyTier::Cold,
             };
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             let engine_devs: Vec<i32> = c
                 .warm_runner
-                .with_runner(WarmRunner::engines)
-                .unwrap_or_default()
+                .resident_engines()
                 .iter()
                 .map(|e| e.device_ordinal())
                 .collect();
@@ -2597,18 +2597,14 @@ impl ExecutorSession {
             let ctx = self
                 .vram_authority
                 .get_or_create_device(dev, effective_total_vram);
+            let mut seen_engines: std::collections::HashSet<usize> = std::collections::HashSet::new();
             for (name, c) in &self.constructions {
                 let tier = match c.warm_runner.residency() {
                     Some(WarmResidency::Gpu) => ModelResidencyTier::Gpu,
                     Some(WarmResidency::HostRam) => ModelResidencyTier::HostRam,
-                    None if c.warm_level == Some(Level::Gpu) => ModelResidencyTier::Gpu,
-                    None if c.warm_level == Some(Level::Ram) => ModelResidencyTier::HostRam,
                     None => ModelResidencyTier::Cold,
                 };
-                let engines = c
-                    .warm_runner
-                    .with_runner(WarmRunner::engines)
-                    .unwrap_or_default();
+                let engines = c.warm_runner.resident_engines();
                 let engine_devs: Vec<i32> = engines.iter().map(|e| e.device_ordinal()).collect();
                 let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device);
                 let target_devs = construction_target_devices(&engine_devs, cached_key_dev, devs);
@@ -2624,8 +2620,12 @@ impl ExecutorSession {
                 let mut live_vmm_weight_bytes = 0u64;
                 for (idx, eng) in engines.iter().enumerate() {
                     if eng.device_ordinal() == dev {
-                        live_vmm_weight_bytes =
-                            live_vmm_weight_bytes.saturating_add(eng.vmm_weight_vram_bytes());
+                        // Deduplicate shared `Arc<Engine>` instances (e.g. shared FLUX.2 VAE)
+                        // so shared weights are never double-counted when summing VRAM (`cr-358`).
+                        if seen_engines.insert(Arc::as_ptr(eng) as usize) {
+                            live_vmm_weight_bytes =
+                                live_vmm_weight_bytes.saturating_add(eng.vmm_weight_vram_bytes());
+                        }
                         ctx.register_ephemeral_pool(Arc::new(VmmScratchPoolHandle::new(
                             format!("gpu{dev}:vmm_scratch:{name}:{idx}"),
                             dev,
@@ -3817,7 +3817,6 @@ impl ExecutorSession {
                 slots,
                 face_identity_bindings,
                 store_root: self.config.root.clone(),
-                warm_level: None,
                 warm_runner,
             },
         );
@@ -4111,6 +4110,7 @@ impl ExecutorSession {
                 num_images: 1,
                 turbo: orbit_req.turbo,
                 aspect_ratio: orbit_req.aspect_ratio.clone(),
+                adjustments: Vec::new(),
             };
             self.prepared.insert(
                 prep.request_id.clone(),
@@ -4180,6 +4180,7 @@ impl ExecutorSession {
                 num_images: 1,
                 turbo: false,
                 aspect_ratio: None,
+                adjustments: Vec::new(),
             };
             self.prepared.insert(
                 prep.request_id.clone(),
@@ -4254,6 +4255,7 @@ impl ExecutorSession {
                 num_images: 1,
                 turbo: h3_req.turbo,
                 aspect_ratio: h3_req.aspect_ratio.clone(),
+                adjustments: Vec::new(),
             };
             self.prepared.insert(
                 prep.request_id.clone(),
@@ -4484,6 +4486,7 @@ impl ExecutorSession {
                 num_images: 1,
                 turbo: true,
                 aspect_ratio: ltx_req.aspect_ratio.clone(),
+                adjustments: Vec::new(),
             };
             self.prepared.insert(
                 prep.request_id.clone(),
@@ -4564,6 +4567,7 @@ impl ExecutorSession {
                 num_images: 1,
                 turbo: true,
                 aspect_ratio: k6_req.aspect_ratio.clone(),
+                adjustments: Vec::new(),
             };
             self.prepared.insert(
                 prep.request_id.clone(),
@@ -4637,6 +4641,7 @@ impl ExecutorSession {
                 num_images: 1,
                 turbo: true,
                 aspect_ratio: None,
+                adjustments: Vec::new(),
             };
             self.prepared.insert(
                 prep.request_id.clone(),
@@ -4707,6 +4712,7 @@ impl ExecutorSession {
                         num_images: 1,
                         turbo: false,
                         aspect_ratio: rvsr_req.aspect_ratio.map(|_| "16:9".to_owned()),
+                        adjustments: Vec::new(),
                     },
                     geometry: DenoiseGeometry::image_1024(),
                     timesteps: Vec::new(),
@@ -4768,6 +4774,7 @@ impl ExecutorSession {
                         num_images: 1,
                         turbo: false,
                         aspect_ratio: None,
+                        adjustments: Vec::new(),
                     },
                     geometry: DenoiseGeometry::image_1024(),
                     timesteps: Vec::new(),
@@ -4829,6 +4836,7 @@ impl ExecutorSession {
                         num_images: 1,
                         turbo: false,
                         aspect_ratio: None,
+                        adjustments: Vec::new(),
                     },
                     geometry: DenoiseGeometry::image_1024(),
                     timesteps: Vec::new(),
@@ -4890,6 +4898,7 @@ impl ExecutorSession {
                         num_images: 1,
                         turbo: false,
                         aspect_ratio: None,
+                        adjustments: Vec::new(),
                     },
                     geometry: DenoiseGeometry::image_1024(),
                     timesteps: Vec::new(),
@@ -5453,6 +5462,15 @@ impl ExecutorSession {
             .as_ref()
             .map(|p| Arc::clone(&p.cancelled))
             .unwrap_or_else(|| acquire_cancel_flag(&self.cancelled_ids, &invoke.request_id));
+
+        // RAII guard removing `invoke.request_id` from the cancel registry on drop (including
+        // early returns or panics, `cl-1385`) and wiring the cancel flag into on-demand
+        // `model_need` fetches (`cr-358`).
+        let _cancel_flag_guard = CancelFlagGuard::new(
+            Arc::clone(&self.cancelled_ids),
+            invoke.request_id.clone(),
+        );
+        let _model_need_cancel_guard = self.active_fetcher.scoped_cancel(Arc::clone(&cancel_flag));
         let entrypoint = if !invoke.entrypoint.is_empty() {
             invoke.entrypoint.clone()
         } else {
@@ -5913,10 +5931,9 @@ impl ExecutorSession {
     }
 
     fn has_active_gpu_construction(&self) -> bool {
-        self.constructions.values().any(|c| {
-            c.warm_level == Some(Level::Gpu)
-                || c.warm_runner.residency() == Some(WarmResidency::Gpu)
-        })
+        self.constructions
+            .values()
+            .any(|c| c.warm_runner.residency() == Some(WarmResidency::Gpu))
     }
 
     fn effective_host_ram_budget_bytes(&self) -> u64 {
@@ -6065,7 +6082,6 @@ impl ExecutorSession {
                 let target_devs =
                     construction_target_devices(&[], cached_key_dev, &session_devs);
                 loaded.clear_warm_runner(reclaim_device_idle);
-                loaded.warm_level = None;
                 let peak = loaded.effective_verified_peak_vram();
                 for dev in target_devs {
                     if let Some(ctx) = self.vram_authority.device(dev) {
@@ -6407,7 +6423,6 @@ impl ExecutorSession {
                                 let outcome = other.demote_warm_runner_to_ram(false);
                                 match outcome {
                                     WarmDemoteOutcome::DemotedToHostRam(_) => {
-                                        other.warm_level = Some(Level::Ram);
                                         demoted_any = true;
                                         gpu_ctx.set_model_residency(
                                             model,
@@ -6418,9 +6433,9 @@ impl ExecutorSession {
                                             other.warm_runner.last_used_seq().unwrap_or(0),
                                         );
                                     }
+                                    WarmDemoteOutcome::Leased(_) => {}
                                     WarmDemoteOutcome::EvictedToCold(_)
                                     | WarmDemoteOutcome::Empty => {
-                                        other.warm_level = None;
                                         gpu_ctx.set_model_residency(
                                             model,
                                             ModelResidencyTier::Cold,
@@ -6465,7 +6480,6 @@ impl ExecutorSession {
                         AdmissionAction::EvictModelToNvme { model, .. } => {
                             if let Some(other) = self.constructions.get_mut(model) {
                                 other.clear_warm_runner(false);
-                                other.warm_level = None;
                                 gpu_ctx.set_model_residency(
                                     model,
                                     ModelResidencyTier::Cold,
@@ -6544,14 +6558,12 @@ impl ExecutorSession {
                 .constructions
                 .iter()
                 .filter(|(name, c)| {
-                    name.as_str() != incoming_name
-                        && (c.warm_level.is_some() || c.warm_runner.is_occupied())
+                    name.as_str() != incoming_name && c.warm_runner.is_occupied()
                 })
                 .map(|(name, c)| SiblingVramCandidate {
                     name: name.clone(),
                     last_used_seq: c.warm_runner.last_used_seq().unwrap_or(0),
                     residency: c.warm_runner.residency(),
-                    warm_level: c.warm_level,
                 })
                 .collect();
             let dev_llm_for_fallback = self.node_state.llm_client_for_gpu(dev);
@@ -6581,15 +6593,11 @@ impl ExecutorSession {
                     |action| match action {
                         VramEvictionAction::DemoteSiblingToRam(name) => {
                             if let Some(other) = self.constructions.get_mut(name) {
-                                match other.demote_warm_runner_to_ram(false) {
-                                    WarmDemoteOutcome::DemotedToHostRam(_) => {
-                                        other.warm_level = Some(Level::Ram);
-                                        demoted_any = true;
-                                    }
-                                    WarmDemoteOutcome::EvictedToCold(_)
-                                    | WarmDemoteOutcome::Empty => {
-                                        other.warm_level = None;
-                                    }
+                                if matches!(
+                                    other.demote_warm_runner_to_ram(false),
+                                    WarmDemoteOutcome::DemotedToHostRam(_)
+                                ) {
+                                    demoted_any = true;
                                 }
                                 for &d in devs {
                                     strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(d);
@@ -6624,7 +6632,6 @@ impl ExecutorSession {
                         VramEvictionAction::HardEvictSibling(name) => {
                             if let Some(other) = self.constructions.get_mut(name) {
                                 other.clear_warm_runner(false);
-                                other.warm_level = None;
                                 for &d in devs {
                                     let _ = strassen::internal::alloc::reclaim_idle(d, true);
                                 }
@@ -6651,7 +6658,14 @@ impl ExecutorSession {
         let refreshed_engines = self
             .constructions
             .get(incoming_name)
-            .and_then(|c| c.warm_runner.with_runner(WarmRunner::engines))
+            .map(|c| {
+                let engs = c.warm_runner.resident_engines();
+                if engs.is_empty() {
+                    incoming_engines.clone()
+                } else {
+                    engs
+                }
+            })
             .unwrap_or(incoming_engines);
         if applied > 0 {
             tracing::info!(
@@ -6781,9 +6795,7 @@ impl ExecutorSession {
         }
         let session_devs = parse_all_cuda_devices(&self.devices);
         let any_other_gpu = self.constructions.iter().any(|(name, c)| {
-            name != &map.construction
-                && (c.warm_level == Some(Level::Gpu)
-                    || c.warm_runner.residency() == Some(WarmResidency::Gpu))
+            name != &map.construction && c.warm_runner.residency() == Some(WarmResidency::Gpu)
         }) || session_devs.iter().any(|&dev| {
             !self
                 .node_state
@@ -6807,26 +6819,15 @@ impl ExecutorSession {
                 // device-wide `reclaim_idle` only when no sibling construction (in this lane or
                 // any sibling daemon lane) remains at `Level::Gpu` or active on this GPU.
                 let outcome = loaded.demote_warm_runner_to_ram(!any_other_gpu);
-                let supports_host_ram = family_supports_host_ram_demotion(loaded.family());
-                loaded.warm_level = match outcome {
-                    WarmDemoteOutcome::EvictedToCold(_) => None,
-                    WarmDemoteOutcome::DemotedToHostRam(_) => Some(Level::Ram),
-                    WarmDemoteOutcome::Empty => {
-                        if supports_host_ram && loaded.warm_level.is_some() {
-                            Some(Level::Ram)
-                        } else {
-                            None
-                        }
-                    }
-                };
                 match outcome {
                     WarmDemoteOutcome::EvictedToCold(dev) => Some(dev),
-                    WarmDemoteOutcome::DemotedToHostRam(_) | WarmDemoteOutcome::Empty => None,
+                    WarmDemoteOutcome::DemotedToHostRam(_)
+                    | WarmDemoteOutcome::Leased(_)
+                    | WarmDemoteOutcome::Empty => None,
                 }
             }
             Level::Gpu => {
                 loaded.warm_runner.promote_to_gpu();
-                loaded.warm_level = Some(Level::Gpu);
                 None
             }
         };
@@ -6838,8 +6839,7 @@ impl ExecutorSession {
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
             let engine_devs: Vec<i32> = c
                 .warm_runner
-                .with_runner(WarmRunner::engines)
-                .unwrap_or_default()
+                .resident_engines()
                 .iter()
                 .map(|e| e.device_ordinal())
                 .collect();
@@ -6848,14 +6848,11 @@ impl ExecutorSession {
             let cached_key_dev = c.warm_runner.cached_key().map(|k| k.device).or(evicted_dev);
             let target_devs =
                 construction_target_devices(&engine_devs, cached_key_dev, &session_devs);
-            // Derive tier from actual post-`enforce_host_ram_budget()` runner state so a
-            // construction evicted to Cold under zero/tight host-RAM budget is never resurrected
-            // back to `HostRam` in `vram_authority` (`#4474`).
+            // Derive tier strictly from the actual warm-cache slot (`Warm`/`Leased`/`Empty`),
+            // never from phantom `warm_level` fallbacks (`cr-358`, `#4474`).
             let tier = match c.warm_runner.residency() {
                 Some(WarmResidency::Gpu) => ModelResidencyTier::Gpu,
                 Some(WarmResidency::HostRam) => ModelResidencyTier::HostRam,
-                None if c.warm_level == Some(Level::Gpu) => ModelResidencyTier::Gpu,
-                None if c.warm_level == Some(Level::Ram) => ModelResidencyTier::HostRam,
                 None => ModelResidencyTier::Cold,
             };
             for ctx in self.vram_authority.device_contexts() {
@@ -7178,6 +7175,15 @@ impl ExecutorSession {
             .map(|p| Arc::clone(&p.cancelled))
             .unwrap_or_else(|| acquire_cancel_flag(&self.cancelled_ids, &invoke.request_id));
 
+        // RAII guard removing `invoke.request_id` from the cancel registry on drop (including
+        // early returns or panics, `cl-1385`) and wiring the cancel flag into on-demand
+        // `model_need` fetches (`cr-358`).
+        let _cancel_flag_guard = CancelFlagGuard::new(
+            Arc::clone(&self.cancelled_ids),
+            invoke.request_id.clone(),
+        );
+        let _model_need_cancel_guard = self.active_fetcher.scoped_cancel(Arc::clone(&cancel_flag));
+
         // Preempt any speculative `PreEncodeText` currently running on our target GPU(s) so an
         // arriving DiT or Ulysses gang acquires immediately without waiting behind speculative TE.
         if !target_devs.is_empty() {
@@ -7274,17 +7280,16 @@ impl ExecutorSession {
                 for (name, c) in &mut self.constructions {
                     if c.warm_runner.residency() == Some(WarmResidency::Gpu) {
                         let outcome = c.demote_warm_runner_to_ram(false);
-                        let (next_level, next_tier, next_host_bytes) = match outcome {
+                        let (next_tier, next_host_bytes) = match outcome {
                             WarmDemoteOutcome::DemotedToHostRam(_) => (
-                                Some(Level::Ram),
                                 ModelResidencyTier::HostRam,
                                 c.estimated_host_ram_bytes(),
                             ),
+                            WarmDemoteOutcome::Leased(_) => continue,
                             WarmDemoteOutcome::EvictedToCold(_) | WarmDemoteOutcome::Empty => {
-                                (None, ModelResidencyTier::Cold, 0)
+                                (ModelResidencyTier::Cold, 0)
                             }
                         };
-                        c.warm_level = next_level;
                         for &d in &target_devs {
                             if let Some(ctx) = self.vram_authority.device(d) {
                                 ctx.set_model_residency(
@@ -7540,9 +7545,6 @@ impl ExecutorSession {
             .constructions
             .get_mut(&invoke.construction)
             .expect("construction presence checked above");
-        if !cpu_smoke_mode {
-            loaded.warm_level = Some(Level::Gpu);
-        }
 
         let family = loaded.family();
         let variant_name = loaded.variant_name();
@@ -8729,19 +8731,22 @@ impl ExecutorSession {
 
         // Write generated WebP/PNG artifacts into `<spool>/image-{i}` and canonical `result.canonical`
         // matching TensorD's exact `device_executor::read_result` + `bind` + `runs::read::rewrite_assets` contract.
-        Ok(finalize_spool_result(
-            write_invoke_outputs_with_format(
+        Ok(attach_frame_adjustments(
+            finalize_spool_result(
+                write_invoke_outputs_with_format(
+                    &invoke,
+                    &output_schema,
+                    &variant_name,
+                    &params,
+                    &outcome.images,
+                    image_format,
+                ),
                 &invoke,
-                &output_schema,
-                &variant_name,
-                &params,
-                &outcome.images,
-                image_format,
+                outcome.peak_vram_bytes.max(verified_peak_vram),
+                !cpu_smoke_mode && !devices.is_empty(),
+                t0,
             ),
-            &invoke,
-            outcome.peak_vram_bytes.max(verified_peak_vram),
-            !cpu_smoke_mode && !devices.is_empty(),
-            t0,
+            &params.adjustments,
         ))
         })();
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
@@ -9265,6 +9270,13 @@ fn invoke_error_to_frame(
             })
         }
     }
+}
+
+fn attach_frame_adjustments(mut frame: Frame, adjustments: &[Value]) -> Frame {
+    if !adjustments.is_empty() {
+        frame.adjustments = Value::Array(adjustments.to_vec());
+    }
+    frame
 }
 
 fn finalize_spool_result(
@@ -9872,7 +9884,6 @@ struct SiblingVramCandidate {
     name: String,
     last_used_seq: u64,
     residency: Option<WarmResidency>,
-    warm_level: Option<Level>,
 }
 
 /// Ordered escalation actions planned by [`plan_vram_pressure_evictions`].
@@ -9928,10 +9939,7 @@ fn plan_vram_pressure_evictions(
     // Pure `WarmResidency::HostRam` siblings hold 0 GPU VRAM and must not be needlessly dropped.
     let mut gpu_siblings: Vec<&SiblingVramCandidate> = siblings
         .iter()
-        .filter(|s| {
-            s.residency == Some(WarmResidency::Gpu)
-                || (s.residency.is_none() && s.warm_level == Some(Level::Gpu))
-        })
+        .filter(|s| s.residency == Some(WarmResidency::Gpu))
         .collect();
     gpu_siblings.sort_by(|a, b| (a.last_used_seq, &a.name).cmp(&(b.last_used_seq, &b.name)));
 
@@ -13175,24 +13183,58 @@ fn parse_generation_params(
             negative_prompt = crate::sdxl_app::SDXL_UPSCALE_NEGATIVE.to_owned();
         }
     }
-    let default_turbo = (entrypoint == "image"
-        && matches!(
-            family,
-            ModelFamily::Fibo2
-                | ModelFamily::Krea2
-                | ModelFamily::Flux3Klein
-                | ModelFamily::QwenImage2
-                | ModelFamily::Flux2
-                | ModelFamily::HunyuanImage3
-        ))
+    let mut adjustments: Vec<Value> = Vec::new();
+    let flux2_variant = if family == ModelFamily::Flux2 {
+        Some(flux_2::Flux2Variant::from_variant_name(variant))
+    } else {
+        None
+    };
+    let flux2_is_distilled_klein =
+        flux2_variant.is_some_and(flux_2::Flux2Variant::is_distilled_klein);
+
+    // Owner decision (2026-12-16) / cm-003:
+    // - FLUX.2 Klein 9B & 4B are already step- and guidance-distilled to 4 steps at guidance 1.0
+    //   (no turbo mode; explicit `turbo: false` is ignored with one warning, never 50 steps).
+    // - FLUX.2 [dev] runs Turbo (8 steps, guidance 2.5) by default whenever available; explicit
+    //   `turbo: false` runs the authors' 28-step trade-off at guidance 4.0 (never 50 steps).
+    let default_turbo = (family == ModelFamily::Flux2 && !flux2_is_distilled_klein)
+        || (entrypoint == "image"
+            && matches!(
+                family,
+                ModelFamily::Fibo2
+                    | ModelFamily::Krea2
+                    | ModelFamily::Flux3Klein
+                    | ModelFamily::QwenImage2
+                    | ModelFamily::HunyuanImage3
+            ))
         || (ep_upscale
             && matches!(
                 family,
-                ModelFamily::Flux2 | ModelFamily::QwenImage2 | ModelFamily::Flux3Klein
+                ModelFamily::QwenImage2 | ModelFamily::Flux3Klein
             ));
     let explicit_turbo = obj.get("turbo").and_then(Value::as_bool);
     let explicit_turbo_false = explicit_turbo == Some(false);
-    let turbo = entrypoint.contains("turbo") || explicit_turbo.unwrap_or(default_turbo);
+    let turbo = if flux2_is_distilled_klein {
+        if explicit_turbo_false {
+            let reason = format!(
+                "`turbo=false` ignored for {variant}: FLUX.2 Klein is already step-distilled to {} steps at guidance {}",
+                flux_2::FLUX2_KLEIN_DISTILLED_DEFAULT_STEPS,
+                flux_2::FLUX2_KLEIN_DISTILLED_DEFAULT_GUIDANCE,
+            );
+            tracing::warn!(variant = variant, "{reason}");
+            adjustments.push(json!({
+                "field": "turbo",
+                "kind": "ignored",
+                "requested": "false",
+                "applied": "distilled (4 steps)",
+                "reason": reason,
+                "source": "handler",
+            }));
+        }
+        false
+    } else {
+        entrypoint.contains("turbo") || explicit_turbo.unwrap_or(default_turbo)
+    };
 
     let aspect_ratio = match obj.get("aspect_ratio") {
         None | Some(Value::Null) => None,
@@ -13213,6 +13255,9 @@ fn parse_generation_params(
             Some(mp)
         }
     };
+    // Owner decision (2026-12-16): 2 MP default image size across `qwen-image-2`, `flux-2`,
+    // `flux.3-klein`, `sdxl`, `krea-2`, and `ideogram-4-6` (keeping 4 MP selectable via explicit
+    // `megapixels: 4`, and keeping `upscale` at 4 MP / SDXL 8 MP).
     let (ar_w, ar_h) = if family == ModelFamily::Fibo2
         && let Some(mp) = explicit_megapixels
     {
@@ -13235,17 +13280,17 @@ fn parse_generation_params(
             explicit_megapixels,
         )?
     } else if family == ModelFamily::Flux2 {
-        let target_mp = explicit_megapixels.unwrap_or(4.0);
+        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 4.0 } else { 2.0 });
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         let (w, h, _warns) =
             flux_2::fit_canvas_size(rw, rh, target_mp).map_err(|e| e.to_string())?;
         (w, h)
     } else if family == ModelFamily::Flux3Klein {
-        let target_mp = explicit_megapixels.unwrap_or(4.0);
+        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 4.0 } else { 2.0 });
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::flux3_klein_app::resolve_flux3_klein_size(rw, rh, target_mp)?
     } else if family == ModelFamily::QwenImage2 {
-        let target_mp = explicit_megapixels.unwrap_or(4.0);
+        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 4.0 } else { 2.0 });
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::qwen_image_2_app::resolve_qwen_image_2_size(rw, rh, target_mp)?
     } else if family == ModelFamily::Krea2 {
@@ -13270,9 +13315,7 @@ fn parse_generation_params(
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::ideogram_4_6_app::resolve_ideogram_4_6_size(rw, rh, target_mp)?
     } else if family == ModelFamily::Sdxl {
-        // Owner decision (2026-12-13): default SDXL (`generate`/`image`) to 4 MP (`2048×2048` at
-        // 1:1 via auto-HiDiffusion > 1.5 MP) while keeping `upscale` at 8 MP.
-        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 8.0 } else { 4.0 });
+        let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 8.0 } else { 2.0 });
         let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::sdxl_app::resolve_sdxl_size(rw, rh, target_mp)?
     } else if family == ModelFamily::HunyuanImage3 {
@@ -13287,19 +13330,29 @@ fn parse_generation_params(
         }
     };
 
-    let width = match obj.get("width") {
-        None | Some(Value::Null) => ar_w,
-        Some(v) => v
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| "`width` must be a positive integer".to_owned())?,
+    let explicit_w_raw = match obj.get("width") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "`width` must be a positive integer".to_owned())?;
+            if n == 0 {
+                return Err("`width` must be a positive integer".to_owned());
+            }
+            Some(n)
+        }
     };
-    let height = match obj.get("height") {
-        None | Some(Value::Null) => ar_h,
-        Some(v) => v
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| "`height` must be a positive integer".to_owned())?,
+    let explicit_h_raw = match obj.get("height") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "`height` must be a positive integer".to_owned())?;
+            if n == 0 {
+                return Err("`height` must be a positive integer".to_owned());
+            }
+            Some(n)
+        }
     };
     let alignment = match family {
         ModelFamily::Sdxl => sdxl::SDXL_LATENT_SCALE * 4,
@@ -13320,18 +13373,37 @@ fn parse_generation_params(
         ModelFamily::Ideogram46 => ideogram_4_6::IDEOGRAM46_MAX_IMAGE_SIDE,
         _ => 4096,
     };
-    if !(64..=max_side).contains(&width) || !(64..=max_side).contains(&height) {
-        return Err(format!(
-            "`width` ({width}) and `height` ({height}) must be within 64..={max_side}"
-        ));
-    }
-    if !width.is_multiple_of(alignment) || !height.is_multiple_of(alignment) {
-        return Err(format!(
-            "`width` ({width}) and `height` ({height}) must be multiples of {alignment}"
-        ));
-    }
+    let size_rule = strassen_media::fit::SizeRule::new(alignment, 64, max_side);
+    let (width, height) = if explicit_w_raw.is_some() || explicit_h_raw.is_some() {
+        let req_w = explicit_w_raw.unwrap_or(u64::from(ar_w));
+        let req_h = explicit_h_raw.unwrap_or(u64::from(ar_h));
+        let (snapped_w, snapped_h, warning) = size_rule.snap_explicit_size(req_w, req_h);
+        if let Some(msg) = warning {
+            tracing::warn!(
+                family = ?family,
+                requested_width = req_w,
+                requested_height = req_h,
+                applied_width = snapped_w,
+                applied_height = snapped_h,
+                "{msg}"
+            );
+            adjustments.push(json!({
+                "field": "size",
+                "kind": "adjusted",
+                "requested": format!("{req_w}x{req_h}"),
+                "applied": format!("{snapped_w}x{snapped_h}"),
+                "reason": msg,
+                "source": "handler",
+            }));
+        }
+        (snapped_w, snapped_h)
+    } else {
+        (ar_w, ar_h)
+    };
 
-    let default_steps = if turbo {
+    let default_steps = if let Some(f2_var) = flux2_variant {
+        flux_2::flux2_author_recipe(f2_var, turbo).steps
+    } else if turbo {
         match family {
             ModelFamily::QwenImage2 => QwenImage2RequestExtras::default_steps(true),
             ModelFamily::Flux3Klein => Flux3KleinRequestExtras::default_steps(variant, true),
@@ -13343,9 +13415,6 @@ fn parse_generation_params(
             ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_steps(true),
             ModelFamily::HunyuanImage3 => HunyuanImage3RequestExtras::default_steps(true),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
-            ModelFamily::Flux2 if variant.contains("klein") => 4,
-            ModelFamily::Flux2 => 8,
-            _ if variant.contains("klein") => 4,
             _ => 8,
         }
     } else {
@@ -13361,18 +13430,6 @@ fn parse_generation_params(
             ModelFamily::HiDreamO1 => HiDreamO1RequestExtras::default_steps(false),
             ModelFamily::HunyuanImage3 => HunyuanImage3RequestExtras::default_steps(false),
             ModelFamily::PH3Image => minimax_h3::PH3_IMAGE_STEPS,
-            // Owner decision (2026-12-13): match `packages/flux-2/flux_2/__init__.py:66-68`:
-            // `Flux2Model::variant_name()` emits `"flux-2-klein-9b"` / `"flux-2-klein-4b"` (never
-            // containing `"distilled"`). Treat Klein (`!variant.contains("base")`) as 4 steps when
-            // `turbo` is not explicitly forced `false`, and Klein Base / FLUX.2 [dev] full as 50 steps.
-            ModelFamily::Flux2
-                if variant.contains("klein")
-                    && !variant.contains("base")
-                    && !explicit_turbo_false =>
-            {
-                4
-            }
-            ModelFamily::Flux2 => 50,
             _ => 28,
         }
     };
@@ -13455,6 +13512,7 @@ fn parse_generation_params(
         num_images,
         turbo,
         aspect_ratio,
+        adjustments,
     })
 }
 
@@ -13574,6 +13632,28 @@ fn is_cancelled(registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>, request_id:
 fn clear_cancel_flag(registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>, request_id: &str) {
     let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
     map.remove(request_id);
+}
+
+/// RAII lease removing `request_id` from the cancel registry when the invoke finishes, returns
+/// early, or unwinds (`cr-358`, `cl-1385`).
+struct CancelFlagGuard {
+    registry: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    request_id: String,
+}
+
+impl CancelFlagGuard {
+    fn new(registry: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>, request_id: String) -> Self {
+        Self {
+            registry,
+            request_id,
+        }
+    }
+}
+
+impl Drop for CancelFlagGuard {
+    fn drop(&mut self) {
+        clear_cancel_flag(&self.registry, &self.request_id);
+    }
 }
 
 enum BuiltinIpcError {
@@ -13877,10 +13957,11 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
     let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
     session.set_answer_receiver(answer_rx);
     let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
-    let ipc_fetcher: Arc<dyn ObjectFetcher> = Arc::new(IpcObjectFetcher::new(
+    let ipc_fetcher: Arc<dyn ObjectFetcher> = Arc::new(IpcObjectFetcher::with_cancel_slot(
         shared_writer.frame_sink(),
         Arc::clone(&demux),
         Arc::clone(&session.request_seq),
+        session.active_fetcher.cancel_slot(),
     ));
     let _fetcher_guard = session.active_fetcher.scoped(ipc_fetcher);
     serve_stream_split_impl(reader, &mut shared_writer, session, demux)
@@ -15335,7 +15416,10 @@ mod tests {
 
     #[test]
     fn flux2_dev_turbo_guidance_defaults_to_2_5_and_honors_explicit_override() {
-        // Turbo via payload flag -> guidance defaults to 2.5.
+        // Owner decision (2026-12-16) / cm-003: FLUX.2 [dev] runs Turbo by default (8 steps,
+        // guidance 2.5); explicit `turbo: false` runs the authors' 28-step trade-off at guidance
+        // 4.0 (never 50); Klein 9B/4B always run 4 distilled steps at guidance 1.0 (even when
+        // `turbo: false` is passed, with one warning/adjustment).
         let p_turbo = parse_generation_params(
             &json!({ "prompt": "a greenhouse", "turbo": true }),
             "generate",
@@ -15347,7 +15431,18 @@ mod tests {
         assert_eq!(p_turbo.steps, 8);
         assert!((p_turbo.guidance_scale - 2.5).abs() < 1e-6);
 
-        // Turbo via entrypoint name -> guidance defaults to 2.5.
+        // FLUX.2 [dev] defaults to Turbo on `generate` and `generate_turbo` as well.
+        let p_dev_default = parse_generation_params(
+            &json!({ "prompt": "a greenhouse" }),
+            "generate",
+            ModelFamily::Flux2,
+            "flux-2-dev",
+        )
+        .unwrap();
+        assert!(p_dev_default.turbo);
+        assert_eq!(p_dev_default.steps, 8);
+        assert!((p_dev_default.guidance_scale - 2.5).abs() < 1e-6);
+
         let p_ep = parse_generation_params(
             &json!({ "prompt": "a greenhouse" }),
             "generate_turbo",
@@ -15356,6 +15451,7 @@ mod tests {
         )
         .unwrap();
         assert!(p_ep.turbo);
+        assert_eq!(p_ep.steps, 8);
         assert!((p_ep.guidance_scale - 2.5).abs() < 1e-6);
 
         // Explicit `guidance_scale` overrides Turbo default.
@@ -15368,18 +15464,19 @@ mod tests {
         .unwrap();
         assert!((p_override.guidance_scale - 3.75).abs() < 1e-6);
 
-        // Non-turbo FLUX.2 [dev] keeps default 4.0.
+        // Non-turbo FLUX.2 [dev] (`turbo: false`) runs 28 steps (never 50) at guidance 4.0.
         let p_base = parse_generation_params(
-            &json!({ "prompt": "a greenhouse" }),
+            &json!({ "prompt": "a greenhouse", "turbo": false }),
             "generate",
             ModelFamily::Flux2,
             "flux-2-dev",
         )
         .unwrap();
         assert!(!p_base.turbo);
+        assert_eq!(p_base.steps, 28);
         assert!((p_base.guidance_scale - 4.0).abs() < 1e-6);
 
-        // `flux-2/image` schema defaults `turbo=true` -> Klein gets 4 steps, Dev gets 8 steps.
+        // Klein 9B always runs 4 distilled steps at guidance 1.0 even if `turbo: false` is sent.
         let p_klein_img = parse_generation_params(
             &json!({ "instructions": { "text": "a cabin", "references": [] } }),
             "image",
@@ -15387,9 +15484,10 @@ mod tests {
             "flux-2-klein-9b",
         )
         .unwrap();
-        assert!(p_klein_img.turbo);
+        assert!(!p_klein_img.turbo);
         assert_eq!(p_klein_img.steps, 4);
         assert!((p_klein_img.guidance_scale - 1.0).abs() < 1e-6);
+        assert!(p_klein_img.adjustments.is_empty());
 
         let p_klein_img_off = parse_generation_params(
             &json!({ "instructions": { "text": "a cabin", "references": [] }, "turbo": false }),
@@ -15399,18 +15497,76 @@ mod tests {
         )
         .unwrap();
         assert!(!p_klein_img_off.turbo);
-        // Owner decision (2026-12-13): FLUX.2 non-turbo full/base schedule defaults to 50 steps
-        // (matching `packages/flux-2/flux_2/__init__.py:68`).
-        assert_eq!(p_klein_img_off.steps, 50);
+        assert_eq!(p_klein_img_off.steps, 4);
+        assert!((p_klein_img_off.guidance_scale - 1.0).abs() < 1e-6);
+        assert_eq!(p_klein_img_off.adjustments.len(), 1);
+        assert_eq!(p_klein_img_off.adjustments[0]["field"], "turbo");
+        assert_eq!(p_klein_img_off.adjustments[0]["kind"], "ignored");
+    }
+
+    #[test]
+    fn cr366_explicit_image_sizes_snap_and_clamp_with_adjustment_warning() {
+        // 1. Unaligned width/height on FLUX.2 (16px grid) snaps to nearest multiple with 1 adjustment.
+        let p_f2 = parse_generation_params(
+            &json!({"width": 1000, "height": 1000}),
+            "generate",
+            ModelFamily::Flux2,
+            "flux-2-klein-9b",
+        )
+        .unwrap();
+        assert_eq!((p_f2.width, p_f2.height), (1008, 1008));
+        assert_eq!(p_f2.adjustments.len(), 1);
+        assert_eq!(p_f2.adjustments[0]["field"], "size");
+        assert_eq!(p_f2.adjustments[0]["kind"], "adjusted");
+
+        // 2. Oversized or undersized explicit sides clamp safely within [64, max_side] without refusing.
+        let p_clamp = parse_generation_params(
+            &json!({"width": 9999999999_u64, "height": 12}),
+            "generate",
+            ModelFamily::QwenImage2,
+            "qwen-image-2.1",
+        )
+        .unwrap();
+        assert_eq!((p_clamp.width, p_clamp.height), (4096, 64));
+        assert_eq!(p_clamp.adjustments.len(), 1);
+
+        // 3. Already-aligned sizes within bounds emit zero adjustments.
+        let p_exact = parse_generation_params(
+            &json!({"width": 1024, "height": 1024}),
+            "generate",
+            ModelFamily::Sdxl,
+            "sdxl",
+        )
+        .unwrap();
+        assert_eq!((p_exact.width, p_exact.height), (1024, 1024));
+        assert!(p_exact.adjustments.is_empty());
+
+        // 4. Zero / non-integer values are still rejected loudly.
+        assert!(
+            parse_generation_params(&json!({"width": 0}), "generate", ModelFamily::Flux2, "flux-2-klein-9b")
+                .is_err()
+        );
+        assert!(
+            parse_generation_params(&json!({"height": -5}), "generate", ModelFamily::Flux2, "flux-2-klein-9b")
+                .is_err()
+        );
     }
 
     #[test]
     fn legacy_python_packages_parity_steps_turbo_and_megapixels_across_apps() {
-        // 1. FLUX.2: dev full=50, dev turbo=8, klein distilled=4, klein base=50, default 4 MP (owner decision 2026-12-13), megapixels 1|2|4.
+        // Owner decision (2026-12-16) / cm-003:
+        // 1. FLUX.2: default 2 MP (1456×1456 at 1:1; 4 MP selectable via `megapixels: 4`, upscale 4 MP).
+        //    [dev] runs Turbo by default (8 steps, guidance 2.5), else 28 steps (`turbo: false`), never 50;
+        //    Klein 9B/4B always run 4 distilled steps at guidance 1.0 even if `turbo: false`.
         let f2_dev = parse_generation_params(&json!({}), "generate", ModelFamily::Flux2, "flux-2-dev").unwrap();
-        assert!(!f2_dev.turbo);
-        assert_eq!(f2_dev.steps, 50);
-        assert_eq!((f2_dev.width, f2_dev.height), (2048, 2048));
+        assert!(f2_dev.turbo);
+        assert_eq!(f2_dev.steps, 8);
+        assert_eq!((f2_dev.width, f2_dev.height), (1456, 1456));
+
+        let f2_dev_base = parse_generation_params(&json!({"turbo": false}), "generate", ModelFamily::Flux2, "flux-2-dev").unwrap();
+        assert!(!f2_dev_base.turbo);
+        assert_eq!(f2_dev_base.steps, 28);
+        assert_eq!((f2_dev_base.width, f2_dev_base.height), (1456, 1456));
 
         let f2_dev_1mp = parse_generation_params(
             &json!({"megapixels": 1}),
@@ -15421,14 +15577,14 @@ mod tests {
         .unwrap();
         assert_eq!((f2_dev_1mp.width, f2_dev_1mp.height), (1024, 1024));
 
-        let f2_dev_2mp = parse_generation_params(
-            &json!({"megapixels": 2}),
+        let f2_dev_4mp = parse_generation_params(
+            &json!({"megapixels": 4}),
             "generate",
             ModelFamily::Flux2,
             "flux-2-dev",
         )
         .unwrap();
-        assert_eq!((f2_dev_2mp.width, f2_dev_2mp.height), (1456, 1456));
+        assert_eq!((f2_dev_4mp.width, f2_dev_4mp.height), (2048, 2048));
 
         let f2_up_dev = parse_generation_params(&json!({}), "upscale", ModelFamily::Flux2, "flux-2-dev").unwrap();
         assert!(f2_up_dev.turbo);
@@ -15436,12 +15592,10 @@ mod tests {
         assert_eq!((f2_up_dev.width, f2_up_dev.height), (2048, 2048));
 
         let f2_up_klein = parse_generation_params(&json!({}), "upscale", ModelFamily::Flux2, "flux-2-klein-4b").unwrap();
-        assert!(f2_up_klein.turbo);
+        assert!(!f2_up_klein.turbo);
         assert_eq!(f2_up_klein.steps, 4);
         assert_eq!((f2_up_klein.width, f2_up_klein.height), (2048, 2048));
 
-        // Real `Flux2Model::variant_name()` values (`flux-2-klein-4b` / `flux-2-klein-9b`) default
-        // to 4 steps on `generate`, while `*-base` or explicit `turbo: false` runs 50 steps.
         for klein_variant in ["flux-2-klein-4b", "flux-2-klein-9b"] {
             let f2_klein_gen = parse_generation_params(
                 &json!({}),
@@ -15451,16 +15605,8 @@ mod tests {
             )
             .unwrap();
             assert_eq!(f2_klein_gen.steps, 4, "{klein_variant} generate must default to 4 steps");
-            assert_eq!((f2_klein_gen.width, f2_klein_gen.height), (2048, 2048));
+            assert_eq!((f2_klein_gen.width, f2_klein_gen.height), (1456, 1456));
         }
-        let f2_klein_base = parse_generation_params(
-            &json!({}),
-            "generate",
-            ModelFamily::Flux2,
-            "flux-2-klein-9b-base",
-        )
-        .unwrap();
-        assert_eq!(f2_klein_base.steps, 50);
         let f2_klein_turbo_false = parse_generation_params(
             &json!({"turbo": false}),
             "generate",
@@ -15468,9 +15614,10 @@ mod tests {
             "flux-2-klein-9b",
         )
         .unwrap();
-        assert_eq!(f2_klein_turbo_false.steps, 50);
+        assert_eq!(f2_klein_turbo_false.steps, 4);
+        assert_eq!(f2_klein_turbo_false.adjustments.len(), 1);
 
-        // 2. FLUX.3 Klein: defaults to 4 MP on generate/generate_turbo/upscale (owner decision 2026-12-13), honors megapixels 1|2|4.
+        // 2. FLUX.3 Klein: defaults to 2 MP on generate/generate_turbo/image (Owner decision 2026-12-16), 4 MP on upscale; honors megapixels 1|2|4.
         let f3_default = parse_generation_params(
             &json!({}),
             "generate_turbo",
@@ -15478,7 +15625,7 @@ mod tests {
             "flux-3-klein-4b",
         )
         .unwrap();
-        assert_eq!((f3_default.width, f3_default.height), (2048, 2048));
+        assert_eq!((f3_default.width, f3_default.height), (1440, 1440));
         let f3_1mp = parse_generation_params(
             &json!({"megapixels": 1}),
             "generate_turbo",
@@ -15487,14 +15634,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!((f3_1mp.width, f3_1mp.height), (1024, 1024));
-        let f3_2mp = parse_generation_params(
-            &json!({"megapixels": 2}),
+        let f3_4mp = parse_generation_params(
+            &json!({"megapixels": 4}),
             "generate_turbo",
             ModelFamily::Flux3Klein,
             "flux-3-klein-4b",
         )
         .unwrap();
-        assert_eq!((f3_2mp.width, f3_2mp.height), (1440, 1440));
+        assert_eq!((f3_4mp.width, f3_4mp.height), (2048, 2048));
         let f3_up = parse_generation_params(
             &json!({}),
             "upscale",
@@ -15504,20 +15651,20 @@ mod tests {
         .unwrap();
         assert_eq!((f3_up.width, f3_up.height), (2048, 2048));
 
-        // 3. Qwen-Image 2.1: default 4 MP on generate/image/upscale (owner decision 2026-12-13); turbo=true (4 steps) on upscale; explicit megapixels/width/height override.
+        // 3. Qwen-Image 2.1: default 2 MP on generate/image (Owner decision 2026-12-16), 4 MP on upscale; turbo=true (4 steps) on upscale; explicit megapixels/width/height override.
         let q2_gen = parse_generation_params(&json!({}), "generate", ModelFamily::QwenImage2, "qwen-image-2.1").unwrap();
-        assert_eq!((q2_gen.width, q2_gen.height), (2048, 2048));
+        assert_eq!((q2_gen.width, q2_gen.height), (1440, 1440));
         assert!(!q2_gen.turbo);
         assert_eq!(q2_gen.steps, 40);
 
-        let q2_2mp = parse_generation_params(
-            &json!({"megapixels": 2}),
+        let q2_4mp = parse_generation_params(
+            &json!({"megapixels": 4}),
             "generate",
             ModelFamily::QwenImage2,
             "qwen-image-2.1",
         )
         .unwrap();
-        assert_eq!((q2_2mp.width, q2_2mp.height), (1440, 1440));
+        assert_eq!((q2_4mp.width, q2_4mp.height), (2048, 2048));
 
         let q2_explicit = parse_generation_params(
             &json!({"width": 512, "height": 512}),
@@ -15533,14 +15680,14 @@ mod tests {
         assert_eq!(q2_up.steps, 4);
         assert_eq!((q2_up.width, q2_up.height), (2048, 2048));
 
-        // 4. Krea 2: Raw and Turbo both default to 4 MP (2048x2048, owner decision 2026-12-13); explicit megapixels/width overrides.
+        // 4. Krea 2: Raw and Turbo both default to 2 MP (1456x1456, Owner decision 2026-12-16); explicit megapixels/width overrides (4 MP selectable).
         let k2_raw = parse_generation_params(&json!({}), "generate", ModelFamily::Krea2, "krea-2").unwrap();
         assert!(!k2_raw.turbo);
-        assert_eq!((k2_raw.width, k2_raw.height), (2048, 2048));
+        assert_eq!((k2_raw.width, k2_raw.height), (1456, 1456));
 
         let k2_turbo = parse_generation_params(&json!({}), "generate_turbo", ModelFamily::Krea2, "krea-2").unwrap();
         assert!(k2_turbo.turbo);
-        assert_eq!((k2_turbo.width, k2_turbo.height), (2048, 2048));
+        assert_eq!((k2_turbo.width, k2_turbo.height), (1456, 1456));
 
         let k2_turbo_1mp = parse_generation_params(
             &json!({"megapixels": 1}),
@@ -15551,7 +15698,7 @@ mod tests {
         .unwrap();
         assert_eq!((k2_turbo_1mp.width, k2_turbo_1mp.height), (1024, 1024));
 
-        // 5. MOSS-Image: defaults to 2 MP on generate/image (owner decision 2026-12-13) and 4 MP on upscale; honors explicit megapixels.
+        // 5. MOSS-Image: defaults to 2 MP on generate/image and 4 MP on upscale; honors explicit megapixels.
         let moss_default = parse_generation_params(&json!({}), "generate", ModelFamily::MossImage, "moss-image").unwrap();
         assert_eq!((moss_default.width, moss_default.height), (1456, 1456));
         let moss_1mp = parse_generation_params(&json!({"megapixels": 1}), "generate", ModelFamily::MossImage, "moss-image").unwrap();
@@ -15561,7 +15708,7 @@ mod tests {
         let moss_up = parse_generation_params(&json!({}), "upscale", ModelFamily::MossImage, "moss-image").unwrap();
         assert_eq!((moss_up.width, moss_up.height), (2048, 2048));
 
-        // 6. Ideogram 4.6: defaults to 4 MP (2048x2048, owner decision 2026-12-13) and honors explicit megapixels & aspect_ratio.
+        // 6. Ideogram 4.6: defaults to 2 MP (1456x1456, Owner decision 2026-12-16) and honors explicit megapixels & aspect_ratio (4 MP selectable).
         let id46_default = parse_generation_params(
             &json!({}),
             "generate",
@@ -15569,15 +15716,15 @@ mod tests {
             "ideogram-4-6-dev",
         )
         .unwrap();
-        assert_eq!((id46_default.width, id46_default.height), (2048, 2048));
-        let id46_16_9 = parse_generation_params(
-            &json!({"aspect_ratio": "16:9"}),
+        assert_eq!((id46_default.width, id46_default.height), (1456, 1456));
+        let id46_16_9_4mp = parse_generation_params(
+            &json!({"aspect_ratio": "16:9", "megapixels": 4}),
             "image",
             ModelFamily::Ideogram46,
             "ideogram-4-6-dev",
         )
         .unwrap();
-        assert_eq!((id46_16_9.width, id46_16_9.height), (2736, 1536));
+        assert_eq!((id46_16_9_4mp.width, id46_16_9_4mp.height), (2736, 1536));
         let id46_1mp = parse_generation_params(
             &json!({"megapixels": 1}),
             "generate",
@@ -15587,26 +15734,26 @@ mod tests {
         .unwrap();
         assert_eq!((id46_1mp.width, id46_1mp.height), (1024, 1024));
 
-        // 7. SDXL: honors megapixels 1|2|4|8|16, defaults generate/image to 4 MP (2048×2048 at
-        //    1:1 and 2752×1536 at exact 16:9 via auto-HiDiffusion), upscale defaults to 8 MP +
-        //    production upscale prompts, 30 steps default across generate / image / upscale.
+        // 7. SDXL: honors megapixels 1|2|4|8|16, defaults generate/image to 2 MP (1472×1472 at
+        //    1:1, Owner decision 2026-12-16; 4 MP selectable via `megapixels: 4`), upscale defaults
+        //    to 8 MP + production upscale prompts, 30 steps default across generate / image / upscale.
         let sdxl_gen = parse_generation_params(&json!({}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!(sdxl_gen.steps, 30);
         assert!((sdxl_gen.guidance_scale - 7.0).abs() < 1e-6);
-        assert_eq!((sdxl_gen.width, sdxl_gen.height), (2048, 2048));
+        assert_eq!((sdxl_gen.width, sdxl_gen.height), (1472, 1472));
 
-        let sdxl_16_9 = parse_generation_params(
-            &json!({"aspect_ratio": "16:9"}),
+        let sdxl_16_9_4mp = parse_generation_params(
+            &json!({"aspect_ratio": "16:9", "megapixels": 4}),
             "generate",
             ModelFamily::Sdxl,
             "sdxl",
         )
         .unwrap();
-        assert_eq!((sdxl_16_9.width, sdxl_16_9.height), (2752, 1536));
+        assert_eq!((sdxl_16_9_4mp.width, sdxl_16_9_4mp.height), (2752, 1536));
 
         // 8. Zero double-snapping: exact 2:3 and 3:4 aspect ratios at 4 MP on QwenImage2 / Flux3Klein.
         let q2_2_3 = parse_generation_params(
-            &json!({"aspect_ratio": "2:3"}),
+            &json!({"aspect_ratio": "2:3", "megapixels": 4}),
             "generate",
             ModelFamily::QwenImage2,
             "qwen-image-2",
@@ -15614,7 +15761,7 @@ mod tests {
         .unwrap();
         assert_eq!((q2_2_3.width, q2_2_3.height), (1664, 2496));
         let q2_3_4 = parse_generation_params(
-            &json!({"aspect_ratio": "3:4"}),
+            &json!({"aspect_ratio": "3:4", "megapixels": 4}),
             "generate",
             ModelFamily::QwenImage2,
             "qwen-image-2",
@@ -15622,7 +15769,7 @@ mod tests {
         .unwrap();
         assert_eq!((q2_3_4.width, q2_3_4.height), (1760, 2368));
         let f3_2_3 = parse_generation_params(
-            &json!({"aspect_ratio": "2:3"}),
+            &json!({"aspect_ratio": "2:3", "megapixels": 4}),
             "generate",
             ModelFamily::Flux3Klein,
             "flux-3-klein",
@@ -15633,7 +15780,7 @@ mod tests {
         let sdxl_img = parse_generation_params(&json!({}), "image", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!(sdxl_img.steps, 30);
         assert!((sdxl_img.guidance_scale - 7.0).abs() < 1e-6);
-        assert_eq!((sdxl_img.width, sdxl_img.height), (2048, 2048));
+        assert_eq!((sdxl_img.width, sdxl_img.height), (1472, 1472));
 
         let sdxl_1mp = parse_generation_params(&json!({"megapixels": 1}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!((sdxl_1mp.width, sdxl_1mp.height), (1024, 1024));
@@ -16840,7 +16987,6 @@ mod tests {
             tokenizer_2: None,
             slots,
             store_root: None,
-            warm_level: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
             face_identity_bindings: Default::default(),
         };
@@ -17499,25 +17645,21 @@ mod tests {
                 name: "krea2".into(),
                 last_used_seq: 40,
                 residency: Some(WarmResidency::Gpu),
-                warm_level: Some(Level::Gpu),
             },
             SiblingVramCandidate {
                 name: "sdxl".into(),
                 last_used_seq: 10,
                 residency: Some(WarmResidency::Gpu),
-                warm_level: Some(Level::Gpu),
             },
             SiblingVramCandidate {
                 name: "qwen2".into(),
                 last_used_seq: 30,
                 residency: Some(WarmResidency::Gpu),
-                warm_level: Some(Level::Gpu),
             },
             SiblingVramCandidate {
                 name: "flux2".into(),
                 last_used_seq: 20,
                 residency: Some(WarmResidency::Gpu),
-                warm_level: Some(Level::Gpu),
             },
         ];
 
@@ -17570,19 +17712,16 @@ mod tests {
                 name: "newer-gpu".into(),
                 last_used_seq: 25,
                 residency: Some(WarmResidency::Gpu),
-                warm_level: Some(Level::Gpu),
             },
             SiblingVramCandidate {
                 name: "oldest-ram".into(),
                 last_used_seq: 5,
                 residency: Some(WarmResidency::HostRam),
-                warm_level: Some(Level::Ram),
             },
             SiblingVramCandidate {
                 name: "older-gpu".into(),
                 last_used_seq: 15,
                 residency: Some(WarmResidency::Gpu),
-                warm_level: Some(Level::Gpu),
             },
         ];
 
@@ -17656,7 +17795,6 @@ mod tests {
             name: "sticky".into(),
             last_used_seq: 1,
             residency: Some(WarmResidency::Gpu),
-            warm_level: Some(Level::Gpu),
         }];
         // Plenty of free VRAM -> noop.
         assert!(
@@ -17782,19 +17920,16 @@ mod tests {
                 name: "warm-in-ram-a".into(),
                 last_used_seq: 1,
                 residency: Some(WarmResidency::HostRam),
-                warm_level: Some(Level::Ram),
             },
             SiblingVramCandidate {
                 name: "warm-in-ram-b".into(),
                 last_used_seq: 2,
                 residency: Some(WarmResidency::HostRam),
-                warm_level: Some(Level::Ram),
             },
             SiblingVramCandidate {
                 name: "gpu-sibling".into(),
                 last_used_seq: 3,
                 residency: Some(WarmResidency::Gpu),
-                warm_level: Some(Level::Gpu),
             },
         ];
         let plan =
@@ -18304,7 +18439,6 @@ mod tests {
             tokenizer_2: None,
             slots,
             store_root: None,
-            warm_level: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
             face_identity_bindings: Default::default(),
         };
@@ -18830,7 +18964,6 @@ mod tests {
             tokenizer_2: None,
             slots,
             store_root: None,
-            warm_level: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
             face_identity_bindings: Default::default(),
         };
@@ -18939,7 +19072,6 @@ mod tests {
             tokenizer_2: None,
             slots: BTreeMap::new(),
             store_root: Some(dir.path().to_path_buf()),
-            warm_level: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
             face_identity_bindings: Default::default(),
         };
@@ -19542,6 +19674,7 @@ mod tests {
             num_images: 1,
             turbo: true,
             aspect_ratio: None,
+            adjustments: Vec::new(),
         };
         let expanded = r#"{"short_description":"A red neon sign reading OPEN"}"#.to_owned();
         let outcome = ExecutionOutcome {
@@ -19801,7 +19934,6 @@ mod tests {
             tokenizer_2: None,
             slots: BTreeMap::new(),
             store_root: Some(store_dir),
-            warm_level: None,
             warm_runner: Arc::new(ConstructionWarmCache::new()),
             face_identity_bindings: Default::default(),
         };
@@ -20001,7 +20133,6 @@ mod tests {
             name: "moss-image".into(),
             last_used_seq: 10,
             residency: Some(WarmResidency::Gpu),
-            warm_level: Some(Level::Gpu),
         }];
         let cold_fallback =
             plan_vram_pressure_evictions(8 * gib, 62 * gib, &siblings, true, false, false);
@@ -20482,9 +20613,9 @@ mod tests {
         assert!(reply1.ok);
         assert_eq!(reply1.fields.get("residency"), Some(&json!("cold")));
         assert_eq!(
-            session.constructions["biref-gpu1"].warm_level,
+            session.constructions["biref-gpu1"].warm_runner.residency(),
             None,
-            "evicted non-VMM runner must clear warm_level to None"
+            "evicted non-VMM runner must clear warm_runner residency to None"
         );
         let rec1 = gpu1
             .model("biref-gpu1")
@@ -20495,7 +20626,7 @@ mod tests {
         assert!(gpu0.model("biref-gpu1").is_none());
 
         // Second idempotent Map(Level::Ram) on already-Cold non-VMM construction must NOT
-        // resurrect `warm_level = Some(Level::Ram)` or `ModelResidencyTier::HostRam`.
+        // resurrect `ModelResidencyTier::HostRam`.
         let reply2 = session
             .handle_command(Command::Map(Map {
                 construction: "biref-gpu1".into(),
@@ -20505,7 +20636,7 @@ mod tests {
             .unwrap();
         assert!(reply2.ok);
         assert_eq!(reply2.fields.get("residency"), Some(&json!("cold")));
-        assert_eq!(session.constructions["biref-gpu1"].warm_level, None);
+        assert_eq!(session.constructions["biref-gpu1"].warm_runner.residency(), None);
         assert_eq!(
             gpu1.model("biref-gpu1").map(|r| r.residency),
             Some(ModelResidencyTier::Cold)

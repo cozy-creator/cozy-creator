@@ -3638,6 +3638,7 @@ mod tests {
             contexts: Default::default(),
             projection: Default::default(),
             workflows: Arc::new(WorkflowManager::new()),
+            need_fetches: Default::default(),
         });
         (identity, runs)
     }

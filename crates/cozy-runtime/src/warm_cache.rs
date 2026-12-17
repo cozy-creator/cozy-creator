@@ -26,9 +26,14 @@ use std::time::UNIX_EPOCH;
 pub use tensorfs::store::component_weights_fingerprint;
 
 static NEXT_WARM_USE_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_WARM_LEASE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_warm_use_seq() -> u64 {
     NEXT_WARM_USE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn next_warm_lease_id() -> u64 {
+    NEXT_WARM_LEASE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Outcome of [`WarmRunnerCache::demote_to_ram_or_evict`].
@@ -36,6 +41,8 @@ fn next_warm_use_seq() -> u64 {
 pub enum WarmDemoteOutcome {
     /// Slot was empty (nothing resident to demote or evict).
     Empty,
+    /// Runner is actively leased by an in-flight run on `device` and was left untouched on GPU.
+    Leased(i32),
     /// Runner supports host-RAM demotion (VMM-backed): GPU ephemera & VMM weight pages were
     /// released and residency transitioned to [`WarmResidency::HostRam`] on `device`.
     DemotedToHostRam(i32),
@@ -48,13 +55,48 @@ impl WarmDemoteOutcome {
     pub fn device(self) -> Option<i32> {
         match self {
             Self::Empty => None,
-            Self::DemotedToHostRam(dev) | Self::EvictedToCold(dev) => Some(dev),
+            Self::Leased(dev) | Self::DemotedToHostRam(dev) | Self::EvictedToCold(dev) => Some(dev),
         }
     }
 
     pub fn is_changed(self) -> bool {
-        !matches!(self, Self::Empty)
+        matches!(self, Self::DemotedToHostRam(_) | Self::EvictedToCold(_))
     }
+}
+
+/// Lifecycle, metadata, and cleanup hooks for values stored inside [`WarmRunnerCache`] when
+/// checked out through an RAII [`WarmLease`] / [`TypedWarmLease`] (`cr-358`, `#4710`).
+///
+/// On CUDA, warm runners bind their owning [`strassen::engine::Engine`]'s primary CUDA context onto
+/// the calling thread (`Engine::bind_current_thread_context`) in [`Self::on_checkout`] so
+/// multi-lane worker threads never enter driver, cuDNN, cuBLASLt, or `varena` calls with a null or
+/// stale thread context.
+pub trait WarmCacheValue {
+    /// Lifecycle hook invoked whenever a cached runner is checked out from [`WarmRunnerCache`].
+    fn on_checkout(&self) {}
+
+    /// Return every `strassen::engine::Engine` owned by this runner so a `Leased` slot remains
+    /// visible to `vram_authority` and sibling lanes while checked out.
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    fn warm_engines(&self) -> Vec<Arc<strassen::engine::Engine>> {
+        Vec::new()
+    }
+
+    /// Release ephemeral GPU scratch buffers without dropping weights (called on recoverable
+    /// varena OOM before returning the runner to the warm cache).
+    fn release_ephemera(&mut self) {}
+}
+
+impl WarmCacheValue for () {}
+
+/// Returns `true` when `err` is a sticky CUDA/NCCL device fault that poisons the device context
+/// and requires dropping the warm runner (`cr-358`).
+pub fn is_sticky_device_fault_error(err: &strassen::Error) -> bool {
+    if err.is_device_fault() {
+        return true;
+    }
+    let msg = err.to_string();
+    executor_api::is_sticky_cuda_fault(&msg) || msg.to_ascii_lowercase().contains("nccl") && msg.to_ascii_lowercase().contains("fault")
 }
 
 /// Residency tier of a cached warm runner inside [`WarmRunnerCache`].
@@ -506,17 +548,6 @@ impl WarmRunnerKey {
     }
 }
 
-/// Lifecycle hook invoked whenever a cached runner is checked out from [`WarmRunnerCache`].
-///
-/// On CUDA, warm runners bind their owning [`strassen::engine::Engine`]'s primary CUDA context onto
-/// the calling thread (`Engine::bind_current_thread_context`) so multi-lane worker threads never
-/// enter driver, cuDNN, cuBLASLt, or `varena` calls with a null or stale thread context.
-pub trait WarmCacheValue {
-    fn on_checkout(&self) {}
-}
-
-impl WarmCacheValue for () {}
-
 /// Entry stored inside [`WarmRunnerCache`].
 pub struct WarmCacheEntry<T> {
     pub key: WarmRunnerKey,
@@ -525,13 +556,32 @@ pub struct WarmCacheEntry<T> {
     pub last_used_seq: u64,
 }
 
-/// Thread-safe, zero-`unsafe` warm runner cache slot guarded by `Mutex<Option<WarmCacheEntry<T>>>`.
+/// Metadata retained inside [`WarmSlot::Leased`] while a runner is actively checked out by a run
+/// so `vram_authority` and sibling lanes never observe the construction as `Cold` (`cr-358`).
+struct LeasedSlotMeta {
+    lease_id: u64,
+    key: WarmRunnerKey,
+    last_used_seq: u64,
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    engines: Vec<Arc<strassen::engine::Engine>>,
+}
+
+/// Explicit state machine of one [`WarmRunnerCache`] slot (`cr-358`):
+/// `Empty | Warm(Runner) | Leased { device, engines }`.
+enum WarmSlot<T> {
+    Empty,
+    Warm(WarmCacheEntry<T>),
+    Leased(LeasedSlotMeta),
+}
+
+/// Thread-safe, zero-`unsafe` warm runner cache slot guarded by `Mutex<WarmSlot<T>>`.
 ///
 /// Dropping a stale or cleared runner always happens *outside* the mutex lock, and
-/// [`Self::take_matching_or_evict`] drops any mismatched runner *before* returning `None` so
-/// rebuild paths never hold two multi-GiB GPU pipelines resident at the same time.
+/// [`Self::take_matching_or_evict`] / [`Self::checkout_matching_or_evict`] drop any mismatched
+/// runner *before* returning `None` so rebuild paths never hold two multi-GiB GPU pipelines
+/// resident at the same time.
 pub struct WarmRunnerCache<T> {
-    inner: Mutex<Option<WarmCacheEntry<T>>>,
+    inner: Mutex<WarmSlot<T>>,
 }
 
 impl<T> Default for WarmRunnerCache<T> {
@@ -543,40 +593,68 @@ impl<T> Default for WarmRunnerCache<T> {
 impl<T> WarmRunnerCache<T> {
     pub const fn new() -> Self {
         Self {
-            inner: Mutex::new(None),
+            inner: Mutex::new(WarmSlot::Empty),
         }
     }
 
-    /// Returns `true` when a warm runner is currently cached (either on GPU or in host RAM).
+    /// Returns `true` when a warm runner is currently cached OR actively leased by an in-flight run.
     pub fn is_occupied(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        !matches!(
+            *self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            WarmSlot::Empty
+        )
     }
 
-    /// Returns the current [`WarmResidency`] tier if a runner is cached.
+    /// Returns `true` when a runner is currently checked out under an active [`WarmLease`].
+    pub fn is_leased(&self) -> bool {
+        matches!(
+            *self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            WarmSlot::Leased(_)
+        )
+    }
+
+    /// Returns the current [`WarmResidency`] tier if a runner is cached or actively leased on GPU.
+    ///
+    /// An actively `Leased` slot ALWAYS reports `Some(WarmResidency::Gpu)` so `vram_authority` and
+    /// sibling lanes never observe an executing model as `Cold` (`cr-358`).
     pub fn residency(&self) -> Option<WarmResidency> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|entry| entry.residency)
+        match &*self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
+            WarmSlot::Empty => None,
+            WarmSlot::Warm(entry) => Some(entry.residency),
+            WarmSlot::Leased(_) => Some(WarmResidency::Gpu),
+        }
     }
 
     /// Returns the monotonic last-use sequence number for LRU host-RAM eviction, if occupied.
     pub fn last_used_seq(&self) -> Option<u64> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|entry| entry.last_used_seq)
+        match &*self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
+            WarmSlot::Empty => None,
+            WarmSlot::Warm(entry) => Some(entry.last_used_seq),
+            WarmSlot::Leased(meta) => Some(meta.last_used_seq),
+        }
     }
 
-    /// Inspect the cached runner under the slot lock without removing it.
+    /// Inspect the idle cached runner under the slot lock without removing it.
     pub fn with_runner<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|entry| f(&entry.value))
+        match &*guard {
+            WarmSlot::Warm(entry) => Some(f(&entry.value)),
+            WarmSlot::Empty | WarmSlot::Leased(_) => None,
+        }
+    }
+
+    /// Return all `Engine` instances owned by this slot whether idle (`Warm`) or active (`Leased`).
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    pub fn resident_engines(&self) -> Vec<Arc<strassen::engine::Engine>>
+    where
+        T: WarmCacheValue,
+    {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            WarmSlot::Empty => Vec::new(),
+            WarmSlot::Warm(entry) => entry.value.warm_engines(),
+            WarmSlot::Leased(meta) => meta.engines.clone(),
+        }
     }
 
     /// Demote the cached runner from GPU residency to host-RAM residency (`WarmResidency::HostRam`)
@@ -591,7 +669,9 @@ impl<T> WarmRunnerCache<T> {
     /// non-`varena` GPU step scratch tensors) before transitioning residency to `HostRam`.
     pub fn demote_to_ram_with(&self, on_demote: impl FnOnce(&mut T)) -> Option<i32> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.as_mut()?;
+        let WarmSlot::Warm(entry) = &mut *guard else {
+            return None;
+        };
         on_demote(&mut entry.value);
         entry.residency = WarmResidency::HostRam;
         entry.last_used_seq = next_warm_use_seq();
@@ -602,6 +682,9 @@ impl<T> WarmRunnerCache<T> {
     /// after calling `on_demote(&mut val)`, OR evict and drop a non-VMM runner
     /// (`can_demote(&val) == false`) completely outside the mutex lock so non-VMM GPU weights are
     /// never stranded as un-evictable `HostRam` zombies.
+    ///
+    /// If the slot is currently `Leased` by an active run, leaves it untouched and returns
+    /// [`WarmDemoteOutcome::Leased`].
     pub fn demote_to_ram_or_evict(
         &self,
         can_demote: impl FnOnce(&T) -> bool,
@@ -609,16 +692,22 @@ impl<T> WarmRunnerCache<T> {
     ) -> WarmDemoteOutcome {
         let evicted = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = guard.as_mut() else {
-                return WarmDemoteOutcome::Empty;
-            };
-            if can_demote(&entry.value) {
-                on_demote(&mut entry.value);
-                entry.residency = WarmResidency::HostRam;
-                entry.last_used_seq = next_warm_use_seq();
-                return WarmDemoteOutcome::DemotedToHostRam(entry.key.device);
+            match &mut *guard {
+                WarmSlot::Empty => return WarmDemoteOutcome::Empty,
+                WarmSlot::Leased(meta) => return WarmDemoteOutcome::Leased(meta.key.device),
+                WarmSlot::Warm(entry) => {
+                    if can_demote(&entry.value) {
+                        on_demote(&mut entry.value);
+                        entry.residency = WarmResidency::HostRam;
+                        entry.last_used_seq = next_warm_use_seq();
+                        return WarmDemoteOutcome::DemotedToHostRam(entry.key.device);
+                    }
+                    match std::mem::replace(&mut *guard, WarmSlot::Empty) {
+                        WarmSlot::Warm(entry) => Some(entry),
+                        _ => None,
+                    }
+                }
             }
-            guard.take()
         };
         let device = evicted.as_ref().map(|entry| entry.key.device);
         drop(evicted);
@@ -631,29 +720,38 @@ impl<T> WarmRunnerCache<T> {
     /// Promote a host-RAM resident runner back to [`WarmResidency::Gpu`] without rebuilding it.
     pub fn promote_to_gpu(&self) -> Option<i32> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.as_mut()?;
-        entry.residency = WarmResidency::Gpu;
-        entry.last_used_seq = next_warm_use_seq();
-        Some(entry.key.device)
+        match &mut *guard {
+            WarmSlot::Empty => None,
+            WarmSlot::Leased(meta) => Some(meta.key.device),
+            WarmSlot::Warm(entry) => {
+                entry.residency = WarmResidency::Gpu;
+                entry.last_used_seq = next_warm_use_seq();
+                Some(entry.key.device)
+            }
+        }
     }
 
-    /// Returns a clone of the cached [`WarmRunnerKey`], if occupied.
+    /// Returns a clone of the cached or leased [`WarmRunnerKey`], if occupied.
     pub fn cached_key(&self) -> Option<WarmRunnerKey> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|entry| entry.key.clone())
+        match &*self.inner.lock().unwrap_or_else(|e| e.into_inner()) {
+            WarmSlot::Empty => None,
+            WarmSlot::Warm(entry) => Some(entry.key.clone()),
+            WarmSlot::Leased(meta) => Some(meta.key.clone()),
+        }
     }
 
     /// Evicts and drops the cached runner immediately (outside the lock).
     /// Returns the evicted entry's GPU device ordinal if a runner was present.
     pub fn clear(&self) -> Option<i32> {
-        let evicted = {
+        let (evicted, leased_dev) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
+            match std::mem::replace(&mut *guard, WarmSlot::Empty) {
+                WarmSlot::Empty => (None, None),
+                WarmSlot::Warm(entry) => (Some(entry), None),
+                WarmSlot::Leased(meta) => (None, Some(meta.key.device)),
+            }
         };
-        let device = evicted.as_ref().map(|entry| entry.key.device);
+        let device = evicted.as_ref().map(|entry| entry.key.device).or(leased_dev);
         drop(evicted);
         device
     }
@@ -669,10 +767,18 @@ impl<T> WarmRunnerCache<T> {
     {
         let (matched, stale) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_ref() {
-                Some(entry) if &entry.key == key => (guard.take().map(|e| e.value), None),
-                Some(_) => (None, guard.take()),
-                None => (None, None),
+            match &*guard {
+                WarmSlot::Warm(entry) if &entry.key == key => {
+                    match std::mem::replace(&mut *guard, WarmSlot::Empty) {
+                        WarmSlot::Warm(e) => (Some(e.value), None),
+                        _ => (None, None),
+                    }
+                }
+                WarmSlot::Warm(_) => match std::mem::replace(&mut *guard, WarmSlot::Empty) {
+                    WarmSlot::Warm(e) => (None, Some(e)),
+                    _ => (None, None),
+                },
+                WarmSlot::Empty | WarmSlot::Leased(_) => (None, None),
             }
         };
         let evicted_device = stale.as_ref().map(|entry| entry.key.device);
@@ -683,26 +789,359 @@ impl<T> WarmRunnerCache<T> {
         (matched, evicted_device)
     }
 
+    /// Atomically check out a matching cached runner into an RAII [`WarmLease`] (transitioning the
+    /// slot from `Warm` -> `Leased` without ever exposing `Empty`/`Cold`), OR evict and drop any
+    /// mismatched runner outside the lock and return `(None, evicted_device)`.
+    pub fn checkout_matching_or_evict(
+        &self,
+        key: &WarmRunnerKey,
+    ) -> (Option<WarmLease<'_, T>>, Option<i32>)
+    where
+        T: WarmCacheValue,
+    {
+        let (matched, stale) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match &*guard {
+                WarmSlot::Warm(entry) if &entry.key == key => {
+                    let lease_id = next_warm_lease_id();
+                    let seq = next_warm_use_seq();
+                    #[cfg(any(feature = "cuda", feature = "metal"))]
+                    let engines = entry.value.warm_engines();
+                    let meta = LeasedSlotMeta {
+                        lease_id,
+                        key: entry.key.clone(),
+                        last_used_seq: seq,
+                        #[cfg(any(feature = "cuda", feature = "metal"))]
+                        engines,
+                    };
+                    match std::mem::replace(&mut *guard, WarmSlot::Leased(meta)) {
+                        WarmSlot::Warm(e) => (
+                            Some(WarmLease {
+                                cache: self,
+                                key: e.key,
+                                lease_id,
+                                value: Some(e.value),
+                                discard: false,
+                            }),
+                            None,
+                        ),
+                        _ => (None, None),
+                    }
+                }
+                WarmSlot::Warm(_) => match std::mem::replace(&mut *guard, WarmSlot::Empty) {
+                    WarmSlot::Warm(e) => (None, Some(e)),
+                    _ => (None, None),
+                },
+                WarmSlot::Empty | WarmSlot::Leased(_) => (None, None),
+            }
+        };
+        let evicted_device = stale.as_ref().map(|entry| entry.key.device);
+        drop(stale);
+        if let Some(ref lease) = matched
+            && let Some(ref runner) = lease.value
+        {
+            runner.on_checkout();
+        }
+        (matched, evicted_device)
+    }
+
+    /// Enter [`WarmSlot::Leased`] for a freshly constructed runner and return an RAII
+    /// [`WarmLease`] that returns the runner to [`WarmSlot::Warm`] on drop (`cr-358`).
+    pub fn lease(&self, key: WarmRunnerKey, value: T) -> WarmLease<'_, T>
+    where
+        T: WarmCacheValue,
+    {
+        let lease_id = next_warm_lease_id();
+        let seq = next_warm_use_seq();
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        let engines = value.warm_engines();
+        let meta = LeasedSlotMeta {
+            lease_id,
+            key: key.clone(),
+            last_used_seq: seq,
+            #[cfg(any(feature = "cuda", feature = "metal"))]
+            engines,
+        };
+        let previous = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, WarmSlot::Leased(meta))
+        };
+        if let WarmSlot::Warm(entry) = previous {
+            drop(entry);
+        }
+        WarmLease {
+            cache: self,
+            key,
+            lease_id,
+            value: Some(value),
+            discard: false,
+        }
+    }
+
+    /// Checkout a matching typed runner `U` from this cache into a [`TypedWarmLease`] (keeping
+    /// the slot `Leased` across any post-checkout LoRA swap or execution), OR evict any stale
+    /// runner, call `on_evict(dev)`, build a fresh `U` via `build()`, and lease it immediately.
+    pub fn acquire_typed_lease<U, E>(
+        &self,
+        key: WarmRunnerKey,
+        mut extract: impl FnMut(T) -> std::result::Result<U, T>,
+        wrap: fn(U) -> T,
+        mut on_evict: impl FnMut(i32),
+        build: impl FnOnce() -> std::result::Result<U, E>,
+    ) -> std::result::Result<TypedWarmLease<'_, T, U>, E>
+    where
+        T: WarmCacheValue,
+    {
+        let (cached, evicted_dev) = self.checkout_matching_or_evict(&key);
+        if let Some(dev) = evicted_dev {
+            on_evict(dev);
+        }
+        if let Some(mut lease) = cached {
+            let raw = lease.value.take().expect("fresh WarmLease holds runner");
+            match extract(raw) {
+                Ok(typed) => {
+                    let typed_lease = TypedWarmLease {
+                        cache: self,
+                        key: lease.key.clone(),
+                        lease_id: lease.lease_id,
+                        value: Some(typed),
+                        wrap,
+                        discard: false,
+                        release_ephemera_on_return: false,
+                    };
+                    // Transfer lease ownership without triggering `WarmLease::drop` slot clear.
+                    std::mem::forget(lease);
+                    return Ok(typed_lease);
+                }
+                Err(wrong_variant) => {
+                    // Wrong runner variant for this key: discard and drop outside lock.
+                    let dev = lease.key.device;
+                    lease.discard();
+                    drop(lease);
+                    drop(wrong_variant);
+                    on_evict(dev);
+                }
+            }
+        }
+        let fresh = build()?;
+        let wrapped = wrap(fresh);
+        let mut lease = self.lease(key, wrapped);
+        let raw = lease.value.take().expect("fresh WarmLease holds runner");
+        let typed = match extract(raw) {
+            Ok(u) => u,
+            Err(_) => unreachable!("wrap(fresh) must match extract"),
+        };
+        let typed_lease = TypedWarmLease {
+            cache: self,
+            key: lease.key.clone(),
+            lease_id: lease.lease_id,
+            value: Some(typed),
+            wrap,
+            discard: false,
+            release_ephemera_on_return: false,
+        };
+        std::mem::forget(lease);
+        Ok(typed_lease)
+    }
+
+    /// Return a leased runner to `WarmSlot::Warm` if `lease_id` is still active; otherwise drop
+    /// it outside the lock.
+    fn release_lease(&self, lease_id: u64, key: WarmRunnerKey, value: Option<T>) {
+        let drop_outside = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let still_ours = matches!(&*guard, WarmSlot::Leased(meta) if meta.lease_id == lease_id);
+            if still_ours {
+                match value {
+                    Some(v) => {
+                        *guard = WarmSlot::Warm(WarmCacheEntry {
+                            key,
+                            value: v,
+                            residency: WarmResidency::Gpu,
+                            last_used_seq: next_warm_use_seq(),
+                        });
+                        None
+                    }
+                    None => {
+                        *guard = WarmSlot::Empty;
+                        None
+                    }
+                }
+            } else {
+                // Slot was cleared/replaced while leased: drop returned runner outside lock.
+                value
+            }
+        };
+        drop(drop_outside);
+    }
+
     /// Stores a warm runner under `key` at [`WarmResidency::Gpu`], dropping any previous entry
     /// outside the lock.
     pub fn insert(&self, key: WarmRunnerKey, value: T) {
         let previous = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.replace(WarmCacheEntry {
-                key,
-                value,
-                residency: WarmResidency::Gpu,
-                last_used_seq: next_warm_use_seq(),
-            })
+            std::mem::replace(
+                &mut *guard,
+                WarmSlot::Warm(WarmCacheEntry {
+                    key,
+                    value,
+                    residency: WarmResidency::Gpu,
+                    last_used_seq: next_warm_use_seq(),
+                }),
+            )
         };
-        drop(previous);
+        if let WarmSlot::Warm(entry) = previous {
+            drop(entry);
+        }
+    }
+}
+
+/// RAII lease holding a warm runner checked out of [`WarmRunnerCache`] (`cr-358`).
+///
+/// On drop:
+/// - Returns the runner to `WarmSlot::Warm` on `Ok`, `Cancel`, request errors, and varena OOM.
+/// - Drops the runner and clears the slot to `Empty` ONLY when [`Self::discard`] was called (on a
+///   typed sticky CUDA/NCCL device fault) or when unwinding from a panic (`std::thread::panicking()`).
+pub struct WarmLease<'a, T: WarmCacheValue> {
+    cache: &'a WarmRunnerCache<T>,
+    key: WarmRunnerKey,
+    lease_id: u64,
+    value: Option<T>,
+    discard: bool,
+}
+
+impl<T: WarmCacheValue> WarmLease<'_, T> {
+    /// Mark this runner poisoned/faulted so dropping the lease drops the runner instead of
+    /// returning it to the warm cache.
+    #[inline]
+    pub fn discard(&mut self) {
+        self.discard = true;
+    }
+
+    /// Apply the host error retention policy to a `strassen::Error`:
+    /// - Typed sticky CUDA/NCCL device fault -> [`Self::discard`]
+    /// - Recoverable varena OOM -> release ephemeral scratch buffers and keep runner warm
+    /// - Cancel / request error / LLM error / fetch error -> keep runner warm
+    pub fn inspect_error(&mut self, err: &strassen::Error) {
+        if is_sticky_device_fault_error(err) {
+            self.discard = true;
+        } else if err.is_oom()
+            && let Some(val) = self.value.as_mut()
+        {
+            val.release_ephemera();
+        }
+    }
+
+    /// Apply the host error retention policy to a `strassen::Result<R>`.
+    #[inline]
+    pub fn finish_result<R>(&mut self, res: &strassen::Result<R>) {
+        if let Err(err) = res {
+            self.inspect_error(err);
+        }
+    }
+}
+
+impl<T: WarmCacheValue> std::ops::Deref for WarmLease<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        self.value.as_ref().expect("WarmLease value present")
+    }
+}
+
+impl<T: WarmCacheValue> std::ops::DerefMut for WarmLease<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.value.as_mut().expect("WarmLease value present")
+    }
+}
+
+impl<T: WarmCacheValue> Drop for WarmLease<'_, T> {
+    fn drop(&mut self) {
+        let val = self.value.take();
+        if self.discard || std::thread::panicking() {
+            self.cache.release_lease(self.lease_id, self.key.clone(), None);
+            drop(val);
+        } else {
+            self.cache.release_lease(self.lease_id, self.key.clone(), val);
+        }
+    }
+}
+
+/// Typed RAII lease unwrapping a concrete runner `U` out of `WarmRunnerCache<T>` (e.g.
+/// `WarmFlux3KleinRunner` out of `ConstructionWarmCache`) and wrapping it back on drop (`cr-358`).
+pub struct TypedWarmLease<'a, T: WarmCacheValue, U> {
+    cache: &'a WarmRunnerCache<T>,
+    key: WarmRunnerKey,
+    lease_id: u64,
+    value: Option<U>,
+    wrap: fn(U) -> T,
+    discard: bool,
+    release_ephemera_on_return: bool,
+}
+
+impl<T: WarmCacheValue, U> TypedWarmLease<'_, T, U> {
+    /// Mark this runner poisoned/faulted so dropping the lease drops the runner instead of
+    /// returning it to the warm cache.
+    #[inline]
+    pub fn discard(&mut self) {
+        self.discard = true;
+    }
+
+    /// Apply the host error retention policy to a `strassen::Error`:
+    /// - Sticky CUDA/NCCL device fault -> drop runner
+    /// - Recoverable varena OOM -> release ephemeral scratch buffers and keep runner warm
+    /// - Cancel / request error / LLM error / fetch error -> keep runner warm
+    pub fn inspect_error(&mut self, err: &strassen::Error) {
+        if is_sticky_device_fault_error(err) {
+            self.discard = true;
+        } else if err.is_oom() {
+            self.release_ephemera_on_return = true;
+        }
+    }
+
+    /// Apply the host error retention policy to a `strassen::Result<R>`.
+    #[inline]
+    pub fn finish_result<R>(&mut self, res: &strassen::Result<R>) {
+        if let Err(err) = res {
+            self.inspect_error(err);
+        }
+    }
+}
+
+impl<T: WarmCacheValue, U> std::ops::Deref for TypedWarmLease<'_, T, U> {
+    type Target = U;
+
+    fn deref(&self) -> &Self::Target {
+        self.value.as_ref().expect("TypedWarmLease value present")
+    }
+}
+
+impl<T: WarmCacheValue, U> std::ops::DerefMut for TypedWarmLease<'_, T, U> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.value.as_mut().expect("TypedWarmLease value present")
+    }
+}
+
+impl<T: WarmCacheValue, U> Drop for TypedWarmLease<'_, T, U> {
+    fn drop(&mut self) {
+        let val = self.value.take();
+        if self.discard || std::thread::panicking() {
+            self.cache.release_lease(self.lease_id, self.key.clone(), None);
+            drop(val);
+        } else if let Some(u) = val {
+            let mut wrapped = (self.wrap)(u);
+            if self.release_ephemera_on_return {
+                wrapped.release_ephemera();
+            }
+            self.cache
+                .release_lease(self.lease_id, self.key.clone(), Some(wrapped));
+        }
     }
 }
 
 impl<T> Drop for WarmRunnerCache<T> {
     fn drop(&mut self) {
         if let Ok(slot) = self.inner.get_mut() {
-            *slot = None;
+            *slot = WarmSlot::Empty;
         }
     }
 }
@@ -767,6 +1206,14 @@ macro_rules! define_warm_runner {
         impl WarmCacheValue for WarmRunner {
             fn on_checkout(&self) {
                 self.bind_current_thread_context();
+            }
+
+            fn warm_engines(&self) -> Vec<Arc<strassen::engine::Engine>> {
+                self.engines()
+            }
+
+            fn release_ephemera(&mut self) {
+                self.release_gpu_ephemera();
             }
         }
     };
@@ -1831,5 +2278,121 @@ mod tests {
             cache.demote_to_ram_or_evict(|_| true, |_| {}),
             WarmDemoteOutcome::Empty
         );
+    }
+
+    struct LeaseTestRunner {
+        id: usize,
+        drops: Arc<AtomicUsize>,
+        ephemera_releases: Arc<AtomicUsize>,
+    }
+
+    impl Drop for LeaseTestRunner {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl WarmCacheValue for LeaseTestRunner {
+        fn release_ephemera(&mut self) {
+            self.ephemera_releases.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn cr358_warm_lease_keeps_runner_on_cancel_request_err_and_oom_and_never_reports_cold_while_leased() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let ephemera = Arc::new(AtomicUsize::new(0));
+        let cache: WarmRunnerCache<LeaseTestRunner> = WarmRunnerCache::new();
+        let key = base_key();
+
+        // 1. Acquire lease on cold slot -> slot is immediately Leased (GPU, occupied, NEVER Cold!).
+        {
+            let lease = cache.lease(
+                key.clone(),
+                LeaseTestRunner {
+                    id: 1,
+                    drops: Arc::clone(&drops),
+                    ephemera_releases: Arc::clone(&ephemera),
+                },
+            );
+            assert!(cache.is_occupied());
+            assert!(cache.is_leased());
+            assert_eq!(cache.residency(), Some(WarmResidency::Gpu));
+            assert_eq!(cache.cached_key().as_ref(), Some(&key));
+            assert_eq!(
+                cache.demote_to_ram_or_evict(|_| true, |_| {}),
+                WarmDemoteOutcome::Leased(key.device),
+                "actively leased runner must never be demoted or marked Cold"
+            );
+            assert_eq!(lease.id, 1);
+        }
+        assert!(!cache.is_leased());
+        assert_eq!(cache.residency(), Some(WarmResidency::Gpu));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // 2. Checkout and fail with Cancelled -> runner stays warm!
+        {
+            let (hit, evicted) = cache.checkout_matching_or_evict(&key);
+            assert!(evicted.is_none());
+            let mut lease = hit.expect("runner must stay warm after Ok");
+            assert!(cache.is_leased());
+            assert_eq!(cache.residency(), Some(WarmResidency::Gpu));
+            let res: strassen::Result<()> = Err(strassen::Error::Cancelled);
+            lease.finish_result(&res);
+        }
+        assert_eq!(cache.residency(), Some(WarmResidency::Gpu));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // 3. Checkout and fail with request error (Config / TextEncoder) -> runner stays warm!
+        {
+            let (hit, _) = cache.checkout_matching_or_evict(&key);
+            let mut lease = hit.expect("runner must stay warm after cancel");
+            let res: strassen::Result<()> = Err(strassen::Error::Config("bad reference".into()));
+            lease.finish_result(&res);
+        }
+        assert_eq!(cache.residency(), Some(WarmResidency::Gpu));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // 4. Checkout and fail with varena OutOfMemory -> ephemera released, runner stays warm!
+        {
+            let (hit, _) = cache.checkout_matching_or_evict(&key);
+            let mut lease = hit.expect("runner must stay warm after request error");
+            let res: strassen::Result<()> = Err(strassen::Error::OutOfMemory("scratch OOM".into()));
+            lease.finish_result(&res);
+        }
+        assert_eq!(cache.residency(), Some(WarmResidency::Gpu));
+        assert_eq!(ephemera.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        // 5. Checkout and fail with typed sticky DeviceFault -> runner IS dropped, slot Empty!
+        {
+            let (hit, _) = cache.checkout_matching_or_evict(&key);
+            let mut lease = hit.expect("runner must stay warm after OOM");
+            let res: strassen::Result<()> =
+                Err(strassen::Error::DeviceFault("CUDA_ERROR_ILLEGAL_ADDRESS".into()));
+            lease.finish_result(&res);
+        }
+        assert_eq!(cache.residency(), None);
+        assert!(!cache.is_occupied());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // 6. Panic while holding lease -> runner IS dropped on unwind, slot Empty!
+        cache.insert(
+            key.clone(),
+            LeaseTestRunner {
+                id: 2,
+                drops: Arc::clone(&drops),
+                ephemera_releases: Arc::clone(&ephemera),
+            },
+        );
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (hit, _) = cache.checkout_matching_or_evict(&key);
+            let _lease = hit.expect("fresh runner must hit");
+            panic!("simulated model code panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(cache.residency(), None);
+        assert!(!cache.is_occupied());
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 }

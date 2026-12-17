@@ -745,31 +745,14 @@ pub fn resolve_canvas_dimensions(
     aspect_ratio: Option<(f64, f64)>,
     first_frame_wh: Option<(u32, u32)>,
 ) -> (u32, u32) {
-    let native = resolution.native_wh();
-    if aspect_ratio.is_none() && first_frame_wh.is_none() {
-        return native;
-    }
-    let ratio = if let Some((rw, rh)) = aspect_ratio
-        && rw.is_finite()
-        && rh.is_finite()
-        && rw > 0.0
-        && rh > 0.0
-    {
-        rw / rh
-    } else if let Some((fw, fh)) = first_frame_wh
-        && fw > 0
-        && fh > 0
-    {
-        f64::from(fw) / f64::from(fh)
-    } else {
-        f64::from(native.0) / f64::from(native.1)
-    };
-    let r = ratio.clamp(0.5, 2.0);
-    let area = f64::from(native.0) * f64::from(native.1);
+    let (default_w, default_h) = resolution.native_wh();
     let align = resolution.spatial_align();
-    let align_f = f64::from(align);
-    let snap = |v: f64| -> u32 { (((v / align_f).round() as u32).saturating_mul(align)).max(align) };
-    (snap((area * r).sqrt()), snap((area / r).sqrt()))
+    let rule = strassen_media::fit::VideoCanvasRule::new(
+        strassen_media::fit::SizeRule::new(align, align, 4096).with_aspect_bounds(0.5, 2.0),
+        default_w,
+        default_h,
+    );
+    strassen_media::fit::video_canvas(rule, aspect_ratio, first_frame_wh)
 }
 
 /// Snap a take's `(width, height)` onto the VAE's 32-pixel grid capped at 1080p area

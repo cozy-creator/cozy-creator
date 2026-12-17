@@ -272,13 +272,17 @@ pub(crate) fn run_upscale_dat2_real_gpu_pipeline<W: Write>(
         sidecar_path,
         quant_policy.clone(),
     );
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let warm = match cached {
-        Some(WarmRunner::UpscaleDat2(runner)) => *runner,
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::UpscaleDat2(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::UpscaleDat2(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmUpscaleDat2Runner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -298,18 +302,22 @@ pub(crate) fn run_upscale_dat2_real_gpu_pipeline<W: Write>(
             };
             let model = Dat2Model::from_loader(&loader, config.clone())?;
             let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
-            WarmUpscaleDat2Runner {
+            Ok(WarmUpscaleDat2Runner {
                 _engine: engine,
                 model,
                 ctx,
-            }
-        }
-    };
-    let res =
-        execute_upscale_dat2_with_model(request_id, req, &warm.model, &warm.ctx, cancel_flag, writer);
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::UpscaleDat2(Box::new(warm)));
-    }
+            })
+        },
+    )?;
+    let res = execute_upscale_dat2_with_model(
+        request_id,
+        req,
+        &lease.model,
+        &lease.ctx,
+        cancel_flag,
+        writer,
+    );
+    lease.finish_result(&res);
     res
 }
 

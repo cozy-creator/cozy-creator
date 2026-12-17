@@ -588,6 +588,7 @@ pub(crate) fn wire_runs(
         contexts: Default::default(),
         projection: Default::default(),
         workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+        need_fetches: Default::default(),
     });
     service.engine.on_settled(Box::new({
         let runs = Arc::downgrade(&runs);

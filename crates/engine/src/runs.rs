@@ -126,6 +126,191 @@ pub(crate) struct Runs {
     pub projection: Mutex<()>,
     /// Detached sandboxed `.wasm` workflow manager (`WORKFLOWS_V1`, RAM-only).
     pub workflows: Arc<crate::workflows::WorkflowManager>,
+    /// Coalesced on-demand `model_need` fetches with ref-counted `Stop` across waiters (`cr-358`).
+    pub(crate) need_fetches: NeedFetchCoordinator,
+}
+
+/// Ref-counted coordinator for shared on-demand `model_need` fetches (`cr-358`).
+///
+/// Multiple runs waiting on the same missing objects share one underlying fetch whose `Stop` is
+/// cancelled ONLY when the last active waiter cancels (so cancelling one waiter unblocks it
+/// immediately without aborting another waiter's download, and cancelling the last waiter stops
+/// the fetch immediately and frees the GPU lane).
+#[derive(Default)]
+pub(crate) struct NeedFetchCoordinator {
+    in_flight: Arc<Mutex<HashMap<NeedFetchKey, Arc<SharedNeedFetch>>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct NeedFetchKey {
+    origin: String,
+    objects: Vec<String>,
+}
+
+struct SharedNeedFetch {
+    state: Mutex<SharedNeedState>,
+    changed: std::sync::Condvar,
+    fetch_stop: Stop,
+}
+
+struct SharedNeedState {
+    active_waiters: usize,
+    done: Option<std::result::Result<(), (tensorfs::err::Code, String)>>,
+}
+
+impl NeedFetchCoordinator {
+    /// Join or start a shared fetch for `(origin, objects)` and wait until either the fetch
+    /// finishes or `waiter_stop` is cancelled.
+    ///
+    /// When the last active waiter cancels before `done` is populated, `fetch_stop` is cancelled
+    /// immediately so the underlying transfer aborts without blocking the GPU lane.
+    fn fetch_or_join<F>(
+        &self,
+        key: NeedFetchKey,
+        waiter_stop: &Stop,
+        start_fetch: F,
+    ) -> std::result::Result<(), (&'static str, String)>
+    where
+        F: FnOnce(Stop) -> std::result::Result<(), tensorfs::err::Refusal> + Send + 'static,
+    {
+        if waiter_stop.is_cancelled() {
+            return Err(("cancelled", "cancelled".into()));
+        }
+
+        let (shared, is_leader) = {
+            let mut map = self.in_flight.lock().unwrap();
+            let joined = map.get(&key).cloned().and_then(|existing| {
+                let mut st = existing.state.lock().unwrap();
+                if st.done.is_none() {
+                    st.active_waiters += 1;
+                    drop(st);
+                    Some(existing)
+                } else {
+                    None
+                }
+            });
+            if let Some(existing) = joined {
+                (existing, false)
+            } else {
+                let fresh = Arc::new(SharedNeedFetch {
+                    state: Mutex::new(SharedNeedState {
+                        active_waiters: 1,
+                        done: None,
+                    }),
+                    changed: std::sync::Condvar::new(),
+                    fetch_stop: Stop::default(),
+                });
+                map.insert(key.clone(), Arc::clone(&fresh));
+                (fresh, true)
+            }
+        };
+
+        if is_leader {
+            let table = Arc::clone(&self.in_flight);
+            let bg_key = key.clone();
+            let bg_shared = Arc::clone(&shared);
+            let bg_stop = shared.fetch_stop.clone();
+            let spawn_res = std::thread::Builder::new()
+                .name("model-need-fetch".into())
+                .spawn(move || {
+                    let outcome = start_fetch(bg_stop)
+                        .map_err(|r| (r.code, r.to_string()));
+                    {
+                        let mut map = table.lock().unwrap();
+                        if map.get(&bg_key).is_some_and(|e| Arc::ptr_eq(e, &bg_shared)) {
+                            map.remove(&bg_key);
+                        }
+                    }
+                    let mut st = bg_shared.state.lock().unwrap();
+                    if st.done.is_none() {
+                        st.done = Some(outcome);
+                        bg_shared.changed.notify_all();
+                    }
+                });
+            if let Err(err) = spawn_res {
+                {
+                    let mut map = self.in_flight.lock().unwrap();
+                    if map.get(&key).is_some_and(|e| Arc::ptr_eq(e, &shared)) {
+                        map.remove(&key);
+                    }
+                }
+                let mut st = shared.state.lock().unwrap();
+                st.active_waiters = st.active_waiters.saturating_sub(1);
+                st.done = Some(Err((
+                    tensorfs::err::Code::IO_FAILED,
+                    format!("failed to spawn model_need fetch thread: {err}"),
+                )));
+                shared.changed.notify_all();
+                return Err(("model_fetch_failed", format!("failed to spawn model_need fetch thread: {err}")));
+            }
+        }
+
+        let _on_cancel = waiter_stop.on_cancel({
+            let shared = Arc::clone(&shared);
+            move || {
+                let _g = shared.state.lock().unwrap();
+                shared.changed.notify_all();
+            }
+        });
+
+        struct WaiterCleanup<'a> {
+            table: &'a Mutex<HashMap<NeedFetchKey, Arc<SharedNeedFetch>>>,
+            key: NeedFetchKey,
+            shared: Arc<SharedNeedFetch>,
+            finished: bool,
+        }
+        impl Drop for WaiterCleanup<'_> {
+            fn drop(&mut self) {
+                if self.finished {
+                    return;
+                }
+                let should_cancel = {
+                    let mut st = self.shared.state.lock().unwrap();
+                    st.active_waiters = st.active_waiters.saturating_sub(1);
+                    st.active_waiters == 0 && st.done.is_none()
+                };
+                if should_cancel {
+                    let mut map = self.table.lock().unwrap();
+                    if map.get(&self.key).is_some_and(|e| Arc::ptr_eq(e, &self.shared)) {
+                        map.remove(&self.key);
+                    }
+                    drop(map);
+                    self.shared.fetch_stop.cancel();
+                }
+            }
+        }
+        let mut cleanup = WaiterCleanup {
+            table: &self.in_flight,
+            key,
+            shared: Arc::clone(&shared),
+            finished: false,
+        };
+
+        let mut st = shared.state.lock().unwrap();
+        loop {
+            if waiter_stop.is_cancelled() {
+                drop(st);
+                drop(cleanup);
+                return Err(("cancelled", "cancelled".into()));
+            }
+            if let Some(outcome) = st.done.clone() {
+                st.active_waiters = st.active_waiters.saturating_sub(1);
+                cleanup.finished = true;
+                return match outcome {
+                    Ok(()) => Ok(()),
+                    Err((code, msg)) => {
+                        let err_code = match code {
+                            tensorfs::err::Code::CAPACITY_EXHAUSTED => "machine_disk_full",
+                            tensorfs::err::Code::CREDENTIAL_REQUIRED => "hub_credential_refused",
+                            _ => "model_fetch_failed",
+                        };
+                        Err((err_code, msg))
+                    }
+                };
+            }
+            st = shared.changed.wait(st).unwrap();
+        }
+    }
 }
 
 /// What a run's children prepare with: its installation, Hub access, owner, attention pin, lane
@@ -2625,10 +2810,14 @@ impl Runs {
             format!("{base_model} ({})", components.join(", "))
         };
         let (engine, bytes, began) = (&self.service.engine, absent.iter().map(|object| object.length).sum::<u64>(), std::time::Instant::now());
+        let run_stop = engine.run_stop(id);
+        if run_stop.is_cancelled() {
+            return Err(refused("cancelled", format!("{model}: cancelled")));
+        }
         crate::private_io::info(engine, id, format_args!("emergency: {model} is read now, before every other download: {bytes} bytes"));
         // What it waits on shows on its run and its root's, as a run's own weights do, while it lands (tfs-300, LAB2-47829: an
         // edit's prompt enhancer, 10 GiB on demand, showed as its stage with no progress for 2 minutes).
-        let landing = std::sync::atomic::AtomicBool::new(true);
+        let progress_stop = Stop::default();
         let fetched = std::thread::scope(|scope| {
             scope.spawn(|| {
                 let root = engine.get(id).ok().map(|record| record.invocation.root).filter(|root| !root.is_empty() && root.as_str() != id);
@@ -2643,7 +2832,7 @@ impl Runs {
                         }
                     }
                 };
-                while landing.load(std::sync::atomic::Ordering::Acquire) {
+                loop {
                     let states = machine.fetching(&remote, &absent);
                     let done: u64 = (absent.iter().zip(states))
                         .map(|(object, state)| match store.holds(object) {
@@ -2653,22 +2842,35 @@ impl Runs {
                         .sum();
                     waits.values().for_each(crate::activity::Waiting::look);
                     tell(crate::access::waits_of(&waits, bytes.saturating_sub(done)));
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if !progress_stop.sleep(std::time::Duration::from_millis(250)) {
+                        break;
+                    }
                 }
                 tell(None);
             });
-            let fetched = machine.objects(&remote, &absent, crate::origin::priority::EMERGENCY, &Stop::default());
-            landing.store(false, std::sync::atomic::Ordering::Release);
+            let mut key_objects: Vec<String> = absent.iter().map(|o| o.sha256.clone()).collect();
+            key_objects.sort();
+            key_objects.dedup();
+            let fetch_key = NeedFetchKey {
+                origin: model.to_owned(),
+                objects: key_objects,
+            };
+            let fetch_machine = Arc::clone(machine);
+            let fetch_remote = remote.clone();
+            let fetch_absent = absent.clone();
+            let fetched = self.need_fetches.fetch_or_join(
+                fetch_key,
+                &run_stop,
+                move |stop| {
+                    fetch_machine
+                        .objects(&fetch_remote, &fetch_absent, crate::origin::priority::EMERGENCY, &stop)
+                        .map(|_| ())
+                },
+            );
+            progress_stop.cancel();
             fetched
         });
-        fetched.map_err(|refusal| {
-            let code = match refusal.code {
-                tensorfs::err::Code::CAPACITY_EXHAUSTED => "machine_disk_full",
-                tensorfs::err::Code::CREDENTIAL_REQUIRED => "hub_credential_refused",
-                _ => "model_fetch_failed",
-            };
-            refused(code, format!("{model}: {refusal}"))
-        })?;
+        fetched.map_err(|(code, msg)| refused(code, format!("{model}: {msg}")))?;
         let seconds = began.elapsed().as_secs_f64();
         crate::private_io::info(engine, id, format_args!("emergency: {model} is here: {bytes} bytes in {seconds:.1} s"));
         Ok((checkpoint, hold))
@@ -3247,5 +3449,82 @@ mod model_need_tests {
         assert!(!real[0].as_ref().unwrap().0.invocation.background);
         let (working, _) = journal.jobs(0).unwrap();
         assert!(working, "real user run must hold Lifecycle::working()");
+    }
+
+    #[test]
+    fn cr358_need_fetch_coordinator_cancels_shared_stop_only_when_last_waiter_cancels() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let coord = Arc::new(NeedFetchCoordinator::default());
+        let key = NeedFetchKey {
+            origin: "https://hub.example".into(),
+            objects: vec!["sha-heavy-blob".into()],
+        };
+
+        let (fetch_started_tx, fetch_started_rx) = mpsc::channel();
+        let (fetch_stopped_tx, fetch_stopped_rx) = mpsc::channel();
+        let fetch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let stop_a = Stop::default();
+        let stop_b = Stop::default();
+
+        // Waiter A starts the fetch.
+        let coord_a = Arc::clone(&coord);
+        let key_a = key.clone();
+        let stop_a_bg = stop_a.clone();
+        let calls_a = Arc::clone(&fetch_calls);
+        let waiter_a = std::thread::spawn(move || {
+            coord_a.fetch_or_join(key_a, &stop_a_bg, move |fetch_stop| {
+                calls_a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = fetch_started_tx.send(fetch_stop.clone());
+                // Wait until cancelled.
+                while !fetch_stop.is_cancelled() {
+                    fetch_stop.sleep(Duration::from_millis(10));
+                }
+                let _ = fetch_stopped_tx.send(());
+                tensorfs::err::refuse(tensorfs::err::Code::TRANSFER_FAILED, "stopped")
+            })
+        });
+
+        let shared_fetch_stop = fetch_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(fetch_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Waiter B joins the exact same in-flight fetch (no second fetch started!).
+        let coord_b = Arc::clone(&coord);
+        let key_b = key.clone();
+        let stop_b_bg = stop_b.clone();
+        let calls_b = Arc::clone(&fetch_calls);
+        let waiter_b = std::thread::spawn(move || {
+            coord_b.fetch_or_join(key_b, &stop_b_bg, move |_| {
+                calls_b.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(fetch_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Cancel Waiter A -> Waiter A returns "cancelled" immediately, while shared fetch stays alive for B!
+        let t_a = Instant::now();
+        stop_a.cancel();
+        let res_a = waiter_a.join().unwrap();
+        assert_eq!(res_a.unwrap_err().0, "cancelled");
+        assert!(t_a.elapsed() < Duration::from_millis(500));
+        assert!(
+            !shared_fetch_stop.is_cancelled(),
+            "shared fetch must NOT be stopped while Waiter B is still waiting"
+        );
+
+        // Cancel Waiter B (last waiter) -> Waiter B returns "cancelled" AND shared fetch stops immediately!
+        let t_b = Instant::now();
+        stop_b.cancel();
+        let res_b = waiter_b.join().unwrap();
+        assert_eq!(res_b.unwrap_err().0, "cancelled");
+        assert!(t_b.elapsed() < Duration::from_millis(500));
+        assert!(
+            shared_fetch_stop.is_cancelled(),
+            "cancelling the last waiter must stop the shared fetch immediately"
+        );
+        fetch_stopped_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 }

@@ -48,8 +48,6 @@ use crate::server::{
 use crate::warm_cache::WarmRunnerKey;
 
 #[cfg(feature = "cuda")]
-use crate::minimax_h3_app::resize_rgb8;
-#[cfg(feature = "cuda")]
 use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
@@ -103,24 +101,26 @@ pub struct Kandinsky6Request {
     pub audio_input: Option<StagedFileRef>,
     pub video_input: Option<StagedFileRef>,
     pub aspect_ratio: Option<String>,
+    pub explicit_dimensions: bool,
+    pub warnings: Vec<String>,
 }
 
+/// Resolve Kandinsky 6.0 canvas dimensions from an optional aspect ratio pair or first-frame
+/// dimensions (`16`-pixel aligned) via [`strassen_media::fit::video_canvas`] (`cr-357`).
+pub fn resolve_kandinsky6_canvas(
+    aspect: Option<(f64, f64)>,
+    first_frame: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let rule = strassen_media::fit::VideoCanvasRule::new(
+        strassen_media::fit::SizeRule::new(KANDINSKY6_SPATIAL_STRIDE, 256, 2048),
+        KANDINSKY6_DEFAULT_WIDTH,
+        KANDINSKY6_DEFAULT_HEIGHT,
+    );
+    strassen_media::fit::video_canvas(rule, aspect, first_frame)
+}
 /// Resolve Kandinsky 6.0 canvas dimensions from an optional aspect ratio pair (`16`-pixel aligned).
 pub fn resolve_kandinsky6_dimensions(aspect: Option<(f64, f64)>) -> (u32, u32) {
-    let Some((aw, ah)) = aspect else {
-        return (KANDINSKY6_DEFAULT_WIDTH, KANDINSKY6_DEFAULT_HEIGHT);
-    };
-    if !aw.is_finite() || !ah.is_finite() || aw <= 0.0 || ah <= 0.0 {
-        return (KANDINSKY6_DEFAULT_WIDTH, KANDINSKY6_DEFAULT_HEIGHT);
-    }
-    let area = f64::from(KANDINSKY6_DEFAULT_WIDTH) * f64::from(KANDINSKY6_DEFAULT_HEIGHT);
-    let ratio = aw / ah;
-    let raw_w = (area * ratio).sqrt();
-    let raw_h = (area / ratio).sqrt();
-    let align = KANDINSKY6_SPATIAL_STRIDE;
-    let w = (((raw_w / f64::from(align)).round() as u32) * align).clamp(256, 2048);
-    let h = (((raw_h / f64::from(align)).round() as u32) * align).clamp(256, 2048);
-    (w, h)
+    resolve_kandinsky6_canvas(aspect, None)
 }
 
 impl Kandinsky6Request {
@@ -168,46 +168,64 @@ impl Kandinsky6Request {
             Some(_) => return Err("`aspect_ratio` must be a string like \"16:9\"".into()),
         };
 
+        let first_frame = obj
+            .get("first_frame")
+            .or_else(|| obj.get("image"))
+            .or_else(|| obj.get("init_image"))
+            .filter(|v| !v.is_null())
+            .map(|v| ImageInputSource::from_json(v, staged, "first_frame"))
+            .transpose()?;
+        let first_frame_wh = first_frame.as_ref().and_then(ImageInputSource::probe_dimensions);
+
         let (default_w, default_h) = if let Some(ref ar) = aspect_ratio {
             let (aw, ah) =
                 strassen_media::aspect::parse_aspect_pair(ar).map_err(|e| e.to_string())?;
-            resolve_kandinsky6_dimensions(Some((aw, ah)))
+            resolve_kandinsky6_canvas(Some((aw, ah)), first_frame_wh)
         } else {
-            resolve_kandinsky6_dimensions(None)
+            resolve_kandinsky6_canvas(None, first_frame_wh)
         };
 
-        let width = match obj.get("width").filter(|v| !v.is_null()) {
-            None => default_w,
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "`width` must be a positive integer".to_owned())?,
+        let explicit_w = match obj.get("width").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "`width` must be a positive integer".to_owned())?;
+                Some(n)
+            }
         };
-        let height = match obj.get("height").filter(|v| !v.is_null()) {
-            None => default_h,
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "`height` must be a positive integer".to_owned())?,
+        let explicit_h = match obj.get("height").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "`height` must be a positive integer".to_owned())?;
+                Some(n)
+            }
         };
-        if width < KANDINSKY6_SPATIAL_STRIDE
-            || height < KANDINSKY6_SPATIAL_STRIDE
-            || width > 4096
-            || height > 4096
-        {
-            return Err(format!(
-                "Kandinsky 6.0 dimensions ({width}x{height}) must be within {}..=4096",
-                KANDINSKY6_SPATIAL_STRIDE
-            ));
-        }
-        if !width.is_multiple_of(KANDINSKY6_SPATIAL_STRIDE)
-            || !height.is_multiple_of(KANDINSKY6_SPATIAL_STRIDE)
-        {
-            return Err(format!(
-                "Kandinsky 6.0 dimensions ({width}x{height}) must be multiples of {}",
-                KANDINSKY6_SPATIAL_STRIDE
-            ));
-        }
+        let explicit_dimensions =
+            explicit_w.is_some() || explicit_h.is_some() || aspect_ratio.is_some();
+        let mut warnings = Vec::new();
+        let (width, height) = if explicit_w.is_some() || explicit_h.is_some() {
+            let rule = strassen_media::fit::SizeRule::new(
+                KANDINSKY6_SPATIAL_STRIDE,
+                KANDINSKY6_SPATIAL_STRIDE,
+                4096,
+            );
+            let (w, h, warn) = rule.snap_explicit_size(
+                explicit_w.unwrap_or(u64::from(default_w)),
+                explicit_h.unwrap_or(u64::from(default_h)),
+            );
+            if let Some(msg) = warn {
+                tracing::warn!(model = "kandinsky-6", "{msg}");
+                warnings.push(msg);
+            }
+            (w, h)
+        } else {
+            (default_w, default_h)
+        };
 
         let fps = match obj.get("fps").filter(|v| !v.is_null()) {
             None => KANDINSKY6_FPS,
@@ -363,14 +381,6 @@ impl Kandinsky6Request {
             }
         };
 
-        let first_frame = obj
-            .get("first_frame")
-            .or_else(|| obj.get("image"))
-            .or_else(|| obj.get("init_image"))
-            .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, staged, "first_frame"))
-            .transpose()?;
-
         let last_frame = obj
             .get("last_frame")
             .filter(|v| !v.is_null())
@@ -418,6 +428,8 @@ impl Kandinsky6Request {
             audio_input,
             video_input,
             aspect_ratio,
+            explicit_dimensions,
+            warnings,
         })
     }
 
@@ -427,6 +439,13 @@ impl Kandinsky6Request {
     ) -> std::result::Result<(), StagedInputError> {
         if let Some(ref mut src) = self.first_frame {
             src.resolve_inputs(staged)?;
+            if !self.explicit_dimensions
+                && let Some(wh) = src.probe_dimensions()
+            {
+                let (w, h) = resolve_kandinsky6_canvas(None, Some(wh));
+                self.width = w;
+                self.height = h;
+            }
         }
         if let Some(ref mut src) = self.last_frame {
             src.resolve_inputs(staged)?;
@@ -1002,33 +1021,17 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let mut warm = match cached {
-        Some(WarmRunner::Kandinsky6(mut runner)) => {
-            if let Kandinsky6WarmInner::Ti2va {
-                ref mut pipeline,
-                ref mut active_adapters,
-                ..
-            } = runner.inner
-                && *active_adapters != requested_adapters
-            {
-                let t_swap = Instant::now();
-                let lora_set =
-                    crate::lora_slots::load_transformer_lora_set("Kandinsky 6.0", lora_slots)?;
-                pipeline.set_loras(lora_set);
-                *active_adapters = requested_adapters.clone();
-                tracing::info!(
-                    lora_slots = lora_slots.len(),
-                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-                    "Kandinsky 6.0 warm runner hot-swapped transformer LoRAs"
-                );
-            }
-            *runner
-        }
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::Kandinsky6(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::Kandinsky6(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmKandinsky6Runner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -1145,22 +1148,39 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
             let pipeline =
                 Kandinsky6Pipeline::new(dit, Some(video_vae), audio_vae, vocoder, Some(mel), true)
                     .with_loras(lora_set);
-            WarmKandinsky6Runner {
+            Ok(WarmKandinsky6Runner {
                 engine,
                 inner: Kandinsky6WarmInner::Ti2va {
                     pipeline,
                     clip,
                     clip_tokenizer,
-                    active_adapters: requested_adapters,
+                    active_adapters: requested_adapters.clone(),
                 },
-            }
-        }
-    };
+            })
+        },
+    )?;
+    if let Kandinsky6WarmInner::Ti2va {
+        ref mut pipeline,
+        ref mut active_adapters,
+        ..
+    } = lease.inner
+        && *active_adapters != requested_adapters
+    {
+        let t_swap = Instant::now();
+        let lora_set = crate::lora_slots::load_transformer_lora_set("Kandinsky 6.0", lora_slots)?;
+        pipeline.set_loras(lora_set);
+        *active_adapters = requested_adapters.clone();
+        tracing::info!(
+            lora_slots = lora_slots.len(),
+            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+            "Kandinsky 6.0 warm runner hot-swapped transformer LoRAs"
+        );
+    }
 
-    // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
+    // Register the active engine while leased so `ensure_vram_for_llm_load` and
     // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
     let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&lease.engine)));
 
     let ulysses_spec = if target_devices.len() > 1 {
         ulysses_runtime.map(|rt| Kandinsky6UlyssesFollowerSpec {
@@ -1179,7 +1199,7 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
     let res = execute_kandinsky6_with_runner(
         request_id,
         req,
-        &mut warm,
+        &mut lease,
         ulysses_spec.as_ref(),
         llm_cfg,
         llm_cache,
@@ -1187,9 +1207,7 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
         cancel_flag,
         writer,
     );
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::Kandinsky6(Box::new(warm)));
-    }
+    lease.finish_result(&res);
     res
 }
 
@@ -1321,13 +1339,17 @@ fn run_kandinsky6_sr_real_gpu_pipeline<W: Write + Send>(
         quant_policy.clone(),
     );
 
-    let (cached, evicted_device) = warm_cache.take_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-    }
-    let mut warm = match cached {
-        Some(WarmRunner::Kandinsky6(runner)) => *runner,
-        _ => {
+    let mut lease = warm_cache.acquire_typed_lease(
+        warm_key,
+        |r| match r {
+            WarmRunner::Kandinsky6(b) => Ok(*b),
+            other => Err(other),
+        },
+        |u| WarmRunner::Kandinsky6(Box::new(u)),
+        |ev_dev| {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        },
+        || -> Result<WarmKandinsky6Runner> {
             let engine = Engine::cuda(
                 EngineConfig::new()
                     .with_device(device)
@@ -1401,12 +1423,13 @@ fn run_kandinsky6_sr_real_gpu_pipeline<W: Write + Send>(
             };
 
             let pipeline = Kandinsky6SRPipeline::new(dit, vae, latent_upscaler);
-            WarmKandinsky6Runner {
+            Ok(WarmKandinsky6Runner {
                 engine,
                 inner: Kandinsky6WarmInner::Sr { pipeline },
-            }
-        }
-    };
+            })
+        },
+    )?;
+    let warm = &mut *lease;
 
     let _incoming_engine_guard =
         llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
@@ -1569,9 +1592,7 @@ fn run_kandinsky6_sr_real_gpu_pipeline<W: Write + Send>(
         })
     })();
 
-    if res.is_ok() {
-        warm_cache.insert(warm_key, WarmRunner::Kandinsky6(Box::new(warm)));
-    }
+    lease.finish_result(&res);
     res
 }
 
@@ -1713,10 +1734,16 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
     let mut media = Kandinsky6ConditioningMedia::default();
     if let Some(ref ff) = req.first_frame {
         let (iw, ih, irgb) = ff.decode_rgb()?;
-        let mut frames = vec![resize_rgb8(&irgb, iw, ih, req.width, req.height)];
+        let mut frames = vec![
+            strassen_media::fit::cover(&irgb, iw, ih, req.width, req.height)
+                .map_err(|e| Error::Media(format!("Kandinsky 6.0 first_frame cover-crop: {e}")))?,
+        ];
         if let Some(ref lf) = req.last_frame {
             let (lw, lh, lrgb) = lf.decode_rgb()?;
-            frames.push(resize_rgb8(&lrgb, lw, lh, req.width, req.height));
+            frames.push(
+                strassen_media::fit::cover(&lrgb, lw, lh, req.width, req.height)
+                    .map_err(|e| Error::Media(format!("Kandinsky 6.0 last_frame cover-crop: {e}")))?,
+            );
         }
         media.ref_images_rgb = Some(rgb8_frames_to_5d_tensor(&ctx, &frames, req.width, req.height)?);
     }
@@ -1749,13 +1776,16 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
         for i in 0..snapped {
             let src_idx = i.min(decoded.frame_count - 1);
             let src = &decoded.data[src_idx * frame_bytes..(src_idx + 1) * frame_bytes];
-            frames.push(resize_rgb8(
-                src,
-                decoded.width,
-                decoded.height,
-                req.width,
-                req.height,
-            ));
+            frames.push(
+                strassen_media::fit::cover(
+                    src,
+                    decoded.width,
+                    decoded.height,
+                    req.width,
+                    req.height,
+                )
+                .map_err(|e| Error::Media(format!("Kandinsky 6.0 V2A cover-crop: {e}")))?,
+            );
         }
         media.ref_video_rgb = Some(rgb8_frames_to_5d_tensor(&ctx, &frames, req.width, req.height)?);
     }
@@ -2471,5 +2501,56 @@ mod tests {
         let p_i2va = format_kandinsky6_expand_prompt("pan left", Kandinsky6ExpandMode::I2va, true);
         assert!(p_i2va.contains("<__media__>"));
         assert!(p_i2va.contains("pan left"));
+    }
+
+    #[test]
+    fn cr357_kandinsky6_portrait_first_frame_resolves_portrait_canvas_without_aspect_ratio() {
+        let dir = tempfile::tempdir().unwrap();
+        let portrait_png = dir.path().join("portrait_1080x1920.png");
+        let rgb = vec![40u8; 1080 * 1920 * 3];
+        let png_bytes = strassen_media::image::encode_png_rgb(&rgb, 1080, 1920).unwrap();
+        std::fs::write(&portrait_png, png_bytes).unwrap();
+
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("first_frame", portrait_png);
+
+        let req = Kandinsky6Request::from_payload(
+            &json!({
+                "prompt": "slow camera push in",
+                "first_frame": "first_frame"
+            }),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert!(
+            req.height > req.width,
+            "1080x1920 first_frame with no aspect_ratio must resolve to portrait canvas, got {}x{}",
+            req.width,
+            req.height
+        );
+        assert_eq!(req.width % 16, 0);
+        assert_eq!(req.height % 16, 0);
+        let ratio = f64::from(req.width) / f64::from(req.height);
+        assert!(
+            (ratio - (9.0 / 16.0)).abs() < 0.03,
+            "expected ~9:16 portrait canvas, got {}x{} (ratio={ratio:.4})",
+            req.width,
+            req.height
+        );
+
+        // Late Invoke-time asset staging also updates canvas from first_frame.
+        let mut deferred = Kandinsky6Request::from_payload(
+            &json!({
+                "prompt": "slow camera push in",
+                "first_frame": "first_frame"
+            }),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert!(deferred.width > deferred.height);
+        deferred.resolve_inputs(&inputs).unwrap();
+        assert_eq!((deferred.width, deferred.height), (req.width, req.height));
     }
 }

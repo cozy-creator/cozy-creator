@@ -713,24 +713,25 @@ mod tests {
             );
         };
 
-        // Owner decisions (2026-12-13): 4 MP default for Qwen-Image 2.1, FLUX.2, FLUX.3 Klein,
-        // Krea 2, Ideogram 4.6, SDXL, and P-H3-Image (`generate` null -> 4 MP, `upscale` stays 8 MP);
-        // 2 MP default for MOSS-Image (`upscale` stays 4 MP).
-        check_default("qwen-image-2", "generate", serde_json::json!(4));
-        check_default("qwen-image-2", "generate_turbo", serde_json::json!(4));
-        check_default("qwen-image-2", "image", serde_json::json!(4));
+        // Owner decision (2026-12-16): 2 MP default for Qwen-Image 2.1, FLUX.2, FLUX.3 Klein,
+        // Krea 2, Ideogram 4.6, and SDXL (keeping 4 MP selectable where supported, and keeping
+        // `upscale` at 4 MP / SDXL 8 MP); 2 MP default for MOSS-Image (`upscale` stays 4 MP);
+        // P-H3-Image (`generate` null, `upscale` stays 8 MP).
+        check_default("qwen-image-2", "generate", serde_json::json!(2));
+        check_default("qwen-image-2", "generate_turbo", serde_json::json!(2));
+        check_default("qwen-image-2", "image", serde_json::json!(2));
         check_default("qwen-image-2", "upscale", serde_json::json!(4));
 
-        check_default("flux-2", "image", serde_json::json!(4));
+        check_default("flux-2", "image", serde_json::json!(2));
         check_default("flux-2", "upscale", serde_json::json!(4));
 
-        check_default("flux.3-klein", "image", serde_json::json!(4));
+        check_default("flux.3-klein", "image", serde_json::json!(2));
         check_default("flux.3-klein", "upscale", serde_json::json!(4));
 
-        check_default("krea-2", "image", serde_json::json!(4));
+        check_default("krea-2", "image", serde_json::json!(2));
 
         check_default("ideogram-4-6", "generate", serde_json::Value::Null);
-        check_default("ideogram-4-6", "image", serde_json::json!(4));
+        check_default("ideogram-4-6", "image", serde_json::json!(2));
 
         check_default("moss-image", "image", serde_json::json!(2));
         check_default("moss-image", "upscale", serde_json::json!(4));
@@ -743,7 +744,43 @@ mod tests {
     }
 
     #[test]
-    fn sdxl_builtin_defaults_image_to_4mp_keeps_upscale_at_8mp_and_exposes_hidiffusion() {
+    fn flux_2_builtin_declares_on_demand_turbo_lora_slot_gated_on_request_turbo() {
+        let builtin = find("flux-2").expect("flux-2 builtin");
+        let parsed: serde_json::Value =
+            serde_json::from_str(builtin.interface_json).expect("valid flux-2.json");
+        let entrypoints = parsed["entrypoints"].as_array().expect("entrypoints");
+        let image = entrypoints
+            .iter()
+            .find(|e| e["name"] == "image")
+            .expect("flux-2/image");
+        let turbo_slot = image["models"]
+            .as_array()
+            .expect("image.models")
+            .iter()
+            .find(|m| m["path"] == "image.models.turbo_lora")
+            .expect("flux-2/image missing turbo_lora slot");
+        assert_eq!(turbo_slot["default"], "fal/flux-2-dev-turbo@0.2.0");
+        assert_eq!(turbo_slot["class"], "Flux2TurboLoRA");
+        assert_eq!(turbo_slot["on_demand"], true);
+        assert_eq!(turbo_slot["needs"], "request.turbo");
+        for ep_name in ["generate", "generate_turbo"] {
+            let ep = entrypoints
+                .iter()
+                .find(|e| e["name"] == ep_name)
+                .unwrap_or_else(|| panic!("flux-2/{ep_name}"));
+            let slot = ep["models"]
+                .as_array()
+                .expect("models")
+                .iter()
+                .find(|m| m["path"] == format!("{ep_name}.models.turbo_lora"))
+                .unwrap_or_else(|| panic!("flux-2/{ep_name} missing turbo_lora slot"));
+            assert_eq!(slot["default"], "fal/flux-2-dev-turbo@0.2.0");
+            assert_eq!(slot["on_demand"], true);
+        }
+    }
+
+    #[test]
+    fn sdxl_builtin_defaults_image_to_2mp_keeps_upscale_at_8mp_and_exposes_hidiffusion() {
         let builtin = find("sdxl").expect("sdxl builtin");
         let parsed: serde_json::Value =
             serde_json::from_str(builtin.interface_json).expect("valid sdxl.json");
@@ -778,14 +815,14 @@ mod tests {
             .iter()
             .find(|e| e["name"] == "image")
             .expect("sdxl/image entrypoint");
-        assert_eq!(image["invocable"]["defaults"]["request/megapixels"], 4);
+        assert_eq!(image["invocable"]["defaults"]["request/megapixels"], 2);
         let img_mp = image["request"]["fields"]
             .as_array()
             .unwrap()
             .iter()
             .find(|f| f["name"] == "megapixels")
             .expect("sdxl/image missing megapixels field");
-        assert_eq!(img_mp["default"], 4);
+        assert_eq!(img_mp["default"], 2);
         assert_eq!(img_mp["type"], serde_json::json!({ "literal": [1, 2, 4, 8, 16] }));
 
         let upscale = entrypoints
