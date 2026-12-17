@@ -292,7 +292,7 @@ impl Machine {
         }
         let req = self
             .control
-            .request(Method::GET, self.url(path::STATUS, &[]))
+            .get(self.url(path::STATUS, &[]))
             .header(header::ACCEPT, "application/json")
             .timeout(STATUS_WAIT);
         if let Ok(resp) = send_with_pin(*pin, req).await
@@ -2066,8 +2066,9 @@ mod tests {
             .unwrap();
 
             // Calling an authenticated endpoint triggers rental FINGERPRINT_AUTH_V1 detection once.
+            use super::{Method, path};
             let resp = machine
-                .send(|| machine.request(reqwest::Method::GET, "/v1/runs", &[]))
+                .send(|| machine.request(Method::GET, path::RUNS, &[]))
                 .await
                 .unwrap_or_else(|e| panic!("modern={modern} rental call failed: {e}"));
             assert!(resp.status().is_success());
