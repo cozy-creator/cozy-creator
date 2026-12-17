@@ -502,6 +502,18 @@ pub struct ModelBenchSpec {
     /// Minimum VRAM (GiB) to run comfortably without severe offload.
     #[serde(default = "default_min_vram")]
     pub min_vram_gib: u32,
+    /// Matched Cozy execution/precision lane (`"fp8"`, `"int8"`, `"bf16"`) used for apples-to-apples
+    /// ComfyUI parity when `--lane` is not explicitly overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_lane: Option<String>,
+    /// Matched ComfyUI weight dtype (`"fp8_e4m3fn"`, `"int8_convrot"`, `"bf16"`) paired with
+    /// [`Self::target_lane`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comfy_weight_dtype: Option<String>,
+    /// Extra per-model ComfyUI runner flags enforcing recipe parity (e.g. official SDXL 4K
+    /// HiDiffusion blocks/schedule instead of `ApplyRAUNetSimple` `SDXL_ultra`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comfy_recipe_flags: Vec<String>,
     /// Optional precision / parity note surfaced in the Cozy vs ComfyUI tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision_note: Option<String>,
@@ -538,6 +550,78 @@ impl ModelBenchSpec {
     /// Whether this model supports the given case ID.
     pub fn supports_case(&self, case_id: &str) -> bool {
         self.supported_cases.iter().any(|c| c == case_id)
+    }
+
+    /// Resolve the matched Cozy `--lane` for `gpu_sku` (falling back from `fp8` to `bf16` on
+    /// non-FP8 GPUs such as RTX 3060 `sm_86`).
+    pub fn resolved_cozy_lane(&self, gpu_sku: Option<&str>) -> Option<String> {
+        let lane = self.target_lane.as_deref()?;
+        let non_fp8 = gpu_sku
+            .and_then(gpu_profile)
+            .is_some_and(|p| !p.supports_fp8);
+        if non_fp8 && lane.eq_ignore_ascii_case("fp8") {
+            Some("bf16".to_owned())
+        } else {
+            Some(lane.to_owned())
+        }
+    }
+
+    /// Resolve the matched ComfyUI `(weight_dtype, extra_cli_flags, fallback_applied)` for `gpu_sku`.
+    pub fn resolved_comfy_precision(&self, gpu_sku: &str) -> (Option<String>, Vec<String>, bool) {
+        let non_fp8 = gpu_profile(gpu_sku).is_some_and(|p| !p.supports_fp8);
+        let mut flags = Vec::new();
+        let mut fallback_applied = false;
+        let effective_dtype = match self.comfy_weight_dtype.as_deref() {
+            Some(dt) if non_fp8 && dt.to_ascii_lowercase().starts_with("fp8") => {
+                fallback_applied = true;
+                flags.push("--force-fp16".to_owned());
+                flags.push("--weight-dtype bf16".to_owned());
+                Some("bf16".to_owned())
+            }
+            Some(dt) => {
+                if non_fp8 {
+                    flags.push("--force-fp16".to_owned());
+                }
+                flags.push(format!("--weight-dtype {dt}"));
+                if dt.to_ascii_lowercase().starts_with("fp8") {
+                    flags.push("--fast fp8_matrix_mult".to_owned());
+                }
+                Some(dt.to_owned())
+            }
+            None => {
+                if non_fp8 {
+                    flags.push("--force-fp16".to_owned());
+                    Some("fp16".to_owned())
+                } else {
+                    None
+                }
+            }
+        };
+        flags.extend(self.comfy_recipe_flags.iter().cloned());
+        (effective_dtype, flags, fallback_applied)
+    }
+}
+
+/// Canonical fallback reference image paths for built-in edit / reference cases (including
+/// `perf_fibo2_turbo_ref_edit` -> `<v010_dir>/perf/fixtures/ref_portrait.jpg`).
+pub fn fallback_ref_paths_for_case(case_id: &str, v010_dir: Option<&Path>) -> Vec<String> {
+    if let Some(case) = default_prompt_cases().into_iter().find(|c| c.id == case_id)
+        && !case.ref_paths.is_empty()
+    {
+        return case.ref_paths;
+    }
+    match case_id {
+        "perf_fibo2_turbo_ref_edit" | "fibo2_edit" => {
+            let base = v010_dir.unwrap_or_else(|| {
+                Path::new("/home/fidika/cozy_v2/outputs/v010-20261217-xs256-ev021")
+            });
+            vec![
+                base.join("perf/fixtures/ref_portrait.jpg")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -579,6 +663,9 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: Some(40),
             extra_cozy_fields: BTreeMap::new(),
             min_vram_gib: 16,
+            target_lane: Some("int8".to_owned()),
+            comfy_weight_dtype: Some("int8_convrot".to_owned()),
+            comfy_recipe_flags: Vec::new(),
             precision_note: None,
         },
         ModelBenchSpec {
@@ -597,6 +684,9 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: Some(50),
             extra_cozy_fields: BTreeMap::new(),
             min_vram_gib: 16,
+            target_lane: Some("int8".to_owned()),
+            comfy_weight_dtype: Some("int8_convrot".to_owned()),
+            comfy_recipe_flags: Vec::new(),
             precision_note: None,
         },
         ModelBenchSpec {
@@ -618,6 +708,9 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: Some(8),
             extra_cozy_fields: fibo_turbo_fields,
             min_vram_gib: 12,
+            target_lane: Some("int8".to_owned()),
+            comfy_weight_dtype: Some("int8_convrot".to_owned()),
+            comfy_recipe_flags: Vec::new(),
             precision_note: None,
         },
         ModelBenchSpec {
@@ -636,6 +729,9 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: Some(6),
             extra_cozy_fields: BTreeMap::new(),
             min_vram_gib: 16,
+            target_lane: None,
+            comfy_weight_dtype: None,
+            comfy_recipe_flags: Vec::new(),
             precision_note: None,
         },
         ModelBenchSpec {
@@ -654,6 +750,9 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: Some(28),
             extra_cozy_fields: BTreeMap::new(),
             min_vram_gib: 16,
+            target_lane: Some("int8".to_owned()),
+            comfy_weight_dtype: Some("int8_convrot".to_owned()),
+            comfy_recipe_flags: Vec::new(),
             precision_note: None,
         },
         ModelBenchSpec {
@@ -672,7 +771,12 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: Some(8),
             extra_cozy_fields: flux2_turbo_fields,
             min_vram_gib: 16,
-            precision_note: Some("FLUX.2 precision differs between Cozy and ComfyUI".to_owned()),
+            target_lane: Some("fp8".to_owned()),
+            comfy_weight_dtype: Some("fp8_e4m3fn".to_owned()),
+            comfy_recipe_flags: Vec::new(),
+            precision_note: Some(
+                "Matched FP8 (`fp8` / `fp8_e4m3fn`, `bf16` fallback on sm_86); seeded v0.1.0 compared Cozy `int8_conv_rot` vs ComfyUI `flux2_dev_fp8mixed`".to_owned(),
+            ),
         },
         ModelBenchSpec {
             id: "flux.3-klein".to_owned(),
@@ -690,6 +794,9 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: Some(4),
             extra_cozy_fields: BTreeMap::new(),
             min_vram_gib: 12,
+            target_lane: None,
+            comfy_weight_dtype: None,
+            comfy_recipe_flags: Vec::new(),
             precision_note: None,
         },
         ModelBenchSpec {
@@ -708,6 +815,9 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: Some(8),
             extra_cozy_fields: BTreeMap::new(),
             min_vram_gib: 12,
+            target_lane: Some("int8".to_owned()),
+            comfy_weight_dtype: Some("int8_convrot".to_owned()),
+            comfy_recipe_flags: Vec::new(),
             precision_note: None,
         },
         ModelBenchSpec {
@@ -726,6 +836,9 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: Some(50),
             extra_cozy_fields: BTreeMap::new(),
             min_vram_gib: 80,
+            target_lane: Some("bf16".to_owned()),
+            comfy_weight_dtype: Some("bf16".to_owned()),
+            comfy_recipe_flags: Vec::new(),
             precision_note: Some("80 GB class model".to_owned()),
         },
         ModelBenchSpec {
@@ -744,6 +857,9 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: Some(28),
             extra_cozy_fields: BTreeMap::new(),
             min_vram_gib: 24,
+            target_lane: Some("int8".to_owned()),
+            comfy_weight_dtype: Some("int8_convrot".to_owned()),
+            comfy_recipe_flags: Vec::new(),
             precision_note: None,
         },
         ModelBenchSpec {
@@ -762,6 +878,9 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: Some(6),
             extra_cozy_fields: BTreeMap::new(),
             min_vram_gib: 16,
+            target_lane: Some("int8".to_owned()),
+            comfy_weight_dtype: Some("int8_convrot".to_owned()),
+            comfy_recipe_flags: Vec::new(),
             precision_note: None,
         },
         ModelBenchSpec {
@@ -780,7 +899,12 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: Some(30),
             extra_cozy_fields: BTreeMap::new(),
             min_vram_gib: 12,
-            precision_note: Some("4096² HiDiffusion workload".to_owned()),
+            target_lane: Some("bf16".to_owned()),
+            comfy_weight_dtype: Some("bf16".to_owned()),
+            comfy_recipe_flags: vec!["--hidiffusion-recipe official-sdxl-4k".to_owned()],
+            precision_note: Some(
+                "4096² HiDiffusion BF16 (official blocks in=6/out=2 + ca=4/4, T2=0.30/T1=0.70, DDIM eta=1.0); seeded v0.1.0 ComfyUI used broken jankhidiffusion SDXL_ultra (in=3/out=5) + euler_ancestral + fp8".to_owned(),
+            ),
         },
         ModelBenchSpec {
             id: "minimax-h3".to_owned(),
@@ -798,6 +922,9 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: None,
             extra_cozy_fields: BTreeMap::new(),
             min_vram_gib: 24,
+            target_lane: None,
+            comfy_weight_dtype: None,
+            comfy_recipe_flags: Vec::new(),
             precision_note: None,
         },
         ModelBenchSpec {
@@ -816,6 +943,9 @@ pub fn default_model_specs() -> Vec<ModelBenchSpec> {
             default_steps: None,
             extra_cozy_fields: BTreeMap::new(),
             min_vram_gib: 12,
+            target_lane: Some("int8".to_owned()),
+            comfy_weight_dtype: Some("int8_convrot".to_owned()),
+            comfy_recipe_flags: Vec::new(),
             precision_note: Some("INT8 video super-resolution".to_owned()),
         },
     ]

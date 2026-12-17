@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::schema::{
     BenchEvalScore, CacheRecord, KernelTelemetry, TARGET_GPU_IDS, default_prompt_cases,
-    normalize_gpu_id,
+    fallback_ref_paths_for_case, normalize_gpu_id,
 };
 use crate::Result;
 
@@ -53,6 +53,8 @@ pub struct SeedSummary {
     pub comfyui_added: usize,
     pub blobs_written: usize,
     pub skipped_existing: usize,
+    #[serde(default)]
+    pub updated_existing: usize,
 }
 
 /// Content-addressed persistent benchmark cache.
@@ -276,16 +278,18 @@ impl BenchCache {
     }
 
     /// Import existing verified v0.1.0 outputs from
-    /// `<v010_dir>/{live/contract.json,perf/live-tables.md}` into this cache.
+    /// `<v010_dir>/{live/contract.json,live/ocr.json,perf/live-tables.md,perf/fixtures/}` into this
+    /// cache, copying reference images into `blobs/` so `cozy-eval bench report` can compute real
+    /// SSIM, MS-SSIM, PSNR, copy-paste guard, and OCR scores automatically.
     ///
-    /// Idempotent: skips entries that already exist (either by exact `cache_key` or matching
-    /// logical identity `(track, model, case_id, arm, cozy_version, gpu_sku)`).
+    /// Idempotent: skips already-complete entries and repairs stale records whose `ref_sha256s`
+    /// contain `"missing:..."` or lack reference blobs / precision / OCR metadata.
     pub fn seed_from_v010(&self, v010_dir: &Path) -> Result<SeedSummary> {
         let mut summary = SeedSummary::default();
-        let mut existing_logical = BTreeSet::new();
+        let mut existing_by_logical: BTreeMap<String, CacheRecord> = BTreeMap::new();
         for track in ["fal", "cozy", "comfyui"] {
             for rec in self.list_records(track)? {
-                existing_logical.insert(logical_identity(&rec));
+                existing_by_logical.insert(logical_identity(&rec), rec);
             }
         }
 
@@ -293,14 +297,27 @@ impl BenchCache {
             .into_iter()
             .map(|c| (c.id, c.prompt))
             .collect();
-        let ref_map: BTreeMap<String, Vec<String>> = default_prompt_cases()
-            .into_iter()
-            .map(|c| (c.id, c.ref_paths))
-            .collect();
         let now = Timestamp::now().to_string();
 
-        // 1. Seed live/contract.json (fal.ai, Cozy v0.1.0 raw, Cozy v0.1.0 qwen4 rewritten).
+        // Load pre-extracted v0.1.0 OCR strings (`live/ocr.json`) keyed by relative path
+        // (e.g. `"live/fibo-2/poster_cozy.png"` -> extracted text).
         let live_dir = v010_dir.join("live");
+        let ocr_by_rel: BTreeMap<String, String> = fs::read_to_string(live_dir.join("ocr.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .map(|obj| {
+                obj.into_iter()
+                    .filter_map(|(k, v)| {
+                        v.get("text")
+                            .and_then(Value::as_str)
+                            .map(|t| (k, t.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // 1. Seed live/contract.json (fal.ai, Cozy v0.1.0 raw, Cozy v0.1.0 qwen4 rewritten).
         let contract_path = live_dir.join("contract.json");
         if contract_path.is_file() {
             let raw = fs::read_to_string(&contract_path)?;
@@ -373,7 +390,7 @@ impl BenchCache {
                         .map(str::to_owned)
                         .unwrap_or_else(|| prompt_original.clone());
 
-                    let ref_paths: Vec<String> = detail
+                    let raw_refs: Vec<String> = detail
                         .as_ref()
                         .and_then(|d| d.get("refs").and_then(Value::as_array))
                         .map(|arr| {
@@ -382,12 +399,10 @@ impl BenchCache {
                                 .map(str::to_owned)
                                 .collect()
                         })
-                        .filter(|v: &Vec<String>| !v.is_empty())
-                        .unwrap_or_else(|| ref_map.get(case_id).cloned().unwrap_or_default());
-                    let ref_sha256s: Vec<String> = ref_paths
-                        .iter()
-                        .map(|p| Self::file_sha256(Path::new(p)))
-                        .collect();
+                        .unwrap_or_default();
+                    let fallback_refs = fallback_ref_paths_for_case(case_id, Some(v010_dir));
+                    let (ref_paths, ref_sha256s) =
+                        self.import_ref_blobs(&raw_refs, v010_dir, &fallback_refs, &mut summary)?;
 
                     let wall_s = row.get("seconds").and_then(Value::as_f64);
                     let execution_s = row.get("execution_s").and_then(Value::as_f64);
@@ -395,6 +410,16 @@ impl BenchCache {
                     let precision = row
                         .get("precision")
                         .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let lane = detail
+                        .as_ref()
+                        .and_then(|d| d.get("models").and_then(Value::as_array))
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|m| m.get("slot").and_then(Value::as_str) == Some("model"))
+                                .or_else(|| arr.first())
+                        })
+                        .and_then(|m| m.get("lane").and_then(Value::as_str))
                         .map(str::to_owned);
                     let worker_sha = row
                         .get("worker")
@@ -415,9 +440,25 @@ impl BenchCache {
                             .ok()
                             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                             .and_then(|v| v.get("sec").and_then(Value::as_f64))
+                            .or_else(|| {
+                                detail
+                                    .as_ref()
+                                    .and_then(|d| d.get("rewrite"))
+                                    .and_then(|rw| rw.get("sec"))
+                                    .and_then(Value::as_f64)
+                            })
                     } else {
                         None
                     };
+
+                    let mut metadata = BTreeMap::new();
+                    let ocr_rel_key = format!("live/{model}/{case_id}_{file_suffix}.png");
+                    if let Some(ocr_text) = ocr_by_rel.get(&ocr_rel_key) {
+                        metadata.insert(
+                            "v010_ocr_text".to_owned(),
+                            Value::String(ocr_text.clone()),
+                        );
+                    }
 
                     let cache_key = if track == "fal" {
                         fal_cache_key(
@@ -438,7 +479,7 @@ impl BenchCache {
                             case_id,
                             arm,
                             gpu_sku.as_deref(),
-                            None,
+                            lane.as_deref(),
                             precision.as_deref(),
                             &prompt_sent,
                             &ref_sha256s,
@@ -472,9 +513,9 @@ impl BenchCache {
                         fal_endpoint,
                         gpu_sku,
                         height,
-                        lane: None,
+                        lane,
                         media_kind: "image".to_owned(),
-                        metadata: BTreeMap::new(),
+                        metadata,
                         model: model.to_owned(),
                         notes,
                         output_blob,
@@ -499,20 +540,7 @@ impl BenchCache {
                         worker_sha,
                     };
 
-                    let logical = logical_identity(&rec);
-                    if existing_logical.contains(&logical)
-                        || self.get_record(&rec.track, &rec.cache_key)?.is_some()
-                    {
-                        summary.skipped_existing += 1;
-                        continue;
-                    }
-                    self.put_record(&rec)?;
-                    existing_logical.insert(logical);
-                    if track == "fal" {
-                        summary.fal_added += 1;
-                    } else {
-                        summary.cozy_added += 1;
-                    }
+                    upsert_seeded_record(self, rec, &mut existing_by_logical, &mut summary)?;
                 }
             }
         }
@@ -521,10 +549,84 @@ impl BenchCache {
         let tables_path = v010_dir.join("perf").join("live-tables.md");
         if tables_path.is_file() {
             let md = fs::read_to_string(&tables_path)?;
-            seed_perf_tables_md(self, &md, &now, &mut existing_logical, &mut summary)?;
+            seed_perf_tables_md(
+                self,
+                v010_dir,
+                &md,
+                &now,
+                &mut existing_by_logical,
+                &mut summary,
+            )?;
         }
 
         Ok(summary)
+    }
+
+    /// Resolve reference image paths (from live metadata, `<v010_dir>/perf/fixtures/`, or canonical
+    /// fallback paths), copy each existing image into `cache/blobs/`, and return
+    /// `(blob_rel_paths, sha256s)`.
+    fn import_ref_blobs(
+        &self,
+        raw_refs: &[String],
+        v010_dir: &Path,
+        fallback_refs: &[String],
+        summary: &mut SeedSummary,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let resolve_one = |rp: &str| -> Option<PathBuf> {
+            let p = Path::new(rp);
+            if p.is_file() {
+                return Some(p.to_path_buf());
+            }
+            let in_cache = self.blob_abs_path(rp);
+            if in_cache.is_file() {
+                return Some(in_cache);
+            }
+            let in_v010 = v010_dir.join(rp);
+            if in_v010.is_file() {
+                return Some(in_v010);
+            }
+            let in_perf = v010_dir.join("perf").join(rp);
+            if in_perf.is_file() {
+                return Some(in_perf);
+            }
+            None
+        };
+
+        let resolved_raw: Vec<Option<PathBuf>> = raw_refs.iter().map(|r| resolve_one(r)).collect();
+        let chosen: Vec<PathBuf> =
+            if !resolved_raw.is_empty() && resolved_raw.iter().all(Option::is_some) {
+                resolved_raw.into_iter().flatten().collect()
+            } else {
+                let resolved_fb: Vec<PathBuf> =
+                    fallback_refs.iter().filter_map(|r| resolve_one(r)).collect();
+                if !resolved_fb.is_empty() {
+                    resolved_fb
+                } else {
+                    resolved_raw.into_iter().flatten().collect()
+                }
+            };
+
+        let mut blob_paths = Vec::with_capacity(chosen.len());
+        let mut shas = Vec::with_capacity(chosen.len());
+        for abs in chosen {
+            let ext = abs
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("jpg")
+                .to_ascii_lowercase();
+            let bytes = fs::read(&abs)?;
+            let sha = hex::encode(Sha256::digest(&bytes));
+            let rel = format!("blobs/{sha}.{ext}");
+            let dst = self.root.join(&rel);
+            if !dst.is_file() {
+                fs::create_dir_all(self.root.join("blobs"))?;
+                fs::write(&dst, &bytes)?;
+                summary.blobs_written += 1;
+            }
+            blob_paths.push(rel);
+            shas.push(sha);
+        }
+        Ok((blob_paths, shas))
     }
 }
 
@@ -722,11 +824,123 @@ fn parse_pair_seconds(cell: &str) -> (Option<f64>, Option<f64>) {
     (parse_one(left), parse_one(right))
 }
 
+fn upsert_seeded_record(
+    cache: &BenchCache,
+    rec: CacheRecord,
+    existing_by_logical: &mut BTreeMap<String, CacheRecord>,
+    summary: &mut SeedSummary,
+) -> Result<()> {
+    let logical = logical_identity(&rec);
+    if let Some(existing) = existing_by_logical.get(&logical) {
+        let existing_has_missing_ref = existing
+            .ref_sha256s
+            .iter()
+            .any(|s| s.starts_with("missing:"))
+            || existing
+                .ref_paths
+                .iter()
+                .any(|p| !cache.blob_abs_path(p).is_file());
+        let needs_repair = (existing_has_missing_ref && !rec.ref_paths.is_empty())
+            || (existing.ref_paths.is_empty() && !rec.ref_paths.is_empty())
+            || (existing.precision.is_none() && rec.precision.is_some())
+            || (existing.lane.is_none() && rec.lane.is_some())
+            || (existing.rewrite_s.is_none() && rec.rewrite_s.is_some())
+            || (!existing.metadata.contains_key("v010_ocr_text")
+                && rec.metadata.contains_key("v010_ocr_text"))
+            || (!existing.metadata.contains_key("precision_mismatch")
+                && rec.metadata.contains_key("precision_mismatch"))
+            || (!existing.metadata.contains_key("hidiffusion_recipe")
+                && rec.metadata.contains_key("hidiffusion_recipe"));
+
+        if !needs_repair {
+            summary.skipped_existing += 1;
+            return Ok(());
+        }
+
+        if existing.cache_key != rec.cache_key {
+            let old_path = cache
+                .track_dir(&existing.track)
+                .join(format!("{}.json", existing.cache_key));
+            let _ = fs::remove_file(old_path);
+        }
+        cache.put_record(&rec)?;
+        existing_by_logical.insert(logical, rec);
+        summary.updated_existing += 1;
+        return Ok(());
+    }
+
+    if cache.get_record(&rec.track, &rec.cache_key)?.is_some() {
+        summary.skipped_existing += 1;
+        return Ok(());
+    }
+
+    let track = rec.track.clone();
+    cache.put_record(&rec)?;
+    existing_by_logical.insert(logical, rec);
+    match track.as_str() {
+        "fal" => summary.fal_added += 1,
+        "comfyui" => summary.comfyui_added += 1,
+        _ => summary.cozy_added += 1,
+    }
+    Ok(())
+}
+
+fn historical_perf_precision(
+    case_id: &str,
+    track: &str,
+) -> (Option<String>, Option<String>, BTreeMap<String, Value>) {
+    let mut meta = BTreeMap::new();
+    match (case_id, track) {
+        ("perf_flux2_dev_turbo", "cozy") => {
+            meta.insert("precision_mismatch".to_owned(), Value::Bool(true));
+            meta.insert(
+                "precision_mismatch_reason".to_owned(),
+                Value::String(
+                    "v0.1.0 ran Cozy black-forest-labs/flux-2-dev@0.1.0 int8_conv_rot vs ComfyUI flux2_dev_fp8mixed.safetensors"
+                        .to_owned(),
+                ),
+            );
+            (Some("int8".to_owned()), Some("int8_conv_rot".to_owned()), meta)
+        }
+        ("perf_flux2_dev_turbo", "comfyui") => {
+            meta.insert("precision_mismatch".to_owned(), Value::Bool(true));
+            meta.insert(
+                "precision_mismatch_reason".to_owned(),
+                Value::String(
+                    "v0.1.0 ran ComfyUI flux2_dev_fp8mixed.safetensors (--fast fp8_matrix_mult) vs Cozy int8_conv_rot"
+                        .to_owned(),
+                ),
+            );
+            (Some("fp8".to_owned()), Some("fp8mixed".to_owned()), meta)
+        }
+        ("perf_sdxl_4k_hidiffusion", "cozy") => {
+            meta.insert(
+                "hidiffusion_recipe".to_owned(),
+                Value::String("official-hidiffusion-0.1.10".to_owned()),
+            );
+            (Some("bf16".to_owned()), Some("bf16".to_owned()), meta)
+        }
+        ("perf_sdxl_4k_hidiffusion", "comfyui") => {
+            meta.insert(
+                "hidiffusion_recipe".to_owned(),
+                Value::String("jankhidiffusion-sdxl-ultra-broken".to_owned()),
+            );
+            meta.insert(
+                "visual_qualification".to_owned(),
+                Value::String("failed_repetitive_golden_textures".to_owned()),
+            );
+            (Some("fp8".to_owned()), Some("fp8_e4m3fn".to_owned()), meta)
+        }
+        _ => (None, None, meta),
+    }
+}
+
 fn seed_perf_tables_md(
     cache: &BenchCache,
+    v010_dir: &Path,
     md: &str,
     now: &str,
-    existing_logical: &mut BTreeSet<String>,
+    existing_by_logical: &mut BTreeMap<String, CacheRecord>,
     summary: &mut SeedSummary,
 ) -> Result<()> {
     let mut section = 0usize; // 1 = Cozy vs ComfyUI, 2 = first vs updated integration
@@ -768,6 +982,13 @@ fn seed_perf_tables_md(
             continue;
         };
 
+        let fallback_refs = fallback_ref_paths_for_case(case_id, Some(v010_dir));
+        let (perf_ref_paths, perf_ref_shas) = if fallback_refs.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            cache.import_ref_blobs(&[], v010_dir, &fallback_refs, summary)?
+        };
+
         for (idx, gpu_sku) in header_gpus.iter().enumerate() {
             let Some(cell) = cells.get(idx + 1) else {
                 continue;
@@ -776,6 +997,7 @@ fn seed_perf_tables_md(
 
             if section == 1 {
                 if let Some(cozy_s) = first_s {
+                    let (lane, precision, metadata) = historical_perf_precision(case_id, "cozy");
                     let key = cozy_cache_key(
                         "v0.1.0-perf",
                         Some("3b0449c4"),
@@ -783,10 +1005,10 @@ fn seed_perf_tables_md(
                         case_id,
                         "raw",
                         Some(gpu_sku),
-                        None,
-                        None,
+                        lane.as_deref(),
+                        precision.as_deref(),
                         "",
-                        &[],
+                        &perf_ref_shas,
                         None,
                         None,
                         None,
@@ -805,19 +1027,19 @@ fn seed_perf_tables_md(
                         fal_endpoint: None,
                         gpu_sku: Some(gpu_sku.clone()),
                         height: None,
-                        lane: None,
+                        lane,
                         media_kind: media_kind.to_owned(),
-                        metadata: BTreeMap::new(),
+                        metadata,
                         model: model_id.to_owned(),
                         notes: "Seeded from v0.1.0 Dec 17 live-tables.md (Cozy worker 3b0449c4)"
                             .to_owned(),
                         output_blob: None,
                         output_sha256: None,
-                        precision: None,
+                        precision,
                         prompt_original: String::new(),
                         prompt_sent: String::new(),
-                        ref_paths: Vec::new(),
-                        ref_sha256s: Vec::new(),
+                        ref_paths: perf_ref_paths.clone(),
+                        ref_sha256s: perf_ref_shas.clone(),
                         rewrite_s: None,
                         run_id: None,
                         seed: None,
@@ -832,28 +1054,25 @@ fn seed_perf_tables_md(
                         width: None,
                         worker_sha: Some("3b0449c4".to_owned()),
                     };
-                    let logical = logical_identity(&rec);
-                    if !existing_logical.contains(&logical) {
-                        cache.put_record(&rec)?;
-                        existing_logical.insert(logical);
-                        summary.cozy_added += 1;
-                    } else {
-                        summary.skipped_existing += 1;
-                    }
+                    upsert_seeded_record(cache, rec, existing_by_logical, summary)?;
                 }
 
                 if let Some(comfy_s) = second_s {
+                    let (lane, precision, metadata) = historical_perf_precision(case_id, "comfyui");
                     let mut fp = BTreeMap::new();
                     fp.insert("comfyui_sha".to_owned(), json!("08915eed"));
                     fp.insert("comfy_kitchen".to_owned(), json!("0.2.44"));
                     fp.insert("source".to_owned(), json!("v0.1.0-xs256"));
+                    if let Some(ref p) = precision {
+                        fp.insert("weight_dtype".to_owned(), Value::String(p.clone()));
+                    }
                     let key = comfy_cache_key(
                         model_id,
                         case_id,
                         gpu_sku,
                         &fp,
                         "",
-                        &[],
+                        &perf_ref_shas,
                         None,
                         None,
                         None,
@@ -872,19 +1091,19 @@ fn seed_perf_tables_md(
                         fal_endpoint: None,
                         gpu_sku: Some(gpu_sku.clone()),
                         height: None,
-                        lane: None,
+                        lane,
                         media_kind: media_kind.to_owned(),
-                        metadata: BTreeMap::new(),
+                        metadata,
                         model: model_id.to_owned(),
                         notes: "Seeded from v0.1.0 Dec 17 live-tables.md (ComfyUI 08915eed, comfy-kitchen 0.2.44)"
                             .to_owned(),
                         output_blob: None,
                         output_sha256: None,
-                        precision: None,
+                        precision,
                         prompt_original: String::new(),
                         prompt_sent: String::new(),
-                        ref_paths: Vec::new(),
-                        ref_sha256s: Vec::new(),
+                        ref_paths: perf_ref_paths.clone(),
+                        ref_sha256s: perf_ref_shas.clone(),
                         rewrite_s: None,
                         run_id: None,
                         seed: None,
@@ -899,18 +1118,12 @@ fn seed_perf_tables_md(
                         width: None,
                         worker_sha: None,
                     };
-                    let logical = logical_identity(&rec);
-                    if !existing_logical.contains(&logical) {
-                        cache.put_record(&rec)?;
-                        existing_logical.insert(logical);
-                        summary.comfyui_added += 1;
-                    } else {
-                        summary.skipped_existing += 1;
-                    }
+                    upsert_seeded_record(cache, rec, existing_by_logical, summary)?;
                 }
             } else if section == 2
                 && let Some(first_cozy_s) = first_s
             {
+                let (lane, precision, metadata) = historical_perf_precision(case_id, "cozy");
                 let key = cozy_cache_key(
                     "v0.1.0-first",
                     Some("9beccee0"),
@@ -918,10 +1131,10 @@ fn seed_perf_tables_md(
                     case_id,
                     "raw",
                     Some(gpu_sku),
-                    None,
-                    None,
+                    lane.as_deref(),
+                    precision.as_deref(),
                     "",
-                    &[],
+                    &perf_ref_shas,
                     None,
                     None,
                     None,
@@ -940,19 +1153,19 @@ fn seed_perf_tables_md(
                     fal_endpoint: None,
                     gpu_sku: Some(gpu_sku.clone()),
                     height: None,
-                    lane: None,
+                    lane,
                     media_kind: media_kind.to_owned(),
-                    metadata: BTreeMap::new(),
+                    metadata,
                     model: model_id.to_owned(),
                     notes: "Seeded from v0.1.0 Dec 17 live-tables.md (first integration 9beccee0)"
                         .to_owned(),
                     output_blob: None,
                     output_sha256: None,
-                    precision: None,
+                    precision,
                     prompt_original: String::new(),
                     prompt_sent: String::new(),
-                    ref_paths: Vec::new(),
-                    ref_sha256s: Vec::new(),
+                    ref_paths: perf_ref_paths.clone(),
+                    ref_sha256s: perf_ref_shas.clone(),
                     rewrite_s: None,
                     run_id: None,
                     seed: None,
@@ -967,14 +1180,7 @@ fn seed_perf_tables_md(
                     width: None,
                     worker_sha: Some("9beccee0".to_owned()),
                 };
-                let logical = logical_identity(&rec);
-                if !existing_logical.contains(&logical) {
-                    cache.put_record(&rec)?;
-                    existing_logical.insert(logical);
-                    summary.cozy_added += 1;
-                } else {
-                    summary.skipped_existing += 1;
-                }
+                upsert_seeded_record(cache, rec, existing_by_logical, summary)?;
             }
         }
     }

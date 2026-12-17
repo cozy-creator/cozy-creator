@@ -2406,125 +2406,256 @@ fn run_sdxl_denoise_loop<W: Write + ?Sized>(
                 let total_steps =
                     n_steps.saturating_sub(start_step) as u64 * u64::from(num_images);
 
-                for step_idx in start_step..n_steps {
-                    if cancel_flag.load(Ordering::Acquire) {
-                        return Ok(SdxlDenoiseBatch {
-                            latents: Vec::new(),
-                            cancelled: true,
-                            global_step,
-                        });
-                    }
-                    let step_t0 = Instant::now();
-                    ctx.upload_f32_as_bf16_into(&mut state.latent_x, &latent_f32)?;
-                    let t_val = sched.timesteps()[step_idx] as f64;
-                    let hd_step = hidiffusion_applied.then_some(HiDiffusionStep {
-                        config: HiDiffusionConfig::default(),
-                        step_idx,
-                        total_steps: n_steps,
-                        seed: img_seed,
-                    });
-                    if has_conditioning || hd_step.is_some() {
+                // Keep DDIM latents GPU-resident in FP32 when unclipped & non-inpainting
+                // (always true for SDXL Base 1.0 + HiDiffusion 4K), avoiding per-step D2H
+                // downloads, CPU BF16<->F32 conversions, and host-side 1M-element loops.
+                if !sched.config().clip_sample && inpaint.is_none() {
+                    let mut latent_gpu_f32 = ctx
+                        .from_host_f32(&latent_f32, [1, 4, h0, w0])?
+                        .with_layout(Layout::Nchw);
+
+                    for step_idx in start_step..n_steps {
+                        if cancel_flag.load(Ordering::Acquire) {
+                            return Ok(SdxlDenoiseBatch {
+                                latents: Vec::new(),
+                                cancelled: true,
+                                global_step,
+                            });
+                        }
+                        let step_t0 = Instant::now();
                         ctx.begin_step();
-                        let residuals: Option<ControlNetResiduals> = match controlnet.as_mut() {
-                            Some((cn, conds)) if !conds.is_empty() => {
-                                let sample =
-                                    build_controlnet_sample(ctx, &state.latent_x, state.batch, 0.0)?;
-                                Some(cn.forward(
-                                    ctx,
-                                    &sample,
-                                    t_val,
-                                    &state.prompt_embeds,
-                                    &state.add_emb_in,
-                                    conds,
-                                )?)
-                            }
-                            _ => None,
-                        };
-                        unet.predict_cfg_noise_with_hidiffusion(
-                            ctx,
-                            state,
-                            None,
-                            t_val,
-                            0.0,
-                            params.guidance_scale,
-                            residuals.as_ref(),
-                            ip_steering,
-                            hd_step,
-                        )?;
-                    } else {
-                        unet.predict_cfg_noise(
-                            ctx,
-                            state,
-                            Some(graph),
-                            t_val,
-                            0.0,
-                            params.guidance_scale,
+                        ctx.scope(|s| {
+                            let x_bf16 =
+                                nn::to_dtype(s, &latent_gpu_f32, strassen::tensor::DType::Bf16)?;
+                            nn::copy_into(s, &x_bf16, &mut state.latent_x)
+                        })?;
+                        let t_val = sched.timesteps()[step_idx] as f64;
+                        let hd_step = hidiffusion_applied.then_some(HiDiffusionStep {
+                            config: HiDiffusionConfig::default(),
+                            step_idx,
+                            total_steps: n_steps,
+                            seed: img_seed,
+                        });
+                        if has_conditioning || hd_step.is_some() {
+                            let residuals: Option<ControlNetResiduals> = match controlnet.as_mut() {
+                                Some((cn, conds)) if !conds.is_empty() => {
+                                    let sample = build_controlnet_sample(
+                                        ctx,
+                                        &state.latent_x,
+                                        state.batch,
+                                        0.0,
+                                    )?;
+                                    Some(cn.forward(
+                                        ctx,
+                                        &sample,
+                                        t_val,
+                                        &state.prompt_embeds,
+                                        &state.add_emb_in,
+                                        conds,
+                                    )?)
+                                }
+                                _ => None,
+                            };
+                            unet.predict_cfg_noise_with_hidiffusion(
+                                ctx,
+                                state,
+                                None,
+                                t_val,
+                                0.0,
+                                params.guidance_scale,
+                                residuals.as_ref(),
+                                ip_steering,
+                                hd_step,
+                            )?;
+                        } else {
+                            unet.predict_cfg_noise(
+                                ctx,
+                                state,
+                                Some(graph),
+                                t_val,
+                                0.0,
+                                params.guidance_scale,
+                            )?;
+                        }
+
+                        let coeffs = sched.step_coeffs(step_idx, eta);
+                        ctx.scope(|s| {
+                            let pred_f32 =
+                                nn::to_dtype(s, &state.latent_x, strassen::tensor::DType::F32)?;
+                            nn::scale_in_place(s, &mut latent_gpu_f32, coeffs.sample_coeff as f32)?;
+                            nn::euler_step_in_place(
+                                s,
+                                &mut latent_gpu_f32,
+                                &pred_f32,
+                                coeffs.model_coeff as f32,
+                            )
+                        })?;
+                        if coeffs.noise_coeff > 0.0 {
+                            let step_seed = img_seed
+                                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                .wrapping_add(
+                                    (step_idx as u64)
+                                        .wrapping_add(1)
+                                        .wrapping_mul(0xbf58_476d_1ce4_e5b9),
+                                );
+                            let vn_f32 = deterministic_gaussian_f32(step_seed, 4 * h0 * w0);
+                            let vn_gpu = ctx
+                                .from_host_f32(&vn_f32, [1, 4, h0, w0])?
+                                .with_layout(Layout::Nchw);
+                            nn::euler_step_in_place(
+                                ctx,
+                                &mut latent_gpu_f32,
+                                &vn_gpu,
+                                coeffs.noise_coeff as f32,
+                            )?;
+                        }
+
+                        if let Some((used, _)) = engine.mem_info() {
+                            *peak_vram_bytes = (*peak_vram_bytes).max(used);
+                        }
+                        global_step += 1;
+                        let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+                        send_progress_frame(
+                            writer,
+                            request_id,
+                            "denoising",
+                            global_step,
+                            total_steps.max(1),
+                            step_ms,
+                            global_step,
                         )?;
                     }
                     engine.sync_compute()?;
-                    let pred_f32 = ctx.to_host_f32(&state.latent_x)?;
-                    let var_noise = if eta > 0.0 {
-                        let step_seed = img_seed
-                            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                            .wrapping_add(
-                                (step_idx as u64)
-                                    .wrapping_add(1)
-                                    .wrapping_mul(0xbf58_476d_1ce4_e5b9),
-                            );
-                        Some(deterministic_gaussian_f32(step_seed, 4 * h0 * w0))
-                    } else {
-                        None
-                    };
-                    sched.step_in_place(
-                        &mut latent_f32,
-                        &pred_f32,
-                        step_idx,
-                        eta,
-                        var_noise.as_deref(),
-                    );
-
-                    if let Some(inp) = inpaint {
-                        if step_idx + 1 < n_steps {
-                            let noised =
-                                sched.add_noise(&inp.clean_latent_f32, &noise_f32, step_idx + 1);
-                            blend_inpaint_latents_f32(
-                                &mut latent_f32,
-                                &noised,
-                                &inp.masks.latent_mask,
-                                4,
-                                h0,
-                                w0,
-                            )
-                            .map_err(|e| Error::Config(e.to_string()))?;
-                        } else {
-                            blend_inpaint_latents_f32(
-                                &mut latent_f32,
-                                &inp.clean_latent_f32,
-                                &inp.masks.latent_mask,
-                                4,
-                                h0,
-                                w0,
-                            )
-                            .map_err(|e| Error::Config(e.to_string()))?;
+                    let final_latent_f32 = ctx.to_host_f32(&latent_gpu_f32)?;
+                    denoised_latents.push((img_seed, final_latent_f32));
+                } else {
+                    for step_idx in start_step..n_steps {
+                        if cancel_flag.load(Ordering::Acquire) {
+                            return Ok(SdxlDenoiseBatch {
+                                latents: Vec::new(),
+                                cancelled: true,
+                                global_step,
+                            });
                         }
-                    }
+                        let step_t0 = Instant::now();
+                        ctx.upload_f32_as_bf16_into(&mut state.latent_x, &latent_f32)?;
+                        let t_val = sched.timesteps()[step_idx] as f64;
+                        let hd_step = hidiffusion_applied.then_some(HiDiffusionStep {
+                            config: HiDiffusionConfig::default(),
+                            step_idx,
+                            total_steps: n_steps,
+                            seed: img_seed,
+                        });
+                        if has_conditioning || hd_step.is_some() {
+                            ctx.begin_step();
+                            let residuals: Option<ControlNetResiduals> = match controlnet.as_mut() {
+                                Some((cn, conds)) if !conds.is_empty() => {
+                                    let sample = build_controlnet_sample(
+                                        ctx,
+                                        &state.latent_x,
+                                        state.batch,
+                                        0.0,
+                                    )?;
+                                    Some(cn.forward(
+                                        ctx,
+                                        &sample,
+                                        t_val,
+                                        &state.prompt_embeds,
+                                        &state.add_emb_in,
+                                        conds,
+                                    )?)
+                                }
+                                _ => None,
+                            };
+                            unet.predict_cfg_noise_with_hidiffusion(
+                                ctx,
+                                state,
+                                None,
+                                t_val,
+                                0.0,
+                                params.guidance_scale,
+                                residuals.as_ref(),
+                                ip_steering,
+                                hd_step,
+                            )?;
+                        } else {
+                            unet.predict_cfg_noise(
+                                ctx,
+                                state,
+                                Some(graph),
+                                t_val,
+                                0.0,
+                                params.guidance_scale,
+                            )?;
+                        }
+                        engine.sync_compute()?;
+                        let pred_f32 = ctx.to_host_f32(&state.latent_x)?;
+                        let var_noise = if eta > 0.0 {
+                            let step_seed = img_seed
+                                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                .wrapping_add(
+                                    (step_idx as u64)
+                                        .wrapping_add(1)
+                                        .wrapping_mul(0xbf58_476d_1ce4_e5b9),
+                                );
+                            Some(deterministic_gaussian_f32(step_seed, 4 * h0 * w0))
+                        } else {
+                            None
+                        };
+                        sched.step_in_place(
+                            &mut latent_f32,
+                            &pred_f32,
+                            step_idx,
+                            eta,
+                            var_noise.as_deref(),
+                        );
 
-                    if let Some((used, _)) = engine.mem_info() {
-                        *peak_vram_bytes = (*peak_vram_bytes).max(used);
+                        if let Some(inp) = inpaint {
+                            if step_idx + 1 < n_steps {
+                                let noised = sched.add_noise(
+                                    &inp.clean_latent_f32,
+                                    &noise_f32,
+                                    step_idx + 1,
+                                );
+                                blend_inpaint_latents_f32(
+                                    &mut latent_f32,
+                                    &noised,
+                                    &inp.masks.latent_mask,
+                                    4,
+                                    h0,
+                                    w0,
+                                )
+                                .map_err(|e| Error::Config(e.to_string()))?;
+                            } else {
+                                blend_inpaint_latents_f32(
+                                    &mut latent_f32,
+                                    &inp.clean_latent_f32,
+                                    &inp.masks.latent_mask,
+                                    4,
+                                    h0,
+                                    w0,
+                                )
+                                .map_err(|e| Error::Config(e.to_string()))?;
+                            }
+                        }
+
+                        if let Some((used, _)) = engine.mem_info() {
+                            *peak_vram_bytes = (*peak_vram_bytes).max(used);
+                        }
+                        global_step += 1;
+                        let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+                        send_progress_frame(
+                            writer,
+                            request_id,
+                            "denoising",
+                            global_step,
+                            total_steps.max(1),
+                            step_ms,
+                            global_step,
+                        )?;
                     }
-                    global_step += 1;
-                    let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
-                    send_progress_frame(
-                        writer,
-                        request_id,
-                        "denoising",
-                        global_step,
-                        total_steps.max(1),
-                        step_ms,
-                        global_step,
-                    )?;
+                    denoised_latents.push((img_seed, latent_f32));
                 }
-                denoised_latents.push((img_seed, latent_f32));
             }
             SdxlSchedulerKind::Dpmpp2mKarras => {
                 let mut sched = DpmSolverMultistepScheduler::new(DpmSolverMultistepConfig {

@@ -393,7 +393,7 @@ impl CozyRunner {
         let ref_sha256s: Vec<String> = case
             .ref_paths
             .iter()
-            .map(|p| BenchCache::file_sha256(Path::new(p)))
+            .map(|p| BenchCache::file_sha256(&cache.blob_abs_path(p)))
             .collect();
 
         let base_prompt = case.cozy_prompt.as_deref().unwrap_or(&case.prompt);
@@ -434,6 +434,17 @@ impl CozyRunner {
         }
 
         let gpu_norm = self.cfg.gpu_sku.as_deref().map(normalize_gpu_id);
+        let requested_lane = self
+            .cfg
+            .lane
+            .clone()
+            .or_else(|| model.resolved_cozy_lane(gpu_norm.as_deref()));
+        let fp8_arch_fallback = self.cfg.lane.is_none()
+            && model
+                .target_lane
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case("fp8"))
+            && requested_lane.as_deref() == Some("bf16");
         let cache_key = cozy_cache_key(
             &self.cfg.cozy_version,
             self.cfg.worker_sha.as_deref(),
@@ -441,7 +452,7 @@ impl CozyRunner {
             &case.id,
             arm,
             gpu_norm.as_deref(),
-            self.cfg.lane.as_deref(),
+            requested_lane.as_deref(),
             None,
             &prompt_sent,
             &ref_sha256s,
@@ -460,6 +471,17 @@ impl CozyRunner {
 
         let now = Timestamp::now().to_string();
         if self.cfg.dry_run {
+            let mut metadata = BTreeMap::new();
+            if let Some(ref lane) = requested_lane {
+                metadata.insert("requested_lane".to_owned(), Value::String(lane.clone()));
+            }
+            if fp8_arch_fallback {
+                metadata.insert("precision_fallback".to_owned(), Value::Bool(true));
+                metadata.insert(
+                    "precision_fallback_reason".to_owned(),
+                    Value::String("gpu does not support fp8; fell back to bf16".to_owned()),
+                );
+            }
             return Ok(CacheRecord {
                 arm: arm.to_owned(),
                 cache_key,
@@ -473,9 +495,9 @@ impl CozyRunner {
                 fal_endpoint: None,
                 gpu_sku: gpu_norm,
                 height: case.height,
-                lane: self.cfg.lane.clone(),
+                lane: requested_lane,
                 media_kind: case.media_kind.clone(),
-                metadata: BTreeMap::new(),
+                metadata,
                 model: model.id.clone(),
                 notes: "dry-run".to_owned(),
                 output_blob: None,
@@ -523,6 +545,10 @@ impl CozyRunner {
         let mut last_exec_s: Option<f64> = None;
         let mut last_worker_sha = self.cfg.worker_sha.clone();
         let mut last_precision: Option<String> = None;
+        let mut last_lane: Option<String> = requested_lane.clone();
+        let mut active_cli_lane: Option<String> = requested_lane.clone();
+        let mut fallback_reason: Option<String> = fp8_arch_fallback
+            .then(|| "gpu does not support fp8; fell back to bf16".to_owned());
         let mut last_steps = model.default_steps;
         let mut last_err: Option<String> = None;
 
@@ -530,33 +556,58 @@ impl CozyRunner {
             let export_dir = scratch_proj.path().join(format!("export_{iter}"));
             fs::create_dir_all(&export_dir)?;
 
-            let mut cmd = cozy_cmd(&self.cfg.cozy_bin);
-            cmd.current_dir(scratch_proj.path())
-                .arg("run")
-                .arg(model.cozy_target_for_case(case))
-                .arg("--input")
-                .arg(&req_path)
-                .arg("-o")
-                .arg(&export_dir)
-                .arg("-y");
-            if let Some(ref m) = self.cfg.machine {
-                cmd.arg("--on").arg(m);
-            }
-            if let Some(ref lane) = self.cfg.lane {
-                cmd.arg("--lane").arg(lane);
+            let run_once = |lane_opt: Option<&str>| -> Result<(std::process::Output, f64)> {
+                let mut cmd = cozy_cmd(&self.cfg.cozy_bin);
+                cmd.current_dir(scratch_proj.path())
+                    .arg("run")
+                    .arg(model.cozy_target_for_case(case))
+                    .arg("--input")
+                    .arg(&req_path)
+                    .arg("-o")
+                    .arg(&export_dir)
+                    .arg("-y");
+                if let Some(ref m) = self.cfg.machine {
+                    cmd.arg("--on").arg(m);
+                }
+                if let Some(lane) = lane_opt {
+                    cmd.arg("--lane").arg(lane);
+                }
+                let t0 = Instant::now();
+                let output = cmd.output().map_err(|e| {
+                    EvalError::Runner(format!(
+                        "failed to spawn `{}`: {e}",
+                        self.cfg.cozy_bin.display()
+                    ))
+                })?;
+                Ok((output, round3(t0.elapsed().as_secs_f64())))
+            };
+
+            let (mut output, mut elapsed) = run_once(active_cli_lane.as_deref())?;
+            let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+            // If a matched-precision `--lane` (e.g. `fp8` for FLUX.2) is unavailable on the
+            // checkpoint, fall back once to the checkpoint's default lane and record it loudly.
+            if !output.status.success()
+                && iter == 0
+                && let Some(req_lane) = active_cli_lane.clone()
+                && is_unavailable_lane_error(&stderr)
+            {
+                let reason = format!(
+                    "requested lane `{req_lane}` unavailable ({}); fell back to default lane",
+                    stderr.trim().chars().take(180).collect::<String>()
+                );
+                eprintln!("[cozy] {}/{}: {reason}", model.id, case.id);
+                fallback_reason = Some(reason);
+                active_cli_lane = None;
+                last_lane = None;
+                let (retry_out, retry_elapsed) = run_once(None)?;
+                output = retry_out;
+                elapsed = retry_elapsed;
+                stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             }
 
-            let t0 = Instant::now();
-            let output = cmd.output().map_err(|e| {
-                EvalError::Runner(format!(
-                    "failed to spawn `{}`: {e}",
-                    self.cfg.cozy_bin.display()
-                ))
-            })?;
-            let elapsed = round3(t0.elapsed().as_secs_f64());
-
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             if !output.status.success() {
                 last_err = Some(format!(
                     "cozy run exited {:?}: {}",
@@ -597,12 +648,36 @@ impl CozyRunner {
                         last_worker_sha = Some(sha.to_owned());
                     }
                     if let Some(prec) = show_val
-                        .get("metadata")
+                        .get("worker_metadata")
                         .and_then(|m| m.get("precision"))
                         .and_then(Value::as_str)
+                        .or_else(|| {
+                            show_val
+                                .get("metadata")
+                                .and_then(|m| m.get("precision"))
+                                .and_then(Value::as_str)
+                        })
                         .or_else(|| show_val.get("precision").and_then(Value::as_str))
                     {
                         last_precision = Some(prec.to_owned());
+                    }
+                    if let Some(models_arr) = show_val.get("models").and_then(Value::as_array)
+                        && let Some(primary) = models_arr
+                            .iter()
+                            .find(|m| m.get("slot").and_then(Value::as_str) == Some("model"))
+                            .or_else(|| models_arr.first())
+                    {
+                        if let Some(l) = primary.get("lane").and_then(Value::as_str)
+                            && !l.is_empty()
+                        {
+                            last_lane = Some(l.to_owned());
+                        }
+                        if last_precision.is_none()
+                            && let Some(p) = primary.get("precision").and_then(Value::as_str)
+                            && !p.is_empty()
+                        {
+                            last_precision = Some(p.to_owned());
+                        }
                     }
                     if let Some(st) = show_val
                         .get("metadata")
@@ -640,10 +715,47 @@ impl CozyRunner {
         } else {
             "ok".to_owned()
         };
+        let mut metadata = BTreeMap::new();
+        if let Some(ref req_lane) = requested_lane {
+            metadata.insert("requested_lane".to_owned(), Value::String(req_lane.clone()));
+        }
+        if let Some(ref eff_lane) = last_lane {
+            metadata.insert("effective_lane".to_owned(), Value::String(eff_lane.clone()));
+        }
+        let mut notes = String::new();
+        if let Some(ref reason) = fallback_reason {
+            metadata.insert("precision_fallback".to_owned(), Value::Bool(true));
+            metadata.insert(
+                "precision_fallback_reason".to_owned(),
+                Value::String(reason.clone()),
+            );
+            notes = format!("Precision fallback: {reason}");
+        }
+
+        let final_cache_key = if last_lane != requested_lane {
+            cozy_cache_key(
+                &self.cfg.cozy_version,
+                last_worker_sha.as_deref(),
+                &model.id,
+                &case.id,
+                arm,
+                gpu_norm.as_deref(),
+                last_lane.as_deref(),
+                last_precision.as_deref(),
+                &prompt_sent,
+                &ref_sha256s,
+                Some(case.seed),
+                last_steps,
+                last_width,
+                last_height,
+            )?
+        } else {
+            cache_key
+        };
 
         let rec = CacheRecord {
             arm: arm.to_owned(),
-            cache_key,
+            cache_key: final_cache_key,
             case_id: case.id.clone(),
             cold_s,
             comfy_fingerprint: BTreeMap::new(),
@@ -654,11 +766,11 @@ impl CozyRunner {
             fal_endpoint: None,
             gpu_sku: gpu_norm,
             height: last_height,
-            lane: self.cfg.lane.clone(),
+            lane: last_lane,
             media_kind: case.media_kind.clone(),
-            metadata: BTreeMap::new(),
+            metadata,
             model: model.id.clone(),
-            notes: String::new(),
+            notes,
             output_blob: last_output_blob,
             output_sha256: last_output_sha,
             precision: last_precision,
@@ -808,7 +920,7 @@ impl FalRunner {
         let ref_sha256s: Vec<String> = case
             .ref_paths
             .iter()
-            .map(|p| BenchCache::file_sha256(Path::new(p)))
+            .map(|p| BenchCache::file_sha256(&cache.blob_abs_path(p)))
             .collect();
         let cache_key = fal_cache_key(
             &model.id,
@@ -1523,8 +1635,14 @@ impl ComfyRunner {
         let ref_sha256s: Vec<String> = case
             .ref_paths
             .iter()
-            .map(|p| BenchCache::file_sha256(Path::new(p)))
+            .map(|p| BenchCache::file_sha256(&cache.blob_abs_path(p)))
             .collect();
+
+        let (matched_weight_dtype, model_precision_flags, fp8_fallback) =
+            model.resolved_comfy_precision(&gpu_norm);
+        let matched_lane = matched_weight_dtype
+            .as_deref()
+            .map(normalize_comfy_lane_label);
 
         let retry_flag_tiers: &[&str] = if profile.is_some_and(|p| p.lowvram_retry) {
             &["", "--lowvram", "--novram"]
@@ -1532,13 +1650,34 @@ impl ComfyRunner {
             &[""]
         };
 
+        let build_fp_and_flags = |tier_flag: &str| -> (BTreeMap<String, Value>, String) {
+            let mut fp = base_fingerprint.clone();
+            if let Some(ref dt) = matched_weight_dtype {
+                fp.insert("weight_dtype".to_owned(), Value::String(dt.clone()));
+            }
+            if !model.comfy_recipe_flags.is_empty() {
+                fp.insert(
+                    "recipe_flags".to_owned(),
+                    Value::String(model.comfy_recipe_flags.join(" ")),
+                );
+            }
+            let combined_flags = model_precision_flags
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(tier_flag))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !combined_flags.is_empty() {
+                fp.insert("flags".to_owned(), Value::String(combined_flags.clone()));
+            }
+            (fp, combined_flags)
+        };
+
         // Check cache FIRST across flag tiers before touching the pod GPU!
         if !self.refresh {
             for flags in retry_flag_tiers {
-                let mut fp = base_fingerprint.clone();
-                if !flags.is_empty() {
-                    fp.insert("flags".to_owned(), Value::String((*flags).to_owned()));
-                }
+                let (fp, _) = build_fp_and_flags(flags);
                 let key = comfy_cache_key(
                     &model.id,
                     &case.id,
@@ -1561,11 +1700,12 @@ impl ComfyRunner {
 
         let now = Timestamp::now().to_string();
         if self.dry_run {
+            let (fp, _) = build_fp_and_flags("");
             let key = comfy_cache_key(
                 &model.id,
                 &case.id,
                 &gpu_norm,
-                base_fingerprint,
+                &fp,
                 &case.prompt,
                 &ref_sha256s,
                 Some(case.seed),
@@ -1573,12 +1713,23 @@ impl ComfyRunner {
                 case.width,
                 case.height,
             )?;
+            let mut metadata = BTreeMap::new();
+            if let Some(ref dt) = matched_weight_dtype {
+                metadata.insert("weight_dtype".to_owned(), Value::String(dt.clone()));
+            }
+            if fp8_fallback {
+                metadata.insert("precision_fallback".to_owned(), Value::Bool(true));
+                metadata.insert(
+                    "precision_fallback_reason".to_owned(),
+                    Value::String("gpu does not support fp8; fell back to bf16".to_owned()),
+                );
+            }
             return Ok(CacheRecord {
                 arm: "comfyui".to_owned(),
                 cache_key: key,
                 case_id: case.id.clone(),
                 cold_s: None,
-                comfy_fingerprint: base_fingerprint.clone(),
+                comfy_fingerprint: fp,
                 cozy_version: None,
                 created_at: now,
                 error: None,
@@ -1586,14 +1737,14 @@ impl ComfyRunner {
                 fal_endpoint: None,
                 gpu_sku: Some(gpu_norm),
                 height: case.height,
-                lane: None,
+                lane: matched_lane,
                 media_kind: case.media_kind.clone(),
-                metadata: BTreeMap::new(),
+                metadata,
                 model: model.id.clone(),
                 notes: "dry-run".to_owned(),
                 output_blob: None,
                 output_sha256: None,
-                precision: None,
+                precision: matched_weight_dtype,
                 prompt_original: case.prompt.clone(),
                 prompt_sent: case.prompt.clone(),
                 ref_paths: case.ref_paths.clone(),
@@ -1620,19 +1771,9 @@ impl ComfyRunner {
         let mut warm_times_s: Vec<f64> = Vec::new();
         let mut status = "failed".to_owned();
 
-        let non_fp8_flag = if profile.is_some_and(|p| !p.supports_fp8) {
-            "--force-fp16"
-        } else {
-            ""
-        };
-
         for flags in retry_flag_tiers {
             final_flags = flags;
-            let combined_flags = [non_fp8_flag, *flags]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let (_, combined_flags) = build_fp_and_flags(flags);
 
             let dir = &self.comfy_dir;
             let model_slug = shell_safe(&model.id);
@@ -1676,15 +1817,7 @@ impl ComfyRunner {
             }
         }
 
-        let mut fp = base_fingerprint.clone();
-        let all_flags = [non_fp8_flag, final_flags]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !all_flags.is_empty() {
-            fp.insert("flags".to_owned(), Value::String(all_flags.clone()));
-        }
+        let (fp, all_flags) = build_fp_and_flags(final_flags);
 
         let cache_key = comfy_cache_key(
             &model.id,
@@ -1700,6 +1833,23 @@ impl ComfyRunner {
         )?;
         let warm_median_s = median_f64(&warm_times_s).map(round3);
         let wall_s = warm_median_s.or(cold_s);
+        let mut metadata = BTreeMap::new();
+        if let Some(ref dt) = matched_weight_dtype {
+            metadata.insert("weight_dtype".to_owned(), Value::String(dt.clone()));
+        }
+        if !model.comfy_recipe_flags.is_empty() {
+            metadata.insert(
+                "recipe_flags".to_owned(),
+                Value::String(model.comfy_recipe_flags.join(" ")),
+            );
+        }
+        if fp8_fallback {
+            metadata.insert("precision_fallback".to_owned(), Value::Bool(true));
+            metadata.insert(
+                "precision_fallback_reason".to_owned(),
+                Value::String("gpu does not support fp8; fell back to bf16".to_owned()),
+            );
+        }
         let notes = if all_flags.is_empty() {
             format!("ComfyUI run on pod {pod_name}")
         } else {
@@ -1719,18 +1869,14 @@ impl ComfyRunner {
             fal_endpoint: None,
             gpu_sku: Some(gpu_norm),
             height: case.height,
-            lane: None,
+            lane: matched_lane,
             media_kind: case.media_kind.clone(),
-            metadata: BTreeMap::new(),
+            metadata,
             model: model.id.clone(),
             notes,
             output_blob: None,
             output_sha256: None,
-            precision: if profile.is_some_and(|p| !p.supports_fp8) {
-                Some("fp16".to_owned())
-            } else {
-                None
-            },
+            precision: matched_weight_dtype,
             prompt_original: case.prompt.clone(),
             prompt_sent: case.prompt.clone(),
             ref_paths: case.ref_paths.clone(),
@@ -1783,6 +1929,32 @@ fn shell_safe(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .collect()
+}
+
+fn is_unavailable_lane_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("lane")
+        && (lower.contains("not available")
+            || lower.contains("unavailable")
+            || lower.contains("not found")
+            || lower.contains("no matching")
+            || lower.contains("unsupported")
+            || lower.contains("unknown lane"))
+}
+
+fn normalize_comfy_lane_label(weight_dtype: &str) -> String {
+    let lower = weight_dtype.trim().to_ascii_lowercase();
+    if lower.starts_with("fp8") {
+        "fp8".to_owned()
+    } else if lower.starts_with("int8") {
+        "int8".to_owned()
+    } else if lower.starts_with("bf16") {
+        "bf16".to_owned()
+    } else if lower.starts_with("fp16") {
+        "fp16".to_owned()
+    } else {
+        lower
+    }
 }
 
 fn parse_comfy_timing_stdout(stdout: &str) -> (Option<f64>, Vec<f64>) {
