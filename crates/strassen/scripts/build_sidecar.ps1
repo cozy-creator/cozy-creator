@@ -250,6 +250,34 @@ try {
         $Objs.Add($ObjCutlassEvt)
         $HaveStrassenCutlassEvtSm120 = $true
     }
+
+    $Nvfp4Sm100Src = Join-Path $CsrcDir "strassen_nvfp4_sm100.cu"
+    if (Test-Path -LiteralPath $Nvfp4Sm100Src -PathType Leaf) {
+        $ObjNvfp4Sm100 = Join-Path $BuildTmp "strassen_nvfp4_sm100.obj"
+        if ((@("100", "103") -contains $NormArch) -and $HaveCutlass) {
+            Write-Host "[strassen-kernels] compiling strassen_nvfp4_sm100.cu for sm_${NormArch}a (CUTLASS v4.9.0 tcgen05 NVFP4 GEMM, CUTLASS=$CutlassDir)..."
+            Invoke-Nvcc ($CommonAFlags + @(
+                "--expt-relaxed-constexpr",
+                "-Xcompiler", "/Zc:__cplusplus",
+                "-Xcompiler", "/Zc:preprocessor",
+                "-DSTRASSEN_NVFP4_SM100_ENABLE",
+                "-DCUTLASS_ENABLE_GDC_FOR_SM100",
+                "-I$(Join-Path $CutlassDir 'include')",
+                "-I$(Join-Path $CutlassDir 'tools\util\include')",
+                "-c", $Nvfp4Sm100Src,
+                "-o", $ObjNvfp4Sm100
+            ))
+        } else {
+            Write-Host "[strassen-kernels] compiling strassen_nvfp4_sm100.cu for sm_$NormArch (cudaErrorNotSupported stub)..."
+            Invoke-Nvcc ($CommonFlags + @(
+                "-DSTRASSEN_NVFP4_SM100_STUB",
+                "-c", $Nvfp4Sm100Src,
+                "-o", $ObjNvfp4Sm100
+            ))
+        }
+        $Objs.Add($ObjNvfp4Sm100)
+    }
+
     $KitchenCudaDir = if (-not [string]::IsNullOrWhiteSpace($ComfyKitchenDir)) { Join-Path $ComfyKitchenDir "comfy_kitchen\backends\cuda" } else { "" }
     $HaveComfyKitchenNa3d = $false
     $HaveComfyKitchenSageSol = $false
@@ -680,6 +708,21 @@ try {
         )) {
             if ($ExportLines -notmatch "\b$([regex]::Escape($Sym))\b") {
                 throw "$Out is missing expected fused-blocks C-ABI export '$Sym'"
+            }
+        }
+    }
+
+    if ((Test-Path -LiteralPath $Nvfp4Sm100Src -PathType Leaf) -and $DumpbinCmd) {
+        $ExportLines = (& dumpbin /NOLOGO /EXPORTS $Out) -join "`n"
+        foreach ($Sym in @(
+            "strassen_nvfp4_sm100_available",
+            "strassen_nvfp4_sm100_workspace_bytes",
+            "strassen_nvfp4_sm100_swizzled_scale_bytes",
+            "strassen_nvfp4_sm100_swizzle_scales",
+            "strassen_nvfp4_sm100_gemm"
+        )) {
+            if ($ExportLines -notmatch "\b$([regex]::Escape($Sym))\b") {
+                throw "$Out is missing expected SM100 NVFP4 C-ABI export '$Sym'"
             }
         }
     }

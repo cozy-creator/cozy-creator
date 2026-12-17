@@ -212,6 +212,50 @@ pub type FnStrassenNvfp4Gemm = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// Native CUTLASS v4.9.0 `sm_100a`/`sm_103a` `tcgen05` NVFP4 availability probe
+/// (`strassen_nvfp4_sm100_available`): returns 1 iff compiled for SM100a/SM103a and live GPU matches.
+pub type FnStrassenNvfp4Sm100Available = unsafe extern "C" fn() -> c_int;
+
+/// Native CUTLASS v4.9.0 `sm_100a`/`sm_103a` `tcgen05` NVFP4 workspace query
+/// (`strassen_nvfp4_sm100_workspace_bytes`): returns 256B-aligned `varena` scratch bytes.
+pub type FnStrassenNvfp4Sm100WorkspaceBytes =
+    unsafe extern "C" fn(m: c_int, n: c_int, k: c_int, out_bytes: *mut usize) -> CuResult;
+
+/// Pre-swizzled `128x4` `SfAtom` weight-scale buffer byte-size query
+/// (`strassen_nvfp4_sm100_swizzled_scale_bytes`).
+pub type FnStrassenNvfp4Sm100SwizzledScaleBytes =
+    unsafe extern "C" fn(rows: c_int, k: c_int, out_bytes: *mut usize) -> CuResult;
+
+/// One-time or async weight scale-factor `128x4` `SfAtom` swizzle helper
+/// (`strassen_nvfp4_sm100_swizzle_scales`).
+pub type FnStrassenNvfp4Sm100SwizzleScales = unsafe extern "C" fn(
+    src_linear: *const u8,
+    dst_swizzled: *mut u8,
+    rows: c_int,
+    k: c_int,
+    stream: CuStream,
+) -> CuResult;
+
+/// Native CUTLASS v4.9.0 `sm_100a`/`sm_103a` `tcgen05.mma.cta_group::1.kind::mxf4nvf4` GEMM
+/// (`strassen_nvfp4_sm100_gemm`) using caller-supplied `varena` workspace.
+pub type FnStrassenNvfp4Sm100Gemm = unsafe extern "C" fn(
+    x: *const c_void,
+    x_half: bool,
+    w: *const u8,
+    w_scale: *const u8,
+    w_scale_2: *const f32,
+    bias: *const c_void,
+    out: *mut c_void,
+    out_half: bool,
+    w_scale_preswizzled: bool,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    workspace: *mut c_void,
+    workspace_bytes: usize,
+    stream: CuStream,
+) -> CuResult;
+
 pub type FnCozyInt8MmaSyncGemm = unsafe extern "C" fn(
     q: *const i8,
     w: *const i8,
@@ -2877,6 +2921,11 @@ pub(crate) struct StrassenQuantOpsBundle {
     pub(crate) w4a8_gemm: Option<FnStrassenW4A8Gemm>,
     pub(crate) w4a8_unpack: Option<FnStrassenW4A8Unpack>,
     pub(crate) nvfp4_gemm: Option<FnStrassenNvfp4Gemm>,
+    pub(crate) nvfp4_sm100_available: Option<FnStrassenNvfp4Sm100Available>,
+    pub(crate) nvfp4_sm100_workspace_bytes: Option<FnStrassenNvfp4Sm100WorkspaceBytes>,
+    pub(crate) nvfp4_sm100_swizzled_scale_bytes: Option<FnStrassenNvfp4Sm100SwizzledScaleBytes>,
+    pub(crate) nvfp4_sm100_swizzle_scales: Option<FnStrassenNvfp4Sm100SwizzleScales>,
+    pub(crate) nvfp4_sm100_gemm: Option<FnStrassenNvfp4Sm100Gemm>,
     pub(crate) conv8: Option<FnStrassenConv8>,
     pub(crate) conv8_quant: Option<FnStrassenConv8Quant>,
     pub(crate) attn4_fwd: Option<FnStrassenAttn4Fwd>,
@@ -3068,6 +3117,32 @@ impl StrassenQuantOpsBundle {
                 w4a8_gemm,
                 w4a8_unpack,
                 nvfp4_gemm,
+                nvfp4_sm100_available: lib
+                    .get::<FnStrassenNvfp4Sm100Available>(b"strassen_nvfp4_sm100_available\0")
+                    .ok()
+                    .map(|s| *s),
+                nvfp4_sm100_workspace_bytes: lib
+                    .get::<FnStrassenNvfp4Sm100WorkspaceBytes>(
+                        b"strassen_nvfp4_sm100_workspace_bytes\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                nvfp4_sm100_swizzled_scale_bytes: lib
+                    .get::<FnStrassenNvfp4Sm100SwizzledScaleBytes>(
+                        b"strassen_nvfp4_sm100_swizzled_scale_bytes\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                nvfp4_sm100_swizzle_scales: lib
+                    .get::<FnStrassenNvfp4Sm100SwizzleScales>(
+                        b"strassen_nvfp4_sm100_swizzle_scales\0",
+                    )
+                    .ok()
+                    .map(|s| *s),
+                nvfp4_sm100_gemm: lib
+                    .get::<FnStrassenNvfp4Sm100Gemm>(b"strassen_nvfp4_sm100_gemm\0")
+                    .ok()
+                    .map(|s| *s),
                 conv8,
                 conv8_quant,
                 attn4_fwd: lib
@@ -3486,6 +3561,13 @@ impl KernelSidecarBundle {
     #[inline]
     pub fn has_nvfp4(&self) -> bool {
         self.quant.nvfp4_gemm.is_some()
+    }
+
+    /// Whether the loaded sidecar exports the native CUTLASS v4.9.0 `sm_100a`/`sm_103a`
+    /// `tcgen05` NVFP4 GEMM symbols (`strassen_nvfp4_sm100_*`).
+    #[inline]
+    pub fn has_nvfp4_sm100(&self) -> bool {
+        self.quant.nvfp4_sm100_workspace_bytes.is_some() && self.quant.nvfp4_sm100_gemm.is_some()
     }
 
     /// Whether the loaded sidecar exports NDHWC INT8 3D convolution (`strassen_conv8` + `strassen_conv8_quant`).
@@ -4042,6 +4124,35 @@ mod tests {
             "strassen_nvfp4.cu is missing expected STRASSEN_EXPORT C-ABI entrypoint `strassen_nvfp4_gemm`"
         );
 
+        let nvfp4_sm100_src = include_str!("../../csrc/strassen_nvfp4_sm100.cu");
+        for sym in [
+            "STRASSEN_EXPORT int strassen_nvfp4_sm100_available(",
+            "STRASSEN_EXPORT int strassen_nvfp4_sm100_workspace_bytes(",
+            "STRASSEN_EXPORT int strassen_nvfp4_sm100_swizzled_scale_bytes(",
+            "STRASSEN_EXPORT int strassen_nvfp4_sm100_swizzle_scales(",
+            "STRASSEN_EXPORT int strassen_nvfp4_sm100_gemm(",
+            "cutlass::nv_float4_t<cutlass::float_e2m1_t>",
+            "cutlass::gemm::KernelTmaWarpSpecialized1SmNvf4Sm100",
+            "Sm1xxBlkScaledConfig::tile_atom_to_shape_SFA",
+        ] {
+            assert!(
+                nvfp4_sm100_src.contains(sym),
+                "strassen_nvfp4_sm100.cu is missing expected token `{sym}`"
+            );
+        }
+        for forbidden in [
+            "cudaMalloc(",
+            "cudaMallocAsync(",
+            "cudaFree(",
+            "cudaFreeAsync(",
+            "getenv(",
+        ] {
+            assert!(
+                !nvfp4_sm100_src.contains(forbidden),
+                "strassen_nvfp4_sm100.cu must stay zero-alloc and env-gate-free (found `{forbidden}`)"
+            );
+        }
+
         let moe_src = include_str!("../../csrc/strassen_moe.cu");
         for sym in [
             "STRASSEN_EXPORT int strassen_moe_route_topk_f32(",
@@ -4508,6 +4619,11 @@ mod tests {
             assert!(quant.w4a8_gemm.is_none());
             assert!(quant.w4a8_unpack.is_none());
             assert!(quant.nvfp4_gemm.is_none());
+            assert!(quant.nvfp4_sm100_available.is_none());
+            assert!(quant.nvfp4_sm100_workspace_bytes.is_none());
+            assert!(quant.nvfp4_sm100_swizzled_scale_bytes.is_none());
+            assert!(quant.nvfp4_sm100_swizzle_scales.is_none());
+            assert!(quant.nvfp4_sm100_gemm.is_none());
             assert!(quant.conv8.is_none());
             assert!(quant.conv8_quant.is_none());
             assert!(quant.attn4_fwd.is_none());
@@ -4556,6 +4672,7 @@ mod tests {
             assert!(!bundle.has_w4a8());
             assert!(!bundle.has_w4a8_unpack());
             assert!(!bundle.has_nvfp4());
+            assert!(!bundle.has_nvfp4_sm100());
             assert!(!bundle.has_conv8());
             assert!(!bundle.has_rotate_prologue());
             assert_eq!(bundle.has_optional_cozy_extensions(), (false, false, false));
