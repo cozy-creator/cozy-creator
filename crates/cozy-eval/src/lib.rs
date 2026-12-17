@@ -17,6 +17,7 @@
 #![deny(unreachable_pub)]
 
 pub mod arena;
+pub mod bench;
 pub mod manifest;
 pub mod metrics;
 pub mod prompt_expander;
