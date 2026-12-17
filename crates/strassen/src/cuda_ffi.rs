@@ -12245,7 +12245,7 @@ impl StrassenConvVaeOps {
         let f = self.cv().add_bias_f32.ok_or_else(|| Self::missing_sym("strassen_add_bias_f32"))?;
         // SAFETY: Caller supplies valid F32 device buffers for `x[rows, cols]` and `bias[cols]`.
         check_cu("strassen_add_bias_f32", unsafe {
-            f(x as *mut c_void, bias as *const c_void, rows as i64, cols as c_int, stream.raw())
+            f(x as *mut f32, bias as *const f32, rows as i64, cols as c_int, stream.raw())
         })
     }
 
