@@ -155,7 +155,9 @@ test('focus', async ({ page, project, api }) => {
     await expect.soft(region, 'a press from the prompt let go outside keeps Focus').toBeVisible();
     expect.soft((await selected(page)).length, `and the words it selected, as the drag went: ${(await page.evaluate(() => window.__selections)).join('; ')}`).toBeGreaterThan(0);
     await page.mouse.click(away.x, away.y);
-    await backHome(page, project, before, 'a press and release outside');
+    await expect.soft(region, 'clicking the empty canvas in Focus keeps Focus open').toBeVisible();
+    await region.getByRole('button', { name: 'Back to canvas', exact: true }).click();
+    await backHome(page, project, before, 'Back to canvas after clicking outside');
   });
 
   await test.step('do the same in the Assets drawer and in the box menu', async () => {
