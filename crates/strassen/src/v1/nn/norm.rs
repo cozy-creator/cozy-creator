@@ -106,9 +106,9 @@ impl RMSNorm {
     /// 1. `residual = bf16(residual + gate_fn(gate) * x)` (or `residual + x` when `gate` is `None`),
     /// 2. `out = (RMSNorm(residual, eps) * weight?) * (1 + scale?) + shift?`.
     ///
-    /// On CUDA uses `strassen_fused_residual_rmsnorm_adaln` when exported by the sidecar.
-    /// `strassen_fused_residual_rmsnorm_adaln_bf16`, executes in a single HBM pass & single launch.
-    /// Otherwise transparently falls back to `gate_residual_in_place_with_mode` + `RMSNorm`.
+    /// On CUDA whenever the loaded sidecar exports `strassen_fused_residual_rmsnorm_adaln_bf16`,
+    /// executes in a single HBM pass & single launch. Otherwise transparently falls back to
+    /// `gate_residual_in_place_with_mode` + `RMSNorm`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_residual_adaln(
         &self,
@@ -121,7 +121,34 @@ impl RMSNorm {
         scale: Option<&Tensor>,
     ) -> Result<Tensor> {
         residual.validate_live()?;
+        if residual.ndim() == 0 {
+            return Err(Error::Config(
+                "RMSNorm::forward_residual_adaln requires rank >= 1".into(),
+            ));
+        }
+        let mut out = ctx.alloc(residual.dim_vec(), residual.dtype())?;
+        self.forward_residual_adaln_into(ctx, residual, x, gate, gate_mode, shift, scale, &mut out)?;
+        Ok(out)
+    }
+
+    /// Fused in-place gated residual + RMSNorm + optional AdaLN modulation (`cr-370`) written
+    /// directly into contiguous caller-supplied `out` (zero intermediate allocation or D2D copy
+    /// for multi-segment / batched slices in Fibo-2, Ideogram 4.6, and MiniMax-H3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_residual_adaln_into(
+        &self,
+        ctx: &StepCtx,
+        residual: &mut Tensor,
+        x: &Tensor,
+        gate: Option<&Tensor>,
+        gate_mode: GateMode,
+        shift: Option<&Tensor>,
+        scale: Option<&Tensor>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        residual.validate_live()?;
         x.validate_live()?;
+        out.validate_live()?;
         if residual.ndim() == 0 {
             return Err(Error::Config(
                 "RMSNorm::forward_residual_adaln requires rank >= 1".into(),
@@ -140,6 +167,25 @@ impl RMSNorm {
                 residual.dtype(),
                 x.dtype()
             )));
+        }
+        if out.shape() != residual.shape() {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_residual_adaln output shape {:?} != residual shape {:?}",
+                out.shape(),
+                residual.shape()
+            )));
+        }
+        if out.dtype() != residual.dtype() {
+            return Err(Error::Config(format!(
+                "RMSNorm::forward_residual_adaln output dtype {} != residual dtype {}",
+                out.dtype(),
+                residual.dtype()
+            )));
+        }
+        if !out.is_contiguous() {
+            return Err(Error::Config(
+                "RMSNorm::forward_residual_adaln output tensor must be contiguous".into(),
+            ));
         }
         let cols = residual.dim(-1)?;
         if cols != self.dim {
@@ -208,8 +254,7 @@ impl RMSNorm {
                 } else {
                     rows_per_scale
                 };
-                let out = ctx.alloc(residual.dim_vec(), DType::Bf16)?;
-                ctx.scope(|s| {
+                return ctx.scope(|s| {
                     let x_c = contiguous(s, x)?;
                     let g_c = match gate {
                         Some(g) => Some(contiguous(s, g)?),
@@ -225,7 +270,7 @@ impl RMSNorm {
                     };
                     // Resolve VAs strictly AFTER all scratch allocations.
                     let res_va = cuda.resolve_va(residual)?;
-                    let out_va = cuda.resolve_va(&out)?;
+                    let out_va = cuda.resolve_va(out)?;
                     let x_va = cuda.resolve_va(&x_c)?;
                     let g_va = match &g_c {
                         Some(g) => Some(cuda.resolve_va(g)?),
@@ -265,14 +310,13 @@ impl RMSNorm {
                         self.eps,
                         cuda.compute_stream(),
                     )
-                })?;
-                return Ok(out);
+                });
             }
         }
 
         // Unfused fallback: in-place gated residual followed by RMSNorm (+ optional AdaLN).
         gate_residual_in_place_with_mode(ctx, residual, x, gate, gate_mode)?;
-        self.forward_impl(ctx, residual, shift, scale)
+        self.forward_impl_into(ctx, residual, shift, scale, out)
     }
 
     /// Fused in-place gated residual + RMSNorm + optional AdaLN modulation + rowwise FP8 E4M3fn

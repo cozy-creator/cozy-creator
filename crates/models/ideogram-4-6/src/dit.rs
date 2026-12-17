@@ -302,33 +302,42 @@ impl Ideogram46Attention {
         total_steps: usize,
     ) -> Result<Tensor> {
         let (b, seq, d) = (hidden.dim(0)?, hidden.dim(1)?, hidden.dim(2)?);
-        let (mut q, mut k, v) = match &self.qkv {
+        let (q, k, v) = match &self.qkv {
             Ideogram46QkvProj::Split { to_q, to_k, to_v } => {
                 let prep = Linear::prepare_int8_input(ctx, hidden, &[to_q, to_k, to_v])?;
-                (
-                    to_q.forward_prepared(ctx, &prep)?
-                        .view([b, seq, self.heads, self.head_dim])?,
-                    to_k.forward_prepared(ctx, &prep)?
-                        .view([b, seq, self.heads, self.head_dim])?,
-                    to_v.forward_prepared(ctx, &prep)?
-                        .view([b, seq, self.heads, self.head_dim])?,
-                )
+                let mut q = to_q
+                    .forward_prepared(ctx, &prep)?
+                    .view([b, seq, self.heads, self.head_dim])?;
+                let mut k = to_k
+                    .forward_prepared(ctx, &prep)?
+                    .view([b, seq, self.heads, self.head_dim])?;
+                let v = to_v
+                    .forward_prepared(ctx, &prep)?
+                    .view([b, seq, self.heads, self.head_dim])?;
+                rope.apply_qk_in_place(
+                    ctx,
+                    &mut q,
+                    &mut k,
+                    Some(&self.norm_q),
+                    Some(&self.norm_k),
+                )?;
+                (q, k, v)
             }
             Ideogram46QkvProj::Fused { qkv } => {
-                // Row order [q; k; v] matching `qkv.view(B, L, 3, H, D).unbind(dim=2)`.
+                // Row order [q; k; v] matching `qkv.view(B, L, 3, H, D).unbind(dim=2)`:
+                // single-launch fused QKV split + QK-RMSNorm + SplitHalf 3D MRoPE (`cr-369`).
                 let fused = qkv.forward(ctx, hidden)?;
-                let q_flat = nn::contiguous(ctx, &fused.narrow(2, 0, d)?)?;
-                let k_flat = nn::contiguous(ctx, &fused.narrow(2, d, d)?)?;
-                let v_flat = nn::contiguous(ctx, &fused.narrow(2, 2 * d, d)?)?;
-                (
-                    q_flat.view([b, seq, self.heads, self.head_dim])?,
-                    k_flat.view([b, seq, self.heads, self.head_dim])?,
-                    v_flat.view([b, seq, self.heads, self.head_dim])?,
-                )
+                rope.split_qkv_norm_rope(
+                    ctx,
+                    &fused,
+                    self.heads,
+                    self.heads,
+                    self.head_dim,
+                    Some(&self.norm_q),
+                    Some(&self.norm_k),
+                )?
             }
         };
-
-        rope.apply_qk_in_place(ctx, &mut q, &mut k, Some(&self.norm_q), Some(&self.norm_k))?;
 
         let spec = AttnSpec::new()
             .with_layer(layer_idx)
@@ -423,28 +432,39 @@ impl Ideogram46TransformerBlock {
                 let scale_mlp = mod_1d.narrow(0, 2 * d, d)?;
                 let gate_mlp = mod_1d.narrow(0, 3 * d, d)?;
 
-                // 1. Attention with pre-norm scale + post-norm sandwich + tanh gate:
+                // 1. Attention with pre-norm scale + post-norm sandwich, then fused tanh residual
+                //    + FFN pre-norm AdaLN (`cr-370`, `GateMode::Tanh`) in a single HBM pass:
                 //    x += tanh(gate_msa) * attention_norm2(attn(attention_norm1(x) * (1 + scale_msa)))
-                let attn_in = self
-                    .attention_norm1
-                    .forward_adaln(s, x, zero_shift, &scale_msa)?;
-                let attn_out =
-                    self.attention
-                        .forward(s, &attn_in, rope, layer_idx, step_idx, total_steps)?;
-                let attn_post = self.attention_norm2.forward(s, &attn_out)?;
-                nn::gate_residual_in_place_with_mode(
-                    s,
-                    x,
-                    &attn_post,
-                    Some(&gate_msa),
-                    GateMode::Tanh,
-                )?;
+                //    ffn_in = ffn_norm1(x) * (1 + scale_mlp)
+                let ffn_in = s.scoped_out([b, seq, d], x.dtype(), |a_s, ffn_in_out| {
+                    let attn_post = a_s.scoped_out([b, seq, d], x.dtype(), |in_s, post_out| {
+                        let attn_in = self
+                            .attention_norm1
+                            .forward_adaln(in_s, x, zero_shift, &scale_msa)?;
+                        let attn_out = self.attention.forward(
+                            in_s,
+                            &attn_in,
+                            rope,
+                            layer_idx,
+                            step_idx,
+                            total_steps,
+                        )?;
+                        self.attention_norm2.forward_into(in_s, &attn_out, post_out)
+                    })?;
+                    self.ffn_norm1.forward_residual_adaln_into(
+                        a_s,
+                        x,
+                        &attn_post,
+                        Some(&gate_msa),
+                        GateMode::Tanh,
+                        None,
+                        Some(&scale_mlp),
+                        ffn_in_out,
+                    )
+                })?;
 
-                // 2. SwiGLU FFN with pre-norm scale + post-norm sandwich + tanh gate:
-                //    x += tanh(gate_mlp) * ffn_norm2(ffn(ffn_norm1(x) * (1 + scale_mlp)))
-                let ffn_in = self
-                    .ffn_norm1
-                    .forward_adaln(s, x, zero_shift, &scale_mlp)?;
+                // 2. SwiGLU FFN with post-norm sandwich + tanh gate:
+                //    x += tanh(gate_mlp) * ffn_norm2(ffn(ffn_in))
                 let ffn_out = self.feed_forward.forward(s, &ffn_in)?;
                 let ffn_post = self.ffn_norm2.forward(s, &ffn_out)?;
                 nn::gate_residual_in_place_with_mode(
@@ -457,47 +477,53 @@ impl Ideogram46TransformerBlock {
                 return Ok(());
             }
 
-            // General multi-batch fallback (`b > 1`).
-            let attn_in = ctx.alloc([b, seq, d], x.dtype())?;
-            for bi in 0..b {
-                let xb = x.narrow(0, bi, 1)?;
-                let mb = mod_raw.narrow(0, bi, 1)?.view([4 * d])?;
-                let scale_msa = mb.narrow(0, 0, d)?;
-                let nb = self
-                    .attention_norm1
-                    .forward_adaln(s, &xb, zero_shift, &scale_msa)?;
-                let mut ob = attn_in.narrow(0, bi, 1)?;
-                nn::copy_into(s, &nb, &mut ob)?;
-            }
-            let attn_out =
-                self.attention
-                    .forward(s, &attn_in, rope, layer_idx, step_idx, total_steps)?;
-            let attn_post = self.attention_norm2.forward(s, &attn_out)?;
-            for bi in 0..b {
-                let mut xb = x.narrow(0, bi, 1)?;
-                let ab = attn_post.narrow(0, bi, 1)?;
-                let mb = mod_raw.narrow(0, bi, 1)?.view([4 * d])?;
-                let gate_msa = mb.narrow(0, d, d)?;
-                nn::gate_residual_in_place_with_mode(
-                    s,
-                    &mut xb,
-                    &ab,
-                    Some(&gate_msa),
-                    GateMode::Tanh,
-                )?;
-            }
-
-            let ffn_in = ctx.alloc([b, seq, d], x.dtype())?;
-            for bi in 0..b {
-                let xb = x.narrow(0, bi, 1)?;
-                let mb = mod_raw.narrow(0, bi, 1)?.view([4 * d])?;
-                let scale_mlp = mb.narrow(0, 2 * d, d)?;
-                let nb = self
-                    .ffn_norm1
-                    .forward_adaln(s, &xb, zero_shift, &scale_mlp)?;
-                let mut ob = ffn_in.narrow(0, bi, 1)?;
-                nn::copy_into(s, &nb, &mut ob)?;
-            }
+            // General multi-batch fallback (`b > 1`) with fused tanh residual + `ffn_norm1`.
+            let ffn_in = s.scoped_out([b, seq, d], x.dtype(), |a_s, ffn_in_out| {
+                let attn_post = a_s.scoped_out([b, seq, d], x.dtype(), |in_s, post_out| {
+                    let attn_in = in_s.alloc([b, seq, d], x.dtype())?;
+                    for bi in 0..b {
+                        let xb = x.narrow(0, bi, 1)?;
+                        let mb = mod_raw.narrow(0, bi, 1)?.view([4 * d])?;
+                        let scale_msa = mb.narrow(0, 0, d)?;
+                        let mut ob = attn_in.narrow(0, bi, 1)?;
+                        self.attention_norm1.forward_adaln_into(
+                            in_s,
+                            &xb,
+                            zero_shift,
+                            &scale_msa,
+                            &mut ob,
+                        )?;
+                    }
+                    let attn_out = self.attention.forward(
+                        in_s,
+                        &attn_in,
+                        rope,
+                        layer_idx,
+                        step_idx,
+                        total_steps,
+                    )?;
+                    self.attention_norm2.forward_into(in_s, &attn_out, post_out)
+                })?;
+                for bi in 0..b {
+                    let mut xb = x.narrow(0, bi, 1)?;
+                    let ab = attn_post.narrow(0, bi, 1)?;
+                    let mb = mod_raw.narrow(0, bi, 1)?.view([4 * d])?;
+                    let gate_msa = mb.narrow(0, d, d)?;
+                    let scale_mlp = mb.narrow(0, 2 * d, d)?;
+                    let mut ob = ffn_in_out.narrow(0, bi, 1)?;
+                    self.ffn_norm1.forward_residual_adaln_into(
+                        a_s,
+                        &mut xb,
+                        &ab,
+                        Some(&gate_msa),
+                        GateMode::Tanh,
+                        None,
+                        Some(&scale_mlp),
+                        &mut ob,
+                    )?;
+                }
+                Ok(())
+            })?;
             let ffn_out = self.feed_forward.forward(s, &ffn_in)?;
             let ffn_post = self.ffn_norm2.forward(s, &ffn_out)?;
             for bi in 0..b {

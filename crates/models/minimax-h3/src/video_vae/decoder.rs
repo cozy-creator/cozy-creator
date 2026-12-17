@@ -627,7 +627,8 @@ impl H3ViTDecoderBlock {
         })
     }
 
-    /// Execute one transformer block over `[tile_batch, seq_len, dim]` activations.
+    /// Execute one transformer block over `[tile_batch, seq_len, dim]` activations, returning a
+    /// newly populated tensor.
     pub fn forward(
         &self,
         ctx: &StepCtx,
@@ -636,16 +637,32 @@ impl H3ViTDecoderBlock {
         num_suffix_tokens: usize,
         layer_idx: usize,
     ) -> Result<Tensor> {
-        let act_dtype = hidden.dtype();
-        let (batch, seq_len, dim) = (hidden.dim(0)?, hidden.dim(1)?, hidden.dim(2)?);
+        let mut h = ctx.alloc(hidden.shape(), hidden.dtype())?;
+        copy_into(ctx, hidden, &mut h)?;
+        self.forward_in_place(ctx, &mut h, rope, num_suffix_tokens, layer_idx)?;
+        Ok(h)
+    }
+
+    /// Execute one transformer block in-place over contiguous `[tile_batch, seq_len, dim]`
+    /// activations (avoiding redundant self-aliasing `copy_into` D2D copies across all 36 blocks
+    /// × temporal windows).
+    pub fn forward_in_place(
+        &self,
+        ctx: &StepCtx,
+        h: &mut Tensor,
+        rope: &RopeTable,
+        num_suffix_tokens: usize,
+        layer_idx: usize,
+    ) -> Result<()> {
+        let act_dtype = h.dtype();
+        let (batch, seq_len, dim) = (h.dim(0)?, h.dim(1)?, h.dim(2)?);
         let heads = self.attn.heads;
         let head_dim = self.attn.head_dim;
 
         // 1. Pre-norm attention with BF16 affine RMSNorm (FP32 internal RMS accumulation) +
         //    affine-less QK-RMSNorm + partial RoPE.
-        let mut h = hidden.contiguous(ctx)?;
         let attn_out = ctx.scoped_out([batch, seq_len, dim], act_dtype, |s, out| {
-            let n1 = rms_norm_fp32_preserve_dtype(s, &self.norm1, &h, act_dtype)?;
+            let n1 = rms_norm_fp32_preserve_dtype(s, &self.norm1, h, act_dtype)?;
             let n1_prep = Linear::prepare_int8_input(s, &n1, &[&self.to_q, &self.to_k, &self.to_v])?;
             let q_lin = self.to_q.forward_prepared(s, &n1_prep)?;
             let k_lin = self.to_k.forward_prepared(s, &n1_prep)?;
@@ -667,20 +684,20 @@ impl H3ViTDecoderBlock {
             let flat = sdpa.contiguous(s)?.view([batch, seq_len, dim])?;
             self.to_out.forward_into(s, &flat, out)
         })?;
-        self.scale1.apply_residual_in_place(ctx, &mut h, &attn_out)?;
+        self.scale1.apply_residual_in_place(ctx, h, &attn_out)?;
 
         // 2. Pre-norm value-first SwiGLU FFN (fused `SwiGlu { gate_first: false }` prologue on
         //    quantized lanes, zero-overhead fallback on BF16/CPU) + FP32 LayerScale residual.
         let ff_out = ctx.scoped_out([batch, seq_len, dim], act_dtype, |s, out| {
-            let n2 = rms_norm_fp32_preserve_dtype(s, &self.norm2, &h, act_dtype)?;
+            let n2 = rms_norm_fp32_preserve_dtype(s, &self.norm2, h, act_dtype)?;
             let proj = self.ff_proj.forward(s, &n2)?;
             // Diffusers `FeedForward(..., activation_fn="swiglu")` is value-first (`gate_first = false`).
             self.ff_down
                 .forward_with_swiglu_prologue_into(s, &proj, false, out)
         })?;
-        self.scale2.apply_residual_in_place(ctx, &mut h, &ff_out)?;
+        self.scale2.apply_residual_in_place(ctx, h, &ff_out)?;
 
-        Ok(h)
+        Ok(())
     }
 }
 
@@ -693,6 +710,38 @@ pub struct Rgb8FrameChunk {
     pub width: usize,
     /// Interleaved RGB8 bytes (`len == num_frames * height * width * 3`).
     pub data: Vec<u8>,
+}
+
+/// Centralized VRAM-aware tile batch selector shared by [`estimate_h3_video_decode_working_set_bytes`]
+/// and [`H3ViTDecoder::decode_tiles_batch`].
+///
+/// Reserves 2 GiB headroom and uses at most 1/3 of remaining free VRAM for active block scratch
+/// (capped at 32 tiles/launch), collapsing all 28 spatial tiles of 1344×768 `Video3d` into a
+/// single batched launch on 12–32 GiB GPUs (cutting 3,024 -> 756 VAE SDPA launches and 4× fewer
+/// HBM weight reads across all 36 blocks × 21 windows while staying conservative on 6–8 GiB GPUs).
+fn resolve_h3_vae_tile_batch_size(
+    cfg: &H3ViTDecoderConfig,
+    seq_len: usize,
+    tiles: usize,
+    free_vram_bytes: u64,
+) -> usize {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let min_batch = cfg.tile_batch_size.max(1);
+    let raw_batch = if free_vram_bytes >= 3 * GIB {
+        let dim = cfg.dim() as u64;
+        let ffn_dim = cfg.ffn_dim() as u64;
+        let per_tile_bytes = (seq_len.max(1) as u64)
+            .saturating_mul(dim.saturating_mul(4).saturating_add(ffn_dim.saturating_mul(3)))
+            .saturating_mul(2)
+            .max(1);
+        let scratch_budget = free_vram_bytes.saturating_sub(1536 * MIB) / 2;
+        let vram_fit = (scratch_budget / per_tile_bytes) as usize;
+        vram_fit.clamp(min_batch, 32)
+    } else {
+        min_batch
+    };
+    raw_batch.max(1).min(tiles.max(1))
 }
 
 /// Estimate the peak GPU working set (bytes) required by [`H3ViTDecoder`] to decode one video of
@@ -710,7 +759,6 @@ pub fn estimate_h3_video_decode_working_set_bytes(
     free_vram_bytes: u64,
 ) -> u64 {
     const MIB: u64 = 1024 * 1024;
-    const GIB: u64 = 1024 * 1024 * 1024;
 
     let ratio = cfg.patch_size_s.max(1);
     let safe_h = pix_h.max(ratio);
@@ -739,15 +787,8 @@ pub fn estimate_h3_video_decode_working_set_bytes(
 
     let dim = cfg.dim() as u64;
     let ffn_dim = cfg.ffn_dim() as u64;
-    let raw_batch = if free_vram_bytes >= 20 * GIB {
-        cfg.tile_batch_size.max(12)
-    } else if free_vram_bytes >= 10 * GIB {
-        cfg.tile_batch_size.max(8)
-    } else {
-        cfg.tile_batch_size
-    }
-    .max(1);
-    let eff_batch = raw_batch.min(num_tiles) as u64;
+    let eff_batch =
+        resolve_h3_vae_tile_batch_size(cfg, seq_len as usize, num_tiles, free_vram_bytes) as u64;
 
     let hidden_buf_bytes = (num_tiles as u64)
         .saturating_mul(seq_len)
@@ -1157,15 +1198,8 @@ impl H3ViTDecoder {
                 }
             })
             .unwrap_or(budget);
-        const GIB: u64 = 1024 * 1024 * 1024;
-        let raw_tile_batch_size = if free_vram >= 20 * GIB {
-            self.config.tile_batch_size.max(12)
-        } else if free_vram >= 10 * GIB {
-            self.config.tile_batch_size.max(8)
-        } else {
-            self.config.tile_batch_size
-        };
-        let eff_tile_batch_size = raw_tile_batch_size.max(1).min(tiles.max(1));
+        let eff_tile_batch_size =
+            resolve_h3_vae_tile_batch_size(&self.config, seq_len, tiles, free_vram);
         let block_quant_policy = resolve_h3_vae_block_quant_policy(
             self.config.mode,
             seq_len,
@@ -1292,12 +1326,10 @@ impl H3ViTDecoder {
                 while start < tiles {
                     let len = (tiles - start).min(eff_tile_batch_size);
                     c.scope(|s| {
-                        let sub = hidden_ref.narrow(0, start, len)?.contiguous(s)?;
-                        let out_sub = block
-                            .forward(s, &sub, rope_ref, num_suffix, layer_idx)
-                            .map_err(|e| strassen::Error::Config(e.to_string()))?;
                         let mut dst_sub = hidden_ref.narrow(0, start, len)?;
-                        copy_into(s, &out_sub, &mut dst_sub)
+                        block
+                            .forward_in_place(s, &mut dst_sub, rope_ref, num_suffix, layer_idx)
+                            .map_err(|e| strassen::Error::Config(e.to_string()))
                     })?;
                     start += len;
                 }

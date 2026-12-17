@@ -6745,6 +6745,64 @@ impl StrassenKernelOps {
         Ok(())
     }
 
+    /// Whether the loaded sidecar exports consumer GeForce FP16-accum FlashAttention-2
+    /// (`strassen_flash_sdpa_bf16_fp16acc` in `attn/flash_sdpa_fp16acc.cu`).
+    #[inline]
+    pub fn has_flash_sdpa_bf16_fp16acc(&self) -> bool {
+        self.sidecar.has_flash_sdpa_bf16_fp16acc()
+    }
+
+    /// Launch consumer GeForce FP16-accum FlashAttention-2 (`strassen_flash_sdpa_bf16_fp16acc`):
+    /// full-rate `mma.m16n8k16.f16.f16.f16.f16` on `sm_86`/`sm_89`/`sm_120`/`sm_121` accepting
+    /// BF16 Q/K/V/O (`head_dim == 128`) directly with dynamic per-warp/per-tile scaling and exact
+    /// FP32 online softmax + FP32 cross-tile output accumulation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_sdpa_bf16_fp16acc(
+        &self,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.ew().flash_sdpa_bf16_fp16acc.ok_or_else(|| {
+            Error::Kernel(
+                "loaded sidecar does not export strassen_flash_sdpa_bf16_fp16acc; rebuild sidecar"
+                    .into(),
+            )
+        })?;
+        // SAFETY: Caller supplies valid Q/K/V/O device buffers matching sequence lengths & strides.
+        check_cu("strassen_flash_sdpa_bf16_fp16acc", unsafe {
+            func(
+                q as *const c_void,
+                k as *const c_void,
+                v as *const c_void,
+                out as *mut c_void,
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                q_seq_stride,
+                k_seq_stride,
+                v_seq_stride,
+                o_seq_stride,
+                scale,
+                stream.raw(),
+            )
+        })
+    }
+
     /// Quantize BF16 activations `[m, k]` via ConvRot-256 Hadamard into INT8 `q` + per-row f32 `scales`.
     #[allow(clippy::too_many_arguments)]
     pub fn int8_rotate_quantize(

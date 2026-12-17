@@ -616,15 +616,29 @@ impl Fibo2PerceiverLayer {
                 0,
                 1,
             )?;
-            nn::add_in_place(s, latents, &ca)?;
-
-            let norm_s = self.self_attn_norm.forward(s, latents)?;
+            // Fused cross-attn residual + self_attn_norm (`cr-370`) in a single HBM pass.
+            let norm_s = self.self_attn_norm.forward_residual_adaln(
+                s,
+                latents,
+                &ca,
+                None,
+                GateMode::Linear,
+                None,
+                None,
+            )?;
             let sa = self
                 .self_attention
                 .forward(s, &norm_s, None, None, layer_idx, 0, 1)?;
-            nn::add_in_place(s, latents, &sa)?;
-
-            let norm_f = self.ffn_norm.forward(s, latents)?;
+            // Fused self-attn residual + ffn_norm (`cr-370`) in a single HBM pass.
+            let norm_f = self.ffn_norm.forward_residual_adaln(
+                s,
+                latents,
+                &sa,
+                None,
+                GateMode::Linear,
+                None,
+                None,
+            )?;
             let ff = self.ffn.forward(s, &norm_f)?;
             nn::add_in_place(s, latents, &ff)
         })
@@ -892,6 +906,145 @@ fn gate_residual_tanh_slices(
     }
 }
 
+/// Apply fused `x += tanh(gate) * y` in-place + `RMSNorm(x) * (1 + scale?)` (`cr-370`,
+/// `GateMode::Tanh`) over contiguous noisy/clean token spans directly into caller-provided
+/// contiguous `out`, eliminating both the intermediate `x` read/write round-trip and any extra
+/// D2D copy between attention post-norm residual and the next sub-block's pre-norm.
+#[allow(clippy::too_many_arguments)]
+fn gate_residual_tanh_norm_slices_into(
+    ctx: &StepCtx,
+    x: &mut Tensor,
+    y: &Tensor,
+    norm: &RMSNorm,
+    layout: TokenModLayout,
+    gate_noisy: &Tensor,
+    gate_clean: Option<&Tensor>,
+    scale_noisy: Option<&Tensor>,
+    scale_clean: Option<&Tensor>,
+    out: &mut Tensor,
+) -> Result<()> {
+    let b = x.dim(0)?;
+    let seq = x.dim(1)?;
+    let d = x.dim(2)?;
+    match layout {
+        TokenModLayout::GlobalNoisy => {
+            if b == 1 {
+                norm.forward_residual_adaln_into(
+                    ctx,
+                    x,
+                    y,
+                    Some(gate_noisy),
+                    GateMode::Tanh,
+                    None,
+                    scale_noisy,
+                    out,
+                )
+            } else {
+                for bi in 0..b {
+                    let mut xb = x.narrow(0, bi, 1)?;
+                    let yb = y.narrow(0, bi, 1)?;
+                    let gb = gate_noisy.narrow(0, bi, 1)?;
+                    let sb = match scale_noisy {
+                        Some(s) => Some(s.narrow(0, bi, 1)?),
+                        None => None,
+                    };
+                    let mut ob = out.narrow(0, bi, 1)?;
+                    norm.forward_residual_adaln_into(
+                        ctx,
+                        &mut xb,
+                        &yb,
+                        Some(&gb),
+                        GateMode::Tanh,
+                        None,
+                        sb.as_ref(),
+                        &mut ob,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+        TokenModLayout::SplitSlices {
+            prefix_clean,
+            noisy_len,
+            suffix_clean,
+        } => {
+            let gate_c = gate_clean.ok_or_else(|| {
+                Error::Config("SplitSlices gated residual+norm requires gate_clean".into())
+            })?;
+            if scale_noisy.is_some() && scale_clean.is_none() {
+                return Err(Error::Config(
+                    "SplitSlices gated residual+norm modulation requires scale_clean".into(),
+                ));
+            }
+            debug_assert_eq!(prefix_clean + noisy_len + suffix_clean, seq);
+            for bi in 0..b {
+                let xb = x.narrow(0, bi, 1)?.view([seq, d])?;
+                let yb = y.narrow(0, bi, 1)?.view([seq, d])?;
+                let ob = out.narrow(0, bi, 1)?.view([seq, d])?;
+                let gn = gate_noisy.narrow(0, bi, 1)?;
+                let gc = gate_c.narrow(0, bi, 1)?;
+                let sn = match scale_noisy {
+                    Some(s) => Some(s.narrow(0, bi, 1)?),
+                    None => None,
+                };
+                let sc = match scale_clean {
+                    Some(s) => Some(s.narrow(0, bi, 1)?),
+                    None => None,
+                };
+                let mut off = 0usize;
+                if prefix_clean > 0 {
+                    let mut xs = xb.slice(0, off..off + prefix_clean)?;
+                    let ys = yb.slice(0, off..off + prefix_clean)?;
+                    let mut dst = ob.slice(0, off..off + prefix_clean)?;
+                    norm.forward_residual_adaln_into(
+                        ctx,
+                        &mut xs,
+                        &ys,
+                        Some(&gc),
+                        GateMode::Tanh,
+                        None,
+                        sc.as_ref(),
+                        &mut dst,
+                    )?;
+                    off += prefix_clean;
+                }
+                if noisy_len > 0 {
+                    let mut xs = xb.slice(0, off..off + noisy_len)?;
+                    let ys = yb.slice(0, off..off + noisy_len)?;
+                    let mut dst = ob.slice(0, off..off + noisy_len)?;
+                    norm.forward_residual_adaln_into(
+                        ctx,
+                        &mut xs,
+                        &ys,
+                        Some(&gn),
+                        GateMode::Tanh,
+                        None,
+                        sn.as_ref(),
+                        &mut dst,
+                    )?;
+                    off += noisy_len;
+                }
+                if suffix_clean > 0 {
+                    let mut xs = xb.slice(0, off..off + suffix_clean)?;
+                    let ys = yb.slice(0, off..off + suffix_clean)?;
+                    let mut dst = ob.slice(0, off..off + suffix_clean)?;
+                    norm.forward_residual_adaln_into(
+                        ctx,
+                        &mut xs,
+                        &ys,
+                        Some(&gc),
+                        GateMode::Tanh,
+                        None,
+                        sc.as_ref(),
+                        &mut dst,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Split a `[B, 4*D]` modulation tensor into four contiguous `[B, D]` chunks.
 ///
 /// When `B == 1` and `mod_t` is contiguous, each `narrow(1, i * D, D)` view is already
@@ -1020,41 +1173,12 @@ impl Fibo2TransformerBlock {
         total_steps: usize,
     ) -> Result<()> {
         let [scale_msa_n, gate_msa_n, scale_mlp_n, gate_mlp_n] = noisy_parts;
+        let shape = x.shape().to_vec();
+        let dtype = x.dtype();
 
-        // 1. Self-attention sub-block in its own scratch scope so Q/K/V/SDPA intermediates are
-        //    reclaimed before cross-injection and FFN (cutting peak scratch VRAM ~60%!).
-        ctx.scope(|s| {
-            let attn_in = rms_norm_modulated_slices(
-                s,
-                &self.attention_norm1,
-                x,
-                zero_shift,
-                layout,
-                scale_msa_n,
-                clean_parts.map(|p| &p[0]),
-            )?;
-            let attn_out = self.attention.forward(
-                s,
-                &attn_in,
-                None,
-                Some(rope),
-                layer_idx,
-                step_idx,
-                total_steps,
-            )?;
-            let attn_post = self.attention_norm2.forward(s, &attn_out)?;
-            gate_residual_tanh_slices(
-                s,
-                x,
-                &attn_post,
-                layout,
-                gate_msa_n,
-                clean_parts.map(|p| &p[1]),
-            )
-        })?;
-
-        // 2. Sparse gated cross-attention injection (layers {6, 14, 22, 30, 38} only):
-        //    x += tanh(cross_attn_gate) * cross_attn_norm2(cross_attn(cross_attn_norm1(x), bundle))
+        // 1. Self-attention sub-block in its own scoped_out so Q/K/V/SDPA intermediates are
+        //    reclaimed immediately after `attention_norm2` before cross-injection / FFN begins,
+        //    then fuse `tanh(gate_msa)` residual + next sub-block pre-norm (`cr-370`, `GateMode::Tanh`).
         if let Some(ref inj) = self.cross_injection {
             ctx.scope(|s| {
                 let bundle = text_bundle.ok_or_else(|| {
@@ -1062,7 +1186,41 @@ impl Fibo2TransformerBlock {
                         "injection block layer {layer_idx} requires text bundle tensor"
                     ))
                 })?;
-                let cn1 = inj.cross_attn_norm1.forward(s, x)?;
+                let cn1 = s.scoped_out(shape.as_slice(), dtype, |a_s, cn1_out| {
+                    let attn_post = a_s.scoped_out(shape.as_slice(), dtype, |in_s, post_out| {
+                        let attn_in = rms_norm_modulated_slices(
+                            in_s,
+                            &self.attention_norm1,
+                            x,
+                            zero_shift,
+                            layout,
+                            scale_msa_n,
+                            clean_parts.map(|p| &p[0]),
+                        )?;
+                        let attn_out = self.attention.forward(
+                            in_s,
+                            &attn_in,
+                            None,
+                            Some(rope),
+                            layer_idx,
+                            step_idx,
+                            total_steps,
+                        )?;
+                        self.attention_norm2.forward_into(in_s, &attn_out, post_out)
+                    })?;
+                    gate_residual_tanh_norm_slices_into(
+                        a_s,
+                        x,
+                        &attn_post,
+                        &inj.cross_attn_norm1,
+                        layout,
+                        gate_msa_n,
+                        clean_parts.map(|p| &p[1]),
+                        None,
+                        None,
+                        cn1_out,
+                    )
+                })?;
                 let ca = inj.cross_attention.forward_with_bias(
                     s,
                     &cn1,
@@ -1091,30 +1249,81 @@ impl Fibo2TransformerBlock {
                     GateMode::Tanh,
                 )
             })?;
-        }
 
-        // 3. SwiGLU FFN sub-block in its own scratch scope.
-        ctx.scope(|s| {
-            let ffn_in = rms_norm_modulated_slices(
-                s,
-                &self.ffn_norm1,
-                x,
-                zero_shift,
-                layout,
-                scale_mlp_n,
-                clean_parts.map(|p| &p[2]),
-            )?;
-            let ffn_out = self.feed_forward.forward(s, &ffn_in)?;
-            let ffn_post = self.ffn_norm2.forward(s, &ffn_out)?;
-            gate_residual_tanh_slices(
-                s,
-                x,
-                &ffn_post,
-                layout,
-                gate_mlp_n,
-                clean_parts.map(|p| &p[3]),
-            )
-        })
+            // SwiGLU FFN sub-block in its own scratch scope.
+            ctx.scope(|s| {
+                let ffn_in = rms_norm_modulated_slices(
+                    s,
+                    &self.ffn_norm1,
+                    x,
+                    zero_shift,
+                    layout,
+                    scale_mlp_n,
+                    clean_parts.map(|p| &p[2]),
+                )?;
+                let ffn_out = self.feed_forward.forward(s, &ffn_in)?;
+                let ffn_post = self.ffn_norm2.forward(s, &ffn_out)?;
+                gate_residual_tanh_slices(
+                    s,
+                    x,
+                    &ffn_post,
+                    layout,
+                    gate_mlp_n,
+                    clean_parts.map(|p| &p[3]),
+                )
+            })
+        } else {
+            // 41/46 blocks (noise_refiner.{0..1} + 39 non-injection main blocks):
+            // Fuse `x += tanh(gate_msa) * attention_norm2(attn_out)` with `ffn_norm1(x) * (1 + scale_mlp)`
+            // in one single HBM pass (`cr-370`, `GateMode::Tanh`)!
+            ctx.scope(|s| {
+                let ffn_in = s.scoped_out(shape.as_slice(), dtype, |a_s, ffn_in_out| {
+                    let attn_post = a_s.scoped_out(shape.as_slice(), dtype, |in_s, post_out| {
+                        let attn_in = rms_norm_modulated_slices(
+                            in_s,
+                            &self.attention_norm1,
+                            x,
+                            zero_shift,
+                            layout,
+                            scale_msa_n,
+                            clean_parts.map(|p| &p[0]),
+                        )?;
+                        let attn_out = self.attention.forward(
+                            in_s,
+                            &attn_in,
+                            None,
+                            Some(rope),
+                            layer_idx,
+                            step_idx,
+                            total_steps,
+                        )?;
+                        self.attention_norm2.forward_into(in_s, &attn_out, post_out)
+                    })?;
+                    gate_residual_tanh_norm_slices_into(
+                        a_s,
+                        x,
+                        &attn_post,
+                        &self.ffn_norm1,
+                        layout,
+                        gate_msa_n,
+                        clean_parts.map(|p| &p[1]),
+                        Some(scale_mlp_n),
+                        clean_parts.map(|p| &p[2]),
+                        ffn_in_out,
+                    )
+                })?;
+                let ffn_out = self.feed_forward.forward(s, &ffn_in)?;
+                let ffn_post = self.ffn_norm2.forward(s, &ffn_out)?;
+                gate_residual_tanh_slices(
+                    s,
+                    x,
+                    &ffn_post,
+                    layout,
+                    gate_mlp_n,
+                    clean_parts.map(|p| &p[3]),
+                )
+            })
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

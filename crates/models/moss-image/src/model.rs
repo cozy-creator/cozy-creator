@@ -24,7 +24,8 @@ use strassen::model::{
     GenerateOutput, LoraSpec, ReferenceMedia, ReferenceRole, RunCallbacks, TaskKind,
 };
 use strassen::nn::{
-    self, AttnSpec, Attention, KvCacheOp, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
+    self, AttnSpec, Attention, GateMode, KvCacheOp, Linear, LinearPrologue, RMSNorm, RopeLayout,
+    RopeTable,
 };
 use strassen::scheduler::MossSnappedSchedule;
 use strassen::adapter::{AttentionPolicy, LoraAdapter, LoraSet, QuantPolicy};
@@ -275,28 +276,38 @@ impl TextBlock {
         let (h, hd) = (self.attn.heads, self.attn.head_dim);
 
         ctx.scope(|s| {
-            let n1 = self.norm1.forward(s, x)?;
-            let qkv = self.qkv.forward(s, &n1)?;
-            let attn_out = s.scoped_out([seq, d], x.dtype(), |in_s, out| {
-                let mut q = qkv.narrow(1, 0, d)?.contiguous(in_s)?.view([1, seq, h, hd])?;
-                let mut k = qkv.narrow(1, d, d)?.contiguous(in_s)?.view([1, seq, h, hd])?;
-                let v = qkv.narrow(1, 2 * d, d)?.contiguous(in_s)?.view([1, seq, h, hd])?;
-                rope_txt.apply_qk_in_place(
-                    in_s,
-                    &mut q,
-                    &mut k,
-                    Some(&self.q_norm),
-                    Some(&self.k_norm),
-                )?;
-                let a = self.attn.forward(in_s, &q, &k, &v, AttnSpec::new())?.view([seq, d])?;
-                nn::copy_into(in_s, &a, out)
+            let proj_out = s.scoped_out([seq, d], x.dtype(), |o_s, o_out| {
+                let attn_out = o_s.scoped_out([seq, d], x.dtype(), |in_s, out| {
+                    let n1 = self.norm1.forward(in_s, x)?;
+                    let qkv = self.qkv.forward(in_s, &n1)?;
+                    let (q, k, v) = rope_txt.split_qkv_norm_rope(
+                        in_s,
+                        &qkv,
+                        h,
+                        h,
+                        hd,
+                        Some(&self.q_norm),
+                        Some(&self.k_norm),
+                    )?;
+                    let a = self
+                        .attn
+                        .forward(in_s, &q, &k, &v, AttnSpec::new())?
+                        .view([seq, d])?;
+                    nn::copy_into(in_s, &a, out)
+                })?;
+                self.proj.forward_into(o_s, &attn_out, o_out)
             })?;
-            let proj_out = self.proj.forward(s, &attn_out)?;
-            nn::add_in_place(s, x, &proj_out)
-        })?;
 
-        ctx.scope(|s| {
-            let y = self.norm2.forward(s, x)?;
+            // Fused attention residual + norm2 (`cr-370`) in a single HBM pass.
+            let y = self.norm2.forward_residual_adaln(
+                s,
+                x,
+                &proj_out,
+                None,
+                GateMode::Linear,
+                None,
+                None,
+            )?;
             let gate = self.ffn_gate.forward(s, &y)?;
             let up = self.ffn_up.forward(s, &y)?;
             // `nn::situ_split(ctx, gate, up)` computes `(4*tanh(gate/4)*sig(gate)) * (25*tanh(up/25))`.
@@ -432,6 +443,50 @@ impl MossDiTBlock {
         })
     }
 
+    /// Fused attention gated residual + `norm2` AdaLN (+ direct rowwise FP8 E4M3 quantize when
+    /// `ffn_up_gate` runs on `Fp8Rowwise` with zero active runtime LoRAs) -> `ffn_up_gate` GEMM.
+    ///
+    /// Eliminates the redundant `hidden` read/write between attention residual and `norm2`, and on
+    /// `Fp8Rowwise` without LoRAs eliminates the intermediate BF16 `norm_f` buffer and separate
+    /// FP8 quantization launch completely (`cr-370`).
+    #[allow(clippy::too_many_arguments)]
+    fn norm2_residual_ffn_up_gate_into(
+        &self,
+        ctx: &StepCtx,
+        hidden: &mut Tensor,
+        attn_proj: &Tensor,
+        attn_gate: &Tensor,
+        ffn_shift: &Tensor,
+        ffn_scale: &Tensor,
+        out: &mut Tensor,
+    ) -> strassen::Result<()> {
+        let rows = hidden.dim(0)?;
+        if self.ffn_up_gate.accepts_prequantized_fp8_only(ctx, rows) {
+            let (fp8_act, row_scales) = self.norm2.forward_residual_adaln_fp8(
+                ctx,
+                hidden,
+                attn_proj,
+                Some(attn_gate),
+                GateMode::Linear,
+                Some(ffn_shift),
+                Some(ffn_scale),
+            )?;
+            return self
+                .ffn_up_gate
+                .forward_prequantized_fp8_into(ctx, &fp8_act, &row_scales, out);
+        }
+        let norm_f = self.norm2.forward_residual_adaln(
+            ctx,
+            hidden,
+            attn_proj,
+            Some(attn_gate),
+            GateMode::Linear,
+            Some(ffn_shift),
+            Some(ffn_scale),
+        )?;
+        self.ffn_up_gate.forward_into(ctx, &norm_f, out)
+    }
+
     /// Execute one DiT block in-place over `hidden` (`[seq, dim]`, BF16) with optional KV-cache
     /// operation (`KvCacheOp::Extract` during `t=0` ref precompute or `KvCacheOp::StaticPrefix`
     /// during denoising steps).
@@ -452,64 +507,76 @@ impl MossDiTBlock {
         let (h, hd) = (self.attn.heads, self.attn.head_dim);
         let m = modulation.chunk(6, 1)?;
 
-        // Attention sub-block: AdaLN-RMSNorm -> shared-prep Q/K/V -> QK-RMSNorm + SplitHalf 4D RoPE -> SDPA -> O + gate residual
-        ctx.scope(|s| {
-            let attn_out = s.scoped_out([seq, d], hidden.dtype(), |in_s, out| {
-                let norm_a = self.norm1.forward_adaln(in_s, hidden, &m[0], &m[1])?;
-                let prep_qkv = Linear::prepare_int8_input(
-                    in_s,
-                    &norm_a,
-                    &[&self.proj_q, &self.proj_k, &self.proj_v],
-                )?;
-                let mut q = self
-                    .proj_q
-                    .forward_prepared(in_s, &prep_qkv)?
-                    .view([1, seq, h, hd])?;
-                let mut k = self
-                    .proj_k
-                    .forward_prepared(in_s, &prep_qkv)?
-                    .view([1, seq, h, hd])?;
-                let v = self
-                    .proj_v
-                    .forward_prepared(in_s, &prep_qkv)?
-                    .view([1, seq, h, hd])?;
-                rope.apply_qk_in_place(
-                    in_s,
-                    &mut q,
-                    &mut k,
-                    Some(&self.q_norm),
-                    Some(&self.k_norm),
-                )?;
-                let mut spec = AttnSpec::new()
-                    .with_layer(layer_idx)
-                    .with_step(step_idx)
-                    .with_total_steps(total_steps);
-                if let Some(op) = kv_cache {
-                    spec = spec.with_kv_cache(op);
-                }
-                let mut out_4d = out.view([1, seq, h, hd])?;
-                self.attn.forward_into(in_s, &q, &k, &v, spec, &mut out_4d)
-            })?;
-            let o = self.proj_o.forward(s, &attn_out)?;
-            nn::gate_residual_in_place(s, hidden, &o, Some(&m[2]))
-        })?;
-
-        // FFN sub-block: AdaLN-RMSNorm -> ffn_up_gate ([up | gate]) -> LinearPrologue::SiTU -> ffn_down + gate residual
-        ctx.scope(|s| {
-            let norm_f = self.norm2.forward_adaln(s, hidden, &m[3], &m[4])?;
-            let up_gate = self.ffn_up_gate.forward(s, &norm_f)?;
+        // Single block scope: Q/K/V/SDPA/attn_out are reclaimed before `proj_o`, and `proj_o` +
+        // `norm2` scratch are reclaimed before `ffn_down` while fusing `gate_residual + norm2_adaln`
+        // (+ rowwise FP8 quant on `Fp8Rowwise` without LoRAs) in one pass (`cr-370`).
+        ctx.scope(|block_s| {
+            let up_gate = block_s.scoped_out(
+                [seq, self.ffn_up_gate.out_features],
+                hidden.dtype(),
+                |s, ug_out| {
+                    let o = s.scoped_out([seq, d], hidden.dtype(), |o_s, o_out| {
+                        let attn_out = o_s.scoped_out([seq, d], hidden.dtype(), |in_s, out| {
+                            let norm_a = self.norm1.forward_adaln(in_s, hidden, &m[0], &m[1])?;
+                            let prep_qkv = Linear::prepare_int8_input(
+                                in_s,
+                                &norm_a,
+                                &[&self.proj_q, &self.proj_k, &self.proj_v],
+                            )?;
+                            let mut q = self
+                                .proj_q
+                                .forward_prepared(in_s, &prep_qkv)?
+                                .view([1, seq, h, hd])?;
+                            let mut k = self
+                                .proj_k
+                                .forward_prepared(in_s, &prep_qkv)?
+                                .view([1, seq, h, hd])?;
+                            let v = self
+                                .proj_v
+                                .forward_prepared(in_s, &prep_qkv)?
+                                .view([1, seq, h, hd])?;
+                            rope.apply_qk_in_place(
+                                in_s,
+                                &mut q,
+                                &mut k,
+                                Some(&self.q_norm),
+                                Some(&self.k_norm),
+                            )?;
+                            let mut spec = AttnSpec::new()
+                                .with_layer(layer_idx)
+                                .with_step(step_idx)
+                                .with_total_steps(total_steps);
+                            if let Some(op) = kv_cache {
+                                spec = spec.with_kv_cache(op);
+                            }
+                            let mut out_4d = out.view([1, seq, h, hd])?;
+                            self.attn.forward_into(in_s, &q, &k, &v, spec, &mut out_4d)
+                        })?;
+                        self.proj_o.forward_into(o_s, &attn_out, o_out)
+                    })?;
+                    self.norm2_residual_ffn_up_gate_into(
+                        s,
+                        hidden,
+                        &o,
+                        &m[2],
+                        &m[3],
+                        &m[4],
+                        ug_out,
+                    )
+                },
+            )?;
             let mlp = self
                 .ffn_down
-                .forward_with_prologue(s, &up_gate, LinearPrologue::SiTU)?;
-            nn::gate_residual_in_place(s, hidden, &mlp, Some(&m[5]))
+                .forward_with_prologue(block_s, &up_gate, LinearPrologue::SiTU)?;
+            nn::gate_residual_in_place(block_s, hidden, &mlp, Some(&m[5]))
         })
     }
 
     /// Execute one non-skipped CFG DiT block in-place over packed `[s_cond + s_uncond, dim]`
     /// (`[cond_tokens; uncond_tokens]`) using batched `M = s_cond + s_uncond` Q/K/V/O GEMMs
     /// (sharing one [`Linear::prepare_int8_input`] pass across `proj_q`/`proj_k`/`proj_v` so
-    /// `N = 3072` stays in Banded L2-swizzle and Q/K/V remain 100% contiguous!), norms, SiTU FFN,
-    /// and gated residuals:
+    /// `N = 3072` stays in Banded L2-swizzle and Q/K/V remain 100% contiguous!), fused
+    /// attention-residual + `norm2` AdaLN (`cr-370`), SiTU FFN, and gated residuals:
     /// - When `same_seq_and_rope && s_cond == s_uncond`: runs `B = 2` batched QK-RMSNorm + 4D RoPE
     ///   + FlashAttention directly on contiguous Q/K/V views.
     /// - Otherwise (`s_cond != s_uncond`): runs ONE single `rope_cfg_packed.apply_qk_in_place`
@@ -537,132 +604,146 @@ impl MossDiTBlock {
         let (h, hd) = (self.attn.heads, self.attn.head_dim);
         let m = modulation.chunk(6, 1)?;
 
-        // 1. Batched attention sub-block (`M = s_cond + s_uncond` shared-prep Q/K/V + O).
-        ctx.scope(|s| {
-            let attn_out = s.scoped_out([total_seq, d], joint_packed.dtype(), |in_s, out| {
-                let norm_a = self.norm1.forward_adaln(in_s, joint_packed, &m[0], &m[1])?;
-                let prep_qkv = Linear::prepare_int8_input(
-                    in_s,
-                    &norm_a,
-                    &[&self.proj_q, &self.proj_k, &self.proj_v],
-                )?;
-                let q_all = self.proj_q.forward_prepared(in_s, &prep_qkv)?;
-                let k_all = self.proj_k.forward_prepared(in_s, &prep_qkv)?;
-                let v_all = self.proj_v.forward_prepared(in_s, &prep_qkv)?;
+        ctx.scope(|block_s| {
+            let up_gate = block_s.scoped_out(
+                [total_seq, self.ffn_up_gate.out_features],
+                joint_packed.dtype(),
+                |s, ug_out| {
+                    let o = s.scoped_out([total_seq, d], joint_packed.dtype(), |o_s, o_out| {
+                        let attn_out =
+                            o_s.scoped_out([total_seq, d], joint_packed.dtype(), |in_s, out| {
+                                let norm_a =
+                                    self.norm1.forward_adaln(in_s, joint_packed, &m[0], &m[1])?;
+                                let prep_qkv = Linear::prepare_int8_input(
+                                    in_s,
+                                    &norm_a,
+                                    &[&self.proj_q, &self.proj_k, &self.proj_v],
+                                )?;
+                                let q_all = self.proj_q.forward_prepared(in_s, &prep_qkv)?;
+                                let k_all = self.proj_k.forward_prepared(in_s, &prep_qkv)?;
+                                let v_all = self.proj_v.forward_prepared(in_s, &prep_qkv)?;
 
-                if same_seq_and_rope && s_cond == s_uncond {
-                    let mut q = q_all.view([2, s_cond, h, hd])?;
-                    let mut k = k_all.view([2, s_cond, h, hd])?;
-                    let v = v_all.view([2, s_cond, h, hd])?;
-                    rope_cond.apply_qk_in_place(
-                        in_s,
-                        &mut q,
-                        &mut k,
-                        Some(&self.q_norm),
-                        Some(&self.k_norm),
-                    )?;
-                    let mut spec = AttnSpec::new()
-                        .with_layer(layer_idx)
-                        .with_step(step_idx)
-                        .with_total_steps(total_steps);
-                    let kv_rep = match ref_kv_layer {
-                        Some((kp, vp)) => Some((
-                            nn::cat(in_s, &[kp, kp], 0)?,
-                            nn::cat(in_s, &[vp, vp], 0)?,
-                        )),
-                        None => None,
-                    };
-                    if let Some((ref kr, ref vr)) = kv_rep {
-                        spec = spec.with_kv_cache(KvCacheOp::StaticPrefix {
-                            k_prefix: kr,
-                            v_prefix: vr,
-                        });
-                    }
-                    let mut out_4d = out.view([2, s_cond, h, hd])?;
-                    self.attn.forward_into(in_s, &q, &k, &v, spec, &mut out_4d)
-                } else {
-                    // Single packed QK-RMSNorm+RoPE launch over contiguous `[1, s_cond + s_uncond, h, hd]`
-                    // + two zero-copy contiguous `B = 1` SDPA calls (keeping `SolInt8` active, zero padding error!).
-                    let mut q_packed = q_all.view([1, total_seq, h, hd])?;
-                    let mut k_packed = k_all.view([1, total_seq, h, hd])?;
-                    let v_packed = v_all.view([1, total_seq, h, hd])?;
+                                if same_seq_and_rope && s_cond == s_uncond {
+                                    let mut q = q_all.view([2, s_cond, h, hd])?;
+                                    let mut k = k_all.view([2, s_cond, h, hd])?;
+                                    let v = v_all.view([2, s_cond, h, hd])?;
+                                    rope_cond.apply_qk_in_place(
+                                        in_s,
+                                        &mut q,
+                                        &mut k,
+                                        Some(&self.q_norm),
+                                        Some(&self.k_norm),
+                                    )?;
+                                    let mut spec = AttnSpec::new()
+                                        .with_layer(layer_idx)
+                                        .with_step(step_idx)
+                                        .with_total_steps(total_steps);
+                                    let kv_rep = match ref_kv_layer {
+                                        Some((kp, vp)) => Some((
+                                            nn::cat(in_s, &[kp, kp], 0)?,
+                                            nn::cat(in_s, &[vp, vp], 0)?,
+                                        )),
+                                        None => None,
+                                    };
+                                    if let Some((ref kr, ref vr)) = kv_rep {
+                                        spec = spec.with_kv_cache(KvCacheOp::StaticPrefix {
+                                            k_prefix: kr,
+                                            v_prefix: vr,
+                                        });
+                                    }
+                                    let mut out_4d = out.view([2, s_cond, h, hd])?;
+                                    self.attn.forward_into(in_s, &q, &k, &v, spec, &mut out_4d)
+                                } else {
+                                    // Single packed QK-RMSNorm+RoPE launch over contiguous `[1, s_cond + s_uncond, h, hd]`
+                                    // + two zero-copy contiguous `B = 1` SDPA calls (keeping `SolInt8` active, zero padding error!).
+                                    let mut q_packed = q_all.view([1, total_seq, h, hd])?;
+                                    let mut k_packed = k_all.view([1, total_seq, h, hd])?;
+                                    let v_packed = v_all.view([1, total_seq, h, hd])?;
 
-                    if let Some(rope_packed) = rope_cfg_packed {
-                        rope_packed.apply_qk_in_place(
-                            in_s,
-                            &mut q_packed,
-                            &mut k_packed,
-                            Some(&self.q_norm),
-                            Some(&self.k_norm),
-                        )?;
-                    } else {
-                        let mut q_c = q_packed.narrow(1, 0, s_cond)?;
-                        let mut k_c = k_packed.narrow(1, 0, s_cond)?;
-                        rope_cond.apply_qk_in_place(
-                            in_s,
-                            &mut q_c,
-                            &mut k_c,
-                            Some(&self.q_norm),
-                            Some(&self.k_norm),
-                        )?;
-                        let mut q_u = q_packed.narrow(1, s_cond, s_uncond)?;
-                        let mut k_u = k_packed.narrow(1, s_cond, s_uncond)?;
-                        rope_uncond.apply_qk_in_place(
-                            in_s,
-                            &mut q_u,
-                            &mut k_u,
-                            Some(&self.q_norm),
-                            Some(&self.k_norm),
-                        )?;
-                    }
+                                    if let Some(rope_packed) = rope_cfg_packed {
+                                        rope_packed.apply_qk_in_place(
+                                            in_s,
+                                            &mut q_packed,
+                                            &mut k_packed,
+                                            Some(&self.q_norm),
+                                            Some(&self.k_norm),
+                                        )?;
+                                    } else {
+                                        let mut q_c = q_packed.narrow(1, 0, s_cond)?;
+                                        let mut k_c = k_packed.narrow(1, 0, s_cond)?;
+                                        rope_cond.apply_qk_in_place(
+                                            in_s,
+                                            &mut q_c,
+                                            &mut k_c,
+                                            Some(&self.q_norm),
+                                            Some(&self.k_norm),
+                                        )?;
+                                        let mut q_u = q_packed.narrow(1, s_cond, s_uncond)?;
+                                        let mut k_u = k_packed.narrow(1, s_cond, s_uncond)?;
+                                        rope_uncond.apply_qk_in_place(
+                                            in_s,
+                                            &mut q_u,
+                                            &mut k_u,
+                                            Some(&self.q_norm),
+                                            Some(&self.k_norm),
+                                        )?;
+                                    }
 
-                    let q_c = q_packed.narrow(1, 0, s_cond)?;
-                    let k_c = k_packed.narrow(1, 0, s_cond)?;
-                    let v_c = v_packed.narrow(1, 0, s_cond)?;
-                    let mut spec_c = AttnSpec::new()
-                        .with_layer(layer_idx)
-                        .with_step(step_idx)
-                        .with_total_steps(total_steps);
-                    if let Some((kp, vp)) = ref_kv_layer {
-                        spec_c = spec_c.with_kv_cache(KvCacheOp::StaticPrefix {
-                            k_prefix: kp,
-                            v_prefix: vp,
-                        });
-                    }
-                    let mut out_c = out.narrow(0, 0, s_cond)?.view([1, s_cond, h, hd])?;
-                    self.attn
-                        .forward_into(in_s, &q_c, &k_c, &v_c, spec_c, &mut out_c)?;
+                                    let q_c = q_packed.narrow(1, 0, s_cond)?;
+                                    let k_c = k_packed.narrow(1, 0, s_cond)?;
+                                    let v_c = v_packed.narrow(1, 0, s_cond)?;
+                                    let mut spec_c = AttnSpec::new()
+                                        .with_layer(layer_idx)
+                                        .with_step(step_idx)
+                                        .with_total_steps(total_steps);
+                                    if let Some((kp, vp)) = ref_kv_layer {
+                                        spec_c = spec_c.with_kv_cache(KvCacheOp::StaticPrefix {
+                                            k_prefix: kp,
+                                            v_prefix: vp,
+                                        });
+                                    }
+                                    let mut out_c =
+                                        out.narrow(0, 0, s_cond)?.view([1, s_cond, h, hd])?;
+                                    self.attn
+                                        .forward_into(in_s, &q_c, &k_c, &v_c, spec_c, &mut out_c)?;
 
-                    let q_u = q_packed.narrow(1, s_cond, s_uncond)?;
-                    let k_u = k_packed.narrow(1, s_cond, s_uncond)?;
-                    let v_u = v_packed.narrow(1, s_cond, s_uncond)?;
-                    let mut spec_u = AttnSpec::new()
-                        .with_layer(layer_idx)
-                        .with_step(step_idx)
-                        .with_total_steps(total_steps);
-                    if let Some((kp, vp)) = ref_kv_layer {
-                        spec_u = spec_u.with_kv_cache(KvCacheOp::StaticPrefix {
-                            k_prefix: kp,
-                            v_prefix: vp,
-                        });
-                    }
-                    let mut out_u = out.narrow(0, s_cond, s_uncond)?.view([1, s_uncond, h, hd])?;
-                    self.attn
-                        .forward_into(in_s, &q_u, &k_u, &v_u, spec_u, &mut out_u)
-                }
-            })?;
-            let o = self.proj_o.forward(s, &attn_out)?;
-            nn::gate_residual_in_place(s, joint_packed, &o, Some(&m[2]))
-        })?;
-
-        // 2. Batched FFN sub-block (`M = s_cond + s_uncond`, fused `LinearPrologue::SiTU`).
-        ctx.scope(|s| {
-            let norm_f = self.norm2.forward_adaln(s, joint_packed, &m[3], &m[4])?;
-            let up_gate = self.ffn_up_gate.forward(s, &norm_f)?;
+                                    let q_u = q_packed.narrow(1, s_cond, s_uncond)?;
+                                    let k_u = k_packed.narrow(1, s_cond, s_uncond)?;
+                                    let v_u = v_packed.narrow(1, s_cond, s_uncond)?;
+                                    let mut spec_u = AttnSpec::new()
+                                        .with_layer(layer_idx)
+                                        .with_step(step_idx)
+                                        .with_total_steps(total_steps);
+                                    if let Some((kp, vp)) = ref_kv_layer {
+                                        spec_u = spec_u.with_kv_cache(KvCacheOp::StaticPrefix {
+                                            k_prefix: kp,
+                                            v_prefix: vp,
+                                        });
+                                    }
+                                    let mut out_u = out
+                                        .narrow(0, s_cond, s_uncond)?
+                                        .view([1, s_uncond, h, hd])?;
+                                    self.attn
+                                        .forward_into(in_s, &q_u, &k_u, &v_u, spec_u, &mut out_u)
+                                }
+                            })?;
+                        self.proj_o.forward_into(o_s, &attn_out, o_out)
+                    })?;
+                    self.norm2_residual_ffn_up_gate_into(
+                        s,
+                        joint_packed,
+                        &o,
+                        &m[2],
+                        &m[3],
+                        &m[4],
+                        ug_out,
+                    )
+                },
+            )?;
             let mlp = self
                 .ffn_down
-                .forward_with_prologue(s, &up_gate, LinearPrologue::SiTU)?;
-            nn::gate_residual_in_place(s, joint_packed, &mlp, Some(&m[5]))
+                .forward_with_prologue(block_s, &up_gate, LinearPrologue::SiTU)?;
+            nn::gate_residual_in_place(block_s, joint_packed, &mlp, Some(&m[5]))
         })
     }
 }

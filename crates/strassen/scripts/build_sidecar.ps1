@@ -289,6 +289,14 @@ try {
         $Sm100Flags = if (@("100", "103") -contains $NormArch) { $CommonAFlags } else { $CommonFlags }
         Invoke-Nvcc ($Sm100Flags + @("-I$AttnDir", "-c", (Join-Path $AttnDir "attn_tcgen05_sm100.cu"), "-o", $ObjAttnSm100))
         $Objs.Add($ObjAttnSm100)
+
+        $Fp16SdpaSrc = Join-Path $AttnDir "flash_sdpa_fp16acc.cu"
+        if (Test-Path -LiteralPath $Fp16SdpaSrc -PathType Leaf) {
+            Write-Host "[strassen-kernels] compiling attn\flash_sdpa_fp16acc.cu for sm_$NormArch (CUDA C++20 consumer GeForce FP16-accum Flash SDPA, exact IEEE fp32)..."
+            $ObjFp16Sdpa = Join-Path $BuildTmp "attn_flash_sdpa_fp16acc.obj"
+            Invoke-Nvcc ($CommonCxx20Flags + @("-I$AttnDir", "-c", $Fp16SdpaSrc, "-o", $ObjFp16Sdpa))
+            $Objs.Add($ObjFp16Sdpa)
+        }
     }
 
     # Compile pure-CUDA upstream `Comfy-Org/comfy-kitchen` kernels (zero Python, zero PyTorch):
@@ -595,7 +603,8 @@ try {
             "strassen_attn_fwd",
             "strassen_attn_sol_workspace_bytes",
             "strassen_attn_int8_dense_bf16",
-            "strassen_attn_sol_bf16"
+            "strassen_attn_sol_bf16",
+            "strassen_flash_sdpa_bf16_fp16acc"
         )) {
             $ExpectedSyms.Add($Sym)
         }
