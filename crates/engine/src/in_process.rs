@@ -421,6 +421,7 @@ impl InProcessHost {
                     &runtime_for_sidecars,
                     Some(hub_url.as_str()),
                     dev,
+                    false,
                 )
             } else {
                 None
@@ -463,6 +464,20 @@ impl InProcessHost {
                     store.clone(),
                 )?)?;
                 if let Some(pool) = service.pool() {
+                    if !gpus.is_empty() && broken.is_none() {
+                        if let Some(healer) = crate::machine::local_sidecars::SidecarHealer::new(
+                            paths.clone(),
+                            grant.home.clone(),
+                            Arc::clone(&updates),
+                            gpus.clone(),
+                            runtime_for_sidecars.clone(),
+                            Some(hub_url.clone()),
+                            dev,
+                            false,
+                        ) {
+                            pool.set_sidecar_healer(Arc::new(healer));
+                        }
+                    }
                     let pool = Arc::downgrade(&pool);
                     updates.on_retire_native(Arc::new(move || {
                         pool.upgrade().map_or(Ok(()), |pool| pool.retire_native_executors())

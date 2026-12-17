@@ -532,7 +532,7 @@ impl Runs {
                     (held, function, own, "")
                 }
             };
-            let request = self.request(id, Some(held), None, hub.clone(), asker, function, &own, lane);
+            let request = self.request(id, Some(held), None, hub.clone(), asker, function, &own, lane, &Value::Null);
             let report = observe.cloned().map(|report| Box::new(move |stage: &str, done: u64, total: u64| report(stage, done, total)) as crate::published::Observer);
             self.publisher.predicted(&self.service, &request, report, stop).map_err(|(code, message)| refused(code, message))
         };
@@ -1349,6 +1349,7 @@ impl Runs {
             &spec.entrypoint,
             &own,
             &spec.lane,
+            asked(&spec),
             Some(Box::new({
                 let observe = observe.clone();
                 move |stage: &str, done: u64, total: u64| observe(stage, done, total)
@@ -1996,6 +1997,7 @@ impl Runs {
                 entrypoint,
                 choices,
                 &item.lane,
+                &Value::Null,
                 Some(Box::new(move |stage: &str, done: u64, total: u64| report(stage, done, total))),
                 Some(&stoppable.stop),
             )?;
@@ -2032,6 +2034,7 @@ impl Runs {
                         &callee,
                         &own,
                         &item.lane,
+                        &Value::Null,
                         Some(Box::new(move |stage: &str, done: u64, total: u64| report(stage, done, total))),
                         Some(&stoppable.stop),
                     )?;
@@ -2172,11 +2175,12 @@ impl Runs {
         entrypoint: &str,
         choices: &[stored::ModelChoice],
         lane: &str,
+        input: &Value,
         observe: Option<crate::published::Observer>,
         stop: Option<&Stop>,
     ) -> Result<crate::published::Prepared, Refused> {
         let card = release.as_ref().map(|(_, _, _, card)| card.clone()).unwrap_or_default();
-        let mut request = self.request(id, held, release, hub, asker, entrypoint, choices, lane);
+        let mut request = self.request(id, held, release, hub, asker, entrypoint, choices, lane, input);
         request.card = self.sent_card(actor, &card)?;
         request.wasm_object = self.sent_wasm(actor, request.card.as_deref())?;
         self.publisher.prepare_now(&self.service, actor, &request, observe, stop).map_err(|(code, message)| refused(code, message))
@@ -2224,7 +2228,7 @@ impl Runs {
     /// What the resolver is asked for run `id`: `held` code, else the release named, its function and model choices.
     #[allow(clippy::too_many_arguments)]
     fn request(&self, id: &str, held: Option<Installation>, release: Option<Published>, hub: Option<hub::Source>, asker: &Asker,
-        entrypoint: &str, choices: &[stored::ModelChoice], lane: &str) -> Request {
+        entrypoint: &str, choices: &[stored::ModelChoice], lane: &str, input: &Value) -> Request {
         let (package, release, digest, _) = release.unwrap_or_default();
         Request {
             card: None,
@@ -2242,6 +2246,7 @@ impl Runs {
             gpus: asker.gpus,
             lane: lane.into(),
             order: asker.order,
+            input: input.clone(),
         }
     }
 

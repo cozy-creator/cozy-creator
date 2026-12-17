@@ -242,7 +242,7 @@ impl Default for Fibo2RequestExtras {
             reference_keys: Vec::new(),
             has_edit_target: false,
             mask: None,
-            prompt_upsampling: true,
+            prompt_upsampling: false,
             render_text_images: true,
             is_canvas_box: false,
             output_format: ImageFormat::Webp,
@@ -450,7 +450,7 @@ impl Fibo2RequestExtras {
         let prompt_upsampling = obj
             .get("prompt_upsampling")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let render_text_images = obj
             .get("render_text_images")
             .and_then(Value::as_bool)
@@ -1755,7 +1755,10 @@ mod tests {
             turbo: false,
             aspect_ratio: None,
         };
-        let t2i_extras = Fibo2RequestExtras::default();
+        let t2i_extras = Fibo2RequestExtras {
+            prompt_upsampling: true,
+            ..Fibo2RequestExtras::default()
+        };
         let cache = SharedLlmClientCache::new();
         let mut progress_sink = Cursor::new(Vec::<u8>::new());
         let (images, rewritten_prompt, cancelled, _) = execute_fibo2_with_pipeline(
@@ -1847,7 +1850,16 @@ mod tests {
         assert_eq!(rewritten, None);
 
         // 2. `prompt_upsampling = true` without a bound upsampler leaves `rewritten_prompt` as `None`.
-        let default_extras = Fibo2RequestExtras::default();
+        let default_extras = Fibo2RequestExtras {
+            prompt_upsampling: true,
+            ..Fibo2RequestExtras::default()
+        };
+        assert!(!Fibo2RequestExtras::default().prompt_upsampling);
+        assert!(
+            !Fibo2RequestExtras::from_payload(&json!({}), "image", &BTreeMap::new())
+                .unwrap()
+                .prompt_upsampling
+        );
         let (caption, rewritten) = resolve_caption(
             "a red barn in snow",
             &[],

@@ -74,6 +74,9 @@ pub(crate) struct Request {
     pub card: Option<Vec<u8>>,
     /// Local path in Engine's object store to a `.wasm` module pushed alongside `card` (if any).
     pub wasm_object: Option<PathBuf>,
+    /// The request payload (`Value::Null` when none, e.g. warm sets) used to evaluate `needs`
+    /// predicates on `on_demand` model slots so unneeded slots skip Hub resolution and warnings.
+    pub input: Value,
 }
 
 impl Request {
@@ -863,12 +866,11 @@ impl Publisher {
     /// The installation the request's alias names for this signer, unless the run pinned a release digest other than the one its
     /// files were checked against (xs-196): then none, and the release is read again at its Hub, which must have the pinned files.
     fn held_by_alias(&self, service: &Service, actor: &str, request: &Request) -> io::Result<Option<Installation>> {
-        if request
+        let sent_card = request
             .card
             .as_deref()
-            .and_then(|bytes| serde_json::from_slice::<Card>(bytes).ok())
-            .is_some_and(|card| card.wasm.is_some())
-        {
+            .and_then(|bytes| serde_json::from_slice::<Card>(bytes).ok());
+        if sent_card.as_ref().is_some_and(|card| card.wasm.is_some()) {
             return Ok(None);
         }
         let Ok(expected_native) = crate::native_executor::NativeDiscovery::from_env().select(&request.package) else {
@@ -876,10 +878,30 @@ impl Publisher {
         };
         let alias = self.alias(service, actor, request, &expected_native)?;
         let held = service.engine.installation(actor, &alias)?;
-        let pinned = |held: &Installation| {
-            request.installed.is_some() || request.digest.is_empty() || kept_card(&service.catalog.root().join(&held.generation)).is_some_and(|card| card.digest == request.digest)
+        let builtin_iface = if sent_card.is_none() && request.digest.is_empty() {
+            api::builtins::find(&request.package)
+                .filter(|b| {
+                    request.release.is_empty()
+                        || request.release.trim_start_matches('v')
+                            == b.release.trim_start_matches('v')
+                })
+                .map(api::builtins::BuiltinPackage::interface_value)
+        } else {
+            None
         };
-        Ok(held.filter(pinned))
+        let matches_request = |held: &Installation| {
+            let kept = kept_card(&service.catalog.root().join(&held.generation));
+            let pinned_ok = request.installed.is_some()
+                || request.digest.is_empty()
+                || kept.as_ref().is_some_and(|card| card.digest == request.digest);
+            let card_ok = match (&sent_card, &builtin_iface) {
+                (Some(sent), _) => kept.as_ref().is_some_and(|card| card.interface == sent.interface),
+                (None, Some(iface)) => kept.as_ref().is_some_and(|card| card.interface == *iface),
+                (None, None) => true,
+            };
+            pinned_ok && card_ok
+        };
+        Ok(held.filter(matches_request))
     }
 
     fn alias(
@@ -968,7 +990,14 @@ impl Publisher {
         let package = request.installed.as_ref().map(|i| i.package.as_str()).unwrap_or(&request.package);
         let release = request.installed.as_ref().map(|i| i.release.as_str()).unwrap_or(&request.release);
         let capability = request.source.as_ref().is_some_and(|source| source.capability.is_some());
-        let key = json!({"rule":RESOLVE,"installation":alias,"package":package,"release":release,"hub":origin,"owner":request.owner,"capability":capability,"catalog":catalog,"entrypoint":request.entrypoint,"choices":choices,"row":gpus,"gpus":request.gpus,"lane":request.lane});
+        let skipped: Vec<String> = serde_json::from_slice::<Value>(&installation.interface)
+            .ok()
+            .map(|iface| skipped_on_demand_slots(&iface, &request.entrypoint, &request.input).into_iter().collect())
+            .unwrap_or_default();
+        let mut key = json!({"rule":RESOLVE,"installation":alias,"package":package,"release":release,"hub":origin,"owner":request.owner,"capability":capability,"catalog":catalog,"entrypoint":request.entrypoint,"choices":choices,"row":gpus,"gpus":request.gpus,"lane":request.lane});
+        if !skipped.is_empty() {
+            key["skipped"] = json!(skipped);
+        }
         Ok(format!("hub-{}", sha256::hex_digest(key.to_string().as_bytes())))
     }
 
@@ -1379,12 +1408,17 @@ impl Publisher {
     ) -> Result<Installation, Failure> {
         let alias = self.native_release_alias(request, release, &native);
         if let Some(held) = service.engine.installation(actor, &alias).map_err(io_failure)? {
-            let pinned = || {
-                request.digest.is_empty()
-                    || kept_card(&service.catalog.root().join(&held.generation))
-                        .is_some_and(|card| card.digest == request.digest)
-            };
-            if service.catalog.resolve(&held.generation).is_ok() && pinned() {
+            let kept = kept_card(&service.catalog.root().join(&held.generation));
+            let pinned = request.digest.is_empty()
+                || kept.as_ref().is_some_and(|held_card| held_card.digest == request.digest);
+            let expected_builtin = request.card.is_none()
+                && request.digest.is_empty()
+                && api::builtins::find(&request.package).is_some_and(|b| {
+                    release.trim_start_matches('v') == b.release.trim_start_matches('v')
+                });
+            let card_matches = (request.card.is_none() && !expected_builtin)
+                || kept.as_ref().is_some_and(|held_card| held_card.interface == card.interface);
+            if service.catalog.resolve(&held.generation).is_ok() && pinned && card_matches {
                 return Ok(held);
             }
         }
@@ -1524,6 +1558,24 @@ impl Publisher {
             }
             return Ok(card);
         }
+        // Unpinned built-in Strassen/LLM packages resolve directly from their embedded interface
+        // (e.g. during `PUT /v1/prepare` where no staged card blob is sent) so stale Hub cards
+        // cannot shadow updated defaults, `on_demand`/`needs` rules, or newly added model slots.
+        if request.digest.is_empty() {
+            if let Some(builtin) = api::builtins::find(&request.package) {
+                if release.trim_start_matches('v') == builtin.release.trim_start_matches('v') {
+                    return Ok(Card {
+                        interface: builtin.interface_value(),
+                        python: String::new(),
+                        pyproject: String::new(),
+                        lock: String::new(),
+                        wheels: Vec::new(),
+                        digest: String::new(),
+                        wasm: None,
+                    });
+                }
+            }
+        }
         match kept.filter(pinned) {
             Some(card) => Ok(card),
             None => hub_card(&catalog()?, &request.package, release, &request.digest)
@@ -1615,8 +1667,10 @@ impl Publisher {
                 document: serde_json::to_vec(&plan).map_err(|e| io_failure(io::Error::other(e)))?,
             })
             .map_err(io_failure)?;
-        // One that left a slot unbound is made again by the next run: a model published since binds then.
-        if plan.unbound.is_empty() {
+        // One that left a slot unbound due to a resolution failure is made again by the next run:
+        // a model published since binds then. Intentionally skipped `on_demand` slots whose `needs`
+        // predicate was false for this request are keyed in `resolution_key` and may be cached.
+        if plan.unbound.values().all(|(code, _)| code == ON_DEMAND_UNNEEDED_CODE) {
             let key = Self::resolution_key(installation, request, &machine_row(gpu, multi_gpu_group), catalog).map_err(io_failure)?;
             let said = Value::from(warnings.clone()).to_string();
             service
@@ -1690,6 +1744,31 @@ impl Publisher {
             && installation_supports_multi_gpu_group(service, gpu, installation);
         let degree = gpu.degree_capped(&entry, request.gpus, multi_gpu_group);
         let hardware = gpu.hardware(degree);
+        let skipped_on_demand = skipped_on_demand_slots(&interface, &request.entrypoint, &request.input);
+        let mut active_slots = Vec::with_capacity(slots.len());
+        let mut granted = Granted::default();
+        for slot in slots {
+            let skipped_param = (slot["on_demand"].as_bool() == Some(true))
+                .then(|| {
+                    api::interface::slot_path(&slot)
+                        .and_then(|p| p.rsplit_once(".models."))
+                        .map(|(_, param)| param)
+                })
+                .flatten()
+                .filter(|param| skipped_on_demand.contains(*param));
+            if let Some(param) = skipped_param {
+                granted.unbound.insert(
+                    param.to_owned(),
+                    (
+                        ON_DEMAND_UNNEEDED_CODE.to_owned(),
+                        format!("{param} is not needed by this request"),
+                    ),
+                );
+            } else {
+                active_slots.push(slot);
+            }
+        }
+        let slots = active_slots;
         let main = main_model(&slots);
         // One slot's grant, its Hub checkpoint, its warnings, and optional free VRAM ceiling.
         let pick = |slot: &Value| -> Result<(ModelGrant, Option<Named>, Vec<String>, Option<u64>), Failure> {
@@ -1796,7 +1875,6 @@ impl Publisher {
             let each: Vec<_> = slots.iter().map(|slot| scope.spawn(|| crate::private_io::within(private.clone(), || bind(slot)))).collect();
             each.into_iter().map(|slot| slot.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
-        let mut granted = Granted::default();
         for (slot, bound) in slots.iter().zip(bound) {
             match bound {
                 Ok((grant, said)) => {
@@ -1816,6 +1894,33 @@ impl Publisher {
         }
         Ok(granted)
     }
+}
+
+/// Unbound reason code recorded for an `on_demand` model slot whose `needs` predicate evaluated
+/// to `false` for the request (skipped before Hub resolution and warnings).
+const ON_DEMAND_UNNEEDED_CODE: &str = "on_demand_unneeded";
+
+/// Returns the parameter names of `on_demand` model slots on `entrypoint` whose `needs` rule
+/// evaluates to `false` for `input` (`Value::Null` skips nothing).
+fn skipped_on_demand_slots(interface: &Value, entrypoint: &str, input: &Value) -> BTreeSet<String> {
+    if input.is_null() {
+        return BTreeSet::new();
+    }
+    let Some(entry) = api::interface::entrypoint(interface, entrypoint) else {
+        return BTreeSet::new();
+    };
+    let ruled = needs::answers(entry, input);
+    if ruled.unneeded.is_empty() {
+        return BTreeSet::new();
+    }
+    api::interface::models(entry)
+        .iter()
+        .filter(|slot| slot["on_demand"].as_bool() == Some(true))
+        .filter_map(|slot| {
+            let param = api::interface::slot_path(slot)?.rsplit_once(".models.")?.1;
+            ruled.unneeded.contains(param).then(|| param.to_owned())
+        })
+        .collect()
 }
 
 /// A function's model slots resolved (`Publisher::grants`): each bound one's grant, the on-demand ones that did not bind by
@@ -4278,6 +4383,7 @@ mod tests {
             order: 0,
             card: None,
             wasm_object: None,
+            input: Value::Null,
         };
         let key_single = Publisher::resolution_key(&valid_inst, &req, &row_single, 1).unwrap();
         let key_multi = Publisher::resolution_key(&valid_inst, &req, &row_multi, 1).unwrap();
@@ -4323,5 +4429,74 @@ mod tests {
         let mut kept = vec![fit_warn.clone()];
         filter_cpu_resident_fit_warnings(&mut kept, &non_ple, 35 * GIB);
         assert_eq!(kept, vec![fit_warn]);
+    }
+
+    #[test]
+    fn skipped_on_demand_slots_skips_unneeded_prompt_enhancers_and_separates_cache_keys() {
+        let h3 = api::builtins::find("minimax-h3-image").expect("minimax-h3-image builtin");
+        let h3_iface = h3.interface_value();
+
+        // Default / explicit `prompt_upsampling: false` skips the `expander` on-demand slot.
+        let skipped_default = skipped_on_demand_slots(&h3_iface, "generate", &json!({}));
+        assert!(
+            skipped_default.contains("expander"),
+            "default minimax-h3-image request must skip on-demand expander: {skipped_default:?}"
+        );
+        let skipped_false =
+            skipped_on_demand_slots(&h3_iface, "generate", &json!({"prompt_upsampling": false}));
+        assert!(skipped_false.contains("expander"));
+
+        // Explicit `prompt_upsampling: true` keeps `expander` active for Hub resolution.
+        let skipped_true =
+            skipped_on_demand_slots(&h3_iface, "generate", &json!({"prompt_upsampling": true}));
+        assert!(
+            !skipped_true.contains("expander"),
+            "opt-in prompt_upsampling=true must resolve expander: {skipped_true:?}"
+        );
+
+        // `Value::Null` (e.g. warm sets with no request input) skips nothing.
+        assert!(skipped_on_demand_slots(&h3_iface, "generate", &Value::Null).is_empty());
+
+        // Fibo 2.0 default requests skip both `upsampler` and `edit_upsampler` on-demand slots.
+        let fibo = api::builtins::find("fibo-2").expect("fibo-2 builtin");
+        let fibo_iface = fibo.interface_value();
+        for ep in ["generate", "generate_turbo", "image"] {
+            let skipped = skipped_on_demand_slots(&fibo_iface, ep, &json!({}));
+            assert!(
+                skipped.contains("upsampler") && skipped.contains("edit_upsampler"),
+                "fibo-2/{ep} default request must skip upsampler and edit_upsampler: {skipped:?}"
+            );
+        }
+
+        // Resolution cache keys must differ between `prompt_upsampling: false` and `true`.
+        let inst = Installation {
+            alias: "h3-alias".into(),
+            package: "_/minimax-h3-image".into(),
+            release: h3.release.into(),
+            interface: serde_json::to_vec(&h3_iface).unwrap(),
+            ..Default::default()
+        };
+        let mut req_off = Request {
+            run: String::new(),
+            source: None,
+            package: "_/minimax-h3-image".into(),
+            release: h3.release.into(),
+            digest: String::new(),
+            installed: None,
+            owner: String::new(),
+            providers: Providers::default(),
+            entrypoint: "generate".into(),
+            choices: Vec::new(),
+            gpus: 1,
+            lane: String::new(),
+            order: 0,
+            card: None,
+            wasm_object: None,
+            input: json!({"prompt_upsampling": false}),
+        };
+        let key_off = Publisher::resolution_key(&inst, &req_off, "1x[sm90]", 1).unwrap();
+        req_off.input = json!({"prompt_upsampling": true});
+        let key_on = Publisher::resolution_key(&inst, &req_off, "1x[sm90]", 1).unwrap();
+        assert_ne!(key_off, key_on);
     }
 }

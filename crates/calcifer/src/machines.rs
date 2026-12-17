@@ -343,6 +343,24 @@ impl Machines {
         lock(&self.seen).get(name).filter(|seen| seen.streaming && seen.unreachable.is_none()).and_then(|seen| seen.frame.clone())
     }
 
+    /// Hub origin of an active remote rental machine (`MachineKind::Rental`), or `None` for local,
+    /// peer, or ended machines.
+    pub(crate) fn rental_hub(&self, name: &str) -> Option<String> {
+        if name == "local" {
+            return None;
+        }
+        let row = self.store().machine(name).ok()??;
+        if row.kind != MachineKind::Rental || row.state == MachineState::Ended {
+            return None;
+        }
+        let hub = row.hub.trim();
+        if hub.is_empty() {
+            Some(self.hubs.default_origin())
+        } else {
+            Some(hub.to_owned())
+        }
+    }
+
     /// Its Status stream ended or broke.
     fn stream_closed(&self, name: &str) {
         if let Some(seen) = lock(&self.seen).get_mut(name) {

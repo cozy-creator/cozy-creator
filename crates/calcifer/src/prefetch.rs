@@ -157,6 +157,8 @@ pub(crate) struct Lists {
     pinned: Mutex<HashMap<(String, String), Pinned>>,
     /// By machine and what an item makes ready (`identity`): its guess's failed tries, until it is ready or a new guess.
     tries: Mutex<HashMap<(String, String), Tries>>,
+    /// Active remote rentals (`>= 24 GiB` VRAM) eligible for background `qwen4` prompt-rewriter prefetch.
+    rental_qwen4: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -357,14 +359,24 @@ impl Lists {
             self.send(machines);
         }
         let Some(frame) = machines.frame(machine) else { return };
-        let concerned = {
+        let qwen4_eligible = machines.rental_hub(machine).is_some()
+            && eligible_for_qwen4_prefetch(true, &frame);
+        let qwen4_changed = {
+            let mut rentals = lock(&self.rental_qwen4);
+            if qwen4_eligible {
+                rentals.insert(machine.to_owned())
+            } else {
+                rentals.remove(machine)
+            }
+        };
+        let concerned = qwen4_eligible || {
             let planned = lock(&self.planned);
             planned.contains_key(machine)
                 || planned.values().flat_map(|lists| lists.values().flatten()).any(|listed| listed.fits.iter().any(|fits| fits == machine))
                 || lock(&self.guessed).values().flatten().any(|guess| guess.machine == machine)
         };
         let sent = lock(&self.sent).get(machine).map(|sent| sent.boot.clone());
-        if sent == Some(started(&frame)) || (sent.is_none() && !concerned) {
+        if !qwen4_changed && (sent == Some(started(&frame)) || (sent.is_none() && !concerned)) {
             return;
         }
         lock(&self.sent).remove(machine);
@@ -413,9 +425,10 @@ impl Lists {
             }
         }
         machines.calcifer.carry_ahead(files);
-        // Each machine planned or guessed on, sent before, or able to run what's planned: an idle one may prepare it.
+        // Each machine planned or guessed on, sent before, eligible for rental Qwen4 prefetch, or able to run what's planned: an idle one may prepare it.
         let mut names: Vec<String> = planned.keys().cloned().collect();
         names.extend(lock(&self.sent).keys().cloned());
+        names.extend(lock(&self.rental_qwen4).iter().cloned());
         names.extend(planned.values().flat_map(|lists| lists.values().flatten()).flat_map(|listed| listed.fits.iter().cloned()));
         names.extend(guessed.iter().map(|guess| guess.machine.clone()));
         names.sort();
@@ -448,8 +461,13 @@ impl Lists {
                 .collect();
             pinned.sort_by_key(|pinned| pinned.since);
             let pinned = pinned.into_iter().map(|pinned| (pinned.hub, v1::Predicted { key: String::new(), ..pinned.item }));
+            let qwen4_default = machines
+                .rental_hub(&name)
+                .filter(|_| eligible_for_qwen4_prefetch(true, frame))
+                .and_then(|hub| default_qwen4_prepare_item().map(|item| (hub, item)));
             let asked = (guessed.iter().filter(|guess| guess.machine == name).map(|guess| (guess.hub.clone(), guess.item.clone())))
-                .chain(demand_map.remove(&name).unwrap_or_default());
+                .chain(demand_map.remove(&name).unwrap_or_default())
+                .chain(qwen4_default);
             for (hub, item) in pinned.chain(asked) {
                 let made = identity(&item);
                 if !prepare.iter().any(|(held, ..)| *held == made) {
@@ -802,6 +820,68 @@ fn line(message: &str) -> String {
         Some((at, _)) => format!("{}…", &said[..at]),
         None => said,
     }
+}
+
+/// Minimum per-GPU VRAM required to auto-prefetch the default Qwen4 universal prompt rewriter
+/// in the background on a ready remote GPU rental (`>= 24 GiB`).
+pub(crate) const QWEN4_PREFETCH_MIN_VRAM_BYTES: u64 = 24 * 1024 * 1024 * 1024;
+
+/// Whether a remote rental machine's latest status frame qualifies for low-priority background
+/// prefetch of the default `qwen4` universal prompt-rewriter checkpoint.
+pub(crate) fn eligible_for_qwen4_prefetch(is_rental: bool, frame: &v1::StatusFrame) -> bool {
+    if !is_rental
+        || frame.broken.is_some()
+        || frame.booting.is_some()
+        || frame.node.phase != v1::NodePhase::Ready
+    {
+        return false;
+    }
+    if frame.disk.as_ref().map_or(u64::MAX, v1::Disk::room) == 0 {
+        return false;
+    }
+    let (serving, _) = frame_serving_and_busy(frame);
+    if serving == 0 {
+        return false;
+    }
+    frame.gpus.iter().any(|gpu| {
+        if !gpu.out_of_service.is_empty() {
+            return false;
+        }
+        let effective = if gpu.memory_limit_bytes > 0 {
+            gpu.memory_limit_bytes.min(gpu.memory_bytes)
+        } else {
+            gpu.memory_bytes
+        };
+        effective >= QWEN4_PREFETCH_MIN_VRAM_BYTES
+    })
+}
+
+/// Builds the low-priority `PUT /v1/prepare` item for `qwen4/ask`, sourcing both package metadata
+/// and the default checkpoint ref directly from the embedded `qwen4` built-in manifest.
+pub(crate) fn default_qwen4_prepare_item() -> Option<v1::Predicted> {
+    let builtin = api::builtins::find("qwen4")?;
+    let checkpoint = crate::vlm::default_qwen4_checkpoint();
+    let (model, release) = checkpoint.split_once('@').unwrap_or((checkpoint, ""));
+    Some(v1::Predicted {
+        key: String::new(),
+        spec: v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Release(v1::Release {
+                package: builtin.package.to_owned(),
+                release: builtin.release.to_owned(),
+                ..Default::default()
+            })),
+            entrypoint: "ask".to_owned(),
+            models: vec![v1::ModelChoice {
+                parameter: "ask.models.model".to_owned(),
+                model: model.to_owned(),
+                release: release.to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        interface: None,
+    })
 }
 
 /// Maximum number of idle peer machines that receive speculative walk-demand prefetch for a single
@@ -1298,5 +1378,69 @@ mod demand_tests {
         assert!(assigned.is_empty());
         assert_eq!(withheld_notes.len(), 1);
         assert_eq!(withheld_notes[0].2, "added-peer");
+    }
+
+    #[test]
+    fn qwen4_prefetch_eligibility_requires_ready_remote_rental_with_at_least_24_gib_vram() {
+        let mut h100 = ready_frame(1, &[]);
+        assert!(eligible_for_qwen4_prefetch(true, &h100));
+        // Local or non-rental machines never receive remote-rental auto-prefetch.
+        assert!(!eligible_for_qwen4_prefetch(false, &h100));
+
+        // 24 GiB passes; 16 GiB is skipped.
+        h100.gpus[0].memory_bytes = 24 << 30;
+        assert!(eligible_for_qwen4_prefetch(true, &h100));
+        h100.gpus[0].memory_bytes = 16 << 30;
+        assert!(!eligible_for_qwen4_prefetch(true, &h100));
+
+        // VRAM memory limit below 24 GiB suppresses prefetch even on an 80 GiB GPU.
+        h100.gpus[0].memory_bytes = 80 << 30;
+        h100.gpus[0].memory_limit_bytes = 16 << 30;
+        assert!(!eligible_for_qwen4_prefetch(true, &h100));
+        h100.gpus[0].memory_limit_bytes = 0;
+
+        // Booting, broken, non-Ready, or out-of-service GPUs are ineligible.
+        let mut booting = h100.clone();
+        booting.booting = Some(v1::Booting { step: "sidecars".into(), ..Default::default() });
+        assert!(!eligible_for_qwen4_prefetch(true, &booting));
+
+        let mut not_ready = h100.clone();
+        not_ready.node.phase = v1::NodePhase::Booting;
+        assert!(!eligible_for_qwen4_prefetch(true, &not_ready));
+
+        let mut broken = h100.clone();
+        broken.broken = Some(v1::Broken { code: "gpus_unusable".into(), message: "broken".into() });
+        assert!(!eligible_for_qwen4_prefetch(true, &broken));
+
+        let mut oos = h100.clone();
+        oos.gpus[0].out_of_service = "fault".into();
+        oos.serving_gpus = 0;
+        assert!(!eligible_for_qwen4_prefetch(true, &oos));
+    }
+
+    #[test]
+    fn default_qwen4_prepare_item_tracks_builtin_single_source_of_truth() {
+        let builtin = api::builtins::find("qwen4").expect("qwen4 builtin");
+        let expected_ckpt = crate::vlm::default_qwen4_checkpoint();
+        let (expected_model, expected_release) =
+            expected_ckpt.split_once('@').expect("checkpoint has @release");
+
+        let item = default_qwen4_prepare_item().expect("qwen4 prepare item");
+        assert_eq!(item.spec.entrypoint, "ask");
+        match item.spec.source.as_ref() {
+            Some(v1::Source::Release(rel)) => {
+                assert_eq!(rel.package, builtin.package);
+                assert_eq!(rel.release, builtin.release);
+            }
+            other => panic!("expected release source, got {other:?}"),
+        }
+        assert_eq!(item.spec.models.len(), 1);
+        assert_eq!(item.spec.models[0].parameter, "ask.models.model");
+        assert_eq!(item.spec.models[0].model, expected_model);
+        assert_eq!(item.spec.models[0].release, expected_release);
+
+        // Identical items produce identical deduplication keys.
+        let item2 = default_qwen4_prepare_item().expect("qwen4 prepare item 2");
+        assert_eq!(identity(&item), identity(&item2));
     }
 }

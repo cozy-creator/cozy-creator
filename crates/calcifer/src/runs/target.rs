@@ -397,6 +397,31 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
             });
         }
     }
+    // Resolve unpinned built-in Strassen/LLM packages directly from their embedded manifest
+    // before consulting TensorHub so stale Hub release cards cannot shadow updated defaults,
+    // `on_demand`/`needs` rules, or newly added model slots. If `owned` is also plausible
+    // (two-segment `a/b` where `b` is not a callable of built-in `_/a`), fall through so a
+    // third-party package `a/b` can still resolve on the Hub.
+    if release.is_none()
+        && let Some((pkg, fn_name, Found { card, from, moved, cozy }, builtin)) =
+            builtin_fallback_for(&package, function.clone(), None)
+        && (owned.is_none()
+            || fn_name
+                .as_deref()
+                .is_none_or(|f| card.interface.callables.iter().any(|c| c.name == f)))
+    {
+        return Ok(Resolved::Release {
+            package: pkg,
+            function: fn_name,
+            card,
+            release,
+            from,
+            moved,
+            cozy,
+            wasm: None,
+            builtin_card: Some(builtin),
+        });
+    }
     let held = match on {
         Some(on) => Some(crate::stages::stage("machine", Held::read(api, hub, on, wake)).await),
         None => None,

@@ -257,7 +257,7 @@ fn run_machine(
     )?;
     if rental {
         boot.at("rc-autoupdate");
-        crate::machine::rc_autoupdate::sync_on_boot(&paths, &updates, runtime.handle(), rental, dev);
+        crate::machine::rc_autoupdate::sync_cozy_on_boot_entry(&paths, &updates, runtime.handle(), rental, dev);
     }
     let (readiness, committing) = (identity.readiness.clone(), updates.clone());
     std::thread::Builder::new()
@@ -308,7 +308,18 @@ fn run_machine(
     if let Some(broken) = &broken {
         lifecycle.broken(&broken.message);
     }
-    let sidecar_env = if !rental && !gpus.is_empty() && broken.is_none() {
+    if rental {
+        boot.at("rc-autoupdate");
+        crate::machine::rc_autoupdate::sync_strassen_on_boot(
+            &paths,
+            &updates,
+            &gpus,
+            runtime.handle(),
+            rental,
+            dev,
+        );
+    }
+    let sidecar_env = if !gpus.is_empty() && broken.is_none() {
         boot.at("sidecars");
         crate::machine::local_sidecars::ensure_on_boot(
             &paths,
@@ -318,6 +329,7 @@ fn run_machine(
             runtime.handle(),
             Some(hub_url.as_str()),
             dev,
+            rental,
         )
     } else {
         None
@@ -362,6 +374,20 @@ fn run_machine(
             store,
         )?)?;
         if let Some(pool) = service.pool() {
+            if !gpus.is_empty() && broken.is_none() {
+                if let Some(healer) = crate::machine::local_sidecars::SidecarHealer::new(
+                    paths.clone(),
+                    grant.home.clone(),
+                    Arc::clone(&updates),
+                    gpus.clone(),
+                    runtime.handle().clone(),
+                    Some(hub_url.clone()),
+                    dev,
+                    rental,
+                ) {
+                    pool.set_sidecar_healer(Arc::new(healer));
+                }
+            }
             let pool = Arc::downgrade(&pool);
             updates.on_retire_native(Arc::new(move || {
                 pool.upgrade().map_or(Ok(()), |pool| pool.retire_native_executors())
