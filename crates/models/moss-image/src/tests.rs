@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::model::{GenerateRequest, ReferenceMedia, ReferenceRole, TaskKind};
+use crate::MossImageGenerateRequest;
+use strassen::model::{ReferenceMedia, ReferenceRole, TaskKind};
 use strassen::nn::{self, LinearPrologue};
 use strassen::scheduler::MossSnappedSchedule;
 use strassen::weights::WeightLoader;
@@ -451,13 +452,13 @@ fn moss_geometry_hash_distinguishes_mode_cfg_and_skip_layers() {
 
 #[test]
 fn moss_pipeline_endpoint_router() {
-    let req_t2i = GenerateRequest::text_to_image(32, 32, 2);
+    let req_t2i = MossImageGenerateRequest::text_to_image(32, 32, 2);
     assert_eq!(
         MossImagePipeline::resolve_endpoint(&req_t2i),
         MossEndpoint::TextToImage
     );
 
-    let mut req_edit = GenerateRequest::text_to_image(32, 32, 2).with_task(TaskKind::ImageEdit);
+    let mut req_edit = MossImageGenerateRequest::text_to_image(32, 32, 2).with_task(TaskKind::ImageEdit);
     req_edit
         .references
         .push(ReferenceMedia::image(ReferenceRole::Subject, vec![0; 16], 16, 16));
@@ -466,7 +467,7 @@ fn moss_pipeline_endpoint_router() {
         MossEndpoint::Edit
     );
 
-    let mut req_ctrl = GenerateRequest::text_to_image(32, 32, 2).with_task(TaskKind::ImageEdit);
+    let mut req_ctrl = MossImageGenerateRequest::text_to_image(32, 32, 2).with_task(TaskKind::ImageEdit);
     req_ctrl
         .references
         .push(ReferenceMedia::image(ReferenceRole::Canny, vec![0; 16], 16, 16));
@@ -475,7 +476,7 @@ fn moss_pipeline_endpoint_router() {
         MossEndpoint::Control
     );
 
-    let mut req_i2i = GenerateRequest::text_to_image(32, 32, 2).with_task(TaskKind::ImageEdit);
+    let mut req_i2i = MossImageGenerateRequest::text_to_image(32, 32, 2).with_task(TaskKind::ImageEdit);
     req_i2i.references.push(
         ReferenceMedia::image(ReferenceRole::StartFrame, vec![0; 16], 16, 16).with_weight(0.6),
     );
@@ -484,7 +485,7 @@ fn moss_pipeline_endpoint_router() {
         MossEndpoint::ImageToImage
     );
 
-    let req_up = GenerateRequest::text_to_image(32, 32, 2).with_task(TaskKind::Upscale);
+    let req_up = MossImageGenerateRequest::text_to_image(32, 32, 2).with_task(TaskKind::Upscale);
     assert_eq!(
         MossImagePipeline::resolve_endpoint(&req_up),
         MossEndpoint::Upscale

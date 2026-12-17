@@ -21,6 +21,7 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod clip;
 pub mod fixture;
 pub mod hires;
 pub mod manifest;

@@ -17,8 +17,7 @@ use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::model::{
-    GenerateOutput, GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, RunCallbacks,
-    TaskKind,
+    GenerateOutput, LoraSpec, ReferenceMedia, ReferenceRole, RunCallbacks, TaskKind,
 };
 use strassen::nn::{
     self, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
@@ -1433,7 +1432,54 @@ impl Flux3Transformer2DModel {
 // Flux3KleinPipeline (Flux3AlphaSchedule + Shared AutoencoderKLFlux2)
 // ============================================================================
 
-/// Standard [`strassen::model::Pipeline`] implementation for FLUX.3 Image Klein
+/// Typed generation request consumed by [`Flux3KleinPipeline::generate`].
+#[derive(Debug, Clone)]
+pub struct Flux3KleinGenerateRequest {
+    pub task: TaskKind,
+    pub width: u32,
+    pub height: u32,
+    pub steps: usize,
+    pub guidance: f32,
+    pub seed: u64,
+    pub turbo: bool,
+    pub prompt: Option<String>,
+    pub neg_prompt: Option<String>,
+    pub prompt_embeds: Option<Tensor>,
+    pub neg_prompt_embeds: Option<Tensor>,
+    pub references: Vec<ReferenceMedia>,
+    pub loras: Vec<LoraSpec>,
+    pub quant_policy: strassen::adapter::QuantPolicy,
+    pub attn_policy: strassen::adapter::AttentionPolicy,
+}
+
+impl Flux3KleinGenerateRequest {
+    pub fn text_to_image(width: u32, height: u32, steps: usize) -> Self {
+        Self {
+            task: TaskKind::TextToImage,
+            width,
+            height,
+            steps,
+            guidance: 4.0,
+            seed: 0,
+            turbo: false,
+            prompt: None,
+            neg_prompt: None,
+            prompt_embeds: None,
+            neg_prompt_embeds: None,
+            references: Vec::new(),
+            loras: Vec::new(),
+            quant_policy: strassen::adapter::QuantPolicy::auto(),
+            attn_policy: strassen::adapter::AttentionPolicy::auto(),
+        }
+    }
+
+    pub fn with_task(mut self, task: TaskKind) -> Self {
+        self.task = task;
+        self
+    }
+}
+
+/// Typed inference pipeline for FLUX.3 Image Klein (`TextToImage` / `ImageEdit` / `Upscale`).
 /// (`TextToImage`, `ImageEdit`, and `Upscale`) supporting:
 /// - `generate`: Base CFG 4.0 (50 steps, `flow_map=false`, condition caching)
 /// - `generate_turbo`: Distilled flow-map (16 steps, `flow_map=true`, `target_timestep_embedder`)
@@ -1574,7 +1620,7 @@ impl Flux3KleinPipeline {
             .map_or(FLUX3_PATCH_PX, Flux2Vae::patch_px)
     }
 
-    fn build_effective_loras(&self, req: &GenerateRequest) -> strassen::Result<Arc<LoraSet>> {
+    fn build_effective_loras(&self, req: &Flux3KleinGenerateRequest) -> strassen::Result<Arc<LoraSet>> {
         if req.loras.is_empty() {
             return Ok(Arc::clone(&self.loras));
         }
@@ -1698,24 +1744,25 @@ impl Flux3KleinPipeline {
             media.bytes.len()
         )))
     }
-}
-
-impl Pipeline for Flux3KleinPipeline {
-    fn family(&self) -> &'static str {
+    pub fn family(&self) -> &'static str {
         "flux3-klein"
     }
 
-    fn variant(&self) -> &str {
+    pub fn variant(&self) -> &str {
         &self.variant_label
     }
 
-    fn supported_tasks(&self) -> &[TaskKind] {
+    pub fn supported_tasks(&self) -> &[TaskKind] {
         &[TaskKind::TextToImage, TaskKind::ImageEdit, TaskKind::Upscale]
     }
 
-    fn generate(
+    pub fn supports_task(&self, task: TaskKind) -> bool {
+        self.supported_tasks().contains(&task)
+    }
+
+    pub fn generate(
         &mut self,
-        req: &GenerateRequest,
+        req: &Flux3KleinGenerateRequest,
         cb: &mut dyn RunCallbacks,
     ) -> strassen::Result<GenerateOutput> {
         if !self.supports_task(req.task) {

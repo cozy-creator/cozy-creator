@@ -19,14 +19,15 @@ use std::time::Instant;
 
 use moss_image::{
     LayoutRegion, MOSS_DEFAULT_GUIDANCE, MOSS_DEFAULT_STEPS, MOSS_EDIT_DEFAULT_GUIDANCE,
-    MOSS_EDIT_DEFAULT_STEPS, MOSS_MAX_REFERENCES, MossImagePipeline, compile_layout_prompt,
+    MOSS_EDIT_DEFAULT_STEPS, MOSS_MAX_REFERENCES, MossImageGenerateRequest, MossImagePipeline,
+    compile_layout_prompt,
     load_moss_loras_from_checkpoint, resolve_moss_edit_dimensions, resolve_moss_lora_component,
 };
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::model::{GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, TaskKind};
+use strassen::model::{ReferenceMedia, ReferenceRole, TaskKind};
 use crate::dispatch::ModelFamily;
 use strassen::tensor::DType;
 use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
@@ -932,7 +933,7 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
             return Ok((Vec::new(), None, true, peak_vram_bytes));
         }
         let img_seed = params.seed.wrapping_add(u64::from(img_idx));
-        let mut gen_req = GenerateRequest::text_to_image(
+        let mut gen_req = MossImageGenerateRequest::text_to_image(
             effective_width,
             effective_height,
             effective_steps.max(1),
@@ -1711,7 +1712,7 @@ mod tests {
         assert!((extras.controls[0].strength - 0.85).abs() < 1e-6);
 
         // 2. Verify `MossImagePipeline::resolve_endpoint` chooses `MossEndpoint::Control`!
-        let mut gen_req = GenerateRequest::text_to_image(1024, 1024, 30);
+        let mut gen_req = MossImageGenerateRequest::text_to_image(1024, 1024, 30);
         gen_req.references.push(ReferenceMedia::image(
             extras.controls[0].kind.reference_role(),
             vec![0u8; 16 * 16 * 3],

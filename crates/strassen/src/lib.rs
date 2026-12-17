@@ -48,7 +48,7 @@ pub mod prelude {
     pub use crate::engine::{Engine, EngineConfig};
     pub use crate::graph::StepGraph;
     pub use crate::internal::kernels::{QuantLane, SmArch};
-    pub use crate::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
+    pub use crate::model::{GenerateOutput, RunCallbacks, TaskKind};
     pub use crate::tensor::{DType, Layout, Tensor};
     pub use crate::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
     pub use crate::{Error, Result};

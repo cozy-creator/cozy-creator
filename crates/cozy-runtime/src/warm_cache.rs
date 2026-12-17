@@ -1221,7 +1221,7 @@ macro_rules! define_warm_runner {
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 define_warm_runner! {
-    Flux2(crate::flux2_app::WarmFlux2Runner),
+    ModelApp(crate::model_app::WarmModelAppRunner),
     Sdxl(crate::sdxl_app::WarmSdxlRunner),
     #[cfg(feature = "cuda")]
     PH3Image(crate::p_h3_image_app::WarmPH3ImageRunner),
@@ -1250,11 +1250,7 @@ define_warm_runner! {
     #[cfg(feature = "cuda")]
     RelayVsr(crate::relayvsr_app::WarmRelayVsrRunner),
     #[cfg(feature = "cuda")]
-    BiRefNet(crate::birefnet_app::WarmBiRefNetRunner),
-    #[cfg(feature = "cuda")]
     FaceIdentity(crate::face_identity_app::WarmFaceIdentityRunner),
-    #[cfg(feature = "cuda")]
-    UpscaleDat2(crate::upscale_dat2_app::WarmUpscaleDat2Runner),
     #[cfg(feature = "cuda")]
     Anima(crate::anima_app::WarmAnimaRunner),
     #[cfg(feature = "cuda")]
@@ -1273,8 +1269,9 @@ impl WarmRunner {
     /// non-VMM GPU allocations under `WarmResidency::HostRam`.
     pub(crate) fn supports_host_ram_demotion(&self) -> bool {
         match self {
+            Self::ModelApp(r) => r.supports_host_ram_demotion(),
             #[cfg(feature = "cuda")]
-            Self::BiRefNet(_) | Self::FaceIdentity(_) | Self::UpscaleDat2(_) => false,
+            Self::FaceIdentity(_) => false,
             _ => {
                 #[cfg(feature = "cuda")]
                 {

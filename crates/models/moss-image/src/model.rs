@@ -21,8 +21,7 @@ use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::model::{
-    GenerateOutput, GenerateRequest, Pipeline, ReferenceMedia, ReferenceRole, RunCallbacks,
-    TaskKind,
+    GenerateOutput, LoraSpec, ReferenceMedia, ReferenceRole, RunCallbacks, TaskKind,
 };
 use strassen::nn::{
     self, AttnSpec, Attention, KvCacheOp, Linear, LinearPrologue, RMSNorm, RopeLayout, RopeTable,
@@ -1451,8 +1450,55 @@ impl MOSSImageTransformer {
     }
 }
 
+/// Typed generation request consumed by [`MossImagePipeline::generate`].
+#[derive(Debug, Clone)]
+pub struct MossImageGenerateRequest {
+    pub task: TaskKind,
+    pub width: u32,
+    pub height: u32,
+    pub steps: usize,
+    pub guidance: f32,
+    pub seed: u64,
+    pub turbo: bool,
+    pub prompt: Option<String>,
+    pub neg_prompt: Option<String>,
+    pub prompt_embeds: Option<Tensor>,
+    pub neg_prompt_embeds: Option<Tensor>,
+    pub references: Vec<ReferenceMedia>,
+    pub loras: Vec<LoraSpec>,
+    pub quant_policy: QuantPolicy,
+    pub attn_policy: AttentionPolicy,
+}
+
+impl MossImageGenerateRequest {
+    pub fn text_to_image(width: u32, height: u32, steps: usize) -> Self {
+        Self {
+            task: TaskKind::TextToImage,
+            width,
+            height,
+            steps,
+            guidance: 4.0,
+            seed: 0,
+            turbo: false,
+            prompt: None,
+            neg_prompt: None,
+            prompt_embeds: None,
+            neg_prompt_embeds: None,
+            references: Vec::new(),
+            loras: Vec::new(),
+            quant_policy: QuantPolicy::auto(),
+            attn_policy: AttentionPolicy::auto(),
+        }
+    }
+
+    pub fn with_task(mut self, task: TaskKind) -> Self {
+        self.task = task;
+        self
+    }
+}
+
 // ============================================================================
-// Standard `strassen::model::Pipeline` Implementation (`MossImagePipeline`)
+// Typed Inference Pipeline (`MossImagePipeline`)
 // ============================================================================
 
 /// Geometry key determining whether cached persistent staging buffers, `MossStepState`,
@@ -1625,9 +1671,9 @@ impl MossImagePipeline {
         self.schedule
     }
 
-    /// Route a [`GenerateRequest`] to its canonical MOSS-Image endpoint
+    /// Route a [`MossImageGenerateRequest`] to its canonical MOSS-Image endpoint
     /// (`text_to_image` / `edit` / `control` / `image_to_image` / `upscale`).
-    pub fn resolve_endpoint(req: &GenerateRequest) -> MossEndpoint {
+    pub fn resolve_endpoint(req: &MossImageGenerateRequest) -> MossEndpoint {
         if req.task == TaskKind::Upscale {
             return MossEndpoint::Upscale;
         }
@@ -1664,7 +1710,7 @@ impl MossImagePipeline {
         self.vae.as_ref().map_or(MOSS_PATCH_PX, MossVae::patch_px)
     }
 
-    fn build_effective_loras(&self, req: &GenerateRequest) -> strassen::Result<Arc<LoraSet>> {
+    fn build_effective_loras(&self, req: &MossImageGenerateRequest) -> strassen::Result<Arc<LoraSet>> {
         if req.loras.is_empty() {
             return Ok(Arc::clone(&self.loras));
         }
@@ -1775,24 +1821,25 @@ impl MossImagePipeline {
             media.bytes.len()
         )))
     }
-}
-
-impl Pipeline for MossImagePipeline {
-    fn family(&self) -> &'static str {
+    pub fn family(&self) -> &'static str {
         "moss-image"
     }
 
-    fn variant(&self) -> &str {
+    pub fn variant(&self) -> &str {
         &self.variant_label
     }
 
-    fn supported_tasks(&self) -> &[TaskKind] {
+    pub fn supported_tasks(&self) -> &[TaskKind] {
         &[TaskKind::TextToImage, TaskKind::ImageEdit, TaskKind::Upscale]
     }
 
-    fn generate(
+    pub fn supports_task(&self, task: TaskKind) -> bool {
+        self.supported_tasks().contains(&task)
+    }
+
+    pub fn generate(
         &mut self,
-        req: &GenerateRequest,
+        req: &MossImageGenerateRequest,
         cb: &mut dyn RunCallbacks,
     ) -> strassen::Result<GenerateOutput> {
         if !self.supports_task(req.task) {

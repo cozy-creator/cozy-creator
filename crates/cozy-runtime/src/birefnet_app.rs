@@ -8,25 +8,34 @@
 //!   custom RGB composite, or grayscale alpha matte.
 //! - Pure-Rust RGBA/RGB PNG or lossless WebP encoding and Engine spool custody.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-#[cfg(any(feature = "cuda", test))]
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use birefnet::{BiRefNet, RgbImage, composite_on_rgb};
 use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
-use crate::dispatch::ModelFamily;
-use strassen::Result;
+use crate::dispatch::{ModelFamily, ResolvedModel};
+use strassen::engine::Engine;
+#[cfg(feature = "cuda")]
+use strassen::engine::EngineConfig;
+use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
 
+use crate::llm_client::LlmHiddenStateQuery;
 use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgba_with_format,
+};
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
 };
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
@@ -34,15 +43,7 @@ use crate::server::{
 use crate::warm_cache::WarmRunnerKey;
 
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
-#[cfg(feature = "cuda")]
-use birefnet::BiRefNetConfig;
-#[cfg(feature = "cuda")]
-use strassen::engine::{Engine, EngineConfig};
-#[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
-#[cfg(feature = "cuda")]
-use tensorfs::store::Checkpoint;
 
 /// Desired output rendering mode for `birefnet`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +71,29 @@ impl BiRefNetOutputMode {
     }
 }
 
+/// Strict serde wire schema for `birefnet` (`#[serde(deny_unknown_fields)]` enforces internal
+/// host/manifest invariants so unknown Invoke fields are refused loudly, `cr-362`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BiRefNetWireRequest {
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    picture: Option<Value>,
+    #[serde(default)]
+    input: Option<Value>,
+    #[serde(default)]
+    output_mode: Option<Value>,
+    #[serde(default)]
+    mode: Option<Value>,
+    #[serde(default)]
+    white_background: Option<Value>,
+    #[serde(default)]
+    background_rgb: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+}
+
 /// Validated `birefnet` request parsed during `PrepareRequest` / `Invoke`.
 #[derive(Debug, Clone)]
 pub struct BiRefNetRequest {
@@ -78,27 +102,39 @@ pub struct BiRefNetRequest {
     pub output_format: ImageFormat,
 }
 
+impl<'de> Deserialize<'de> for BiRefNetRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        Self::from_payload(&raw, "remove_background", &StagedInputs::empty())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 impl BiRefNetRequest {
     pub fn from_payload(
         payload: &Value,
         _entrypoint: &str,
         staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
-        let obj = payload
-            .as_object()
-            .ok_or_else(|| "birefnet request payload must be a JSON object".to_owned())?;
+        let sanitized = strip_unconsumed_host_fields(payload, &[]);
+        let wire: BiRefNetWireRequest = serde_json::from_value(sanitized)
+            .map_err(|e| format!("invalid birefnet request: {e}"))?;
 
-        let img_val = obj
-            .get("image")
-            .or_else(|| obj.get("picture"))
-            .or_else(|| obj.get("input"))
+        let img_val = wire
+            .image
+            .as_ref()
+            .or(wire.picture.as_ref())
+            .or(wire.input.as_ref())
             .filter(|v| !v.is_null())
             .ok_or_else(|| {
                 "birefnet requires an input image (`image`, `picture`, or `input`)".to_owned()
             })?;
         let image = ImageInputSource::from_json(img_val, staged, "image")?;
 
-        let output_mode = if let Some(bg_val) = obj.get("background_rgb").filter(|v| !v.is_null()) {
+        let output_mode = if let Some(bg_val) = wire.background_rgb.as_ref().filter(|v| !v.is_null()) {
             let arr = bg_val
                 .as_array()
                 .filter(|a| a.len() == 3)
@@ -111,16 +147,17 @@ impl BiRefNetRequest {
                     .ok_or_else(|| "`background_rgb` entries must be integers in 0..=255".to_owned())?;
             }
             BiRefNetOutputMode::CustomRgb(rgb)
-        } else if let Some(explicit_white) = obj.get("white_background").and_then(Value::as_bool) {
+        } else if let Some(explicit_white) = wire.white_background.as_ref().and_then(Value::as_bool) {
             if explicit_white {
                 BiRefNetOutputMode::WhiteBackground
             } else {
                 BiRefNetOutputMode::RgbaCutout
             }
         } else {
-            match obj
-                .get("output_mode")
-                .or_else(|| obj.get("mode"))
+            match wire
+                .output_mode
+                .as_ref()
+                .or(wire.mode.as_ref())
                 .and_then(Value::as_str)
             {
                 None | Some("") | Some("white") | Some("white_background") => {
@@ -138,9 +175,7 @@ impl BiRefNetRequest {
             }
         };
 
-        // Owner decision (2026-12-13): default to lossless WebP matching `builtins/birefnet.json`
-        // (`media_types: ["image/webp"]`) and `packages/birefnet/birefnet/__init__.py:60`.
-        let output_format = match obj.get("output_format").and_then(Value::as_str) {
+        let output_format = match wire.output_format.as_ref().and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
         };
@@ -180,7 +215,7 @@ pub struct BiRefNetOutput {
 }
 
 /// Execute `birefnet` against a pre-loaded [`BiRefNet`] model (works identically on CPU and CUDA).
-pub fn execute_birefnet_with_model<W: Write>(
+pub fn execute_birefnet_with_model<W: Write + ?Sized>(
     request_id: &str,
     req: &BiRefNetRequest,
     model: &BiRefNet,
@@ -280,77 +315,136 @@ pub(crate) fn build_birefnet_warm_key(
     .with_flag("sidecar", sidecar_path.display().to_string())
 }
 
-/// Cached resident BiRefNet GPU runner held in `LoadedConstruction.warm_runner` across warm invokes
-/// (`Engine` + resident `BiRefNet` weights + reusable `StepCtx`).
-#[cfg(feature = "cuda")]
-pub(crate) struct WarmBiRefNetRunner {
-    _engine: Arc<Engine>,
+/// Cached resident BiRefNet GPU runner owned by the host [`ConstructionWarmCache`] (`cr-362`).
+///
+/// Returns `supports_host_ram_demotion() == false` because BiRefNet weights are non-VMM FP32
+/// allocations that must be dropped to free GPU VRAM on host-RAM demotion.
+pub struct WarmBiRefNetRunner {
+    engine: Arc<Engine>,
     model: BiRefNet,
     ctx: StepCtx,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmBiRefNetRunner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self._engine.release_ephemeral_buffers();
-        self._engine.reclaim_own_vmm_weights();
+impl Runner for WarmBiRefNetRunner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        vec![Arc::clone(&self.engine)]
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self._engine)]
+    fn supports_host_ram_demotion(&self) -> bool {
+        false
+    }
+
+    fn release_ephemera(&mut self) {
+        self.engine.release_ephemeral_buffers();
+        self.engine.reclaim_own_vmm_weights();
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::BiRefNet` with unified [`ConstructionWarmCache`].
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_birefnet_real_gpu_pipeline<W: Write>(
-    request_id: &str,
-    req: &BiRefNetRequest,
-    checkpoint: Arc<Checkpoint>,
-    component_name: &str,
-    key_prefix: &str,
-    config: &BiRefNetConfig,
-    warm_cache: &ConstructionWarmCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> Result<BiRefNetOutput> {
-    let quant_policy = QuantPolicy::force_bf16();
-    let warm_key = build_birefnet_warm_key(
-        device,
-        vram_budget_bytes,
-        &checkpoint.id().sha256,
-        component_name,
-        key_prefix,
-        sidecar_path,
-        quant_policy.clone(),
-    );
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::BiRefNet(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::BiRefNet(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmBiRefNetRunner> {
+/// `ModelApp` implementation for `bi-ref-net` (`cr-362`).
+pub struct BiRefNetApp;
+
+const BIREFNET_ENTRYPOINTS: &[EntrypointSchema] = &[EntrypointSchema {
+    name: "remove_background",
+    aliases: &["", "cutout"],
+    fields: &[
+        "image",
+        "picture",
+        "input",
+        "output_mode",
+        "mode",
+        "white_background",
+        "background_rgb",
+        "output_format",
+    ],
+}];
+
+impl ModelApp for BiRefNetApp {
+    const FAMILY: &'static str = "bi-ref-net";
+    type Request = BiRefNetRequest;
+    type Runner = WarmBiRefNetRunner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: BIREFNET_ENTRYPOINTS,
+            supports_host_ram_demotion: false,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        _meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let req = BiRefNetRequest::from_payload(payload, entrypoint, staged)?;
+        Ok((req, Vec::new(), None))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.resolve_inputs(staged)
+    }
+
+    fn summary_features(req: &Self::Request, _meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        req.summary_features()
+    }
+
+    fn key(bind: &AppBinding<'_>, _req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        let (component_name, key_prefix) = match bind.model {
+            ResolvedModel::BiRefNet {
+                component_name,
+                key_prefix,
+                ..
+            } => (component_name.as_str(), key_prefix.as_str()),
+            _ => ("model", ""),
+        };
+        build_birefnet_warm_key(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &bind.primary_checkpoint.id().sha256,
+            component_name,
+            key_prefix,
+            ctx.sidecar_path,
+            QuantPolicy::force_bf16(),
+        )
+    }
+
+    fn load(bind: &AppBinding<'_>, _key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        let ResolvedModel::BiRefNet {
+            component_name,
+            config,
+            key_prefix,
+            ..
+        } = bind.model
+        else {
+            return Err(Error::Config("expected ResolvedModel::BiRefNet".into()));
+        };
+        #[cfg(feature = "cuda")]
+        {
             let engine = Engine::cuda(
                 EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
             )?;
             let base_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
-                checkpoint,
+                Arc::clone(&bind.primary_checkpoint),
                 component_name,
-                quant_policy,
+                QuantPolicy::force_bf16(),
             )?;
             let loader = if key_prefix.is_empty() {
                 base_loader
@@ -358,24 +452,54 @@ pub(crate) fn run_birefnet_real_gpu_pipeline<W: Write>(
                 base_loader.pp(key_prefix.trim_end_matches('.'))
             };
             let model = BiRefNet::from_loader(&loader, config.clone())?;
-            let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+            let step_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
             Ok(WarmBiRefNetRunner {
-                _engine: engine,
+                engine,
                 model,
-                ctx,
+                ctx: step_ctx,
             })
-        },
-    )?;
-    let res = execute_birefnet_with_model(
-        request_id,
-        req,
-        &lease.model,
-        &lease.ctx,
-        cancel_flag,
-        writer,
-    );
-    lease.finish_result(&res);
-    res
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (component_name, config, key_prefix, ctx);
+            Err(Error::Unsupported(
+                "BiRefNet requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
+
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        let request_id = ctx.request_id().to_owned();
+        let cancel = ctx.cancel_token();
+        let out = execute_birefnet_with_model(
+            &request_id,
+            &req,
+            &runner.model,
+            &runner.ctx,
+            &cancel,
+            ctx.writer_mut(),
+        )?;
+        if out.cancelled {
+            return Ok(AppOutputs::Cancelled {
+                peak_vram_bytes: out.peak_vram_bytes,
+            });
+        }
+        let mut extra = BTreeMap::new();
+        extra.insert("output_mode".into(), json!(req.output_mode.as_str()));
+        Ok(AppOutputs::SingleImage {
+            bytes: out.bytes,
+            media_type: out.media_type,
+            width: out.width,
+            height: out.height,
+            has_alpha: out.has_alpha,
+            extra_doc_fields: extra,
+            peak_vram_bytes: out.peak_vram_bytes,
+        })
+    }
 }
 
 /// Write `birefnet` cutout/composite artifact into `<spool>/image-0` and canonical `result.canonical`.

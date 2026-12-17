@@ -34,7 +34,6 @@ use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, ObjectFetcher, Store};
 
 use crate::anima_app::AnimaRequestExtras;
-use crate::birefnet_app::{BiRefNetRequest, write_birefnet_spool_outputs};
 use crate::dispatch::{ResolvedModel, resolve_model};
 use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityRequest, extract_face_identity_bindings,
@@ -47,11 +46,7 @@ use crate::ideogram_4_6_app::Ideogram46RequestExtras;
 use crate::hy_nomas_app::{HyNomasRequest, write_hy_nomas_spool_outputs};
 #[cfg(feature = "cuda")]
 use crate::ideogram_4_6_app::extract_ideogram46_lora_slots;
-#[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::flux2_app;
-use crate::flux2_app::{Flux2RequestExtras, default_flux2_guidance};
-#[cfg(any(feature = "cuda", feature = "metal"))]
-use crate::flux2_app::extract_flux2_lora_slots;
+use crate::flux2_app::default_flux2_guidance;
 use crate::flux3_klein_app::Flux3KleinRequestExtras;
 use crate::hidream_o1_app::HiDreamO1RequestExtras;
 #[cfg(feature = "cuda")]
@@ -60,8 +55,8 @@ use crate::hunyuan_image_3_app::HunyuanImage3RequestExtras;
 use crate::kandinsky_6_app::{Kandinsky6Request, write_kandinsky6_spool_outputs};
 use crate::krea2_app::Krea2RequestExtras;
 use crate::llm_client::{
-    CancelFlag, Flux2EncoderProfile, LlmClientConfig, LlmHiddenStateQuery, ModelNeedRelay,
-    Qwen3VlMode, SharedLlmClientCache, extract_checkpoint_digest,
+    CancelFlag, LlmClientConfig, LlmHiddenStateQuery, ModelNeedRelay, Qwen3VlMode,
+    SharedLlmClientCache, extract_checkpoint_digest,
 };
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use crate::llm_client::{CozyLlamaClient, LlmMemorySnapshot, WarmLoadedTeEntry};
@@ -77,6 +72,9 @@ use crate::minimax_h3_app::{
     write_minimax_h3_spool_outputs,
 };
 use crate::minimax_h3_image_app::MinimaxH3ImageRequest;
+use crate::model_app::{
+    AppBinding, AppOutputs, AppRegistry, LoadCtx, PrepareMeta, RunCtx, RunPolicies,
+};
 use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
 use crate::moss_image_app::MossImageRequestExtras;
 use crate::node_daemon::{DemotableLaneModel, GpuLaneScheduler, NodeDaemonState};
@@ -87,7 +85,6 @@ use crate::quantize::{self, QuantizeRequest};
 use crate::qwen_image_2_app::{QwenImage2RequestExtras, format_qwen_image_2_effective_prompt};
 use crate::relayvsr_app::{RelayVsrRequest, write_relayvsr_spool_outputs};
 use crate::sdxl_app::SdxlRequestExtras;
-use crate::upscale_dat2_app::{UpscaleDat2Request, write_upscale_dat2_spool_outputs};
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::vram_authority::{
     AdmissionAction, AdmissionPolicy, CudnnAndGraphPool, LlmSidecarResidency, SharedFlux2VaePool,
@@ -245,7 +242,7 @@ struct LoadFields {
 
 /// Output asset layout derived from `Start.package_interface` (default: `images` list).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum OutputSchema {
+pub enum OutputSchema {
     Single(String),
     List(String),
 }
@@ -748,7 +745,7 @@ fn minimax_h3_active_variant_name(
 
 /// Normalized image-generation parameters validated during `PrepareRequest`.
 #[derive(Debug, Clone)]
-pub(crate) struct GenerationParams {
+pub struct GenerationParams {
     pub(crate) prompt: String,
     pub(crate) negative_prompt: String,
     pub(crate) width: u32,
@@ -763,6 +760,16 @@ pub(crate) struct GenerationParams {
     /// recorded on the invoke reply `Frame.adjustments` (e.g. snapped explicit dimensions under
     /// `cr-366` or ignored `turbo=false` on distilled FLUX.2 Klein under `cm-003`).
     pub(crate) adjustments: Vec<Value>,
+}
+
+struct PreparedModelAppCall {
+    construction: String,
+    request: Box<dyn std::any::Any + Send>,
+    geometry: Option<DenoiseGeometry>,
+    adjustments: Vec<Value>,
+    pre_encode_query: Option<LlmHiddenStateQuery>,
+    #[allow(dead_code)]
+    cancelled: Arc<AtomicBool>,
 }
 
 struct PreparedCall {
@@ -790,16 +797,14 @@ struct PreparedCall {
     hidream_o1_extras: HiDreamO1RequestExtras,
     hunyuan_image_3_extras: HunyuanImage3RequestExtras,
     relayvsr: Option<RelayVsrRequest>,
-    upscale_dat2: Option<UpscaleDat2Request>,
-    birefnet: Option<BiRefNetRequest>,
     face_identity: Option<FaceIdentityRequest>,
-    flux2_extras: Flux2RequestExtras,
     sdxl_extras: SdxlRequestExtras,
     precomputed_hidden_states: Option<PathBuf>,
     cancelled: Arc<AtomicBool>,
 }
 
-pub(crate) struct GeneratedImage {
+#[derive(Debug, Clone)]
+pub struct GeneratedImage {
     pub(crate) png_bytes: Vec<u8>,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -2099,7 +2104,9 @@ pub struct ExecutorSession {
     constructions: BTreeMap<String, LoadedConstruction>,
     weightless_constructions: BTreeMap<String, WeightlessConstruction>,
     prepared: BTreeMap<String, PreparedCall>,
+    prepared_apps: BTreeMap<String, PreparedModelAppCall>,
     prepared_quantize: BTreeMap<String, PreparedQuantize>,
+    app_registry: AppRegistry,
     wasm_plugin: Option<Arc<CompiledWasmPlugin>>,
     wasm_constructions: BTreeSet<String>,
     wasm_prepared: BTreeMap<String, PreparedWasmCall>,
@@ -2304,7 +2311,9 @@ impl ExecutorSession {
             constructions: BTreeMap::new(),
             weightless_constructions: BTreeMap::new(),
             prepared: BTreeMap::new(),
+            prepared_apps: BTreeMap::new(),
             prepared_quantize: BTreeMap::new(),
+            app_registry: AppRegistry::default_builtin(),
             wasm_plugin: None,
             wasm_constructions: BTreeSet::new(),
             wasm_prepared: BTreeMap::new(),
@@ -2761,6 +2770,7 @@ impl ExecutorSession {
     fn poison_cuda_context(&mut self, reason: &str) {
         self.node_state.mark_cuda_poisoned(reason);
         self.prepared.clear();
+        self.prepared_apps.clear();
         self.prepared_quantize.clear();
         self.prewarm.stop_without_join();
         tracing::error!(
@@ -3278,6 +3288,16 @@ impl ExecutorSession {
             self.package_interface.as_ref(),
         );
 
+        // Load-time manifest field validation (`cr-362`): refuse a Load whose package manifest
+        // declares any field the app's typed `Request` does not accept, in one line *before* any
+        // checkpoint open or weight download.
+        if let Some(ref doc) = construction_interface
+            && let Some(fam) = doc.get("family").and_then(Value::as_str)
+            && let Err(detail) = self.app_registry.validate_load_manifest(fam, doc)
+        {
+            return refusal("load", "manifest_field_unsupported", &detail);
+        }
+
         let bindings: Vec<&executor_api::Binding> = load
             .models
             .iter()
@@ -3735,6 +3755,11 @@ impl ExecutorSession {
 
         let variant = model.variant_name();
         let family = model.family();
+        if let Some(ref doc) = construction_interface
+            && let Err(detail) = self.app_registry.validate_load_manifest(family.as_str(), doc)
+        {
+            return refusal("load", "manifest_field_unsupported", &detail);
+        }
         let slot_count = slots.len();
         let has_vae = vae_checkpoint.is_some();
         let has_tokenizer = tokenizer.is_some();
@@ -3827,7 +3852,7 @@ impl ExecutorSession {
         }
     }
 
-    fn apply_attention_kernel_pin(payload: &mut Value, pin: &str) {
+    pub(crate) fn apply_attention_kernel_pin(payload: &mut Value, pin: &str) {
         let pin = pin.trim();
         if pin.is_empty() {
             return;
@@ -4044,6 +4069,39 @@ impl ExecutorSession {
 
         let empty_staged = crate::media_io::StagedInputs::empty();
 
+        // Unified `ModelApp` registry dispatch (`cr-362`): replaces per-family prepare branches
+        // and enforces `deny_unknown_fields` on every migrated family's typed `Request`.
+        if let Some(app) = self.app_registry.get(family.as_str()) {
+            let meta = PrepareMeta {
+                variant_name: &variant,
+                block_count,
+                residency_mode,
+                output_schema: Some(&output_schema),
+            };
+            let prep_req = match app.parse_prepared(
+                &prep.entrypoint,
+                &prep.payload.0,
+                &empty_staged,
+                &meta,
+            ) {
+                Ok(r) => r,
+                Err(detail) => return make_prepare_err(prep.request_id, detail),
+            };
+            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
+            self.prepared_apps.insert(
+                prep.request_id.clone(),
+                PreparedModelAppCall {
+                    construction: prep.construction,
+                    request: prep_req.request,
+                    geometry: prep_req.geometry,
+                    adjustments: prep_req.adjustments,
+                    pre_encode_query: prep_req.pre_encode_query,
+                    cancelled,
+                },
+            );
+            return make_prepare_ok(prep.request_id, prep_req.features);
+        }
+
         if family == ModelFamily::MinimaxH3
             && is_orbit_request(construction_app, &prep.entrypoint, &prep.payload.0)
         {
@@ -4112,10 +4170,7 @@ impl ExecutorSession {
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    upscale_dat2: None,
-                    birefnet: None,
                     face_identity: None,
-                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -4182,10 +4237,7 @@ impl ExecutorSession {
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    upscale_dat2: None,
-                    birefnet: None,
                     face_identity: None,
-                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -4257,10 +4309,7 @@ impl ExecutorSession {
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    upscale_dat2: None,
-                    birefnet: None,
                     face_identity: None,
-                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -4333,10 +4382,7 @@ impl ExecutorSession {
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    upscale_dat2: None,
-                    birefnet: None,
                     face_identity: None,
-                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -4409,10 +4455,7 @@ impl ExecutorSession {
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    upscale_dat2: None,
-                    birefnet: None,
                     face_identity: None,
-                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -4488,10 +4531,7 @@ impl ExecutorSession {
                     anima_extras: AnimaRequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    upscale_dat2: None,
-                    birefnet: None,
                     face_identity: None,
-                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -4569,10 +4609,7 @@ impl ExecutorSession {
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    upscale_dat2: None,
-                    birefnet: None,
                     face_identity: None,
-                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -4643,10 +4680,7 @@ impl ExecutorSession {
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    upscale_dat2: None,
-                    birefnet: None,
                     face_identity: None,
-                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -4709,134 +4743,7 @@ impl ExecutorSession {
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: Some(rvsr_req),
-                    upscale_dat2: None,
-                    birefnet: None,
                     face_identity: None,
-                    flux2_extras: Flux2RequestExtras::default(),
-                    sdxl_extras: SdxlRequestExtras::default(),
-                    precomputed_hidden_states: None,
-                    cancelled,
-                },
-            );
-            return make_prepare_ok(prep.request_id, features);
-        }
-
-        if family == ModelFamily::UpscaleDat2 {
-            let dat2_req = match UpscaleDat2Request::from_payload(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(r) => r,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            };
-            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            let features = dat2_req.summary_features();
-            self.prepared.insert(
-                prep.request_id.clone(),
-                PreparedCall {
-                    construction: prep.construction,
-                    params: GenerationParams {
-                        prompt: String::new(),
-                        negative_prompt: String::new(),
-                        width: 0,
-                        height: 0,
-                        steps: 1,
-                        guidance_scale: 1.0,
-                        seed: 0,
-                        num_images: 1,
-                        turbo: false,
-                        aspect_ratio: None,
-                        adjustments: Vec::new(),
-                    },
-                    geometry: DenoiseGeometry::image_1024(),
-                    timesteps: Vec::new(),
-                    prompt_tokens: None,
-                    negative_tokens: None,
-                    minimax_h3: None,
-                    minimax_h3_upscale: None,
-                    orbit: None,
-                    minimax_h3_image: None,
-                    p_h3_image: None,
-                    ltx25: None,
-                    kandinsky6: None,
-                    hy_nomas: None,
-                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
-                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
-                    krea2_extras: Krea2RequestExtras::default(),
-                    moss_image_extras: MossImageRequestExtras::default(),
-                    fibo2_extras: Fibo2RequestExtras::default(),
-                    ideogram46_extras: Ideogram46RequestExtras::default(),
-                    anima_extras: AnimaRequestExtras::default(),
-                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
-                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
-                    relayvsr: None,
-                    upscale_dat2: Some(dat2_req),
-                    birefnet: None,
-                    face_identity: None,
-                    flux2_extras: Flux2RequestExtras::default(),
-                    sdxl_extras: SdxlRequestExtras::default(),
-                    precomputed_hidden_states: None,
-                    cancelled,
-                },
-            );
-            return make_prepare_ok(prep.request_id, features);
-        }
-
-        if family == ModelFamily::BiRefNet {
-            let biref_req = match BiRefNetRequest::from_payload(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(r) => r,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            };
-            let cancelled = acquire_cancel_flag(&self.cancelled_ids, &prep.request_id);
-            let features = biref_req.summary_features();
-            self.prepared.insert(
-                prep.request_id.clone(),
-                PreparedCall {
-                    construction: prep.construction,
-                    params: GenerationParams {
-                        prompt: String::new(),
-                        negative_prompt: String::new(),
-                        width: 0,
-                        height: 0,
-                        steps: 1,
-                        guidance_scale: 1.0,
-                        seed: 0,
-                        num_images: 1,
-                        turbo: false,
-                        aspect_ratio: None,
-                        adjustments: Vec::new(),
-                    },
-                    geometry: DenoiseGeometry::image_1024(),
-                    timesteps: Vec::new(),
-                    prompt_tokens: None,
-                    negative_tokens: None,
-                    minimax_h3: None,
-                    minimax_h3_upscale: None,
-                    orbit: None,
-                    minimax_h3_image: None,
-                    p_h3_image: None,
-                    ltx25: None,
-                    kandinsky6: None,
-                    hy_nomas: None,
-                    qwen_image_2_extras: QwenImage2RequestExtras::default(),
-                    flux3_klein_extras: Flux3KleinRequestExtras::default(),
-                    krea2_extras: Krea2RequestExtras::default(),
-                    moss_image_extras: MossImageRequestExtras::default(),
-                    fibo2_extras: Fibo2RequestExtras::default(),
-                    ideogram46_extras: Ideogram46RequestExtras::default(),
-                    anima_extras: AnimaRequestExtras::default(),
-                    hidream_o1_extras: HiDreamO1RequestExtras::default(),
-                    hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
-                    relayvsr: None,
-                    upscale_dat2: None,
-                    birefnet: Some(biref_req),
-                    face_identity: None,
-                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -4895,10 +4802,7 @@ impl ExecutorSession {
                     hidream_o1_extras: HiDreamO1RequestExtras::default(),
                     hunyuan_image_3_extras: HunyuanImage3RequestExtras::default(),
                     relayvsr: None,
-                    upscale_dat2: None,
-                    birefnet: None,
                     face_identity: Some(face_req),
-                    flux2_extras: Flux2RequestExtras::default(),
                     sdxl_extras: SdxlRequestExtras::default(),
                     precomputed_hidden_states: None,
                     cancelled,
@@ -4907,18 +4811,6 @@ impl ExecutorSession {
             return make_prepare_ok(prep.request_id, features);
         }
 
-        let flux2_extras = if family == ModelFamily::Flux2 {
-            match Flux2RequestExtras::from_payload_with_entrypoint(
-                &prep.payload.0,
-                &prep.entrypoint,
-                &empty_staged,
-            ) {
-                Ok(ex) => ex,
-                Err(detail) => return make_prepare_err(prep.request_id, detail),
-            }
-        } else {
-            Flux2RequestExtras::default()
-        };
         let sdxl_extras = if family == ModelFamily::Sdxl {
             match SdxlRequestExtras::from_payload_with_entrypoint(
                 &prep.payload.0,
@@ -5102,7 +4994,6 @@ impl ExecutorSession {
         };
 
         let ref_image_count: u32 = match family {
-            ModelFamily::Flux2 => flux2_extras.references.len() as u32,
             ModelFamily::Flux3Klein => flux3_klein_extras.references.len() as u32,
             ModelFamily::Fibo2 => fibo2_extras.images.len() as u32,
             ModelFamily::Ideogram46 => ideogram46_extras.references.len() as u32,
@@ -5150,21 +5041,6 @@ impl ExecutorSession {
             features.insert("residency_mode".into(), mode);
         }
 
-        if family == ModelFamily::Flux2 {
-            features.insert(
-                "output_format".into(),
-                Value::from(flux2_extras.output_format.as_str()),
-            );
-            if !flux2_extras.references.is_empty() {
-                features.insert(
-                    "reference_count".into(),
-                    Value::from(flux2_extras.references.len()),
-                );
-            }
-            if flux2_extras.has_edit_target {
-                features.insert("edit_preserve".into(), Value::from(true));
-            }
-        }
         if family == ModelFamily::Sdxl {
             let resolved_hd = crate::sdxl_app::resolve_sdxl_hidiffusion(
                 params.width,
@@ -5399,10 +5275,7 @@ impl ExecutorSession {
                 hidream_o1_extras,
                 hunyuan_image_3_extras,
                 relayvsr: None,
-                upscale_dat2: None,
-                birefnet: None,
                 face_identity: None,
-                flux2_extras,
                 sdxl_extras,
                 precomputed_hidden_states,
                 cancelled,
@@ -5921,6 +5794,7 @@ impl ExecutorSession {
     /// after `on_invoke` has cleared it).
     fn on_cancel_cleanup(&mut self, request_id: &str) {
         self.prepared.remove(request_id);
+        self.prepared_apps.remove(request_id);
         self.prepared_quantize.remove(request_id);
         self.wasm_prepared.remove(request_id);
         self.preview_deadlines.remove(request_id);
@@ -6736,6 +6610,7 @@ impl ExecutorSession {
             self.weightless_constructions.remove(name);
             self.wasm_constructions.remove(name);
             self.prepared.retain(|_, p| p.construction != *name);
+            self.prepared_apps.retain(|_, p| p.construction != *name);
             self.prepared_quantize.retain(|_, p| p.construction != *name);
             self.wasm_prepared.retain(|_, p| p.construction != *name);
         }
@@ -7016,6 +6891,7 @@ impl ExecutorSession {
             Ok(resolved) => resolved,
             Err(err) => {
                 self.prepared.remove(&invoke.request_id);
+                self.prepared_apps.remove(&invoke.request_id);
                 self.prepared_quantize.remove(&invoke.request_id);
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                 let (code, message) = match err {
@@ -7047,6 +6923,7 @@ impl ExecutorSession {
         }
         let was_cancelled = is_cancelled(&self.cancelled_ids, &invoke.request_id);
         let prepared = self.prepared.remove(&invoke.request_id);
+        let prepared_app = self.prepared_apps.remove(&invoke.request_id);
         let prepared_quantize = self.prepared_quantize.remove(&invoke.request_id);
         if was_cancelled {
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
@@ -7240,12 +7117,18 @@ impl ExecutorSession {
                 } else {
                     loaded.application.as_str()
                 };
-                if let Some(query) = build_opportunistic_pre_encode_query(
-                    loaded,
-                    prepared.as_ref(),
-                    &invoke.entrypoint,
-                    app,
-                ) {
+                let pre_query = prepared_app
+                    .as_ref()
+                    .and_then(|p| p.pre_encode_query.clone())
+                    .or_else(|| {
+                        build_opportunistic_pre_encode_query(
+                            loaded,
+                            prepared.as_ref(),
+                            &invoke.entrypoint,
+                            app,
+                        )
+                    });
+                if let Some(query) = pre_query {
                     let mut pre_llm_cfg = resolve_llm_client_config(
                         &self.config.llm_client,
                         &devices,
@@ -7262,7 +7145,10 @@ impl ExecutorSession {
                     }
                     let dit_required_vram = loaded
                         .effective_verified_peak_vram_for_geometry(
-                            prepared.as_ref().map(|p| &p.geometry),
+                            prepared
+                                .as_ref()
+                                .map(|p| &p.geometry)
+                                .or_else(|| prepared_app.as_ref().and_then(|p| p.geometry.as_ref())),
                         );
                     let dit_warm_vram =
                         if loaded.warm_runner.residency() == Some(WarmResidency::Gpu) {
@@ -7357,7 +7243,10 @@ impl ExecutorSession {
         let _te_reclaim_guards: Vec<_> = if !target_devs.is_empty() {
             let router = self.node_state.te_placement_router();
             let is_gang = target_devs.len() > 1;
-            let invoke_geom = prepared.as_ref().map(|p| &p.geometry);
+            let invoke_geom = prepared
+                .as_ref()
+                .map(|p| &p.geometry)
+                .or_else(|| prepared_app.as_ref().and_then(|p| p.geometry.as_ref()));
             let incoming_metrics = self.constructions.get(&invoke.construction).map(|c| {
                 (
                     c.effective_verified_peak_vram_for_geometry(invoke_geom),
@@ -7427,7 +7316,10 @@ impl ExecutorSession {
                 .get(&invoke.construction)
                 .map(|c| {
                     c.effective_verified_peak_vram_for_geometry(
-                        prepared.as_ref().map(|p| &p.geometry),
+                        prepared
+                            .as_ref()
+                            .map(|p| &p.geometry)
+                            .or_else(|| prepared_app.as_ref().and_then(|p| p.geometry.as_ref())),
                     )
                 })
                 .unwrap_or(0);
@@ -7477,7 +7369,10 @@ impl ExecutorSession {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         let (_post_te_headroom_guard, _active_model_leases) =
             if !target_devs.is_empty() {
-                let invoke_geom = prepared.as_ref().map(|p| &p.geometry);
+                let invoke_geom = prepared
+                    .as_ref()
+                    .map(|p| &p.geometry)
+                    .or_else(|| prepared_app.as_ref().and_then(|p| p.geometry.as_ref()));
                 let (required_headroom, effective_total_vram, incoming_engines) = self
                     .relieve_vram_pressure_for_invoke(
                         &invoke.construction,
@@ -7584,6 +7479,136 @@ impl ExecutorSession {
         llm_client_cfg.cancel_flag = CancelFlag(Some(Arc::clone(&cancel_flag)));
 
         let staged_inputs = crate::media_io::StagedInputs::from_invoke(&invoke.inputs);
+
+        // Unified `ModelApp` host invoke dispatch (`cr-362`): replaces per-family invoke branches
+        // with one host-owned lease, cancel/error policy, and spool custody path.
+        if let Some(app) = self.app_registry.get(family.as_str()) {
+            let (mut typed_req, mut adjustments) = match prepared_app {
+                Some(p) => (p.request, p.adjustments),
+                None => {
+                    let meta = PrepareMeta {
+                        variant_name: &variant_name,
+                        block_count,
+                        residency_mode: loaded.residency_mode_value(),
+                        output_schema: Some(&output_schema),
+                    };
+                    match app.parse_prepared(&invoke.entrypoint, &json!({}), &staged_inputs, &meta)
+                    {
+                        Ok(p) => (p.request, p.adjustments),
+                        Err(detail) => {
+                            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                            return Ok(refusal("invoke", "invalid_request", &detail));
+                        }
+                    }
+                }
+            };
+            if let Err(err) = app.resolve_prepared_inputs(&mut *typed_req, &staged_inputs) {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
+            }
+            let (device_ordinal, sidecar_path) = match probe_model_app_device(
+                loaded,
+                &devices,
+                target_arch,
+                target_arch_explicit,
+                sidecar_override.as_deref(),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return invoke_error_to_frame(
+                        err,
+                        invoke.request_id,
+                        &variant_name,
+                        block_count,
+                        verified_peak_vram,
+                        t0,
+                    );
+                }
+            };
+            let unbound_slots: BTreeSet<String> = invoke.unbound.keys().cloned().collect();
+            let slots_view: Vec<(&str, Arc<Checkpoint>)> = loaded
+                .slots
+                .iter()
+                .map(|(k, s)| (k.as_str(), Arc::clone(&s.checkpoint)))
+                .collect();
+            let binding = AppBinding {
+                variant_name: &variant_name,
+                model: &loaded.model,
+                primary_checkpoint: Arc::clone(&loaded.primary_checkpoint),
+                vae_checkpoint: loaded.vae_checkpoint.clone(),
+                vae_explicit: loaded.vae_explicit,
+                slots: slots_view,
+                unbound_slots,
+            };
+            let load_ctx = LoadCtx {
+                device: device_ordinal,
+                vram_budget_bytes,
+                vram_cap_bytes,
+                sidecar_path: &sidecar_path,
+                quant_policy: strassen::adapter::QuantPolicy::auto(),
+            };
+            let policies = RunPolicies {
+                device: device_ordinal,
+                vram_budget_bytes,
+                vram_cap_bytes,
+                sidecar_path: sidecar_path.clone(),
+                profile: strassen::adapter::InferenceProfile::Quality,
+                attention_backend: None,
+                quant_policy: strassen::adapter::QuantPolicy::auto(),
+            };
+            let mut run_ctx = RunCtx::new(
+                &invoke.request_id,
+                &invoke.entrypoint,
+                Arc::clone(&cancel_flag),
+                writer,
+                policies,
+                &binding,
+            )
+            .with_llm(&llm_client_cfg, Some(llm_cache), None);
+            #[cfg(any(feature = "cuda", feature = "metal"))]
+            {
+                run_ctx = run_ctx.with_shared_flux2_vae(&self.shared_flux2_vae);
+            }
+            let app_res = app
+                .invoke_erased(
+                    &binding,
+                    &loaded.warm_runner,
+                    typed_req,
+                    &load_ctx,
+                    &mut run_ctx,
+                )
+                .map_err(map_strassen_invoke_err);
+            adjustments.extend(run_ctx.take_warnings());
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            let app_out = match app_res {
+                Ok(out) => out,
+                Err(err) => {
+                    return invoke_error_to_frame(
+                        err,
+                        invoke.request_id,
+                        &variant_name,
+                        block_count,
+                        verified_peak_vram,
+                        t0,
+                    );
+                }
+            };
+            if app_out.is_cancelled() {
+                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+            }
+            let peak_vram = app_out.peak_vram_bytes().max(verified_peak_vram);
+            return Ok(attach_frame_adjustments(
+                finalize_spool_result(
+                    write_model_app_spool_outputs(&invoke, &output_schema, &variant_name, &app_out),
+                    &invoke,
+                    peak_vram,
+                    !devices.is_empty(),
+                    t0,
+                ),
+                &adjustments,
+            ));
+        }
 
         if family == ModelFamily::MinimaxH3
             && (prepared.as_ref().is_some_and(|p| p.orbit.is_some())
@@ -8052,122 +8077,6 @@ impl ExecutorSession {
             ));
         }
 
-        if family == ModelFamily::UpscaleDat2 {
-            let mut dat2_req = match prepared.and_then(|p| p.upscale_dat2) {
-                Some(r) => r,
-                None => match UpscaleDat2Request::from_payload(
-                    &json!({}),
-                    &invoke.entrypoint,
-                    &staged_inputs,
-                ) {
-                    Ok(r) => r,
-                    Err(detail) => {
-                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        return Ok(refusal("invoke", "invalid_request", &detail));
-                    }
-                },
-            };
-            if let Err(err) = dat2_req.resolve_inputs(&staged_inputs) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
-            }
-            let dat2_res = run_upscale_dat2_gpu_dispatch(
-                loaded,
-                &invoke,
-                &devices,
-                vram_budget_bytes,
-                vram_cap_bytes,
-                target_arch,
-                target_arch_explicit,
-                sidecar_override.as_deref(),
-                &dat2_req,
-                &cancel_flag,
-                writer,
-            );
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let dat2_out = match dat2_res {
-                Ok(out) => out,
-                Err(err) => {
-                    return invoke_error_to_frame(
-                        err,
-                        invoke.request_id,
-                        &variant_name,
-                        block_count,
-                        verified_peak_vram,
-                        t0,
-                    );
-                }
-            };
-            if dat2_out.cancelled {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
-            }
-            return Ok(finalize_spool_result(
-                write_upscale_dat2_spool_outputs(&invoke, &variant_name, &dat2_req, &dat2_out),
-                &invoke,
-                dat2_out.peak_vram_bytes.max(verified_peak_vram),
-                !devices.is_empty(),
-                t0,
-            ));
-        }
-
-        if family == ModelFamily::BiRefNet {
-            let mut biref_req = match prepared.and_then(|p| p.birefnet) {
-                Some(r) => r,
-                None => match BiRefNetRequest::from_payload(
-                    &json!({}),
-                    &invoke.entrypoint,
-                    &staged_inputs,
-                ) {
-                    Ok(r) => r,
-                    Err(detail) => {
-                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                        return Ok(refusal("invoke", "invalid_request", &detail));
-                    }
-                },
-            };
-            if let Err(err) = biref_req.resolve_inputs(&staged_inputs) {
-                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
-            }
-            let biref_res = run_birefnet_gpu_dispatch(
-                loaded,
-                &invoke,
-                &devices,
-                vram_budget_bytes,
-                vram_cap_bytes,
-                target_arch,
-                target_arch_explicit,
-                sidecar_override.as_deref(),
-                &biref_req,
-                &cancel_flag,
-                writer,
-            );
-            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-            let biref_out = match biref_res {
-                Ok(out) => out,
-                Err(err) => {
-                    return invoke_error_to_frame(
-                        err,
-                        invoke.request_id,
-                        &variant_name,
-                        block_count,
-                        verified_peak_vram,
-                        t0,
-                    );
-                }
-            };
-            if biref_out.cancelled {
-                return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
-            }
-            return Ok(finalize_spool_result(
-                write_birefnet_spool_outputs(&invoke, &variant_name, &biref_req, &biref_out),
-                &invoke,
-                biref_out.peak_vram_bytes.max(verified_peak_vram),
-                !devices.is_empty(),
-                t0,
-            ));
-        }
-
         if family == ModelFamily::FaceIdentity {
             let mut face_req = match prepared.and_then(|p| p.face_identity) {
                 Some(r) => r,
@@ -8301,7 +8210,6 @@ impl ExecutorSession {
             _prompt_tokens,
             _negative_tokens,
             _geometry,
-            mut flux2_extras,
             mut sdxl_extras,
             mut qwen2_extras,
             mut flux3_klein_extras,
@@ -8322,7 +8230,6 @@ impl ExecutorSession {
                 p.prompt_tokens,
                 p.negative_tokens,
                 p.geometry,
-                p.flux2_extras,
                 p.sdxl_extras,
                 p.qwen_image_2_extras,
                 p.flux3_klein_extras,
@@ -8358,7 +8265,6 @@ impl ExecutorSession {
                         None,
                         None,
                         geom,
-                        Flux2RequestExtras::default(),
                         SdxlRequestExtras::default(),
                         QwenImage2RequestExtras::default(),
                         Flux3KleinRequestExtras::default(),
@@ -8398,7 +8304,6 @@ impl ExecutorSession {
                         None,
                         None,
                         geom,
-                        Flux2RequestExtras::default(),
                         SdxlRequestExtras::default(),
                         QwenImage2RequestExtras::default(),
                         Flux3KleinRequestExtras::default(),
@@ -8434,7 +8339,6 @@ impl ExecutorSession {
                         None,
                         None,
                         geom,
-                        Flux2RequestExtras::default(),
                         SdxlRequestExtras::default(),
                         QwenImage2RequestExtras::default(),
                         Flux3KleinRequestExtras::default(),
@@ -8454,7 +8358,6 @@ impl ExecutorSession {
         };
 
         let resolve_res = (|| -> std::result::Result<(), crate::media_io::StagedInputError> {
-            flux2_extras.resolve_inputs(&staged_inputs)?;
             sdxl_extras.resolve_inputs(&staged_inputs)?;
             qwen2_extras.resolve_inputs(&staged_inputs)?;
             flux3_klein_extras.resolve_inputs(&staged_inputs)?;
@@ -8514,7 +8417,6 @@ impl ExecutorSession {
         }
 
         let image_format = match family {
-            ModelFamily::Flux2 => flux2_extras.output_format,
             ModelFamily::Sdxl => sdxl_extras.output_format,
             ModelFamily::QwenImage2 => qwen2_extras.output_format,
             ModelFamily::Flux3Klein => flux3_klein_extras.output_format,
@@ -8548,7 +8450,6 @@ impl ExecutorSession {
             target_arch_explicit,
             sidecar_override.as_deref(),
             &params,
-            &flux2_extras,
             &sdxl_extras,
             &qwen2_extras,
             &flux3_klein_extras,
@@ -8765,14 +8666,6 @@ fn build_opportunistic_pre_encode_query(
         return None;
     }
     match loaded.family() {
-        ModelFamily::Flux2 => {
-            let profile = Flux2EncoderProfile::from_variant_name(&loaded.variant_name());
-            let effective_prompt = crate::flux2_app::resolve_flux2_effective_prompt(
-                &prep.params.prompt,
-                &prep.flux2_extras,
-            );
-            Some(LlmHiddenStateQuery::flux2(&effective_prompt, profile))
-        }
         ModelFamily::QwenImage2 => {
             if !prep.qwen_image_2_extras.reference_images.is_empty()
                 || prep.qwen_image_2_extras.prompt_upsampling
@@ -9279,7 +9172,7 @@ const REF_EDIT_MIN_EXTRA_VRAM_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// Estimate DiT reference token count contributed by `ref_image_count` reference images at
 /// `(width, height)` using the standard 16 px latent patch stride (`(width/16)*(height/16)` per
 /// reference image, e.g. 4,096 tokens per 1024×1024 reference image).
-fn estimate_reference_tokens(width: u32, height: u32, ref_image_count: u32) -> u32 {
+pub(crate) fn estimate_reference_tokens(width: u32, height: u32, ref_image_count: u32) -> u32 {
     if ref_image_count == 0 {
         return 0;
     }
@@ -10745,83 +10638,6 @@ fn run_hy_nomas_gpu_dispatch<W: Write + Send>(
 
 #[cfg(not(feature = "cuda"))]
 #[allow(clippy::too_many_arguments)]
-fn run_upscale_dat2_gpu_dispatch<W: Write>(
-    loaded: &LoadedConstruction,
-    _invoke: &executor_api::Invoke,
-    _devices: &str,
-    _vram_budget_bytes: u64,
-    _vram_cap_bytes: Option<u64>,
-    _target_arch: SmArch,
-    _target_arch_explicit: bool,
-    _sidecar_override: Option<&Path>,
-    _req: &UpscaleDat2Request,
-    _cancel_flag: &AtomicBool,
-    _writer: &mut W,
-) -> std::result::Result<crate::upscale_dat2_app::UpscaleDat2Output, InvokeError> {
-    #[cfg(feature = "metal")]
-    {
-        Err(unsupported_on_metal_err(loaded.family()))
-    }
-    #[cfg(not(feature = "metal"))]
-    Err(InvokeError::CudaUnavailable(format!(
-        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {}",
-        loaded.variant_name(),
-    )))
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn run_upscale_dat2_gpu_dispatch<W: Write>(
-    loaded: &LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    devices: &str,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    target_arch: SmArch,
-    target_arch_explicit: bool,
-    sidecar_override: Option<&Path>,
-    req: &UpscaleDat2Request,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> std::result::Result<crate::upscale_dat2_app::UpscaleDat2Output, InvokeError> {
-    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
-        loaded,
-        devices,
-        target_arch,
-        target_arch_explicit,
-        sidecar_override,
-    )?;
-    let ResolvedModel::UpscaleDat2 {
-        component_name,
-        config,
-        key_prefix,
-        ..
-    } = &loaded.model
-    else {
-        return Err(InvokeError::ExecutionFailed(
-            "expected ResolvedModel::UpscaleDat2".into(),
-        ));
-    };
-    crate::upscale_dat2_app::run_upscale_dat2_real_gpu_pipeline(
-        &invoke.request_id,
-        req,
-        Arc::clone(&loaded.primary_checkpoint),
-        component_name,
-        key_prefix,
-        config,
-        &loaded.warm_runner,
-        device_ordinal,
-        vram_budget_bytes,
-        vram_cap_bytes,
-        &sidecar_path,
-        cancel_flag,
-        writer,
-    )
-    .map_err(map_strassen_invoke_err)
-}
-
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
 fn run_relayvsr_gpu_dispatch<W: Write>(
     loaded: &LoadedConstruction,
     _invoke: &executor_api::Invoke,
@@ -10881,83 +10697,6 @@ fn run_relayvsr_gpu_dispatch<W: Write>(
         vram_cap_bytes,
         &sidecar_path,
         work_dir,
-        cancel_flag,
-        writer,
-    )
-    .map_err(map_strassen_invoke_err)
-}
-
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
-fn run_birefnet_gpu_dispatch<W: Write>(
-    loaded: &LoadedConstruction,
-    _invoke: &executor_api::Invoke,
-    _devices: &str,
-    _vram_budget_bytes: u64,
-    _vram_cap_bytes: Option<u64>,
-    _target_arch: SmArch,
-    _target_arch_explicit: bool,
-    _sidecar_override: Option<&Path>,
-    _req: &BiRefNetRequest,
-    _cancel_flag: &AtomicBool,
-    _writer: &mut W,
-) -> std::result::Result<crate::birefnet_app::BiRefNetOutput, InvokeError> {
-    #[cfg(feature = "metal")]
-    {
-        Err(unsupported_on_metal_err(loaded.family()))
-    }
-    #[cfg(not(feature = "metal"))]
-    Err(InvokeError::CudaUnavailable(format!(
-        "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {}",
-        loaded.variant_name(),
-    )))
-}
-
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn run_birefnet_gpu_dispatch<W: Write>(
-    loaded: &LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    devices: &str,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    target_arch: SmArch,
-    target_arch_explicit: bool,
-    sidecar_override: Option<&Path>,
-    req: &BiRefNetRequest,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> std::result::Result<crate::birefnet_app::BiRefNetOutput, InvokeError> {
-    let (device_ordinal, sidecar_path) = probe_cuda_runtime_ready(
-        loaded,
-        devices,
-        target_arch,
-        target_arch_explicit,
-        sidecar_override,
-    )?;
-    let ResolvedModel::BiRefNet {
-        component_name,
-        config,
-        key_prefix,
-        ..
-    } = &loaded.model
-    else {
-        return Err(InvokeError::ExecutionFailed(
-            "expected ResolvedModel::BiRefNet".into(),
-        ));
-    };
-    crate::birefnet_app::run_birefnet_real_gpu_pipeline(
-        &invoke.request_id,
-        req,
-        Arc::clone(&loaded.primary_checkpoint),
-        component_name,
-        key_prefix,
-        config,
-        &loaded.warm_runner,
-        device_ordinal,
-        vram_budget_bytes,
-        vram_cap_bytes,
-        &sidecar_path,
         cancel_flag,
         writer,
     )
@@ -11053,7 +10792,7 @@ pub fn send_stage_frame<W: Write>(
 }
 
 /// Emit one `Event::Progress` (`Kind::Progress`) frame over IPC and flush immediately.
-pub fn send_progress_frame<W: Write>(
+pub fn send_progress_frame<W: Write + ?Sized>(
     writer: &mut W,
     request_id: &str,
     stage: &str,
@@ -11096,7 +10835,6 @@ fn run_gpu_pipeline<W: Write + Send>(
     _target_arch_explicit: bool,
     _sidecar_override: Option<&Path>,
     _params: &GenerationParams,
-    _flux2_extras: &Flux2RequestExtras,
     _sdxl_extras: &SdxlRequestExtras,
     _qwen2_extras: &QwenImage2RequestExtras,
     _flux3_klein_extras: &Flux3KleinRequestExtras,
@@ -11137,7 +10875,6 @@ fn run_gpu_pipeline<W: Write + Send>(
     _target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
     params: &GenerationParams,
-    flux2_extras: &Flux2RequestExtras,
     sdxl_extras: &SdxlRequestExtras,
     _qwen2_extras: &QwenImage2RequestExtras,
     _flux3_klein_extras: &Flux3KleinRequestExtras,
@@ -11158,48 +10895,6 @@ fn run_gpu_pipeline<W: Write + Send>(
 ) -> std::result::Result<ExecutionOutcome, InvokeError> {
     let variant_name = loaded.variant_name();
     match loaded.family() {
-        ModelFamily::Flux2 => {
-            let (device_ordinal, metallib_path) = probe_metal_runtime_ready(sidecar_override);
-            let (active_dit, active_vae) =
-                select_active_dit_and_vae(loaded, invoke, params.turbo);
-            let lora_slots = extract_flux2_lora_slots(
-                &variant_name,
-                params.turbo,
-                &active_dit,
-                loaded
-                    .slots
-                    .iter()
-                    .filter(|(k, _)| !is_slot_unbound(invoke, k))
-                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
-            );
-            let (images, cancelled, peak_vram_bytes) = flux2_app::run_flux2_real_gpu_pipeline(
-                &invoke.request_id,
-                &variant_name,
-                active_dit,
-                active_vae,
-                &lora_slots,
-                &loaded.warm_runner,
-                shared_flux2_vae,
-                device_ordinal,
-                vram_budget_bytes,
-                vram_cap_bytes,
-                &metallib_path,
-                params,
-                flux2_extras,
-                llm_cfg,
-                llm_cache,
-                precomputed_override,
-                &cancel_flag,
-                writer,
-            )
-            .map_err(map_strassen_invoke_err)?;
-            Ok(ExecutionOutcome {
-                images,
-                rewritten_prompt: None,
-                cancelled,
-                peak_vram_bytes,
-            })
-        }
         ModelFamily::Sdxl => {
             let (device_ordinal, metallib_path) = probe_metal_runtime_ready(sidecar_override);
             let mut all_checkpoints = vec![Arc::clone(&loaded.primary_checkpoint)];
@@ -11607,7 +11302,6 @@ fn run_gpu_pipeline<W: Write + Send>(
     target_arch_explicit: bool,
     sidecar_override: Option<&Path>,
     params: &GenerationParams,
-    flux2_extras: &Flux2RequestExtras,
     sdxl_extras: &SdxlRequestExtras,
     qwen2_extras: &QwenImage2RequestExtras,
     flux3_klein_extras: &Flux3KleinRequestExtras,
@@ -11622,7 +11316,7 @@ fn run_gpu_pipeline<W: Write + Send>(
     ph3_image_req: Option<&PH3ImageRequest>,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
-    precomputed_override: Option<&Path>,
+    _precomputed_override: Option<&Path>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> std::result::Result<ExecutionOutcome, InvokeError> {
@@ -11636,47 +11330,6 @@ fn run_gpu_pipeline<W: Write + Send>(
     )?;
 
     match loaded.family() {
-        ModelFamily::Flux2 => {
-            let (active_dit, active_vae) =
-                select_active_dit_and_vae(loaded, invoke, params.turbo);
-            let lora_slots = extract_flux2_lora_slots(
-                &variant_name,
-                params.turbo,
-                &active_dit,
-                loaded
-                    .slots
-                    .iter()
-                    .filter(|(k, _)| !is_slot_unbound(invoke, k))
-                    .map(|(k, s)| (k.as_str(), &s.checkpoint)),
-            );
-            let (images, cancelled, peak_vram_bytes) = flux2_app::run_flux2_real_gpu_pipeline(
-                &invoke.request_id,
-                &variant_name,
-                active_dit,
-                active_vae,
-                &lora_slots,
-                &loaded.warm_runner,
-                shared_flux2_vae,
-                device_ordinal,
-                vram_budget_bytes,
-                vram_cap_bytes,
-                &sidecar_path,
-                params,
-                flux2_extras,
-                llm_cfg,
-                llm_cache,
-                precomputed_override,
-                &cancel_flag,
-                writer,
-            )
-            .map_err(map_strassen_invoke_err)?;
-            Ok(ExecutionOutcome {
-                images,
-                rewritten_prompt: None,
-                cancelled,
-                peak_vram_bytes,
-            })
-        }
         ModelFamily::Sdxl => {
             let mut all_checkpoints = vec![Arc::clone(&loaded.primary_checkpoint)];
             for (slot_name, slot) in &loaded.slots {
@@ -12861,7 +12514,151 @@ fn write_invoke_outputs_with_format(
     Ok((result_ref, outputs))
 }
 
-fn parse_generation_params(
+/// Probe the target GPU device and sidecar/metallib path for a unified [`ModelApp`] invoke.
+#[allow(unused_variables)]
+fn probe_model_app_device(
+    loaded: &LoadedConstruction,
+    devices: &str,
+    target_arch: SmArch,
+    target_arch_explicit: bool,
+    sidecar_override: Option<&Path>,
+) -> std::result::Result<(i32, PathBuf), InvokeError> {
+    #[cfg(feature = "cuda")]
+    {
+        probe_cuda_runtime_ready(
+            loaded,
+            devices,
+            target_arch,
+            target_arch_explicit,
+            sidecar_override,
+        )
+    }
+    #[cfg(all(feature = "metal", not(feature = "cuda")))]
+    {
+        if loaded.family() == ModelFamily::Flux2 {
+            Ok(probe_metal_runtime_ready(sidecar_override))
+        } else {
+            Err(unsupported_on_metal_err(loaded.family()))
+        }
+    }
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    {
+        Err(InvokeError::CudaUnavailable(format!(
+            "cozy-runtime was compiled without `--features cuda`; rebuild with `--features cuda` on a GPU host to execute {}",
+            loaded.variant_name(),
+        )))
+    }
+}
+
+/// Unified host spool writer for [`AppOutputs`] returned by migrated [`ModelApp`] families (`cr-362`).
+fn write_model_app_spool_outputs(
+    invoke: &executor_api::Invoke,
+    schema: &OutputSchema,
+    variant_name: &str,
+    out: &AppOutputs,
+) -> io::Result<(ResultRef, Vec<Output>)> {
+    match out {
+        AppOutputs::SingleImage {
+            bytes,
+            media_type,
+            width,
+            height,
+            has_alpha,
+            extra_doc_fields,
+            ..
+        } => {
+            validate_spool_dir(&invoke.spool)?;
+            let size_bytes = bytes.len() as u64;
+            if invoke.max_output_bytes > 0 && size_bytes > invoke.max_output_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "output bytes ({size_bytes}) exceed max_output_bytes ({})",
+                        invoke.max_output_bytes
+                    ),
+                ));
+            }
+            let asset_ref = format!("attempt:{}/image/0", invoke.request_id);
+            write_spool_file_checked(&invoke.spool.join("image-0"), bytes)?;
+            let digest = format!("sha256:{}", hex_digest(bytes));
+            let outputs = vec![Output {
+                output_id: "image".into(),
+                asset_ref: asset_ref.clone(),
+                kind: "image".into(),
+                media_type: (*media_type).into(),
+                size_bytes: Some(size_bytes),
+            }];
+            let mut doc = serde_json::Map::new();
+            doc.insert(
+                "image".into(),
+                json!({
+                    "asset_ref": asset_ref,
+                    "kind": "image",
+                    "media_type": media_type,
+                    "width": width,
+                    "height": height,
+                    "has_alpha": has_alpha,
+                    "digest": digest,
+                    "length": size_bytes,
+                }),
+            );
+            doc.insert("model".into(), json!(variant_name));
+            doc.insert("width".into(), json!(width));
+            doc.insert("height".into(), json!(height));
+            doc.insert("has_alpha".into(), json!(has_alpha));
+            for (k, v) in extra_doc_fields {
+                doc.insert(k.clone(), v.clone());
+            }
+            let doc_bytes = serde_json::to_vec(&Value::Object(doc))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            write_spool_file_checked(&invoke.spool.join(RESULT_DOCUMENT), &doc_bytes)?;
+            let result_ref = ResultRef {
+                digest: format!("sha256:{}", hex_digest(&doc_bytes)),
+                length: doc_bytes.len() as u64,
+            };
+            Ok((result_ref, outputs))
+        }
+        AppOutputs::GeneratedImages {
+            images,
+            format,
+            prompt,
+            width,
+            height,
+            steps,
+            guidance_scale,
+            seed,
+            ..
+        } => {
+            let synthetic_params = GenerationParams {
+                prompt: prompt.clone(),
+                negative_prompt: String::new(),
+                width: *width,
+                height: *height,
+                steps: *steps,
+                guidance_scale: *guidance_scale,
+                seed: *seed,
+                num_images: images.len().max(1) as u32,
+                turbo: false,
+                aspect_ratio: None,
+                adjustments: Vec::new(),
+            };
+            write_invoke_outputs_with_format(
+                invoke,
+                schema,
+                variant_name,
+                &synthetic_params,
+                images,
+                *format,
+            )
+        }
+        AppOutputs::Cancelled { .. } => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "cannot spool cancelled ModelApp output",
+        )),
+    }
+}
+
+pub(crate) fn parse_generation_params(
     payload: &Value,
     entrypoint: &str,
     family: ModelFamily,
@@ -16254,6 +16051,76 @@ mod tests {
         assert_eq!(
             session.resolve_output_schema("image"),
             OutputSchema::Single("image".into())
+        );
+    }
+
+    #[test]
+    fn on_load_refuses_manifest_declaring_field_missing_from_model_app_request_before_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_manifest_path = dir.path().join("bad-flux2.json");
+        let bad_manifest = json!({
+            "format": "cozy.package/1",
+            "application": "flux_2:app",
+            "family": "flux2",
+            "functions": [{
+                "name": "generate",
+                "request": {
+                    "fields": [
+                        {"name": "prompt"},
+                        {"name": "advertised_but_dropped_knob"}
+                    ]
+                }
+            }]
+        });
+        std::fs::write(&bad_manifest_path, serde_json::to_vec(&bad_manifest).unwrap()).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        let start_reply = session
+            .handle_command(Command::Start(executor_api::Start {
+                application: "flux_2:app".into(),
+                devices: String::new(),
+                package_interface: PathBuf::new(),
+                call_interfaces: Default::default(),
+                constructions: vec![],
+                memo: None,
+                gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
+                shared: false,
+                display_limit: vec![],
+                display_pace: None,
+                dev: false,
+                import_only: false,
+                wasm_module: None,
+                wasm_sha256: None,
+            }))
+            .expect("start reply");
+        assert!(start_reply.ok);
+
+        // Pass a nonexistent snapshot path: Load must refuse on manifest field mismatch *before*
+        // touching or opening any checkpoint!
+        let load_reply = session
+            .handle_command(Command::Load(Box::new(executor_api::Load {
+                construction: "flux2-bad".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: String::new(),
+                models: vec![executor_api::Binding {
+                    model_parameter_name: "model".into(),
+                    application: "flux_2:app".into(),
+                    package_interface: bad_manifest_path.display().to_string(),
+                    store: dir.path().join("nonexistent-store").display().to_string(),
+                    snapshot: dir.path().join("nonexistent-snapshot").display().to_string(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+            })))
+            .expect("load reply");
+        assert!(!load_reply.ok);
+        assert_eq!(load_reply.code, "manifest_field_unsupported");
+        assert!(
+            load_reply.detail.contains("advertised_but_dropped_knob")
+                && !load_reply.detail.contains('\n'),
+            "expected one-line refusal before download, got: {}",
+            load_reply.detail
         );
     }
 

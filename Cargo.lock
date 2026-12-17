@@ -2598,6 +2598,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strassen",
+ "strassen-components",
  "tensorfs",
  "thiserror 2.0.21",
 ]

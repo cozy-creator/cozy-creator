@@ -13,7 +13,7 @@ use strassen::ctx::StepCtx;
 use strassen::engine::{Engine, ProcessGroup};
 use strassen::internal::dist::UlyssesPlan;
 use strassen::QuantLane;
-use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
+use strassen::model::RunCallbacks;
 use strassen::nn::{
     AdalnTable, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout,
     RopeTable, UlyssesMode, add_in_place, affine_modulate, copy_into, euler_step_in_place,
@@ -35,12 +35,13 @@ use crate::conditioning::{
     Ltx25ExtendedVideoState, Ltx25SpatialTilingPlan, compact_token_mask_blocks,
 };
 use crate::{
-    LTX25_ANCESTRAL_SEED_OFFSET, LTX25_FPS, Ltx25Config, Ltx25Error, Ltx25LatentGrid, Ltx25Model,
-    Ltx25ScheduleKind, PerFrameModulationPlan, Result, build_audio_rope_tables,
-    build_cross_attn_audio_rope_tables, build_cross_attn_video_rope_tables,
-    build_cross_attn_video_rope_tables_from_coords, build_ltx25_schedule, build_video_rope_tables,
-    build_video_rope_tables_from_coords,
+    LTX25_ANCESTRAL_SEED_OFFSET, Ltx25Config, Ltx25Error, Ltx25LatentGrid, Ltx25Model,
+    PerFrameModulationPlan, Result, build_audio_rope_tables, build_cross_attn_audio_rope_tables,
+    build_cross_attn_video_rope_tables, build_cross_attn_video_rope_tables_from_coords,
+    build_video_rope_tables, build_video_rope_tables_from_coords,
 };
+#[cfg(any(feature = "cuda", test))]
+use crate::{LTX25_FPS, Ltx25ScheduleKind, build_ltx25_schedule};
 
 // ============================================================================
 // Declarative v1 Model Weights & 48-Block Dual-Stream Audio+Video Forward Pass
@@ -1143,6 +1144,10 @@ pub type ConditionedDenoiseOutput = (
 );
 
 impl Ltx25Pipeline {
+    pub fn variant(&self) -> &str {
+        &self.variant_label
+    }
+
     pub fn new(engine: Arc<Engine>, weights: Ltx25Weights, use_graphs: bool) -> Self {
         let variant_label = Ltx25Model::new(weights.config.clone()).variant_name();
         Self {
@@ -1588,7 +1593,7 @@ impl Ltx25Pipeline {
                 )));
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-            cb.on_progress(step_idx, num_steps, sigma_now);
+            cb.on_progress(step_idx + 1, num_steps, sigma_now);
         }
 
         let (out_v, out_a) = if is_dist {
@@ -2085,7 +2090,7 @@ impl Ltx25Pipeline {
                 ))));
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-            cb.on_progress(step_idx, num_steps, sigma_now);
+            cb.on_progress(step_idx + 1, num_steps, sigma_now);
         }
 
         let (state_v, state_a) = if is_dist {
@@ -2639,7 +2644,7 @@ impl Ltx25Pipeline {
                 ))));
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-            cb.on_progress(step_idx, num_steps, sigma_now);
+            cb.on_progress(step_idx + 1, num_steps, sigma_now);
         }
 
         let (state_v_all, state_a) = if is_dist {
@@ -3113,79 +3118,12 @@ impl Ltx25Pipeline {
                 ))));
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-            cb.on_progress(step_idx, num_steps, sigma_now);
+            cb.on_progress(step_idx + 1, num_steps, sigma_now);
         }
 
         let gen_kf = video_state.extract_generated_keyframes_5d(&sample_v, v_c)?;
         let target_v = sample_v[..video_state.target_tokens * v_c].to_vec();
         Ok((target_v, sample_a, gen_kf, per_step_ms, ctx.telemetry()))
-    }
-}
-
-impl Pipeline for Ltx25Pipeline {
-    fn family(&self) -> &'static str {
-        "ltx25"
-    }
-
-    fn variant(&self) -> &str {
-        &self.variant_label
-    }
-
-    fn supported_tasks(&self) -> &[TaskKind] {
-        &[
-            TaskKind::TextToVideo,
-            TaskKind::ImageToVideo,
-            TaskKind::AudioVideo,
-            TaskKind::VideoRetake,
-        ]
-    }
-
-    fn generate(
-        &mut self,
-        req: &GenerateRequest,
-        cb: &mut dyn RunCallbacks,
-    ) -> strassen::Result<GenerateOutput> {
-        if !self.supports_task(req.task) {
-            return Err(strassen::Error::Unsupported(format!(
-                "Ltx25Pipeline does not support task {:?}",
-                req.task
-            )));
-        }
-        let fps = req.fps.map(f64::from).unwrap_or(LTX25_FPS);
-        let grid = Ltx25LatentGrid::from_pixels(req.frames, req.height, req.width, fps)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let cfg = &self.weights.config;
-        let (tv, ta) = (grid.video_tokens(), grid.audio_tokens());
-        let (vd, ad) = (cfg.video_dim() as usize, cfg.audio_dim() as usize);
-        let text_tokens = 8usize;
-
-        let video_bf16 = deterministic_bf16_vec(req.seed, tv * cfg.in_channels as usize, 1.0);
-        let audio_bf16 =
-            deterministic_bf16_vec(req.seed ^ 0x1111, ta * cfg.audio_in_channels as usize, 1.0);
-        let text_v_bf16 = deterministic_bf16_vec(req.seed ^ 0x2222, text_tokens * vd, 0.25);
-        let text_a_bf16 = deterministic_bf16_vec(req.seed ^ 0x3333, text_tokens * ad, 0.25);
-
-        let sigmas = build_ltx25_schedule(&Ltx25ScheduleKind::FullRectified {
-            steps: req.steps.max(1),
-            shift: 1.0,
-        });
-        let i2v = matches!(req.task, TaskKind::ImageToVideo | TaskKind::VideoRetake);
-        let (v_lat, a_lat, _, telemetry) = self.denoise(
-            &grid,
-            &video_bf16,
-            &audio_bf16,
-            &text_v_bf16,
-            &text_a_bf16,
-            text_tokens,
-            &sigmas,
-            i2v,
-            req.quant_policy.clone(),
-            req.attn_policy.clone(),
-            cb,
-        )?;
-        Ok(GenerateOutput::new(telemetry)
-            .with_latents(v_lat)
-            .with_audio(a_lat))
     }
 }
 
@@ -3568,36 +3506,73 @@ mod tests {
         assert_eq!(manifest.groups.len(), 1 + 2);
 
         let engine = Engine::cpu(SmArch::Sm89);
-        let req_t2v = GenerateRequest::text_to_video(64, 64, 9, 24.0, 3).with_seed(99);
+        let t2v_grid = Ltx25LatentGrid::from_pixels(9, 64, 64, 24.0).unwrap();
+        let (tv, ta) = (t2v_grid.video_tokens(), t2v_grid.audio_tokens());
+        let (vd, ad) = (cfg.video_dim() as usize, cfg.audio_dim() as usize);
+        let text_tokens = 8usize;
+        let seed = 99u64;
+        let video_bf16 = deterministic_bf16_vec(seed, tv * cfg.in_channels as usize, 1.0);
+        let audio_bf16 =
+            deterministic_bf16_vec(seed ^ 0x1111, ta * cfg.audio_in_channels as usize, 1.0);
+        let text_v_bf16 = deterministic_bf16_vec(seed ^ 0x2222, text_tokens * vd, 0.25);
+        let text_a_bf16 = deterministic_bf16_vec(seed ^ 0x3333, text_tokens * ad, 0.25);
+        let t2v_sigmas = build_ltx25_schedule(&Ltx25ScheduleKind::FullRectified {
+            steps: 3,
+            shift: 1.0,
+        });
 
         let mut p1 = Ltx25Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 42, true)
             .unwrap()
             .with_scratch_bytes(8 * 1024 * 1024);
-        assert_eq!(p1.family(), "ltx25");
-        assert!(p1.supports_task(TaskKind::TextToVideo));
-        assert!(p1.supports_task(TaskKind::ImageToVideo));
-        assert!(p1.supports_task(TaskKind::AudioVideo));
 
         let mut cb1 = NoopCallbacks::new();
-        let out1 = p1.generate(&req_t2v, &mut cb1).unwrap();
+        let (v_lat1, a_lat1, _, telemetry1) = p1
+            .denoise(
+                &t2v_grid,
+                &video_bf16,
+                &audio_bf16,
+                &text_v_bf16,
+                &text_a_bf16,
+                text_tokens,
+                &t2v_sigmas,
+                false,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb1,
+            )
+            .unwrap();
         let ctx_read = StepCtx::with_engine(Arc::clone(&engine), 4096).unwrap();
-        let v1 = out1.latents.as_ref().unwrap().to_host_f32(&ctx_read).unwrap();
-        let a1 = out1.audio.as_ref().unwrap().to_host_f32(&ctx_read).unwrap();
+        let v1 = v_lat1.to_host_f32(&ctx_read).unwrap();
+        let a1 = a_lat1.to_host_f32(&ctx_read).unwrap();
         assert!(v1.iter().all(|v| v.is_finite()));
         assert!(a1.iter().all(|v| v.is_finite()));
         // 3 steps x 2 blocks: step 0 warmup, step 1 capture (2), step 2 replay (2).
-        assert_eq!(out1.telemetry.graph_captures, 2);
-        assert_eq!(out1.telemetry.graph_replays, 2);
-        assert_eq!(out1.telemetry.blocks_executed, 6);
+        assert_eq!(telemetry1.graph_captures, 2);
+        assert_eq!(telemetry1.graph_replays, 2);
+        assert_eq!(telemetry1.blocks_executed, 6);
 
         // Determinism check against a fresh pipeline instance.
         let mut p2 = Ltx25Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 42, true)
             .unwrap()
             .with_scratch_bytes(8 * 1024 * 1024);
         let mut cb2 = NoopCallbacks::new();
-        let out2 = p2.generate(&req_t2v, &mut cb2).unwrap();
-        assert_eq!(v1, out2.latents.as_ref().unwrap().to_host_f32(&ctx_read).unwrap());
-        assert_eq!(a1, out2.audio.as_ref().unwrap().to_host_f32(&ctx_read).unwrap());
+        let (v_lat2, a_lat2, _, _) = p2
+            .denoise(
+                &t2v_grid,
+                &video_bf16,
+                &audio_bf16,
+                &text_v_bf16,
+                &text_a_bf16,
+                text_tokens,
+                &t2v_sigmas,
+                false,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb2,
+            )
+            .unwrap();
+        assert_eq!(v1, v_lat2.to_host_f32(&ctx_read).unwrap());
+        assert_eq!(a1, a_lat2.to_host_f32(&ctx_read).unwrap());
 
         // I2V per-frame mode: 2 latent frames (9 pixels -> 2 frames); frame 0 stays clean!
         let grid = Ltx25LatentGrid::from_pixels(9, 64, 64, 24.0).unwrap();
@@ -3632,7 +3607,22 @@ mod tests {
         // Cooperative cancellation stops execution immediately.
         let cancel = Arc::new(AtomicBool::new(true));
         let mut cb_cancel = NoopCallbacks::with_cancel(cancel);
-        assert!(p2.generate(&req_t2v, &mut cb_cancel).is_err());
+        assert!(
+            p2.denoise(
+                &t2v_grid,
+                &video_bf16,
+                &audio_bf16,
+                &text_v_bf16,
+                &text_a_bf16,
+                text_tokens,
+                &t2v_sigmas,
+                false,
+                QuantPolicy::auto(),
+                AttentionPolicy::auto(),
+                &mut cb_cancel,
+            )
+            .is_err()
+        );
     }
 
     #[test]

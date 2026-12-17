@@ -7,26 +7,35 @@
 //!   Lanczos-3 final resize with automatic alpha pass-through (`upscale_rgba`).
 //! - Pure-Rust RGB/RGBA PNG or lossless WebP output encoding and Engine spool custody.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-#[cfg(any(feature = "cuda", test))]
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use executor_api::{Output, RESULT_DOCUMENT, ResultRef};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
-use crate::dispatch::ModelFamily;
-use strassen::Result;
+use crate::dispatch::{ModelFamily, ResolvedModel};
+use strassen::engine::Engine;
+#[cfg(feature = "cuda")]
+use strassen::engine::EngineConfig;
+use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
 use upscale_dat2::{Dat2Model, Resolution, RgbaImage};
 
+use crate::llm_client::LlmHiddenStateQuery;
 use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgb_with_format,
     encode_rgba_with_format,
+};
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
 };
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
@@ -34,15 +43,23 @@ use crate::server::{
 use crate::warm_cache::WarmRunnerKey;
 
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
-#[cfg(feature = "cuda")]
-use strassen::engine::{Engine, EngineConfig};
-#[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
-#[cfg(feature = "cuda")]
-use tensorfs::store::Checkpoint;
-#[cfg(feature = "cuda")]
-use upscale_dat2::Dat2Config;
+
+/// Strict serde wire schema for `upscale-dat2` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpscaleDat2WireRequest {
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    picture: Option<Value>,
+    #[serde(default)]
+    input: Option<Value>,
+    #[serde(default)]
+    resolution: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+}
 
 /// Validated `upscale-dat2` request parsed during `PrepareRequest` / `Invoke`.
 #[derive(Debug, Clone)]
@@ -52,27 +69,39 @@ pub struct UpscaleDat2Request {
     pub output_format: ImageFormat,
 }
 
+impl<'de> Deserialize<'de> for UpscaleDat2Request {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        Self::from_payload(&raw, "upscale_image", &StagedInputs::empty())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 impl UpscaleDat2Request {
     pub fn from_payload(
         payload: &Value,
         _entrypoint: &str,
         staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
-        let obj = payload
-            .as_object()
-            .ok_or_else(|| "upscale-dat2 request payload must be a JSON object".to_owned())?;
+        let sanitized = strip_unconsumed_host_fields(payload, &[]);
+        let wire: UpscaleDat2WireRequest = serde_json::from_value(sanitized)
+            .map_err(|e| format!("invalid upscale-dat2 request: {e}"))?;
 
-        let img_val = obj
-            .get("image")
-            .or_else(|| obj.get("picture"))
-            .or_else(|| obj.get("input"))
+        let img_val = wire
+            .image
+            .as_ref()
+            .or(wire.picture.as_ref())
+            .or(wire.input.as_ref())
             .filter(|v| !v.is_null())
             .ok_or_else(|| {
                 "upscale-dat2 requires an input image (`image`, `picture`, or `input`)".to_owned()
             })?;
         let image = ImageInputSource::from_json(img_val, staged, "image")?;
 
-        let resolution = match obj.get("resolution").and_then(Value::as_str) {
+        let resolution = match wire.resolution.as_ref().and_then(Value::as_str) {
             None | Some("") | Some("2160p") | Some("4k") | Some("uhd") => Resolution::R2160p,
             Some("1440p") | Some("2k") | Some("qhd") => Resolution::R1440p,
             Some("1080p") | Some("hd") | Some("fhd") => Resolution::R1080p,
@@ -83,7 +112,7 @@ impl UpscaleDat2Request {
             }
         };
 
-        let output_format = match obj.get("output_format").and_then(Value::as_str) {
+        let output_format = match wire.output_format.as_ref().and_then(Value::as_str) {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
         };
@@ -132,7 +161,7 @@ pub struct UpscaleDat2Output {
 }
 
 /// Execute `upscale-dat2` against a pre-loaded [`Dat2Model`] (works on both CPU and CUDA engines).
-pub fn execute_upscale_dat2_with_model<W: Write>(
+pub fn execute_upscale_dat2_with_model<W: Write + ?Sized>(
     request_id: &str,
     req: &UpscaleDat2Request,
     model: &Dat2Model,
@@ -223,77 +252,127 @@ pub(crate) fn build_upscale_dat2_warm_key(
     .with_flag("sidecar", sidecar_path.display().to_string())
 }
 
-/// Cached resident DAT2 GPU runner held in `LoadedConstruction.warm_runner` across warm invokes
-/// (`Engine` + resident FP32 `Dat2Model` weights + reusable `StepCtx`).
-#[cfg(feature = "cuda")]
-pub(crate) struct WarmUpscaleDat2Runner {
-    _engine: Arc<Engine>,
+/// Cached resident DAT2 GPU runner owned by the host [`ConstructionWarmCache`] (`cr-362`).
+///
+/// Returns `supports_host_ram_demotion() == false` because DAT2 weights are non-VMM FP32
+/// allocations that must be dropped to free GPU VRAM on host-RAM demotion.
+pub struct WarmUpscaleDat2Runner {
+    engine: Arc<Engine>,
     model: Dat2Model,
     ctx: StepCtx,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmUpscaleDat2Runner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self._engine.release_ephemeral_buffers();
-        self._engine.reclaim_own_vmm_weights();
+impl Runner for WarmUpscaleDat2Runner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        vec![Arc::clone(&self.engine)]
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self._engine)]
+    fn supports_host_ram_demotion(&self) -> bool {
+        false
+    }
+
+    fn release_ephemera(&mut self) {
+        self.engine.release_ephemeral_buffers();
+        self.engine.reclaim_own_vmm_weights();
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::UpscaleDat2` with unified [`ConstructionWarmCache`].
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_upscale_dat2_real_gpu_pipeline<W: Write>(
-    request_id: &str,
-    req: &UpscaleDat2Request,
-    checkpoint: Arc<Checkpoint>,
-    component_name: &str,
-    key_prefix: &str,
-    config: &Dat2Config,
-    warm_cache: &ConstructionWarmCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> Result<UpscaleDat2Output> {
-    let quant_policy = QuantPolicy::force_bf16();
-    let warm_key = build_upscale_dat2_warm_key(
-        device,
-        vram_budget_bytes,
-        &checkpoint.id().sha256,
-        component_name,
-        key_prefix,
-        sidecar_path,
-        quant_policy.clone(),
-    );
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::UpscaleDat2(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::UpscaleDat2(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmUpscaleDat2Runner> {
+/// `ModelApp` implementation for `upscale-dat2` (`cr-362`).
+pub struct UpscaleDat2App;
+
+const UPSCALE_DAT2_ENTRYPOINTS: &[EntrypointSchema] = &[EntrypointSchema {
+    name: "upscale_image",
+    aliases: &["upscale", ""],
+    fields: &["image", "picture", "input", "resolution", "output_format"],
+}];
+
+impl ModelApp for UpscaleDat2App {
+    const FAMILY: &'static str = "upscale-dat2";
+    type Request = UpscaleDat2Request;
+    type Runner = WarmUpscaleDat2Runner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: UPSCALE_DAT2_ENTRYPOINTS,
+            supports_host_ram_demotion: false,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        _meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let req = UpscaleDat2Request::from_payload(payload, entrypoint, staged)?;
+        Ok((req, Vec::new(), None))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.resolve_inputs(staged)
+    }
+
+    fn summary_features(req: &Self::Request, _meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        req.summary_features()
+    }
+
+    fn key(bind: &AppBinding<'_>, _req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        let (component_name, key_prefix) = match bind.model {
+            ResolvedModel::UpscaleDat2 {
+                component_name,
+                key_prefix,
+                ..
+            } => (component_name.as_str(), key_prefix.as_str()),
+            _ => ("model", ""),
+        };
+        build_upscale_dat2_warm_key(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &bind.primary_checkpoint.id().sha256,
+            component_name,
+            key_prefix,
+            ctx.sidecar_path,
+            QuantPolicy::force_bf16(),
+        )
+    }
+
+    fn load(bind: &AppBinding<'_>, _key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        let ResolvedModel::UpscaleDat2 {
+            component_name,
+            config,
+            key_prefix,
+            ..
+        } = bind.model
+        else {
+            return Err(Error::Config("expected ResolvedModel::UpscaleDat2".into()));
+        };
+        #[cfg(feature = "cuda")]
+        {
             let engine = Engine::cuda(
                 EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
             )?;
             let base_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
-                checkpoint,
+                Arc::clone(&bind.primary_checkpoint),
                 component_name,
-                quant_policy,
+                QuantPolicy::force_bf16(),
             )?;
             let loader = if key_prefix.is_empty() {
                 base_loader
@@ -301,24 +380,55 @@ pub(crate) fn run_upscale_dat2_real_gpu_pipeline<W: Write>(
                 base_loader.pp(key_prefix.trim_end_matches('.'))
             };
             let model = Dat2Model::from_loader(&loader, config.clone())?;
-            let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+            let step_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
             Ok(WarmUpscaleDat2Runner {
-                _engine: engine,
+                engine,
                 model,
-                ctx,
+                ctx: step_ctx,
             })
-        },
-    )?;
-    let res = execute_upscale_dat2_with_model(
-        request_id,
-        req,
-        &lease.model,
-        &lease.ctx,
-        cancel_flag,
-        writer,
-    );
-    lease.finish_result(&res);
-    res
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (component_name, config, key_prefix, ctx);
+            Err(Error::Unsupported(
+                "UpscaleDat2 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
+
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        let request_id = ctx.request_id().to_owned();
+        let cancel = ctx.cancel_token();
+        let out = execute_upscale_dat2_with_model(
+            &request_id,
+            &req,
+            &runner.model,
+            &runner.ctx,
+            &cancel,
+            ctx.writer_mut(),
+        )?;
+        if out.cancelled {
+            return Ok(AppOutputs::Cancelled {
+                peak_vram_bytes: out.peak_vram_bytes,
+            });
+        }
+        let mut extra = BTreeMap::new();
+        extra.insert("resolution".into(), json!(req.resolution_str()));
+        extra.insert("passes".into(), json!(out.passes));
+        Ok(AppOutputs::SingleImage {
+            bytes: out.bytes,
+            media_type: out.media_type,
+            width: out.width,
+            height: out.height,
+            has_alpha: out.has_alpha,
+            extra_doc_fields: extra,
+            peak_vram_bytes: out.peak_vram_bytes,
+        })
+    }
 }
 
 /// Write `upscale-dat2` image artifact into `<spool>/image-0` and canonical `result.canonical`.

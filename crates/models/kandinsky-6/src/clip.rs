@@ -6,23 +6,19 @@
 //! `text_model.final_layer_norm.*`), strictly `#![forbid(unsafe_code)]`.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use strassen::ctx::StepCtx;
 use strassen::nn::{self, AttnSpec, Attention, LayerNorm, Linear, UlyssesMode};
 use strassen::scheduler::f32_to_bf16_bits;
-use strassen::internal::tokenizer::Tokenizer;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+pub use strassen_components::clip::{
+    CLIP_BOS_TOKEN_ID, CLIP_EOS_TOKEN_ID, CLIP_MAX_SEQUENCE_LENGTH, ClipTokenizer,
+};
 use tensorfs::format::Component;
 
 use crate::{Kandinsky6Error, Result};
 
-/// Standard CLIP `<|startoftext|>` token ID (`49406`).
-pub const CLIP_BOS_TOKEN_ID: u32 = 49406;
-/// Standard CLIP `<|endoftext|>` token ID (`49407`).
-pub const CLIP_EOS_TOKEN_ID: u32 = 49407;
-/// Standard CLIP sequence length (`77` tokens).
-pub const CLIP_MAX_SEQUENCE_LENGTH: usize = 77;
 /// Exact safetensors key count of CLIP ViT-L/14 `CLIPTextModel`.
 pub const CLIP_VIT_L_TENSOR_COUNT: usize = 196;
 
@@ -383,99 +379,4 @@ pub fn first_eos_or_argmax(input_ids: &[u32]) -> usize {
         }
     }
     best_idx
-}
-
-/// CLIP BPE tokenizer wrapper producing exact length-77 padded token IDs and EOS positions.
-#[derive(Debug, Clone)]
-pub struct ClipTokenizer {
-    inner: Tokenizer,
-    bos_id: u32,
-    eos_id: u32,
-    pad_id: u32,
-    max_len: usize,
-}
-
-impl ClipTokenizer {
-    pub fn from_tokenizer_json(raw: &[u8]) -> Result<Self> {
-        let tok = Tokenizer::from_json_bytes(raw)
-            .map_err(|e| Kandinsky6Error::Config(format!("failed to parse CLIP tokenizer.json: {e}")))?;
-        let bos_id = tok.token_to_id("<|startoftext|>").unwrap_or(CLIP_BOS_TOKEN_ID);
-        let eos_id = tok.token_to_id("<|endoftext|>").unwrap_or(CLIP_EOS_TOKEN_ID);
-        Ok(Self {
-            inner: tok,
-            bos_id,
-            eos_id,
-            pad_id: eos_id,
-            max_len: CLIP_MAX_SEQUENCE_LENGTH,
-        })
-    }
-
-    pub fn from_vocab_and_merges(vocab_bytes: &[u8], merges_bytes: &[u8]) -> Result<Self> {
-        let vocab_val: Value = serde_json::from_slice(vocab_bytes)?;
-        let vocab_obj = vocab_val
-            .as_object()
-            .ok_or_else(|| Kandinsky6Error::Config("CLIP vocab.json root must be a JSON object".into()))?;
-        let lookup = |tok: &str| {
-            vocab_obj
-                .get(tok)
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-        };
-        let bos_id = lookup("<|startoftext|>").unwrap_or(CLIP_BOS_TOKEN_ID);
-        let eos_id = lookup("<|endoftext|>").unwrap_or(CLIP_EOS_TOKEN_ID);
-
-        let merges_str = std::str::from_utf8(merges_bytes)
-            .map_err(|e| Kandinsky6Error::Config(format!("CLIP merges.txt invalid UTF-8: {e}")))?;
-        let mut merges_json = Vec::new();
-        for raw_line in merges_str.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            if line.is_empty() || line.starts_with("#version") {
-                continue;
-            }
-            if let Some((a, b)) = line.split_once(' ') {
-                merges_json.push(json!([a, b]));
-            }
-        }
-        let mut vocab_clone: Map<String, Value> = vocab_obj.clone();
-        vocab_clone.entry("<|startoftext|>".to_owned()).or_insert_with(|| json!(bos_id));
-        vocab_clone.entry("<|endoftext|>".to_owned()).or_insert_with(|| json!(eos_id));
-
-        let doc = json!({
-            "version": "1.0",
-            "truncation": { "max_length": CLIP_MAX_SEQUENCE_LENGTH },
-            "padding": {
-                "length": CLIP_MAX_SEQUENCE_LENGTH,
-                "pad_id": eos_id,
-                "pad_token": "<|endoftext|>",
-            },
-            "added_tokens": [
-                { "id": bos_id, "content": "<|startoftext|>", "special": true },
-                { "id": eos_id, "content": "<|endoftext|>", "special": true },
-            ],
-            "normalizer": { "type": "Lowercase" },
-            "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": true },
-            "model": {
-                "type": "BPE",
-                "vocab": vocab_clone,
-                "merges": merges_json,
-                "end_of_word_suffix": "</w>",
-            }
-        });
-        let raw = serde_json::to_vec(&doc)?;
-        Self::from_tokenizer_json(&raw)
-    }
-
-    /// Encode `prompt` into `(input_ids [77], eos_pos)`.
-    pub fn encode(&self, prompt: &str) -> (Vec<u32>, usize) {
-        let body = self.inner.encode(prompt);
-        let body_cap = self.max_len.saturating_sub(2);
-        let kept = &body[..body.len().min(body_cap)];
-        let mut ids = Vec::with_capacity(self.max_len);
-        ids.push(self.bos_id);
-        ids.extend_from_slice(kept);
-        let eos_pos = ids.len();
-        ids.push(self.eos_id);
-        ids.resize(self.max_len, self.pad_id);
-        (ids, eos_pos)
-    }
 }

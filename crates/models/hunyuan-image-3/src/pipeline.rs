@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use strassen::adapter::LoraSet;
-use strassen::model::{GenerateOutput, GenerateRequest, Pipeline, RunCallbacks, TaskKind};
 use strassen::nn::{
     cat, contiguous, copy_into, euler_step_in_place, scatter_rows_in_place, to_dtype,
 };
@@ -27,8 +26,7 @@ use strassen_components::hires::{
 use strassen_media::{RoundingMode, resize_lanczos3_rgb8, rgb8_to_nchw_neg1_1};
 
 use crate::config::{
-    HUNYUAN_DEFAULT_GUIDANCE, HUNYUAN_DISTIL_STEPS, HUNYUAN_FLOW_SHIFT, HUNYUAN_INSTRUCT_STEPS,
-    HUNYUAN_MAX_NEW_TOKENS, HUNYUAN_MAX_PICTURES, HUNYUAN_THINK_TEMPERATURE, HUNYUAN_THINK_TOP_K,
+    HUNYUAN_FLOW_SHIFT, HUNYUAN_MAX_PICTURES, HUNYUAN_THINK_TEMPERATURE, HUNYUAN_THINK_TOP_K,
     HUNYUAN_THINK_TOP_P, HunyuanImage3Config, ResolutionGroup,
 };
 use crate::moe_transformer::{
@@ -1015,6 +1013,10 @@ pub struct HunyuanImage3Pipeline {
 }
 
 impl HunyuanImage3Pipeline {
+    pub fn variant(&self) -> &str {
+        &self.variant_name
+    }
+
     /// Load every module of `Hunyuan-Image-3` from `wl` (works for `manifest`, `synthetic`,
     /// `from_host_bytes_map`, and live CUDA `from_checkpoint_live`!).
     pub fn load(wl: &WeightLoader, cfg: &HunyuanImage3Config) -> Result<Self> {
@@ -2591,106 +2593,5 @@ impl HunyuanImage3Pipeline {
             think_routing,
             denoise_routing,
         })
-    }
-}
-
-impl Pipeline for HunyuanImage3Pipeline {
-    fn family(&self) -> &'static str {
-        "hunyuan-image-3"
-    }
-
-    fn variant(&self) -> &str {
-        &self.variant_name
-    }
-
-    fn supported_tasks(&self) -> &[TaskKind] {
-        &[TaskKind::TextToImage, TaskKind::ImageEdit]
-    }
-
-    fn generate(
-        &mut self,
-        req: &GenerateRequest,
-        cb: &mut dyn RunCallbacks,
-    ) -> Result<GenerateOutput> {
-        let engine = self.engine.clone().ok_or_else(|| {
-            Error::Config(
-                "HunyuanImage3Pipeline::generate requires an attached Engine (`with_engine`)".into(),
-            )
-        })?;
-        let mut ctx = StepCtx::with_engine(engine, 256 * 1024 * 1024)?;
-        if let Some(ref loras) = self.loras {
-            ctx = ctx.with_loras(Arc::clone(loras));
-        }
-        let default_steps = if self.config.cfg_distilled {
-            HUNYUAN_DISTIL_STEPS
-        } else {
-            HUNYUAN_INSTRUCT_STEPS
-        };
-        let steps = if req.steps == 0 { default_steps } else { req.steps };
-        let guidance = if req.guidance <= 0.0 {
-            HUNYUAN_DEFAULT_GUIDANCE
-        } else {
-            req.guidance
-        };
-        let target_size = if req.width > 0 && req.height > 0 {
-            Some((req.width as usize, req.height as usize))
-        } else {
-            None
-        };
-        let mut pictures = Vec::new();
-        for (idx, r) in req.references.iter().enumerate() {
-            if let (Some(w), Some(h)) = (r.width, r.height) {
-                let expected = (w as usize) * (h as usize) * 3;
-                if r.bytes.len() == expected {
-                    pictures.push(HunyuanPictureInput {
-                        name: r
-                            .label
-                            .clone()
-                            .unwrap_or_else(|| format!("Image{}", idx + 1)),
-                        width: w as usize,
-                        height: h as usize,
-                        rgb: r.bytes.clone(),
-                    });
-                }
-            }
-        }
-        let target_megapixels = if req.width > 0 && req.height > 0 {
-            let mp = (f64::from(req.width) * f64::from(req.height)) / 1_048_576.0;
-            if mp > HUNYUAN_HIRES_THRESHOLD_MP {
-                Some(mp.clamp(HUNYUAN_MIN_MEGAPIXELS, HUNYUAN_MAX_MEGAPIXELS))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let opts = HunyuanGenerateOptions {
-            prompt: req.prompt.clone().unwrap_or_default(),
-            pictures,
-            target_size,
-            target_megapixels,
-            steps,
-            guidance,
-            seed: req.seed,
-            prompt_upsampling: false,
-            max_new_tokens: HUNYUAN_MAX_NEW_TOKENS,
-        };
-        let scheduler = FlowMatchDiscreteScheduler::new(steps, HUNYUAN_FLOW_SHIFT);
-        let out = self.generate_image(
-            &ctx,
-            &opts,
-            |_| {},
-            |step_idx, total, _step_ms| {
-                let sigma = scheduler
-                    .sigmas
-                    .get(step_idx)
-                    .copied()
-                    .map(f64::from)
-                    .unwrap_or(0.0);
-                cb.on_progress(step_idx + 1, total, sigma);
-            },
-        )?;
-        let img_tensor = Tensor::from_host_bytes(out.rgb, [out.height, out.width, 3], DType::U8)?;
-        Ok(GenerateOutput::new(ctx.telemetry()).with_image(img_tensor))
     }
 }

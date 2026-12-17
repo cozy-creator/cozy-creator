@@ -35,6 +35,7 @@ pub mod ltx25_app;
 pub mod media_io;
 pub mod minimax_h3_app;
 pub mod minimax_h3_image_app;
+pub mod model_app;
 pub(crate) mod model_need;
 pub mod moss_image_app;
 pub mod node_daemon;

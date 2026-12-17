@@ -1383,8 +1383,12 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
     writer: &mut W,
 ) -> Result<FaceIdentityOutput> {
     let quant_policy = QuantPolicy::force_bf16();
-    let load_embedder = req.entrypoint != FaceIdentityEntrypoint::ExtractFaces;
-    let load_swapper = req.entrypoint == FaceIdentityEntrypoint::SwapFace;
+    // Key the warm runner strictly by bound model checkpoints (`bindings`) rather than per-entrypoint
+    // flags (`cr-362`), loading all bound face models (YuNet + ArcFace + swapper when bound) once so
+    // sequential `extract_faces` -> `refine_faces` -> `swap_face` calls reuse the same warm runner
+    // with zero disk reloads. Non-VMM runner returns `supports_host_ram_demotion() == false`.
+    let load_embedder = bindings.face_embedder.is_some();
+    let load_swapper = bindings.face_swapper.is_some();
     let warm_key = build_face_identity_warm_key(
         device,
         vram_budget_bytes,
@@ -1392,9 +1396,7 @@ pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
         bindings,
         sidecar_path,
         quant_policy,
-    )
-    .with_flag("load_embedder", if load_embedder { "1" } else { "0" })
-    .with_flag("load_swapper", if load_swapper { "1" } else { "0" });
+    );
     let mut lease = warm_cache.acquire_typed_lease(
         warm_key,
         |r| match r {
@@ -1978,6 +1980,40 @@ mod tests {
         assert_eq!(doc["entrypoint"], "swap_face");
         assert_eq!(doc["faces_swapped"], 0);
         assert_eq!(doc["faces_detected"], 0);
+    }
+
+    #[test]
+    fn face_identity_warm_key_is_binding_scoped_for_runner_reuse() {
+        let bindings = FaceIdentityBindings::default();
+        let sidecar = Path::new("/tmp/libstrassen_kernels.so");
+        let k1 = build_face_identity_warm_key(
+            0,
+            24 * 1024 * 1024 * 1024,
+            "sha-primary",
+            &bindings,
+            sidecar,
+            QuantPolicy::force_bf16(),
+        );
+        let k2 = build_face_identity_warm_key(
+            0,
+            24 * 1024 * 1024 * 1024,
+            "sha-primary",
+            &bindings,
+            sidecar,
+            QuantPolicy::force_bf16(),
+        );
+        assert_eq!(k1, k2);
+        // Key must not differ by entrypoint flags so extract_faces / refine_faces / swap_face
+        // share one warm loaded runner without reloading YuNet/ArcFace/swapper from disk.
+        let k_other_sha = build_face_identity_warm_key(
+            0,
+            24 * 1024 * 1024 * 1024,
+            "sha-other",
+            &bindings,
+            sidecar,
+            QuantPolicy::force_bf16(),
+        );
+        assert_ne!(k1, k_other_sha);
     }
 
 }
