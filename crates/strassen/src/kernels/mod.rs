@@ -3,8 +3,8 @@
 //!
 //! Architecture invariants (Owner decisions 2026-12-06 & 2026-12-07):
 //! - Reuses Cozy's precompiled CUDA kernels from `cozy-runtime/kernels/csrc/` (`int8.convrot`,
-//!   `fp8.rowwise`, `w4a8.convrot`, `svdq.nvfp4`, `fa3`, `fa2`/`cuDNN SDPA`, `attn4`, `sage3`,
-//!   fused `rms_rope`, `conv8`) plus Strassen's unified IEEE-exact elementwise/cuDNN/Conv2d/VAE
+//!   `fp8.rowwise`, `w4a8.convrot`, `svdq.nvfp4`, `fa3`, `fa2`/`cuDNN SDPA`, `attn4`,
+//!   `conv8`) plus Strassen's unified IEEE-exact elementwise/cuDNN/Conv2d/VAE
 //!   kernels (`crates/strassen/csrc/{strassen_elementwise,strassen_cudnn,strassen_conv_vae,strassen_cozy_shim}.cu`)
 //!   with zero Python, PyTorch, or Triton dependency.
 //! - Ships **per-SM C-ABI sidecar shared libraries** (`libstrassen_kernels_sm86.so`,
@@ -16,10 +16,14 @@
 #[doc(hidden)]
 pub mod abi;
 pub mod catalog;
+pub mod plan_cache;
 
 pub use abi::SIDECAR_ABI_VERSION;
 #[cfg(feature = "cuda")]
 pub use abi::probe_sidecar_abi_version;
+pub use plan_cache::{
+    BoundedLruPlanCache, DEFAULT_CUDNN_PLAN_CACHE_MAX_BYTES, DEFAULT_CUDNN_PLAN_CACHE_MAX_ENTRIES,
+};
 
 pub use catalog::{
     KernelCategory, KernelDescriptor, KernelRegistry, NATIVE_KERNEL_INVENTORY, SmArch,
@@ -29,8 +33,7 @@ pub use catalog::{
     cuda_driver_library_candidates_for_os, cudnn_library_candidates,
     cudnn_library_candidates_for_os, discover_sidecar_path, sidecar_search_candidates,
     sidecar_search_candidates_with, windows_cublaslt_library_candidates,
-    windows_cuda_dll_search_dirs, windows_cudnn_gqa_candidate_groups,
-    windows_cudnn_gqa_candidate_groups_with, windows_dll_candidates_with,
+    windows_cuda_dll_search_dirs, windows_dll_candidates_with,
 };
 
 use serde::{Deserialize, Serialize};
@@ -101,7 +104,7 @@ pub enum BlockKernelOp {
         head_dim: usize,
         interleaved: bool,
     },
-    /// Joint or self attention (`sage3`, `fa3`, or `attn4`).
+    /// Joint or self attention (`fa3`, cuDNN SDPA, or `attn4`).
     Attention {
         label: String,
         heads: usize,

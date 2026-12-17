@@ -23,7 +23,6 @@ cuda = ["strassen/cuda", "face-detailer/cuda", "face-swap/cuda"]
 api = { workspace = true, features = ["hub"] }
 base64.workspace = true
 clap.workspace = true
-executor-api.workspace = true
 face-detailer = { path = "../models/face-detailer" }
 face-swap = { path = "../models/face-swap" }
 hex.workspace = true

@@ -6,7 +6,7 @@ using NVIDIA `nvcc` and MSVC with zero Python, PyTorch, or Triton dependencies.
 .DESCRIPTION
 Compiles `strassen_elementwise.cu`, `strassen_cudnn.cu`, `strassen_conv_vae.cu`,
 `strassen_vae_3d.cu`, `strassen_audio_f32.cu`, `strassen_nvfp4.cu`, and `strassen_moe.cu`
-(plus optional `cozy-runtime/kernels/csrc/` `rms_rope`, `rotate`, `conv8`, `svdq`, `gemm_sm80`,
+(plus optional `cozy-runtime/kernels/csrc/` `rotate`, `conv8`, `svdq`, `gemm_sm80`,
 MSVC-safe `strassen_win_gemm_fp8.cu` for `sm_120`+, and `strassen_cozy_shim.cu` when
 `-CozyRuntimeDir` / `COZY_RUNTIME_DIR` / `COZY_RUNTIME_KERNELS` is supplied) into a single
 native Windows DLL exporting all `STRASSEN_EXPORT` C-ABI symbols.
@@ -34,8 +34,6 @@ param(
     [string]$CozyRuntimeDir = $(if ($env:COZY_RUNTIME_DIR) { $env:COZY_RUNTIME_DIR } elseif ($env:COZY_RUNTIME_KERNELS) { $env:COZY_RUNTIME_KERNELS } else { "" }),
     [string]$CutlassDir = $(if ($env:CUTLASS_DIR) { $env:CUTLASS_DIR } elseif ($env:CUTLASS) { $env:CUTLASS } else { "" }),
     [string]$ComfyKitchenDir = $(if ($env:COMFY_KITCHEN_DIR) { $env:COMFY_KITCHEN_DIR } else { "" }),
-    [string]$Sage3Dir = $(if ($env:SAGE3_DIR) { $env:SAGE3_DIR } else { "" }),
-    [string]$Sage3GenDir = $(if ($env:SAGE3_GEN_DIR) { $env:SAGE3_GEN_DIR } else { "" }),
     [string]$Nvcc = $(if ($env:NVCC) { $env:NVCC } else { "nvcc" })
 )
 
@@ -202,21 +200,6 @@ try {
 
         $ShimFlags = New-Object System.Collections.Generic.List[string]
 
-        $RmsRopeSrc = Join-Path $CozyCsrc "norm\rms_rope.cu"
-        if (Test-Path -LiteralPath $RmsRopeSrc -PathType Leaf) {
-            Write-Host "[strassen-kernels] compiling cozy-runtime norm\rms_rope.cu for sm_$NormArch..."
-            $ObjRmsRope = Join-Path $BuildTmp "rms_rope.obj"
-            Invoke-Nvcc ($CommonFlags + @(
-                "--expt-extended-lambda",
-                "--use_fast_math",
-                "-I$CozyCsrc",
-                "-c", $RmsRopeSrc,
-                "-o", $ObjRmsRope
-            ))
-            $Objs.Add($ObjRmsRope)
-            $ShimFlags.Add("-DSTRASSEN_HAVE_RMS_ROPE")
-        }
-
         Write-Host "[strassen-kernels] compiling cozy-runtime gemm\rotate.cu (Prologue + FP8/INT8 quant + GEMV) for sm_$NormArch..."
         $ObjRotate = Join-Path $BuildTmp "rotate.obj"
         Invoke-Nvcc ($CommonFlags + @(
@@ -314,51 +297,6 @@ try {
             $ShimFlags.Add("-DSTRASSEN_HAVE_ATTN4")
         }
 
-        # sage3 targets Blackwell consumer/prosumer NVFP4 attention (`sm_120a`/`sm_121a`, per_block_mean forced false).
-        # Requires explicit `SAGE3_DIR`, `CUTLASS_DIR`, and `SAGE3_GEN_DIR\quant_kernels.cuh` + C++20.
-        $Sage3QuantSrc = Join-Path $CozyCsrc "sage3\quant.cu"
-        $Sage3FwdSrc = Join-Path $CozyCsrc "sage3\fwd.cu"
-        $Sage3GenHeader = if (-not [string]::IsNullOrWhiteSpace($Sage3GenDir)) { Join-Path $Sage3GenDir "quant_kernels.cuh" } else { "" }
-        if (@("120", "121") -contains $NormArch -and -not [string]::IsNullOrWhiteSpace($Sage3Dir) -and (Test-Path -LiteralPath (Join-Path $Sage3Dir "blackwell") -PathType Container) -and -not [string]::IsNullOrWhiteSpace($CutlassDir) -and (Test-Path -LiteralPath (Join-Path $CutlassDir "include\cutlass\cutlass.h") -PathType Leaf) -and -not [string]::IsNullOrWhiteSpace($Sage3GenDir) -and (Test-Path -LiteralPath $Sage3GenHeader -PathType Leaf) -and (Test-Path -LiteralPath $Sage3QuantSrc -PathType Leaf) -and (Test-Path -LiteralPath $Sage3FwdSrc -PathType Leaf)) {
-            Write-Host "[strassen-kernels] compiling cozy-runtime sage3\{quant,fwd}.cu (Blackwell FP4 attention, C++20) for sm_${NormArch}a..."
-            $ObjSage3Quant = Join-Path $BuildTmp "sage3_quant.obj"
-            $ObjSage3Fwd = Join-Path $BuildTmp "sage3_fwd.obj"
-            $Sage3Flags = @(
-                "-gencode=arch=compute_${NormArch}a,code=sm_${NormArch}a",
-                "-std=c++20",
-                "-O3",
-                "-Xcompiler", "/MD",
-                "-Xcompiler", "/EHsc",
-                "-Xcompiler", "/Zc:__cplusplus",
-                "--use_fast_math",
-                "--expt-relaxed-constexpr",
-                "--expt-extended-lambda",
-                "-D__CUDA_NO_HALF2_OPERATORS__",
-                "-DCUTLASS_DEBUG_TRACE_LEVEL=0",
-                "-DNDEBUG",
-                "-DQBLKSIZE=128",
-                "-DKBLKSIZE=128",
-                "-DCTA256",
-                "-DDQINRMEM",
-                "-DEXECMODE=0",
-                "-D_USE_MATH_DEFINES",
-                "-I$(Join-Path $CozyCsrc 'sage3\shim')",
-                "-I$(Join-Path $CozyCsrc 'sage3')",
-                "-I$CozyCsrc",
-                "-I$(Join-Path $Sage3Dir 'blackwell')",
-                "-I$(Join-Path $Sage3Dir 'quantization')",
-                "-I$Sage3Dir",
-                "-I$Sage3GenDir",
-                "-I$(Join-Path $CutlassDir 'include')",
-                "-I$(Join-Path $CutlassDir 'tools\util\include')"
-            )
-            Invoke-Nvcc ($Sage3Flags + @("-c", $Sage3QuantSrc, "-o", $ObjSage3Quant))
-            Invoke-Nvcc ($Sage3Flags + @("-c", $Sage3FwdSrc, "-o", $ObjSage3Fwd))
-            $Objs.Add($ObjSage3Quant)
-            $Objs.Add($ObjSage3Fwd)
-            $ShimFlags.Add("-DSTRASSEN_HAVE_SAGE3")
-        }
-
         if (-not [string]::IsNullOrWhiteSpace($CutlassDir) -and (Test-Path -LiteralPath (Join-Path $CutlassDir "include\cutlass\cutlass.h") -PathType Leaf)) {
             $GemmSm80Src = Join-Path $CozyCsrc "gemm\gemm_sm80.cu"
             if ($NormArch -ne "103" -and (Test-Path -LiteralPath $GemmSm80Src -PathType Leaf)) {
@@ -453,10 +391,7 @@ try {
             "strassen_attn_fwd",
             "strassen_attn_sol_workspace_bytes",
             "strassen_attn_int8_dense_bf16",
-            "strassen_attn_sol_bf16",
-            "strassen_sol_merge_prefix_keys_bf16",
-            "strassen_sol_approx_merge_bf16",
-            "strassen_attn_fp8_hadamard_quant_bf16"
+            "strassen_attn_sol_bf16"
         )) {
             if ($ExportLines -notmatch "\b$([regex]::Escape($Sym))\b") {
                 throw "$Out is missing expected attention C-ABI export '$Sym'"

@@ -352,8 +352,10 @@ fn cli_bare_filenames_lora_forwarding_and_multi_model_label_refusal() {
         signal: None,
         video: None,
         copy_paste: None,
+        paired_parity: None,
         face_id: None,
         vlm: None,
+        vlm_error: None,
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
@@ -535,6 +537,7 @@ fn cli_list_models_null_control_and_video_dry_run_smoke() {
         signal: None,
         video: None,
         copy_paste: None,
+        paired_parity: None,
         face_id: None,
         vlm: Some(cozy_eval::VieScore {
             sc: vlm_o,
@@ -544,6 +547,7 @@ fn cli_list_models_null_control_and_video_dry_run_smoke() {
             rationale: "ok".to_owned(),
             raw_response: String::new(),
         }),
+        vlm_error: None,
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
@@ -692,209 +696,270 @@ fn cli_list_models_null_control_and_video_dry_run_smoke() {
     }
 }
 
-#[cfg(unix)]
 #[test]
-fn cli_score_vlm_ipc_snapshot_flags_validation_and_roundtrip() {
-    use std::io::BufReader;
-    use std::os::unix::net::UnixListener;
-    use std::thread;
+fn cli_retired_vlm_socket_and_dishonest_rubric_presets_fail_loudly() {
+    let bin = env!("CARGO_BIN_EXE_cozy-eval");
+    let dir = tempfile::tempdir().unwrap();
 
-    use executor_api::{Command as ExecCmd, read_frame, write_frame};
-    use serde_json::json;
+    for (flag, val) in [
+        ("--vlm-socket", "/tmp/cozy-llama.sock"),
+        ("--vlm-snapshot", "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        ("--vlm-store", "/var/lib/tensorfs"),
+        ("--vlm-component", "model"),
+        ("--vlm-devices", "cpu"),
+    ] {
+        let out = Command::new(bin)
+            .current_dir(dir.path())
+            .args(["score", flag, val, "--no-sheets"])
+            .output()
+            .expect("run cozy-eval score with retired IPC flag");
+        assert!(!out.status.success(), "{flag} must fail loudly");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("retired") && stderr.contains(flag),
+            "expected retired refusal for {flag}, got: {stderr}"
+        );
+    }
+
+    for dishonest in ["unified-reward", "hpsv3"] {
+        let out = Command::new(bin)
+            .current_dir(dir.path())
+            .args(["score", "--vlm-preset", dishonest, "--no-sheets"])
+            .output()
+            .expect("run cozy-eval score with retired dishonest preset");
+        assert!(!out.status.success(), "--vlm-preset {dishonest} must fail loudly");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("renamed"),
+            "expected rename notice for {dishonest}, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn cli_ev020_compare_indeterminate_paired_parity_and_uninspectable_video_fail_closed() {
+    use cozy_eval::{
+        EvalLane, EvalProtocol, EvalReport, EvalTrack, GateThresholds, ItemEvalScore, Verdict,
+        VieScore, aggregate_report, evaluate_gate, save_json_report,
+    };
 
     let bin = env!("CARGO_BIN_EXE_cozy-eval");
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. --vlm-snapshot without --vlm-socket must be refused cleanly.
-    let no_sock = Command::new(bin)
-        .current_dir(dir.path())
-        .args([
-            "score",
-            "--vlm-snapshot",
-            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "--no-sheets",
-        ])
-        .output()
-        .expect("run cozy-eval score --vlm-snapshot without socket");
-    assert!(!no_sock.status.success());
-    let stderr = String::from_utf8_lossy(&no_sock.stderr);
-    assert!(
-        stderr.contains("--vlm-socket"),
-        "expected --vlm-socket refusal, got: {stderr}"
-    );
+    // 1. `compare --fail-on-regression` MUST exit non-zero on INDETERMINATE (no overlapping models,
+    //    dropped models, vanished metrics).
+    let make_report = |models: &[&str], with_vlm: bool| {
+        let proto = EvalProtocol::new("ev020_suite", EvalLane::QualityBenchmark, vec![], 42);
+        let rows: Vec<ItemEvalScore> = models
+            .iter()
+            .map(|&m| ItemEvalScore {
+                model: m.to_owned(),
+                track: EvalTrack::TextToImage,
+                item_id: "item_01".to_owned(),
+                category: "cat".to_owned(),
+                is_human: false,
+                expect_scene_change: false,
+                status: "ok".to_owned(),
+                elapsed_s: Some(1.0),
+                output_image: None,
+                output_video: None,
+                input_image: None,
+                signal: None,
+                video: None,
+                copy_paste: None,
+                paired_parity: None,
+                face_id: None,
+                vlm: with_vlm.then(|| VieScore {
+                    sc: 8.5,
+                    pq: None,
+                    overall: 8.5,
+                    copy_paste_detected: false,
+                    rationale: "ok".to_owned(),
+                    raw_response: String::new(),
+                }),
+                vlm_error: None,
+                subject_sim: None,
+                image_text_sim: None,
+                clip_i_sim: None,
+                dinov2_i: None,
+                dinov2_subject_consistency: None,
+                dpg: None,
+                ocr: None,
+                geneval: None,
+                extra_metrics: std::collections::BTreeMap::new(),
+                failure_flags: Vec::new(),
+            })
+            .collect();
+        let model_names: Vec<String> = models.iter().map(|s| (*s).to_owned()).collect();
+        let agg = aggregate_report(&rows, &model_names, &std::collections::BTreeMap::new());
+        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+        EvalReport::build(proto, model_names, vec![EvalTrack::TextToImage], agg, gate, rows).unwrap()
+    };
 
-    // 2. --vlm-store / --vlm-component without --vlm-snapshot must be refused cleanly.
-    let sock_path = dir.path().join("mock_cli_vlm.sock");
-    let no_snap = Command::new(bin)
-        .current_dir(dir.path())
-        .args([
-            "score",
-            "--vlm-socket",
-            sock_path.to_str().unwrap(),
-            "--vlm-store",
-            "/var/lib/tensorfs",
-            "--vlm-component",
-            "model",
-            "--no-sheets",
-        ])
-        .output()
-        .expect("run cozy-eval score --vlm-store without snapshot");
-    assert!(!no_snap.status.success());
-    let stderr2 = String::from_utf8_lossy(&no_snap.stderr);
-    assert!(
-        stderr2.contains("--vlm-snapshot"),
-        "expected --vlm-snapshot refusal, got: {stderr2}"
-    );
+    let base_two = dir.path().join("base_two.json");
+    let cand_one = dir.path().join("cand_one.json");
+    let cand_disjoint = dir.path().join("cand_disjoint.json");
+    let cand_vanished = dir.path().join("cand_vanished.json");
+    save_json_report(&make_report(&["sdxl", "flux-2"], true), &base_two).unwrap();
+    save_json_report(&make_report(&["sdxl"], true), &cand_one).unwrap();
+    save_json_report(&make_report(&["other-model"], true), &cand_disjoint).unwrap();
+    save_json_report(&make_report(&["sdxl", "flux-2"], false), &cand_vanished).unwrap();
 
-    // 3. Full end-to-end `cozy-eval score` with `--vlm-socket`, `--vlm-snapshot`, `--vlm-store`,
-    //    and `--vlm-component` against a mock `cozy-llama` IPC listener.
-    let mut mini_suite = sample_image_suite();
-    mini_suite.items.truncate(1);
-    let item_id = mini_suite.items[0].id.clone();
-    let manifest_path = dir.path().join("mini_suite.json");
-    std::fs::write(
-        &manifest_path,
-        serde_json::to_string_pretty(&mini_suite).unwrap(),
-    )
-    .unwrap();
-
-    let img_path = dir
-        .path()
-        .join(format!("results/qwen-image-2/t2i/{item_id}.png"));
-    std::fs::create_dir_all(img_path.parent().unwrap()).unwrap();
-    let rgb = vec![120u8; 32 * 32 * 3];
-    let png = strassen_media::encode_png_rgb(&rgb, 32, 32).unwrap();
-    std::fs::write(&img_path, png).unwrap();
-
-    let expected_snapshot = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-    let expected_store = "/var/lib/tensorfs";
-    let expected_component = "model";
-
-    let listener = UnixListener::bind(&sock_path).expect("bind mock IPC socket");
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept CLI client");
-        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-
-        let recv_cmd = |r: &mut BufReader<_>| -> ExecCmd {
-            let raw = read_frame(r).unwrap().expect("command frame");
-            ExecCmd::decode(&raw).expect("decode command")
-        };
-
-        assert!(matches!(recv_cmd(&mut reader), ExecCmd::Hello));
-        write_frame(&mut stream, &json!({"reply": "hello", "ok": true})).unwrap();
-
-        assert!(matches!(recv_cmd(&mut reader), ExecCmd::Start(_)));
-        write_frame(&mut stream, &json!({"reply": "start", "ok": true})).unwrap();
-
-        let ExecCmd::Load(load) = recv_cmd(&mut reader) else {
-            panic!("expected Load");
-        };
-        assert_eq!(load.devices, "cpu");
-        assert_eq!(load.models.len(), 1);
-        assert_eq!(load.models[0].snapshot, expected_snapshot);
-        assert_eq!(load.models[0].store, expected_store);
-        assert_eq!(
-            load.models[0].components,
-            vec![expected_component.to_owned()]
+    for (label, cand_path) in [
+        ("dropped-model", &cand_one),
+        ("no-overlap", &cand_disjoint),
+        ("vanished-metric", &cand_vanished),
+    ] {
+        let out = Command::new(bin)
+            .current_dir(dir.path())
+            .args([
+                "compare",
+                "--baseline",
+                base_two.to_str().unwrap(),
+                "--candidate",
+                cand_path.to_str().unwrap(),
+                "--fail-on-regression",
+            ])
+            .output()
+            .expect("run cozy-eval compare");
+        assert!(
+            !out.status.success(),
+            "compare --fail-on-regression MUST exit non-zero for {label}; stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
         );
-        write_frame(
-            &mut stream,
-            &json!({
-                "reply": "load",
-                "ok": true,
-                "reused": true,
-                "weights_reused": true,
-            }),
-        )
-        .unwrap();
+    }
 
-        let ExecCmd::PrepareRequest(pr) = recv_cmd(&mut reader) else {
-            panic!("expected PrepareRequest");
-        };
-        assert_eq!(pr.entrypoint, "generate");
-        assert_eq!(pr.payload.0["images"].as_array().unwrap().len(), 1);
-        write_frame(
-            &mut stream,
-            &json!({
-                "reply": "prepare_request",
-                "ok": true,
-                "request_id": pr.request_id,
-            }),
-        )
-        .unwrap();
+    // 2. `score --eval-lane paired-parity` requires `--baseline-results-dir` and compares candidate
+    //    output against baseline output (NOT input reference!).
+    let mut suite = sample_image_suite();
+    // Pick a reference-bearing item so we prove paired-parity compares
+    // candidate output against baseline output, not the input reference.
+    suite.items.retain(|it| it.reference_path().is_some());
+    suite.items.truncate(1);
+    let edit_item = &suite.items[0];
+    let track_dir = edit_item.track.as_str();
+    let manifest_path = dir.path().join("parity_suite.json");
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&suite).unwrap()).unwrap();
+    if let Some(rel_ref) = edit_item.reference_path() {
+        let ref_full = dir.path().join(rel_ref);
+        std::fs::create_dir_all(ref_full.parent().unwrap()).unwrap();
+        // Make input reference totally different (dark blue) from baseline/candidate outputs (bright orange)
+        let mut ref_rgb = vec![0u8; 32 * 32 * 3];
+        for px in ref_rgb.chunks_exact_mut(3) {
+            px[0] = 10;
+            px[1] = 20;
+            px[2] = 220;
+        }
+        let ref_png = strassen_media::encode_png_rgb(&ref_rgb, 32, 32).unwrap();
+        std::fs::write(&ref_full, ref_png).unwrap();
+    }
 
-        let ExecCmd::Invoke(inv) = recv_cmd(&mut reader) else {
-            panic!("expected Invoke");
-        };
-        write_frame(
-            &mut stream,
-            &json!({
-                "event": "progress",
-                "request_id": inv.request_id,
-                "kind": "text",
-                "text": {
-                    "output": "text",
-                    "index": 0,
-                    "delta": r#"{"SC": 9.0, "PQ": 8.0, "copy_paste_detected": false, "rationale": "cli ipc ok"}"#,
-                }
-            }),
-        )
-        .unwrap();
-        write_frame(
-            &mut stream,
-            &json!({
-                "reply": "invoke",
-                "ok": true,
-                "request_id": inv.request_id,
-                "quiescent": true,
-                "outcome": { "terminal": "succeeded" },
-            }),
-        )
-        .unwrap();
-    });
+    let mut out_rgb = vec![0u8; 32 * 32 * 3];
+    for (idx, px) in out_rgb.chunks_exact_mut(3).enumerate() {
+        let v = ((idx * 7) % 200) as u8;
+        px[0] = 220;
+        px[1] = v;
+        px[2] = 40;
+    }
+    let out_png = strassen_media::encode_png_rgb(&out_rgb, 32, 32).unwrap();
+    let cand_img = dir.path().join(format!("cand_res/sdxl/{track_dir}/{}.png", edit_item.id));
+    let base_img = dir.path().join(format!("base_res/sdxl/{track_dir}/{}.png", edit_item.id));
+    std::fs::create_dir_all(cand_img.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(base_img.parent().unwrap()).unwrap();
+    std::fs::write(&cand_img, &out_png).unwrap();
+    std::fs::write(&base_img, &out_png).unwrap();
 
-    let score_out = Command::new(bin)
+    // Missing --baseline-results-dir must fail closed.
+    let no_base = Command::new(bin)
         .current_dir(dir.path())
         .args([
             "score",
             "--manifest",
             manifest_path.to_str().unwrap(),
-            "--tracks",
-            "t2i",
-            "--models",
-            "qwen-image-2",
+            "--eval-lane",
+            "paired-parity",
             "--results-dir",
-            "results",
+            "cand_res",
             "--out-dir",
-            "out_ipc",
-            "--vlm-socket",
-            sock_path.to_str().unwrap(),
-            "--vlm-snapshot",
-            expected_snapshot,
-            "--vlm-store",
-            expected_store,
-            "--vlm-component",
-            expected_component,
-            "--vlm-devices",
-            "cpu",
+            "parity_no_base",
             "--no-sheets",
         ])
         .output()
-        .expect("run cozy-eval score with --vlm-snapshot");
+        .expect("run paired-parity without baseline dir");
+    assert!(!no_base.status.success());
+
+    // With matching baseline output (even though input ref is completely different), paired-parity PASSES!
+    let ok_parity = Command::new(bin)
+        .current_dir(dir.path())
+        .args([
+            "score",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--eval-lane",
+            "paired-parity",
+            "--results-dir",
+            "cand_res",
+            "--baseline-results-dir",
+            "base_res",
+            "--out-dir",
+            "parity_ok",
+            "--no-sheets",
+        ])
+        .output()
+        .expect("run paired-parity with baseline dir");
     assert!(
-        score_out.status.success(),
-        "score with --vlm-snapshot failed: {}",
-        String::from_utf8_lossy(&score_out.stderr)
+        ok_parity.status.success(),
+        "paired-parity failed: {}",
+        String::from_utf8_lossy(&ok_parity.stderr)
     );
-    server.join().unwrap();
-    let report: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.path().join("out_ipc/scores.json")).unwrap(),
+    let parity_rep: EvalReport = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("parity_ok/scores.json")).unwrap(),
     )
     .unwrap();
-    let vlm = &report["items"][0]["vlm"];
-    assert_eq!(vlm["sc"], json!(9.0));
-    assert_eq!(vlm["pq"], json!(8.0));
-    assert_eq!(vlm["rationale"], json!("cli ipc ok"));
+    assert_eq!(parity_rep.gate.verdict, Verdict::Pass);
+    assert!(parity_rep.items[0].paired_parity.as_ref().unwrap().psnr_db > 40.0);
+
+    // 3. Uninspectable video (empty PATH -> no ffmpeg/ffprobe) MUST fail closed, never pass!
+    let mut vid_suite = sample_video_suite();
+    vid_suite.items.truncate(1);
+    let vid_id = vid_suite.items[0].id.clone();
+    let vid_manifest = dir.path().join("vid_suite.json");
+    std::fs::write(&vid_manifest, serde_json::to_string_pretty(&vid_suite).unwrap()).unwrap();
+    let vid_path = dir.path().join(format!("vid_res/minimax-h3/video/{vid_id}.mp4"));
+    std::fs::create_dir_all(vid_path.parent().unwrap()).unwrap();
+    // Valid ftyp header (>= 128 bytes) so `is_valid_video_file` returns true, then ffmpeg/ffprobe missing on PATH.
+    let mut fake_mp4 = vec![0u8; 256];
+    fake_mp4[3] = 24;
+    fake_mp4[4..8].copy_from_slice(b"ftyp");
+    fake_mp4[8..12].copy_from_slice(b"isom");
+    std::fs::write(&vid_path, fake_mp4).unwrap();
+
+    let empty_bin = dir.path().join("empty_path");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let vid_out = Command::new(bin)
+        .current_dir(dir.path())
+        .env("PATH", &empty_bin)
+        .args([
+            "score",
+            "--manifest",
+            vid_manifest.to_str().unwrap(),
+            "--tracks",
+            "video",
+            "--results-dir",
+            "vid_res",
+            "--out-dir",
+            "vid_out",
+            "--no-sheets",
+        ])
+        .output()
+        .expect("run video score without ffmpeg");
+    assert!(vid_out.status.success());
+    let vid_rep: EvalReport = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("vid_out/scores.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(vid_rep.items[0].status, "video_uninspectable");
+    assert_eq!(vid_rep.gate.verdict, Verdict::Fail);
 }
 
 #[test]
@@ -920,7 +985,6 @@ fn cli_v2_arena_and_score_help_flags_and_path_traversal_rejection() {
         "--out-dir",
         "--vlm-preset",
         "--vlm-target",
-        "--vlm-snapshot",
         "--no-swap",
         "--strips",
         "qwen3.6/ask",
@@ -979,139 +1043,6 @@ fn cli_v2_arena_and_score_help_flags_and_path_traversal_rejection() {
         .output()
         .expect("run cozy-eval arena bad model");
     assert!(!bad_arena.status.success());
-}
-
-#[cfg(unix)]
-#[test]
-fn cli_arena_ipc_swap_debiasing_end_to_end() {
-    use std::io::BufReader;
-    use std::os::unix::net::UnixListener;
-    use std::thread;
-
-    use executor_api::{Command as ExecCmd, read_frame, write_frame};
-    use serde_json::json;
-
-    let bin = env!("CARGO_BIN_EXE_cozy-eval");
-    let dir = tempfile::tempdir().unwrap();
-
-    let mut mini_suite = sample_image_suite();
-    mini_suite.items.truncate(1);
-    let item_id = mini_suite.items[0].id.clone();
-    let manifest_path = dir.path().join("arena_suite.json");
-    std::fs::write(
-        &manifest_path,
-        serde_json::to_string_pretty(&mini_suite).unwrap(),
-    )
-    .unwrap();
-
-    for (model, shade) in [("ckpt_a", 60u8), ("ckpt_b", 200u8)] {
-        let p = dir
-            .path()
-            .join(format!("results/{model}/t2i/{item_id}.png"));
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        let rgb = vec![shade; 32 * 32 * 3];
-        let png = strassen_media::encode_png_rgb(&rgb, 32, 32).unwrap();
-        std::fs::write(&p, png).unwrap();
-    }
-
-    let sock_path = dir.path().join("mock_arena_vlm.sock");
-    let listener = UnixListener::bind(&sock_path).expect("bind mock arena socket");
-    let server = thread::spawn(move || {
-        // Position-swap de-biasing sends 2 requests: forward `(A, B)` -> winner 1, swapped `(B, A)` -> winner 2
-        let replies = [
-            r#"{"winner": 1, "rationale": "Image 1 better"}"#,
-            r#"{"winner": 2, "rationale": "Image 2 better"}"#,
-        ];
-        for reply in replies {
-            let (mut stream, _) = listener.accept().expect("accept arena client");
-            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-            let recv_cmd = |r: &mut BufReader<_>| -> ExecCmd {
-                let raw = read_frame(r).unwrap().expect("command frame");
-                ExecCmd::decode(&raw).expect("decode command")
-            };
-            assert!(matches!(recv_cmd(&mut reader), ExecCmd::Hello));
-            write_frame(&mut stream, &json!({"reply": "hello", "ok": true})).unwrap();
-            assert!(matches!(recv_cmd(&mut reader), ExecCmd::Start(_)));
-            write_frame(&mut stream, &json!({"reply": "start", "ok": true})).unwrap();
-            let ExecCmd::PrepareRequest(pr) = recv_cmd(&mut reader) else {
-                panic!("expected PrepareRequest");
-            };
-            let prompt_str = pr.payload.0["prompt"].as_str().unwrap_or("");
-            assert!(!prompt_str.contains("ckpt_a"), "blind arena leaked ckpt_a");
-            assert!(!prompt_str.contains("ckpt_b"), "blind arena leaked ckpt_b");
-            write_frame(
-                &mut stream,
-                &json!({"reply": "prepare_request", "ok": true, "request_id": pr.request_id}),
-            )
-            .unwrap();
-            let ExecCmd::Invoke(inv) = recv_cmd(&mut reader) else {
-                panic!("expected Invoke");
-            };
-            write_frame(
-                &mut stream,
-                &json!({
-                    "event": "progress",
-                    "request_id": inv.request_id,
-                    "kind": "text",
-                    "text": {"output": "text", "index": 0, "delta": reply}
-                }),
-            )
-            .unwrap();
-            write_frame(
-                &mut stream,
-                &json!({
-                    "reply": "invoke",
-                    "ok": true,
-                    "request_id": inv.request_id,
-                    "quiescent": true,
-                    "outcome": {"terminal": "succeeded"}
-                }),
-            )
-            .unwrap();
-        }
-    });
-
-    let out = Command::new(bin)
-        .current_dir(dir.path())
-        .args([
-            "arena",
-            "--manifest",
-            manifest_path.to_str().unwrap(),
-            "--tracks",
-            "t2i",
-            "--models",
-            "ckpt_a,ckpt_b",
-            "--results-dir",
-            "results",
-            "--out-dir",
-            "arena_out",
-            "--vlm-socket",
-            sock_path.to_str().unwrap(),
-            "--vlm-devices",
-            "cpu",
-            "--vlm-preset",
-            "unified-reward",
-            "--strips",
-        ])
-        .output()
-        .expect("run cozy-eval arena");
-    assert!(
-        out.status.success(),
-        "cozy-eval arena failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    server.join().unwrap();
-
-    let arena_json: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.path().join("arena_out/arena.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(arena_json["swap_debiasing"], json!(true));
-    assert_eq!(arena_json["total_matches"], json!(1));
-    assert_eq!(arena_json["position_bias_ties"], json!(0));
-    assert_eq!(arena_json["ratings"][0]["model"], json!("ckpt_a"));
-    assert!(dir.path().join("arena_out/arena.md").is_file());
-    assert_eq!(arena_json["strips"].as_array().unwrap().len(), 1);
 }
 
 fn write_tiny_dinov2_safetensors_for_cli(path: &std::path::Path) {

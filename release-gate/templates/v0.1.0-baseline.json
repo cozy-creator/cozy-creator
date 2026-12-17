@@ -12,7 +12,9 @@
     "max_warm_regression_pct": 0.10,
     "rolling_bar_pct": 0.05,
     "vram_regression_pct": 0.10,
-    "pickscore_drop_max": 0.02,
+    "vlm_overall_drop_max": 0.5,
+    "vlm_sc_drop_max": 0.6,
+    "pass_rate_drop_max": 0.05,
     "clip_drop_max": 0.03,
     "dinov2_drop_max": 0.04,
     "ssim_min": 0.85,
@@ -156,8 +158,9 @@
     }
   },
   "quality_eval": {
-    "pickscore_mean": 0.23,
-    "clip_t_mean": 0.35,
+    "vlm_overall_mean": 8.0,
+    "vlm_sc_mean": 8.0,
+    "pass_rate_mean": 1.0,
     "clip_i_mean": 0.80,
     "dinov2_i_mean": 0.83,
     "ssim_mean": 0.94,

@@ -99,27 +99,27 @@ pub(crate) struct VlmBackendArgs {
     /// Built-in Cozy VLM entrypoint used with `--vlm-machine` (`qwen3.6/ask`, `qwen3.5/ask`, `qwen3/ask`, or future `qwen4/ask`).
     #[arg(long, default_value = DEFAULT_COZY_VLM_TARGET)]
     pub(crate) vlm_target: String,
-    /// VLM evaluation rubric preset (`viescore`, `unified-reward`, `hpsv3`).
+    /// VLM evaluation rubric preset (`viescore`, `vlm-reward-rubric`, `vlm-aesthetic-rubric`).
     #[arg(long, default_value = "viescore")]
     pub(crate) vlm_preset: String,
     /// Prompts packed per `cozy run <vlm-target>` call when using `--vlm-machine` (clamped `1..=16`).
     #[arg(long, default_value_t = DEFAULT_COZY_VLM_BATCH_SIZE)]
     pub(crate) vlm_batch_size: usize,
-    /// Native `cozy-llama` IPC socket path for VIEScore VLM judging (e.g. Qwen3.5-9B / Qwen2.5-VL-7B).
-    #[arg(long)]
+    /// Retired bypass flag (fails loudly: VLM judging must run via `--vlm-machine` (`cozy run`) or `--vlm-url`).
+    #[arg(long, hide = true)]
     pub(crate) vlm_socket: Option<PathBuf>,
-    /// Checkpoint snapshot path or TensorFS digest (`sha256:...`) loaded onto `--vlm-socket` (`cozy-llama` IPC).
-    #[arg(long, value_name = "PATH_OR_DIGEST")]
+    /// Retired bypass flag (fails loudly: direct `cozy-llama` IPC socket loading was removed).
+    #[arg(long, hide = true, value_name = "PATH_OR_DIGEST")]
     pub(crate) vlm_snapshot: Option<PathBuf>,
-    /// Optional TensorFS store directory (e.g. `/var/lib/tensorfs`) used with `--vlm-snapshot`.
-    #[arg(long, value_name = "PATH")]
+    /// Retired bypass flag (fails loudly: direct `cozy-llama` IPC socket loading was removed).
+    #[arg(long, hide = true, value_name = "PATH")]
     pub(crate) vlm_store: Option<PathBuf>,
-    /// Optional checkpoint component name (e.g. `model`) used with `--vlm-snapshot`.
-    #[arg(long, value_name = "NAME")]
+    /// Retired bypass flag (fails loudly: direct `cozy-llama` IPC socket loading was removed).
+    #[arg(long, hide = true, value_name = "NAME")]
     pub(crate) vlm_component: Option<String>,
-    /// Device spec passed to `cozy-llama` IPC (`cuda:0` or `cpu`).
-    #[arg(long, default_value = "cuda:0")]
-    pub(crate) vlm_devices: String,
+    /// Retired bypass flag (fails loudly: direct `cozy-llama` IPC socket loading was removed).
+    #[arg(long, hide = true)]
+    pub(crate) vlm_devices: Option<String>,
     /// OpenAI-compatible HTTP base URL for VIEScore VLM judging (e.g. `http://127.0.0.1:8080/v1`).
     #[arg(long)]
     pub(crate) vlm_url: Option<String>,
@@ -137,6 +137,23 @@ impl VlmBackendArgs {
         self.vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE)
     }
 
+    pub(crate) fn validate_retired_flags(&self) -> Result<()> {
+        for (flag, is_set) in [
+            ("--vlm-socket", self.vlm_socket.is_some()),
+            ("--vlm-snapshot", self.vlm_snapshot.is_some()),
+            ("--vlm-store", self.vlm_store.is_some()),
+            ("--vlm-component", self.vlm_component.is_some()),
+            ("--vlm-devices", self.vlm_devices.is_some()),
+        ] {
+            if is_set {
+                return Err(EvalError::Config(format!(
+                    "`{flag}` has been retired: VLM judging must run through `cozy run` (`--vlm-machine`) or `--vlm-url`, never direct `cozy-llama` IPC sockets."
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn connect(
         self,
         cozy_bin: PathBuf,
@@ -144,39 +161,16 @@ impl VlmBackendArgs {
         vlm_model: String,
         fallback_machine: Option<String>,
     ) -> Result<Option<CozyLlamaJudge>> {
-        let vlm_machine =
-            if self.vlm_machine.is_none() && self.vlm_socket.is_none() && self.vlm_url.is_none() {
-                fallback_machine
-            } else {
-                self.vlm_machine
-            };
-        let vlm_backend_count = usize::from(vlm_machine.is_some())
-            + usize::from(self.vlm_socket.is_some())
-            + usize::from(self.vlm_url.is_some());
-        if vlm_backend_count > 1 {
+        self.validate_retired_flags()?;
+        let vlm_machine = if self.vlm_machine.is_none() && self.vlm_url.is_none() {
+            fallback_machine
+        } else {
+            self.vlm_machine
+        };
+        if vlm_machine.is_some() && self.vlm_url.is_some() {
             return Err(EvalError::Config(
-                "specify at most one of --vlm-machine, --vlm-socket, or --vlm-url".into(),
+                "specify at most one of --vlm-machine or --vlm-url".into(),
             ));
-        }
-        if self.vlm_socket.is_none()
-            && (self.vlm_snapshot.is_some()
-                || self.vlm_store.is_some()
-                || self.vlm_component.is_some())
-        {
-            return Err(EvalError::Config(
-                "--vlm-snapshot, --vlm-store, and --vlm-component require --vlm-socket".into(),
-            ));
-        }
-        if self.vlm_snapshot.is_none() && (self.vlm_store.is_some() || self.vlm_component.is_some())
-        {
-            return Err(EvalError::Config(
-                "--vlm-store and --vlm-component require --vlm-snapshot".into(),
-            ));
-        }
-        if let Some(ref snap) = self.vlm_snapshot
-            && snap.as_os_str().to_string_lossy().trim().is_empty()
-        {
-            return Err(EvalError::Config("--vlm-snapshot must not be empty".into()));
         }
 
         let clamped_vlm_batch = self.vlm_batch_size.clamp(1, MAX_COZY_RUN_BATCH_SIZE);
@@ -188,14 +182,6 @@ impl VlmBackendArgs {
             Ok(Some(
                 CozyLlamaJudge::from_cozy_run(cozy_bin, vlm_mach, self.vlm_target, proj_dir)
                     .with_batch_size(clamped_vlm_batch),
-            ))
-        } else if let Some(sock) = self.vlm_socket {
-            Ok(Some(
-                CozyLlamaJudge::from_ipc(sock, self.vlm_devices).with_ipc_model(
-                    self.vlm_snapshot,
-                    self.vlm_store,
-                    self.vlm_component,
-                ),
             ))
         } else if let Some(url) = self.vlm_url {
             let key = self
@@ -220,10 +206,10 @@ pub(crate) struct NativeScorerArgs {
     /// Retired flag (fails loudly: CLIP-T dropped in favor of VLM SC + DPG + OCR).
     #[arg(long, hide = true)]
     pub(crate) clip_tokenizer: Option<PathBuf>,
-    /// Retired flag (fails loudly: PickScore dropped in favor of HPSv3 + Pairwise Arena).
+    /// Retired flag (fails loudly: PickScore dropped in favor of VLM rubric judging + Pairwise Arena).
     #[arg(long, hide = true)]
     pub(crate) pickscore_model: Option<PathBuf>,
-    /// Retired flag (fails loudly: PickScore dropped in favor of HPSv3 + Pairwise Arena).
+    /// Retired flag (fails loudly: PickScore dropped in favor of VLM rubric judging + Pairwise Arena).
     #[arg(long, hide = true)]
     pub(crate) pickscore_tokenizer: Option<PathBuf>,
     /// Path to native Strassen DINOv2 `.safetensors` weights (enables gated DINOv2-I subject similarity and video subject consistency).
@@ -242,12 +228,12 @@ impl NativeScorerArgs {
             (
                 "--pickscore-model",
                 self.pickscore_model.is_some(),
-                "PickScore was retired in favor of HPSv3 + Pairwise Arena",
+                "PickScore was retired in favor of VLM rubric judging + Pairwise Arena",
             ),
             (
                 "--pickscore-tokenizer",
                 self.pickscore_tokenizer.is_some(),
-                "PickScore was retired in favor of HPSv3 + Pairwise Arena",
+                "PickScore was retired in favor of VLM rubric judging + Pairwise Arena",
             ),
             (
                 "--clip-text-model",
@@ -391,7 +377,7 @@ fn load_optional_clip_scorer(
     let engine = shared_engine
         .get_or_insert_with(default_strassen_engine)
         .clone();
-    let scorer = NativeClipScorer::from_safetensors_files(vision_path, None, None, engine)?;
+    let scorer = NativeClipScorer::from_safetensors_file(vision_path, engine)?;
     Ok(Some(scorer))
 }
 

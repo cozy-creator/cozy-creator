@@ -1205,7 +1205,7 @@ mod tests {
         map.insert("experts.weight".to_owned(), f32_to_le_bytes(&stacked_w));
         map.insert("experts.bias".to_owned(), f32_to_le_bytes(&stacked_b));
         let loader = WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), map, 0);
-        let (wg, ew, eb) = loader
+        let pinned = loader
             .pinned_group("moe", |g| {
                 let wg = g.tensor_dtype("gate.wg.weight", [4, 2], DType::F32)?;
                 let ew = g.tensor_dtype("experts.weight", [4, 2, 2], DType::F32)?;
@@ -1213,6 +1213,7 @@ mod tests {
                 Ok((wg, ew, eb))
             })
             .unwrap();
+        let (wg, ew, eb) = &*pinned;
 
         let ctx = StepCtx::with_engine(engine, 64 * 1024).unwrap();
         let h_host = [2.0f32, 1.0, -1.0, 3.0, 0.0, -2.0];

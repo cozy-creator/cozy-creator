@@ -17,10 +17,6 @@
 #include "attn4/attn4.h"
 #endif
 
-#ifdef STRASSEN_HAVE_SAGE3
-#include "sage3/sage3.h"
-#endif
-
 #ifdef _WIN32
 #define STRASSEN_EXPORT __declspec(dllexport)
 #else
@@ -38,20 +34,6 @@ extern "C" int cozy_conv8(
 extern "C" int cozy_conv8_quant(
     const void* x, const float* a, const float* b, int8_t* q, float* qs, int64_t voxels,
     int64_t per_n, bool silu, bool half, int sms, cudaStream_t stream);
-#endif
-
-#ifdef STRASSEN_HAVE_RMS_ROPE
-// Forward declaration for `extern "C"` entrypoint compiled from `norm/rms_rope.cu`.
-extern "C" void launch_rms_rope_kernel(
-    const void* q, const void* k, const void* freqs, const void* q_scale, const void* k_scale,
-    void* q_out, void* k_out, int64_t batch, int64_t dim1, int64_t dim2, int64_t head_dim,
-    int64_t rot_dim, int64_t freqs_batch, int64_t freqs_dim1, int64_t freqs_dim2, int64_t q_s0,
-    int64_t q_s1, int64_t q_s2, int64_t q_s3, int64_t k_s0, int64_t k_s1, int64_t k_s2,
-    int64_t k_s3, int64_t qo_s0, int64_t qo_s1, int64_t qo_s2, int64_t qo_s3, int64_t ko_s0,
-    int64_t ko_s1, int64_t ko_s2, int64_t ko_s3, int64_t f_s0, int64_t f_s1, int64_t f_s2,
-    int64_t f_s3, int64_t f_s4, int64_t f_s5, int64_t qs_stride, int64_t ks_stride, float epsilon,
-    int input_dtype_code, int freqs_dtype_code, int scale_dtype_code, bool has_k, bool split_half,
-    cudaStream_t stream);
 #endif
 
 namespace {
@@ -389,80 +371,6 @@ STRASSEN_EXPORT int strassen_conv8_quant(
 }
 #endif
 
-#ifdef STRASSEN_HAVE_RMS_ROPE
-STRASSEN_EXPORT int strassen_rms_rope(
-    const void* q,
-    const void* k,
-    const void* freqs,
-    const void* q_scale,
-    const void* k_scale,
-    void* q_out,
-    void* k_out,
-    int64_t batch,
-    int64_t dim1,
-    int64_t dim2,
-    int64_t head_dim,
-    int64_t rot_dim,
-    int64_t freqs_batch,
-    int64_t freqs_dim1,
-    int64_t freqs_dim2,
-    int64_t q_s0,
-    int64_t q_s1,
-    int64_t q_s2,
-    int64_t q_s3,
-    int64_t k_s0,
-    int64_t k_s1,
-    int64_t k_s2,
-    int64_t k_s3,
-    int64_t qo_s0,
-    int64_t qo_s1,
-    int64_t qo_s2,
-    int64_t qo_s3,
-    int64_t ko_s0,
-    int64_t ko_s1,
-    int64_t ko_s2,
-    int64_t ko_s3,
-    int64_t f_s0,
-    int64_t f_s1,
-    int64_t f_s2,
-    int64_t f_s3,
-    int64_t f_s4,
-    int64_t f_s5,
-    int64_t qs_stride,
-    int64_t ks_stride,
-    float epsilon,
-    int input_dtype_code,
-    int freqs_dtype_code,
-    int scale_dtype_code,
-    bool has_k,
-    bool split_half,
-    cudaStream_t stream) {
-    // Pre-validate dtype codes and head/rotary dimensions before entering `rms_rope.cu`,
-    // whose `DISPATCH_*_DTYPE` / `CUDA_CHECK` macros may throw `std::runtime_error`.
-    if ((input_dtype_code != 1 && input_dtype_code != 2) ||
-        freqs_dtype_code < 0 || freqs_dtype_code > 2 ||
-        scale_dtype_code < 0 || scale_dtype_code > 2 ||
-        head_dim < 32 || (head_dim % 32) != 0 ||
-        rot_dim <= 0 || rot_dim > head_dim || (rot_dim % 2) != 0 ||
-        q == nullptr || freqs == nullptr || q_scale == nullptr || q_out == nullptr ||
-        (has_k && (k == nullptr || k_scale == nullptr || k_out == nullptr))) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    try {
-        launch_rms_rope_kernel(
-            q, k, freqs, q_scale, k_scale, q_out, k_out, batch, dim1, dim2, head_dim, rot_dim,
-            freqs_batch, freqs_dim1, freqs_dim2, q_s0, q_s1, q_s2, q_s3, k_s0, k_s1, k_s2, k_s3,
-            qo_s0, qo_s1, qo_s2, qo_s3, ko_s0, ko_s1, ko_s2, ko_s3, f_s0, f_s1, f_s2, f_s3, f_s4,
-            f_s5, qs_stride, ks_stride, epsilon, input_dtype_code, freqs_dtype_code,
-            scale_dtype_code, has_k, split_half, stream);
-        return static_cast<int>(cudaGetLastError());
-    } catch (...) {
-        const cudaError_t err = cudaGetLastError();
-        return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
-    }
-}
-#endif
-
 #ifdef STRASSEN_HAVE_ATTN4
 STRASSEN_EXPORT int strassen_attn4_fwd(
     int device,
@@ -524,133 +432,6 @@ STRASSEN_EXPORT int strassen_attn4_fwd(
             {out_strides[0], out_strides[1], out_strides[2]},
         };
         return cozy::attn4::attention(device, call, stream);
-    } catch (...) {
-        const cudaError_t err = cudaGetLastError();
-        return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
-    }
-}
-#endif
-
-#ifdef STRASSEN_HAVE_SAGE3
-STRASSEN_EXPORT int strassen_sage3_quant(
-    int kind,
-    int device,
-    const void* input,
-    void* output,
-    void* output_sf,
-    bool bf16,
-    int batch,
-    int heads,
-    int tokens,
-    int head_dim,
-    const int64_t* in_strides,
-    const int64_t* out_strides,
-    const int64_t* sf_strides,
-    cudaStream_t stream) {
-    if (input == nullptr || output == nullptr || output_sf == nullptr ||
-        in_strides == nullptr || out_strides == nullptr || sf_strides == nullptr) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    try {
-        return cozy::sage3::quant(
-            kind,
-            device,
-            reinterpret_cast<uintptr_t>(input),
-            reinterpret_cast<uintptr_t>(output),
-            reinterpret_cast<uintptr_t>(output_sf),
-            bf16,
-            batch,
-            heads,
-            tokens,
-            head_dim,
-            {in_strides[0], in_strides[1], in_strides[2]},
-            {out_strides[0], out_strides[1], out_strides[2]},
-            {sf_strides[0], sf_strides[1], sf_strides[2]},
-            reinterpret_cast<uintptr_t>(stream));
-    } catch (...) {
-        const cudaError_t err = cudaGetLastError();
-        return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
-    }
-}
-
-STRASSEN_EXPORT int strassen_sage3_fwd(
-    int device,
-    const void* q,
-    const void* k,
-    const void* v,
-    const void* sfq,
-    const void* sfk,
-    const void* sfv,
-    const void* delta_s,
-    void* out,
-    void* lse,
-    void* semaphore,
-    int batch,
-    int heads,
-    int heads_k,
-    int seqlen_q,
-    int seqlen_k,
-    int unpadded_k,
-    int head_dim,
-    const int64_t* q_strides,
-    const int64_t* k_strides,
-    const int64_t* v_strides,
-    const int64_t* sfq_strides,
-    const int64_t* sfk_strides,
-    const int64_t* sfv_strides,
-    const int64_t* ds_strides,
-    const int64_t* o_strides,
-    float scale,
-    bool causal,
-    bool per_block_mean,
-    bool bf16,
-    cudaStream_t stream) {
-    // cr-280 Xid 13 prevention: NEVER permit `per_block_mean = true` on sm_120/sm_121!
-    if (per_block_mean) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    if (q == nullptr || k == nullptr || v == nullptr || sfq == nullptr || sfk == nullptr ||
-        sfv == nullptr || out == nullptr ||
-        q_strides == nullptr || k_strides == nullptr || v_strides == nullptr ||
-        sfq_strides == nullptr || sfk_strides == nullptr || sfv_strides == nullptr ||
-        ds_strides == nullptr || o_strides == nullptr) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    try {
-        // Hard-force `per_block_mean = false` into `cozy::sage3::fwd` (cr-280 safety invariant).
-        constexpr bool kSafePerBlockMean = false;
-        return cozy::sage3::fwd(
-            device,
-            reinterpret_cast<uintptr_t>(q),
-            reinterpret_cast<uintptr_t>(k),
-            reinterpret_cast<uintptr_t>(v),
-            reinterpret_cast<uintptr_t>(sfq),
-            reinterpret_cast<uintptr_t>(sfk),
-            reinterpret_cast<uintptr_t>(sfv),
-            reinterpret_cast<uintptr_t>(delta_s),
-            reinterpret_cast<uintptr_t>(out),
-            reinterpret_cast<uintptr_t>(lse),
-            reinterpret_cast<uintptr_t>(semaphore),
-            batch,
-            heads,
-            heads_k,
-            seqlen_q,
-            seqlen_k,
-            unpadded_k,
-            head_dim,
-            {q_strides[0], q_strides[1], q_strides[2]},
-            {k_strides[0], k_strides[1], k_strides[2]},
-            {v_strides[0], v_strides[1], v_strides[2]},
-            {sfq_strides[0], sfq_strides[1], sfq_strides[2]},
-            {sfk_strides[0], sfk_strides[1], sfk_strides[2]},
-            {sfv_strides[0], sfv_strides[1], sfv_strides[2]},
-            {ds_strides[0], ds_strides[1], ds_strides[2]},
-            {o_strides[0], o_strides[1], o_strides[2]},
-            scale,
-            causal,
-            kSafePerBlockMean,
-            bf16,
-            reinterpret_cast<uintptr_t>(stream));
     } catch (...) {
         const cudaError_t err = cudaGetLastError();
         return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);

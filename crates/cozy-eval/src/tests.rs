@@ -17,7 +17,7 @@ use crate::manifest::{
     primary_model_names, primary_video_model_names, resolve_models, verify_file_sha256,
 };
 use crate::metrics::clip::{
-    ClipActivation, ClipTextConfig, ClipTokenizer, ClipVisionConfig, NativeClipScorer,
+    ClipActivation, ClipVisionConfig, NativeClipScorer,
     clip_cosine_similarity, clip_shortest_edge_resize_hw, l2_normalize_f64,
     preprocess_clip_image_rgb_u8,
 };
@@ -41,7 +41,7 @@ use crate::metrics::vlm_judge::{
     CozyLlamaJudge, CozyRunPromptInput, MAX_COZY_RUN_BATCH_SIZE, VieScore, VieScoreJudge,
     VlmBackend, VlmBatchItem, VlmBatchMedia, VlmJudgeBackend, VlmRequest,
     build_cozy_run_ask_payload, build_cozy_run_vlm_command, build_viescore_prompt,
-    format_ipc_vlm_chat_prompt, parse_cozy_run_texts, parse_viescore_response, read_reply,
+    parse_cozy_run_texts, parse_viescore_response,
     strip_think_blocks,
     validate_vlm_machine, validate_vlm_target,
 };
@@ -978,17 +978,6 @@ fn viescore_rubrics_think_stripping_json_parsing_and_mock_backend() {
     assert_eq!(parsed_preamble.pq, Some(8.0));
     assert_eq!(parsed_preamble.rationale, "Good subject match.");
 
-    // 4b. `read_reply` fails immediately on `{"reply":"","ok":false}` error frame instead of hanging
-    let mut err_buf = Vec::new();
-    executor_api::write_frame(
-        &mut err_buf,
-        &json!({ "reply": "", "ok": false, "code": "protocol_error", "detail": "bad frame" }),
-    )
-    .unwrap();
-    let mut cursor = std::io::Cursor::new(err_buf);
-    let reply_err = read_reply(&mut cursor, "hello").expect_err("empty-reply error frame must fail");
-    assert!(reply_err.to_string().contains("protocol_error"));
-
     // 5. VieScoreJudge deterministic temperature=0.0 and 2-image ordering on Ref track
     let mock = MockVlmBackend::new(
         r#"{"SC": 8.5, "PQ": 9.0, "copy_paste_detected": false, "rationale": "Strong identity and desert scene."}"#,
@@ -1000,309 +989,6 @@ fn viescore_rubrics_think_stripping_json_parsing_and_mock_backend() {
     assert_eq!(score.sc, 8.5);
     assert_eq!(score.pq, Some(9.0));
 }
-
-#[cfg(unix)]
-#[test]
-fn cozy_llama_ipc_judge_speaks_executor_api_multimodal_protocol() {
-    use std::io::BufReader;
-    use std::os::unix::net::UnixListener;
-    use std::thread;
-
-    use executor_api::{Command, Frame, read_frame, write_frame};
-
-    use crate::metrics::vlm_judge::CozyLlamaJudge;
-
-    let dir = tempfile::tempdir().unwrap();
-    let sock_path = dir.path().join("mock_llama.sock");
-    let listener = UnixListener::bind(&sock_path).expect("bind mock cozy-llama IPC listener");
-
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept client");
-        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-
-        let recv_cmd = |r: &mut BufReader<_>| -> Command {
-            let raw = read_frame(r).unwrap().expect("command frame");
-            Command::decode(&raw).expect("decode command")
-        };
-
-        let hello = recv_cmd(&mut reader);
-        assert!(matches!(hello, Command::Hello));
-        write_frame(
-            &mut stream,
-            &Frame {
-                reply: "hello".into(),
-                ok: true,
-                ..Frame::default()
-            },
-        )
-        .unwrap();
-
-        let start = recv_cmd(&mut reader);
-        assert!(matches!(start, Command::Start(_)));
-        write_frame(
-            &mut stream,
-            &Frame {
-                reply: "start".into(),
-                ok: true,
-                ..Frame::default()
-            },
-        )
-        .unwrap();
-
-        let prep = recv_cmd(&mut reader);
-        let Command::PrepareRequest(pr) = prep else {
-            panic!("expected PrepareRequest");
-        };
-        assert_eq!(pr.entrypoint, "generate");
-        assert_eq!(pr.payload.0["temperature"], json!(0.0));
-        assert_eq!(pr.payload.0["seed"], json!(0));
-        assert_eq!(pr.payload.0["images"].as_array().unwrap().len(), 2);
-        let prompt_str = pr.payload.0["prompt"].as_str().unwrap();
-        assert!(
-            prompt_str.starts_with("<|im_start|>user\n<__media__><__media__>"),
-            "expected ChatML user turn with 2 <__media__> markers, got: {prompt_str}"
-        );
-        assert!(
-            prompt_str.ends_with("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"),
-            "expected ChatML non-thinking assistant suffix, got: {prompt_str}"
-        );
-        assert_eq!(
-            pr.payload.0["stop"],
-            json!(["<|im_end|>", "<|endoftext|>"])
-        );
-        write_frame(
-            &mut stream,
-            &Frame {
-                reply: "prepare_request".into(),
-                ok: true,
-                request_id: pr.request_id,
-                ..Frame::default()
-            },
-        )
-        .unwrap();
-
-        let invoke = recv_cmd(&mut reader);
-        let Command::Invoke(inv) = invoke else {
-            panic!("expected Invoke");
-        };
-        // Stream exact `crates/llm/src/server.rs::send_text_delta` wire JSON!
-        write_frame(
-            &mut stream,
-            &json!({
-                "event": "progress",
-                "request_id": inv.request_id,
-                "kind": "text",
-                "text": {
-                    "output": "text",
-                    "index": 0,
-                    "delta": r#"<think>checking</think>{"SC": 8.0, "PQ": 9.0, "copy_paste_detected": false, "rationale": "IPC ok"}"#,
-                }
-            }),
-        )
-        .unwrap();
-        write_frame(
-            &mut stream,
-            &Frame {
-                reply: "invoke".into(),
-                ok: true,
-                request_id: inv.request_id,
-                ..Frame::default()
-            },
-        )
-        .unwrap();
-    });
-
-    let judge = VieScoreJudge::new(CozyLlamaJudge::from_ipc(&sock_path, "cpu"));
-    let ref_item = &sample_image_suite().items[1];
-    let img = gradient_image(32, 32, 7);
-    let score = judge.judge_item(ref_item, &img, Some(&img)).unwrap();
-    server.join().unwrap();
-
-    assert_eq!(score.sc, 8.0);
-    assert_eq!(score.pq, Some(9.0));
-    assert_eq!(score.rationale, "IPC ok");
-}
-
-#[cfg(unix)]
-#[test]
-fn vlm_judge_ipc_loads_snapshot_accepts_reused_and_reads_result_document() {
-    use std::io::BufReader;
-    use std::os::unix::net::UnixListener;
-    use std::thread;
-
-    use executor_api::{Command, Frame, RESULT_DOCUMENT, read_frame, write_frame};
-
-    let dir = tempfile::tempdir().unwrap();
-    let sock_path = dir.path().join("mock_llama_snapshot.sock");
-    let listener = UnixListener::bind(&sock_path).expect("bind mock cozy-llama IPC listener");
-
-    let expected_snapshot = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let expected_store = "/var/lib/tensorfs";
-    let expected_component = "model";
-
-    let server = thread::spawn(move || {
-        // Serve 2 sequential connections:
-        // 1) Load returns `reused: false` and invokes via `<spool>/result.canonical` (no deltas).
-        // 2) Load returns `reused: true, weights_reused: true` and fails invoke via `outcome`.
-        for attempt in 0..2 {
-            let (mut stream, _) = listener.accept().expect("accept client");
-            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-
-            let recv_cmd = |r: &mut BufReader<_>| -> Command {
-                let raw = read_frame(r).unwrap().expect("command frame");
-                Command::decode(&raw).expect("decode command")
-            };
-
-            assert!(matches!(recv_cmd(&mut reader), Command::Hello));
-            write_frame(
-                &mut stream,
-                &json!({"reply": "hello", "ok": true}),
-            )
-            .unwrap();
-
-            assert!(matches!(recv_cmd(&mut reader), Command::Start(_)));
-            write_frame(
-                &mut stream,
-                &json!({"reply": "start", "ok": true}),
-            )
-            .unwrap();
-
-            let Command::Load(load) = recv_cmd(&mut reader) else {
-                panic!("expected Load on attempt {attempt}");
-            };
-            assert_eq!(load.construction, "default");
-            assert_eq!(load.devices, "cuda:0");
-            assert_eq!(load.models.len(), 1);
-            assert_eq!(load.models[0].model_class, "CozyLlama");
-            assert_eq!(load.models[0].snapshot, expected_snapshot);
-            assert_eq!(load.models[0].store, expected_store);
-            assert_eq!(load.models[0].components, vec![expected_component.to_owned()]);
-            write_frame(
-                &mut stream,
-                &json!({
-                    "reply": "load",
-                    "ok": true,
-                    "reused": attempt == 1,
-                    "weights_reused": attempt == 1,
-                    "weights_fingerprint": "sha256:deadbeef",
-                }),
-            )
-            .unwrap();
-
-            let Command::PrepareRequest(pr) = recv_cmd(&mut reader) else {
-                panic!("expected PrepareRequest on attempt {attempt}");
-            };
-            assert_eq!(pr.entrypoint, "generate");
-            assert_eq!(pr.payload.0["mode"], json!("generate"));
-            assert_eq!(pr.payload.0["images"].as_array().unwrap().len(), 1);
-            assert_eq!(pr.payload.0["images"][0]["id"], json!("output"));
-            assert_eq!(pr.payload.0["images"][0]["width"], json!(32));
-            assert_eq!(pr.payload.0["images"][0]["height"], json!(32));
-            assert!(
-                pr.payload.0["prompt"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("<|im_start|>user\n<__media__>")
-            );
-            write_frame(
-                &mut stream,
-                &Frame {
-                    reply: "prepare_request".into(),
-                    ok: true,
-                    request_id: pr.request_id,
-                    ..Frame::default()
-                },
-            )
-            .unwrap();
-
-            let Command::Invoke(inv) = recv_cmd(&mut reader) else {
-                panic!("expected Invoke on attempt {attempt}");
-            };
-            if attempt == 0 {
-                // Write canonical result document without emitting text deltas.
-                std::fs::write(
-                    inv.spool.join(RESULT_DOCUMENT),
-                    serde_json::to_vec(&json!({
-                        "text": r#"{"SC": 9.5, "PQ": 8.5, "copy_paste_detected": false, "rationale": "from result.canonical"}"#,
-                        "finish_reason": "stop",
-                    }))
-                    .unwrap(),
-                )
-                .unwrap();
-                write_frame(
-                    &mut stream,
-                    &json!({
-                        "reply": "invoke",
-                        "ok": true,
-                        "request_id": inv.request_id,
-                        "quiescent": true,
-                        "outcome": { "terminal": "succeeded" },
-                    }),
-                )
-                .unwrap();
-            } else {
-                // Simulate exact `crates/llm/src/server.rs::invoke_failure` envelope.
-                write_frame(
-                    &mut stream,
-                    &json!({
-                        "reply": "invoke",
-                        "ok": false,
-                        "request_id": inv.request_id,
-                        "quiescent": true,
-                        "outcome": {
-                            "terminal": "failed",
-                            "origin": "runtime",
-                            "code": "llama_generate_failed",
-                            "message": "context limit exceeded",
-                        },
-                    }),
-                )
-                .unwrap();
-            }
-        }
-    });
-
-    let judge = VieScoreJudge::new(CozyLlamaJudge::from_ipc(&sock_path, "cuda:0").with_ipc_model(
-        Some(PathBuf::from(expected_snapshot)),
-        Some(PathBuf::from(expected_store)),
-        Some(expected_component.to_owned()),
-    ));
-    let t2i_item = &sample_image_suite().items[0];
-    let img = gradient_image(32, 32, 3);
-
-    // Attempt 1: Load (`reused: false`) + `result.canonical` fallback succeeds.
-    let score = judge.judge_item(t2i_item, &img, None).unwrap();
-    assert_eq!(score.sc, 9.5);
-    assert_eq!(score.pq, Some(8.5));
-    assert_eq!(score.rationale, "from result.canonical");
-
-    // Attempt 2: Load (`reused: true`) succeeds, and invoke `outcome` error details surface cleanly.
-    let err = judge.judge_item(t2i_item, &img, None).unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("llama_generate_failed") && msg.contains("context limit exceeded"),
-        "expected outcome code & message in error, got: {msg}"
-    );
-
-    server.join().unwrap();
-}
-
-#[test]
-fn format_ipc_vlm_chat_prompt_wraps_plain_and_preserves_preformatted() {
-    let wrapped = format_ipc_vlm_chat_prompt("Score this <__media__> image", 2);
-    assert_eq!(
-        wrapped,
-        "<|im_start|>user\n<__media__><__media__>Score this  image<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    );
-    assert_eq!(wrapped.matches("<__media__>").count(), 2);
-
-    let custom = "<|im_start|>user\n<__media__>custom<|im_end|>\n<|im_start|>assistant\n";
-    assert_eq!(format_ipc_vlm_chat_prompt(custom, 1), custom);
-}
-
-// ============================================================================
-// 6. Similarity & Mode-Collapse Diversity Tests
-// ============================================================================
 
 #[test]
 fn similarity_metrics_and_mode_collapse_diversity_detection() {
@@ -1366,6 +1052,7 @@ fn make_scored_item(
         signal: None,
         video: None,
         copy_paste: None,
+        paired_parity: None,
         face_id: face_sim.map(|s| crate::metrics::face_id::FaceIdScore {
             similarity: Some(s),
             ref_faces_detected: 1,
@@ -1381,6 +1068,7 @@ fn make_scored_item(
             rationale: "test".to_owned(),
             raw_response: String::new(),
         }),
+        vlm_error: None,
         subject_sim: Some(0.82),
         image_text_sim: Some(0.31),
         clip_i_sim: None,
@@ -2614,8 +2302,10 @@ fn filmstrip_rendering_vlm_judge_and_video_contact_sheet() {
         signal: None,
         video: Some(video_metrics),
         copy_paste: None,
+        paired_parity: None,
         face_id: None,
         vlm: Some(score),
+        vlm_error: None,
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
@@ -2921,6 +2611,7 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
         signal: None,
         video: Some(vmetrics),
         copy_paste: None,
+        paired_parity: None,
         face_id: None,
         vlm: Some(VieScore {
             sc: 8.5,
@@ -2930,6 +2621,7 @@ fn video_runner_mp4_validation_resume_and_scorecard_rendering() {
             rationale: "Good motion and audio.".to_owned(),
             raw_response: String::new(),
         }),
+        vlm_error: None,
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
@@ -3296,8 +2988,10 @@ fn fade_in_video_with_black_first_frame_is_not_flagged_degenerate() {
         signal: Some(first_signal),
         video: Some(vmetrics),
         copy_paste: None,
+        paired_parity: None,
         face_id: None,
         vlm: None,
+        vlm_error: None,
         subject_sim: None,
         image_text_sim: None,
         clip_i_sim: None,
@@ -3411,6 +3105,7 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
                 }),
             }),
             copy_paste: None,
+        paired_parity: None,
             face_id: None,
             vlm: Some(VieScore {
                 sc: 8.5,
@@ -3420,6 +3115,7 @@ fn compare_reports_detects_video_and_audio_regressions_and_face_id_consistency()
                 rationale: "ok".to_owned(),
                 raw_response: String::new(),
             }),
+        vlm_error: None,
             subject_sim: None,
             image_text_sim: None,
             clip_i_sim: None,
@@ -3784,9 +3480,6 @@ fn clip_config_validation_and_preprocessing_bounds() {
     assert!(ClipVisionConfig::openai_vit_b_32().validate().is_ok());
     assert!(ClipVisionConfig::openai_vit_l_14().validate().is_ok());
     assert!(ClipVisionConfig::openclip_vit_h_14().validate().is_ok());
-    assert!(ClipTextConfig::openai_vit_b_32().validate().is_ok());
-    assert!(ClipTextConfig::openai_vit_l_14().validate().is_ok());
-    assert!(ClipTextConfig::openclip_vit_h_14().validate().is_ok());
 
     let mut bad_v = ClipVisionConfig::tiny_test();
     bad_v.patch_size = 7; // does not divide image_size=16
@@ -3795,10 +3488,6 @@ fn clip_config_validation_and_preprocessing_bounds() {
     let mut bad_v2 = ClipVisionConfig::tiny_test();
     bad_v2.projection_dim = 0; // invalid when with_projection=true
     assert!(bad_v2.validate().is_err());
-
-    let mut bad_t = ClipTextConfig::tiny_test();
-    bad_t.num_attention_heads = 3; // does not divide hidden_size=16
-    assert!(bad_t.validate().is_err());
 
     // Shortest-edge resize aspect ratio preservation
     assert_eq!(clip_shortest_edge_resize_hw(100, 200, 224).unwrap(), (448, 224));
@@ -3812,20 +3501,6 @@ fn clip_config_validation_and_preprocessing_bounds() {
     assert_eq!(chw.len(), 3 * 16 * 16);
     assert!(chw.iter().all(|v| v.is_finite()));
     assert!(preprocess_clip_image_rgb_u8(&[0u8; 10], 24, 16, 16).is_err());
-}
-
-fn build_tiny_clip_tokenizer() -> ClipTokenizer {
-    let mut vocab = serde_json::Map::new();
-    vocab.insert("!".to_owned(), json!(0));
-    vocab.insert("red</w>".to_owned(), json!(1));
-    vocab.insert("blue</w>".to_owned(), json!(2));
-    vocab.insert("fox</w>".to_owned(), json!(3));
-    vocab.insert("cat</w>".to_owned(), json!(4));
-    vocab.insert("<|startoftext|>".to_owned(), json!(62));
-    vocab.insert("<|endoftext|>".to_owned(), json!(63));
-    let vocab_bytes = serde_json::to_vec(&serde_json::Value::Object(vocab)).unwrap();
-    let merges_bytes = b"#version: 0.2\n";
-    ClipTokenizer::from_vocab_and_merges(&vocab_bytes, merges_bytes, 16).unwrap()
 }
 
 fn write_synthetic_safetensors(
@@ -3871,7 +3546,6 @@ fn deterministic_f32_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {
 #[test]
 fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard() {
     let vcfg = ClipVisionConfig::tiny_test();
-    let tcfg = ClipTextConfig::tiny_test();
     let h = vcfg.hidden_size;
     let inter = vcfg.intermediate_size;
     let proj = vcfg.projection_dim;
@@ -3930,59 +3604,6 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
     add_zeros(&mut tensors, "vision_model.post_layernorm.bias".into(), h);
     add(&mut tensors, "visual_projection.weight".into(), vec![proj, h], 99, 0.5);
 
-    // Text tower weights (combined in the same safetensors file!)
-    add(
-        &mut tensors,
-        "text_model.embeddings.token_embedding.weight".into(),
-        vec![tcfg.vocab_size, tcfg.hidden_size],
-        201,
-        0.2,
-    );
-    add(
-        &mut tensors,
-        "text_model.embeddings.position_embedding.weight".into(),
-        vec![tcfg.max_position_embeddings, tcfg.hidden_size],
-        202,
-        0.1,
-    );
-    for l in 0..tcfg.num_hidden_layers {
-        let p = format!("text_model.encoder.layers.{l}");
-        add_ones(&mut tensors, format!("{p}.layer_norm1.weight"), tcfg.hidden_size);
-        add_zeros(&mut tensors, format!("{p}.layer_norm1.bias"), tcfg.hidden_size);
-        for (k, sd) in [("q_proj", 30), ("k_proj", 31), ("v_proj", 32), ("out_proj", 33)] {
-            add(
-                &mut tensors,
-                format!("{p}.self_attn.{k}.weight"),
-                vec![tcfg.hidden_size, tcfg.hidden_size],
-                (l as u64 + 1) * 200 + sd,
-                0.1,
-            );
-            add_zeros(&mut tensors, format!("{p}.self_attn.{k}.bias"), tcfg.hidden_size);
-        }
-        add_ones(&mut tensors, format!("{p}.layer_norm2.weight"), tcfg.hidden_size);
-        add_zeros(&mut tensors, format!("{p}.layer_norm2.bias"), tcfg.hidden_size);
-        add(
-            &mut tensors,
-            format!("{p}.mlp.fc1.weight"),
-            vec![tcfg.intermediate_size, tcfg.hidden_size],
-            (l as u64 + 1) * 200 + 40,
-            0.1,
-        );
-        add_zeros(&mut tensors, format!("{p}.mlp.fc1.bias"), tcfg.intermediate_size);
-        add(
-            &mut tensors,
-            format!("{p}.mlp.fc2.weight"),
-            vec![tcfg.hidden_size, tcfg.intermediate_size],
-            (l as u64 + 1) * 200 + 41,
-            0.1,
-        );
-        add_zeros(&mut tensors, format!("{p}.mlp.fc2.bias"), tcfg.hidden_size);
-    }
-    add_ones(&mut tensors, "text_model.final_layer_norm.weight".into(), tcfg.hidden_size);
-    add_zeros(&mut tensors, "text_model.final_layer_norm.bias".into(), tcfg.hidden_size);
-    add(&mut tensors, "text_projection.weight".into(), vec![tcfg.projection_dim, tcfg.hidden_size], 299, 0.2);
-    tensors.push(("logit_scale".to_owned(), vec![1], vec![80.0_f32.ln()]));
-
     let tmp = tempfile::tempdir().unwrap();
     let weights_path = tmp.path().join("clip_tiny.safetensors");
     let refs: Vec<(&str, Vec<usize>, Vec<f32>)> = tensors
@@ -3991,40 +3612,11 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
         .collect();
     write_synthetic_safetensors(&weights_path, &refs);
 
-    // Write matching vocab.json + merges.txt directory for tokenizer loading
-    let tok_dir = tmp.path().join("tokenizer");
-    std::fs::create_dir_all(&tok_dir).unwrap();
-    let _ = build_tiny_clip_tokenizer();
-    std::fs::write(
-        tok_dir.join("vocab.json"),
-        serde_json::to_vec(&json!({
-            "!": 0,
-            "red</w>": 1,
-            "blue</w>": 2,
-            "fox</w>": 3,
-            "cat</w>": 4,
-            "<|startoftext|>": 62,
-            "<|endoftext|>": 63
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(tok_dir.join("merges.txt"), b"#version: 0.2\n").unwrap();
-
-    // Load combined vision+text checkpoint from safetensors + tokenizer dir
     let engine = Engine::cpu(SmArch::Sm89);
-    let scorer = NativeClipScorer::from_safetensors_files(
-        &weights_path,
-        None,
-        Some(&tok_dir),
-        engine.clone(),
-    )
-    .unwrap();
-    assert!(scorer.has_text_encoder());
+    let scorer = NativeClipScorer::from_safetensors_file(&weights_path, engine).unwrap();
     assert_eq!(scorer.vision_config().image_size, 16);
     assert_eq!(scorer.vision_config().patch_size, 8);
     assert_eq!(scorer.vision_config().activation, ClipActivation::QuickGelu);
-    assert_eq!(scorer.text_config().unwrap().projection_dim, 12);
 
     let img_grad = gradient_image(24, 24, 0);
     let img_checker = checkerboard_image(24, 24, 4, [240, 20, 20], [10, 220, 240]);
@@ -4038,27 +3630,6 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
     let diff_sim = scorer.clip_image_similarity(&img_grad, &img_checker).unwrap();
     assert!((-1.0..=1.0).contains(&diff_sim));
     assert!(diff_sim < 0.9999, "expected distinct images to have CLIP-I < 1.0, got {diff_sim}");
-
-    // CLIP-T: deterministic & in [-1.0, 1.0]
-    let t_sim_1 = scorer.clip_text_similarity("red fox", &img_grad).unwrap();
-    let t_sim_2 = scorer.clip_text_similarity("red fox", &img_grad).unwrap();
-    assert!((-1.0..=1.0).contains(&t_sim_1));
-    assert_eq!(t_sim_1, t_sim_2);
-
-    // PickScore preset: reads checkpoint `logit_scale` (~80.0) and scales cosine accurately
-    let pick_scorer =
-        NativeClipScorer::from_pickscore_files(&weights_path, &tok_dir, engine.clone()).unwrap();
-    assert!(pick_scorer.backend_label().starts_with("strassen:pickscore("));
-    assert!((pick_scorer.logit_scale() - 80.0).abs() < 1e-2);
-    let ps = pick_scorer.pick_score("red fox", &img_grad).unwrap();
-    assert!((ps - t_sim_1 * 80.0).abs() < 0.05, "ps={ps}, t_sim_1={t_sim_1}");
-
-    // Vision-only mode (no tokenizer) scores CLIP-I cleanly and refuses CLIP-T
-    let vision_only =
-        NativeClipScorer::from_safetensors_files(&weights_path, None, None, engine).unwrap();
-    assert!(!vision_only.has_text_encoder());
-    assert!((vision_only.clip_image_similarity(&img_grad, &img_grad).unwrap() - 1.0).abs() < 1e-4);
-    assert!(vision_only.clip_text_similarity("red fox", &img_grad).is_err());
 
     // Aggregate & scorecard rendering include CLIP-I (and omit retired CLIP-T/PickScore)
     let mut row = ItemEvalScore {
@@ -4076,6 +3647,7 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
         signal: None,
         video: None,
         copy_paste: None,
+        paired_parity: None,
         face_id: None,
         vlm: Some(VieScore {
             sc: 8.5,
@@ -4085,8 +3657,9 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
             rationale: "good".to_owned(),
             raw_response: String::new(),
         }),
+        vlm_error: None,
         subject_sim: Some(0.81),
-        image_text_sim: Some(t_sim_1),
+        image_text_sim: None,
         clip_i_sim: Some(diff_sim),
         dinov2_i: None,
         dinov2_subject_consistency: None,
@@ -4129,7 +3702,7 @@ fn native_strassen_clip_end_to_end_safetensors_clip_i_and_clip_t_and_scorecard()
     let md = render_markdown_scorecard(&report);
     assert!(md.contains("CLIP-I"), "expected CLIP-I column in scorecard:\n{md}");
     assert!(!md.contains("CLIP-T"), "CLIP-T must be omitted from primary scorecard:\n{md}");
-    assert!(md.contains("**CLIP:** `strassen:clip-i+t"), "expected CLIP backend header:\n{md}");
+    assert!(md.contains("**CLIP:** `strassen:clip-i("), "expected CLIP backend header:\n{md}");
 
     // Verify CLIP-I matches projected image embeddings
     let proj_a = scorer.encode_image_projected(&img_grad).unwrap();
@@ -4317,6 +3890,7 @@ fn compare_reports_tracks_clip_backend_drift_deltas_and_video_clip_columns() {
             signal: None,
             video: None,
             copy_paste: None,
+        paired_parity: None,
             face_id: None,
             vlm: Some(VieScore {
                 sc: 8.5,
@@ -4326,6 +3900,7 @@ fn compare_reports_tracks_clip_backend_drift_deltas_and_video_clip_columns() {
                 rationale: "good".to_owned(),
                 raw_response: String::new(),
             }),
+        vlm_error: None,
             subject_sim: Some(0.80),
             image_text_sim: Some(clip_t),
             clip_i_sim: Some(clip_i),
@@ -4498,7 +4073,7 @@ fn arena_position_swap_bias_detection_bradley_terry_elo_and_security() {
     let report = build_arena_report(
         "suite_v2",
         "mock-judge",
-        VlmRubricPreset::UnifiedReward,
+        VlmRubricPreset::VlmRewardRubric,
         true,
         &models,
         matches,
@@ -4553,7 +4128,7 @@ fn arena_position_swap_bias_detection_bradley_terry_elo_and_security() {
     ]);
     let cfg = ArenaConfig {
         suite_name: "arena_test".to_owned(),
-        preset: VlmRubricPreset::UnifiedReward,
+        preset: VlmRubricPreset::VlmRewardRubric,
         swap_debiasing: true,
         render_strips: true,
         strip_tile_size: 64,
@@ -4586,12 +4161,11 @@ fn arena_position_swap_bias_detection_bradley_terry_elo_and_security() {
 
 #[test]
 fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
-    use crate::metrics::clip::{DEFAULT_PICKSCORE_LOGIT_SCALE, compute_pick_score};
-    use crate::metrics::vlm_judge::{
-        DEFAULT_COZY_VLM_TARGET, PairwiseChoice, VlmRubricPreset, build_hpsv3_prompt,
-        build_pairwise_prompt, build_unified_reward_prompt, parse_hpsv3_response,
+        use crate::metrics::vlm_judge::{
+        DEFAULT_COZY_VLM_TARGET, PairwiseChoice, VlmRubricPreset, build_vlm_aesthetic_rubric_prompt,
+        build_pairwise_prompt, build_vlm_reward_rubric_prompt, parse_vlm_aesthetic_rubric_response,
         parse_pairwise_verdict, parse_rubric_response_with_components,
-        parse_unified_reward_response,
+        parse_vlm_reward_rubric_response,
     };
 
     // Default VLM target updated to qwen3.6/ask while accepting qwen3.5/ask & future qwen4/ask
@@ -4603,49 +4177,55 @@ fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
     // Preset CLI parsing
     assert_eq!("viescore".parse::<VlmRubricPreset>().unwrap(), VlmRubricPreset::VieScore);
     assert_eq!(
-        "unified-reward".parse::<VlmRubricPreset>().unwrap(),
-        VlmRubricPreset::UnifiedReward
+        "vlm-reward-rubric".parse::<VlmRubricPreset>().unwrap(),
+        VlmRubricPreset::VlmRewardRubric
     );
-    assert_eq!("hpsv3".parse::<VlmRubricPreset>().unwrap(), VlmRubricPreset::HpsV3);
+    assert_eq!(
+        "vlm-aesthetic-rubric".parse::<VlmRubricPreset>().unwrap(),
+        VlmRubricPreset::VlmAestheticRubric
+    );
+    // Dishonest legacy preset aliases must fail loudly with rename notice.
+    assert!("unified-reward".parse::<VlmRubricPreset>().is_err());
+    assert!("hpsv3".parse::<VlmRubricPreset>().is_err());
     assert!("invalid-preset".parse::<VlmRubricPreset>().is_err());
 
     let item = &sample_image_suite().items[0];
-    let ur_prompt = build_unified_reward_prompt(item);
-    assert!(ur_prompt.contains("UnifiedReward-2.0"));
+    let ur_prompt = build_vlm_reward_rubric_prompt(item);
+    assert!(ur_prompt.contains("multi-dimensional VLM quality rubric"));
     assert!(ur_prompt.contains("alignment") && ur_prompt.contains("coherence") && ur_prompt.contains("style"));
 
     let ur_raw = r#"<think>Thinking...</think>
 ```json
 {"alignment": 9.0, "coherence": 8.5, "style": 8.0, "overall": 8.6, "copy_paste_detected": false, "rationale": "Clean composition."}
 ```"#;
-    let ur = parse_unified_reward_response(ur_raw).unwrap();
+    let ur = parse_vlm_reward_rubric_response(ur_raw).unwrap();
     assert_eq!(ur.alignment, 9.0);
     assert_eq!(ur.coherence, 8.5);
     assert_eq!(ur.style, 8.0);
     assert_eq!(ur.overall, 8.6);
     let (ur_vie, ur_comps) =
-        parse_rubric_response_with_components(ur_raw, VlmRubricPreset::UnifiedReward).unwrap();
+        parse_rubric_response_with_components(ur_raw, VlmRubricPreset::VlmRewardRubric).unwrap();
     assert_eq!(ur_vie.sc, 9.0);
     assert_eq!(ur_vie.pq, Some(8.25));
     assert_eq!(ur_vie.overall, 8.6);
-    assert_eq!(ur_comps["unified_reward.style"], 8.0);
+    assert_eq!(ur_comps["vlm_reward_rubric.style"], 8.0);
 
-    let hps_prompt = build_hpsv3_prompt(item);
-    assert!(hps_prompt.contains("HPSv3"));
+    let hps_prompt = build_vlm_aesthetic_rubric_prompt(item);
+    assert!(hps_prompt.contains("VLM aesthetic and human-preference rubric"));
     assert!(hps_prompt.contains("preference_score") && hps_prompt.contains("artifact_free"));
     let hps_raw = r#"{"preference_score": 8.8, "aesthetic": 9.0, "alignment": 8.5, "artifact_free": 9.5, "copy_paste_detected": false, "rationale": "Publication quality."}"#;
-    let hps = parse_hpsv3_response(hps_raw).unwrap();
+    let hps = parse_vlm_aesthetic_rubric_response(hps_raw).unwrap();
     assert_eq!(hps.preference_score, 8.8);
     assert_eq!(hps.artifact_free, 9.5);
     let (hps_vie, hps_comps) =
-        parse_rubric_response_with_components(hps_raw, VlmRubricPreset::HpsV3).unwrap();
+        parse_rubric_response_with_components(hps_raw, VlmRubricPreset::VlmAestheticRubric).unwrap();
     assert_eq!(hps_vie.overall, 8.8);
     assert_eq!(hps_vie.sc, 8.5);
     assert_eq!(hps_vie.pq, Some(9.25));
-    assert_eq!(hps_comps["hpsv3.preference_score"], 8.8);
+    assert_eq!(hps_comps["vlm_aesthetic_rubric.preference_score"], 8.8);
 
     // Pairwise verdict parsing
-    let pw_prompt = build_pairwise_prompt(item, VlmRubricPreset::UnifiedReward, false, false);
+    let pw_prompt = build_pairwise_prompt(item, VlmRubricPreset::VlmRewardRubric, false, false);
     assert!(pw_prompt.contains("Image 1") && pw_prompt.contains("Image 2"));
     assert_eq!(
         parse_pairwise_verdict(r#"{"winner": 1, "rationale": "better"}"#)
@@ -4665,13 +4245,6 @@ fn frontier_vlm_presets_and_pickscore_calculation_and_aggregation() {
             .winner,
         PairwiseChoice::Tie
     );
-
-    // PickScore math helper remains valid, while primary scoreboards omit PickScore/CLIP-T/VLM PQ
-    assert_eq!(DEFAULT_PICKSCORE_LOGIT_SCALE, 100.0);
-    assert!((compute_pick_score(0.225, 100.0).unwrap() - 22.5).abs() < 1e-4);
-    assert!((compute_pick_score(0.21, 95.5).unwrap() - 20.055).abs() < 1e-4);
-    assert!(compute_pick_score(f64::NAN, 100.0).is_err());
-    assert!(compute_pick_score(0.2, 0.0).is_err());
 
     let row_base = make_scored_item("flux-3", EvalTrack::TextToImage, "t1", 8.5, 8.5, None, false);
     let row_cand = make_scored_item("flux-3", EvalTrack::TextToImage, "t1", 8.7, 8.6, None, false);
@@ -7239,4 +6812,87 @@ fn score_only_allows_rubric_and_git_sha_changes_but_rejects_render_input_or_medi
     write_image_rgb(&media, &gradient_image(64, 64, 99).data, 64, 64).unwrap();
     assert!(cached_arm(&media, &meta, &score_key, false, &score_cfg).is_err());
     assert!(crate::runner::verify_cached_output_digest(&meta, &media).is_err());
+}
+
+#[test]
+fn ev020_compare_flags_vanished_metrics_and_dropped_models_and_score_flags_frozen_and_judge_errors() {
+    // 1. Vanished metric in candidate turns compare verdict into INDETERMINATE (never PASS).
+    let proto = EvalProtocol::new("suite", EvalLane::QualityBenchmark, vec![], 42);
+    let base_row = make_scored_item("sdxl", EvalTrack::TextToImage, "i1", 8.5, 8.5, None, false);
+    let mut cand_row = base_row.clone();
+    cand_row.vlm = None; // VLM metric vanished in candidate!
+    let models = vec!["sdxl".to_owned()];
+    let base_agg = aggregate_report(&[base_row.clone()], &models, &BTreeMap::new());
+    let cand_agg = aggregate_report(&[cand_row], &models, &BTreeMap::new());
+    let base_gate = evaluate_gate(&proto, &base_agg, &GateThresholds::default(), None).unwrap();
+    let cand_gate = evaluate_gate(&proto, &cand_agg, &GateThresholds::default(), None).unwrap();
+    let base_rep = EvalReport::build(proto.clone(), models.clone(), vec![EvalTrack::TextToImage], base_agg, base_gate, vec![base_row.clone()]).unwrap();
+    let cand_rep = EvalReport::build(proto.clone(), models.clone(), vec![EvalTrack::TextToImage], cand_agg, cand_gate, vec![make_scored_item("sdxl", EvalTrack::TextToImage, "i1", 8.5, 8.5, None, false)]).unwrap();
+    // Force candidate aggregate vlm_overall to None to simulate vanished metric
+    let mut cand_rep_vanished = cand_rep.clone();
+    cand_rep_vanished.aggregates.get_mut("sdxl").unwrap().vlm_overall = None;
+    let cmp_vanished = compare_reports(&base_rep, &cand_rep_vanished, &ComparisonConfig::default()).unwrap();
+    assert_eq!(cmp_vanished.verdict, Verdict::Indeterminate);
+    assert!(
+        cmp_vanished.warnings.iter().any(|w| w.contains("vanished in candidate")),
+        "expected vanished metric warning, got {:?}",
+        cmp_vanished.warnings
+    );
+
+    // 2. Dropped model in candidate turns compare verdict into INDETERMINATE.
+    let base_row_2 = make_scored_item("flux-2", EvalTrack::TextToImage, "i1", 8.5, 8.5, None, false);
+    let two_models = vec!["sdxl".to_owned(), "flux-2".to_owned()];
+    let base_agg_2 = aggregate_report(&[base_row.clone(), base_row_2.clone()], &two_models, &BTreeMap::new());
+    let base_gate_2 = evaluate_gate(&proto, &base_agg_2, &GateThresholds::default(), None).unwrap();
+    let base_rep_2 = EvalReport::build(proto.clone(), two_models, vec![EvalTrack::TextToImage], base_agg_2, base_gate_2, vec![base_row.clone(), base_row_2]).unwrap();
+    let cmp_dropped = compare_reports(&base_rep_2, &cand_rep, &ComparisonConfig::default()).unwrap();
+    assert_eq!(cmp_dropped.verdict, Verdict::Indeterminate);
+    assert!(
+        cmp_dropped.warnings.iter().any(|w| w.contains("missing in candidate") && w.contains("flux-2")),
+        "expected missing model warning, got {:?}",
+        cmp_dropped.warnings
+    );
+
+    // 3. Frozen video frames raise FailureFlag::FrozenVideo and fail the gate.
+    let mut frozen_row = make_scored_item("h3", EvalTrack::VideoGeneration, "v1", 8.5, 8.5, None, false);
+    frozen_row.video = Some(crate::metrics::video::VideoQualityMetrics {
+        frame_count: 8,
+        video_duration_s: Some(4.0),
+        width: 512,
+        height: 512,
+        blank_frame_ratio: 0.0,
+        frozen_frame_ratio: 1.0,
+        motion_energy: 0.0,
+        mean_temporal_ssim: 1.0,
+        temporal_flicker: 0.0,
+        subject_consistency: 1.0,
+        face_id_consistency: None,
+        dinov2_subject_consistency: None,
+        audio: None,
+    });
+    frozen_row.compute_failure_flags(&GateThresholds::default());
+    assert!(frozen_row.failure_flags.contains(&FailureFlag::FrozenVideo));
+    assert!(!frozen_row.passed());
+    let f_models = vec!["h3".to_owned()];
+    let f_agg = aggregate_report(&[frozen_row], &f_models, &BTreeMap::new());
+    let f_gate = evaluate_gate(&proto, &f_agg, &GateThresholds::default(), None).unwrap();
+    assert_eq!(f_gate.verdict, Verdict::Fail);
+
+    // 4. VLM judge failure must NOT be hidden by averaging parsed-only replies!
+    let ok_vlm = make_scored_item("sdxl", EvalTrack::TextToImage, "i1", 9.0, 9.0, None, false);
+    let mut failed_vlm = make_scored_item("sdxl", EvalTrack::TextToImage, "i2", 9.0, 9.0, None, false);
+    failed_vlm.vlm = None;
+    failed_vlm.vlm_error = Some("unparseable JSON reply".to_owned());
+    failed_vlm.compute_failure_flags(&GateThresholds::default());
+    assert!(failed_vlm.failure_flags.contains(&FailureFlag::JudgeError));
+    assert!(!failed_vlm.passed());
+    let j_agg = aggregate_report(&[ok_vlm, failed_vlm], &models, &BTreeMap::new());
+    assert!(
+        j_agg["sdxl"].vlm_overall.is_none(),
+        "must not emit parsed-only VIEScore average when an item failed VLM judging"
+    );
+    let mut vlm_proto = proto.clone();
+    vlm_proto.vlm_judge = "cozy-run:qwen3.6/ask@local".to_owned();
+    let j_gate = evaluate_gate(&vlm_proto, &j_agg, &GateThresholds::default(), None).unwrap();
+    assert_eq!(j_gate.verdict, Verdict::Fail);
 }

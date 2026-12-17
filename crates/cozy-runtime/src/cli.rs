@@ -86,10 +86,6 @@ struct Cli {
     #[arg(long = "wasm-sha256", value_name = "SHA256")]
     wasm_sha256: Option<String>,
 
-    /// Explicit opt-in deterministic CPU smoke/contract mode (no GPU required; for IPC contract testing).
-    #[arg(long = "cpu-smoke", hide = true)]
-    cpu_smoke: bool,
-
     /// Probe a staged Strassen CUDA kernel sidecar shared library and verify its
     /// `cozy_kernels_abi_version()` export matches `SIDECAR_ABI_VERSION` (fail-closed).
     #[arg(long = "check-sidecar-abi", value_name = "PATH", hide = true)]
@@ -331,7 +327,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
         LlmClientConfig {
             endpoint: None,
             precomputed_safetensors: None,
-            allow_synthetic_fallback: cli.cpu_smoke,
+            allow_synthetic_fallback: false,
             auto_spawn: false,
             shared_daemon: false,
             companion_root: None,
@@ -343,8 +339,8 @@ fn run(cli: Cli) -> strassen::Result<()> {
             precomputed_safetensors: cli
                 .precomputed_hidden_states
                 .or(env_llm.precomputed_safetensors),
-            allow_synthetic_fallback: cli.cpu_smoke,
-            auto_spawn: !cli.cpu_smoke && env_llm.auto_spawn,
+            allow_synthetic_fallback: false,
+            auto_spawn: env_llm.auto_spawn,
             companion_root: cli.root.clone().or(env_llm.companion_root),
             ..env_llm
         }
@@ -359,7 +355,6 @@ fn run(cli: Cli) -> strassen::Result<()> {
             transport_challenge: cli.challenge,
             root: cli.root,
             sidecar_path: cli.sidecar,
-            cpu_smoke_mode: cli.cpu_smoke,
             host_ram_budget_bytes: None,
             llm_client,
             wasm_module: cli.wasm,
@@ -380,7 +375,6 @@ fn run(cli: Cli) -> strassen::Result<()> {
             transport_challenge: cli.challenge,
             root: cli.root,
             sidecar_path: cli.sidecar,
-            cpu_smoke_mode: cli.cpu_smoke,
             host_ram_budget_bytes: None,
             llm_client,
             wasm_module: cli.wasm,

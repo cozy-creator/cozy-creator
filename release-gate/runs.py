@@ -603,10 +603,14 @@ class QualityRef(TypedDict, total=False):
 
 class QualityEvalRef(TypedDict, total=False):
     """Aggregate `cozy-eval` reference metrics held in the SKU baseline."""
-    pickscore_mean: float
-    clip_t_mean: float
+    vlm_overall_mean: float
+    vlm_sc_mean: float
+    face_id_mean: float
+    pass_rate_mean: float
     clip_i_mean: float
     dinov2_i_mean: float
+    dinov2_video_mean: float
+    temporal_ssim_mean: float
     ssim_mean: float
     label: str
 
@@ -615,7 +619,11 @@ class QualityTolerances(TypedDict, total=False):
     max_warm_regression_pct: float
     rolling_bar_pct: float
     vram_regression_pct: float
-    pickscore_drop_max: float
+    vlm_overall_drop_max: float
+    vlm_sc_drop_max: float
+    face_id_drop_max: float
+    pass_rate_drop_max: float
+    temporal_ssim_drop_max: float
     clip_drop_max: float
     dinov2_drop_max: float
     ssim_min: float

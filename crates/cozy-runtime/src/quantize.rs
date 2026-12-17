@@ -1202,7 +1202,6 @@ mod tests {
             let mut runtime_writer = runtime_stream;
             let cfg = ServerConfig {
                 root: Some(store_dir.clone()),
-                cpu_smoke_mode: true,
                 ..ServerConfig::default()
             };
             let server_thread = std::thread::spawn(move || {

@@ -700,7 +700,7 @@ impl Attention {
             };
             // Resolve VAs strictly after all scratch allocations (`contiguous` / `ctx.alloc`) so a
             // raw scratch slab growth can never leave stale freed pointers.
-            let mut executed = crate::cuda_ffi::try_cudnn_sdpa_bf16_ex(
+            let mut executed = cuda.ops().try_cudnn_sdpa_bf16_ex(
                 cuda.device(),
                 cuda.resolve_va(q)?,
                 cuda.resolve_va(k)?,
@@ -735,7 +735,7 @@ impl Attention {
                     is_f32: false,
                 };
                 // Re-resolve VAs after `to_dtype` scratch allocation.
-                executed = crate::cuda_ffi::try_cudnn_sdpa_bf16_ex(
+                executed = cuda.ops().try_cudnn_sdpa_bf16_ex(
                     cuda.device(),
                     cuda.resolve_va(q)?,
                     cuda.resolve_va(k)?,
@@ -1097,16 +1097,6 @@ impl Attention {
                                 &WARN_MISSING_ATTN4_ULYSSES,
                             )?;
                         }
-                    }
-                    AttentionBackend::Sage3 => {
-                        static WARN_UNSUPPORTED_SAGE3_ULYSSES: Once = Once::new();
-                        handle_unimplemented_attn_backend(
-                            resolved_backend,
-                            "Sage3 4-bit FP4 attention is not wired and is never auto-selected",
-                            arch,
-                            policy.explicit_backend,
-                            &WARN_UNSUPPORTED_SAGE3_ULYSSES,
-                        )?;
                     }
                     AttentionBackend::Auto
                     | AttentionBackend::Cudnn9
@@ -1568,7 +1558,7 @@ impl Attention {
             let k_va = cuda.resolve_va(k)?;
             let v_va = cuda.resolve_va(v)?;
             let out_va = cuda.resolve_va(&out_target)?;
-            ran_native_gqa = crate::cuda_ffi::try_cudnn_gqa_sdpa_bf16(
+            ran_native_gqa = cuda.ops().try_cudnn_gqa_sdpa_bf16(
                 cuda.device(),
                 q_va,
                 k_va,
@@ -2182,16 +2172,6 @@ impl Attention {
                                     &WARN_MISSING_ATTN4,
                                 )?;
                             }
-                        }
-                        AttentionBackend::Sage3 => {
-                            static WARN_UNSUPPORTED_SAGE3: Once = Once::new();
-                            handle_unimplemented_attn_backend(
-                                resolved_backend,
-                                "Sage3 4-bit FP4 attention is not wired and is never auto-selected",
-                                arch,
-                                policy.explicit_backend,
-                                &WARN_UNSUPPORTED_SAGE3,
-                            )?;
                         }
                         AttentionBackend::Auto
                         | AttentionBackend::Cudnn9
@@ -2962,7 +2942,7 @@ mod gqa_tests {
 
         static TEST_ONCE_FP8: Once = Once::new();
         static TEST_ONCE_SOL_FP8: Once = Once::new();
-        static TEST_ONCE_SAGE3: Once = Once::new();
+        static TEST_ONCE_ATTN4: Once = Once::new();
 
         // Profile-auto Fp8Dense / SolFp8 warn once and fall back cleanly if an older sidecar lacks symbols.
         let b300_img =
@@ -2995,7 +2975,7 @@ mod gqa_tests {
             .is_ok()
         );
 
-        // Aggressive on sm_120 uses 8-bit Int8Dense (NEVER 4-bit Sage3!).
+        // Aggressive on sm_120 uses 8-bit Int8Dense (NEVER 4-bit!).
         let rtx5090_agg = AttentionPolicy::from_table(
             ModelWorkload::ImageDit,
             InferenceProfile::Aggressive,
@@ -3005,7 +2985,8 @@ mod gqa_tests {
         assert!(!rtx5090_agg.backend.is_4bit());
 
         // Arch-mismatched tcgen05 pins (`Fp8Dense`/`SolFp8` on `Sm120`) are refused loudly at
-        // policy validation itself, while unwired `Sage3` fails loudly with `Error::Unsupported`.
+        // policy validation itself, while retired `sage3` is refused at parse time and an
+        // explicitly pinned backend without runtime support fails loudly with `Error::Unsupported`.
         for backend in [AttentionBackend::Fp8Dense, AttentionBackend::SolFp8] {
             assert!(
                 AttentionPolicy::auto()
@@ -3014,21 +2995,22 @@ mod gqa_tests {
                 "{backend:?} must be refused at policy validation on non-tcgen05 Sm120"
             );
         }
-        let pinned_sage3 = AttentionPolicy::auto()
-            .with_validated_backend(AttentionBackend::Sage3, SmArch::Sm120)
+        assert!(AttentionBackend::parse("sage3").is_err());
+        let pinned_attn4 = AttentionPolicy::auto()
+            .with_validated_backend(AttentionBackend::Attn4, SmArch::Sm89)
             .unwrap();
-        assert!(pinned_sage3.explicit_backend);
+        assert!(pinned_attn4.explicit_backend);
         let err = handle_unimplemented_attn_backend(
-            AttentionBackend::Sage3,
-            "not supported on this arch",
-            SmArch::Sm120,
-            pinned_sage3.explicit_backend,
-            &TEST_ONCE_SAGE3,
+            AttentionBackend::Attn4,
+            "not supported on this shape",
+            SmArch::Sm89,
+            pinned_attn4.explicit_backend,
+            &TEST_ONCE_ATTN4,
         )
-        .expect_err("explicitly pinned unwired Sage3 must fail loudly");
+        .expect_err("explicitly pinned unsupported backend must fail loudly");
         assert!(
             matches!(err, Error::Unsupported(_)),
-            "expected Error::Unsupported for explicit Sage3 pin on Sm120, got {err:?}"
+            "expected Error::Unsupported for explicit Attn4 pin, got {err:?}"
         );
     }
 
@@ -3119,7 +3101,7 @@ mod gqa_tests {
         }
         assert!(
             scope_count >= 5,
-            "expected at least 5 ws_ctx.alloc scopes (Int8Dense, Sol, Attn4, Attn4 fallback, Sage3 fallback), found {scope_count}"
+            "expected at least 5 ws_ctx.alloc scopes (Int8Dense, Sol, Attn4, etc.), found {scope_count}"
         );
     }
 

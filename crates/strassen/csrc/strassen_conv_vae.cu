@@ -280,19 +280,21 @@ __global__ void bias_nhwc_to_nchw_strip_bf16_kernel(
 }
 
 // ============================================================================
-// 4. NCHW <-> NHWC layout permutations (bank-conflict-free 32x32 tiled transpose)
+// 4. NCHW <-> NHWC layout permutations (single bank-conflict-free 32x32 tiled transpose)
+//    Shared across `strassen_conv_vae.cu` and `strassen_cudnn.cu` (cl-1385).
 // ============================================================================
 
 constexpr int kPermTile = 32;
 constexpr int kPermBlockRows = 8;
 
-__global__ void tiled_layout_transpose_bf16_kernel(
-    const __nv_bfloat16* __restrict__ src,
-    __nv_bfloat16* __restrict__ dst,
+template <typename T>
+__global__ void tiled_layout_transpose_kernel(
+    const T* __restrict__ src,
+    T* __restrict__ dst,
     int batch,
     int64_t rows,
     int64_t cols) {
-    __shared__ __nv_bfloat16 tile[kPermTile][kPermTile + 1];
+    __shared__ T tile[kPermTile][kPermTile + 1];
     const int64_t mat_elems = rows * cols;
     const int64_t num_tiles_y = (rows + kPermTile - 1) / kPermTile;
     const int64_t bx = static_cast<int64_t>(blockIdx.x);
@@ -324,6 +326,59 @@ __global__ void tiled_layout_transpose_bf16_kernel(
         }
     }
 }
+
+template <typename T>
+cudaError_t launch_tiled_layout_transpose(
+    const void* src,
+    void* dst,
+    int batch,
+    int64_t rows,
+    int64_t cols,
+    cudaStream_t stream) {
+    if (batch <= 0 || rows <= 0 || cols <= 0) {
+        return cudaSuccess;
+    }
+    const int64_t tiles_x = (cols + kPermTile - 1) / kPermTile;
+    const int64_t tiles_y = (rows + kPermTile - 1) / kPermTile;
+    const dim3 grid(
+        static_cast<unsigned int>(tiles_x),
+        static_cast<unsigned int>(tiles_y < 65535 ? tiles_y : 65535),
+        static_cast<unsigned int>(batch < 65535 ? batch : 65535));
+    const dim3 block(kPermTile, kPermBlockRows, 1);
+    tiled_layout_transpose_kernel<T><<<grid, block, 0, stream>>>(
+        static_cast<const T*>(src),
+        static_cast<T*>(dst),
+        batch,
+        rows,
+        cols);
+    return cudaGetLastError();
+}
+
+}  // namespace strassen_conv
+
+cudaError_t strassen_launch_batched_transpose_bf16(
+    const void* src,
+    void* dst,
+    int batch,
+    int64_t rows,
+    int64_t cols,
+    cudaStream_t stream) {
+    return strassen_conv::launch_tiled_layout_transpose<__nv_bfloat16>(
+        src, dst, batch, rows, cols, stream);
+}
+
+cudaError_t strassen_launch_batched_transpose_f32(
+    const void* src,
+    void* dst,
+    int batch,
+    int64_t rows,
+    int64_t cols,
+    cudaStream_t stream) {
+    return strassen_conv::launch_tiled_layout_transpose<float>(
+        src, dst, batch, rows, cols, stream);
+}
+
+namespace strassen_conv {
 
 // ============================================================================
 // 5. NCHW channel bias add, affine LayerNorm, and Diffusers GEGLU
@@ -1648,22 +1703,8 @@ STRASSEN_EXPORT int strassen_nchw_to_nhwc_bf16(
     if (batch <= 0 || channels <= 0 || hw <= 0) {
         return static_cast<int>(cudaSuccess);
     }
-    const int64_t rows = static_cast<int64_t>(channels);
-    const int64_t cols = hw;
-    const int64_t tiles_x = (cols + strassen_conv::kPermTile - 1) / strassen_conv::kPermTile;
-    const int64_t tiles_y = (rows + strassen_conv::kPermTile - 1) / strassen_conv::kPermTile;
-    const dim3 grid(
-        static_cast<unsigned int>(tiles_x),
-        static_cast<unsigned int>(tiles_y < 65535 ? tiles_y : 65535),
-        static_cast<unsigned int>(batch < 65535 ? batch : 65535));
-    const dim3 block(strassen_conv::kPermTile, strassen_conv::kPermBlockRows, 1);
-    strassen_conv::tiled_layout_transpose_bf16_kernel<<<grid, block, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(src),
-        static_cast<__nv_bfloat16*>(dst),
-        batch,
-        rows,
-        cols);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(strassen_launch_batched_transpose_bf16(
+        src, dst, batch, static_cast<int64_t>(channels), hw, stream));
 }
 
 STRASSEN_EXPORT int strassen_nhwc_to_nchw_bf16(
@@ -1676,22 +1717,8 @@ STRASSEN_EXPORT int strassen_nhwc_to_nchw_bf16(
     if (batch <= 0 || channels <= 0 || hw <= 0) {
         return static_cast<int>(cudaSuccess);
     }
-    const int64_t rows = hw;
-    const int64_t cols = static_cast<int64_t>(channels);
-    const int64_t tiles_x = (cols + strassen_conv::kPermTile - 1) / strassen_conv::kPermTile;
-    const int64_t tiles_y = (rows + strassen_conv::kPermTile - 1) / strassen_conv::kPermTile;
-    const dim3 grid(
-        static_cast<unsigned int>(tiles_x),
-        static_cast<unsigned int>(tiles_y < 65535 ? tiles_y : 65535),
-        static_cast<unsigned int>(batch < 65535 ? batch : 65535));
-    const dim3 block(strassen_conv::kPermTile, strassen_conv::kPermBlockRows, 1);
-    strassen_conv::tiled_layout_transpose_bf16_kernel<<<grid, block, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(src),
-        static_cast<__nv_bfloat16*>(dst),
-        batch,
-        rows,
-        cols);
-    return static_cast<int>(cudaGetLastError());
+    return static_cast<int>(strassen_launch_batched_transpose_bf16(
+        src, dst, batch, hw, static_cast<int64_t>(channels), stream));
 }
 
 STRASSEN_EXPORT int strassen_add_nchw_bias_bf16(

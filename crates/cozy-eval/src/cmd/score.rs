@@ -49,6 +49,9 @@ pub(crate) struct ScoreArgs {
     /// Evaluation lane (`quality-benchmark`, `paired-parity`, `training-trajectory`).
     #[arg(long, default_value = "quality-benchmark")]
     eval_lane: String,
+    /// Directory containing baseline `<model>/<track>/<item_id>.{png,mp4}` outputs (required for `--eval-lane paired-parity`).
+    #[arg(long)]
+    baseline_results_dir: Option<PathBuf>,
     /// Optional comma-separated models to score (defaults to all subdirs in `--results-dir`).
     #[arg(long)]
     models: Option<String>,
@@ -142,15 +145,19 @@ fn flush_vlm_batch(
         match outcome {
             Ok((score, components)) => {
                 rows[job.row_idx].vlm = Some(score);
+                rows[job.row_idx].vlm_error = None;
                 rows[job.row_idx].extra_metrics.extend(components);
                 rows[job.row_idx].compute_failure_flags(thresholds);
             }
             Err(err) => {
-                let row = &rows[job.row_idx];
+                let row = &mut rows[job.row_idx];
                 eprintln!(
-                    "warning: skipping VLM score for `{}/{}/{}`: {err}",
+                    "error: VLM judge failed for `{}/{}/{}`: {err}",
                     row.model, row.track, row.item_id
                 );
+                row.vlm = None;
+                row.vlm_error = Some(err.to_string());
+                row.compute_failure_flags(thresholds);
             }
         }
     }
@@ -178,6 +185,20 @@ impl ScoreArgs {
         let (suite, ds_dir) = self.suite.load()?;
         let parsed_tracks = resolve_tracks_for_suite(self.tracks.as_deref(), &suite)?;
         let lane: EvalLane = self.eval_lane.parse()?;
+        if lane == EvalLane::PairedParity && self.baseline_results_dir.is_none() {
+            return Err(EvalError::Config(
+                "--eval-lane paired-parity requires --baseline-results-dir <DIR> to compare candidate outputs against baseline outputs (never input references)"
+                    .into(),
+            ));
+        }
+        if let Some(ref base_dir) = self.baseline_results_dir
+            && !base_dir.is_dir()
+        {
+            return Err(EvalError::Config(format!(
+                "--baseline-results-dir does not exist or is not a directory: {}",
+                base_dir.display()
+            )));
+        }
         let filtered = suite.filter_items(Some(&parsed_tracks), None);
         let selected_models = match self.models {
             Some(csv) => parse_csv_list(&csv),
@@ -303,8 +324,10 @@ impl ScoreArgs {
                     signal: None,
                     video: None,
                     copy_paste: None,
+                    paired_parity: None,
                     face_id: None,
                     vlm: None,
+                    vlm_error: None,
                     subject_sim: None,
                     image_text_sim: None,
                     clip_i_sim: None,
@@ -380,6 +403,47 @@ impl ScoreArgs {
                                     item_dir.join(format!("{}.filmstrip.png", item.id));
                                 let _ = save_filmstrip_png(&keyframes, 192, 0, 4, &strip_path);
 
+                                if lane == EvalLane::PairedParity
+                                    && let Some(ref base_dir) = self.baseline_results_dir
+                                {
+                                    let base_mp4 = base_dir
+                                        .join(model)
+                                        .join(item.track.as_str())
+                                        .join(format!("{}.mp4", item.id));
+                                    if !is_valid_video_file(&base_mp4) {
+                                        row.status = "missing_baseline".to_owned();
+                                    } else {
+                                        match evaluate_video_file(&base_mp4, &video_cfg) {
+                                            Ok(Some((_, base_keyframes)))
+                                                if !base_keyframes.is_empty()
+                                                    && !keyframes.is_empty() =>
+                                            {
+                                                let pair_n = base_keyframes.len().min(keyframes.len());
+                                                let mut worst_parity: Option<cozy_eval::CopyPasteReport> = None;
+                                                for (bf, cf) in base_keyframes.iter().zip(keyframes.iter()).take(pair_n) {
+                                                    let rep = compute_copy_paste_report(bf, cf, &cp_cfg)?;
+                                                    let replace = worst_parity
+                                                        .as_ref()
+                                                        .is_none_or(|w| rep.psnr_db < w.psnr_db);
+                                                    if replace {
+                                                        worst_parity = Some(rep);
+                                                    }
+                                                }
+                                                row.paired_parity = worst_parity;
+                                            }
+                                            Ok(Some(_)) => {
+                                                row.status = "baseline_decode_error".to_owned();
+                                            }
+                                            Ok(None) => {
+                                                row.status = "video_uninspectable".to_owned();
+                                            }
+                                            Err(_) => {
+                                                row.status = "baseline_decode_error".to_owned();
+                                            }
+                                        }
+                                    }
+                                }
+
                                 if let Some(ref judge) = vlm_judge {
                                     let media = if judge.supports_native_video() {
                                         PendingVlmMedia::VideoFile(out_mp4.clone())
@@ -393,18 +457,12 @@ impl ScoreArgs {
                             Ok(None) => {
                                 if !warned_missing_ffmpeg {
                                     eprintln!(
-                                        "warning: ffmpeg/ffprobe not found on PATH; skipping video frame/audio metric decoding"
+                                        "error: ffmpeg/ffprobe not found on PATH; cannot inspect video `{}` (failing closed)",
+                                        out_mp4.display()
                                     );
                                     warned_missing_ffmpeg = true;
                                 }
-                                if let Some(ref judge) = vlm_judge
-                                    && judge.supports_native_video()
-                                {
-                                    vlm_media_for_row = Some((
-                                        PendingVlmMedia::VideoFile(out_mp4.clone()),
-                                        ref_imgs,
-                                    ));
-                                }
+                                row.status = "video_uninspectable".to_owned();
                             }
                             Err(_) => {
                                 row.status = "decode_error".to_owned();
@@ -416,7 +474,34 @@ impl ScoreArgs {
                                 let out_img = RgbImage::new(ow as usize, oh as usize, odata)?;
                                 row.signal = Some(compute_image_signal_stats(&out_img)?);
 
-                                if let Some(r_img) = ref_imgs.first() {
+                                if lane == EvalLane::PairedParity {
+                                    if let Some(ref base_dir) = self.baseline_results_dir {
+                                        let base_png = base_dir
+                                            .join(model)
+                                            .join(item.track.as_str())
+                                            .join(format!("{}.png", item.id));
+                                        if !base_png.is_file() {
+                                            row.status = "missing_baseline".to_owned();
+                                        } else {
+                                            match decode_image_file_rgb(&base_png) {
+                                                Ok((bw, bh, bdata)) => {
+                                                    let base_img = RgbImage::new(
+                                                        bw as usize,
+                                                        bh as usize,
+                                                        bdata,
+                                                    )?;
+                                                    let parity = compute_copy_paste_report(
+                                                        &base_img, &out_img, &cp_cfg,
+                                                    )?;
+                                                    row.paired_parity = Some(parity);
+                                                }
+                                                Err(_) => {
+                                                    row.status = "baseline_decode_error".to_owned();
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if let Some(r_img) = ref_imgs.first() {
                                     row.copy_paste =
                                         Some(compute_copy_paste_report(r_img, &out_img, &cp_cfg)?);
                                     row.subject_sim =

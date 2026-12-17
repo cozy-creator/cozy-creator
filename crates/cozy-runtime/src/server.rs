@@ -34,21 +34,17 @@ use tensorfs::sha256::hex_digest;
 use tensorfs::store::{Checkpoint, ObjectFetcher, Store};
 
 use crate::anima_app::AnimaRequestExtras;
-use crate::birefnet_app::{
-    BiRefNetRequest, run_birefnet_synthetic_pipeline, write_birefnet_spool_outputs,
-};
+use crate::birefnet_app::{BiRefNetRequest, write_birefnet_spool_outputs};
 use crate::dispatch::{ResolvedModel, resolve_model};
 use crate::face_identity_app::{
     FaceIdentityBindings, FaceIdentityRequest, extract_face_identity_bindings,
-    run_face_identity_synthetic_pipeline, write_face_identity_spool_outputs,
+    write_face_identity_spool_outputs,
 };
 use crate::fibo2_app::Fibo2RequestExtras;
 #[cfg(feature = "cuda")]
 use crate::fibo2_app::extract_fibo2_lora_slots;
 use crate::ideogram_4_6_app::Ideogram46RequestExtras;
-use crate::hy_nomas_app::{
-    HyNomasRequest, run_hy_nomas_synthetic_pipeline, write_hy_nomas_spool_outputs,
-};
+use crate::hy_nomas_app::{HyNomasRequest, write_hy_nomas_spool_outputs};
 #[cfg(feature = "cuda")]
 use crate::ideogram_4_6_app::extract_ideogram46_lora_slots;
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -61,9 +57,7 @@ use crate::hidream_o1_app::HiDreamO1RequestExtras;
 #[cfg(feature = "cuda")]
 use crate::hunyuan_image_3_app::extract_hunyuan_image_3_lora_slots;
 use crate::hunyuan_image_3_app::HunyuanImage3RequestExtras;
-use crate::kandinsky_6_app::{
-    Kandinsky6Request, run_kandinsky6_synthetic_pipeline, write_kandinsky6_spool_outputs,
-};
+use crate::kandinsky_6_app::{Kandinsky6Request, write_kandinsky6_spool_outputs};
 use crate::krea2_app::Krea2RequestExtras;
 use crate::llm_client::{
     CancelFlag, Flux2EncoderProfile, LlmClientConfig, LlmHiddenStateQuery, ModelNeedRelay,
@@ -76,33 +70,24 @@ use crate::llm_client::{
     SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, shared_daemon_socket_path,
     soft_unload_verified_freed_with_rpc, terminate_shared_daemon_pid,
 };
-use crate::ltx25_app::{
-    Ltx25Request, run_ltx25_synthetic_pipeline, write_ltx25_spool_outputs,
-};
+use crate::ltx25_app::{Ltx25Request, write_ltx25_spool_outputs};
 use crate::media_io::ImageFormat;
 use crate::minimax_h3_app::{
     MinimaxH3Request, MinimaxH3UpscaleRequest, is_minimax_h3_upscale_entrypoint,
-    run_minimax_h3_synthetic_pipeline, run_minimax_h3_upscale_synthetic_pipeline,
     write_minimax_h3_spool_outputs,
 };
 use crate::minimax_h3_image_app::MinimaxH3ImageRequest;
 use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
 use crate::moss_image_app::MossImageRequestExtras;
 use crate::node_daemon::{DemotableLaneModel, GpuLaneScheduler, NodeDaemonState};
-use crate::orbit_app::{
-    OrbitRequest, is_orbit_request, run_orbit_synthetic_pipeline, write_orbit_spool_outputs,
-};
+use crate::orbit_app::{OrbitRequest, is_orbit_request, write_orbit_spool_outputs};
 use crate::p_h3_image_app::PH3ImageRequest;
 use crate::pre_encode::PreEncodeRequestGuard;
 use crate::quantize::{self, QuantizeRequest};
 use crate::qwen_image_2_app::{QwenImage2RequestExtras, format_qwen_image_2_effective_prompt};
-use crate::relayvsr_app::{
-    RelayVsrRequest, run_relayvsr_synthetic_pipeline, write_relayvsr_spool_outputs,
-};
+use crate::relayvsr_app::{RelayVsrRequest, write_relayvsr_spool_outputs};
 use crate::sdxl_app::SdxlRequestExtras;
-use crate::upscale_dat2_app::{
-    UpscaleDat2Request, run_upscale_dat2_synthetic_pipeline, write_upscale_dat2_spool_outputs,
-};
+use crate::upscale_dat2_app::{UpscaleDat2Request, write_upscale_dat2_spool_outputs};
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::vram_authority::{
     AdmissionAction, AdmissionPolicy, CudnnAndGraphPool, LlmSidecarResidency, SharedFlux2VaePool,
@@ -143,7 +128,7 @@ pub type BuiltinHandler =
 #[derive(Clone)]
 pub struct ServerConfig {
     /// Fallback planning VRAM budget used when no explicit cap is supplied and live CUDA
-    /// device memory cannot be queried (e.g. CPU-only builds or `--cpu-smoke` mode).
+    /// device memory cannot be queried (e.g. CPU-only builds).
     pub default_vram_bytes: u64,
     /// Optional explicit hard VRAM cap from `--vram-gib`. When `None`, live CUDA workers leave
     /// `varena` uncapped unless `Start.gpu_memory_limit` or `Start.display_limit` provides a
@@ -157,10 +142,6 @@ pub struct ServerConfig {
     pub transport_challenge: String,
     pub root: Option<PathBuf>,
     pub sidecar_path: Option<PathBuf>,
-    /// Explicit opt-in deterministic CPU smoke/contract mode for testing the full
-    /// `Load -> PrepareRequest -> Invoke -> Progress -> PNG/MP4 + result.canonical + ResultRef`
-    /// wire contract without a CUDA GPU. Defaults to `false` so production never fakes GPU runs.
-    pub cpu_smoke_mode: bool,
     /// Optional explicit host-RAM cap (bytes) for retaining demoted `Map(Level::Ram)` warm
     /// runners in host memory for fast PCIe/unified-memory reload. When `None`, workers derive a
     /// safe budget dynamically from `varena::ledger::host::budget()` across CUDA, Metal, and CPU
@@ -198,7 +179,6 @@ impl std::fmt::Debug for ServerConfig {
             .field("target_arch_explicit", &self.target_arch_explicit)
             .field("root", &self.root)
             .field("sidecar_path", &self.sidecar_path)
-            .field("cpu_smoke_mode", &self.cpu_smoke_mode)
             .field("wasm_module", &self.wasm_module)
             .field("wasm_sha256", &self.wasm_sha256)
             .field("wasm_sandbox", &self.wasm_sandbox)
@@ -221,7 +201,6 @@ impl Default for ServerConfig {
             transport_challenge: String::new(),
             root: None,
             sidecar_path: None,
-            cpu_smoke_mode: false,
             host_ram_budget_bytes: None,
             llm_client: LlmClientConfig {
                 auto_spawn: true,
@@ -1432,8 +1411,6 @@ struct PrewarmRuntimeContext {
     devices: String,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     vram_budget_bytes: u64,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    cpu_smoke_mode: bool,
     root: Option<PathBuf>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     llm_client: LlmClientConfig,
@@ -1956,7 +1933,6 @@ impl BackgroundPrewarmCoordinator {
         // dedicated low-priority non-blocking CUDA copy stream.
         #[cfg(feature = "cuda")]
         let gpu_preupload = if prewarm.level == Level::Gpu
-            && !ctx.cpu_smoke_mode
             && !ctx.devices.trim().is_empty()
             && !cancel.load(Ordering::Acquire)
         {
@@ -2007,7 +1983,6 @@ impl BackgroundPrewarmCoordinator {
         // daemon (never spawning a new process or evicting an active TE).
         #[cfg(feature = "cuda")]
         if prewarm.level == Level::Gpu
-            && !ctx.cpu_smoke_mode
             && !ctx.devices.trim().is_empty()
             && ctx.llm_client.shared_daemon
             && !self.llm_client_cache.is_in_flight()
@@ -2257,9 +2232,7 @@ impl Drop for ExecutorSession {
 impl ExecutorSession {
     pub fn new(config: ServerConfig) -> Self {
         let node_state = NodeDaemonState::new(&[]);
-        if !config.cpu_smoke_mode {
-            node_state.discover_and_register_visible_gpus();
-        }
+        node_state.discover_and_register_visible_gpus();
         let lane_id = node_state.allocate_lane_id();
         Self::build(config, node_state, lane_id, None, true)
     }
@@ -2286,10 +2259,6 @@ impl ExecutorSession {
         if config.llm_client.companion_root.is_none() {
             config.llm_client.companion_root = config.root.clone();
         }
-        if config.cpu_smoke_mode {
-            config.llm_client.auto_spawn = false;
-            config.llm_client.shared_daemon = false;
-        }
         let devices = initial_devices.unwrap_or_default();
         let primary_gpu = if devices.trim().is_empty() {
             0
@@ -2313,7 +2282,6 @@ impl ExecutorSession {
         let prewarm_ctx = PrewarmRuntimeContext {
             devices: devices.clone(),
             vram_budget_bytes,
-            cpu_smoke_mode: config.cpu_smoke_mode,
             root: config.root.clone(),
             llm_client: prewarm_llm_client,
         };
@@ -2534,7 +2502,7 @@ impl ExecutorSession {
     fn ensure_external_vram_donor_registered(&mut self) {
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {
-            if self.config.cpu_smoke_mode || self.devices.trim().is_empty() {
+            if self.devices.trim().is_empty() {
                 return;
             }
             let devs = parse_all_cuda_devices(&self.devices);
@@ -2699,7 +2667,6 @@ impl ExecutorSession {
         self.prewarm.update_context(PrewarmRuntimeContext {
             devices: self.devices.clone(),
             vram_budget_bytes: self.vram_budget_bytes,
-            cpu_smoke_mode: self.config.cpu_smoke_mode,
             root: self.config.root.clone(),
             llm_client: prewarm_llm_client,
         });
@@ -3172,9 +3139,7 @@ impl ExecutorSession {
         self.start_gpu_memory_limit = start.gpu_memory_limit.filter(|&n| n > 0);
         self.start_display_limit = start.display_limit;
         self.shared_gpu = start.shared;
-        if !self.config.cpu_smoke_mode {
-            strassen::engine::set_default_shared_gpu(self.shared_gpu);
-        }
+        strassen::engine::set_default_shared_gpu(self.shared_gpu);
         self.refresh_live_vram_policy();
         self.ensure_external_vram_donor_registered();
         self.sync_prewarm_context();
@@ -7205,8 +7170,7 @@ impl ExecutorSession {
         // no pending Ulysses gang), run `R_{i+1}`'s text encoding ahead of time on an idle peer or
         // dedicated TE GPU and stash raw BF16 hidden states in `PreEncodeCache`, so
         // `resolve_*_hidden_states_cached` gets an instant 0 ms hit once `R_{i+1}` enters `dit_gpu`.
-        if !self.config.cpu_smoke_mode
-            && self.node_state.pre_encode_enabled()
+        if self.node_state.pre_encode_enabled()
             && target_devs.len() == 1
             && !cancel_flag.load(Ordering::Acquire)
         {
@@ -7314,7 +7278,7 @@ impl ExecutorSession {
                     // When a single-GPU job lands on a GPU that previously hosted a Ulysses
                     // follower DiT runner, demote that idle follower immediately so the single-GPU
                     // job sees full VRAM headroom.
-                    if !self.config.cpu_smoke_mode && target_devs.len() == 1 {
+                    if target_devs.len() == 1 {
                         self.node_state
                             .ulysses_runtime()
                             .demote_follower_device(target_devs[0]);
@@ -7335,7 +7299,7 @@ impl ExecutorSession {
         // in-flight TE RPCs and unloading `cozy-llama`). For single-GPU invokes that already fit
         // inside live free VRAM (e.g. a 0.5 GB BiRefNet or Upscale-DAT2 alongside a 34 GB warm TE),
         // reserve the GPU and drain in-flight TE RPCs without unloading the warm TE.
-        let _te_reclaim_guards: Vec<_> = if !self.config.cpu_smoke_mode && !target_devs.is_empty() {
+        let _te_reclaim_guards: Vec<_> = if !target_devs.is_empty() {
             let router = self.node_state.te_placement_router();
             let is_gang = target_devs.len() > 1;
             let invoke_geom = prepared.as_ref().map(|p| &p.geometry);
@@ -7457,7 +7421,7 @@ impl ExecutorSession {
         }
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         let (_post_te_headroom_guard, _active_model_leases) =
-            if !self.config.cpu_smoke_mode && !target_devs.is_empty() {
+            if !target_devs.is_empty() {
                 let invoke_geom = prepared.as_ref().map(|p| &p.geometry);
                 let (required_headroom, effective_total_vram, incoming_engines) = self
                     .relieve_vram_pressure_for_invoke(
@@ -7524,13 +7488,12 @@ impl ExecutorSession {
         };
         let vram_budget_bytes = self.vram_budget_bytes;
         let vram_cap_bytes = self.vram_cap_bytes;
-        let cpu_smoke_mode = self.config.cpu_smoke_mode;
         let sidecar_override = self.config.sidecar_path.clone();
         let target_arch = self.config.target_arch;
         let target_arch_explicit = self.config.target_arch_explicit;
         let llm_client_cfg = self.config.llm_client.clone();
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        let mut varena_req_guard = (!cpu_smoke_mode && !target_devs.is_empty()).then(|| {
+        let mut varena_req_guard = (!target_devs.is_empty()).then(|| {
             let work = format!("{}:{}", construction_application, invoke.entrypoint);
             VarenaInvokeBoundaryGuard::begin(target_devs.clone(), work)
         });
@@ -7601,35 +7564,24 @@ impl ExecutorSession {
                     ));
                 }
             };
-            let orbit_res = if cpu_smoke_mode {
-                run_orbit_synthetic_pipeline(
-                    &invoke.request_id,
-                    &orbit_req,
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)
-            } else {
-                run_orbit_gpu_dispatch(
-                    loaded,
-                    &invoke,
-                    &devices,
-                    &target_devs,
-                    self.node_state.ulysses_runtime(),
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    target_arch,
-                    target_arch_explicit,
-                    sidecar_override.as_deref(),
-                    &orbit_req,
-                    &llm_client_cfg,
-                    Some(llm_cache),
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-            };
+            let orbit_res = run_orbit_gpu_dispatch(
+                loaded,
+                &invoke,
+                &devices,
+                &target_devs,
+                self.node_state.ulysses_runtime(),
+                vram_budget_bytes,
+                vram_cap_bytes,
+                target_arch,
+                target_arch_explicit,
+                sidecar_override.as_deref(),
+                &orbit_req,
+                &llm_client_cfg,
+                Some(llm_cache),
+                &work_dir,
+                Arc::clone(&cancel_flag),
+                writer,
+            );
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let _ = fs::remove_dir_all(&work_dir);
             let active_variant_name =
@@ -7654,7 +7606,7 @@ impl ExecutorSession {
                 write_orbit_spool_outputs(&invoke, &active_variant_name, &orbit_out),
                 &invoke,
                 orbit_out.peak_vram_bytes.max(verified_peak_vram),
-                !cpu_smoke_mode && !devices.is_empty(),
+                !devices.is_empty(),
                 t0,
             ));
         }
@@ -7691,40 +7643,22 @@ impl ExecutorSession {
                     ));
                 }
             };
-            let up_res = if cpu_smoke_mode {
-                let mut smoke_llm = llm_client_cfg.clone();
-                if smoke_llm.endpoint.is_none() && smoke_llm.precomputed_safetensors.is_none() {
-                    smoke_llm.auto_spawn = false;
-                    smoke_llm.allow_synthetic_fallback = true;
-                }
-                run_minimax_h3_upscale_synthetic_pipeline(
-                    &invoke.request_id,
-                    &up_req,
-                    &smoke_llm,
-                    Some(llm_cache),
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)
-            } else {
-                run_minimax_h3_upscale_gpu_dispatch(
-                    loaded,
-                    &invoke,
-                    &devices,
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    target_arch,
-                    target_arch_explicit,
-                    sidecar_override.as_deref(),
-                    &up_req,
-                    &llm_client_cfg,
-                    Some(llm_cache),
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-            };
+            let up_res = run_minimax_h3_upscale_gpu_dispatch(
+                loaded,
+                &invoke,
+                &devices,
+                vram_budget_bytes,
+                vram_cap_bytes,
+                target_arch,
+                target_arch_explicit,
+                sidecar_override.as_deref(),
+                &up_req,
+                &llm_client_cfg,
+                Some(llm_cache),
+                &work_dir,
+                Arc::clone(&cancel_flag),
+                writer,
+            );
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let _ = fs::remove_dir_all(&work_dir);
 
@@ -7750,7 +7684,7 @@ impl ExecutorSession {
                 write_minimax_h3_spool_outputs(&invoke, &variant_name, &up_out),
                 &invoke,
                 up_out.peak_vram_bytes.max(verified_peak_vram),
-                !cpu_smoke_mode && !devices.is_empty(),
+                !devices.is_empty(),
                 t0,
             ));
         }
@@ -7786,43 +7720,25 @@ impl ExecutorSession {
                     ));
                 }
             };
-            let h3_res = if cpu_smoke_mode {
-                let mut smoke_llm = llm_client_cfg.clone();
-                if smoke_llm.endpoint.is_none() && smoke_llm.precomputed_safetensors.is_none() {
-                    smoke_llm.auto_spawn = false;
-                    smoke_llm.allow_synthetic_fallback = true;
-                }
-                run_minimax_h3_synthetic_pipeline(
-                    &invoke.request_id,
-                    &h3_req,
-                    &smoke_llm,
-                    Some(llm_cache),
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)
-            } else {
-                run_minimax_h3_gpu_dispatch(
-                    loaded,
-                    &invoke,
-                    self.active_fetcher.clone(),
-                    &devices,
-                    &target_devs,
-                    self.node_state.ulysses_runtime(),
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    target_arch,
-                    target_arch_explicit,
-                    sidecar_override.as_deref(),
-                    &h3_req,
-                    &llm_client_cfg,
-                    Some(llm_cache),
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-            };
+            let h3_res = run_minimax_h3_gpu_dispatch(
+                loaded,
+                &invoke,
+                self.active_fetcher.clone(),
+                &devices,
+                &target_devs,
+                self.node_state.ulysses_runtime(),
+                vram_budget_bytes,
+                vram_cap_bytes,
+                target_arch,
+                target_arch_explicit,
+                sidecar_override.as_deref(),
+                &h3_req,
+                &llm_client_cfg,
+                Some(llm_cache),
+                &work_dir,
+                Arc::clone(&cancel_flag),
+                writer,
+            );
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let _ = fs::remove_dir_all(&work_dir);
 
@@ -7850,7 +7766,7 @@ impl ExecutorSession {
                 write_minimax_h3_spool_outputs(&invoke, &active_variant_name, &h3_out),
                 &invoke,
                 h3_out.peak_vram_bytes.max(verified_peak_vram),
-                !cpu_smoke_mode && !devices.is_empty(),
+                !devices.is_empty(),
                 t0,
             ));
         }
@@ -7886,42 +7802,24 @@ impl ExecutorSession {
                     ));
                 }
             };
-            let ltx_res = if cpu_smoke_mode {
-                let mut smoke_llm = llm_client_cfg.clone();
-                if smoke_llm.endpoint.is_none() && smoke_llm.precomputed_safetensors.is_none() {
-                    smoke_llm.auto_spawn = false;
-                    smoke_llm.allow_synthetic_fallback = true;
-                }
-                run_ltx25_synthetic_pipeline(
-                    &invoke.request_id,
-                    &ltx_req,
-                    &smoke_llm,
-                    Some(llm_cache),
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)
-            } else {
-                run_ltx25_gpu_dispatch(
-                    loaded,
-                    &invoke,
-                    &devices,
-                    &target_devs,
-                    self.node_state.ulysses_runtime(),
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    target_arch,
-                    target_arch_explicit,
-                    sidecar_override.as_deref(),
-                    &ltx_req,
-                    &llm_client_cfg,
-                    Some(llm_cache),
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-            };
+            let ltx_res = run_ltx25_gpu_dispatch(
+                loaded,
+                &invoke,
+                &devices,
+                &target_devs,
+                self.node_state.ulysses_runtime(),
+                vram_budget_bytes,
+                vram_cap_bytes,
+                target_arch,
+                target_arch_explicit,
+                sidecar_override.as_deref(),
+                &ltx_req,
+                &llm_client_cfg,
+                Some(llm_cache),
+                &work_dir,
+                Arc::clone(&cancel_flag),
+                writer,
+            );
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let _ = fs::remove_dir_all(&work_dir);
             let ltx_out = match ltx_res {
@@ -7944,7 +7842,7 @@ impl ExecutorSession {
                 write_ltx25_spool_outputs(&invoke, &variant_name, &ltx_out),
                 &invoke,
                 ltx_out.peak_vram_bytes.max(verified_peak_vram),
-                !cpu_smoke_mode && !devices.is_empty(),
+                !devices.is_empty(),
                 t0,
             ));
         }
@@ -7980,42 +7878,24 @@ impl ExecutorSession {
                     ));
                 }
             };
-            let k6_res = if cpu_smoke_mode {
-                let mut smoke_llm = llm_client_cfg.clone();
-                if smoke_llm.endpoint.is_none() && smoke_llm.precomputed_safetensors.is_none() {
-                    smoke_llm.auto_spawn = false;
-                    smoke_llm.allow_synthetic_fallback = true;
-                }
-                run_kandinsky6_synthetic_pipeline(
-                    &invoke.request_id,
-                    &k6_req,
-                    &smoke_llm,
-                    Some(llm_cache),
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)
-            } else {
-                run_kandinsky6_gpu_dispatch(
-                    loaded,
-                    &invoke,
-                    &devices,
-                    &target_devs,
-                    self.node_state.ulysses_runtime(),
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    target_arch,
-                    target_arch_explicit,
-                    sidecar_override.as_deref(),
-                    &k6_req,
-                    &llm_client_cfg,
-                    Some(llm_cache),
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-            };
+            let k6_res = run_kandinsky6_gpu_dispatch(
+                loaded,
+                &invoke,
+                &devices,
+                &target_devs,
+                self.node_state.ulysses_runtime(),
+                vram_budget_bytes,
+                vram_cap_bytes,
+                target_arch,
+                target_arch_explicit,
+                sidecar_override.as_deref(),
+                &k6_req,
+                &llm_client_cfg,
+                Some(llm_cache),
+                &work_dir,
+                Arc::clone(&cancel_flag),
+                writer,
+            );
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let _ = fs::remove_dir_all(&work_dir);
             let k6_out = match k6_res {
@@ -8038,7 +7918,7 @@ impl ExecutorSession {
                 write_kandinsky6_spool_outputs(&invoke, &variant_name, &k6_out),
                 &invoke,
                 k6_out.peak_vram_bytes.max(verified_peak_vram),
-                !cpu_smoke_mode && !devices.is_empty(),
+                !devices.is_empty(),
                 t0,
             ));
         }
@@ -8074,40 +7954,22 @@ impl ExecutorSession {
                     ));
                 }
             };
-            let hn_res = if cpu_smoke_mode {
-                let mut smoke_llm = llm_client_cfg.clone();
-                if smoke_llm.endpoint.is_none() && smoke_llm.precomputed_safetensors.is_none() {
-                    smoke_llm.auto_spawn = false;
-                    smoke_llm.allow_synthetic_fallback = true;
-                }
-                run_hy_nomas_synthetic_pipeline(
-                    &invoke.request_id,
-                    &hn_req,
-                    &smoke_llm,
-                    Some(llm_cache),
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)
-            } else {
-                run_hy_nomas_gpu_dispatch(
-                    loaded,
-                    &invoke,
-                    &devices,
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    target_arch,
-                    target_arch_explicit,
-                    sidecar_override.as_deref(),
-                    &hn_req,
-                    &llm_client_cfg,
-                    Some(llm_cache),
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-            };
+            let hn_res = run_hy_nomas_gpu_dispatch(
+                loaded,
+                &invoke,
+                &devices,
+                vram_budget_bytes,
+                vram_cap_bytes,
+                target_arch,
+                target_arch_explicit,
+                sidecar_override.as_deref(),
+                &hn_req,
+                &llm_client_cfg,
+                Some(llm_cache),
+                &work_dir,
+                Arc::clone(&cancel_flag),
+                writer,
+            );
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let _ = fs::remove_dir_all(&work_dir);
             let hn_out = match hn_res {
@@ -8130,7 +7992,7 @@ impl ExecutorSession {
                 write_hy_nomas_spool_outputs(&invoke, &variant_name, &hn_out),
                 &invoke,
                 hn_out.peak_vram_bytes.max(verified_peak_vram),
-                !cpu_smoke_mode && !devices.is_empty(),
+                !devices.is_empty(),
                 t0,
             ));
         }
@@ -8154,29 +8016,19 @@ impl ExecutorSession {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                 return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
             }
-            let dat2_res = if cpu_smoke_mode {
-                run_upscale_dat2_synthetic_pipeline(
-                    &invoke.request_id,
-                    &dat2_req,
-                    &cancel_flag,
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)
-            } else {
-                run_upscale_dat2_gpu_dispatch(
-                    loaded,
-                    &invoke,
-                    &devices,
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    target_arch,
-                    target_arch_explicit,
-                    sidecar_override.as_deref(),
-                    &dat2_req,
-                    &cancel_flag,
-                    writer,
-                )
-            };
+            let dat2_res = run_upscale_dat2_gpu_dispatch(
+                loaded,
+                &invoke,
+                &devices,
+                vram_budget_bytes,
+                vram_cap_bytes,
+                target_arch,
+                target_arch_explicit,
+                sidecar_override.as_deref(),
+                &dat2_req,
+                &cancel_flag,
+                writer,
+            );
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let dat2_out = match dat2_res {
                 Ok(out) => out,
@@ -8198,7 +8050,7 @@ impl ExecutorSession {
                 write_upscale_dat2_spool_outputs(&invoke, &variant_name, &dat2_req, &dat2_out),
                 &invoke,
                 dat2_out.peak_vram_bytes.max(verified_peak_vram),
-                !cpu_smoke_mode && !devices.is_empty(),
+                !devices.is_empty(),
                 t0,
             ));
         }
@@ -8222,29 +8074,19 @@ impl ExecutorSession {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                 return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
             }
-            let biref_res = if cpu_smoke_mode {
-                run_birefnet_synthetic_pipeline(
-                    &invoke.request_id,
-                    &biref_req,
-                    &cancel_flag,
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)
-            } else {
-                run_birefnet_gpu_dispatch(
-                    loaded,
-                    &invoke,
-                    &devices,
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    target_arch,
-                    target_arch_explicit,
-                    sidecar_override.as_deref(),
-                    &biref_req,
-                    &cancel_flag,
-                    writer,
-                )
-            };
+            let biref_res = run_birefnet_gpu_dispatch(
+                loaded,
+                &invoke,
+                &devices,
+                vram_budget_bytes,
+                vram_cap_bytes,
+                target_arch,
+                target_arch_explicit,
+                sidecar_override.as_deref(),
+                &biref_req,
+                &cancel_flag,
+                writer,
+            );
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let biref_out = match biref_res {
                 Ok(out) => out,
@@ -8266,7 +8108,7 @@ impl ExecutorSession {
                 write_birefnet_spool_outputs(&invoke, &variant_name, &biref_req, &biref_out),
                 &invoke,
                 biref_out.peak_vram_bytes.max(verified_peak_vram),
-                !cpu_smoke_mode && !devices.is_empty(),
+                !devices.is_empty(),
                 t0,
             ));
         }
@@ -8290,29 +8132,19 @@ impl ExecutorSession {
                 clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                 return Ok(input_not_staged_invoke_frame(invoke.request_id, &err, t0));
             }
-            let face_res = if cpu_smoke_mode {
-                run_face_identity_synthetic_pipeline(
-                    &invoke.request_id,
-                    &face_req,
-                    &cancel_flag,
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)
-            } else {
-                run_face_identity_gpu_dispatch(
-                    loaded,
-                    &invoke,
-                    &devices,
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    target_arch,
-                    target_arch_explicit,
-                    sidecar_override.as_deref(),
-                    &face_req,
-                    &cancel_flag,
-                    writer,
-                )
-            };
+            let face_res = run_face_identity_gpu_dispatch(
+                loaded,
+                &invoke,
+                &devices,
+                vram_budget_bytes,
+                vram_cap_bytes,
+                target_arch,
+                target_arch_explicit,
+                sidecar_override.as_deref(),
+                &face_req,
+                &cancel_flag,
+                writer,
+            );
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let face_out = match face_res {
                 Ok(out) => out,
@@ -8334,7 +8166,7 @@ impl ExecutorSession {
                 write_face_identity_spool_outputs(&invoke, &variant_name, &face_req, &face_out),
                 &invoke,
                 face_out.peak_vram_bytes.max(verified_peak_vram),
-                !cpu_smoke_mode && !devices.is_empty(),
+                !devices.is_empty(),
                 t0,
             ));
         }
@@ -8367,31 +8199,20 @@ impl ExecutorSession {
                     &format!("failed to create relayvsr work dir: {e}"),
                 ));
             }
-            let rvsr_res = if cpu_smoke_mode {
-                run_relayvsr_synthetic_pipeline(
-                    &invoke.request_id,
-                    &rvsr_req,
-                    &work_dir,
-                    &cancel_flag,
-                    writer,
-                )
-                .map_err(map_strassen_invoke_err)
-            } else {
-                run_relayvsr_gpu_dispatch(
-                    loaded,
-                    &invoke,
-                    &devices,
-                    vram_budget_bytes,
-                    vram_cap_bytes,
-                    target_arch,
-                    target_arch_explicit,
-                    sidecar_override.as_deref(),
-                    &rvsr_req,
-                    &work_dir,
-                    Arc::clone(&cancel_flag),
-                    writer,
-                )
-            };
+            let rvsr_res = run_relayvsr_gpu_dispatch(
+                loaded,
+                &invoke,
+                &devices,
+                vram_budget_bytes,
+                vram_cap_bytes,
+                target_arch,
+                target_arch_explicit,
+                sidecar_override.as_deref(),
+                &rvsr_req,
+                &work_dir,
+                Arc::clone(&cancel_flag),
+                writer,
+            );
             let _ = fs::remove_dir_all(&work_dir);
             clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
             let rvsr_out = match rvsr_res {
@@ -8414,15 +8235,15 @@ impl ExecutorSession {
                 write_relayvsr_spool_outputs(&invoke, &variant_name, &rvsr_req, &rvsr_out),
                 &invoke,
                 rvsr_out.peak_vram_bytes.max(verified_peak_vram),
-                !cpu_smoke_mode && !devices.is_empty(),
+                !devices.is_empty(),
                 t0,
             ));
         }
 
         let (
             mut params,
-            timesteps,
-            prompt_tokens,
+            _timesteps,
+            _prompt_tokens,
             _negative_tokens,
             _geometry,
             mut flux2_extras,
@@ -8658,53 +8479,39 @@ impl ExecutorSession {
             _ => ImageFormat::Webp,
         };
 
-        let exec_result = if cpu_smoke_mode {
-            run_cpu_smoke_pipeline(
-                &invoke.request_id,
-                family,
-                &variant_name,
-                &params,
-                &timesteps,
-                prompt_tokens.as_ref(),
-                image_format,
-                &cancel_flag,
-                writer,
-            )
-        } else {
-            run_gpu_pipeline(
-                loaded,
-                #[cfg(any(feature = "cuda", feature = "metal"))]
-                &self.shared_flux2_vae,
-                &invoke,
-                &devices,
-                &target_devs,
-                self.node_state.ulysses_runtime(),
-                vram_budget_bytes,
-                vram_cap_bytes,
-                target_arch,
-                target_arch_explicit,
-                sidecar_override.as_deref(),
-                &params,
-                &flux2_extras,
-                &sdxl_extras,
-                &qwen2_extras,
-                &flux3_klein_extras,
-                &krea2_extras,
-                &moss_image_extras,
-                &fibo2_extras,
-                &ideogram46_extras,
-                &anima_extras,
-                &hidream_o1_extras,
-                &hunyuan_image_3_extras,
-                h3_image_req.as_ref(),
-                ph3_image_req.as_ref(),
-                &llm_client_cfg,
-                Some(llm_cache),
-                precomputed_hidden_states.as_deref(),
-                Arc::clone(&cancel_flag),
-                writer,
-            )
-        };
+        let exec_result = run_gpu_pipeline(
+            loaded,
+            #[cfg(any(feature = "cuda", feature = "metal"))]
+            &self.shared_flux2_vae,
+            &invoke,
+            &devices,
+            &target_devs,
+            self.node_state.ulysses_runtime(),
+            vram_budget_bytes,
+            vram_cap_bytes,
+            target_arch,
+            target_arch_explicit,
+            sidecar_override.as_deref(),
+            &params,
+            &flux2_extras,
+            &sdxl_extras,
+            &qwen2_extras,
+            &flux3_klein_extras,
+            &krea2_extras,
+            &moss_image_extras,
+            &fibo2_extras,
+            &ideogram46_extras,
+            &anima_extras,
+            &hidream_o1_extras,
+            &hunyuan_image_3_extras,
+            h3_image_req.as_ref(),
+            ph3_image_req.as_ref(),
+            &llm_client_cfg,
+            Some(llm_cache),
+            precomputed_hidden_states.as_deref(),
+            Arc::clone(&cancel_flag),
+            writer,
+        );
 
         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
 
@@ -8743,7 +8550,7 @@ impl ExecutorSession {
                 ),
                 &invoke,
                 outcome.peak_vram_bytes.max(verified_peak_vram),
-                !cpu_smoke_mode && !devices.is_empty(),
+                !devices.is_empty(),
                 t0,
             ),
             &params.adjustments,
@@ -8830,10 +8637,7 @@ impl ExecutorSession {
     /// live SM query before every GPU invoke.
     fn refresh_live_target_arch(&mut self) {
         #[cfg(feature = "cuda")]
-        if !self.config.cpu_smoke_mode
-            && !self.config.target_arch_explicit
-            && !self.devices.trim().is_empty()
-        {
+        if !self.config.target_arch_explicit && !self.devices.trim().is_empty() {
             let device_ordinal = parse_first_cuda_device(&self.devices);
             if let Ok(sm_code) =
                 strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(device_ordinal)
@@ -8862,7 +8666,7 @@ impl ExecutorSession {
 
     fn query_live_device_total_mem(&self) -> Option<u64> {
         #[cfg(feature = "cuda")]
-        if !self.config.cpu_smoke_mode && !self.devices.trim().is_empty() {
+        if !self.devices.trim().is_empty() {
             let device_ordinal = parse_first_cuda_device(&self.devices);
             if let Ok(total) =
                 strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(device_ordinal)
@@ -8872,9 +8676,7 @@ impl ExecutorSession {
             }
         }
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        if !self.config.cpu_smoke_mode
-            && let Ok(pool) = varena::metal::MetalBufferPool::system_default(None)
-        {
+        if let Ok(pool) = varena::metal::MetalBufferPool::system_default(None) {
             let total = pool.recommended_max_working_set_bytes() as u64;
             if total > 0 {
                 return Some(total);
@@ -11231,132 +11033,6 @@ pub fn send_progress_frame<W: Write>(
     write_frame(writer, &frame)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_cpu_smoke_pipeline<W: Write>(
-    request_id: &str,
-    family: ModelFamily,
-    variant_name: &str,
-    params: &GenerationParams,
-    timesteps: &[f64],
-    prompt_tokens: Option<&EncodedSequence>,
-    output_format: ImageFormat,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> std::result::Result<ExecutionOutcome, InvokeError> {
-    let num_images = params.num_images.max(1);
-    let steps_per_image = match family {
-        ModelFamily::Sdxl => timesteps.len().max(1),
-        _ => timesteps.len().saturating_sub(1).max(1),
-    };
-    let total_denoise_steps = (steps_per_image as u64) * u64::from(num_images);
-
-    let prompt_hash = fnv1a64(params.prompt.as_bytes())
-        ^ fnv1a64(params.negative_prompt.as_bytes()).rotate_left(17)
-        ^ fnv1a64(variant_name.as_bytes()).rotate_left(31)
-        ^ prompt_tokens.map_or(0, |seq| {
-            seq.input_ids
-                .iter()
-                .fold(0u64, |acc, &id| acc.wrapping_mul(131).wrapping_add(u64::from(id)))
-        });
-
-    let mut images = Vec::with_capacity(num_images as usize);
-    let mut completed_steps = 0u64;
-
-    for img_idx in 0..num_images {
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok(ExecutionOutcome {
-                images: Vec::new(),
-                rewritten_prompt: None,
-                cancelled: true,
-                peak_vram_bytes: 0,
-            });
-        }
-        let img_seed = params.seed.wrapping_add(u64::from(img_idx));
-        let mut acc = img_seed ^ prompt_hash;
-        for s in 0..steps_per_image {
-            if cancel_flag.load(Ordering::Acquire) {
-                return Ok(ExecutionOutcome {
-                    images: Vec::new(),
-                    rewritten_prompt: None,
-                    cancelled: true,
-                    peak_vram_bytes: 0,
-                });
-            }
-            let step_t0 = Instant::now();
-            let sigma = timesteps.get(s).copied().unwrap_or(0.5);
-            acc = mix64(acc ^ sigma.to_bits() ^ (s as u64));
-            completed_steps += 1;
-            let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
-            if cancel_flag.load(Ordering::Acquire) {
-                return Ok(ExecutionOutcome {
-                    images: Vec::new(),
-                    rewritten_prompt: None,
-                    cancelled: true,
-                    peak_vram_bytes: 0,
-                });
-            }
-            send_progress_frame(
-                writer,
-                request_id,
-                "denoising",
-                completed_steps,
-                total_denoise_steps,
-                step_ms,
-                completed_steps,
-            )
-            .map_err(InvokeError::Io)?;
-        }
-
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok(ExecutionOutcome {
-                images: Vec::new(),
-                rewritten_prompt: None,
-                cancelled: true,
-                peak_vram_bytes: 0,
-            });
-        }
-
-        let decode_t0 = Instant::now();
-        let rgb = render_deterministic_rgb(params.width, params.height, acc);
-        let png_bytes =
-            crate::media_io::encode_rgb_with_format(&rgb, params.width, params.height, output_format)
-                .map_err(|e| InvokeError::ExecutionFailed(format!("image encode failed: {e}")))?;
-        let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok(ExecutionOutcome {
-                images: Vec::new(),
-                rewritten_prompt: None,
-                cancelled: true,
-                peak_vram_bytes: 0,
-            });
-        }
-        send_progress_frame(
-            writer,
-            request_id,
-            "decoding",
-            u64::from(img_idx) + 1,
-            u64::from(num_images),
-            decode_ms,
-            total_denoise_steps + u64::from(img_idx) + 1,
-        )
-        .map_err(InvokeError::Io)?;
-
-        images.push(GeneratedImage {
-            png_bytes,
-            width: params.width,
-            height: params.height,
-            seed: img_seed,
-        });
-    }
-
-    Ok(ExecutionOutcome {
-        images,
-        rewritten_prompt: None,
-        cancelled: false,
-        peak_vram_bytes: 0,
-    })
-}
-
 #[cfg(not(any(feature = "cuda", feature = "metal")))]
 #[allow(clippy::too_many_arguments)]
 fn run_gpu_pipeline<W: Write + Send>(
@@ -13539,37 +13215,6 @@ fn parse_exact_aspect_u32(aspect_ratio: Option<&str>) -> std::result::Result<(u3
     Ok((rw, rh))
 }
 
-fn render_deterministic_rgb(width: u32, height: u32, seed: u64) -> Vec<u8> {
-    let w = width as usize;
-    let h = height as usize;
-    let mut rgb = vec![0u8; w * h * 3];
-    let r_base = (seed & 0xff) as u32;
-    let g_base = ((seed >> 8) & 0xff) as u32;
-    let b_base = ((seed >> 16) & 0xff) as u32;
-    let w_denom = (w.saturating_sub(1)).max(1);
-    let h_denom = (h.saturating_sub(1)).max(1);
-    for y in 0..h {
-        let gy = (y * 255 / h_denom) as u32;
-        for x in 0..w {
-            let gx = (x * 255 / w_denom) as u32;
-            let off = (y * w + x) * 3;
-            rgb[off] = ((r_base + gx) % 256) as u8;
-            rgb[off + 1] = ((g_base + gy) % 256) as u8;
-            rgb[off + 2] = ((b_base + ((gx + gy) / 2)) % 256) as u8;
-        }
-    }
-    rgb
-}
-
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
 fn mix64(mut x: u64) -> u64 {
     x ^= x >> 30;
     x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -14744,7 +14389,7 @@ mod tests {
         assert_eq!(report.block_count, 56);
         assert!(report.verification.zero_budget_overflow);
         assert!(report.verification.zero_use_before_ready);
-        assert_eq!(report.selected_attention_kernel, "attn.sage3_fp4");
+        assert_eq!(report.selected_attention_kernel, "attn.fa2_cudnn_sdpa");
 
         // Now drive the exact `executor-api` IPC wire protocol end-to-end.
         let commands = vec![
@@ -14836,7 +14481,6 @@ mod tests {
 
         let spool = dir.path().join("spool-zero-cap");
         let cfg = ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         };
         let commands = vec![
@@ -14892,15 +14536,20 @@ mod tests {
         assert_eq!(frames[3].reply, "prepare_request");
         assert!(!frames[3].ok);
         assert_eq!(frames[3].code, "invalid_request");
+        assert_eq!(frames[4].reply, "prepare_request");
+        assert!(frames[4].ok, "num_images=1 must pass single-image schema");
 
         let invoke_reply = frames.last().unwrap();
         assert_eq!(invoke_reply.reply, "invoke");
         assert!(invoke_reply.ok);
-        assert_eq!(
-            invoke_reply.outcome.as_ref().map(|o| o.terminal.as_str()),
-            Some("succeeded")
-        );
         assert_eq!(invoke_reply.max_output_bytes, None);
+        // Without a compiled CUDA/Metal backend, invoke reaches GPU dispatch and refuses loudly
+        // with `cuda_kernels_unavailable` (not `invalid_request`).
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        assert_eq!(
+            invoke_reply.outcome.as_ref().map(|o| o.code.as_str()),
+            Some("cuda_kernels_unavailable")
+        );
     }
 
     #[test]
@@ -15058,7 +14707,6 @@ mod tests {
         let mut session = ExecutorSession::new(ServerConfig {
             default_vram_bytes: 24 * 1024 * 1024 * 1024,
             root: Some(store_root.clone()),
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(session.handle_command(Command::Hello).unwrap().ok);
@@ -15900,7 +15548,6 @@ mod tests {
 
         // First measure one construction's estimated host-RAM bytes.
         let mut probe = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(probe.handle_command(sample_start_command()).unwrap().ok);
@@ -15914,7 +15561,6 @@ mod tests {
 
         // Configure host-RAM budget to fit exactly ONE construction, not two.
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             host_ram_budget_bytes: Some(one_size),
             ..ServerConfig::default()
         });
@@ -15996,7 +15642,6 @@ mod tests {
 
         // With `host_ram_budget_bytes = Some(0)`, `Map(Level::Ram)` evicts immediately.
         let mut zero_budget = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             host_ram_budget_bytes: Some(0),
             ..ServerConfig::default()
         });
@@ -16063,7 +15708,6 @@ mod tests {
         fs::write(&upscaler_ck_path, upscaler_hdr.to_cbor().unwrap()).unwrap();
 
         let cfg = ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         };
         let mut session = ExecutorSession::new(cfg);
@@ -16245,7 +15889,6 @@ mod tests {
         fs::write(&vae_path, vae_hdr.to_cbor().unwrap()).unwrap();
 
         let cfg = ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         };
         let mut session = ExecutorSession::new(cfg);
@@ -16359,7 +16002,6 @@ mod tests {
         .unwrap();
 
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(session.handle_command(Command::Hello).unwrap().ok);
@@ -16735,7 +16377,6 @@ mod tests {
 
         // (a) Uncapped Start { gpu_memory_limit: None, display_limit: [] } leaves vram_cap_bytes=None.
         let mut uncapped = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         let start_uncapped = uncapped
@@ -16762,7 +16403,6 @@ mod tests {
 
         // (b) Explicit Start.gpu_memory_limit=Some(16 GiB) applies exact cap and budget.
         let mut capped_start = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         let reply = capped_start
@@ -16791,7 +16431,6 @@ mod tests {
 
         // (c) Desktop display_limit=[20 GiB] on uncapped CLI applies 20 GiB (NOT clamped to 6 GiB!).
         let mut display_capped = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         let reply = display_capped
@@ -16821,7 +16460,6 @@ mod tests {
         let mut cli_capped = ExecutorSession::new(ServerConfig {
             default_vram_bytes: 12 * gib,
             explicit_vram_cap_bytes: Some(12 * gib),
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         let reply = cli_capped
@@ -17316,7 +16954,6 @@ mod tests {
         fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
 
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(
@@ -17403,7 +17040,6 @@ mod tests {
         fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
 
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             host_ram_budget_bytes: Some(0),
             ..ServerConfig::default()
         });
@@ -17575,7 +17211,6 @@ mod tests {
     #[test]
     fn refusal_replies_always_echo_request_id_for_prepare_map_and_invoke() {
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
 
@@ -18065,7 +17700,6 @@ mod tests {
         };
 
         let mut probe = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(probe.handle_command(sample_start_command()).unwrap().ok);
@@ -18080,7 +17714,6 @@ mod tests {
         // Host-RAM budget fits only 1 model; both `incoming` (older seq) and `sibling` (newer seq)
         // are in HostRam.
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             host_ram_budget_bytes: Some(one_size),
             ..ServerConfig::default()
         });
@@ -18197,7 +17830,6 @@ mod tests {
         };
 
         let mut probe = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(probe.handle_command(sample_start_command()).unwrap().ok);
@@ -18211,7 +17843,6 @@ mod tests {
 
         // Budget fits 1 model; both `incoming` and `sibling` are in HostRam (`retained == 2 * one_size`).
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             host_ram_budget_bytes: Some(one_size),
             ..ServerConfig::default()
         });
@@ -18298,7 +17929,6 @@ mod tests {
     #[test]
     fn start_shared_plumbs_into_session_shared_gpu() {
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(!session.shared_gpu);
@@ -19243,7 +18873,6 @@ mod tests {
         fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
 
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(session.handle_command(sample_start_command()).unwrap().ok);
@@ -19331,7 +18960,6 @@ mod tests {
         use crate::vram_authority::LlmSidecarResidency;
 
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(session.handle_command(sample_start_command()).unwrap().ok);
@@ -19405,7 +19033,6 @@ mod tests {
         fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
 
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             host_ram_budget_bytes: Some(0),
             ..ServerConfig::default()
         });
@@ -19485,8 +19112,7 @@ mod tests {
         let header_path = dir.path().join("fibo2-drop.cozytensors");
         fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
         let node_state = NodeDaemonState::new(&[0]);
-        let mut cfg = ServerConfig::default();
-        cfg.cpu_smoke_mode = true;
+        let cfg = ServerConfig::default();
         let lane_a_id = node_state.allocate_lane_id();
         let lane_b_id = node_state.allocate_lane_id();
 
@@ -19585,8 +19211,7 @@ mod tests {
         let header_path = dir.path().join("fibo2-map-ram.cozytensors");
         fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
         let node_state = NodeDaemonState::new(&[0]);
-        let mut cfg = ServerConfig::default();
-        cfg.cpu_smoke_mode = true;
+        let cfg = ServerConfig::default();
         let lane_id = node_state.allocate_lane_id();
 
         let mut lane = ExecutorSession::new_in_daemon(
@@ -20178,7 +19803,6 @@ mod tests {
         let mut isolated = ExecutorSession::new(ServerConfig {
             isolated_custom_gpu_kernel_worker: true,
             disable_multi_lane: true,
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         let hello = isolated.on_hello();
@@ -20209,7 +19833,6 @@ mod tests {
         // 2. Shared non-isolated `cozy-runtime` refuses packages declaring
         //    `uses_custom_gpu_kernels: true` fail-closed.
         let mut shared = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         let refused = shared.on_start(executor_api::Start {
@@ -20460,7 +20083,6 @@ mod tests {
         let header_path = dir.path().join("flux2-tight-fallback.cozytensors");
         fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(
@@ -20540,7 +20162,6 @@ mod tests {
         .unwrap();
 
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         assert!(
@@ -20646,7 +20267,6 @@ mod tests {
     #[test]
     fn hello_advertises_truthful_compiled_parallel_capabilities() {
         let mut session = ExecutorSession::new(ServerConfig {
-            cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         let hello = session.handle_command(Command::Hello).expect("hello reply");
@@ -20707,7 +20327,6 @@ mod tests {
                 Command::Invoke(Box::new(invoke)),
             ],
             ServerConfig {
-                cpu_smoke_mode: true,
                 ..ServerConfig::default()
             },
         );
@@ -20760,7 +20379,6 @@ mod tests {
                 sample_invoke_command("req-multi-start", &spool),
             ],
             ServerConfig {
-                cpu_smoke_mode: true,
                 ..ServerConfig::default()
             },
         );
@@ -20798,7 +20416,6 @@ mod tests {
                     Command::Invoke(Box::new(invoke)),
                 ],
                 ServerConfig {
-                    cpu_smoke_mode: true,
                     ..ServerConfig::default()
                 },
             );
@@ -20955,7 +20572,6 @@ mod tests {
             let frames = round_trip_commands(
                 vec![sample_start_command(), Command::Invoke(Box::new(invoke))],
                 ServerConfig {
-                    cpu_smoke_mode: true,
                     ..ServerConfig::default()
                 },
             );
@@ -21013,7 +20629,6 @@ mod tests {
                     })),
                 ],
                 ServerConfig {
-                    cpu_smoke_mode: true,
                     ..ServerConfig::default()
                 },
             );
@@ -21068,13 +20683,21 @@ mod tests {
                 })),
             ],
             ServerConfig {
-                cpu_smoke_mode: true,
                 ..ServerConfig::default()
             },
         );
         let reply_ok = frames_ok.last().expect("invoke ok reply");
         assert!(reply_ok.ok && reply_ok.quiescent, "reply_ok: {reply_ok:?}");
         let outcome_ok = reply_ok.outcome.as_ref().expect("typed outcome");
-        assert_eq!(outcome_ok.terminal, "succeeded", "outcome: {outcome_ok:?}");
+        assert_ne!(
+            outcome_ok.code,
+            executor_api::INPUT_NOT_STAGED_CODE,
+            "staged input must pass input staging validation: {outcome_ok:?}"
+        );
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        assert_eq!(
+            outcome_ok.code, "cuda_kernels_unavailable",
+            "expected staged invoke to reach GPU dispatch: {outcome_ok:?}"
+        );
     }
 }

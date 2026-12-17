@@ -11,7 +11,7 @@
 # Precision policy:
 # - `strassen_elementwise.cu` is compiled WITHOUT `--use_fast_math` so RMSNorm, AdaLN LayerNorm,
 #   Flash SDPA online softmax, 4D RoPE, SwiGLU, and rectified-flow Euler stay exact IEEE-754.
-# - Optional `cozy-runtime/kernels/csrc/` quantized/TMA/VAE units (`rms_rope`, `rotate`,
+# - Optional `cozy-runtime/kernels/csrc/` quantized/TMA/VAE units (`rotate`,
 #   `gemm_sm80`, `gemm_tma`, `gemm_fp8`, `svdq`, `conv8`) are compiled with `-O3 -Xcompiler -fPIC`
 #   for the target SM and linked into the same sidecar `.so` when `COZY_RUNTIME_DIR` or
 #   `COZY_RUNTIME_KERNELS` is set.
@@ -28,8 +28,6 @@ COZY_RUNTIME_DIR="${COZY_RUNTIME_DIR:-}"
 COZY_RUNTIME_KERNELS="${COZY_RUNTIME_KERNELS:-}"
 CUTLASS_DIR="${CUTLASS_DIR:-${CUTLASS:-}}"
 COMFY_KITCHEN_DIR="${COMFY_KITCHEN_DIR:-}"
-SAGE3_DIR="${SAGE3_DIR:-}"
-SAGE3_GEN_DIR="${SAGE3_GEN_DIR:-}"
 ENABLE_COZY_KERNELS="${STRASSEN_INCLUDE_COZY_KERNELS:-auto}"
 
 usage() {
@@ -252,18 +250,6 @@ if [[ -n "${COZY_CSRC}" ]]; then
 
     SHIM_FLAGS=()
 
-    if [[ -f "${COZY_CSRC}/norm/rms_rope.cu" ]]; then
-        echo "[strassen-kernels] compiling cozy-runtime norm/rms_rope.cu for sm_${ARCH}..."
-        "${NVCC}" "${COMMON_FLAGS[@]}" \
-            --expt-extended-lambda \
-            --use_fast_math \
-            -I"${COZY_CSRC}" \
-            -c "${COZY_CSRC}/norm/rms_rope.cu" \
-            -o "${BUILD_TMP}/rms_rope.o"
-        OBJS+=("${BUILD_TMP}/rms_rope.o")
-        SHIM_FLAGS+=("-DSTRASSEN_HAVE_RMS_ROPE")
-    fi
-
     echo "[strassen-kernels] compiling cozy-runtime gemm/rotate.cu (Prologue + FP8/INT8 quant + GEMV) for sm_${ARCH}..."
     "${NVCC}" "${COMMON_FLAGS[@]}" \
         --expt-relaxed-constexpr \
@@ -342,50 +328,6 @@ if [[ -n "${COZY_CSRC}" ]]; then
             -o "${BUILD_TMP}/attn4_quant_v_int8.o"
         OBJS+=("${BUILD_TMP}/attn4_quant.o" "${BUILD_TMP}/attn4_fwd.o" "${BUILD_TMP}/attn4_quant_v_int8.o")
         SHIM_FLAGS+=("-DSTRASSEN_HAVE_ATTN4")
-    fi
-
-    # sage3 targets Blackwell consumer/prosumer NVFP4 attention (`sm_120a`/`sm_121a`, per_block_mean forced false).
-    # Requires explicit `SAGE3_DIR`, `CUTLASS_DIR`, and `SAGE3_GEN_DIR/quant_kernels.cuh` + C++20.
-    if [[ ( "${ARCH}" == "120" || "${ARCH}" == "121" ) \
-        && -n "${SAGE3_DIR}" && -d "${SAGE3_DIR}/blackwell" \
-        && -n "${CUTLASS_DIR}" && -f "${CUTLASS_DIR}/include/cutlass/cutlass.h" \
-        && -n "${SAGE3_GEN_DIR}" && -f "${SAGE3_GEN_DIR}/quant_kernels.cuh" \
-        && -f "${COZY_CSRC}/sage3/quant.cu" && -f "${COZY_CSRC}/sage3/fwd.cu" ]]; then
-        echo "[strassen-kernels] compiling cozy-runtime sage3/{quant,fwd}.cu (Blackwell FP4 attention, C++20) for sm_${ARCH}a..."
-        SAGE3_FLAGS=(
-            "-gencode=arch=compute_${ARCH}a,code=sm_${ARCH}a"
-            "-std=c++20"
-            "-O3"
-            "-Xcompiler" "-fPIC"
-            "--use_fast_math"
-            "--expt-relaxed-constexpr"
-            "--expt-extended-lambda"
-            "-D__CUDA_NO_HALF2_OPERATORS__"
-            "-DCUTLASS_DEBUG_TRACE_LEVEL=0"
-            "-DNDEBUG"
-            "-DQBLKSIZE=128"
-            "-DKBLKSIZE=128"
-            "-DCTA256"
-            "-DDQINRMEM"
-            "-DEXECMODE=0"
-            "-I${COZY_CSRC}/sage3/shim"
-            "-I${COZY_CSRC}/sage3"
-            "-I${COZY_CSRC}"
-            "-I${SAGE3_DIR}/blackwell"
-            "-I${SAGE3_DIR}/quantization"
-            "-I${SAGE3_DIR}"
-            "-I${SAGE3_GEN_DIR}"
-            "-I${CUTLASS_DIR}/include"
-            "-I${CUTLASS_DIR}/tools/util/include"
-        )
-        "${NVCC}" "${SAGE3_FLAGS[@]}" \
-            -c "${COZY_CSRC}/sage3/quant.cu" \
-            -o "${BUILD_TMP}/sage3_quant.o"
-        "${NVCC}" "${SAGE3_FLAGS[@]}" \
-            -c "${COZY_CSRC}/sage3/fwd.cu" \
-            -o "${BUILD_TMP}/sage3_fwd.o"
-        OBJS+=("${BUILD_TMP}/sage3_quant.o" "${BUILD_TMP}/sage3_fwd.o")
-        SHIM_FLAGS+=("-DSTRASSEN_HAVE_SAGE3")
     fi
 
     if [[ -n "${CUTLASS_DIR}" && -f "${CUTLASS_DIR}/include/cutlass/cutlass.h" ]]; then
@@ -478,10 +420,7 @@ if [[ -d "${CSRC_DIR}/attn" ]] && command -v nm >/dev/null 2>&1; then
         strassen_attn_fwd \
         strassen_attn_sol_workspace_bytes \
         strassen_attn_int8_dense_bf16 \
-        strassen_attn_sol_bf16 \
-        strassen_sol_merge_prefix_keys_bf16 \
-        strassen_sol_approx_merge_bf16 \
-        strassen_attn_fp8_hadamard_quant_bf16; do
+        strassen_attn_sol_bf16; do
         if ! printf '%s\n' "${EXPORTED_ATTN_SYMS}" | grep -qx "${sym}"; then
             echo "error: ${OUT_PATH} missing expected attention C-ABI symbol '${sym}'" >&2
             exit 1

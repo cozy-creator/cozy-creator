@@ -65,8 +65,7 @@ impl ArenaArgs {
             .connect(self.cozy_bin, self.project_dir, self.vlm_model, None)?
             .ok_or_else(|| {
                 EvalError::Config(
-                    "arena requires a VLM judge backend (--vlm-machine, --vlm-socket, or --vlm-url)"
-                        .into(),
+                    "arena requires a VLM judge backend (--vlm-machine or --vlm-url)".into(),
                 )
             })?;
 

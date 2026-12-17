@@ -105,11 +105,9 @@ pub use manifest::{
     resolve_hub_dataset_with, verify_file_sha256, verify_suite_references,
 };
 pub use metrics::clip::{
-    CLIP_BOS_TOKEN_ID, CLIP_EOS_TOKEN_ID, CLIP_IMAGE_MEAN, CLIP_IMAGE_STD,
-    CLIP_LAYER_NORM_EPS, CLIP_MAX_SEQUENCE_LENGTH, ClipActivation, ClipTextConfig, ClipTokenizer,
-    ClipVisionConfig, DEFAULT_PICKSCORE_LOGIT_SCALE, MAX_CLIP_SAFETENSORS_BYTES, NativeClipScorer,
-    argmax_token_pos, clip_cosine_similarity, clip_shortest_edge_resize_hw, compute_pick_score,
-    l2_normalize_f64, preprocess_clip_image_rgb_u8,
+    CLIP_IMAGE_MEAN, CLIP_IMAGE_STD, CLIP_LAYER_NORM_EPS, ClipActivation, ClipVisionConfig,
+    MAX_CLIP_SAFETENSORS_BYTES, NativeClipScorer, clip_cosine_similarity,
+    clip_shortest_edge_resize_hw, l2_normalize_f64, preprocess_clip_image_rgb_u8,
 };
 pub use metrics::dinov2::{
     DEFAULT_DINOV2_IMAGE_SIZE, DEFAULT_DINOV2_RESIZE_SHORTEST_EDGE, DINOV2_IMAGE_MEAN,
@@ -145,18 +143,19 @@ pub use metrics::video::{
 };
 pub use metrics::vlm_judge::{
     CozyLlamaJudge, CozyLlamaTransport, CozyRunPromptInput, DEFAULT_COZY_VLM_BATCH_SIZE,
-    DEFAULT_COZY_VLM_TARGET, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS, HpsV3Score,
-    MAX_COZY_RUN_BATCH_SIZE, PairwiseChoice, PairwiseVerdict, ScoredWithComponents,
-    UnifiedRewardScore, VieScore, VieScoreJudge, VlmBackend, VlmBatchItem, VlmBatchMedia, VlmImage,
-    VlmJudgeBackend, VlmRequest, VlmRubricPreset, build_cozy_run_ask_payload,
-    build_cozy_run_vlm_command, build_hpsv3_prompt, build_hpsv3_prompt_with_refs,
-    build_pairwise_prompt, build_pairwise_prompt_with_refs, build_rubric_prompt,
-    build_rubric_prompt_with_refs, build_unified_reward_prompt,
-    build_unified_reward_prompt_with_refs, build_viescore_prompt, build_viescore_prompt_with_refs,
-    format_ipc_vlm_chat_prompt, is_scene_reference_item, normalize_pair_for_arena,
-    parse_cozy_run_texts, parse_hpsv3_response, parse_pairwise_verdict, parse_rubric_response,
-    parse_rubric_response_with_components, parse_unified_reward_response, parse_viescore_response,
-    strip_think_blocks, validate_vlm_machine, validate_vlm_target,
+    DEFAULT_COZY_VLM_TARGET, DEFAULT_VLM_MAX_SIDE, DEFAULT_VLM_MAX_TOKENS,
+    MAX_COZY_RUN_BATCH_SIZE, PairwiseChoice, PairwiseVerdict, ScoredWithComponents, VieScore,
+    VieScoreJudge, VlmAestheticRubricScore, VlmBackend, VlmBatchItem, VlmBatchMedia, VlmImage,
+    VlmJudgeBackend, VlmRequest, VlmRewardRubricScore, VlmRubricPreset,
+    build_cozy_run_ask_payload, build_cozy_run_vlm_command, build_pairwise_prompt,
+    build_pairwise_prompt_with_refs, build_rubric_prompt, build_rubric_prompt_with_refs,
+    build_viescore_prompt, build_viescore_prompt_with_refs, build_vlm_aesthetic_rubric_prompt,
+    build_vlm_aesthetic_rubric_prompt_with_refs, build_vlm_reward_rubric_prompt,
+    build_vlm_reward_rubric_prompt_with_refs, is_scene_reference_item, normalize_pair_for_arena,
+    parse_cozy_run_texts, parse_pairwise_verdict, parse_rubric_response,
+    parse_rubric_response_with_components, parse_viescore_response,
+    parse_vlm_aesthetic_rubric_response, parse_vlm_reward_rubric_response, strip_think_blocks,
+    validate_vlm_machine, validate_vlm_target,
 };
 pub use metrics::{
     Metric, MetricCostClass, MetricInput, MetricOutput, MetricRegistry, MetricScope, MetricSpec,
