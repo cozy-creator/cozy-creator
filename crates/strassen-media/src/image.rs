@@ -1952,18 +1952,19 @@ enum PrefixDecoder {
     Canonical {
         max_len: usize,
         by_len: Vec<(u32, Vec<usize>)>,
-        /// 9-bit flat LSB-first Huffman lookup table packing `((len as u16) << 9) | (sym as u16)`.
+        /// 9-bit flat LSB-first Huffman lookup table packing `((len as u16) << 12) | (sym as u16)`.
         fast: Box<[u16; VP8L_FAST_SIZE]>,
     },
 }
 
 impl PrefixDecoder {
     fn from_two(sym0: usize, sym1: usize) -> Self {
+        debug_assert!(sym0 < 4096 && sym1 < 4096);
         let mut by_len = vec![(0u32, Vec::new()); 2];
         by_len[1] = (0, vec![sym0, sym1]);
         let mut fast = Box::new([0u16; VP8L_FAST_SIZE]);
-        let e0 = (1u16 << 9) | (sym0 as u16);
-        let e1 = (1u16 << 9) | (sym1 as u16);
+        let e0 = (1u16 << 12) | (sym0 as u16);
+        let e1 = (1u16 << 12) | (sym1 as u16);
         for pair in fast.chunks_exact_mut(2) {
             pair[0] = e0;
             pair[1] = e1;
@@ -2016,9 +2017,10 @@ impl PrefixDecoder {
         {
             let step = 1usize << bits;
             for (offset, &sym) in syms.iter().enumerate() {
+                debug_assert!(sym < 4096);
                 let msb = *first + offset as u32;
                 let rev = reverse_bits(msb, bits as u8) as usize;
-                let entry = ((bits as u16) << 9) | (sym as u16);
+                let entry = ((bits as u16) << 12) | (sym as u16);
                 let mut idx = rev;
                 while idx < VP8L_FAST_SIZE {
                     fast[idx] = entry;
@@ -2045,11 +2047,11 @@ impl PrefixDecoder {
                 br.refill(15);
                 let entry = fast[(br.acc & VP8L_FAST_MASK) as usize];
                 if entry != 0 {
-                    let len = u32::from(entry >> 9);
+                    let len = u32::from(entry >> 12);
                     if br.bits >= len {
                         br.acc >>= len;
                         br.bits -= len;
-                        return Ok((entry & 0x1ff) as usize);
+                        return Ok((entry & 0x0fff) as usize);
                     }
                 }
                 let mut code = 0u32;

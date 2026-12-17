@@ -248,3 +248,57 @@ test("single-image glimpse bridges shown.absent once local output url lands (no 
   assert.equal(shown.picture?.glimpse?.number, 42)
   assert.equal(shown.note, "")
 })
+
+test("Bridge flushes completed run.updated immediately even when arriving <16ms after in_progress (no flushing deadlock)", async () => {
+  const id = "proj-run-flush"
+  const delivered = []
+  const queries = {
+    getQueryCache: () => ({
+      find: () => ({ getObserversCount: () => 1, promise: null, invalidate() {} }),
+      findAll: () => [],
+    }),
+    getQueryData: () => undefined,
+    getQueriesData: () => [],
+    setQueryData: () => {},
+    isFetching: () => 0,
+    invalidateQueries: async () => {},
+    refetchQueries: async () => {},
+  }
+  const client = {
+    readAssets: async () => ({ found: [], heads: [] }),
+    projectHead: async () => undefined,
+    allowProject() {},
+    retireProject() {},
+  }
+  const bridge = new Bridge(queries, client, () => {})
+  const unsubscribe = bridge.onRun((run) => delivered.push(run))
+
+  // Simulate in_progress scheduling the 16ms timer, followed synchronously (<16ms) by completed.
+  bridge.handle({
+    type: "run.updated",
+    run: { id: "run-99", project_id: id, number: 99, status: "in_progress", output: [] },
+  })
+  bridge.handle({
+    type: "run.updated",
+    run: { id: "run-99", project_id: id, number: 99, status: "completed", output: [] },
+  })
+
+  // Must flush on the very next microtask (never deadlocked and never delayed 16ms).
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].status, "completed")
+
+  // Subsequent run updates must continue delivering normally.
+  bridge.handle({
+    type: "run.updated",
+    run: { id: "run-100", project_id: id, number: 100, status: "completed", output: [] },
+  })
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(delivered.length, 2)
+  assert.equal(delivered[1].number, 100)
+
+  unsubscribe()
+  bridge.forgetProject(id)
+})

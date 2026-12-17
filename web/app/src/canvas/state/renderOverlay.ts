@@ -420,12 +420,22 @@ export function reconcileRenderFromSnapshot(
   let clearVideoDraftMode = false
 
   const latestSucceeded = (candidate?: Asset) => [...(candidate?.prefixes ?? [])].reverse().find((version) => !version.failure)
+  const matchingImageGlimpse = (
+    latest: NonNullable<Asset["prefixes"]>[number] | undefined,
+    latestRun?: Run,
+  ): GlimpseFrame | undefined => {
+    if (!latest?.main?.absent || latestRun?.status !== "completed") return undefined
+    const candidate = glimpseFromRun(latestRun)
+    if (!candidate || candidate.media !== "image" || latest.run !== candidate.number) return undefined
+    if (candidate.sha256 && latest.main.sha256 && candidate.sha256 !== latest.main.sha256) return undefined
+    return candidate
+  }
 
   if (opts.prevAsset !== asset) {
     const latest = latestSucceeded(asset)
     const prevLatest = latestSucceeded(opts.prevAsset)
     const newest = latest?.number
-    const latestGlimpse = opts.latestRun?.status === "completed" ? glimpseFromRun(opts.latestRun) : undefined
+    const latestGlimpse = matchingImageGlimpse(latest, opts.latestRun)
     const latestArriving = Boolean(latest?.main?.absent && (hasArrivingOutput(opts.latestRun) || Boolean(latestGlimpse)))
 
     if (!asset.making?.length) {
@@ -475,7 +485,7 @@ export function reconcileRenderFromSnapshot(
 
   const making = asset.making ?? []
   const latest = latestSucceeded(asset)
-  const latestGlimpse = opts.latestRun?.status === "completed" ? glimpseFromRun(opts.latestRun) : undefined
+  const latestGlimpse = matchingImageGlimpse(latest, opts.latestRun)
   const latestArriving = Boolean(latest?.main?.absent && (hasArrivingOutput(opts.latestRun) || Boolean(latestGlimpse)))
 
   let nextRender: RenderOverlay

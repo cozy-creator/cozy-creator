@@ -532,7 +532,10 @@ export class CardView {
     }
     const texture = picture.handle?.texture
     picture.sprite.visible = Boolean(texture)
-    if (!texture) return
+    if (!texture) {
+      if (picture.main && picture.handle?.failed && this.input) this.syncLatent(env)
+      return
+    }
     let shown = texture
     if (picture.cover) {
       const scale = Math.max(picture.box.w / texture.width, picture.box.h / texture.height)
@@ -580,15 +583,25 @@ export class CardView {
     const view = node.view, run = node.runContext?.run ?? view.run, kind = view.asset?.kind
     const shown = shownOf(view)
     const main = this.pictures.get("main")
-    const active = run?.status === "in_progress" && run.machine_state !== "queued" && view.ui.viewed === undefined && !glimpseOf(view) && !view.asset?.pinned && (kind === "image" || kind === "video") ? run.number : undefined
+    const glimpse = glimpseOf(view)
+    const active = run?.status === "in_progress" && run.machine_state !== "queued" && view.ui.viewed === undefined && !glimpse && !view.asset?.pinned && (kind === "image" || kind === "video") ? run.number : undefined
     // Keep the last decoded denoising preview visible after completion until the final image
     // (or its glimpse / stand-in) finishes decoding so there is zero blank flash on completion.
+    const finalFailed = Boolean(main?.handle?.failed || main?.next?.failed)
+    const expectedLocal = Boolean(
+      this.latent
+      && (
+        glimpse?.number === this.latent.run
+        || (shown?.run === this.latent.run && !shown.absent)
+        || (run?.status === "completed" && run.number === this.latent.run && run.output.some((item) => !item.stays && !item.checkpoint))
+      ),
+    )
     const finalPainted = Boolean(
       this.latent
       && main?.handle?.texture
       && (
-        (shown?.run === this.latent.run && !shown.absent && (!main.next || main.shownSha === (shown.sha256 ? hexOf(shown.sha256) : undefined)))
-        || (glimpseOf(view)?.number === this.latent.run && !main.next)
+        (shown && !shown.absent && (shown.run === this.latent.run || shown.run === undefined) && (!main.next || main.shownSha === (shown.sha256 ? hexOf(shown.sha256) : undefined)))
+        || (glimpse?.number === this.latent.run && !main.next)
       ),
     )
     const awaitingFinal = Boolean(
@@ -596,7 +609,8 @@ export class CardView {
       && active === undefined
       && view.ui.viewed === undefined
       && !view.asset?.pinned
-      && ((run?.status === "completed" && run.number === this.latent.run) || shown?.run === this.latent.run)
+      && !finalFailed
+      && expectedLocal
       && !finalPainted,
     )
     const wanted = active ?? (awaitingFinal ? this.latent!.run : undefined)

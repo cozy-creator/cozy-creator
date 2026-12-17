@@ -163,6 +163,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
                         || prev.stand[i] != stand[i]
                         || prev.lock.asset(&doc.assets[i].name) != lock.asset(&doc.assets[i].name)
                         || prev.rows[i].etag.as_deref() != etags.get(&name_key(&doc.assets[i].name)).map(String::as_str)
+                        || lock.asset(&doc.assets[i].name).is_some_and(|held| held.versions.iter().any(|v| !v.clips.is_empty()))
                     {
                         return true;
                     }
@@ -193,6 +194,8 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
             let row = if let Some(prev) = reuse
                 && !changed_assets[i]
                 && !doc.upstream[i].iter().any(|&u| changed_assets[u])
+                && !doc.assets[i].reads.iter().any(|r| changed_assets[r.asset])
+                && !doc.assets[i].inlined.iter().any(|&u| changed_assets[u])
             {
                 prev.rows[i].clone()
             } else {

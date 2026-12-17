@@ -2685,7 +2685,6 @@ impl Folder {
             return Ok(false);
         }
         let dir = self.dir.join(FILES);
-        let before_files = super::stamp(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| io_at(&dir, e))?;
         if let Ok(meta) = std::fs::symlink_metadata(&at) {
             if meta.file_type().is_symlink() {
@@ -2697,6 +2696,7 @@ impl Folder {
                 let _ = std::fs::set_permissions(&at, perms);
             }
         }
+        let before_files = super::stamp(&dir);
         if durable::rename_over(source, &at).is_ok() {
             sealed(&at);
             durable::soon(&at);
@@ -2717,7 +2717,6 @@ impl Folder {
             return Ok(false);
         }
         let dir = self.dir.join(FILES);
-        let before_files = super::stamp(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| io_at(&dir, e))?;
         let part = dir.join(format!(".{}.part", at.file_name().expect("a name").to_string_lossy()));
         let _ = std::fs::remove_file(&part);
@@ -2734,12 +2733,17 @@ impl Folder {
                     let _ = std::fs::set_permissions(&at, perms);
                 }
             }
-            durable::rename_over(&part, &at)
+            let before_files = super::stamp(&dir);
+            durable::rename_over(&part, &at)?;
+            Ok(before_files)
         });
-        if let Err(e) = placed {
-            let _ = std::fs::remove_file(&part);
-            return Err(io_at(&at, e));
-        }
+        let before_files = match placed {
+            Ok(before_files) => before_files,
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(io_at(&at, e));
+            }
+        };
         sealed(&at);
         durable::soon(&at);
         self.note_file_stored(path, &before_files);
@@ -2748,17 +2752,24 @@ impl Folder {
 
     /// Updates our in-memory `files/` snapshot for the single CAS file we just stored when no
     /// external writer concurrently modified `files/`, avoiding a full `read_dir(files/)` FUSE
-    /// scan on the very next `held()` call.
+    /// scan on the very next `held()` call. Clears `held.files` on any mismatch so the next
+    /// `held()` is guaranteed to run `fill()`.
     fn note_file_stored(&self, path: &str, before_files: &str) {
         self.shared.file_sizes.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
         let mut held = self.shared.held.lock();
-        let Some(held) = held.as_mut().filter(|held| held.files == before_files) else {
+        let Some(held) = held.as_mut() else {
             return;
         };
+        if held.files != before_files {
+            held.files.clear();
+            return;
+        }
         let Some(name) = path.strip_prefix(&format!("{FILES}/")) else {
+            held.files.clear();
             return;
         };
         let Some((hex, rest)) = name.split_once('.') else {
+            held.files.clear();
             return;
         };
         let ext = format!(".{rest}");
@@ -2778,6 +2789,8 @@ impl Folder {
                 file.sample_rate = m.sample_rate;
             }
             held.files = super::stamp(&self.dir.join(FILES));
+        } else {
+            held.files.clear();
         }
     }
 
@@ -3086,8 +3099,12 @@ impl Folder {
             }
             drop(sizes);
             let mut held = self.shared.held.lock();
-            if let Some(held) = held.as_mut().filter(|held| held.files == before_files) {
-                held.files = super::stamp(&dir);
+            if let Some(held) = held.as_mut() {
+                if held.files == before_files {
+                    held.files = super::stamp(&dir);
+                } else {
+                    held.files.clear();
+                }
             }
         }
         Ok(())

@@ -365,6 +365,7 @@ class Bridge {
           if (this.flushTimer !== undefined) {
             clearTimeout(this.flushTimer)
             this.flushTimer = undefined
+            this.flushing = false
           }
           if (!this.flushing) {
             this.flushing = true

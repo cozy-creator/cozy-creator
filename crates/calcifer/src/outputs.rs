@@ -1105,7 +1105,15 @@ async fn fetch_file(
     // while hashing SHA-256 in memory, avoiding `set_len` zero-block pre-allocation, `.part.held`
     // journaling, and a full FUSE re-read in `check()`.
     if from == 0 && item.length <= SMALL_OUTPUT_BYTES {
-        return fetch_file_single_shot(link, target, item, &part, moved, gate).await;
+        match fetch_file_single_shot(link, target, item, &part, moved, gate).await {
+            Ok(part) => return Ok(part),
+            Err(Failure::Again(_)) => {
+                // Fall through to the resumable lane transfer so a stalled/reset HTTP/2
+                // control stream can retry on a fresh bulk lane.
+                remove(&part);
+            }
+            Err(failure) => return Err(failure),
+        }
     }
     loop {
         let prepare_began = Instant::now();
@@ -1237,6 +1245,7 @@ async fn fetch_file_single_shot(
 
     let got = Digest::from_bytes(hasher.finalize().into()).to_string();
     if done != item.length || got != item.digest {
+        drop(file);
         remove(part);
         return Err(Failure::Wrong(format!(
             "got {done} bytes with digest {got}, not {} with {}",
@@ -1247,10 +1256,14 @@ async fn fetch_file_single_shot(
     let sync_began = Instant::now();
     let std_file = file.into_std().await;
     let sync_batch = batch(gate).await.map_err(Failure::Again)?;
-    blocking(move || platform::durable::ordered(&std_file))
-        .await
-        .map_err(unwritable)?;
-    drop(sync_batch);
+    blocking(move || {
+        // Keep the vault read lease alive for the full duration of the blocking sync even if
+        // the caller cancels the outer future mid-sync.
+        let _sync_batch = sync_batch;
+        platform::durable::ordered(&std_file)
+    })
+    .await
+    .map_err(unwritable)?;
     if !private {
         info!(
             run = %target.run,
