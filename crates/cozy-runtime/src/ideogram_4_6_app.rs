@@ -19,19 +19,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crate::dispatch::ModelFamily;
+#[cfg(feature = "cuda")]
+use ideogram_4_6::{Flux2Vae, Ideogram46Config, Ideogram46Flux2VaeBnStats, Ideogram46Transformer};
 use ideogram_4_6::{
     IDEOGRAM46_DEFAULT_ALPHA, IDEOGRAM46_DEFAULT_MU, IDEOGRAM46_DEFAULT_STD,
     IDEOGRAM46_DEFAULT_STEPS, IDEOGRAM46_IN_CHANNELS, IDEOGRAM46_PIXEL_STRIDE,
     Ideogram46DenoiseConditioning, Ideogram46GenerateParams, Ideogram46MagicPromptSystems,
     Ideogram46Pipeline, SnapbackParams,
 };
-#[cfg(feature = "cuda")]
-use ideogram_4_6::{
-    Flux2Vae, Ideogram46Config, Ideogram46Flux2VaeBnStats, Ideogram46Transformer,
-};
 use serde_json::Value;
 use strassen::adapter::QuantPolicy;
-use crate::dispatch::ModelFamily;
 #[cfg(feature = "cuda")]
 use strassen::adapter::{LoraSet, parse_lora_key};
 use strassen::{Error, Result};
@@ -52,11 +50,11 @@ use crate::media_io::{
 };
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
-use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{
     ConstructionWarmCache, SharedFlux2VaeCache, SharedFlux2VaeEntry, SharedVaeKey, WarmRunner,
 };
+use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
@@ -96,7 +94,8 @@ pub fn resolve_ideogram_4_6_size(
         ));
     }
     let ratio = (f64::from(aspect_w) / f64::from(aspect_h)).clamp(1.0 / MAX_RATIO, MAX_RATIO);
-    let area = (target_megapixels * (1u64 << 20) as f64).clamp(MIN_PIXELS as f64, MAX_PIXELS as f64);
+    let area =
+        (target_megapixels * (1u64 << 20) as f64).clamp(MIN_PIXELS as f64, MAX_PIXELS as f64);
     let snap = |v: f64| -> u32 {
         let clamped = v.clamp(f64::from(MIN_SIDE), f64::from(MAX_SIDE));
         (((clamped / f64::from(GRID)).round() as u32) * GRID).clamp(MIN_SIDE, MAX_SIDE)
@@ -405,8 +404,8 @@ fn load_ideogram46_lora_set(slots: &[Ideogram46LoraSlot]) -> Result<Option<Arc<L
     }
     let mut set = LoraSet::empty();
     for slot in slots {
-        let mut adapter =
-            flux_2::load_flux2_turbo_lora_from_checkpoint(&slot.checkpoint, 1.0).map_err(|e| {
+        let mut adapter = flux_2::load_flux2_turbo_lora_from_checkpoint(&slot.checkpoint, 1.0)
+            .map_err(|e| {
                 Error::Weights(format!(
                     "failed to load Ideogram 4.6 LoRA slot {:?} ({}): {e}",
                     slot.slot_name, slot.sha256
@@ -518,7 +517,10 @@ pub(crate) fn magic_prompt_llm_config(
     let mut cfg = base_llm_cfg.clone();
     cfg.construction = "ideogram-4-6-magic-prompt".to_owned();
     cfg.lora_snapshot = Some(slot.snapshot.clone());
-    cfg.lora_store = slot.store.clone().or_else(|| base_llm_cfg.model_store.clone());
+    cfg.lora_store = slot
+        .store
+        .clone()
+        .or_else(|| base_llm_cfg.model_store.clone());
     cfg.lora_component = Some(slot.component.clone());
     // Distinct LoRA-baked weights must never reuse unmodified `text_encoder` resident weights.
     cfg.weights_fingerprint = None;
@@ -537,9 +539,7 @@ fn maybe_expand_ideogram46_prompt(
     magic_prompt_slot: Option<&Ideogram46MagicPromptSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
 ) -> Result<Option<String>> {
-    if !extras.magic_prompt
-        || params.prompt.trim().is_empty()
-    {
+    if !extras.magic_prompt || params.prompt.trim().is_empty() {
         return Ok(None);
     }
     let Some(slot) = magic_prompt_slot else {
@@ -563,9 +563,7 @@ fn maybe_expand_ideogram46_prompt(
         Ok(expanded) => Ok(Some(expanded)),
         Err(Error::Cancelled) => Err(Error::Cancelled),
         Err(err) => {
-            tracing::warn!(
-                "ideogram-4-6 magic prompt failed ({err}); rendering prompt as written"
-            );
+            tracing::warn!("ideogram-4-6 magic prompt failed ({err}); rendering prompt as written");
             Ok(None)
         }
     }
@@ -715,8 +713,13 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
     {
         let rw = ref0.width as u32;
         let rh = ref0.height as u32;
-        let effective_frame =
-            resolve_effective_edit_frame(extras.edit_frame, rw, rh, effective_width, effective_height);
+        let effective_frame = resolve_effective_edit_frame(
+            extras.edit_frame,
+            rw,
+            rh,
+            effective_width,
+            effective_height,
+        );
         if !effective_frame.is_identity()
             || aspect_ratio_mismatches(rw, rh, effective_width, effective_height)
         {
@@ -920,9 +923,7 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
             &cond,
             init_latents,
             ref_images.first(),
-            mask_gray
-                .as_ref()
-                .map(|(b, w, h)| (b.as_slice(), *w, *h)),
+            mask_gray.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h)),
             |step, total| {
                 let step_ms = last_step.elapsed().as_secs_f64() * 1000.0;
                 last_step = Instant::now();
@@ -1170,137 +1171,138 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
     }
 
     let t_start = Instant::now();
-    if let Some(mut lease) = cached_lease
-        && matches!(&*lease, WarmRunner::Ideogram46(_))
-    {
-        let WarmRunner::Ideogram46(runner) = &mut *lease else {
-            unreachable!();
-        };
-        if !runner.pipeline.has_vae() {
+    match cached_lease {
+        Some(mut lease) if matches!(&*lease, WarmRunner::Ideogram46(_)) => {
+            let WarmRunner::Ideogram46(runner) = &mut *lease else {
+                unreachable!();
+            };
+            if !runner.pipeline.has_vae() {
+                let shared_vae = get_or_load_shared_vae()?;
+                runner
+                    .pipeline
+                    .set_shared_vae(shared_vae.vae, shared_vae.engine);
+            }
+            if runner.active_adapters != requested_adapters {
+                let lora_set = load_ideogram46_lora_set(lora_slots)?;
+                runner.pipeline.set_loras(lora_set);
+                runner.active_adapters = requested_adapters.clone();
+            }
+            // Register the active engine with `llm_cache` while leased so `ensure_vram_for_llm_load`
+            // and `LlmClientCheckout::drop` can trim/VMM-demote the ~20 GiB DiT before `cozy-llama`
+            // loads Magic Prompt LoRA or Qwen3-VL TE!
+            let _incoming_engine_guard = llm_cache
+                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
+
+            let res = execute_ideogram46_with_pipeline(
+                request_id,
+                &mut runner.pipeline,
+                params,
+                extras,
+                llm_cfg,
+                magic_prompt_slot,
+                llm_cache,
+                cancel_flag,
+                writer,
+            );
+            let peak_vram_bytes = runner.engine.mem_info().map_or(0, |(used, _)| used);
+            lease.finish_result(&res);
+            return res.map(|(images, rewritten, cancelled, _)| {
+                (images, rewritten, cancelled, peak_vram_bytes)
+            });
+        }
+        other => {
+            if let Some(mut wrong) = other {
+                wrong.discard();
+            }
+            // Cold start: read `dit_cfg` header metadata (0 VRAM!) and run Magic Prompt + Qwen3-VL
+            // hidden-state extraction BEFORE allocating the ~20 GiB Ideogram DiT + `Flux2Vae`.
+            // This eliminates cold VRAM overlap (preserving full GPU offload in `cozy-llama`) and
+            // avoids waiting behind cold DiT weight loading before `"expanding prompt"` begins.
+            let dit_comp = dit_checkpoint
+                .component("transformer")
+                .map_err(|e| Error::Weights(e.to_string()))?;
+            let dit_cfg = Ideogram46Config::from_component(dit_comp)
+                .map_err(|e| Error::Config(e.to_string()))?;
+
+            let (prepared, rewritten_prompt, cancelled) = prepare_ideogram46_inputs(
+                request_id,
+                params,
+                extras,
+                llm_cfg,
+                magic_prompt_slot,
+                llm_cache,
+                dit_cfg.llm_features_dim,
+                &cancel_flag,
+                writer,
+            )?;
+            let Some(prepared) = prepared else {
+                return Ok((Vec::new(), rewritten_prompt, cancelled, 0));
+            };
+
+            let _ = send_stage_frame(
+                writer,
+                request_id,
+                &format!("loading transformer on GPU {device}"),
+            );
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(device)
+                    .with_sidecar_path(sidecar_path)
+                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+            )?;
+
+            let activation_headroom_bytes = ideogram46_activation_headroom_bytes(
+                prepared.effective_width,
+                prepared.effective_height,
+            );
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&dit_checkpoint),
+                "transformer",
+                quant_policy,
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), activation_headroom_bytes);
+            let transformer = Ideogram46Transformer::load(&dit_cfg, &dit_loader)?;
+
+            let bn_stats = read_flux2_vae_bn_stats(&vae_source)?;
             let shared_vae = get_or_load_shared_vae()?;
-            runner
-                .pipeline
-                .set_shared_vae(shared_vae.vae, shared_vae.engine);
+
+            let mut pipeline = Ideogram46Pipeline::new(Arc::clone(&engine), transformer)
+                .with_shared_vae(shared_vae.vae, shared_vae.engine, bn_stats);
+            if let Some(lora_set) = load_ideogram46_lora_set(lora_slots)? {
+                pipeline = pipeline.with_loras(lora_set);
+            }
+            let mut lease = warm_cache.lease(
+                warm_key,
+                WarmRunner::Ideogram46(Box::new(WarmIdeogram46Runner {
+                    pipeline,
+                    active_adapters: requested_adapters.clone(),
+                    engine,
+                })),
+            );
+            let WarmRunner::Ideogram46(warm) = &mut *lease else {
+                unreachable!();
+            };
+            let _incoming_engine_guard = llm_cache
+                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
+
+            let res = execute_ideogram46_denoise_with_pipeline(
+                request_id,
+                &mut warm.pipeline,
+                params,
+                extras,
+                prepared,
+                rewritten_prompt,
+                t_start,
+                cancel_flag,
+                writer,
+            );
+            let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
+            lease.finish_result(&res);
+            res.map(|(images, rewritten, cancelled, _)| {
+                (images, rewritten, cancelled, peak_vram_bytes)
+            })
         }
-        if runner.active_adapters != requested_adapters {
-            let lora_set = load_ideogram46_lora_set(lora_slots)?;
-            runner.pipeline.set_loras(lora_set);
-            runner.active_adapters = requested_adapters.clone();
-        }
-        // Register the active engine with `llm_cache` while leased so `ensure_vram_for_llm_load`
-        // and `LlmClientCheckout::drop` can trim/VMM-demote the ~20 GiB DiT before `cozy-llama`
-        // loads Magic Prompt LoRA or Qwen3-VL TE!
-        let _incoming_engine_guard = llm_cache
-            .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
-
-        let res = execute_ideogram46_with_pipeline(
-            request_id,
-            &mut runner.pipeline,
-            params,
-            extras,
-            llm_cfg,
-            magic_prompt_slot,
-            llm_cache,
-            cancel_flag,
-            writer,
-        );
-        let peak_vram_bytes = runner.engine.mem_info().map_or(0, |(used, _)| used);
-        lease.finish_result(&res);
-        return res.map(|(images, rewritten, cancelled, _)| {
-            (images, rewritten, cancelled, peak_vram_bytes)
-        });
-    } else {
-        if let Some(mut wrong) = cached_lease {
-            wrong.discard();
-        }
-        // Cold start: read `dit_cfg` header metadata (0 VRAM!) and run Magic Prompt + Qwen3-VL
-        // hidden-state extraction BEFORE allocating the ~20 GiB Ideogram DiT + `Flux2Vae`.
-        // This eliminates cold VRAM overlap (preserving full GPU offload in `cozy-llama`) and
-        // avoids waiting behind cold DiT weight loading before `"expanding prompt"` begins.
-        let dit_comp = dit_checkpoint
-            .component("transformer")
-            .map_err(|e| Error::Weights(e.to_string()))?;
-        let dit_cfg = Ideogram46Config::from_component(dit_comp)
-            .map_err(|e| Error::Config(e.to_string()))?;
-
-        let (prepared, rewritten_prompt, cancelled) = prepare_ideogram46_inputs(
-            request_id,
-            params,
-            extras,
-            llm_cfg,
-            magic_prompt_slot,
-            llm_cache,
-            dit_cfg.llm_features_dim,
-            &cancel_flag,
-            writer,
-        )?;
-        let Some(prepared) = prepared else {
-            return Ok((Vec::new(), rewritten_prompt, cancelled, 0));
-        };
-
-        let _ = send_stage_frame(
-            writer,
-            request_id,
-            &format!("loading transformer on GPU {device}"),
-        );
-        let engine = Engine::cuda(
-            EngineConfig::new()
-                .with_device(device)
-                .with_sidecar_path(sidecar_path)
-                .with_optional_vram_budget_bytes(vram_cap_bytes),
-        )?;
-
-        let activation_headroom_bytes = ideogram46_activation_headroom_bytes(
-            prepared.effective_width,
-            prepared.effective_height,
-        );
-        let dit_loader = WeightLoader::from_checkpoint_live(
-            Arc::clone(&engine),
-            Arc::clone(&dit_checkpoint),
-            "transformer",
-            quant_policy,
-        )?
-        .with_vram_budget(engine.vram_budget_bytes(), activation_headroom_bytes);
-        let transformer = Ideogram46Transformer::load(&dit_cfg, &dit_loader)?;
-
-        let bn_stats = read_flux2_vae_bn_stats(&vae_source)?;
-        let shared_vae = get_or_load_shared_vae()?;
-
-        let mut pipeline = Ideogram46Pipeline::new(Arc::clone(&engine), transformer)
-            .with_shared_vae(shared_vae.vae, shared_vae.engine, bn_stats);
-        if let Some(lora_set) = load_ideogram46_lora_set(lora_slots)? {
-            pipeline = pipeline.with_loras(lora_set);
-        }
-        let mut lease = warm_cache.lease(
-            warm_key,
-            WarmRunner::Ideogram46(Box::new(WarmIdeogram46Runner {
-                pipeline,
-                active_adapters: requested_adapters.clone(),
-                engine,
-            })),
-        );
-        let WarmRunner::Ideogram46(warm) = &mut *lease else {
-            unreachable!();
-        };
-        let _incoming_engine_guard = llm_cache
-            .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
-
-        let res = execute_ideogram46_denoise_with_pipeline(
-            request_id,
-            &mut warm.pipeline,
-            params,
-            extras,
-            prepared,
-            rewritten_prompt,
-            t_start,
-            cancel_flag,
-            writer,
-        );
-        let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
-        lease.finish_result(&res);
-        res.map(|(images, rewritten, cancelled, _)| {
-            (images, rewritten, cancelled, peak_vram_bytes)
-        })
     }
 }
 
@@ -1363,8 +1365,7 @@ mod tests {
                 ]
             }
         });
-        let edit_extras =
-            Ideogram46RequestExtras::from_payload(&edit_payload, &staged).unwrap();
+        let edit_extras = Ideogram46RequestExtras::from_payload(&edit_payload, &staged).unwrap();
         assert!(edit_extras.has_edit_target);
         assert_eq!(
             edit_extras.references[0],
@@ -1414,7 +1415,8 @@ mod tests {
 
     #[test]
     fn ideogram46_extras_magic_prompt_defaults_false_and_toggles_on() {
-        let def = Ideogram46RequestExtras::from_payload(&json!({}), &StagedInputs::empty()).unwrap();
+        let def =
+            Ideogram46RequestExtras::from_payload(&json!({}), &StagedInputs::empty()).unwrap();
         assert!(!def.magic_prompt, "magic_prompt must default to false");
 
         let null_val = Ideogram46RequestExtras::from_payload(
@@ -1422,7 +1424,10 @@ mod tests {
             &StagedInputs::empty(),
         )
         .unwrap();
-        assert!(!null_val.magic_prompt, "null magic_prompt must default to false");
+        assert!(
+            !null_val.magic_prompt,
+            "null magic_prompt must default to false"
+        );
 
         let off = Ideogram46RequestExtras::from_payload(
             &json!({"magic_prompt": false}),
@@ -1458,9 +1463,18 @@ mod tests {
         };
         let mp_cfg = magic_prompt_llm_config(&base_cfg, &slot);
         assert_eq!(mp_cfg.construction, "ideogram-4-6-magic-prompt");
-        assert_eq!(mp_cfg.model_snapshot.as_deref(), Some(std::path::Path::new("sha256:base_qwen")));
-        assert_eq!(mp_cfg.lora_snapshot.as_deref(), Some(std::path::Path::new("sha256:magic_lora")));
-        assert_eq!(mp_cfg.lora_store.as_deref(), Some(std::path::Path::new("/tmp/store")));
+        assert_eq!(
+            mp_cfg.model_snapshot.as_deref(),
+            Some(std::path::Path::new("sha256:base_qwen"))
+        );
+        assert_eq!(
+            mp_cfg.lora_snapshot.as_deref(),
+            Some(std::path::Path::new("sha256:magic_lora"))
+        );
+        assert_eq!(
+            mp_cfg.lora_store.as_deref(),
+            Some(std::path::Path::new("/tmp/store"))
+        );
         assert_eq!(mp_cfg.lora_component.as_deref(), Some("model"));
         assert!(
             mp_cfg.weights_fingerprint.is_none(),
@@ -1477,7 +1491,9 @@ mod tests {
             crate::server::is_optional_companion_slot("generate.models.magic_prompt_lora"),
             "magic_prompt_lora must be excluded from DiT LoRA auto-attachment"
         );
-        assert!(crate::server::is_optional_companion_slot("magic_prompt_lora"));
+        assert!(crate::server::is_optional_companion_slot(
+            "magic_prompt_lora"
+        ));
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -1519,8 +1535,8 @@ mod tests {
 
     #[test]
     fn ideogram46_register_incoming_engine_scoped_raii_and_dedup() {
-        use strassen::engine::Engine;
         use strassen::SmArch;
+        use strassen::engine::Engine;
 
         let cache = SharedLlmClientCache::new();
         let eng1 = Engine::cpu(SmArch::Sm90);
@@ -1623,7 +1639,10 @@ mod tests {
         );
         let (fw, fh) = parsed.edit_frame.unwrap().framed_dimensions(768, 1024);
         let (out_w, out_h) = resolve_ideogram_4_6_size(fw, fh, 1.0).unwrap();
-        assert!(out_w > out_h, "2x outpaint of 3:4 must be landscape, got {out_w}x{out_h}");
+        assert!(
+            out_w > out_h,
+            "2x outpaint of 3:4 must be landscape, got {out_w}x{out_h}"
+        );
 
         assert!(
             Ideogram46RequestExtras::from_payload(
