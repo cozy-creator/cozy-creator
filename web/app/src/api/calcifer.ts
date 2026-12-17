@@ -2540,7 +2540,11 @@ export type ProjectShowRefusal = { status: number, error: ErrorBody, };
  * The Readers installed by `PUT /v1/events/{stream}`. IDs not in `held` are not acknowledged;
  * at most 64 IDs are attempted, and attempted IDs that could not open retain their refusal.
  */
-export type ProjectShowReply = { held: Array<string>, refused: { [key in string]: ProjectShowRefusal }, };
+export type ProjectShowReply = { held: Array<string>, refused: { [key in string]: ProjectShowRefusal },
+/**
+ * Current cursor for each held project at the time `show` installed its reader (cl-1360).
+ */
+cursors?: { [key in string]: ProjectEventCursor }, };
 
 /**
  * `GET /v1/projects/{id}`: its assets in order, and what reading the project said.
@@ -3425,17 +3429,51 @@ export type Steps = { count: number, each_ms: number, };
  */
 export type StreamEvent = { "type": "hello", version: string, stream: string, } | { "type": "run.updated", run: Run, } | { "type": "machine.updated", machine: Machine, } | { "type": "machine.removed", name: string, } | { "type": "machine.gpus", name: string, reading: GpuUse, } | { "type": "project.changed", id: string, rev: string,
 /**
- * The assets whose row is another now, each to read by `GET /v1/projects/{id}/assets/{name}`. Absent: read the whole project.
+ * The assets whose row is another now. Absent when `whole` is true.
  */
 assets?: Array<string> | null,
+/**
+ * Inline changed asset rows (cl-1142, cl-1360) so clients apply deltas without `/read`.
+ */
+rows?: Array<Asset> | null,
+/**
+ * Document heads at which `rows` were read.
+ */
+heads?: Array<string>,
 /**
  * Those gone from it.
  */
 gone?: Array<string>,
 /**
- * What's said of the project besides its assets changed: `GET /v1/projects/{id}?assets=false`.
+ * What's said of the project besides its assets changed.
  */
-head?: boolean, cursor?: ProjectEventCursor | null, } | { "type": "project.vault", id: string, state: string, } | { "type": "project.saving", id: string, } | { "type": "project.gone", id: string, path: string, } | { "type": "projects.changed" } | { "type": "tools.changed" } | { "type": "appearance", appearance: Appearance, } | { "type": "canvas", id: string, seq: number, cards: { [key in string]: Card | null }, } | { "type": "board.updated", project: string, board: Board, } | { "type": "job.updated", project: string, job: Job, seq: number, } | { "type": "ahead.updated", project: string, ahead: Ahead, } | { "type": "history", id: string, undo?: HistoryEntry | null, redo?: HistoryEntry | null, } | { "type": "thumb", project: string, sha256: string, } | { "type": "resync" };
+head?: boolean,
+/**
+ * Inline project head state (`?assets=false`) when `head` changed.
+ */
+state?: ProjectState | null,
+/**
+ * Canvas rows folded into replay (key -> Some(card) or None if deleted).
+ */
+canvas?: { [key in string]: Card | null } | null,
+/**
+ * Canvas revision sequence corresponding to folded `canvas` rows.
+ */
+canvas_seq?: number | null,
+/**
+ * Project runs updated since the client's cursor (on replay).
+ */
+runs?: Array<Run>,
+/**
+ * Thumbnails completed since the client's cursor (on replay).
+ */
+thumbs?: Array<string>,
+/**
+ * True when Calcifer cannot replay incrementally from `have` (different generation,
+ * evicted history, or >256 rows): the client reads `GET /v1/projects/{id}` once unless
+ * already at `>= cursor`.
+ */
+whole?: boolean, cursor?: ProjectEventCursor | null, } | { "type": "project.vault", id: string, state: string, } | { "type": "project.saving", id: string, } | { "type": "project.gone", id: string, path: string, } | { "type": "projects.changed" } | { "type": "tools.changed" } | { "type": "appearance", appearance: Appearance, } | { "type": "canvas", id: string, seq: number, cards: { [key in string]: Card | null }, } | { "type": "board.updated", project: string, board: Board, } | { "type": "job.updated", project: string, job: Job, seq: number, } | { "type": "ahead.updated", project: string, ahead: Ahead, } | { "type": "history", id: string, undo?: HistoryEntry | null, redo?: HistoryEntry | null, } | { "type": "thumb", project: string, sha256: string, } | { "type": "resync" };
 
 /**
  * A killed process in uninterruptible sleep (`D`: a driver after an Xid, a hung network

@@ -49,9 +49,9 @@ pub(crate) const MAX_DIGEST_LORAS: usize = 12;
 /// Maximum LoRAs accepted from a single routing decision.
 const MAX_SELECTED_LORAS: usize = 4;
 /// Sampling temperature for structured JSON routing calls.
-const ROUTER_TEMPERATURE: f32 = 0.2;
+pub(crate) const ROUTER_TEMPERATURE: f32 = 0.2;
 /// Maximum tokens requested from Qwen4-35B for the routing JSON plan.
-const ROUTER_MAX_TOKENS: u32 = 1024;
+pub(crate) const ROUTER_MAX_TOKENS: u32 = 1024;
 /// Clamp bounds for router-selected LoRA strengths.
 const LORA_STRENGTH_MIN: f64 = -2.0;
 const LORA_STRENGTH_MAX: f64 = 2.0;
@@ -83,7 +83,7 @@ pub(crate) struct CatalogDigest {
 }
 
 /// Validated, executable routing plan returned by the Auto router.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AutoRoutePlan {
     /// Deterministic `#4502` per-model key (`<tool>` or `<tool>@<checkpoint>`).
     pub(crate) model_key: String,
@@ -1787,12 +1787,39 @@ pub(crate) async fn route_with_api(
     .await
 }
 
-/// Extended Auto routing entry point supporting standalone `POST /v1/prompts/route`, explicit
-/// `(capability, style, max_vram_gb)` hints, and optional project scope.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn route_with_api_options(
+/// Prepared Stage-1 + Stage-2 routing context (no VLM inference executed yet).
+pub(crate) struct PreparedAutoRoute {
+    pub(crate) catalog: ToolCatalog,
+    pub(crate) full_tools: Vec<Tool>,
+    pub(crate) candidates: Vec<CatalogTool>,
+    pub(crate) system: String,
+    pub(crate) user: String,
+    pub(crate) input: RouteInput,
+}
+
+/// Runs Stage-1 deterministic candidate filtering for a `model=auto` request without running
+/// any paid VLM inference or Hub routing calls (used by `POST /v1/run-quotes` scoped ceiling,
+/// cl-1368, Owner decision 2026-12-16).
+pub(crate) async fn scoped_candidates_with_api(
     api: &Arc<Api>,
-    backend: &VlmBackend,
+    project_id: Option<&str>,
+    hub: &str,
+    node_kind: &str,
+    original_prompt: &str,
+    mentions: &[RewriteMention],
+) -> Result<Vec<CatalogTool>, Error> {
+    let resolved_hub = crate::runs::hub(api, hub);
+    let full_tools = crate::toolbox::listed_for(api, project_id, Some(&resolved_hub)).await?;
+    let entries = api.model_tags.entries_for_hub(&resolved_hub);
+    let catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(node_kind));
+    Ok(filter_candidate_tools(&catalog, node_kind, original_prompt, mentions))
+}
+
+/// Runs Stages 1 and 2 of the Auto router (candidate filtering, catalog digest, Hub routing
+/// context, and router prompt construction) without executing Qwen4-35B inference yet (cl-1368).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_route_with_api(
+    api: &Arc<Api>,
     project_id: Option<&str>,
     hub: &str,
     capability: Option<&str>,
@@ -1800,8 +1827,14 @@ pub(crate) async fn route_with_api_options(
     max_vram_gb: Option<u32>,
     input: RouteInput,
     refresh_catalog: bool,
-    cancel: Option<watch::Receiver<bool>>,
-) -> Result<AutoRoutePlan, Error> {
+) -> Result<PreparedAutoRoute, Error> {
+    if input.original_prompt.trim().is_empty() {
+        return Err(Error::new(
+            Kind::Validation,
+            "auto_prompt_empty",
+            "Write a prompt before routing with cozy/auto.",
+        ));
+    }
     let resolved_hub = crate::runs::hub(api, hub);
     let (inferred_cap, inferred_style) =
         infer_capability_and_style(&input.node_kind, &input.original_prompt, &input.mentions);
@@ -1832,7 +1865,88 @@ pub(crate) async fn route_with_api_options(
     let entries = api.model_tags.entries_for_hub(&resolved_hub);
     let mut catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(&input.node_kind));
     merge_discovered_loras(&mut catalog, &hub_ctx.loras);
-    route_with_backend_and_hub(backend, &catalog, &full_tools, input, Some(&hub_ctx), cancel).await
+
+    let candidates = filter_candidate_tools(
+        &catalog,
+        &input.node_kind,
+        &input.original_prompt,
+        &input.mentions,
+    );
+    if candidates.is_empty() {
+        return Err(Error::new(
+            Kind::Unavailable,
+            "auto_no_candidate_tools",
+            format!(
+                "No installed tools are available for Auto routing on a {} box.",
+                input.node_kind
+            ),
+        ));
+    }
+
+    let mut digest = build_catalog_digest(
+        &candidates,
+        &catalog.checkpoints,
+        &catalog.loras,
+        &full_tools,
+        &input.original_prompt,
+        &input.mentions,
+    );
+    append_hub_context_to_digest(&mut digest, &hub_ctx);
+    let (system, user) = build_router_messages(&input, &digest);
+    Ok(PreparedAutoRoute {
+        catalog,
+        full_tools,
+        candidates,
+        system,
+        user,
+        input,
+    })
+}
+
+/// Extended Auto routing entry point supporting standalone `POST /v1/prompts/route`, explicit
+/// `(capability, style, max_vram_gb)` hints, and optional project scope.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn route_with_api_options(
+    api: &Arc<Api>,
+    backend: &VlmBackend,
+    project_id: Option<&str>,
+    hub: &str,
+    capability: Option<&str>,
+    style: Option<&str>,
+    max_vram_gb: Option<u32>,
+    input: RouteInput,
+    refresh_catalog: bool,
+    cancel: Option<watch::Receiver<bool>>,
+) -> Result<AutoRoutePlan, Error> {
+    let prepared = prepare_route_with_api(
+        api,
+        project_id,
+        hub,
+        capability,
+        style,
+        max_vram_gb,
+        input,
+        refresh_catalog,
+    )
+    .await?;
+    let chat_req = ChatRequest {
+        system: prepared.system,
+        user: prepared.user,
+        images: prepared.input.images.clone(),
+        max_tokens: ROUTER_MAX_TOKENS,
+        temperature: ROUTER_TEMPERATURE,
+        timeout: vlm::DEFAULT_TIMEOUT,
+        cancel,
+    };
+    let raw_output = vlm::complete_chat(backend, chat_req).await?;
+    validate_and_finalize_plan(
+        &raw_output,
+        router_model_name(backend),
+        &prepared.input,
+        &prepared.candidates,
+        &prepared.catalog,
+        &prepared.full_tools,
+    )
 }
 
 #[cfg(test)]

@@ -544,14 +544,14 @@ enum SubmittedRun {
 /// local code goes into its `package` folder, as `cargo run` writes Cargo.lock (cl-871).
 async fn send(
     ctx: &Context,
-    ask: RunRequest,
+    mut ask: RunRequest,
     package: Option<&Path>,
     previews: Option<&Path>,
     detach: bool,
 ) -> Result<SubmittedRun, Error> {
     let key = follow::mint_key();
     loop {
-        let submitted = follow::submit_request(ctx, &ask, &key).await?;
+        let submitted = follow::submit_request(ctx, &mut ask, &key).await?;
         if let (Some(lock), Some(dir)) = (&submitted.lock, package.filter(|package| package.is_dir()))
             && std::fs::read_to_string(dir.join("uv.lock")).ok().as_deref() != Some(lock.as_str())
         {

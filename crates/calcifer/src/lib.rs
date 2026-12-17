@@ -1892,6 +1892,16 @@ impl Calcifer {
                 run.stalled = self.stalled(run);
                 self.live_gpu(run);
             }
+            if let Event::Created { run, .. }
+            | Event::Queued { run, .. }
+            | Event::InProgress { run, .. }
+            | Event::Completed { run, .. }
+            | Event::Failed { run, .. }
+            | Event::Canceled { run, .. } = &event
+                && let Some(project_id) = run.project_id.as_deref()
+            {
+                crate::events::project_run_changed(project_id, &run.id);
+            }
             let _ = self.events.send((id.clone(), event));
         }
     }

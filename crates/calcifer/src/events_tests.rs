@@ -79,3 +79,99 @@ async fn runs_scope_skips_other_subscriptions_and_streams_run_updates() {
     api.machines.close();
     calcifer.close();
 }
+
+#[test]
+fn project_vault_locked_purges_replay_history_and_tombstones_cl1360() {
+    let id = "proj-cl1360-lock-purge";
+    let seed = snapshot_cursor_for(id).expect("snapshot cursor");
+    {
+        let mut history = PROJECTS.history.lock().unwrap();
+        let entry = history.get_mut(id).expect("history seeded");
+        let next = next_seq().unwrap();
+        entry.seq = next;
+        entry.assets.insert("hero".into(), next);
+        entry.gone.insert("deleted_box".into(), next);
+        entry.head_seq = next;
+        assert!(entry.seq > seed.sequence);
+    }
+    PROJECTS.revs.lock().unwrap().insert(id.into(), "rev-1".into());
+    project_vault(id, "locked");
+    assert!(!PROJECTS.history.lock().unwrap().contains_key(id), "history must be purged immediately on lock");
+    assert!(!PROJECTS.revs.lock().unwrap().contains_key(id), "revs must be purged immediately on lock");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn show_replay_gates_live_events_so_n_plus_1_never_overtakes_replay_n_cl1360() {
+    let root = tempfile::tempdir().unwrap();
+    let home = platform::paths::Home::under(root.path());
+    home.open().unwrap();
+    let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+    let config = api::config::Config::default();
+    let machines = Machines::start(calcifer.clone(), home, root.path(), &config);
+    machines.close();
+    let api = Api::new(calcifer.clone(), machines, "replay-gate-test");
+
+    let mut watch = subscribe(api.clone(), Scope::All, false).await;
+    let stream_key = watch.showing.as_ref().unwrap().0.clone();
+    let pid = "proj-cl1360-order";
+    let seq_n = next_seq().unwrap();
+    let seq_n1 = next_seq().unwrap();
+
+    // Mark project as currently replaying under SHOWN lock:
+    {
+        let mut shown = SHOWN.lock().unwrap();
+        shown.get_mut(&stream_key).unwrap().replaying.insert(pid.into());
+    }
+    // Live event N+1 arrives before replay N finishes:
+    let live_n1 = StreamEvent::ProjectChanged {
+        id: pid.into(),
+        rev: "rev-n1".into(),
+        assets: Some(vec!["box_b".into()]),
+        rows: None,
+        heads: vec![],
+        gone: vec![],
+        head: false,
+        state: None,
+        canvas: None,
+        canvas_seq: None,
+        runs: vec![],
+        thumbs: vec![],
+        whole: false,
+        cursor: cursor(seq_n1),
+    };
+    watch.receive_live(live_n1);
+    // Live N+1 MUST be held back in `held_live` rather than pushed to `pending` ahead of replay N!
+    assert!(!watch.pending.iter().any(|e| matches!(e, StreamEvent::ProjectChanged { id, .. } if id == pid)));
+    assert_eq!(watch.held_live.get(pid).map(Vec::len), Some(1));
+
+    // Once replay_floor is at seq_n, stale events <= seq_n are dropped and > seq_n pass through:
+    watch.replay_floor.insert(pid.into(), seq_n);
+    watch.showing.as_ref().unwrap().finish_replay(pid);
+    let stale_n = StreamEvent::ProjectChanged {
+        id: pid.into(),
+        rev: "rev-n".into(),
+        assets: Some(vec!["box_a".into()]),
+        rows: None,
+        heads: vec![],
+        gone: vec![],
+        head: false,
+        state: None,
+        canvas: None,
+        canvas_seq: None,
+        runs: vec![],
+        thumbs: vec![],
+        whole: false,
+        cursor: cursor(seq_n),
+    };
+    watch.receive_live(stale_n);
+    assert!(!watch.pending.iter().any(|e| matches!(e, StreamEvent::ProjectChanged { id, .. } if id == pid)));
+    // And locking clears held_live and replay_floor immediately:
+    watch.receive_live(StreamEvent::ProjectVault { id: pid.into(), state: "locked".into() });
+    assert!(!watch.held_live.contains_key(pid));
+    assert!(!watch.replay_floor.contains_key(pid));
+
+    drop(watch);
+    api.down().await.unwrap();
+    api.machines.close();
+    calcifer.close();
+}

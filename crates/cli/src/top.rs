@@ -378,6 +378,7 @@ async fn run_machine_stream(
                             observe_only: true,
                             machines: true,
                             gpus: true,
+                            ..Shown::default()
                         };
                         let _ = calcifer.put::<Shown, ProjectShowReply>(&endpoint, &shown).await;
                     });

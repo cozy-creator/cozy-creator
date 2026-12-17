@@ -71,7 +71,7 @@ def configure(
     project: str | None = None,
     project_dir: str | Path | None = None,
     timeout: float = 30.0,
-    stream_timeout: float = 3600.0,
+    stream_timeout: float = 30.0,
 ) -> CozyClient:
     """Configure and return the module-level default `CozyClient`."""
     global _DEFAULT_CLIENT

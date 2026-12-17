@@ -313,13 +313,6 @@ async function fromMachine(client: Client, source: { project: string; run: numbe
   }
 }
 
-/** What a double-click can show large: the file itself, here or on its machine, and nothing that's only words. */
-export function viewable(view: NodeRecord | undefined): boolean {
-  const shown = view ? shownOf(view) : null
-  if (!view || !shown || view.ui.hereWords) return false
-  return shown.field === "image" ? !shown.absent && FILE.test(shown.path) : shown.field === "video" && Boolean(sourceOf(view, shown))
-}
-
 /** Played on click, or at once with `auto`: a file Calcifer serves, by its API path, asked of it in pieces (cl-1220), or one straight from a machine. */
 /** `controller`: in Focus, the one transport and track drive it (cl-965), so it has no controls of its own, and a file opens at once to show
  *  its own frame at its own size, not the poster's small one stretched over it (cl-1080; Paul, 11-16). */

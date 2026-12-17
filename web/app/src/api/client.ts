@@ -319,9 +319,18 @@ export class Client {
   }
 
   /** The projects the tabs on `stream` show, which Calcifer holds open while it lasts, and whether one shows a machine's view: the stream
-   *  hears runs only of these. One that ended is told again on the next. */
-  async show(stream: string, projects: string[], machines: boolean, gpus: boolean, signal: AbortSignal): Promise<ProjectShowReply> {
-    const body = JSON.stringify({ projects, machines, gpus })
+   *  hears runs only of these. Optional `have` carries the lowest cached cursor per project for SSE replay (cl-1360). */
+  async show(
+    stream: string,
+    projects: string[],
+    machines: boolean,
+    gpus: boolean,
+    signal: AbortSignal,
+    have?: Record<string, import("./calcifer").ProjectEventCursor>,
+  ): Promise<ProjectShowReply> {
+    const payload: Record<string, unknown> = { projects, machines, gpus }
+    if (have && Object.keys(have).length > 0) payload.have = have
+    const body = JSON.stringify(payload)
     const response = await this.send(`/v1/events/${encodeURIComponent(stream)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body }, { once: signal })
     return response.json()
   }
@@ -817,8 +826,8 @@ export class Client {
   }
 
   /** `null`: it rents nothing, as what Calcifer does itself. */
-  runQuote(request: RunRequest): Promise<RunQuote | null> {
-    return this.write("POST", "/v1/run-quotes", request)
+  runQuote(request: RunRequest, key?: string): Promise<RunQuote | null> {
+    return this.write("POST", "/v1/run-quotes", request, key)
   }
 
   /** One of Calcifer's own jobs (`cozy/…`) as the run request it is: `asked` is its fields, but for where it goes. */

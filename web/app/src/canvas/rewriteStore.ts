@@ -1,5 +1,6 @@
 import type { Client } from "../api/client"
 import { ApiError } from "../api/client"
+import { say } from "../ui/notes"
 import {
   type EnhancedMap,
   getEnhancedEntry,
@@ -13,7 +14,7 @@ import {
   type RewritePromptRequest,
 } from "./rewrite"
 
-export type RewriteStatus = "idle" | "rewriting" | "error"
+export type RewriteStatus = "idle" | "rewriting"
 
 export interface RewriteFieldState {
   projectId: string
@@ -31,7 +32,6 @@ export interface RewriteFieldState {
   receivedNegativeDelta: boolean
   preRewrite: string | null
   done: RewriteDoneEvent | null
-  error: string | null
 }
 
 export interface RewriteTargetAdapter {
@@ -147,26 +147,6 @@ export class RewriteStore {
     return false
   }
 
-  nodeRewriteError(
-    projectId: string | null | undefined,
-    nodeId: string | null | undefined,
-    activeModelKey?: string,
-  ): string | null {
-    if (!projectId || !nodeId) return null
-    const prefix = nodePrefix(projectId, nodeId)
-    for (const [key, entry] of this.entries) {
-      if (
-        key.startsWith(prefix) &&
-        entry.state.status === "error" &&
-        entry.state.error &&
-        this.matchesModel(entry.state, activeModelKey)
-      ) {
-        return entry.state.error
-      }
-    }
-    return null
-  }
-
   private updateState(entry: InternalEntry, patch: Partial<RewriteFieldState>) {
     entry.state = { ...entry.state, ...patch }
     this.emit()
@@ -239,7 +219,6 @@ export class RewriteStore {
           receivedNegativeDelta: false,
           preRewrite: null,
           done: null,
-          error: null,
         },
         requestId: 0,
         controller: null,
@@ -251,28 +230,6 @@ export class RewriteStore {
     }
     if (existing.state.modelKey === modelKey && existing.state.viewMode === viewMode) return
     this.updateState(existing, { modelKey, viewMode })
-  }
-
-  clearError(projectId: string, nodeId: string, place: string) {
-    const entry = this.getEntry(projectId, nodeId, place)
-    if (!entry || (entry.state.status !== "error" && entry.state.error === null)) return
-    this.updateState(entry, {
-      status: entry.controller ? "rewriting" : "idle",
-      error: null,
-    })
-  }
-
-  clearFeedback(projectId: string, nodeId: string, place: string) {
-    const entry = this.getEntry(projectId, nodeId, place)
-    if (!entry || (entry.state.done === null && entry.state.error === null && entry.state.preRewrite === null)) {
-      return
-    }
-    this.updateState(entry, {
-      status: entry.controller ? "rewriting" : "idle",
-      done: null,
-      error: null,
-      preRewrite: null,
-    })
   }
 
   async startAccordionRewrite(
@@ -321,7 +278,6 @@ export class RewriteStore {
         receivedNegativeDelta: false,
         preRewrite: isAccordion ? null : options.original,
         done: null,
-        error: null,
       },
       requestId: reqId,
       controller,
@@ -381,11 +337,11 @@ export class RewriteStore {
           if (!finalPrompt) {
             clearHandle()
             this.updateState(entry, {
-              status: "error",
+              status: "idle",
               done: null,
-              error: "Rewriter returned an empty prompt.",
               ...failPatch(),
             })
+            say("Rewriter returned an empty prompt.")
             return
           }
           const activeTarget = entry.target
@@ -406,7 +362,6 @@ export class RewriteStore {
               streamPrompt: "",
               receivedDelta: true,
               done: result,
-              error: null,
               ...(isAccordion
                 ? {
                     viewMode: "enhanced" as const,
@@ -422,10 +377,10 @@ export class RewriteStore {
           if (!isCurrent()) return
           clearHandle()
           this.updateState(entry, {
-            status: "error",
-            error: formatVlmError(err),
+            status: "idle",
             ...failPatch(),
           })
+          say(formatVlmError(err), err)
         },
       })
     } catch (caught) {
@@ -440,7 +395,8 @@ export class RewriteStore {
             : caught instanceof Error
               ? caught.message
               : "Prompt rewrite failed."
-        this.updateState(entry, { status: "error", error: message, ...failPatch() })
+        this.updateState(entry, { status: "idle", ...failPatch() })
+        say(message, caught)
       }
     } finally {
       if (entry.requestId === reqId && (entry.controller === controller || entry.state.status === "rewriting")) {
@@ -509,7 +465,6 @@ export class RewriteStore {
       receivedDelta: false,
       receivedNegativeDelta: false,
       done: null,
-      error: null,
       ...(entry.state.mode === "inline" ? { preRewrite: null } : {}),
     })
     if (changed) this.emit()
@@ -528,7 +483,6 @@ export class RewriteStore {
       receivedDelta: false,
       receivedNegativeDelta: false,
       done: null,
-      error: null,
     })
     this.emit()
   }
@@ -551,7 +505,6 @@ export class RewriteStore {
       receivedNegativeDelta: false,
       preRewrite: null,
       done: null,
-      error: null,
     })
     this.emit()
     activeTarget?.commitInlineDraft(restore, true)
@@ -573,7 +526,6 @@ export class RewriteStore {
           receivedNegativeDelta: false,
           preRewrite: null,
           done: null,
-          error: null,
           ...(wasActive && entry.state.mode === "accordion" && !entry.hadPriorEntry
             ? { viewMode: "original" as const }
             : {}),

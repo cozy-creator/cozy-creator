@@ -149,11 +149,6 @@
   background: color-mix(in srgb, var(--ember) 14%, var(--float));
   color: var(--ember);
 }
-.take-draft-status.error {
-  border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line));
-  background: color-mix(in srgb, var(--bad) 12%, var(--float));
-  color: var(--bad);
-}
 .take-draft-spinner {
   width: 10px;
   height: 10px;

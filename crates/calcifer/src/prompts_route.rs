@@ -214,8 +214,7 @@ pub(crate) async fn route(
         None => None,
     };
 
-    let backend =
-        VlmBackend::resolve(project_id.as_deref().map(|pid| (&api, pid))).map_err(Refusal)?;
+    let backend = VlmBackend::resolve(&api, project_id.as_deref()).map_err(Refusal)?;
 
     let mentions: Vec<RewriteMention> = asked
         .references

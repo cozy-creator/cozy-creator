@@ -302,8 +302,8 @@ impl Model {
     }
 }
 
-/// `project.changed`, for the project in `dir`: what changed since streams were last told, by asset; `project.gone` once its folder is. Anything it can't say by asset, as a file
-/// that doesn't read, it says as no list: read it whole, and that read says why.
+/// `project.changed`, for the project in `dir`: what changed since streams were last told, by asset (with rows inline, cl-1142/cl-1360);
+/// `project.gone` once its folder is. Anything it can't say by asset, as a file that doesn't read, it says as `whole: true`.
 pub(crate) async fn told(api: &Arc<Api>, id: String, dir: &Path, settled: bool) -> StreamEvent {
     let rev = match settled {
         // A new text, though neither file changed, so a client that keeps the last hears it.
@@ -315,7 +315,22 @@ pub(crate) async fn told(api: &Arc<Api>, id: String, dir: &Path, settled: bool) 
         return StreamEvent::ProjectGone { id, path: path.to_string_lossy().into_owned() };
     }
     let project = api.projects.open_now(&id);
-    let whole = |id, rev| StreamEvent::ProjectChanged { id, rev, cursor: None, assets: None, gone: vec![], head: false };
+    let whole = |id, rev| StreamEvent::ProjectChanged {
+        id,
+        rev,
+        cursor: None,
+        assets: None,
+        rows: None,
+        heads: vec![],
+        gone: vec![],
+        head: false,
+        state: None,
+        canvas: None,
+        canvas_seq: None,
+        runs: vec![],
+        thumbs: vec![],
+        whole: true,
+    };
     let Some(project) = project else { return whole(id, rev) };
     let Ok(model) = of(api, &project).await else {
         *project.told.lock().expect("told lock") = None;
@@ -328,9 +343,116 @@ pub(crate) async fn told(api: &Arc<Api>, id: String, dir: &Path, settled: bool) 
     let (from, to) = (&was.model.head, &now.model.head);
     // Told with no file moved, it's what the head says that moved, even if it went there and back since the last telling and a reader saw it there.
     let head = settled || was.busy != now.busy || was.queue != now.queue || (&from.missing, &from.orphans, &from.absent, &from.run_files, &from.cuts, &from.warnings, &from.notes, &from.next) != (&to.missing, &to.orphans, &to.absent, &to.run_files, &to.cuts, &to.warnings, &to.notes, &to.next);
-    match assets.len() + gone.len() > MOST_TOLD {
-        true => whole(id, rev),
-        false => StreamEvent::ProjectChanged { id, rev, cursor: None, assets: Some(assets), gone, head },
+    if assets.len() + gone.len() > MOST_TOLD {
+        return whole(id, rev);
+    }
+    let indices: Vec<usize> = assets
+        .iter()
+        .filter_map(|name| now.model.doc.find(name))
+        .collect();
+    let rows = now.model.rows_of(&project, &indices);
+    let heads = now.model.heads();
+    let state = head.then(|| {
+        let mut s = now.model.state(&project, false);
+        s.machines = super::chosen(api, &project.folder);
+        s.appearance = project.folder.appearance();
+        s.unsent = project.unsent.lock().expect("unsent lock").clone();
+        Box::new(s)
+    });
+    StreamEvent::ProjectChanged {
+        id,
+        rev,
+        cursor: None,
+        assets: Some(assets),
+        rows: Some(rows),
+        heads,
+        gone,
+        head,
+        state,
+        canvas: None,
+        canvas_seq: None,
+        runs: vec![],
+        thumbs: vec![],
+        whole: false,
+    }
+}
+
+/// Builds a single replay `project.changed` event for `id` covering all assets, tombstones, head,
+/// canvas rows, runs, and thumbs that changed since the client's cursor (cl-1360).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn replay_event(
+    api: &Arc<Api>,
+    id: &str,
+    asset_names: Vec<String>,
+    gone: Vec<String>,
+    head: bool,
+    canvas: Option<(u64, BTreeMap<String, Option<api::calcifer::project::Card>>)>,
+    runs: Vec<api::calcifer::Run>,
+    thumbs: Vec<String>,
+    cursor: api::calcifer::ProjectEventCursor,
+) -> StreamEvent {
+    let whole_event = || StreamEvent::ProjectChanged {
+        id: id.to_owned(),
+        rev: String::new(),
+        assets: None,
+        rows: None,
+        heads: vec![],
+        gone: vec![],
+        head: false,
+        state: None,
+        canvas: None,
+        canvas_seq: None,
+        runs: vec![],
+        thumbs: vec![],
+        whole: true,
+        cursor: Some(cursor.clone()),
+    };
+    if asset_names.len() + gone.len() > MOST_TOLD {
+        return whole_event();
+    }
+    let Some(project) = api.projects.open_now(id) else {
+        return whole_event();
+    };
+    let Ok(model) = of(api, &project).await else {
+        return whole_event();
+    };
+    let mut found_indices = Vec::with_capacity(asset_names.len());
+    let mut kept_names = Vec::with_capacity(asset_names.len());
+    for name in asset_names {
+        if let Some(i) = model.doc.find(&name) {
+            found_indices.push(i);
+            kept_names.push(name);
+        }
+    }
+    let rows = model.rows_of(&project, &found_indices);
+    let heads = model.heads();
+    let state = head.then(|| {
+        let mut s = model.state(&project, false);
+        s.machines = super::chosen(api, &project.folder);
+        s.appearance = project.folder.appearance();
+        s.unsent = project.unsent.lock().expect("unsent lock").clone();
+        s.covered = Some(cursor.clone());
+        Box::new(s)
+    });
+    let (canvas_seq, canvas_cards) = match canvas {
+        Some((seq, cards)) if !cards.is_empty() => (Some(seq), Some(cards)),
+        _ => (None, None),
+    };
+    StreamEvent::ProjectChanged {
+        id: id.to_owned(),
+        rev: model.rev.clone(),
+        assets: Some(kept_names),
+        rows: Some(rows),
+        heads,
+        gone,
+        head,
+        state,
+        canvas: canvas_cards,
+        canvas_seq,
+        runs,
+        thumbs,
+        whole: false,
+        cursor: Some(cursor),
     }
 }
 

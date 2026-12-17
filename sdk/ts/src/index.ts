@@ -28,6 +28,14 @@ import {
 } from "./errors.ts";
 import { parseSseStream, type SseFrame } from "./sse.ts";
 import {
+  missingRanges,
+  parseHeldMap,
+  parseHeldRanges,
+  uploadRanges,
+  type ByteSource,
+  type UploadRangesOptions,
+} from "./upload.ts";
+import {
   ArtifactRef,
   LocalFile,
   RunResult,
@@ -137,12 +145,17 @@ export {
   normalizeBaseUrl,
   normalizeTarget,
   parseSseStream,
+  missingRanges,
+  parseHeldMap,
+  parseHeldRanges,
   parseTarget,
   readHolder,
+  uploadRanges,
 };
 
 export type {
   ArtifactRefOptions,
+  ByteSource,
   CozyClientOptions,
   CozyErrorOptions,
   DiscoverModel,
@@ -181,5 +194,6 @@ export type {
   RunReason,
   RunRecord,
   SseFrame,
+  UploadRangesOptions,
   UploadedFile,
 };

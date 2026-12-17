@@ -183,26 +183,6 @@ export function starterPromptFields(tool: Tool): Record<string, unknown> {
   return out
 }
 
-/** Starter prompt fields filtered to only those keys currently empty in `existing`.
- *  `blankOnly` keys (such as below-the-fold `soundscape`/`music` examples) are included only when
- *  `includeBlankOnly` is true (brand-new blank boxes), never on tool swaps or `madeFrom` drops. */
-export function emptyStarterPromptFields(
-  tool: Tool,
-  existing: Record<string, unknown>,
-  includeBlankOnly = false,
-): Record<string, unknown> {
-  const spec = PROMPT_TEMPLATES[canonicalToolId(tool.id)]
-  const blankOnly = includeBlankOnly ? null : new Set(spec?.blankOnly ?? [])
-  const starters = starterPromptFields(tool)
-  const out: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(starters)) {
-    if (blankOnly?.has(key)) continue
-    const schemaField = tool.fields.find((field) => field.field === key)
-    if (isEmptyPromptFieldValue(existing[key], schemaField)) out[key] = value
-  }
-  return out
-}
-
 /** On-demand starter example text for one prompt/words field (e.g. `instructions`, `beats.0.description`, `soundscape`). */
 export function promptStarter(toolId: string | null | undefined, place: string): string | undefined {
   const starter = PROMPT_TEMPLATES[canonicalToolId(toolId)]?.starter

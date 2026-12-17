@@ -82,17 +82,6 @@ export function slowWords(machine: Machine): string[] {
   return (status.heat ?? []).map((hot) => `${heldBy(hot)} ${heatWords(hot)}`)
 }
 
-export const stateClass = (machine: Machine) =>
-  machine.end_failed || machine.end_unconfirmed || (machine.broken && machine.state !== "ended")
-    ? "s-bad"
-    : machine.state === "ready"
-      ? "s-current"
-      : machine.state === "booting" || machine.state === "ending"
-        ? "s-making"
-        : machine.state === "stopped"
-          ? "s-missing"
-          : "s-queued"
-
 export const kindWords = (machine: Machine) =>
   machine.kind === "local" ? "This computer" : machine.kind === "peer" ? "Peer computer" : "Rental"
 

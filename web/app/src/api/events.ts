@@ -1,4 +1,4 @@
-import type { ProjectShowRefusal, ProjectShowReply, StreamEvent } from "./calcifer"
+import type { ProjectEventCursor, ProjectShowRefusal, ProjectShowReply, StreamEvent } from "./calcifer"
 import { signal } from "../ui/signal"
 import { ApiError, type Client } from "./client"
 
@@ -8,9 +8,9 @@ export type Health =
   | { state: "reconnecting"; attempt: number }
   | { state: "signed_out" }
 
-/** What a tab shows: a project, whether a machine's view, where runs of no project show (installs, updates), and whether machines' GPU
+/** What a tab shows: a project, its cached cursor (`have`), whether a machine's view, where runs of no project show (installs, updates), and whether machines' GPU
  *  use (cl-1191). */
-type Presence = { tab: string; project: string | null; revision: number; machines: boolean; gpus?: boolean }
+type Presence = { tab: string; project: string | null; have?: ProjectEventCursor | null; revision: number; machines: boolean; gpus?: boolean }
 type Acknowledged = Presence & { stream: string; refusal?: ProjectShowRefusal }
 type Waiter = { project: string; done(): void; fail(error: unknown): void }
 type Confirmed = { stream: string; key: string; readers: number; reply: ProjectShowReply }
@@ -70,6 +70,8 @@ export class EventStream {
   private alive: Promise<void>
   /** The project this tab shows. */
   private showing: string | null = null
+  /** Per-project cursor this tab's cached copy stands at (cl-1360). Cleared on vault lock. */
+  private cursors = new Map<string, ProjectEventCursor>()
   /** This tab shows a machine's view. */
   private machines = false
   /** This tab shows machines' GPU use. */
@@ -109,6 +111,30 @@ export class EventStream {
         return new Promise<void>(() => {})
       })
     })
+  }
+
+  /** Updates this tab's cached cursor for `project` (`null` clears it on lock/retirement, cl-1360). */
+  setCursor(project: string, cursor: ProjectEventCursor | null | undefined) {
+    if (!cursor) {
+      this.cursors.delete(project)
+      return
+    }
+    const prev = this.cursors.get(project)
+    if (prev && prev.generation === cursor.generation && prev.sequence >= cursor.sequence) return
+    this.cursors.set(project, cursor)
+  }
+
+  /** Re-sends `PUT /v1/events/{stream}` with current `have` cursors after a `resync` (cl-1360). */
+  resync() {
+    this.readers++
+    this.told = null
+    if (this.showing) {
+      this.revision++
+      if (this.holding) this.heard(this.presence())
+      else this.announce()
+    } else if (this.holding) {
+      void this.tell()
+    }
   }
 
   /** This tab shows `project`, or none. */
@@ -186,7 +212,14 @@ export class EventStream {
   }
 
   private presence(): Presence {
-    return { tab: this.tab, project: this.showing, revision: this.revision, machines: this.machines, gpus: this.gpus }
+    return {
+      tab: this.tab,
+      project: this.showing,
+      have: this.showing ? (this.cursors.get(this.showing) ?? null) : null,
+      revision: this.revision,
+      machines: this.machines,
+      gpus: this.gpus,
+    }
   }
 
   private announce() {
@@ -257,9 +290,33 @@ export class EventStream {
     if (this.telling || !this.stream || !this.following || this.following.signal.aborted) return
     const snapshot = [...this.shown.values()]
     const projects = [...new Set(snapshot.flatMap(({ project }) => project === null ? [] : [project]))].sort()
+    const have: Record<string, ProjectEventCursor> = {}
+    const tabRevs: string[] = []
+    for (const project of projects) {
+      let lowest: ProjectEventCursor | null = null
+      const revs: string[] = []
+      for (const one of snapshot) {
+        if (one.project !== project) continue
+        revs.push(`${one.tab}:${one.revision}`)
+        if (!one.have) continue
+        if (!lowest) {
+          lowest = one.have
+        } else if (lowest.generation !== one.have.generation) {
+          // Different generations across tabs: prefer the one that isn't the newest so Calcifer
+          // sends `{whole: true, cursor}` (which up-to-date tabs ignore cleanly).
+          if (one.have.sequence < lowest.sequence) lowest = one.have
+        } else if (one.have.sequence < lowest.sequence) {
+          lowest = one.have
+        }
+      }
+      if (lowest) have[project] = lowest
+      revs.sort()
+      tabRevs.push(`${project}[${revs.join(",")}]`)
+    }
     const machines = snapshot.some((one) => one.machines)
     const gpus = snapshot.some((one) => one.gpus)
-    const key = `${projects.join()}${machines ? " machines" : ""}${gpus ? " gpus" : ""}`
+    const haveKey = JSON.stringify(have)
+    const key = `${tabRevs.join(";")}|${haveKey}${machines ? " machines" : ""}${gpus ? " gpus" : ""}`
     const stream = this.stream
     const readers = this.readers
     if (this.told?.stream === stream && this.told.key === key && this.told.readers === readers) {
@@ -268,7 +325,7 @@ export class EventStream {
     }
     this.telling = true
     try {
-      const reply = await this.client.show(stream, projects, machines, gpus, this.following.signal)
+      const reply = await this.client.show(stream, projects, machines, gpus, this.following.signal, have)
       if (this.stream === stream && this.readers === readers) {
         this.told = { stream, key, readers, reply }
         this.confirm(snapshot, this.told)
@@ -313,6 +370,10 @@ export class EventStream {
     if (event.type === "project.vault") {
       this.readers++
       this.told = null
+      if (event.state !== "unlocked") {
+        // Immediately purge cached cursor on lock/plain transition so we never replay stale state (cl-1066, cl-1360).
+        this.cursors.delete(event.id)
+      }
       if (this.showing === event.id) {
         this.revision++
         this.acknowledged = null
@@ -388,9 +449,11 @@ export class EventStream {
           if (!event) return
           if (event.type === "hello") {
             live = true
-            // A new stream holds nothing open yet.
+            // A new stream holds nothing open yet: re-announce every tab's current `have` so Calcifer replays or sends `whole: true`.
             this.stream = event.stream ?? null
             this.told = null
+            this.shown.set(this.tab, this.presence())
+            this.channel.postMessage({ who: true } satisfies Shared)
             this.say({ state: "live" })
             void this.tell()
           }

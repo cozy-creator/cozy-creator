@@ -2,6 +2,7 @@ import { type FocusEvent, type KeyboardEvent, useEffect, useRef, useState } from
 import { ApiError } from "../api/client"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
+import { say } from "../ui/notes"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
 import { canAutoDescribeAsset, formatVlmError, showAssetDescription } from "./rewrite"
@@ -24,7 +25,6 @@ export function AssetDescription({ name, view }: { name: string; view: NodeRecor
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState("")
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
   const [justDescribed, setJustDescribed] = useState<{ asset: string; base: string; text: string } | null>(null)
 
   const containerRef = useRef<HTMLDivElement>(null)
@@ -51,7 +51,6 @@ export function AssetDescription({ name, view }: { name: string; view: NodeRecor
     abortRef.current = null
     setEditing(false)
     setBusy(false)
-    setError(null)
     setJustDescribed(null)
   }, [name])
 
@@ -77,7 +76,6 @@ export function AssetDescription({ name, view }: { name: string; view: NodeRecor
       : storeDescription
 
   const openEditor = () => {
-    setError(null)
     setDraft(shownDescription)
     setEditing(true)
   }
@@ -85,7 +83,6 @@ export function AssetDescription({ name, view }: { name: string; view: NodeRecor
   const commitEdit = () => {
     const next = draft.trim()
     setEditing(false)
-    setError(null)
     if (next === shownDescription.trim()) return
     // Abort any in-flight auto-describe so a late response never overwrites a manual edit.
     if (abortRef.current) {
@@ -134,7 +131,6 @@ export function AssetDescription({ name, view }: { name: string; view: NodeRecor
     const controller = new AbortController()
     abortRef.current = controller
     setBusy(true)
-    setError(null)
 
     const shown = shownOf(view)
     const body = shown && !shown.absent && shown.number !== undefined ? { version: shown.number } : {}
@@ -157,7 +153,7 @@ export function AssetDescription({ name, view }: { name: string; view: NodeRecor
         : caught instanceof Error
           ? caught.message
           : "Couldn't auto-describe this image."
-      setError(message)
+      say(message, caught)
     } finally {
       if (mountedRef.current && requestIdRef.current === reqId) {
         abortRef.current = null
@@ -221,20 +217,6 @@ export function AssetDescription({ name, view }: { name: string; view: NodeRecor
             onClick={openEditor}
           >
             {shownDescription || "Add description…"}
-          </button>
-        </div>
-      )}
-      {error && (
-        <div className="desc-error" role="alert">
-          <span>{error}</span>
-          <button
-            type="button"
-            className="prompt-rewrite-dismiss canvas-control"
-            aria-label="Dismiss description error"
-            title="Dismiss"
-            onClick={() => setError(null)}
-          >
-            <Icon name="close" />
           </button>
         </div>
       )}

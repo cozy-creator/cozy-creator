@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 import { Link } from "react-router-dom"
 import type { Ahead, Machine, Operation, Run } from "../api/calcifer"
 import { machinesQuery, runQuery } from "../api/queries"
@@ -7,7 +7,7 @@ import { useConnection } from "../app/Connection"
 import { useTo } from "../app/project"
 import { useNow } from "../panels/common"
 import { anchorOf, boxWaitWords, useInstalling, useWaitsOn } from "../panels/machines/activity"
-import { ordinal, percentOf } from "../panels/format"
+import { ordinal } from "../panels/format"
 import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
 import { useSignal } from "../ui/signal"
 import { isRenderAsked, isRenderCanceling, type NodeRecord } from "./CanvasStore"
@@ -208,21 +208,6 @@ function faceNow(seen: Seen): Face {
   return face("work", run.machine_state === "preparing" ? "Preparing" : "Starting")
 }
 
-/** How far the whole job is, by line 1's numbers: first what's passed of what it has taken and has left, then each moment moves it that
- *  moment's share of the time left over what it has still to go. It never goes back while it's the same run, a longer estimate slows it,
- *  and one that was too short never pins it near its end: it reaches the end as the estimate does. None until there's an estimate; no
- *  time left while it still runs (it ran past what was expected) says nothing, and it holds. */
-function useWhole(run: Run | undefined, since: number | undefined, left: number | undefined): number | undefined {
-  const held = useRef<{ run: number; fraction: number; since: number } | null>(null)
-  if (!run || since === undefined || left === undefined) return undefined
-  const was = held.current?.run === run.number ? held.current : null
-  if (!was && left <= 0) return undefined
-  const passed = was ? Math.max(0, since - was.since) : 0
-  const fraction = !was ? Math.max(0, since) / (Math.max(0, since) + left) : left > 0 ? was.fraction + ((1 - was.fraction) * passed) / (passed + left) : was.fraction
-  held.current = { run: run.number, fraction: Math.min(0.99, fraction), since }
-  return held.current.fraction
-}
-
 /** A box waiting its turn, by what its machine prepares for it meanwhile (cl-905): its own install and download, on the machine it will
  *  run on, never another box's render. */
 function prepared(state: string, row?: Ahead): Face {
@@ -342,32 +327,5 @@ export function RunDone({ view, number }: { view: NodeRecord; number: number }) 
         </b>
       </p>
     </div>
-  )
-}
-
-/** At rest, how far the whole job is, as a thin meter along the top of its box (cl-928; Paul, 11-12: at the top): line 1's numbers, drawn
- *  only once there's an estimate. Focus has the lines alone. */
-export function RunMeter({ view, number }: { view: NodeRecord; number?: number }) {
-  const { client } = useConnection()
-  const store = useCanvasStore()
-  const later = number !== undefined && number !== view.run?.number
-  const { data } = useQuery({ ...runQuery(client, store.projectId ?? "", number ?? 0), enabled: Boolean(store.projectId && later) })
-  const run = later ? data : view.run
-  const now = useNow(run !== undefined && leftOf(run) !== undefined)
-  const since = run ? (now - run.created_at_ms) / 1000 : undefined
-  const whole = useWhole(run, since, run ? leftOf(run) : undefined)
-  if (isRenderCanceling(view) || run?.cancel_requested || run?.status === "canceled" || run?.status === "failed") return null
-  if (whole === undefined) {
-    if (!run || settled(run)) return null
-    return (
-      <span className="tile-meter indeterminate" role="progressbar" aria-label="Working">
-        <i />
-      </span>
-    )
-  }
-  return (
-    <span className="tile-meter" role="progressbar" aria-label="Overall progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percentOf(whole)}>
-      <i style={{ transform: `scaleX(${whole})` }} />
-    </span>
   )
 }

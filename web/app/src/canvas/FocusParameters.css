@@ -236,35 +236,6 @@
   height: 13px;
   flex: none;
 }
-.prompt-rewrite-error,
-.desc-error {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--bad);
-  font: var(--tiny) / 1.35 var(--sans);
-}
-.prompt-rewrite-dismiss {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  flex: none;
-}
-.prompt-rewrite-dismiss:hover {
-  background: var(--tint);
-}
-.prompt-rewrite-dismiss .icon {
-  width: 12px;
-  height: 12px;
-}
 
 /* Original <-> Enhanced prompt accordion (#4502): single active editor view with collapsed toggle bar. */
 .prompt-accordion-bar {
@@ -1301,14 +1272,6 @@
   font: var(--w-heading) 15px / 1.25 var(--sans);
   color: var(--ink);
 }
-.auto-route-router-tag {
-  padding: 2px 7px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--tint);
-  color: var(--mute);
-  font: 500 12px / 1.2 var(--mono);
-}
 .auto-route-close {
   width: 28px;
   height: 28px;
@@ -1343,15 +1306,6 @@
   font-weight: var(--w-heading);
   color: var(--ink);
 }
-.auto-route-code {
-  padding: 1px 6px;
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  background: var(--card);
-  color: var(--ink);
-  font: 12px / 1.35 var(--mono);
-  word-break: break-word;
-}
 .auto-route-loras {
   list-style: none;
   margin: 0;
@@ -1374,19 +1328,6 @@
   color: var(--mute);
   font: 600 12px / 1.25 var(--mono);
   font-variant-numeric: tabular-nums;
-}
-.auto-route-params {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-.auto-route-param-pill {
-  padding: 2px 7px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--tint);
-  color: var(--ink);
-  font: 12px / 1.25 var(--mono);
 }
 .auto-route-section {
   display: flex;
@@ -1411,11 +1352,6 @@
 }
 .auto-route-negative {
   background: color-mix(in srgb, var(--field) 84%, var(--tint));
-}
-.auto-route-rationale {
-  margin: 0;
-  color: var(--mute);
-  font: 13px / 1.45 var(--sans);
 }
 .auto-route-warnings {
   list-style: none;
@@ -1491,10 +1427,6 @@
 :root[data-theme="dark"] .auto-route-pill:hover,
 :root[data-theme="dark"] .auto-route-pill[aria-expanded="true"] {
   background: var(--card2);
-}
-:root[data-theme="dark"] .auto-route-code {
-  background: var(--card2);
-  border-color: var(--line2);
 }
 :root[data-theme="dark"] .auto-route-warnings {
   background: color-mix(in srgb, var(--ood) 14%, var(--card2));
