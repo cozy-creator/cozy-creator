@@ -643,6 +643,20 @@ pub(crate) fn select_best_strassen_tag_for_channel(
     releases_json: &str,
     channel: &ReleaseChannel,
 ) -> Result<String, ProvisionError> {
+    let mut candidates = select_candidate_tags_for_channel(releases_json, channel)?;
+    Ok(candidates.remove(0))
+}
+
+/// Returns ordered candidate Strassen release tags for `channel` from GitHub's releases JSON array.
+///
+/// The first entry matches [`select_best_strassen_tag_for_channel`]; on `ReleaseChannel::RcDev`,
+/// if a `strassen-v*` tag is chosen first and a `strassen-rc-*` release also exists, the matching
+/// `strassen-rc-*` tag is appended as a fallback candidate in case the `strassen-v*` release fails
+/// attestation or ABI checks.
+fn select_candidate_tags_for_channel(
+    releases_json: &str,
+    channel: &ReleaseChannel,
+) -> Result<Vec<String>, ProvisionError> {
     #[derive(Deserialize)]
     struct GitHubAsset {
         name: String,
@@ -688,36 +702,47 @@ pub(crate) fn select_best_strassen_tag_for_channel(
     v_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     rc_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
+    let mut ordered: Vec<String> = Vec::new();
+    let mut push_unique = |tag: &str| {
+        if !ordered.iter().any(|existing| existing == tag) {
+            ordered.push(tag.to_owned());
+        }
+    };
+
     if let Some(pref) = channel.preferred_minor().and_then(parse_major_minor) {
         if let Some((_, tag)) = v_candidates
             .iter()
             .find(|((maj, min, _, _), _)| (*maj, *min) == pref)
         {
-            return Ok(tag.clone());
+            push_unique(tag);
         }
         if matches!(channel, ReleaseChannel::RcDev { .. }) {
             if let Some((_, tag)) = rc_candidates
                 .iter()
                 .find(|((maj, min, _), _)| (*maj, *min) == pref)
             {
-                return Ok(tag.clone());
+                push_unique(tag);
             }
         }
     }
 
     if let Some((_, tag)) = v_candidates.first() {
-        return Ok(tag.clone());
+        push_unique(tag);
     }
     if matches!(channel, ReleaseChannel::RcDev { .. }) {
         if let Some((_, tag)) = rc_candidates.first() {
-            return Ok(tag.clone());
+            push_unique(tag);
         }
     }
 
-    Err(ProvisionError::new(
-        "release_not_found",
-        "no published strassen-v* release with STRASSEN-SHA256SUMS found in GitHub releases",
-    ))
+    if ordered.is_empty() {
+        return Err(ProvisionError::new(
+            "release_not_found",
+            "no published Strassen release with STRASSEN-SHA256SUMS found in GitHub releases",
+        ));
+    }
+
+    Ok(ordered)
 }
 
 fn parse_strassen_rc_semver(tag: &str) -> Option<(u64, u64, u64)> {
@@ -985,56 +1010,18 @@ where
     // Phase A: Provision missing (or outdated when `force` is true) base llama/metallib/DLL and/or
     // per-SM CUDA sidecars from a verified `strassen-v*` (or pinned/Hub `strassen-rc-*`) release.
     if !completeness.is_complete() || force {
-        let phase_a = (|| -> Result<(String, String, Vec<String>), ProvisionError> {
-            let tag = match pinned_tag.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(explicit) => normalize_hub_strassen_tag(explicit).ok_or_else(|| {
-                    ProvisionError::new(
-                        "invalid_release_tag",
-                        format!(
-                            "invalid Strassen release tag {explicit:?} (expected strassen-v* or strassen-rc-*)"
-                        ),
-                    )
-                })?,
-                None => {
-                    let mut hub_tag: Option<String> = None;
-                    if let Some(software_url) = hub_software_url.map(str::trim).filter(|s| !s.is_empty()) {
-                        match transport.get_text(software_url) {
-                            Ok(Some(body)) => {
-                                hub_tag = resolve_tag_from_hub_software(&body);
-                                if let Some(ref resolved) = hub_tag {
-                                    tracing::debug!(
-                                        target: crate::config::MACHINE,
-                                        tag = %resolved,
-                                        url = %software_url,
-                                        "resolved Strassen sidecar release tag from TensorHub /v1/software"
-                                    );
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                tracing::debug!(
-                                    target: crate::config::MACHINE,
-                                    url = %software_url,
-                                    "TensorHub /v1/software lookup skipped (falling back to GitHub releases): {err}"
-                                );
-                            }
-                        }
-                    }
-                    match hub_tag {
-                        Some(resolved) => resolved,
-                        None => {
-                            let json = transport.get_text(releases_api_url)?.ok_or_else(|| {
-                                ProvisionError::new(
-                                    "release_not_found",
-                                    format!("{releases_api_url} returned 404"),
-                                )
-                            })?;
-                            select_best_strassen_tag_for_channel(&json, channel)?
-                        }
-                    }
-                }
-            };
+        let is_tag_fallback_error = |err: &ProvisionError| -> bool {
+            matches!(
+                err.code,
+                "unattested"
+                    | "sums_missing"
+                    | "release_not_found"
+                    | "sidecar_abi_mismatch"
+                    | "binary_incompatible"
+            )
+        };
 
+        let install_tag = |tag: String| -> Result<(String, String, Vec<String>, Vec<String>), ProvisionError> {
             let base_url = match release_base_override {
                 Some(custom) => format!("{}/{tag}", custom.trim_end_matches('/')),
                 None => release::strassen_dir(&tag)
@@ -1044,14 +1031,14 @@ where
             let sums = transport.get_text(&sums_url)?.ok_or_else(|| {
                 ProvisionError::new(
                     "sums_missing",
-                    format!("{sums_url} returned 404"),
+                    format!("Strassen release {tag} is missing its checksum manifest ({sums_url})."),
                 )
             })?;
             let bundles_url = format!("{base_url}/STRASSEN-SHA256SUMS.sigstore.jsonl");
             let bundles = transport.get_text(&bundles_url)?.ok_or_else(|| {
                 ProvisionError::new(
                     "unattested",
-                    format!("{bundles_url} returned 404"),
+                    format!("Strassen release {tag} is missing its Sigstore attestation bundle ({bundles_url})."),
                 )
             })?;
             let signer = verify_release_sums(&tag, &sums, &bundles_url, &bundles)?;
@@ -1066,7 +1053,9 @@ where
             let _cleanup = StagingCleanup(staging_dir.clone());
             let extract_dir = staging_dir.join("extracted");
 
-            let mut swap_items: Vec<StrassenSwapItem> = Vec::new();
+            let mut runtime_items: Vec<StrassenSwapItem> = Vec::new();
+            let mut sidecar_items: Vec<StrassenSwapItem> = Vec::new();
+            let mut unavailable_sms: Vec<String> = Vec::new();
             let runtime_stamp = dirs.lib_dir.join(".strassen-runtime.sha256");
             let need_runtime = if !completeness.missing_runtime_items.is_empty() {
                 true
@@ -1125,7 +1114,7 @@ where
                         StrassenFileKind::Executable => dirs.bin_dir.join(&entry.name),
                         StrassenFileKind::Library => dirs.lib_dir.join(&entry.name),
                     };
-                    swap_items.push(StrassenSwapItem {
+                    runtime_items.push(StrassenSwapItem {
                         name: entry.name,
                         kind: entry.kind,
                         staged: entry.path,
@@ -1156,7 +1145,7 @@ where
                         asset = %remote_asset,
                         "no prebuilt CUDA kernel sidecar `{remote_asset}` in Strassen release {tag}; skipping {sm}"
                     );
-                    report.unavailable_sm_arches.push(sm.clone());
+                    unavailable_sms.push(sm.clone());
                     continue;
                 };
                 let target_path = dirs.lib_dir.join(&local_name);
@@ -1192,7 +1181,7 @@ where
                         },
                     )?;
                 }
-                swap_items.push(StrassenSwapItem {
+                sidecar_items.push(StrassenSwapItem {
                     name: local_name.clone(),
                     kind: StrassenFileKind::Library,
                     staged: staged_sidecar,
@@ -1201,7 +1190,7 @@ where
                 });
             }
 
-            if !swap_items.is_empty() {
+            if !runtime_items.is_empty() || !sidecar_items.is_empty() {
                 let mut lib_dir_bufs = Vec::new();
                 if extract_dir.is_dir() {
                     lib_dir_bufs.push(extract_dir.clone());
@@ -1214,10 +1203,60 @@ where
                     }
                 }
                 let lib_dirs: Vec<&Path> = lib_dir_bufs.iter().map(PathBuf::as_path).collect();
-                for item in &swap_items {
+
+                let mut runtime_err: Option<ProvisionError> = None;
+                for item in &runtime_items {
                     if item.symlink_target.is_none() {
-                        validate_item(item, &lib_dirs)?;
+                        if let Err(err) = validate_item(item, &lib_dirs) {
+                            runtime_err = Some(err);
+                            break;
+                        }
                     }
+                }
+
+                let mut valid_sidecars: Vec<StrassenSwapItem> = Vec::with_capacity(sidecar_items.len());
+                let mut sidecar_err: Option<ProvisionError> = None;
+                for item in sidecar_items {
+                    if item.symlink_target.is_none() {
+                        match validate_item(&item, &lib_dirs) {
+                            Ok(()) => valid_sidecars.push(item),
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: crate::config::MACHINE,
+                                    tag = %tag,
+                                    item = %item.name,
+                                    "skipping incompatible CUDA sidecar from Strassen release {tag}: {err}"
+                                );
+                                if sidecar_err.is_none() {
+                                    sidecar_err = Some(err);
+                                }
+                            }
+                        }
+                    } else {
+                        valid_sidecars.push(item);
+                    }
+                }
+
+                let mut swap_items: Vec<StrassenSwapItem> = Vec::new();
+                match runtime_err {
+                    None => swap_items.extend(runtime_items),
+                    Some(err) if !valid_sidecars.is_empty() => {
+                        tracing::warn!(
+                            target: crate::config::MACHINE,
+                            tag = %tag,
+                            "skipping incompatible runtime archive from Strassen release {tag}; installing valid CUDA sidecars only: {err}"
+                        );
+                        installed_runtime_sha = None;
+                    }
+                    Some(err) => return Err(err),
+                }
+                swap_items.extend(valid_sidecars);
+
+                if swap_items.is_empty() {
+                    if let Some(err) = sidecar_err {
+                        return Err(err);
+                    }
+                    return Ok((tag, signer, Vec::new(), unavailable_sms));
                 }
 
                 let backups = backup_strassen_targets(&swap_items).map_err(|e| {
@@ -1231,28 +1270,129 @@ where
                     let _ = platform::durable::replace(&runtime_stamp, sha.as_bytes(), 0o644);
                 }
 
-                Ok((tag, signer, swap_items.into_iter().map(|i| i.name).collect()))
+                Ok((
+                    tag,
+                    signer,
+                    swap_items.into_iter().map(|i| i.name).collect(),
+                    unavailable_sms,
+                ))
             } else {
-                Ok((tag, signer, Vec::new()))
+                Ok((tag, signer, Vec::new(), unavailable_sms))
             }
+        };
+
+        let phase_a = (|| -> Result<(String, String, Vec<String>, Vec<String>), ProvisionError> {
+            if let Some(explicit) = pinned_tag.map(str::trim).filter(|s| !s.is_empty()) {
+                let tag = normalize_hub_strassen_tag(explicit).ok_or_else(|| {
+                    ProvisionError::new(
+                        "invalid_release_tag",
+                        format!(
+                            "invalid Strassen release tag {explicit:?} (expected strassen-v* or strassen-rc-*)"
+                        ),
+                    )
+                })?;
+                return install_tag(tag);
+            }
+
+            let mut tried_hub_tag: Option<String> = None;
+            let mut first_err: Option<ProvisionError> = None;
+            if let Some(software_url) = hub_software_url.map(str::trim).filter(|s| !s.is_empty()) {
+                match transport.get_text(software_url) {
+                    Ok(Some(body)) => {
+                        if let Some(resolved) = resolve_tag_from_hub_software(&body) {
+                            tracing::debug!(
+                                target: crate::config::MACHINE,
+                                tag = %resolved,
+                                url = %software_url,
+                                "resolved Strassen sidecar release tag from TensorHub /v1/software"
+                            );
+                            match install_tag(resolved.clone()) {
+                                Ok(ok) => return Ok(ok),
+                                Err(err) if is_tag_fallback_error(&err) => {
+                                    tracing::warn!(
+                                        target: crate::config::MACHINE,
+                                        tag = %resolved,
+                                        "Strassen release {resolved} from TensorHub could not be used ({err}); checking GitHub releases for a newer verified release"
+                                    );
+                                    tried_hub_tag = Some(resolved);
+                                    first_err = Some(err);
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::debug!(
+                            target: crate::config::MACHINE,
+                            url = %software_url,
+                            "TensorHub /v1/software lookup skipped (falling back to GitHub releases): {err}"
+                        );
+                    }
+                }
+            }
+
+            let json = match transport.get_text(releases_api_url) {
+                Ok(Some(json)) => json,
+                Ok(None) => {
+                    return Err(first_err.unwrap_or_else(|| {
+                        ProvisionError::new(
+                            "release_not_found",
+                            format!("{releases_api_url} returned 404"),
+                        )
+                    }));
+                }
+                Err(err) => return Err(first_err.unwrap_or(err)),
+            };
+            let candidates = match select_candidate_tags_for_channel(&json, channel) {
+                Ok(candidates) => candidates,
+                Err(err) => return Err(first_err.unwrap_or(err)),
+            };
+
+            for candidate in candidates {
+                if tried_hub_tag.as_deref() == Some(candidate.as_str()) {
+                    continue;
+                }
+                match install_tag(candidate.clone()) {
+                    Ok(ok) => return Ok(ok),
+                    Err(err) if is_tag_fallback_error(&err) => {
+                        tracing::warn!(
+                            target: crate::config::MACHINE,
+                            tag = %candidate,
+                            "Strassen release {candidate} could not be used ({err}); trying next candidate if available"
+                        );
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            Err(first_err.unwrap_or_else(|| {
+                ProvisionError::new(
+                    "release_not_found",
+                    "no verified Strassen release could be installed",
+                )
+            }))
         })();
 
         match phase_a {
-            Ok((tag, signer, items)) => {
+            Ok((tag, signer, items, unavailable_sms)) => {
                 report.release_tag = Some(tag);
                 report.signer = Some(signer);
                 report.installed_items.extend(items);
+                report.unavailable_sm_arches.extend(unavailable_sms);
             }
             Err(err)
-                if err.code == "sidecar_abi_mismatch"
-                    && completeness.missing_runtime_items.is_empty()
+                if is_tag_fallback_error(&err)
                     && !completeness.missing_sm_arches.is_empty()
                     && pinned_tag.map(str::trim).filter(|s| !s.is_empty()).is_none()
                     && target == "x86_64-unknown-linux-gnu" =>
             {
-                // The latest `strassen-v*` release still carries an older sidecar ABI. Fall back
-                // to `strassen-rc-dev` in `sidecars_only` mode (never touching manually hot-swapped
-                // `cozy-llama`) when running on an RcDev channel.
+                // The latest `strassen-v*` release failed attestation/ABI/compatibility checks.
+                // Fall back to attested `strassen-rc-dev` in `sidecars_only` mode (never touching
+                // manually hot-swapped `cozy-llama`) when running on an RcDev channel.
                 if let ReleaseChannel::RcDev { rc_minor } = channel {
                     let healed = sync_rc_dev_local(
                         rc_dev_base_url,
@@ -1502,19 +1642,39 @@ where
         }
     }
     let lib_dirs: Vec<&Path> = lib_dir_bufs.iter().map(PathBuf::as_path).collect();
-    for item in &swap_items {
-        validate_item(item, &lib_dirs)?;
+    let mut valid_items = Vec::with_capacity(swap_items.len());
+    let mut first_err: Option<ProvisionError> = None;
+    for item in swap_items {
+        match validate_item(&item, &lib_dirs) {
+            Ok(()) => valid_items.push(item),
+            Err(err) => {
+                tracing::warn!(
+                    target: crate::config::MACHINE,
+                    item = %item.name,
+                    "skipping incompatible strassen-rc-dev item during local sync: {err}"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if valid_items.is_empty() {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        return Ok(Vec::new());
     }
 
-    let backups = backup_strassen_targets(&swap_items).map_err(|e| {
+    let backups = backup_strassen_targets(&valid_items).map_err(|e| {
         ProvisionError::new("swap_backup_failed", format!("backup before swap failed: {e}"))
     })?;
-    swap_strassen_items(&swap_items, &backups).map_err(|e| {
+    swap_strassen_items(&valid_items, &backups).map_err(|e| {
         ProvisionError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
     })?;
-    cleanup_strassen_backups(&swap_items);
+    cleanup_strassen_backups(&valid_items);
 
-    Ok(swap_items.into_iter().map(|i| i.name).collect())
+    Ok(valid_items.into_iter().map(|i| i.name).collect())
 }
 
 /// Removes `.<name>-previous` backups left beside targets after an atomic swap has succeeded so
@@ -2103,7 +2263,7 @@ fn provision_error_to_api(err: ProvisionError) -> ::api::error::Error {
     let mut out = Error::new(kind, err.code, err.message);
     if kind == Kind::Unavailable {
         out = out
-            .remedy("Check your network connection and try again, or pin a release with COZY_STRASSEN_RELEASE_TAG=strassen-v...")
+            .remedy("Check your network connection and try again, or run `cozy doctor --install-gpu` to retry GPU sidecar setup.")
             .next("cozy doctor --install-gpu");
     }
     out
@@ -4042,5 +4202,214 @@ mod tests {
         .unwrap();
         assert!(report2.installed_items.is_empty());
         assert!(second_transport.downloads().is_empty());
+    }
+
+    #[test]
+    fn hub_unattested_tag_falls_back_to_newer_verified_github_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let lib_dir = tmp.path().join("lib");
+        let staging_parent = tmp.path().join("staging");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::write(bin_dir.join("cozy-llama"), b"llama").unwrap();
+        fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
+        fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
+        fs::write(lib_dir.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
+
+        let dirs = SidecarDirs {
+            bin_dir,
+            lib_dir: lib_dir.clone(),
+            extra_bin_dirs: vec![],
+            extra_lib_dirs: vec![],
+        };
+        let sm90_v16 = b"verified-sm90-v02916".to_vec();
+        let base_override = "https://example.test/releases/download";
+        let hub_url = "https://tensorhub.test/v1/software";
+
+        let transport = MockTransport::new();
+        // TensorHub still points to older strassen-v0.29.15 whose attestation fails.
+        transport.set_text(
+            hub_url,
+            Ok(Some(
+                r#"{"protocol_version":1,"cozy":"0.29.0","strassen":"0.29.15"}"#.into(),
+            )),
+        );
+        let v15_base = format!("{base_override}/strassen-v0.29.15");
+        transport.set_text(
+            format!("{v15_base}/STRASSEN-SHA256SUMS"),
+            Ok(Some(format!(
+                "{}  libstrassen_kernels_sm90-linux-x86_64.so\n",
+                sha256_bytes(b"old-sm90")
+            ))),
+        );
+        transport.set_text(
+            format!("{v15_base}/STRASSEN-SHA256SUMS.sigstore.jsonl"),
+            Ok(Some("{\"bad\":\"ref\"}\n".into())),
+        );
+
+        // GitHub releases has newer verified strassen-v0.29.16.
+        let releases_json = serde_json::json!([
+            {
+                "tag_name": "strassen-v0.29.16",
+                "draft": false,
+                "assets": [{"name": "STRASSEN-SHA256SUMS"}]
+            },
+            {
+                "tag_name": "strassen-v0.29.15",
+                "draft": false,
+                "assets": [{"name": "STRASSEN-SHA256SUMS"}]
+            }
+        ])
+        .to_string();
+        transport.set_text(RELEASES_API_URL, Ok(Some(releases_json)));
+        let v16_base = format!("{base_override}/strassen-v0.29.16");
+        transport.set_text(
+            format!("{v16_base}/STRASSEN-SHA256SUMS"),
+            Ok(Some(format!(
+                "{}  libstrassen_kernels_sm90-linux-x86_64.so\n",
+                sha256_bytes(&sm90_v16)
+            ))),
+        );
+        transport.set_text(
+            format!("{v16_base}/STRASSEN-SHA256SUMS.sigstore.jsonl"),
+            Ok(Some("{\"good\":\"tag-ref\"}\n".into())),
+        );
+        transport.set_blob(
+            format!("{v16_base}/libstrassen_kernels_sm90-linux-x86_64.so"),
+            sm90_v16.clone(),
+        );
+
+        let report = provision_with(
+            "x86_64-unknown-linux-gnu",
+            &GpuBackend::Cuda(vec!["sm90".into()]),
+            &select_release_channel("0.29.0", false),
+            false,
+            None,
+            Some(hub_url),
+            RELEASES_API_URL,
+            Some(base_override),
+            "https://example.test/rc-dev",
+            false,
+            &dirs,
+            &staging_parent,
+            &transport,
+            |tag, _, _, _| {
+                if tag == "strassen-v0.29.15" {
+                    Err(ProvisionError::new(
+                        "unattested",
+                        "signed on refs/heads/rc/0.29.0 instead of refs/tags/strassen-v0.29.15",
+                    ))
+                } else {
+                    Ok("verified-v16".into())
+                }
+            },
+            |_, _, _| Ok("unused".into()),
+            |_, _| Ok(()),
+        )
+        .expect("must fall back from unattested Hub tag to newer verified GitHub release");
+
+        assert_eq!(report.release_tag.as_deref(), Some("strassen-v0.29.16"));
+        assert_eq!(report.installed_items, vec!["libstrassen_kernels_sm90.so"]);
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            sm90_v16
+        );
+    }
+
+    #[test]
+    fn incompatible_cozy_llama_in_rc_dev_does_not_block_valid_sm_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let lib_dir = tmp.path().join("lib");
+        let staging_parent = tmp.path().join("staging");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let baked_llama = b"baked-llama";
+        let old_sm90 = b"stale-sm90";
+        let bad_llama = b"incompatible-llama";
+        let good_sm90 = b"good-sm90-v1";
+        fs::write(bin_dir.join("cozy-llama"), baked_llama).unwrap();
+        fs::write(lib_dir.join("libllama.so.0"), b"llama").unwrap();
+        fs::write(lib_dir.join("libggml.so.0"), b"ggml").unwrap();
+        fs::write(lib_dir.join("libggml-cuda.so.0"), b"ggml-cuda").unwrap();
+        fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), old_sm90).unwrap();
+
+        let dirs = SidecarDirs {
+            bin_dir: bin_dir.clone(),
+            lib_dir: lib_dir.clone(),
+            extra_bin_dirs: vec![],
+            extra_lib_dirs: vec![],
+        };
+        let rc_base = "https://github.com/cozy-creator/cozy-creator/releases/download/strassen-rc-dev";
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "rc_branch": "rc/0.29.0",
+            "commit": "abcdef12",
+            "target": "x86_64-unknown-linux-gnu",
+            "binaries": {
+                "cozy-llama": {
+                    "sha256": sha256_bytes(bad_llama),
+                    "url": format!("{rc_base}/cozy-llama-abcdef12-linux-x86_64"),
+                    "kind": "executable"
+                },
+                "libstrassen_kernels_sm90.so": {
+                    "sha256": sha256_bytes(good_sm90),
+                    "url": format!("{rc_base}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
+                    "kind": "library"
+                }
+            }
+        })
+        .to_string();
+
+        let transport = MockTransport::new();
+        transport.set_text(format!("{rc_base}/{MANIFEST_ASSET}"), Ok(Some(manifest)));
+        transport.set_text(
+            format!("{rc_base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("{\"bundle\":true}\n".into())),
+        );
+        transport.set_blob(
+            format!("{rc_base}/cozy-llama-abcdef12-linux-x86_64"),
+            bad_llama.to_vec(),
+        );
+        transport.set_blob(
+            format!("{rc_base}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
+            good_sm90.to_vec(),
+        );
+
+        let updated = sync_rc_dev_local(
+            rc_base,
+            "x86_64-unknown-linux-gnu",
+            &GpuBackend::Cuda(vec!["sm90".into()]),
+            Some("0.29.0"),
+            false,
+            None,
+            false,
+            &dirs,
+            &staging_parent,
+            &transport,
+            &|_, _, _| Ok("verified-rc-dev".into()),
+            &|item, _| {
+                if item.name == "cozy-llama" {
+                    Err(ProvisionError::new(
+                        "binary_incompatible",
+                        "cozy-llama: unexpected argument '--self-check'",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            &|_, _| Ok(()),
+        )
+        .expect("incompatible cozy-llama must not block valid SM90 sidecar");
+
+        assert_eq!(updated, vec!["libstrassen_kernels_sm90.so"]);
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            good_sm90
+        );
+        assert_eq!(fs::read(bin_dir.join("cozy-llama")).unwrap(), baked_llama);
     }
 }

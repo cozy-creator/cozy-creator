@@ -139,7 +139,7 @@ pub(super) async fn answered(State(api): State<Arc<Api>>, mut request: Request, 
     let Some(key) = key else { return next.run(request).await };
     match tokio::spawn(crate::api::carry_ignored(async move { let _activity = activity; keyed(api, key, request, next).await })).await {
         Ok(response) => response,
-        Err(error) => Refusal(Error::new(Kind::Internal, "write_failed", format!("a write's task ended: {error}"))).into_response(),
+        Err(error) => Refusal(Error::new(Kind::Internal, "write_failed", format!("Saving changes failed unexpectedly: {error}"))).into_response(),
     }
 }
 
@@ -271,7 +271,7 @@ async fn keep_created(api: &Arc<Api>, key: &str, digest: String, response: Respo
     let (parts, body) = response.into_parts();
     let bytes = match to_bytes(body, MOST).await {
         Ok(bytes) => bytes,
-        Err(_) => return Refusal(Error::new(Kind::Internal, "answer_unread", "the creation reply could not be read")).into_response(),
+        Err(_) => return Refusal(Error::new(Kind::Internal, "answer_unread", "Could not read the saved result for this request.")).into_response(),
     };
     if let Ok(opened) = serde_json::from_slice::<api::calcifer::project::Opened>(&bytes)
         && opened.recovery_secret.is_none()

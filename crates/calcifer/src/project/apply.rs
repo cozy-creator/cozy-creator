@@ -1748,7 +1748,7 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
     }
     let project = api.projects.get(&api, &id)?;
     let folder = &project.folder;
-    let document = folder.document().map_err(Refusal)?.ok_or_else(|| Refusal(Error::new(Kind::Validation, "project_crdt", "the canonical project document is missing")))?;
+    let document = folder.document().map_err(Refusal)?.ok_or_else(|| Refusal(Error::new(Kind::Validation, "project_crdt", "This project's document could not be found.")))?;
     let written = folder.written().map_err(Refusal)?;
     let lock = folder.lock().map_err(Refusal)?;
     let canvas_rows = folder.canvas().map_err(Refusal)?;
@@ -1872,7 +1872,7 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         if !kept.contains_key(source) {
             let file = super::keep_file(folder, source).await?;
             if fields.get(source).copied() != Some(file.field) {
-                return Err(Refusal(Error::new(Kind::Conflict, "apply_raced", "An import changed kind during apply.")));
+                return Err(Refusal(Error::new(Kind::Conflict, "apply_raced", "An imported file changed type while applying updates. Try again.")));
             }
             kept.insert(source.clone(), file);
         }
@@ -1884,7 +1884,7 @@ pub(super) async fn apply(State(api): State<Arc<Api>>, Path(id): Path<String>, b
         for planned in &planned {
             let now = folder.reading_boxes(|written| written.get(&planned.name).cloned())?;
             if now.as_ref().map(|held| (&held.id, &held.fields)) != planned.on.as_ref().map(|held| (&held.id, &held.fields)) {
-                return Err(Error::new(Kind::Conflict, "apply_raced", format!("{} changed while this applied", planned.name)).next("cozy apply again"));
+                return Err(Error::new(Kind::Conflict, "apply_raced", format!("{} was modified while applying updates. Try again.", planned.name)).next("cozy apply again"));
             }
         }
         if !checks.empty() {

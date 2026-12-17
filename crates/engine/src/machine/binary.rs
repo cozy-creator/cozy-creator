@@ -63,8 +63,8 @@ pub(crate) fn swap(launch: &Path, staged: &Path) -> io::Result<()> {
 pub(crate) fn check(path: &Path) -> Result<String, String> {
     check_native_header(path)?;
     version(path).map_err(|e| match glibc_needed(path) {
-        Some((need, have)) => format!("needs glibc {need}, this machine has {have}"),
-        None => format!("does not answer --version: {e}"),
+        Some((need, have)) => format!("requires glibc {need}, but this machine only has {have}"),
+        None => format!("failed --version check: {e}"),
     })
 }
 
@@ -78,12 +78,12 @@ pub(crate) fn check_native_header(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let here = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     match built_for(&head[..n]) {
-        None => return Err("not a native executable or shared library: no ELF, Mach-O or PE header".into()),
-        Some(built) if built != here => return Err(format!("built for {built}, this machine is {here}")),
+        None => return Err("not a valid executable or shared library for this platform (unrecognized binary header)".into()),
+        Some(built) if built != here => return Err(format!("built for {built}, but this machine is {here}")),
         Some(_) => {}
     }
     if let Some((need, have)) = glibc_needed(path) {
-        return Err(format!("needs glibc {need}, this machine has {have}"));
+        return Err(format!("requires glibc {need}, but this machine only has {have}"));
     }
     Ok(())
 }
@@ -110,18 +110,29 @@ pub(crate) fn check_strassen_executable(path: &Path, lib_dirs: &[&Path]) -> Resu
     check_native_header(path)?;
     probe_command_progressing(path, &[std::ffi::OsStr::new("--version")], lib_dirs).map_err(|e| {
         match glibc_needed(path) {
-            Some((need, have)) => format!("needs glibc {need}, this machine has {have}"),
-            None => format!("{} does not answer --version: {e}", path.display()),
+            Some((need, have)) => format!("requires glibc {need}, but this machine only has {have}"),
+            None => format!("{} failed --version check: {e}", path.display()),
         }
     })
+}
+
+fn is_unsupported_self_check_error(err: &io::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("--self-check")
+        && (msg.contains("unexpected argument")
+            || msg.contains("wasn't expected")
+            || msg.contains("unrecognized")
+            || msg.contains("unknown option"))
 }
 
 /// Verifies a `cozy-llama` binary by running `<path> --self-check` (plus `--require-gpu` when
 /// `require_gpu` is true) with `lib_dirs` on the loader search path.
 ///
-/// Fails closed if `cozy-llama` was built without `--features llama`, if `libllama`/`libmtmd`/
-/// `libggml` fail to load, or (when `require_gpu` is true) if the CUDA backend reports zero
-/// visible GPUs (`cr-361`).
+/// If an older `cozy-llama` binary predates `--self-check` (exiting specifically with an
+/// unrecognized-argument error for `--self-check`), warns and falls back to `--version`
+/// verification (which still enforces OS/arch, glibc, dynamic library resolution, and liveness).
+/// Fails closed on missing shared libs, glibc mismatch, stub builds, or real `--self-check`
+/// failures (`cr-361`).
 pub(crate) fn check_cozy_llama_self_check(
     path: &Path,
     lib_dirs: &[&Path],
@@ -132,12 +143,38 @@ pub(crate) fn check_cozy_llama_self_check(
     if require_gpu {
         args.push(std::ffi::OsStr::new("--require-gpu"));
     }
-    probe_command_progressing(path, &args, lib_dirs).map_err(|e| {
-        match glibc_needed(path) {
-            Some((need, have)) => format!("needs glibc {need}, this machine has {have}"),
-            None => format!("{} failed --self-check: {e}", path.display()),
+    match probe_command_progressing(path, &args, lib_dirs) {
+        Ok(out) => Ok(out),
+        Err(e) => {
+            if let Some((need, have)) = glibc_needed(path) {
+                return Err(format!(
+                    "requires glibc {need}, but this machine only has {have}"
+                ));
+            }
+            if is_unsupported_self_check_error(&e) {
+                tracing::warn!(
+                    target: crate::config::MACHINE,
+                    path = %path.display(),
+                    "cozy-llama binary predates --self-check; falling back to --version verification"
+                );
+                return probe_command_progressing(
+                    path,
+                    &[std::ffi::OsStr::new("--version")],
+                    lib_dirs,
+                )
+                .map_err(|ver_err| match glibc_needed(path) {
+                    Some((need, have)) => {
+                        format!("requires glibc {need}, but this machine only has {have}")
+                    }
+                    None => format!(
+                        "{} failed --version verification: {ver_err}",
+                        path.display()
+                    ),
+                });
+            }
+            Err(format!("{} failed self-check: {e}", path.display()))
         }
-    })
+    }
 }
 
 /// Verifies a staged per-SM CUDA kernel sidecar (`libstrassen_kernels_sm*.so` /
@@ -316,7 +353,7 @@ pub(crate) fn version(path: &Path) -> io::Result<String> {
 #[cfg(unix)]
 pub(crate) fn exec(path: &Path, provider: Option<&super::provider::ProviderSelf>) -> io::Error {
     if provider.is_some_and(|own| !super::provider::hand_on(own)) {
-        return io::Error::other("cannot place the provider credential");
+        return io::Error::other("Failed to pass the machine provider credential to the restarted process.");
     }
     let mut args = std::env::args_os();
     let mut command = Command::new(path);
@@ -324,4 +361,29 @@ pub(crate) fn exec(path: &Path, provider: Option<&super::provider::ProviderSelf>
         command.arg0(name);
     }
     command.args(args).exec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_self_check_classifier_only_matches_missing_flag() {
+        assert!(is_unsupported_self_check_error(&io::Error::other(
+            "exited exit status: 2 (stdout=\"\", stderr=\"error: unexpected argument '--self-check' found\")"
+        )));
+        assert!(is_unsupported_self_check_error(&io::Error::other(
+            "Found argument '--self-check' which wasn't expected"
+        )));
+        assert!(!is_unsupported_self_check_error(&io::Error::other(
+            "error while loading shared libraries: libllama.so: cannot open shared object file"
+        )));
+        assert!(!is_unsupported_self_check_error(&io::Error::other(
+            "exited exit status: 1 (stdout=\"\", stderr=\"self-check failed: no CUDA GPUs visible\")"
+        )));
+        assert!(!is_unsupported_self_check_error(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "probe stalled"
+        )));
+    }
 }

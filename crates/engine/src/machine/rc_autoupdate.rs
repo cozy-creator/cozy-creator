@@ -764,20 +764,44 @@ where
         }
     }
     let lib_dirs: Vec<&Path> = lib_dir_bufs.iter().map(PathBuf::as_path).collect();
-    for swap_item in &swap_items {
-        validate_binary(swap_item, &lib_dirs)?;
+    let mut valid_items = Vec::with_capacity(swap_items.len());
+    let mut first_err: Option<AutoUpdateError> = None;
+    for swap_item in swap_items {
+        match validate_binary(&swap_item, &lib_dirs) {
+            Ok(()) => valid_items.push(swap_item),
+            Err(err) => {
+                tracing::warn!(
+                    target: crate::config::MACHINE,
+                    item = %swap_item.name,
+                    "skipping incompatible strassen-rc-dev item during boot sync: {err}"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if valid_items.is_empty() {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        return Ok(StrassenSyncReport {
+            commit: manifest.commit,
+            updated: Vec::new(),
+            skipped: plan.up_to_date,
+        });
     }
 
-    let backups = backup_strassen_targets(&swap_items).map_err(|e| {
+    let backups = backup_strassen_targets(&valid_items).map_err(|e| {
         AutoUpdateError::new("swap_backup_failed", format!("backup before swap failed: {e}"))
     })?;
-    swap_strassen_items(&swap_items, &backups).map_err(|e| {
+    swap_strassen_items(&valid_items, &backups).map_err(|e| {
         AutoUpdateError::new("swap_failed", format!("atomic swap failed (rolled back): {e}"))
     })?;
 
     Ok(StrassenSyncReport {
         commit: manifest.commit,
-        updated: swap_items.into_iter().map(|i| i.name).collect(),
+        updated: valid_items.into_iter().map(|i| i.name).collect(),
         skipped: plan.up_to_date,
     })
 }
@@ -2460,5 +2484,97 @@ mod tests {
         assert_eq!(err.code, "unattested");
         assert!(transport.downloads().is_empty());
         assert_eq!(fs::read(&launch_path).unwrap(), b"baked-cozy");
+    }
+
+    #[test]
+    fn incompatible_cozy_llama_does_not_block_valid_cuda_sidecar_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let bin_dir = dir.path().join("usr/local/bin");
+        let lib_dir = dir.path().join("usr/local/lib");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let baked_llama = b"baked-cozy-llama";
+        let old_sm90 = b"stale-sm90";
+        let bad_llama = b"incompatible-cozy-llama";
+        let good_sm90 = b"valid-abi-v1-sm90";
+        fs::write(bin_dir.join("cozy-llama"), baked_llama).unwrap();
+        fs::write(lib_dir.join("libstrassen_kernels_sm90.so"), old_sm90).unwrap();
+
+        let pinned = release::strassen_rc_dev_dir();
+        let manifest_json = serde_json::json!({
+            "schema_version": 1,
+            "channel": "strassen-rc-dev",
+            "rc_branch": "rc/0.29.0",
+            "commit": "abcdef1234567890",
+            "target": "x86_64-unknown-linux-gnu",
+            "binaries": {
+                "cozy-llama": {
+                    "sha256": sha256_bytes(bad_llama),
+                    "url": format!("{pinned}/cozy-llama-abcdef12-linux-x86_64"),
+                    "kind": "executable"
+                },
+                "libstrassen_kernels_sm90.so": {
+                    "sha256": sha256_bytes(good_sm90),
+                    "url": format!("{pinned}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
+                    "kind": "library"
+                }
+            }
+        })
+        .to_string();
+
+        let base = "https://example.invalid/strassen-rc-dev";
+        let transport = MockTransport::new();
+        transport.set_text(format!("{base}/{MANIFEST_ASSET}"), Ok(Some(manifest_json)));
+        transport.set_text(
+            format!("{base}/{MANIFEST_BUNDLES_ASSET}"),
+            Ok(Some("{\"mock\":\"bundle\"}\n".into())),
+        );
+        transport.set_blob(
+            format!("{pinned}/cozy-llama-abcdef12-linux-x86_64"),
+            bad_llama.to_vec(),
+        );
+        transport.set_blob(
+            format!("{pinned}/libstrassen_kernels_sm90-abcdef12-linux-x86_64.so"),
+            good_sm90.to_vec(),
+        );
+
+        let paths = Paths::new(&engine_dir, dir.path())
+            .with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
+        let report = sync_strassen_with(
+            base,
+            "x86_64-unknown-linux-gnu",
+            Some("0.29.0"),
+            Some(&pinned),
+            false,
+            &["libstrassen_kernels_sm90.so".to_owned()],
+            &paths,
+            &transport,
+            |_m, _u, _l| Ok("mock".into()),
+            |item, _libs| {
+                if item.name == "cozy-llama" {
+                    Err(AutoUpdateError::new(
+                        "binary_incompatible",
+                        "cozy-llama: unexpected argument '--self-check'",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("valid SM90 sidecar must still install even when cozy-llama fails validation");
+
+        assert_eq!(report.updated, vec!["libstrassen_kernels_sm90.so"]);
+        assert_eq!(
+            fs::read(lib_dir.join("libstrassen_kernels_sm90.so")).unwrap(),
+            good_sm90
+        );
+        assert_eq!(
+            fs::read(bin_dir.join("cozy-llama")).unwrap(),
+            baked_llama,
+            "failing cozy-llama must be skipped without overwriting the existing binary"
+        );
     }
 }
