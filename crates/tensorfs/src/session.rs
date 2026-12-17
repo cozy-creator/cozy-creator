@@ -28,7 +28,6 @@ pub use writer::{ComponentWriter, Writer, WriterOptions};
 pub use writer::{PartData};
 
 use std::fmt;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -154,32 +153,7 @@ impl Default for Open {
 /// A failing progress callback cancels this fetch. Values are held and total bytes.
 pub type Progress<'a> = dyn Fn(u64, u64) -> Result<()> + Sync + 'a;
 
-/// What to fetch or check: everything, some components, some tensors, one part's range, or assets.
-#[derive(Clone, Debug, Default)]
-pub enum Selection {
-    #[default]
-    All,
-    /// Legacy names. Includes automatically inferred companion components.
-    Components(Vec<String>),
-    /// All and only these declared components, including explicit tokenizers and processors.
-    ExactComponents(Vec<String>),
-    /// Only the header. No payload is required.
-    MetadataOnly,
-    Tensors {
-        component: String,
-        keys: Vec<String>,
-    },
-    Part {
-        component: String,
-        key: String,
-        role: Option<String>,
-        range: Option<Range<u64>>,
-    },
-    Assets {
-        component: String,
-        names: Option<Vec<String>>,
-    },
-}
+pub(crate) use crate::store::Selection;
 
 /// A download: its selection, its place in the queue (smaller first) and its progress callback.
 #[derive(Default)]
@@ -427,6 +401,47 @@ impl Client {
             &source.endpoint.inner,
             &reference.model_id,
             &tree,
+            &self.store,
+            &control,
+        )
+        .await
+        .map_err(provider::from_native)?;
+        Ok(uploaded.checkpoint)
+    }
+
+    /// Publish an already-admitted commit `tree` (header + repository side-files such as
+    /// `tables/index.json`) as a new commit of `reference` without modifying `model.cozytensors`.
+    pub async fn publish_tree(
+        &self,
+        reference: &Ref,
+        tree: &ObjectRef,
+    ) -> Result<ObjectRef> {
+        if reference.model_id.starts_with("sha256:") || reference.release.is_some() {
+            return fail(
+                Kind::Invalid,
+                format!(
+                    "{:?}: publish target must be local/<name> or <org>/<name> without @release",
+                    reference.model_id
+                ),
+            );
+        }
+        let parsed = self.store.tree(tree)?;
+        let header = parsed.header()?.1.clone();
+        let mut objects = vec![tree.clone()];
+        objects.extend(parsed.files.values().cloned());
+        objects.extend(self.store.checkpoint(&header)?.header().objects().cloned());
+        let _hold = self.store.hold(&objects)?;
+        let source = self.source(reference, false)?;
+        let control = crate::fetch::UploadControl {
+            cancelled: &|| false,
+            progress: &|_, _| {},
+            retrying: &|_| {},
+            commit: &|| true,
+        };
+        let uploaded = crate::fetch::upload_checkpoint(
+            &source.endpoint.inner,
+            &reference.model_id,
+            tree,
             &self.store,
             &control,
         )

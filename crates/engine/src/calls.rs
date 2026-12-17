@@ -539,7 +539,7 @@ impl Calls {
     fn model_need_inner(&self, id: &str, seq: u64, need: &ModelNeed) -> Result<Answer, (&'static str, String)> {
         let runs = self.runs.upgrade().ok_or(("model_need_unsupported", "the machine is stopping".into()))?;
         let (held, pin) = runs
-            .need(id, &need.manifest, &need.components, &need.object)
+            .need(id, need)
             .map_err(|error| (error.code, error.message))?;
         // Held by its call until it ends, so the executor that asked opens it here (tfs-302).
         let live = self.fetches.lock().unwrap().get(id).and_then(|live| live.iter().rev().find_map(Weak::upgrade));

@@ -45,6 +45,38 @@ pub(super) fn objects(checkpoint: &Checkpoint, selection: &Selection) -> Result<
                 add(&object)?;
             }
         }
+        Selection::ComponentFilter {
+            component,
+            include,
+            exclude: _,
+            include_assets: _,
+        } => {
+            if component.is_empty() || include.as_ref().is_some_and(Vec::is_empty) {
+                return fail(
+                    Kind::Invalid,
+                    "ComponentFilter requires a non-empty component name and non-empty include list (if provided)",
+                );
+            }
+            for object in crate::store::wanted_filtered(
+                checkpoint.header(),
+                Some(checkpoint.repo_files()),
+                std::slice::from_ref(selection),
+            )? {
+                add(&object)?;
+            }
+        }
+        Selection::RepoFiles { paths } => {
+            if paths.is_empty() {
+                return fail(Kind::Invalid, "RepoFiles selection needs at least one path");
+            }
+            for object in crate::store::wanted_filtered(
+                checkpoint.header(),
+                Some(checkpoint.repo_files()),
+                std::slice::from_ref(selection),
+            )? {
+                add(&object)?;
+            }
+        }
         Selection::Assets { component, names } => {
             let component = checkpoint.component(component)?;
             match names {

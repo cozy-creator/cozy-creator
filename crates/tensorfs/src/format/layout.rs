@@ -49,8 +49,8 @@ pub(crate) struct Plan {
 pub(crate) fn plan(items: &[Item]) -> Plan {
     let mut chunks: Vec<u64> = Vec::new();
     let mut places = vec![Location::default(); items.len()];
-    // The open pack: its chunk index, component name, and block scope.
-    let mut pack: Option<(usize, &str, &str)> = None;
+    // The open pack: its chunk index, component name, block scope, and optional isolation group.
+    let mut pack: Option<(usize, &str, &str, Option<&'static str>)> = None;
 
     for (i, it) in items.iter().enumerate() {
         if it.length == 0 {
@@ -74,8 +74,9 @@ pub(crate) fn plan(items: &[Item]) -> Plan {
         }
 
         let block = block_of(it.key);
-        let start_in_open = pack.and_then(|(c, component, last_block)| {
-            if component != it.component || last_block != block {
+        let group = isolation_group(it.key);
+        let start_in_open = pack.and_then(|(c, component, last_block, last_group)| {
+            if component != it.component || last_block != block || last_group != group {
                 return None;
             }
             let start = chunks[c].next_multiple_of(ALIGN);
@@ -111,10 +112,56 @@ pub(crate) fn plan(items: &[Item]) -> Plan {
             cur_offset = 0;
         }
 
-        pack = Some((cur_chunk, it.component, block));
+        pack = Some((cur_chunk, it.component, block, group));
     }
 
     Plan { chunks, places }
+}
+
+/// Optional / independently-skippable tensor family sub-group for chunk isolation.
+///
+/// Tensors returning distinct `isolation_group` values (or `Some(...)` vs `None`) NEVER share a
+/// 64 MiB chunk even inside the same numbered block or shared scope, so caller-declared selective
+/// downloads (`wanted_filtered` / `Selection::ComponentFilter`) skip 100% of excluded tensor bytes.
+pub fn isolation_group(key: &str) -> Option<&'static str> {
+    if key.contains(".adaln_proj.")
+        || key.starts_with("adaln_proj.")
+        || key.contains(".adaln_modulation.")
+        || key.starts_with("adaln_modulation.")
+        || key.contains(".adaLN_modulation.")
+        || key.starts_with("adaLN_modulation.")
+        || key.starts_with("time_embedder.")
+        || key.contains(".time_embedder.")
+        || key.starts_with("norm_out.linear.")
+        || key.contains(".norm_out.linear.")
+    {
+        return Some("adaln");
+    }
+    if key.contains("lm_head") {
+        return Some("lm_head");
+    }
+    if key.contains("visual")
+        || key.contains("vision_tower")
+        || key.contains("vision_model")
+        || key.contains("multi_modal_projector")
+    {
+        return Some("vision");
+    }
+    if key.starts_with("encoder.") {
+        return Some("encoder");
+    }
+    if key.starts_with("decoder.") {
+        return Some("decoder");
+    }
+    if key.starts_with("audio_")
+        || key.contains(".audio_")
+        || key.contains("_to_audio_")
+        || key.contains("_va_modulation.")
+        || key.contains("_av_modulation.")
+    {
+        return Some("audio");
+    }
+    None
 }
 
 /// The outermost numbered block prefix of a dotted key, or `""` when no segment is numeric.
@@ -359,5 +406,138 @@ mod tests {
         assert_eq!(p.places[1], Location { chunk: 0, offset: 0, length: 4096 });
         assert_eq!(p.places[2], Location { chunk: 1, offset: 0, length: 70 * mib });
         assert_eq!(p.places[3], Location { chunk: 3, offset: 0, length: 4096 });
+    }
+
+    #[test]
+    fn isolation_group_classifies_skippable_families() {
+        assert_eq!(isolation_group("transformer_blocks.0.adaln_proj.linear.weight"), Some("adaln"));
+        assert_eq!(isolation_group("blocks.3.adaln_modulation.1.weight"), Some("adaln"));
+        assert_eq!(isolation_group("blocks.3.adaLN_modulation.1.bias"), Some("adaln"));
+        assert_eq!(isolation_group("time_embedder.linear_1.weight"), Some("adaln"));
+        assert_eq!(isolation_group("norm_out.linear.weight"), Some("adaln"));
+        assert_eq!(isolation_group("norm_out.norm.weight"), None);
+        assert_eq!(isolation_group("norm_out.weight"), None);
+        assert_eq!(isolation_group("lm_head.weight"), Some("lm_head"));
+        assert_eq!(isolation_group("model.lm_head.weight"), Some("lm_head"));
+        assert_eq!(isolation_group("visual.blocks.0.attn.weight"), Some("vision"));
+        assert_eq!(isolation_group("vision_tower.layers.0.weight"), Some("vision"));
+        assert_eq!(isolation_group("vision_model.embeddings.weight"), Some("vision"));
+        assert_eq!(isolation_group("multi_modal_projector.linear.weight"), Some("vision"));
+        assert_eq!(isolation_group("encoder.conv_in.weight"), Some("encoder"));
+        assert_eq!(isolation_group("decoder.conv_out.weight"), Some("decoder"));
+        assert_eq!(isolation_group("transformer_blocks.0.audio_attn.q.weight"), Some("audio"));
+        assert_eq!(isolation_group("audio_proj_in.weight"), Some("audio"));
+        assert_eq!(isolation_group("transformer_blocks.0.video_to_audio_attn.weight"), Some("audio"));
+        assert_eq!(isolation_group("transformer_blocks.0.audio_va_modulation.weight"), Some("audio"));
+        assert_eq!(isolation_group("transformer_blocks.0.video_av_modulation.weight"), Some("audio"));
+        assert_eq!(isolation_group("transformer_blocks.0.attn.to_q.weight"), None);
+        assert_eq!(isolation_group("transformer_blocks.0.ff.net.0.proj.weight"), None);
+    }
+
+    #[test]
+    fn adaln_proj_chunks_never_overlap_core_attn_ffn_and_wanted_filtered_skips_100_percent() {
+        use crate::store::checkpoint::{wanted_filtered, Selection};
+
+        let mib = 1u64 << 20;
+        let items = [
+            item("transformer", "norm_out.linear.weight", 4 * mib),
+            item("transformer", "norm_out.norm.weight", 8192),
+            item("transformer", "proj_in.weight", 65_536),
+            item("transformer", "time_embedder.linear_1.weight", 2 * mib),
+            item("transformer", "time_embedder.linear_2.weight", 2 * mib),
+            item("transformer", "transformer_blocks.0.adaln_proj.linear.weight", 8 * mib),
+            item("transformer", "transformer_blocks.0.adaln_proj.linear.bias", 193_536),
+            item("transformer", "transformer_blocks.0.attn.to_q.weight", 6 * mib),
+            item("transformer", "transformer_blocks.0.ff.net.0.proj.weight", 6 * mib),
+            item("transformer", "transformer_blocks.1.attn.to_q.weight", 6 * mib),
+            item("transformer", "transformer_blocks.1.adaln_proj.linear.weight", 8 * mib),
+            item("transformer", "transformer_blocks.1.ff.net.0.proj.weight", 6 * mib),
+        ];
+        let p = plan(&items);
+
+        let chunks: Vec<ObjectRef> = p
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(i, &length)| ObjectRef {
+                sha256: format!("{i:064x}"),
+                length,
+            })
+            .collect();
+        let tensors: Vec<Tensor> = items
+            .iter()
+            .zip(&p.places)
+            .map(|(it, &loc)| Tensor {
+                key: it.key.to_owned(),
+                dtype: Dtype::U8,
+                shape: vec![it.length],
+                body: Body::Data(loc),
+            })
+            .collect();
+        let header = Header::new(
+            chunks.clone(),
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0", "MiniMaxH3"),
+                tensors,
+                ..Default::default()
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        // Confirm zero chunk overlap between adaln tensors and non-adaln tensors.
+        let mut adaln_chunks = BTreeSet::new();
+        let mut core_chunks = BTreeSet::new();
+        for (it, loc) in items.iter().zip(&p.places) {
+            for span in header.spans(loc) {
+                if isolation_group(it.key) == Some("adaln") {
+                    adaln_chunks.insert(span.chunk);
+                } else {
+                    core_chunks.insert(span.chunk);
+                }
+            }
+        }
+        assert!(!adaln_chunks.is_empty());
+        assert!(!core_chunks.is_empty());
+        assert!(
+            adaln_chunks.is_disjoint(&core_chunks),
+            "adaln chunks {adaln_chunks:?} must NEVER overlap core compute chunks {core_chunks:?}"
+        );
+
+        // Confirm `wanted_filtered` excluding adaln patterns skips 100% of adaln bytes!
+        let selected = wanted_filtered(
+            &header,
+            None,
+            &[Selection::ComponentFilter {
+                component: "transformer".into(),
+                include: None,
+                exclude: vec![
+                    "transformer_blocks.*.adaln_proj.*".into(),
+                    "time_embedder.*".into(),
+                    "norm_out.linear.*".into(),
+                ],
+                include_assets: true,
+            }],
+        )
+        .unwrap();
+        let selected_shas: BTreeSet<&str> = selected.iter().map(|o| o.sha256.as_str()).collect();
+        for &c in &adaln_chunks {
+            assert!(
+                !selected_shas.contains(chunks[c].sha256.as_str()),
+                "adaln chunk {c} should be 100% skipped by wanted_filtered"
+            );
+        }
+        for &c in &core_chunks {
+            assert!(
+                selected_shas.contains(chunks[c].sha256.as_str()),
+                "core chunk {c} must be included by wanted_filtered"
+            );
+        }
+        let skipped_bytes: u64 = adaln_chunks.iter().map(|&c| chunks[c].length).sum();
+        let total_bytes: u64 = chunks.iter().map(|c| c.length).sum();
+        let selected_bytes: u64 = selected.iter().map(|c| c.length).sum();
+        assert_eq!(selected_bytes + skipped_bytes, total_bytes);
     }
 }

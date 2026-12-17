@@ -2753,10 +2753,10 @@ impl Runs {
     pub(crate) fn need(
         &self,
         id: &str,
-        manifest: &str,
-        components: &[String],
-        object: &str,
+        need: &crate::device_executor::ModelNeed,
     ) -> Result<(tensorfs::store::Checkpoint, Arc<tensorfs::store::retention::Hold>), Refused> {
+        let manifest = need.manifest.as_str();
+        let components = need.components.as_slice();
         // Its rule said this request doesn't read it (cl-1103), so nothing of it came ahead: that rule's miss.
         let missed = self.contexts.lock().unwrap().get(id).and_then(|context| {
             context.unneeded.iter().find(|(held, read, _)| held == manifest && read.as_slice() == components).map(|(_, _, parameter)| parameter.clone())
@@ -2765,9 +2765,22 @@ impl Runs {
             self.warn(id, "needs_rule_missed", &format!("{parameter} is read, though its needs rule says this request doesn't use it, so its weights weren't fetched ahead. The rule is wrong for this request."));
         }
         let store = self.publisher.store();
-        let checkpoint = crate::storage::checkpoint(store, manifest)?;
+        let mut checkpoint = crate::storage::checkpoint(store, manifest)?;
+        let pulled_info = crate::access::hub_pull(store, checkpoint.id())?;
+        let tree_doc = pulled_info
+            .as_ref()
+            .and_then(|pulled| store.tree(&pulled.tree).ok());
+        if let Some(ref pulled) = pulled_info {
+            if let Ok(with_tree) = store.at_checkpoint(&pulled.tree) {
+                checkpoint = with_tree;
+            }
+        }
         crate::ahead::brought(store, &[(manifest.to_owned(), vec![])], false);
-        let wanted = need_wanted_objects(&checkpoint, components, object);
+        let wanted = need_wanted_objects_filtered(
+            &checkpoint,
+            tree_doc.as_ref().map(|t| &t.files),
+            need,
+        )?;
         // Acquire a store Hold BEFORE downloading so GC/LRU eviction can never race the
         // arrival of emergency read-through blobs.
         let hold = crate::storage::hold_components(store, &checkpoint.id().sha256, components)
@@ -2779,8 +2792,10 @@ impl Runs {
             .collect();
         let Some(hub) = self.hub(id).filter(|_| !absent.is_empty()) else { return Ok((checkpoint, hold)) };
         let machine = self.publisher.machine();
-        let Some(remote) = crate::access::remote(machine, &hub, checkpoint.id(), components)? else { return Ok((checkpoint, hold)) };
-        let base_model = crate::access::hub_pull(store, checkpoint.id())?.map_or_else(|| manifest.to_string(), |pulled| pulled.model);
+        let Some(mut remote) = crate::access::remote(machine, &hub, checkpoint.id(), components)? else { return Ok((checkpoint, hold)) };
+        let base_model = pulled_info
+            .as_ref()
+            .map_or_else(|| manifest.to_string(), |pulled| pulled.model.clone());
         let model = if components.is_empty() {
             base_model
         } else {
@@ -2790,6 +2805,23 @@ impl Runs {
         let run_stop = engine.run_stop(id);
         if run_stop.is_cancelled() {
             return Err(refused("cancelled", format!("{model}: cancelled")));
+        }
+        // If the request asks for commit repository side-files alongside a component-scoped grant,
+        // verify the component grant covers every absent object; if not, request a commit-level
+        // grant while still downloading ONLY `absent` (zero Hub server changes required).
+        if !need.repo_files.is_empty() && !components.is_empty() {
+            if let Ok(Some(listing)) = machine.listing(&remote, &run_stop) {
+                let listed: std::collections::HashSet<&str> = listing
+                    .objects
+                    .iter()
+                    .map(|l| l.object.sha256.as_str())
+                    .collect();
+                if absent.iter().any(|o| !listed.contains(o.sha256.as_str())) {
+                    if let Some(commit_remote) = crate::access::remote(machine, &hub, checkpoint.id(), &[])? {
+                        remote = commit_remote;
+                    }
+                }
+            }
         }
         crate::private_io::info(engine, id, format_args!("emergency: {model} is read now, before every other download: {bytes} bytes"));
         // What it waits on shows on its run and its root's, as a run's own weights do, while it lands (tfs-300, LAB2-47829: an
@@ -2946,6 +2978,83 @@ impl Runs {
     pub(crate) fn end(&self, id: &str) {
         self.contexts.lock().unwrap().remove(id);
     }
+}
+
+/// Resolve the exact set of objects to fetch for a `Request::ModelNeed`, honoring optional
+/// `include_tensors`, `exclude_tensors`, and `repo_files` via `wanted_filtered` while preserving
+/// exact legacy behavior when all selective fields are empty.
+fn need_wanted_objects_filtered(
+    checkpoint: &tensorfs::store::Checkpoint,
+    tree_files: Option<&std::collections::BTreeMap<String, ObjectRef>>,
+    need: &crate::device_executor::ModelNeed,
+) -> Result<Vec<ObjectRef>, Refused> {
+    if need.include_tensors.is_empty()
+        && need.exclude_tensors.is_empty()
+        && need.repo_files.is_empty()
+    {
+        return Ok(need_wanted_objects(checkpoint, &need.components, &need.object));
+    }
+    let header = checkpoint.header();
+    let mut selections = Vec::new();
+    if !need.components.is_empty() {
+        let include = (!need.include_tensors.is_empty()).then(|| need.include_tensors.clone());
+        let mut declared = BTreeSet::new();
+        for comp in &need.components {
+            if header.component(comp).is_some() && declared.insert(comp.as_str()) {
+                selections.push(tensorfs::Selection::ComponentFilter {
+                    component: comp.clone(),
+                    include: include.clone(),
+                    exclude: need.exclude_tensors.clone(),
+                    include_assets: true,
+                });
+            }
+        }
+        for companion in tensorfs::store::wanted_components(header, &need.components) {
+            if !declared.contains(companion.as_str()) {
+                selections.push(tensorfs::Selection::Assets {
+                    component: companion,
+                    names: None,
+                });
+            }
+        }
+    } else if !need.include_tensors.is_empty() || !need.exclude_tensors.is_empty() {
+        let include = (!need.include_tensors.is_empty()).then(|| need.include_tensors.clone());
+        for comp in header.components() {
+            selections.push(tensorfs::Selection::ComponentFilter {
+                component: comp.name.clone(),
+                include: include.clone(),
+                exclude: need.exclude_tensors.clone(),
+                include_assets: true,
+            });
+        }
+    }
+    if !need.repo_files.is_empty() {
+        selections.push(tensorfs::Selection::RepoFiles {
+            paths: need.repo_files.clone(),
+        });
+    }
+    let repo_map = tree_files.unwrap_or_else(|| checkpoint.repo_files());
+    let mut wanted = tensorfs::store::checkpoint::wanted_filtered(
+        header,
+        Some(repo_map),
+        &selections,
+    )
+    .map_err(|e| refused("model_fetch_failed", e.to_string()))?;
+    let want_sha = need
+        .object
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(need.object.trim());
+    if !want_sha.is_empty() && !wanted.iter().any(|o| o.sha256 == want_sha) {
+        if let Some(found) = header
+            .objects()
+            .chain(repo_map.values())
+            .find(|o| o.sha256 == want_sha)
+        {
+            wanted.push(found.clone());
+        }
+    }
+    Ok(wanted)
 }
 
 /// Resolve the exact set of objects to fetch for a `Request::ModelNeed(manifest, components, object)`:
@@ -3361,6 +3470,87 @@ mod model_need_tests {
         assert!(all_objs.contains(&fl2va));
         assert!(all_objs.contains(&ref2va));
         assert!(all_objs.contains(&tok));
+    }
+
+    #[test]
+    fn need_wanted_objects_filtered_skips_excluded_tensors_and_selects_only_requested_repo_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+
+        let core_chunk = ObjectRef::of(&[1u8; 64]);
+        let adaln_chunk = ObjectRef::of(&[2u8; 64]);
+        let table_idx = ObjectRef::of(b"{\"format\":\"cozy.tables/1\",\"tables\":{}}");
+        let table_bin = ObjectRef::of(b"adaln-table-bytes");
+        let extra_doc = ObjectRef::of(b"extra-unused-readme");
+
+        let header = Header::new(
+            vec![core_chunk.clone(), adaln_chunk.clone()],
+            None,
+            vec![Component {
+                name: "transformer".into(),
+                class: ClassRef::new("diffusers", "0", "MiniMaxH3"),
+                config: Config::new(),
+                tensors: vec![
+                    Tensor {
+                        key: "transformer_blocks.0.attn.to_q.weight".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![64],
+                        body: Body::Data(Location { chunk: 0, offset: 0, length: 64 }),
+                    },
+                    Tensor {
+                        key: "transformer_blocks.0.adaln_proj.linear.weight".into(),
+                        dtype: Dtype::U8,
+                        shape: vec![64],
+                        body: Body::Data(Location { chunk: 1, offset: 0, length: 64 }),
+                    },
+                ],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let mut files = BTreeMap::new();
+        files.insert("tables/index.json".into(), table_idx.clone());
+        files.insert("tables/adaln_fl2va.safetensors".into(), table_bin.clone());
+        files.insert("README.md".into(), extra_doc.clone());
+        let tree_ref = store
+            .put_tree(&tensorfs::format::Tree::of("bf16", header_ref.clone(), &files).unwrap())
+            .unwrap();
+        let ck = store.at_checkpoint(&tree_ref).unwrap();
+
+        let req = crate::device_executor::ModelNeed {
+            manifest: header_ref.id(),
+            components: vec!["transformer".into()],
+            object: String::new(),
+            include_tensors: Vec::new(),
+            exclude_tensors: vec!["transformer_blocks.*.adaln_proj.*".into()],
+            repo_files: vec![
+                "tables/index.json".into(),
+                "tables/adaln_fl2va.safetensors".into(),
+            ],
+        };
+        let wanted = need_wanted_objects_filtered(&ck, None, &req).unwrap();
+        assert!(wanted.contains(&core_chunk));
+        assert!(!wanted.contains(&adaln_chunk), "excluded adaln chunk must be skipped");
+        assert!(wanted.contains(&table_idx));
+        assert!(wanted.contains(&table_bin));
+        assert!(!wanted.contains(&extra_doc), "unrequested repo files must be skipped");
+
+        // Repo-file-only need skips all weight chunks.
+        let repo_only = crate::device_executor::ModelNeed {
+            manifest: header_ref.id(),
+            components: Vec::new(),
+            object: String::new(),
+            include_tensors: Vec::new(),
+            exclude_tensors: Vec::new(),
+            repo_files: vec!["tables/index.json".into()],
+        };
+        assert_eq!(
+            need_wanted_objects_filtered(&ck, None, &repo_only).unwrap(),
+            vec![table_idx]
+        );
     }
 
     #[test]
