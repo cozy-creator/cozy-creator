@@ -55,7 +55,9 @@
 .model-picker-advanced { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); display: grid; gap: 4px; }
 .model-picker-advanced-toggle { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; border: 0; border-radius: var(--round); background: none; padding: 6px 4px; color: var(--mute); font-size: var(--small); text-align: left; cursor: pointer; }
 .model-picker-advanced-toggle:hover { background: var(--tint); color: var(--ink); }
-.model-picker-advanced-toggle .icon { width: 13px; height: 13px; }
+.model-picker-advanced-toggle .icon { width: 13px; height: 13px; transition: transform 140ms ease; }
+.model-picker-advanced-toggle[aria-expanded="true"] .model-picker-advanced-chevron .icon { transform: rotate(90deg); }
+.model-picker-advanced-chevron { display: inline-flex; align-items: center; }
 .model-picker-slot { display: grid; gap: 10px; min-width: 0; padding: 12px 0; }
 .model-picker-slot + .model-picker-slot { border-top: 1px solid var(--line); }
 .model-picker-slot:first-child { padding-top: 0; }

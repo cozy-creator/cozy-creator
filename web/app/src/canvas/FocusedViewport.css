@@ -790,7 +790,7 @@ button.focus-ref-card:focus-visible {
   .card.focus-card.has-refs.has-no-takes { grid-template-columns: clamp(132px, 24vw, 176px) minmax(0, 1fr); }
   .focus-references { padding: 6px; }
   .focus-ref-thumb { width: 36px; height: 36px; }
-  .focus-heading { gap: 8px; }
+  .focus-heading { gap: 8px; flex-wrap: wrap; }
 }
 /* Crop / Edit Frame and Render sit cleanly inside .focus-heading's flex layout (never negative-top absolute). */
 .focus-actions {

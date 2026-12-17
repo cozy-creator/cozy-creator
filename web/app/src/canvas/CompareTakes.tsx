@@ -150,13 +150,17 @@ function Review({ assets, project, initial, close }: { assets: Asset[]; project:
         <button type="button" className="tb" onClick={() => {
           seek(time)
           const url = `${location.origin}${to()}?${comparisonQuery({ pins, times: initial.times, at: time })}`
-          void navigator.clipboard?.writeText(url).then(
-            () => {
-              setCopiedLink(true)
-              setTimeout(() => setCopiedLink(false), 1600)
-            },
-            () => say(url),
-          )
+          if (navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(url).then(
+              () => {
+                setCopiedLink(true)
+                setTimeout(() => setCopiedLink(false), 1600)
+              },
+              () => say(url),
+            )
+          } else {
+            say(url)
+          }
         }}>{copiedLink ? "Copied" : "Copy link"}</button>
       </>}
       <button type="button" className="tb compare-close" aria-label="Close comparison" onClick={finish}>Done<Icon name="close" /></button>

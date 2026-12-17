@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { loadTs } from "./_ts_loader.mjs"
 
-const { orderTakes } = await loadTs("canvas/takeOrder.ts")
+const { orderTakes, shouldShowTakesRail } = await loadTs("canvas/takeOrder.ts")
 const { takingOf } = await loadTs("canvas/shown.ts")
 
 const labelOf = (item) => {
@@ -436,5 +436,42 @@ test("orderTakes assigns immediate take numbers (vN) to waiting, pending, and ma
       ["version", 1],
     ],
   )
+})
+
+test("shouldShowTakesRail hides empty 0-take generator rail but shows rail for imported/pinned media with a tool attached", () => {
+  const makeNode = (asset, ui = {}) => ({
+    id: "id-node",
+    localName: "node",
+    overlay: { kind: "idle" },
+    pose: { kind: "synced", box: { x: 0, y: 0, w: 300 } },
+    render: { kind: "quiet", suppressedTakes: new Set() },
+    ui: { here: true, ...ui },
+    asset: {
+      name: "node",
+      kind: "image",
+      noun: "version",
+      standing: "missing",
+      versions: 0,
+      status: "",
+      prefixes: [],
+      ...asset,
+    },
+  })
+
+  // Blank 0-take generator node -> hide empty 280px Takes rail.
+  assert.equal(shouldShowTakesRail(makeNode({ tool: "anima/image" })), false)
+
+  // Blank imported image without tool and without prefixes -> hidden.
+  assert.equal(shouldShowTakesRail(makeNode({ tool: null, sha256: "sha256:abc" })), false)
+
+  // Imported/pinned media (sha256 set, prefixes=[]) WITH a draft-capable tool attached -> MUST show rail so user can click + New!
+  assert.equal(shouldShowTakesRail(makeNode({ tool: "anima/image", sha256: "sha256:abc", prefixes: [] })), true)
+
+  // Timeline or madeHere tool with sha256 and prefixes=[] -> cannot draft new take, stays hidden.
+  assert.equal(shouldShowTakesRail(makeNode({ tool: "cozy/edit", timeline: { fps: 24, tracks: [] }, sha256: "sha256:abc", prefixes: [] })), false)
+
+  // Blank generator node once a render starts (queued or making) -> shows rail immediately.
+  assert.equal(shouldShowTakesRail(makeNode({ tool: "anima/image" }, { queued: true })), true)
+  assert.equal(shouldShowTakesRail(makeNode({ tool: "anima/image", making: [12] })), true)
 })
 

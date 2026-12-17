@@ -90,10 +90,9 @@ test('focus', async ({ page, project, api }) => {
     await inFocus(page, project, TOOLED);
   });
 
-  await test.step('leave in turn by Esc, Close focus, Back to canvas, browser Back, then Forward, then reload in Focus', async () => {
+  await test.step('leave in turn by Esc, Back to canvas, browser Back, then Forward, then reload in Focus', async () => {
     const ways = {
       Esc: () => page.keyboard.press('Escape'),
-      'Close focus': () => page.getByRole('button', { name: 'Close focus', exact: true }).click(),
       'Back to canvas': () => page.getByRole('button', { name: 'Back to canvas', exact: true }).click(),
       "the browser's Back": () => page.goBack(),
     };

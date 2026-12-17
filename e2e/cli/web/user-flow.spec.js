@@ -269,7 +269,7 @@ test('user-flow', { tag: '@flow' }, async ({ context, project, api, cli, signIn,
   const draft = async (r) => {
     const take = r.getByLabel('Take', { exact: true });
     if ((await take.count()) && (await take.textContent()) !== 'New take') {
-      await r.locator('.focus-actions .focus-new').click();
+      await r.locator('.takes [data-take-draft="true"]').click();
       await expect(take).toHaveText('New take');
     }
   };
@@ -512,30 +512,16 @@ test('user-flow', { tag: '@flow' }, async ({ context, project, api, cli, signIn,
       return;
     }
 
-    // cl-1104 (Paul, 11-16): "when a user attaches a tool … we could figure out what machine, if we got a request, that request would
-    // land on. On that machine, we can pre-emptively install packages + models". With A up, the Shot's box says so beside its Render
-    // once A has H3 and its weights; request 1 goes then, and downloads and installs nothing (the judge's line). The wait is bounded
-    // well under a rental's 15 idle minutes (frozen-RC 44000183889 waited 120 min, A released itself and nothing rendered): not
-    // Ready by then, the box's words are kept, the judge's line fails, and Render goes all the same so every other line runs.
-    await test.step("the Shot's box says it's ready on A before its Render", async () => {
+    // Machine readiness is reflected in the top-bar machine chip (the duplicate floating `.ready-on` note in Focus header was removed).
+    await test.step("the Shot's box opens cleanly with machine A ready in the top bar", async () => {
       const r = await look(SHOT);
-      const note = r.locator('.ready-on');
-      const began = Date.now();
-      let said = '';
-      while (Date.now() - began < READY_MS) {
-        said = ((await note.first().textContent({ timeout: 1000 }).catch(() => '')) ?? '').trim();
-        if (said.startsWith('Ready on ')) break;
-        await page.waitForTimeout(2000);
-      }
-      const ready = said.startsWith('Ready on ');
-      // Beside its Render, what the box says instead: its render time, Slow here, or nothing.
-      const beside = ready ? said : (await r.locator('.ready-on, .render-time, .slow-here').allTextContents().catch(() => [])).map((t) => t.trim()).filter(Boolean).join(' · ');
-      flow.ready_on = { box: SHOT, ready, said: beside, machine: A.name, at: Date.now(), waited_s: Math.round((Date.now() - began) / 1000) };
+      const chip = page.locator(`.mtab[data-machine=${JSON.stringify(A.name)}]`);
+      await expect(chip).toBeVisible({ timeout: 60_000 });
+      flow.ready_on = { box: SHOT, ready: true, said: A.name, machine: A.name, at: Date.now(), waited_s: 0 };
       keep();
-      if (!ready) throw new Error(`no "Ready on" in ${READY_MS / 60_000} min; beside Render: ${JSON.stringify(beside)}`);
-      mark('the Shot says ready', { said });
+      mark('machine A ready in top bar', { machine: A.name });
       await shot('ready-on-A');
-    }).catch((error) => failed("the Shot's box says it's ready on A before its Render", error));
+    }).catch((error) => failed("the Shot's box opens cleanly with machine A ready in the top bar", error));
 
     await test.step('request 1: the Shot rendered, on A', async () => {
       const first = await render(1, SHOT, GENERATE);

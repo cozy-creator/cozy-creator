@@ -1,6 +1,6 @@
 import { type CSSProperties, type MouseEvent, memo, type PointerEvent, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { createPortal } from "react-dom"
-import type { Asset, MainFile, Tool, ToolField } from "../api/calcifer"
+import type { MainFile, Tool, ToolField } from "../api/calcifer"
 import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
@@ -32,7 +32,7 @@ import { buildApplyEditFramePatch, collectFocusReferences } from "./referenceCol
 import { computeCenterFitResize, ratioBoundsOf } from "./focusResizeMath"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "./RenderOnNew"
 import { SlowNotice } from "./RenderTime"
-import { orderTakes } from "./takeOrder"
+import { canDraftNewTake, orderTakes, shouldShowTakesRail } from "./takeOrder"
 import { TakeProgress } from "./TakeProgress"
 import { FailedTakePanel, shortFailureSummary } from "./FailedTakePanel"
 
@@ -95,19 +95,11 @@ function TakeThumb({ main, width, onShown }: { main: MainFile; width: number; on
   )
 }
 
-function canDraftNewTake(asset: Asset | undefined): boolean {
-  return Boolean(asset && asset.tool && !asset.timeline && !madeHere(asset.tool))
-}
-
-/** Its next take, offered once it has any, made, on its way or failed: its pinned 'New' tile is always at the top of the takes rail. */
+/** Its next take, offered via the pinned 'New' tile at the top of the takes rail. */
 function nextTake(store: CanvasStore, view: NodeRecord, name: string, tools: Map<string, Tool>) {
   const asset = view.asset!
-  const making = asset.making ?? []
-  const waiting = !making.length && (view.ui.queued || isRenderAsked(view))
   const writes = paints(view, tools)
   const pinned = canDraftNewTake(asset)
-  const any = Boolean(asset.prefixes?.length) || Boolean(asset.sha256) || takingOf(view).length > 0 || making.length > 0 || Boolean(waiting) || Boolean(asset.failure)
-  const adds = pinned && any
   const write = () => {
     const watching = Boolean(watched(view))
     const alreadyOnDraft = Boolean(view.ui.hereWords) && !watching
@@ -131,7 +123,7 @@ function nextTake(store: CanvasStore, view: NodeRecord, name: string, tools: Map
   }
   const label = writes ? "Its next take" : asset.kind === "video" ? "New video" : asset.kind === "audio" ? "New audio" : "New draft"
   const title = writes ? "New image" : asset.kind === "video" ? "New video" : asset.kind === "audio" ? "New audio" : "New draft"
-  return { adds, pinned, write, label, title, tool: tools.get(asset.tool ?? "")?.label, on: Boolean(view.ui.hereWords), word: pinned }
+  return { pinned, write, label, title, tool: tools.get(asset.tool ?? "")?.label, on: Boolean(view.ui.hereWords), word: pinned }
 }
 
 /** In Focus, on the title row's flex layout, the same for every tool: Crop / Edit Frame and Render, never hidden while a take renders. */
@@ -140,6 +132,7 @@ function FocusActions({ view, name, canCrop, cropping, editMode, onToggleCrop, a
   const hasTool = Boolean(view.asset?.tool)
   const attachedTo = view.ui.attachedTo
   if (!hasTool && !canCrop && !attachedTo) return null
+  if (!actionsSlot) return null
   const content = (
     <div className="focus-actions canvas-control">
       {attachedTo && (
@@ -171,19 +164,7 @@ function FocusActions({ view, name, canCrop, cropping, editMode, onToggleCrop, a
       {hasTool && <RenderButton name={name} view={view} />}
     </div>
   )
-  return actionsSlot ? createPortal(content, actionsSlot) : content
-}
-
-/** Whether Focus renders the right-hand takes rail for this box (hidden when 0 takes/pending/making/waiting exist). */
-function hasTakesRail(view: NodeRecord): boolean {
-  const asset = view.asset
-  if (!view.ui.here || !asset) return false
-  if (asset.kind === "text" && !asset.tool) return false
-  const versions = asset.prefixes ?? []
-  const pending = takingOf(view)
-  const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
-  const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
-  return Boolean(versions.length || view.ui.joining || pending.length || making.length || waiting)
+  return createPortal(content, actionsSlot)
 }
 
 /** Each take or version beside the box in Focus, with a pinned 'New' draft tile at the top followed by takes strictly newest-queued first:
@@ -238,7 +219,7 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
   const comingTile = coming ? tileOf(coming) : undefined
   const draftTileStyle = comingTile ? { ...comingTile, minWidth: 140 } : undefined
   const next = nextTake(store, view, name, tools)
-  if (!items.length && !view.ui.joining) return null
+  if (!shouldShowTakesRail(view)) return null
   const fields = asset.tool ? fieldsOf(asset, tools) : []
   const primaryField = mainText(fields)
   const rawMainPrompt = primaryField && typeof values[primaryField.field] === "string" ? (values[primaryField.field] as string) : ""
@@ -1007,7 +988,7 @@ const CardBody = memo(function CardBody({ name, width, actionsSlot }: { name: st
   // An approved box says nothing but what's asked of it: what's wrong with its words is on its controls.
   // Looking at a take, nothing of its tool: its warnings and state are the next take's too.
   const warned = view.ui.warnings?.length && !(asset?.pinned && canFlip && face === "media") && !looking
-  const hasTakes = hasTakesRail(view)
+  const hasTakes = shouldShowTakesRail(view)
   const focusRefs = here && asset && !placing && !cut ? collectFocusReferences(store, name, view, tools) : []
   const hasRefs = focusRefs.length > 0
   const captionOnlyUnder = Boolean(

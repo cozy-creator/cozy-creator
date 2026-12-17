@@ -106,8 +106,6 @@ test('delete-undo', async ({ page, project, api, guards }) => {
     await gone('d1', 'Delete on a selection');
 
     const region = await focus(page, 'd2');
-    const close = region.getByRole('button', { name: 'Close focus', exact: true });
-    expect.soft(await close.locator('svg').getAttribute('data-icon'), "Focus's ✕ only closes").toBe('close');
     await watch('d2');
     await page.keyboard.press('Backspace');
     await expect(region).toHaveCount(0);

@@ -32,6 +32,9 @@ const title = (value: string) =>
 const FACE_MODEL_SLOTS = new Set(["face_detector", "face_embedder", "face_swapper"])
 const PRIMARY_SLOT_PARAMS = new Set(["model", "checkpoint", "base", "base_model", "unet", "dit", "transformer", "full", "turbo_lora"])
 const isFaceModelSlot = (slot: PickerSlot) => FACE_MODEL_SLOTS.has(slot.param)
+export function visibleSlotsOf(tool: Tool | undefined): PickerSlot[] {
+  return slotsOf(tool).filter((slot) => FACE_IDENTITY_UI_ENABLED || !isFaceModelSlot(slot))
+}
 const isPrimarySlot = (slot: PickerSlot, models: Entry) => {
   if (PRIMARY_SLOT_PARAMS.has(slot.param)) return true
   const held = entryOf(models[slot.slot])
@@ -133,10 +136,8 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
   const funAcc = Boolean(qwen && slotsOf(tool).some((slot) => slot.slot === "turbo_lora" && (slot.class?.split(".").at(-1) === "FunAccLoRA" || identityOf(slot.default ?? "") === "alibaba-pai/qwen-image-2.1-fun-acc")))
   const imageEdit = store.mentionedPictures(name).length > 0
   const helper = imageEdit ? "expander_i2i" : "expander_t2i"
-  const slots = slotsOf(tool).filter(
-    (slot) =>
-      (FACE_IDENTITY_UI_ENABLED || !isFaceModelSlot(slot)) &&
-      (!qwen || (slot.slot !== "expander_t2i" && slot.slot !== "expander_i2i") || slot.slot === helper),
+  const slots = visibleSlotsOf(tool).filter(
+    (slot) => !qwen || (slot.slot !== "expander_t2i" && slot.slot !== "expander_i2i") || slot.slot === helper,
   )
   const order = qwen ? [helper, "model", "text_encoder", "vae", "turbo_lora"] : SLOT_ORDER
   const at = (slot: PickerSlot) => {
@@ -286,7 +287,9 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
                     onClick={() => setShowAdvanced((was) => !was)}
                   >
                     <span>Advanced components ({advancedSlots.length})</span>
-                    <Icon name={showAdvanced ? "back" : "forward"} />
+                    <span className="model-picker-advanced-chevron" aria-hidden="true">
+                      <Icon name="forward" />
+                    </span>
                   </button>
                   {showAdvanced && (
                     <ul className="model-picker-slots">
