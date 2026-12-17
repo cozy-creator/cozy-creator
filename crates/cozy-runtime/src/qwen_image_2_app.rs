@@ -1053,6 +1053,7 @@ fn maybe_expand_qwen_image_2_prompt(
 pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
     request_id: &str,
     pipeline: &mut QwenImage2Pipeline,
+    dit_lane: strassen::QuantLane,
     params: &GenerationParams,
     extras: &QwenImage2RequestExtras,
     llm_cfg: &LlmClientConfig,
@@ -1349,10 +1350,11 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send + ?Sized>(
             writer,
         );
 
-        let attn_policy = crate::resolve_image_attention_policy(
+        let attn_policy = crate::resolve_image_attention_policy_for_lane(
             extras.profile,
             extras.attention_backend,
             pipeline.engine().arch(),
+            dit_lane,
         )?;
         let denoise_res = pipeline.denoise_with_options(
             &latents_bf16,
@@ -1624,6 +1626,7 @@ pub(crate) fn build_qwen_image_2_warm_key(
 pub struct WarmQwenImage2Runner {
     engine: Arc<Engine>,
     pipeline: QwenImage2Pipeline,
+    dit_lane: strassen::QuantLane,
     active_adapters: Vec<WarmAdapterKey>,
     adapter_cache: Qwen2AdapterStackCache,
 }
@@ -2149,6 +2152,7 @@ impl ModelApp for QwenImage2App {
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let weights = QwenImage2Weights::load(&dit_cfg, &dit_loader)?;
+            let dit_lane = dit_loader.dominant_lane();
 
             let vae_comp = vae_source
                 .component("vae")
@@ -2172,6 +2176,7 @@ impl ModelApp for QwenImage2App {
             Ok(WarmQwenImage2Runner {
                 engine,
                 pipeline,
+                dit_lane,
                 active_adapters: Vec::new(),
                 adapter_cache: Qwen2AdapterStackCache::new(
                     Qwen2AdapterStackCache::DEFAULT_CAPACITY,
@@ -2236,6 +2241,7 @@ impl ModelApp for QwenImage2App {
                 execute_qwen_image_2_with_pipeline(
                     &request_id,
                     &mut runner.pipeline,
+                    runner.dit_lane,
                     &req.params,
                     &req.extras,
                     &llm_cfg,

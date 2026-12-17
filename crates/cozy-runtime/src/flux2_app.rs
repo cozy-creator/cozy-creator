@@ -19,7 +19,9 @@ use strassen_media::image::{encode_png_rgba_auto, f32_chw_to_rgba_u8};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use sdxl::vae::VaeConfig;
 use sdxl::vae::{VaeDecoder, VaeTileConfig, check_finite_rgb, flux2_unpatchify_bn_f32};
-use strassen::adapter::{LoraSet, QuantPolicy, parse_lora_key};
+use strassen::adapter::{
+    AttentionBackend, InferenceProfile, LoraSet, QuantPolicy, parse_lora_key,
+};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
@@ -174,6 +176,8 @@ pub struct Flux2RequestExtras {
     pub output_format: ImageFormat,
     /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
     pub edit_frame: Option<EditFrame>,
+    pub profile: InferenceProfile,
+    pub attention_backend: Option<AttentionBackend>,
 }
 
 impl Default for Flux2RequestExtras {
@@ -189,6 +193,8 @@ impl Default for Flux2RequestExtras {
             explicit_guidance: false,
             output_format: ImageFormat::Webp,
             edit_frame: None,
+            profile: InferenceProfile::Quality,
+            attention_backend: None,
         }
     }
 }
@@ -426,6 +432,7 @@ impl Flux2RequestExtras {
             None => ImageFormat::Webp,
         };
         let edit_frame = EditFrame::parse_field(obj)?;
+        let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
         if let Some(pu_val) = obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
             let enabled = pu_val
                 .as_bool()
@@ -449,6 +456,8 @@ impl Flux2RequestExtras {
             explicit_guidance,
             output_format,
             edit_frame,
+            profile,
+            attention_backend,
         })
     }
 
@@ -1535,6 +1544,13 @@ fn run_flux2_on_warm_runner<W: Write + ?Sized>(
                              peak: &mut u64,
                              writer: &mut W|
      -> Result<DenoisedLatentBatch> {
+        let attn_policy = crate::resolve_image_attention_policy_for_lane(
+            extras.profile,
+            extras.attention_backend,
+            runner.engine().arch(),
+            runner.dominant_lane(),
+        )?;
+        runner.set_attn_policy(attn_policy);
         let ref_grids: &[(u32, u32)] = encoded_refs.map_or(&[], |enc| enc.per_ref_grids.as_slice());
         let rebound = runner
             .ensure_geometry(params.width, params.height, txt_tokens as usize, ref_grids)

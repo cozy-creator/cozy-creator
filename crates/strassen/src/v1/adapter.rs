@@ -184,7 +184,11 @@ impl QuantPolicy {
 /// Regular, `1+rest` on Regenerate-2K, plus consumer INT8 H3 Video VAE on `sm_80/86/89/120/121`),
 /// while callers can opt into 100% lossless via `profile = "quality"` or `"exact"`.
 ///
-/// Generic [`InferenceProfile::default()`] remains lossless [`InferenceProfile::Quality`].
+/// Generic [`InferenceProfile::default()`] remains [`InferenceProfile::Quality`]. Under
+/// `Quality`, consumer `ArchClass::MmaSync` (`sm_80/86/89/120/121`) quantized image DiTs use
+/// 8-bit `Int8Dense` attention by default (`seq_len >= 2048`, block `0` exact 16-bit; Owner
+/// decision 2026-12-17), while `--lane bf16`, `InferenceProfile::Exact`, VAEs/decoders, and
+/// datacenter `ArchClass::Wgmma`/`ArchClass::Tcgen05` remain 100% 16-bit exact.
 /// Strictly zero 4-bit (`Attn4`/`Sage3`) defaults exist in any profile (including `Aggressive`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -192,7 +196,8 @@ impl QuantPolicy {
 pub enum InferenceProfile {
     /// Strict reference precision (100% lossless 16-bit dense attention, 16-bit VAE).
     Exact,
-    /// Lossless production profile (100% lossless 16-bit dense attention & VAE).
+    /// Production default profile: 16-bit exact everywhere except quantized image DiTs on consumer
+    /// `ArchClass::MmaSync`, which use 8-bit `Int8Dense` (`seq_len >= 2048`, block `0` exact).
     #[default]
     Quality,
     /// Fast profile: per-`ArchClass` dense (`Int8Dense` on `MmaSync`, `Cudnn9` on Hopper `Wgmma`
@@ -330,14 +335,19 @@ impl ArchClass {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ModelWorkload {
-    /// MiniMax-H3 Turbo (8-step video): Sol `4+4` (`Fast`) / `2+6` (`Aggressive`), exact blocks `0, 1`.
+    /// MiniMax-H3 Turbo (8-step video): Sol `4+4` (`Fast`) / `2+6` (`Aggressive`), always-dense
+    /// blocks `0, 1` (`Int8Dense` on `MmaSync`; block `1` exact 16-bit on `Wgmma`/`Tcgen05`).
     H3Turbo,
-    /// MiniMax-H3 Regular (30/50-step video): Sol `10+20` (`Fast`) / `6+24` (`Aggressive`), exact blocks `0, 1`.
+    /// MiniMax-H3 Regular (30/50-step video): Sol `10+20` (`Fast`) / `6+24` (`Aggressive`),
+    /// always-dense blocks `0, 1` (`Int8Dense` on `MmaSync`; block `1` exact 16-bit on `Wgmma`/`Tcgen05`).
     H3Regular,
-    /// MiniMax-H3 Regenerate-2K: Sol `1+rest` (`Fast`) / `0+all tau=1.75` (`Aggressive`), exact blocks `0, 1`.
+    /// MiniMax-H3 Regenerate-2K: Sol `1+rest` (`Fast`) / `0+all tau=1.75` (`Aggressive`),
+    /// always-dense blocks `0, 1` (`Int8Dense` on `MmaSync`; block `1` exact 16-bit on `Wgmma`/`Tcgen05`).
     H3Regenerate,
     /// Banked long-sequence image DiTs (`MOSS-Image`, `Qwen-Image 2.1`, `Fibo-2`, `MiniMax H3 Image`,
-    /// `P-H3-Image`): 8-bit `QuantizedDense` (`>= 2048` tokens), block `0` exact.
+    /// `P-H3-Image`, `FLUX.2`, `FLUX.3-Klein`, `Krea 2`, `Ideogram 4.6`): 8-bit `QuantizedDense`
+    /// (`>= 2048` tokens, block `0` exact) by default on consumer `MmaSync` quantized lanes and
+    /// under `Fast`/`Aggressive`.
     ImageDit,
     /// Lossless 16-bit VAEs & ViT decoders (`H3ViTDecoder`, SDXL/LTX/Qwen VAEs): always 16-bit exact.
     VaeOrDecoder,
@@ -372,7 +382,7 @@ pub enum AttentionMode {
     },
 }
 
-/// Concrete row resolved from [`AttentionTable::lookup`].
+/// Concrete row resolved from [`AttentionTable::lookup`] / [`AttentionTable::lookup_for_lane`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttentionTableEntry {
     pub workload: ModelWorkload,
@@ -382,29 +392,49 @@ pub struct AttentionTableEntry {
     pub backend: AttentionBackend,
     pub dense_step_backend: AttentionBackend,
     pub exact_backend: AttentionBackend,
+    /// Layer indices that MUST run dense (never sparse Sol), taking `dense_step_backend` unless
+    /// also listed in `outlier_layers` or marked `is_exact_layer` (e.g. MiniMax-H3 blocks `0, 1`).
+    pub dense_layers: &'static [usize],
+    /// Layer indices that ALWAYS run 16-bit exact lossless (`exact_backend`, e.g. image block `0`,
+    /// or MiniMax-H3 block `1` when dense attention quantizes coarser than INT8).
     pub outlier_layers: &'static [usize],
 }
 
-/// Single declarative source of truth mapping `(ModelWorkload, InferenceProfile, ArchClass)` to
-/// exact 16-bit or 8-bit dense / Sol block-sparse attention schedules with strictly zero 4-bit
+/// Single declarative source of truth mapping `(ModelWorkload, InferenceProfile, ArchClass, QuantLane)`
+/// to exact 16-bit or 8-bit dense / Sol block-sparse attention schedules with strictly zero 4-bit
 /// defaults across all profiles and hardware classes.
 pub struct AttentionTable;
 
 impl AttentionTable {
+    const DENSE_LAYERS_NONE: &'static [usize] = &[];
+    const DENSE_LAYERS_H3: &'static [usize] = &[0, 1];
     const EXACT_OUTLIERS_NONE: &'static [usize] = &[];
     const EXACT_OUTLIERS_BLOCK0: &'static [usize] = &[0];
-    const EXACT_OUTLIERS_H3: &'static [usize] = &[0, 1];
+    const EXACT_OUTLIERS_BLOCK1: &'static [usize] = &[1];
 
-    /// Look up the canonical attention configuration for `(workload, profile, arch_class)`.
+    /// Look up the canonical attention configuration for `(workload, profile, arch_class)` under
+    /// an unquantized BF16 lane. Call [`Self::lookup_for_lane`] when the DiT checkpoint lane is
+    /// known so consumer `ArchClass::MmaSync` quantized image DiTs engage default 8-bit attention.
     #[inline]
     pub const fn lookup(
         workload: ModelWorkload,
         profile: InferenceProfile,
         arch_class: ArchClass,
     ) -> AttentionTableEntry {
-        // VAEs / ViT decoders and Exact / Quality profiles are ALWAYS 100% 16-bit lossless.
+        Self::lookup_for_lane(workload, profile, arch_class, QuantLane::Bf16)
+    }
+
+    /// Look up the canonical attention configuration for `(workload, profile, arch_class, quant_lane)`.
+    #[inline]
+    pub const fn lookup_for_lane(
+        workload: ModelWorkload,
+        profile: InferenceProfile,
+        arch_class: ArchClass,
+        quant_lane: QuantLane,
+    ) -> AttentionTableEntry {
+        // VAEs / ViT decoders and InferenceProfile::Exact are ALWAYS 100% 16-bit lossless.
         if matches!(workload, ModelWorkload::VaeOrDecoder)
-            || matches!(profile, InferenceProfile::Exact | InferenceProfile::Quality)
+            || matches!(profile, InferenceProfile::Exact)
         {
             return AttentionTableEntry {
                 workload,
@@ -414,6 +444,40 @@ impl AttentionTable {
                 backend: AttentionBackend::Auto,
                 dense_step_backend: AttentionBackend::Auto,
                 exact_backend: AttentionBackend::Auto,
+                dense_layers: Self::DENSE_LAYERS_NONE,
+                outlier_layers: Self::EXACT_OUTLIERS_NONE,
+            };
+        }
+
+        // Owner decision (2026-12-17): enable 8-bit attention by default on consumer mma.sync families for quantized image DiTs (block 0 exact; datacenter Hopper/Blackwell stay exact 16-bit cuDNN).
+        if matches!(profile, InferenceProfile::Quality) {
+            if matches!(workload, ModelWorkload::ImageDit)
+                && matches!(arch_class, ArchClass::MmaSync)
+                && quant_lane.is_quantized()
+            {
+                return AttentionTableEntry {
+                    workload,
+                    profile,
+                    arch_class,
+                    mode: AttentionMode::QuantizedDense {
+                        min_seq_len: IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN,
+                    },
+                    backend: AttentionBackend::Int8Dense,
+                    dense_step_backend: AttentionBackend::Int8Dense,
+                    exact_backend: AttentionBackend::Auto,
+                    dense_layers: Self::DENSE_LAYERS_NONE,
+                    outlier_layers: Self::EXACT_OUTLIERS_BLOCK0,
+                };
+            }
+            return AttentionTableEntry {
+                workload,
+                profile,
+                arch_class,
+                mode: AttentionMode::Exact,
+                backend: AttentionBackend::Auto,
+                dense_step_backend: AttentionBackend::Auto,
+                exact_backend: AttentionBackend::Auto,
+                dense_layers: Self::DENSE_LAYERS_NONE,
                 outlier_layers: Self::EXACT_OUTLIERS_NONE,
             };
         }
@@ -429,6 +493,17 @@ impl AttentionTable {
         };
         let sol_8bit = arch_class.sol_sparse_backend();
         let sol_min_seq = arch_class.auto_sol_min_seq_len();
+        // NVIDIA Sol policy (`packages/minimax-h3/minimax_h3/official.py:165-170`):
+        // - `dense_layers` (`[0, 1]`): never sparse Sol; on consumer `MmaSync` (`Int8Dense`),
+        //   blocks 0 and 1 run dense Kitchen INT8 (`0.015` rel L2 on RTX 5090).
+        // - `outlier_layers`: block 1 requires exact 16-bit when dense attention quantizes coarser
+        //   than INT8 (`Sage2Fp8` / `Fp8Dense`), while outlier-key blocks `45, 48, 49`
+        //   (`KEY_GAIN_CREST = 3.0`) always run exact 16-bit via `AttnSpec::with_exact_layer(true)`.
+        let h3_exact_outliers = if dense_backend.is_coarser_than_int8() {
+            Self::EXACT_OUTLIERS_BLOCK1
+        } else {
+            Self::EXACT_OUTLIERS_NONE
+        };
 
         match (workload, profile) {
             (ModelWorkload::H3Turbo, InferenceProfile::Fast) => AttentionTableEntry {
@@ -444,7 +519,8 @@ impl AttentionTable {
                 backend: sol_8bit,
                 dense_step_backend: dense_backend,
                 exact_backend: AttentionBackend::Auto,
-                outlier_layers: Self::EXACT_OUTLIERS_H3,
+                dense_layers: Self::DENSE_LAYERS_H3,
+                outlier_layers: h3_exact_outliers,
             },
             (ModelWorkload::H3Turbo, InferenceProfile::Aggressive) => AttentionTableEntry {
                 workload,
@@ -459,7 +535,8 @@ impl AttentionTable {
                 backend: sol_8bit,
                 dense_step_backend: dense_backend,
                 exact_backend: AttentionBackend::Auto,
-                outlier_layers: Self::EXACT_OUTLIERS_H3,
+                dense_layers: Self::DENSE_LAYERS_H3,
+                outlier_layers: h3_exact_outliers,
             },
             (ModelWorkload::H3Regular, InferenceProfile::Fast) => AttentionTableEntry {
                 workload,
@@ -474,7 +551,8 @@ impl AttentionTable {
                 backend: sol_8bit,
                 dense_step_backend: dense_backend,
                 exact_backend: AttentionBackend::Auto,
-                outlier_layers: Self::EXACT_OUTLIERS_H3,
+                dense_layers: Self::DENSE_LAYERS_H3,
+                outlier_layers: h3_exact_outliers,
             },
             (ModelWorkload::H3Regular, InferenceProfile::Aggressive) => AttentionTableEntry {
                 workload,
@@ -489,7 +567,8 @@ impl AttentionTable {
                 backend: sol_8bit,
                 dense_step_backend: dense_backend,
                 exact_backend: AttentionBackend::Auto,
-                outlier_layers: Self::EXACT_OUTLIERS_H3,
+                dense_layers: Self::DENSE_LAYERS_H3,
+                outlier_layers: h3_exact_outliers,
             },
             (ModelWorkload::H3Regenerate, InferenceProfile::Fast) => AttentionTableEntry {
                 workload,
@@ -504,7 +583,8 @@ impl AttentionTable {
                 backend: sol_8bit,
                 dense_step_backend: dense_backend,
                 exact_backend: AttentionBackend::Auto,
-                outlier_layers: Self::EXACT_OUTLIERS_H3,
+                dense_layers: Self::DENSE_LAYERS_H3,
+                outlier_layers: h3_exact_outliers,
             },
             (ModelWorkload::H3Regenerate, InferenceProfile::Aggressive) => AttentionTableEntry {
                 workload,
@@ -519,7 +599,8 @@ impl AttentionTable {
                 backend: sol_8bit,
                 dense_step_backend: dense_backend,
                 exact_backend: AttentionBackend::Auto,
-                outlier_layers: Self::EXACT_OUTLIERS_H3,
+                dense_layers: Self::DENSE_LAYERS_H3,
+                outlier_layers: h3_exact_outliers,
             },
             // Banked image DiTs: per-ArchClass dense (block 0 exact) under both Fast and
             // Aggressive — strictly zero 4-bit (`Attn4`/`Sage3`) defaults.
@@ -534,6 +615,7 @@ impl AttentionTable {
                     backend: dense_backend,
                     dense_step_backend: dense_backend,
                     exact_backend: AttentionBackend::Auto,
+                    dense_layers: Self::DENSE_LAYERS_NONE,
                     outlier_layers: Self::EXACT_OUTLIERS_BLOCK0,
                 }
             }
@@ -547,14 +629,32 @@ impl AttentionTable {
                 backend: AttentionBackend::Auto,
                 dense_step_backend: AttentionBackend::Auto,
                 exact_backend: AttentionBackend::Auto,
+                dense_layers: Self::DENSE_LAYERS_NONE,
                 outlier_layers: Self::EXACT_OUTLIERS_NONE,
             },
         }
     }
 
-    /// Build an [`AttentionPolicy`] from the declarative table for `(workload, profile, arch)`.
+    /// Build an [`AttentionPolicy`] from the declarative table for `(workload, profile, arch)`
+    /// under an unquantized BF16 lane.
     pub fn policy(workload: ModelWorkload, profile: InferenceProfile, arch: SmArch) -> AttentionPolicy {
-        let entry = Self::lookup(workload, profile, ArchClass::from_sm_arch(arch));
+        Self::policy_for_lane(workload, profile, arch, QuantLane::Bf16)
+    }
+
+    /// Build an [`AttentionPolicy`] from the declarative table for
+    /// `(workload, profile, arch, quant_lane)`.
+    pub fn policy_for_lane(
+        workload: ModelWorkload,
+        profile: InferenceProfile,
+        arch: SmArch,
+        quant_lane: QuantLane,
+    ) -> AttentionPolicy {
+        let entry = Self::lookup_for_lane(
+            workload,
+            profile,
+            ArchClass::from_sm_arch(arch),
+            quant_lane,
+        );
         match entry.mode {
             AttentionMode::Exact => AttentionPolicy::auto().with_profile(profile),
             AttentionMode::QuantizedDense { min_seq_len } => AttentionPolicy {
@@ -564,6 +664,7 @@ impl AttentionTable {
                 exact_backend: entry.exact_backend,
                 dense_first_steps: 0,
                 dense_last_steps: 0,
+                dense_layers: entry.dense_layers.to_vec(),
                 outlier_layers: entry.outlier_layers.to_vec(),
                 protected_prefix: 0,
                 tau: default_sol_tau(),
@@ -583,6 +684,7 @@ impl AttentionTable {
                 exact_backend: entry.exact_backend,
                 dense_first_steps,
                 dense_last_steps,
+                dense_layers: entry.dense_layers.to_vec(),
                 outlier_layers: entry.outlier_layers.to_vec(),
                 protected_prefix: 0,
                 tau: f32::from(tau_x100) / 100.0,
@@ -726,6 +828,17 @@ impl AttentionBackend {
         matches!(self, Self::Attn4)
     }
 
+    /// Whether this backend quantizes attention activations/values coarser than INT8
+    /// (`Sage2Fp8` / `Fp8Dense` / `Attn4` and their Sol counterparts), where MiniMax-H3 block 1's
+    /// activation key outliers (`official.py:166-170`) require falling back to 16-bit exact.
+    #[inline]
+    pub const fn is_coarser_than_int8(self) -> bool {
+        matches!(
+            self,
+            Self::Sage2Fp8 | Self::Fp8Dense | Self::SolWgmma | Self::SolFp8 | Self::Attn4
+        )
+    }
+
     /// Whether this backend is lossy (quantized or block-sparse).
     #[inline]
     pub const fn is_lossy(self) -> bool {
@@ -834,7 +947,13 @@ pub struct AttentionPolicy {
     pub dense_first_steps: usize,
     /// Number of final denoising steps forced to dense attention.
     pub dense_last_steps: usize,
-    /// Layer indices that always remain 16-bit exact (e.g. blocks `0, 1` or high-outlier DiT blocks).
+    /// Layer indices that MUST stay dense (never sparse Sol), routing to `dense_step_backend`
+    /// unless also listed in `outlier_layers` or marked `is_exact_layer` (e.g. MiniMax-H3 blocks
+    /// `0, 1` per `official.py:_DENSE_ATTENTION_PATHS`).
+    #[serde(default)]
+    pub dense_layers: Vec<usize>,
+    /// Layer indices that always remain 16-bit exact (e.g. image block `0`, H3 block `1` when
+    /// dense attention quantizes coarser than INT8, or high-outlier DiT blocks).
     #[serde(default)]
     pub outlier_layers: Vec<usize>,
     /// Number of leading prefix tokens protected from sparse eviction (e.g. text/cond/audio tokens).
@@ -862,6 +981,7 @@ impl PartialEq for AttentionPolicy {
             && self.exact_backend == other.exact_backend
             && self.dense_first_steps == other.dense_first_steps
             && self.dense_last_steps == other.dense_last_steps
+            && self.dense_layers == other.dense_layers
             && self.outlier_layers == other.outlier_layers
             && self.protected_prefix == other.protected_prefix
             && self.tau.to_bits() == other.tau.to_bits()
@@ -882,6 +1002,7 @@ impl Default for AttentionPolicy {
             exact_backend: AttentionBackend::Auto,
             dense_first_steps: 0,
             dense_last_steps: 0,
+            dense_layers: Vec::new(),
             outlier_layers: Vec::new(),
             protected_prefix: 0,
             tau: default_sol_tau(),
@@ -897,9 +1018,20 @@ impl AttentionPolicy {
         Self::default()
     }
 
-    /// Resolve an [`AttentionPolicy`] from the declarative [`AttentionTable`].
+    /// Resolve an [`AttentionPolicy`] from the declarative [`AttentionTable`] (unquantized BF16 lane).
     pub fn from_table(workload: ModelWorkload, profile: InferenceProfile, arch: SmArch) -> Self {
         AttentionTable::policy(workload, profile, arch)
+    }
+
+    /// Resolve an [`AttentionPolicy`] from the declarative [`AttentionTable`] for an explicit
+    /// execution [`QuantLane`].
+    pub fn from_table_for_lane(
+        workload: ModelWorkload,
+        profile: InferenceProfile,
+        arch: SmArch,
+        quant_lane: QuantLane,
+    ) -> Self {
+        AttentionTable::policy_for_lane(workload, profile, arch, quant_lane)
     }
 
     pub fn with_profile(mut self, profile: InferenceProfile) -> Self {
@@ -925,6 +1057,11 @@ impl AttentionPolicy {
     pub fn with_dense_windows(mut self, first_steps: usize, last_steps: usize) -> Self {
         self.dense_first_steps = first_steps;
         self.dense_last_steps = last_steps;
+        self
+    }
+
+    pub fn with_dense_layers(mut self, layers: Vec<usize>) -> Self {
+        self.dense_layers = layers;
         self
     }
 
@@ -1000,7 +1137,7 @@ impl AttentionPolicy {
         {
             return true;
         }
-        self.outlier_layers.contains(&layer_idx)
+        self.outlier_layers.contains(&layer_idx) || self.dense_layers.contains(&layer_idx)
     }
 
     /// Returns `true` iff this attention call should execute sparse Sol attention:
@@ -1047,28 +1184,59 @@ impl AttentionPolicy {
         protected_prefix: usize,
         is_exact_layer: bool,
     ) -> Result<AttentionBackend> {
+        self.effective_backend_with_dense(
+            arch,
+            layer_idx,
+            step_idx,
+            total_steps,
+            live_tokens,
+            protected_prefix,
+            is_exact_layer,
+            false,
+        )
+    }
+
+    /// Resolve the effective [`AttentionBackend`] for one call on `arch` with separate
+    /// `is_exact_layer` (16-bit exact lossless) and `is_dense_layer` (never sparse Sol, allowed to
+    /// use `dense_step_backend` such as `Int8Dense`) guards.
+    #[allow(clippy::too_many_arguments)]
+    pub fn effective_backend_with_dense(
+        &self,
+        arch: SmArch,
+        layer_idx: usize,
+        step_idx: usize,
+        total_steps: usize,
+        live_tokens: usize,
+        protected_prefix: usize,
+        is_exact_layer: bool,
+        is_dense_layer: bool,
+    ) -> Result<AttentionBackend> {
         self.backend.validate_for_arch(arch)?;
 
-        // Exact layers (refiners, H3 blocks 0/1, auto-detected outlier-key blocks 45/48/49, image
-        // block 0) ALWAYS route to 16-bit lossless `exact_backend` — never sparse, never 4-bit.
+        // Exact layers (refiners, auto-detected outlier-key blocks 45/48/49, image block 0, H3
+        // block 1 when dense attention is coarser than INT8) ALWAYS route to 16-bit lossless
+        // `exact_backend` — never sparse, never 4-bit.
         if is_exact_layer || self.outlier_layers.contains(&layer_idx) {
             return Ok(self.exact_backend);
         }
 
         if self.backend.is_sparse() {
-            if self.is_sparse_call(
-                layer_idx,
-                step_idx,
-                total_steps,
-                live_tokens,
-                protected_prefix,
-                is_exact_layer,
-            ) {
+            if !is_dense_layer
+                && self.is_sparse_call(
+                    layer_idx,
+                    step_idx,
+                    total_steps,
+                    live_tokens,
+                    protected_prefix,
+                    is_exact_layer,
+                )
+            {
                 return Ok(self.backend);
             }
-            // Dense warmup step, prefix-heavy clip, or sequence below Sol crossover:
-            // route to the hardware class's 8-bit dense kernel (`dense_step_backend`) when valid
-            // on `arch`, otherwise lossless `exact_backend` — strictly zero 4-bit defaults!
+            // Dense warmup step, always-dense layer (`dense_layers` / `is_dense_layer`),
+            // prefix-heavy clip, or sequence below Sol crossover: route to the hardware class's
+            // 8-bit dense kernel (`dense_step_backend`) when valid on `arch`, otherwise lossless
+            // `exact_backend` — strictly zero 4-bit defaults!
             if self.dense_step_backend.validate_for_arch(arch).is_ok() {
                 return Ok(self.dense_step_backend);
             }
@@ -3741,76 +3909,101 @@ mod tests {
 
     #[test]
     fn attention_table_enforces_zero_4bit_defaults_and_hardware_invariants() {
-        // Exhaustive invariant: NO (ModelWorkload, InferenceProfile, SmArch) entry in AttentionTable
-        // may EVER resolve to a 4-bit backend (Attn4 or Sage3), and every resolved backend must
-        // validate cleanly on its target SM architecture.
+        // Exhaustive invariant: NO (ModelWorkload, InferenceProfile, SmArch, QuantLane) entry in
+        // AttentionTable may EVER resolve to a 4-bit backend (Attn4 or Sage3), and every resolved
+        // backend must validate cleanly on its target SM architecture.
         for &workload in ModelWorkload::ALL {
             for &profile in InferenceProfile::ALL {
                 for &arch in SmArch::ALL {
-                    let pol = AttentionPolicy::from_table(workload, profile, arch);
-                    assert!(
-                        !pol.backend.is_4bit(),
-                        "AttentionTable({workload:?}, {profile:?}, {arch:?}) must never select 4-bit backend {:?}",
-                        pol.backend
-                    );
-                    assert!(
-                        !pol.dense_step_backend.is_4bit(),
-                        "AttentionTable({workload:?}, {profile:?}, {arch:?}) must never select 4-bit dense_step_backend {:?}",
-                        pol.dense_step_backend
-                    );
-                    assert!(
-                        !pol.exact_backend.is_4bit(),
-                        "AttentionTable({workload:?}, {profile:?}, {arch:?}) must never select 4-bit exact_backend {:?}",
-                        pol.exact_backend
-                    );
-                    pol.backend.validate_for_arch(arch).unwrap_or_else(|e| {
-                        panic!("AttentionTable({workload:?}, {profile:?}, {arch:?}) invalid backend: {e}")
-                    });
-
-                    for (layer_idx, step_idx, total_steps, live_tokens, prefix, exact) in [
-                        (0usize, 0usize, 8usize, 1024usize, 0usize, false),
-                        (0, 6, 8, 48_000, 1000, false),
-                        (1, 6, 8, 48_000, 1000, false),
-                        (5, 0, 8, 1024, 0, false),
-                        (5, 2, 8, 48_000, 1000, false),
-                        (5, 6, 8, 48_000, 1000, false),
-                        (5, 10, 30, 99_000, 1000, false),
-                        (45, 6, 8, 48_000, 1000, true),
-                    ] {
-                        let eff = pol
-                            .effective_backend(
-                                arch,
-                                layer_idx,
-                                step_idx,
-                                total_steps,
-                                live_tokens,
-                                prefix,
-                                exact,
-                            )
-                            .unwrap_or_else(|e| {
-                                panic!("effective_backend failed for ({workload:?}, {profile:?}, {arch:?}): {e}")
-                            });
+                    for &lane in QuantLane::ALL {
+                        let pol = AttentionPolicy::from_table_for_lane(workload, profile, arch, lane);
                         assert!(
-                            !eff.is_4bit(),
-                            "effective_backend resolved to 4-bit {eff:?} for ({workload:?}, {profile:?}, {arch:?})"
+                            !pol.backend.is_4bit(),
+                            "AttentionTable({workload:?}, {profile:?}, {arch:?}, {lane:?}) must never select 4-bit backend {:?}",
+                            pol.backend
                         );
-                        eff.validate_for_arch(arch).unwrap();
+                        assert!(
+                            !pol.dense_step_backend.is_4bit(),
+                            "AttentionTable({workload:?}, {profile:?}, {arch:?}, {lane:?}) must never select 4-bit dense_step_backend {:?}",
+                            pol.dense_step_backend
+                        );
+                        assert!(
+                            !pol.exact_backend.is_4bit(),
+                            "AttentionTable({workload:?}, {profile:?}, {arch:?}, {lane:?}) must never select 4-bit exact_backend {:?}",
+                            pol.exact_backend
+                        );
+                        pol.backend.validate_for_arch(arch).unwrap_or_else(|e| {
+                            panic!("AttentionTable({workload:?}, {profile:?}, {arch:?}, {lane:?}) invalid backend: {e}")
+                        });
 
-                        // VAEs/decoders and Exact/Quality profiles are ALWAYS 16-bit lossless.
-                        if matches!(workload, ModelWorkload::VaeOrDecoder)
-                            || matches!(profile, InferenceProfile::Exact | InferenceProfile::Quality)
-                        {
-                            assert_eq!(eff, AttentionBackend::Auto);
-                        }
-                        // B300 (Sm103) NEVER resolves to any INT8 or Hopper WGMMA backend.
-                        if arch == SmArch::Sm103 {
-                            assert!(!matches!(
-                                eff,
-                                AttentionBackend::Int8Dense
-                                    | AttentionBackend::SolInt8
-                                    | AttentionBackend::Sage2Fp8
-                                    | AttentionBackend::SolWgmma
-                            ));
+                        let is_consumer_quant_image_quality = matches!(workload, ModelWorkload::ImageDit)
+                            && matches!(profile, InferenceProfile::Quality)
+                            && matches!(ArchClass::from_sm_arch(arch), ArchClass::MmaSync)
+                            && lane.is_quantized();
+
+                        for (layer_idx, step_idx, total_steps, live_tokens, prefix, exact, dense) in [
+                            (0usize, 0usize, 8usize, 1024usize, 0usize, false, false),
+                            (0, 6, 8, 48_000, 1000, false, true),
+                            (1, 6, 8, 48_000, 1000, false, true),
+                            (5, 0, 8, 1024, 0, false, false),
+                            (5, 2, 8, 48_000, 1000, false, false),
+                            (5, 6, 8, 48_000, 1000, false, false),
+                            (5, 10, 30, 99_000, 1000, false, false),
+                            (45, 6, 8, 48_000, 1000, true, false),
+                        ] {
+                            let eff = pol
+                                .effective_backend_with_dense(
+                                    arch,
+                                    layer_idx,
+                                    step_idx,
+                                    total_steps,
+                                    live_tokens,
+                                    prefix,
+                                    exact,
+                                    dense,
+                                )
+                                .unwrap_or_else(|e| {
+                                    panic!("effective_backend failed for ({workload:?}, {profile:?}, {arch:?}, {lane:?}): {e}")
+                                });
+                            assert!(
+                                !eff.is_4bit(),
+                                "effective_backend resolved to 4-bit {eff:?} for ({workload:?}, {profile:?}, {arch:?}, {lane:?})"
+                            );
+                            eff.validate_for_arch(arch).unwrap();
+
+                            // VAEs/decoders and InferenceProfile::Exact are ALWAYS 16-bit lossless,
+                            // as is Quality everywhere EXCEPT consumer mma.sync quantized image DiTs.
+                            if matches!(workload, ModelWorkload::VaeOrDecoder)
+                                || matches!(profile, InferenceProfile::Exact)
+                                || (matches!(profile, InferenceProfile::Quality)
+                                    && !is_consumer_quant_image_quality)
+                            {
+                                assert_eq!(eff, AttentionBackend::Auto);
+                            }
+                            if is_consumer_quant_image_quality {
+                                let expected = if exact
+                                    || layer_idx == 0
+                                    || live_tokens < IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN
+                                {
+                                    AttentionBackend::Auto
+                                } else {
+                                    AttentionBackend::Int8Dense
+                                };
+                                assert_eq!(
+                                    eff, expected,
+                                    "consumer quantized ImageDit Quality mismatch for ({arch:?}, {lane:?}, layer={layer_idx}, tokens={live_tokens}, exact={exact})"
+                                );
+                            }
+                            // B300 (Sm103) NEVER resolves to any INT8 or Hopper WGMMA backend.
+                            if arch == SmArch::Sm103 {
+                                assert!(!matches!(
+                                    eff,
+                                    AttentionBackend::Int8Dense
+                                        | AttentionBackend::SolInt8
+                                        | AttentionBackend::Sage2Fp8
+                                        | AttentionBackend::SolWgmma
+                                ));
+                            }
                         }
                     }
                 }
@@ -3820,7 +4013,7 @@ mod tests {
 
     #[test]
     fn attention_policy_sol_schedules_prefix_cutoff_outliers_and_arch_guards() {
-        // 1. Exact & Quality profiles are strictly 100% lossless dense on every arch.
+        // 1. Exact & BF16 Quality profiles are strictly 100% lossless dense on every arch.
         for arch in [SmArch::Sm89, SmArch::Sm90, SmArch::Sm100, SmArch::Sm103, SmArch::Sm120] {
             let q = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Quality, arch);
             assert_eq!(q.backend, AttentionBackend::Auto);
@@ -3828,16 +4021,39 @@ mod tests {
         }
 
         // 2. H3 Turbo 4+4 (`Fast`) & 2+6 (`Aggressive`), Regular 10+20 (`Fast`), Regenerate (`1+rest` / `0+all tau=1.75`).
+        //    Per `official.py:165-170`: blocks 0 & 1 are always dense (never sparse Sol); on consumer
+        //    `MmaSync`, blocks 0 & 1 run dense `Int8Dense`, while outlier-key blocks (45/48/49 with
+        //    `is_exact_layer=true`) stay 16-bit exact `Auto`.
         let turbo_fast = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm89);
         assert_eq!(turbo_fast.backend, AttentionBackend::SolInt8);
         assert_eq!(turbo_fast.dense_step_backend, AttentionBackend::Int8Dense);
+        assert_eq!(turbo_fast.dense_layers, vec![0, 1]);
+        assert!(turbo_fast.outlier_layers.is_empty());
         assert_eq!(turbo_fast.dense_first_steps, 4);
         assert_eq!(turbo_fast.tau, 1.0);
         assert!(!turbo_fast.is_sparse_call(5, 3, 8, 10000, 1000, false)); // step 3 < 4 -> dense
         assert!(turbo_fast.is_sparse_call(5, 4, 8, 10000, 1000, false)); // step 4 >= 4 -> sparse
-        assert!(!turbo_fast.is_sparse_call(0, 4, 8, 10000, 1000, false)); // block 0 -> exact
-        assert!(!turbo_fast.is_sparse_call(1, 4, 8, 10000, 1000, false)); // block 1 -> exact
+        assert!(!turbo_fast.is_sparse_call(0, 4, 8, 10000, 1000, false)); // block 0 -> dense (never sparse)
+        assert!(!turbo_fast.is_sparse_call(1, 4, 8, 10000, 1000, false)); // block 1 -> dense (never sparse)
         assert!(!turbo_fast.is_sparse_call(45, 4, 8, 10000, 1000, true)); // outlier layer -> exact
+        assert_eq!(
+            turbo_fast
+                .effective_backend_with_dense(SmArch::Sm89, 0, 4, 8, 10000, 1000, false, true)
+                .unwrap(),
+            AttentionBackend::Int8Dense
+        );
+        assert_eq!(
+            turbo_fast
+                .effective_backend_with_dense(SmArch::Sm89, 1, 4, 8, 10000, 1000, false, true)
+                .unwrap(),
+            AttentionBackend::Int8Dense
+        );
+        assert_eq!(
+            turbo_fast
+                .effective_backend_with_dense(SmArch::Sm89, 45, 4, 8, 10000, 1000, true, false)
+                .unwrap(),
+            AttentionBackend::Auto
+        );
 
         let turbo_agg = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Aggressive, SmArch::Sm89);
         assert_eq!(turbo_agg.dense_first_steps, 2);
@@ -3857,12 +4073,15 @@ mod tests {
         assert!(reg_fast_4090.is_sparse_call(5, 10, 30, 10000, 1000, false));
 
         // On Hopper Sm90, native WGMMA Sol (`SolWgmma`) engages above `H3_DATACENTER_MIN_SOL_SEQ_LEN`
-        // (`16,384` tokens), while dense warmup steps and short sequences route to `Cudnn9` BF16
-        // (measured 37.4s/step vs 44.6s/step for `Sage2Fp8` on H100) and exact outlier layers stay
-        // on 16-bit lossless `Auto` (FA3).
+        // (`16,384` tokens), while dense warmup steps, blocks 0 & 1 (`dense_layers`), and short
+        // sequences route to `Cudnn9` BF16 (measured 37.4s/step vs 44.6s/step for `Sage2Fp8` on
+        // H100 — already exact 16-bit BF16, so `outlier_layers` is empty), and auto-detected
+        // outlier-key blocks (45/48/49) stay on 16-bit lossless `Auto` (FA3).
         let turbo_h100 = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm90);
         assert_eq!(turbo_h100.backend, AttentionBackend::SolWgmma);
         assert_eq!(turbo_h100.dense_step_backend, AttentionBackend::Cudnn9);
+        assert_eq!(turbo_h100.dense_layers, vec![0, 1]);
+        assert!(turbo_h100.outlier_layers.is_empty());
         assert_eq!(turbo_h100.min_seq_len, H3_DATACENTER_MIN_SOL_SEQ_LEN);
         assert_eq!(
             turbo_h100
@@ -3887,9 +4106,15 @@ mod tests {
         }
         assert_eq!(
             turbo_h100
-                .effective_backend(SmArch::Sm90, 0, 4, 8, 99_000, 1000, false)
+                .effective_backend_with_dense(SmArch::Sm90, 0, 4, 8, 99_000, 1000, false, true)
                 .unwrap(),
-            AttentionBackend::Auto
+            AttentionBackend::Cudnn9
+        );
+        assert_eq!(
+            turbo_h100
+                .effective_backend_with_dense(SmArch::Sm90, 1, 4, 8, 99_000, 1000, false, true)
+                .unwrap(),
+            AttentionBackend::Cudnn9
         );
 
         // Explicit Sol pin on H100 clears `min_seq_len` to 0.
@@ -3900,11 +4125,14 @@ mod tests {
         assert!(h100_pinned_sol.is_sparse_call(5, 4, 8, 4_096, 256, false));
 
         // On Datacenter Blackwell Sm100 / Sm103, native `tcgen05` `SolFp8` engages above
-        // `H3_DATACENTER_MIN_SOL_SEQ_LEN`, dense warmup steps use `Fp8Dense`, and exact layers stay `Auto`.
+        // `H3_DATACENTER_MIN_SOL_SEQ_LEN`, dense warmup steps / block 0 use `Fp8Dense`, and
+        // block 1 + outlier-key layers stay exact `Auto`.
         for arch in [SmArch::Sm100, SmArch::Sm103] {
             let pol = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, arch);
             assert_eq!(pol.backend, AttentionBackend::SolFp8);
             assert_eq!(pol.dense_step_backend, AttentionBackend::Fp8Dense);
+            assert_eq!(pol.dense_layers, vec![0, 1]);
+            assert_eq!(pol.outlier_layers, vec![1]);
             assert_eq!(pol.min_seq_len, H3_DATACENTER_MIN_SOL_SEQ_LEN);
             assert_eq!(
                 pol.effective_backend(arch, 5, 2, 8, 99_000, 1000, false)
@@ -3916,12 +4144,23 @@ mod tests {
                     .unwrap(),
                 AttentionBackend::SolFp8
             );
+            assert_eq!(
+                pol.effective_backend_with_dense(arch, 0, 4, 8, 99_000, 1000, false, true)
+                    .unwrap(),
+                AttentionBackend::Fp8Dense
+            );
+            assert_eq!(
+                pol.effective_backend_with_dense(arch, 1, 4, 8, 99_000, 1000, false, true)
+                    .unwrap(),
+                AttentionBackend::Auto
+            );
         }
 
         // Legacy AttentionPolicy JSON using `min_sol_seq_len` alias deserializes cleanly.
         let legacy_json = r#"{"profile":"fast","backend":"sol_int8","exact_backend":"auto","dense_first_steps":4,"dense_last_steps":0,"outlier_layers":[0,1],"protected_prefix":0,"tau":1.0,"sol_block_size":64,"min_sol_seq_len":0}"#;
         let legacy_pol: AttentionPolicy = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy_pol.min_seq_len, 0);
+        assert!(legacy_pol.dense_layers.is_empty());
 
         let regen_fast = AttentionPolicy::from_table(ModelWorkload::H3Regenerate, InferenceProfile::Fast, SmArch::Sm120);
         assert_eq!(regen_fast.dense_first_steps, 1);
@@ -3947,7 +4186,7 @@ mod tests {
 
         // 5. Arch validation: Sm103 refuses INT8 & WGMMA; Sage2Fp8/SolWgmma require Sm90;
         //    Fp8Dense/SolFp8 require Blackwell tcgen05 (Sm100/Sm103); Sol alias adapts per arch;
-        //    Attn4 only on Sm80/86/89; Sage3 only on Sm120/121.
+        //    Attn4 only on Sm80/86/89.
         assert!(AttentionBackend::Sol.validate_for_arch(SmArch::Sm89).is_ok());
         assert!(AttentionBackend::Sol.validate_for_arch(SmArch::Sm90).is_ok());
         assert!(AttentionBackend::Sol.validate_for_arch(SmArch::Sm103).is_ok());
@@ -3970,11 +4209,18 @@ mod tests {
         assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm90).is_err());
         assert!(AttentionBackend::Attn4.validate_for_arch(SmArch::Sm120).is_err());
 
-        // 6. Banked ImageDiT policy: block 0 exact, seq_len >= 2048 uses per-ArchClass dense
-        //    (`Cudnn9` on Hopper until FA3-class 8-bit beats it; strictly zero 4-bit!).
+        // 6. Banked ImageDiT policy:
+        //    - Under `Fast`/`Aggressive`: block 0 exact, seq_len >= 2048 uses per-ArchClass dense
+        //      (`Cudnn9` on Hopper until FA3-class 8-bit beats it; strictly zero 4-bit!).
+        //    - Under default `Quality` (Owner decision 2026-12-17): consumer `MmaSync` quantized lanes
+        //      (`Int8ConvRot`/`Fp8Rowwise`/`Nvfp4`...) use `Int8Dense` (`seq_len >= 2048`, block 0 exact),
+        //      while `--lane bf16`/`fp16`, `Exact`, and datacenter `Wgmma`/`Tcgen05` stay exact 16-bit `Auto`.
         for (arch, expected_dense) in [
+            (SmArch::Sm80, AttentionBackend::Int8Dense),
+            (SmArch::Sm86, AttentionBackend::Int8Dense),
             (SmArch::Sm89, AttentionBackend::Int8Dense),
             (SmArch::Sm120, AttentionBackend::Int8Dense),
+            (SmArch::Sm121, AttentionBackend::Int8Dense),
             (SmArch::Sm90, AttentionBackend::Cudnn9),
             (SmArch::Sm100, AttentionBackend::Fp8Dense),
             (SmArch::Sm103, AttentionBackend::Fp8Dense),
@@ -4004,10 +4250,74 @@ mod tests {
                     expected_dense
                 );
             }
+
+            // Quality + BF16 is ALWAYS exact 16-bit on every arch.
+            let q_bf16 = AttentionPolicy::from_table_for_lane(
+                ModelWorkload::ImageDit,
+                InferenceProfile::Quality,
+                arch,
+                QuantLane::Bf16,
+            );
+            assert_eq!(q_bf16.backend, AttentionBackend::Auto);
+            assert_eq!(
+                q_bf16.effective_backend(arch, 1, 0, 8, 4096, 0, false).unwrap(),
+                AttentionBackend::Auto
+            );
+
+            // Quality + quantized lanes: Int8Dense on consumer MmaSync, exact Auto on datacenter.
+            for q_lane in [QuantLane::Int8ConvRot, QuantLane::Fp8Rowwise, QuantLane::Nvfp4] {
+                let q_pol = AttentionPolicy::from_table_for_lane(
+                    ModelWorkload::ImageDit,
+                    InferenceProfile::Quality,
+                    arch,
+                    q_lane,
+                );
+                if matches!(ArchClass::from_sm_arch(arch), ArchClass::MmaSync) {
+                    assert_eq!(q_pol.backend, AttentionBackend::Int8Dense);
+                    assert_eq!(q_pol.min_seq_len, IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN);
+                    assert_eq!(q_pol.outlier_layers, vec![0]);
+                    assert_eq!(
+                        q_pol.effective_backend(arch, 0, 0, 8, 4096, 0, false).unwrap(),
+                        AttentionBackend::Auto
+                    );
+                    assert_eq!(
+                        q_pol.effective_backend(arch, 1, 0, 8, 1024, 0, false).unwrap(),
+                        AttentionBackend::Auto
+                    );
+                    assert_eq!(
+                        q_pol.effective_backend(arch, 1, 0, 8, 4096, 0, false).unwrap(),
+                        AttentionBackend::Int8Dense
+                    );
+                    assert_eq!(
+                        q_pol.effective_backend(arch, 1, 0, 8, 16384, 0, false).unwrap(),
+                        AttentionBackend::Int8Dense
+                    );
+                } else {
+                    assert_eq!(q_pol.backend, AttentionBackend::Auto);
+                    assert_eq!(
+                        q_pol.effective_backend(arch, 1, 0, 8, 16384, 0, false).unwrap(),
+                        AttentionBackend::Auto
+                    );
+                }
+
+                // InferenceProfile::Exact is ALWAYS 16-bit lossless even on consumer quantized lanes.
+                let exact_pol = AttentionPolicy::from_table_for_lane(
+                    ModelWorkload::ImageDit,
+                    InferenceProfile::Exact,
+                    arch,
+                    q_lane,
+                );
+                assert_eq!(exact_pol.backend, AttentionBackend::Auto);
+                assert_eq!(
+                    exact_pol.effective_backend(arch, 1, 0, 8, 16384, 0, false).unwrap(),
+                    AttentionBackend::Auto
+                );
+            }
         }
 
-        // 7. Hybrid 8-bit Dense + Sol-Sparse under Fast on sm_120: dense steps 0..4 route to
-        //    `Int8Dense` while steps 4..8 route to `SolInt8` and outlier blocks stay `Auto`.
+        // 7. Hybrid 8-bit Dense + Sol-Sparse under Fast on sm_120: dense steps 0..4 and always-dense
+        //    blocks 0/1 route to `Int8Dense`, steps 4..8 on blocks >= 2 route to `SolInt8`, and
+        //    outlier-key blocks (`is_exact_layer=true`, e.g. blocks 45/48/49) stay exact `Auto`.
         let h3_fast_5090 = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120);
         assert_eq!(
             h3_fast_5090
@@ -4023,7 +4333,19 @@ mod tests {
         );
         assert_eq!(
             h3_fast_5090
-                .effective_backend(SmArch::Sm120, 0, 2, 8, 48000, 1000, false)
+                .effective_backend_with_dense(SmArch::Sm120, 0, 4, 8, 48000, 1000, false, true)
+                .unwrap(),
+            AttentionBackend::Int8Dense
+        );
+        assert_eq!(
+            h3_fast_5090
+                .effective_backend_with_dense(SmArch::Sm120, 1, 4, 8, 48000, 1000, false, true)
+                .unwrap(),
+            AttentionBackend::Int8Dense
+        );
+        assert_eq!(
+            h3_fast_5090
+                .effective_backend_with_dense(SmArch::Sm120, 45, 4, 8, 48000, 1000, true, false)
                 .unwrap(),
             AttentionBackend::Auto
         );
@@ -4053,10 +4375,10 @@ mod tests {
                     "dense pin {dense_pin:?} must not flip mid-denoise at step {step}"
                 );
             }
-            // Outlier layers (0, 1) still route to exact_backend for safety!
+            // Exact outlier layers (`is_exact_layer=true`, e.g. blocks 45/48/49) still route to exact_backend!
             assert_eq!(
                 pinned
-                    .effective_backend(SmArch::Sm120, 0, 0, 8, 48000, 1000, false)
+                    .effective_backend(SmArch::Sm120, 45, 0, 8, 48000, 1000, true)
                     .unwrap(),
                 AttentionBackend::Auto
             );

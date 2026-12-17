@@ -84,9 +84,14 @@ pub struct AttnSpec<'a> {
     /// multi-GPU Ulysses cross-attention (e.g. LTX-2.5 Audio↔Video cross-attention).
     pub global_kv_seq_len: Option<usize>,
     /// When `true`, marks this attention site as an exact/outlier-key layer (e.g. token refiners,
-    /// MiniMax-H3 block 1, auto-detected `has_outlier_key_gain` blocks 45/48/49, or image block 0)
-    /// that MUST route to `policy.exact_backend` (16-bit lossless dense) and never sparse/4-bit/FP8.
+    /// auto-detected `has_outlier_key_gain` blocks 45/48/49, image block 0, or MiniMax-H3 block 1
+    /// when dense attention quantizes coarser than INT8) that MUST route to `policy.exact_backend`
+    /// (16-bit lossless dense) and never sparse/4-bit/FP8.
     pub is_exact_layer: bool,
+    /// When `true`, marks this attention site as an always-dense layer (e.g. MiniMax-H3 blocks
+    /// `0, 1` per `official.py:_DENSE_ATTENTION_PATHS`) that MUST NEVER run sparse Sol attention,
+    /// while still permitting `policy.dense_step_backend` (such as `Int8Dense`) unless also exact.
+    pub is_dense_layer: bool,
 }
 
 impl Default for AttnSpec<'_> {
@@ -105,6 +110,7 @@ impl Default for AttnSpec<'_> {
             global_seq_len: None,
             global_kv_seq_len: None,
             is_exact_layer: false,
+            is_dense_layer: false,
         }
     }
 }
@@ -176,6 +182,11 @@ impl<'a> AttnSpec<'a> {
 
     pub fn with_exact_layer(mut self, is_exact_layer: bool) -> Self {
         self.is_exact_layer = is_exact_layer;
+        self
+    }
+
+    pub fn with_dense_layer(mut self, is_dense_layer: bool) -> Self {
+        self.is_dense_layer = is_dense_layer;
         self
     }
 }
@@ -519,14 +530,16 @@ impl Attention {
         } else {
             policy.protected_prefix
         };
-        let resolved_backend = policy.effective_backend(
+        let eff_tokens = s_q.min(s_k);
+        let resolved_backend = policy.effective_backend_with_dense(
             ctx.engine().arch(),
             spec.layer_idx,
             spec.step_idx,
             spec.total_steps,
-            s_q,
+            eff_tokens,
             eff_prefix,
             spec.is_exact_layer,
+            spec.is_dense_layer,
         )?;
         if policy.backend.is_lossy()
             && (spec.is_exact_layer || policy.outlier_layers.contains(&spec.layer_idx))
@@ -850,14 +863,16 @@ impl Attention {
             } else {
                 policy.protected_prefix
             };
-            let resolved_backend = policy.effective_backend(
+            let eff_tokens = global_seq_q.min(global_seq_kv);
+            let resolved_backend = policy.effective_backend_with_dense(
                 ctx.engine().arch(),
                 spec.layer_idx,
                 spec.step_idx,
                 spec.total_steps,
-                global_seq_q,
+                eff_tokens,
                 eff_prefix,
                 spec.is_exact_layer,
+                spec.is_dense_layer,
             )?;
             let arch = ctx.engine().arch();
             let max_h_local = cross_plan.head_count(pg.rank());
@@ -1597,14 +1612,20 @@ impl Attention {
         } else {
             policy.protected_prefix
         };
-        let resolved_backend = policy.effective_backend(
+        // Use `min(s_q, s_k)` for automatic sequence-length thresholding so tiny text/cross-attn
+        // sequences (e.g. Fibo-2 sparse text injection `s_q=4096, s_k=128`) stay exact 16-bit
+        // cuDNN while self-attention (`s_q == s_k`) and static-prefix attention (`s_q <= s_k`)
+        // engage 8-bit `Int8Dense` cleanly.
+        let eff_tokens = s_q.min(s_k);
+        let resolved_backend = policy.effective_backend_with_dense(
             ctx.engine().arch(),
             spec.layer_idx,
             spec.step_idx,
             spec.total_steps,
-            s_q,
+            eff_tokens,
             eff_prefix,
             spec.is_exact_layer,
+            spec.is_dense_layer,
         )?;
         if policy.backend.is_lossy()
             && (spec.is_exact_layer || policy.outlier_layers.contains(&spec.layer_idx))
@@ -3058,6 +3079,33 @@ mod gqa_tests {
         assert!(
             max_exact_layer_diff < 1e-4,
             "is_exact_layer=true must force exact dense attention, got max_diff={max_exact_layer_diff}"
+        );
+
+        // 5. `is_dense_layer = true` skips Sol sparse routing (stays dense without changing
+        //    `is_exact_layer` semantics).
+        let dense_layer_out = attn
+            .forward(
+                &ctx_tau1,
+                &q3,
+                &k3,
+                &v3,
+                AttnSpec::new()
+                    .with_layer(1)
+                    .with_step(4)
+                    .with_total_steps(8)
+                    .with_protected_prefix(prefix)
+                    .with_dense_layer(true),
+            )
+            .unwrap();
+        let dense_layer_vals = ctx_tau1.to_host_f32(&dense_layer_out).unwrap();
+        let max_dense_layer_diff = dense_vals
+            .iter()
+            .zip(dense_layer_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_dense_layer_diff < 1e-4,
+            "is_dense_layer=true must bypass Sol sparse attention, got max_diff={max_dense_layer_diff}"
         );
     }
 

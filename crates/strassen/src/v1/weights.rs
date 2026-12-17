@@ -3011,6 +3011,27 @@ impl WeightLoader {
             groups: st.groups.clone(),
         }
     }
+
+    /// Dominant execution [`QuantLane`] across quantizable weights registered so far (by logical
+    /// byte share), defaulting to [`QuantLane::Bf16`] when no quantized lane is active.
+    pub fn dominant_lane(&self) -> QuantLane {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counts: BTreeMap<QuantLane, u64> = BTreeMap::new();
+        for w in &st.weights {
+            if !w.quantizable {
+                continue;
+            }
+            *counts.entry(w.lane).or_insert(0) = counts
+                .get(&w.lane)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(w.logical_bytes);
+        }
+        counts
+            .into_iter()
+            .max_by_key(|&(_, bytes)| bytes)
+            .map_or(QuantLane::Bf16, |(lane, _)| lane)
+    }
 }
 
 /// Maximum accepted `.safetensors` JSON header byte length (100 MiB, matching the HuggingFace

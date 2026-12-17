@@ -1456,6 +1456,10 @@ fn attn_policy_fingerprint(ctx: &StepCtx) -> usize {
     mix(p.exact_backend.as_str().as_bytes());
     mix(&(p.dense_first_steps as u64).to_le_bytes());
     mix(&(p.dense_last_steps as u64).to_le_bytes());
+    mix(&(p.dense_layers.len() as u64).to_le_bytes());
+    for &l in &p.dense_layers {
+        mix(&(l as u64).to_le_bytes());
+    }
     mix(&(p.outlier_layers.len() as u64).to_le_bytes());
     for &l in &p.outlier_layers {
         mix(&(l as u64).to_le_bytes());

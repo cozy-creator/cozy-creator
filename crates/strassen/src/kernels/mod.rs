@@ -54,6 +54,24 @@ pub enum QuantLane {
 }
 
 impl QuantLane {
+    /// All supported precision & quantization lanes in canonical order.
+    pub const ALL: &'static [Self] = &[
+        Self::Bf16,
+        Self::Fp16,
+        Self::Fp8Rowwise,
+        Self::Fp8Tensorwise,
+        Self::Int8ConvRot,
+        Self::Nvfp4,
+        Self::SvdqNvfp4,
+        Self::W4A8ConvRot,
+    ];
+
+    /// Whether this lane stores quantized weights (any lane other than 16-bit `Bf16` / `Fp16`).
+    #[inline]
+    pub const fn is_quantized(self) -> bool {
+        !matches!(self, Self::Bf16 | Self::Fp16)
+    }
+
     /// Canonical `cozytensors` encoding scheme string (`None` for plain BF16/FP16).
     pub fn scheme_name(self) -> Option<&'static str> {
         match self {

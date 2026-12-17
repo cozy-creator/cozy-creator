@@ -1632,7 +1632,7 @@ pub fn run_cuda_benchmark(cfg: &Qwen2BenchConfig) -> Result<Qwen2BenchReport> {
     use std::fs::File;
     use std::io::Write;
 
-    use strassen::adapter::AttentionBackend;
+    use strassen::adapter::{AttentionBackend, InferenceProfile, ModelWorkload};
     use strassen::engine::EngineConfig;
     use strassen::model::NoopCallbacks;
     use tensorfs::store::Checkpoint;
@@ -1656,13 +1656,6 @@ pub fn run_cuda_benchmark(cfg: &Qwen2BenchConfig) -> Result<Qwen2BenchReport> {
         BenchWeightLane::Auto => QuantPolicy::auto(),
         BenchWeightLane::Bf16 => QuantPolicy::force_bf16(),
         BenchWeightLane::Int8 => QuantPolicy::force_int8(),
-    };
-    let attn_policy = match cfg.attn_backend {
-        AttnBackend::Auto => AttentionPolicy::auto(),
-        AttnBackend::Cudnn => AttentionPolicy::auto().with_backend(AttentionBackend::Cudnn9),
-        AttnBackend::Fa2 | AttnBackend::Scalar => {
-            AttentionPolicy::auto().with_backend(AttentionBackend::Fa2)
-        }
     };
 
     let load_t0 = Instant::now();
@@ -1689,6 +1682,20 @@ pub fn run_cuda_benchmark(cfg: &Qwen2BenchConfig) -> Result<Qwen2BenchReport> {
     };
     let weights = QwenImage2Weights::load(&model_cfg, &loader)?;
     let manifest = loader.finish_manifest();
+    let eff_lane = quant_policy.resolve_lane("", manifest.dominant_lane(), engine.arch());
+    let base_attn = AttentionPolicy::from_table_for_lane(
+        ModelWorkload::ImageDit,
+        InferenceProfile::Quality,
+        engine.arch(),
+        eff_lane,
+    );
+    let attn_policy = match cfg.attn_backend {
+        AttnBackend::Auto => base_attn,
+        AttnBackend::Cudnn => base_attn.with_validated_backend(AttentionBackend::Cudnn9, engine.arch())?,
+        AttnBackend::Fa2 | AttnBackend::Scalar => {
+            base_attn.with_validated_backend(AttentionBackend::Fa2, engine.arch())?
+        }
+    };
     let initial_upload_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
 
     let (rows, cols) = validate_canvas_dimensions(cfg.width, cfg.height)?;

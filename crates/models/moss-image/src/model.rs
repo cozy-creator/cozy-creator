@@ -291,7 +291,7 @@ impl TextBlock {
                     )?;
                     let a = self
                         .attn
-                        .forward(in_s, &q, &k, &v, AttnSpec::new())?
+                        .forward(in_s, &q, &k, &v, AttnSpec::new().with_exact_layer(true))?
                         .view([seq, d])?;
                     nn::copy_into(in_s, &a, out)
                 })?;

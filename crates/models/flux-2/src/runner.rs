@@ -422,7 +422,9 @@ pub mod gpu {
         Flux2Model, Flux2StepState, Flux2Transformer, attn_backend_to_v1,
     };
     use strassen_components::fixture::deterministic_bf16_vec;
-    use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
+    use strassen::adapter::{
+        AttentionPolicy, InferenceProfile, LoraSet, ModelWorkload, QuantPolicy,
+    };
     use strassen::ctx::StepCtx;
     use strassen::engine::{Engine, EngineConfig};
     use strassen::QuantLane;
@@ -574,15 +576,26 @@ pub mod gpu {
             let transformer = Flux2Transformer::load(model_cfg.clone(), &loader)?;
             let weight_lane = transformer.manifest.dominant_lane();
 
+            let quant_policy = match config.weight_lane {
+                BenchWeightLane::Auto => QuantPolicy::auto(),
+                BenchWeightLane::Bf16 => QuantPolicy::force_bf16(),
+                BenchWeightLane::Int8 => QuantPolicy::force_int8(),
+            };
+            let eff_lane = quant_policy.resolve_lane("", weight_lane, engine.arch());
+            let base_attn = AttentionPolicy::from_table_for_lane(
+                ModelWorkload::ImageDit,
+                InferenceProfile::Quality,
+                engine.arch(),
+                eff_lane,
+            );
+            let attn_policy = match config.attn_backend {
+                AttnBackend::Auto => base_attn,
+                other => base_attn
+                    .with_validated_backend(attn_backend_to_v1(other), engine.arch())?,
+            };
             let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?
-                .with_quant_policy(match config.weight_lane {
-                    BenchWeightLane::Auto => QuantPolicy::auto(),
-                    BenchWeightLane::Bf16 => QuantPolicy::force_bf16(),
-                    BenchWeightLane::Int8 => QuantPolicy::force_int8(),
-                })
-                .with_attn_policy(
-                    AttentionPolicy::auto().with_backend(attn_backend_to_v1(config.attn_backend)),
-                );
+                .with_quant_policy(quant_policy)
+                .with_attn_policy(attn_policy);
 
             let (cos_host, sin_host) = loaded_inputs
                 .as_ref()
@@ -682,6 +695,23 @@ pub mod gpu {
             let _ = self.engine.sync_compute();
             self.ctx.set_loras(loras.unwrap_or_else(LoraSet::empty_arc));
             self.graph = StepGraph::new(self.use_graphs);
+        }
+
+        /// Dominant execution [`QuantLane`] resolved across quantizable DiT weights.
+        pub fn dominant_lane(&self) -> QuantLane {
+            self.ctx
+                .quant_policy()
+                .resolve_lane("", self.weight_lane, self.engine.arch())
+        }
+
+        /// Update the active [`AttentionPolicy`] on a warm `Flux2GpuRunner`, invalidating cached
+        /// `StepGraph`s only when the policy changes.
+        pub fn set_attn_policy(&mut self, attn_policy: AttentionPolicy) {
+            if *self.ctx.attn_policy() != attn_policy {
+                let _ = self.engine.sync_compute();
+                self.ctx.replace_attn_policy(attn_policy);
+                self.graph = StepGraph::new(self.use_graphs);
+            }
         }
 
         /// Rebind the runner's dynamic geometry (`width`, `height`, `txt_tokens`, `ref_grids`) in

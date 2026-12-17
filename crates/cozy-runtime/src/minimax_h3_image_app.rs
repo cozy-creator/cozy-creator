@@ -478,7 +478,20 @@ impl MinimaxH3ImageRequest {
     }
 
     pub fn resolve_attention_policy(&self, arch: strassen::SmArch) -> Result<AttentionPolicy> {
-        crate::resolve_image_attention_policy(self.profile, self.attention_backend, arch)
+        self.resolve_attention_policy_for_lane(arch, strassen::QuantLane::Bf16)
+    }
+
+    pub fn resolve_attention_policy_for_lane(
+        &self,
+        arch: strassen::SmArch,
+        quant_lane: strassen::QuantLane,
+    ) -> Result<AttentionPolicy> {
+        crate::resolve_image_attention_policy_for_lane(
+            self.profile,
+            self.attention_backend,
+            arch,
+            quant_lane,
+        )
     }
 
     pub fn resolve_inputs(
@@ -731,6 +744,7 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
     request_id: &str,
     req: &MinimaxH3ImageRequest,
     pipeline: &mut MinimaxH3ImagePipeline,
+    dit_lane: strassen::QuantLane,
     vae_bridge: &mut H3ImageVaeBridge,
     llm_cfg: &LlmClientConfig,
     expander_slot: Option<&H3ImageExpanderSlot>,
@@ -925,7 +939,7 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send + ?Sized>(
         if img_idx == 0 && !cancel_flag.load(Ordering::Acquire) {
             let _ = send_progress_frame(writer, request_id, "denoising", 0, total_steps_all, 0.0, 0);
         }
-        let attn_policy = req.resolve_attention_policy(engine.arch())?;
+        let attn_policy = req.resolve_attention_policy_for_lane(engine.arch(), dit_lane)?;
         let denoised_rows = {
             #[cfg(feature = "cuda")]
             let mg_active = multi_gpu.filter(|mg| mg.target_devices.len() > 1);
@@ -1291,6 +1305,7 @@ pub(crate) fn build_minimax_h3_image_warm_key(
 #[cfg(feature = "cuda")]
 pub struct WarmMinimaxH3ImageRunner {
     pipeline: MinimaxH3ImagePipeline,
+    dit_lane: strassen::QuantLane,
     vae_bridge: H3ImageVaeBridge,
     active_adapters: Vec<WarmAdapterKey>,
 }
@@ -1687,6 +1702,7 @@ impl ModelApp for MinimaxH3ImageApp {
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let weights = MinimaxH3ImageWeights::load(&cfg, &dit_loader)?;
+            let dit_lane = dit_loader.dominant_lane();
             let pipeline = MinimaxH3ImagePipeline::new(Arc::clone(&engine), weights);
 
             let dec_loader = WeightLoader::from_checkpoint_live(
@@ -1703,6 +1719,7 @@ impl ModelApp for MinimaxH3ImageApp {
 
             Ok(WarmMinimaxH3ImageRunner {
                 pipeline,
+                dit_lane,
                 vae_bridge,
                 active_adapters: Vec::new(),
             })
@@ -1817,6 +1834,7 @@ impl ModelApp for MinimaxH3ImageApp {
                     &request_id,
                     &req,
                     &mut runner.pipeline,
+                    runner.dit_lane,
                     &mut runner.vae_bridge,
                     &llm_cfg,
                     active_expander.as_ref(),
@@ -2337,6 +2355,32 @@ mod tests {
         assert_eq!(req.attention_backend, Some(AttentionBackend::Int8Dense));
         let pol = req.resolve_attention_policy(strassen::SmArch::Sm120).unwrap();
         assert_eq!(pol.backend, AttentionBackend::Int8Dense);
+        let def_req = MinimaxH3ImageRequest::from_payload(
+            &serde_json::json!({"prompt": "studio still life"}),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        assert_eq!(def_req.profile, InferenceProfile::Quality);
+        let q_int8 = def_req
+            .resolve_attention_policy_for_lane(
+                strassen::SmArch::Sm120,
+                strassen::QuantLane::Int8ConvRot,
+            )
+            .unwrap();
+        assert_eq!(q_int8.backend, AttentionBackend::Int8Dense);
+        assert_eq!(q_int8.outlier_layers, vec![0]);
+        let q_bf16 = def_req
+            .resolve_attention_policy_for_lane(strassen::SmArch::Sm120, strassen::QuantLane::Bf16)
+            .unwrap();
+        assert_eq!(q_bf16.backend, AttentionBackend::Auto);
+        let q_h100 = def_req
+            .resolve_attention_policy_for_lane(
+                strassen::SmArch::Sm90,
+                strassen::QuantLane::Int8ConvRot,
+            )
+            .unwrap();
+        assert_eq!(q_h100.backend, AttentionBackend::Auto);
         assert!(
             MinimaxH3ImageRequest::from_payload(
                 &serde_json::json!({"prompt": "x", "attention_backend": "flash-attn3-fp8"}),

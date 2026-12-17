@@ -835,8 +835,21 @@ impl MinimaxH3Block {
             // Phase 1 (`attn`): chunked norm1 + QKV + partial RoPE -> full/Ulysses SDPA.
             // Scoped so `q_full`, `k_full`, `v_full` are reclaimed IMMEDIATELY after SDPA before
             // `to_out` and FFN begin!
-            // Always-dense/exact paths: blocks 0, 1 + auto-detected outlier-key blocks (45/48/49).
-            let is_exact_layer = idx <= 1 || self.attn.has_outlier_keys;
+            // NVIDIA Sol policy (`packages/minimax-h3/minimax_h3/official.py:165-170`):
+            // - `dense_paths`: blocks 0 and 1 are always dense (never sparse Sol).
+            // - `exact_paths`: outlier-key blocks (45, 48, 49 via `KEY_GAIN_CREST = 3.0`)
+            //   always run 16-bit exact, and block 1 also runs 16-bit exact when the active
+            //   dense attention kernel quantizes coarser than INT8 (FP8 / FP4); on consumer
+            //   INT8 routes (`Int8Dense`), blocks 0 and 1 run dense Kitchen INT8.
+            let is_dense_layer = idx <= 1;
+            let attn_policy = s.attn_policy();
+            let active_dense_is_coarser = if attn_policy.backend.is_sparse() {
+                attn_policy.dense_step_backend.is_coarser_than_int8()
+            } else {
+                attn_policy.backend.is_coarser_than_int8()
+            };
+            let is_exact_layer =
+                self.attn.has_outlier_keys || (idx == 1 && active_dense_is_coarser);
             let attn_out = if let Some(ub) = ulysses_bufs {
                 s.scope_mut(|s_attn| {
                     s_attn.chunked(s_r, eff_chunk, |cs, range| {
@@ -895,6 +908,7 @@ impl MinimaxH3Block {
                                     .with_global_seq(global_seq_len)
                                     .with_protected_prefix(protected_prefix)
                                     .with_exact_layer(is_exact_layer)
+                                    .with_dense_layer(is_dense_layer)
                                     .with_ulysses(UlyssesMode::Auto),
                                 &mut dst,
                             )
@@ -954,6 +968,7 @@ impl MinimaxH3Block {
                             .with_global_seq(global_seq_len)
                             .with_protected_prefix(protected_prefix)
                             .with_exact_layer(is_exact_layer)
+                            .with_dense_layer(is_dense_layer)
                             .with_ulysses(UlyssesMode::Disabled),
                         &mut out_4d,
                     )
@@ -1257,6 +1272,7 @@ struct AttentionPolicyKey {
     exact_backend: AttentionBackend,
     dense_first_steps: usize,
     dense_last_steps: usize,
+    dense_layers: Vec<usize>,
     outlier_layers: Vec<usize>,
     protected_prefix: usize,
     tau_bits: u32,
@@ -1274,6 +1290,7 @@ impl From<&AttentionPolicy> for AttentionPolicyKey {
             exact_backend: p.exact_backend,
             dense_first_steps: p.dense_first_steps,
             dense_last_steps: p.dense_last_steps,
+            dense_layers: p.dense_layers.clone(),
             outlier_layers: p.outlier_layers.clone(),
             protected_prefix: p.protected_prefix,
             tau_bits: p.tau.to_bits(),
