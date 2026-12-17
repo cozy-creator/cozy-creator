@@ -4362,6 +4362,41 @@ impl CudaEngineInner {
             _ => return Ok(None),
         };
 
+        // Guard driver VRAM headroom so CoW baked overlays can never starve `varena` or
+        // trigger an eviction/OOM feedback loop on 12-32 GiB consumer GPUs (e.g. MiniMax H3
+        // 19.3 GiB base + 6 GiB activations on 32 GiB RTX 5090). Datacenter GPUs (>= 64 GiB)
+        // retain ample headroom to bake 100% of full-trunk LoRAs; tighter GPUs cap overlay
+        // bytes and preserve >= 4..10 GiB of untouched driver headroom, falling back cleanly
+        // to LiveLowRank for overflow layers.
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let overlay_bytes = (w_bytes.max(256) as u64)
+            .saturating_add(s_bytes.max(256) as u64)
+            .saturating_add(if need_s2 { 256 } else { 0 });
+        if let Ok((free_vram, total_vram)) = self.driver.mem_info() {
+            let free_u64 = free_vram as u64;
+            let total_u64 = total_vram as u64;
+            let reserve_bytes = (total_u64 / 3).clamp(4 * GIB, 10 * GIB);
+            if free_u64 < overlay_bytes.saturating_add(reserve_bytes) {
+                return Ok(None);
+            }
+            let max_cache_bytes = if total_u64 >= 64 * GIB {
+                total_u64 / 3
+            } else {
+                total_u64 / 8
+            };
+            let current_cache_bytes: u64 = self
+                .baked_quant_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(k_entry, _)| *k_entry != &key)
+                .map(|(_, entry)| entry.bytes())
+                .sum();
+            if current_cache_bytes.saturating_add(overlay_bytes) > max_cache_bytes {
+                return Ok(None);
+            }
+        }
+
         // Allocate private copy-on-write destination buffers; fall back cleanly to LiveLowRank on OOM.
         let dst_w = match DeviceBuf::alloc_on_stream(
             Arc::clone(&self.driver),
