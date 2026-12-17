@@ -2795,45 +2795,54 @@ pub(super) fn status_of(root: &FsPath) -> VaultStatus {
     status(root)
 }
 
-/// Creates a fresh encrypted backing and live unlocked mount at `root` using a remote-fetched
-/// portable `keybag` and locally unlocked `secret`, returning the mounted readable view path so
-/// decrypted project files and `project.db` can be streamed straight into encrypted storage.
-pub(super) fn prepare_cloned_mount(
+/// Short-lived writer for a private clone stage, like encrypted project creation.
+/// A staged view must never be registered as the project's live location.
+pub(super) struct StagedClone {
+    runtime: PathBuf,
+    mount: Mounted,
+}
+
+impl StagedClone {
+    pub(super) fn view(&self) -> &FsPath {
+        self.mount.view()
+    }
+
+    pub(super) fn close(mut self) -> Result<(), Error> {
+        self.mount.try_unmount().map_err(provider)?;
+        retire_runtime(&self.runtime)
+    }
+}
+
+pub(super) fn stage_cloned_mount(
+    root: &FsPath,
+    keybag: &Keybag,
+    secret: &ProjectSecret,
+    engine: &Provider,
+) -> Result<StagedClone, Error> {
+    secret.with_bytes(|bytes| engine.create(&root.join(BACKING), bytes)).map_err(mounting)?;
+    keybag.save(&root.join(KEYBAG_FILE)).map_err(key)?;
+    let runtime = project_runtime(root)?;
+    let view = project_mount::view_path(&runtime).map_err(provider)?;
+    let mount = secret.with_bytes(|bytes| engine.mount(&root.join(BACKING), &view, bytes,
+        MountOptions { idle_timeout: None, read_only: false, session: None })).map_err(mounting)?;
+    Ok(StagedClone { runtime, mount })
+}
+
+pub(super) fn open_cloned_mount(
     api: &Api,
     root: &FsPath,
     keybag: Keybag,
     secret: ProjectSecret,
-    engine: &Provider,
-) -> Result<PathBuf, Error> {
+) -> Result<(), Error> {
     let _operation = operating(root);
     let _access = transition(api, root, Closing::Stays, Instant::now() + LOCK_DRAIN)?;
-    fs::create_dir_all(root).map_err(io)?;
-    secret
-        .with_bytes(|bytes| engine.create(&root.join(BACKING), bytes))
-        .map_err(mounting)?;
-    keybag.save(&root.join(KEYBAG_FILE)).map_err(key)?;
-    platform::durable::sync_dir(root).map_err(provider)?;
-    let ask = VaultAsk {
+    mount(api, root, keybag, secret, &VaultAsk {
         action: "unlock".into(),
         passphrase: None,
         recovery_secret: None,
         idle_timeout_s: None,
         max_duration_s: None,
-    };
-    mount(api, root, keybag, secret, &ask)?;
-    view(root)
-}
-
-/// Cleanly tears down a freshly mounted clone directory if materialization fails.
-pub(super) fn abort_cloned_mount(api: &Arc<Api>, root: &FsPath) {
-    let mut ask = VaultAsk {
-        action: "lock".into(),
-        passphrase: None,
-        recovery_secret: None,
-        idle_timeout_s: None,
-        max_duration_s: None,
-    };
-    let _ = operate(api, root, &mut ask, &mut Progress::quiet());
+    })
 }
 
 /// Initialize the first database through encrypted storage. There is no plaintext source to convert or preserve.

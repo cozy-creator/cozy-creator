@@ -513,3 +513,7 @@ fn scan_local_media_accepts_valid_cas_and_skips_symlinks_and_corrupt_zero_byte_f
     assert_eq!(found.len(), 1);
     assert_eq!(found.get(&valid_sha).map(String::as_str), Some("png"));
 }
+
+#[path = "vault_sync_regressions.rs"]
+mod regressions;
+pub(super) use regressions::{Step, checkpoint};

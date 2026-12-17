@@ -233,6 +233,8 @@ pub mod path {
     pub const VAULT_KEYBAG: &str = "/v1/vaults/{vault_id}/keybag";
     /// `POST`/`GET`: append or replay encrypted CRDT log envelopes (`?after={seq}`, `VaultPeer` only).
     pub const VAULT_LOG: &str = "/v1/vaults/{vault_id}/log";
+    /// Publish a complete replacement snapshot and keybag together for an existing vault.
+    pub const VAULT_ROTATE: &str = "/v1/vaults/{vault_id}/rotate";
     /// `POST`: check which opaque ciphertext blob identifiers this vault holds (`VaultPeer` only).
     pub const VAULT_BLOBS_HELD: &str = "/v1/vaults/{vault_id}/blobs/held";
     /// `PUT`/`GET`: upload or download one opaque framed AEAD ciphertext blob (`VaultPeer` only).
@@ -2117,6 +2119,8 @@ pub struct VaultSummary {
     pub vault_id: String,
     /// Highest monotonic keybag generation accepted for this vault (0 if no keybag stored yet).
     pub generation: u64,
+    /// Supports publishing an entire replacement generation in one transaction.
+    pub atomic_rotation: bool,
     /// Highest CRDT log sequence number stored for this vault (0 if empty).
     pub latest_seq: u64,
     /// Total ciphertext bytes held for this vault (keybag + log envelopes + blobs).
@@ -2158,6 +2162,18 @@ pub struct VaultLogEnvelope {
     pub nonce: String,
     /// Standard base64-encoded AES-256-GCM ciphertext with 16-byte authentication tag.
     pub ciphertext: String,
+}
+
+/// Atomic publication of a replacement generation after uploading its ciphertext blobs.
+/// The peer can verify completeness of the opaque manifest without the project keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultRotation {
+    /// Last sequence applied by the rotating client before it changed keys.
+    pub expected_seq: u64,
+    /// The encrypted portable keybag, preserving its exact JSON bytes.
+    pub keybag: String,
+    pub snapshot: VaultLogEnvelope,
+    pub blob_ids: Vec<String>,
 }
 
 /// One sequenced log entry returned by `GET /v1/vaults/{vault_id}/log?after={seq}`.

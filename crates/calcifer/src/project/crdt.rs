@@ -309,6 +309,73 @@ impl Document {
         Ok(true)
     }
 
+    /// A selected take is also pinned by content hash. If merging offline histories
+    /// moved its display number, persist the corrected selection in the document too.
+    pub(super) fn reconcile_take_pins(&mut self, lock: &mut super::folder::Lock) -> Result<bool, Error> {
+        let mut next = (*self.projection).clone();
+        let boxes = records_mut(&mut next, "boxes");
+        let mut changed = false;
+        // A rename keeps the same asset ID. Let the merged document determine its
+        // visible name even if we replayed a snapshot under its old name first.
+        // Never re-key tombstones onto live box keys, and disambiguate duplicate
+        // box names deterministically instead of failing sync.
+        let mut tombstones = Vec::new();
+        let mut present_assets = Vec::new();
+        let mut other_assets = Vec::new();
+        for (key, mut asset) in std::mem::take(&mut lock.assets) {
+            if key.contains(super::folder::TOMBSTONE) {
+                tombstones.push((key, asset));
+            } else if let Some(row) = boxes.get(&asset.id).filter(|row| present(row)) {
+                let name = text(row, "name");
+                if !name.is_empty() {
+                    asset.name = name;
+                }
+                let desired = name_key(&asset.name);
+                let preferred = if desired.is_empty() {
+                    super::db::base_display_key(&key, &asset.id).to_owned()
+                } else {
+                    desired
+                };
+                present_assets.push((preferred, asset));
+            } else {
+                let preferred = super::db::base_display_key(&key, &asset.id).to_owned();
+                other_assets.push((preferred, asset));
+            }
+        }
+        present_assets.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+        other_assets.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+        for (key, asset) in tombstones {
+            super::db::insert_asset_entry(&mut lock.assets, key, asset);
+        }
+        for (key, asset) in present_assets {
+            super::db::insert_asset_entry(&mut lock.assets, key, asset);
+        }
+        for (key, asset) in other_assets {
+            super::db::insert_asset_entry(&mut lock.assets, key, asset);
+        }
+        for (key, asset) in &lock.assets {
+            if key.contains(super::folder::TOMBSTONE) {
+                continue;
+            }
+            let Some(row) = boxes.get_mut(&asset.id).filter(|row| present(row)) else { continue };
+            let fields = &row["fields"];
+            let Some(number) = fields["selected_version"].as_u64() else { continue };
+            let Some(pin) = fields["approved"].as_str().filter(|p| !p.is_empty()) else { continue };
+            let matching: Vec<_> = asset.on_record()
+                .filter(|v| v.main().is_some_and(|sha| super::folder::hex_of(sha).starts_with(pin)))
+                .collect();
+            let Some(take) = matching.first() else { continue };
+            if matching.iter().any(|other| u64::from(other.number) == number) { continue; }
+            if matching.len() > 1 {
+                return Err(Error::conflict("vault_take_pin", "Several synced takes match a moved approval. Select the intended take before syncing."));
+            }
+            Arc::make_mut(row)["fields"]["selected_version"] = json!(take.number);
+            changed = true;
+        }
+        if changed { self.update_projection(next)?; }
+        Ok(changed)
+    }
+
     /// Total number of Automerge changes in this document's causal history.
     pub(super) fn change_count(&mut self) -> u64 {
         self.doc.get_changes_meta(&[]).len() as u64
