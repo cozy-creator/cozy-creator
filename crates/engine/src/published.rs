@@ -644,9 +644,9 @@ impl Publisher {
             // The loader reads its tensors from the header: a chunk it reads that the grant doesn't list fails it now.
             // If `components` was partial and the header was not yet local before `listing`, expand companion weightless
             // asset components (`tokenizer`, `processor`, `scheduler`, etc.) once and re-request the grant.
+            let mut rest_refs: Vec<ObjectRef> = rest.into_iter().map(|listed| listed.object.clone()).collect();
             let mut active_remote = remote;
             let mut active_listing = listing;
-            let mut rest_refs: Vec<ObjectRef> = rest.into_iter().map(|listed| listed.object.clone()).collect();
             let check_unlisted = |objects: &[tensorfs::fetch::Listed]| {
                 let listed: std::collections::HashSet<&str> =
                     objects.iter().map(|listed| listed.object.sha256.as_str()).collect();
