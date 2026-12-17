@@ -50,6 +50,8 @@ use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
 use crate::minimax_h3_app::resize_rgb8;
 #[cfg(feature = "cuda")]
+use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
+#[cfg(feature = "cuda")]
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
 #[cfg(feature = "cuda")]
 use kandinsky_6::{
@@ -899,6 +901,43 @@ fn load_clip_tokenizer_from_checkpoint(ck: &Checkpoint) -> Option<ClipTokenizer>
     ClipTokenizer::from_vocab_and_merges(&vocab_bytes?, &merges_bytes?).ok()
 }
 
+#[cfg(feature = "cuda")]
+fn build_kandinsky6_follower_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    WarmRunnerKey::new(
+        ModelFamily::Kandinsky6,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        "dit-only",
+        quant_policy,
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn kandinsky6_err_to_strassen(err: kandinsky_6::Kandinsky6Error) -> Error {
+    match err {
+        kandinsky_6::Kandinsky6Error::Strassen(e) => e,
+        kandinsky_6::Kandinsky6Error::Config(m) => Error::Config(m),
+        other => Error::Kernel(other.to_string()),
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct Kandinsky6UlyssesFollowerSpec {
+    target_devices: Vec<i32>,
+    ulysses_runtime: Arc<UlyssesRuntime>,
+    primary_checkpoint: Arc<Checkpoint>,
+    vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    sidecar_path: PathBuf,
+    quant_policy: QuantPolicy,
+}
+
 /// Live CUDA GPU execution for `ModelFamily::Kandinsky6` (TI2VA generation + VSR 2.0 upscale).
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -908,7 +947,8 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
     checkpoints: &Kandinsky6Checkpoints,
     lora_slots: &[(String, Arc<Checkpoint>, f32)],
     warm_cache: &ConstructionWarmCache,
-    device: i32,
+    target_devices: &[i32],
+    ulysses_runtime: Option<Arc<UlyssesRuntime>>,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
@@ -918,6 +958,7 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<Kandinsky6Output> {
+    let device = target_devices.first().copied().unwrap_or(0);
     let is_sr_checkpoint = checkpoints
         .primary
         .component("transformer")
@@ -1165,10 +1206,25 @@ pub(crate) fn run_kandinsky6_real_gpu_pipeline<W: Write + Send>(
     let _incoming_engine_guard =
         llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
 
+    let ulysses_spec = if target_devices.len() > 1 {
+        ulysses_runtime.map(|rt| Kandinsky6UlyssesFollowerSpec {
+            target_devices: target_devices.to_vec(),
+            ulysses_runtime: rt,
+            primary_checkpoint: Arc::clone(&checkpoints.primary),
+            vram_budget_bytes,
+            vram_cap_bytes,
+            sidecar_path: sidecar_path.to_path_buf(),
+            quant_policy,
+        })
+    } else {
+        None
+    };
+
     let res = execute_kandinsky6_with_runner(
         request_id,
         req,
         &mut warm,
+        ulysses_spec.as_ref(),
         llm_cfg,
         llm_cache,
         work_dir,
@@ -1564,6 +1620,7 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
     request_id: &str,
     req: &Kandinsky6Request,
     warm: &mut WarmKandinsky6Runner,
+    ulysses_spec: Option<&Kandinsky6UlyssesFollowerSpec>,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
@@ -1628,15 +1685,22 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
         None
     };
 
-    let mut ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 256 * 1024 * 1024)?;
+    let mut ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 256 * 1024 * 1024)?
+        .with_cancel(Arc::clone(&cancel_flag));
 
+    let qwen_seq_len = qwen_hs.seq_len;
+    let qwen_hidden_dim = qwen_hs.hidden_dim;
     let qwen_embeds = ctx.from_host_bf16(
         &qwen_hs.hidden_states_bf16,
-        [1, qwen_hs.seq_len, qwen_hs.hidden_dim],
+        [1, qwen_seq_len, qwen_hidden_dim],
     )?;
     let attention_mask = qwen_hs
         .attention_mask
-        .map(|m| vec![m.into_iter().map(|v| v != 0).collect::<Vec<bool>>()]);
+        .as_ref()
+        .map(|m| vec![m.iter().map(|&v| v != 0).collect::<Vec<bool>>()]);
+    let neg_qwen_host = neg_qwen_hs
+        .as_ref()
+        .map(|nhs| (nhs.hidden_states_bf16.clone(), nhs.seq_len, nhs.hidden_dim));
     let (neg_qwen_embeds, neg_attention_mask) = match neg_qwen_hs {
         Some(nhs) => {
             let t = ctx.from_host_bf16(
@@ -1757,24 +1821,295 @@ fn execute_kandinsky6_with_runner<W: Write + Send>(
 
     let gen_t0 = Instant::now();
     let mut step_io_err: Option<io::Error> = None;
-    let out = pipeline
-        .generate(&mut ctx, &params, &text, &media, |step_idx, total| {
-            if step_io_err.is_none()
-                && !cancel_flag.load(Ordering::Acquire)
-                && let Err(e) = send_progress_frame(
-                    writer,
-                    request_id,
-                    "denoising",
-                    step_idx as u64,
-                    total as u64,
-                    gen_t0.elapsed().as_secs_f64() * 1000.0,
-                    step_idx as u64,
+    let gen_res = if let Some(spec) = ulysses_spec {
+        // Pre-encode any conditioning media ONCE on rank 0 using rank 0's VAEs so follower
+        // GPUs stay strictly DiT-only (zero Video VAE / Audio VAE / Vocoder / CLIP).
+        let mut ref_img_lat_host: Option<(Vec<f32>, [usize; 5])> = None;
+        if matches!(mode, Kandinsky6Mode::I2av | Kandinsky6Mode::Flf2av)
+            && media.ref_image_latents.is_none()
+            && let Some(ref rgb) = media.ref_images_rgb
+        {
+            let vae = pipeline.video_vae.as_ref().ok_or_else(|| {
+                Error::Config(
+                    "I2AV/FLF2AV requires video_vae to encode ref_images_rgb on rank 0".into(),
                 )
-            {
-                step_io_err = Some(e);
+            })?;
+            let r = rgb.dim(2)?;
+            let mut stacked = Vec::new();
+            let mut lat_shape = [1usize, r, 0, 0, 0];
+            for idx in 0..r {
+                let single = rgb.narrow(2, idx, 1)?.contiguous(&ctx)?;
+                let enc = vae.encode(&ctx, &single).map_err(kandinsky6_err_to_strassen)?;
+                let thwc = enc.permute(&[0, 2, 3, 4, 1])?.contiguous(&ctx)?;
+                lat_shape = [1, r, thwc.dim(2)?, thwc.dim(3)?, thwc.dim(4)?];
+                stacked.extend_from_slice(&ctx.to_host_f32(&thwc)?);
             }
-        })
-        .map_err(|e| Error::Kernel(e.to_string()))?;
+            media.ref_image_latents = Some(ctx.from_host_f32(&stacked, lat_shape)?);
+            media.ref_images_rgb = None;
+            ref_img_lat_host = Some((stacked, lat_shape));
+        }
+
+        let mut ref_vid_lat_host: Option<(Vec<f32>, [usize; 5])> = None;
+        if mode == Kandinsky6Mode::V2a
+            && media.ref_video_latent.is_none()
+            && let Some(ref rgb) = media.ref_video_rgb
+        {
+            let vae = pipeline.video_vae.as_ref().ok_or_else(|| {
+                Error::Config("V2A requires video_vae to encode ref_video_rgb on rank 0".into())
+            })?;
+            let enc = vae.encode(&ctx, rgb).map_err(kandinsky6_err_to_strassen)?;
+            let thwc = enc.permute(&[0, 2, 3, 4, 1])?.contiguous(&ctx)?;
+            let lat_shape = [1, thwc.dim(1)?, thwc.dim(2)?, thwc.dim(3)?, thwc.dim(4)?];
+            let host = ctx.to_host_f32(&thwc)?;
+            media.ref_video_latent = Some(thwc);
+            media.ref_video_rgb = None;
+            ref_vid_lat_host = Some((host, lat_shape));
+        }
+
+        let mut ref_aud_lat_host: Option<(Vec<f32>, [usize; 3])> = None;
+        if mode == Kandinsky6Mode::A2v
+            && media.ref_audio_latent.is_none()
+            && let Some(ref wav) = media.ref_audio_waveform
+        {
+            let avae = pipeline.audio_vae.as_ref().ok_or_else(|| {
+                Error::Config(
+                    "A2V requires audio_vae to encode ref_audio_waveform on rank 0".into(),
+                )
+            })?;
+            let mel_conv = pipeline
+                .mel_converter
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(MelConverter44k::analytical_44k);
+            let (mel_vals, t_mel) = mel_conv
+                .waveform_to_log_mel(wav)
+                .map_err(kandinsky6_err_to_strassen)?;
+            let mel_t = ctx.from_host_f32(&mel_vals, [1, mel_conv.num_mels, t_mel])?;
+            let lat = avae
+                .encode_mel(&ctx, &mel_t)
+                .map_err(kandinsky6_err_to_strassen)?;
+            let lat_shape = [1, lat.dim(1)?, lat.dim(2)?];
+            let host = ctx.to_host_f32(&lat)?;
+            media.ref_audio_latent = Some(lat);
+            media.ref_audio_waveform = None;
+            ref_aud_lat_host = Some((host, lat_shape));
+        }
+
+        let clip_pooled_f32 = Arc::new(ctx.to_host_f32(&text.clip_pooled)?);
+        let clip_pooled_dim = text.clip_pooled.dim(1)?;
+        let neg_clip_pooled_f32 = match text.neg_clip_pooled {
+            Some(ref t) => Some(Arc::new(ctx.to_host_f32(t)?)),
+            None => None,
+        };
+        let qwen_bf16_f = Arc::new(qwen_hs.hidden_states_bf16.clone());
+        let attn_mask_f = Arc::new(text.attention_mask.clone());
+        let neg_qwen_host_f = Arc::new(neg_qwen_host);
+        let neg_attn_mask_f = Arc::new(text.neg_attention_mask.clone());
+        let ref_img_lat_f = Arc::new(ref_img_lat_host);
+        let ref_vid_lat_f = Arc::new(ref_vid_lat_host);
+        let ref_aud_lat_f = Arc::new(ref_aud_lat_host);
+        let active_loras = Arc::clone(pipeline.loras());
+        let mut params_follower = params.clone();
+        params_follower.decode_video = false;
+        params_follower.decode_audio = false;
+
+        let ulysses_for_f = Arc::clone(&spec.ulysses_runtime);
+        let primary_for_f = Arc::clone(&spec.primary_checkpoint);
+        let sidecar_for_f = spec.sidecar_path.clone();
+        let vram_budget = spec.vram_budget_bytes;
+        let vram_cap = spec.vram_cap_bytes;
+        let qp_for_f = spec.quant_policy.clone();
+        let cancel_for_r0 = Arc::clone(&cancel_flag);
+        let cancel_for_f = Arc::clone(&cancel_flag);
+
+        tracing::info!(
+            target_devices = ?spec.target_devices,
+            world_size = spec.target_devices.len(),
+            "Kandinsky 6.0 launching multi-GPU Ulysses Sequence Parallelism"
+        );
+
+        let writer_r0: &mut W = &mut *writer;
+        let step_io_err_r0 = &mut step_io_err;
+        spec.ulysses_runtime.run_rank0_and_followers(
+            &spec.target_devices,
+            Arc::clone(&cancel_flag),
+            move |_dev0, pg0| {
+                ctx.engine().make_current()?;
+                let mut r0_ctx = ctx.with_dist(pg0);
+                pipeline
+                    .generate(&mut r0_ctx, &params, &text, &media, |step_idx, total| {
+                        if step_io_err_r0.is_none()
+                            && !cancel_for_r0.load(Ordering::Acquire)
+                            && let Err(e) = send_progress_frame(
+                                writer_r0,
+                                request_id,
+                                "denoising",
+                                step_idx as u64,
+                                total as u64,
+                                gen_t0.elapsed().as_secs_f64() * 1000.0,
+                                step_idx as u64,
+                            )
+                        {
+                            *step_io_err_r0 = Some(e);
+                        }
+                    })
+                    .map_err(kandinsky6_err_to_strassen)
+            },
+            move |_rank, f_dev, f_pg| {
+                let f_cache = ulysses_for_f.follower_warm_cache(f_dev, ModelFamily::Kandinsky6);
+                let f_key = build_kandinsky6_follower_warm_key(
+                    f_dev,
+                    vram_budget,
+                    &primary_for_f.id().sha256,
+                    qp_for_f.clone(),
+                );
+                let (cached, evicted_dev) = f_cache.take_matching_or_evict(&f_key);
+                if let Some(ev_dev) = evicted_dev {
+                    let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+                }
+                let (f_engine, mut f_pipeline) = match cached {
+                    Some(FollowerDitRunner::Kandinsky6 { engine, pipeline }) => (engine, pipeline),
+                    _ => {
+                        let engine = Engine::cuda(
+                            EngineConfig::new()
+                                .with_device(f_dev)
+                                .with_sidecar_path(&sidecar_for_f)
+                                .with_optional_vram_budget_bytes(vram_cap),
+                        )?;
+                        let dit_comp = primary_for_f
+                            .component("transformer")
+                            .map_err(|e| Error::Weights(e.to_string()))?;
+                        let dit_cfg = Kandinsky6Config::from_component(dit_comp)
+                            .map_err(|e| Error::Config(e.to_string()))?;
+                        let dit_loader = WeightLoader::from_checkpoint_live(
+                            Arc::clone(&engine),
+                            Arc::clone(&primary_for_f),
+                            "transformer",
+                            qp_for_f.clone(),
+                        )?
+                        .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+                        let dit = Kandinsky6Dit::load(&dit_cfg, dit_loader)
+                            .map_err(|e| Error::Config(e.to_string()))?;
+                        let p = Kandinsky6Pipeline::new(dit, None, None, None, None, false);
+                        (engine, Box::new(p))
+                    }
+                };
+                f_engine.make_current()?;
+                f_pipeline.set_loras(Arc::clone(&active_loras));
+
+                let mut f_ctx =
+                    StepCtx::with_engine(Arc::clone(&f_engine), 256 * 1024 * 1024)?
+                        .with_cancel(Arc::clone(&cancel_for_f))
+                        .with_dist(f_pg);
+                let f_qwen_embeds = f_ctx.from_host_bf16(
+                    &qwen_bf16_f,
+                    [1, qwen_seq_len, qwen_hidden_dim],
+                )?;
+                let f_clip_pooled =
+                    f_ctx.from_host_f32(&clip_pooled_f32, [1, clip_pooled_dim])?;
+                let f_neg_qwen_embeds = match neg_qwen_host_f.as_ref() {
+                    Some((bytes, sl, hd)) => Some(f_ctx.from_host_bf16(bytes, [1, *sl, *hd])?),
+                    None => None,
+                };
+                let f_neg_clip_pooled = match neg_clip_pooled_f32.as_ref() {
+                    Some(vals) => Some(f_ctx.from_host_f32(vals, [1, clip_pooled_dim])?),
+                    None => None,
+                };
+                let f_text = Kandinsky6TextConditioning {
+                    qwen_embeds: f_qwen_embeds,
+                    clip_pooled: f_clip_pooled,
+                    attention_mask: (*attn_mask_f).clone(),
+                    neg_qwen_embeds: f_neg_qwen_embeds,
+                    neg_clip_pooled: f_neg_clip_pooled,
+                    neg_attention_mask: (*neg_attn_mask_f).clone(),
+                };
+                let f_media = Kandinsky6ConditioningMedia {
+                    ref_image_latents: match ref_img_lat_f.as_ref() {
+                        Some((vals, shape)) => Some(f_ctx.from_host_f32(vals, *shape)?),
+                        None => None,
+                    },
+                    ref_video_latent: match ref_vid_lat_f.as_ref() {
+                        Some((vals, shape)) => Some(f_ctx.from_host_f32(vals, *shape)?),
+                        None => None,
+                    },
+                    ref_audio_latent: match ref_aud_lat_f.as_ref() {
+                        Some((vals, shape)) => Some(f_ctx.from_host_f32(vals, *shape)?),
+                        None => None,
+                    },
+                    ..Kandinsky6ConditioningMedia::default()
+                };
+
+                let res = f_pipeline
+                    .generate(&mut f_ctx, &params_follower, &f_text, &f_media, |_, _| {})
+                    .map(|_| ())
+                    .map_err(kandinsky6_err_to_strassen);
+                f_engine.release_ephemeral_buffers();
+                if res.is_ok() {
+                    f_cache.insert(
+                        f_key,
+                        FollowerDitRunner::Kandinsky6 {
+                            engine: f_engine,
+                            pipeline: f_pipeline,
+                        },
+                    );
+                }
+                res
+            },
+        )
+    } else {
+        pipeline
+            .generate(&mut ctx, &params, &text, &media, |step_idx, total| {
+                if step_io_err.is_none()
+                    && !cancel_flag.load(Ordering::Acquire)
+                    && let Err(e) = send_progress_frame(
+                        writer,
+                        request_id,
+                        "denoising",
+                        step_idx as u64,
+                        total as u64,
+                        gen_t0.elapsed().as_secs_f64() * 1000.0,
+                        step_idx as u64,
+                    )
+                {
+                    step_io_err = Some(e);
+                }
+            })
+            .map_err(kandinsky6_err_to_strassen)
+    };
+    let out = match gen_res {
+        Ok(out) => out,
+        Err(Error::Cancelled) => {
+            return Ok(Kandinsky6Output {
+                mp4_bytes: Vec::new(),
+                width: req.width,
+                height: req.height,
+                num_frames: req.num_frames,
+                fps: req.fps,
+                has_audio: false,
+                audio_sample_rate: KANDINSKY6_AUDIO_SAMPLE_RATE,
+                seed: req.seed,
+                prompt: effective_prompt,
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
+        Err(_) if cancel_flag.load(Ordering::Acquire) => {
+            return Ok(Kandinsky6Output {
+                mp4_bytes: Vec::new(),
+                width: req.width,
+                height: req.height,
+                num_frames: req.num_frames,
+                fps: req.fps,
+                has_audio: false,
+                audio_sample_rate: KANDINSKY6_AUDIO_SAMPLE_RATE,
+                seed: req.seed,
+                prompt: effective_prompt,
+                cancelled: true,
+                peak_vram_bytes: 0,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     if let Some(io_err) = step_io_err {
         return Err(Error::Io(io_err));
     }

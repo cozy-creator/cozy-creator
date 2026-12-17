@@ -144,11 +144,27 @@ pub fn probe(visible: Option<&str>) -> (Vec<Gpu>, Vec<String>) {
     (gpus, problems)
 }
 
-/// Whether every pair of these GPUs (`CUDA_VISIBLE_DEVICES` entries) reaches the other over
-/// NVLink, as NVML reports peer access; false for fewer than two, or when NVML cannot say.
-pub fn nvlinked(entries: &[&str]) -> bool {
+/// Probed GPU-to-GPU interconnect topology across the node's visible GPUs (probed once at boot
+/// via NVML). Drives automatic Ulysses width selection and interconnect-calibrated latency scaling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterconnectClass {
+    /// All-to-all NVSwitch / full-mesh NVLink (H100/H200/B200 SXM, ~300–900 GB/s/GPU).
+    NvSwitchFull,
+    /// Pairwise NVLink islands (e.g. 2-GPU NVLink bridges on 4x/8x PCIe boards).
+    /// `island_size` is the max connected clique over NVLink (typically 2).
+    NvLinkIslands { island_size: u32 },
+    /// PCIe Gen4/Gen5 with P2P or fast host-pinned copy (~25–64 GB/s/GPU).
+    PcieFast,
+    /// PCIe Gen3 / cross-NUMA / no-P2P host bounce (~10–16 GB/s/GPU).
+    PcieSlow,
+}
+
+/// Probe pairwise GPU interconnect topology once at boot via NVML (`CUDA_VISIBLE_DEVICES` entries).
+pub fn probe_interconnect(entries: &[&str]) -> InterconnectClass {
     use nvml_wrapper::enum_wrappers::device::{P2pCapabilitiesIndex, P2pStatus};
-    let Ok(nvml) = nvml() else { return false };
+    let Ok(nvml) = nvml() else {
+        return InterconnectClass::PcieSlow;
+    };
     let devices: Option<Vec<_>> = entries
         .iter()
         .map(|entry| match entry.parse::<u32>() {
@@ -156,12 +172,84 @@ pub fn nvlinked(entries: &[&str]) -> bool {
             Err(_) => nvml.device_by_uuid(*entry).ok(),
         })
         .collect();
-    let Some(devices) = devices.filter(|devices| devices.len() > 1) else { return false };
-    devices.iter().enumerate().all(|(a, one)| {
-        devices.iter().enumerate().filter(|(b, _)| *b != a).all(|(_, other)| {
-            matches!(one.p2p_status(other, P2pCapabilitiesIndex::NvLink), Ok(P2pStatus::Ok))
-        })
-    })
+    let Some(devices) = devices.filter(|d| d.len() > 1) else {
+        return InterconnectClass::PcieFast;
+    };
+    let n = devices.len();
+    let mut nvlink_adj = vec![vec![false; n]; n];
+    let mut all_nvlink = true;
+    let mut any_nvlink = false;
+    let mut all_p2p_read = true;
+    for a in 0..n {
+        for b in (a + 1)..n {
+            let nv_ok = matches!(
+                devices[a].p2p_status(&devices[b], P2pCapabilitiesIndex::NvLink),
+                Ok(P2pStatus::Ok)
+            ) && matches!(
+                devices[b].p2p_status(&devices[a], P2pCapabilitiesIndex::NvLink),
+                Ok(P2pStatus::Ok)
+            );
+            if nv_ok {
+                nvlink_adj[a][b] = true;
+                nvlink_adj[b][a] = true;
+                any_nvlink = true;
+            } else {
+                all_nvlink = false;
+            }
+            let read_ok = matches!(
+                devices[a].p2p_status(&devices[b], P2pCapabilitiesIndex::Read),
+                Ok(P2pStatus::Ok)
+            );
+            if !read_ok {
+                all_p2p_read = false;
+            }
+        }
+    }
+    if all_nvlink {
+        return InterconnectClass::NvSwitchFull;
+    }
+    if any_nvlink {
+        // Compute largest connected component size over NVLink edges.
+        let mut visited = vec![false; n];
+        let mut max_island = 1usize;
+        for start in 0..n {
+            if visited[start] {
+                continue;
+            }
+            let mut stack = vec![start];
+            visited[start] = true;
+            let mut size = 0usize;
+            while let Some(u) = stack.pop() {
+                size += 1;
+                for v in 0..n {
+                    if nvlink_adj[u][v] && !visited[v] {
+                        visited[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+            max_island = max_island.max(size);
+        }
+        return InterconnectClass::NvLinkIslands {
+            island_size: max_island.max(2) as u32,
+        };
+    }
+    let min_pcie_gen = devices
+        .iter()
+        .filter_map(|d| d.current_pcie_link_gen().ok())
+        .min()
+        .unwrap_or(0);
+    if min_pcie_gen >= 4 && all_p2p_read {
+        InterconnectClass::PcieFast
+    } else {
+        InterconnectClass::PcieSlow
+    }
+}
+
+/// Whether every pair of these GPUs (`CUDA_VISIBLE_DEVICES` entries) reaches the other over
+/// NVLink, as NVML reports peer access; false for fewer than two, or when NVML cannot say.
+pub fn nvlinked(entries: &[&str]) -> bool {
+    entries.len() > 1 && matches!(probe_interconnect(entries), InterconnectClass::NvSwitchFull)
 }
 
 /// An Apple Silicon Mac's GPU; `None` elsewhere, where NVML answers.

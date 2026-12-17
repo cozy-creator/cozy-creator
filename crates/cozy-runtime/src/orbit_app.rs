@@ -49,6 +49,8 @@ use crate::server::{
 #[cfg(feature = "cuda")]
 use crate::minimax_h3_app::{MinimaxH3Checkpoints, run_minimax_h3_gpu_pipeline_cached};
 #[cfg(feature = "cuda")]
+use crate::ulysses_runtime::UlyssesRuntime;
+#[cfg(feature = "cuda")]
 use crate::warm_cache::ConstructionWarmCache;
 
 /// Detect whether an incoming request targets the `orbit` (`orb360`) turntable orchestrator.
@@ -446,6 +448,8 @@ pub(crate) fn run_orbit_real_gpu_pipeline<W: Write + Send>(
     checkpoints: &MinimaxH3Checkpoints,
     warm_cache: Option<&ConstructionWarmCache>,
     device: i32,
+    target_devices: &[i32],
+    ulysses_runtime: Option<Arc<UlyssesRuntime>>,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
@@ -463,6 +467,8 @@ pub(crate) fn run_orbit_real_gpu_pipeline<W: Write + Send>(
         checkpoints,
         warm_cache,
         device,
+        target_devices,
+        ulysses_runtime,
         vram_budget_bytes,
         vram_cap_bytes,
         sidecar_path,

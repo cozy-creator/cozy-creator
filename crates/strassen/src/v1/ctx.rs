@@ -462,6 +462,7 @@ impl StepCtx {
 
     /// Construct a `StepCtx` bound to a live CUDA or CPU [`Engine`] with an initial scratch slab.
     pub fn with_engine(engine: Arc<Engine>, scratch_capacity_bytes: usize) -> Result<Self> {
+        engine.make_current()?;
         let scratch = ScratchArena::new(scratch_capacity_bytes);
         let cap = scratch.capacity_bytes();
         let slab_epoch = engine.scratch_slab_epoch();
@@ -1218,6 +1219,255 @@ impl StepCtx {
             )));
         }
         self.gather_sequence(local)
+    }
+
+    /// Gather uneven (including zero-row) per-rank sequence shards onto `dst_rank` via grouped P2P
+    /// `ncclSend`/`ncclRecv` + local D2D copy.
+    ///
+    /// - Row axis is `1` for 4D `[1, S, H, D]` tensors and `0` for 2D/3D `[S, ...]` tensors.
+    /// - Only `dst_rank` allocates the full `[..., sum(row_counts), ...]` output tensor
+    ///   (`Ok(Some(out))`); non-destination ranks return `Ok(None)` with zero wasted VRAM.
+    /// - Zero-copy no-op when `world_size() == 1` (returns `Ok(Some(local.clone()))`).
+    pub fn gather_sequence_ragged(
+        &self,
+        local: &Tensor,
+        row_counts: &[usize],
+        dst_rank: usize,
+    ) -> Result<Option<Tensor>> {
+        let seq_axis = if local.ndim() == 4 { 1 } else { 0 };
+        self.gather_sequence_ragged_dim(local, seq_axis, row_counts, dst_rank)
+    }
+
+    /// Gather uneven (including zero-row) per-rank sequence shards along `seq_axis` onto
+    /// `dst_rank` via grouped P2P `ncclSend`/`ncclRecv`.
+    ///
+    /// All dimensions before `seq_axis` must equal `1` so rows along `seq_axis` are contiguous.
+    pub fn gather_sequence_ragged_dim(
+        &self,
+        local: &Tensor,
+        seq_axis: usize,
+        row_counts: &[usize],
+        dst_rank: usize,
+    ) -> Result<Option<Tensor>> {
+        local.validate_live()?;
+        if seq_axis >= local.ndim() {
+            return Err(Error::Config(format!(
+                "gather_sequence_ragged_dim seq_axis ({seq_axis}) out of bounds for rank {}",
+                local.ndim()
+            )));
+        }
+        for ax in 0..seq_axis {
+            if local.dim(ax as isize)? != 1 {
+                return Err(Error::Unsupported(format!(
+                    "gather_sequence_ragged_dim requires leading dim[{ax}] == 1 (got shape {:?})",
+                    local.shape()
+                )));
+            }
+        }
+        let world_size = self.world_size();
+        let rank = self.rank();
+        if row_counts.len() != world_size {
+            return Err(Error::Config(format!(
+                "gather_sequence_ragged_dim row_counts len ({}) != world_size ({world_size})",
+                row_counts.len()
+            )));
+        }
+        if dst_rank >= world_size {
+            return Err(Error::Config(format!(
+                "gather_sequence_ragged_dim dst_rank ({dst_rank}) >= world_size ({world_size})"
+            )));
+        }
+        let local_rows = local.dim(seq_axis as isize)?;
+        if local_rows != row_counts[rank] {
+            return Err(Error::Config(format!(
+                "gather_sequence_ragged_dim rank {rank} local dim[{seq_axis}] ({local_rows}) != row_counts[{rank}] ({})",
+                row_counts[rank]
+            )));
+        }
+        let Some(ref pg) = self.dist else {
+            return Ok(Some(local.clone()));
+        };
+        if !pg.is_distributed() {
+            return Ok(Some(local.clone()));
+        }
+        if self.is_capturing() {
+            return Err(Error::Schedule(
+                "gather_sequence_ragged cannot run inside a CUDA graph capture segment; wrap it in ctx.no_graph(...)".into(),
+            ));
+        }
+
+        let tail_elems: usize = local.shape()[seq_axis + 1..]
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::Config("gather_sequence_ragged tail element overflow".into()))?;
+        let row_bytes = tail_elems
+            .checked_mul(local.dtype().byte_size())
+            .ok_or_else(|| Error::Config("gather_sequence_ragged row byte overflow".into()))?;
+        let total_rows: usize = row_counts
+            .iter()
+            .try_fold(0usize, |acc, &r| acc.checked_add(r))
+            .ok_or_else(|| Error::Config("gather_sequence_ragged total rows overflow".into()))?;
+        let rank_byte_counts: Vec<usize> = row_counts
+            .iter()
+            .map(|&r| {
+                r.checked_mul(row_bytes).ok_or_else(|| {
+                    Error::Config("gather_sequence_ragged rank byte count overflow".into())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        #[cfg(not(feature = "cuda"))]
+        let _ = (total_rows, &rank_byte_counts);
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let send_bytes = rank_byte_counts[rank];
+            let local_c = if send_bytes > 0 {
+                Some(local.contiguous(self)?)
+            } else {
+                None
+            };
+            let out_opt = if rank == dst_rank {
+                let mut full_shape = local.dim_vec();
+                full_shape.as_mut_slice()[seq_axis] = total_rows;
+                Some(self.alloc(full_shape, local.dtype())?)
+            } else {
+                None
+            };
+            let cuda = self.engine.cuda_inner()?;
+            let send_va = match local_c.as_ref() {
+                Some(t) => Some(cuda.resolve_va(t)?),
+                None => None,
+            };
+            let recv_va = match out_opt.as_ref() {
+                Some(t) if total_rows > 0 && row_bytes > 0 => Some(cuda.resolve_va(t)?),
+                _ => None,
+            };
+            pg.gather_bytes_ragged(
+                &self.engine,
+                send_va,
+                send_bytes,
+                &rank_byte_counts,
+                recv_va,
+                dst_rank,
+            )?;
+            return Ok(out_opt);
+        }
+        Err(Error::Unsupported(format!(
+            "gather_sequence_ragged with world_size={} requires a live multi-GPU NCCL ProcessGroup",
+            pg.world_size()
+        )))
+    }
+
+    /// All-gather uneven (including zero-row) per-rank sequence shards along `seq_axis` onto
+    /// every rank via grouped P2P `ncclSend`/`ncclRecv`.
+    ///
+    /// All dimensions before `seq_axis` must equal `1` so rows along `seq_axis` are contiguous.
+    pub fn all_gather_sequence_ragged_dim(
+        &self,
+        local: &Tensor,
+        seq_axis: usize,
+        row_counts: &[usize],
+    ) -> Result<Tensor> {
+        local.validate_live()?;
+        if seq_axis >= local.ndim() {
+            return Err(Error::Config(format!(
+                "all_gather_sequence_ragged_dim seq_axis ({seq_axis}) out of bounds for rank {}",
+                local.ndim()
+            )));
+        }
+        for ax in 0..seq_axis {
+            if local.dim(ax as isize)? != 1 {
+                return Err(Error::Unsupported(format!(
+                    "all_gather_sequence_ragged_dim requires leading dim[{ax}] == 1 (got shape {:?})",
+                    local.shape()
+                )));
+            }
+        }
+        let world_size = self.world_size();
+        let rank = self.rank();
+        if row_counts.len() != world_size {
+            return Err(Error::Config(format!(
+                "all_gather_sequence_ragged_dim row_counts len ({}) != world_size ({world_size})",
+                row_counts.len()
+            )));
+        }
+        let local_rows = local.dim(seq_axis as isize)?;
+        if local_rows != row_counts[rank] {
+            return Err(Error::Config(format!(
+                "all_gather_sequence_ragged_dim rank {rank} local dim[{seq_axis}] ({local_rows}) != row_counts[{rank}] ({})",
+                row_counts[rank]
+            )));
+        }
+        let Some(ref pg) = self.dist else {
+            return Ok(local.clone());
+        };
+        if !pg.is_distributed() {
+            return Ok(local.clone());
+        }
+        if self.is_capturing() {
+            return Err(Error::Schedule(
+                "all_gather_sequence_ragged cannot run inside a CUDA graph capture segment; wrap it in ctx.no_graph(...)".into(),
+            ));
+        }
+
+        let tail_elems: usize = local.shape()[seq_axis + 1..]
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| {
+                Error::Config("all_gather_sequence_ragged tail element overflow".into())
+            })?;
+        let row_bytes = tail_elems
+            .checked_mul(local.dtype().byte_size())
+            .ok_or_else(|| Error::Config("all_gather_sequence_ragged row byte overflow".into()))?;
+        let total_rows: usize = row_counts
+            .iter()
+            .try_fold(0usize, |acc, &r| acc.checked_add(r))
+            .ok_or_else(|| {
+                Error::Config("all_gather_sequence_ragged total rows overflow".into())
+            })?;
+        let rank_byte_counts: Vec<usize> = row_counts
+            .iter()
+            .map(|&r| {
+                r.checked_mul(row_bytes).ok_or_else(|| {
+                    Error::Config("all_gather_sequence_ragged rank byte count overflow".into())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        #[cfg(not(feature = "cuda"))]
+        let _ = (total_rows, &rank_byte_counts);
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let send_bytes = rank_byte_counts[rank];
+            let local_c = if send_bytes > 0 {
+                Some(local.contiguous(self)?)
+            } else {
+                None
+            };
+            let mut full_shape = local.dim_vec();
+            full_shape.as_mut_slice()[seq_axis] = total_rows;
+            let out = self.alloc(full_shape, local.dtype())?;
+            if total_rows > 0 && row_bytes > 0 {
+                let cuda = self.engine.cuda_inner()?;
+                let send_va = match local_c.as_ref() {
+                    Some(t) => Some(cuda.resolve_va(t)?),
+                    None => None,
+                };
+                let recv_va = cuda.resolve_va(&out)?;
+                pg.all_gather_bytes_ragged(
+                    &self.engine,
+                    send_va,
+                    send_bytes,
+                    &rank_byte_counts,
+                    recv_va,
+                )?;
+            }
+            return Ok(out);
+        }
+        Err(Error::Unsupported(format!(
+            "all_gather_sequence_ragged with world_size={} requires a live multi-GPU NCCL ProcessGroup",
+            pg.world_size()
+        )))
     }
 
     #[inline]

@@ -1052,6 +1052,75 @@ impl MinimaxH3Pipeline {
         self.loras = loras;
     }
 
+    /// Replace or clear the active multi-GPU [`ProcessGroup`] without reloading DiT weights,
+    /// invalidating cached `StepCtx` / `StepGraph` state whenever topology changes.
+    pub fn set_dist(&mut self, dist: Option<Arc<ProcessGroup>>) {
+        let changed = match (&self.dist, &dist) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                !Arc::ptr_eq(a, b) || a.world_size() != b.world_size() || a.rank() != b.rank()
+            }
+            _ => true,
+        };
+        if changed {
+            self.clear_cached_ctx();
+            self.dist = dist;
+        }
+    }
+
+    /// Gather uneven per-rank `Ref2VaDenoiseOutput` (`target_video` & `target_audio`) onto rank 0
+    /// via `StepCtx::gather_sequence_ragged` and download to host F32.
+    ///
+    /// Returns `Ok(Some((target_video_f32, target_audio_f32, audio_rows, audio_cols)))` on rank 0
+    /// (and in single-GPU mode) and `Ok(None)` on follower ranks `1..P-1` (zero wasted VRAM).
+    pub fn gather_ref2va_targets_to_rank0(
+        &self,
+        plan: &Ref2VaPackedPlan,
+        denoise: &Ref2VaDenoiseOutput,
+    ) -> strassen::Result<Option<(Vec<f32>, Vec<f32>, usize, usize)>> {
+        let ctx = self.cached_ctx.as_ref().ok_or_else(|| {
+            strassen::Error::Schedule(
+                "gather_ref2va_targets_to_rank0 requires an active cached StepCtx from denoise_ref2va".into(),
+            )
+        })?;
+        let world_size = ctx.world_size();
+        let cfg = &self.weights.config;
+        let heads = cfg.num_attention_heads as usize;
+        let hd = cfg.attention_head_dim as usize;
+        let total_tokens = plan.total_tokens();
+        let uplan = UlyssesPlan::new(world_size, total_tokens, heads, hd)?;
+
+        let target_v_indices = &plan.video_indices[plan.num_condition_video_rows..];
+        let target_a_indices = &plan.audio_indices[plan.num_condition_audio_rows..];
+        let mut v_counts = Vec::with_capacity(world_size);
+        let mut a_counts = Vec::with_capacity(world_size);
+        for r in 0..world_size {
+            let s_start = uplan.seq_offset(r);
+            let s_end = s_start + uplan.seq_count(r);
+            let (_, v_len) = build_local_runs(target_v_indices, s_start, s_end);
+            let (_, a_len) = build_local_runs(target_a_indices, s_start, s_end);
+            v_counts.push(v_len);
+            a_counts.push(a_len);
+        }
+
+        let gathered = ctx.scope(|s| {
+            let v_opt = s.gather_sequence_ragged(&denoise.target_video, &v_counts, 0)?;
+            let a_opt = s.gather_sequence_ragged(&denoise.target_audio, &a_counts, 0)?;
+            match (v_opt, a_opt) {
+                (Some(v_full), Some(a_full)) => {
+                    let v_f32 = s.to_host_f32(&v_full)?;
+                    let a_f32 = s.to_host_f32(&a_full)?;
+                    let a_rows = a_full.dim(0)?;
+                    let a_cols = a_full.dim(1)?;
+                    Ok(Some((v_f32, a_f32, a_rows, a_cols)))
+                }
+                _ => Ok(None),
+            }
+        })?;
+        self.engine.sync_compute()?;
+        Ok(gathered)
+    }
+
     /// Attach PDD-8 Turbo's 8 collapsed FP32 video + audio output heads for `denoise_ref2va`.
     pub fn with_pdd8_heads(mut self, heads: Arc<PddOutputHeads>) -> Self {
         self.pdd8_heads = Some(heads);
@@ -1745,14 +1814,34 @@ impl MinimaxH3Pipeline {
                 if step_idx == schedule.sol_dense_steps
                     && clips.as_ref().is_some_and(|c| c.releases())
                 {
+                    // Snapshot pre-release per-rank target runs across ALL ranks before mutating
+                    // `plan`, so every rank deterministically agrees on whether mid-loop
+                    // multi-GPU all-gather + re-sharding is required.
+                    let prev_uplan =
+                        UlyssesPlan::new(world_size, plan.total_tokens(), heads, hd)?;
+                    let prev_tv_idx = &plan.video_indices[plan.num_condition_video_rows..];
+                    let prev_ta_idx = &plan.audio_indices[plan.num_condition_audio_rows..];
+                    let mut prev_v_runs_all = Vec::with_capacity(world_size);
+                    let mut prev_v_counts = Vec::with_capacity(world_size);
+                    let mut prev_a_runs_all = Vec::with_capacity(world_size);
+                    let mut prev_a_counts = Vec::with_capacity(world_size);
+                    for r in 0..world_size {
+                        let rs = prev_uplan.seq_offset(r);
+                        let re = rs + prev_uplan.seq_count(r);
+                        let (vr, vl) = build_local_runs(prev_tv_idx, rs, re);
+                        let (ar, al) = build_local_runs(prev_ta_idx, rs, re);
+                        prev_v_runs_all.push(vr);
+                        prev_v_counts.push(vl);
+                        prev_a_runs_all.push(ar);
+                        prev_a_counts.push(al);
+                    }
+
                     let dropped = clips
                         .as_mut()
                         .unwrap()
                         .release(plan)
                         .map_err(|e| strassen::Error::Config(e.to_string()))?;
                     if dropped > 0 {
-                        let prev_target_v_runs = stage.target_video_runs.clone();
-                        let prev_target_a_runs = stage.target_audio_runs.clone();
                         stage = build_ref2va_runs(
                             &self.engine,
                             plan,
@@ -1817,34 +1906,76 @@ impl MinimaxH3Pipeline {
                             stage.cond_audio_len,
                             a_dim,
                         )?;
-                        // Preserve already-evolved target video & audio latents on device whenever
-                        // this rank's target slice is unchanged (always true on single-GPU!).
-                        // Never silently reset denoised latents back to step-0 noise mid-loop on
-                        // either CPU or CUDA; re-uploading from `plan` is only valid at `step_idx == 0`.
-                        let same_tv =
-                            same_modality_coverage(&prev_target_v_runs, &stage.target_video_runs);
-                        let same_ta =
-                            same_modality_coverage(&prev_target_a_runs, &stage.target_audio_runs);
-                        if !same_tv || !same_ta {
-                            if step_idx > 0 {
-                                return Err(strassen::Error::Unsupported(
-                                    "ClipRows::release() shifted target rows across multi-rank Ulysses shards mid-loop; release at step 0 or run single-GPU".into(),
+                        // Preserve already-evolved target video & audio latents across the release
+                        // boundary! Check coverage across ALL ranks so every rank enters any
+                        // NCCL all-gather in lockstep.
+                        let new_uplan =
+                            UlyssesPlan::new(world_size, plan.total_tokens(), heads, hd)?;
+                        let new_tv_idx = &plan.video_indices[plan.num_condition_video_rows..];
+                        let new_ta_idx = &plan.audio_indices[plan.num_condition_audio_rows..];
+                        let mut any_v_shifted = false;
+                        let mut any_a_shifted = false;
+                        for r in 0..world_size {
+                            let rs = new_uplan.seq_offset(r);
+                            let re = rs + new_uplan.seq_count(r);
+                            let (vr, _) = build_local_runs(new_tv_idx, rs, re);
+                            let (ar, _) = build_local_runs(new_ta_idx, rs, re);
+                            if !same_modality_coverage(&prev_v_runs_all[r], &vr) {
+                                any_v_shifted = true;
+                            }
+                            if !same_modality_coverage(&prev_a_runs_all[r], &ar) {
+                                any_a_shifted = true;
+                            }
+                        }
+                        if any_v_shifted {
+                            if step_idx == 0 {
+                                target_video = upload_runs_bf16(
+                                    &ctx,
+                                    plan.target_video_slice(),
+                                    &stage.target_video_runs,
+                                    stage.target_video_len,
+                                    v_dim,
+                                )?;
+                            } else if world_size > 1 {
+                                target_video = reshard_ref2va_target_stream(
+                                    &ctx,
+                                    &self.engine,
+                                    target_video.as_ref(),
+                                    &prev_v_counts,
+                                    &stage.target_video_runs,
+                                    stage.target_video_len,
+                                    v_dim,
+                                )?;
+                            } else {
+                                return Err(strassen::Error::Schedule(
+                                    "ClipRows::release() unexpectedly shifted single-GPU target video coverage mid-loop".into(),
                                 ));
                             }
-                            target_video = upload_runs_bf16(
-                                &ctx,
-                                plan.target_video_slice(),
-                                &stage.target_video_runs,
-                                stage.target_video_len,
-                                v_dim,
-                            )?;
-                            target_audio = upload_runs_bf16(
-                                &ctx,
-                                plan.target_audio_slice(),
-                                &stage.target_audio_runs,
-                                stage.target_audio_len,
-                                a_dim,
-                            )?;
+                        }
+                        if any_a_shifted {
+                            if step_idx == 0 {
+                                target_audio = upload_runs_bf16(
+                                    &ctx,
+                                    plan.target_audio_slice(),
+                                    &stage.target_audio_runs,
+                                    stage.target_audio_len,
+                                    a_dim,
+                                )?;
+                            } else if world_size > 1 {
+                                target_audio = reshard_ref2va_target_stream(
+                                    &ctx,
+                                    &self.engine,
+                                    target_audio.as_ref(),
+                                    &prev_a_counts,
+                                    &stage.target_audio_runs,
+                                    stage.target_audio_len,
+                                    a_dim,
+                                )?;
+                            } else {
+                                return Err(strassen::Error::Schedule(
+                                    "ClipRows::release() unexpectedly shifted single-GPU target audio coverage mid-loop".into(),
+                                ));
+                            }
                         }
                         graph_rebuilds += 1;
                     }
@@ -2453,6 +2584,42 @@ fn upload_runs_bf16(
         raw.extend_from_slice(&f32_slice_to_bf16_bytes(&stream_f32[src_start..src_end]));
     }
     Ok(Some(ctx.from_host_bf16(&raw, [total_rows, row_width])?))
+}
+
+/// All-gather a mid-loop denoised target stream (`target_video` or `target_audio`) across all
+/// Ulysses ranks after `ClipRows::release()` shifts sequence partition boundaries, then narrow
+/// out this rank's new owned [`PackedRun`] slices into a fresh persistent tensor.
+fn reshard_ref2va_target_stream(
+    ctx: &StepCtx,
+    engine: &Engine,
+    prev_local: Option<&Tensor>,
+    prev_rank_counts: &[usize],
+    new_runs: &[PackedRun],
+    new_total_rows: usize,
+    row_width: usize,
+) -> strassen::Result<Option<Tensor>> {
+    ctx.scope(|s| {
+        let local_t = match prev_local {
+            Some(t) => t.clone(),
+            None => s.from_host_bf16(&[], [0, row_width])?,
+        };
+        let full = s.all_gather_sequence_ragged_dim(&local_t, 0, prev_rank_counts)?;
+        let out = if new_total_rows > 0 {
+            let new_buf = s.alloc_persistent([new_total_rows, row_width], DType::Bf16)?;
+            for run in new_runs {
+                let src = full.narrow(0, run.modality_offset, run.len)?;
+                let mut dst = new_buf.narrow(0, run.rank_buf_offset, run.len)?;
+                copy_into(s, &src, &mut dst)?;
+            }
+            Some(new_buf)
+        } else {
+            None
+        };
+        // Synchronize compute stream before releasing scratch `full` and previous `target_*`
+        // buffers so in-flight NCCL P2P sends/recvs and D2D copies drain cleanly.
+        engine.sync_compute()?;
+        Ok(out)
+    })
 }
 
 struct Ref2VaStageRuns {

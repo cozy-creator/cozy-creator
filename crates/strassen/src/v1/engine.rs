@@ -2422,6 +2422,22 @@ impl Engine {
         }
     }
 
+    /// Bind this engine's CUDA primary context as current on the calling thread (no-op on CPU/Metal).
+    ///
+    /// Call at the start of any thread executing against a warm cached `Engine` (e.g., multi-GPU
+    /// rank workers or after cross-device NCCL initialization) so driver API calls always target
+    /// the owning GPU context.
+    pub fn make_current(&self) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(c) = &self.backend {
+            c.runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .make_current()?;
+        }
+        Ok(())
+    }
+
     /// Synchronize the compute stream (no-op on CPU).
     pub fn sync_compute(&self) -> Result<()> {
         match &self.backend {
@@ -3872,7 +3888,14 @@ impl std::ops::Deref for CliqueWorldHandle {
 }
 
 #[cfg(feature = "cuda")]
-type RankWorkspaceMap = HashMap<(usize, usize, usize, usize, usize), UlyssesRankWorkspace>;
+type UlyssesWorkspaceKey = (usize, usize, usize, usize, usize);
+#[cfg(feature = "cuda")]
+type RankWorkspaceCache = Vec<(UlyssesWorkspaceKey, UlyssesRankWorkspace)>;
+/// Maximum number of Ulysses `(seq_q, seq_kv, num_heads, head_dim, elem_bytes)` workspaces kept
+/// resident per rank during an active multi-GPU request (covers all 4 AV attention geometries in
+/// LTX-2.5 / Kandinsky 6.0 without thrashing while bounding peak workspace VRAM).
+#[cfg(feature = "cuda")]
+const MAX_CACHED_ULYSSES_WORKSPACES: usize = 4;
 
 /// Shared multi-GPU NCCL clique state owned jointly by ALL ranks' [`ProcessGroup`] handles.
 ///
@@ -3888,7 +3911,7 @@ type RankWorkspaceMap = HashMap<(usize, usize, usize, usize, usize), UlyssesRank
 #[cfg(feature = "cuda")]
 struct NcclCliqueState {
     world: Option<CliqueWorldHandle>,
-    workspaces: Vec<Mutex<RankWorkspaceMap>>,
+    workspaces: Vec<Mutex<RankWorkspaceCache>>,
     engines: Vec<Mutex<Option<Arc<Engine>>>>,
 }
 
@@ -3985,13 +4008,23 @@ impl ProcessGroup {
         }
         #[cfg(feature = "cuda")]
         {
-            let world = NcclWorld::new(devices)?;
+            // Run `ncclCommInitAll` on an isolated helper thread because NCCL iterates through
+            // `devices` calling `cudaSetDevice`, leaving the calling thread bound to
+            // `devices[P - 1]`. Keeping the init on a short-lived helper thread guarantees the
+            // caller's thread-local CUDA context is never silently switched.
+            let owned_devs = devices.to_vec();
+            let world = std::thread::Builder::new()
+                .name("cozy-nccl-init".into())
+                .spawn(move || NcclWorld::new(&owned_devs))
+                .map_err(|e| {
+                    Error::Schedule(format!("failed to spawn NCCL clique init thread: {e}"))
+                })?
+                .join()
+                .map_err(|_| Error::Kernel("NCCL clique init thread panicked".into()))??;
             let world_size = world.world_size();
             let clique = Arc::new(NcclCliqueState {
                 world: Some(CliqueWorldHandle::Owned(Box::new(world))),
-                workspaces: (0..world_size)
-                    .map(|_| Mutex::new(HashMap::new()))
-                    .collect(),
+                workspaces: (0..world_size).map(|_| Mutex::new(Vec::new())).collect(),
                 engines: (0..world_size).map(|_| Mutex::new(None)).collect(),
             });
             Ok((0..world_size)
@@ -4025,9 +4058,7 @@ impl ProcessGroup {
         }
         let clique = Arc::new(NcclCliqueState {
             world: Some(CliqueWorldHandle::Shared(world)),
-            workspaces: (0..world_size)
-                .map(|_| Mutex::new(HashMap::new()))
-                .collect(),
+            workspaces: (0..world_size).map(|_| Mutex::new(Vec::new())).collect(),
             engines: (0..world_size).map(|_| Mutex::new(None)).collect(),
         });
         Ok(Arc::new(Self {
@@ -4035,6 +4066,29 @@ impl ProcessGroup {
             rank,
             clique: Some(clique),
         }))
+    }
+
+    /// Release all cached Ulysses All-to-All workspaces and retained `Engine` references for this
+    /// rank so cached NCCL cliques never retain workspace VRAM or stale `Engine` instances across
+    /// requests or model switches.
+    pub fn clear_workspaces(&self) {
+        #[cfg(feature = "cuda")]
+        if let Some(ref clique) = self.clique {
+            let mut eng_guard = clique.engines[self.rank]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            {
+                let _ctx = eng_guard
+                    .as_ref()
+                    .and_then(|e| e.cuda_inner().ok())
+                    .and_then(|cuda| cuda.driver.push_context(cuda.context).ok());
+                clique.workspaces[self.rank]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
+            *eng_guard = None;
+        }
     }
 
     /// Revoke all NCCL communicators in this clique on cancellation (`ncclCommRevoke` + poll
@@ -4097,12 +4151,13 @@ impl ProcessGroup {
         UlyssesCrossPlan::new(self.world_size, seq_q, seq_kv, num_heads, head_dim)
     }
 
-    /// Execute transparent 1×–8× equal or unequal-length (`seq_q != seq_kv`) Ulysses BF16 Flash
-    /// Attention on CUDA, automatically activating `>= 4`-stage head-group pipelining when the
-    /// exchange is bandwidth-bound.
+    /// Execute transparent 1×–8× equal or unequal-length (`seq_q != seq_kv`) Ulysses attention on
+    /// CUDA with a caller-supplied per-head local SDPA callback (`Sol`, `SolInt8`, `SolWgmma`,
+    /// `SolFp8`, `Int8Dense`, `Sage2Fp8`, `Fp8Dense`, `Attn4`, `Cudnn9`, `Fa2`), automatically
+    /// activating `>= 4`-stage head-group pipelining when the exchange is bandwidth-bound.
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn ulysses_cross_sdpa_bf16(
+    pub(crate) fn ulysses_cross_sdpa_with_local<F>(
         &self,
         engine: &Arc<Engine>,
         q_seq_va: CuDevicePtr,
@@ -4113,9 +4168,13 @@ impl ProcessGroup {
         global_seq_kv: usize,
         num_heads: usize,
         head_dim: usize,
-        scale: f32,
-    ) -> Result<()> {
+        local_sdpa: F,
+    ) -> Result<()>
+    where
+        F: FnMut(CuDevicePtr, CuDevicePtr, CuDevicePtr, CuDevicePtr, usize) -> Result<()>,
+    {
         let cuda = engine.cuda_inner()?;
+        let _ctx_guard = cuda.driver.push_context(cuda.context)?;
         let clique = self.clique.as_ref().ok_or_else(|| {
             Error::Config(
                 "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
@@ -4133,17 +4192,25 @@ impl ProcessGroup {
                     .into(),
             )
         })?;
-        let mut ws_map = clique.workspaces[self.rank]
+        let mut ws_cache = clique.workspaces[self.rank]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let std::collections::hash_map::Entry::Vacant(e) = ws_map.entry(key) {
+        let ws_idx = if let Some(pos) = ws_cache.iter().position(|(k, _)| *k == key) {
+            pos
+        } else {
             {
                 let mut eng_slot = clique.engines[self.rank]
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if eng_slot.is_none() {
+                if eng_slot
+                    .as_ref()
+                    .is_none_or(|prev| !Arc::ptr_eq(prev, engine))
+                {
                     *eng_slot = Some(Arc::clone(engine));
                 }
+            }
+            if ws_cache.len() >= MAX_CACHED_ULYSSES_WORKSPACES {
+                ws_cache.remove(0);
             }
             let cross_plan = UlyssesCrossPlan::new(
                 self.world_size,
@@ -4154,18 +4221,18 @@ impl ProcessGroup {
             )?;
             let ws = UlyssesRankWorkspace::new_cross(&rt, cross_plan, self.rank, 2)?;
             ws.prepare_cudnn_sdpa_bf16(cuda.ops());
-            e.insert(ws);
-        }
-        let ws = ws_map.get(&key).expect("workspace just inserted");
-        ws.ulysses_flash_sdpa_bf16(
+            ws_cache.push((key, ws));
+            ws_cache.len() - 1
+        };
+        let (_, ref ws) = ws_cache[ws_idx];
+        ws.ulysses_execute_with_local_sdpa(
             &rt,
             Some(&comm),
-            cuda.ops(),
             q_seq_va,
             k_seq_va,
             v_seq_va,
             o_seq_va,
-            scale,
+            local_sdpa,
         )
     }
 
@@ -4179,6 +4246,7 @@ impl ProcessGroup {
         send_bytes: usize,
     ) -> Result<()> {
         let cuda = engine.cuda_inner()?;
+        let _ctx_guard = cuda.driver.push_context(cuda.context)?;
         let clique = self.clique.as_ref().ok_or_else(|| {
             Error::Config(
                 "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
@@ -4196,6 +4264,231 @@ impl ProcessGroup {
             NcclDataType::Uint8,
             cuda.compute_stream(),
         )
+    }
+
+    /// Gather arbitrary uneven (including zero-byte) per-rank sequence shards onto `dst_rank`
+    /// on CUDA using grouped P2P `ncclSend`/`ncclRecv` + local D2D copy for `dst_rank`.
+    ///
+    /// Only `dst_rank` needs a valid `recv_va` (zero wasted VRAM on non-destination ranks).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn gather_bytes_ragged(
+        &self,
+        engine: &Engine,
+        send_va: Option<CuDevicePtr>,
+        send_bytes: usize,
+        rank_byte_counts: &[usize],
+        recv_va: Option<CuDevicePtr>,
+        dst_rank: usize,
+    ) -> Result<()> {
+        if rank_byte_counts.len() != self.world_size {
+            return Err(Error::Config(format!(
+                "gather_bytes_ragged rank_byte_counts len ({}) != world_size ({})",
+                rank_byte_counts.len(),
+                self.world_size
+            )));
+        }
+        if dst_rank >= self.world_size {
+            return Err(Error::Config(format!(
+                "gather_bytes_ragged dst_rank ({dst_rank}) >= world_size ({})",
+                self.world_size
+            )));
+        }
+        if rank_byte_counts[self.rank] != send_bytes {
+            return Err(Error::Config(format!(
+                "gather_bytes_ragged rank {} send_bytes ({send_bytes}) != rank_byte_counts[{}] ({})",
+                self.rank, self.rank, rank_byte_counts[self.rank]
+            )));
+        }
+        let cuda = engine.cuda_inner()?;
+        let _ctx_guard = cuda.driver.push_context(cuda.context)?;
+        let clique = self.clique.as_ref().ok_or_else(|| {
+            Error::Config(
+                "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
+            )
+        })?;
+        let comm = clique
+            .world
+            .as_ref()
+            .ok_or_else(|| Error::Config("NcclCliqueState world already closed".into()))?
+            .rank(self.rank)?;
+        let stream = cuda.compute_stream();
+
+        if self.rank == dst_rank {
+            let mut offsets = Vec::with_capacity(self.world_size);
+            let mut cursor = 0usize;
+            for &bytes in rank_byte_counts {
+                offsets.push(cursor);
+                cursor = cursor
+                    .checked_add(bytes)
+                    .ok_or_else(|| Error::Config("gather_bytes_ragged total byte overflow".into()))?;
+            }
+            if cursor == 0 {
+                return Ok(());
+            }
+            let dst_base = recv_va.ok_or_else(|| {
+                Error::Config("gather_bytes_ragged dst_rank missing recv buffer".into())
+            })?;
+            if send_bytes > 0 {
+                let src_base = send_va.ok_or_else(|| {
+                    Error::Config("gather_bytes_ragged dst_rank missing send buffer".into())
+                })?;
+                cuda.dtod_async(dst_base + offsets[dst_rank] as u64, src_base, send_bytes)?;
+            }
+            let any_peer_recv = rank_byte_counts
+                .iter()
+                .enumerate()
+                .any(|(peer, &b)| peer != dst_rank && b > 0);
+            if any_peer_recv {
+                comm.group(|c| {
+                    for (peer, &bytes) in rank_byte_counts.iter().enumerate() {
+                        if peer == dst_rank || bytes == 0 {
+                            continue;
+                        }
+                        c.recv(
+                            dst_base + offsets[peer] as u64,
+                            bytes,
+                            NcclDataType::Uint8,
+                            peer,
+                            stream,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+            }
+        } else if send_bytes > 0 {
+            let src_base = send_va.ok_or_else(|| {
+                Error::Config("gather_bytes_ragged sender rank missing send buffer".into())
+            })?;
+            comm.group(|c| c.send(src_base, send_bytes, NcclDataType::Uint8, dst_rank, stream))?;
+        }
+        Ok(())
+    }
+
+    /// All-gather arbitrary uneven (including zero-byte) per-rank sequence shards across every
+    /// rank on CUDA using grouped P2P `ncclSend`/`ncclRecv` + local D2D copy.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn all_gather_bytes_ragged(
+        &self,
+        engine: &Engine,
+        send_va: Option<CuDevicePtr>,
+        send_bytes: usize,
+        rank_byte_counts: &[usize],
+        recv_va: CuDevicePtr,
+    ) -> Result<()> {
+        if rank_byte_counts.len() != self.world_size {
+            return Err(Error::Config(format!(
+                "all_gather_bytes_ragged rank_byte_counts len ({}) != world_size ({})",
+                rank_byte_counts.len(),
+                self.world_size
+            )));
+        }
+        if rank_byte_counts[self.rank] != send_bytes {
+            return Err(Error::Config(format!(
+                "all_gather_bytes_ragged rank {} send_bytes ({send_bytes}) != rank_byte_counts[{}] ({})",
+                self.rank, self.rank, rank_byte_counts[self.rank]
+            )));
+        }
+        let mut offsets = Vec::with_capacity(self.world_size);
+        let mut cursor = 0usize;
+        for &bytes in rank_byte_counts {
+            offsets.push(cursor);
+            cursor = cursor.checked_add(bytes).ok_or_else(|| {
+                Error::Config("all_gather_bytes_ragged total byte overflow".into())
+            })?;
+        }
+        if cursor == 0 {
+            return Ok(());
+        }
+        let cuda = engine.cuda_inner()?;
+        let _ctx_guard = cuda.driver.push_context(cuda.context)?;
+        let clique = self.clique.as_ref().ok_or_else(|| {
+            Error::Config(
+                "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
+            )
+        })?;
+        let comm = clique
+            .world
+            .as_ref()
+            .ok_or_else(|| Error::Config("NcclCliqueState world already closed".into()))?
+            .rank(self.rank)?;
+        let stream = cuda.compute_stream();
+
+        if send_bytes > 0 {
+            let src_base = send_va.ok_or_else(|| {
+                Error::Config("all_gather_bytes_ragged missing send buffer".into())
+            })?;
+            cuda.dtod_async(recv_va + offsets[self.rank] as u64, src_base, send_bytes)?;
+        }
+        let any_p2p = send_bytes > 0
+            || rank_byte_counts
+                .iter()
+                .enumerate()
+                .any(|(peer, &b)| peer != self.rank && b > 0);
+        if any_p2p {
+            comm.group(|c| {
+                for (peer, &peer_bytes) in rank_byte_counts.iter().enumerate() {
+                    if peer == self.rank {
+                        continue;
+                    }
+                    if send_bytes > 0 {
+                        let src_base = send_va.ok_or_else(|| {
+                            Error::Config("all_gather_bytes_ragged missing send buffer".into())
+                        })?;
+                        c.send(src_base, send_bytes, NcclDataType::Uint8, peer, stream)?;
+                    }
+                    if peer_bytes > 0 {
+                        c.recv(
+                            recv_va + offsets[peer] as u64,
+                            peer_bytes,
+                            NcclDataType::Uint8,
+                            peer,
+                            stream,
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Reference pure-Rust uneven ragged sequence gather (handles uneven row counts and zero-row
+    /// ranks identically to the CUDA P2P `gather_bytes_ragged` implementation).
+    pub fn gather_bytes_ragged_cpu(
+        shards: &[&[u8]],
+        row_counts: &[usize],
+        row_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        if shards.len() != row_counts.len() {
+            return Err(Error::Config(format!(
+                "gather_bytes_ragged_cpu shard count ({}) != row_counts len ({})",
+                shards.len(),
+                row_counts.len()
+            )));
+        }
+        let total_rows: usize = row_counts
+            .iter()
+            .try_fold(0usize, |acc, &r| acc.checked_add(r))
+            .ok_or_else(|| Error::Config("gather_bytes_ragged_cpu row count overflow".into()))?;
+        let total_bytes = total_rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| Error::Config("gather_bytes_ragged_cpu byte size overflow".into()))?;
+        let mut out = Vec::with_capacity(total_bytes);
+        for (rank, (&shard, &rows)) in shards.iter().zip(row_counts.iter()).enumerate() {
+            let expected = rows.checked_mul(row_bytes).ok_or_else(|| {
+                Error::Config(format!(
+                    "gather_bytes_ragged_cpu rank {rank} byte size overflow"
+                ))
+            })?;
+            if shard.len() != expected {
+                return Err(Error::Config(format!(
+                    "gather_bytes_ragged_cpu rank {rank} len ({}) != expected ({expected})",
+                    shard.len()
+                )));
+            }
+            out.extend_from_slice(shard);
+        }
+        Ok(out)
     }
 }
 
@@ -4696,6 +4989,36 @@ mod tests {
         assert_eq!(single_vec[0].rank(), 0);
         assert_eq!(single_vec[0].nccl_version(), None);
         assert!(single_vec[0].revoke_on_cancel(Duration::from_millis(10)).is_ok());
+
+        // Uneven & zero-row ragged gather across P in {2, 3, 4, 7, 8}
+        let cases: &[&[usize]] = &[
+            &[13, 12],
+            &[659, 659, 658],
+            &[0, 17, 17, 16],
+            &[1, 0, 0, 0],
+            &[0, 0, 0],
+            &[5, 5, 5, 4, 4, 4, 4],
+            &[0, 3, 3, 3, 3, 3, 2, 2],
+        ];
+        for &counts in cases {
+            let row_bytes = 6usize;
+            let total_rows: usize = counts.iter().sum();
+            let expected: Vec<u8> = (0..total_rows * row_bytes)
+                .map(|i| (i % 251) as u8)
+                .collect();
+            let mut shards: Vec<&[u8]> = Vec::with_capacity(counts.len());
+            let mut off = 0usize;
+            for &r in counts {
+                let len = r * row_bytes;
+                shards.push(&expected[off..off + len]);
+                off += len;
+            }
+            let gathered =
+                ProcessGroup::gather_bytes_ragged_cpu(&shards, counts, row_bytes).unwrap();
+            assert_eq!(gathered, expected, "ragged gather mismatch for {counts:?}");
+        }
+        assert!(ProcessGroup::gather_bytes_ragged_cpu(&[&[1, 2]], &[1, 0], 2).is_err());
+        assert!(ProcessGroup::gather_bytes_ragged_cpu(&[&[1]], &[1], 2).is_err());
 
         // EngineConfig::with_shared_gpu + process-wide default_shared_gpu
         let cfg = EngineConfig::new().with_shared_gpu(true);

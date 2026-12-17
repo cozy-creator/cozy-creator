@@ -702,6 +702,10 @@ pub struct Hello {
     /// Truthful, code-derived multi-GPU parallel capabilities supported by this runtime binary.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parallel_capabilities: Vec<ParallelCapability>,
+    /// Executor-visible logical GPU ordinals currently designated by `TePlacementRouter` as
+    /// preferred/dedicated multi-TE cache GPUs (e.g. `[3]` on 4x nodes, `[7]` on 8x nodes).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dedicated_te_gpus: Vec<i32>,
 }
 
 /// One preview of a call's latents (`author.preview`): the step it shows, and its picture.
@@ -1402,6 +1406,7 @@ mod tests {
                 prewarms: 1,
                 multi_lane: 1,
                 parallel_capabilities: Vec::new(),
+                dedicated_te_gpus: Vec::new(),
             },
             ..Frame::default()
         };
@@ -1645,6 +1650,7 @@ mod tests {
             hello: Hello {
                 multi_lane: 1,
                 parallel_capabilities: vec![cap.clone()],
+                dedicated_te_gpus: vec![3],
                 ..Hello::default()
             },
             ..Frame::default()
@@ -1652,6 +1658,7 @@ mod tests {
         let cap_wire = serde_json::to_vec(&cap_hello).expect("encode cap hello");
         let cap_decoded: Frame = serde_json::from_slice(&cap_wire).expect("decode cap hello");
         assert_eq!(cap_decoded.hello.parallel_capabilities, vec![cap]);
+        assert_eq!(cap_decoded.hello.dedicated_te_gpus, vec![3]);
     }
 
     #[test]

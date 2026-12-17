@@ -2202,6 +2202,9 @@ impl Drop for ExecutorSession {
             // Root/standalone session owns sidecar shutdown and shared VAE cache teardown.
             self.llm_client_cache.shutdown_and_terminate();
             self.node_state.shutdown_all_llm_clients();
+            if !cuda_poisoned {
+                self.node_state.ulysses_runtime().clear_all();
+            }
             #[cfg(any(feature = "cuda", feature = "metal"))]
             if !cuda_poisoned {
                 for dev in self.shared_flux2_vae.clear() {
@@ -2224,6 +2227,9 @@ impl Drop for ExecutorSession {
                             .device(dev)
                             .is_none_or(|ctx| ctx.snapshot().gpu_model_count == 0)
                     {
+                        self.node_state
+                            .ulysses_runtime()
+                            .demote_follower_device(dev);
                         let _ = self.shared_flux2_vae.clear_device(dev);
                         reclaim_gpu_idle(dev);
                         #[cfg(all(
@@ -3001,6 +3007,15 @@ impl ExecutorSession {
         } else {
             format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION"))
         };
+        let parallel_capabilities = if self.config.isolated_custom_gpu_kernel_worker
+            || self.wasm_plugin.is_some()
+            || self.config.wasm_module.is_some()
+        {
+            Vec::new()
+        } else {
+            crate::ulysses_runtime::compiled_parallel_capabilities()
+        };
+        let dedicated_te_gpus = self.node_state.te_placement_router().dedicated_te_gpus();
         Frame {
             reply: "hello".into(),
             ok: true,
@@ -3016,7 +3031,8 @@ impl ExecutorSession {
                 releases: 1,
                 prewarms: 1,
                 multi_lane,
-                parallel_capabilities: Vec::new(),
+                parallel_capabilities,
+                dedicated_te_gpus,
             },
             ..Frame::default()
         }
@@ -6555,6 +6571,11 @@ impl ExecutorSession {
                 })
                 .collect();
             let dev_llm_for_fallback = self.node_state.llm_client_for_gpu(dev);
+            // Demote any idle Ulysses follower DiT cached on `dev` under VRAM pressure before
+            // evicting primary sibling constructions or warm TEs.
+            self.node_state
+                .ulysses_runtime()
+                .demote_follower_device(dev);
             // Allow fallback escalation to reclaim an idle LLM after `DemoteSiblingToRam` and
             // before `HardEvictSibling` even if primary admission set `preserve_matching_te`.
             let has_idle_llm = !dev_llm_for_fallback.is_in_flight();
@@ -6714,6 +6735,17 @@ impl ExecutorSession {
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if self.constructions.is_empty() {
             if self.owns_node_state && session_devs.is_empty() {
+                for ctx in self.vram_authority.device_contexts() {
+                    let dev = ctx.gpu_id();
+                    if self
+                        .node_state
+                        .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
+                    {
+                        self.node_state
+                            .ulysses_runtime()
+                            .demote_follower_device(dev);
+                    }
+                }
                 for dev in self.shared_flux2_vae.clear() {
                     if self
                         .node_state
@@ -6727,9 +6759,13 @@ impl ExecutorSession {
                     if self
                         .node_state
                         .is_gpu_quiescent_across_lanes(dev, Some(self.lane_id))
-                        && self.shared_flux2_vae.clear_device(dev) > 0
                     {
-                        reclaim_gpu_idle(dev);
+                        self.node_state
+                            .ulysses_runtime()
+                            .demote_follower_device(dev);
+                        if self.shared_flux2_vae.clear_device(dev) > 0 {
+                            reclaim_gpu_idle(dev);
+                        }
                     }
                 }
             }
@@ -6946,12 +6982,24 @@ impl ExecutorSession {
         let t0 = Instant::now();
         // Unified fail-closed device validation BEFORE wasm_plugin, quantize, and model dispatch:
         // rejects negative/duplicate `Invoke.target_devices` (`invalid_target_devices`) and any
-        // multi-GPU request (`unsupported_multi_gpu`, checking raw `Start.devices` token count
-        // before collapsing against `CUDA_VISIBLE_DEVICES`).
+        // multi-GPU request whose `(family, entrypoint, degree)` is not truthfully backed by a
+        // compiled-in Ulysses multi-rank pipeline (`unsupported_multi_gpu`, checking raw
+        // `Start.devices` token count before collapsing against `CUDA_VISIBLE_DEVICES`).
+        let is_quantize = invoke.entrypoint == api::interface::RECIPES
+            || self.prepared_quantize.contains_key(&invoke.request_id);
+        let target_family: Option<&str> = if self.wasm_plugin.is_some() || is_quantize {
+            None
+        } else {
+            self.constructions
+                .get(&invoke.construction)
+                .map(|c| c.family().as_str())
+        };
         let target_label = if self.wasm_plugin.is_some() {
             format!("wasm/{}", invoke.entrypoint)
-        } else if let Some(c) = self.constructions.get(&invoke.construction) {
-            format!("{}/{}", c.family().as_str(), invoke.entrypoint)
+        } else if let Some(fam) = target_family {
+            format!("{fam}/{}", invoke.entrypoint)
+        } else if is_quantize {
+            invoke.entrypoint.clone()
         } else {
             format!("unknown/{}", invoke.entrypoint)
         };
@@ -6960,6 +7008,8 @@ impl ExecutorSession {
             &self.devices,
             &invoke.target_devices,
             cvd.as_deref(),
+            target_family,
+            &invoke.entrypoint,
             &target_label,
         ) {
             Ok(resolved) => resolved,
@@ -7271,7 +7321,17 @@ impl ExecutorSession {
                 &invoke.request_id,
                 Some(&cancel_flag),
             ) {
-                Ok(guard) => Some(guard),
+                Ok(guard) => {
+                    // When a single-GPU job lands on a GPU that previously hosted a Ulysses
+                    // follower DiT runner, demote that idle follower immediately so the single-GPU
+                    // job sees full VRAM headroom.
+                    if !self.config.cpu_smoke_mode && target_devs.len() == 1 {
+                        self.node_state
+                            .ulysses_runtime()
+                            .demote_follower_device(target_devs[0]);
+                    }
+                    Some(guard)
+                }
                 Err(_) => {
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                     return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
@@ -7569,6 +7629,8 @@ impl ExecutorSession {
                     loaded,
                     &invoke,
                     &devices,
+                    &target_devs,
+                    self.node_state.ulysses_runtime(),
                     vram_budget_bytes,
                     vram_cap_bytes,
                     target_arch,
@@ -7754,6 +7816,8 @@ impl ExecutorSession {
                     &invoke,
                     self.active_fetcher.clone(),
                     &devices,
+                    &target_devs,
+                    self.node_state.ulysses_runtime(),
                     vram_budget_bytes,
                     vram_cap_bytes,
                     target_arch,
@@ -7848,6 +7912,8 @@ impl ExecutorSession {
                     loaded,
                     &invoke,
                     &devices,
+                    &target_devs,
+                    self.node_state.ulysses_runtime(),
                     vram_budget_bytes,
                     vram_cap_bytes,
                     target_arch,
@@ -7937,6 +8003,8 @@ impl ExecutorSession {
                     loaded,
                     &invoke,
                     &devices,
+                    &target_devs,
+                    self.node_state.ulysses_runtime(),
                     vram_budget_bytes,
                     vram_cap_bytes,
                     target_arch,
@@ -8589,6 +8657,8 @@ impl ExecutorSession {
                 &self.shared_flux2_vae,
                 &invoke,
                 &devices,
+                &target_devs,
+                self.node_state.ulysses_runtime(),
                 vram_budget_bytes,
                 vram_cap_bytes,
                 target_arch,
@@ -9969,6 +10039,8 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     _invoke: &executor_api::Invoke,
     _fetcher: Arc<dyn ObjectFetcher>,
     _devices: &str,
+    _target_devices: &[i32],
+    _ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
     _vram_budget_bytes: u64,
     _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
@@ -10128,6 +10200,8 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
     invoke: &executor_api::Invoke,
     fetcher: Arc<dyn ObjectFetcher>,
     devices: &str,
+    target_devices: &[i32],
+    ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
@@ -10147,6 +10221,11 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
         target_arch_explicit,
         sidecar_override,
     )?;
+    let effective_devices = if target_devices.is_empty() {
+        vec![device_ordinal]
+    } else {
+        target_devices.to_vec()
+    };
     let mut checkpoints = select_minimax_h3_checkpoints(loaded, invoke, req.target_trunk());
     let has_explicit_plate_lora = req.plate.is_some_and(|mode| {
         req.loras
@@ -10168,6 +10247,8 @@ fn run_minimax_h3_gpu_dispatch<W: Write + Send>(
         &checkpoints,
         Some(&loaded.warm_runner),
         device_ordinal,
+        &effective_devices,
+        Some(ulysses_runtime),
         vram_budget_bytes,
         vram_cap_bytes,
         &sidecar_path,
@@ -10270,6 +10351,8 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     loaded: &mut LoadedConstruction,
     _invoke: &executor_api::Invoke,
     _devices: &str,
+    _target_devices: &[i32],
+    _ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
     _vram_budget_bytes: u64,
     _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
@@ -10362,6 +10445,8 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
     loaded: &mut LoadedConstruction,
     invoke: &executor_api::Invoke,
     devices: &str,
+    target_devices: &[i32],
+    ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
@@ -10381,6 +10466,11 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
         target_arch_explicit,
         sidecar_override,
     )?;
+    let effective_devices = if target_devices.is_empty() {
+        vec![device_ordinal]
+    } else {
+        target_devices.to_vec()
+    };
     let checkpoints =
         select_minimax_h3_checkpoints(loaded, invoke, minimax_h3::MinimaxH3Variant::Ref2va);
     let mut effective_req = req.clone();
@@ -10392,6 +10482,8 @@ fn run_orbit_gpu_dispatch<W: Write + Send>(
         &checkpoints,
         Some(&loaded.warm_runner),
         device_ordinal,
+        &effective_devices,
+        Some(ulysses_runtime),
         vram_budget_bytes,
         vram_cap_bytes,
         &sidecar_path,
@@ -10410,6 +10502,8 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
     loaded: &mut LoadedConstruction,
     _invoke: &executor_api::Invoke,
     _devices: &str,
+    _target_devices: &[i32],
+    _ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
     _vram_budget_bytes: u64,
     _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
@@ -10440,6 +10534,8 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
     loaded: &mut LoadedConstruction,
     invoke: &executor_api::Invoke,
     devices: &str,
+    target_devices: &[i32],
+    ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
@@ -10459,6 +10555,11 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
         target_arch_explicit,
         sidecar_override,
     )?;
+    let effective_devices = if target_devices.is_empty() {
+        vec![device_ordinal]
+    } else {
+        target_devices.to_vec()
+    };
     let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
         &loaded.primary_checkpoint,
         loaded
@@ -10500,7 +10601,8 @@ fn run_ltx25_gpu_dispatch<W: Write + Send>(
         &checkpoints,
         &lora_slots,
         &loaded.warm_runner,
-        device_ordinal,
+        &effective_devices,
+        Some(ulysses_runtime),
         vram_budget_bytes,
         vram_cap_bytes,
         &sidecar_path,
@@ -10520,6 +10622,8 @@ fn run_kandinsky6_gpu_dispatch<W: Write + Send>(
     loaded: &mut LoadedConstruction,
     _invoke: &executor_api::Invoke,
     _devices: &str,
+    _target_devices: &[i32],
+    _ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
     _vram_budget_bytes: u64,
     _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
@@ -10550,6 +10654,8 @@ fn run_kandinsky6_gpu_dispatch<W: Write + Send>(
     loaded: &mut LoadedConstruction,
     invoke: &executor_api::Invoke,
     devices: &str,
+    target_devices: &[i32],
+    ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
@@ -10569,6 +10675,11 @@ fn run_kandinsky6_gpu_dispatch<W: Write + Send>(
         target_arch_explicit,
         sidecar_override,
     )?;
+    let effective_devices = if target_devices.is_empty() {
+        vec![device_ordinal]
+    } else {
+        target_devices.to_vec()
+    };
     let clip_checkpoint = loaded
         .slots
         .values()
@@ -10619,7 +10730,8 @@ fn run_kandinsky6_gpu_dispatch<W: Write + Send>(
         &checkpoints,
         &lora_slots,
         &loaded.warm_runner,
-        device_ordinal,
+        &effective_devices,
+        Some(ulysses_runtime),
         vram_budget_bytes,
         vram_cap_bytes,
         &sidecar_path,
@@ -11215,6 +11327,8 @@ fn run_gpu_pipeline<W: Write + Send>(
     loaded: &mut LoadedConstruction,
     _invoke: &executor_api::Invoke,
     _devices: &str,
+    _target_devices: &[i32],
+    _ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
     _vram_budget_bytes: u64,
     _vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
@@ -11254,6 +11368,8 @@ fn run_gpu_pipeline<W: Write + Send>(
     shared_flux2_vae: &SharedFlux2VaeCache,
     invoke: &executor_api::Invoke,
     _devices: &str,
+    _target_devices: &[i32],
+    _ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     _target_arch: SmArch,
@@ -11724,6 +11840,8 @@ fn run_gpu_pipeline<W: Write + Send>(
     shared_flux2_vae: &SharedFlux2VaeCache,
     invoke: &executor_api::Invoke,
     devices: &str,
+    target_devices: &[i32],
+    ulysses_runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     target_arch: SmArch,
@@ -12007,6 +12125,11 @@ fn run_gpu_pipeline<W: Write + Send>(
             );
             let active_expander =
                 resolve_minimax_h3_image_expander(loaded, invoke, req_ref.prompt_upsampling);
+            let effective_devices = if target_devices.is_empty() {
+                vec![device_ordinal]
+            } else {
+                target_devices.to_vec()
+            };
             let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
                 crate::minimax_h3_image_app::run_minimax_h3_image_real_gpu_pipeline(
                     &invoke.request_id,
@@ -12016,6 +12139,8 @@ fn run_gpu_pipeline<W: Write + Send>(
                     &lora_slots,
                     &loaded.warm_runner,
                     device_ordinal,
+                    &effective_devices,
+                    Some(ulysses_runtime),
                     vram_budget_bytes,
                     vram_cap_bytes,
                     &sidecar_path,
@@ -12523,15 +12648,44 @@ enum InvokeDeviceError {
 /// Enforces fail-closed invariants across every invoke path (`wasm_plugin`, `quantize`, and
 /// native model dispatch):
 /// - Rejects negative or duplicate ordinals in `Invoke.target_devices` (`InvalidTargetDevices`).
-/// - Rejects any `> 1` device request (`UnsupportedMultiGpu`) — including checking raw token
-///   count on `Start.devices` *before* mapping against `CUDA_VISIBLE_DEVICES` so `"0,1"` under
-///   single-GPU `CUDA_VISIBLE_DEVICES="0"` never silently collapses to `[0]`.
+/// - Rejects any `> 1` device request (`UnsupportedMultiGpu`) unless `(target_family,
+///   target_entrypoint, degree)` is truthfully supported by compiled-in Ulysses multi-rank
+///   execution (`crate::ulysses_runtime::supports_multi_gpu_target`).
+/// - Checks raw token count AND distinct resolved logical ordinals on `Start.devices` so `"0,1"`
+///   or `"GPU-aaaa,GPU-bbbb"` under single-GPU `CUDA_VISIBLE_DEVICES` never silently collapses to
+///   `[0]`.
 fn resolve_and_validate_invoke_devices(
     session_devices: &str,
     invoke_target_devices: &[i32],
     cuda_visible_devices: Option<&str>,
+    target_family: Option<&str>,
+    target_entrypoint: &str,
     target_label: &str,
 ) -> std::result::Result<(String, Vec<i32>), InvokeDeviceError> {
+    let supported_degrees: Vec<u32> = target_family
+        .and_then(|fam| crate::ulysses_runtime::lookup_parallel_capability(fam, target_entrypoint))
+        .map(|cap| cap.supported_degrees)
+        .unwrap_or_else(|| vec![1]);
+    let supports_multi_gpu = |degree: usize| -> bool {
+        target_family.is_some_and(|fam| {
+            crate::ulysses_runtime::supports_multi_gpu_target(fam, target_entrypoint, degree)
+        })
+    };
+    let visible: Vec<&str> = cuda_visible_devices
+        .map(|cvd| cvd.split(',').map(str::trim).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let format_spec_for = |devs: &[i32]| -> String {
+        devs.iter()
+            .map(|&d| {
+                visible
+                    .get(d as usize)
+                    .map(|&tok| tok.to_owned())
+                    .unwrap_or_else(|| d.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
     if !invoke_target_devices.is_empty() {
         if invoke_target_devices.iter().any(|&d| d < 0) {
             return Err(InvokeDeviceError::InvalidTargetDevices(format!(
@@ -12545,27 +12699,15 @@ fn resolve_and_validate_invoke_devices(
                 "Invoke.target_devices contains duplicate GPU ordinal(s): {invoke_target_devices:?}"
             )));
         }
-        if devs.len() > 1 {
+        if devs.len() > 1 && !supports_multi_gpu(devs.len()) {
             return Err(InvokeDeviceError::UnsupportedMultiGpu(format!(
-                "multi-GPU execution on devices {devs:?} is not supported for {target_label}: supported degrees are [1]"
+                "multi-GPU execution on devices {devs:?} is not supported for {target_label}: supported degrees are {supported_degrees:?}"
             )));
         }
         // Format `spec` using the matching `CUDA_VISIBLE_DEVICES` token for each logical ordinal
         // so downstream `resolve_cuda_device_ordinal(&spec, cvd)` never double-remaps under
         // partitioned or reordered masks (e.g. `CVD="1,2"` + logical `[1]` -> `"2"` -> `1`).
-        let visible: Vec<&str> = cuda_visible_devices
-            .map(|cvd| cvd.split(',').map(str::trim).filter(|s| !s.is_empty()).collect())
-            .unwrap_or_default();
-        let spec = devs
-            .iter()
-            .map(|&d| {
-                visible
-                    .get(d as usize)
-                    .map(|&tok| tok.to_owned())
-                    .unwrap_or_else(|| d.to_string())
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+        let spec = format_spec_for(&devs);
         return Ok((spec, devs));
     }
 
@@ -12578,9 +12720,27 @@ fn resolve_and_validate_invoke_devices(
         return Ok((String::new(), Vec::new()));
     }
     if raw_tokens.len() > 1 {
-        return Err(InvokeDeviceError::UnsupportedMultiGpu(format!(
-            "multi-GPU execution on Start.devices {session_devices:?} is not supported for {target_label}: supported degrees are [1]"
-        )));
+        if !supports_multi_gpu(raw_tokens.len()) {
+            return Err(InvokeDeviceError::UnsupportedMultiGpu(format!(
+                "multi-GPU execution on Start.devices {session_devices:?} is not supported for {target_label}: supported degrees are {supported_degrees:?}"
+            )));
+        }
+        let mut devs = Vec::with_capacity(raw_tokens.len());
+        for tok in &raw_tokens {
+            let ord = resolve_cuda_device_ordinal(tok, cuda_visible_devices);
+            if !devs.contains(&ord) {
+                devs.push(ord);
+            }
+        }
+        devs.sort_unstable();
+        if devs.len() != raw_tokens.len() {
+            return Err(InvokeDeviceError::UnsupportedMultiGpu(format!(
+                "Start.devices {session_devices:?} requires {} distinct visible GPUs for {target_label}, but CUDA_VISIBLE_DEVICES resolved only {devs:?}",
+                raw_tokens.len()
+            )));
+        }
+        let spec = format_spec_for(&devs);
+        return Ok((spec, devs));
     }
     let ord = resolve_cuda_device_ordinal(raw_tokens[0], cuda_visible_devices);
     Ok((session_devices.to_owned(), vec![ord]))
@@ -23796,16 +23956,37 @@ mod tests {
     }
 
     #[test]
-    fn hello_advertises_empty_parallel_capabilities_until_multi_rank_wired() {
+    fn hello_advertises_truthful_compiled_parallel_capabilities() {
         let mut session = ExecutorSession::new(ServerConfig {
             cpu_smoke_mode: true,
             ..ServerConfig::default()
         });
         let hello = session.handle_command(Command::Hello).expect("hello reply");
         assert!(hello.ok);
+        #[cfg(feature = "cuda")]
+        {
+            let families: Vec<&str> = hello
+                .hello
+                .parallel_capabilities
+                .iter()
+                .map(|c| c.family.as_str())
+                .collect();
+            assert_eq!(
+                families,
+                vec!["minimax-h3", "minimax-h3-image", "ltx25", "kandinsky-6"]
+            );
+            let h3 = hello
+                .hello
+                .parallel_capabilities
+                .iter()
+                .find(|c| c.family == "minimax-h3")
+                .unwrap();
+            assert!(!h3.entrypoints.iter().any(|ep| ep == "latent_upscale"));
+        }
+        #[cfg(not(feature = "cuda"))]
         assert!(
             hello.hello.parallel_capabilities.is_empty(),
-            "runtime must not advertise multi-GPU parallel capabilities before real MultiRankApp execution is wired"
+            "non-CUDA runtime builds must advertise empty parallel_capabilities (fail closed)"
         );
     }
 
@@ -23945,23 +24126,81 @@ mod tests {
     fn resolve_and_validate_invoke_devices_blocks_multi_token_start_devices_under_single_cvd() {
         // Regression test: `Start.devices = "0,1"` under single-GPU `CUDA_VISIBLE_DEVICES="0"`
         // MUST fail closed with `UnsupportedMultiGpu` rather than collapsing `[0, 0] -> [0]`!
-        let err = resolve_and_validate_invoke_devices("0,1", &[], Some("0"), "flux2/generate")
-            .unwrap_err();
+        let err = resolve_and_validate_invoke_devices(
+            "0,1",
+            &[],
+            Some("0"),
+            Some("flux2"),
+            "generate",
+            "flux2/generate",
+        )
+        .unwrap_err();
         assert!(matches!(err, InvokeDeviceError::UnsupportedMultiGpu(_)));
 
         let uuid_err = resolve_and_validate_invoke_devices(
             "GPU-aaaa,GPU-bbbb",
             &[],
             Some("GPU-aaaa"),
+            Some("minimax-h3"),
+            "generate",
             "minimax-h3/generate",
         )
         .unwrap_err();
         assert!(matches!(uuid_err, InvokeDeviceError::UnsupportedMultiGpu(_)));
 
+        // Non-Ulysses entrypoints on Ulysses families (`minimax-h3/latent_upscale`,
+        // `kandinsky-6/upscale`) MUST always fail closed even under `--features cuda`!
+        for (fam, ep) in [("minimax-h3", "latent_upscale"), ("kandinsky-6", "upscale")] {
+            let label = format!("{fam}/{ep}");
+            let res = resolve_and_validate_invoke_devices(
+                "0,1",
+                &[0, 1],
+                Some("0,1"),
+                Some(fam),
+                ep,
+                &label,
+            );
+            assert!(
+                matches!(res, Err(InvokeDeviceError::UnsupportedMultiGpu(_))),
+                "{label} must fail closed on multi-GPU"
+            );
+        }
+
+        // The 4 wired flagship Ulysses families admit multi-GPU under `--features cuda` and fail
+        // closed under `--no-default-features`!
+        for (fam, ep) in [
+            ("minimax-h3", "generate"),
+            ("minimax-h3-image", "generate"),
+            ("ltx25", "generate"),
+            ("kandinsky-6", "generate"),
+        ] {
+            let label = format!("{fam}/{ep}");
+            let res = resolve_and_validate_invoke_devices(
+                "0,1",
+                &[0, 1],
+                Some("0,1"),
+                Some(fam),
+                ep,
+                &label,
+            );
+            #[cfg(feature = "cuda")]
+            assert_eq!(res.unwrap(), ("0,1".to_owned(), vec![0, 1]));
+            #[cfg(not(feature = "cuda"))]
+            assert!(matches!(res, Err(InvokeDeviceError::UnsupportedMultiGpu(_))));
+        }
+
         // Single-device `Start.devices` and logical `Invoke.target_devices` under partitioned,
         // reordered, or UUID `CUDA_VISIBLE_DEVICES` masks must round-trip without double-remapping.
         assert_eq!(
-            resolve_and_validate_invoke_devices("1", &[], Some("1"), "flux2/generate").unwrap(),
+            resolve_and_validate_invoke_devices(
+                "1",
+                &[],
+                Some("1"),
+                Some("flux2"),
+                "generate",
+                "flux2/generate",
+            )
+            .unwrap(),
             ("1".to_owned(), vec![0])
         );
         for (cvd, logical, expected_spec) in [
@@ -23971,8 +24210,15 @@ mod tests {
             (Some("GPU-aaaa,GPU-bbbb"), 1, "GPU-bbbb"),
             (None, 1, "1"),
         ] {
-            let (devices, target_devs) =
-                resolve_and_validate_invoke_devices("", &[logical], cvd, "flux2/generate").unwrap();
+            let (devices, target_devs) = resolve_and_validate_invoke_devices(
+                "",
+                &[logical],
+                cvd,
+                Some("flux2"),
+                "generate",
+                "flux2/generate",
+            )
+            .unwrap();
             assert_eq!(devices, expected_spec);
             assert_eq!(target_devs, vec![logical]);
             assert_eq!(
@@ -23982,21 +24228,22 @@ mod tests {
             );
         }
         assert_eq!(
-            resolve_and_validate_invoke_devices("", &[], None, "quantize").unwrap(),
+            resolve_and_validate_invoke_devices("", &[], None, None, "quantize", "quantize")
+                .unwrap(),
             (String::new(), Vec::new())
         );
 
         // Negative and duplicate `Invoke.target_devices` fail closed with `InvalidTargetDevices`.
         assert!(matches!(
-            resolve_and_validate_invoke_devices("0", &[-1], None, "wasm/run"),
+            resolve_and_validate_invoke_devices("0", &[-1], None, None, "run", "wasm/run"),
             Err(InvokeDeviceError::InvalidTargetDevices(_))
         ));
         assert!(matches!(
-            resolve_and_validate_invoke_devices("0", &[0, 0], None, "wasm/run"),
+            resolve_and_validate_invoke_devices("0", &[0, 0], None, None, "run", "wasm/run"),
             Err(InvokeDeviceError::InvalidTargetDevices(_))
         ));
         assert!(matches!(
-            resolve_and_validate_invoke_devices("0", &[0, 1], None, "wasm/run"),
+            resolve_and_validate_invoke_devices("0", &[0, 1], None, None, "run", "wasm/run"),
             Err(InvokeDeviceError::UnsupportedMultiGpu(_))
         ));
     }

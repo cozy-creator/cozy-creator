@@ -2085,34 +2085,30 @@ pub mod gpu {
             )
         }
 
-        /// Full Ulysses BF16 Flash Attention step on this rank (supporting both `seq_q == seq_kv`
-        /// and unequal-length `seq_q != seq_kv`). When `self.pipeline.is_pipelined()` (`>= 4`
-        /// stages with 1-head warmup and 1-head tail), overlaps QKV/O All-to-All on `comm_stream`
-        /// with local Flash SDPA on `compute_stream` via a strictly acyclic event DAG.
+        /// Generic Ulysses transport driver (supporting both `seq_q == seq_kv` and unequal-length
+        /// `seq_q != seq_kv`) executing caller-supplied `local_sdpa(q, k, v, out, h_local)` on this
+        /// rank's head-sharded buffers (`[1, S_q, h_local, D]` × `[1, S_kv, h_local, D]`).
+        ///
+        /// Composes cleanly with any per-head `AttentionPolicy` backend (`Sol`, `SolInt8`,
+        /// `SolWgmma`, `SolFp8`, `Int8Dense`, `Sage2Fp8`, `Fp8Dense`, `Attn4`, `Cudnn9`, `Fa2`)
+        /// across both single-stage All-to-All and `>= 4`-stage head-group pipelined schedules.
         #[allow(clippy::too_many_arguments)]
-        pub fn ulysses_flash_sdpa_bf16(
+        pub fn ulysses_execute_with_local_sdpa<F>(
             &self,
             runtime: &CudaBlockGraphRuntime,
             comm: Option<&NcclRankComm<'_>>,
-            kernels: &StrassenKernelOps,
             q_seq: CuDevicePtr,
             k_seq: CuDevicePtr,
             v_seq: CuDevicePtr,
             o_seq: CuDevicePtr,
-            scale: f32,
-        ) -> Result<()> {
+            mut local_sdpa: F,
+        ) -> Result<()>
+        where
+            F: FnMut(CuDevicePtr, CuDevicePtr, CuDevicePtr, CuDevicePtr, usize) -> Result<()>,
+        {
             if self.cross_plan.world_size() == 1 {
                 // Direct zero-copy SDPA on 1 GPU without copying through staging buffers.
-                return self.dispatch_sdpa_bf16(
-                    runtime,
-                    kernels,
-                    q_seq,
-                    k_seq,
-                    v_seq,
-                    o_seq,
-                    self.cross_plan.num_heads(),
-                    scale,
-                );
+                return local_sdpa(q_seq, k_seq, v_seq, o_seq, self.cross_plan.num_heads());
             }
             if self.pipeline.is_pipelined()
                 && let (Some(comm), Some(cs), Some(inputs_ready), Some(all_done)) = (
@@ -2166,15 +2162,12 @@ pub mod gpu {
                     let h_g = self.pipeline.stages()[g].head_count(self.rank);
                     if h_g > 0 {
                         let offs = &self.stage_offsets[g];
-                        self.dispatch_sdpa_bf16(
-                            runtime,
-                            kernels,
+                        local_sdpa(
                             self.q_heads.ptr() + offs.q_head_byte_off as u64,
                             self.k_heads.ptr() + offs.kv_head_byte_off as u64,
                             self.v_heads.ptr() + offs.kv_head_byte_off as u64,
                             self.o_heads.ptr() + offs.q_head_byte_off as u64,
                             h_g,
-                            scale,
                         )?;
                     }
                     self.attn_done[g].record(compute_stream)?;
@@ -2190,8 +2183,46 @@ pub mod gpu {
             }
 
             self.all_to_all_qkv_seq_to_heads(runtime, comm, q_seq, k_seq, v_seq)?;
-            self.flash_sdpa_local_bf16(runtime, kernels, scale)?;
+            let h_r = self.cross_plan.head_count(self.rank);
+            if h_r > 0 {
+                local_sdpa(
+                    self.q_heads.ptr(),
+                    self.k_heads.ptr(),
+                    self.v_heads.ptr(),
+                    self.o_heads.ptr(),
+                    h_r,
+                )?;
+            }
             self.all_to_all_heads_to_seq(runtime, comm, self.o_heads.ptr(), o_seq)
+        }
+
+        /// Full Ulysses BF16 Flash Attention step on this rank (supporting both `seq_q == seq_kv`
+        /// and unequal-length `seq_q != seq_kv`). When `self.pipeline.is_pipelined()` (`>= 4`
+        /// stages with 1-head warmup and 1-head tail), overlaps QKV/O All-to-All on `comm_stream`
+        /// with local Flash SDPA on `compute_stream` via a strictly acyclic event DAG.
+        #[allow(clippy::too_many_arguments)]
+        pub fn ulysses_flash_sdpa_bf16(
+            &self,
+            runtime: &CudaBlockGraphRuntime,
+            comm: Option<&NcclRankComm<'_>>,
+            kernels: &StrassenKernelOps,
+            q_seq: CuDevicePtr,
+            k_seq: CuDevicePtr,
+            v_seq: CuDevicePtr,
+            o_seq: CuDevicePtr,
+            scale: f32,
+        ) -> Result<()> {
+            self.ulysses_execute_with_local_sdpa(
+                runtime,
+                comm,
+                q_seq,
+                k_seq,
+                v_seq,
+                o_seq,
+                |q, k, v, out, h_local| {
+                    self.dispatch_sdpa_bf16(runtime, kernels, q, k, v, out, h_local, scale)
+                },
+            )
         }
     }
 

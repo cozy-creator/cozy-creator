@@ -21,19 +21,20 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy, has_outlier_key_gain};
-use strassen::engine::Engine;
+use strassen::engine::{Engine, ProcessGroup};
+use strassen::internal::dist::UlyssesPlan;
 use strassen::internal::graph::BlockGraphSpec;
 use strassen::QuantLane;
 use strassen::model::RunCallbacks;
 use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::nn::{
-    AdalnTable, AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, add_in_place, cat,
-    copy_into, gate_residual_in_place, scale_in_place, silu, swiglu, to_dtype,
+    AdalnTable, AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode,
+    add_in_place, cat, copy_into, gate_residual_in_place, scale_in_place, silu, swiglu, to_dtype,
 };
 use strassen::ctx::StepCtx;
 use strassen::graph::{GraphStats, StepGraph, geometry_hash};
@@ -1570,7 +1571,15 @@ impl H3ImageRefinerBlock {
             let v = v.view([1, seq, heads, hd])?;
             let attn_out =
                 self.attn
-                    .forward(s, &q, &k, &v, AttnSpec::new().with_exact_layer(true))?;
+                    .forward(
+                        s,
+                        &q,
+                        &k,
+                        &v,
+                        AttnSpec::new()
+                            .with_exact_layer(true)
+                            .with_ulysses(UlyssesMode::Disabled),
+                    )?;
             let proj = self
                 .to_out
                 .forward(s, &attn_out.view([seq, heads * hd])?)?;
@@ -1700,37 +1709,70 @@ pub fn h3_image_text_tag_runs(
     Ok(runs)
 }
 
+/// Persistent Q/K/V/O buffers allocated ONLY for multi-GPU CUDA Ulysses (`world_size > 1`)
+/// so `StepCtx::no_graph(...)` executes NCCL All-to-All between captured CUDA graph segments
+/// with fixed step-invariant VAs (zero extra VRAM on single-GPU runs).
+struct UlyssesImageAttnBuffers {
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    out: Tensor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageSegKind {
+    Text,
+    Ref,
+    Target,
+}
+
+/// Intersect a global `[start..end)` span against this rank's owned `[s_start..s_end)` window,
+/// returning `Some((src_offset, dst_local_offset, len))` when non-empty.
+fn intersect_global_span(
+    span: Range<usize>,
+    s_start: usize,
+    s_end: usize,
+) -> Option<(usize, usize, usize)> {
+    let lo = span.start.max(s_start);
+    let hi = span.end.min(s_end);
+    (lo < hi).then_some((lo - span.start, lo - s_start, hi - lo))
+}
+
 impl MinimaxH3ImageBlock {
-    /// Execute one transformer block in-place over persistent `packed_hidden` (`[seq, hidden]`).
+    /// Execute one transformer block in-place over persistent `packed_hidden` (`[s_r, hidden]`).
     ///
-    /// Scoped tightly via `ctx.scope` so `StepGraph` capture/replay sees exact
-    /// `cursor_end == cursor_start` alignment and 100% step-invariant device VAs.
+    /// Scoped tightly via `ctx.scope_mut` so `StepGraph` capture/replay sees exact
+    /// `cursor_end == cursor_start` alignment and 100% step-invariant device VAs (with
+    /// breakable `no_graph` NCCL All-to-All when `ulysses_bufs` is active).
     #[allow(clippy::too_many_arguments)]
     fn forward_in_place(
         &self,
-        ctx: &StepCtx,
+        ctx: &mut StepCtx,
         blk_idx: usize,
         step_idx: usize,
+        live_step_counter: &Arc<AtomicUsize>,
         packed_hidden: &mut Tensor,
         rope: &RopeTable,
         temb_silu: Option<&Tensor>,
         adaln_block_mod: Option<&Tensor>,
-        text_runs: &[(Range<usize>, u8)],
+        local_segs: &[(Range<usize>, ImageSegKind)],
         ref_rows: usize,
-        seq: usize,
+        global_seq: usize,
+        s_r: usize,
         text_t_slot: usize,
         ref_t_slot: Option<usize>,
         target_t_slot: usize,
         num_ts: usize,
         ffn_chunk: usize,
+        ulysses_bufs: Option<&UlyssesImageAttnBuffers>,
     ) -> strassen::Result<()> {
+        if s_r == 0 {
+            return Ok(());
+        }
         let hidden = packed_hidden.dim(1)?;
         let (heads, hd) = (self.attn.heads, self.attn.head_dim);
-        let text_len = text_runs.last().map_or(0, |(r, _)| r.end);
-        let ref_start = text_len;
-        let target_start = text_len + ref_rows;
 
-        ctx.scope(|bs| {
+        ctx.scope_mut(|bs| {
             let (txt_mod, ref_mod, tgt_mod): ([Tensor; 6], Option<[Tensor; 6]>, [Tensor; 6]) =
                 match (&self.adaln, temb_silu, adaln_block_mod) {
                     (H3ImageBlockAdaln::Linear(lin), Some(temb), _) => {
@@ -1792,33 +1834,25 @@ impl MinimaxH3ImageBlock {
                     }
                 };
 
-            // Dispatch each run in `0..text_len` by its exact modality tag (`IMAGE_TAG = 0` for
-            // Qwen3-VL vision blocks -> `tgt_mod`, `TEXT_TAG = 1` for text labels/prompt ->
-            // `txt_mod`), matching `adaln_indices = timestep_indices * 3 + token_tags`.
-            let mut segs: Vec<(Range<usize>, &[Tensor; 6])> =
-                Vec::with_capacity(text_runs.len() + 2);
-            for (range, tag) in text_runs {
-                let mod_ref = if *tag == H3_IMAGE_TAG {
-                    &tgt_mod
-                } else {
-                    &txt_mod
+            let mut segs: Vec<(Range<usize>, &[Tensor; 6])> = Vec::with_capacity(local_segs.len());
+            for (range, kind) in local_segs {
+                let mod_ref = match kind {
+                    ImageSegKind::Text => &txt_mod,
+                    ImageSegKind::Ref => ref_mod.as_ref().unwrap_or(&tgt_mod),
+                    ImageSegKind::Target => &tgt_mod,
                 };
                 segs.push((range.clone(), mod_ref));
             }
-            if let Some(ref rm) = ref_mod {
-                segs.push((ref_start..target_start, rm));
-            }
-            segs.push((target_start..seq, &tgt_mod));
 
             // Sublayer 1: Pre-attention GPU RMSNorm+AdaLN -> QKV -> RoPE -> SDPA -> to_out -> residual.
             // Scoped so Q/K/V/attn_out rewind BEFORE FFN starts!
-            bs.scope(|as_ctx| {
+            bs.scope_mut(|as_ctx| {
                 let h_attn_in = h3_image_norm_adaln_range(
                     as_ctx,
                     packed_hidden,
                     &self.norm1,
                     &segs,
-                    0..seq,
+                    0..s_r,
                     0,
                     1,
                 )?;
@@ -1827,47 +1861,97 @@ impl MinimaxH3ImageBlock {
                     &h_attn_in,
                     &[&self.to_q, &self.to_k, &self.to_v],
                 )?;
-                let q = self.to_q.forward_prepared(as_ctx, &prep_qkv)?;
-                let k = self.to_k.forward_prepared(as_ctx, &prep_qkv)?;
-                let v = self.to_v.forward_prepared(as_ctx, &prep_qkv)?;
-                let mut q4 = q.view([1, seq, heads, hd])?;
-                let mut k4 = k.view([1, seq, heads, hd])?;
-                rope.apply_qk_in_place(
-                    as_ctx,
-                    &mut q4,
-                    &mut k4,
-                    Some(&self.norm_q),
-                    Some(&self.norm_k),
-                )?;
-                let v4 = v.view([1, seq, heads, hd])?;
                 let is_exact_layer = blk_idx <= 1 || self.has_outlier_keys;
-                let attn_out = self.attn.forward(
-                    as_ctx,
-                    &q4,
-                    &k4,
-                    &v4,
-                    AttnSpec::new()
-                        .with_layer(blk_idx)
-                        .with_step(step_idx)
-                        .with_total_steps(H3_IMAGE_STEPS)
-                        .with_exact_layer(is_exact_layer),
-                )?;
-                let attn_proj = self
-                    .to_out
-                    .forward(as_ctx, &attn_out.view([seq, heads * hd])?)?;
+                let attn_flat = if let Some(ub) = ulysses_bufs {
+                    let mut q_2d = ub.q.view([s_r, heads * hd])?;
+                    let mut k_2d = ub.k.view([s_r, heads * hd])?;
+                    let mut v_2d = ub.v.view([s_r, heads * hd])?;
+                    self.to_q
+                        .forward_prepared_into(as_ctx, &prep_qkv, &mut q_2d)?;
+                    self.to_k
+                        .forward_prepared_into(as_ctx, &prep_qkv, &mut k_2d)?;
+                    self.to_v
+                        .forward_prepared_into(as_ctx, &prep_qkv, &mut v_2d)?;
+                    let mut q4 = ub.q.clone();
+                    let mut k4 = ub.k.clone();
+                    rope.apply_qk_in_place(
+                        as_ctx,
+                        &mut q4,
+                        &mut k4,
+                        Some(&self.norm_q),
+                        Some(&self.norm_k),
+                    )?;
+                    let attn_mod = self.attn;
+                    let q_u = ub.q.clone();
+                    let k_u = ub.k.clone();
+                    let v_u = ub.v.clone();
+                    let out_u = ub.out.clone();
+                    let step_counter = Arc::clone(live_step_counter);
+                    as_ctx.no_graph(move |ec| {
+                        let live_step = step_counter.load(Ordering::Acquire);
+                        let mut dst = out_u.clone();
+                        ec.scope(|sc| {
+                            attn_mod.forward_into(
+                                sc,
+                                &q_u,
+                                &k_u,
+                                &v_u,
+                                AttnSpec::new()
+                                    .with_layer(blk_idx)
+                                    .with_step(live_step)
+                                    .with_total_steps(H3_IMAGE_STEPS)
+                                    .with_global_seq(global_seq)
+                                    .with_exact_layer(is_exact_layer)
+                                    .with_ulysses(UlyssesMode::Auto),
+                                &mut dst,
+                            )
+                        })
+                    })?;
+                    ub.out.view([s_r, heads * hd])?
+                } else {
+                    let q = self.to_q.forward_prepared(as_ctx, &prep_qkv)?;
+                    let k = self.to_k.forward_prepared(as_ctx, &prep_qkv)?;
+                    let v = self.to_v.forward_prepared(as_ctx, &prep_qkv)?;
+                    let mut q4 = q.view([1, s_r, heads, hd])?;
+                    let mut k4 = k.view([1, s_r, heads, hd])?;
+                    rope.apply_qk_in_place(
+                        as_ctx,
+                        &mut q4,
+                        &mut k4,
+                        Some(&self.norm_q),
+                        Some(&self.norm_k),
+                    )?;
+                    let v4 = v.view([1, s_r, heads, hd])?;
+                    self.attn
+                        .forward(
+                            as_ctx,
+                            &q4,
+                            &k4,
+                            &v4,
+                            AttnSpec::new()
+                                .with_layer(blk_idx)
+                                .with_step(step_idx)
+                                .with_total_steps(H3_IMAGE_STEPS)
+                                .with_global_seq(global_seq)
+                                .with_exact_layer(is_exact_layer)
+                                .with_ulysses(UlyssesMode::Disabled),
+                        )?
+                        .view([s_r, heads * hd])?
+                };
+                let attn_proj = self.to_out.forward(as_ctx, &attn_flat)?;
                 h3_image_gate_residual_range(
                     as_ctx,
                     packed_hidden,
                     &attn_proj,
                     &segs,
-                    0..seq,
+                    0..s_r,
                     2,
                 )
             })?;
 
             // Sublayer 2: Chunked Pre-FFN GPU RMSNorm+AdaLN -> SwiGLU FFN -> residual.
             // Chunking keeps peak `[chunk, 2 * ffn_dim]` scratch O(chunk) even at 16 MP!
-            bs.chunked(seq, ffn_chunk, |cs, range| {
+            bs.chunked(s_r, ffn_chunk.clamp(1, s_r), |cs, range| {
                 let h_ffn_in = h3_image_norm_adaln_range(
                     cs,
                     packed_hidden,
@@ -2172,6 +2256,7 @@ impl Drop for ComputeSyncGuard {
 pub struct MinimaxH3ImagePipeline {
     engine: Arc<Engine>,
     weights: MinimaxH3ImageWeights,
+    dist: Option<Arc<ProcessGroup>>,
     loras: Arc<LoraSet>,
     scratch_bytes: usize,
     graphs_enabled: bool,
@@ -2184,12 +2269,24 @@ impl MinimaxH3ImagePipeline {
         Self {
             engine,
             weights,
+            dist: None,
             loras: LoraSet::empty_arc(),
             scratch_bytes: 64 * 1024 * 1024,
             graphs_enabled: true,
             last_step_high_waters: Vec::new(),
             last_graph_stats: GraphStats::default(),
         }
+    }
+
+    /// Attach a multi-GPU Ulysses [`ProcessGroup`] (1x..8x sequence parallelism).
+    pub fn with_dist(mut self, dist: Arc<ProcessGroup>) -> Self {
+        self.dist = Some(dist);
+        self
+    }
+
+    /// Hot-swap or clear the active multi-GPU [`ProcessGroup`] without reloading DiT weights.
+    pub fn set_dist(&mut self, dist: Option<Arc<ProcessGroup>>) {
+        self.dist = dist;
     }
 
     /// Attach a runtime [`LoraSet`] applied during denoising.
@@ -2310,15 +2407,62 @@ impl MinimaxH3ImagePipeline {
             .with_attn_policy(attn_policy)
             .with_loras(Arc::clone(&self.loras))
             .with_cancel(cb.cancel_token());
+        if let Some(ref pg) = self.dist {
+            ctx = ctx.with_dist(Arc::clone(pg));
+        }
 
-        // 1. Precompute exact FP64 rotary cos/sin tables over `[text | ref | target]` as persistent
-        //    fixed-VA GPU tensors so `StepGraph` VAs remain 100% invariant across all 6 steps.
+        let world_size = ctx.world_size();
+        let rank = ctx.rank();
+        let heads = dit.num_attention_heads as usize;
+        let hd = dit.attention_head_dim as usize;
+        let uplan = UlyssesPlan::new(world_size, seq, heads, hd)?;
+        let s_start = uplan.seq_offset(rank);
+        let s_r = uplan.seq_count(rank);
+        let s_end = s_start + s_r;
+
+        let local_text_span = intersect_global_span(0..text_len, s_start, s_end);
+        let local_ref_span = intersect_global_span(ref_start..target_start, s_start, s_end);
+        let local_tgt_span = intersect_global_span(target_start..seq, s_start, s_end);
+        let target_row_counts: Vec<usize> = (0..world_size)
+            .map(|r| {
+                let r_start = uplan.seq_offset(r);
+                let r_end = r_start + uplan.seq_count(r);
+                intersect_global_span(target_start..seq, r_start, r_end).map_or(0, |(_, _, len)| len)
+            })
+            .collect();
+
+        // Intersect global AdaLN segment runs against this rank's `[s_start..s_end)` window.
+        let mut local_segs: Vec<(Range<usize>, ImageSegKind)> = Vec::new();
+        for (range, tag) in &text_runs {
+            if let Some((_, dst_off, len)) = intersect_global_span(range.clone(), s_start, s_end) {
+                let kind = if *tag == H3_IMAGE_TAG {
+                    ImageSegKind::Target
+                } else {
+                    ImageSegKind::Text
+                };
+                local_segs.push((dst_off..dst_off + len, kind));
+            }
+        }
+        if ref_rows > 0
+            && let Some((_, dst_off, len)) =
+                intersect_global_span(ref_start..target_start, s_start, s_end)
+        {
+            local_segs.push((dst_off..dst_off + len, ImageSegKind::Ref));
+        }
+        if let Some((_, dst_off, len)) = intersect_global_span(target_start..seq, s_start, s_end) {
+            local_segs.push((dst_off..dst_off + len, ImageSegKind::Target));
+        }
+
+        // 1. Precompute exact FP64 rotary cos/sin tables sliced to this rank's `[s_start..s_end)`
+        //    as persistent fixed-VA GPU tensors so `StepGraph` VAs remain 100% invariant.
         let (cos_f32, sin_f32) =
             build_h3_rope_tables(&layout.position_ids, dit.rope_freq_dim, dit.rope_theta);
         let half_rot = dit.rotary_dim() / 2;
+        let rope_lo = s_start * half_rot;
+        let rope_hi = s_end * half_rot;
         let rope = RopeTable::from_cos_sin(
-            ctx.from_host_f32(&cos_f32, [seq, half_rot])?,
-            ctx.from_host_f32(&sin_f32, [seq, half_rot])?,
+            ctx.from_host_f32(&cos_f32[rope_lo..rope_hi], [s_r, half_rot])?,
+            ctx.from_host_f32(&sin_f32[rope_lo..rope_hi], [s_r, half_rot])?,
             dit.rotary_dim(),
             RopeLayout::SplitHalf,
         )?;
@@ -2327,23 +2471,39 @@ impl MinimaxH3ImagePipeline {
             .saturating_mul(8)
             .max(hidden.saturating_mul(8));
         let ffn_chunk =
-            h3_image_recommended_ffn_chunk(self.engine.vram_budget_bytes(), ffn_row_bytes, seq);
-        let head_chunk = ffn_chunk.clamp(64, 4096).min(target_rows.max(1));
+            h3_image_recommended_ffn_chunk(self.engine.vram_budget_bytes(), ffn_row_bytes, s_r.max(1));
+        let local_tgt_rows = local_tgt_span.map_or(0, |(_, _, len)| len);
+        let local_ref_rows = local_ref_span.map_or(0, |(_, _, len)| len);
+        let head_chunk = ffn_chunk.clamp(64, 4096).min(local_tgt_rows.max(1));
 
-        // 2. Allocate step-invariant persistent buffers ONCE before the loop:
-        //    - `text_emb` (`[text_tokens, hidden]` BF16)
-        //    - `ref_emb` (optional `[ref_rows, hidden]` BF16, projected once in strict FP32 on GPU)
-        //    - `target_x_gpu` (`[target_rows, patch_dim]` F32, resident on GPU across all 6 steps)
-        //    - `packed_hidden` (`[seq, hidden]` BF16, fixed VA for `StepGraph`)
-        //    - `temb_silu_buf` (`Full`) or `adaln_step_buf` (`AdalnPruned`), fixed VA for `StepGraph`
-        let mut text_emb = ctx.alloc_persistent([text_tokens, hidden], DType::Bf16)?;
-        let mut ref_emb = if ref_rows > 0 {
-            Some(ctx.alloc_persistent([ref_rows, hidden], DType::Bf16)?)
+        // 2. Allocate step-invariant persistent buffers ONCE before the loop (sharded per rank).
+        let mut text_emb = if local_text_span.is_some() {
+            Some(ctx.alloc_persistent([text_tokens, hidden], DType::Bf16)?)
         } else {
             None
         };
-        let target_x_gpu = ctx.from_host_f32(target_rows_f32, [target_rows, patch_dim])?;
-        let mut packed_hidden = ctx.alloc_persistent([seq, hidden], DType::Bf16)?;
+        let mut ref_emb = if local_ref_rows > 0 {
+            Some(ctx.alloc_persistent([local_ref_rows, hidden], DType::Bf16)?)
+        } else {
+            None
+        };
+        let target_x_gpu = if let Some((src_off, _, len)) = local_tgt_span {
+            let slice = &target_rows_f32[src_off * patch_dim..(src_off + len) * patch_dim];
+            ctx.from_host_f32(slice, [len, patch_dim])?
+        } else {
+            ctx.from_host_f32(&[], [0, patch_dim])?
+        };
+        let mut packed_hidden = ctx.alloc_persistent([s_r, hidden], DType::Bf16)?;
+        let ulysses_bufs = if world_size > 1 && self.engine.is_cuda() && s_r > 0 {
+            Some(UlyssesImageAttnBuffers {
+                q: ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+                k: ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+                v: ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+                out: ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+            })
+        } else {
+            None
+        };
 
         let is_pruned = dit.modulation == MinimaxH3Modulation::AdalnPruned;
         let expected_num_ts = if ref_rows > 0 { 2 } else { 1 };
@@ -2359,25 +2519,29 @@ impl MinimaxH3ImagePipeline {
             None
         };
 
-        // Embed text once (`context_embedder -> token_refiner -> final_norm`), optional noised
-        // reference rows once (strict-FP32 GPU `proj_in` -> BF16), and pre-stage constant
+        // Embed text once (`context_embedder -> token_refiner -> final_norm`), optional local
+        // noised reference rows once (strict-FP32 GPU `proj_in` -> BF16), and pre-stage constant
         // reference AdaLN rows (`t = 0.999`) for `AdalnPruned`.
         self.weights.pinned.with_pinned(&ctx, |pinned| {
-            ctx.scope(|s| {
-                let text_raw = s.from_host_bf16(text_hidden_bf16, [text_tokens, text_dim])?;
-                let mut h = pinned.context_embedder.forward(s, &text_raw)?;
-                for rb in &pinned.refiner_blocks {
-                    rb.forward_in_place(s, &mut h)?;
-                }
-                let normed = pinned.refiner_final_norm.forward(s, &h)?;
-                copy_into(s, &normed, &mut text_emb)
-            })?;
-
-            if let Some(ref mut r_dst) = ref_emb {
-                let ref_chunk = ffn_chunk.clamp(64, 4096).min(ref_rows.max(1));
+            if let Some(t_dst) = text_emb.as_mut() {
                 ctx.scope(|s| {
-                    let ref_t = s.from_host_f32(reference_rows_f32, [ref_rows, patch_dim])?;
-                    s.chunked(ref_rows, ref_chunk, |cs, range| {
+                    let text_raw = s.from_host_bf16(text_hidden_bf16, [text_tokens, text_dim])?;
+                    let mut h = pinned.context_embedder.forward(s, &text_raw)?;
+                    for rb in &pinned.refiner_blocks {
+                        rb.forward_in_place(s, &mut h)?;
+                    }
+                    let normed = pinned.refiner_final_norm.forward(s, &h)?;
+                    copy_into(s, &normed, t_dst)
+                })?;
+            }
+
+            if let (Some(r_dst), Some((src_off, _, len))) = (ref_emb.as_mut(), local_ref_span) {
+                let ref_chunk = ffn_chunk.clamp(64, 4096).min(len.max(1));
+                let ref_slice =
+                    &reference_rows_f32[src_off * patch_dim..(src_off + len) * patch_dim];
+                ctx.scope(|s| {
+                    let ref_t = s.from_host_f32(ref_slice, [len, patch_dim])?;
+                    s.chunked(len, ref_chunk, |cs, range| {
                         let r_sub = ref_t.narrow(0, range.start, range.len())?;
                         let r_h_f32 = pinned.proj_in.forward(cs, &r_sub)?;
                         let r_h_bf16 = to_dtype(cs, &r_h_f32, DType::Bf16)?;
@@ -2427,6 +2591,7 @@ impl MinimaxH3ImagePipeline {
 
         let mut step_ms = Vec::with_capacity(H3_IMAGE_STEPS);
         let step_timesteps = h3_image_timesteps();
+        let live_step_counter = Arc::new(AtomicUsize::new(0));
 
         // 3. Exact 6-step PDD flow-matching denoising loop.
         //    Every step runs inside `ctx.scope_mut` and every block runs inside `StepGraph` +
@@ -2467,6 +2632,9 @@ impl MinimaxH3ImagePipeline {
             let mut geom_dims = vec![
                 arena_id,
                 seq,
+                s_r,
+                world_size,
+                rank,
                 text_len,
                 ref_rows,
                 target_rows,
@@ -2479,35 +2647,43 @@ impl MinimaxH3ImagePipeline {
                 usize::from(is_pruned),
                 sparse_regime,
                 dense_step,
-                text_runs.len(),
+                local_segs.len(),
             ];
-            for (r, tag) in &text_runs {
+            for (r, kind) in &local_segs {
                 geom_dims.push(r.start);
                 geom_dims.push(r.end);
-                geom_dims.push(usize::from(*tag));
+                geom_dims.push(*kind as usize);
             }
             let geom_hash = geometry_hash(&geom_dims);
+            live_step_counter.store(step_idx, Ordering::Release);
 
             let step_completed: bool = ctx.scope_mut(|step_ctx| {
-                // Phase A: Refresh persistent `packed_hidden` (`[text | ref? | proj_in(target)]`)
+                // Phase A: Refresh persistent `packed_hidden` (`[local text? | local ref? | proj_in(local target)?]`)
                 // and step modulation buffers (`temb_silu_buf` or `adaln_step_buf`) outside
                 // `StepGraph` so all block VAs remain 100% step-invariant.
                 let out_row_opt = self.weights.pinned.with_pinned(step_ctx, |pinned| {
-                    let mut txt_dst = packed_hidden.narrow(0, 0, text_len)?;
-                    copy_into(step_ctx, &text_emb, &mut txt_dst)?;
-                    if let Some(ref re) = ref_emb {
-                        let mut ref_dst = packed_hidden.narrow(0, ref_start, ref_rows)?;
+                    if let (Some(te), Some((src_off, dst_off, len))) =
+                        (text_emb.as_ref(), local_text_span)
+                    {
+                        let txt_src = te.narrow(0, src_off, len)?;
+                        let mut txt_dst = packed_hidden.narrow(0, dst_off, len)?;
+                        copy_into(step_ctx, &txt_src, &mut txt_dst)?;
+                    }
+                    if let (Some(re), Some((_, dst_off, len))) = (ref_emb.as_ref(), local_ref_span) {
+                        let mut ref_dst = packed_hidden.narrow(0, dst_off, len)?;
                         copy_into(step_ctx, re, &mut ref_dst)?;
                     }
-                    // Strict-FP32 GPU `proj_in` on persistent `target_x_gpu` -> BF16 into `packed_hidden`.
-                    step_ctx.chunked(target_rows, head_chunk, |cs, range| {
-                        let tgt_sub = target_x_gpu.narrow(0, range.start, range.len())?;
-                        let tgt_h_f32 = pinned.proj_in.forward(cs, &tgt_sub)?;
-                        let tgt_h_bf16 = to_dtype(cs, &tgt_h_f32, DType::Bf16)?;
-                        let mut dst_sub =
-                            packed_hidden.narrow(0, target_start + range.start, range.len())?;
-                        copy_into(cs, &tgt_h_bf16, &mut dst_sub)
-                    })?;
+                    // Strict-FP32 GPU `proj_in` on persistent local `target_x_gpu` -> BF16 into `packed_hidden`.
+                    if let Some((_, dst_off, len)) = local_tgt_span {
+                        step_ctx.chunked(len, head_chunk, |cs, range| {
+                            let tgt_sub = target_x_gpu.narrow(0, range.start, range.len())?;
+                            let tgt_h_f32 = pinned.proj_in.forward(cs, &tgt_sub)?;
+                            let tgt_h_bf16 = to_dtype(cs, &tgt_h_f32, DType::Bf16)?;
+                            let mut dst_sub =
+                                packed_hidden.narrow(0, dst_off + range.start, range.len())?;
+                            copy_into(cs, &tgt_h_bf16, &mut dst_sub)
+                        })?;
+                    }
 
                     match &pinned.modulation {
                         H3ImagePinnedModulation::Full(full) => {
@@ -2574,18 +2750,21 @@ impl MinimaxH3ImagePipeline {
                             s,
                             blk_idx,
                             step_idx,
+                            &live_step_counter,
                             &mut packed_hidden,
                             &rope,
                             temb_ref,
                             blk_mod.as_ref(),
-                            &text_runs,
+                            &local_segs,
                             ref_rows,
                             seq,
+                            s_r,
                             text_t_slot,
                             ref_t_slot,
                             target_t_slot,
                             num_ts,
                             ffn_chunk,
+                            ulysses_bufs.as_ref(),
                         )
                     },
                 ) {
@@ -2643,21 +2822,24 @@ impl MinimaxH3ImagePipeline {
                             ))
                         })?;
 
-                        out_ctx.chunked(target_rows, head_chunk, |cs, range| {
-                            let tgt_h_sub =
-                                packed_hidden.narrow(0, target_start + range.start, range.len())?;
-                            let tgt_normed = pinned.norm_out_norm.forward_adaln(
-                                cs,
-                                &tgt_h_sub,
-                                &out_shift,
-                                &out_scale,
-                            )?;
-                            let tgt_normed_f32 = to_dtype(cs, &tgt_normed, DType::F32)?;
-                            let pred_f32 = pdd_head.forward(cs, &tgt_normed_f32)?;
-                            let mut tgt_x_sub = target_x_gpu.narrow(0, range.start, range.len())?;
-                            h3_image_euler_step_f32_in_place(cs, &mut tgt_x_sub, &pred_f32, step_idx)
-                                .map_err(|e| strassen::Error::Schedule(e.to_string()))
-                        })
+                        if let Some((_, dst_off, len)) = local_tgt_span {
+                            out_ctx.chunked(len, head_chunk, |cs, range| {
+                                let tgt_h_sub =
+                                    packed_hidden.narrow(0, dst_off + range.start, range.len())?;
+                                let tgt_normed = pinned.norm_out_norm.forward_adaln(
+                                    cs,
+                                    &tgt_h_sub,
+                                    &out_shift,
+                                    &out_scale,
+                                )?;
+                                let tgt_normed_f32 = to_dtype(cs, &tgt_normed, DType::F32)?;
+                                let pred_f32 = pdd_head.forward(cs, &tgt_normed_f32)?;
+                                let mut tgt_x_sub = target_x_gpu.narrow(0, range.start, range.len())?;
+                                h3_image_euler_step_f32_in_place(cs, &mut tgt_x_sub, &pred_f32, step_idx)
+                                    .map_err(|e| strassen::Error::Schedule(e.to_string()))
+                            })?;
+                        }
+                        Ok(())
                     })
                 })?;
 
@@ -2682,7 +2864,25 @@ impl MinimaxH3ImagePipeline {
         // in-flight `cuGraphLaunch` can race with buffer teardown or graph slot reuse.
         compute_sync_guard.sync_now()?;
 
-        let target_x = ctx.to_host_f32(&target_x_gpu)?;
+        let target_x = if world_size > 1 {
+            if cb.cancel_token().load(Ordering::Acquire) {
+                Vec::new()
+            } else {
+                let gathered = ctx.scope(|s| {
+                    match s.gather_sequence_ragged(&target_x_gpu, &target_row_counts, 0)? {
+                        Some(full_tgt) => s.to_host_f32(&full_tgt),
+                        None => Ok(Vec::new()),
+                    }
+                })?;
+                // Synchronize compute stream unconditionally across ALL ranks after the P2P gather
+                // so followers never drop `target_x_gpu` while `ncclSend` is still in flight on
+                // CUDA (preventing GPU UAF / Xid 31).
+                self.engine.sync_compute()?;
+                gathered
+            }
+        } else {
+            ctx.to_host_f32(&target_x_gpu)?
+        };
         Ok((target_x, step_ms))
     }
 }
