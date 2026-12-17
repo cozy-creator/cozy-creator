@@ -30,5 +30,6 @@ pub mod engine;
 pub mod graph;
 pub mod model;
 pub mod nn;
+pub mod telemetry;
 pub mod tensor;
 pub mod weights;

@@ -1146,6 +1146,7 @@ pub mod gpu {
         } else {
             cublas.linear_bf16(x.ptr(), w.ptr(), out.ptr(), m, n, k, workspace, stream)?;
         }
+        crate::v1::telemetry::inc_gemm_cublas_bf16();
         Ok(())
     }
 
@@ -1210,6 +1211,7 @@ pub mod gpu {
         } else {
             cublas.linear_fp16(x.ptr(), w.ptr(), out.ptr(), m, n, k, workspace, stream)?;
         }
+        crate::v1::telemetry::inc_gemm_cublas_fp16();
         Ok(())
     }
 
@@ -1264,6 +1266,7 @@ pub mod gpu {
             })?;
             c_ops.add_bias_f32(out.ptr(), b.ptr(), m, n, stream)?;
         }
+        crate::v1::telemetry::inc_gemm_cublas_f32();
         Ok(())
     }
 
@@ -1444,15 +1447,18 @@ pub mod gpu {
                 stream,
             )? {
                 CublasLtRowwiseFp8Status::Executed => {
+                    crate::v1::telemetry::inc_gemm_fp8_rowwise_cublas();
                     return Ok(Fp8GemmFamily::CublasLtRowwise);
                 }
                 CublasLtRowwiseFp8Status::ExecutedNeedsBias => {
                     if let Some(b) = bias {
                         if !out_half {
                             ops.add_bias_bf16(out.ptr(), b.ptr(), m as i64, n as i32, stream)?;
+                            crate::v1::telemetry::inc_gemm_fp8_rowwise_cublas();
                             return Ok(Fp8GemmFamily::CublasLtRowwise);
                         }
                     } else {
+                        crate::v1::telemetry::inc_gemm_fp8_rowwise_cublas();
                         return Ok(Fp8GemmFamily::CublasLtRowwise);
                     }
                 }
@@ -1481,6 +1487,14 @@ pub mod gpu {
                 config,
                 stream,
             )?;
+            match fallback {
+                Fp8GemmFamily::Wgmma | Fp8GemmFamily::Tcgen05 => {
+                    crate::v1::telemetry::inc_gemm_fp8_rowwise_tma();
+                }
+                Fp8GemmFamily::MmaSyncSm120 | Fp8GemmFamily::CublasLtRowwise => {
+                    crate::v1::telemetry::inc_gemm_fp8_rowwise_mma();
+                }
+            }
             return Ok(fallback);
         }
 
@@ -1500,6 +1514,14 @@ pub mod gpu {
             config,
             stream,
         )?;
+        match family {
+            Fp8GemmFamily::Wgmma | Fp8GemmFamily::Tcgen05 => {
+                crate::v1::telemetry::inc_gemm_fp8_rowwise_tma();
+            }
+            Fp8GemmFamily::MmaSyncSm120 | Fp8GemmFamily::CublasLtRowwise => {
+                crate::v1::telemetry::inc_gemm_fp8_rowwise_mma();
+            }
+        }
         Ok(family)
     }
 
@@ -1769,6 +1791,7 @@ pub mod gpu {
                 sms,
                 stream,
             )?;
+            crate::v1::telemetry::inc_gemm_int8_gemv();
             return Ok(backend);
         }
 
@@ -1826,6 +1849,11 @@ pub mod gpu {
                     workspace,
                     stream,
                 )?;
+                if backend == Int8GemmBackend::TmaWgmma {
+                    crate::v1::telemetry::inc_gemm_int8_tma_wgmma();
+                } else {
+                    crate::v1::telemetry::inc_gemm_int8_tma_tcgen05();
+                }
             }
             Int8GemmBackend::MmaSyncSm80 => {
                 ops.int8_mma_sync_gemm_with_bias(
@@ -1845,6 +1873,7 @@ pub mod gpu {
                     workspace,
                     stream,
                 )?;
+                crate::v1::telemetry::inc_gemm_int8_mma_sync();
             }
             Int8GemmBackend::Gemv => unreachable!("handled above"),
         }
@@ -2029,6 +2058,11 @@ pub mod gpu {
                     workspace,
                     stream,
                 )?;
+                if backend == Int8GemmBackend::TmaWgmma {
+                    crate::v1::telemetry::inc_gemm_int8_tma_wgmma();
+                } else {
+                    crate::v1::telemetry::inc_gemm_int8_tma_tcgen05();
+                }
             }
             Int8GemmBackend::MmaSyncSm80 => {
                 ops.int8_mma_sync_gemm_with_bias(
@@ -2048,6 +2082,7 @@ pub mod gpu {
                     workspace,
                     stream,
                 )?;
+                crate::v1::telemetry::inc_gemm_int8_mma_sync();
             }
             Int8GemmBackend::Gemv => unreachable!("has_int8_gemv disabled for prepared inputs"),
         }
@@ -2168,7 +2203,9 @@ pub mod gpu {
             k_i32,
             r_i32,
             stream,
-        )
+        )?;
+        crate::v1::telemetry::inc_gemm_svdq_nvfp4();
+        Ok(())
     }
 
     /// Execute group-16 W4A8 ConvRot-256 linear projection (`w4a8.convrot`):
@@ -2305,7 +2342,9 @@ pub mod gpu {
             k_i32,
             config,
             stream,
-        )
+        )?;
+        crate::v1::telemetry::inc_gemm_w4a8_fused();
+        Ok(())
     }
 
     /// Execute plain block-scaled NVFP4 linear projection (`nvfp4`, block size 16):
@@ -2377,7 +2416,9 @@ pub mod gpu {
             n_i32,
             k_i32,
             stream,
-        )
+        )?;
+        crate::v1::telemetry::inc_gemm_nvfp4();
+        Ok(())
     }
 
     /// Execute `SmArch`-aware NDHWC INT8 ConvRot 3D convolution (`strassen_conv8`), automatically

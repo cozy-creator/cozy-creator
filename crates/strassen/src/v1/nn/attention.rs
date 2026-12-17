@@ -198,6 +198,7 @@ fn handle_missing_attn_sidecar_symbol(
     if explicit_backend {
         return Err(Error::Unsupported(msg));
     }
+    crate::v1::telemetry::inc_attn_policy_fallback();
     warn_once.call_once(|| {
         tracing::warn!(
             backend = ?backend,
@@ -227,6 +228,7 @@ fn handle_unimplemented_attn_backend(
     if explicit_backend {
         return Err(Error::Unsupported(msg));
     }
+    crate::v1::telemetry::inc_attn_policy_fallback();
     warn_once.call_once(|| {
         tracing::warn!(
             backend = ?backend,
@@ -526,6 +528,11 @@ impl Attention {
             eff_prefix,
             spec.is_exact_layer,
         )?;
+        if policy.backend.is_lossy()
+            && (spec.is_exact_layer || policy.outlier_layers.contains(&spec.layer_idx))
+        {
+            crate::v1::telemetry::inc_attn_exact_layer_override();
+        }
 
         let q_vals = ctx.engine().read_tensor_f32_cpu(q)?;
         let k_vals = ctx.engine().read_tensor_f32_cpu(k)?;
@@ -1540,6 +1547,11 @@ impl Attention {
             eff_prefix,
             spec.is_exact_layer,
         )?;
+        if policy.backend.is_lossy()
+            && (spec.is_exact_layer || policy.outlier_layers.contains(&spec.layer_idx))
+        {
+            crate::v1::telemetry::inc_attn_exact_layer_override();
+        }
         // Ensure this thread has the engine's CUDA primary context bound before any cuDNN 9
         // runtime/driver call (multi-lane warm reuse can execute on a fresh OS thread).
         ctx.engine().bind_current_thread_context()?;
@@ -1646,6 +1658,7 @@ impl Attention {
                         2048,
                         scale,
                     )?;
+                    crate::v1::telemetry::inc_attn_tiled_single_head();
                 } else {
                     let q_c = contiguous(ctx, q)?;
                     let k_c = contiguous(ctx, &k_mha)?;
@@ -1668,6 +1681,7 @@ impl Attention {
                         scale,
                         cuda.compute_stream(),
                     )?;
+                    crate::v1::telemetry::inc_attn_conv_vae_sdpa();
                 }
             } else {
                 // Never hold resolved device VAs across `ws_ctx.alloc` or any scratch allocation:
@@ -2058,6 +2072,7 @@ impl Attention {
                                     // Compute protected prefix query rows [0..prefix_clamped) ONCE
                                     // with exact 16-bit lossless dense attention.
                                     if prefix_clamped > 0 {
+                                        crate::v1::telemetry::inc_attn_prefix_exact();
                                         let use_cudnn_pref = match policy.exact_backend {
                                             AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
                                             AttentionBackend::Fa2 => false,

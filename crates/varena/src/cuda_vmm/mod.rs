@@ -2971,6 +2971,19 @@ pub fn resident_bytes(device: i32) -> Result<usize> {
     Ok(gpu(device)?.pages.load(Ordering::Acquire))
 }
 
+/// Snapshot cumulative VMM residency/fill/eviction stats for an already-opened device without
+/// initializing CUDA on untouched ordinals.
+pub fn device_stats(device: i32) -> Result<Option<Stats>> {
+    let Some(dev) = usize::try_from(device)
+        .ok()
+        .and_then(|i| DEVICES.get(i))
+        .and_then(OnceLock::get)
+    else {
+        return Ok(None);
+    };
+    dev.stats().map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

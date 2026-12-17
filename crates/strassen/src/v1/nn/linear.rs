@@ -1471,6 +1471,7 @@ impl Linear {
                             cuda.cublas_workspace(),
                             cuda.compute_stream(),
                         )?;
+                        crate::v1::telemetry::inc_gemm_fp8_tensorwise();
                         if let Some(ref b) = bias_view {
                             cuda.ops().add_bias_bf16(
                                 out_va,

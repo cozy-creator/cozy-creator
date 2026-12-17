@@ -208,6 +208,8 @@ struct GraphEntry {
     replays: u64,
     segments: Vec<GraphSegment>,
     segment_cursors: Vec<usize>,
+    captured_ops: crate::v1::telemetry::CapturedKernelOps,
+    has_eager_segments: bool,
 }
 
 /// RAII guard ensuring `capturing`, scratch-arena `frozen`, `active_capture`, and any open CUDA
@@ -609,7 +611,9 @@ impl StepGraph {
     /// Invalidate every captured/warmed graph entry (e.g., after LoRA hot-swap or re-bake).
     pub fn invalidate_all(&mut self) {
         if !self.entries.is_empty() {
-            self.stats.invalidations += self.entries.len() as u64;
+            let n = self.entries.len() as u64;
+            self.stats.invalidations += n;
+            crate::v1::telemetry::inc_graph_invalidation(n);
             self.entries.clear();
         }
     }
@@ -618,8 +622,9 @@ impl StepGraph {
     pub fn invalidate_except_geometry(&mut self, geometry_hash: u64) {
         let before = self.entries.len();
         self.entries.retain(|_, e| e.geometry_hash == geometry_hash);
-        let removed = before - self.entries.len();
-        self.stats.invalidations += removed as u64;
+        let removed = (before - self.entries.len()) as u64;
+        self.stats.invalidations += removed;
+        crate::v1::telemetry::inc_graph_invalidation(removed);
     }
 
     fn fallback_to_eager_after_capture_failure(
@@ -643,8 +648,10 @@ impl StepGraph {
         self.enabled = false;
         self.invalidate_all();
         self.stats.capture_fallbacks += 1;
+        crate::v1::telemetry::inc_graph_capture_fallback();
         record(ctx)?;
         self.stats.eager_runs += 1;
+        crate::v1::telemetry::inc_graph_eager();
         Ok(GraphRunOutcome::Eager)
     }
 
@@ -672,6 +679,7 @@ impl StepGraph {
         if !self.enabled || ctx.engine().is_metal() {
             record(ctx)?;
             self.stats.eager_runs += 1;
+            crate::v1::telemetry::inc_graph_eager();
             return Ok(GraphRunOutcome::Eager);
         }
 
@@ -683,6 +691,7 @@ impl StepGraph {
         if invalidated {
             self.entries.remove(&slot);
             self.stats.invalidations += 1;
+            crate::v1::telemetry::inc_graph_invalidation(1);
         }
 
         let state = self.entries.get(&slot).map(|e| e.state);
@@ -704,9 +713,12 @@ impl StepGraph {
                         replays: 0,
                         segments: Vec::new(),
                         segment_cursors: Vec::new(),
+                        captured_ops: crate::v1::telemetry::CapturedKernelOps::default(),
+                        has_eager_segments: false,
                     },
                 );
                 self.stats.warmups += 1;
+                crate::v1::telemetry::inc_graph_warmup();
                 Ok(GraphRunOutcome::Warmup)
             }
             Some(GraphState::WarmedUp) => {
@@ -746,6 +758,7 @@ impl StepGraph {
                     Err(CaptureSegmentError::Fatal(err)) => return Err(err),
                 };
 
+                let snap_before_capture = crate::v1::telemetry::snapshot();
                 if let Err(rec_err) = record(ctx) {
                     let cursor_after_err = ctx.scratch().cursor();
                     if let Some(cap_err) =
@@ -761,6 +774,7 @@ impl StepGraph {
                     }
                     return Err(rec_err);
                 }
+                let snap_after_capture = crate::v1::telemetry::snapshot();
 
                 let cursor_end = ctx.scratch().cursor();
                 let (segments, segment_cursors) = match guard.finish(cursor_start, cursor_end) {
@@ -795,13 +809,22 @@ impl StepGraph {
                     self.stats.warmups += 1;
                     return Ok(GraphRunOutcome::Warmup);
                 }
+                let has_eager_segments = segments
+                    .iter()
+                    .any(|seg| matches!(seg, GraphSegment::Eager(_)));
                 entry.scratch_gen = post_scratch_gen;
                 entry.state = GraphState::Captured;
                 entry.cursor_start = cursor_start;
                 entry.cursor_end = cursor_end;
                 entry.segments = segments;
                 entry.segment_cursors = segment_cursors;
+                entry.captured_ops = crate::v1::telemetry::CapturedKernelOps::from_delta(
+                    snap_before_capture,
+                    snap_after_capture,
+                );
+                entry.has_eager_segments = has_eager_segments;
                 self.stats.captures += 1;
+                crate::v1::telemetry::inc_graph_capture();
                 ctx.record_graph_capture();
                 Ok(GraphRunOutcome::Captured)
             }
@@ -856,8 +879,12 @@ impl StepGraph {
                         }
                     }
                 }
+                if !entry.has_eager_segments {
+                    entry.captured_ops.credit_replay();
+                }
                 entry.replays += 1;
                 self.stats.replays += 1;
+                crate::v1::telemetry::inc_graph_replay();
                 ctx.record_graph_replay();
                 Ok(GraphRunOutcome::Replayed)
             }
