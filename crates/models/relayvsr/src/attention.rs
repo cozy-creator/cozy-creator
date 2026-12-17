@@ -25,6 +25,12 @@ use strassen::{Error, Result};
 /// Spatial 2D attention window `(rows, cols)`.
 pub type SpatialWindow = [usize; 2];
 
+// The per-tile batch slice is contiguous. View that slice with the source
+// geometry so copy_into can gather strided rows directly in logical order.
+fn pack_tile(ctx: &StepCtx, src: &Tensor, dst: Tensor) -> Result<()> {
+    nn::copy_into(ctx, src, &mut dst.view(src.shape())?)
+}
+
 /// Persist a scratch or strided tensor into a newly allocated contiguous persistent tensor so it
 /// safely survives `StepCtx::scope` and `StepCtx::begin_step` boundaries (used by `KvRingCache`,
 /// `FlashCondition`, and `FlashHistory`).
@@ -311,18 +317,9 @@ pub fn window_attention(
                         let v_tile = v_6d
                             .narrow(2, yg.k_start, yg.k_len)?
                             .narrow(3, xg.k_start, xg.k_len)?;
-                        let q_flat = nn::contiguous(ts, &q_tile)?
-                            .view([batch, q_tokens, heads, head_dim])?;
-                        let k_flat = nn::contiguous(ts, &k_tile)?
-                            .view([batch, k_box_tokens, heads, head_dim])?;
-                        let v_flat = nn::contiguous(ts, &v_tile)?
-                            .view([batch, k_box_tokens, heads, head_dim])?;
-                        let mut q_dst = q_batch.narrow(0, t_idx * batch, batch)?;
-                        let mut k_dst = k_batch.narrow(0, t_idx * batch, batch)?;
-                        let mut v_dst = v_batch.narrow(0, t_idx * batch, batch)?;
-                        nn::copy_into(ts, &q_flat, &mut q_dst)?;
-                        nn::copy_into(ts, &k_flat, &mut k_dst)?;
-                        nn::copy_into(ts, &v_flat, &mut v_dst)
+                        pack_tile(ts, &q_tile, q_batch.narrow(0, t_idx * batch, batch)?)?;
+                        pack_tile(ts, &k_tile, k_batch.narrow(0, t_idx * batch, batch)?)?;
+                        pack_tile(ts, &v_tile, v_batch.narrow(0, t_idx * batch, batch)?)
                     })?;
                 }
 
@@ -643,10 +640,7 @@ pub fn local_attention(
                         let q_tile = q_5d
                             .narrow(1, yg.q_start, yg.q_len)?
                             .narrow(2, xg.q_start, xg.q_len)?;
-                        let q_flat = nn::contiguous(ts, &q_tile)?
-                            .view([batch, q_tokens, hq, head_dim])?;
-                        let mut q_dst = q_batch.narrow(0, t_idx * batch, batch)?;
-                        nn::copy_into(ts, &q_flat, &mut q_dst)?;
+                        pack_tile(ts, &q_tile, q_batch.narrow(0, t_idx * batch, batch)?)?;
 
                         let mut k_offset = 0usize;
                         for (run_idx, r) in runs.iter().enumerate() {
@@ -654,34 +648,24 @@ pub fn local_attention(
                             let (x_start, x_len) = xg.run_ranges[run_idx];
                             let run_tokens = r.plane_count * y_len * x_len;
                             let (ref kr, ref vr) = run_kv[run_idx];
-                            let kb = nn::contiguous(
-                                ts,
-                                &kr.narrow(2, y_start, y_len)?.narrow(3, x_start, x_len)?,
-                            )?
-                            .view([batch, run_tokens, hk, head_dim])?;
-                            let vb = nn::contiguous(
-                                ts,
-                                &vr.narrow(2, y_start, y_len)?.narrow(3, x_start, x_len)?,
-                            )?
-                            .view([batch, run_tokens, hk, head_dim])?;
-
-                            if runs.len() == 1 {
-                                let mut k_dst = k_batch.narrow(0, t_idx * batch, batch)?;
-                                let mut v_dst = v_batch.narrow(0, t_idx * batch, batch)?;
-                                nn::copy_into(ts, &kb, &mut k_dst)?;
-                                nn::copy_into(ts, &vb, &mut v_dst)?;
-                            } else {
-                                for b in 0..batch {
-                                    let kb_b = kb.narrow(0, b, 1)?;
-                                    let vb_b = vb.narrow(0, b, 1)?;
-                                    let mut k_dst = k_batch
-                                        .narrow(0, t_idx * batch + b, 1)?
-                                        .narrow(1, k_offset, run_tokens)?;
-                                    let mut v_dst = v_batch
-                                        .narrow(0, t_idx * batch + b, 1)?
-                                        .narrow(1, k_offset, run_tokens)?;
-                                    nn::copy_into(ts, &kb_b, &mut k_dst)?;
-                                    nn::copy_into(ts, &vb_b, &mut v_dst)?;
+                            for (src, dst) in [(kr, &k_batch), (vr, &v_batch)] {
+                                let tile =
+                                    src.narrow(2, y_start, y_len)?.narrow(3, x_start, x_len)?;
+                                let slots = dst
+                                    .narrow(0, t_idx * batch, batch)?
+                                    .narrow(1, k_offset, run_tokens)?;
+                                if slots.is_contiguous() {
+                                    pack_tile(ts, &tile, slots)?;
+                                } else {
+                                    // Several runs share each batch item. The gap
+                                    // between items is occupied by the other runs.
+                                    for b in 0..batch {
+                                        pack_tile(
+                                            ts,
+                                            &tile.narrow(0, b, 1)?,
+                                            slots.narrow(0, b, 1)?,
+                                        )?;
+                                    }
                                 }
                             }
                             k_offset += run_tokens;

@@ -1989,6 +1989,56 @@ pub fn cat(ctx: &StepCtx, tensors: &[&Tensor], dim: isize) -> Result<Tensor> {
     Ok(out)
 }
 
+// Caller checks matching shape and dtype, disjoint device storage, a contiguous
+// destination, and a nonempty input. Resolve both addresses after allocation.
+#[cfg(feature = "cuda")]
+fn gather_cuda_into(ctx: &StepCtx, x: &Tensor, out: &Tensor) -> Result<()> {
+    let cuda = ctx.engine().cuda_inner()?;
+    let eb = x.dtype().byte_size();
+    // Fast path: 2D row-strided view (e.g. inner narrow along last dim).
+    if x.ndim() == 2 && x.strides()[1] == 1 {
+        let width_bytes = x.shape()[1] * eb;
+        let src_pitch = x.strides()[0] * eb;
+        let src_va = cuda.resolve_va(x)?;
+        let dst_va = cuda.resolve_va(out)?;
+        cuda.memcpy_2d_dtod_async(
+            dst_va,
+            width_bytes,
+            0,
+            src_va,
+            src_pitch,
+            0,
+            width_bytes,
+            x.shape()[0],
+        )?;
+        return Ok(());
+    }
+    if x.ndim() > crate::v1::tensor::MAX_NDIM || !matches!(eb, 1 | 2 | 4 | 8) {
+        return Err(Error::Unsupported(format!(
+            "CUDA strided contiguous copy does not support rank {} or elem_bytes={eb}",
+            x.ndim()
+        )));
+    }
+    let mut shape_i64 = [0i64; crate::v1::tensor::MAX_NDIM];
+    let mut strides_i64 = [0i64; crate::v1::tensor::MAX_NDIM];
+    for (i, (&d, &s)) in x.shape().iter().zip(x.strides().iter()).enumerate() {
+        shape_i64[i] = d as i64;
+        strides_i64[i] = s as i64;
+    }
+    let ndim = x.ndim();
+    let src_va = cuda.resolve_va(x)?;
+    let dst_va = cuda.resolve_va(out)?;
+    cuda.ops().copy_strided(
+        src_va,
+        dst_va,
+        &shape_i64[..ndim],
+        &strides_i64[..ndim],
+        eb as i32,
+        cuda.compute_stream(),
+    )?;
+    Ok(())
+}
+
 /// Materialize a contiguous scratch copy of `x` (zero-copy clone when already contiguous).
 pub fn contiguous(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     x.validate_live()?;
@@ -2019,53 +2069,10 @@ pub fn contiguous(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        let cuda = ctx.engine().cuda_inner()?;
         let out = ctx.alloc(x.dim_vec(), x.dtype())?;
-        if x.numel() == 0 {
-            return Ok(out);
+        if x.numel() != 0 {
+            gather_cuda_into(ctx, x, &out)?;
         }
-        let eb = x.dtype().byte_size();
-        // Fast path: 2D row-strided view (e.g. inner narrow along last dim).
-        if x.ndim() == 2 && x.strides()[1] == 1 {
-            let width_bytes = x.shape()[1] * eb;
-            let src_pitch = x.strides()[0] * eb;
-            let src_va = cuda.resolve_va(x)?;
-            let dst_va = cuda.resolve_va(&out)?;
-            cuda.memcpy_2d_dtod_async(
-                dst_va,
-                width_bytes,
-                0,
-                src_va,
-                src_pitch,
-                0,
-                width_bytes,
-                x.shape()[0],
-            )?;
-            return Ok(out);
-        }
-        if x.ndim() > crate::v1::tensor::MAX_NDIM || !matches!(eb, 1 | 2 | 4 | 8) {
-            return Err(Error::Unsupported(format!(
-                "CUDA strided contiguous copy does not support rank {} or elem_bytes={eb}",
-                x.ndim()
-            )));
-        }
-        let mut shape_i64 = [0i64; crate::v1::tensor::MAX_NDIM];
-        let mut strides_i64 = [0i64; crate::v1::tensor::MAX_NDIM];
-        for (i, (&d, &s)) in x.shape().iter().zip(x.strides().iter()).enumerate() {
-            shape_i64[i] = d as i64;
-            strides_i64[i] = s as i64;
-        }
-        let ndim = x.ndim();
-        let src_va = cuda.resolve_va(x)?;
-        let dst_va = cuda.resolve_va(&out)?;
-        cuda.ops().copy_strided(
-            src_va,
-            dst_va,
-            &shape_i64[..ndim],
-            &strides_i64[..ndim],
-            eb as i32,
-            cuda.compute_stream(),
-        )?;
         return Ok(out);
     }
 
@@ -2508,6 +2515,21 @@ pub fn copy_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()> {
         }
         if let Some(host_bytes) = extract_host_contiguous_bytes(src)? {
             return ctx.upload_bytes_into(dst, &host_bytes);
+        }
+        // A fresh scratch batch can receive a strided tile directly. Bound the
+        // source by its full strided span, including gaps between rows. Keep
+        // the temporary for potentially overlapping views and other storage.
+        if !src.is_contiguous()
+            && let (Some(start), Some(target)) =
+                (src.scratch_byte_offset(), dst.scratch_byte_offset())
+            && (start
+                .checked_add(src.storage_span_bytes()?)
+                .is_some_and(|end| end <= target)
+                || target
+                    .checked_add(dst.byte_len())
+                    .is_some_and(|end| end <= start))
+        {
+            return gather_cuda_into(ctx, src, dst);
         }
         let src_c = contiguous(ctx, src)?;
         let cuda = ctx.engine().cuda_inner()?;
