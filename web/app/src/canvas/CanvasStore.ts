@@ -302,6 +302,14 @@ export interface PlaceSpec {
   viewed?: number
 }
 
+const highestVersionIn = (asset: Asset | undefined): number => {
+  let max = Math.max(asset?.version ?? 0, asset?.approved ?? 0)
+  for (const version of asset?.prefixes ?? []) {
+    if (version.number > max) max = version.number
+  }
+  return max
+}
+
 const ROWED = ["tool", "fields", "timeline", "pinned", "approved", "version", "versions", "prefixes", "sha256"] as const
 const rowOf = (asset: Asset): Partial<Asset> => Object.fromEntries(ROWED.map((field) => [field, asset[field]]))
 
@@ -1668,6 +1676,7 @@ export class CanvasStore {
       nextHereWords = undefined
     }
 
+    const nextMaxVersionSeen = Math.max(cur.ui.maxVersionSeen ?? 0, highestVersionIn(asset))
     const nextUi: NodeUiState = {
       ...cur.ui,
       queued: snapshot.queued.has(asset.name),
@@ -1679,6 +1688,7 @@ export class CanvasStore {
       continuing: nextContinuing,
       continuingFps: nextContinuingFps,
       ...(renderRes.slid !== undefined ? { slid: renderRes.slid } : {}),
+      ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
     }
 
     const nextRecord: NodeRecord = {
@@ -2683,9 +2693,11 @@ export class CanvasStore {
     }
     const wasViewed = rec.ui.viewed === number
     const backToDraft = wasViewed && !nextStanding && !asset.sha256 && Boolean(asset.tool) && !asset.timeline
+    const nextMaxVersionSeen = Math.max(rec.ui.maxVersionSeen ?? 0, highestVersionIn(asset), number)
     this.patchUiById(rec.id, {
       viewed: wasViewed ? undefined : rec.ui.viewed,
       ...(backToDraft ? { hereWords: true } : {}),
+      ...(nextMaxVersionSeen > 0 ? { maxVersionSeen: nextMaxVersionSeen } : {}),
     })
     this.over(
       key,

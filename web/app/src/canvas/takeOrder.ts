@@ -9,16 +9,18 @@ export interface TakeVersionLike {
 }
 
 export type OrderedTake<V extends TakeVersionLike = TakeVersionLike> =
-  | { kind: "waiting" }
-  | { kind: "pending"; take: Taking }
-  | { kind: "making"; run: number }
-  | { kind: "version"; version: V }
+  | { kind: "waiting"; number?: number }
+  | { kind: "pending"; take: Taking; number?: number }
+  | { kind: "making"; run: number; number?: number }
+  | { kind: "version"; version: V; number: number }
 
 export interface OrderTakesInput<V extends TakeVersionLike> {
   waiting?: boolean
   pending?: readonly Taking[]
   making?: readonly number[]
   versions?: readonly V[]
+  /** Highest version number already allocated for this asset (including discarded takes in this session). */
+  minNumber?: number
 }
 
 interface SortKey {
@@ -52,6 +54,7 @@ export function orderTakes<V extends TakeVersionLike>({
   pending = [],
   making = [],
   versions = [],
+  minNumber = 0,
 }: OrderTakesInput<V>): OrderedTake<V>[] {
   const entries: { item: OrderedTake<V>; key: SortKey }[] = []
 
@@ -131,9 +134,48 @@ export function orderTakes<V extends TakeVersionLike>({
     } else {
       key = { tier: -1, run: 0, sub: version.number, tie: i }
     }
-    entries.push({ item: { kind: "version", version }, key })
+    entries.push({ item: { kind: "version", version, number: version.number }, key })
   }
 
   entries.sort((a, b) => compareKeysDesc(a.key, b.key))
-  return entries.map((entry) => entry.item)
+  const ordered = entries.map((entry) => entry.item)
+
+  // Assign each in-progress take its reserved/upcoming vN right away so the Takes rail shows
+  // vN on the left immediately rather than waiting for generation to finish.
+  const nextHigher: (number | undefined)[] = new Array(ordered.length)
+  let upper: number | undefined
+  let topVersionIndex = ordered.length
+  for (let i = 0; i < ordered.length; i++) {
+    const item = ordered[i]
+    if (item.kind === "version") {
+      upper = item.version.number
+      if (topVersionIndex === ordered.length) topVersionIndex = i
+    } else {
+      nextHigher[i] = upper
+    }
+  }
+
+  const baseFloor = isFiniteNumber(minNumber) && minNumber > 0 ? Math.floor(minNumber) : 0
+  let last = 0
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const item = ordered[i]
+    if (item.kind === "version") {
+      last = Math.max(last, item.version.number)
+      item.number = item.version.number
+      continue
+    }
+    if (i < topVersionIndex) {
+      last = Math.max(last, baseFloor)
+    }
+    const candidate = last + 1
+    const ceiling = nextHigher[i]
+    if (ceiling !== undefined && candidate >= ceiling) {
+      item.number = undefined
+    } else {
+      last = candidate
+      item.number = candidate
+    }
+  }
+
+  return ordered
 }

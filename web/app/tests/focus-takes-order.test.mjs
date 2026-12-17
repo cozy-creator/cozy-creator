@@ -337,3 +337,104 @@ test("end-to-end takingOf(view) + orderTakes preserves strict queue order across
   )
 })
 
+test("orderTakes assigns immediate take numbers (vN) to waiting, pending, and making takes with zero jump", () => {
+  // Brand new asset with zero versions yet -> immediately v1 while waiting or queued.
+  assert.deepEqual(
+    orderTakes({ waiting: true }).map((item) => [item.kind, item.number]),
+    [["waiting", 1]],
+  )
+  assert.deepEqual(
+    orderTakes({ pending: [{ id: "t1", queued: true }] }).map((item) => [item.kind, item.number]),
+    [["pending", 1]],
+  )
+
+  // Three parallel queued/running takes above v4..v5 -> v8, v7, v6, v5, v4 immediately.
+  const threeQueued = orderTakes({
+    pending: [
+      { id: "t6", run: 106 },
+      { id: "t7", queued: true },
+      { id: "t8", queued: true },
+    ],
+    versions: [
+      { number: 4, id: "t4", run: 104 },
+      { number: 5, id: "t5", run: 105 },
+    ],
+  })
+  assert.deepEqual(
+    threeQueued.map((item) => `${labelOf(item)}#${item.number}`),
+    ["pending:t8#8", "pending:t7#7", "pending:t6#6", "v5#5", "v4#4"],
+  )
+
+  // Out-of-order completion: v8 lands on GPU 2 while t6 and t7 are still running, and t9 is queued on top.
+  const outOfOrder = orderTakes({
+    pending: [
+      { id: "t6", run: 106 },
+      { id: "t7", run: 107 },
+      { id: "t9", queued: true },
+    ],
+    versions: [
+      { number: 4, id: "t4", run: 104 },
+      { number: 5, id: "t5", run: 105 },
+      { number: 8, id: "t8", run: 108 },
+    ],
+  })
+  assert.deepEqual(
+    outOfOrder.map((item) => `${labelOf(item)}#${item.number}`),
+    ["pending:t9#9", "v8#8", "pending:t7#7", "pending:t6#6", "v5#5", "v4#4"],
+  )
+
+  // Raw making run interleaved between v5 and v8 gets v6; failed takes count contiguously.
+  const withMakingAndFailed = orderTakes({
+    making: [106],
+    versions: [
+      { number: 4, id: "t4", run: 104 },
+      { number: 5, id: "t5", run: 105, failure: { code: "boom", message: "oom" } },
+      { number: 7, id: "t7", run: 107 },
+    ],
+  })
+  assert.deepEqual(
+    withMakingAndFailed.map((item) => `${labelOf(item)}#${item.number}`),
+    ["v7#7", "making:106#6", "v5#5", "v4#4"],
+  )
+
+  // Post-discard floor: if v2 was discarded in this session (prefixes only has v1, minNumber = 2),
+  // the next queued take immediately gets v3 rather than reusing v2.
+  const afterDiscard = orderTakes({
+    pending: [{ id: "t3", queued: true }],
+    versions: [{ number: 1, id: "t1", run: 101 }],
+    minNumber: 2,
+  })
+  assert.deepEqual(
+    afterDiscard.map((item) => `${labelOf(item)}#${item.number}`),
+    ["pending:t3#3", "v1#1"],
+  )
+
+  // If all versions were discarded (prefixes empty, minNumber = 2), next take gets v3.
+  const afterAllDiscarded = orderTakes({
+    waiting: true,
+    versions: [],
+    minNumber: 2,
+  })
+  assert.deepEqual(
+    afterAllDiscarded.map((item) => [item.kind, item.number]),
+    [["waiting", 3]],
+  )
+
+  // Synthetic tight gap with no free number between v1 and v2 omits number instead of duplicating v2.
+  const tightGap = orderTakes({
+    pending: [{ id: "t-mid", run: 101.5 }],
+    versions: [
+      { number: 1, id: "t1", run: 101 },
+      { number: 2, id: "t2", run: 102 },
+    ],
+  })
+  assert.deepEqual(
+    tightGap.map((item) => [item.kind, item.number]),
+    [
+      ["version", 2],
+      ["pending", undefined],
+      ["version", 1],
+    ],
+  )
+})
+

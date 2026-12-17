@@ -207,6 +207,8 @@ export interface NodeUiState {
   readonly attachedHostId?: NodeId
   readonly attachedTo?: string
   readonly collapsed?: boolean
+  /** Highest version number observed for this node in the current session (including discarded takes). */
+  readonly maxVersionSeen?: number
 }
 
 /** Single canonical per-node state record stored in `CanvasStore`'s `Map<NodeId, NodeRecord>`. */

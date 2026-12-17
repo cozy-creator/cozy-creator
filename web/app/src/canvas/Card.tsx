@@ -231,7 +231,8 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
   const pending = takingOf(view)
   const making = (asset.making ?? []).filter((run) => !pending.some((take) => take.run === run))
   const waiting = !pending.length && !making.length && (view.ui.queued || isRenderAsked(view))
-  const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [] })
+  const minNumber = Math.max(view.ui.maxVersionSeen ?? 0, asset.version ?? 0, asset.approved ?? 0)
+  const items = orderTakes({ waiting, pending, making, versions: asset.prefixes ?? [], minNumber })
   // A picture's tile is its shape at a height of 100; one on its way is the shape its frame is (cl-1072), else its newest's.
   const tileOf = (ratio: number) => ({ height: 100, width: Math.min(220, 100 * ratio), aspectRatio: "auto" })
   let measured: MainFile | undefined
@@ -306,9 +307,18 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
       )}
       {items.map((item) => {
         if (item.kind === "waiting") {
+          const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
           return (
-            <span key="waiting" className="take-at">
-              <button type="button" className="take making" title="Queued" style={comingTile}>
+            <span key="waiting" className={`take-at ${asset.kind === "image" ? "image-version-entry" : ""}`}>
+              {asset.kind === "image" && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
+              <button
+                type="button"
+                className="take making"
+                data-take-number={item.number}
+                aria-label={item.number !== undefined ? `${asset.noun} ${item.number}, queued` : "Queued"}
+                title={takeLabel ? `${takeLabel} · Queued` : "Queued"}
+                style={comingTile}
+              >
                 <TakeProgress view={view} />
               </button>
               <button type="button" className="take-off" aria-label="Cancel what's queued" title="Cancel what's queued" onClick={() => store.cancelRender(name)}>
@@ -319,9 +329,22 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
         }
         if (item.kind === "pending") {
           const { take } = item
+          const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
+          const runTitle = take.run !== undefined ? `Run ${store.runName(take.run)}` : "Queued"
           return (
-            <span key={`pending:${take.id}`} className="take-at">
-              <button type="button" className={`take making ${watch?.id === take.id ? "on" : ""}`} data-take-id={take.id} data-run={take.run} title={take.run !== undefined ? `Run ${store.runName(take.run)}` : "Queued"} style={comingTile} onClick={() => store.watchTake(name, take.id)}>
+            <span key={`pending:${take.id}`} className={`take-at ${asset.kind === "image" ? "image-version-entry" : ""}`}>
+              {asset.kind === "image" && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
+              <button
+                type="button"
+                className={`take making ${watch?.id === take.id ? "on" : ""}`}
+                data-take-id={take.id}
+                data-take-number={item.number}
+                data-run={take.run}
+                aria-label={item.number !== undefined ? `${asset.noun} ${item.number}, ${runTitle.toLowerCase()}` : runTitle}
+                title={takeLabel ? `${takeLabel} · ${runTitle}` : runTitle}
+                style={comingTile}
+                onClick={() => store.watchTake(name, take.id)}
+              >
                 <TakeProgress view={view} run={take.run} />
               </button>
               <button type="button" className="take-off" aria-label={take.run !== undefined ? `Cancel run ${store.runName(take.run)}` : "Cancel what's queued"} title={take.run !== undefined ? `Cancel run ${store.runName(take.run)}` : "Cancel this take"} onClick={() => store.cancelTake(name, take)}>
@@ -332,9 +355,20 @@ function Takes({ view, name, width }: { view: NodeRecord; name: string; width: n
         }
         if (item.kind === "making") {
           const { run } = item
+          const takeLabel = item.number !== undefined ? `v${item.number}` : undefined
+          const runTitle = `Run ${store.runName(run)}`
           return (
-            <span key={`making:${run}`} className="take-at">
-              <button type="button" className="take making" data-run={run} title={`Run ${store.runName(run)}`} style={comingTile}>
+            <span key={`making:${run}`} className={`take-at ${asset.kind === "image" ? "image-version-entry" : ""}`}>
+              {asset.kind === "image" && <span className="variant-number making" aria-hidden="true">{takeLabel ?? ""}</span>}
+              <button
+                type="button"
+                className="take making"
+                data-take-number={item.number}
+                data-run={run}
+                aria-label={item.number !== undefined ? `${asset.noun} ${item.number}, ${runTitle.toLowerCase()}` : runTitle}
+                title={takeLabel ? `${takeLabel} · ${runTitle}` : runTitle}
+                style={comingTile}
+              >
                 <TakeProgress view={view} run={run} />
               </button>
               <button type="button" className="take-off" aria-label={`Cancel run ${store.runName(run)}`} title={`Cancel run ${store.runName(run)}`} onClick={() => store.cancelTake(name, { id: "", run })}>
