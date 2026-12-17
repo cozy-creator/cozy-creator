@@ -9,10 +9,11 @@
 //! - `refine_faces`: Phase 1 standalone FaceDetailer (`face-detailer`).
 //! - `swap_face`: Phase 2 / Step 3 identity-locked face swap (`face-swap`).
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -37,9 +38,8 @@ use face_swap::{AdaInSwapperNet, ArcFaceResNet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen::adapter::QuantPolicy;
-#[cfg(any(feature = "cuda", test))]
 use strassen::engine::Engine;
-use crate::dispatch::ModelFamily;
+use crate::dispatch::{ModelFamily, ResolvedModel};
 use strassen::{Error, Result};
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
 use tensorfs::sha256::hex_digest;
@@ -50,17 +50,22 @@ use crate::dispatch::{
     infer_yunet_config_from_component, looks_like_adain_swapper_component,
     looks_like_arcface_component, looks_like_yunet_component,
 };
+use crate::llm_client::LlmHiddenStateQuery;
 use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgb_with_format,
     extract_prompt_and_references,
+};
+#[cfg(feature = "cuda")]
+use crate::model_app::AppImageItem;
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
 };
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
 };
 use crate::warm_cache::WarmRunnerKey;
 
-#[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
@@ -933,6 +938,49 @@ impl FaceIdentityEntrypoint {
     }
 }
 
+/// Strict serde wire schema for `face-identity` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct FaceIdentityWireRequest {
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    target: Option<Value>,
+    #[serde(default)]
+    picture: Option<Value>,
+    #[serde(default)]
+    input: Option<Value>,
+    #[serde(default)]
+    references: Option<Value>,
+    #[serde(default)]
+    reference_images: Option<Value>,
+    #[serde(default)]
+    sources: Option<Value>,
+    #[serde(default)]
+    images: Option<Value>,
+    #[serde(default)]
+    source: Option<Value>,
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    strength: Option<Value>,
+    #[serde(default)]
+    max_faces: Option<Value>,
+    #[serde(default)]
+    max_crops_per_reference: Option<Value>,
+    #[serde(default)]
+    max_total_crops: Option<Value>,
+    #[serde(default)]
+    target_size: Option<Value>,
+    #[serde(default)]
+    max_face_area_fraction: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+}
+
 /// Validated standalone `face-identity` request parsed during `PrepareRequest` / `Invoke`.
 #[derive(Debug, Clone)]
 pub struct FaceIdentityRequest {
@@ -948,6 +996,17 @@ pub struct FaceIdentityRequest {
     pub output_format: ImageFormat,
 }
 
+impl<'de> Deserialize<'de> for FaceIdentityRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        Self::from_payload(&raw, "refine_faces", &StagedInputs::empty())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 impl FaceIdentityRequest {
     pub fn from_payload(
         payload: &Value,
@@ -955,7 +1014,10 @@ impl FaceIdentityRequest {
         staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let ep = FaceIdentityEntrypoint::from_entrypoint(entrypoint)?;
-        let obj = payload
+        let sanitized = strip_unconsumed_host_fields(payload, &[]);
+        let _wire: FaceIdentityWireRequest = serde_json::from_value(sanitized.clone())
+            .map_err(|e| format!("Invalid face-identity request: {e}"))?;
+        let obj = sanitized
             .as_object()
             .ok_or_else(|| "Face identity request must be a JSON object.".to_owned())?;
 
@@ -1169,7 +1231,7 @@ pub struct FaceIdentityOutput {
 }
 
 /// Execute standalone `face-identity` against pre-loaded Strassen models (CPU and CUDA identical).
-pub fn execute_face_identity_with_models<W: Write>(
+pub fn execute_face_identity_with_models<W: Write + ?Sized>(
     request_id: &str,
     req: &FaceIdentityRequest,
     models: &LoadedFaceIdentityModels,
@@ -1347,93 +1409,268 @@ pub(crate) fn build_face_identity_warm_key(
 }
 
 /// Cached resident GPU runner held in `LoadedConstruction.warm_runner` for `ModelFamily::FaceIdentity`.
+///
+/// Returns `supports_host_ram_demotion() == false` because YuNet / ArcFace / AdaIN weights are
+/// non-VMM allocations that must be dropped to free 100% of GPU memory on host-RAM demotion.
 #[cfg(feature = "cuda")]
-pub(crate) struct WarmFaceIdentityRunner {
+pub struct WarmFaceIdentityRunner {
     engine: Arc<Engine>,
     models: LoadedFaceIdentityModels,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmFaceIdentityRunner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
+#[cfg(not(feature = "cuda"))]
+pub struct WarmFaceIdentityRunner {
+    _unused: (),
+}
+
+impl Runner for WarmFaceIdentityRunner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            vec![Arc::clone(&self.engine)]
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+    fn supports_host_ram_demotion(&self) -> bool {
+        false
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.engine.release_ephemeral_buffers();
+            self.engine.reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
-/// Live CUDA GPU execution for standalone `ModelFamily::FaceIdentity` backed by
-/// [`ConstructionWarmCache`].
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_face_identity_real_gpu_pipeline<W: Write>(
-    request_id: &str,
-    req: &FaceIdentityRequest,
-    primary_sha256: &str,
-    bindings: &FaceIdentityBindings,
-    warm_cache: &ConstructionWarmCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    cancel_flag: &AtomicBool,
-    writer: &mut W,
-) -> Result<FaceIdentityOutput> {
-    let quant_policy = QuantPolicy::force_bf16();
-    // Key the warm runner strictly by bound model checkpoints (`bindings`) rather than per-entrypoint
-    // flags (`cr-362`), loading all bound face models (YuNet + ArcFace + swapper when bound) once so
-    // sequential `extract_faces` -> `refine_faces` -> `swap_face` calls reuse the same warm runner
-    // with zero disk reloads. Non-VMM runner returns `supports_host_ram_demotion() == false`.
-    let load_embedder = bindings.face_embedder.is_some();
-    let load_swapper = bindings.face_swapper.is_some();
-    let warm_key = build_face_identity_warm_key(
-        device,
-        vram_budget_bytes,
-        primary_sha256,
-        bindings,
-        sidecar_path,
-        quant_policy,
-    );
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::FaceIdentity(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::FaceIdentity(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmFaceIdentityRunner> {
+/// `ModelApp` implementation for `face-identity` (`extract_faces`, `refine_faces`, `swap_face`).
+pub struct FaceIdentityApp;
+
+const FACE_IDENTITY_EXTRACT_FIELDS: &[&str] = &[
+    "references",
+    "reference_images",
+    "sources",
+    "images",
+    "source",
+    "image",
+    "target",
+    "picture",
+    "input",
+    "prompt",
+    "instructions",
+    "max_crops_per_reference",
+    "max_total_crops",
+    "target_size",
+    "max_face_area_fraction",
+    "output_format",
+];
+
+const FACE_IDENTITY_EDIT_FIELDS: &[&str] = &[
+    "image",
+    "target",
+    "picture",
+    "input",
+    "references",
+    "reference_images",
+    "sources",
+    "images",
+    "source",
+    "prompt",
+    "instructions",
+    "strength",
+    "max_faces",
+    "output_format",
+];
+
+const FACE_IDENTITY_ENTRYPOINTS: &[EntrypointSchema] = &[
+    EntrypointSchema {
+        name: "extract_faces",
+        aliases: &["crop_faces", "extract", "crop"],
+        fields: FACE_IDENTITY_EXTRACT_FIELDS,
+    },
+    EntrypointSchema {
+        name: "refine_faces",
+        aliases: &["", "detail_faces", "refine"],
+        fields: FACE_IDENTITY_EDIT_FIELDS,
+    },
+    EntrypointSchema {
+        name: "swap_face",
+        aliases: &["swap_faces", "lock_faces", "lock"],
+        fields: FACE_IDENTITY_EDIT_FIELDS,
+    },
+];
+
+impl ModelApp for FaceIdentityApp {
+    const FAMILY: &'static str = "face-identity";
+    type Request = FaceIdentityRequest;
+    type Runner = WarmFaceIdentityRunner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: FACE_IDENTITY_ENTRYPOINTS,
+            supports_host_ram_demotion: false,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        _meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let req = FaceIdentityRequest::from_payload(payload, entrypoint, staged)?;
+        Ok((req, Vec::new(), None))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.resolve_inputs(staged)
+    }
+
+    fn summary_features(req: &Self::Request, _meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        req.summary_features()
+    }
+
+    fn key(bind: &AppBinding<'_>, _req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        // Key the warm runner strictly by bound model checkpoints (`bindings`) rather than
+        // per-entrypoint flags (`cr-362`), loading all bound face models once so sequential
+        // `extract_faces` -> `refine_faces` -> `swap_face` calls reuse the same warm runner.
+        build_face_identity_warm_key(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &bind.primary_checkpoint.id().sha256,
+            bind.face_identity_bindings,
+            ctx.sidecar_path,
+            QuantPolicy::force_bf16(),
+        )
+    }
+
+    fn load(bind: &AppBinding<'_>, _key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        let ResolvedModel::FaceIdentity { .. } = bind.model else {
+            return Err(Error::Config("expected ResolvedModel::FaceIdentity".into()));
+        };
+        #[cfg(feature = "cuda")]
+        {
+            let load_embedder = bind.face_identity_bindings.face_embedder.is_some();
+            let load_swapper = bind.face_identity_bindings.face_swapper.is_some();
             let engine = Engine::cuda(
                 EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
             )?;
             let models = load_face_identity_models_from_bindings(
                 Arc::clone(&engine),
-                bindings,
+                bind.face_identity_bindings,
                 load_embedder,
                 load_swapper,
             )?;
             Ok(WarmFaceIdentityRunner { engine, models })
-        },
-    )?;
-    let peak_vram = lease.engine.mem_info().map_or(0, |(used, _)| used);
-    let res = execute_face_identity_with_models(
-        request_id,
-        req,
-        &lease.models,
-        peak_vram,
-        cancel_flag,
-        writer,
-    );
-    lease.finish_result(&res);
-    res
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = ctx;
+            Err(Error::Unsupported(
+                "FaceIdentity requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
+
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let peak_vram = runner.engine.mem_info().map_or(0, |(used, _)| used);
+            let request_id = ctx.request_id().to_owned();
+            let cancel = ctx.cancel_token();
+            let out = execute_face_identity_with_models(
+                &request_id,
+                &req,
+                &runner.models,
+                peak_vram,
+                &cancel,
+                ctx.writer_mut(),
+            )?;
+            if out.cancelled {
+                return Ok(AppOutputs::Cancelled {
+                    peak_vram_bytes: out.peak_vram_bytes,
+                });
+            }
+            if req.entrypoint == FaceIdentityEntrypoint::ExtractFaces {
+                let mut source_ref_indices = Vec::with_capacity(out.extracted_images.len());
+                let mut items = Vec::with_capacity(out.extracted_images.len());
+                for crop in out.extracted_images {
+                    source_ref_indices.push(crop.source_ref_index);
+                    let mut extra_fields = BTreeMap::new();
+                    extra_fields.insert("source_ref_index".into(), json!(crop.source_ref_index));
+                    items.push(AppImageItem {
+                        bytes: crop.bytes,
+                        width: crop.width,
+                        height: crop.height,
+                        extra_fields,
+                    });
+                }
+                let mut extra_doc = BTreeMap::new();
+                extra_doc.insert("entrypoint".into(), json!(req.entrypoint.as_str()));
+                extra_doc.insert("faces_detected".into(), json!(out.faces_detected));
+                extra_doc.insert(
+                    req.entrypoint.processed_field_name().into(),
+                    json!(out.faces_processed),
+                );
+                extra_doc.insert("source_ref_indices".into(), json!(source_ref_indices));
+                return Ok(AppOutputs::ImageCollection {
+                    images: items,
+                    media_type: out.media_type,
+                    extra_doc_fields: extra_doc,
+                    peak_vram_bytes: out.peak_vram_bytes,
+                });
+            }
+            let mut extra_doc = BTreeMap::new();
+            extra_doc.insert("entrypoint".into(), json!(req.entrypoint.as_str()));
+            extra_doc.insert("faces_detected".into(), json!(out.faces_detected));
+            extra_doc.insert(
+                req.entrypoint.processed_field_name().into(),
+                json!(out.faces_processed),
+            );
+            Ok(AppOutputs::SingleImage {
+                bytes: out.bytes,
+                media_type: out.media_type,
+                width: out.width,
+                height: out.height,
+                has_alpha: false,
+                extra_doc_fields: extra_doc,
+                peak_vram_bytes: out.peak_vram_bytes,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "FaceIdentity requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 }
 
 /// Write standalone `face-identity` output artifact(s) into `<spool>/image-{i}` and `result.canonical`.

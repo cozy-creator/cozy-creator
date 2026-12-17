@@ -2745,6 +2745,7 @@ mod tests {
     #[test]
     fn flux2_model_app_enforces_2mp_default_author_recipes_and_deny_unknown_fields() {
         let meta_klein = PrepareMeta {
+            application: "flux_2:app",
             variant_name: "flux-2-klein-9b",
             block_count: 24,
             residency_mode: None,
@@ -2765,6 +2766,7 @@ mod tests {
         assert!(klein_pre.is_some());
 
         let meta_dev = PrepareMeta {
+            application: "flux_2:app",
             variant_name: "flux-2-dev",
             block_count: 57,
             residency_mode: None,

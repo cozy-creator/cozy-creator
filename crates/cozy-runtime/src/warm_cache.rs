@@ -1222,19 +1222,12 @@ macro_rules! define_warm_runner {
 #[cfg(any(feature = "cuda", feature = "metal"))]
 define_warm_runner! {
     ModelApp(crate::model_app::WarmModelAppRunner),
-    Sdxl(crate::sdxl_app::WarmSdxlRunner),
     #[cfg(feature = "cuda")]
     PH3Image(crate::p_h3_image_app::WarmPH3ImageRunner),
-    #[cfg(feature = "cuda")]
-    QwenImage2(crate::qwen_image_2_app::WarmQwenImage2Runner),
-    #[cfg(feature = "cuda")]
-    Flux3Klein(crate::flux3_klein_app::WarmFlux3KleinRunner),
     #[cfg(feature = "cuda")]
     Krea2(crate::krea2_app::WarmKrea2Runner),
     #[cfg(feature = "cuda")]
     MossImage(crate::moss_image_app::WarmMossImageRunner),
-    #[cfg(feature = "cuda")]
-    Fibo2(crate::fibo2_app::WarmFibo2Runner),
     #[cfg(feature = "cuda")]
     Ideogram46(crate::ideogram_4_6_app::WarmIdeogram46Runner),
     #[cfg(feature = "cuda")]
@@ -1250,12 +1243,6 @@ define_warm_runner! {
     #[cfg(feature = "cuda")]
     RelayVsr(crate::relayvsr_app::WarmRelayVsrRunner),
     #[cfg(feature = "cuda")]
-    FaceIdentity(crate::face_identity_app::WarmFaceIdentityRunner),
-    #[cfg(feature = "cuda")]
-    Anima(crate::anima_app::WarmAnimaRunner),
-    #[cfg(feature = "cuda")]
-    HiDreamO1(crate::hidream_o1_app::WarmHiDreamO1Runner),
-    #[cfg(feature = "cuda")]
     HunyuanImage3(crate::hunyuan_image_3_app::WarmHunyuanImage3Runner),
 }
 
@@ -1270,8 +1257,6 @@ impl WarmRunner {
     pub(crate) fn supports_host_ram_demotion(&self) -> bool {
         match self {
             Self::ModelApp(r) => r.supports_host_ram_demotion(),
-            #[cfg(feature = "cuda")]
-            Self::FaceIdentity(_) => false,
             _ => {
                 #[cfg(feature = "cuda")]
                 {
