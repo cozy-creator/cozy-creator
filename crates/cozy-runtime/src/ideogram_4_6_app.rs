@@ -10,9 +10,10 @@
 //!   4×4 reference image encoding, and automatic `<edit:name>` smart pixel preservation).
 //! - Process-wide [`SharedFlux2VaeCache`] + [`SharedLlmClientCache`] reuse across model swaps.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,11 +29,13 @@ use ideogram_4_6::{
     Ideogram46DenoiseConditioning, Ideogram46GenerateParams, Ideogram46MagicPromptSystems,
     Ideogram46Pipeline, SnapbackParams,
 };
-use serde_json::Value;
-use strassen::adapter::QuantPolicy;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use strassen::adapter::{LoraSet, QuantPolicy};
 #[cfg(feature = "cuda")]
-use strassen::adapter::{LoraSet, parse_lora_key};
-use strassen::{Error, Result};
+use strassen::adapter::parse_lora_key;
+use strassen::engine::Engine;
+use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::image::RgbImage;
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
@@ -48,16 +51,21 @@ use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgba_with_format,
     maybe_preserve_edit_rgba8, parse_reference_role_field, record_edit_reference_index,
 };
-use crate::sdxl_app::deterministic_gaussian_f32;
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
-#[cfg(feature = "cuda")]
-use crate::warm_cache::{
-    ConstructionWarmCache, SharedFlux2VaeCache, SharedFlux2VaeEntry, SharedVaeKey, WarmRunner,
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
 };
-use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
+use crate::sdxl_app::deterministic_gaussian_f32;
+use crate::server::{
+    GeneratedImage, GenerationParams, OutputSchema, parse_generation_params, send_progress_frame,
+    send_stage_frame,
+};
+#[cfg(feature = "cuda")]
+use crate::warm_cache::SharedFlux2VaeEntry;
+use crate::warm_cache::{SharedVaeKey, WarmAdapterKey, WarmRunnerKey};
 
 #[cfg(feature = "cuda")]
-use strassen::engine::{Engine, EngineConfig};
+use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
 #[cfg(feature = "cuda")]
@@ -476,7 +484,7 @@ pub(crate) struct Ideogram46MagicPromptSlot {
 impl Ideogram46MagicPromptSlot {
     /// Load system prompts from `system_prompts.json` inside `ck` when present, falling back to
     /// the verbatim upstream [`Ideogram46MagicPromptSystems::default`].
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
     pub(crate) fn from_checkpoint(
         snapshot: PathBuf,
         store: Option<PathBuf>,
@@ -626,7 +634,7 @@ fn resolve_ideogram46_effective_dimensions(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
+pub(crate) fn prepare_ideogram46_inputs<W: Write + Send + ?Sized>(
     request_id: &str,
     params: &GenerationParams,
     extras: &Ideogram46RequestExtras,
@@ -796,7 +804,7 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
+pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send + ?Sized>(
     request_id: &str,
     pipeline: &mut Ideogram46Pipeline,
     params: &GenerationParams,
@@ -943,7 +951,7 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
 /// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send>(
+pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send + ?Sized>(
     request_id: &str,
     pipeline: &mut Ideogram46Pipeline,
     params: &GenerationParams,
@@ -1014,248 +1022,630 @@ pub(crate) fn build_ideogram46_warm_key(
 ///
 /// Field declaration order is safety-critical: `pipeline` drops BEFORE `engine`.
 #[cfg(feature = "cuda")]
-pub(crate) struct WarmIdeogram46Runner {
+pub struct WarmIdeogram46Runner {
     pipeline: Ideogram46Pipeline,
     active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmIdeogram46Runner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.pipeline.clear_graph_cache();
-        self.pipeline.detach_shared_vae();
-        self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
+#[cfg(not(feature = "cuda"))]
+pub struct WarmIdeogram46Runner {
+    _unused: (),
+}
+
+impl Runner for WarmIdeogram46Runner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            let mut out = vec![Arc::clone(&self.engine)];
+            if let Some(vae_engine) = self.pipeline.vae_engine() {
+                out.push(Arc::clone(vae_engine));
+            }
+            out
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        let mut out = vec![Arc::clone(&self.engine)];
-        if let Some(vae_engine) = self.pipeline.vae_engine() {
-            out.push(Arc::clone(vae_engine));
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engines().iter().any(|e| e.use_vmm_streaming())
         }
-        out
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline.set_loras(set);
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = set;
+        }
+        Ok(())
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline.clear_graph_cache();
+            self.pipeline.detach_shared_vae();
+            self.engine.release_ephemeral_buffers();
+            self.engine.reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::Ideogram46` backed by unified
-/// [`ConstructionWarmCache`], [`SharedFlux2VaeCache`], and [`SharedLlmClientCache`].
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
-    request_id: &str,
-    dit_checkpoint: Arc<Checkpoint>,
-    vae_checkpoint: Option<Arc<Checkpoint>>,
-    lora_slots: &[Ideogram46LoraSlot],
-    warm_cache: &ConstructionWarmCache,
-    shared_flux2_vae: &SharedFlux2VaeCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    params: &GenerationParams,
-    extras: &Ideogram46RequestExtras,
-    llm_cfg: &LlmClientConfig,
-    magic_prompt_slot: Option<&Ideogram46MagicPromptSlot>,
-    llm_cache: Option<&SharedLlmClientCache>,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
-    let vae_source = vae_checkpoint
-        .or_else(|| {
-            dit_checkpoint
-                .header()
-                .component("vae")
-                .is_some()
-                .then(|| Arc::clone(&dit_checkpoint))
-        })
-        .ok_or_else(|| {
-            Error::Config(
-                "Ideogram 4.6 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
-                    .into(),
-            )
-        })?;
-
-    let quant_policy = QuantPolicy::auto();
-    let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(device, &vae_source);
-    let vae_warm_tag = vae_key.warm_key_tag();
-    let lora_digests: Vec<(String, String)> = lora_slots
-        .iter()
-        .map(|s| (s.slot_name.clone(), s.sha256.clone()))
-        .collect();
-    let requested_adapters = ideogram46_adapter_keys(&lora_digests);
-    let warm_key = build_ideogram46_warm_key(
-        device,
-        vram_budget_bytes,
-        &dit_checkpoint.id().sha256,
-        &vae_warm_tag,
-        quant_policy.clone(),
-    );
-
-    let get_or_load_shared_vae = || -> Result<SharedFlux2VaeEntry> {
-        let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
-            vae_key.clone(),
-            || -> Result<SharedFlux2VaeEntry> {
-                let vae_engine = Engine::cuda(
-                    EngineConfig::new()
-                        .with_device(device)
-                        .with_sidecar_path(sidecar_path),
-                )?;
-                let vae =
-                    Flux2Vae::from_checkpoint(Arc::clone(&vae_engine), Arc::clone(&vae_source))?;
-                Ok(SharedFlux2VaeEntry {
-                    vae: Arc::new(vae),
-                    engine: vae_engine,
-                })
-            },
-        )?;
-        if vae_hit {
-            tracing::info!(
-                vae_weights_fp = %vae_key.weights_fingerprint,
-                vae_config_fp = %vae_key.config_fingerprint,
-                "Ideogram 4.6 reused shared Flux2Vae by weight+config fingerprint (0s reload)"
+/// Resolve the optional Ideogram 4.6 `magic_prompt_lora` slot from an [`AppBinding`] ONLY when
+/// `magic_prompt` is explicitly enabled, so cold `magic_prompt = false` runs never read
+/// `system_prompts.json` and fire `Request::ModelNeed` for an unused LoRA checkpoint.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn resolve_ideogram46_magic_prompt_from_binding(
+    bind: &AppBinding<'_>,
+    magic_prompt: bool,
+) -> Option<Ideogram46MagicPromptSlot> {
+    if !magic_prompt || bind.is_slot_leaf_unbound("magic_prompt_lora") {
+        return None;
+    }
+    let active_magic_prompt =
+        bind.magic_prompt_lora_binding
+            .map(|(snap, store, comp, ck)| {
+                Ideogram46MagicPromptSlot::from_checkpoint(
+                    snap.clone(),
+                    store.clone(),
+                    comp.clone(),
+                    ck,
+                )
+            });
+    if active_magic_prompt.is_some() {
+        return active_magic_prompt;
+    }
+    match bind.open_invoke_source_checkpoints() {
+        Ok(source_slots) => {
+            for (param, ck) in source_slots {
+                if param.rsplit('.').next().unwrap_or(param.as_str()) != "magic_prompt_lora" {
+                    continue;
+                }
+                let Some(manifest) = bind.invoke_sources.get(&param) else {
+                    continue;
+                };
+                let Some(comp) = ck
+                    .header()
+                    .component("model")
+                    .or_else(|| ck.header().components().first())
+                else {
+                    continue;
+                };
+                let store = bind
+                    .invoke_store
+                    .or_else(|| bind.any_slot_store_path())
+                    .or(bind.store_root)
+                    .map(Path::to_path_buf);
+                return Some(Ideogram46MagicPromptSlot::from_checkpoint(
+                    PathBuf::from(manifest.trim()),
+                    store,
+                    comp.name.clone(),
+                    &ck,
+                ));
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                "ideogram-4-6 on_demand magic_prompt_lora open failed ({err}); rendering prompt as written"
             );
         }
-        Ok(shared_vae)
-    };
+    }
+    None
+}
 
-    let (cached_lease, evicted_device) = warm_cache.checkout_matching_or_evict(&warm_key);
-    if let Some(ev_dev) = evicted_device {
-        let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+/// Strict serde wire schema for `ideogram-4-6` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct Ideogram46WireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    negative_prompt: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    megapixels: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    steps: Option<Value>,
+    #[serde(default)]
+    num_inference_steps: Option<Value>,
+    #[serde(default)]
+    guidance: Option<Value>,
+    #[serde(default)]
+    guidance_scale: Option<Value>,
+    #[serde(default)]
+    turbo: Option<Value>,
+    #[serde(default)]
+    num_images: Option<Value>,
+    #[serde(default)]
+    batch_size: Option<Value>,
+    #[serde(default)]
+    magic_prompt: Option<Value>,
+    #[serde(default)]
+    edit_frame: Option<Value>,
+    #[serde(default)]
+    mask: Option<Value>,
+    #[serde(default)]
+    mask_image: Option<Value>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    images: Option<Value>,
+    #[serde(default)]
+    references: Option<Value>,
+    #[serde(default)]
+    reference_images: Option<Value>,
+    #[serde(default)]
+    mu: Option<Value>,
+    #[serde(default)]
+    std: Option<Value>,
+    #[serde(default)]
+    alpha: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+}
+
+fn check_ideogram46_retired_fields(payload: &Value) -> std::result::Result<(), String> {
+    let Some(obj) = payload.as_object() else {
+        return Ok(());
+    };
+    for retired in ["snapback", "diff_snapback"] {
+        if obj.contains_key(retired) {
+            return Err(format!(
+                "The `{retired}` option is no longer needed on Ideogram 4.6. \
+                 Use `<edit:name>` in your prompt to edit an image in place with automatic \
+                 detail preservation, or `<name>` to use it as a reference."
+            ));
+        }
+    }
+    if obj.contains_key("keep_unchanged") {
+        return Err(
+            "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Strongly-typed `ideogram-4-6` request parsed and validated by [`Ideogram46App`].
+#[derive(Debug, Clone)]
+pub struct Ideogram46AppRequest {
+    pub params: GenerationParams,
+    pub extras: Ideogram46RequestExtras,
+}
+
+impl<'de> Deserialize<'de> for Ideogram46AppRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(&normalized, &["edit_frame"]);
+        check_ideogram46_retired_fields(&sanitized).map_err(serde::de::Error::custom)?;
+        let _wire: Ideogram46WireRequest = serde_json::from_value(sanitized.clone())
+            .map_err(serde::de::Error::custom)?;
+        let extras = Ideogram46RequestExtras::from_payload(&sanitized, &StagedInputs::empty())
+            .map_err(serde::de::Error::custom)?;
+        let params = parse_generation_params(
+            &sanitized,
+            "generate",
+            ModelFamily::Ideogram46,
+            "ideogram-4-6-dev",
+        )
+        .map_err(serde::de::Error::custom)?;
+        Ok(Self { params, extras })
+    }
+}
+
+/// `ModelApp` implementation for `ideogram-4-6` (`cr-362`).
+pub struct Ideogram46App;
+
+const IDEOGRAM46_COMMON_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "negative_prompt",
+    "aspect_ratio",
+    "megapixels",
+    "width",
+    "height",
+    "seed",
+    "steps",
+    "num_inference_steps",
+    "guidance",
+    "guidance_scale",
+    "turbo",
+    "num_images",
+    "batch_size",
+    "magic_prompt",
+    "edit_frame",
+    "mask",
+    "mask_image",
+    "image",
+    "images",
+    "references",
+    "reference_images",
+    "mu",
+    "std",
+    "alpha",
+    "output_format",
+];
+
+const IDEOGRAM46_ENTRYPOINTS: &[EntrypointSchema] = &[
+    EntrypointSchema {
+        name: "generate",
+        aliases: &[""],
+        fields: IDEOGRAM46_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "image",
+        aliases: &[],
+        fields: IDEOGRAM46_COMMON_FIELDS,
+    },
+];
+
+impl ModelApp for Ideogram46App {
+    const FAMILY: &'static str = "ideogram-4-6";
+    type Request = Ideogram46AppRequest;
+    type Runner = WarmIdeogram46Runner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: IDEOGRAM46_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
     }
 
-    let t_start = Instant::now();
-    match cached_lease {
-        Some(mut lease) if matches!(&*lease, WarmRunner::Ideogram46(_)) => {
-            let WarmRunner::Ideogram46(runner) = &mut *lease else {
-                unreachable!();
-            };
-            if !runner.pipeline.has_vae() {
-                let shared_vae = get_or_load_shared_vae()?;
-                runner
-                    .pipeline
-                    .set_shared_vae(shared_vae.vae, shared_vae.engine);
-            }
-            if runner.active_adapters != requested_adapters {
-                let lora_set = load_ideogram46_lora_set(lora_slots)?;
-                runner.pipeline.set_loras(lora_set);
-                runner.active_adapters = requested_adapters.clone();
-            }
-            // Register the active engine with `llm_cache` while leased so `ensure_vram_for_llm_load`
-            // and `LlmClientCheckout::drop` can trim/VMM-demote the ~20 GiB DiT before `cozy-llama`
-            // loads Magic Prompt LoRA or Qwen3-VL TE!
-            let _incoming_engine_guard = llm_cache
-                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
-
-            let res = execute_ideogram46_with_pipeline(
-                request_id,
-                &mut runner.pipeline,
-                params,
-                extras,
-                llm_cfg,
-                magic_prompt_slot,
-                llm_cache,
-                cancel_flag,
-                writer,
-            );
-            let peak_vram_bytes = runner.engine.mem_info().map_or(0, |(used, _)| used);
-            lease.finish_result(&res);
-            return res.map(|(images, rewritten, cancelled, _)| {
-                (images, rewritten, cancelled, peak_vram_bytes)
-            });
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        check_ideogram46_retired_fields(&normalized)?;
+        let _wire: Ideogram46WireRequest = serde_json::from_value(normalized.clone())
+            .map_err(|e| format!("invalid ideogram-4-6 request: {e}"))?;
+        let extras = Ideogram46RequestExtras::from_payload(&normalized, staged)?;
+        let params = parse_generation_params(
+            &normalized,
+            entrypoint,
+            ModelFamily::Ideogram46,
+            meta.variant_name,
+        )?;
+        if matches!(meta.output_schema, Some(OutputSchema::Single(_))) && params.num_images > 1 {
+            return Err(format!(
+                "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                entrypoint, params.num_images
+            ));
         }
-        other => {
-            if let Some(mut wrong) = other {
-                wrong.discard();
+        let pre_encode_query = if !extras.magic_prompt {
+            Some(LlmHiddenStateQuery::ideogram_4_6(
+                &params.prompt,
+                !extras.references.is_empty(),
+                None,
+            ))
+        } else {
+            None
+        };
+        let adjustments = params.adjustments.clone();
+        Ok((
+            Ideogram46AppRequest { params, extras },
+            adjustments,
+            pre_encode_query,
+        ))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.extras.resolve_inputs(staged)
+    }
+
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        Some(
+            DenoiseGeometry::image(req.params.width, req.params.height)
+                .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
+                .with_reference_tokens(crate::server::estimate_reference_tokens(
+                    req.params.width,
+                    req.params.height,
+                    req.extras.references.len() as u32,
+                )),
+        )
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = BTreeMap::new();
+        features.insert("width".into(), Value::from(req.params.width));
+        features.insert("height".into(), Value::from(req.params.height));
+        features.insert("steps".into(), Value::from(req.params.steps));
+        features.insert(
+            "guidance_scale".into(),
+            Value::from(req.params.guidance_scale),
+        );
+        features.insert("seed".into(), Value::from(req.params.seed));
+        features.insert("num_images".into(), Value::from(req.params.num_images));
+        features.insert("turbo".into(), Value::from(req.params.turbo));
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref ar) = req.params.aspect_ratio {
+            features.insert("aspect_ratio".into(), Value::from(ar.as_str()));
+        }
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        features.insert(
+            "output_format".into(),
+            Value::from(req.extras.output_format.as_str()),
+        );
+        features.insert(
+            "reference_count".into(),
+            Value::from(req.extras.references.len()),
+        );
+        if req.extras.has_edit_target {
+            features.insert("edit_preserve".into(), Value::from(true));
+        }
+        features
+    }
+
+    fn key(bind: &AppBinding<'_>, req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        let (active_dit, active_vae) = bind.select_dit_and_vae(req.params.turbo);
+        let vae_source = active_vae.unwrap_or_else(|| Arc::clone(&active_dit));
+        let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(ctx.device, &vae_source);
+        build_ideogram46_warm_key(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &active_dit.id().sha256,
+            &vae_key.warm_key_tag(),
+            QuantPolicy::auto(),
+        )
+    }
+
+    fn load(bind: &AppBinding<'_>, key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            let active_dit = bind
+                .find_checkpoint_by_sha(&key.primary_sha256)
+                .unwrap_or_else(|| Arc::clone(&bind.primary_checkpoint));
+            let explicit_slot_vae = || {
+                bind.active_slots()
+                    .find(|(k, ck)| {
+                        matches!(
+                            k.rsplit('.').next().unwrap_or(k).to_ascii_lowercase().as_str(),
+                            "vae" | "video_vae" | "vae_decoder"
+                        ) && ck.header().component("vae").is_some()
+                    })
+                    .map(|(_, ck)| Arc::clone(ck))
+            };
+            let bundled_vae = || {
+                active_dit
+                    .header()
+                    .component("vae")
+                    .is_some()
+                    .then(|| Arc::clone(&active_dit))
+            };
+            let fallback_vae = || {
+                bind.vae_checkpoint
+                    .as_ref()
+                    .filter(|ck| ck.header().component("vae").is_some())
+                    .cloned()
+            };
+            let vae_source = if bind.vae_explicit {
+                explicit_slot_vae()
+                    .or_else(bundled_vae)
+                    .or_else(fallback_vae)
+            } else {
+                bundled_vae()
+                    .or_else(fallback_vae)
+                    .or_else(explicit_slot_vae)
             }
-            // Cold start: read `dit_cfg` header metadata (0 VRAM!) and run Magic Prompt + Qwen3-VL
-            // hidden-state extraction BEFORE allocating the ~20 GiB Ideogram DiT + `Flux2Vae`.
-            // This eliminates cold VRAM overlap (preserving full GPU offload in `cozy-llama`) and
-            // avoids waiting behind cold DiT weight loading before `"expanding prompt"` begins.
-            let dit_comp = dit_checkpoint
+            .ok_or_else(|| {
+                Error::Config(
+                    "Ideogram 4.6 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
+                        .into(),
+                )
+            })?;
+            let bn_stats = read_flux2_vae_bn_stats(&vae_source)?;
+            let dit_comp = active_dit
                 .component("transformer")
                 .map_err(|e| Error::Weights(e.to_string()))?;
             let dit_cfg = Ideogram46Config::from_component(dit_comp)
                 .map_err(|e| Error::Config(e.to_string()))?;
 
-            let (prepared, rewritten_prompt, cancelled) = prepare_ideogram46_inputs(
-                request_id,
-                params,
-                extras,
-                llm_cfg,
-                magic_prompt_slot,
-                llm_cache,
-                dit_cfg.llm_features_dim,
-                &cancel_flag,
-                writer,
-            )?;
-            let Some(prepared) = prepared else {
-                return Ok((Vec::new(), rewritten_prompt, cancelled, 0));
-            };
-
-            let _ = send_stage_frame(
-                writer,
-                request_id,
-                &format!("loading transformer on GPU {device}"),
-            );
             let engine = Engine::cuda(
                 EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
             )?;
-
-            let activation_headroom_bytes = ideogram46_activation_headroom_bytes(
-                prepared.effective_width,
-                prepared.effective_height,
-            );
+            let activation_headroom_bytes = ideogram46_activation_headroom_bytes(2048, 2048);
             let dit_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
-                Arc::clone(&dit_checkpoint),
+                Arc::clone(&active_dit),
                 "transformer",
-                quant_policy,
+                QuantPolicy::auto(),
             )?
             .with_vram_budget(engine.vram_budget_bytes(), activation_headroom_bytes);
             let transformer = Ideogram46Transformer::load(&dit_cfg, &dit_loader)?;
-
-            let bn_stats = read_flux2_vae_bn_stats(&vae_source)?;
-            let shared_vae = get_or_load_shared_vae()?;
-
-            let mut pipeline = Ideogram46Pipeline::new(Arc::clone(&engine), transformer)
-                .with_shared_vae(shared_vae.vae, shared_vae.engine, bn_stats);
-            if let Some(lora_set) = load_ideogram46_lora_set(lora_slots)? {
-                pipeline = pipeline.with_loras(lora_set);
-            }
-            let mut lease = warm_cache.lease(
-                warm_key,
-                WarmRunner::Ideogram46(Box::new(WarmIdeogram46Runner {
-                    pipeline,
-                    active_adapters: requested_adapters.clone(),
-                    engine,
-                })),
-            );
-            let WarmRunner::Ideogram46(warm) = &mut *lease else {
-                unreachable!();
-            };
-            let _incoming_engine_guard = llm_cache
-                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&warm.engine)));
-
-            let res = execute_ideogram46_denoise_with_pipeline(
-                request_id,
-                &mut warm.pipeline,
-                params,
-                extras,
-                prepared,
-                rewritten_prompt,
-                t_start,
-                cancel_flag,
-                writer,
-            );
-            let peak_vram_bytes = warm.engine.mem_info().map_or(0, |(used, _)| used);
-            lease.finish_result(&res);
-            res.map(|(images, rewritten, cancelled, _)| {
-                (images, rewritten, cancelled, peak_vram_bytes)
+            let pipeline =
+                Ideogram46Pipeline::new(Arc::clone(&engine), transformer).with_vae_bn_stats(bn_stats);
+            Ok(WarmIdeogram46Runner {
+                pipeline,
+                active_adapters: Vec::new(),
+                engine,
             })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, key, ctx);
+            Err(Error::Unsupported(
+                "Ideogram 4.6 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
+
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let bind = ctx.binding();
+            let (active_dit, active_vae) = bind.select_dit_and_vae(req.params.turbo);
+            let vae_source = active_vae
+                .or_else(|| {
+                    active_dit
+                        .header()
+                        .component("vae")
+                        .is_some()
+                        .then(|| Arc::clone(&active_dit))
+                })
+                .ok_or_else(|| {
+                    Error::Config(
+                        "Ideogram 4.6 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
+                            .into(),
+                    )
+                })?;
+            let policies = ctx.policies().clone();
+            let shared_flux2_vae = ctx.shared_flux2_vae().ok_or_else(|| {
+                Error::Config("Ideogram 4.6 RunCtx missing shared_flux2_vae cache".into())
+            })?;
+            if !runner.pipeline.has_vae() {
+                let vae_key = SharedVaeKey::from_flux2_vae_checkpoint(policies.device, &vae_source);
+                let (shared_vae, vae_hit) = shared_flux2_vae.get_or_try_insert_with(
+                    vae_key.clone(),
+                    || -> Result<SharedFlux2VaeEntry> {
+                        let vae_engine = Engine::cuda(
+                            EngineConfig::new()
+                                .with_device(policies.device)
+                                .with_sidecar_path(&policies.sidecar_path),
+                        )?;
+                        let vae = Flux2Vae::from_checkpoint(
+                            Arc::clone(&vae_engine),
+                            Arc::clone(&vae_source),
+                        )?;
+                        Ok(SharedFlux2VaeEntry {
+                            vae: Arc::new(vae),
+                            engine: vae_engine,
+                        })
+                    },
+                )?;
+                if vae_hit {
+                    tracing::info!(
+                        vae_weights_fp = %vae_key.weights_fingerprint,
+                        vae_config_fp = %vae_key.config_fingerprint,
+                        "Ideogram 4.6 reused shared Flux2Vae by weight+config fingerprint (0s reload)"
+                    );
+                }
+                runner
+                    .pipeline
+                    .set_shared_vae(shared_vae.vae, shared_vae.engine);
+            }
+
+            let lora_slots = extract_ideogram46_lora_slots(
+                &active_dit,
+                bind.active_slots()
+                    .filter(|(k, _)| !matches!(k.rsplit('.').next().unwrap_or(k), "full" | "model")),
+            );
+            let lora_digests: Vec<(String, String)> = lora_slots
+                .iter()
+                .map(|s| (s.slot_name.clone(), s.sha256.clone()))
+                .collect();
+            let requested_adapters = ideogram46_adapter_keys(&lora_digests);
+            if runner.active_adapters != requested_adapters {
+                let lora_set = load_ideogram46_lora_set(&lora_slots)?;
+                runner.pipeline.set_loras(lora_set);
+                runner.active_adapters = requested_adapters;
+            }
+
+            let active_magic_prompt =
+                resolve_ideogram46_magic_prompt_from_binding(bind, req.extras.magic_prompt);
+            let llm_cfg = ctx
+                .llm_cfg()
+                .ok_or_else(|| Error::Config("Ideogram 4.6 RunCtx missing llm_cfg".into()))?
+                .clone();
+            let llm_cache = ctx.llm_cache();
+            let _incoming_engine_guard = llm_cache
+                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
+
+            let request_id = ctx.request_id().to_owned();
+            let cancel_flag = ctx.cancel_token();
+            let (images, rewritten_prompt, cancelled, _) = execute_ideogram46_with_pipeline(
+                &request_id,
+                &mut runner.pipeline,
+                &req.params,
+                &req.extras,
+                &llm_cfg,
+                active_magic_prompt.as_ref(),
+                llm_cache,
+                cancel_flag,
+                ctx.writer_mut(),
+            )?;
+            let peak_vram_bytes = runner.engine.mem_info().map_or(0, |(used, _)| used);
+            if cancelled {
+                return Ok(AppOutputs::Cancelled { peak_vram_bytes });
+            }
+            let final_prompt = rewritten_prompt.unwrap_or(req.params.prompt);
+            let (out_w, out_h) = images
+                .first()
+                .map_or((req.params.width, req.params.height), |img| {
+                    (img.width, img.height)
+                });
+            Ok(AppOutputs::GeneratedImages {
+                images,
+                format: req.extras.output_format,
+                prompt: final_prompt,
+                width: out_w,
+                height: out_h,
+                steps: req.params.steps,
+                guidance_scale: req.params.guidance_scale,
+                seed: req.params.seed,
+                peak_vram_bytes,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "Ideogram 4.6 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
         }
     }
 }

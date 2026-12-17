@@ -6,8 +6,10 @@
 //! - Pure-Rust `strassen::tokenizer::Tokenizer` loaded directly from the checkpoint's
 //!   `tokenizer.json` asset (zero `cozy-llama` or Python dependency!).
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,26 +24,30 @@ use hunyuan_image_3::{
 };
 #[cfg(feature = "cuda")]
 use hunyuan_image_3::COMPONENT_NAME;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use strassen::adapter::{
     LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, QuantPolicy, parse_lora_key,
 };
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
-use strassen::{Error, Result};
+use strassen::{DenoiseGeometry, Error, Result};
 
+use crate::llm_client::LlmHiddenStateQuery;
 use crate::media_io::{
     ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgb_with_format,
     parse_reference_role_field, record_edit_reference_index,
 };
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
+};
+use crate::server::{
+    GeneratedImage, GenerationParams, OutputSchema, parse_generation_params, send_progress_frame,
+};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
-#[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
-#[cfg(feature = "cuda")]
-use std::path::Path;
 #[cfg(feature = "cuda")]
 use hunyuan_image_3::HunyuanImage3Config;
 #[cfg(feature = "cuda")]
@@ -302,7 +308,7 @@ pub(crate) fn resolve_hunyuan_image_3_size(
 /// Works identically on both CPU and CUDA engines, returning
 /// `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send>(
+pub(crate) fn execute_hunyuan_image_3_with_pipeline<W: Write + Send + ?Sized>(
     request_id: &str,
     engine: Arc<Engine>,
     pipeline: &mut HunyuanImage3Pipeline,
@@ -681,21 +687,66 @@ pub(crate) fn build_hunyuan_image_3_warm_key(
 /// Field declaration order is safety-critical: `pipeline` (which owns `ExpertBank` and all
 /// `PinnedModule` `varena` regions) drops BEFORE `engine`.
 #[cfg(feature = "cuda")]
-pub(crate) struct WarmHunyuanImage3Runner {
+pub struct WarmHunyuanImage3Runner {
     pipeline: HunyuanImage3Pipeline,
     active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmHunyuanImage3Runner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
+#[cfg(not(feature = "cuda"))]
+pub struct WarmHunyuanImage3Runner {
+    _unused: (),
+}
+
+impl Runner for WarmHunyuanImage3Runner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            vec![Arc::clone(&self.engine)]
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engines().iter().any(|e| e.use_vmm_streaming())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline.set_loras(set);
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = set;
+        }
+        Ok(())
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.engine.release_ephemeral_buffers();
+            self.engine.reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
@@ -728,107 +779,372 @@ fn load_checkpoint_tokenizer(checkpoint: &Checkpoint) -> Result<Tokenizer> {
     ))
 }
 
-/// Live CUDA GPU execution for `ModelFamily::HunyuanImage3` (`ExpertBank` dynamic `varena`
-/// streaming + stage-scoped `PinnedModule`s + runtime PEFT LoRA hot-swap).
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_hunyuan_image_3_real_gpu_pipeline<W: Write + Send>(
-    request_id: &str,
-    primary_checkpoint: Arc<Checkpoint>,
-    lora_slots: &[HunyuanImage3LoraSlot],
-    warm_cache: &ConstructionWarmCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    params: &GenerationParams,
-    extras: &HunyuanImage3RequestExtras,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
-    let quant_policy = QuantPolicy::auto();
-    let lora_digests: Vec<(String, String)> = lora_slots
-        .iter()
-        .map(|s| (s.slot_name.clone(), s.sha256.clone()))
-        .collect();
-    let requested_adapters = hunyuan_image_3_adapter_keys(&lora_digests);
-    let warm_key = build_hunyuan_image_3_warm_key(
-        device,
-        vram_budget_bytes,
-        &primary_checkpoint.id().sha256,
-        &lora_digests,
-        quant_policy.clone(),
-    );
+/// Strict serde wire schema for `hunyuan-image-3` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct HunyuanImage3WireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    negative_prompt: Option<Value>,
+    #[serde(default)]
+    pictures: Option<Value>,
+    #[serde(default)]
+    references: Option<Value>,
+    #[serde(default)]
+    reference_images: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    megapixels: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    steps: Option<Value>,
+    #[serde(default)]
+    num_inference_steps: Option<Value>,
+    #[serde(default)]
+    guidance: Option<Value>,
+    #[serde(default)]
+    guidance_scale: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    turbo: Option<Value>,
+    #[serde(default)]
+    num_images: Option<Value>,
+    #[serde(default)]
+    batch_size: Option<Value>,
+    #[serde(default)]
+    prompt_upsampling: Option<Value>,
+    #[serde(default)]
+    max_new_tokens: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+}
 
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::HunyuanImage3(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::HunyuanImage3(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmHunyuanImage3Runner> {
-            let engine = Engine::cuda(
-                EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
-            )?;
-            let comp = primary_checkpoint
+/// Strongly-typed `hunyuan-image-3` request parsed and validated by [`HunyuanImage3App`].
+#[derive(Debug, Clone)]
+pub struct HunyuanImage3AppRequest {
+    pub params: GenerationParams,
+    pub extras: HunyuanImage3RequestExtras,
+}
+
+fn check_hunyuan_retired_fields(payload: &Value) -> std::result::Result<(), String> {
+    if payload
+        .as_object()
+        .is_some_and(|o| o.contains_key("keep_unchanged"))
+    {
+        return Err(
+            "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for HunyuanImage3AppRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(&normalized, &[]);
+        check_hunyuan_retired_fields(&sanitized).map_err(serde::de::Error::custom)?;
+        let _wire: HunyuanImage3WireRequest = serde_json::from_value(sanitized.clone())
+            .map_err(serde::de::Error::custom)?;
+        let extras = HunyuanImage3RequestExtras::from_payload(&sanitized, &StagedInputs::empty())
+            .map_err(serde::de::Error::custom)?;
+        let params = parse_generation_params(
+            &sanitized,
+            "generate",
+            ModelFamily::HunyuanImage3,
+            "hunyuan-image-3-instruct",
+        )
+        .map_err(serde::de::Error::custom)?;
+        Ok(Self { params, extras })
+    }
+}
+
+/// `ModelApp` implementation for `hunyuan-image-3` (`cr-362`).
+pub struct HunyuanImage3App;
+
+const HUNYUAN_IMAGE_3_COMMON_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "negative_prompt",
+    "pictures",
+    "references",
+    "reference_images",
+    "aspect_ratio",
+    "megapixels",
+    "width",
+    "height",
+    "steps",
+    "num_inference_steps",
+    "guidance",
+    "guidance_scale",
+    "seed",
+    "turbo",
+    "num_images",
+    "batch_size",
+    "prompt_upsampling",
+    "max_new_tokens",
+    "output_format",
+];
+
+const HUNYUAN_IMAGE_3_ENTRYPOINTS: &[EntrypointSchema] = &[
+    EntrypointSchema {
+        name: "generate",
+        aliases: &[""],
+        fields: HUNYUAN_IMAGE_3_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "generate_turbo",
+        aliases: &[],
+        fields: HUNYUAN_IMAGE_3_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "image",
+        aliases: &[],
+        fields: HUNYUAN_IMAGE_3_COMMON_FIELDS,
+    },
+];
+
+impl ModelApp for HunyuanImage3App {
+    const FAMILY: &'static str = "hunyuan-image-3";
+    type Request = HunyuanImage3AppRequest;
+    type Runner = WarmHunyuanImage3Runner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: HUNYUAN_IMAGE_3_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        check_hunyuan_retired_fields(&normalized)?;
+        let _wire: HunyuanImage3WireRequest = serde_json::from_value(normalized.clone())
+            .map_err(|e| format!("invalid hunyuan-image-3 request: {e}"))?;
+        let extras = HunyuanImage3RequestExtras::from_payload(&normalized, staged)?;
+        let params = parse_generation_params(
+            &normalized,
+            entrypoint,
+            ModelFamily::HunyuanImage3,
+            meta.variant_name,
+        )?;
+        if matches!(meta.output_schema, Some(OutputSchema::Single(_))) && params.num_images > 1 {
+            return Err(format!(
+                "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                entrypoint, params.num_images
+            ));
+        }
+        let adjustments = params.adjustments.clone();
+        Ok((HunyuanImage3AppRequest { params, extras }, adjustments, None))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.extras.resolve_inputs(staged)
+    }
+
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        Some(
+            DenoiseGeometry::image(req.params.width, req.params.height)
+                .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
+                .with_reference_tokens(crate::server::estimate_reference_tokens(
+                    req.params.width,
+                    req.params.height,
+                    req.extras.pictures.len() as u32,
+                )),
+        )
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = BTreeMap::new();
+        features.insert("width".into(), Value::from(req.params.width));
+        features.insert("height".into(), Value::from(req.params.height));
+        features.insert("steps".into(), Value::from(req.params.steps));
+        features.insert(
+            "guidance_scale".into(),
+            Value::from(req.params.guidance_scale),
+        );
+        features.insert("seed".into(), Value::from(req.params.seed));
+        features.insert("num_images".into(), Value::from(req.params.num_images));
+        features.insert("turbo".into(), Value::from(req.params.turbo));
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref ar) = req.params.aspect_ratio {
+            features.insert("aspect_ratio".into(), Value::from(ar.as_str()));
+        }
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        features.insert(
+            "output_format".into(),
+            Value::from(req.extras.output_format.as_str()),
+        );
+        features.insert(
+            "reference_count".into(),
+            Value::from(req.extras.pictures.len()),
+        );
+        features.insert(
+            "prompt_upsampling".into(),
+            Value::from(req.extras.prompt_upsampling),
+        );
+        if let Some(mp) = req.extras.megapixels {
+            features.insert("megapixels".into(), Value::from(mp));
+        }
+        features
+    }
+
+    fn key(bind: &AppBinding<'_>, req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        let (active_dit, _) = bind.select_dit_and_vae(req.params.turbo);
+        build_hunyuan_image_3_warm_key(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &active_dit.id().sha256,
+            &[],
+            QuantPolicy::auto(),
+        )
+    }
+
+    fn load(bind: &AppBinding<'_>, key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            let active_dit = bind
+                .find_checkpoint_by_sha(&key.primary_sha256)
+                .unwrap_or_else(|| Arc::clone(&bind.primary_checkpoint));
+            let comp = active_dit
                 .component(COMPONENT_NAME)
                 .map_err(|e| Error::Weights(e.to_string()))?;
             let cfg = HunyuanImage3Config::from_component(comp)?;
-            let tokenizer = load_checkpoint_tokenizer(&primary_checkpoint)?;
+            let tokenizer = load_checkpoint_tokenizer(&active_dit)?;
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
+            )?;
             let loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
-                Arc::clone(&primary_checkpoint),
+                Arc::clone(&active_dit),
                 COMPONENT_NAME,
-                quant_policy,
+                QuantPolicy::auto(),
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 1024 * 1024 * 1024);
 
-            let mut pipeline = HunyuanImage3Pipeline::load(&loader, &cfg)?
+            let pipeline = HunyuanImage3Pipeline::load(&loader, &cfg)?
                 .with_tokenizer(tokenizer)?
                 .with_engine(Arc::clone(&engine));
-            if let Some(lora_set) = load_hunyuan_image_3_lora_set(lora_slots)? {
-                pipeline = pipeline.with_loras(lora_set);
-            }
             Ok(WarmHunyuanImage3Runner {
                 pipeline,
-                active_adapters: requested_adapters.clone(),
+                active_adapters: Vec::new(),
                 engine,
             })
-        },
-    )?;
-    if lease.active_adapters != requested_adapters {
-        let t_swap = Instant::now();
-        let lora_set = load_hunyuan_image_3_lora_set(lora_slots)?;
-        lease.pipeline.set_loras(lora_set);
-        lease.active_adapters = requested_adapters.clone();
-        tracing::info!(
-            lora_slots = lora_slots.len(),
-            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-            "Hunyuan-Image-3 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-        );
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, key, ctx);
+            Err(Error::Unsupported(
+                "Hunyuan-Image-3 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
     }
 
-    let res = {
-        let warm = &mut *lease;
-        execute_hunyuan_image_3_with_pipeline(
-            request_id,
-            Arc::clone(&warm.engine),
-            &mut warm.pipeline,
-            params,
-            extras,
-            cancel_flag,
-            writer,
-        )
-    };
-    lease.finish_result(&res);
-    res
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let bind = ctx.binding();
+            let (active_dit, _) = bind.select_dit_and_vae(req.params.turbo);
+            let lora_slots = extract_hunyuan_image_3_lora_slots(
+                &active_dit,
+                bind.active_slots()
+                    .filter(|(k, _)| !matches!(k.rsplit('.').next().unwrap_or(k), "full" | "model")),
+            );
+            let lora_digests: Vec<(String, String)> = lora_slots
+                .iter()
+                .map(|s| (s.slot_name.clone(), s.sha256.clone()))
+                .collect();
+            let requested_adapters = hunyuan_image_3_adapter_keys(&lora_digests);
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set = load_hunyuan_image_3_lora_set(&lora_slots)?;
+                runner.pipeline.set_loras(lora_set);
+                runner.active_adapters = requested_adapters;
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "Hunyuan-Image-3 hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+
+            let request_id = ctx.request_id().to_owned();
+            let cancel_flag = ctx.cancel_token();
+            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
+                execute_hunyuan_image_3_with_pipeline(
+                    &request_id,
+                    Arc::clone(&runner.engine),
+                    &mut runner.pipeline,
+                    &req.params,
+                    &req.extras,
+                    cancel_flag,
+                    ctx.writer_mut(),
+                )?;
+            if cancelled {
+                return Ok(AppOutputs::Cancelled { peak_vram_bytes });
+            }
+            let final_prompt = rewritten_prompt.unwrap_or(req.params.prompt);
+            let (out_w, out_h) = images
+                .first()
+                .map_or((req.params.width, req.params.height), |img| {
+                    (img.width, img.height)
+                });
+            Ok(AppOutputs::GeneratedImages {
+                images,
+                format: req.extras.output_format,
+                prompt: final_prompt,
+                width: out_w,
+                height: out_h,
+                steps: req.params.steps,
+                guidance_scale: req.params.guidance_scale,
+                seed: req.params.seed,
+                peak_vram_bytes,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "Hunyuan-Image-3 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

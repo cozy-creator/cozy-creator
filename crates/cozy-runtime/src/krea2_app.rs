@@ -10,9 +10,12 @@
 //! - Shared 194-tensor RGB 8× `AutoencoderKLQwenImage` ([`krea_2::Krea2Vae`]) + PNG / lossless WebP
 //!   output encoding.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -23,7 +26,8 @@ use krea_2::{
     Krea2GenerateParams, Krea2ImgInOverride, Krea2Pipeline, Krea2RefSpec,
     build_krea2_rope_with_specs, pack_krea2_latents,
 };
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use strassen::adapter::{
     AttentionBackend, AttentionPolicy, InferenceProfile, LoraAdapter, LoraFormat, LoraLayerDelta,
     LoraSet, LoraTensorRole, QuantPolicy, parse_lora_key,
@@ -35,7 +39,7 @@ use strassen::scheduler::f32_to_bf16_bits;
 use strassen::nn;
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader};
-use strassen::{Error, Result};
+use strassen::{DenoiseGeometry, Error, Result};
 use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_components::rope::persist_rope;
 use tensorfs::store::Checkpoint;
@@ -50,11 +54,15 @@ use crate::media_io::{
     query_engine_free_vram, record_edit_reference_index, release_engine_ephemera_only,
 };
 use crate::minimax_h3_app::resize_rgb8;
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
+};
 use crate::sdxl_app::deterministic_gaussian_f32;
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
+use crate::server::{
+    GeneratedImage, GenerationParams, OutputSchema, parse_generation_params, send_progress_frame,
+};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
-#[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use krea_2::{Krea2Config, Krea2Transformer2DModel, Krea2Vae, krea2_vae_config};
@@ -1508,7 +1516,7 @@ fn encode_krea2_conditioning(
 /// requests with matching geometry without VAE encode/decode ever resizing denoising scratch.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
-fn execute_krea2_with_ctx<W: Write + Send>(
+fn execute_krea2_with_ctx<W: Write + Send + ?Sized>(
     request_id: &str,
     engine: Arc<Engine>,
     pipeline: &mut Krea2Pipeline,
@@ -1968,113 +1976,427 @@ pub(crate) fn build_krea2_warm_key(
 /// Field declaration order is safety-critical: `pipeline` (which owns the cached `StepGraph`
 /// and persistent staging buffers) MUST drop before `denoise_ctx` (scratch arena) and `engine`.
 #[cfg(feature = "cuda")]
-pub(crate) struct WarmKrea2Runner {
+pub struct WarmKrea2Runner {
     pipeline: Krea2Pipeline,
     denoise_ctx: StepCtx,
     active_adapters: Vec<WarmAdapterKey>,
     engine: Arc<Engine>,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmKrea2Runner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        let _ = self.engine.sync_compute();
-        self.pipeline.clear_graph_cache();
-        self.engine.release_ephemeral_buffers();
-        self.engine.reclaim_own_vmm_weights();
+#[cfg(not(feature = "cuda"))]
+pub struct WarmKrea2Runner {
+    _unused: (),
+}
+
+impl Runner for WarmKrea2Runner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            vec![Arc::clone(&self.engine)]
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engines().iter().any(|e| e.use_vmm_streaming())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            self.denoise_ctx
+                .set_loras(set.unwrap_or_else(LoraSet::empty_arc));
+            self.pipeline.clear_graph_cache();
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = set;
+        }
+        Ok(())
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            let _ = self.engine.sync_compute();
+            self.pipeline.clear_graph_cache();
+            self.engine.release_ephemeral_buffers();
+            self.engine.reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::Krea2`.
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
-    request_id: &str,
-    primary_checkpoint: Arc<Checkpoint>,
-    vae_checkpoint: Option<Arc<Checkpoint>>,
-    adapter_slots: &[Krea2AdapterSlot],
-    warm_cache: &ConstructionWarmCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    params: &GenerationParams,
-    extras: &Krea2RequestExtras,
-    llm_cfg: &LlmClientConfig,
-    llm_cache: Option<&SharedLlmClientCache>,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, bool, u64)> {
-    let vae_source = vae_checkpoint
-        .or_else(|| {
-            primary_checkpoint
-                .header()
-                .component("vae")
-                .is_some()
-                .then(|| Arc::clone(&primary_checkpoint))
-        })
-        .ok_or_else(|| {
-            Error::Config(
-                "Krea 2 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
-                    .into(),
-            )
-        })?;
+/// Strict serde wire schema for `krea2` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct Krea2WireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    negative_prompt: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    megapixels: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    steps: Option<Value>,
+    #[serde(default)]
+    num_inference_steps: Option<Value>,
+    #[serde(default)]
+    guidance: Option<Value>,
+    #[serde(default)]
+    guidance_scale: Option<Value>,
+    #[serde(default)]
+    turbo: Option<Value>,
+    #[serde(default)]
+    num_images: Option<Value>,
+    #[serde(default)]
+    batch_size: Option<Value>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    init_image: Option<Value>,
+    #[serde(default)]
+    denoise: Option<Value>,
+    #[serde(default)]
+    control: Option<Value>,
+    #[serde(default)]
+    control_mode: Option<Value>,
+    #[serde(default)]
+    mode: Option<Value>,
+    #[serde(default)]
+    control_image: Option<Value>,
+    #[serde(default)]
+    mask: Option<Value>,
+    #[serde(default)]
+    mask_image: Option<Value>,
+    #[serde(default)]
+    inpaint_mask: Option<Value>,
+    #[serde(default)]
+    reference_images: Option<Value>,
+    #[serde(default)]
+    references: Option<Value>,
+    #[serde(default)]
+    pictures: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
+}
 
-    let requested_adapters = krea2_adapter_keys(adapter_slots);
-    let quant_policy = QuantPolicy::auto();
-    let warm_key = build_krea2_warm_key(
-        device,
-        vram_budget_bytes,
-        &primary_checkpoint.id().sha256,
-        &vae_source.id().sha256,
-        quant_policy.clone(),
-    );
+fn check_krea2_retired_fields(payload: &Value) -> std::result::Result<(), String> {
+    if payload
+        .as_object()
+        .is_some_and(|o| o.contains_key("keep_unchanged"))
+    {
+        return Err(
+            "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
 
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::Krea2(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::Krea2(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmKrea2Runner> {
-            let engine = Engine::cuda(
-                EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
-            )?;
+/// Strongly-typed `krea2` request parsed and validated by [`Krea2App`].
+#[derive(Debug, Clone)]
+pub struct Krea2AppRequest {
+    pub params: GenerationParams,
+    pub extras: Krea2RequestExtras,
+}
 
-            let dit_comp = primary_checkpoint
+impl<'de> Deserialize<'de> for Krea2AppRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["profile", "attention_backend", "attention_kernel"],
+        );
+        check_krea2_retired_fields(&sanitized).map_err(serde::de::Error::custom)?;
+        let _wire: Krea2WireRequest = serde_json::from_value(sanitized.clone())
+            .map_err(serde::de::Error::custom)?;
+        let extras =
+            Krea2RequestExtras::from_payload(&sanitized, "generate", &StagedInputs::empty())
+                .map_err(serde::de::Error::custom)?;
+        let params =
+            parse_generation_params(&sanitized, "generate", ModelFamily::Krea2, "krea-2")
+                .map_err(serde::de::Error::custom)?;
+        Ok(Self { params, extras })
+    }
+}
+
+/// `ModelApp` implementation for `krea2` (`cr-362`).
+pub struct Krea2App;
+
+const KREA2_COMMON_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "negative_prompt",
+    "aspect_ratio",
+    "megapixels",
+    "width",
+    "height",
+    "seed",
+    "steps",
+    "num_inference_steps",
+    "guidance",
+    "guidance_scale",
+    "turbo",
+    "num_images",
+    "batch_size",
+    "image",
+    "init_image",
+    "denoise",
+    "control",
+    "control_mode",
+    "mode",
+    "control_image",
+    "mask",
+    "mask_image",
+    "inpaint_mask",
+    "reference_images",
+    "references",
+    "pictures",
+    "output_format",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const KREA2_ENTRYPOINTS: &[EntrypointSchema] = &[
+    EntrypointSchema {
+        name: "generate",
+        aliases: &[""],
+        fields: KREA2_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "generate_turbo",
+        aliases: &[],
+        fields: KREA2_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "image",
+        aliases: &[],
+        fields: KREA2_COMMON_FIELDS,
+    },
+];
+
+impl ModelApp for Krea2App {
+    const FAMILY: &'static str = "krea2";
+    type Request = Krea2AppRequest;
+    type Runner = WarmKrea2Runner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: KREA2_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        check_krea2_retired_fields(&normalized)?;
+        let _wire: Krea2WireRequest = serde_json::from_value(normalized.clone())
+            .map_err(|e| format!("invalid krea2 request: {e}"))?;
+        let extras = Krea2RequestExtras::from_payload(&normalized, entrypoint, staged)?;
+        let params = parse_generation_params(
+            &normalized,
+            entrypoint,
+            ModelFamily::Krea2,
+            meta.variant_name,
+        )?;
+        if matches!(meta.output_schema, Some(OutputSchema::Single(_))) && params.num_images > 1 {
+            return Err(format!(
+                "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                entrypoint, params.num_images
+            ));
+        }
+        let pre_encode_query = if extras.reference_images.is_empty()
+            && extras.control_image.is_none()
+            && extras.init_image.is_none()
+        {
+            Some(LlmHiddenStateQuery::krea2_qwen3_vl_with_pictures(
+                &params.prompt,
+                Vec::new(),
+                false,
+                None,
+            ))
+        } else {
+            None
+        };
+        let adjustments = params.adjustments.clone();
+        Ok((
+            Krea2AppRequest { params, extras },
+            adjustments,
+            pre_encode_query,
+        ))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.extras.resolve_inputs(staged)
+    }
+
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        Some(
+            DenoiseGeometry::image(req.params.width, req.params.height)
+                .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
+                .with_reference_tokens(crate::server::estimate_reference_tokens(
+                    req.params.width,
+                    req.params.height,
+                    req.extras.reference_images.len() as u32,
+                )),
+        )
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = BTreeMap::new();
+        features.insert("width".into(), Value::from(req.params.width));
+        features.insert("height".into(), Value::from(req.params.height));
+        features.insert("steps".into(), Value::from(req.params.steps));
+        features.insert(
+            "guidance_scale".into(),
+            Value::from(req.params.guidance_scale),
+        );
+        features.insert("seed".into(), Value::from(req.params.seed));
+        features.insert("num_images".into(), Value::from(req.params.num_images));
+        features.insert("turbo".into(), Value::from(req.params.turbo));
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref ar) = req.params.aspect_ratio {
+            features.insert("aspect_ratio".into(), Value::from(ar.as_str()));
+        }
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        features.insert(
+            "output_format".into(),
+            Value::from(req.extras.output_format.as_str()),
+        );
+        features.insert(
+            "reference_count".into(),
+            Value::from(req.extras.reference_images.len()),
+        );
+        if req.extras.has_edit_target {
+            features.insert("edit_preserve".into(), Value::from(true));
+        }
+        features
+    }
+
+    fn key(bind: &AppBinding<'_>, req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        let (active_dit, active_vae) = bind.select_dit_and_vae(req.params.turbo);
+        let vae_source = active_vae.unwrap_or_else(|| Arc::clone(&active_dit));
+        build_krea2_warm_key(
+            ctx.device,
+            ctx.vram_budget_bytes,
+            &active_dit.id().sha256,
+            &vae_source.id().sha256,
+            QuantPolicy::auto(),
+        )
+    }
+
+    fn load(bind: &AppBinding<'_>, key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            let active_dit = bind
+                .find_checkpoint_by_sha(&key.primary_sha256)
+                .unwrap_or_else(|| Arc::clone(&bind.primary_checkpoint));
+            let vae_source = bind
+                .find_checkpoint_by_sha(&key.vae_sha256)
+                .filter(|ck| ck.header().component("vae").is_some())
+                .or_else(|| {
+                    active_dit
+                        .header()
+                        .component("vae")
+                        .is_some()
+                        .then(|| Arc::clone(&active_dit))
+                })
+                .or_else(|| {
+                    bind.vae_checkpoint
+                        .as_ref()
+                        .filter(|ck| ck.header().component("vae").is_some())
+                        .cloned()
+                })
+                .ok_or_else(|| {
+                    Error::Config(
+                        "Krea 2 checkpoint is missing required `vae` component and no companion VAE binding was provided in Load.models"
+                            .into(),
+                    )
+                })?;
+
+            let dit_comp = active_dit
                 .component("transformer")
                 .map_err(|e| Error::Weights(e.to_string()))?;
             let dit_cfg = Krea2Config::from_component(dit_comp)
                 .map_err(|e| Error::Config(e.to_string()))?;
-            let dit_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(&primary_checkpoint),
-                "transformer",
-                quant_policy,
-            )?
-            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-            let mut transformer = Krea2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
-
-            let (lora_set, img_in_override) =
-                load_krea2_adapters(&engine, dit_cfg.dim, adapter_slots)?;
-            transformer.set_img_in_override(img_in_override)?;
-
             let vae_comp = vae_source
                 .component("vae")
                 .map_err(|e| Error::Weights(e.to_string()))?;
             let vae_cfg = QwenImage21VaeConfig::from_component(vae_comp)
                 .unwrap_or_else(|_| krea2_vae_config());
+
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
+            )?;
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&active_dit),
+                "transformer",
+                QuantPolicy::auto(),
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let transformer = Krea2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
+
             let vae_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
                 vae_source,
@@ -2085,58 +2407,110 @@ pub(crate) fn run_krea2_real_gpu_pipeline<W: Write + Send>(
                 .map_err(|e| Error::Weights(format!("Krea 2 VAE load failed: {e}")))?;
 
             let pipeline = Krea2Pipeline::new(transformer, Some(vae));
-            let init_attn_policy = extras.resolve_attention_policy(engine.arch())?;
+            let init_attn_policy = crate::resolve_image_attention_policy(
+                InferenceProfile::Quality,
+                None,
+                engine.arch(),
+            )?;
             let denoise_ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024 * 1024)?
                 .with_quant_policy(QuantPolicy::auto())
                 .with_attn_policy(init_attn_policy)
-                .with_loras(lora_set);
+                .with_loras(LoraSet::empty_arc());
             Ok(WarmKrea2Runner {
                 pipeline,
                 denoise_ctx,
-                active_adapters: requested_adapters.clone(),
+                active_adapters: Vec::new(),
                 engine,
             })
-        },
-    )?;
-    if lease.active_adapters != requested_adapters {
-        let warm = &mut *lease;
-        let dim = warm.pipeline.transformer.config.dim;
-        let (lora_set, img_in_override) =
-            load_krea2_adapters(&warm.engine, dim, adapter_slots)?;
-        warm.denoise_ctx.set_loras(lora_set);
-        warm.pipeline
-            .transformer
-            .set_img_in_override(img_in_override)?;
-        warm.pipeline.clear_graph_cache();
-        warm.active_adapters = requested_adapters;
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, key, ctx);
+            Err(Error::Unsupported(
+                "Krea 2 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
     }
 
-    // Rebind the per-request cancellation token while preserving the exact same `ScratchArena`
-    // (`arena_id` + scratch VA) so cached `StepGraph`s replay on Step 0 of warm requests!
-    lease.denoise_ctx.set_cancel(Arc::clone(&cancel_flag));
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let bind = ctx.binding();
+            let (active_dit, _) = bind.select_dit_and_vae(req.params.turbo);
+            let adapter_slots =
+                extract_krea2_adapter_slots(&active_dit, bind.active_slots(), &req.extras);
+            let requested_adapters = krea2_adapter_keys(&adapter_slots);
+            if runner.active_adapters != requested_adapters {
+                let dim = runner.pipeline.transformer.config.dim;
+                let (lora_set, img_in_override) =
+                    load_krea2_adapters(&runner.engine, dim, &adapter_slots)?;
+                runner.denoise_ctx.set_loras(lora_set);
+                runner
+                    .pipeline
+                    .transformer
+                    .set_img_in_override(img_in_override)?;
+                runner.pipeline.clear_graph_cache();
+                runner.active_adapters = requested_adapters;
+            }
 
-    // Register the active engine while leased so `ensure_vram_for_llm_load` and
-    // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
-    let _incoming_engine_guard =
-        llm_cache.map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&lease.engine)));
+            let cancel_flag = ctx.cancel_token();
+            // Rebind the per-request cancellation token while preserving the exact same
+            // `ScratchArena` (`arena_id` + scratch VA) so cached `StepGraph`s replay on Step 0!
+            runner.denoise_ctx.set_cancel(Arc::clone(&cancel_flag));
 
-    let res = {
-        let warm = &mut *lease;
-        execute_krea2_with_ctx(
-            request_id,
-            Arc::clone(&warm.engine),
-            &mut warm.pipeline,
-            Some(&mut warm.denoise_ctx),
-            params,
-            extras,
-            llm_cfg,
-            llm_cache,
-            cancel_flag,
-            writer,
-        )
-    };
-    lease.finish_result(&res);
-    res
+            let llm_cfg = ctx
+                .llm_cfg()
+                .ok_or_else(|| Error::Config("Krea 2 RunCtx missing llm_cfg".into()))?
+                .clone();
+            let llm_cache = ctx.llm_cache();
+            let _incoming_engine_guard = llm_cache
+                .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(&runner.engine)));
+
+            let request_id = ctx.request_id().to_owned();
+            let (images, cancelled, peak_vram_bytes) = execute_krea2_with_ctx(
+                &request_id,
+                Arc::clone(&runner.engine),
+                &mut runner.pipeline,
+                Some(&mut runner.denoise_ctx),
+                &req.params,
+                &req.extras,
+                &llm_cfg,
+                llm_cache,
+                cancel_flag,
+                ctx.writer_mut(),
+            )?;
+            if cancelled {
+                return Ok(AppOutputs::Cancelled { peak_vram_bytes });
+            }
+            let (out_w, out_h) = images
+                .first()
+                .map_or((req.params.width, req.params.height), |img| {
+                    (img.width, img.height)
+                });
+            Ok(AppOutputs::GeneratedImages {
+                images,
+                format: req.extras.output_format,
+                prompt: req.params.prompt,
+                width: out_w,
+                height: out_h,
+                steps: req.params.steps,
+                guidance_scale: req.params.guidance_scale,
+                seed: req.params.seed,
+                peak_vram_bytes,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "Krea 2 requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

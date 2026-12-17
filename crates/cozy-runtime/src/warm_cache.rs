@@ -1223,17 +1223,7 @@ macro_rules! define_warm_runner {
 define_warm_runner! {
     ModelApp(crate::model_app::WarmModelAppRunner),
     #[cfg(feature = "cuda")]
-    PH3Image(crate::p_h3_image_app::WarmPH3ImageRunner),
-    #[cfg(feature = "cuda")]
-    Krea2(crate::krea2_app::WarmKrea2Runner),
-    #[cfg(feature = "cuda")]
-    MossImage(crate::moss_image_app::WarmMossImageRunner),
-    #[cfg(feature = "cuda")]
-    Ideogram46(crate::ideogram_4_6_app::WarmIdeogram46Runner),
-    #[cfg(feature = "cuda")]
     HyNomas(crate::hy_nomas_app::WarmHyNomasRunner),
-    #[cfg(feature = "cuda")]
-    MinimaxH3Image(crate::minimax_h3_image_app::WarmMinimaxH3ImageRunner),
     #[cfg(feature = "cuda")]
     MinimaxH3(crate::minimax_h3_app::WarmMinimaxH3Runner),
     #[cfg(feature = "cuda")]
@@ -1242,8 +1232,6 @@ define_warm_runner! {
     Kandinsky6(crate::kandinsky_6_app::WarmKandinsky6Runner),
     #[cfg(feature = "cuda")]
     RelayVsr(crate::relayvsr_app::WarmRelayVsrRunner),
-    #[cfg(feature = "cuda")]
-    HunyuanImage3(crate::hunyuan_image_3_app::WarmHunyuanImage3Runner),
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]

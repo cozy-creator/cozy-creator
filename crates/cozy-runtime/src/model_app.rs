@@ -184,15 +184,20 @@ pub fn validate_package_interface_against_info(
         let Some(name) = func.get("name").and_then(Value::as_str) else {
             continue;
         };
-        // Host-owned derive/quantize entrypoints (`accelerator: false` or `cozy_runtime.derive.recipes`)
-        // are dispatched by `ExecutorSession::on_invoke_quantize`, not by the `ModelApp`.
-        let is_host_quantize = name == "quantize"
+        // Host-owned derive/quantize and package lane-builder entrypoints (`accelerator: false`,
+        // `cozy_runtime.derive.*`, `*.lanes`, or `weights_outputs` producing model manifests) are
+        // not inference entrypoints dispatched by `ModelApp`.
+        let is_weights_derive = name == "quantize"
+            || func
+                .get("weights_outputs")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
             || func
                 .get("invocable")
                 .and_then(|inv| inv.get("module"))
                 .and_then(Value::as_str)
-                .is_some_and(|m| m.starts_with("cozy_runtime.derive."));
-        if is_host_quantize {
+                .is_some_and(|m| m.starts_with("cozy_runtime.derive.") || m.ends_with(".lanes"));
+        if is_weights_derive {
             continue;
         }
         let declared: Vec<String> = func
@@ -281,9 +286,12 @@ pub struct AppBinding<'a> {
     pub primary_checkpoint: Arc<Checkpoint>,
     pub vae_checkpoint: Option<Arc<Checkpoint>>,
     pub vae_explicit: bool,
+    pub text_connector_checkpoint: Option<Arc<Checkpoint>>,
     pub slots: Vec<(&'a str, Arc<Checkpoint>)>,
     /// Optional per-slot TensorFS store paths matching `LoadedSlot.store_path`.
     pub slot_store_paths: BTreeMap<&'a str, Option<&'a Path>>,
+    /// Optional per-slot snapshot paths matching `LoadedSlot.snapshot_path`.
+    pub slot_snapshot_paths: BTreeMap<&'a str, Option<&'a Path>>,
     /// Slot names explicitly unbound on this `Invoke` (`invoke.sources.get(k) == Some("")`).
     pub unbound_slots: BTreeSet<String>,
     pub tokenizer: Option<Arc<Tokenizer>>,
@@ -292,6 +300,7 @@ pub struct AppBinding<'a> {
     pub upsampler_binding: Option<&'a (PathBuf, Option<PathBuf>, String)>,
     pub edit_upsampler_binding: Option<&'a (PathBuf, Option<PathBuf>, String)>,
     pub expander_binding: Option<&'a (PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)>,
+    pub magic_prompt_lora_binding: Option<&'a (PathBuf, Option<PathBuf>, String, Arc<Checkpoint>)>,
     pub store_root: Option<&'a Path>,
     pub invoke_sources: &'a BTreeMap<String, String>,
     pub invoke_store: Option<&'a Path>,
@@ -394,6 +403,26 @@ impl AppBinding<'_> {
         self.slot_store_paths.values().copied().flatten().next()
     }
 
+    /// Return the `(snapshot_path, store_path)` recorded for the bound slot backing
+    /// `self.primary_checkpoint`, if any (used by embedded prompt-upsampler fallbacks such as
+    /// `p-h3-image`).
+    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+    pub fn primary_snapshot_and_store(&self) -> Option<(PathBuf, Option<PathBuf>)> {
+        self.slots.iter().find_map(|(k, ck)| {
+            let same_ckpt = Arc::ptr_eq(ck, &self.primary_checkpoint)
+                || ck.id().sha256 == self.primary_checkpoint.id().sha256;
+            if !same_ckpt {
+                return None;
+            }
+            let snap = self.slot_snapshot_paths.get(k).copied().flatten()?;
+            let store = self
+                .slot_store_path(k)
+                .or(self.store_root)
+                .map(Path::to_path_buf);
+            Some((snap.to_path_buf(), store))
+        })
+    }
+
     /// Lazily open any bound per-invoke `weights: true` checkpoints delivered in `invoke_sources`
     /// (such as `on_demand` prompt expanders), skipping slots already bound or marked unbound.
     #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
@@ -448,6 +477,9 @@ pub struct RunCtx<'a> {
     binding: &'a AppBinding<'a>,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: Option<&'a SharedFlux2VaeCache>,
+    target_devices: &'a [i32],
+    #[cfg(feature = "cuda")]
+    ulysses_runtime: Option<Arc<crate::ulysses_runtime::UlyssesRuntime>>,
     llm_cfg: Option<&'a LlmClientConfig>,
     llm_cache: Option<&'a SharedLlmClientCache>,
     precomputed_override: Option<&'a Path>,
@@ -475,6 +507,9 @@ impl<'a> RunCtx<'a> {
             binding,
             #[cfg(any(feature = "cuda", feature = "metal"))]
             shared_flux2_vae: None,
+            target_devices: &[],
+            #[cfg(feature = "cuda")]
+            ulysses_runtime: None,
             llm_cfg: None,
             llm_cache: None,
             precomputed_override: None,
@@ -484,6 +519,20 @@ impl<'a> RunCtx<'a> {
     #[cfg(any(feature = "cuda", feature = "metal"))]
     pub fn with_shared_flux2_vae(mut self, cache: &'a SharedFlux2VaeCache) -> Self {
         self.shared_flux2_vae = Some(cache);
+        self
+    }
+
+    pub fn with_target_devices(mut self, target_devices: &'a [i32]) -> Self {
+        self.target_devices = target_devices;
+        self
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn with_ulysses_runtime(
+        mut self,
+        runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
+    ) -> Self {
+        self.ulysses_runtime = Some(runtime);
         self
     }
 
@@ -523,6 +572,17 @@ impl<'a> RunCtx<'a> {
     #[inline]
     pub fn shared_flux2_vae(&self) -> Option<&'a SharedFlux2VaeCache> {
         self.shared_flux2_vae
+    }
+
+    #[inline]
+    pub fn target_devices(&self) -> &'a [i32] {
+        self.target_devices
+    }
+
+    #[cfg(feature = "cuda")]
+    #[inline]
+    pub fn ulysses_runtime(&self) -> Option<Arc<crate::ulysses_runtime::UlyssesRuntime>> {
+        self.ulysses_runtime.clone()
     }
 
     #[inline]
@@ -965,9 +1025,10 @@ impl AppRegistry {
         }
     }
 
-    /// Build the default runtime registry populated with all Wave-1 + Wave-2A migrated `ModelApp`
-    /// families (`bi-ref-net`, `upscale-dat2`, `flux2`, `face-identity`, `sdxl`, `anima`,
-    /// `fibo-2`, `flux3-klein`, `hidream-o1`, `qwen-image-2`).
+    /// Build the default runtime registry populated with all Wave-1 + Wave-2A + Wave-2B migrated
+    /// `ModelApp` families (16 total: `bi-ref-net`, `upscale-dat2`, `flux2`, `face-identity`,
+    /// `sdxl`, `anima`, `fibo-2`, `flux3-klein`, `hidream-o1`, `qwen-image-2`, `hunyuan-image-3`,
+    /// `ideogram-4-6`, `krea2`, `moss-image`, `p-h3-image`, `minimax-h3-image`).
     pub fn default_builtin() -> Self {
         let mut reg = Self::new();
         reg.register(crate::birefnet_app::BiRefNetApp);
@@ -980,6 +1041,12 @@ impl AppRegistry {
         reg.register(crate::flux3_klein_app::Flux3KleinApp);
         reg.register(crate::hidream_o1_app::HiDreamO1App);
         reg.register(crate::qwen_image_2_app::QwenImage2App);
+        reg.register(crate::hunyuan_image_3_app::HunyuanImage3App);
+        reg.register(crate::ideogram_4_6_app::Ideogram46App);
+        reg.register(crate::krea2_app::Krea2App);
+        reg.register(crate::moss_image_app::MossImageApp);
+        reg.register(crate::p_h3_image_app::PH3ImageApp);
+        reg.register(crate::minimax_h3_image_app::MinimaxH3ImageApp);
         reg
     }
 
@@ -1329,8 +1396,10 @@ mod tests {
             primary_checkpoint: ck,
             vae_checkpoint: None,
             vae_explicit: false,
+            text_connector_checkpoint: None,
             slots: Vec::new(),
             slot_store_paths: BTreeMap::new(),
+            slot_snapshot_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
             tokenizer: None,
             tokenizer_2: None,
@@ -1338,6 +1407,7 @@ mod tests {
             upsampler_binding: None,
             edit_upsampler_binding: None,
             expander_binding: None,
+            magic_prompt_lora_binding: None,
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
@@ -1603,8 +1673,10 @@ mod tests {
             primary_checkpoint: Arc::clone(&full_ck),
             vae_checkpoint: Some(Arc::clone(&full_ck)),
             vae_explicit: false,
+            text_connector_checkpoint: None,
             slots: slots.clone(),
             slot_store_paths: BTreeMap::new(),
+            slot_snapshot_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
             tokenizer: None,
             tokenizer_2: None,
@@ -1612,6 +1684,7 @@ mod tests {
             upsampler_binding: None,
             edit_upsampler_binding: None,
             expander_binding: None,
+            magic_prompt_lora_binding: None,
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
@@ -1631,8 +1704,10 @@ mod tests {
             primary_checkpoint: Arc::clone(&full_ck),
             vae_checkpoint: Some(Arc::clone(&full_ck)),
             vae_explicit: false,
+            text_connector_checkpoint: None,
             slots: slots.clone(),
             slot_store_paths: BTreeMap::new(),
+            slot_snapshot_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::from(["image.models.full".to_owned()]),
             tokenizer: None,
             tokenizer_2: None,
@@ -1640,6 +1715,7 @@ mod tests {
             upsampler_binding: None,
             edit_upsampler_binding: None,
             expander_binding: None,
+            magic_prompt_lora_binding: None,
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
@@ -1660,8 +1736,10 @@ mod tests {
             primary_checkpoint: Arc::clone(&model_ck),
             vae_checkpoint: Some(Arc::clone(&explicit_vae_ck)),
             vae_explicit: true,
+            text_connector_checkpoint: None,
             slots: slots_with_vae.clone(),
             slot_store_paths: BTreeMap::new(),
+            slot_snapshot_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::new(),
             tokenizer: None,
             tokenizer_2: None,
@@ -1669,6 +1747,7 @@ mod tests {
             upsampler_binding: None,
             edit_upsampler_binding: None,
             expander_binding: None,
+            magic_prompt_lora_binding: None,
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
@@ -1683,8 +1762,10 @@ mod tests {
                 primary_checkpoint: Arc::clone(&model_ck),
                 vae_checkpoint: Some(Arc::clone(&explicit_vae_ck)),
                 vae_explicit: true,
+                text_connector_checkpoint: None,
                 slots: slots_with_vae.clone(),
                 slot_store_paths: BTreeMap::new(),
+                slot_snapshot_paths: BTreeMap::new(),
                 unbound_slots: BTreeSet::from([unbound_key.to_owned()]),
                 tokenizer: None,
                 tokenizer_2: None,
@@ -1692,6 +1773,7 @@ mod tests {
                 upsampler_binding: None,
                 edit_upsampler_binding: None,
                 expander_binding: None,
+                magic_prompt_lora_binding: None,
                 store_root: None,
                 invoke_sources: &empty_sources,
                 invoke_store: None,
@@ -1713,11 +1795,13 @@ mod tests {
             primary_checkpoint: Arc::clone(&dit_no_vae_ck),
             vae_checkpoint: Some(Arc::clone(&fallback_vae_ck)),
             vae_explicit: true,
+            text_connector_checkpoint: None,
             slots: vec![
                 ("image.models.model", Arc::clone(&dit_no_vae_ck)),
                 ("image.models.vae", Arc::clone(&explicit_vae_ck)),
             ],
             slot_store_paths: BTreeMap::new(),
+            slot_snapshot_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::from(["vae".to_owned()]),
             tokenizer: None,
             tokenizer_2: None,
@@ -1725,6 +1809,7 @@ mod tests {
             upsampler_binding: None,
             edit_upsampler_binding: None,
             expander_binding: None,
+            magic_prompt_lora_binding: None,
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
@@ -1741,8 +1826,10 @@ mod tests {
             primary_checkpoint: Arc::clone(&model_ck),
             vae_checkpoint: None,
             vae_explicit: false,
+            text_connector_checkpoint: None,
             slots: Vec::new(),
             slot_store_paths: BTreeMap::new(),
+            slot_snapshot_paths: BTreeMap::new(),
             unbound_slots: BTreeSet::from([
                 "image.models.upsampler".to_owned(),
                 "generate.models.edit_upsampler".to_owned(),
@@ -1754,6 +1841,7 @@ mod tests {
             upsampler_binding: None,
             edit_upsampler_binding: None,
             expander_binding: None,
+            magic_prompt_lora_binding: None,
             store_root: None,
             invoke_sources: &empty_sources,
             invoke_store: None,
@@ -1834,7 +1922,14 @@ mod tests {
             "flux3-klein",
             "hidream-o1",
             "qwen-image-2",
+            "hunyuan-image-3",
+            "ideogram-4-6",
+            "krea2",
+            "moss-image",
+            "p-h3-image",
+            "minimax-h3-image",
         ];
+        assert_eq!(reg.families().len(), expected_families.len());
         for fam in expected_families {
             assert!(reg.contains(fam), "expected family `{fam}` registered in AppRegistry");
         }
@@ -1882,6 +1977,12 @@ mod tests {
             "flux-2.json",
             "flux.3-klein.json",
             "hidream-o1.json",
+            "hunyuan-image-3.json",
+            "ideogram-4-6.json",
+            "krea-2.json",
+            "minimax-h3-image.json",
+            "moss-image.json",
+            "p-h3-image.json",
             "qwen-image-2.json",
             "rmbg-3.json",
             "sdxl.json",
@@ -2055,5 +2156,293 @@ mod tests {
             qwen_err.contains("<edit:name>"),
             "expected Qwen-Image 2.1 retired keep_unchanged message, got: {qwen_err}"
         );
+    }
+
+    #[test]
+    fn wave2b_apps_enforce_host_envelope_deny_unknown_fields_denoise_geometry_and_pre_encode() {
+        let reg = AppRegistry::default_builtin();
+        let staged = StagedInputs::empty();
+
+        // 1. All 6 Wave 2B image families accept HOST_ENVELOPE_FIELDS + attention_kernel_pin,
+        //    refuse arbitrary unknown fields (`deny_unknown_fields`), refuse Rule #2 retired
+        //    `keep_unchanged`, populate exact DenoiseGeometry, and match legacy pre_encode_query.
+        let cases: &[(&str, &str, &str, &str, u32, bool)] = &[
+            (
+                "hunyuan-image-3",
+                "hunyuan_image_3:app",
+                "hunyuan-image-3.0",
+                "generate",
+                flux_2::FLUX2_MAX_TEXT_TOKENS,
+                false,
+            ),
+            (
+                "ideogram-4-6",
+                "ideogram_4_6:app",
+                "ideogram-4.6",
+                "generate",
+                flux_2::FLUX2_MAX_TEXT_TOKENS,
+                true,
+            ),
+            (
+                "krea2",
+                "krea_2:app",
+                "krea-2-dev",
+                "generate",
+                flux_2::FLUX2_MAX_TEXT_TOKENS,
+                true,
+            ),
+            (
+                "moss-image",
+                "moss_image:app",
+                "moss-image",
+                "generate",
+                flux_2::FLUX2_MAX_TEXT_TOKENS,
+                false,
+            ),
+            (
+                "p-h3-image",
+                "p_h3_image:app",
+                "p-h3-image",
+                "generate",
+                128,
+                true,
+            ),
+            (
+                "minimax-h3-image",
+                "minimax_h3_image:app",
+                "minimax-h3-image",
+                "generate",
+                128,
+                true,
+            ),
+        ];
+
+        for &(family, app_name, variant, ep, expected_txt_tokens, expects_t2i_pre_encode) in cases {
+            let app = reg.get(family).unwrap_or_else(|| panic!("{family} registered"));
+            let meta = PrepareMeta {
+                application: app_name,
+                variant_name: variant,
+                block_count: 1,
+                residency_mode: None,
+                output_schema: None,
+            };
+            let mut payload = json!({
+                "prompt": "a handmade stoneware mug on a sunlit counter",
+                "width": 1024,
+                "height": 1024,
+                "lora_mode": "bake",
+                "face_identity": "off",
+            });
+            crate::server::ExecutorSession::apply_attention_kernel_pin(&mut payload, "profile=fast");
+            let prep = app
+                .parse_prepared(ep, &payload, &staged, &meta)
+                .unwrap_or_else(|e| panic!("{family} rejected valid payload + host envelope: {e}"));
+            assert_eq!(
+                prep.geometry,
+                Some(DenoiseGeometry::image(1024, 1024).with_text_tokens(expected_txt_tokens)),
+                "{family} DenoiseGeometry mismatch"
+            );
+            assert_eq!(
+                prep.pre_encode_query.is_some(),
+                expects_t2i_pre_encode,
+                "{family} T2I pre_encode_query mismatch"
+            );
+
+            // Arbitrary unknown field is refused loudly.
+            let err = app
+                .parse_prepared(ep, &json!({"prompt": "hi", "rogue_field": 123}), &staged, &meta)
+                .err()
+                .unwrap_or_else(|| panic!("{family} must reject unknown field"));
+            assert!(
+                err.contains("rogue_field") || err.contains("unknown field"),
+                "{family} unexpected unknown-field error: {err}"
+            );
+
+            // Rule #2 retired `keep_unchanged` refusal preserved across all 6 families.
+            let ku_err = app
+                .parse_prepared(
+                    ep,
+                    &json!({"prompt": "hi", "keep_unchanged": true}),
+                    &staged,
+                    &meta,
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{family} must refuse retired keep_unchanged"));
+            assert!(
+                ku_err.contains("<edit:name>"),
+                "{family} expected retired keep_unchanged message, got: {ku_err}"
+            );
+        }
+
+        // 2. Ideogram 4.6: preserves `edit_frame`, disables `pre_encode_query` when
+        //    `magic_prompt=true`, and refuses retired `snapback` / `diff_snapback` (Rule #2).
+        let ideo = reg.get("ideogram-4-6").expect("ideogram-4-6 registered");
+        let ideo_meta = PrepareMeta {
+            application: "ideogram_4_6:app",
+            variant_name: "ideogram-4.6",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let ideo_prep = ideo
+            .parse_prepared(
+                "generate",
+                &json!({
+                    "prompt": "editorial portrait",
+                    "magic_prompt": true,
+                    "edit_frame": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.5}
+                }),
+                &staged,
+                &ideo_meta,
+            )
+            .expect("ideogram-4-6 edit_frame + magic_prompt");
+        assert!(
+            ideo_prep.pre_encode_query.is_none(),
+            "ideogram-4-6 must skip pre-encode when magic_prompt=true"
+        );
+        let ideo_req = ideo_prep
+            .request
+            .downcast_ref::<crate::ideogram_4_6_app::Ideogram46AppRequest>()
+            .expect("Ideogram46AppRequest");
+        assert!(
+            ideo_req.extras.edit_frame.is_some(),
+            "edit_frame must NOT be stripped from ideogram-4-6"
+        );
+        for retired in ["snapback", "diff_snapback"] {
+            let err = ideo
+                .parse_prepared(
+                    "generate",
+                    &json!({"prompt": "hi", retired: 0.25}),
+                    &staged,
+                    &ideo_meta,
+                )
+                .err()
+                .unwrap_or_else(|| panic!("ideogram-4-6 must refuse retired {retired}"));
+            assert!(
+                err.contains("retired") || err.contains(retired),
+                "unexpected ideogram-4-6 retired error for {retired}: {err}"
+            );
+        }
+
+        // 3. Krea-2: skips pre_encode_query when references are supplied, and estimates reference
+        //    tokens in DenoiseGeometry.
+        let krea2 = reg.get("krea2").expect("krea2 registered");
+        let krea_meta = PrepareMeta {
+            application: "krea_2:app",
+            variant_name: "krea-2-dev",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let krea_ref_prep = krea2
+            .parse_prepared(
+                "generate",
+                &json!({
+                    "prompt": "restyle this subject",
+                    "width": 1024,
+                    "height": 1024,
+                    "references": [{"asset": "r1"}]
+                }),
+                &staged,
+                &krea_meta,
+            )
+            .expect("krea2 reference parse_prepared");
+        assert!(
+            krea_ref_prep.pre_encode_query.is_none(),
+            "krea2 must skip pre-encode when references are present"
+        );
+        assert_eq!(
+            krea_ref_prep.geometry,
+            Some(
+                DenoiseGeometry::image(1024, 1024)
+                    .with_text_tokens(flux_2::FLUX2_MAX_TEXT_TOKENS)
+                    .with_reference_tokens(crate::server::estimate_reference_tokens(1024, 1024, 1))
+            )
+        );
+
+        // 4. MOSS-Image: applies edit defaults (steps=30, guidance=4.0) when references are given
+        //    without explicit steps/guidance.
+        let moss = reg.get("moss-image").expect("moss-image registered");
+        let moss_meta = PrepareMeta {
+            application: "moss_image:app",
+            variant_name: "moss-image",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let moss_edit_prep = moss
+            .parse_prepared(
+                "edit",
+                &json!({
+                    "prompt": "turn into oil painting",
+                    "references": [{"asset": "r1"}]
+                }),
+                &staged,
+                &moss_meta,
+            )
+            .expect("moss-image edit parse_prepared");
+        let moss_req = moss_edit_prep
+            .request
+            .downcast_ref::<crate::moss_image_app::MossImageAppRequest>()
+            .expect("MossImageAppRequest");
+        assert_eq!(moss_req.params.steps, 30);
+        assert!((moss_req.params.guidance_scale - 4.0).abs() < 1e-6);
+
+        // 5. P-H3-Image & Minimax-H3-Image: preserve `edit_frame`, skip pre-encode when
+        //    `prompt_upsampling=true`, and report `parallel_degrees` accurately.
+        let ph3 = reg.get("p-h3-image").expect("p-h3-image registered");
+        let ph3_meta = PrepareMeta {
+            application: "p_h3_image:app",
+            variant_name: "p-h3-image",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let ph3_prep = ph3
+            .parse_prepared(
+                "generate",
+                &json!({
+                    "prompt": "sunlit botanical garden",
+                    "prompt_upsampling": true,
+                    "edit_frame": {"x": 0.0, "y": 0.0, "w": 0.8, "h": 0.8}
+                }),
+                &staged,
+                &ph3_meta,
+            )
+            .expect("p-h3-image prompt_upsampling + edit_frame");
+        assert!(ph3_prep.pre_encode_query.is_none());
+        let ph3_req = ph3_prep
+            .request
+            .downcast_ref::<crate::p_h3_image_app::PH3ImageRequest>()
+            .expect("PH3ImageRequest");
+        assert!(ph3_req.edit_frame.is_some());
+
+        let mh3 = reg.get("minimax-h3-image").expect("minimax-h3-image registered");
+        assert_eq!(mh3.info().parallel_degrees, &[1, 2, 4, 8]);
+        let mh3_meta = PrepareMeta {
+            application: "minimax_h3_image:app",
+            variant_name: "minimax-h3-image",
+            block_count: 1,
+            residency_mode: None,
+            output_schema: None,
+        };
+        let mh3_prep = mh3
+            .parse_prepared(
+                "generate",
+                &json!({
+                    "prompt": "editorial fashion studio shot",
+                    "prompt_upsampling": true,
+                    "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.6, "h": 0.6}
+                }),
+                &staged,
+                &mh3_meta,
+            )
+            .expect("minimax-h3-image prompt_upsampling + edit_frame");
+        assert!(mh3_prep.pre_encode_query.is_none());
+        let mh3_req = mh3_prep
+            .request
+            .downcast_ref::<crate::minimax_h3_image_app::MinimaxH3ImageRequest>()
+            .expect("MinimaxH3ImageRequest");
+        assert!(mh3_req.edit_frame.is_some());
     }
 }

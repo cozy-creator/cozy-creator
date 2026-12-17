@@ -13,6 +13,7 @@
 //! - Shared 4-for-1 [`minimax_h3::PH3ImageVaeBridge`] (`H3VaeEncoder` + `H3ViTDecoder(PH3Image3d)`)
 //!   + PNG / lossless WebP output encoding.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use minimax_h3::looks_like_ph3_text_connector_component;
 use minimax_h3::p_h3_image::{
     PH3_IMAGE_AUDIO_LATENTS, PH3_IMAGE_DEFAULT_MEGAPIXELS, PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
     PH3_IMAGE_DEFAULT_UPSCALE_MEGAPIXELS, PH3_IMAGE_GRID, PH3_IMAGE_MAX_PICTURES,
@@ -34,19 +36,21 @@ use minimax_h3::p_h3_image::{
 use minimax_h3::ref2va::{DeterministicNormalRng, Ref2VaPackedPlan};
 use minimax_h3::runner::MinimaxH3Pipeline;
 use minimax_h3::{H3DualSchedule, MinimaxH3Scheduler};
-use serde_json::Value;
-use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, QuantPolicy};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
+use strassen::engine::Engine;
 use crate::dispatch::ModelFamily;
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::{Error, Result};
+use strassen::{DenoiseGeometry, Error, Result};
 use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
 };
 use crate::llm_client::{
-    LlmClientConfig, LlmRefMedia, LlmRgbImage, SharedLlmClientCache,
+    LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage, SharedLlmClientCache,
     resolve_p_h3_image_hidden_states_cached, resolve_p_h3_image_upsampler_caption,
 };
 use crate::media_io::{
@@ -54,13 +58,17 @@ use crate::media_io::{
     encode_rgb_with_format, is_vram_oom_error, maybe_preserve_edit_rgb8_masked,
     parse_reference_role_field, reclaim_vram_for_vae_decode, record_edit_reference_index,
 };
-use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
+use crate::model_app::{
+    AppBinding, AppInfo, AppOutputs, EntrypointSchema, LoadCtx, ModelApp, PrepareMeta, RunCtx,
+    Runner, strip_unconsumed_host_fields,
+};
+use crate::server::{
+    GeneratedImage, GenerationParams, OutputSchema, send_progress_frame, send_stage_frame,
+};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
-use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
+use crate::warm_cache::WarmAdapterKey;
 
-#[cfg(feature = "cuda")]
-use minimax_h3::looks_like_ph3_text_connector_component;
 #[cfg(feature = "cuda")]
 use minimax_h3::runner::MinimaxH3Weights;
 #[cfg(feature = "cuda")]
@@ -70,7 +78,7 @@ use minimax_h3::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
 #[cfg(feature = "cuda")]
 use minimax_h3::{MinimaxH3Config, MinimaxH3Modulation};
 #[cfg(feature = "cuda")]
-use strassen::engine::{Engine, EngineConfig};
+use strassen::engine::EngineConfig;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
 
@@ -811,7 +819,7 @@ fn maybe_expand_p_h3_image_prompt(
 /// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
+pub(crate) fn execute_p_h3_image_with_components<W: Write + Send + ?Sized>(
     request_id: &str,
     req: &PH3ImageRequest,
     pipeline: &mut MinimaxH3Pipeline,
@@ -1268,48 +1276,75 @@ pub(crate) fn build_p_h3_image_warm_key(
 
 /// Resident GPU runner for `ModelFamily::PH3Image` cached across warm invokes.
 #[cfg(feature = "cuda")]
-pub(crate) struct WarmPH3ImageRunner {
+pub struct WarmPH3ImageRunner {
     connector: TextConnector,
     pipeline: MinimaxH3Pipeline,
     vae_bridge: PH3ImageVaeBridge,
     active_adapters: Vec<WarmAdapterKey>,
 }
 
-#[cfg(feature = "cuda")]
-impl WarmPH3ImageRunner {
-    pub(crate) fn release_gpu_ephemera(&mut self) {
-        self.vae_bridge.clear_graph_state();
-        self.pipeline.clear_cached_ctx();
-        self.pipeline.engine().release_ephemeral_buffers();
-        self.pipeline.engine().reclaim_own_vmm_weights();
+#[cfg(not(feature = "cuda"))]
+pub struct WarmPH3ImageRunner {
+    _unused: (),
+}
+
+impl Runner for WarmPH3ImageRunner {
+    fn engines(&self) -> Vec<Arc<Engine>> {
+        #[cfg(feature = "cuda")]
+        {
+            vec![Arc::clone(self.pipeline.engine())]
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Vec::new()
+        }
     }
 
-    pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(self.pipeline.engine())]
+    fn supports_host_ram_demotion(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.engines().iter().any(|e| e.use_vmm_streaming())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn set_loras(&mut self, set: Option<Arc<LoraSet>>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            self.pipeline.set_loras(set);
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = set;
+        }
+        Ok(())
+    }
+
+    fn release_ephemera(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.vae_bridge.clear_graph_state();
+            self.pipeline.clear_cached_ctx();
+            self.pipeline.engine().release_ephemeral_buffers();
+            self.pipeline.engine().reclaim_own_vmm_weights();
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
     }
 }
 
-/// Live CUDA GPU execution for `ModelFamily::PH3Image`.
-#[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
-    request_id: &str,
-    req: &PH3ImageRequest,
-    primary_checkpoint: Arc<Checkpoint>,
-    text_connector_checkpoint: Option<Arc<Checkpoint>>,
-    vae_checkpoint: Option<Arc<Checkpoint>>,
-    lora_slots: &[(String, Arc<Checkpoint>, f32)],
-    warm_cache: &ConstructionWarmCache,
-    device: i32,
-    vram_budget_bytes: u64,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: &Path,
-    llm_cfg: &LlmClientConfig,
-    expander_slot: Option<&PH3ImageExpanderSlot>,
-    llm_cache: Option<&SharedLlmClientCache>,
-    cancel_flag: Arc<AtomicBool>,
-    writer: &mut W,
-) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
+fn resolve_p_h3_image_components(
+    bind: &AppBinding<'_>,
+) -> Result<(Arc<Checkpoint>, String, Arc<Checkpoint>, &'static str)> {
     let find_text_connector = |ck: &Arc<Checkpoint>| -> Option<String> {
         if let Some(c) = ck.header().component("text_connector")
             && looks_like_ph3_text_connector_component(c)
@@ -1323,97 +1358,368 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
             .map(|c| c.name.clone())
     };
 
-    let (conn_ck, conn_name) = if let Some(tck) = text_connector_checkpoint {
-        let name = find_text_connector(&tck).ok_or_else(|| {
+    let (conn_ck, conn_name) = if let Some(tck) = bind.text_connector_checkpoint.as_ref() {
+        let name = find_text_connector(tck).ok_or_else(|| {
             Error::Config(
                 "p-h3-image text_connector binding does not contain a valid 6-tensor FP32 `text_connector` component"
                     .into(),
             )
         })?;
-        (tck, name)
-    } else if let Some(name) = find_text_connector(&primary_checkpoint) {
-        (Arc::clone(&primary_checkpoint), name)
+        (Arc::clone(tck), name)
+    } else if let Some(name) = find_text_connector(&bind.primary_checkpoint) {
+        (Arc::clone(&bind.primary_checkpoint), name)
     } else {
         return Err(Error::Config(
             "p-h3-image is missing required FP32 `text_connector` component in Load.models".into(),
         ));
     };
 
-    let (vae_ck, vae_comp_name) = if let Some(vck) = vae_checkpoint {
+    let (vae_ck, vae_comp_name) = if let Some(vck) = bind.vae_checkpoint.as_ref() {
         let name = if vck.header().component("vae").is_some() {
             "vae"
         } else {
             "video_vae"
         };
-        (vck, name)
-    } else if primary_checkpoint.header().component("vae").is_some() {
-        (Arc::clone(&primary_checkpoint), "vae")
-    } else if primary_checkpoint.header().component("video_vae").is_some() {
-        (Arc::clone(&primary_checkpoint), "video_vae")
+        (Arc::clone(vck), name)
+    } else if bind.primary_checkpoint.header().component("vae").is_some() {
+        (Arc::clone(&bind.primary_checkpoint), "vae")
+    } else if bind
+        .primary_checkpoint
+        .header()
+        .component("video_vae")
+        .is_some()
+    {
+        (Arc::clone(&bind.primary_checkpoint), "video_vae")
     } else {
         return Err(Error::Config(
             "p-h3-image is missing required `vae`/`video_vae` component in Load.models".into(),
         ));
     };
 
-    let quant_policy = QuantPolicy::auto();
-    let requested_adapters = crate::lora_slots::transformer_adapter_keys(lora_slots);
-    let warm_key = build_p_h3_image_warm_key(
-        device,
-        vram_budget_bytes,
-        &primary_checkpoint.id().sha256,
-        &vae_ck.id().sha256,
-        vae_comp_name,
-        &conn_ck.id().sha256,
-        &conn_name,
-        quant_policy.clone(),
-    );
+    Ok((conn_ck, conn_name, vae_ck, vae_comp_name))
+}
 
-    let mut lease = warm_cache.acquire_typed_lease(
-        warm_key,
-        |r| match r {
-            WarmRunner::PH3Image(b) => Ok(*b),
-            other => Err(other),
-        },
-        |u| WarmRunner::PH3Image(Box::new(u)),
-        |ev_dev| {
-            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
-        },
-        || -> Result<WarmPH3ImageRunner> {
-            let connector = TextConnector::from_checkpoint(&conn_ck, &conn_name).map_err(|e| {
-                Error::Weights(format!("p-h3-image TextConnector load failed: {e}"))
-            })?;
+/// Resolve the optional P-Image-OSS (`p-h3-image`) official Qwen3.5-9B `prompt_upsampler` slot
+/// from an [`AppBinding`] ONLY when `prompt_upsampling` is explicitly enabled. Supports both a
+/// dedicated `on_demand` `expander` slot and the bundled `prompt_upsampler` component inside the
+/// primary checkpoint.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn resolve_p_h3_image_expander_from_binding(
+    bind: &AppBinding<'_>,
+    prompt_upsampling: bool,
+) -> Option<PH3ImageExpanderSlot> {
+    if !prompt_upsampling || bind.is_slot_leaf_unbound("expander") {
+        return None;
+    }
+    if let Some((snap, store, comp, ck)) = bind.expander_binding {
+        let comp_name = ck
+            .header()
+            .component("prompt_upsampler")
+            .or_else(|| ck.header().component("model"))
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| comp.clone());
+        return Some(PH3ImageExpanderSlot::from_checkpoint(
+            snap.clone(),
+            store.clone(),
+            comp_name,
+            ck,
+        ));
+    }
+    match bind.open_invoke_source_checkpoints() {
+        Ok(source_slots) => {
+            for (param, ck) in source_slots {
+                if param.rsplit('.').next().unwrap_or(param.as_str()) != "expander" {
+                    continue;
+                }
+                let Some(manifest) = bind.invoke_sources.get(&param) else {
+                    continue;
+                };
+                let Some(comp) = ck
+                    .header()
+                    .component("prompt_upsampler")
+                    .or_else(|| ck.header().component("model"))
+                    .or_else(|| ck.header().components().first())
+                else {
+                    continue;
+                };
+                let store = bind
+                    .invoke_store
+                    .or_else(|| bind.any_slot_store_path())
+                    .or(bind.store_root)
+                    .map(Path::to_path_buf);
+                return Some(PH3ImageExpanderSlot::from_checkpoint(
+                    PathBuf::from(manifest.trim()),
+                    store,
+                    comp.name.clone(),
+                    &ck,
+                ));
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                "p-h3-image on_demand expander open failed ({err}); falling back to primary checkpoint component if present"
+            );
+        }
+    }
+    if bind
+        .primary_checkpoint
+        .header()
+        .component("prompt_upsampler")
+        .is_some()
+        && let Some((snap, store)) = bind.primary_snapshot_and_store()
+    {
+        return Some(PH3ImageExpanderSlot::from_checkpoint(
+            snap,
+            store,
+            "prompt_upsampler".to_owned(),
+            &bind.primary_checkpoint,
+        ));
+    }
+    None
+}
 
-            let engine = Engine::cuda(
-                EngineConfig::new()
-                    .with_device(device)
-                    .with_sidecar_path(sidecar_path)
-                    .with_optional_vram_budget_bytes(vram_cap_bytes),
-            )?;
-            let _ = connector.preupload_on_engine(Arc::clone(&engine)).map_err(|e| {
-                Error::Weights(format!("p-h3-image TextConnector GPU upload failed: {e}"))
-            })?;
+/// Strict serde wire schema for `p-h3-image` (`#[serde(deny_unknown_fields)]`, `cr-362`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct PH3ImageWireRequest {
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(default)]
+    instructions: Option<Value>,
+    #[serde(default)]
+    aspect_ratio: Option<Value>,
+    #[serde(default)]
+    megapixels: Option<Value>,
+    #[serde(default)]
+    width: Option<Value>,
+    #[serde(default)]
+    height: Option<Value>,
+    #[serde(default)]
+    seed: Option<Value>,
+    #[serde(default)]
+    num_images: Option<Value>,
+    #[serde(default)]
+    batch_size: Option<Value>,
+    #[serde(default)]
+    prompt_upsampling: Option<Value>,
+    #[serde(default)]
+    edit_frame: Option<Value>,
+    #[serde(default)]
+    upscale: Option<Value>,
+    #[serde(default)]
+    denoise: Option<Value>,
+    #[serde(default)]
+    strength: Option<Value>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    picture: Option<Value>,
+    #[serde(default)]
+    pictures: Option<Value>,
+    #[serde(default)]
+    references: Option<Value>,
+    #[serde(default)]
+    reference_images: Option<Value>,
+    #[serde(default)]
+    output_format: Option<Value>,
+    #[serde(default)]
+    profile: Option<Value>,
+    #[serde(default)]
+    attention_backend: Option<Value>,
+    #[serde(default)]
+    attention_kernel: Option<Value>,
+}
 
-            let dit_comp = primary_checkpoint
+fn check_ph3_retired_fields(payload: &Value) -> std::result::Result<(), String> {
+    if payload
+        .as_object()
+        .is_some_and(|o| o.contains_key("keep_unchanged"))
+    {
+        return Err(
+            "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for PH3ImageRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let normalized = if raw.is_null() { json!({}) } else { raw };
+        let sanitized = strip_unconsumed_host_fields(
+            &normalized,
+            &["edit_frame", "profile", "attention_backend", "attention_kernel"],
+        );
+        check_ph3_retired_fields(&sanitized).map_err(serde::de::Error::custom)?;
+        let _wire: PH3ImageWireRequest = serde_json::from_value(sanitized.clone())
+            .map_err(serde::de::Error::custom)?;
+        Self::from_payload(&sanitized, "generate", &StagedInputs::empty())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// `ModelApp` implementation for `p-h3-image` (`cr-362`).
+pub struct PH3ImageApp;
+
+const PH3_IMAGE_COMMON_FIELDS: &[&str] = &[
+    "prompt",
+    "instructions",
+    "aspect_ratio",
+    "megapixels",
+    "width",
+    "height",
+    "seed",
+    "num_images",
+    "batch_size",
+    "prompt_upsampling",
+    "edit_frame",
+    "upscale",
+    "denoise",
+    "strength",
+    "image",
+    "picture",
+    "pictures",
+    "references",
+    "reference_images",
+    "output_format",
+    "profile",
+    "attention_backend",
+    "attention_kernel",
+];
+
+const PH3_IMAGE_ENTRYPOINTS: &[EntrypointSchema] = &[
+    EntrypointSchema {
+        name: "generate",
+        aliases: &["", "image"],
+        fields: PH3_IMAGE_COMMON_FIELDS,
+    },
+    EntrypointSchema {
+        name: "upscale",
+        aliases: &[],
+        fields: PH3_IMAGE_COMMON_FIELDS,
+    },
+];
+
+impl ModelApp for PH3ImageApp {
+    const FAMILY: &'static str = "p-h3-image";
+    type Request = PH3ImageRequest;
+    type Runner = WarmPH3ImageRunner;
+
+    fn info() -> AppInfo {
+        AppInfo {
+            family: Self::FAMILY,
+            entrypoints: PH3_IMAGE_ENTRYPOINTS,
+            supports_host_ram_demotion: true,
+            parallel_degrees: &[1],
+            latent_space: None,
+        }
+    }
+
+    fn parse_request(
+        entrypoint: &str,
+        payload: &Value,
+        staged: &StagedInputs,
+        meta: &PrepareMeta<'_>,
+    ) -> std::result::Result<(Self::Request, Vec<Value>, Option<LlmHiddenStateQuery>), String> {
+        let normalized = if payload.is_null() {
+            json!({})
+        } else {
+            payload.clone()
+        };
+        check_ph3_retired_fields(&normalized)?;
+        let _wire: PH3ImageWireRequest = serde_json::from_value(normalized.clone())
+            .map_err(|e| format!("invalid p-h3-image request: {e}"))?;
+        let req = PH3ImageRequest::from_payload(&normalized, entrypoint, staged)?;
+        if matches!(meta.output_schema, Some(OutputSchema::Single(_))) && req.num_images > 1 {
+            return Err(format!(
+                "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
+                entrypoint, req.num_images
+            ));
+        }
+        let pre_encode_query = if req.references.is_empty() && !req.prompt_upsampling {
+            Some(LlmHiddenStateQuery::p_h3_image_qwen3_vl(
+                &req.prompt,
+                Vec::new(),
+                None,
+            ))
+        } else {
+            None
+        };
+        Ok((req, Vec::new(), pre_encode_query))
+    }
+
+    fn resolve_inputs(
+        req: &mut Self::Request,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        req.resolve_inputs(staged)
+    }
+
+    fn denoise_geometry(req: &Self::Request) -> Option<DenoiseGeometry> {
+        Some(
+            DenoiseGeometry::image(req.width, req.height)
+                .with_text_tokens(128)
+                .with_reference_tokens(crate::server::estimate_reference_tokens(
+                    req.width,
+                    req.height,
+                    req.references.len() as u32,
+                )),
+        )
+    }
+
+    fn summary_features(req: &Self::Request, meta: &PrepareMeta<'_>) -> BTreeMap<String, Value> {
+        let mut features = req.summary_features();
+        features.insert("block_count".into(), Value::from(meta.block_count));
+        if let Some(ref mode) = meta.residency_mode {
+            features.insert("residency_mode".into(), mode.clone());
+        }
+        features
+    }
+
+    fn key(bind: &AppBinding<'_>, _req: &Self::Request, ctx: &LoadCtx<'_>) -> WarmRunnerKey {
+        match resolve_p_h3_image_components(bind) {
+            Ok((conn_ck, conn_name, vae_ck, vae_comp_name)) => build_p_h3_image_warm_key(
+                ctx.device,
+                ctx.vram_budget_bytes,
+                &bind.primary_checkpoint.id().sha256,
+                &vae_ck.id().sha256,
+                vae_comp_name,
+                &conn_ck.id().sha256,
+                &conn_name,
+                QuantPolicy::auto(),
+            ),
+            Err(_) => build_p_h3_image_warm_key(
+                ctx.device,
+                ctx.vram_budget_bytes,
+                &bind.primary_checkpoint.id().sha256,
+                &bind.primary_checkpoint.id().sha256,
+                "missing",
+                &bind.primary_checkpoint.id().sha256,
+                "missing",
+                QuantPolicy::auto(),
+            ),
+        }
+    }
+
+    fn load(bind: &AppBinding<'_>, _key: &WarmRunnerKey, ctx: &LoadCtx<'_>) -> Result<Self::Runner> {
+        #[cfg(feature = "cuda")]
+        {
+            // Fail fast on missing required `text_connector`, `vae`, or baked AdaLN tables BEFORE
+            // allocating GPU engine/DiT VRAM.
+            let (conn_ck, conn_name, vae_ck, vae_comp_name) = resolve_p_h3_image_components(bind)?;
+            let dit_comp = bind
+                .primary_checkpoint
                 .component("transformer")
                 .map_err(|e| Error::Weights(e.to_string()))?;
             let dit_cfg = MinimaxH3Config::from_component(dit_comp)
                 .map_err(|e| Error::Config(e.to_string()))?;
-            let dit_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(&primary_checkpoint),
-                "transformer",
-                quant_policy,
-            )?
-            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-            let weights = MinimaxH3Weights::load(&dit_cfg, &dit_loader)?;
-            let lora_set = crate::lora_slots::load_transformer_lora_set("p-h3-image", lora_slots)?;
-            let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
-            if !lora_set.is_empty() {
-                pipeline.set_loras(Some(lora_set));
-            }
             let adaln_tables = crate::minimax_h3_app::load_base_adaln_tables_from_checkpoint(
-                &primary_checkpoint,
+                &bind.primary_checkpoint,
                 "transformer",
                 &dit_cfg,
             )?;
@@ -1423,10 +1729,6 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
                         .into(),
                 ));
             }
-            if let Some(tables) = adaln_tables {
-                pipeline.set_adaln_tables(Some(tables));
-            }
-
             let vae_comp = vae_ck
                 .component(vae_comp_name)
                 .map_err(|e| Error::Weights(e.to_string()))?;
@@ -1434,6 +1736,35 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
                 .map_err(|e| {
                     Error::Config(format!("p-h3-image VAE PH3Image3d decoder config: {e}"))
                 })?;
+
+            let connector = TextConnector::from_checkpoint(&conn_ck, &conn_name).map_err(|e| {
+                Error::Weights(format!("p-h3-image TextConnector load failed: {e}"))
+            })?;
+            let engine = Engine::cuda(
+                EngineConfig::new()
+                    .with_device(ctx.device)
+                    .with_sidecar_path(ctx.sidecar_path)
+                    .with_optional_vram_budget_bytes(ctx.vram_cap_bytes),
+            )?;
+            let _ = connector
+                .preupload_on_engine(Arc::clone(&engine))
+                .map_err(|e| {
+                    Error::Weights(format!("p-h3-image TextConnector GPU upload failed: {e}"))
+                })?;
+
+            let dit_loader = WeightLoader::from_checkpoint_live(
+                Arc::clone(&engine),
+                Arc::clone(&bind.primary_checkpoint),
+                "transformer",
+                QuantPolicy::auto(),
+            )?
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+            let weights = MinimaxH3Weights::load(&dit_cfg, &dit_loader)?;
+            let mut pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
+            if let Some(tables) = adaln_tables {
+                pipeline.set_adaln_tables(Some(tables));
+            }
+
             let vae_loader = WeightLoader::from_checkpoint_live(
                 Arc::clone(&engine),
                 Arc::clone(&vae_ck),
@@ -1450,65 +1781,120 @@ pub(crate) fn run_p_h3_image_real_gpu_pipeline<W: Write + Send>(
                 connector,
                 pipeline,
                 vae_bridge,
-                active_adapters: requested_adapters.clone(),
+                active_adapters: Vec::new(),
             })
-        },
-    )?;
-    if lease.active_adapters != requested_adapters {
-        let t_swap = Instant::now();
-        let lora_set = crate::lora_slots::load_transformer_lora_set("p-h3-image", lora_slots)?;
-        lease
-            .pipeline
-            .set_loras((!lora_set.is_empty()).then_some(lora_set));
-        lease.active_adapters = requested_adapters.clone();
-        tracing::info!(
-            lora_slots = lora_slots.len(),
-            swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
-            "p-h3-image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
-        );
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (bind, ctx);
+            Err(Error::Unsupported(
+                "p-h3-image requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
     }
 
-    // Lazily load `H3VaeEncoder` ONLY when reference/upscale images are supplied so pure T2I
-    // never eagerly touches encoder weights.
-    if (!req.references.is_empty() || req.upscale) && !lease.vae_bridge.has_encoder() {
-        let enc_loader = WeightLoader::from_checkpoint_live(
-            Arc::clone(lease.pipeline.engine()),
-            Arc::clone(&vae_ck),
-            vae_comp_name,
-            QuantPolicy::force_bf16(),
-        )?;
-        let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &enc_loader).map_err(
-            |e| {
-                Error::Config(format!(
-                    "p-h3-image VAE encoder init for reference/upscale request (component `{vae_comp_name}`): {e}"
-                ))
-            },
-        )?;
-        lease.vae_bridge.set_encoder(encoder);
+    fn run(
+        runner: &mut Self::Runner,
+        req: Self::Request,
+        ctx: &mut RunCtx<'_>,
+    ) -> Result<AppOutputs> {
+        #[cfg(feature = "cuda")]
+        {
+            let bind = ctx.binding();
+            let (_, _, vae_ck, vae_comp_name) = resolve_p_h3_image_components(bind)?;
+            let lora_slots = crate::lora_slots::extract_transformer_lora_slots(
+                &bind.primary_checkpoint,
+                bind.active_slots()
+                    .filter(|(k, _)| !matches!(k.rsplit('.').next().unwrap_or(k), "full" | "model")),
+            );
+            let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
+            if runner.active_adapters != requested_adapters {
+                let t_swap = Instant::now();
+                let lora_set =
+                    crate::lora_slots::load_transformer_lora_set("p-h3-image", &lora_slots)?;
+                runner
+                    .pipeline
+                    .set_loras((!lora_set.is_empty()).then_some(lora_set));
+                runner.active_adapters = requested_adapters;
+                tracing::info!(
+                    lora_slots = lora_slots.len(),
+                    swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
+                    "p-h3-image hot-swapped runtime LoraSet on warm base runner (0 base weight reload)"
+                );
+            }
+
+            // Lazily load `H3VaeEncoder` ONLY when reference/upscale images are supplied so pure
+            // T2I never eagerly touches encoder weights.
+            if (!req.references.is_empty() || req.upscale) && !runner.vae_bridge.has_encoder() {
+                let enc_loader = WeightLoader::from_checkpoint_live(
+                    Arc::clone(runner.pipeline.engine()),
+                    Arc::clone(&vae_ck),
+                    vae_comp_name,
+                    QuantPolicy::force_bf16(),
+                )?;
+                let encoder = H3VaeEncoder::load(H3VaeEncoderConfig::canonical(), &enc_loader)
+                    .map_err(|e| {
+                        Error::Config(format!(
+                            "p-h3-image VAE encoder init for reference/upscale request (component `{vae_comp_name}`): {e}"
+                        ))
+                    })?;
+                runner.vae_bridge.set_encoder(encoder);
+            }
+
+            let active_expander =
+                resolve_p_h3_image_expander_from_binding(bind, req.prompt_upsampling);
+            let llm_cfg = ctx
+                .llm_cfg()
+                .ok_or_else(|| Error::Config("p-h3-image RunCtx missing llm_cfg".into()))?
+                .clone();
+            let llm_cache = ctx.llm_cache();
+            let _incoming_engine_guard = llm_cache.map(|cache| {
+                cache.register_incoming_engine_scoped(Arc::clone(runner.pipeline.engine()))
+            });
+
+            let request_id = ctx.request_id().to_owned();
+            let cancel_flag = ctx.cancel_token();
+            let gen_params = req.to_generation_params();
+            let (images, rewritten_prompt, cancelled, peak_vram_bytes) =
+                execute_p_h3_image_with_components(
+                    &request_id,
+                    &req,
+                    &mut runner.pipeline,
+                    &runner.connector,
+                    &mut runner.vae_bridge,
+                    &llm_cfg,
+                    active_expander.as_ref(),
+                    llm_cache,
+                    cancel_flag,
+                    ctx.writer_mut(),
+                )?;
+            if cancelled {
+                return Ok(AppOutputs::Cancelled { peak_vram_bytes });
+            }
+            let final_prompt = rewritten_prompt.unwrap_or(req.prompt);
+            let (out_w, out_h) = images
+                .first()
+                .map_or((req.width, req.height), |img| (img.width, img.height));
+            Ok(AppOutputs::GeneratedImages {
+                images,
+                format: req.output_format,
+                prompt: final_prompt,
+                width: out_w,
+                height: out_h,
+                steps: gen_params.steps,
+                guidance_scale: 1.0,
+                seed: req.seed,
+                peak_vram_bytes,
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (runner, req, ctx);
+            Err(Error::Unsupported(
+                "p-h3-image requires a CUDA build (`cozy-runtime --features cuda`)".into(),
+            ))
+        }
     }
-
-    // Register the active engine (including freshly built cold runners) so `LlmClientCheckout::drop`
-    // and `ensure_vram_for_llm_load` count its live DiT + VAE VRAM while leased.
-    let _incoming_engine_guard = llm_cache
-        .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(lease.pipeline.engine())));
-
-    let res = {
-        let warm = &mut *lease;
-        execute_p_h3_image_with_components(
-            request_id,
-            req,
-            &mut warm.pipeline,
-            &warm.connector,
-            &mut warm.vae_bridge,
-            llm_cfg,
-            expander_slot,
-            llm_cache,
-            cancel_flag,
-            writer,
-        )
-    };
-    lease.finish_result(&res);
-    res
 }
 
 #[cfg(test)]
