@@ -166,10 +166,6 @@ impl PromptProfile {
         }
     }
 
-    /// Project attachment syntax is always compiled before rewriting.
-    pub(crate) fn preserves_angle_mentions(&self) -> bool {
-        false
-    }
 }
 
 fn fallback_manifest_profile(has_edit: bool) -> PromptProfile {
@@ -389,7 +385,8 @@ fn canonical_mention_token(inner: &str) -> String {
 
 /// Verifies that EVERY `<name>` and `<edit:name>` token present in `original` survives in `rewritten`.
 /// Returns the original mention tokens (with angle brackets) that are missing from `rewritten`.
-pub(crate) fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<String> {
+#[cfg(test)]
+fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<String> {
     let rewritten_keys: HashSet<String> = graph::mentions(rewritten)
         .into_iter()
         .map(canonical_mention_token)
@@ -403,30 +400,6 @@ pub(crate) fn verify_preserved_mentions(original: &str, rewritten: &str) -> Vec<
         }
     }
     missing
-}
-
-/// The project binds Original separately from Enhanced.
-pub(crate) fn profile_preserves_angle_mentions(_profile_id: &str) -> bool {
-    false
-}
-
-/// Restores any omitted Cozy `<name>` / `<edit:name>` / `<slot:name>` tokens into `rewritten`
-/// for profiles whose native prompting template uses angle-bracket mentions (`minimax-h3`).
-/// Returns `(restored_prompt, restored_tokens)` where `restored_tokens` is empty when all tokens
-/// were already preserved.
-pub(crate) fn restore_missing_mentions(original: &str, rewritten: &str) -> (String, Vec<String>) {
-    let missing = verify_preserved_mentions(original, rewritten);
-    if missing.is_empty() {
-        return (rewritten.to_owned(), Vec::new());
-    }
-    let joined = missing.join(", ");
-    let trimmed = rewritten.trim();
-    let restored = if trimmed.is_empty() {
-        joined
-    } else {
-        format!("Featuring {joined}: {trimmed}")
-    };
-    (restored, missing)
 }
 
 fn format_mention_token(m: &RewriteMention) -> String {
@@ -518,7 +491,10 @@ fn image_labels(
         return Vec::new();
     }
     let (package, function) = parse_tool_parts(&req.tool);
-    let builtin = iface.is_none().then(|| ::api::builtins::find(&package).map(|p| p.interface())).flatten();
+    let builtin = match iface {
+        Some(_) => None,
+        None => ::api::builtins::find(&package).map(|p| p.interface()),
+    };
     let field = iface.or(builtin.as_ref()).and_then(|card| {
         let call = card.callables.iter().find(|f| f.name == function)?;
         let spec = call.request.fields.iter().find_map(|f| {
@@ -620,7 +596,7 @@ const T2I_FAITHFULNESS_RULE: &str = "- Creative faithfulness: do NOT invent unre
 /// Shared multi-photo same-subject grounding rule injected whenever 2+ reference images are
 /// attached so VLMs never drop attached images or split multiple photos of the same person/object
 /// into distinct subjects or bogus attribute transfers.
-fn same_subject_multi_ref_rule(_profile: &PromptProfile, image_ref_count: usize) -> String {
+fn same_subject_multi_ref_rule(image_ref_count: usize) -> String {
     format!(
         "- Compare all {image_ref_count} attached photographs. Use the draft to decide whether these are different people or views of the same person. Preserve each subject's identity. When the user specifies clothing or a pose, describe that choice consistently. Do not transfer attributes between different people.\n"
     )
@@ -845,7 +821,7 @@ pub(crate) fn build_messages_for_source(
         system.push_str("- Use only official `<S>spoken words<E>` tags for spoken dialogue.\n");
     }
     if image_ref_count >= 2 {
-        system.push_str(&same_subject_multi_ref_rule(&profile, image_ref_count));
+        system.push_str(&same_subject_multi_ref_rule(image_ref_count));
     }
     if has_image_refs {
         system.push_str(REFERENCE_FAITHFULNESS_RULE);
@@ -2543,7 +2519,7 @@ mod tests {
             },
         ];
 
-        // 1. MiniMax-H3 (native angle-bracket template): keeps `<alice>` and `<edit:cafe>` verbatim.
+        // H3 retains native named labels without the project edit prefix.
         let h3_req = RewriteRequest {
             tool: "minimax-h3/generate".into(),
             model: None,
@@ -2556,42 +2532,33 @@ mod tests {
             aspect_ratio: Some("16:9".into()),
             supports_negative: false,
         };
-        let (sys_h3, _, prof_h3) = build_messages(&h3_req);
-        assert!(prof_h3.preserves_angle_mentions());
-        assert!(profile_preserves_angle_mentions(&prof_h3.id));
-        assert!(sys_h3.contains("You MUST preserve EVERY one of these mention tokens verbatim"));
-        assert!(sys_h3.contains("- <edit:cafe> (kind=image, role=edit"));
+        let (sys_h3, h3_draft, _) = build_messages(&h3_req);
+        assert!(h3_draft.contains("Place <alice> inside <cafe>"));
+        assert!(sys_h3.contains("- <cafe> (kind=image, role=edit"));
         assert!(sys_h3.contains("- <alice> (kind=image, role=reference"));
 
-        // 2. Qwen-Image 2.1: keeps `<name>` / `<edit:name>` mentions verbatim so Calcifer's
-        //    single binder path renders `<image1>`, `<image2>` (xs-253).
         let qwen_req = RewriteRequest {
             tool: "qwen-image-2/image".into(),
+            field: "instructions".into(),
             ..h3_req.clone()
         };
-        let (sys_qwen, _, prof_qwen) = build_messages(&qwen_req);
+        let (sys_qwen, draft, prof_qwen) = build_messages(&qwen_req);
         assert_eq!(prof_qwen.id, "qwen-image-2-edit");
-        assert!(prof_qwen.preserves_angle_mentions());
-        let edit_pos = sys_qwen
-            .find("- <edit:cafe>")
-            .expect("edit promoted to first asset");
-        let ref_pos = sys_qwen
-            .find("- <alice>")
-            .expect("ref placed second");
+        assert!(draft.contains("Place <image2> inside <image1>"));
+        assert!(!sys_qwen.contains("<edit:cafe>"));
+        let edit_pos = sys_qwen.find("- <image1> (kind=image, role=edit").unwrap();
+        let ref_pos = sys_qwen.find("- <image2> (kind=image, role=reference").unwrap();
         assert!(edit_pos < ref_pos);
-        assert!(sys_qwen.contains("You MUST preserve EVERY one of these mention tokens verbatim"));
 
-        // 3. MiniMax-H3-Image: keeps `<name>` / `<edit:name>` mentions verbatim so Calcifer's
-        //    single binder path renders `<Picture 1>`, `<Picture 2>` (xs-253).
         let h3_img_req = RewriteRequest {
             tool: "minimax-h3-image/generate".into(),
+            field: "instructions".into(),
             ..h3_req.clone()
         };
         let (sys_h3_img, _, prof_h3_img) = build_messages(&h3_img_req);
         assert_eq!(prof_h3_img.id, "minimax-h3-image-edit");
-        assert!(prof_h3_img.preserves_angle_mentions());
-        assert!(sys_h3_img.contains("- <edit:cafe>"));
-        assert!(sys_h3_img.contains("- <alice>"));
+        assert!(sys_h3_img.contains("- <Picture 1>"));
+        assert!(sys_h3_img.contains("- <Picture 2>"));
         assert!(sys_h3_img.contains("<Subject 1>"));
         assert!(sys_h3_img.contains("The target image shows"));
 
@@ -2603,25 +2570,14 @@ mod tests {
         };
         let (sys_sdxl, _, prof_sdxl) = build_messages(&sdxl_req);
         assert!(prof_sdxl.visual_traits_only);
-        assert!(!prof_sdxl.preserves_angle_mentions());
-        assert!(sys_sdxl.contains("Translate each referenced subject's appearance directly"));
-        assert!(sys_sdxl.contains("NEVER place `<...>` mention tokens inside `POSITIVE:` or `NEGATIVE:`"));
+        assert!(sys_sdxl.contains("Describe visual traits directly"));
+        assert!(sys_sdxl.contains("Keep reference labels out of the negative prompt"));
 
-        // 5. `restore_missing_mentions` restores omitted tokens cleanly for angle-mention profiles.
-        let (restored, missing) =
-            restore_missing_mentions("Follow <alice> inside <edit:cafe>", "Slow dolly in across the courtyard.");
-        assert_eq!(missing, vec!["<alice>".to_owned(), "<edit:cafe>".to_owned()]);
-        assert_eq!(
-            restored,
-            "Featuring <alice>, <edit:cafe>: Slow dolly in across the courtyard."
-        );
-        let (kept, none_missing) =
-            restore_missing_mentions("Follow <alice>", "[Shot 1] <alice> walks forward.");
-        assert!(none_missing.is_empty());
-        assert_eq!(kept, "[Shot 1] <alice> walks forward.");
+        // Polish starts with already compiled labels. It must not number those labels again.
+        let polished = RewriteRequest { prompt: "Place <image2> inside <image1>".into(), ..qwen_req };
+        let (_, user, _) = build_messages_for_source(None, &polished, true);
+        assert!(user.ends_with(&polished.prompt));
 
-        // 6. Non-image mentions (`video`, `unknown`) stay listed after promoted image refs,
-        //    and same-asset `<alice>` + `<edit:alice>` collapses into ONE edit entry promoted first.
         let mixed_kinds_req = RewriteRequest {
             tool: "ideogram-4-6/image".into(),
             model: None,
@@ -2672,14 +2628,14 @@ mod tests {
         };
         let (sys_mixed_kinds, _, _) = build_messages(&mixed_kinds_req);
         let alice_pos = sys_mixed_kinds
-            .find("- <edit:alice> (kind=image, role=edit")
+            .find("- image 1 (kind=image, role=edit")
             .expect("edit alice promoted first");
         let coast_pos = sys_mixed_kinds
-            .find("- <coast> (kind=image, role=reference")
+            .find("- image 2 (kind=image, role=reference")
             .expect("coast listed second");
         assert!(alice_pos < coast_pos);
-        assert!(sys_mixed_kinds.contains("- <clip> (kind=video, role=reference)"));
-        assert!(sys_mixed_kinds.contains("- <uncreated> (kind=unknown, role=reference)"));
+        assert!(sys_mixed_kinds.contains("- video (kind=video, role=reference)"));
+        assert!(!sys_mixed_kinds.contains("<uncreated>"));
     }
 
     #[test]

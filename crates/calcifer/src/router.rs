@@ -11,7 +11,7 @@
 //!    `validate_and_finalize_plan`): reuses `crate::vlm::VlmBackend` (temperature `0.2`,
 //!    `max_tokens: 1024`, vision thumbnails), strips `<think>` / code fences, validates tool,
 //!    checkpoint family, LoRA family/strength/triggers, whitelisted parameters, user-set framing
-//!    overrides, negative-prompt support, and verbatim mention preservation.
+//!    overrides and negative-prompt support. Project references are bound from Original.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
@@ -96,7 +96,7 @@ pub(crate) struct AutoRoutePlan {
     pub(crate) lora_override: Option<Value>,
     /// Whitelisted tool parameters (preserving user-set node params).
     pub(crate) params: BTreeMap<String, Value>,
-    /// Compiled model-native positive prompt (with LoRA triggers and preserved mentions).
+    /// Compiled model-native positive prompt with LoRA triggers.
     pub(crate) prompt: String,
     /// Optional compiled negative prompt (present ONLY when the chosen tool declares `negative_prompt`).
     pub(crate) negative_prompt: Option<String>,
@@ -2066,7 +2066,7 @@ mod tests {
         let candidates = filter_candidate_tools(&catalog, "image", "neon portrait of <hero>", &[]);
 
         // Case A: Hallucinated tool -> falls back to default (`flux-2/image`), strips negative_prompt
-        // (CFG-free), drops mismatched-family checkpoint/LoRA, warns & restores omitted `<hero>`.
+        // (CFG-free), drops mismatched-family checkpoint/LoRA and keeps the model prompt intact.
         let raw_bad = r#"{
           "tool": "hallucinated/nonexistent",
           "checkpoint": "crody/nova-anime-xl",
@@ -2102,9 +2102,7 @@ mod tests {
         // CFG-free `flux-2/image` MUST strip `negative_prompt`.
         assert_eq!(plan.negative_prompt, None);
         assert_eq!(plan.provenance.negative_prompt, None);
-        // Under xs-253 single-path mention rendering, router preserves `<hero>` so Calcifer's
-        // binder renders it once using `flux-2`'s manifest label rules (`image 1`).
-        assert!(plan.prompt.contains("<hero>"));
+        assert_eq!(plan.prompt, "A dramatic neon cyberpunk portrait in rain");
         assert!(
             plan.provenance
                 .warnings
@@ -2124,14 +2122,13 @@ mod tests {
                 .any(|w| w.contains("incompatible LoRA"))
         );
         assert!(
-            plan.provenance
+            !plan.provenance
                 .warnings
                 .iter()
                 .any(|w| w.contains("omitted original mention"))
         );
 
-        // Case B: Native angle-mention video tool (`minimax-h3/generate`) DOES warn & restore
-        // omitted `<hero>` tokens automatically.
+        // Case B: H3 can use native named labels, but omitted labels stay omitted.
         let video_catalog = crate::toolbox::build_tool_catalog(&tools, &entries, Some("video"));
         let video_candidates = filter_candidate_tools(
             &video_catalog,
@@ -2162,9 +2159,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(video_plan.tool, "minimax-h3/generate");
-        assert!(video_plan.prompt.contains("<hero>"));
+        assert_eq!(video_plan.prompt, "[Shot 1] Wide tracking shot across basalt cliffs at dusk.");
         assert!(
-            video_plan
+            !video_plan
                 .provenance
                 .warnings
                 .iter()
