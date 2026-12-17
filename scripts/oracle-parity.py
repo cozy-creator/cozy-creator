@@ -223,6 +223,25 @@ def _extract_cozy_error(stderr: str, stdout: str, fallback: str = "cozy run fail
         if stream:
             raw_lines.extend(_ANSI_RE.sub("", line) for line in stream.splitlines())
 
+    # JSON follow mode emits a terminal run.failed event, often with a long
+    # request before the reason. Keep the run ID and reason, not the payload.
+    for line in reversed(raw_lines):
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        run = event.get("run", event)
+        if not isinstance(run, dict):
+            continue
+        reason = run.get("reason") or event.get("error")
+        if isinstance(reason, dict) and (reason.get("code") or reason.get("message")):
+            parts = (run.get("id"), reason.get("code"), reason.get("message"))
+            return " · ".join(str(value) for value in parts if value)[:max_len]
+
     # 1. Prefer explicit `error[...]` / `error:` lines (plus indented continuations and `cause:`).
     for idx, line in enumerate(raw_lines):
         stripped = line.strip()
