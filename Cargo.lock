@@ -54,7 +54,6 @@ dependencies = [
  "strassen-components",
  "strassen-media",
  "tensorfs",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -375,7 +374,6 @@ dependencies = [
  "strassen",
  "strassen-components",
  "strassen-media",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -513,7 +511,6 @@ dependencies = [
  "serde",
  "serde_ignored",
  "serde_json",
- "serde_path_to_error",
  "sha2 0.11.1",
  "strassen-media",
  "tempfile",
@@ -1583,7 +1580,6 @@ dependencies = [
  "jiff",
  "libc",
  "needs",
- "pep440_rs",
  "platform",
  "project-vault",
  "reqwest",
@@ -1839,7 +1835,6 @@ dependencies = [
  "strassen-components",
  "strassen-media",
  "tensorfs",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2284,7 +2279,6 @@ dependencies = [
  "strassen-components",
  "strassen-media",
  "tensorfs",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2297,7 +2291,6 @@ dependencies = [
  "strassen-components",
  "strassen-media",
  "tensorfs",
- "tracing",
 ]
 
 [[package]]
@@ -2392,7 +2385,6 @@ dependencies = [
  "strassen-components",
  "strassen-media",
  "tensorfs",
- "tracing",
 ]
 
 [[package]]
@@ -2661,8 +2653,6 @@ dependencies = [
  "serde",
  "serde_json",
  "strassen",
- "strassen-components",
- "strassen-media",
  "tensorfs",
  "thiserror 2.0.21",
 ]
@@ -2919,7 +2909,6 @@ dependencies = [
  "strassen-components",
  "strassen-media",
  "tensorfs",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4605,7 +4594,6 @@ dependencies = [
  "strassen",
  "tensorfs",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -4679,7 +4667,6 @@ dependencies = [
  "strassen-media",
  "tempfile",
  "tensorfs",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5258,7 +5245,6 @@ dependencies = [
  "serde",
  "strassen",
  "strassen-media",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5293,7 +5279,6 @@ dependencies = [
  "libc",
  "libloading 0.9.0",
  "nvml-wrapper",
- "nvml-wrapper-sys",
  "platform",
  "thiserror 2.0.21",
 ]

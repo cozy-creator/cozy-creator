@@ -1,15 +1,6 @@
-import { asName, freeName } from "./names"
-
 /** Relative route path for a focused asset (`assets/<encoded>`). */
 export function focusedAssetPath(name: string): string {
   return `assets/${encodeURIComponent(name)}`
-}
-
-/** Resolve what a focused-node rename commits to using the canvas's exact naming rules. */
-export function resolveFocusedRename(currentName: string, draft: string, taken: Iterable<string>): { nextName: string; changed: boolean } {
-  const cleaned = asName(draft)
-  const nextName = cleaned ? freeName(cleaned, taken) : currentName
-  return { nextName, changed: nextName !== currentName }
 }
 
 /** Plain F2 starts inline rename for the focused node. */

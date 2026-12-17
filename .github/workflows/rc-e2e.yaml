@@ -14,13 +14,13 @@ on:
         description: The suites (ci/suites.toml tokens)
         type: string
         required: false
-        default: cli imports cpu model skew-candidate
+        default: cli model skew-candidate
   workflow_dispatch:
     inputs:
       select:
         description: The suites (ci/suites.toml tokens)
         type: string
-        default: cli imports cpu model skew-candidate
+        default: cli model skew-candidate
 
 concurrency:
   group: rc-e2e-${{ github.ref_name }}
@@ -38,7 +38,7 @@ jobs:
     with:
       repo: cozy-creator
       ref: ${{ github.sha }}
-      select: ${{ inputs.select || 'cli imports cpu model skew-candidate' }}
+      select: ${{ inputs.select || 'cli model skew-candidate' }}
       # The edge set, and what changed since each shard last went green (cl-1128); a dispatch naming suites runs them whole.
       shards: ${{ inputs.select && '' || 'changed' }}
 
@@ -61,21 +61,3 @@ jobs:
           [ -n "$green" ] || range="-30 $GITHUB_SHA"
           { echo "### $BRANCH ${GITHUB_SHA:0:9} is red: merged since the last green run (${green:0:9})"
             echo; git log --first-parent --format='- %h %s' $range; } | tee -a "$GITHUB_STEP_SUMMARY"
-          # The siblings' RC merges between the green run's pins and this run's (each run's `e2e / affected` job).
-          pins() {
-            local job
-            job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1/jobs?per_page=100" -q '.jobs[] | select(.name == "e2e / affected") | .id')
-            [ -z "$job" ] || gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" | sed -nE 's/.*Z (runtime|packages)=([0-9a-f]{40})\r?$/\1=\2/p'
-          }
-          now=$(pins "$GITHUB_RUN_ID") was=
-          [ -z "${green_run:-}" ] || was=$(pins "$green_run")
-          for sibling in runtime packages; do
-            repo=$([ $sibling = runtime ] && echo cozy-runtime || echo packages)
-            to=$(sed -n "s/^$sibling=//p" <<< "$now" | tail -1) from=$(sed -n "s/^$sibling=//p" <<< "$was" | tail -1)
-            [ -n "$to" ] && [ "$to" != "$from" ] || continue
-            git init -q "$RUNNER_TEMP/$repo" && git -C "$RUNNER_TEMP/$repo" fetch -q --filter=blob:none "https://github.com/cozy-creator/$repo" "$BRANCH"
-            span=${from:+$from..}$to
-            [ -n "$from" ] || span="-30 $to"
-            { echo; echo "#### cozy-creator/$repo $BRANCH ${from:0:9}..${to:0:9}"
-              echo; git -C "$RUNNER_TEMP/$repo" log --first-parent --format='- %h %s' $span; } | tee -a "$GITHUB_STEP_SUMMARY"
-          done

@@ -1087,66 +1087,6 @@ class DiscoverResult:
 
 
 @dataclass(frozen=True)
-class RoutingScore:
-    """One benchmark-driven `(capability, style) -> score` routing entry (`GET /v1/routing`)."""
-
-    capability: str
-    style: str
-    model_ref: str
-    score: float
-    checkpoint: str = ""
-    tool: str = ""
-    lineage: str = ""
-    min_vram_gb: int = 0
-    eval_run: str = ""
-    notes: str = ""
-    updated_at: str = ""
-    raw: JsonObject = field(default_factory=dict)
-
-    @classmethod
-    def from_wire(cls, data: JsonObject) -> RoutingScore:
-        return cls(
-            capability=_as_str(data.get("capability")),
-            style=_as_str(data.get("style")),
-            model_ref=_as_str(data.get("model_ref")),
-            score=_as_float(data.get("score")),
-            checkpoint=_as_str(data.get("checkpoint")),
-            tool=_as_str(data.get("tool")),
-            lineage=_as_str(data.get("lineage")),
-            min_vram_gb=_as_int(data.get("min_vram_gb")),
-            eval_run=_as_str(data.get("eval_run")),
-            notes=_as_str(data.get("notes")),
-            updated_at=_as_str(data.get("updated_at")),
-            raw=dict(data),
-        )
-
-
-@dataclass(frozen=True)
-class RoutingResult:
-    """Response from TensorHub `GET /v1/routing`."""
-
-    scores: tuple[RoutingScore, ...]
-    total: int
-    limit: int
-    raw: JsonObject = field(default_factory=dict)
-
-    @classmethod
-    def from_wire(cls, data: JsonObject) -> RoutingResult:
-        raw_scores = data.get("scores")
-        scores: list[RoutingScore] = []
-        if isinstance(raw_scores, list):
-            for entry in raw_scores:
-                if isinstance(entry, dict):
-                    scores.append(RoutingScore.from_wire(_as_dict(entry)))
-        return cls(
-            scores=tuple(scores),
-            total=_as_int(data.get("total")),
-            limit=_as_int(data.get("limit")),
-            raw=dict(data),
-        )
-
-
-@dataclass(frozen=True)
 class ReleasedLease:
     """One released remote artifact lease (`api::calcifer::ReleasedLease`)."""
 

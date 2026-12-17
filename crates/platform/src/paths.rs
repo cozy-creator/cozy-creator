@@ -281,29 +281,6 @@ pub fn exe(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// The interpreter inside a venv: `bin/python`, or `Scripts\python.exe` on Windows.
-pub fn venv_python(venv: &Path) -> PathBuf {
-    venv_tool(venv, "python")
-}
-
-/// A console script inside a venv, spelled for this OS.
-pub(crate) fn venv_tool(venv: &Path, name: &str) -> PathBuf {
-    let dir = if cfg!(windows) { "Scripts" } else { "bin" };
-    venv.join(dir).join(exe(name))
-}
-
-/// A venv's site-packages: `lib/python3.X/site-packages`, or `Lib\site-packages` on Windows.
-pub fn venv_site_packages(venv: &Path) -> Option<PathBuf> {
-    if cfg!(windows) {
-        return Some(venv.join("Lib").join("site-packages"));
-    }
-    std::fs::read_dir(venv.join("lib"))
-        .ok()?
-        .flatten()
-        .map(|python| python.path().join("site-packages"))
-        .find(|site| site.is_dir())
-}
-
 /// This OS user's own home, from the account database (never the environment): `pw_dir` on
 /// Unix, the profile directory on Windows. `None` when it cannot be read.
 pub fn login_home() -> Option<PathBuf> {

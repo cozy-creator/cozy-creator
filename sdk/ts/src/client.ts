@@ -51,14 +51,12 @@ import {
   type ReleasedLease,
   type RewriteResult,
   type RouteResult,
-  type RoutingResult,
   type RunEvent,
   type RunNote,
   type RunRecord,
   type UploadedFile,
 } from "./types.ts";
 
-export const DEFAULT_HUB_URL = "https://tensorhub.com";
 const MAX_PREPARE_RETRIES = 5;
 const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 
@@ -66,7 +64,6 @@ export interface CozyClientOptions {
   baseUrl?: string;
   token?: string;
   holderPath?: string;
-  hubUrl?: string;
   project?: string;
   projectDir?: string;
   processName?: string;
@@ -132,14 +129,6 @@ export interface DiscoverOptions {
   kind?: string;
   lineage?: string;
   nsfw?: string;
-  limit?: number;
-  signal?: AbortSignal;
-}
-
-export interface RoutingOptions {
-  capability?: string;
-  style?: string;
-  maxVramGb?: number;
   limit?: number;
   signal?: AbortSignal;
 }
@@ -292,7 +281,6 @@ export class CozyClient {
   private readonly explicitBaseUrl?: string;
   private readonly explicitToken?: string;
   private readonly holderPath?: string;
-  readonly hubUrl: string;
   private readonly defaultProject?: string;
   private readonly projectDir?: string;
   private resolvedProjectCache?: string;
@@ -308,8 +296,6 @@ export class CozyClient {
     }
     this.explicitToken = options.token?.trim() || undefined;
     this.holderPath = options.holderPath;
-    const rawHub = options.hubUrl?.trim() || getEnv("COZY_HUB_URL") || DEFAULT_HUB_URL;
-    this.hubUrl = normalizeBaseUrl(rawHub, false);
     this.defaultProject = options.project?.trim() || getEnv("COZY_PROJECT");
     this.projectDir = options.projectDir?.trim() || undefined;
     this.processHeader = options.processName ?? getProcessTag();
@@ -358,7 +344,6 @@ export class CozyClient {
       accept?: string;
       headers?: Record<string, string>;
       signal?: AbortSignal;
-      isHub?: boolean;
     } = {},
   ): Promise<Response> {
     const url = new URL(`${baseUrl}${path}`);
@@ -373,7 +358,7 @@ export class CozyClient {
     const headers = new Headers();
     headers.set("Accept", options.accept ?? "application/json");
     headers.set("Cozy-Process", this.processHeader);
-    if (token && !options.isHub) {
+    if (token) {
       headers.set("Authorization", `Bearer ${token}`);
     }
     if (options.contentType) {
@@ -407,10 +392,8 @@ export class CozyClient {
       const detail = err instanceof Error ? err.message : String(err);
       throw new CozyUnavailableError(`Could not reach API at ${baseUrl}: ${detail}`, {
         kind: "unavailable",
-        code: options.isHub ? "hub_unreachable" : "calcifer_unreachable",
-        remedy: options.isHub
-          ? "Check network connectivity or verify COZY_HUB_URL."
-          : "Check that Calcifer is running or verify COZY_API_URL.",
+        code: "calcifer_unreachable",
+        remedy: "Check that Calcifer is running or verify COZY_API_URL.",
       });
     }
 
@@ -558,35 +541,6 @@ export class CozyClient {
       contentType: body !== undefined ? "application/json" : undefined,
       headers: options.headers,
       signal: options.signal,
-    });
-    const text = await response.text();
-    if (text.trim().length === 0) {
-      return {} as T;
-    }
-    try {
-      return JSON.parse(text) as T;
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      throw new CozyError(`${method} ${path} returned non-JSON body: ${detail}`, {
-        kind: "internal",
-        code: "invalid_response",
-      });
-    }
-  }
-
-  private async requestHubJson<T>(
-    method: string,
-    path: string,
-    options: {
-      query?: Record<string, string | undefined>;
-      signal?: AbortSignal;
-    } = {},
-  ): Promise<T> {
-    // Never send the local Calcifer bearer token to TensorHub.
-    const response = await this.requestTo(this.hubUrl, undefined, method, path, {
-      query: options.query,
-      signal: options.signal,
-      isHub: true,
     });
     const text = await response.text();
     if (text.trim().length === 0) {
@@ -1605,7 +1559,7 @@ export class CozyClient {
   async guide(lineageOrOptions?: string | GuideOptions): Promise<GuideRegistry> {
     const opts: GuideOptions =
       typeof lineageOrOptions === "string" ? { lineage: lineageOrOptions } : (lineageOrOptions ?? {});
-    const data = await this.requestHubJson<GuideRegistry>("GET", "/v1/guides", {
+    const data = await this.requestJson<GuideRegistry>("GET", "/v1/guides", {
       query: { lineage: opts.lineage?.trim(), family: opts.family?.trim() },
       signal: opts.signal,
     });
@@ -1621,7 +1575,7 @@ export class CozyClient {
   async discover(queryOrOptions?: string | DiscoverOptions): Promise<DiscoverResult> {
     const opts: DiscoverOptions =
       typeof queryOrOptions === "string" ? { q: queryOrOptions } : (queryOrOptions ?? {});
-    return this.requestHubJson<DiscoverResult>("GET", "/v1/discover", {
+    return this.requestJson<DiscoverResult>("GET", "/v1/discover", {
       query: {
         q: opts.q?.trim(),
         capability: opts.capability?.trim(),
@@ -1632,19 +1586,6 @@ export class CozyClient {
         limit: opts.limit && opts.limit > 0 ? String(opts.limit) : undefined,
       },
       signal: opts.signal,
-    });
-  }
-
-  async routing(options: RoutingOptions = {}): Promise<RoutingResult> {
-    return this.requestHubJson<RoutingResult>("GET", "/v1/routing", {
-      query: {
-        capability: options.capability?.trim(),
-        style: options.style?.trim(),
-        max_vram_gb:
-          options.maxVramGb && options.maxVramGb > 0 ? String(options.maxVramGb) : undefined,
-        limit: options.limit && options.limit > 0 ? String(options.limit) : undefined,
-      },
-      signal: options.signal,
     });
   }
 

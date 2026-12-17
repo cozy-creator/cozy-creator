@@ -21,7 +21,6 @@ serde_json.workspace = true
 strassen = { path = "../../strassen" }
 tensorfs = { workspace = true }
 thiserror.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 tensorfs = { workspace = true, features = ["net"] }

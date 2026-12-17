@@ -5,6 +5,7 @@ mod account;
 pub(crate) mod after;
 pub(crate) mod author;
 pub(crate) mod checkpoints;
+mod datasets;
 pub(crate) mod headers;
 pub(crate) mod held;
 pub(crate) mod jobs;
@@ -42,7 +43,27 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
         .route("/v1/orgs/{org}", patch(orgs::edit))
         .route("/v1/orgs/{org}/claim", post(orgs::claim))
         .route("/v1/models", get(models::search))
+        .route("/v1/discover", get(models::discover))
+        .route("/v1/guides", get(models::guides))
         .route("/v1/families", get(models::families))
+        .route("/v1/datasets", get(datasets::list))
+        .route("/v1/datasets/blobs/{sha256}", get(datasets::blob))
+        .route(
+            "/v1/datasets/{org}/{name}",
+            get(datasets::show).delete(datasets::delete_dataset),
+        )
+        .route("/v1/datasets/{org}/{name}/push", post(datasets::push))
+        .route("/v1/datasets/{org}/{name}/pull", post(datasets::pull))
+        .route("/v1/datasets/{org}/{name}/releases", post(datasets::publish))
+        .route(
+            "/v1/datasets/{org}/{name}/releases/{version}",
+            delete(datasets::delete_release),
+        )
+        .route("/v1/datasets/{org}/{name}/unpublish", post(datasets::unpublish))
+        .route(
+            "/v1/datasets/{org}/{name}/snapshots/{snapshot}",
+            delete(datasets::delete_snapshot),
+        )
         .route("/v1/models/{org}/{name}", get(models::info).patch(models::edit).delete(models::delete))
         .route("/v1/models/{org}/{name}/headers", get(headers::show))
         .route("/v1/models/{org}/{name}/releases", post(models::release))

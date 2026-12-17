@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use reqwest::header::{ACCEPT, ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH};
+use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH};
 use reqwest::{Method, Request, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -226,34 +226,6 @@ impl Client {
             .await
     }
 
-    /// Models whose name or tags hold `q`, labelled `family`, with every one of `tags` and none of `no_tags`: `limit` of them
-    /// after the first `offset`.
-    pub async fn search_models(
-        &self,
-        q: Option<&str>,
-        family: Option<&str>,
-        tags: &[String],
-        no_tags: &[String],
-        limit: u32,
-        offset: u32,
-    ) -> Result<ModelSearch, Error> {
-        self.search_models_by_role(q, family, tags, no_tags, limit, offset, None).await
-    }
-
-    pub async fn search_models_by_role(
-        &self,
-        q: Option<&str>,
-        family: Option<&str>,
-        tags: &[String],
-        no_tags: &[String],
-        limit: u32,
-        offset: u32,
-        role: Option<&str>,
-    ) -> Result<ModelSearch, Error> {
-        self.search_models_with_expert(q, family, tags, no_tags, limit, offset, role, false)
-            .await
-    }
-
     /// Searches Hub models, optionally appending `include=expert` (`expert`, plus LoRA `triggers` and `strength`).
     #[allow(clippy::too_many_arguments)]
     pub async fn search_models_with_expert(
@@ -350,59 +322,6 @@ impl Client {
             },
             false,
         )
-    }
-
-    /// Fetches benchmark-driven `(capability, style) -> score` routing rankings (`GET /v1/routing`).
-    pub async fn routing_scores(
-        &self,
-        query: &RoutingQuery<'_>,
-    ) -> Result<RoutingScoresResponse, Error> {
-        let mut params: Vec<(&str, String)> = Vec::new();
-        if let Some(cap) = query.capability.map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("capability", cap.to_owned()));
-        }
-        if let Some(style) = query.style.map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("style", style.to_owned()));
-        }
-        if let Some(max_vram) = query.max_vram_gb.filter(|&v| v > 0) {
-            params.push(("max_vram_gb", max_vram.to_string()));
-        }
-        if let Some(limit) = query.limit.filter(|&v| v > 0) {
-            params.push(("limit", limit.to_string()));
-        }
-        let request = self.at(Method::GET, "/v1/routing", &[]).query(&params);
-        self.json(request).await
-    }
-
-    /// Lightweight keyword search over models and LoRAs (`GET /v1/discover`).
-    pub async fn discover_models(
-        &self,
-        query: &DiscoverQuery<'_>,
-    ) -> Result<DiscoverResponse, Error> {
-        let mut params: Vec<(&str, String)> = Vec::new();
-        if let Some(q) = query.q.map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("q", q.to_owned()));
-        }
-        if let Some(cap) = query.capability.map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("capability", cap.to_owned()));
-        }
-        if let Some(style) = query.style.map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("style", style.to_owned()));
-        }
-        if let Some(kind) = query.kind.map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("kind", kind.to_owned()));
-        }
-        if let Some(lineage) = query.lineage.map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("lineage", lineage.to_owned()));
-        }
-        if let Some(nsfw) = query.nsfw.map(str::trim).filter(|s| !s.is_empty()) {
-            params.push(("nsfw", nsfw.to_owned()));
-        }
-        if let Some(limit) = query.limit.filter(|&v| v > 0) {
-            params.push(("limit", limit.to_string()));
-        }
-        let request = self.at(Method::GET, "/v1/discover", &[]).query(&params);
-        self.json(request).await
     }
 
     /// Its owner's edit of a model: its discovery family (empty clears it) and its tags, each field given set.
@@ -799,21 +718,6 @@ impl Client {
         let request = self.at(Method::GET, "/v1/packages", &[]);
         self.json(request.query(&[("q", q)]).query(&[("limit", limit), ("offset", offset)]))
             .await
-    }
-
-    /// A page of the whole catalog, asked only if it changed since the answer `etag` names (cl-1174): none when the Hub says it
-    /// didn't (304). Its ETag beside it; a Hub that sends none (before th-401) answers each page whole.
-    pub async fn catalog_page(&self, limit: u32, offset: u32, etag: Option<&str>) -> Result<Option<(PackageSearch, Option<String>)>, Error> {
-        let mut request = self.at(Method::GET, "/v1/packages", &[]).query(&[("limit", limit), ("offset", offset)]);
-        if let Some(etag) = etag {
-            request = request.header(IF_NONE_MATCH, etag);
-        }
-        let response = self.send(request).await?;
-        if response.status() == StatusCode::NOT_MODIFIED {
-            return Ok(None);
-        }
-        let etag = response.headers().get(ETAG).and_then(|value| value.to_str().ok()).map(str::to_owned);
-        Ok(Some((read(response).await?, etag)))
     }
 
     pub async fn get_package(&self, org: &str, name: &str) -> Result<PackageCard, Error> {
@@ -1272,7 +1176,7 @@ mod catalog_tests {
             request
         });
         let client = Client::connect(&format!("http://{address}"), reqwest::Client::new(), Credential::Anonymous);
-        let answer = client.search_models_by_role(Some("fox"), Some("sdxl"), &["art".into()], &["nsfw".into()], 10, 20, Some("lora")).await.unwrap();
+        let answer = client.search_models_with_expert(Some("fox"), Some("sdxl"), &["art".into()], &["nsfw".into()], 10, 20, Some("lora"), false).await.unwrap();
         assert_eq!(answer.search.role.as_deref(), Some("lora"));
         let request = received.join().unwrap();
         let path = request.split_whitespace().nth(1).unwrap();

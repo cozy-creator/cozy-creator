@@ -96,12 +96,6 @@ enum Verb {
     Update {
         /// Machine name or rental ID.
         name: String,
-        /// Retired: legacy Python Runtime updates are no longer supported (use --engine / --strassen).
-        #[arg(long, hide = true, value_name = "VERSION|PATH")]
-        runtime: Option<String>,
-        /// Retired: legacy Python TensorFS updates are no longer supported (use --engine / --strassen).
-        #[arg(long, hide = true, value_name = "VERSION|PATH")]
-        tensorfs: Option<String>,
         // A dev binary on local also replaces the installed CLI and Calcifer.
         /// Cozy binary version, local binary or source checkout.
         #[arg(long, value_name = "VERSION|PATH")]
@@ -169,8 +163,6 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         Verb::Ssh { name, command } => ssh(ctx, &name, &command).await,
         Verb::Update {
             name,
-            runtime,
-            tensorfs,
             engine,
             strassen,
             source,
@@ -182,8 +174,6 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
             end::update(
                 ctx,
                 &name,
-                runtime,
-                tensorfs,
                 engine,
                 strassen,
                 source,
@@ -510,26 +500,21 @@ mod tests {
     }
 
     #[test]
-    fn machine_update_keeps_retired_runtime_and_tensorfs_as_hidden_flags() {
-        let parsed = MachineCli::try_parse_from([
+    fn machine_update_rejects_removed_runtime_and_tensorfs_flags() {
+        assert!(MachineCli::try_parse_from([
             "machine",
             "update",
             "ryuk",
             "--runtime",
             "0.30.0",
+        ]).is_err());
+        assert!(MachineCli::try_parse_from([
+            "machine",
+            "update",
+            "ryuk",
             "--tensorfs",
             "0.4.0",
-        ])
-        .unwrap();
-        assert!(matches!(
-            parsed.args.verb,
-            Verb::Update {
-                ref name,
-                runtime: Some(_),
-                tensorfs: Some(_),
-                ..
-            } if name == "ryuk"
-        ));
+        ]).is_err());
     }
 
     #[test]

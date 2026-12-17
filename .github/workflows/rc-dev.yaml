@@ -100,28 +100,12 @@ jobs:
         env:
           BUILD: ${{ needs.changed.outputs.build }}
           KEEP: 20
-          # What pins a TensorFS build by its file: the RC's Runtime lock and the type checks' requirements, in the RC's repos.
-          PINS: >-
-            cozy-runtime/${{ github.ref_name }}/uv.lock
-            cozy-runtime/${{ github.ref_name }}/scripts/typecheck-requirements.txt
-            packages/${{ github.ref_name }}/scripts/typecheck-requirements.txt
-            cozy-creator/${{ github.sha }}/scripts/typecheck-requirements.txt
         run: |
           set -euo pipefail
           case "$BRANCH" in rc/*) ;; *) echo "::error::$BRANCH is no RC branch"; exit 1 ;; esac
           tag="rc-${BRANCH#rc/}"
           mkdir -p up
-          # A pin file its repo doesn't have (404) pins nothing; one that can't be read fails the push's publish, which deletes nothing.
           pinned=
-          for pin in $PINS; do
-            code=$(curl -sS --retry 5 --retry-all-errors -o pin -w '%{http_code}' "https://raw.githubusercontent.com/cozy-creator/$pin")
-            case $code in
-              200) pinned+=$({ sed 's/%2[Bb]/+/g' pin | grep -oE 'tensorfs-[^/" ]+\.whl' || true; } | sort -u | tr '\n' ' ') ;;
-              404) ;;
-              *) echo "::error::$pin answered HTTP $code: the RC's pins weren't read"; exit 1 ;;
-            esac
-          done
-          echo "pinned TensorFS builds: ${pinned:-none}"
           cozy_asset=""
           if [[ $BUILD == *cozy* ]]; then
             bin=artifacts/cozy-$SHA/cozy-linux-x86_64

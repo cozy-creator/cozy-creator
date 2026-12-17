@@ -1,5 +1,11 @@
 //! `cozy dataset`: browse, push, clone from Hugging Face, pull, publish, unpublish, and delete
-//! TensorHub Datasets stored in `dataset_cas`.
+//! TensorHub Datasets through Calcifer (`cl-1369`).
+//!
+//! All dataset operations talk exclusively to Calcifer:
+//! - `push` & `clone` upload file blobs and the canonical `DatasetTree` via Calcifer's single
+//!   upload protocol (`PUT /v1/files/sha256:<hex>`), then commit via `POST /v1/datasets/{org}/{name}/push`.
+//! - `pull` resolves & populates Calcifer's store via `POST /v1/datasets/{org}/{name}/pull` and
+//!   writes the destination by ranged `GET /v1/datasets/blobs/{sha256}` with SHA-256 verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -8,17 +14,21 @@ use std::sync::Arc;
 
 use api::error::{Error, Kind};
 use api::hub::datasets::{
-    DEFAULT_CONCURRENCY, DatasetRef, DatasetSource, DatasetTarget, DatasetTree, DatasetTreeFile,
-    DatasetUpdate, LocalDatasetCas, PullOptions, PushOptions, guess_media_type,
-    normalize_sha256, parse_org_name, pull_dataset, push_directory, validate_dataset_path,
+    DEFAULT_CONCURRENCY, DatasetCard, DatasetDeleted, DatasetRef, DatasetRelease, DatasetSearch,
+    DatasetSource, DatasetTarget, DatasetTree, DatasetTreeFile, DatasetUnpublished,
+    LocalDatasetCas, PullResult, PushResult, guess_media_type, matches_path_filters,
+    normalize_sha256, parse_org_name, scan_local_directory, validate_dataset_path,
 };
-use api::hub::{Client as HubClient, Credential};
+use api::ids::Digest;
 use clap::Subcommand;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::Context;
+use crate::calcifer_client::path;
 use crate::output::{self, Record, Table};
+use crate::send::Sender;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -172,6 +182,38 @@ struct Delete {
     dataset: String,
 }
 
+#[derive(Serialize)]
+struct ListParams<'a> {
+    hub: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    q: Option<&'a str>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    tag: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    no_tag: String,
+    limit: u32,
+    offset: u32,
+}
+
+#[derive(Serialize)]
+struct HubParam<'a> {
+    hub: &'a str,
+}
+
+#[derive(Deserialize)]
+struct PullAnswer {
+    dataset: String,
+    release: Option<String>,
+    snapshot: String,
+    snapshot_sha256: String,
+    tree: DatasetTree,
+    total_files: usize,
+    total_bytes: u64,
+    downloaded_objects: usize,
+    downloaded_bytes: u64,
+    cached_objects: usize,
+}
+
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     match args.verb {
         Verb::Ls(args) => ls(ctx, args).await,
@@ -189,55 +231,26 @@ fn usage(code: &str, message: impl Into<String>) -> Error {
     Error::new(Kind::Usage, code, message)
 }
 
-fn hub_http() -> Result<reqwest::Client, Error> {
-    api::hub::http(None).map_err(|msg| Error::new(Kind::Internal, "hub_tls", msg))
-}
-
-fn hub_bulk_http() -> Result<reqwest::Client, Error> {
-    api::hub::bulk_http(None).map_err(|msg| Error::new(Kind::Internal, "hub_tls", msg))
-}
-
-fn hub_client_signed_in(ctx: &Context) -> Result<HubClient, Error> {
-    let hub = ctx.hub();
-    Ok(
-        HubClient::signed_in(hub, &ctx.home, hub_http()?, || ctx.config.login(hub))?
-            .with_bulk_http(hub_bulk_http()?),
-    )
-}
-
-fn hub_client_optional_auth(ctx: &Context) -> Result<HubClient, Error> {
-    let hub = ctx.hub();
-    let http = hub_http()?;
-    let bulk = hub_bulk_http()?;
-    let client = match HubClient::signed_in(hub, &ctx.home, http.clone(), || ctx.config.login(hub)) {
-        Ok(client) => client,
-        Err(_) => HubClient::connect(hub, http, Credential::Anonymous),
-    };
-    Ok(client.with_bulk_http(bulk))
-}
-
-fn hub_err(ctx: &Context, err: api::hub::Error) -> Error {
-    let hub = ctx.hub();
-    err.refusal(|| ctx.config.login(hub))
-}
-
 async fn ls(ctx: &Context, args: Ls) -> Result<ExitCode, Error> {
-    let client = hub_client_optional_auth(ctx)?;
+    let calcifer = ctx.calcifer().await?;
     let query = args.query.or_else(|| {
         let joined = args.terms.join(" ");
         (!joined.trim().is_empty()).then_some(joined)
     });
     let limit = output::at_most("--limit", args.limit, 100);
-    let result = client
-        .list_datasets(
-            query.as_deref(),
-            &args.tags,
-            &args.no_tags,
-            limit,
-            args.offset,
+    let result: DatasetSearch = calcifer
+        .get_query(
+            "/v1/datasets",
+            &ListParams {
+                hub: ctx.hub().as_str(),
+                q: query.as_deref(),
+                tag: args.tags.join(","),
+                no_tag: args.no_tags.join(","),
+                limit,
+                offset: args.offset,
+            },
         )
-        .await
-        .map_err(|e| hub_err(ctx, e))?;
+        .await?;
 
     if ctx.json {
         output::json(&result);
@@ -283,11 +296,15 @@ async fn ls(ctx: &Context, args: Ls) -> Result<ExitCode, Error> {
 async fn show(ctx: &Context, args: Show) -> Result<ExitCode, Error> {
     let (org, name) = parse_org_name(&args.dataset)
         .map_err(|e| usage("dataset_ref_invalid", e).next("cozy dataset show <org>/<name>"))?;
-    let client = hub_client_optional_auth(ctx)?;
-    let card = client
-        .get_dataset(&org, &name)
-        .await
-        .map_err(|e| hub_err(ctx, e))?;
+    let calcifer = ctx.calcifer().await?;
+    let card: DatasetCard = calcifer
+        .get_query(
+            &path(&["v1", "datasets", &org, &name]),
+            &HubParam {
+                hub: ctx.hub().as_str(),
+            },
+        )
+        .await?;
 
     if ctx.json {
         output::json(&card);
@@ -352,6 +369,22 @@ async fn show(ctx: &Context, args: Show) -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
+async fn upload_tree_blob(calcifer: &crate::calcifer_client::Client, tree: &DatasetTree) -> Result<String, Error> {
+    let (tree_sha, tree_bytes) = tree
+        .digest_and_bytes()
+        .map_err(|e| Error::new(Kind::Internal, "dataset_tree", e))?;
+    let digest: Digest = format!("sha256:{tree_sha}")
+        .parse()
+        .map_err(|e| Error::new(Kind::Internal, "dataset_tree", e))?;
+    if calcifer.held_for(&digest, None).await?.is_some() {
+        let len = tree_bytes.len() as u64;
+        calcifer
+            .put_part(&digest, bytes::Bytes::from(tree_bytes), 0, len)
+            .await?;
+    }
+    Ok(tree_sha)
+}
+
 async fn push(ctx: &Context, args: Push) -> Result<ExitCode, Error> {
     let (org, name) = parse_org_name(&args.dataset)
         .map_err(|e| usage("dataset_ref_invalid", e).next("cozy dataset push <local_dir> <org>/<name>"))?;
@@ -362,19 +395,51 @@ async fn push(ctx: &Context, args: Push) -> Result<ExitCode, Error> {
         )
         .next("cozy dataset push <local_dir> <org>/<name>"));
     }
-    let client = hub_client_signed_in(ctx)?;
+    let scanned = scan_local_directory(&args.local_dir)
+        .map_err(|e| usage("dataset_scan_failed", e))?;
+    if scanned.is_empty() {
+        return Err(usage(
+            "dataset_dir_empty",
+            format!("directory {} contains no files to push", args.local_dir.display()),
+        ));
+    }
 
-    let opts = PushOptions {
-        publish: args.publish,
-        description: args.description,
-        license: args.license,
-        tags: args.tags,
-        source: None,
-        concurrency: args.concurrency.clamp(1, 32),
-    };
-    let result = push_directory(&client, &args.local_dir, &org, &name, &opts)
-        .await
-        .map_err(|e| hub_err(ctx, e))?;
+    let sender = Sender::new(ctx).await?;
+    let mut seen_blobs = BTreeSet::new();
+    let mut files = BTreeMap::new();
+    for item in &scanned {
+        if seen_blobs.insert(item.sha256.clone()) {
+            let _ = sender.file(&item.abs_path).await?;
+        }
+        files.insert(
+            item.rel_path.clone(),
+            DatasetTreeFile {
+                sha256: item.sha256.clone(),
+                length: item.length as i64,
+                media_type: guess_media_type(&item.rel_path).map(str::to_owned),
+            },
+        );
+    }
+
+    let tree = DatasetTree::new(files);
+    let calcifer = ctx.calcifer().await?;
+    let tree_sha = upload_tree_blob(&calcifer, &tree).await?;
+
+    let result: PushResult = calcifer
+        .post(
+            &path(&["v1", "datasets", &org, &name, "push"]),
+            &json!({
+                "hub": ctx.hub().as_str(),
+                "tree_sha256": tree_sha,
+                "publish": args.publish,
+                "description": args.description,
+                "license": args.license,
+                "tags": args.tags,
+                "concurrency": args.concurrency.clamp(1, 32),
+            }),
+            None,
+        )
+        .await?;
 
     if ctx.json {
         output::json(&result);
@@ -423,8 +488,7 @@ async fn clone_hf(ctx: &Context, args: CloneArgs) -> Result<ExitCode, Error> {
         }
     };
 
-    let client = hub_client_signed_in(ctx)?;
-
+    let calcifer = ctx.calcifer().await?;
     let mut access = tensorfs::import::Access::from_env();
     if let Some(token) = &ctx.config.huggingface_token {
         let tok = token.expose().trim();
@@ -497,35 +561,26 @@ async fn clone_hf(ctx: &Context, args: CloneArgs) -> Result<ExitCode, Error> {
     let concurrency = args.concurrency.clamp(1, 32);
     let sem = Arc::new(Semaphore::new(concurrency));
     let seen_blobs = Arc::new(Mutex::new(BTreeSet::<String>::new()));
-    let login_cmd = ctx.config.login(ctx.hub());
-    let mut set = tokio::task::JoinSet::new();
+    let mut set: tokio::task::JoinSet<Result<(String, String, u64, Option<PathBuf>), Error>> =
+        tokio::task::JoinSet::new();
     let mut files = BTreeMap::new();
-    let mut total_bytes = 0u64;
-    let mut uploaded_blobs = 0usize;
-    let mut deduplicated_blobs = 0usize;
-
-    let mut record = |(rel_path, sha256, length, uploaded): (String, String, u64, bool)| {
-        if uploaded {
-            uploaded_blobs += 1;
-        } else {
-            deduplicated_blobs += 1;
-        }
-        total_bytes += length;
-        files.insert(
-            rel_path.clone(),
-            DatasetTreeFile {
-                sha256,
-                length: length as i64,
-                media_type: guess_media_type(&rel_path).map(str::to_owned),
-            },
-        );
-    };
+    let mut staged_uploads: Vec<PathBuf> = Vec::new();
 
     for (idx, (rel_path, member)) in selected.into_iter().enumerate() {
         while let Some(joined) = set.try_join_next() {
-            let entry =
+            let (rel_path, sha256, length, stage_path) =
                 joined.map_err(|e| Error::new(Kind::Internal, "clone_task", e.to_string()))??;
-            record(entry);
+            if let Some(path) = stage_path {
+                staged_uploads.push(path);
+            }
+            files.insert(
+                rel_path.clone(),
+                DatasetTreeFile {
+                    sha256,
+                    length: length as i64,
+                    media_type: guess_media_type(&rel_path).map(str::to_owned),
+                },
+            );
         }
         let permit = sem
             .clone()
@@ -533,9 +588,7 @@ async fn clone_hf(ctx: &Context, args: CloneArgs) -> Result<ExitCode, Error> {
             .await
             .map_err(|e| Error::new(Kind::Internal, "semaphore", e.to_string()))?;
         let access = access.clone();
-        let client = client.clone();
         let seen_blobs = Arc::clone(&seen_blobs);
-        let login_cmd = login_cmd.clone();
         let stage_file = staging.path().join(format!("blob-{idx}.part"));
 
         set.spawn(async move {
@@ -555,85 +608,72 @@ async fn clone_hf(ctx: &Context, args: CloneArgs) -> Result<ExitCode, Error> {
                 )
             })?;
 
-            let should_upload = {
+            let keep = {
                 let mut seen = seen_blobs.lock().await;
                 seen.insert(sha256.clone())
             };
-            let uploaded = if should_upload {
-                client
-                    .upload_dataset_blob_file(&sha256, length, &stage_file)
-                    .await
-                    .map_err(|e| e.refusal(|| login_cmd))?
-            } else {
-                false
-            };
-            let _ = std::fs::remove_file(&stage_file);
-            Ok::<(String, String, u64, bool), Error>((rel_path, sha256, length, uploaded))
+            if !keep {
+                let _ = std::fs::remove_file(&stage_file);
+                return Ok::<(String, String, u64, Option<PathBuf>), Error>((rel_path, sha256, length, None));
+            }
+            Ok((rel_path, sha256, length, Some(stage_file)))
         });
     }
 
     while let Some(joined) = set.join_next().await {
-        let entry =
+        let (rel_path, sha256, length, stage_path) =
             joined.map_err(|e| Error::new(Kind::Internal, "clone_task", e.to_string()))??;
-        record(entry);
+        if let Some(path) = stage_path {
+            staged_uploads.push(path);
+        }
+        files.insert(
+            rel_path.clone(),
+            DatasetTreeFile {
+                sha256,
+                length: length as i64,
+                media_type: guess_media_type(&rel_path).map(str::to_owned),
+            },
+        );
+    }
+
+    // Upload all unique downloaded blobs via Calcifer's single upload protocol (`PUT /v1/files/sha256:<hex>`).
+    let sender = Sender::new(ctx).await?;
+    for path in &staged_uploads {
+        let _ = sender.file(path).await?;
     }
 
     let mut tree = DatasetTree::new(files);
     tree.source = Some(DatasetSource {
         uri: format!("https://huggingface.co/datasets/{hf_org}/{hf_repo}"),
-        commit: commit.clone(),
+        commit,
     });
-    let (tree_sha, tree_bytes) = tree
-        .digest_and_bytes()
-        .map_err(|e| Error::new(Kind::Internal, "dataset_tree", e))?;
-    let tree_uploaded = client
-        .upload_dataset_blob(&tree_sha, &tree_bytes)
-        .await
-        .map_err(|e| hub_err(ctx, e))?;
-    if tree_uploaded {
-        uploaded_blobs += 1;
-    } else {
-        deduplicated_blobs += 1;
-    }
+    let tree_sha = upload_tree_blob(&calcifer, &tree).await?;
 
-    let snapshot = client
-        .commit_dataset_snapshot(&org, &name, &tree_sha, tree_bytes.len() as i64)
-        .await
-        .map_err(|e| hub_err(ctx, e))?;
-
-    let edit = DatasetUpdate {
-        description: args.description,
-        license: args.license,
-        tags: None,
-        add_tags: args.tags,
-        remove_tags: Vec::new(),
-    };
-    if !edit.is_empty() {
-        let _ = client
-            .update_dataset(&org, &name, &edit)
-            .await
-            .map_err(|e| hub_err(ctx, e))?;
-    }
-
-    let release = match &args.publish {
-        Some(ver) => Some(
-            client
-                .publish_dataset_release(&org, &name, ver, &format!("sha256:{tree_sha}"))
-                .await
-                .map_err(|e| hub_err(ctx, e))?,
-        ),
-        None => None,
-    };
+    let pushed: PushResult = calcifer
+        .post(
+            &path(&["v1", "datasets", &org, &name, "push"]),
+            &json!({
+                "hub": ctx.hub().as_str(),
+                "tree_sha256": tree_sha,
+                "publish": args.publish,
+                "description": args.description,
+                "license": args.license,
+                "tags": args.tags,
+                "concurrency": concurrency,
+            }),
+            None,
+        )
+        .await?;
 
     let result = json!({
-        "dataset": format!("{org}/{name}"),
+        "dataset": pushed.dataset,
         "source": tree.source,
-        "snapshot": snapshot,
-        "release": release,
-        "file_count": tree.files.len(),
-        "total_bytes": total_bytes,
-        "uploaded_blobs": uploaded_blobs,
-        "deduplicated_blobs": deduplicated_blobs,
+        "snapshot": pushed.snapshot,
+        "release": pushed.release,
+        "file_count": pushed.file_count,
+        "total_bytes": pushed.total_bytes,
+        "uploaded_blobs": pushed.uploaded_blobs,
+        "deduplicated_blobs": pushed.deduplicated_blobs,
     });
 
     if ctx.json {
@@ -642,14 +682,14 @@ async fn clone_hf(ctx: &Context, args: CloneArgs) -> Result<ExitCode, Error> {
     }
 
     let mut rec = Record::new()
-        .field("dataset", format!("{org}/{name}"))
+        .field("dataset", &pushed.dataset)
         .field("source", &listing.pinned)
-        .field("snapshot", &snapshot.id)
-        .field("files", tree.files.len())
-        .field("size", output::bytes(total_bytes))
-        .field("uploaded blobs", uploaded_blobs)
-        .field("deduplicated blobs", deduplicated_blobs);
-    if let Some(rel) = &release {
+        .field("snapshot", &pushed.snapshot.id)
+        .field("files", pushed.file_count)
+        .field("size", output::bytes(pushed.total_bytes))
+        .field("uploaded blobs", pushed.uploaded_blobs)
+        .field("deduplicated blobs", pushed.deduplicated_blobs);
+    if let Some(rel) = &pushed.release {
         rec = rec.field("release", &rel.version);
     }
     rec.print(ctx);
@@ -662,23 +702,90 @@ async fn pull(ctx: &Context, args: Pull) -> Result<ExitCode, Error> {
         usage("dataset_ref_invalid", e)
             .next("cozy dataset pull <org>/<name>[@<release|sha256:...>] --to <dir>")
     })?;
-    let client = hub_client_optional_auth(ctx)?;
-    let cas = LocalDatasetCas::default_cache();
-    let opts = PullOptions {
-        paths: args.paths,
-        concurrency: args.concurrency.clamp(1, 32),
+    let target = match &dataset_ref.target {
+        DatasetTarget::Latest => None,
+        DatasetTarget::Release(ver) => Some(ver.clone()),
+        DatasetTarget::Snapshot(snap) => Some(snap.clone()),
     };
-    let result = pull_dataset(&client, &cas, &dataset_ref, args.to.as_deref(), &opts)
-        .await
-        .map_err(|e| hub_err(ctx, e))?;
+    let calcifer = ctx.calcifer().await?;
+    let answer: PullAnswer = calcifer
+        .post(
+            &path(&["v1", "datasets", &dataset_ref.org, &dataset_ref.name, "pull"]),
+            &json!({
+                "hub": ctx.hub().as_str(),
+                "target": target,
+                "paths": args.paths,
+                "concurrency": args.concurrency.clamp(1, 32),
+            }),
+            None,
+        )
+        .await?;
+
+    let cas = LocalDatasetCas::default_cache();
+    let dest = match args.to {
+        Some(dir) => dir,
+        None => cas
+            .snapshot_dir(&dataset_ref.org, &dataset_ref.name, &answer.snapshot)
+            .map_err(|e| Error::new(Kind::Internal, "dataset_snapshot_dir", e))?,
+    };
+    std::fs::create_dir_all(&dest).map_err(|e| {
+        Error::new(
+            Kind::Unavailable,
+            "dataset_dest_unwritable",
+            format!("{}: {e}", dest.display()),
+        )
+    })?;
+
+    // Stream each matched file by ranged `GET /v1/datasets/blobs/{sha256}` from Calcifer's store,
+    // verifying SHA-256 before persisting into `dest`.
+    let mut copied = 0usize;
+    for (rel_path, entry) in &answer.tree.files {
+        if !matches_path_filters(rel_path, &args.paths) {
+            continue;
+        }
+        validate_dataset_path(rel_path).map_err(|e| {
+            Error::new(Kind::Unavailable, "dataset_path_invalid", e)
+        })?;
+        let target_path = dest.join(rel_path);
+        if let Some(parent) = target_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Error::new(
+                    Kind::Unavailable,
+                    "dataset_dest_unwritable",
+                    format!("{}: {e}", parent.display()),
+                )
+            })?;
+        }
+        let digest: Digest = format!("sha256:{}", entry.sha256).parse().map_err(|e| {
+            Error::new(Kind::Unavailable, "dataset_blob_invalid", e)
+        })?;
+        let blob_route = path(&["v1", "datasets", "blobs", &entry.sha256]);
+        calcifer
+            .download_verified(&blob_route, &target_path, &digest, &|_, _| {})
+            .await?;
+        copied += 1;
+    }
+
+    let result = PullResult {
+        dataset: answer.dataset,
+        release: answer.release,
+        snapshot: answer.snapshot,
+        snapshot_sha256: answer.snapshot_sha256,
+        materialized_dir: dest,
+        total_files: answer.total_files,
+        total_bytes: answer.total_bytes,
+        downloaded_objects: answer.downloaded_objects,
+        downloaded_bytes: answer.downloaded_bytes,
+        cached_objects: answer.cached_objects,
+        copied,
+    };
 
     if ctx.json {
         output::json(&result);
         return Ok(ExitCode::SUCCESS);
     }
 
-    let mut rec = Record::new()
-        .field("dataset", &result.dataset);
+    let mut rec = Record::new().field("dataset", &result.dataset);
     if let Some(rel) = &result.release {
         rec = rec.field("release", rel);
     }
@@ -687,7 +794,14 @@ async fn pull(ctx: &Context, args: Pull) -> Result<ExitCode, Error> {
         .field("path", result.materialized_dir.display())
         .field("files", result.total_files)
         .field("size", output::bytes(result.total_bytes))
-        .field("downloaded", format!("{} object(s) ({})", result.downloaded_objects, output::bytes(result.downloaded_bytes)))
+        .field(
+            "downloaded",
+            format!(
+                "{} object(s) ({})",
+                result.downloaded_objects,
+                output::bytes(result.downloaded_bytes)
+            ),
+        )
         .field("cached", format!("{} object(s)", result.cached_objects))
         .field("materialized", format!("{} copied", result.copied));
     rec.print(ctx);
@@ -701,11 +815,18 @@ async fn publish(ctx: &Context, args: Publish) -> Result<ExitCode, Error> {
     })?;
     let hex = normalize_sha256(&args.snapshot)
         .map_err(|e| usage("dataset_snapshot_invalid", e))?;
-    let client = hub_client_signed_in(ctx)?;
-    let rel = client
-        .publish_dataset_release(&org, &name, &args.version, &format!("sha256:{hex}"))
-        .await
-        .map_err(|e| hub_err(ctx, e))?;
+    let calcifer = ctx.calcifer().await?;
+    let rel: DatasetRelease = calcifer
+        .post(
+            &path(&["v1", "datasets", &org, &name, "releases"]),
+            &json!({
+                "hub": ctx.hub().as_str(),
+                "version": args.version,
+                "snapshot": format!("sha256:{hex}"),
+            }),
+            None,
+        )
+        .await?;
 
     for warning in &rel.warnings {
         output::warn(warning);
@@ -739,11 +860,17 @@ async fn unpublish(ctx: &Context, args: Unpublish) -> Result<ExitCode, Error> {
             ));
         }
     };
-    let client = hub_client_signed_in(ctx)?;
-    let ans = client
-        .unpublish_dataset(&parsed.org, &parsed.name, release.as_deref())
-        .await
-        .map_err(|e| hub_err(ctx, e))?;
+    let calcifer = ctx.calcifer().await?;
+    let ans: DatasetUnpublished = calcifer
+        .post(
+            &path(&["v1", "datasets", &parsed.org, &parsed.name, "unpublish"]),
+            &json!({
+                "hub": ctx.hub().as_str(),
+                "release": release,
+            }),
+            None,
+        )
+        .await?;
 
     if ctx.json {
         output::json(&ans);
@@ -775,13 +902,13 @@ async fn delete(ctx: &Context, args: Delete) -> Result<ExitCode, Error> {
         )
         .next(format!("cozy dataset delete {} --yes", args.dataset)));
     }
-    let client = hub_client_signed_in(ctx)?;
+    let calcifer = ctx.calcifer().await?;
+    let hub_q = HubParam { hub: hub.as_str() };
     match &parsed.target {
         DatasetTarget::Latest => {
-            let deleted = client
-                .delete_dataset(&parsed.org, &parsed.name)
-                .await
-                .map_err(|e| hub_err(ctx, e))?;
+            let deleted: DatasetDeleted = calcifer
+                .delete_query(&path(&["v1", "datasets", &parsed.org, &parsed.name]), &hub_q)
+                .await?;
             if ctx.json {
                 output::json(&deleted);
             } else {
@@ -792,15 +919,12 @@ async fn delete(ctx: &Context, args: Delete) -> Result<ExitCode, Error> {
             }
         }
         DatasetTarget::Release(version) => {
-            client
-                .delete_dataset_release(&parsed.org, &parsed.name, version)
-                .await
-                .map_err(|e| hub_err(ctx, e))?;
-            let view = json!({
-                "dataset": parsed.dataset_id(),
-                "release": version,
-                "deleted": true,
-            });
+            let view: Value = calcifer
+                .delete_query(
+                    &path(&["v1", "datasets", &parsed.org, &parsed.name, "releases", version]),
+                    &hub_q,
+                )
+                .await?;
             if ctx.json {
                 output::json(&view);
             } else {
@@ -812,15 +936,12 @@ async fn delete(ctx: &Context, args: Delete) -> Result<ExitCode, Error> {
             }
         }
         DatasetTarget::Snapshot(snapshot) => {
-            client
-                .delete_dataset_snapshot(&parsed.org, &parsed.name, snapshot)
-                .await
-                .map_err(|e| hub_err(ctx, e))?;
-            let view = json!({
-                "dataset": parsed.dataset_id(),
-                "snapshot": snapshot,
-                "deleted": true,
-            });
+            let view: Value = calcifer
+                .delete_query(
+                    &path(&["v1", "datasets", &parsed.org, &parsed.name, "snapshots", snapshot]),
+                    &hub_q,
+                )
+                .await?;
             if ctx.json {
                 output::json(&view);
             } else {

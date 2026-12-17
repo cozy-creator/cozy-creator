@@ -41,7 +41,6 @@ from .types import (
     ReleaseResult,
     RewriteResult,
     RouteResult,
-    RoutingResult,
     RunEvent,
     RunNote,
     RunRecord,
@@ -63,7 +62,6 @@ InputValue: TypeAlias = (
 EventCallback: TypeAlias = Callable[[RunEvent], None]
 RewriteDeltaCallback: TypeAlias = Callable[[JsonObject], None]
 
-DEFAULT_HUB_URL = "https://tensorhub.com"
 MAX_PREPARE_RETRIES = 5
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
@@ -388,7 +386,6 @@ class CozyClient:
         base_url: str | None = None,
         token: str | None = None,
         holder_path: str | Path | None = None,
-        hub_url: str | None = None,
         project: str | None = None,
         project_dir: str | Path | None = None,
         timeout: float = 30.0,
@@ -407,14 +404,6 @@ class CozyClient:
         self._calcifer = _Endpoint(resolved_url)
         self.base_url = self._calcifer.url
         self._token = resolved_token
-
-        raw_hub = (
-            hub_url.strip()
-            if hub_url is not None and hub_url.strip()
-            else os.environ.get("COZY_HUB_URL", "").strip() or DEFAULT_HUB_URL
-        )
-        self._hub = _Endpoint(raw_hub)
-        self.hub_url = self._hub.url
 
         self._default_project: str | None = (
             project.strip() if project is not None and project.strip() else None
@@ -667,24 +656,6 @@ class CozyClient:
                 code="invalid_response",
             ) from exc
         return _as_json_object(decoded, f"{method} {path}")
-
-    def _request_hub_json(
-        self,
-        method: str,
-        path: str,
-        *,
-        query: Mapping[str, str] | None = None,
-        timeout: float | None = None,
-    ) -> JsonObject:
-        # Never send the local Calcifer bearer token to TensorHub.
-        return self._request_json_on(
-            self._hub,
-            method,
-            path,
-            send_auth=False,
-            query=query,
-            timeout=timeout,
-        )
 
     def _open_stream(
         self,
@@ -1664,13 +1635,13 @@ class CozyClient:
         *,
         family: str | None = None,
     ) -> GuideRegistry:
-        """Fetch official Cozy lineage prompt guides from TensorHub (`GET {hub_url}/v1/guides`)."""
+        """Fetch official Cozy lineage prompt guides through Calcifer (`GET /v1/guides`)."""
         query: dict[str, str] = {}
         if lineage is not None and lineage.strip():
             query["lineage"] = lineage.strip()
         if family is not None and family.strip():
             query["family"] = family.strip()
-        data = self._request_hub_json("GET", "/v1/guides", query=query or None)
+        data = self._request_json("GET", "/v1/guides", query=query or None)
         return GuideRegistry.from_wire(data)
 
     def discover(
@@ -1684,7 +1655,7 @@ class CozyClient:
         nsfw: str | None = None,
         limit: int | None = None,
     ) -> DiscoverResult:
-        """Search models and LoRAs on TensorHub (`GET {hub_url}/v1/discover`)."""
+        """Search models and LoRAs through Calcifer (`GET /v1/discover`)."""
         query: dict[str, str] = {}
         if q is not None and q.strip():
             query["q"] = q.strip()
@@ -1700,29 +1671,8 @@ class CozyClient:
             query["nsfw"] = nsfw.strip()
         if limit is not None and limit > 0:
             query["limit"] = str(limit)
-        data = self._request_hub_json("GET", "/v1/discover", query=query or None)
+        data = self._request_json("GET", "/v1/discover", query=query or None)
         return DiscoverResult.from_wire(data)
-
-    def routing(
-        self,
-        *,
-        capability: str | None = None,
-        style: str | None = None,
-        max_vram_gb: int | None = None,
-        limit: int | None = None,
-    ) -> RoutingResult:
-        """Fetch benchmark-driven routing rankings from TensorHub (`GET {hub_url}/v1/routing`)."""
-        query: dict[str, str] = {}
-        if capability is not None and capability.strip():
-            query["capability"] = capability.strip()
-        if style is not None and style.strip():
-            query["style"] = style.strip()
-        if max_vram_gb is not None and max_vram_gb > 0:
-            query["max_vram_gb"] = str(max_vram_gb)
-        if limit is not None and limit > 0:
-            query["limit"] = str(limit)
-        data = self._request_hub_json("GET", "/v1/routing", query=query or None)
-        return RoutingResult.from_wire(data)
 
     def release(
         self,

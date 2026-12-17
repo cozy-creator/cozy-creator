@@ -26,7 +26,6 @@ strassen = { path = "../../strassen" }
 strassen-components.workspace = true
 strassen-media.workspace = true
 tensorfs = { workspace = true, default-features = false }
-thiserror.workspace = true
 
 [lints]
 workspace = true

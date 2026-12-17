@@ -815,9 +815,10 @@ impl ModelTags {
     }
 }
 
-/// Bounded refresh of TensorHub's expert catalog (`GET /v1/models?include=expert&limit=200`),
-/// cached for [`EXPERT_SYNC_TTL`] unless `force_refresh` is true. Fails gracefully to cached
-/// entries when offline or when an older Hub rejects `include=expert`.
+/// Bounded refresh of TensorHub's full expert catalog (`GET /v1/models?include=expert&limit=200`),
+/// paging through every page (not only the first 200: `th-447`) and caching for
+/// [`EXPERT_SYNC_TTL`] unless `force_refresh` is true. Sends zero prompt text to the Hub and
+/// fails gracefully to cached entries when offline or when an older Hub rejects `include=expert`.
 pub(crate) async fn sync_expert_catalog(api: &Api, hub: &Origin, force_refresh: bool) -> bool {
     if !force_refresh && api.model_tags.synced_recently(hub.as_str(), EXPERT_SYNC_TTL) {
         return true;
@@ -825,23 +826,389 @@ pub(crate) async fn sync_expert_catalog(api: &Api, hub: &Origin, force_refresh: 
     let Ok(client) = reader(api, hub) else {
         return false;
     };
-    let fetch = client.search_models_with_expert(None, None, &[], &[], PAGE, 0, None, true);
-    match tokio::time::timeout(crate::toolbox::HUB_LATE, fetch).await {
-        Ok(Ok(answer)) => {
-            api.model_tags
-                .record_summaries(hub.as_str(), &answer.models, true);
-            api.model_tags.mark_synced(hub.as_str());
-            true
-        }
-        Ok(Err(why)) => {
-            tracing::debug!("expert catalog sync for {hub} fell back to cache: {why}");
-            false
-        }
-        Err(_) => {
-            tracing::debug!("expert catalog sync for {hub} timed out; using cached entries");
-            false
+    const MAX_EXPERT_PAGES: u32 = 50;
+    let mut all_models: Vec<types::ModelSummary> = Vec::new();
+    let mut offset: u32 = 0;
+    for _ in 0..MAX_EXPERT_PAGES {
+        let fetch = client.search_models_with_expert(None, None, &[], &[], PAGE, offset, None, true);
+        match tokio::time::timeout(crate::toolbox::HUB_LATE, fetch).await {
+            Ok(Ok(answer)) => {
+                let page_len = answer.models.len() as u32;
+                let total = answer.search.total;
+                all_models.extend(answer.models);
+                offset = offset.saturating_add(page_len);
+                if page_len < PAGE || (total > 0 && offset as i64 >= total) {
+                    break;
+                }
+            }
+            Ok(Err(why)) => {
+                tracing::debug!("expert catalog sync for {hub} (offset {offset}) fell back to cache: {why}");
+                if all_models.is_empty() {
+                    return false;
+                }
+                break;
+            }
+            Err(_) => {
+                tracing::debug!("expert catalog sync for {hub} (offset {offset}) timed out; using cached entries");
+                if all_models.is_empty() {
+                    return false;
+                }
+                break;
+            }
         }
     }
+    api.model_tags
+        .record_summaries(hub.as_str(), &all_models, true);
+    api.model_tags.mark_synced(hub.as_str());
+    true
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct DiscoverAsked {
+    hub: Option<String>,
+    q: Option<String>,
+    capability: Option<String>,
+    style: Option<String>,
+    kind: Option<String>,
+    lineage: Option<String>,
+    nsfw: Option<String>,
+    limit: Option<u32>,
+}
+
+/// `GET /v1/discover`: ranks models and LoRAs locally from Calcifer's synced catalog without
+/// sending prompt text to TensorHub (`th-447`, `cl-1369`). Falls back to embedded official
+/// lineage guides when the Hub is unreachable and no catalog entries are cached.
+pub(crate) async fn discover(
+    State(api): State<Arc<Api>>,
+    query: Result<Query<DiscoverAsked>, QueryRejection>,
+) -> Result<Json<types::DiscoverResponse>, Refusal> {
+    let Query(asked) = query?;
+    let hub = origin(&api, asked.hub.as_deref())?;
+    let limit = asked.limit.unwrap_or(20).clamp(1, 100);
+    let synced = sync_expert_catalog(&api, &hub, false).await;
+    let entries = api.model_tags.entries_for_hub(hub.as_str());
+
+    let query_text = asked
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let cap_norm = asked
+        .capability
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let style_norm = asked
+        .style
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let kind_norm = asked
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let lineage_norm = asked
+        .lineage
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            api::guides::find(raw)
+                .map(|g| g.lineage.as_str())
+                .unwrap_or(raw)
+                .to_ascii_lowercase()
+        });
+    let nsfw_mode = asked
+        .nsfw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    if !synced && entries.is_empty() {
+        let tokens: Vec<String> = query_text
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let guides: Vec<api::guides::LineageGuide> = api::guides::all()
+            .iter()
+            .filter(|g| {
+                if let Some(cap) = cap_norm.as_deref()
+                    && !g.capabilities.iter().any(|c| c.eq_ignore_ascii_case(cap))
+                {
+                    return false;
+                }
+                if let Some(st) = style_norm.as_deref()
+                    && !g.styles.iter().any(|s| s.eq_ignore_ascii_case(st))
+                {
+                    return false;
+                }
+                if let Some(lin) = lineage_norm.as_deref()
+                    && !g.lineage.eq_ignore_ascii_case(lin)
+                    && !g.family.eq_ignore_ascii_case(lin)
+                {
+                    return false;
+                }
+                if !tokens.is_empty() {
+                    let hay = format!(
+                        "{} {} {} {} {}",
+                        g.lineage,
+                        g.family,
+                        g.summary,
+                        g.capabilities.join(" "),
+                        g.styles.join(" ")
+                    )
+                    .to_ascii_lowercase();
+                    if !tokens.iter().all(|tok| hay.contains(tok)) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .take(limit as usize)
+            .cloned()
+            .collect();
+        return Ok(Json(types::DiscoverResponse {
+            source: "offline-guides".into(),
+            hub: hub.as_str().into(),
+            models: Vec::new(),
+            total: 0,
+            limit,
+            query: query_text.into(),
+            guides,
+        }));
+    }
+
+    let tokens: Vec<String> = query_text
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != ':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+
+    let mut scored: Vec<(f64, types::DiscoverModel)> = Vec::new();
+    for entry in entries {
+        let kind = match entry.role.as_deref() {
+            Some("lora") => "lora",
+            _ => "checkpoint",
+        };
+        if let Some(want_kind) = kind_norm.as_deref()
+            && !kind.eq_ignore_ascii_case(want_kind)
+        {
+            continue;
+        }
+        let family = entry.family.clone().unwrap_or_default();
+        let inferred_lineage = api::guides::infer_lineage(
+            entry.family.as_deref(),
+            Some(&entry.model),
+            &entry.tags,
+        )
+        .unwrap_or_default();
+        if let Some(want_lin) = lineage_norm.as_deref()
+            && !inferred_lineage.eq_ignore_ascii_case(want_lin)
+            && !family.eq_ignore_ascii_case(want_lin)
+        {
+            continue;
+        }
+        let guide = (!inferred_lineage.is_empty())
+            .then(|| api::guides::find(&inferred_lineage))
+            .flatten();
+        let capabilities: Vec<String> = entry
+            .expert
+            .as_ref()
+            .filter(|e| !e.capabilities.is_empty())
+            .map(|e| e.capabilities.clone())
+            .or_else(|| guide.map(|g| g.capabilities.clone()))
+            .unwrap_or_default();
+        let styles: Vec<String> = entry
+            .expert
+            .as_ref()
+            .filter(|e| !e.styles.is_empty())
+            .map(|e| e.styles.clone())
+            .or_else(|| guide.map(|g| g.styles.clone()))
+            .unwrap_or_default();
+        if let Some(want_cap) = cap_norm.as_deref()
+            && !capabilities.iter().any(|c| c.eq_ignore_ascii_case(want_cap))
+        {
+            continue;
+        }
+        if let Some(want_style) = style_norm.as_deref()
+            && !styles.iter().any(|s| s.eq_ignore_ascii_case(want_style))
+        {
+            continue;
+        }
+        let is_nsfw = entry
+            .tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("nsfw"))
+            || styles
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains("nsfw"));
+        match nsfw_mode.as_deref() {
+            Some("false") if is_nsfw => continue,
+            Some("only") if !is_nsfw => continue,
+            _ => {}
+        }
+
+        let summary = entry
+            .expert
+            .as_ref()
+            .and_then(|e| e.summary.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| guide.map(|g| g.summary.clone()))
+            .unwrap_or_default();
+
+        let mut score = 0.0f64;
+        if !tokens.is_empty() {
+            let model_l = entry.model.to_ascii_lowercase();
+            let family_l = family.to_ascii_lowercase();
+            let lin_l = inferred_lineage.to_ascii_lowercase();
+            let summary_l = summary.to_ascii_lowercase();
+            let tags_l: Vec<String> = entry.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+            let triggers_l: Vec<String> = entry.triggers.iter().map(|t| t.to_ascii_lowercase()).collect();
+            let mut matched_all = true;
+            for tok in &tokens {
+                let mut tok_score = 0.0f64;
+                if triggers_l.iter().any(|t| t == tok) {
+                    tok_score += 5.0;
+                } else if triggers_l.iter().any(|t| t.contains(tok)) {
+                    tok_score += 3.0;
+                }
+                if tags_l.iter().any(|t| t == tok) {
+                    tok_score += 4.0;
+                } else if tags_l.iter().any(|t| t.contains(tok)) {
+                    tok_score += 2.0;
+                }
+                if model_l.contains(tok) {
+                    tok_score += 3.0;
+                }
+                if family_l.contains(tok) || lin_l.contains(tok) {
+                    tok_score += 2.0;
+                }
+                if summary_l.contains(tok) {
+                    tok_score += 1.0;
+                }
+                if tok_score == 0.0 {
+                    matched_all = false;
+                    break;
+                }
+                score += tok_score;
+            }
+            if !matched_all {
+                continue;
+            }
+        }
+
+        let (org, name) = entry
+            .model
+            .split_once('/')
+            .map(|(o, n)| (o.to_owned(), n.to_owned()))
+            .unwrap_or_else(|| ("_".to_owned(), entry.model.clone()));
+        scored.push((
+            score,
+            types::DiscoverModel {
+                org,
+                name,
+                model: entry.model,
+                kind: kind.to_owned(),
+                family,
+                lineage: inferred_lineage.to_owned(),
+                summary,
+                capabilities,
+                styles,
+                tags: entry.tags,
+                triggers: entry.triggers,
+                strength: entry.strength,
+                score: (score > 0.0).then_some(score),
+                private: false,
+                expert: entry.expert,
+                created_at: String::new(),
+            },
+        ));
+    }
+
+    scored.sort_by(|(sa, ma), (sb, mb)| {
+        sb.partial_cmp(sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| ma.model.cmp(&mb.model))
+    });
+    let total = scored.len() as u32;
+    let models: Vec<types::DiscoverModel> = scored
+        .into_iter()
+        .take(limit as usize)
+        .map(|(_, m)| m)
+        .collect();
+
+    Ok(Json(types::DiscoverResponse {
+        source: "tensorhub".into(),
+        hub: hub.as_str().into(),
+        models,
+        total,
+        limit,
+        query: query_text.into(),
+        guides: Vec::new(),
+    }))
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct GuidesAsked {
+    hub: Option<String>,
+    lineage: Option<String>,
+    family: Option<String>,
+}
+
+/// `GET /v1/guides`: serves official model lineage prompt guides through Calcifer (syncing via
+/// Calcifer's Hub client when reachable, with offline fallback to embedded guides: `cl-1369`).
+pub(crate) async fn guides(
+    State(api): State<Arc<Api>>,
+    query: Result<Query<GuidesAsked>, QueryRejection>,
+) -> Result<Json<serde_json::Value>, Refusal> {
+    let Query(asked) = query?;
+    let hub = origin(&api, asked.hub.as_deref())?;
+    let lineage = asked
+        .lineage
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let family = asked
+        .family
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (registry, live) = match reader(&api, &hub) {
+        Ok(client) => client.lineage_guides_or_embedded(lineage, family).await,
+        Err(_) => {
+            let mut guides: Vec<api::guides::LineageGuide> = api::guides::all().to_vec();
+            if let Some(lin) = lineage {
+                if let Some(found) = api::guides::find(lin) {
+                    guides = vec![found.clone()];
+                } else {
+                    guides.clear();
+                }
+            } else if let Some(fam) = family {
+                guides.retain(|g| g.family.eq_ignore_ascii_case(fam));
+            }
+            (
+                api::guides::LineageGuideRegistry {
+                    schema: api::guides::SCHEMA.to_owned(),
+                    version: api::guides::registry().version.clone(),
+                    guides,
+                },
+                false,
+            )
+        }
+    };
+    Ok(Json(serde_json::json!({
+        "schema": registry.schema,
+        "version": registry.version,
+        "source": if live { "tensorhub" } else { "offline-embedded" },
+        "guides": registry.guides,
+    })))
 }
 
 fn entry_from_summary(

@@ -85,17 +85,8 @@ export const mentionRoleOf = (mention: string): MentionRole => splitRolePrefix(m
 /** Whether a mention carries the `<edit:...>` prefix (case-insensitive; colon required so a box named `edit` stays plain). */
 export const isEditMention = (mention: string): boolean => EDIT_PREFIX.test(mention)
 
-/** Whether a mention carries a generalized `<slot:...>` prefix (e.g. `<first-frame:hero>`, `<last-frame:end>`, `<plate:clip>`). */
-export const isSlotMention = (mention: string): boolean => splitRolePrefix(mention).role.kind === "slot"
-
-/** Removes a leading `edit:` prefix when present (`edit:hero.2:0-24` -> `hero.2:0-24`, `edit` -> `edit`). */
-export const stripEditPrefix = (mention: string): string => (EDIT_PREFIX.test(mention) ? mention.slice(5) : mention)
-
 /** Removes any leading role/slot prefix when present (`first-frame:hero.2` -> `hero.2`, `edit:hero` -> `hero`, `first-frame` -> `first-frame`). */
 export const stripRolePrefix = (mention: string): string => splitRolePrefix(mention).rest
-
-/** Returns `"edit:"` (normalized) if `mention` has the edit prefix, otherwise `""`. */
-export const editPrefixOf = (mention: string): string => (EDIT_PREFIX.test(mention) ? "edit:" : "")
 
 /** Returns the leading role/slot prefix including `:` (`"edit:"`, `"first-frame:"`, or `""`). */
 export const rolePrefixOf = (mention: string): string => {

@@ -205,6 +205,47 @@ const orgOf = (name: string) => encodeURIComponent(name.includes("/") ? name.sli
 const baseOf = (name: string) => encodeURIComponent(name.slice(name.indexOf("/") + 1))
 const pkg = (name: string) => `/v1/packages/${orgOf(name)}/${baseOf(name)}`
 const model = (name: string) => `/v1/models/${orgOf(name)}/${baseOf(name)}`
+const dataset = (name: string) => `/v1/datasets/${orgOf(name)}/${baseOf(name)}`
+
+export interface DatasetSummary {
+  org: string
+  name: string
+  description: string
+  license: string
+  tags: string[]
+  private: boolean
+  releases: number
+  snapshots: number
+  created_at: string
+}
+
+export interface DatasetSearch {
+  datasets: DatasetSummary[]
+  search: { total: number; limit: number; offset: number }
+}
+
+export interface DatasetRelease {
+  version: string
+  visibility: string
+  snapshot: { sha256: string; length: number }
+  file_count: number
+  total_bytes: number
+  created_at: string
+}
+
+export interface DatasetSnapshot {
+  id: string
+  file_count: number
+  total_bytes: number
+  releases: string[]
+  created_at: string
+}
+
+export interface DatasetCard {
+  dataset: DatasetSummary
+  releases: DatasetRelease[]
+  snapshots: DatasetSnapshot[]
+}
 
 export interface RunFilter {
   status?: string
@@ -932,6 +973,18 @@ export class Client {
 
   editModel(name: string, edit: ModelEdit): Promise<ModelEdited> {
     return this.write("PATCH", model(name), edit)
+  }
+
+  // Datasets
+
+  datasets(q: string, limit: number, signal?: AbortSignal): Promise<DatasetSearch> {
+    const asked = new URLSearchParams({ limit: String(limit) })
+    if (q) asked.set("q", q)
+    return this.json(`/v1/datasets?${asked}`, { signal })
+  }
+
+  dataset(name: string, signal?: AbortSignal): Promise<DatasetCard> {
+    return this.json(dataset(name), { signal })
   }
 
   /** The Hub never reuses a version, so asking again is safe and takes no key. */

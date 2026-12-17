@@ -13266,10 +13266,10 @@ fn cancelled_invoke_frame(request_id: &str, t0: Instant) -> Frame {
 }
 
 fn mark_cancelled(registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>, request_id: &str) {
-    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
-    map.entry(request_id.to_owned())
-        .and_modify(|f| f.store(true, Ordering::Release))
-        .or_insert_with(|| Arc::new(AtomicBool::new(true)));
+    let map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = map.get(request_id) {
+        f.store(true, Ordering::Release);
+    }
 }
 
 fn cancel_all_active(registry: &Mutex<BTreeMap<String, Arc<AtomicBool>>>) {
@@ -13528,6 +13528,15 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                 }
                             }
                             Ok(cmd) => {
+                                match &cmd {
+                                    Command::PrepareRequest(prep) => {
+                                        let _ = acquire_cancel_flag(&cancel_reg, &prep.request_id);
+                                    }
+                                    Command::Invoke(inv) => {
+                                        let _ = acquire_cancel_flag(&cancel_reg, &inv.request_id);
+                                    }
+                                    _ => {}
+                                }
                                 if tx.send(ReaderMsg::Command(cmd)).is_err() {
                                     break;
                                 }
@@ -18945,7 +18954,12 @@ mod tests {
             .unwrap();
         assert!(gpu_reply.ok);
         let snap = gpu_reply.resident_models.expect("resident_models on Map");
+        // True-residency contract (`cr-358`): an uninvoked cold construction with no loaded
+        // `warm_runner` reports `Cold` even after `Map(Level::Gpu)` instead of phantom `Gpu`.
         assert!(snap.iter().any(|r| {
+            r.construction == "model-a" && r.gpu == 0 && r.tier == ResidencyTier::Cold
+        }));
+        assert!(!snap.iter().any(|r| {
             r.construction == "model-a" && r.gpu == 0 && r.tier == ResidencyTier::Gpu
         }));
         assert!(snap.iter().any(|r| {
@@ -18958,7 +18972,7 @@ mod tests {
             r.construction == "model-evicted" && r.gpu == 1 && r.tier == ResidencyTier::Cold
         }));
 
-        // Demote `model-a` to Host RAM and confirm `Map(Ram)` reports `ResidencyTier::Ram`.
+        // `Map(Ram)` on an uninvoked cold construction also stays `Cold` (never phantom `Ram`).
         let ram_reply = session
             .handle_command(Command::Map(Map {
                 construction: "model-a".into(),
@@ -18969,11 +18983,30 @@ mod tests {
         assert!(ram_reply.ok);
         let snap = ram_reply.resident_models.expect("resident_models on Map(Ram)");
         assert!(snap.iter().any(|r| {
-            r.construction == "model-a" && r.gpu == 0 && r.tier == ResidencyTier::Ram
+            r.construction == "model-a" && r.gpu == 0 && r.tier == ResidencyTier::Cold
         }));
         assert!(!snap.iter().any(|r| {
             r.construction == "model-a" && r.gpu == 0 && r.tier == ResidencyTier::Gpu
         }));
+        assert!(!snap.iter().any(|r| {
+            r.construction == "model-a" && r.gpu == 0 && r.tier == ResidencyTier::Ram
+        }));
+    }
+
+    #[test]
+    fn late_cancel_after_request_ended_does_not_leak_registry_entry() {
+        let registry: Mutex<BTreeMap<String, Arc<AtomicBool>>> = Mutex::new(BTreeMap::new());
+        let flag = acquire_cancel_flag(&registry, "req-active");
+        assert!(!flag.load(Ordering::Acquire));
+        mark_cancelled(&registry, "req-active");
+        assert!(flag.load(Ordering::Acquire));
+        clear_cancel_flag(&registry, "req-active");
+        assert!(registry.lock().unwrap().is_empty());
+
+        // Late Cancel arriving after `req-active` ended (or for an unknown id) adds nothing.
+        mark_cancelled(&registry, "req-active");
+        mark_cancelled(&registry, "req-unknown");
+        assert!(registry.lock().unwrap().is_empty());
     }
 
     #[test]

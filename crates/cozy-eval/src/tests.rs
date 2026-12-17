@@ -563,13 +563,12 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
     assert!(qwen_edit["prompt"].as_str().unwrap().contains("<edit:ref1>"));
     assert_eq!(qwen_edit["references"][0]["role"], json!("edit"));
 
-    // Img2img edit models (`anima`) add img2img `image` + `strength` and emit `<edit:ref1>` + `"role": "edit"`
+    // Img2img edit models (`anima`) send img2img `image` + `strength` without prompt `references` (cr-356)
     let anima = catalog.iter().find(|m| m.name == "anima").unwrap();
     let edit_payload = build_request_payload(anima, edit_item, dir.path(), 99, None).unwrap();
     assert!(edit_payload.get("image").is_some());
     assert_eq!(edit_payload["strength"], json!(0.75));
-    assert!(edit_payload["prompt"].as_str().unwrap().contains("<edit:ref1>"));
-    assert_eq!(edit_payload["references"][0]["role"], json!("edit"));
+    assert!(edit_payload.get("references").is_none());
 
     // Base SDXL does not support instruction-based ImageEdit, while still supporting T2I and Ref
     let sdxl = catalog.iter().find(|m| m.name == "sdxl").unwrap();
@@ -1394,9 +1393,8 @@ fn markdown_table_escapes_pipes_and_newlines_cleanly() {
 
 #[tokio::test]
 async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
-    use crate::{resolve_hub_dataset_with, verify_suite_references};
+    use crate::{resolve_hub_dataset_with_calcifer, verify_suite_references};
     use api::hub::datasets::{DatasetTree, DatasetTreeFile, LocalDatasetCas};
-    use api::hub::{Client, Credential};
     use sha2::{Digest as _, Sha256};
     use std::io::{BufRead as _, Read as _, Write as _};
     use std::net::TcpListener;
@@ -1474,13 +1472,9 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let origin = format!("http://{addr}");
-    let origin_srv = origin.clone();
     let tree_sha_srv = tree_sha.clone();
-    let tree_len_srv = tree_bytes.len();
-    let manifest_sha_srv = manifest_sha.clone();
-    let manifest_len_srv = manifest_bytes.len();
-    let ref_sha_srv = ref_sha.clone();
-    let ref_len_srv = ref_bytes.len();
+    let tree_srv = tree.clone();
+    let total_bytes_srv = (manifest_bytes.len() + ref_bytes.len()) as u64;
 
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -1507,23 +1501,18 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
                 let _ = reader.read_exact(&mut discard);
             }
             let path = req_line.split_whitespace().nth(1).unwrap_or("");
-            if path == "/v1/datasets/grants" {
+            if path == "/v1/datasets/acme/eval-bench/pull" {
                 let body = serde_json::json!({
-                    "expires_at": "2026-12-13T00:00:00Z",
-                    "max_objects": 10000,
-                    "objects": [
-                        {"digest": format!("sha256:{tree_sha_srv}"), "size": tree_len_srv, "kind": "tree", "url": format!("{origin_srv}/blob/{tree_sha_srv}")},
-                        {"digest": format!("sha256:{manifest_sha_srv}"), "size": manifest_len_srv, "kind": "file", "url": format!("{origin_srv}/blob/{manifest_sha_srv}")},
-                        {"digest": format!("sha256:{ref_sha_srv}"), "size": ref_len_srv, "kind": "file", "url": format!("{origin_srv}/blob/{ref_sha_srv}")},
-                    ],
-                    "resolved": [{
-                        "want": 0,
-                        "dataset": "acme/eval-bench",
-                        "release": "1.0.0",
-                        "snapshot": {"sha256": tree_sha_srv, "length": tree_len_srv}
-                    }],
-                    "refused": [],
-                    "next": null
+                    "dataset": "acme/eval-bench",
+                    "release": "1.0.0",
+                    "snapshot": format!("sha256:{tree_sha_srv}"),
+                    "snapshot_sha256": tree_sha_srv,
+                    "tree": tree_srv,
+                    "total_files": 2,
+                    "total_bytes": total_bytes_srv,
+                    "downloaded_objects": 3,
+                    "downloaded_bytes": total_bytes_srv,
+                    "cached_objects": 0
                 })
                 .to_string();
                 let resp = format!(
@@ -1531,7 +1520,7 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
                     body.len()
                 );
                 let _ = stream.write_all(resp.as_bytes());
-            } else if let Some(sha) = path.strip_prefix("/blob/") {
+            } else if let Some(sha) = path.strip_prefix("/v1/datasets/blobs/") {
                 if let Some(data) = blobs.get(sha) {
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1550,10 +1539,9 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
 
     let cache_dir = tempfile::tempdir().unwrap();
     let cas = LocalDatasetCas::new(cache_dir.path());
-    let client = Client::connect(&origin, reqwest::Client::new(), Credential::Anonymous);
 
     let (loaded_suite, mat_dir, pulled) =
-        resolve_hub_dataset_with(&client, &cas, "acme/eval-bench@1.0.0", None)
+        resolve_hub_dataset_with_calcifer(&origin, None, &cas, "acme/eval-bench@1.0.0", None)
             .await
             .unwrap();
 
@@ -1613,22 +1601,23 @@ async fn hub_dataset_pull_loads_manifest_and_verifies_reference_sha256() {
 async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing_manifest_refusal() {
     use crate::prompt_expander::{
         PROMPT_EXPANDER_SCHEMA_VERSION, PromptExpanderCorpus, PromptExpanderItem,
-        resolve_hub_prompt_expander_corpus_with, verify_corpus_references,
+        resolve_hub_prompt_expander_corpus_with_calcifer, verify_corpus_references,
     };
-    use crate::resolve_hub_dataset_with;
+    use crate::resolve_hub_dataset_with_calcifer;
     use api::hub::datasets::{DatasetTree, DatasetTreeFile, LocalDatasetCas};
-    use api::hub::{Client, Credential};
     use std::io::{BufRead as _, Read as _, Write as _};
     use std::net::TcpListener;
 
-    fn spawn_mock_hub(
+    fn spawn_mock_calcifer(
         dataset: &str,
         release: &str,
         entries: Vec<(&str, Vec<u8>)>,
     ) -> (String, String) {
         let mut files = BTreeMap::new();
         let mut blobs = BTreeMap::new();
+        let mut total_bytes = 0u64;
         for (rel, bytes) in entries {
+            total_bytes += bytes.len() as u64;
             let sha = hex::encode(Sha256::digest(&bytes));
             files.insert(
                 rel.to_owned(),
@@ -1644,18 +1633,18 @@ async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing
             );
             blobs.insert(sha, bytes);
         }
+        let total_files = files.len();
         let tree = DatasetTree::new(files);
         let (tree_sha, tree_bytes) = tree.digest_and_bytes().unwrap();
-        let tree_len = tree_bytes.len();
         blobs.insert(tree_sha.clone(), tree_bytes);
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let origin = format!("http://{addr}");
-        let origin_srv = origin.clone();
         let tree_sha_srv = tree_sha.clone();
         let ds_owned = dataset.to_owned();
         let rel_owned = release.to_owned();
+        let pull_path = format!("/v1/datasets/{dataset}/pull");
 
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -1682,30 +1671,18 @@ async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing
                     let _ = reader.read_exact(&mut discard);
                 }
                 let path = req_line.split_whitespace().nth(1).unwrap_or("");
-                if path == "/v1/datasets/grants" {
-                    let objects: Vec<serde_json::Value> = blobs
-                        .iter()
-                        .map(|(sha, data)| {
-                            json!({
-                                "digest": format!("sha256:{sha}"),
-                                "size": data.len(),
-                                "kind": if sha == &tree_sha_srv { "tree" } else { "file" },
-                                "url": format!("{origin_srv}/blob/{sha}"),
-                            })
-                        })
-                        .collect();
+                if path == pull_path {
                     let body = json!({
-                        "expires_at": "2026-12-31T00:00:00Z",
-                        "max_objects": 10000,
-                        "objects": objects,
-                        "resolved": [{
-                            "want": 0,
-                            "dataset": ds_owned,
-                            "release": rel_owned,
-                            "snapshot": {"sha256": tree_sha_srv, "length": tree_len}
-                        }],
-                        "refused": [],
-                        "next": null
+                        "dataset": ds_owned,
+                        "release": rel_owned,
+                        "snapshot": format!("sha256:{tree_sha_srv}"),
+                        "snapshot_sha256": tree_sha_srv,
+                        "tree": tree,
+                        "total_files": total_files,
+                        "total_bytes": total_bytes,
+                        "downloaded_objects": blobs.len(),
+                        "downloaded_bytes": total_bytes,
+                        "cached_objects": 0
                     })
                     .to_string();
                     let resp = format!(
@@ -1713,7 +1690,7 @@ async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing
                         body.len()
                     );
                     let _ = stream.write_all(resp.as_bytes());
-                } else if let Some(sha) = path.strip_prefix("/blob/") {
+                } else if let Some(sha) = path.strip_prefix("/v1/datasets/blobs/") {
                     if let Some(data) = blobs.get(sha) {
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1777,7 +1754,7 @@ async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing
             forbid_unsolicited_text: false,
         }],
     };
-    let (origin_a, _) = spawn_mock_hub(
+    let (origin_a, _) = spawn_mock_calcifer(
         "acme/pe-corpus",
         "1.0.0",
         vec![
@@ -1788,11 +1765,15 @@ async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing
     );
     let cache_a = tempfile::tempdir().unwrap();
     let cas_a = LocalDatasetCas::new(cache_a.path());
-    let client_a = Client::connect(&origin_a, reqwest::Client::new(), Credential::Anonymous);
-    let (loaded_corpus, mat_a, _) =
-        resolve_hub_prompt_expander_corpus_with(&client_a, &cas_a, "acme/pe-corpus@1.0.0", None)
-            .await
-            .unwrap();
+    let (loaded_corpus, mat_a, _) = resolve_hub_prompt_expander_corpus_with_calcifer(
+        &origin_a,
+        None,
+        &cas_a,
+        "acme/pe-corpus@1.0.0",
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(loaded_corpus.corpus_name, "acme/omnicontext-mini");
     assert_eq!(loaded_corpus.items[0].all_reference_paths().len(), 2);
     assert_eq!(verify_corpus_references(&loaded_corpus, &mat_a).unwrap(), 2);
@@ -1837,7 +1818,7 @@ async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing
         width: None,
         height: None,
     }];
-    let (origin_b, _) = spawn_mock_hub(
+    let (origin_b, _) = spawn_mock_calcifer(
         "acme/manifest-only",
         "1.0.0",
         vec![
@@ -1848,11 +1829,15 @@ async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing
     );
     let cache_b = tempfile::tempdir().unwrap();
     let cas_b = LocalDatasetCas::new(cache_b.path());
-    let client_b = Client::connect(&origin_b, reqwest::Client::new(), Credential::Anonymous);
-    let (converted_corpus, mat_b, _) =
-        resolve_hub_prompt_expander_corpus_with(&client_b, &cas_b, "acme/manifest-only@1.0.0", None)
-            .await
-            .unwrap();
+    let (converted_corpus, mat_b, _) = resolve_hub_prompt_expander_corpus_with_calcifer(
+        &origin_b,
+        None,
+        &cas_b,
+        "acme/manifest-only@1.0.0",
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(converted_corpus.corpus_name, "acme/manifest-only-suite");
     assert_eq!(converted_corpus.items.len(), 2);
     assert_eq!(converted_corpus.items[1].extra_references.len(), 1);
@@ -1862,25 +1847,30 @@ async fn hub_prompt_expander_corpus_resolution_fallback_verification_and_missing
     );
 
     // (c) Dataset missing both `corpus.json` and `manifest.json` must fail loudly in both loaders
-    let (origin_c, _) = spawn_mock_hub(
+    let (origin_c, _) = spawn_mock_calcifer(
         "acme/no-manifest",
         "1.0.0",
         vec![("images/ref/r1.png", r1_bytes)],
     );
     let cache_c = tempfile::tempdir().unwrap();
     let cas_c = LocalDatasetCas::new(cache_c.path());
-    let client_c = Client::connect(&origin_c, reqwest::Client::new(), Credential::Anonymous);
-    let suite_err = resolve_hub_dataset_with(&client_c, &cas_c, "acme/no-manifest@1.0.0", None)
-        .await
-        .unwrap_err();
+    let suite_err =
+        resolve_hub_dataset_with_calcifer(&origin_c, None, &cas_c, "acme/no-manifest@1.0.0", None)
+            .await
+            .unwrap_err();
     assert!(
         suite_err.to_string().contains("manifest.json"),
         "expected missing manifest.json refusal, got: {suite_err}"
     );
-    let pe_err =
-        resolve_hub_prompt_expander_corpus_with(&client_c, &cas_c, "acme/no-manifest@1.0.0", None)
-            .await
-            .unwrap_err();
+    let pe_err = resolve_hub_prompt_expander_corpus_with_calcifer(
+        &origin_c,
+        None,
+        &cas_c,
+        "acme/no-manifest@1.0.0",
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(
         pe_err.to_string().contains("corpus.json") && pe_err.to_string().contains("manifest.json"),
         "expected missing corpus.json/manifest.json refusal, got: {pe_err}"

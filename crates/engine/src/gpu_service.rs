@@ -1414,11 +1414,20 @@ fn should_terminate_idle_node_daemon_for_vram(
     total < needed
 }
 
-/// Whether `pid`, as this machine sees it, is a Cozy executor of an earlier run of it: a Runtime
-/// executor or trampoline that doesn't descend from this run.
+/// Whether `pid`, as this machine sees it, is a Cozy executor of an earlier run of it: a native
+/// `cozy-runtime` / `cozy-llama` worker that doesn't descend from this run.
 fn earlier_executor(pid: u32) -> bool {
     let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let executor = cmdline.split(|b| *b == 0).any(|arg| arg == b"cozy_runtime.internal.trampoline" || arg == b"cozy_runtime.internal.executor");
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
+    let has_connect = args.iter().any(|arg| *arg == b"--connect");
+    let exe_name = args
+        .first()
+        .and_then(|a| a.rsplit(|b| *b == b'/').next())
+        .unwrap_or(&[]);
+    let executor = args
+        .iter()
+        .any(|arg| *arg == b"__cozy_runtime" || *arg == b"__cozy_wasm_gpu_worker")
+        || (has_connect && (exe_name == b"cozy-runtime" || exe_name == b"cozy-llama"));
     let (own, mut at) = (std::process::id(), pid);
     for _ in 0..64 {
         if at == own {
@@ -5640,13 +5649,8 @@ impl Pool {
     /// descriptor of the root (Linux `sun_path` limit).
     /// Its root is with its code (cl-984): the machine's for an installed package, its project's (`.vault-machine/executors`)
     /// for a project's own code, whose interface, logs and caches are the project's.
-    fn executor_endpoint(&self, held: &HeldGeneration) -> io::Result<(PathBuf, PathBuf, File)> {
-        let area = if held.record.is_native() {
-            None
-        } else {
-            crate::private_io::area_of(&held.record.python)?
-        };
-        self.endpoint_in(area.as_deref())
+    fn executor_endpoint(&self, _held: &HeldGeneration) -> io::Result<(PathBuf, PathBuf, File)> {
+        self.endpoint_in(None)
     }
 
     fn endpoint_in(&self, area: Option<&Path>) -> io::Result<(PathBuf, PathBuf, File)> {
@@ -6704,7 +6708,7 @@ impl Pool {
             let tenant = Tenant { plan: plan.executor.clone(), start: tenant_start, width: tenant_width, exact };
             self.tenants.lock().unwrap().insert(executor.birth.pid, tenant);
             let leader = Leader {
-                private_project: (!held.record.is_native()).then(|| crate::private_io::project_of(&held.record.python)).flatten(),
+                private_project: None,
                 birth: executor.birth.clone(), env: plan.executor.clone(), constructions: Default::default(), start,
                 lookahead: (plan.degree == 1).then(|| executor.lookahead()),
                 prewarm: (executor.hello.prewarms > 0 && plan.degree <= 1).then(|| executor.line()),
@@ -6728,9 +6732,7 @@ impl Pool {
             id,
         });
         Ok(Session {
-            // An executor of a project's own local code (its generation in the project) ends with the project's files
-            // (`close_private_namespace`).
-            private_project: (!held.record.is_native()).then(|| crate::private_io::project_of(&held.record.python)).flatten(),
+            private_project: None,
             env: plan.executor.clone(),
             start,
             generation: plan.generation.clone(),

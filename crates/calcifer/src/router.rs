@@ -27,7 +27,6 @@ use api::{
     },
     config::Origin,
     error::{Error, Kind},
-    hub::{DiscoverModel, DiscoverQuery, RoutingQuery, RoutingScore},
     model_ref::{self, ModelRef},
     names::shown,
 };
@@ -1455,14 +1454,6 @@ fn router_model_name(backend: &VlmBackend) -> Option<String> {
     }
 }
 
-/// Live TensorHub routing context fetched from `GET /v1/routing` and `GET /v1/discover`
-/// (gracefully empty when offline or talking to an older Hub).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct HubRoutingContext {
-    pub(crate) scores: Vec<RoutingScore>,
-    pub(crate) loras: Vec<DiscoverModel>,
-}
-
 /// Infers `(capability, style)` hints from media kind, prompt text, and mentions when not supplied
 /// explicitly by the caller.
 pub(crate) fn infer_capability_and_style(
@@ -1555,127 +1546,6 @@ fn sanitize_digest_token(raw: &str) -> String {
     raw.replace(['\r', '\n'], " ").trim().to_owned()
 }
 
-/// Appends TensorHub benchmark routing scores and discovered LoRAs into a compact [`CatalogDigest`].
-pub(crate) fn append_hub_context_to_digest(digest: &mut CatalogDigest, hub_ctx: &HubRoutingContext) {
-    if !hub_ctx.scores.is_empty() {
-        digest
-            .text
-            .push_str("\nTENSORHUB BENCHMARK ROUTING SCORES (cozy-eval, higher score = stronger benchmark):\n");
-        for s in hub_ctx.scores.iter().take(12) {
-            let ckpt = if s.checkpoint.is_empty() {
-                sanitize_digest_token(&s.model_ref)
-            } else {
-                format!(
-                    "{}@{}",
-                    sanitize_digest_token(&s.model_ref),
-                    sanitize_digest_token(&s.checkpoint)
-                )
-            };
-            let tool = if s.tool.is_empty() {
-                "-".to_owned()
-            } else {
-                sanitize_digest_token(&s.tool)
-            };
-            let lineage = if s.lineage.is_empty() {
-                "-".to_owned()
-            } else {
-                sanitize_digest_token(&s.lineage)
-            };
-            let vram = if s.min_vram_gb > 0 {
-                format!("{}G", s.min_vram_gb)
-            } else {
-                "-".to_owned()
-            };
-            digest.text.push_str(&format!(
-                "- {} | cap:{} | style:{} | score:{:.1} | tool:{} | lineage:{} | vram:{}\n",
-                ckpt,
-                sanitize_digest_token(&s.capability),
-                sanitize_digest_token(&s.style),
-                s.score,
-                tool,
-                lineage,
-                vram
-            ));
-        }
-    }
-}
-
-/// Merges keyword-discovered TensorHub LoRAs into `catalog.loras` (deduplicating by canonical slug)
-/// so they participate in both Stage-2 digest ranking and Stage-3 deterministic validation.
-pub(crate) fn merge_discovered_loras(catalog: &mut ToolCatalog, discovered: &[DiscoverModel]) {
-    let mut seen: HashSet<String> = catalog
-        .loras
-        .iter()
-        .map(|l| canonical_model_slug(&l.model))
-        .collect();
-    for item in discovered {
-        if item.kind != "lora" || item.model.trim().is_empty() {
-            continue;
-        }
-        let slug = canonical_model_slug(&item.model);
-        if !seen.insert(slug) {
-            continue;
-        }
-        catalog.loras.push(CatalogLora {
-            model: item.model.clone(),
-            family: (!item.family.trim().is_empty()).then(|| item.family.clone()),
-            tags: item.tags.clone(),
-            triggers: item.triggers.clone(),
-            strength: item.strength,
-            expert: item.expert.clone(),
-        });
-    }
-}
-
-async fn fetch_hub_routing_context(
-    api: &Arc<Api>,
-    origin: &Origin,
-    capability: Option<&str>,
-    style: Option<&str>,
-    prompt: &str,
-    max_vram_gb: Option<u32>,
-) -> HubRoutingContext {
-    let Ok(client) = api.machines.hubs.reader(origin) else {
-        return HubRoutingContext::default();
-    };
-    let routing_query = RoutingQuery {
-        capability,
-        style,
-        max_vram_gb,
-        limit: Some(12),
-    };
-    let scores = client
-        .routing_scores(&routing_query)
-        .await
-        .map(|r| r.scores)
-        .unwrap_or_default();
-
-    // Extract up to 4 informative prompt keywords for lightweight LoRA discovery.
-    let keywords: String = prompt
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-        .map(str::trim)
-        .filter(|w| w.len() >= 3)
-        .take(4)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let discover_query = DiscoverQuery {
-        q: (!keywords.is_empty()).then_some(keywords.as_str()),
-        capability,
-        style,
-        kind: Some("lora"),
-        lineage: None,
-        nsfw: None,
-        limit: Some(8),
-    };
-    let loras = client
-        .discover_models(&discover_query)
-        .await
-        .map(|r| r.models)
-        .unwrap_or_default();
-
-    HubRoutingContext { scores, loras }
-}
-
 /// Runs the full 3-stage Auto routing pipeline against a resolved [`VlmBackend`] and prebuilt
 /// [`ToolCatalog`] + installed [`Tool`] list.
 pub(crate) async fn route_with_backend(
@@ -1683,18 +1553,6 @@ pub(crate) async fn route_with_backend(
     catalog: &ToolCatalog,
     full_tools: &[Tool],
     input: RouteInput,
-    cancel: Option<watch::Receiver<bool>>,
-) -> Result<AutoRoutePlan, Error> {
-    route_with_backend_and_hub(backend, catalog, full_tools, input, None, cancel).await
-}
-
-/// Runs the 3-stage Auto routing pipeline with optional live TensorHub routing scores & LoRA hints.
-pub(crate) async fn route_with_backend_and_hub(
-    backend: &VlmBackend,
-    catalog: &ToolCatalog,
-    full_tools: &[Tool],
-    input: RouteInput,
-    hub_ctx: Option<&HubRoutingContext>,
     cancel: Option<watch::Receiver<bool>>,
 ) -> Result<AutoRoutePlan, Error> {
     if input.original_prompt.trim().is_empty() {
@@ -1724,7 +1582,7 @@ pub(crate) async fn route_with_backend_and_hub(
     }
 
     // Stage 2: Compact expert catalog digest (< ~2,000 tokens).
-    let mut digest = build_catalog_digest(
+    let digest = build_catalog_digest(
         &candidates,
         &catalog.checkpoints,
         &catalog.loras,
@@ -1732,9 +1590,6 @@ pub(crate) async fn route_with_backend_and_hub(
         &input.original_prompt,
         &input.mentions,
     );
-    if let Some(ctx) = hub_ctx {
-        append_hub_context_to_digest(&mut digest, ctx);
-    }
 
     // Stage 3: Qwen4-35B structured JSON call + deterministic validation.
     let (system, user) = build_router_messages(&input, &digest);
@@ -1836,35 +1691,16 @@ pub(crate) async fn prepare_route_with_api(
         ));
     }
     let resolved_hub = crate::runs::hub(api, hub);
-    let (inferred_cap, inferred_style) =
-        infer_capability_and_style(&input.node_kind, &input.original_prompt, &input.mentions);
-    let effective_cap = capability
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(inferred_cap.as_str());
-    let effective_style = style
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(inferred_style.as_deref());
+    let _ = (capability, style, max_vram_gb);
 
-    let mut hub_ctx = HubRoutingContext::default();
+    // At most one Hub call (when stale) — zero prompt text sent to TensorHub (`th-447`).
     if let Ok(origin) = Origin::parse(&resolved_hub) {
         let _ = crate::hub::models::sync_expert_catalog(api, &origin, refresh_catalog).await;
-        hub_ctx = fetch_hub_routing_context(
-            api,
-            &origin,
-            Some(effective_cap),
-            effective_style,
-            &input.original_prompt,
-            max_vram_gb,
-        )
-        .await;
     }
 
     let full_tools = crate::toolbox::listed_for(api, project_id, Some(&resolved_hub)).await?;
     let entries = api.model_tags.entries_for_hub(&resolved_hub);
-    let mut catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(&input.node_kind));
-    merge_discovered_loras(&mut catalog, &hub_ctx.loras);
+    let catalog = crate::toolbox::build_tool_catalog(&full_tools, &entries, Some(&input.node_kind));
 
     let candidates = filter_candidate_tools(
         &catalog,
@@ -1883,7 +1719,7 @@ pub(crate) async fn prepare_route_with_api(
         ));
     }
 
-    let mut digest = build_catalog_digest(
+    let digest = build_catalog_digest(
         &candidates,
         &catalog.checkpoints,
         &catalog.loras,
@@ -1891,7 +1727,6 @@ pub(crate) async fn prepare_route_with_api(
         &input.original_prompt,
         &input.mentions,
     );
-    append_hub_context_to_digest(&mut digest, &hub_ctx);
     let (system, user) = build_router_messages(&input, &digest);
     Ok(PreparedAutoRoute {
         catalog,
@@ -2391,7 +2226,7 @@ mod tests {
     }
 
     #[test]
-    fn infer_capability_and_style_and_hub_digest_enrichment() {
+    fn infer_capability_and_style_handles_image_and_video_prompts() {
         let (cap, style) = infer_capability_and_style("image", "anime magical girl portrait", &[]);
         assert_eq!(cap, "t2i");
         assert_eq!(style.as_deref(), Some("anime"));
@@ -2400,47 +2235,6 @@ mod tests {
             infer_capability_and_style("video", "cinematic tracking shot <first-frame:hero>", &[]);
         assert_eq!(vcap, "i2v");
         assert_eq!(vstyle.as_deref(), Some("realistic"));
-
-        let mut digest = CatalogDigest {
-            checkpoints: Vec::new(),
-            loras: Vec::new(),
-            text: "CANDIDATE TOOLS:\n".to_owned(),
-        };
-        let hub_ctx = HubRoutingContext {
-            scores: vec![RoutingScore {
-                capability: "t2i".into(),
-                style: "anime".into(),
-                model_ref: "person-a/pony-mix".into(),
-                tool: "sdxl/image".into(),
-                lineage: "sdxl:pony-v6".into(),
-                score: 94.2,
-                min_vram_gb: 12,
-                ..Default::default()
-            }],
-            loras: vec![DiscoverModel {
-                org: "kungfu".into(),
-                name: "wushu-action".into(),
-                model: "kungfu/wushu-action".into(),
-                kind: "lora".into(),
-                family: "sdxl".into(),
-                triggers: vec!["wushu_pose".into()],
-                strength: Some(0.8),
-                ..Default::default()
-            }],
-        };
-        append_hub_context_to_digest(&mut digest, &hub_ctx);
-        assert!(digest.text.contains("TENSORHUB BENCHMARK ROUTING SCORES"));
-        assert!(digest.text.contains("person-a/pony-mix"));
-        assert!(digest.text.contains("score:94.2"));
-
-        let mut catalog = ToolCatalog::default();
-        merge_discovered_loras(&mut catalog, &hub_ctx.loras);
-        assert_eq!(catalog.loras.len(), 1);
-        assert_eq!(catalog.loras[0].model, "kungfu/wushu-action");
-        assert_eq!(catalog.loras[0].triggers, vec!["wushu_pose"]);
-        // Deduplicates cleanly on repeated merge.
-        merge_discovered_loras(&mut catalog, &hub_ctx.loras);
-        assert_eq!(catalog.loras.len(), 1);
     }
 
     #[test]

@@ -85,8 +85,6 @@ export const FACE_IDENTITY_TOOLTIPS: Record<FaceIdentityMode, string> = {
   lock: FACE_IDENTITY_LOCK_TOOLTIP,
 }
 
-const STANDALONE_FACE_PACKAGE = /^(?:_\/)?face-identity(?:\/|$)/i
-const STANDALONE_FACE_FUNCTION = /(?:^|\/)(?:refine_faces|swap_face)$/i
 const EXCLUDED_PACKAGES = /(?:^|\/)(?:face-identity|birefnet|upscale-models|relayvsr|orbit|hy-nomas|kandinsky-6)$/i
 const EXCLUDED_FUNCTIONS = /(?:^|\/)(?:refine_faces|swap_face|remove_background|upscale(?:_image)?|super[_-]?resolution)$/i
 const NEGATIVE_FIELD = /^neg(ative)?(_|$)/i
@@ -114,28 +112,6 @@ export function isMatchFacesOn(mode: FaceIdentityMode): boolean {
 /** Whether strict post-generation face swap lock is active (`"lock"`). */
 export function isStrongLockOn(mode: FaceIdentityMode): boolean {
   return mode === "lock"
-}
-
-/** Next stored value when toggling `Match faces` (`"refine"` when turning on, `null` to clear back to default off). */
-export function toggleMatchFaces(current: unknown): "refine" | null {
-  return isMatchFacesOn(parseFaceIdentity(current)) ? null : "refine"
-}
-
-/** Next stored value when toggling `Strong lock` (`"refine"` <-> `"lock"`). */
-export function toggleStrongLock(current: unknown): "refine" | "lock" {
-  return isStrongLockOn(parseFaceIdentity(current)) ? "refine" : "lock"
-}
-
-/** Whether `tool` (or a tool ID string) is one of the standalone face-identity post-processing tools (`refine_faces` / `swap_face`). */
-export function isFaceIdentityTool(tool: Tool | string | undefined | null): boolean {
-  if (!tool) return false
-  if (typeof tool === "string") return STANDALONE_FACE_PACKAGE.test(tool) || STANDALONE_FACE_FUNCTION.test(tool)
-  return (
-    STANDALONE_FACE_PACKAGE.test(tool.package) ||
-    STANDALONE_FACE_PACKAGE.test(tool.id) ||
-    STANDALONE_FACE_FUNCTION.test(tool.id) ||
-    STANDALONE_FACE_FUNCTION.test(tool.function)
-  )
 }
 
 function acceptsImagePrompt(field: ToolField): boolean {

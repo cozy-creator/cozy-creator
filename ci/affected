@@ -185,8 +185,8 @@ def shards(head: str, bases: dict[str, str]) -> dict[str, object]:
         for path in changed[base]:
             mine = any(p.match(path) for p in paths_of[name])
             everyone = any(p.match(path) for p in harness)
-            # A product path no shard names runs every cli shard; cpu and imports run on their own paths alone.
-            unnamed = name not in ("cpu", "imports") and any(p.match(path) for p in product) \
+            # A product path no shard names runs every cli shard.
+            unnamed = any(p.match(path) for p in product) \
                 and not any(q.match(path) for ps in paths_of.values() for q in ps)
             if mine or everyone or unnamed:
                 why[name] = path
@@ -194,8 +194,7 @@ def shards(head: str, bases: dict[str, str]) -> dict[str, object]:
     # Hardest first: the edge set in its order, then the rest as suites.toml lists them (a matrix starts its jobs in order).
     order = [*conf["edge"], *paths_of]
     picked = [name for name in order if name in why]
-    return {"shards": [s for s in picked if s not in ("cpu", "imports")], "suites": [s for s in ("cpu", "imports") if s in why],
-            "why": why}
+    return {"shards": picked, "suites": [], "why": why}
 
 
 def main() -> None:

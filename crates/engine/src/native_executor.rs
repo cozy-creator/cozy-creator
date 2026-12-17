@@ -1081,7 +1081,6 @@ mod tests {
             .expect("Catalog::resolve must accept native generation without python");
         assert!(held.record.is_native());
         assert_eq!(held.record.native_executor.as_ref(), Some(&native));
-        assert!(held.record.python.as_os_str().is_empty());
 
         // Catalog::resolve must reject a native generation whose binary is missing or non-executable.
         let missing_identity = "fedcba9876543210fedcba9876543210";

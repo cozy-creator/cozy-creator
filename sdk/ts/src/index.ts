@@ -4,7 +4,6 @@
 
 import {
   CozyClient,
-  DEFAULT_HUB_URL,
   normalizeBaseUrl,
   readHolder,
   type CozyClientOptions,
@@ -14,7 +13,6 @@ import {
   type ReleaseOptions,
   type RewriteOptions,
   type RouteOptions,
-  type RoutingOptions,
   type RunOptions,
 } from "./client.ts";
 import {
@@ -64,8 +62,6 @@ import {
   type RewriteResult,
   type RouteLora,
   type RouteResult,
-  type RoutingResult,
-  type RoutingScore,
   type RunEvent,
   type RunNote,
   type RunReason,
@@ -114,10 +110,6 @@ export function discover(queryOrOptions?: string | DiscoverOptions): Promise<Dis
   return defaultClient().discover(queryOrOptions);
 }
 
-export function routing(options?: RoutingOptions): Promise<RoutingResult> {
-  return defaultClient().routing(options);
-}
-
 export function release(
   ref: ArtifactRef | string,
   optionsOrSignal?: ReleaseOptions | AbortSignal,
@@ -137,7 +129,6 @@ export {
   CozyRunCanceledError,
   CozyRunFailedError,
   CozyUnavailableError,
-  DEFAULT_HUB_URL,
   LocalFile,
   RunResult,
   errorFromResponse,
@@ -185,9 +176,6 @@ export type {
   RouteLora,
   RouteOptions,
   RouteResult,
-  RoutingOptions,
-  RoutingResult,
-  RoutingScore,
   RunEvent,
   RunNote,
   RunOptions,

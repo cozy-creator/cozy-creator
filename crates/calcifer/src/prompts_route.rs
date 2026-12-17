@@ -1,9 +1,8 @@
 //! `POST /v1/prompts/route`: standalone Qwen4-35B auto-router endpoint (`#4550`).
 //!
-//! Inspects user intent + optional attached references + live TensorHub benchmark routing scores
-//! (`GET /v1/routing`) + compatible LoRAs (`GET /v1/discover`) + official lineage prompt guides
-//! (`crates/api/guides/lineages.json`), and returns exact chosen
-//! `{ model, checkpoint, loras, params, positive_prompt, negative_prompt, rationale }`.
+//! Inspects user intent + optional attached references + Calcifer's synced TensorHub expert
+//! catalog + official lineage prompt guides (`crates/api/guides/lineages.json`), and returns exact
+//! chosen `{ model, checkpoint, loras, params, positive_prompt, negative_prompt, rationale }`.
 use std::{collections::BTreeMap, sync::Arc};
 
 use ::api::{

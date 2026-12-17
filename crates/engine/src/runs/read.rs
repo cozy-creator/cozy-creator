@@ -246,9 +246,6 @@ impl Runs {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(problem(error)),
         }
-        if !self.service.engine.is_zero_trace() {
-            return Ok(());
-        }
         self.service
             .engine
             .purge_run_artifacts(filter.as_deref(), id)

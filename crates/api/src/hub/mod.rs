@@ -16,8 +16,7 @@ use serde_json::Value;
 pub use client::{Client, Credential, WorkerSigner, worker_message};
 pub use device::{Bearer, DeviceKey, Enrollment, UserSession};
 pub use types::{
-    DiscoverModel, DiscoverQuery, DiscoverResponse, ModelExpert, ModelExpertPrompting,
-    ModelExpertRecommended, RoutingQuery, RoutingScore, RoutingScoresResponse,
+    DiscoverModel, DiscoverResponse, ModelExpert, ModelExpertPrompting, ModelExpertRecommended,
 };
 
 /// What every Hub call goes over: cozy's one outbound client (`tensorfs::fetch::http`; 5 s to connect) with cozy's own

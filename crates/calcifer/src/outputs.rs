@@ -584,6 +584,43 @@ impl Calcifer {
         });
     }
 
+    /// Purges a settled local run's duplicate rows and scratch from the in-process engine's
+    /// `executions.sqlite3` once all outputs have landed locally (`cl-1331`). Skips remote
+    /// machines (which keep encrypted vault outputs per `cl-1357`).
+    pub(crate) fn purge_local_settled_run(&self, row: &RunRow, project: Option<(String, PathBuf)>) {
+        if row.state != RunState::Settled || row.machine.as_deref() != Some("local") {
+            return;
+        }
+        let Ok((machine, Some(link), _, _)) = self.machine("local") else {
+            return;
+        };
+        if machine.state == MachineState::Ended {
+            return;
+        }
+        {
+            let mut purged = lock(&self.exports.purged);
+            if purged.len() > 4096 {
+                purged.clear();
+            }
+            if !purged.insert(row.id.clone()) {
+                return;
+            }
+        }
+        let sent_id = row.sent_id();
+        self.spawn_task(async move {
+            let scoped_link = match project {
+                Some((project_id, root)) => {
+                    match crate::private_io::existing_run_link(&project_id, &root, "local", &link).await {
+                        Ok(l) => l,
+                        Err(_) => return,
+                    }
+                }
+                None => link,
+            };
+            let _ = scoped_link.purge_artifacts(&sent_id).await;
+        });
+    }
+
     /// The run's machine's connection, whose bulk lanes read; `changed` is told when the
     /// machine changes.
     async fn reach(

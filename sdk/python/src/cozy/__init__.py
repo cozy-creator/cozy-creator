@@ -6,7 +6,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from .client import (
-    DEFAULT_HUB_URL,
     CozyClient,
     EventCallback,
     InputValue,
@@ -45,8 +44,6 @@ from .types import (
     RewriteResult,
     RouteLora,
     RouteResult,
-    RoutingResult,
-    RoutingScore,
     RunEvent,
     RunNote,
     RunReason,
@@ -67,7 +64,6 @@ def configure(
     base_url: str | None = None,
     token: str | None = None,
     holder_path: str | Path | None = None,
-    hub_url: str | None = None,
     project: str | None = None,
     project_dir: str | Path | None = None,
     timeout: float = 30.0,
@@ -79,7 +75,6 @@ def configure(
         base_url=base_url,
         token=token,
         holder_path=holder_path,
-        hub_url=hub_url,
         project=project,
         project_dir=project_dir,
         timeout=timeout,
@@ -233,22 +228,6 @@ def discover(
     )
 
 
-def routing(
-    *,
-    capability: str | None = None,
-    style: str | None = None,
-    max_vram_gb: int | None = None,
-    limit: int | None = None,
-) -> RoutingResult:
-    """Fetch benchmark routing scores from TensorHub using the default `CozyClient`."""
-    return default_client().routing(
-        capability=capability,
-        style=style,
-        max_vram_gb=max_vram_gb,
-        limit=limit,
-    )
-
-
 def release(
     ref: ArtifactRef | str,
     *,
@@ -279,7 +258,6 @@ __all__ = [
     "CozyRunCanceledError",
     "CozyRunFailedError",
     "CozyUnavailableError",
-    "DEFAULT_HUB_URL",
     "DiscoverModel",
     "DiscoverResult",
     "EventCallback",
@@ -303,8 +281,6 @@ __all__ = [
     "RewriteResult",
     "RouteLora",
     "RouteResult",
-    "RoutingResult",
-    "RoutingScore",
     "RunEvent",
     "RunNote",
     "RunReason",
@@ -328,6 +304,5 @@ __all__ = [
     "reset_default_client",
     "rewrite",
     "route",
-    "routing",
     "run",
 ]

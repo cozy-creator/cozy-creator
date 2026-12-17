@@ -28,22 +28,10 @@ inputs:
     description: "Exact same-run native cozy artifact name, used with `from: native-artifact`"
     default: ''
   stack_ref:
-    description: The cozy-creator commit Engine and TensorFS come from, unless the change is cozy-creator's
+    description: The cozy-creator commit Engine comes from, unless the change is cozy-creator's
     default: master
-  runtime_ref:
-    description: The cozy-runtime commit the Runtime comes from, unless the change is cozy-runtime's
-    default: master
-  packages_ref:
-    description: The packages commit beside a change that isn't the packages' (empty, its master)
-    default: ''
   engine:
     description: Engine (cozy) to take instead of building it, an exact release version
-    default: ''
-  tensorfs:
-    description: TensorFS to take instead of building it, an exact release version
-    default: ''
-  runtime:
-    description: The Runtime to take instead of building it, an exact release version
     default: ''
   release:
     description: A cozy-publish.yaml run (a dry run's too) whose own installer installs its cozy, the candidate, in place of a build
@@ -61,21 +49,12 @@ runs:
       with:
         go-version-file: ${{ github.action_path }}/../hubcheck/go.mod
         cache-dependency-path: ${{ github.action_path }}/../hubcheck/go.sum
-    - if: inputs.from == '' || inputs.repo == 'packages'
+    - if: inputs.from == ''
       uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         repository: cozy-creator/${{ inputs.repo }}
         ref: ${{ inputs.ref }}
         path: .src
-    - if: inputs.repo != 'packages'
-      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      with:
-        repository: cozy-creator/packages
-        ref: ${{ inputs.packages_ref }}
-        path: .pkgs
-    - if: inputs.repo != 'packages'
-      shell: bash
-      run: echo "PACKAGES_MASTER=.pkgs" >> "$GITHUB_ENV"
     - if: inputs.from == 'artifacts'
       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
@@ -93,26 +72,6 @@ runs:
         repository: cozy-creator/cozy-creator
         ref: ${{ inputs.stack_ref }}
         path: .stack
-    - if: inputs.from == '' && inputs.repo != 'cozy-runtime'
-      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      with:
-        repository: cozy-creator/cozy-runtime
-        ref: ${{ inputs.runtime_ref }}
-        path: .rt
-        # The Runtime's version counts its first-parent history (build.sh): all of it, no trees.
-        fetch-depth: 0
-        filter: tree:0
-    # Native-only CLI jobs still publish source packages into their isolated Hub.
-    # Their reader uses the same Runtime source even though they run no models.
-    - if: inputs.from == 'native-artifact' && inputs.runtime == ''
-      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      with:
-        repository: cozy-creator/cozy-runtime
-        ref: ${{ inputs.repo == 'cozy-runtime' && inputs.ref || inputs.runtime_ref }}
-        path: .seed-rt
-        # The Runtime's version counts its first-parent history (build.sh): all of it, no trees.
-        fetch-depth: 0
-        filter: tree:0
     # cozy as an earlier merge-group or dispatched run built it for this OS from the same build inputs (a PR's own
     # dispatch, for its queue entry), else built here and kept for the next (build.sh).
     - id: reuse
@@ -180,10 +139,6 @@ runs:
         FROM: ${{ inputs.from }}
         ENGINE: ${{ inputs.engine }}
         RELEASE: ${{ inputs.release }}
-        TENSORFS: ${{ inputs.tensorfs }}
-        RUNTIME: ${{ inputs.runtime }}
-        RUNTIME_REF: ${{ inputs.repo == 'cozy-runtime' && inputs.ref || inputs.runtime_ref }}
-        PACKAGES_REF: ${{ inputs.repo == 'packages' && inputs.ref || inputs.packages_ref }}
         BUILD_SH: ${{ github.action_path }}/build.sh
         GH_TOKEN: ${{ github.token }}
         CARGO_INCREMENTAL: "0"
@@ -203,19 +158,6 @@ runs:
           chmod +x "$stage"
           echo "RUN_CODE_STAGE=$stage" >> "$GITHUB_ENV"
         fi
-        # The cpu suite's needs-rules judge (cl-1103), beside stage-code in a built cozy's set; else the suite builds it.
-        if [ -f "$out/needs-answers$exe" ]; then
-          chmod +x "$out/needs-answers$exe"
-          echo "NEEDS_ANSWERS=$out/needs-answers$exe" >> "$GITHUB_ENV"
-        fi
-        if [ -z "$FROM" ]; then
-          runtime=.rt
-          [ "$REPO" != cozy-runtime ] || runtime=.src
-          [ -n "$RUNTIME" ] || bash "$BUILD_SH" runtime "$runtime" "$out" > /dev/null
-        fi
-        if [ "$FROM" = native-artifact ] && [ -z "$RUNTIME" ]; then
-          bash "$BUILD_SH" runtime .seed-rt "$out" > /dev/null
-        fi
         # The engine a rental takes, as the release's image will carry it: the version taken, else the Linux build.
         pod=$ENGINE
         [ -n "$pod$RELEASE" ] || pod=$out/cozy
@@ -227,16 +169,6 @@ runs:
           [ -n "$ENGINE" ] || { ENGINE=$out/cozy$exe; chmod +x "$ENGINE"; echo "Engine: $("$ENGINE" --version)"; }
           args=(--engine "$ENGINE")
         fi
-        if [ -n "$machine" ]; then
-          [ -z "$TENSORFS" ] || args+=(--tensorfs "$TENSORFS")
-          args+=(--runtime "${RUNTIME:-$(ls "$out"/cozy_runtime-*.whl)}")
-        fi
-        # A packages change is the packages checkout, whatever its selection's build tokens (a `select=cpu` dispatch has none).
-        [ "$REPO" != packages ] && [[ " $BUILD " != *" package "* ]] || args+=(--packages .src)
         [ -z "$pod" ] || args+=(--pod-engine "$pod")
         echo "CANDIDATES=${args[*]}" >> "$GITHUB_ENV"
-        echo "E2E_SEED_RUNTIME=${RUNTIME:-$(ls "$out"/cozy_runtime-*.whl)}" >> "$GITHUB_ENV"
-        echo "E2E_SEED_TENSORFS=${TENSORFS:-$(ls "$out"/tensorfs-*.whl 2>/dev/null || true)}" >> "$GITHUB_ENV"
-        echo "E2E_SELECTED_RUNTIME_REF=$RUNTIME_REF" >> "$GITHUB_ENV"
-        echo "E2E_SELECTED_PACKAGES_REF=$PACKAGES_REF" >> "$GITHUB_ENV"
         echo "candidates: ${args[*]}"
