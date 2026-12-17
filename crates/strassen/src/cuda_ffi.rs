@@ -5275,6 +5275,21 @@ impl StrassenKernelOps {
         self.sidecar.has_nvfp4()
     }
 
+    /// Whether the loaded sidecar has an active native CUTLASS v4.9.0 `sm_100a`/`sm_103a`
+    /// `tcgen05` NVFP4 binary matching the live datacenter Blackwell GPU.
+    #[inline]
+    pub fn has_nvfp4_sm100(&self) -> bool {
+        if !self.sidecar.has_nvfp4_sm100() {
+            return false;
+        }
+        match self.sidecar.quant().nvfp4_sm100_available {
+            // SAFETY: Pure host-side driver metadata query (`cudaGetDevice` + `cudaFuncGetAttributes`),
+            // zero allocations and CUDA Graph safe.
+            Some(avail_fn) => unsafe { avail_fn() != 0 },
+            None => false,
+        }
+    }
+
     /// Whether the loaded sidecar exports NDHWC INT8 3D convolution (`strassen_conv8` + `strassen_conv8_quant`).
     #[inline]
     pub fn has_conv8(&self) -> bool {
@@ -7467,6 +7482,132 @@ impl StrassenKernelOps {
                 m,
                 n,
                 k,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Query 256B-aligned `varena` scratch workspace bytes required by [`Self::nvfp4_sm100_gemm`].
+    pub fn nvfp4_sm100_workspace_bytes(&self, m: i32, n: i32, k: i32) -> Result<usize> {
+        let func = self
+            .sidecar
+            .quant()
+            .nvfp4_sm100_workspace_bytes
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "loaded sidecar does not export strassen_nvfp4_sm100_workspace_bytes; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
+                        .into(),
+                )
+            })?;
+        let mut out_bytes: usize = 0;
+        // SAFETY: Host-only workspace query writing a single `usize` out-parameter.
+        check_cu("strassen_nvfp4_sm100_workspace_bytes", unsafe {
+            func(m, n, k, &mut out_bytes)
+        })?;
+        Ok(out_bytes)
+    }
+
+    /// Query 256B-aligned byte size of a `128x4` `SfAtom` pre-swizzled UE4M3 scale-factor buffer
+    /// for `[rows, k / 16]` (`strassen_nvfp4_sm100_swizzled_scale_bytes`).
+    pub fn nvfp4_sm100_swizzled_scale_bytes(&self, rows: i32, k: i32) -> Result<usize> {
+        let func = self
+            .sidecar
+            .quant()
+            .nvfp4_sm100_swizzled_scale_bytes
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "loaded sidecar does not export strassen_nvfp4_sm100_swizzled_scale_bytes; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
+                        .into(),
+                )
+            })?;
+        let mut out_bytes: usize = 0;
+        // SAFETY: Host-only size query writing a single `usize` out-parameter.
+        check_cu("strassen_nvfp4_sm100_swizzled_scale_bytes", unsafe {
+            func(rows, k, &mut out_bytes)
+        })?;
+        Ok(out_bytes)
+    }
+
+    /// Swizzle linear UE4M3 weight scales `[rows, k / 16]` into CUTLASS v4.9.0
+    /// `Sm1xxBlkScaledConfig::SfAtom` `128x4` layout (`strassen_nvfp4_sm100_swizzle_scales`).
+    pub fn nvfp4_sm100_swizzle_scales(
+        &self,
+        src_linear: CuDevicePtr,
+        dst_swizzled: CuDevicePtr,
+        rows: i32,
+        k: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self
+            .sidecar
+            .quant()
+            .nvfp4_sm100_swizzle_scales
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "loaded sidecar does not export strassen_nvfp4_sm100_swizzle_scales; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
+                        .into(),
+                )
+            })?;
+        // SAFETY: Caller supplies valid device buffers sized for `[rows, k / 16]` and
+        // `nvfp4_sm100_swizzled_scale_bytes(rows, k)` on `stream`.
+        check_cu("strassen_nvfp4_sm100_swizzle_scales", unsafe {
+            func(
+                src_linear as *const u8,
+                dst_swizzled as *mut u8,
+                rows,
+                k,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Execute native CUTLASS v4.9.0 `sm_100a`/`sm_103a` `tcgen05` block-scaled NVFP4 GEMM
+    /// (`strassen_nvfp4_sm100_gemm`) using caller-provided `varena` scratch `workspace`:
+    /// `out[m, n] = (quant_nvfp4(x[m, k]) @ w_nvfp4[n, k]^T) * w_scale_2[0] + bias[n]?`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvfp4_sm100_gemm(
+        &self,
+        x: CuDevicePtr,
+        x_half: bool,
+        w: CuDevicePtr,
+        w_scale: CuDevicePtr,
+        w_scale_2: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        out_half: bool,
+        w_scale_preswizzled: bool,
+        m: i32,
+        n: i32,
+        k: i32,
+        workspace: CuDevicePtr,
+        workspace_bytes: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().nvfp4_sm100_gemm.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_nvfp4_sm100_gemm; rebuild sm100/sm103 sidecar with CUTLASS_DIR"
+                    .into(),
+            )
+        })?;
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid device pointers matching `(m, n, k)` and a `varena`
+        // workspace sized via `nvfp4_sm100_workspace_bytes(m, n, k)` on `stream`.
+        check_cu("strassen_nvfp4_sm100_gemm", unsafe {
+            func(
+                x as *const c_void,
+                x_half,
+                w as *const u8,
+                w_scale as *const u8,
+                w_scale_2 as *const f32,
+                bias_ptr,
+                out as *mut c_void,
+                out_half,
+                w_scale_preswizzled,
+                m,
+                n,
+                k,
+                workspace as *mut c_void,
+                workspace_bytes,
                 stream.raw(),
             )
         })

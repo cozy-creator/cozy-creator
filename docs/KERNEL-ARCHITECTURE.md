@@ -388,3 +388,143 @@ Below are the six highest-ROI custom kernel and runtime investments, ordered by 
   - For **`sm_100a`/`sm_103a` (`Nvfp4Strategy::Tcgen05BlockScaled`)**: dispatch to CUTLASS 4.x `tcgen05` block-scaled FP4 (`kind::mxf4nvf4`) or runtime-loaded cuBLASLt NVFP4 (selecting whichever wins per `(M, N, K)` bucket in `cozy-eval bench`).
   - For **`sm_120a`/`sm_121a` (`Nvfp4Strategy::MmaSyncBlockScaled`)**: dispatch to native `mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3` (CUTLASS 4.x `sm_120a` block-scaled FP4 mainloop, matching the exact `low_first` E2M1 nibble + E4M3 group-16 + global `w_scale_2` layout verified against `crates/tensorfs/src/format/decode/nvfp4.rs`), paired with fused activation NVFP4 quantization from §6b.
   - **Expected win:** Unlocks full Blackwell hardware FP4 Tensor Core throughput for plain `nvfp4` checkpoints (not just `svdq.nvfp4`), targeting 1.8–2.8× linear layer speedup on `RTX 5090`, `RTX 5070 Ti`, and `B200` over the current software-dequant fallback.
+
+---
+
+## 7. Turnkey `xs-257` `crates/strassen-kernels/` Consolidation Blueprint
+
+> **Why deferred until after Wave 1–4 merge:** Twelve+ active kernel PRs across Waves 1–4 edit files directly under `crates/strassen/csrc/`. Moving translation units before those PRs merge onto `rc/0.29.0` would trigger unnecessary merge conflicts across every open branch. This section and the turnkey zero-Python migration script [`scripts/migrate-strassen-kernels-crate.sh`](../scripts/migrate-strassen-kernels-crate.sh) turn the post-Wave-4 consolidation into a deterministic, 10-minute mechanical PR.
+
+### 7.1 Complete File-by-File Consolidation Map (`crates/strassen/csrc/` + `cozy-runtime/kernels/csrc/`)
+
+Every `.cu`, `.cuh`, `.h`, `.cpp`, `.c`, and `.metal` file across `crates/strassen/csrc/` (including Wave 1–4 additions) and legacy `cozy-runtime/kernels/csrc/` maps into one of three explicit C++/CUDA tiers (`csrc/shims/`, `csrc/adapted/`, `csrc/custom/`), plus `csrc/include/` and `csrc/metal/`, or explicit retirement:
+
+#### Tier 1 — `csrc/shims/` (Unmodified SHA-Pinned Upstream Wrappers)
+
+| Source Path | Target Path in `crates/strassen-kernels/` | Upstream Dependency | Notes |
+| --- | --- | --- | --- |
+| `crates/strassen/csrc/strassen_cudnn.cu` | `csrc/shims/cudnn_shim.cu` | Runtime `dlopen`/`LoadLibraryA` `cuDNN 9` | Zero compile-time cuDNN header dep; caller-owned `varena` scratch only |
+| `crates/strassen/csrc/strassen_comfy_kitchen_shim.cu` *(Wave 1/2)* | `csrc/shims/comfy_kitchen_shim.cu` | `Comfy-Org/comfy-kitchen` (`v0.2.44+`) | Unmodified upstream `na3d`, `sol_attn`, `adaln`, `group_norm_pad3d`, `cutlass_conv3d_fp16`, `cutlass_gemm_int8` behind zero-PyTorch C-ABI |
+| `crates/strassen/csrc/strassen_nvfp4_sm100.cu` *(Wave 4)* | `csrc/shims/cutlass_nvfp4_sm100_shim.cu` | `NVIDIA/cutlass` (`v4.9.0`) | `sm_100a`/`sm_103a` `tcgen05` `KernelTmaWarpSpecialized1SmNvf4Sm100` + `Sm1xxBlkScaledConfig` `128x4` swizzle + zero-spill stub on non-SM100 |
+| `cozy-runtime/kernels/csrc/attn4/fwd.cu` | `csrc/shims/comfy_kitchen_attn4_shim.cu` | `Comfy-Org/comfy-kitchen` (`qk_int_sv_i8_cuda.cuh`) | `sm_80`/`86`/`89` INT4 `QK^T` + INT8 `PV` launcher |
+| `cozy-runtime/kernels/csrc/sage3/fwd.cu` | `csrc/shims/sage3_sm120_shim.cu` | `thu-ml/SageAttention` (`d1a57a5`) | Blackwell `sm_120a`/`sm_121a` FP4 attention forward |
+| `cozy-runtime/kernels/csrc/sage3/quant.cu` | `csrc/shims/sage3_sm120_quant_shim.cu` | `thu-ml/SageAttention` (`d1a57a5`) | 4D FP4 quantizers with `int64_t` stride fix |
+| `cozy-runtime/kernels/csrc/sage3/sage3.h` | `csrc/shims/sage3_sm120.h` | `thu-ml/SageAttention` | Internal C-ABI declarations for `sage3_sm120_shim.cu` |
+| *(new thin wrapper replacing vendored fork)* | `csrc/shims/comfy_kitchen_rms_rope_shim.cu` | `Comfy-Org/comfy-kitchen` (`rms_rope.cu`) | Replaces retired `cozy-runtime/kernels/csrc/norm/rms_rope.cu` vendored copy |
+
+#### Tier 2 — `csrc/adapted/` (Upstream-Derived with Mandatory `UPSTREAM.md` Base SHA + Delta Justification)
+
+| Source Path | Target Path in `crates/strassen-kernels/` | Upstream Provenance (`UPSTREAM.md`) | Cozy Delta |
+| --- | --- | --- | --- |
+| `cozy-runtime/kernels/csrc/gemm/int8.h` | `csrc/adapted/int8_convrot/int8.h` | SGLang `convrot_int8` + Cozy `Prologue` | Unified C-ABI/struct declarations for `rotate`/`gemm_sm80`/`gemm_tma`/`gemm_fp8` |
+| `cozy-runtime/kernels/csrc/gemm/rotate.cu` | `csrc/adapted/int8_convrot/rotate.cu` | SGLang `convrot_int8` | Fused `Prologue` (RMSNorm/LayerNorm/AdaLN/SiLU/SwiGLU/SiTU/GELU), FP8 quant, skinny-M GEMV |
+| `cozy-runtime/kernels/csrc/gemm/gemm_sm80.cu` | `csrc/adapted/int8_convrot/gemm_sm80.cu` | `comfy-kitchen` `cutlass_gemm_int8.cu` + vLLM `sm_89` 64×64 | CUTLASS `mma.sync` INT8 GEMM (`sm_80`/`86`/`89`/`120`/`121`) |
+| `cozy-runtime/kernels/csrc/gemm/gemm_tma.cu` | `csrc/adapted/int8_convrot/gemm_tma.cu` | vLLM `scaled_mm_sm90_int8_dispatch.cuh` + SGLang | Hopper `sm_90a` WGMMA & B200 `sm_100a` `tcgen05` 1SM/2SM INT8 TMA GEMM |
+| `cozy-runtime/kernels/csrc/gemm/gemm_tma.cuh` | `csrc/adapted/int8_convrot/gemm_tma.cuh` | CUTLASS 3.x/4.x TMA collective header | Shared TMA INT8/FP8 tile dispatch definitions |
+| `cozy-runtime/kernels/csrc/gemm/gemm_fp8.cu` | `csrc/adapted/int8_convrot/gemm_fp8.cu` | CUTLASS 3.x/4.x TMA FP8 rowwise collective | Rowwise FP8 E4M3 GEMM across `sm_90a`/`100a`/`103a`/`120a`/`121a` |
+| `crates/strassen/csrc/strassen_win_gemm_fp8.cu` | `csrc/adapted/int8_convrot/win_tma_carrier.cu` | CUTLASS TMA `Kernel::Params` | Win64 MSVC C2719-safe 8B-aligned carrier + 128B `.global` ring + tensormap proxy fences |
+| `cozy-runtime/kernels/csrc/gemm/svdq.cu` | `csrc/adapted/svdq/svdq.cu` | Nunchaku `gemm_w4a4.cuh` (`302e0e9`) | `svdq.nvfp4` quantize + fused low-rank `sm_120a`/`121a` block-scaled FP4 MMA |
+| `cozy-runtime/kernels/csrc/gemm/svdq.h` | `csrc/adapted/svdq/svdq.h` | Nunchaku `302e0e9` | `svdq.nvfp4` C-ABI launcher declarations |
+| `cozy-runtime/kernels/csrc/attn4/quant.cu` | `csrc/adapted/attn4_quant/quant.cu` | `comfy-kitchen` `DataType::kInt4` layout contract | Hadamard-rotated symmetric INT4 `[-7, 7]` Q/K quantizer (`sm_80`/`86`/`89`) |
+| `cozy-runtime/kernels/csrc/attn4/attn4.h` | `csrc/adapted/attn4_quant/attn4.h` | `comfy-kitchen` `DataType::kInt4` | `attn4` C-ABI launcher declarations |
+
+#### Tier 3 — `csrc/custom/` (Cozy-Owned Rule-17-Gated CUDA C++20 Kernels with Descriptive Filenames)
+
+| Source Path | Target Path in `crates/strassen-kernels/` | Descriptive Rename Rationale |
+| --- | --- | --- |
+| `crates/strassen/csrc/strassen_fused_blocks.cu` *(Wave 2)* | `csrc/custom/qkv_norm_rope_quant.cu` **&** `csrc/custom/residual_rmsnorm_adaln_quant.cu` | Split single monolithic fusion TU into two focused, zero-spill prologues: QKV split+QK-RMSNorm+RoPE+quant vs Residual-add+RMSNorm+AdaLN+quant |
+| `crates/strassen/csrc/strassen_cutlass_evt_sm120.cu` *(Wave 3)* | `csrc/custom/fp8_gemm_resgate_sm120.cu` | CUTLASS 4.x `sm_120a` FP8 GEMM with fused residual + optional `tanh(gate)` EVT epilogue |
+| `crates/strassen/csrc/strassen_moe.cu` | `csrc/custom/moe_grouped_gemm_swiglu.cu` | GPU-native MoE top-K route, atomic-free permute, and 3-stage pipelined Grouped GEMM + fused SwiGLU |
+| `crates/strassen/csrc/strassen_nvfp4.cu` | `csrc/custom/nvfp4_blockscaled_gemm.cu` | Plain block-scaled NVFP4 `sm_120a`/`121a` fused hardware `mma.sync.kind::mxf4nvf4` GEMM, `M<=8` GEMV, and SM80+ fallback |
+| `crates/strassen/csrc/strassen_lora_bake.cu` *(optional Wave 4)* | `csrc/custom/lora_bake_quantized.cu` | On-GPU quantized LoRA delta merge/re-quantization (`int8.convrot`, `fp8.rowwise`, `nvfp4`) |
+| `crates/strassen/csrc/strassen_elementwise.cu` | `csrc/custom/elementwise_ieee_bf16.cu` | Exact IEEE-754 BF16 norms, AdaLN, 4D RoPE, activations, Euler step, ABI version probe (no `--use_fast_math`) |
+| `crates/strassen/csrc/strassen_conv_vae.cu` | `csrc/custom/vae_2d_conv_sdpa.cu` | BF16 im2col Conv2d fallback, GroupNorm+SiLU, GEGLU, Upsample2x, VAE `head_dim<=512` SDPA, FLUX.2 unpatchify |
+| `crates/strassen/csrc/strassen_vae_3d.cu` | `csrc/custom/vae_3d_video_vit.cu` | 4-for-1 MiniMax-H3 3D Video / 2D ViT VAE ops (causal reflect 3D pad, FP32 RMSNorm, LayerScale, partial ViT RoPE) |
+| `crates/strassen/csrc/strassen_audio_f32.cu` | `csrc/custom/audio_vocoder_f32.cu` | Strict-FP32 Audio VAE / BigVGAN / DAC vocoder kernels |
+| `crates/strassen/csrc/attn/common.cuh` | `csrc/custom/attn/common.cuh` | Shared attention tile/LSE helpers |
+| `crates/strassen/csrc/attn/quant_prep.cu` | `csrc/custom/attn/quant_prep.cu` | Deterministic int64 K-mean, INT8/FP8 Q/K/V quant + Sol pooling |
+| `crates/strassen/csrc/attn/sol_route.cu` | `csrc/custom/attn/sol_route.cu` | Single-pass cached-score 8-warp Sol exact FP32 threshold (`mu + tau * sigma`) |
+| `crates/strassen/csrc/attn/sol_approx_merge_tc.cu` | `csrc/custom/attn/sol_approx_merge_tc.cu` | SM80+ BF16 TC `128x128` Sol approx-block & prefix-keys LSE merge |
+| `crates/strassen/csrc/attn/attn_int8_sm80.cu` | `csrc/custom/attn/attn_int8_sm80.cu` | Class-A (`sm_80..121`) INT8 dense & Sol sparse attention + `strassen_attn_fwd` dispatcher |
+| `crates/strassen/csrc/attn/attn_wgmma_sm90.cu` | `csrc/custom/attn/attn_wgmma_sm90.cu` | Class-B (`sm_90a`) Hopper WGMMA `Sage2Fp8` & `SolWgmma` |
+| `crates/strassen/csrc/attn/attn_tcgen05_sm100.cu` | `csrc/custom/attn/attn_tcgen05_sm100.cu` | Class-C (`sm_100a`/`103a`) Blackwell `tcgen05` `Fp8Dense` & `SolFp8` |
+| `crates/strassen/csrc/attn/flash_sdpa_fp16acc.cu` *(Wave 3)* | `csrc/custom/attn/flash_sdpa_fp16acc.cu` | Consumer GeForce FP16-accumulate Flash SDPA fast path |
+| `cozy-runtime/kernels/csrc/gemm/w4a8.cu` | `csrc/custom/w4a8_convrot_gemm.cu` | Group-16 W4A8 ConvRot-256 `mma.sync` GEMM + `w4a8_unpack` |
+| `cozy-runtime/kernels/csrc/conv/conv8.cu` | `csrc/custom/conv8_ndhwc_int8.cu` | NDHWC INT8 ConvRot 3D convolution + fused quantizer |
+| `cozy-runtime/kernels/csrc/conv/conv8.cuh` | `csrc/custom/conv8_ndhwc_int8.cuh` | Shared INT8 ConvRot 3D tile templates |
+
+#### Shared Headers, Metal & Retired Files
+
+| Source Path | Target / Disposition | Rationale |
+| --- | --- | --- |
+| `crates/strassen/csrc/attn/strassen_attn.h` | `csrc/include/strassen_attn.h` | Canonical `StrassenAttnDesc` C-ABI header |
+| *(new)* | `csrc/include/strassen_export.h` | Unified `STRASSEN_EXPORT` + `STRASSEN_SIDECAR_ABI_VERSION` header |
+| `crates/strassen/csrc/metal/strassen_kernels.metal` | `csrc/metal/strassen_kernels.metal` | Universal Apple Silicon MSL 3.1 kernels (`apple7`/`apple8`/`apple9+`) |
+| `crates/strassen/csrc/strassen_cozy_shim.cu` | **RETIRED** | Eliminated once `cozy-runtime/kernels/csrc/` moves in-tree and exports `STRASSEN_EXPORT` directly |
+| `cozy-runtime/kernels/csrc/norm/{rms_rope.cu,rope_device.cuh,dtype_dispatch.cuh,utils.cuh}` | **RETIRED** | Replaced by unmodified pinned `comfy-kitchen` via `csrc/shims/comfy_kitchen_rms_rope_shim.cu` |
+| `cozy-runtime/kernels/csrc/{attn4,conv,fa3,gemm,norm,sage3}.cpp`, `crash.c`, `sage3/shim/ATen/*` | **RETIRED** | Legacy Python/nanobind/PyTorch bindings — zero PyTorch in `crates/strassen-kernels` |
+
+### 7.2 Exact `crates/strassen-kernels/Cargo.toml` Design
+
+```toml
+[package]
+name = "strassen-kernels"
+description = "Precompiled per-SM CUDA/Metal C-ABI sidecar loader, ABI descriptors, SM dispatch catalog, spill gate, and pinned upstream kernel sources for Strassen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "strassen_kernels"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Dynamic per-SM CUDA sidecar loading (`libstrassen_kernels_sm{80,86,89,90,100,103,120,121}.so` / `.dll`).
+cuda = ["dep:libloading"]
+# Dynamic Apple Silicon `.metallib` loading (`strassen_kernels_apple.metallib`).
+metal = ["dep:libloading"]
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+libloading = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
+```
+
+Key architectural properties of this crate split:
+1. **Zero `varena` / `tensorfs` dependency cycle:** `crates/strassen-kernels` owns pure C-ABI function pointers (`abi.rs`), the declarative SM capability & dispatch table (`catalog.rs`), the bounded execution-plan LRU cache (`plan_cache.rs`), sidecar discovery & `cozy_kernels_abi_version()` verification, and `UPSTREAM-PINS.toml` + `csrc/` + `scripts/build_sidecar.{sh,ps1}` + `scripts/check_ptxas_spills.sh`.
+2. **Tightened `unsafe-boundaries.txt`:** `crates/strassen/src/kernels/abi.rs` moves to `crates/strassen-kernels/src/abi.rs`, isolating all `libloading` symbol resolution inside `strassen-kernels` while `crates/strassen` re-exports `pub use strassen_kernels::*;` under `crates/strassen/src/kernels/mod.rs`.
+3. **Zero runtime env-var logic gates:** Neither `strassen-kernels` nor `strassen` uses `std::env::var` or `getenv` for kernel dispatch decisions; all SM routing is driven strictly by `ARCH_SPECS` in `catalog.rs` and hardware binary availability probes.
+4. **Built-in `UPSTREAM-PINS.toml` manifest:** Embedded via `include_str!("../UPSTREAM-PINS.toml")` for unit-test schema verification and audited at RC Step 0 by `scripts/check-upstream-kernels.sh --strict`.
+
+### 7.3 10-Minute Post-Wave-4 Migration Execution Runbook
+
+Once Wave 1–4 PRs have merged onto `rc/0.29.0`:
+
+```sh
+# 1. Preview every move, copy, rename, and generated scaffold file (zero mutations):
+./scripts/migrate-strassen-kernels-crate.sh --dry-run --cozy-runtime-dir ../cozy-runtime
+
+# 2. Execute the mechanical consolidation:
+./scripts/migrate-strassen-kernels-crate.sh --apply --cozy-runtime-dir ../cozy-runtime
+
+# 3. Apply the printed 4-file mechanical wiring diff:
+#    - Add `"crates/strassen-kernels"` to root `Cargo.toml` `[workspace.members]` & `[workspace.dependencies]`
+#    - Add `strassen-kernels` dependency to `crates/strassen/Cargo.toml`
+#    - Update `crates/strassen/src/kernels/mod.rs` to re-export `strassen_kernels`
+#    - Move `crates/strassen/src/kernels/abi.rs` -> `crates/strassen-kernels/src/abi.rs` in `unsafe-boundaries.txt`
+
+# 4. Verify zero-spill sidecar build + memory-safety guard + workspace tests:
+./scripts/memory-safety.sh
+./scripts/ci/check-no-raw-cuda-alloc.sh
+```

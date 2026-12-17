@@ -336,6 +336,27 @@ if [[ -f "${CSRC_DIR}/strassen_nvfp4.cu" ]]; then
     OBJS+=("${BUILD_TMP}/strassen_nvfp4.o")
 fi
 
+if [[ -f "${CSRC_DIR}/strassen_nvfp4_sm100.cu" ]]; then
+    if [[ ( "${ARCH}" == "100" || "${ARCH}" == "103" ) && "${HAVE_CUTLASS}" == "1" ]]; then
+        echo "[strassen-kernels] compiling strassen_nvfp4_sm100.cu for sm_${ARCH}a (CUTLASS v4.9.0 tcgen05 NVFP4 GEMM, CUTLASS=${CUTLASS_DIR})..."
+        run_nvcc "${COMMON_A_FLAGS[@]}" \
+            --expt-relaxed-constexpr \
+            -DSTRASSEN_NVFP4_SM100_ENABLE \
+            -DCUTLASS_ENABLE_GDC_FOR_SM100 \
+            -I"${CUTLASS_DIR}/include" \
+            -I"${CUTLASS_DIR}/tools/util/include" \
+            -c "${CSRC_DIR}/strassen_nvfp4_sm100.cu" \
+            -o "${BUILD_TMP}/strassen_nvfp4_sm100.o"
+    else
+        echo "[strassen-kernels] compiling strassen_nvfp4_sm100.cu for sm_${ARCH} (cudaErrorNotSupported stub; sm_100a/sm_103a + CUTLASS_DIR required for tcgen05 NVFP4)..."
+        run_nvcc "${COMMON_FLAGS[@]}" \
+            -DSTRASSEN_NVFP4_SM100_STUB \
+            -c "${CSRC_DIR}/strassen_nvfp4_sm100.cu" \
+            -o "${BUILD_TMP}/strassen_nvfp4_sm100.o"
+    fi
+    OBJS+=("${BUILD_TMP}/strassen_nvfp4_sm100.o")
+fi
+
 if [[ -f "${CSRC_DIR}/strassen_moe.cu" ]]; then
     echo "[strassen-kernels] compiling strassen_moe.cu for sm_${ARCH} (GPU-native MoE Top-K, stable permute & 3-stage pipelined Grouped GEMM / SwiGLU)..."
     run_nvcc "${COMMON_FLAGS[@]}" \
@@ -786,6 +807,21 @@ if [[ -f "${CSRC_DIR}/strassen_fused_blocks.cu" ]] && command -v nm >/dev/null 2
     done
 fi
 
+if [[ -f "${CSRC_DIR}/strassen_nvfp4_sm100.cu" ]] && command -v nm >/dev/null 2>&1; then
+    EXPORTED_NVFP4_SM100_SYMS="$(nm -D --defined-only "${OUT_PATH}" | awk '$2 == "T" { print $3 }')"
+    for sym in \
+        strassen_nvfp4_sm100_available \
+        strassen_nvfp4_sm100_workspace_bytes \
+        strassen_nvfp4_sm100_swizzled_scale_bytes \
+        strassen_nvfp4_sm100_swizzle_scales \
+        strassen_nvfp4_sm100_gemm; do
+        if ! printf '%s\n' "${EXPORTED_NVFP4_SM100_SYMS}" | grep -qx "${sym}"; then
+            echo "error: ${OUT_PATH} missing expected SM100 NVFP4 C-ABI symbol '${sym}'" >&2
+            exit 1
+        fi
+    done
+fi
+
 if [[ "${CHECK_SPILLS}" == "1" ]]; then
     SPILL_CHECK_ARGS=()
     if [[ -n "${SPILL_ALLOWLIST}" ]]; then
@@ -793,7 +829,6 @@ if [[ "${CHECK_SPILLS}" == "1" ]]; then
     fi
     bash "${REPO_ROOT}/scripts/ci/check-kernel-spills.sh" "${SPILL_CHECK_ARGS[@]}" "${PTXAS_LOG}"
 fi
-
 if command -v nm >/dev/null 2>&1; then
     EXPORTED_KERNEL_SYMS="$(nm -D --defined-only "${OUT_PATH}" | awk '$2 == "T" && ($3 ~ /^strassen_/ || $3 ~ /^cozy_/) { print $3 }' | sort -u)"
     printf '%s\n' "${EXPORTED_KERNEL_SYMS}" > "${OUT_PATH}.kernels.txt"
