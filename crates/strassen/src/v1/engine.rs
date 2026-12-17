@@ -37,9 +37,13 @@ use crate::cuda_ffi::varena_bridge::{VarenaUploadContext, map_varena_err};
 #[cfg(feature = "cuda")]
 use crate::cuda_ffi::{
     ContextHandle, CuDevice, CuDevicePtr, CublasLt, CudaBlockGraphRuntime, CudaDriver,
-    CudaScratchSlab, DeviceBuf, PinnedDtoHBatch, StrassenConvVaeOps, StrassenKernelOps,
-    StreamHandle, VmmScratchSlab,
+    CudaScratchSlab, DeviceBuf, LoraBakeDeltaArgs, PinnedDtoHBatch, StrassenConvVaeOps,
+    StrassenKernelOps, StreamHandle, VmmScratchSlab,
 };
+#[cfg(feature = "cuda")]
+use crate::kernels::QuantLane;
+#[cfg(feature = "cuda")]
+use crate::v1::adapter::{LoraDelta, QuantBakeGrid, QuantBakeRounding};
 #[cfg(feature = "cuda")]
 use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
@@ -857,19 +861,53 @@ impl VmmPlanRegistry {
     }
 }
 
+/// Copy-on-write baked quantized weight overlay (`Fp8Rowwise`, `Int8ConvRot`, `Nvfp4`) held in
+/// private `DeviceBuf` allocations so immutable/shared `varena` base weight regions are NEVER
+/// mutated in place. Dropping this entry reverts cleanly to base weights with `0` ULP drift.
+#[cfg(feature = "cuda")]
+pub(crate) struct BakedQuantWeight {
+    pub(crate) lora_fingerprint: u64,
+    pub(crate) weight: DeviceBuf,
+    pub(crate) scale: DeviceBuf,
+    pub(crate) scale_2: Option<DeviceBuf>,
+}
+
+#[cfg(feature = "cuda")]
+impl BakedQuantWeight {
+    #[inline]
+    fn bytes(&self) -> u64 {
+        (self.weight.bytes() as u64)
+            .saturating_add(self.scale.bytes() as u64)
+            .saturating_add(self.scale_2.as_ref().map_or(0, |b| b.bytes() as u64))
+    }
+
+    #[inline]
+    fn vas(&self) -> (CuDevicePtr, CuDevicePtr, Option<CuDevicePtr>) {
+        (
+            self.weight.ptr(),
+            self.scale.ptr(),
+            self.scale_2.as_ref().map(DeviceBuf::ptr),
+        )
+    }
+}
+
+#[cfg(feature = "cuda")]
+type BakedQuantWeightCache = HashMap<(String, QuantLane), Arc<BakedQuantWeight>>;
+
 /// Live CUDA backend owned by [`Engine`] under `--features cuda`.
 ///
 /// Field declaration order enforces exact safe Rust teardown order:
 /// 1. `Drop::drop` explicitly destroys all `CUgraphExec` handles on `runtime` FIRST while
 ///    sidecar fatbins (`ops`, `conv_vae_ops`) and `cublas` are still loaded.
-/// 2. GPU buffers (`lora_cache`, `conv_ohwi_cache`, `bicubic_weights_cache`, `conv_im2col_buf`,
-///    `conv_out_buf`, `cublas_workspace`, `scratch_slabs`) and `weight_regions` (`varena::Region` /
-///    standalone `DeviceBuf`) drop.
+/// 2. GPU buffers (`lora_cache`, `baked_quant_cache`, `conv_ohwi_cache`, `bicubic_weights_cache`,
+///    `conv_im2col_buf`, `conv_out_buf`, `cublas_workspace`, `scratch_slabs`) and `weight_regions`
+///    (`varena::Region` / standalone `DeviceBuf`) drop.
 /// 3. `cublas`, `ops`, `conv_vae_ops`, `varena_upload` drop.
 /// 4. `runtime` (retaining the CUDA primary context) drops LAST.
 #[cfg(feature = "cuda")]
 pub(crate) struct CudaEngineInner {
     lora_cache: Mutex<LoraBufCache>,
+    baked_quant_cache: Mutex<BakedQuantWeightCache>,
     conv_ohwi_cache: Mutex<ConvOhwiCache>,
     bicubic_weights_cache: Mutex<BicubicWeightCache>,
     conv_im2col_buf: Mutex<Option<CudaScratchSlab>>,
@@ -1250,6 +1288,7 @@ impl Engine {
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                 lora_cache: Mutex::new(HashMap::new()),
+                baked_quant_cache: Mutex::new(HashMap::new()),
                 conv_ohwi_cache: Mutex::new(HashMap::new()),
                 bicubic_weights_cache: Mutex::new(HashMap::new()),
                 conv_im2col_buf: Mutex::new(None),
@@ -1973,6 +2012,41 @@ impl Engine {
         false
     }
 
+    /// Drop all copy-on-write quantized baked weight overlays (`Fp8Rowwise`, `Int8ConvRot`,
+    /// `Nvfp4`), instantly reverting back to the untouched immutable `varena` base weights with
+    /// zero ULP drift and zero PCIe/NVMe reload.
+    ///
+    /// Synchronizes streams and destroys any captured `CUgraphExec` handles that may have
+    /// referenced the freed overlay pointers. Returns the number of overlay entries dropped
+    /// (`0` on CPU/Metal or when no quantized overlays are cached).
+    pub fn clear_baked_quant_weights(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let _ctx = cuda.driver.push_context(cuda.context).ok();
+            let _ = cuda.sync_compute_stream();
+            let dropped = {
+                let mut baked = cuda
+                    .baked_quant_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let n = baked.len();
+                baked.clear();
+                n
+            };
+            if dropped > 0 {
+                if let Ok(mut rt) = cuda.runtime.lock() {
+                    rt.destroy_block_graphs();
+                }
+                cuda.graph_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
+            return dropped;
+        }
+        0
+    }
+
     /// Trim unused physical VRAM trapped in the CUDA driver's per-device Graph mempool
     /// (`cuDeviceGraphMemTrim`). Safe no-op on CPU/Metal or older CUDA drivers.
     pub fn trim_device_graph_mempool(&self) -> bool {
@@ -2039,6 +2113,14 @@ impl Engine {
                         .unwrap_or_else(|e| e.into_inner())
                         .values()
                         .map(|(a, b)| (a.bytes() as u64).saturating_add(b.bytes() as u64))
+                        .fold(0u64, u64::saturating_add),
+                );
+                total = total.saturating_add(
+                    cuda.baked_quant_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .map(|b| b.bytes())
                         .fold(0u64, u64::saturating_add),
                 );
                 total = total.saturating_add(
@@ -2193,12 +2275,23 @@ impl Engine {
 
                 let mut any_non_vmm_freed = false;
 
-                // 1. Runtime LoRA cache still uses raw `DeviceBuf`; clearing non-empty entries
-                //    invalidates any captured graph that may have baked those LoRA pointers.
+                // 1. Runtime LoRA & copy-on-write baked quantized caches use raw `DeviceBuf`;
+                //    clearing non-empty entries invalidates any captured graph that may have
+                //    baked those pointers.
                 {
                     let mut lora = cuda.lora_cache.lock().unwrap_or_else(|e| e.into_inner());
                     if !lora.is_empty() {
                         lora.clear();
+                        any_non_vmm_freed = true;
+                    }
+                }
+                {
+                    let mut baked = cuda
+                        .baked_quant_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !baked.is_empty() {
+                        baked.clear();
                         any_non_vmm_freed = true;
                     }
                 }
@@ -2376,6 +2469,10 @@ impl Engine {
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
                 cuda.lora_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                cuda.baked_quant_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
@@ -4152,6 +4249,332 @@ impl CudaEngineInner {
         let mut map = self.lora_cache.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(cache_key.to_owned(), (Arc::clone(&pair.0), Arc::clone(&pair.1)));
         Ok(pair)
+    }
+
+    /// Fetch or lazily build a copy-on-write baked quantized weight overlay (`Fp8Rowwise`,
+    /// `Int8ConvRot`, or `Nvfp4`) for `(cache_key, lane, lora_fingerprint)`.
+    ///
+    /// Safety & revert guarantees:
+    /// - **NEVER mutates `src_w_va` / `src_s_va` / `src_s2_va`** (base `varena` regions stay
+    ///   100% untouched across `content_sha`-shared VMM slabs and Trigger 2 D2H captures).
+    /// - When `lora_fingerprint` changes, re-bakes fresh from the untouched base weight after
+    ///   synchronizing the compute stream, eliminating cumulative quantization drift.
+    /// - During CUDA Graph capture (`is_capturing == true`), only serves warm cache hits; cold
+    ///   misses return `Ok(None)` without allocating or syncing.
+    /// - Returns `Ok(None)` cleanly on unsupported lanes, DoRA deltas, or tight-VRAM OOM so
+    ///   `nn::Linear` falls back gracefully to `LiveLowRank`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_or_bake_quant_weight(
+        &self,
+        cache_key: &str,
+        lane: QuantLane,
+        lora_fingerprint: u64,
+        src_w_va: CuDevicePtr,
+        src_s_va: CuDevicePtr,
+        src_s2_va: Option<CuDevicePtr>,
+        n: usize,
+        k: usize,
+        slices: &[(&[LoraDelta<'_>], usize, usize)],
+        is_capturing: bool,
+    ) -> Result<Option<(CuDevicePtr, CuDevicePtr, Option<CuDevicePtr>)>> {
+        let key = (cache_key.to_owned(), lane);
+        {
+            let map = self
+                .baked_quant_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get(&key)
+                && entry.lora_fingerprint == lora_fingerprint
+            {
+                return Ok(Some(entry.vas()));
+            }
+        }
+        if is_capturing {
+            return Ok(None);
+        }
+        if !self.ops.quant_bake_support(true).supports_lane(lane) {
+            return Ok(None);
+        }
+        if n == 0 || k == 0 {
+            return Ok(None);
+        }
+        match lane {
+            QuantLane::Fp8Rowwise => {}
+            QuantLane::Int8ConvRot => {
+                if !k.is_multiple_of(256) {
+                    return Ok(None);
+                }
+            }
+            QuantLane::Nvfp4 => {
+                if !k.is_multiple_of(16) || src_s2_va.is_none() {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+
+        // Validate all active deltas before allocating destination overlay buffers.
+        let mut any_delta = false;
+        for &(deltas, row_off, slice_n) in slices {
+            if row_off.checked_add(slice_n).is_none_or(|end| end > n) {
+                return Err(Error::Config(format!(
+                    "quantized LoRA bake slice [{row_off}..+{slice_n}] out of bounds for {cache_key:?} (n={n})"
+                )));
+            }
+            for delta in deltas {
+                any_delta = true;
+                if delta.dora_magnitude.is_some() {
+                    return Ok(None);
+                }
+                if delta.in_features != k || delta.out_features != slice_n {
+                    return Err(Error::Weights(format!(
+                        "quantized LoRA bake {:?} shape [{}, {}] does not match Linear {cache_key:?} [{slice_n}, {k}]",
+                        delta.adapter_name, delta.out_features, delta.in_features
+                    )));
+                }
+                if !delta.effective_scale.is_finite() {
+                    return Err(Error::Weights(format!(
+                        "quantized LoRA bake {:?} has non-finite effective_scale {}",
+                        delta.adapter_name, delta.effective_scale
+                    )));
+                }
+            }
+        }
+        if !any_delta {
+            return Ok(None);
+        }
+
+        let (w_bytes, s_bytes, need_s2) = match lane {
+            QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => (
+                n.checked_mul(k)
+                    .ok_or_else(|| Error::Config("quantized bake weight byte overflow".into()))?,
+                n.checked_mul(4)
+                    .ok_or_else(|| Error::Config("quantized bake scale byte overflow".into()))?,
+                false,
+            ),
+            QuantLane::Nvfp4 => (
+                n.checked_mul(k / 2)
+                    .ok_or_else(|| Error::Config("quantized bake nvfp4 weight overflow".into()))?,
+                n.checked_mul(k / 16)
+                    .ok_or_else(|| Error::Config("quantized bake nvfp4 scale overflow".into()))?,
+                true,
+            ),
+            _ => return Ok(None),
+        };
+
+        // Allocate private copy-on-write destination buffers; fall back cleanly to LiveLowRank on OOM.
+        let dst_w = match DeviceBuf::alloc_on_stream(
+            Arc::clone(&self.driver),
+            self.device,
+            w_bytes.max(256),
+            self.compute_stream,
+        ) {
+            Ok(b) => b,
+            Err(err) if err.is_oom() => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let dst_s = match DeviceBuf::alloc_on_stream(
+            Arc::clone(&self.driver),
+            self.device,
+            s_bytes.max(256),
+            self.compute_stream,
+        ) {
+            Ok(b) => b,
+            Err(err) if err.is_oom() => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let dst_s2 = if need_s2 {
+            match DeviceBuf::alloc_on_stream(
+                Arc::clone(&self.driver),
+                self.device,
+                256,
+                self.compute_stream,
+            ) {
+                Ok(b) => Some(b),
+                Err(err) if err.is_oom() => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+
+        let k_i32 =
+            i32::try_from(k).map_err(|_| Error::Config(format!("quantized bake k={k} exceeds i32::MAX")))?;
+
+        for &(deltas, row_off, slice_n) in slices {
+            if slice_n == 0 {
+                continue;
+            }
+            let slice_n_i32 = i32::try_from(slice_n)
+                .map_err(|_| Error::Config(format!("quantized bake n={slice_n} exceeds i32::MAX")))?;
+            let (w_off, s_off) = match lane {
+                QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => {
+                    ((row_off * k) as u64, (row_off * 4) as u64)
+                }
+                QuantLane::Nvfp4 => ((row_off * (k / 2)) as u64, (row_off * (k / 16)) as u64),
+                _ => unreachable!(),
+            };
+            let total_rank: usize = deltas.iter().map(|d| d.rank).sum();
+            let mut slice_tmp_bufs: Option<(DeviceBuf, DeviceBuf)> = None;
+            let args = if total_rank == 0 {
+                // Untouched slice of a row-concatenated linear (e.g. `to_k` in QKV): exact copy.
+                LoraBakeDeltaArgs {
+                    rounding: QuantBakeRounding::Nearest,
+                    grid: QuantBakeGrid::Keep,
+                    ..LoraBakeDeltaArgs::default()
+                }
+            } else {
+                // Fuse all stacked adapters targeting this slice into one FP32 `(up, down)` pair
+                // so the weight quantizes ONCE (no multi-adapter rounding accumulation).
+                let mut up_stacked = vec![0.0f32; slice_n * total_rank];
+                let mut down_stacked = vec![0.0f32; total_rank * k];
+                let mut r_cursor = 0usize;
+                for delta in deltas {
+                    let r = delta.rank;
+                    let s = delta.effective_scale;
+                    for o in 0..slice_n {
+                        let dst_row = &mut up_stacked
+                            [o * total_rank + r_cursor..o * total_rank + r_cursor + r];
+                        let src_row = &delta.up[o * r..(o + 1) * r];
+                        for (dst_v, &src_v) in dst_row.iter_mut().zip(src_row.iter()) {
+                            *dst_v = src_v * s;
+                        }
+                    }
+                    let d_start = r_cursor * k;
+                    down_stacked[d_start..d_start + r * k].copy_from_slice(delta.down);
+                    r_cursor += r;
+                }
+                let up_bytes = encode_f32_to_bytes(&up_stacked, DType::F32)?;
+                let down_bytes = encode_f32_to_bytes(&down_stacked, DType::F32)?;
+                let up_buf = match DeviceBuf::alloc_on_stream(
+                    Arc::clone(&self.driver),
+                    self.device,
+                    up_bytes.len().max(256),
+                    self.compute_stream,
+                ) {
+                    Ok(b) => b,
+                    Err(err) if err.is_oom() => {
+                        let _ = self.sync_compute_stream();
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        let _ = self.sync_compute_stream();
+                        return Err(err);
+                    }
+                };
+                let down_buf = match DeviceBuf::alloc_on_stream(
+                    Arc::clone(&self.driver),
+                    self.device,
+                    down_bytes.len().max(256),
+                    self.compute_stream,
+                ) {
+                    Ok(b) => b,
+                    Err(err) if err.is_oom() => {
+                        let _ = self.sync_compute_stream();
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        let _ = self.sync_compute_stream();
+                        return Err(err);
+                    }
+                };
+                up_buf.upload_sync(&up_bytes, self.compute_stream)?;
+                down_buf.upload_sync(&down_bytes, self.compute_stream)?;
+                let up_va = up_buf.ptr();
+                let down_va = down_buf.ptr();
+                slice_tmp_bufs = Some((up_buf, down_buf));
+
+                let total_rank_i32 = i32::try_from(total_rank).map_err(|_| {
+                    Error::Config(format!("quantized bake rank={total_rank} exceeds i32::MAX"))
+                })?;
+                let grid = match lane {
+                    QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => QuantBakeGrid::Refit,
+                    QuantLane::Nvfp4 => QuantBakeGrid::Keep,
+                    _ => unreachable!(),
+                };
+                LoraBakeDeltaArgs {
+                    up: Some(up_va),
+                    down: Some(down_va),
+                    rank: total_rank_i32,
+                    alpha: 1.0,
+                    rounding: QuantBakeRounding::Feedback,
+                    grid,
+                    seed: (lora_fingerprint & 0x7FFF_FFFF) as u32,
+                    ..LoraBakeDeltaArgs::default()
+                }
+            };
+
+            let launch_res = match lane {
+                QuantLane::Fp8Rowwise => self.ops.lora_bake_fp8_rowwise(
+                    src_w_va + w_off,
+                    src_s_va + s_off,
+                    dst_w.ptr() + w_off,
+                    dst_s.ptr() + s_off,
+                    slice_n_i32,
+                    k_i32,
+                    &args,
+                    self.compute_stream,
+                ),
+                QuantLane::Int8ConvRot => self.ops.lora_bake_int8_convrot(
+                    src_w_va + w_off,
+                    src_s_va + s_off,
+                    dst_w.ptr() + w_off,
+                    dst_s.ptr() + s_off,
+                    slice_n_i32,
+                    k_i32,
+                    &args,
+                    self.compute_stream,
+                ),
+                QuantLane::Nvfp4 => {
+                    let s2_src = src_s2_va.ok_or_else(|| {
+                        Error::Weights(format!("NVFP4 bake {cache_key:?} missing scale_2 VA"))
+                    })?;
+                    let s2_dst = dst_s2.as_ref().map(DeviceBuf::ptr).ok_or_else(|| {
+                        Error::Weights(format!("NVFP4 bake {cache_key:?} missing dst scale_2 buf"))
+                    })?;
+                    self.ops.lora_bake_nvfp4(
+                        src_w_va + w_off,
+                        src_s_va + s_off,
+                        s2_src,
+                        dst_w.ptr() + w_off,
+                        dst_s.ptr() + s_off,
+                        s2_dst,
+                        None,
+                        slice_n_i32,
+                        k_i32,
+                        &args,
+                        self.compute_stream,
+                    )
+                }
+                _ => unreachable!(),
+            };
+            // Synchronize before dropping this slice's temporary FP32 factor buffers (even on error).
+            if slice_tmp_bufs.is_some() {
+                let sync_res = self.sync_compute_stream();
+                drop(slice_tmp_bufs);
+                launch_res?;
+                sync_res?;
+            } else {
+                launch_res?;
+            }
+        }
+
+        // Ensure all slice copies/bakes finish before replacing any prior cached overlay.
+        self.sync_compute_stream()?;
+
+        let entry = Arc::new(BakedQuantWeight {
+            lora_fingerprint,
+            weight: dst_w,
+            scale: dst_s,
+            scale_2: dst_s2,
+        });
+        let vas = entry.vas();
+        let mut map = self
+            .baked_quant_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(key, entry);
+        Ok(Some(vas))
     }
 
     /// Assign or retrieve a dense `CUgraphExec` slot index for

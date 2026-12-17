@@ -605,15 +605,88 @@ impl Linear {
         &self.weight.key
     }
 
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-    fn has_active_loras(&self, loras: &crate::v1::adapter::LoraSet) -> bool {
+    /// Returns `true` if `loras` contains any active, NOT-YET-BAKED deltas targeting this
+    /// [`Linear`] (or any constituent member of a row-concatenated [`Linear`]).
+    ///
+    /// Once adapters have been eagerly baked and marked on `loras` (via
+    /// [`crate::v1::adapter::LoraSet::mark_baked`] / `with_baked_modules` / `with_all_baked`),
+    /// this returns `false` so fused prequantized FP8/INT8 and CUTLASS EVT paths stay 100%
+    /// eligible with zero runtime LoRA GEMMs.
+    pub fn has_active_loras(&self, loras: &crate::v1::adapter::LoraSet) -> bool {
         if let Some(info) = self.weight.concat_info() {
             info.members
                 .iter()
-                .any(|m| !loras.deltas_for(&m.lora_target).is_empty())
+                .any(|m| loras.has_unbaked_deltas_for(&m.lora_target))
         } else {
-            !loras.deltas_for(self.name()).is_empty()
+            loras.has_unbaked_deltas_for(self.name())
         }
+    }
+
+    /// Resolve a copy-on-write quantized baked weight overlay (`Fp8Rowwise`, `Int8ConvRot`,
+    /// `Nvfp4`) when `self.has_active_loras(s.loras())` is `true` and `choose_lora_execution_mode`
+    /// selects [`crate::v1::adapter::LoraExecutionMode::EagerBake`].
+    ///
+    /// Base `varena` weight regions are NEVER mutated in place; reverting on LoRA change or clear
+    /// is O(1) lossless with zero ULP drift.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_resolve_baked_quant_vas_cuda(
+        &self,
+        s: &StepCtx,
+        cuda: &crate::v1::engine::CudaEngineInner,
+        effective_lane: QuantLane,
+        src_w_va: CuDevicePtr,
+        src_s_va: CuDevicePtr,
+        src_s2_va: Option<CuDevicePtr>,
+        n: usize,
+        k: usize,
+    ) -> Result<Option<(CuDevicePtr, CuDevicePtr, Option<CuDevicePtr>)>> {
+        if !self.has_active_loras(s.loras()) {
+            return Ok(None);
+        }
+        let support = cuda.ops().quant_bake_support(true);
+        let mode = crate::v1::adapter::choose_lora_execution_mode(
+            effective_lane,
+            s.loras().has_dora(),
+            20,
+            1,
+            support,
+        );
+        if mode != crate::v1::adapter::LoraExecutionMode::EagerBake {
+            return Ok(None);
+        }
+        let loras = s.loras();
+        let owned_slices: Vec<(Vec<crate::v1::adapter::LoraDelta<'_>>, usize, usize)> =
+            if let Some(info) = self.weight.concat_info() {
+                info.members
+                    .iter()
+                    .map(|m| {
+                        (
+                            loras.unbaked_deltas_for(&m.lora_target),
+                            m.row_offset,
+                            m.out_features,
+                        )
+                    })
+                    .collect()
+            } else {
+                vec![(loras.unbaked_deltas_for(self.name()), 0, n)]
+            };
+        let slice_refs: Vec<(&[crate::v1::adapter::LoraDelta<'_>], usize, usize)> = owned_slices
+            .iter()
+            .map(|(ds, off, sn)| (ds.as_slice(), *off, *sn))
+            .collect();
+        cuda.get_or_bake_quant_weight(
+            self.weight_key(),
+            effective_lane,
+            loras.fingerprint(),
+            src_w_va,
+            src_s_va,
+            src_s2_va,
+            n,
+            k,
+            &slice_refs,
+            s.is_capturing(),
+        )
     }
 
     #[cfg(feature = "cuda")]
@@ -1767,7 +1840,7 @@ impl Linear {
                     vec![(self.name(), 0, n)]
                 };
             for (target_name, row_off, slice_n) in lora_slices {
-                let deltas = s.loras().deltas_for(target_name);
+                let deltas = s.loras().unbaked_deltas_for(target_name);
                 for delta in deltas {
                     if delta.dora_magnitude.is_some() {
                         return Err(Error::Unsupported(format!(
@@ -1908,6 +1981,7 @@ impl Linear {
 
             // Resolve every scratch-backed VA strictly AFTER all `s.alloc(...)` and `contiguous(...)`
             // calls in each arm so geometric scratch-slab growth can never leave a stale `CuDevicePtr`.
+            let mut lora_baked_into_weight = false;
             match effective_lane {
                 QuantLane::Int8ConvRot => {
                     let q_act = s.alloc([m, k], DType::I8)?;
@@ -1923,13 +1997,27 @@ impl Linear {
                     let q_view = TensorView::new(cuda.resolve_va(&q_act)?, DType::I8, vec![m, k])?;
                     let as_view =
                         TensorView::new(cuda.resolve_va(&act_scales)?, DType::F32, vec![m])?;
-                    let (w_va, ws_va) = match concat_vas {
+                    let (mut w_va, mut ws_va) = match concat_vas {
                         Some((w, Some(ws))) => (w, ws),
                         _ => (
                             cuda.resolve_va(self.weight.as_tensor())?,
                             cuda.resolve_weight_part_va(&self.weight, "scale")?,
                         ),
                     };
+                    if let Some((bw, bs, _)) = self.try_resolve_baked_quant_vas_cuda(
+                        s,
+                        cuda,
+                        QuantLane::Int8ConvRot,
+                        w_va,
+                        ws_va,
+                        None,
+                        n,
+                        k,
+                    )? {
+                        w_va = bw;
+                        ws_va = bs;
+                        lora_baked_into_weight = true;
+                    }
                     let w_view = TensorView::new(w_va, DType::I8, vec![n, k])?;
                     let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
                     gpu_ops::linear_int8_best(
@@ -1964,13 +2052,27 @@ impl Linear {
                         TensorView::new(cuda.resolve_va(&q_act)?, DType::Fp8E4m3, vec![m, k])?;
                     let as_view =
                         TensorView::new(cuda.resolve_va(&act_scales)?, DType::F32, vec![m])?;
-                    let (w_va, ws_va) = match concat_vas {
+                    let (mut w_va, mut ws_va) = match concat_vas {
                         Some((w, Some(ws))) => (w, ws),
                         _ => (
                             cuda.resolve_va(self.weight.as_tensor())?,
                             cuda.resolve_weight_part_va(&self.weight, "scale")?,
                         ),
                     };
+                    if let Some((bw, bs, _)) = self.try_resolve_baked_quant_vas_cuda(
+                        s,
+                        cuda,
+                        QuantLane::Fp8Rowwise,
+                        w_va,
+                        ws_va,
+                        None,
+                        n,
+                        k,
+                    )? {
+                        w_va = bw;
+                        ws_va = bs;
+                        lora_baked_into_weight = true;
+                    }
                     let w_view = TensorView::new(w_va, DType::Fp8E4m3, vec![n, k])?;
                     let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
                     gpu_ops::linear_fp8(
@@ -2334,9 +2436,24 @@ impl Linear {
                     let x_view =
                         TensorView::new(cuda.resolve_va(&x_for_gemm)?, x_for_gemm.dtype(), vec![m, x_cols])?;
                     let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
-                    let w_va = cuda.resolve_va(self.weight.as_tensor())?;
-                    let ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
-                    let ws2_va = cuda.resolve_weight_part_va(&self.weight, "scale_2")?;
+                    let mut w_va = cuda.resolve_va(self.weight.as_tensor())?;
+                    let mut ws_va = cuda.resolve_weight_part_va(&self.weight, "scale")?;
+                    let mut ws2_va = cuda.resolve_weight_part_va(&self.weight, "scale_2")?;
+                    if let Some((bw, bs, Some(bs2))) = self.try_resolve_baked_quant_vas_cuda(
+                        s,
+                        cuda,
+                        QuantLane::Nvfp4,
+                        w_va,
+                        ws_va,
+                        Some(ws2_va),
+                        n,
+                        k,
+                    )? {
+                        w_va = bw;
+                        ws_va = bs;
+                        ws2_va = bs2;
+                        lora_baked_into_weight = true;
+                    }
                     gpu_ops::linear_nvfp4(
                         cuda.ops(),
                         arch,
@@ -2406,8 +2523,8 @@ impl Linear {
                 }
             }
 
-            // Runtime LoRA deltas on CUDA (for instant hot-swapped LoRAs without re-baking).
-            if self.has_active_loras(s.loras()) {
+            // Runtime LoRA deltas on CUDA (skipped when already folded into baked quantized weight).
+            if !lora_baked_into_weight && self.has_active_loras(s.loras()) {
                 let x_lora = if has_fused_quant_prologue {
                     // When prologue was fused inside quantized GEMM, materialize post-prologue input for LoRA branch.
                     apply_prologue_tensor(s, x, prologue)?
@@ -2463,11 +2580,28 @@ impl Linear {
             let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
             let q_view = TensorView::new(cuda.resolve_va(q_act)?, DType::I8, vec![m, k])?;
             let as_view = TensorView::new(cuda.resolve_va(act_scales)?, DType::F32, vec![m])?;
-            let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
+            let mut lora_baked_into_weight = false;
 
             match effective_lane {
                 QuantLane::Int8ConvRot => {
-                    let w_view = TensorView::new(w_va, DType::I8, vec![n, k])?;
+                    let (eff_w_va, eff_ws_va) = if let Some((bw, bs, _)) = self
+                        .try_resolve_baked_quant_vas_cuda(
+                            s,
+                            cuda,
+                            QuantLane::Int8ConvRot,
+                            w_va,
+                            ws_va,
+                            None,
+                            n,
+                            k,
+                        )? {
+                        lora_baked_into_weight = true;
+                        (bw, bs)
+                    } else {
+                        (w_va, ws_va)
+                    };
+                    let w_view = TensorView::new(eff_w_va, DType::I8, vec![n, k])?;
+                    let ws_view = TensorView::new(eff_ws_va, DType::F32, vec![n])?;
                     gpu_ops::linear_int8_prepared(
                         cuda.ops(),
                         arch,
@@ -2484,6 +2618,7 @@ impl Linear {
                     )?;
                 }
                 QuantLane::W4A8ConvRot => {
+                    let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
                     if !k.is_multiple_of(256) || n < 8 || !n.is_multiple_of(8) {
                         return Err(Error::Config(format!(
                             "Linear {:?} W4A8ConvRot invalid shape [{n}, {k}] (requires k%256==0, n>=8, n%8==0)",
@@ -2581,7 +2716,7 @@ impl Linear {
                 }
             }
 
-            if self.has_active_loras(s.loras()) {
+            if !lora_baked_into_weight && self.has_active_loras(s.loras()) {
                 let x_lora = contiguous(s, x_raw)?;
                 self.apply_runtime_loras_cuda(s, cuda, &x_lora, out, m, n, k)?;
             }
@@ -2626,11 +2761,28 @@ impl Linear {
         };
 
         ctx.scope(|s| {
+            let mut lora_baked_into_weight = false;
+            let (eff_w_va, eff_ws_va) = if let Some((bw, bs, _)) = self
+                .try_resolve_baked_quant_vas_cuda(
+                    s,
+                    cuda,
+                    QuantLane::Fp8Rowwise,
+                    w_va,
+                    ws_va,
+                    None,
+                    n,
+                    k,
+                )? {
+                lora_baked_into_weight = true;
+                (bw, bs)
+            } else {
+                (w_va, ws_va)
+            };
             let out_view = TensorView::new(cuda.resolve_va(out)?, out.dtype(), vec![m, n])?;
             let q_view = TensorView::new(cuda.resolve_va(q_act)?, DType::Fp8E4m3, vec![m, k])?;
             let as_view = TensorView::new(cuda.resolve_va(act_scales)?, DType::F32, vec![m])?;
-            let w_view = TensorView::new(w_va, DType::Fp8E4m3, vec![n, k])?;
-            let ws_view = TensorView::new(ws_va, DType::F32, vec![n])?;
+            let w_view = TensorView::new(eff_w_va, DType::Fp8E4m3, vec![n, k])?;
+            let ws_view = TensorView::new(eff_ws_va, DType::F32, vec![n])?;
             gpu_ops::linear_fp8_prepared(
                 cuda.cublas(),
                 cuda.ops(),
@@ -2647,7 +2799,7 @@ impl Linear {
                 cuda.compute_stream(),
             )?;
 
-            if self.has_active_loras(s.loras()) {
+            if !lora_baked_into_weight && self.has_active_loras(s.loras()) {
                 let x_lora = contiguous(s, x_raw)?;
                 self.apply_runtime_loras_cuda(s, cuda, &x_lora, out, m, n, k)?;
             }
@@ -2669,7 +2821,7 @@ impl Linear {
     ) -> Result<()> {
         if let Some(info) = self.weight.concat_info() {
             for member in &info.members {
-                let deltas = s.loras().deltas_for(&member.lora_target);
+                let deltas = s.loras().unbaked_deltas_for(&member.lora_target);
                 if deltas.is_empty() {
                     continue;
                 }
@@ -2752,7 +2904,7 @@ impl Linear {
             return Ok(());
         }
 
-        let deltas = s.loras().deltas_for(self.name());
+        let deltas = s.loras().unbaked_deltas_for(self.name());
         if deltas.is_empty() {
             return Ok(());
         }
@@ -3678,6 +3830,100 @@ mod tests {
                 64 * 4,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn baked_lora_clears_has_active_loras_and_preserves_revert_rebake_safety() {
+        let loader = WeightLoader::synthetic(QuantLane::Fp8Rowwise, 313);
+        let single = loader.pp("blk.0.attn").linear("to_out", 16, 12).unwrap();
+        let concat_qkv = loader
+            .pp("blk.0.attn")
+            .linear_concat_rows(&[("to_q", 12), ("to_k", 8), ("to_v", 8)], 16)
+            .unwrap();
+
+        let mk_delta = |target: &str, out_f: usize, scale: f32| {
+            LoraLayerDelta::new(
+                target,
+                16,
+                out_f,
+                2,
+                2.0 * scale,
+                vec![0.05f32; 2 * 16],
+                vec![0.04f32; out_f * 2],
+                None,
+                LoraFormat::StandardLora,
+            )
+            .unwrap()
+        };
+
+        let lora_a = LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "style_a",
+            LoraFormat::StandardLora,
+            1.0,
+            vec![
+                mk_delta("blk.0.attn.to_out", 12, 1.0),
+                mk_delta("blk.0.attn.to_q", 12, 1.0),
+                mk_delta("blk.0.attn.to_v", 8, 1.0),
+            ],
+        ));
+        // Before baking: both single and row-concatenated linears report active unbaked LoRAs.
+        assert!(single.has_active_loras(&lora_a));
+        assert!(concat_qkv.has_active_loras(&lora_a));
+
+        // Partial baking on concat QKV: baking only `to_q` keeps `has_active_loras == true` until `to_v` is also baked.
+        let partial_qkv = lora_a.clone().with_baked_modules(["blk.0.attn.to_q"]);
+        assert!(concat_qkv.has_active_loras(&partial_qkv));
+        assert!(single.has_active_loras(&partial_qkv));
+
+        // Once all targeted modules are marked baked: `has_active_loras` returns `false` so fused
+        // prequantized FP8 / INT8 and CUTLASS EVT paths remain 100% eligible!
+        let fully_baked = lora_a.clone().with_all_baked();
+        assert!(!single.has_active_loras(&fully_baked));
+        assert!(!concat_qkv.has_active_loras(&fully_baked));
+
+        // Forward pass with already-baked LoraSet must NOT double-apply the runtime delta:
+        // output must match the untouched base forward pass bit-for-bit.
+        let ctx_base = StepCtx::new(512 * 1024);
+        ctx_base.begin_step();
+        let x_vals: Vec<f32> = (0..(4 * 16)).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+        let x_base = ctx_base.from_host_f32(&x_vals, [4, 16]).unwrap();
+        let y_base = single.forward(&ctx_base, &x_base).unwrap();
+        let y_base_f32 = ctx_base.to_host_f32(&y_base).unwrap();
+
+        let ctx_baked = StepCtx::new(512 * 1024).with_loras(Arc::new(fully_baked));
+        ctx_baked.begin_step();
+        let x_baked = ctx_baked.from_host_f32(&x_vals, [4, 16]).unwrap();
+        let y_baked = single.forward(&ctx_baked, &x_baked).unwrap();
+        assert_eq!(
+            y_base_f32,
+            ctx_baked.to_host_f32(&y_baked).unwrap(),
+            "already-baked module must skip runtime delta to prevent double-application"
+        );
+
+        // Switching to a fresh unbaked LoRA B cleanly re-enables active deltas and leaves base
+        // weights completely uncorrupted after clearing back to empty LoraSet.
+        let lora_b = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "style_b",
+            LoraFormat::StandardLora,
+            0.5,
+            vec![mk_delta("blk.0.attn.to_out", 12, -1.0)],
+        )));
+        assert!(single.has_active_loras(&lora_b));
+        let mut ctx_switch = StepCtx::new(512 * 1024).with_loras(lora_b);
+        ctx_switch.begin_step();
+        let x_sw = ctx_switch.from_host_f32(&x_vals, [4, 16]).unwrap();
+        let y_b = single.forward(&ctx_switch, &x_sw).unwrap();
+        assert_ne!(y_base_f32, ctx_switch.to_host_f32(&y_b).unwrap());
+
+        ctx_switch.set_loras(LoraSet::empty_arc());
+        assert_eq!(ctx_switch.engine().clear_baked_quant_weights(), 0);
+        assert!(!single.has_active_loras(ctx_switch.loras()));
+        let y_reverted = single.forward(&ctx_switch, &x_sw).unwrap();
+        assert_eq!(
+            y_base_f32,
+            ctx_switch.to_host_f32(&y_reverted).unwrap(),
+            "clearing LoRAs must restore exact base output with zero drift"
         );
     }
 }

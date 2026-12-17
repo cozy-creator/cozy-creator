@@ -23,11 +23,13 @@ pub use crate::kernels::abi::{
     FnStrassenFp8Gemm, FnStrassenFusedBlocksWorkspaceBytes, FnStrassenFusedQkvNormRopeBf16,
     FnStrassenFusedQkvNormRopeQuantInt8, FnStrassenFusedResidualRmsNormAdalnBf16,
     FnStrassenFusedResidualRmsNormAdalnFp8, FnStrassenFusedTanhGateResidualBf16,
-    FnStrassenInt8TmaGemm, FnStrassenLayerScaleResidualBf16F32,
+    FnStrassenInt8TmaGemm, FnStrassenLayerScaleResidualBf16F32, FnStrassenLokrExpandChunk,
+    FnStrassenLoraBakeFp8Rowwise, FnStrassenLoraBakeInt8Convrot, FnStrassenLoraBakeNvfp4,
     FnStrassenMoeGroupedGemmSwigluBf16, FnStrassenNa3d, FnStrassenNvfp4Gemm,
     FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
     FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
     FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION,
+    StrassenLoraBakeDelta,
 };
 use crate::kernels::abi::{StrassenConvVaeBundle, StrassenElementwiseBundle, StrassenLtxOpsBundle};
 use libloading::Library;
@@ -56,6 +58,86 @@ pub type CublasLtMatrixLayout = *mut c_void;
 pub type CublasLtMatmulPreference = *mut c_void;
 /// 64-bit CUDA device virtual address (`CUdeviceptr`).
 pub type CuDevicePtr = u64;
+
+/// Safe device-pointer descriptor for `StrassenKernelOps::lora_bake_*` entrypoints.
+#[derive(Debug, Clone, Copy)]
+pub struct LoraBakeDeltaArgs {
+    pub up: Option<CuDevicePtr>,
+    pub down: Option<CuDevicePtr>,
+    pub rank: i32,
+    pub alpha: f32,
+    pub lokr_w1: Option<CuDevicePtr>,
+    pub lokr_w2: Option<CuDevicePtr>,
+    pub lokr_row_idx: Option<CuDevicePtr>,
+    pub lokr_w1_rows: i32,
+    pub lokr_w1_cols: i32,
+    pub lokr_w2_rows: i32,
+    pub lokr_w2_cols: i32,
+    pub lokr_scale: f32,
+    pub dense_delta: Option<CuDevicePtr>,
+    pub dense_delta_is_bf16: bool,
+    pub dense_scale: f32,
+    pub row_gain: Option<CuDevicePtr>,
+    pub rounding: crate::v1::adapter::QuantBakeRounding,
+    pub grid: crate::v1::adapter::QuantBakeGrid,
+    pub seed: u32,
+}
+
+impl Default for LoraBakeDeltaArgs {
+    fn default() -> Self {
+        Self {
+            up: None,
+            down: None,
+            rank: 0,
+            alpha: 1.0,
+            lokr_w1: None,
+            lokr_w2: None,
+            lokr_row_idx: None,
+            lokr_w1_rows: 0,
+            lokr_w1_cols: 0,
+            lokr_w2_rows: 0,
+            lokr_w2_cols: 0,
+            lokr_scale: 1.0,
+            dense_delta: None,
+            dense_delta_is_bf16: false,
+            dense_scale: 1.0,
+            row_gain: None,
+            rounding: crate::v1::adapter::QuantBakeRounding::Feedback,
+            grid: crate::v1::adapter::QuantBakeGrid::Refit,
+            seed: 0,
+        }
+    }
+}
+
+impl LoraBakeDeltaArgs {
+    fn to_abi(&self) -> StrassenLoraBakeDelta {
+        StrassenLoraBakeDelta {
+            up: self.up.map_or(std::ptr::null(), |p| p as *const f32),
+            down: self.down.map_or(std::ptr::null(), |p| p as *const f32),
+            rank: self.rank,
+            alpha: self.alpha,
+            lokr_w1: self.lokr_w1.map_or(std::ptr::null(), |p| p as *const f32),
+            lokr_w2: self.lokr_w2.map_or(std::ptr::null(), |p| p as *const f32),
+            lokr_row_idx: self
+                .lokr_row_idx
+                .map_or(std::ptr::null(), |p| p as *const i32),
+            lokr_w1_rows: self.lokr_w1_rows,
+            lokr_w1_cols: self.lokr_w1_cols,
+            lokr_w2_rows: self.lokr_w2_rows,
+            lokr_w2_cols: self.lokr_w2_cols,
+            lokr_scale: self.lokr_scale,
+            dense_delta: self
+                .dense_delta
+                .map_or(std::ptr::null(), |p| p as *const c_void),
+            dense_delta_is_bf16: i32::from(self.dense_delta_is_bf16),
+            dense_scale: self.dense_scale,
+            row_gain: self.row_gain.map_or(std::ptr::null(), |p| p as *const f32),
+            rounding_mode: self.rounding.to_abi(),
+            grid_mode: self.grid.to_abi(),
+            seed: self.seed,
+        }
+    }
+}
 
 /// Type-safe wrapper around a live `CUstream` owned by a [`CudaBlockGraphRuntime`].
 #[derive(Debug, Clone, Copy)]
@@ -5290,6 +5372,41 @@ impl StrassenKernelOps {
         }
     }
 
+    /// Whether the loaded sidecar exports `strassen_lora_bake_fp8_rowwise`.
+    #[inline]
+    pub fn has_lora_bake_fp8_rowwise(&self) -> bool {
+        self.sidecar.has_lora_bake_fp8_rowwise()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_lora_bake_int8_convrot`.
+    #[inline]
+    pub fn has_lora_bake_int8_convrot(&self) -> bool {
+        self.sidecar.has_lora_bake_int8_convrot()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_lora_bake_nvfp4`.
+    #[inline]
+    pub fn has_lora_bake_nvfp4(&self) -> bool {
+        self.sidecar.has_lora_bake_nvfp4()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_lokr_expand_chunk`.
+    #[inline]
+    pub fn has_lokr_expand_chunk(&self) -> bool {
+        self.sidecar.has_lokr_expand_chunk()
+    }
+
+    /// Summarize quantized-lane LoRA/LoKr baking capabilities for `choose_lora_execution_mode`.
+    #[inline]
+    pub fn quant_bake_support(&self, can_clean_revert: bool) -> crate::v1::adapter::QuantBakeSupport {
+        crate::v1::adapter::QuantBakeSupport::new(
+            self.has_lora_bake_fp8_rowwise(),
+            self.has_lora_bake_int8_convrot(),
+            self.has_lora_bake_nvfp4(),
+            can_clean_revert,
+        )
+    }
+
     /// Whether the loaded sidecar exports NDHWC INT8 3D convolution (`strassen_conv8` + `strassen_conv8_quant`).
     #[inline]
     pub fn has_conv8(&self) -> bool {
@@ -6825,7 +6942,9 @@ impl StrassenKernelOps {
                 scale,
                 stream.raw(),
             )
-        })
+        })?;
+        crate::v1::telemetry::inc_attn_fa2_fp16();
+        Ok(())
     }
 
     /// Quantize BF16 activations `[m, k]` via ConvRot-256 Hadamard into INT8 `q` + per-row f32 `scales`.
@@ -7608,6 +7727,180 @@ impl StrassenKernelOps {
                 k,
                 workspace as *mut c_void,
                 workspace_bytes,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Bake low-rank LoRA / LoKr / dense / DoRA deltas into an `fp8.rowwise` weight (`src -> dst`).
+    ///
+    /// Passing `dst != src` performs single-launch copy-on-write baking without touching `src`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_bake_fp8_rowwise(
+        &self,
+        src_weight: CuDevicePtr,
+        src_scale: CuDevicePtr,
+        dst_weight: CuDevicePtr,
+        dst_scale: CuDevicePtr,
+        rows: i32,
+        cols: i32,
+        delta: &LoraBakeDeltaArgs,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().lora_bake_fp8_rowwise.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_lora_bake_fp8_rowwise; rebuild sidecar with strassen_lora_bake.cu"
+                    .into(),
+            )
+        })?;
+        let c_delta = delta.to_abi();
+        // SAFETY: Caller supplies valid device pointers matching `[rows, cols]` FP8 E4M3 and `[rows]` F32 scales.
+        check_cu("strassen_lora_bake_fp8_rowwise", unsafe {
+            func(
+                src_weight as *const u8,
+                src_scale as *const f32,
+                dst_weight as *mut u8,
+                dst_scale as *mut f32,
+                rows,
+                cols,
+                &c_delta,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Bake unrotated LoRA / LoKr / dense / DoRA deltas into an `int8.convrot` weight in the
+    /// rotated regular Hadamard-256 (`H4^⊗4 / 16`) basis (`src -> dst`, requires `cols % 256 == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_bake_int8_convrot(
+        &self,
+        src_weight: CuDevicePtr,
+        src_scale: CuDevicePtr,
+        dst_weight: CuDevicePtr,
+        dst_scale: CuDevicePtr,
+        rows: i32,
+        cols: i32,
+        delta: &LoraBakeDeltaArgs,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if cols < 0 || (cols & 255) != 0 {
+            return Err(Error::Config(format!(
+                "strassen_lora_bake_int8_convrot requires cols ({cols}) >= 0 and divisible by 256"
+            )));
+        }
+        let func = self.sidecar.quant().lora_bake_int8_convrot.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_lora_bake_int8_convrot; rebuild sidecar with strassen_lora_bake.cu"
+                    .into(),
+            )
+        })?;
+        let c_delta = delta.to_abi();
+        // SAFETY: Caller supplies valid device pointers matching `[rows, cols]` INT8 and `[rows]` F32 scales.
+        check_cu("strassen_lora_bake_int8_convrot", unsafe {
+            func(
+                src_weight as *const i8,
+                src_scale as *const f32,
+                dst_weight as *mut i8,
+                dst_scale as *mut f32,
+                rows,
+                cols,
+                &c_delta,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Bake LoRA / LoKr / dense / DoRA deltas into a canonical `nvfp4` weight (`low_first` E2M1
+    /// nibbles + row-major E4M3 block scales + global `scale_2`, `src -> dst`, `cols % 16 == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lora_bake_nvfp4(
+        &self,
+        src_weight: CuDevicePtr,
+        src_scale: CuDevicePtr,
+        src_scale_2: CuDevicePtr,
+        dst_weight: CuDevicePtr,
+        dst_scale: CuDevicePtr,
+        dst_scale_2: CuDevicePtr,
+        global_amax_scratch: Option<CuDevicePtr>,
+        rows: i32,
+        cols: i32,
+        delta: &LoraBakeDeltaArgs,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if cols < 0 || (cols & 15) != 0 {
+            return Err(Error::Config(format!(
+                "strassen_lora_bake_nvfp4 requires cols ({cols}) >= 0 and divisible by 16"
+            )));
+        }
+        let func = self.sidecar.quant().lora_bake_nvfp4.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_lora_bake_nvfp4; rebuild sidecar with strassen_lora_bake.cu"
+                    .into(),
+            )
+        })?;
+        let c_delta = delta.to_abi();
+        let amax_ptr = global_amax_scratch.map_or(std::ptr::null_mut(), |p| p as *mut f32);
+        // SAFETY: Caller supplies valid NVFP4 device pointers matching `[rows, cols/2]`, `[rows, cols/16]`, `[1]`.
+        check_cu("strassen_lora_bake_nvfp4", unsafe {
+            func(
+                src_weight as *const u8,
+                src_scale as *const u8,
+                src_scale_2 as *const f32,
+                dst_weight as *mut u8,
+                dst_scale as *mut u8,
+                dst_scale_2 as *mut f32,
+                amax_ptr,
+                rows,
+                cols,
+                &c_delta,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Expand a row chunk `[row_start, row_start + chunk_rows)` of `scale * kron(w1, w2)` into
+    /// a caller-provided BF16 or FP32 chunk buffer (`strassen_lokr_expand_chunk`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lokr_expand_chunk(
+        &self,
+        w1: CuDevicePtr,
+        w2: CuDevicePtr,
+        row_indices: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        out_is_bf16: bool,
+        accumulate: bool,
+        row_start: i32,
+        chunk_rows: i32,
+        w1_rows: i32,
+        w1_cols: i32,
+        w2_rows: i32,
+        w2_cols: i32,
+        scale: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let func = self.sidecar.quant().lokr_expand_chunk.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_lokr_expand_chunk; rebuild sidecar with strassen_lora_bake.cu"
+                    .into(),
+            )
+        })?;
+        let idx_ptr = row_indices.map_or(std::ptr::null(), |p| p as *const i32);
+        // SAFETY: Caller supplies valid device pointers matching `w1`, `w2`, optional `row_indices`, and `out`.
+        check_cu("strassen_lokr_expand_chunk", unsafe {
+            func(
+                w1 as *const f32,
+                w2 as *const f32,
+                idx_ptr,
+                out as *mut c_void,
+                i32::from(out_is_bf16),
+                i32::from(accumulate),
+                row_start,
+                chunk_rows,
+                w1_rows,
+                w1_cols,
+                w2_rows,
+                w2_cols,
+                scale,
                 stream.raw(),
             )
         })

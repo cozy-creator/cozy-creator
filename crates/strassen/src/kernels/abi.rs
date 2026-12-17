@@ -256,6 +256,140 @@ pub type FnStrassenNvfp4Sm100Gemm = unsafe extern "C" fn(
     stream: CuStream,
 ) -> CuResult;
 
+/// C-ABI delta descriptor matching `StrassenLoraBakeDelta` in
+/// `crates/strassen/csrc/strassen_lora_bake.cu`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct StrassenLoraBakeDelta {
+    /// Low-rank LoRA `up` matrix `[rows, rank]` FP32 (null when `rank == 0`).
+    pub up: *const f32,
+    /// Low-rank LoRA `down` matrix `[rank, cols]` FP32 (null when `rank == 0`).
+    pub down: *const f32,
+    pub rank: i32,
+    pub alpha: f32,
+
+    /// Optional additive LoKr factor `w1` `[lokr_w1_rows, lokr_w1_cols]` FP32.
+    pub lokr_w1: *const f32,
+    /// Optional additive LoKr factor `w2` `[lokr_w2_rows, lokr_w2_cols]` FP32.
+    pub lokr_w2: *const f32,
+    /// Optional `[rows]` row index map for split LoKr targets (null = identity `0..rows`).
+    pub lokr_row_idx: *const i32,
+    pub lokr_w1_rows: i32,
+    pub lokr_w1_cols: i32,
+    pub lokr_w2_rows: i32,
+    pub lokr_w2_cols: i32,
+    pub lokr_scale: f32,
+
+    /// Optional additive dense delta chunk `[rows, cols]` (`BF16` if `dense_delta_is_bf16 != 0`, else `FP32`).
+    pub dense_delta: *const c_void,
+    pub dense_delta_is_bf16: i32,
+    pub dense_scale: f32,
+
+    /// Optional DoRA per-row gain `[rows]` FP32 (multiplies base weight row before adding delta).
+    pub row_gain: *const f32,
+
+    /// `0 = NEAREST`, `1 = FEEDBACK` (32-col / 16-elem error feedback), `2 = STOCHASTIC`.
+    pub rounding_mode: i32,
+    /// `0 = REFIT`, `1 = KEEP`.
+    pub grid_mode: i32,
+    /// Deterministic counter-PRNG seed used when `rounding_mode == ROUND_STOCHASTIC`.
+    pub seed: u32,
+}
+
+impl StrassenLoraBakeDelta {
+    pub const ROUND_NEAREST: i32 = 0;
+    pub const ROUND_FEEDBACK: i32 = 1;
+    pub const ROUND_STOCHASTIC: i32 = 2;
+
+    pub const GRID_REFIT: i32 = 0;
+    pub const GRID_KEEP: i32 = 1;
+}
+
+impl Default for StrassenLoraBakeDelta {
+    fn default() -> Self {
+        Self {
+            up: std::ptr::null(),
+            down: std::ptr::null(),
+            rank: 0,
+            alpha: 1.0,
+            lokr_w1: std::ptr::null(),
+            lokr_w2: std::ptr::null(),
+            lokr_row_idx: std::ptr::null(),
+            lokr_w1_rows: 0,
+            lokr_w1_cols: 0,
+            lokr_w2_rows: 0,
+            lokr_w2_cols: 0,
+            lokr_scale: 1.0,
+            dense_delta: std::ptr::null(),
+            dense_delta_is_bf16: 0,
+            dense_scale: 1.0,
+            row_gain: std::ptr::null(),
+            rounding_mode: Self::ROUND_FEEDBACK,
+            grid_mode: Self::GRID_REFIT,
+            seed: 0,
+        }
+    }
+}
+
+/// Native CUDA C++20 quantized-lane LoRA/LoKr bake for `fp8.rowwise` (`strassen_lora_bake.cu`).
+pub type FnStrassenLoraBakeFp8Rowwise = unsafe extern "C" fn(
+    src_weight: *const u8,
+    src_scale: *const f32,
+    dst_weight: *mut u8,
+    dst_scale: *mut f32,
+    rows: i32,
+    cols: i32,
+    delta: *const StrassenLoraBakeDelta,
+    stream: CuStream,
+) -> CuResult;
+
+/// Native CUDA C++20 quantized-lane LoRA/LoKr bake for `int8.convrot` in rotated regular
+/// Hadamard-256 (`H4^⊗4 / 16`) basis (`strassen_lora_bake.cu`).
+pub type FnStrassenLoraBakeInt8Convrot = unsafe extern "C" fn(
+    src_weight: *const i8,
+    src_scale: *const f32,
+    dst_weight: *mut i8,
+    dst_scale: *mut f32,
+    rows: i32,
+    cols: i32,
+    delta: *const StrassenLoraBakeDelta,
+    stream: CuStream,
+) -> CuResult;
+
+/// Native CUDA C++20 quantized-lane LoRA/LoKr bake for canonical `nvfp4` (`low_first` E2M1 +
+/// row-major E4M3 block scales + global `scale_2`, `strassen_lora_bake.cu`).
+pub type FnStrassenLoraBakeNvfp4 = unsafe extern "C" fn(
+    src_weight: *const u8,
+    src_scale: *const u8,
+    src_scale_2: *const f32,
+    dst_weight: *mut u8,
+    dst_scale: *mut u8,
+    dst_scale_2: *mut f32,
+    global_amax_scratch: *mut f32,
+    rows: i32,
+    cols: i32,
+    delta: *const StrassenLoraBakeDelta,
+    stream: CuStream,
+) -> CuResult;
+
+/// Chunked LoKr Kronecker delta expander (`scale * kron(w1, w2)` -> BF16/FP32 chunk, `strassen_lora_bake.cu`).
+pub type FnStrassenLokrExpandChunk = unsafe extern "C" fn(
+    w1: *const f32,
+    w2: *const f32,
+    row_indices: *const i32,
+    out: *mut c_void,
+    out_is_bf16: i32,
+    accumulate: i32,
+    row_start: i32,
+    chunk_rows: i32,
+    w1_rows: i32,
+    w1_cols: i32,
+    w2_rows: i32,
+    w2_cols: i32,
+    scale: f32,
+    stream: CuStream,
+) -> CuResult;
+
 pub type FnCozyInt8MmaSyncGemm = unsafe extern "C" fn(
     q: *const i8,
     w: *const i8,
@@ -2926,6 +3060,10 @@ pub(crate) struct StrassenQuantOpsBundle {
     pub(crate) nvfp4_sm100_swizzled_scale_bytes: Option<FnStrassenNvfp4Sm100SwizzledScaleBytes>,
     pub(crate) nvfp4_sm100_swizzle_scales: Option<FnStrassenNvfp4Sm100SwizzleScales>,
     pub(crate) nvfp4_sm100_gemm: Option<FnStrassenNvfp4Sm100Gemm>,
+    pub(crate) lora_bake_fp8_rowwise: Option<FnStrassenLoraBakeFp8Rowwise>,
+    pub(crate) lora_bake_int8_convrot: Option<FnStrassenLoraBakeInt8Convrot>,
+    pub(crate) lora_bake_nvfp4: Option<FnStrassenLoraBakeNvfp4>,
+    pub(crate) lokr_expand_chunk: Option<FnStrassenLokrExpandChunk>,
     pub(crate) conv8: Option<FnStrassenConv8>,
     pub(crate) conv8_quant: Option<FnStrassenConv8Quant>,
     pub(crate) attn4_fwd: Option<FnStrassenAttn4Fwd>,
@@ -3141,6 +3279,22 @@ impl StrassenQuantOpsBundle {
                     .map(|s| *s),
                 nvfp4_sm100_gemm: lib
                     .get::<FnStrassenNvfp4Sm100Gemm>(b"strassen_nvfp4_sm100_gemm\0")
+                    .ok()
+                    .map(|s| *s),
+                lora_bake_fp8_rowwise: lib
+                    .get::<FnStrassenLoraBakeFp8Rowwise>(b"strassen_lora_bake_fp8_rowwise\0")
+                    .ok()
+                    .map(|s| *s),
+                lora_bake_int8_convrot: lib
+                    .get::<FnStrassenLoraBakeInt8Convrot>(b"strassen_lora_bake_int8_convrot\0")
+                    .ok()
+                    .map(|s| *s),
+                lora_bake_nvfp4: lib
+                    .get::<FnStrassenLoraBakeNvfp4>(b"strassen_lora_bake_nvfp4\0")
+                    .ok()
+                    .map(|s| *s),
+                lokr_expand_chunk: lib
+                    .get::<FnStrassenLokrExpandChunk>(b"strassen_lokr_expand_chunk\0")
                     .ok()
                     .map(|s| *s),
                 conv8,
@@ -3570,6 +3724,30 @@ impl KernelSidecarBundle {
         self.quant.nvfp4_sm100_workspace_bytes.is_some() && self.quant.nvfp4_sm100_gemm.is_some()
     }
 
+    /// Whether the loaded sidecar exports `strassen_lora_bake_fp8_rowwise`.
+    #[inline]
+    pub fn has_lora_bake_fp8_rowwise(&self) -> bool {
+        self.quant.lora_bake_fp8_rowwise.is_some()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_lora_bake_int8_convrot`.
+    #[inline]
+    pub fn has_lora_bake_int8_convrot(&self) -> bool {
+        self.quant.lora_bake_int8_convrot.is_some()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_lora_bake_nvfp4`.
+    #[inline]
+    pub fn has_lora_bake_nvfp4(&self) -> bool {
+        self.quant.lora_bake_nvfp4.is_some()
+    }
+
+    /// Whether the loaded sidecar exports `strassen_lokr_expand_chunk`.
+    #[inline]
+    pub fn has_lokr_expand_chunk(&self) -> bool {
+        self.quant.lokr_expand_chunk.is_some()
+    }
+
     /// Whether the loaded sidecar exports NDHWC INT8 3D convolution (`strassen_conv8` + `strassen_conv8_quant`).
     #[inline]
     pub fn has_conv8(&self) -> bool {
@@ -3978,6 +4156,22 @@ mod tests {
         assert_eq!(
             size_of::<FnStrassenCudnnReleaseScratch>(),
             size_of::<usize>()
+        );
+        assert_eq!(
+            size_of::<FnStrassenLoraBakeFp8Rowwise>(),
+            size_of::<usize>()
+        );
+        assert_eq!(
+            size_of::<FnStrassenLoraBakeInt8Convrot>(),
+            size_of::<usize>()
+        );
+        assert_eq!(size_of::<FnStrassenLoraBakeNvfp4>(), size_of::<usize>());
+        assert_eq!(size_of::<FnStrassenLokrExpandChunk>(), size_of::<usize>());
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            size_of::<StrassenLoraBakeDelta>(),
+            112,
+            "StrassenLoraBakeDelta C-ABI layout must match strassen_lora_bake.cu"
         );
         assert_eq!(size_of::<FnStrassenW4A8Gemm>(), size_of::<usize>());
         assert_eq!(size_of::<FnStrassenNvfp4Gemm>(), size_of::<usize>());
