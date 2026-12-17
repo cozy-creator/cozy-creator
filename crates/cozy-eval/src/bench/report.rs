@@ -2,13 +2,13 @@
 //! quality scoring integration.
 //!
 //! Emits `<out_dir>/{index.html, report-data.json, assets/}` covering:
-//! 1. **Overview & GPU Matrix** (KPI cards + 6-GPU `B200 / H100 / RTX 5090 / RTX 4090 / RTX 5070 Ti /
-//!    RTX 3060` + `RTX PRO 6000` speed matrix + Kernel Dispatch Alerts)
+//! 1. **Overview & GPU Matrix** (KPI cards + 7-GPU `B200 / H100 / RTX 5090 / RTX 4090 / RTX 5070 Ti /
+//!    RTX 3090 / RTX 3060` + `RTX PRO 6000` speed matrix + Kernel Dispatch Alerts)
 //! 2. **Cozy vs fal.ai** (side-by-side images, lightbox zoom, `cozy-eval` scores, rationales, latency
 //!    delta, kernel telemetry)
 //! 3. **Cozy vs Old Cozy & Prompt Enhancers** (Old Cozy vs Current Cozy + 3-arm `Raw` / `Official PE`
 //!    / `Qwen-4 PE` with rewritten prompt diffs, rewrite+render timings, `cozy-eval` quality)
-//! 4. **Cozy vs ComfyUI (6 GPUs)** (GPU & verdict filters, precision notes, speedup badges,
+//! 4. **Cozy vs ComfyUI (7 GPUs)** (GPU & verdict filters, precision notes, speedup badges,
 //!    expandable Kernel/GEMM/StepGraph/Varena telemetry inspector).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -448,7 +448,7 @@ pub fn generate_report(
         }));
     }
 
-    // ---- Tab 4: Cozy vs ComfyUI (6 GPUs + PRO 6000) ----
+    // ---- Tab 4: Cozy vs ComfyUI (7 GPUs + PRO 6000) ----
     let mut comfy_cells_map: BTreeMap<(String, String, String), &CacheRecord> = BTreeMap::new();
     let mut gpus_with_data: BTreeSet<String> = BTreeSet::new();
     for rec in &comfy_records {
@@ -529,6 +529,7 @@ pub fn generate_report(
                 "name": g.name,
                 "arch": g.arch,
                 "vram_gib": g.vram_gib,
+                "in_target_matrix": g.in_target_matrix,
                 "has_data": gpus_with_data.contains(g.id),
             })
         })
@@ -832,7 +833,7 @@ pre{background:#0a0e15;border:1px solid var(--border);border-radius:8px;padding:
   <button class="tab active" data-tab="overview">1. Overview &amp; GPU Matrix</button>
   <button class="tab" data-tab="fal">2. Cozy vs fal.ai</button>
   <button class="tab" data-tab="regression">3. Cozy vs Old Cozy &amp; Prompt Enhancers</button>
-  <button class="tab" data-tab="comfy">4. Cozy vs ComfyUI (6 GPUs)</button>
+  <button class="tab" data-tab="comfy">4. Cozy vs ComfyUI (7 GPUs)</button>
 </nav>
 <main>
   <section id="tab-overview" class="panel active"></section>

@@ -8,9 +8,9 @@ use clap::{Args, Subcommand};
 use cozy_eval::bench::{
     BenchCache, BenchReportConfig, BenchScorers, ComfyRunner, CozyRunner, CozyRunnerConfig,
     DEFAULT_CACHE_DIR, DEFAULT_POD_COMFY_DIR, DEFAULT_REPORTS_DIR, DEFAULT_V010_DIR, FalRunner,
-    ModelBenchSpec, PodManager, PodRentOutcome, PromptCase, PromptRewriter, default_model_specs,
-    default_prompt_cases, find_model_spec, generate_report, load_prompt_suite, normalize_gpu_id,
-    serve_reports,
+    ModelBenchSpec, PodManager, PodRentOutcome, PromptCase, PromptRewriter, TARGET_GPU_IDS,
+    default_model_specs, default_prompt_cases, find_model_spec, generate_report, load_prompt_suite,
+    normalize_gpu_id, serve_reports,
 };
 use cozy_eval::metrics::vlm_judge::VieScoreJudge;
 use cozy_eval::{EvalError, Result};
@@ -30,7 +30,7 @@ enum BenchCommand {
     SeedCache(SeedCacheArgs),
     /// Inspect cached benchmark counts, Cozy versions, ComfyUI SHAs, and covered GPUs.
     Status(StatusArgs),
-    /// Run cached benchmarks across `fal`, `regression` (Old Cozy + 3-arm PE), and `comfyui` (6 GPUs).
+    /// Run cached benchmarks across `fal`, `regression` (Old Cozy + 3-arm PE), and `comfyui` (7 GPUs).
     Run(BenchRunArgs),
     /// Score cached outputs via `cozy-eval` and build a self-contained 4-tab interactive HTML report.
     Report(BenchReportArgs),
@@ -63,10 +63,10 @@ struct BenchRunArgs {
     /// Comma-separated benchmark tracks (`fal`, `regression`, `comfyui`).
     #[arg(long, default_value = "fal,regression,comfyui")]
     tracks: String,
-    /// Comma-separated target GPUs (default: all 6 mandatory GPUs).
+    /// Comma-separated target GPUs (default: all 7 mandatory GPUs).
     #[arg(
         long,
-        default_value = "b200,h100-sxm5-80gb,rtx-5090,rtx-4090,rtx-5070-ti,rtx-3060"
+        default_value = "b200,h100-sxm5-80gb,rtx-5090,rtx-4090,rtx-5070-ti,rtx-3090,rtx-3060"
     )]
     gpus: String,
     /// Optional comma-separated model IDs (defaults to built-in model catalog).
@@ -238,7 +238,17 @@ impl StatusArgs {
             );
             println!("Cozy versions: {}", join_or_dash(&st.cozy_versions));
             println!("ComfyUI SHAs:  {}", join_or_dash(&st.comfy_shas));
+            let covered = TARGET_GPU_IDS
+                .iter()
+                .filter(|id| st.gpu_skus.iter().any(|g| g == **id))
+                .count();
             println!("GPU SKUs:      {}", join_or_dash(&st.gpu_skus));
+            println!(
+                "Target GPUs:   {}/{} ({})",
+                covered,
+                TARGET_GPU_IDS.len(),
+                TARGET_GPU_IDS.join(", ")
+            );
             println!("Models:        {}", join_or_dash(&st.models));
         }
         Ok(ExitCode::SUCCESS)
@@ -391,7 +401,7 @@ impl BenchRunArgs {
             }
         }
 
-        // Track 3: Cozy vs ComfyUI across target GPUs (6-GPU matrix).
+        // Track 3: Cozy vs ComfyUI across target GPUs (7-GPU matrix).
         if tracks.iter().any(|t| t == "comfyui" || t == "comfy") {
             let pod_mgr = PodManager::new(self.cozy_bin.clone());
             let comfy = ComfyRunner::new(

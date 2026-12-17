@@ -3,9 +3,9 @@
 //! Covers:
 //! - Persistent content-addressed caching (`fal`, `cozy`, `comfyui`, `eval`, `blobs`) with
 //!   idempotent seeding from verified v0.1.0 live & perf runs ([`cache`]).
-//! - 6-GPU target matrix (`B200`, `H100`, `RTX 5090`, `RTX 4090`, `RTX 5070 Ti`, `RTX 3060`) plus
-//!   `RTX PRO 6000`, 14 model benchmark specs, canonical 5 hard image scenes + `h3_turbo_15s`
-//!   video+audio scene, [`KernelTelemetry`], and [`BenchEvalScore`] ([`schema`]).
+//! - 7-GPU target matrix (`B200`, `H100`, `RTX 5090`, `RTX 4090`, `RTX 5070 Ti`, `RTX 3090`,
+//!   `RTX 3060`) plus `RTX PRO 6000`, 14 model benchmark specs, canonical 5 hard image scenes +
+//!   `h3_turbo_15s` video+audio scene, [`KernelTelemetry`], and [`BenchEvalScore`] ([`schema`]).
 //! - Real isolated `cozy run` execution (`COZY_HOME` unset, disposable scratch projects), Calcifer
 //!   SSE prompt rewriting (`"default"` Qwen-4 & `"native"` Official PE), secret-safe fal.ai runner
 //!   with HTTP 410 handling, safe RAII GPU pod rental (`PodManager` / `RentedPod`), and
@@ -34,7 +34,7 @@ pub use runners::{
 };
 pub use schema::{
     BenchEvalScore, CacheRecord, DEFAULT_REFS_DIR, GPU_PROFILES, GpuProfile, KernelTelemetry,
-    ModelBenchSpec, PromptCase, SIX_GPU_IDS, default_model_specs, default_prompt_cases,
+    ModelBenchSpec, PromptCase, TARGET_GPU_IDS, default_model_specs, default_prompt_cases,
     find_model_spec, gpu_profile, load_prompt_suite, normalize_gpu_id,
 };
 pub use serve::{DEFAULT_REPORTS_DIR, DiscoveredReport, discover_reports, serve_reports};

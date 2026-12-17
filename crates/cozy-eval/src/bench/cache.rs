@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::schema::{
-    BenchEvalScore, CacheRecord, KernelTelemetry, default_prompt_cases, normalize_gpu_id,
+    BenchEvalScore, CacheRecord, KernelTelemetry, TARGET_GPU_IDS, default_prompt_cases,
+    normalize_gpu_id,
 };
 use crate::Result;
 
@@ -39,6 +40,8 @@ pub struct CacheStatus {
     pub cozy_versions: Vec<String>,
     pub comfy_shas: Vec<String>,
     pub gpu_skus: Vec<String>,
+    #[serde(default)]
+    pub target_gpus: Vec<String>,
     pub models: Vec<String>,
 }
 
@@ -267,6 +270,7 @@ impl BenchCache {
             cozy_versions: cozy_versions.into_iter().collect(),
             comfy_shas: comfy_shas.into_iter().collect(),
             gpu_skus: gpu_skus.into_iter().collect(),
+            target_gpus: TARGET_GPU_IDS.iter().map(|s| (*s).to_owned()).collect(),
             models: models.into_iter().collect(),
         })
     }

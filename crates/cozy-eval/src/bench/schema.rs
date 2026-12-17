@@ -1,4 +1,4 @@
-//! Core data types, 6-GPU target matrix, canonical benchmark prompts, model specs,
+//! Core data types, 7-GPU target matrix, canonical benchmark prompts, model specs,
 //! kernel dispatch telemetry, normalized `cozy-eval` quality scores, and cache records.
 
 use std::collections::BTreeMap;
@@ -31,12 +31,13 @@ pub struct GpuProfile {
     pub supports_fp8: bool,
     /// Whether ComfyUI should retry with `--lowvram` / `--novram` on VRAM OOM (12–16 GiB cards).
     pub lowvram_retry: bool,
-    /// Whether this SKU is part of the mandatory 6-GPU release qualification matrix.
-    pub in_six_gpu_matrix: bool,
+    /// Whether this SKU is part of the mandatory 7-GPU release qualification matrix.
+    pub in_target_matrix: bool,
 }
 
-/// Canonical GPU profiles covering all 6 required target GPUs (`B200`, `H100`, `RTX 5090`,
-/// `RTX 4090`, `RTX 5070 Ti`, `RTX 3060`) plus `RTX PRO 6000`.
+/// Canonical GPU profiles covering all 7 required target GPUs (datacenter: `B200`, `H100`;
+/// top 5 consumer GPUs: `RTX 5090`, `RTX 4090`, `RTX 5070 Ti`, `RTX 3090`, `RTX 3060`) plus
+/// `RTX PRO 6000`.
 pub const GPU_PROFILES: &[GpuProfile] = &[
     GpuProfile {
         id: "b200",
@@ -46,7 +47,7 @@ pub const GPU_PROFILES: &[GpuProfile] = &[
         rent_candidates: &["b200", "b200-sxm", "b200-pcie"],
         supports_fp8: true,
         lowvram_retry: false,
-        in_six_gpu_matrix: true,
+        in_target_matrix: true,
     },
     GpuProfile {
         id: "h100-sxm5-80gb",
@@ -56,7 +57,7 @@ pub const GPU_PROFILES: &[GpuProfile] = &[
         rent_candidates: &["h100-sxm5-80gb", "h100-nvl", "h100-pcie"],
         supports_fp8: true,
         lowvram_retry: false,
-        in_six_gpu_matrix: true,
+        in_target_matrix: true,
     },
     GpuProfile {
         id: "rtx-5090",
@@ -66,7 +67,7 @@ pub const GPU_PROFILES: &[GpuProfile] = &[
         rent_candidates: &["rtx-5090"],
         supports_fp8: true,
         lowvram_retry: false,
-        in_six_gpu_matrix: true,
+        in_target_matrix: true,
     },
     GpuProfile {
         id: "rtx-4090",
@@ -76,7 +77,7 @@ pub const GPU_PROFILES: &[GpuProfile] = &[
         rent_candidates: &["rtx-4090"],
         supports_fp8: true,
         lowvram_retry: false,
-        in_six_gpu_matrix: true,
+        in_target_matrix: true,
     },
     GpuProfile {
         id: "rtx-5070-ti",
@@ -86,7 +87,17 @@ pub const GPU_PROFILES: &[GpuProfile] = &[
         rent_candidates: &["rtx-5070-ti"],
         supports_fp8: true,
         lowvram_retry: true,
-        in_six_gpu_matrix: true,
+        in_target_matrix: true,
+    },
+    GpuProfile {
+        id: "rtx-3090",
+        name: "RTX 3090",
+        arch: "sm_86",
+        vram_gib: 24,
+        rent_candidates: &["rtx-3090"],
+        supports_fp8: false,
+        lowvram_retry: false,
+        in_target_matrix: true,
     },
     GpuProfile {
         id: "rtx-3060",
@@ -96,7 +107,7 @@ pub const GPU_PROFILES: &[GpuProfile] = &[
         rent_candidates: &["rtx-3060"],
         supports_fp8: false,
         lowvram_retry: true,
-        in_six_gpu_matrix: true,
+        in_target_matrix: true,
     },
     GpuProfile {
         id: "rtx-pro-6000",
@@ -106,17 +117,19 @@ pub const GPU_PROFILES: &[GpuProfile] = &[
         rent_candidates: &["rtx-pro-6000", "rtx-pro-6000-wk", "rtx-pro-6000-maxq"],
         supports_fp8: true,
         lowvram_retry: false,
-        in_six_gpu_matrix: false,
+        in_target_matrix: false,
     },
 ];
 
-/// Canonical IDs of the 6 mandatory target GPUs.
-pub const SIX_GPU_IDS: &[&str] = &[
+/// Canonical IDs of the 7 mandatory target GPUs (datacenter: `b200`, `h100-sxm5-80gb`;
+/// top 5 consumer GPUs: `rtx-5090`, `rtx-4090`, `rtx-5070-ti`, `rtx-3090`, `rtx-3060`).
+pub const TARGET_GPU_IDS: &[&str] = &[
     "b200",
     "h100-sxm5-80gb",
     "rtx-5090",
     "rtx-4090",
     "rtx-5070-ti",
+    "rtx-3090",
     "rtx-3060",
 ];
 
@@ -138,6 +151,8 @@ pub fn normalize_gpu_id(raw: &str) -> String {
         "rtx-5070-ti" | "5070-ti" | "5070ti" | "rtx5070ti" | "geforce-rtx-5070-ti" => {
             "rtx-5070-ti".to_owned()
         }
+        "rtx-3090" | "3090" | "rtx3090" | "geforce-rtx-3090" | "nvidia-geforce-rtx-3090"
+        | "rtx-3090-24gb" => "rtx-3090".to_owned(),
         "rtx-3060" | "3060" | "rtx3060" | "geforce-rtx-3060" | "rtx-3060-12gb" => {
             "rtx-3060".to_owned()
         }
