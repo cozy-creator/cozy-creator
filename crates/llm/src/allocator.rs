@@ -1639,10 +1639,15 @@ impl Drop for PinnedHostBuf {
 /// (32 B) and 64-byte cache-line / SIMD alignment on every platform.
 pub const ALIGNED_HOST_BUF_ALIGN: usize = 64;
 
-/// Minimum byte length above which [`AlignedHostBuf`] uses anonymous `mmap` + `MADV_HUGEPAGE` on
-/// Linux (`x86_64` / `aarch64`) so multi-GiB CPU-resident PLE tables skip redundant zero-fill page
-/// faults on cold allocation, benefit from 2 MiB Transparent Huge Pages, and return pages directly
-/// to the OS via `munmap` on `Drop`.
+/// Minimum byte length above which [`AlignedHostBuf`] uses anonymous `mmap` on Linux
+/// (`x86_64` / `aarch64`) so multi-GiB CPU-resident PLE tables skip redundant zero-fill page
+/// faults on cold allocation and return pages directly to the OS via `munmap` on `Drop`.
+///
+/// Intentionally does NOT call `madvise(MADV_HUGEPAGE)`: on Linux hosts using the standard
+/// `transparent_hugepage/defrag = [madvise]` default, opting a 13+ GiB mapping into THP forces
+/// synchronous direct memory compaction across parallel `tensorfs-io` page-faulting threads on
+/// fragmented multi-tenant GPU hosts (turning a ~12 s Qwen4 cold load into a >10 min kernel
+/// compaction stall).
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -1660,7 +1665,6 @@ mod linux_anon_mmap {
     const PROT_WRITE: c_int = 0x2;
     const MAP_PRIVATE: c_int = 0x02;
     const MAP_ANONYMOUS: c_int = 0x20;
-    const MADV_HUGEPAGE: c_int = 14;
 
     unsafe extern "C" {
         fn mmap(
@@ -1672,7 +1676,6 @@ mod linux_anon_mmap {
             offset: i64,
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, length: usize) -> c_int;
-        fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
     }
 
     pub(super) fn try_alloc_zeroed(len: usize) -> Option<std::ptr::NonNull<u8>> {
@@ -1692,9 +1695,6 @@ mod linux_anon_mmap {
         if raw.is_null() || raw == map_failed {
             return None;
         }
-        // Best-effort THP hint; failure is harmless.
-        // SAFETY: `[raw, raw + len)` is a freshly mapped anonymous region.
-        let _ = unsafe { madvise(raw, len, MADV_HUGEPAGE) };
         std::ptr::NonNull::new(raw.cast::<u8>())
     }
 
