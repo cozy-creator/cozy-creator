@@ -337,7 +337,7 @@ if [[ -f "${CSRC_DIR}/strassen_nvfp4.cu" ]]; then
 fi
 
 if [[ -f "${CSRC_DIR}/strassen_moe.cu" ]]; then
-    echo "[strassen-kernels] compiling strassen_moe.cu for sm_${ARCH} (GPU-native MoE Top-K, stable permute & Grouped GEMM)..."
+    echo "[strassen-kernels] compiling strassen_moe.cu for sm_${ARCH} (GPU-native MoE Top-K, stable permute & 3-stage pipelined Grouped GEMM / SwiGLU)..."
     run_nvcc "${COMMON_FLAGS[@]}" \
         -c "${CSRC_DIR}/strassen_moe.cu" \
         -o "${BUILD_TMP}/strassen_moe.o"
@@ -346,10 +346,26 @@ fi
 
 if [[ -f "${CSRC_DIR}/strassen_fused_blocks.cu" ]]; then
     echo "[strassen-kernels] compiling strassen_fused_blocks.cu for sm_${ARCH} (CUDA C++20 cr-369/cr-370 fused QKV+RoPE & Residual+RMSNorm+AdaLN, exact IEEE fp32 — NO --use_fast_math)..."
-    "${NVCC}" "${COMMON_CXX20_FLAGS[@]}" \
+    run_nvcc "${COMMON_CXX20_FLAGS[@]}" \
         -c "${CSRC_DIR}/strassen_fused_blocks.cu" \
         -o "${BUILD_TMP}/strassen_fused_blocks.o"
     OBJS+=("${BUILD_TMP}/strassen_fused_blocks.o")
+fi
+
+HAVE_STRASSEN_CUTLASS_EVT_SM120="0"
+if [[ ( "${ARCH}" == "120" || "${ARCH}" == "121" ) && "${HAVE_CUTLASS}" == "1" \
+    && -f "${CSRC_DIR}/strassen_cutlass_evt_sm120.cu" ]]; then
+    echo "[strassen-kernels] compiling strassen_cutlass_evt_sm120.cu (CUTLASS 4.x sm_${ARCH}a FP8 GEMM + Fused Residual/Gate EVT, CUTLASS=${CUTLASS_DIR})..."
+    run_nvcc "${COMMON_A_FLAGS[@]}" \
+        --expt-relaxed-constexpr \
+        -DCUTLASS_ENABLE_GDC_FOR_SM90 \
+        -DCUTLASS_ENABLE_GDC_FOR_SM100 \
+        -I"${CUTLASS_DIR}/include" \
+        -I"${CUTLASS_DIR}/tools/util/include" \
+        -c "${CSRC_DIR}/strassen_cutlass_evt_sm120.cu" \
+        -o "${BUILD_TMP}/strassen_cutlass_evt_sm120.o"
+    OBJS+=("${BUILD_TMP}/strassen_cutlass_evt_sm120.o")
+    HAVE_STRASSEN_CUTLASS_EVT_SM120="1"
 fi
 
 if [[ -d "${CSRC_DIR}/attn" ]]; then
@@ -732,6 +748,20 @@ if [[ -d "${CSRC_DIR}/attn" ]] && command -v nm >/dev/null 2>&1; then
     fi
     if [[ "${HAVE_COMFY_KITCHEN_CUTLASS_INT8}" == "1" ]]; then
         EXPECTED_SYMS+=(strassen_ck_int8_gemm)
+    fi
+    if [[ -f "${CSRC_DIR}/strassen_moe.cu" ]]; then
+        EXPECTED_SYMS+=(
+            strassen_moe_route_topk_f32
+            strassen_moe_permute_indices_i32
+            strassen_moe_grouped_gemm_bf16
+            strassen_moe_grouped_gemm_swiglu_bf16
+        )
+    fi
+    if [[ "${HAVE_STRASSEN_CUTLASS_EVT_SM120}" == "1" ]]; then
+        EXPECTED_SYMS+=(
+            strassen_cutlass_fp8_gemm_evt_workspace_bytes
+            strassen_cutlass_fp8_gemm_evt_res_gate_sm120
+        )
     fi
     for sym in "${EXPECTED_SYMS[@]}"; do
         if ! printf '%s\n' "${EXPORTED_ATTN_SYMS}" | grep -qx "${sym}"; then

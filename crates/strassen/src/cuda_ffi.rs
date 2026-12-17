@@ -19,11 +19,13 @@ pub use crate::kernels::abi::{
     FnCozyFp8Quantize, FnCozyInt8Gemv, FnCozyInt8MmaSyncGemm, FnCozyInt8RotateQuantize,
     FnCozyKernelsAbiVersion, FnCozySvdqGemm, FnCozySvdqQuantize, FnStrassenCausalPad3dBf16F32,
     FnStrassenConv1dF32, FnStrassenConv8, FnStrassenConv8Quant, FnStrassenConvTranspose1dF32,
+    FnStrassenCutlassFp8GemmEvtResGateSm120, FnStrassenCutlassFp8GemmEvtWorkspaceBytes,
     FnStrassenFp8Gemm, FnStrassenFusedBlocksWorkspaceBytes, FnStrassenFusedQkvNormRopeBf16,
     FnStrassenFusedQkvNormRopeQuantInt8, FnStrassenFusedResidualRmsNormAdalnBf16,
     FnStrassenFusedResidualRmsNormAdalnFp8, FnStrassenFusedTanhGateResidualBf16,
-    FnStrassenInt8TmaGemm, FnStrassenLayerScaleResidualBf16F32, FnStrassenNa3d,
-    FnStrassenNvfp4Gemm, FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
+    FnStrassenInt8TmaGemm, FnStrassenLayerScaleResidualBf16F32,
+    FnStrassenMoeGroupedGemmSwigluBf16, FnStrassenNa3d, FnStrassenNvfp4Gemm,
+    FnStrassenRmsNormFp32, FnStrassenSnake1dF32, FnStrassenSnakeBetaF32,
     FnStrassenVitRopeNdF32Bf16, FnStrassenW4A8Gemm, FnStrassenW4A8Unpack,
     FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION,
 };
@@ -5229,6 +5231,14 @@ impl StrassenKernelOps {
         self.sidecar.has_fp8_gemm()
     }
 
+    /// Whether the loaded sidecar exports the native CUTLASS 4.x `sm_120a` FP8 GEMM + Fused
+    /// Residual/Gate EVT epilogue (`strassen_cutlass_fp8_gemm_evt_res_gate_sm120` +
+    /// `strassen_cutlass_fp8_gemm_evt_workspace_bytes`, cr-371).
+    #[inline]
+    pub fn has_cutlass_fp8_gemm_evt_sm120(&self) -> bool {
+        self.sidecar.has_cutlass_fp8_gemm_evt_sm120()
+    }
+
     /// Whether the loaded sidecar exports TMA INT8 GEMM (`strassen_int8_tma_gemm` + rotate quantizer).
     #[inline]
     pub fn has_int8_tma_gemm(&self) -> bool {
@@ -6962,6 +6972,107 @@ impl StrassenKernelOps {
         })
     }
 
+    /// Query deterministic caller-provided `varena` workspace bytes for
+    /// [`Self::cutlass_fp8_gemm_evt_res_gate_sm120`] (cr-371).
+    pub fn cutlass_fp8_gemm_evt_workspace_bytes(
+        &self,
+        m: i32,
+        n: i32,
+        k: i32,
+        out_half: bool,
+        has_residual: bool,
+        tanh_gate: bool,
+    ) -> Result<usize> {
+        let func = self
+            .sidecar
+            .quant()
+            .cutlass_fp8_gemm_evt_workspace_bytes
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "loaded sidecar does not export strassen_cutlass_fp8_gemm_evt_workspace_bytes; rebuild sm120/121 with CUTLASS_DIR"
+                        .into(),
+                )
+            })?;
+        let mut out_bytes: usize = 0;
+        // SAFETY: `out_bytes` is a valid local pointer matching the C-ABI out-parameter.
+        check_cu("strassen_cutlass_fp8_gemm_evt_workspace_bytes", unsafe {
+            func(m, n, k, out_half, has_residual, tanh_gate, &mut out_bytes)
+        })?;
+        Ok(out_bytes)
+    }
+
+    /// Execute the native CUTLASS 4.x `sm_120a` TMA warp-specialized FP8 E4M3 rowwise GEMM with
+    /// fused `Sm90TreeVisitor` EVT residual + gate epilogue (`strassen_cutlass_fp8_gemm_evt_res_gate_sm120`, cr-371):
+    /// `D[m, n] = residual?[m, n] + gate_eff[n] * (scale_a?[m] * scale_b?[n] * (A_fp8[m, k] @ B_fp8[n, k]^T) + bias?[n])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cutlass_fp8_gemm_evt_res_gate_sm120(
+        &self,
+        a_fp8: CuDevicePtr,
+        b_fp8: CuDevicePtr,
+        scale_a: Option<CuDevicePtr>,
+        scale_b: Option<CuDevicePtr>,
+        bias: Option<CuDevicePtr>,
+        gate: Option<CuDevicePtr>,
+        residual: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        ldr: i64,
+        ldo: i64,
+        out_half: bool,
+        tanh_gate: bool,
+        m: i32,
+        n: i32,
+        k: i32,
+        sms: i32,
+        workspace: Option<CuDevicePtr>,
+        workspace_bytes: usize,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let func = self
+            .sidecar
+            .quant()
+            .cutlass_fp8_gemm_evt_res_gate_sm120
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "loaded sidecar does not export strassen_cutlass_fp8_gemm_evt_res_gate_sm120; rebuild sm120/121 with CUTLASS_DIR"
+                        .into(),
+                )
+            })?;
+        let scale_a_ptr = scale_a.map_or(std::ptr::null(), |p| p as *const f32);
+        let scale_b_ptr = scale_b.map_or(std::ptr::null(), |p| p as *const f32);
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        let gate_ptr = gate.map_or(std::ptr::null(), |p| p as *const c_void);
+        let residual_ptr = residual.map_or(std::ptr::null(), |p| p as *const c_void);
+        let ws_ptr = workspace.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
+        // SAFETY: Caller supplies valid 16B-aligned FP8 E4M3 / F32 / BF16-or-FP16 device buffers,
+        // `varena` workspace >= `cutlass_fp8_gemm_evt_workspace_bytes`, and live stream.
+        check_cu("strassen_cutlass_fp8_gemm_evt_res_gate_sm120", unsafe {
+            func(
+                a_fp8 as *const c_void,
+                b_fp8 as *const c_void,
+                scale_a_ptr,
+                scale_b_ptr,
+                bias_ptr,
+                gate_ptr,
+                residual_ptr,
+                out as *mut c_void,
+                ldr,
+                ldo,
+                out_half,
+                tanh_gate,
+                m,
+                n,
+                k,
+                sms,
+                ws_ptr,
+                workspace_bytes,
+                stream.raw(),
+            )
+        })
+    }
+
     /// Execute `cozy-runtime` SM80+ `int8.convrot` MMA GEMM `out[m, n] = (q @ w^T) * scales * w_scale`.
     #[allow(clippy::too_many_arguments)]
     pub fn int8_mma_sync_gemm(
@@ -7757,6 +7868,13 @@ impl StrassenKernelOps {
             && self.ew().moe_grouped_gemm_bf16.is_some()
     }
 
+    /// Whether the loaded sidecar exports the fused SwiGLU MoE Grouped GEMM
+    /// (`strassen_moe_grouped_gemm_swiglu_bf16`, cr-372).
+    #[inline]
+    pub fn has_moe_grouped_gemm_swiglu(&self) -> bool {
+        self.ew().moe_grouped_gemm_swiglu_bf16.is_some()
+    }
+
     /// GPU-native FP32 softmax + deterministic lowest-index tie-broken top-K MoE router.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_route_topk_f32(
@@ -7877,6 +7995,62 @@ impl StrassenKernelOps {
                 total_tokens,
                 n_out,
                 k_in,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Persistent Tensor Core BF16 Grouped GEMM with fused exact IEEE FP32 SwiGLU epilogue
+    /// (`strassen_moe_grouped_gemm_swiglu_bf16`, cr-372): computes `[total_tokens, 2*inter_dim]`
+    /// expert projection and reduces directly to `[total_tokens, inter_dim]` in one launch.
+    /// Set `gate_first = false` for Hunyuan Image 3 `[up | gate]` layout, or `true` for `[gate | up]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_gemm_swiglu_bf16(
+        &self,
+        x_sorted: CuDevicePtr,
+        weights_stacked: Option<CuDevicePtr>,
+        weight_ptrs: Option<CuDevicePtr>,
+        biases_stacked: Option<CuDevicePtr>,
+        bias_ptrs: Option<CuDevicePtr>,
+        expert_offsets: CuDevicePtr,
+        y_sorted: CuDevicePtr,
+        num_experts: i32,
+        total_tokens: i32,
+        inter_dim: i32,
+        k_in: i32,
+        gate_first: bool,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        if total_tokens == 0 || inter_dim == 0 || k_in == 0 {
+            return Ok(());
+        }
+        let func = self.ew().moe_grouped_gemm_swiglu_bf16.ok_or_else(|| {
+            Error::Unsupported(
+                "loaded sidecar does not export strassen_moe_grouped_gemm_swiglu_bf16; rebuild sidecar"
+                    .into(),
+            )
+        })?;
+        let w_stacked_ptr = weights_stacked.map_or(std::ptr::null(), |p| p as *const c_void);
+        let w_ptrs_ptr = weight_ptrs.map_or(std::ptr::null(), |p| p as *const *const c_void);
+        let b_stacked_ptr = biases_stacked.map_or(std::ptr::null(), |p| p as *const c_void);
+        let b_ptrs_ptr = bias_ptrs.map_or(std::ptr::null(), |p| p as *const *const c_void);
+        // SAFETY: Caller supplies valid device buffers matching `[total_tokens, k_in]`, stacked
+        // `[E, 2*inter_dim, k_in]` weights (or device pointer array `[E]`), `[E+1]` offsets, and
+        // `[total_tokens, inter_dim]` output.
+        check_cu("strassen_moe_grouped_gemm_swiglu_bf16", unsafe {
+            func(
+                x_sorted as *const c_void,
+                w_stacked_ptr,
+                w_ptrs_ptr,
+                b_stacked_ptr,
+                b_ptrs_ptr,
+                expert_offsets as *const i32,
+                y_sorted as *mut c_void,
+                num_experts,
+                total_tokens,
+                inter_dim,
+                k_in,
+                c_int::from(gate_first),
                 stream.raw(),
             )
         })
