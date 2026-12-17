@@ -384,23 +384,10 @@ impl Service {
         self.engine.notify_activity();
         Ok(())
     }
-    /// A package installed: updates reclaim accounting and notifies GPU service.
-    pub(crate) fn installed(&self, held: &crate::catalog::HeldGeneration) {
+    /// A package installed: updates reclaim accounting and notifies activity.
+    pub(crate) fn installed(&self, _held: &crate::catalog::HeldGeneration) {
         crate::reclaim::environments_changed();
-        if let Some(gpu) = self.gpu() {
-            gpu.installed(held.clone());
-        }
         self.engine.notify_activity();
-    }
-    /// The machine started: a dedicated one's installed environments' import-only parents import,
-    /// the most recently used first, while the host has room for them, and the rest's import
-    /// pages are read ahead; a shared one reads ahead its few most recently used
-    /// (`Pool::import_recent`).
-    pub(crate) fn import_installed(&self) -> io::Result<()> {
-        let Some(gpu) = self.gpu() else { return Ok(()) };
-        let bound = self.engine.read_journal(|journal| journal.bound_generations())?;
-        gpu.import_recent(self.catalog.recent(bound));
-        Ok(())
     }
     /// No job: a run waiting for its sender's access is kept in the journal, not held up here.
     pub(crate) fn idle(&self) -> io::Result<bool> {
@@ -414,13 +401,6 @@ impl Service {
     pub(crate) fn release_idle(&self) {
         if let Some(pool) = self.pool() {
             pool.release_idle();
-        }
-    }
-    /// This computer's machine idle its whole window yet kept up: a shared one's idle import-only
-    /// parents end too.
-    pub(crate) fn release_parents(&self) {
-        if let Some(pool) = self.pool() {
-            pool.release_parents();
         }
     }
     /// A warm set member is kept in memory here: this computer's machine stays up for it.

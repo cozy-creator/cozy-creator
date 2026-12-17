@@ -382,7 +382,7 @@ fi
 #   automatically to SSH when Engine is down/unreachable, lacks `remote_build`, or when `--release`
 #   or `--with-llama` is requested.
 if [[ $transport == source ]]; then
-    ((with_llama == 0)) || die "--with-llama requires --ssh or --local (keyless --source builds cozy and cozy-runtime)"
+    ((with_llama == 0)) || die "--with-llama requires --ssh or --local (keyless --source builds the unified cozy binary)"
     [[ ${profile:-debug} == debug ]] || die "keyless --source builds use the incremental debug profile (use --ssh or --local for --release)"
     profile=debug
 elif [[ $transport == auto ]]; then
@@ -422,12 +422,7 @@ if [[ $mode == watch ]]; then
 fi
 
 run_keyless_source_update() {
-    local args=(machine update "$machine" --source "$root")
-    if ((engine_only)); then
-        args+=(--engine "$root")
-    elif ((with_engine == 0)); then
-        args+=(--strassen "$root")
-    fi
+    local args=(machine update "$machine" --source "$root" --engine "$root")
     say "updating $machine via keyless Engine control plane: $cozy_bin ${args[*]}"
     exec "$cozy_bin" "${args[@]}"
 }
@@ -487,28 +482,27 @@ build_local() {
         out_subdir=release
     fi
     local jobs="${COZY_DEV_JOBS:-4}"
-    local runtime_features=(--features cuda)
-    if [[ $(uname -s) == Darwin ]]; then
-        runtime_features=()
-    fi
 
-    if ((!engine_only)); then
-        say "building cozy-runtime ($profile) locally from $root"
-        cargo build --locked "${profile_flag[@]}" --jobs "$jobs" \
-            -p cozy-runtime --bin cozy-runtime "${runtime_features[@]}"
-
-        mkdir -p "$staging/strassen"
-        cp "$CARGO_TARGET_DIR/$out_subdir/cozy-runtime" "$staging/strassen/cozy-runtime"
-        chmod 0755 "$staging/strassen/cozy-runtime"
+    say "building unified cozy binary with embedded runtime ($profile) locally from $root"
+    local host_target
+    host_target=$(rustc -vV | sed -n 's/^host: //p')
+    if [[ -f scripts/prepare-securefs.py ]]; then
+        export COZY_SECUREFS_ARCHIVE
+        COZY_SECUREFS_ARCHIVE=$(python3 scripts/prepare-securefs.py \
+            --target "$host_target" --out-dir "$CARGO_TARGET_DIR/vault-helper")
+        export COZY_SECUREFS_REQUIRED=1
     fi
+    cargo build --locked "${profile_flag[@]}" --jobs "$jobs" --package cozy --bin cozy
+    cp "$CARGO_TARGET_DIR/$out_subdir/cozy" "$staging/cozy"
+    chmod 0755 "$staging/cozy"
 
     if ((with_llama)); then
         say "building cozy-llama ($profile) locally"
         mkdir -p "$staging/strassen"
 
-        local llama_features="cuda"
-        if [[ -n ${LLAMA_SRC_DIR:-} && -n ${LLAMA_LIB_DIR:-} ]]; then
-            llama_features="cuda,llama"
+        local llama_features="cuda,llama"
+        if [[ $(uname -s) == Darwin ]]; then
+            llama_features="metal,llama"
         fi
         cargo rustc --locked "${profile_flag[@]}" --jobs "$jobs" \
             -p cozy-llm --bin cozy-llama --features "$llama_features" -- \
@@ -517,21 +511,6 @@ build_local() {
             -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen'
         cp "$CARGO_TARGET_DIR/$out_subdir/cozy-llama" "$staging/strassen/cozy-llama"
         chmod 0755 "$staging/strassen/cozy-llama"
-    fi
-
-    if ((with_engine)); then
-        say "building cozy Engine ($profile) locally"
-        local host_target
-        host_target=$(rustc -vV | sed -n 's/^host: //p')
-        if [[ -f scripts/prepare-securefs.py ]]; then
-            export COZY_SECUREFS_ARCHIVE
-            COZY_SECUREFS_ARCHIVE=$(python3 scripts/prepare-securefs.py \
-                --target "$host_target" --out-dir "$CARGO_TARGET_DIR/vault-helper")
-            export COZY_SECUREFS_REQUIRED=1
-        fi
-        cargo build --locked "${profile_flag[@]}" --jobs "$jobs" --package cozy
-        cp "$CARGO_TARGET_DIR/$out_subdir/cozy" "$staging/cozy"
-        chmod 0755 "$staging/cozy"
     fi
 
     flock -u 8
@@ -580,40 +559,25 @@ command -v cargo >/dev/null 2>&1 || {
 cd "$src"
 jobs="$(nproc 2>/dev/null || echo 4)"
 
-if [ "$engine_only" != "1" ]; then
-    mkdir -p "$stage/strassen"
-    cargo build --locked ${profile_flag:+$profile_flag} --jobs "$jobs" \
-        -p cozy-runtime --bin cozy-runtime --features cuda
-    cp "$target/$out_subdir/cozy-runtime" "$stage/strassen/cozy-runtime"
-    chmod 0755 "$stage/strassen/cozy-runtime"
+if [ -f scripts/prepare-securefs.py ] && command -v python3 >/dev/null 2>&1; then
+    host_target=$(rustc -vV | sed -n 's/^host: //p')
+    COZY_SECUREFS_ARCHIVE=$(python3 scripts/prepare-securefs.py \
+        --target "$host_target" --out-dir "$target/vault-helper")
+    export COZY_SECUREFS_ARCHIVE COZY_SECUREFS_REQUIRED=1
 fi
+cargo build --locked ${profile_flag:+$profile_flag} --jobs "$jobs" --package cozy --bin cozy
+cp "$target/$out_subdir/cozy" "$stage/cozy"
+chmod 0755 "$stage/cozy"
 
 if [ "$with_llama" = "1" ]; then
     mkdir -p "$stage/strassen"
-
-    llama_features="cuda"
-    if [ -n "${LLAMA_SRC_DIR:-}" ] && [ -n "${LLAMA_LIB_DIR:-}" ]; then
-        llama_features="cuda,llama"
-    fi
     cargo rustc --locked ${profile_flag:+$profile_flag} --jobs "$jobs" \
-        -p cozy-llm --bin cozy-llama --features "$llama_features" -- \
+        -p cozy-llm --bin cozy-llama --features cuda,llama -- \
         -C 'link-arg=-Wl,--disable-new-dtags' \
         -C 'link-arg=-Wl,-rpath,$ORIGIN' \
         -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen'
     cp "$target/$out_subdir/cozy-llama" "$stage/strassen/cozy-llama"
     chmod 0755 "$stage/strassen/cozy-llama"
-fi
-
-if [ "$with_engine" = "1" ]; then
-    if [ -f scripts/prepare-securefs.py ] && command -v python3 >/dev/null 2>&1; then
-        host_target=$(rustc -vV | sed -n 's/^host: //p')
-        COZY_SECUREFS_ARCHIVE=$(python3 scripts/prepare-securefs.py \
-            --target "$host_target" --out-dir "$target/vault-helper")
-        export COZY_SECUREFS_ARCHIVE COZY_SECUREFS_REQUIRED=1
-    fi
-    cargo build --locked ${profile_flag:+$profile_flag} --jobs "$jobs" --package cozy
-    cp "$target/$out_subdir/cozy" "$stage/cozy"
-    chmod 0755 "$stage/cozy"
 fi
 REMOTE_BUILD
 
@@ -638,13 +602,10 @@ if is_ssh_host "$machine"; then
     exit 0
 fi
 
-update_args=(machine update "$machine")
-if ((!engine_only)); then
+[[ -x "$staging/cozy" ]] || die "expected built cozy binary at $staging/cozy"
+update_args=(machine update "$machine" --engine "$staging/cozy")
+if ((with_llama)); then
     update_args+=(--strassen "$staging/strassen")
-fi
-if ((with_engine)); then
-    [[ -x "$staging/cozy" ]] || die "expected built cozy binary at $staging/cozy"
-    update_args+=(--engine "$staging/cozy")
 fi
 
 say "hot-swapping $machine via: $cozy_bin ${update_args[*]}"

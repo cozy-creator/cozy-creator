@@ -31,11 +31,6 @@ on:
         required: false
         default: ''
         type: string
-      build_llama:
-        description: "Linux x86_64, Windows x86_64, and macOS aarch64: build patched llama.cpp (llama/mtmd/ggml) and link cozy-llama with --features cuda,llama or metal,llama"
-        required: false
-        default: true
-        type: boolean
       sm_arches:
         description: "Comma-separated Linux CUDA SM architectures to build (empty builds all published targets)"
         required: false
@@ -264,13 +259,24 @@ jobs:
           fi
 
   build-llama-linux:
-    name: llama (linux-x86_64)
+    name: llama (${{ matrix.name }})
     needs: [plan]
-    if: ${{ github.event_name == 'push' || inputs.build_llama }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     container:
       image: nvidia/cuda:13.2.0-devel-ubuntu24.04
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            gnu_triplet: x86_64-linux-gnu
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            gnu_triplet: aarch64-linux-gnu
     env:
       CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: '4'
@@ -315,7 +321,7 @@ jobs:
 
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: strassen-llama-linux-x86_64
+          key: strassen-llama-${{ matrix.name }}
 
       - name: Restore/save prebuilt patched llama.cpp CUDA libraries
         id: llama-prebuilt-cache
@@ -327,7 +333,7 @@ jobs:
             build-llama/llama.cpp/src
             build-llama/llama.cpp/ggml/include
             build-llama/llama.cpp/tools/mtmd
-          key: llama-b13235-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}
+          key: llama-${{ matrix.name }}-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}
 
       - name: Restore ccache for llama.cpp CUDA compilation
         if: ${{ steps.llama-prebuilt-cache.outputs.cache-hit != 'true' }}
@@ -335,17 +341,18 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: build-llama-ccache
-          key: llama-ccache-b13235-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            llama-ccache-b13235-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-
-            llama-ccache-b13235-cu132-${{ needs.plan.outputs.sm_arches_slug }}-
+            llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-
+            llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.sm_arches_slug }}-
 
       - name: Build patched llama.cpp CUDA shared libraries and cozy-llama
         id: build-llama
         shell: bash
         env:
           SM_ARCHES: ${{ needs.plan.outputs.sm_arches }}
-          TARGET: x86_64-unknown-linux-gnu
+          TARGET: ${{ matrix.target }}
+          GNU_TRIPLET: ${{ matrix.gnu_triplet }}
           LLAMA_PREBUILT_HIT: ${{ steps.llama-prebuilt-cache.outputs.cache-hit }}
           CCACHE_DIR: ${{ github.workspace }}/build-llama-ccache
           CCACHE_MAXSIZE: 3G
@@ -446,7 +453,7 @@ jobs:
           #    (never written into DT_RUNPATH/DT_RPATH).
           cuda_stub_dir="$(mktemp -d)"
           trap 'rm -rf "$cuda_stub_dir"' EXIT
-          if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && [ ! -e /usr/lib/x86_64-linux-gnu/libcuda.so.1 ]; then
+          if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && [ ! -e "/usr/lib/${GNU_TRIPLET}/libcuda.so.1" ]; then
             ln -s /usr/local/cuda/lib64/stubs/libcuda.so "$cuda_stub_dir/libcuda.so.1"
           fi
 
@@ -543,6 +550,10 @@ jobs:
             fi
           done
 
+          # Verify cozy-llama self-check (feature="llama", libmtmd, libllama/libggml load)
+          # without requiring real GPU hardware or stage in LD_LIBRARY_PATH.
+          LD_LIBRARY_PATH="$verify_ld_path" "$stage/cozy-llama" --self-check
+
           # 6. Package symlink-preserving bundle tarball for build-native.
           mkdir -p dist
           tar -C "$stage" -czf "dist/cozy-llama-bundle-$TARGET.tar.gz" .
@@ -554,20 +565,20 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: build-llama-ccache
-          key: llama-ccache-b13235-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: llama-ccache-${{ matrix.name }}-cu132-${{ needs.plan.outputs.sm_arches_slug }}-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.sh') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload Linux CUDA cozy-llama bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: strassen-llama-linux-x86_64
-          path: dist/cozy-llama-bundle-x86_64-unknown-linux-gnu.tar.gz
+          name: strassen-llama-${{ matrix.name }}
+          path: dist/cozy-llama-bundle-${{ matrix.target }}.tar.gz
           if-no-files-found: error
           retention-days: 14
 
   build-native:
     name: native (${{ matrix.name }})
     needs: [plan, build-llama-linux]
-    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && (needs.build-llama-linux.result == 'success' || needs.build-llama-linux.result == 'skipped') }}
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.build-llama-linux.result == 'success' }}
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container && matrix.container.image || null }}
     timeout-minutes: ${{ matrix.timeout || 90 }}
@@ -640,115 +651,54 @@ jobs:
           key: strassen-native-${{ matrix.target }}
 
       - name: Download prebuilt Linux CUDA cozy-llama bundle
-        if: ${{ matrix.name == 'linux-x86_64' && needs.build-llama-linux.result == 'success' }}
+        if: ${{ runner.os == 'Linux' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: strassen-llama-linux-x86_64
+          name: strassen-llama-${{ matrix.name }}
           path: llama-bundle
 
-      - name: Build native Rust binaries (Linux CUDA)
+      - name: Package Linux CUDA cozy-llama runtime archive
         if: runner.os == 'Linux'
         shell: bash
         env:
-          HAS_LLAMA_BUNDLE: ${{ matrix.name == 'linux-x86_64' && needs.build-llama-linux.result == 'success' }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          # 1. Build cozy-runtime with native Rust Strassen CUDA support (zero Python).
-          cargo build --release --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime --features cuda
-
-          # 2. Stage archive: strassen-runtime-<target>.tar.gz
+          # Stage archive: strassen-runtime-<target>.tar.gz (cozy-llama + libllama/libmtmd/libggml*).
+          # Standalone cozy-runtime is retired (cl-1359): the runtime ships embedded inside `cozy`.
           stage="dist/strassen-runtime-$TARGET"
           rm -rf "$stage"
           mkdir -p "$stage"
-          cp "target/$TARGET/release/cozy-runtime" "$stage/cozy-runtime"
-          chmod 0755 "$stage/cozy-runtime"
 
-          if [ "$HAS_LLAMA_BUNDLE" = "true" ]; then
-            # Unpack prebuilt CUDA cozy-llama + libllama/libmtmd/libggml* from build-llama-linux
-            # (built and ldd-verified under Ubuntu 24.04 + CUDA 13.2) and symlink cozy-llm -> cozy-llama.
-            bundle="llama-bundle/cozy-llama-bundle-$TARGET.tar.gz"
-            [ -f "$bundle" ] || { echo "::error::missing prebuilt cozy-llama bundle at $bundle"; exit 1; }
-            tar -xzf "$bundle" -C "$stage"
-            [ -x "$stage/cozy-llama" ] || { echo "::error::$bundle did not provide executable cozy-llama"; exit 1; }
-            ln -s cozy-llama "$stage/cozy-llm"
+          bundle="llama-bundle/cozy-llama-bundle-$TARGET.tar.gz"
+          [ -f "$bundle" ] || { echo "::error::missing prebuilt cozy-llama bundle at $bundle"; exit 1; }
+          tar -xzf "$bundle" -C "$stage"
+          [ -x "$stage/cozy-llama" ] || { echo "::error::$bundle did not provide executable cozy-llama"; exit 1; }
 
-            # Verify cozy-runtime under manylinux ldd.
-            for bin in "$stage/cozy-runtime"; do
-              echo "=== ldd $bin ==="
-              bin_ldd="$(LD_LIBRARY_PATH="$stage" ldd "$bin")"
-              printf '%s\n' "$bin_ldd"
-              if printf '%s\n' "$bin_ldd" | grep -iE 'libpython|libtorch'; then
-                echo "::error::$bin unexpectedly links Python or PyTorch"
-                exit 1
-              fi
-              if printf '%s\n' "$bin_ldd" | grep -F 'not found'; then
-                echo "::error::$bin has unresolved dynamic libraries"
-                exit 1
-              fi
-              if printf '%s\n' "$bin_ldd" | grep -E 'libstd-[0-9a-f]+\.so'; then
-                echo "::error::$bin unexpectedly links dynamic Rust libstd"
-                exit 1
-              fi
-            done
-
-            # Verify bundled cozy-llama + llama.cpp shared libs via ELF DT_NEEDED
-            # (manylinux_2_28 lacks CUDA 13.2/glibc 2.39; full ldd ran in build-llama-linux).
-            shopt -s nullglob
-            for bin in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so*; do
-              [ -L "$bin" ] && continue
-              echo "=== readelf -d $bin (NEEDED) ==="
-              needed="$(readelf -d "$bin" | grep '(NEEDED)' || true)"
-              printf '%s\n' "$needed"
-              if printf '%s\n' "$needed" | grep -iE 'libpython|libtorch'; then
-                echo "::error::$bin unexpectedly links Python or PyTorch"
-                exit 1
-              fi
-              while IFS= read -r dep; do
-                [ -z "$dep" ] && continue
-                case "$dep" in
-                  libllama*.so* | libmtmd*.so* | libggml*.so*)
-                    if [ ! -e "$stage/$dep" ]; then
-                      echo "::error::$bin requires bundled library '$dep' missing from $stage"
-                      exit 1
-                    fi
-                    ;;
-                esac
-              done < <(printf '%s\n' "$needed" | sed -n 's/.*\[\([^]]*\)\].*/\1/p')
-            done
-          else
-            # Fallback (linux-aarch64, or linux-x86_64 when build_llama=false):
-            # build cozy-llm with varena CUDA allocator bridge (--features cuda).
-            # Pass rpath flags via `cargo rustc --` rather than RUSTFLAGS so Cargo does not
-            # recompile shared workspace/crates.io dependencies from step 1.
-            cargo rustc --release --locked --target "$TARGET" -p cozy-llm --bin cozy-llm --features cuda -- \
-              -C 'link-arg=-Wl,-rpath,$ORIGIN' \
-              -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib/cozy/strassen'
-            cp "target/$TARGET/release/cozy-llm" "$stage/cozy-llm"
-            chmod 0755 "$stage/cozy-llm"
-            if [ "$TARGET" = "x86_64-unknown-linux-gnu" ]; then
-              ln -s cozy-llm "$stage/cozy-llama"
+          # Verify bundled cozy-llama + llama.cpp shared libs via ELF DT_NEEDED
+          # (manylinux_2_28 lacks CUDA 13.2/glibc 2.39; full ldd + --self-check ran in build-llama-linux).
+          shopt -s nullglob
+          for bin in "$stage/cozy-llama" "$stage"/libllama*.so* "$stage"/libmtmd*.so* "$stage"/libggml*.so*; do
+            [ -L "$bin" ] && continue
+            echo "=== readelf -d $bin (NEEDED) ==="
+            needed="$(readelf -d "$bin" | grep '(NEEDED)' || true)"
+            printf '%s\n' "$needed"
+            if printf '%s\n' "$needed" | grep -iE 'libpython|libtorch'; then
+              echo "::error::$bin unexpectedly links Python or PyTorch"
+              exit 1
             fi
-
-            # Verify dynamic linkage (must not depend on Python or libtorch).
-            for bin in "$stage/cozy-runtime" "$stage/cozy-llm"; do
-              echo "=== ldd $bin ==="
-              bin_ldd="$(LD_LIBRARY_PATH="$stage" ldd "$bin")"
-              printf '%s\n' "$bin_ldd"
-              if printf '%s\n' "$bin_ldd" | grep -iE 'libpython|libtorch'; then
-                echo "::error::$bin unexpectedly links Python or PyTorch"
-                exit 1
-              fi
-              if printf '%s\n' "$bin_ldd" | grep -F 'not found'; then
-                echo "::error::$bin has unresolved dynamic libraries"
-                exit 1
-              fi
-              if printf '%s\n' "$bin_ldd" | grep -E 'libstd-[0-9a-f]+\.so'; then
-                echo "::error::$bin unexpectedly links dynamic Rust libstd"
-                exit 1
-              fi
-            done
-          fi
+            while IFS= read -r dep; do
+              [ -z "$dep" ] && continue
+              case "$dep" in
+                libllama*.so* | libmtmd*.so* | libggml*.so*)
+                  if [ ! -e "$stage/$dep" ]; then
+                    echo "::error::$bin requires bundled library '$dep' missing from $stage"
+                    exit 1
+                  fi
+                  ;;
+              esac
+            done < <(printf '%s\n' "$needed" | sed -n 's/.*\[\([^]]*\)\].*/\1/p')
+          done
 
           tar -C dist -czf "dist/strassen-runtime-$TARGET.tar.gz" "strassen-runtime-$TARGET"
           (cd dist && sha256sum "strassen-runtime-$TARGET.tar.gz" > "strassen-runtime-$TARGET.tar.gz.sha256")
@@ -756,20 +706,19 @@ jobs:
 
       - name: Restore/save prebuilt patched llama.cpp CUDA libraries (Windows)
         id: llama-win-cache
-        if: ${{ runner.os == 'Windows' && (github.event_name == 'push' || inputs.build_llama) }}
+        if: ${{ runner.os == 'Windows' }}
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             build-llama-win/install/bin
             build-llama-win/install/lib
             build-llama-win/install/include
-          key: llama-b13235-win-cu132-msvc1444-sm86-89-120-${{ hashFiles('crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.ps1') }}
+          key: llama-win-cu132-msvc1444-sm86-89-120-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/**', 'crates/llm/scripts/build_llama_cuda.ps1') }}
 
       - name: Install CUDA 13.2 redistrib packages (Windows, SHA-256 verified)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          BUILD_LLAMA: ${{ github.event_name == 'push' || inputs.build_llama }}
           LLAMA_PREBUILT_HIT: ${{ steps.llama-win-cache.outputs.cache-hit }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -789,7 +738,7 @@ jobs:
           )
 
           # Fetch full CUDA compiler redistrib packages only on a cold llama.cpp build.
-          if ($env:BUILD_LLAMA -eq "true" -and $env:LLAMA_PREBUILT_HIT -ne "true") {
+          if ($env:LLAMA_PREBUILT_HIT -ne "true") {
             $Archives += @(
               @{ Path = "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.2.51-archive.zip"; Sha256 = "a6bacac79adb923e310eb39f2b86d4d9e756c896d035dfead50c69403eca4661" },
               @{ Path = "cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.2.51-archive.zip"; Sha256 = "02892bd6bc7ec832c5fc6fc794491803166ee8455bd87d52976c4b195b76c8e7" },
@@ -823,7 +772,7 @@ jobs:
               throw "Expected CUDA runtime DLL '$Dll' not found at $CudaBinX64 after redistrib extraction"
             }
           }
-          if ($env:BUILD_LLAMA -eq "true" -and $env:LLAMA_PREBUILT_HIT -ne "true") {
+          if ($env:LLAMA_PREBUILT_HIT -ne "true") {
             if (-not (Test-Path -LiteralPath (Join-Path $CudaBin "nvcc.exe") -PathType Leaf)) {
               throw "nvcc.exe not found at $CudaBin after redistrib extraction"
             }
@@ -840,12 +789,11 @@ jobs:
           $CudaBinX64 | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $NvvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build native Rust binaries (Windows x86_64 CUDA)
+      - name: Build native Rust sidecar binaries (Windows x86_64 CUDA)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
-          BUILD_LLAMA: ${{ github.event_name == 'push' || inputs.build_llama }}
           LLAMA_PREBUILT_HIT: ${{ steps.llama-win-cache.outputs.cache-hit }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -867,15 +815,10 @@ jobs:
             }
           }
 
-          # 1. Build cozy-runtime.exe with native Rust Strassen CUDA support.
-          cargo build --release --locked --target $env:TARGET -p cozy-runtime --bin cozy-runtime --features cuda
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          # 2. Stage cozy-runtime.exe and verified CUDA 13.2 redistrib runtime DLLs.
+          # 1. Stage verified CUDA 13.2 redistrib runtime DLLs (standalone cozy-runtime.exe retired in cl-1359).
           $StageDir = Join-Path $PWD "dist\strassen-runtime-$($env:TARGET)"
           if (Test-Path -LiteralPath $StageDir) { Remove-Item -Recurse -Force $StageDir }
           New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
-          Copy-Item "target\$($env:TARGET)\release\cozy-runtime.exe" $StageDir
 
           $CudaRoot = $env:CUDA_PATH
           $CudaBinX64 = Join-Path $CudaRoot "bin\x64"
@@ -890,91 +833,83 @@ jobs:
 
           $LlamaRoot = Join-Path $PWD "build-llama-win"
           $LlamaInstallDir = Join-Path $LlamaRoot "install"
-          $StagedExecutables = @("cozy-runtime.exe")
+          $StagedExecutables = @()
 
-          if ($env:BUILD_LLAMA -eq "true") {
-            # 3a. Build (or verify cached) patched llama.cpp Windows CUDA DLLs + import libs.
-            $SkipIfBuilt = ($env:LLAMA_PREBUILT_HIT -eq "true")
-            & .\crates\llm\scripts\build_llama_cuda.ps1 `
-              -BuildRoot $LlamaRoot `
-              -InstallDir $LlamaInstallDir `
-              -CudaArch "86-real;89-real;120-real" `
-              -BuildTools:$false `
-              -SkipIfBuilt:$SkipIfBuilt `
-              -Jobs 4
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 2a. Build (or verify cached) patched llama.cpp Windows CUDA DLLs + import libs.
+          $SkipIfBuilt = ($env:LLAMA_PREBUILT_HIT -eq "true")
+          & .\crates\llm\scripts\build_llama_cuda.ps1 `
+            -BuildRoot $LlamaRoot `
+            -InstallDir $LlamaInstallDir `
+            -CudaArch "86-real;89-real;120-real" `
+            -BuildTools:$false `
+            -SkipIfBuilt:$SkipIfBuilt `
+            -Jobs 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            # 3b. Build cozy-llama.exe against patched llama/mtmd/ggml (varena linked statically).
-            $env:LLAMA_SRC_DIR = $LlamaInstallDir
-            $env:LLAMA_LIB_DIR = Join-Path $LlamaInstallDir "lib"
-            cargo build --release --locked --target $env:TARGET -p cozy-llm --bin cozy-llama --features cuda,llama
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 2b. Build cozy-llama.exe against patched llama/mtmd/ggml (varena linked statically).
+          $env:LLAMA_SRC_DIR = $LlamaInstallDir
+          $env:LLAMA_LIB_DIR = Join-Path $LlamaInstallDir "lib"
+          cargo build --release --locked --target $env:TARGET -p cozy-llm --bin cozy-llama --features cuda,llama
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            Copy-Item "target\$($env:TARGET)\release\cozy-llama.exe" $StageDir
-            $StagedExecutables += "cozy-llama.exe"
+          Copy-Item "target\$($env:TARGET)\release\cozy-llama.exe" $StageDir
+          $StagedExecutables += "cozy-llama.exe"
 
-            $LlamaDlls = @("llama.dll", "mtmd.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-cuda.dll")
-            $LlamaBinDir = Join-Path $LlamaInstallDir "bin"
-            foreach ($Dll in $LlamaDlls) {
-              $SrcDll = Join-Path $LlamaBinDir $Dll
-              if (-not (Test-Path -LiteralPath $SrcDll -PathType Leaf)) {
-                throw "Expected llama.cpp DLL missing at $SrcDll"
-              }
-              Copy-Item -LiteralPath $SrcDll -Destination (Join-Path $StageDir $Dll) -Force
+          $LlamaDlls = @("llama.dll", "mtmd.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-cuda.dll")
+          $LlamaBinDir = Join-Path $LlamaInstallDir "bin"
+          foreach ($Dll in $LlamaDlls) {
+            $SrcDll = Join-Path $LlamaBinDir $Dll
+            if (-not (Test-Path -LiteralPath $SrcDll -PathType Leaf)) {
+              throw "Expected llama.cpp DLL missing at $SrcDll"
             }
+            Copy-Item -LiteralPath $SrcDll -Destination (Join-Path $StageDir $Dll) -Force
+          }
 
-            # 3c. Verify PE dynamic dependencies via dumpbin /DEPENDENTS.
-            $InspectFiles = @("cozy-runtime.exe", "cozy-llama.exe") + $LlamaDlls
-            $DepsByFile = @{}
-            foreach ($Name in $InspectFiles) {
-              $FullPath = Join-Path $StageDir $Name
-              $DumpOut = (& dumpbin /DEPENDENTS $FullPath | Out-String)
-              if ($LASTEXITCODE -ne 0) { throw "dumpbin /DEPENDENTS failed for $FullPath" }
-              Write-Host "=== dumpbin /DEPENDENTS $Name ==="
-              Write-Host $DumpOut
-              $Deps = @(
-                [regex]::Matches($DumpOut, '(?im)^\s+([A-Za-z0-9._+-]+\.dll)\s*$') |
-                ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() }
-              )
-              $DepsByFile[$Name] = $Deps
-              foreach ($Dep in $Deps) {
-                if ($Dep -match 'python|torch') {
-                  throw "$Name unexpectedly links Python or PyTorch ($Dep)"
-                }
-                if ($Dep -eq 'nvcuda.dll') {
-                  throw "$Name statically imports nvcuda.dll (breaks GPU-less --version probes)"
-                }
-                if ($Dep -match '^(llama|mtmd|ggml|cublas|cudart).*\.dll$') {
-                  if (-not (Test-Path -LiteralPath (Join-Path $StageDir $Dep) -PathType Leaf)) {
-                    throw "$Name requires bundled DLL '$Dep' missing from $StageDir"
-                  }
+          # 2c. Verify PE dynamic dependencies via dumpbin /DEPENDENTS.
+          $InspectFiles = @("cozy-llama.exe") + $LlamaDlls
+          $DepsByFile = @{}
+          foreach ($Name in $InspectFiles) {
+            $FullPath = Join-Path $StageDir $Name
+            $DumpOut = (& dumpbin /DEPENDENTS $FullPath | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin /DEPENDENTS failed for $FullPath" }
+            Write-Host "=== dumpbin /DEPENDENTS $Name ==="
+            Write-Host $DumpOut
+            $Deps = @(
+              [regex]::Matches($DumpOut, '(?im)^\s+([A-Za-z0-9._+-]+\.dll)\s*$') |
+              ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() }
+            )
+            $DepsByFile[$Name] = $Deps
+            foreach ($Dep in $Deps) {
+              if ($Dep -match 'python|torch') {
+                throw "$Name unexpectedly links Python or PyTorch ($Dep)"
+              }
+              if ($Dep -eq 'nvcuda.dll') {
+                throw "$Name statically imports nvcuda.dll (breaks GPU-less --version/--self-check probes)"
+              }
+              if ($Dep -match '^(llama|mtmd|ggml|cublas|cudart).*\.dll$') {
+                if (-not (Test-Path -LiteralPath (Join-Path $StageDir $Dep) -PathType Leaf)) {
+                  throw "$Name requires bundled DLL '$Dep' missing from $StageDir"
                 }
               }
             }
-            foreach ($Req in @("llama.dll", "mtmd.dll", "ggml-base.dll", "ggml-cuda.dll")) {
-              if ($DepsByFile["cozy-llama.exe"] -notcontains $Req) {
-                throw "cozy-llama.exe is missing expected dynamic dependency '$Req'"
-              }
+          }
+          foreach ($Req in @("llama.dll", "mtmd.dll", "ggml-base.dll", "ggml-cuda.dll")) {
+            if ($DepsByFile["cozy-llama.exe"] -notcontains $Req) {
+              throw "cozy-llama.exe is missing expected dynamic dependency '$Req'"
             }
-            foreach ($Req in @("ggml.dll", "ggml-base.dll")) {
-              if ($DepsByFile["llama.dll"] -notcontains $Req) {
-                throw "llama.dll is missing expected dynamic dependency '$Req'"
-              }
+          }
+          foreach ($Req in @("ggml.dll", "ggml-base.dll")) {
+            if ($DepsByFile["llama.dll"] -notcontains $Req) {
+              throw "llama.dll is missing expected dynamic dependency '$Req'"
             }
-            # ggml-cuda.dll statically links cudart_static.lib on Windows (llama.cpp CMake default)
-            # and dynamically imports ggml-base.dll + cuBLAS 13.x; cudart64_13.dll is still staged
-            # in $StageDir for CUDA sidecars and runtime libraries.
-            foreach ($Req in @("ggml-base.dll", "cublas64_13.dll", "cublaslt64_13.dll")) {
-              if ($DepsByFile["ggml-cuda.dll"] -notcontains $Req) {
-                throw "ggml-cuda.dll is missing expected dynamic dependency '$Req'"
-              }
+          }
+          # ggml-cuda.dll statically links cudart_static.lib on Windows (llama.cpp CMake default)
+          # and dynamically imports ggml-base.dll + cuBLAS 13.x; cudart64_13.dll is still staged
+          # in $StageDir for CUDA sidecars and runtime libraries.
+          foreach ($Req in @("ggml-base.dll", "cublas64_13.dll", "cublaslt64_13.dll")) {
+            if ($DepsByFile["ggml-cuda.dll"] -notcontains $Req) {
+              throw "ggml-cuda.dll is missing expected dynamic dependency '$Req'"
             }
-          } else {
-            # Fallback when build_llama=false: build cozy-llm.exe with varena statically linked.
-            cargo build --release --locked --target $env:TARGET -p cozy-llm --bin cozy-llm --features cuda
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Copy-Item "target\$($env:TARGET)\release\cozy-llm.exe" $StageDir
-            $StagedExecutables += "cozy-llm.exe"
           }
 
           # 4. Smoke-check staged executables in isolation (CUDA_PATH cleared and CUDA/build dirs
@@ -1002,6 +937,11 @@ jobs:
                 throw "Isolated smoke-check failed for $ExePath --version (exit=$LASTEXITCODE, out='$VerOut')"
               }
               Write-Host "[smoke-ok] $ExeName --version => $VerOut"
+              $SelfOut = (& $ExePath --self-check | Out-String).Trim()
+              if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($SelfOut)) {
+                throw "Isolated self-check failed for $ExePath --self-check (exit=$LASTEXITCODE, out='$SelfOut')"
+              }
+              Write-Host "[self-check-ok] $ExeName --self-check => $SelfOut"
             }
           }
           finally {
@@ -1055,7 +995,7 @@ jobs:
 
       - name: Restore/save prebuilt patched llama.cpp Metal libraries (macOS)
         id: llama-macos-cache
-        if: ${{ runner.os == 'macOS' && (github.event_name == 'push' || inputs.build_llama) }}
+        if: ${{ runner.os == 'macOS' }}
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
@@ -1064,14 +1004,13 @@ jobs:
             build-llama-metal/llama.cpp/src
             build-llama-metal/llama.cpp/ggml/include
             build-llama-metal/llama.cpp/tools/mtmd
-          key: llama-b13235-macos-arm64-${{ hashFiles('crates/llm/patches/0002-llama-user-loader-optional-tensors.patch', 'crates/llm/scripts/build_llama_metal.sh') }}
+          key: llama-macos-arm64-${{ hashFiles('crates/llm/llama.pin', 'crates/llm/patches/0002-llama-user-loader-optional-tensors.patch', 'crates/llm/scripts/build_llama_metal.sh') }}
 
-      - name: Build and verify cozy-runtime + cozy-llama (macOS aarch64 Metal)
+      - name: Build and verify Metal sidecar + cozy-llama (macOS aarch64 Metal)
         if: runner.os == 'macOS'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          BUILD_LLAMA: ${{ github.event_name == 'push' || inputs.build_llama }}
           LLAMA_PREBUILT_HIT: ${{ steps.llama-macos-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
@@ -1095,121 +1034,103 @@ jobs:
           cargo test --locked -p cozy-runtime --lib --features metal
           cargo test --locked -p cozy-llm --lib --features metal
 
-          # 3. Build cozy-runtime with Apple Silicon Metal / MPS backend.
-          cargo build --release --locked --target "$TARGET" -p cozy-runtime --bin cozy-runtime --features metal
-
-          cp "target/$TARGET/release/cozy-runtime" "$stage/cozy-runtime"
-          chmod 0755 "$stage/cozy-runtime"
-
-          echo "=== otool -L cozy-runtime ==="
-          rt_otool="$(otool -L "$stage/cozy-runtime")"
-          printf '%s\n' "$rt_otool"
-          if printf '%s\n' "$rt_otool" | grep -iE 'libpython|libtorch'; then
-            echo "::error::cozy-runtime unexpectedly links Python or PyTorch"
-            exit 1
+          # 3. Build patched llama.cpp with Metal + Accelerate/BLAS + libmtmd (standalone cozy-runtime retired in cl-1359).
+          skip_if_built="0"
+          if [ "${LLAMA_PREBUILT_HIT:-}" = "true" ]; then
+            skip_if_built="1"
           fi
-          DYLD_LIBRARY_PATH="" "$stage/cozy-runtime" --version
+          SOURCE_DATE_EPOCH=0 \
+          BUILD_TOOLS=0 \
+          SKIP_IF_BUILT="$skip_if_built" \
+          LLAMA_BUILD_ROOT="$PWD/build-llama-metal" \
+          JOBS=4 \
+          bash ./crates/llm/scripts/build_llama_metal.sh
 
-          if [ "$BUILD_LLAMA" = "true" ]; then
-            # 2. Build patched llama.cpp (b13235) with Metal + Accelerate/BLAS + libmtmd.
-            #    Set SOURCE_DATE_EPOCH=0 so llama.cpp defaults GGML_NATIVE=OFF (portable Apple Silicon).
-            skip_if_built="0"
-            if [ "${LLAMA_PREBUILT_HIT:-}" = "true" ]; then
-              skip_if_built="1"
+          # 4. Build cozy-llama against patched llama.cpp Metal dylibs with relocatable rpaths.
+          LLAMA_SRC_DIR="$PWD/build-llama-metal/llama.cpp" \
+          LLAMA_LIB_DIR="$PWD/build-llama-metal/lib" \
+          cargo rustc --release --locked --target "$TARGET" \
+            -p cozy-llm --bin cozy-llama --features metal,llama -- \
+            -C 'link-arg=-Wl,-rpath,@executable_path' \
+            -C 'link-arg=-Wl,-rpath,@executable_path/../lib' \
+            -C 'link-arg=-Wl,-rpath,@executable_path/../lib/cozy/strassen'
+
+          cp "target/$TARGET/release/cozy-llama" "$stage/cozy-llama"
+          chmod 0755 "$stage/cozy-llama"
+
+          shopt -s nullglob
+          for lib in "$PWD/build-llama-metal/lib"/libllama*.dylib "$PWD/build-llama-metal/lib"/libmtmd*.dylib "$PWD/build-llama-metal/lib"/libggml*.dylib; do
+            cp -P "$lib" "$stage/"
+            base="$(basename "$lib")"
+            if [ ! -L "$stage/$base" ]; then
+              chmod 0755 "$stage/$base"
             fi
-            SOURCE_DATE_EPOCH=0 \
-            BUILD_TOOLS=0 \
-            SKIP_IF_BUILT="$skip_if_built" \
-            LLAMA_BUILD_ROOT="$PWD/build-llama-metal" \
-            JOBS=4 \
-            bash ./crates/llm/scripts/build_llama_metal.sh
+          done
 
-            # 3. Build cozy-llama against patched llama.cpp Metal dylibs with relocatable rpaths.
-            LLAMA_SRC_DIR="$PWD/build-llama-metal/llama.cpp" \
-            LLAMA_LIB_DIR="$PWD/build-llama-metal/lib" \
-            cargo rustc --release --locked --target "$TARGET" \
-              -p cozy-llm --bin cozy-llama --features metal,llama -- \
-              -C 'link-arg=-Wl,-rpath,@executable_path' \
-              -C 'link-arg=-Wl,-rpath,@executable_path/../lib' \
-              -C 'link-arg=-Wl,-rpath,@executable_path/../lib/cozy/strassen'
+          # 5. Verify Mach-O linkage, @rpath resolution, and zero Python/PyTorch/build-path leaks.
+          echo "=== otool -L cozy-llama ==="
+          llama_otool="$(otool -L "$stage/cozy-llama")"
+          printf '%s\n' "$llama_otool"
 
-            cp "target/$TARGET/release/cozy-llama" "$stage/cozy-llama"
-            chmod 0755 "$stage/cozy-llama"
-            ln -s cozy-llama "$stage/cozy-llm"
-
-            shopt -s nullglob
-            for lib in "$PWD/build-llama-metal/lib"/libllama*.dylib "$PWD/build-llama-metal/lib"/libmtmd*.dylib "$PWD/build-llama-metal/lib"/libggml*.dylib; do
-              cp -P "$lib" "$stage/"
-              base="$(basename "$lib")"
-              if [ ! -L "$stage/$base" ]; then
-                chmod 0755 "$stage/$base"
-              fi
-            done
-
-            # 4. Verify Mach-O linkage, @rpath resolution, and zero Python/PyTorch/build-path leaks.
-            echo "=== otool -L cozy-llama ==="
-            llama_otool="$(otool -L "$stage/cozy-llama")"
-            printf '%s\n' "$llama_otool"
-
-            required_libs=(libllama libggml libggml-metal libggml-blas Metal.framework Accelerate.framework)
-            mtmd_shared=("$stage"/libmtmd*.dylib)
-            if [ "${#mtmd_shared[@]}" -gt 0 ]; then
-              required_libs+=(libmtmd)
-            fi
-            for req in "${required_libs[@]}"; do
-              if ! printf '%s\n' "$llama_otool" | grep -F "$req" >/dev/null; then
-                echo "::error::cozy-llama is missing expected dynamic dependency '$req'"
-                exit 1
-              fi
-            done
-
-            for bin in "$stage/cozy-llama" "$stage"/libllama*.dylib "$stage"/libmtmd*.dylib "$stage"/libggml*.dylib; do
-              [ -L "$bin" ] && continue
-              bin_otool="$(otool -L "$bin")"
-              if printf '%s\n' "$bin_otool" | grep -iE 'libpython|libtorch'; then
-                echo "::error::$bin unexpectedly links Python or PyTorch"
-                exit 1
-              fi
-              if printf '%s\n' "$bin_otool" | grep -F "$PWD/build-llama-metal"; then
-                echo "::error::$bin leaked ephemeral build path in LC_LOAD_DYLIB"
-                exit 1
-              fi
-              if otool -l "$bin" | grep -A2 'cmd LC_RPATH' | grep -F "$PWD/build-llama-metal"; then
-                echo "::error::$bin leaked ephemeral build path in LC_RPATH"
-                exit 1
-              fi
-              while IFS= read -r dep; do
-                [ -z "$dep" ] && continue
-                case "$dep" in
-                  @rpath/*)
-                    dep_base="${dep#@rpath/}"
-                    if [ ! -e "$stage/$dep_base" ]; then
-                      echo "::error::$bin requires bundled library '$dep' missing from $stage"
-                      exit 1
-                    fi
-                    ;;
-                esac
-              done < <(printf '%s\n' "$bin_otool" | tail -n +2 | awk '{print $1}')
-            done
-
-            # Verify live dyld resolution across flat, bin/+lib/, and bin/+lib/cozy/strassen/
-            # layouts with empty DYLD_LIBRARY_PATH.
-            DYLD_LIBRARY_PATH="" "$stage/cozy-llama" --version
-
-            flat_lib_dir="$(mktemp -d)"
-            mkdir -p "$flat_lib_dir/bin" "$flat_lib_dir/lib"
-            cp "$stage/cozy-llama" "$flat_lib_dir/bin/cozy-llama"
-            cp -P "$stage"/lib*.dylib "$flat_lib_dir/lib/"
-            DYLD_LIBRARY_PATH="" "$flat_lib_dir/bin/cozy-llama" --version
-            rm -rf "$flat_lib_dir"
-
-            split_dir="$(mktemp -d)"
-            mkdir -p "$split_dir/bin" "$split_dir/lib/cozy/strassen"
-            cp "$stage/cozy-llama" "$split_dir/bin/cozy-llama"
-            cp -P "$stage"/lib*.dylib "$split_dir/lib/cozy/strassen/"
-            DYLD_LIBRARY_PATH="" "$split_dir/bin/cozy-llama" --version
-            rm -rf "$split_dir"
+          required_libs=(libllama libggml libggml-metal libggml-blas Metal.framework Accelerate.framework)
+          mtmd_shared=("$stage"/libmtmd*.dylib)
+          if [ "${#mtmd_shared[@]}" -gt 0 ]; then
+            required_libs+=(libmtmd)
           fi
+          for req in "${required_libs[@]}"; do
+            if ! printf '%s\n' "$llama_otool" | grep -F "$req" >/dev/null; then
+              echo "::error::cozy-llama is missing expected dynamic dependency '$req'"
+              exit 1
+            fi
+          done
+
+          for bin in "$stage/cozy-llama" "$stage"/libllama*.dylib "$stage"/libmtmd*.dylib "$stage"/libggml*.dylib; do
+            [ -L "$bin" ] && continue
+            bin_otool="$(otool -L "$bin")"
+            if printf '%s\n' "$bin_otool" | grep -iE 'libpython|libtorch'; then
+              echo "::error::$bin unexpectedly links Python or PyTorch"
+              exit 1
+            fi
+            if printf '%s\n' "$bin_otool" | grep -F "$PWD/build-llama-metal"; then
+              echo "::error::$bin leaked ephemeral build path in LC_LOAD_DYLIB"
+              exit 1
+            fi
+            if otool -l "$bin" | grep -A2 'cmd LC_RPATH' | grep -F "$PWD/build-llama-metal"; then
+              echo "::error::$bin leaked ephemeral build path in LC_RPATH"
+              exit 1
+            fi
+            while IFS= read -r dep; do
+              [ -z "$dep" ] && continue
+              case "$dep" in
+                @rpath/*)
+                  dep_base="${dep#@rpath/}"
+                  if [ ! -e "$stage/$dep_base" ]; then
+                    echo "::error::$bin requires bundled library '$dep' missing from $stage"
+                    exit 1
+                  fi
+                  ;;
+              esac
+            done < <(printf '%s\n' "$bin_otool" | tail -n +2 | awk '{print $1}')
+          done
+
+          # Verify live dyld resolution and self-check across flat, bin/+lib/, and bin/+lib/cozy/strassen/
+          # layouts with empty DYLD_LIBRARY_PATH.
+          DYLD_LIBRARY_PATH="" "$stage/cozy-llama" --version
+          DYLD_LIBRARY_PATH="" "$stage/cozy-llama" --self-check
+
+          flat_lib_dir="$(mktemp -d)"
+          mkdir -p "$flat_lib_dir/bin" "$flat_lib_dir/lib"
+          cp "$stage/cozy-llama" "$flat_lib_dir/bin/cozy-llama"
+          cp -P "$stage"/lib*.dylib "$flat_lib_dir/lib/"
+          DYLD_LIBRARY_PATH="" "$flat_lib_dir/bin/cozy-llama" --self-check
+          rm -rf "$flat_lib_dir"
+
+          split_dir="$(mktemp -d)"
+          mkdir -p "$split_dir/bin" "$split_dir/lib/cozy/strassen"
+          cp "$stage/cozy-llama" "$split_dir/bin/cozy-llama"
+          cp -P "$stage"/lib*.dylib "$split_dir/lib/cozy/strassen/"
+          DYLD_LIBRARY_PATH="" "$split_dir/bin/cozy-llama" --self-check
+          rm -rf "$split_dir"
 
           COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C dist -czf "dist/strassen-runtime-$TARGET.tar.gz" "strassen-runtime-$TARGET"
           if tar -tzf "dist/strassen-runtime-$TARGET.tar.gz" | grep -E '(^|/)\._'; then

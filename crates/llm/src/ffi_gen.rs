@@ -334,29 +334,8 @@ unsafe extern "C" {
         allocator: *const ggml_backend_cuda_allocator,
     );
 }
-pub type ggml_backend_cuda_place_fn = ::std::option::Option<
-    unsafe extern "C" fn(
-        ctx: *mut ::std::os::raw::c_void,
-        buft: ggml_backend_buffer_type_t,
-        tensors: *mut *mut ggml_tensor,
-        n_tensors: ::std::os::raw::c_int,
-    ) -> ggml_backend_buffer_t,
->;
 unsafe extern "C" {
-    pub fn ggml_backend_cuda_buffer_type_placed(
-        device: ::std::os::raw::c_int,
-        alloc_n: ggml_backend_cuda_place_fn,
-        ctx: *mut ::std::os::raw::c_void,
-    ) -> ggml_backend_buffer_type_t;
-}
-unsafe extern "C" {
-    pub fn ggml_backend_cuda_buffer_from_ptr(
-        buft: ggml_backend_buffer_type_t,
-        ptr: *mut ::std::os::raw::c_void,
-        size: usize,
-        release: ::std::option::Option<unsafe extern "C" fn(arg1: *mut ::std::os::raw::c_void)>,
-        release_ctx: *mut ::std::os::raw::c_void,
-    ) -> ggml_backend_buffer_t;
+    pub fn ggml_backend_cuda_get_device_count() -> ::std::os::raw::c_int;
 }
 pub const GGUF_TYPE_UINT8: gguf_type = 0;
 pub const GGUF_TYPE_INT8: gguf_type = 1;

@@ -536,33 +536,20 @@ async fn gpu_sidecars_check(ctx: &Context, install_gpu: bool, fix: bool) -> Opti
         .is_some_and(|c| !c.is_complete());
 
     if install_gpu || (fix && needs_install) {
-        let bar = crate::progress::Transfer::stderr(ctx.term.stderr, "GPU sidecars");
-        let mut moved = |asset: &str, at: u64| {
-            bar.phase(&format!("Downloading {asset}"));
-            bar.update(crate::progress::TransferCounts {
-                files_done: 0,
-                files_total: None,
-                bytes_done: at,
-                bytes_total: None,
-                bytes_moved: at,
-            });
-        };
-        let json = ctx.json;
-        let say = |line: &str| {
-            if !json {
-                anstream::eprintln!("{line}");
-            }
-        };
         let opts = api::sidecars::ProvisionOptions {
             target_tag: None,
             hub_origin: Some(ctx.hub().as_str().to_owned()),
             force: false,
             dev: ctx.config.dev,
         };
-        let outcome =
-            api::sidecars::provision_local(&ctx.home, exe.as_deref(), &opts, &mut moved, &say)
-                .await;
-        bar.finish_and_clear();
+        output::say(ctx, "checking and installing local GPU sidecars...");
+        let outcome: Result<api::sidecars::ProvisionOutcome, Error> = async {
+            ctx.calcifer()
+                .await?
+                .post("/v1/sidecars/provision", &opts, None)
+                .await
+        }
+        .await;
         return match outcome {
             Ok(out) => match out.status {
                 api::sidecars::ProvisionStatus::NoGpu => {

@@ -201,15 +201,6 @@ fn product(name: &str, path: &Path) -> io::Result<Choice> {
     })
 }
 
-/// The selected executable can differ from the last uploaded bundle. In
-/// particular the unified Engine can win over a stale standalone sibling.
-pub(super) struct ExecutorImage {
-    id: platform::durable::FileId,
-    modified: std::time::SystemTime,
-    size: u64,
-    sha256: String,
-}
-
 impl Updates {
     pub(crate) fn engine_digest(&self) -> String {
         static RUNNING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -219,43 +210,13 @@ impl Updates {
     }
 
     pub(crate) fn executor_digest(&self) -> String {
-        let mut cache = self.executor_image.lock().unwrap();
-        let Ok(Some(runtime)) = crate::native_executor::NativeDiscovery::from_env().runtime_bin
-        else {
-            return String::new();
-        };
-        let path = runtime.binary;
-        let Ok(id) = platform::durable::FileId::at(&path) else {
-            return String::new();
-        };
-        let Ok(metadata) = path.metadata() else {
-            return String::new();
-        };
-        let Ok(modified) = metadata.modified() else {
-            return String::new();
-        };
-        let size = metadata.len();
-        if let Some(previous) = cache
-            .as_ref()
-            .filter(|e| e.id == id && e.modified == modified && e.size == size)
-        {
-            return previous.sha256.clone();
-        }
-        let Ok(sha256) = digest(&path) else {
-            return String::new();
-        };
-        *cache = Some(ExecutorImage {
-            id,
-            modified,
-            size,
-            sha256: sha256.clone(),
-        });
-        sha256
+        // The Strassen runtime is embedded inside `cozy` (`cl-1359`), so the executor digest
+        // always matches the running `cozy` binary's digest.
+        self.engine_digest()
     }
 
-    fn reuse_build(&self, target: DevTarget, receipt: &BuildReceipt) -> bool {
+    fn reuse_build(&self, _target: DevTarget, receipt: &BuildReceipt) -> bool {
         let engine = &receipt.previous_engine_sha256;
-        let executor = &receipt.previous_executor_sha256;
         self.ended
             .lock()
             .unwrap()
@@ -265,10 +226,8 @@ impl Updates {
             .filter_map(|previous| previous.build.as_ref())
             .any(|built| {
                 built.source_sha256 == receipt.source_sha256
-                    && (target == DevTarget::Strassen
-                        || !engine.is_empty() && engine == &built.engine_sha256)
-                    && (target == DevTarget::Engine
-                        || !executor.is_empty() && executor == &built.executor_sha256)
+                    && !engine.is_empty()
+                    && engine == &built.engine_sha256
             })
     }
 
@@ -300,12 +259,8 @@ impl Updates {
         };
         if self.reuse_build(target, &receipt) {
             receipt.reused = true;
-            if target != DevTarget::Strassen {
-                receipt.engine_sha256 = receipt.previous_engine_sha256.clone();
-            }
-            if target != DevTarget::Engine {
-                receipt.executor_sha256 = receipt.previous_executor_sha256.clone();
-            }
+            receipt.engine_sha256 = receipt.previous_engine_sha256.clone();
+            receipt.executor_sha256 = receipt.previous_engine_sha256.clone();
             self.set(|status| status.build = Some(receipt))?;
             return Ok(built);
         }
@@ -335,25 +290,17 @@ impl Updates {
         // Even a CUDA runtime converts some quantized weights to BF16 on the
         // host. Keep the other workspace crates incremental and quick to edit.
         // This override is confined to builds on dev rentals.
+        // Runtime ships embedded inside `cozy` (`cl-1359`): compile and swap `cozy` only.
         cmd.args([
             "build",
             "--locked",
             "--config",
             "profile.dev.package.tensorfs.opt-level=2",
+            "-p",
+            "cozy",
+            "--bin",
+            "cozy",
         ]);
-        if target != DevTarget::Strassen {
-            cmd.args(["-p", "cozy", "--bin", "cozy"]);
-        }
-        if target != DevTarget::Engine {
-            cmd.args([
-                "-p",
-                "cozy-runtime",
-                "--bin",
-                "cozy-runtime",
-                "--features",
-                "cozy-runtime/cuda",
-            ]);
-        }
         let compiling = std::time::Instant::now();
         let result = execute(cmd, &stop);
         receipt.compile_ms = compiling.elapsed().as_millis() as u64;
@@ -361,18 +308,13 @@ impl Updates {
         result?;
         self.set(|s| s.enter("checking build"))?;
         let bin = root.join("target/debug");
-        if target != DevTarget::Strassen {
-            let engine = product(BINARY, &bin.join("cozy"))?;
-            receipt.engine_sha256 = engine.sha256.clone();
-            if self.engine_digest() != engine.sha256 {
-                built.binary = Some(engine);
-            }
+        let engine = product(BINARY, &bin.join("cozy"))?;
+        receipt.engine_sha256 = engine.sha256.clone();
+        receipt.executor_sha256 = engine.sha256.clone();
+        if self.engine_digest() != engine.sha256 {
+            built.binary = Some(engine);
         }
-        if target != DevTarget::Engine {
-            let executor = product("cozy-runtime", &bin.join("cozy-runtime"))?;
-            receipt.executor_sha256 = executor.sha256.clone();
-            built.strassen = Some(executor);
-        }
+        built.strassen = None;
         self.set(|s| s.build = Some(receipt))?;
         Ok(built)
     }

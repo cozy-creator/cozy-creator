@@ -59,9 +59,9 @@ const DEFAULT_AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 90;
 
 #[cfg(windows)]
-const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama.exe", "cozy-llm.exe"];
+const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama.exe"];
 #[cfg(not(windows))]
-const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama", "cozy-llm"];
+const COMPANION_BIN_NAMES: &[&str] = &["cozy-llama"];
 
 /// Canonical MiniMax-H3 Qwen3-VL target layer (`l_out-49`, i.e., `outputs.hidden_states[50]`,
 /// pre-final-norm `[1, S, 5120]`).

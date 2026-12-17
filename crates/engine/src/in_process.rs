@@ -346,8 +346,6 @@ impl InProcessHost {
             service.hold_while(move || holding.holding());
             lifecycle.on_change(move || executions.notify_activity());
 
-            crate::native_executor::validate_env()
-                .map_err(|refusal| io::Error::new(io::ErrorKind::InvalidInput, refusal.to_string()))?;
             let updates = crate::machine::update::Updates::open(
                 paths.clone(),
                 service.engine.clone(),
@@ -482,9 +480,6 @@ impl InProcessHost {
                     updates.on_retire_native(Arc::new(move || {
                         pool.upgrade().map_or(Ok(()), |pool| pool.retire_native_executors())
                     }));
-                }
-                if let Err(error) = service.import_installed() {
-                    tracing::warn!("importing the installed environments: {error}");
                 }
             }
 
@@ -650,7 +645,6 @@ impl InProcessHost {
             let stopped_flag = stopped.clone();
             let service = runs.service.clone();
             let released = service.clone();
-            let parents = service.clone();
             let stop_service = service.clone();
             let warm = service;
             let home_for_idle = home_for_host.clone();
@@ -666,7 +660,6 @@ impl InProcessHost {
                         engine,
                         stopped_flag,
                         move || released.release_idle(),
-                        move || parents.release_parents(),
                         move || stop_service.stop(),
                         move || {
                             let has_pairing = pairing_for_idle.has_active();

@@ -108,16 +108,40 @@ pub(crate) fn check_metallib_header(path: &Path) -> Result<(), String> {
 /// and leave stale baked-in binaries behind.
 const STRASSEN_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Verifies a staged Strassen executable (`cozy-runtime`, `cozy-llama`, `cozy-llm`) before drain:
+/// Verifies a staged Strassen executable (`cozy-llama`) before drain:
 /// host OS/arch + glibc compatibility, then `<staged> --version` with `Stdio::null()` stdin and a
 /// 20-second timeout. `lib_dirs` are prepended to the dynamic loader path so single-binary updates
-/// can resolve already-installed sibling libraries (e.g. `libvarena.so`, `libllama.so`).
+/// can resolve already-installed sibling libraries (e.g. `libllama.so`, `libggml.so`).
 pub(crate) fn check_strassen_executable(path: &Path, lib_dirs: &[&Path]) -> Result<String, String> {
     check_native_header(path)?;
     probe_version_bounded(path, lib_dirs, STRASSEN_PROBE_TIMEOUT).map_err(|e| {
         match glibc_needed(path) {
             Some((need, have)) => format!("needs glibc {need}, this machine has {have}"),
             None => format!("{} does not answer --version: {e}", path.display()),
+        }
+    })
+}
+
+/// Verifies a `cozy-llama` binary by running `<path> --self-check` (plus `--require-gpu` when
+/// `require_gpu` is true) with `lib_dirs` on the loader search path.
+///
+/// Fails closed if `cozy-llama` was built without `--features llama`, if `libllama`/`libmtmd`/
+/// `libggml` fail to load, or (when `require_gpu` is true) if the CUDA backend reports zero
+/// visible GPUs (`cr-361`).
+pub(crate) fn check_cozy_llama_self_check(
+    path: &Path,
+    lib_dirs: &[&Path],
+    require_gpu: bool,
+) -> Result<String, String> {
+    check_native_header(path)?;
+    let mut args = vec![std::ffi::OsStr::new("--self-check")];
+    if require_gpu {
+        args.push(std::ffi::OsStr::new("--require-gpu"));
+    }
+    probe_command_bounded(path, &args, lib_dirs, STRASSEN_PROBE_TIMEOUT).map_err(|e| {
+        match glibc_needed(path) {
+            Some((need, have)) => format!("needs glibc {need}, this machine has {have}"),
+            None => format!("{} failed --self-check: {e}", path.display()),
         }
     })
 }

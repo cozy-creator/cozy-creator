@@ -1,8 +1,8 @@
 diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
-index 1cd81ee..27e4ed1 100644
+index 1cd81ee..4c6b98b 100644
 --- a/ggml/include/ggml-cuda.h
 +++ b/ggml/include/ggml-cuda.h
-@@ -33,6 +33,26 @@ GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backen
+@@ -33,6 +33,17 @@ GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backen
  // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
  GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type(void);
  
@@ -16,15 +16,6 @@ index 1cd81ee..27e4ed1 100644
 +    void * ctx;
 +} ggml_backend_cuda_allocator;
 +GGML_BACKEND_API void ggml_backend_cuda_set_allocator(int device, const ggml_backend_cuda_allocator * allocator);
-+
-+// A CUDA buffer type whose buffers the caller places: alloc_n gets every tensor of an allocation before any is placed
-+// and returns their buffer, made of ggml_backend_cuda_buffer_from_ptr buffers (several: ggml_backend_multi_buffer_alloc_buffer).
-+typedef ggml_backend_buffer_t (*ggml_backend_cuda_place_fn)(void * ctx, ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
-+GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type_placed(int device, ggml_backend_cuda_place_fn alloc_n, void * ctx);
-+// A buffer of `buft` (a CUDA buffer type) over `size` bytes at `ptr` that the caller owns and fills: ggml writes nothing
-+// there on its own, and calls release(release_ctx) when it frees the buffer.
-+GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_cuda_buffer_from_ptr(ggml_backend_buffer_type_t buft, void * ptr, size_t size,
-+                                                                          void (*release)(void *), void * release_ctx);
 +
  GGML_BACKEND_API int  ggml_backend_cuda_get_device_count(void);
  GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char * description, size_t description_size);
@@ -53,7 +44,7 @@ index a5b13d6..32d8c1f 100644
  #endif
          }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 42e2d77..6ab9062 100644
+index 42e2d77..8ef31a4 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -201,8 +201,33 @@ static int ggml_cuda_op_offload_min_batch() {
@@ -162,16 +153,12 @@ index 42e2d77..6ab9062 100644
              }
          }
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
-@@ -1032,15 +1073,26 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1032,15 +1073,16 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
  struct ggml_backend_cuda_buffer_context {
      int device;
      void * dev_ptr = nullptr;
 +    size_t size = 0;
      std::string name;
-+    // the caller's memory (ggml_backend_cuda_buffer_from_ptr): released through it, never written on ggml's own
-+    void (*release)(void *) = nullptr;
-+    void * release_ctx = nullptr;
-+    bool external = false;
  
 -    ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
 -        device(device), dev_ptr(dev_ptr),
@@ -182,36 +169,11 @@ index 42e2d77..6ab9062 100644
  
      ~ggml_backend_cuda_buffer_context() {
 -        CUDA_CHECK(cudaFree(dev_ptr));
-+        if (external) {
-+            if (release) {
-+                release(release_ctx);
-+            }
-+            return;
-+        }
 +        CUDA_CHECK(ggml_cuda_device_free(dev_ptr, size, device));
      }
  };
  
-@@ -1066,7 +1118,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
-         return GGML_STATUS_SUCCESS;
-     }
- 
--    if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-+    if (!ctx->external && ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-         // initialize padding to 0 to avoid possible NaN values
-         const size_t original_size = ggml_nbytes(tensor);
-         const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
-@@ -1276,6 +1328,9 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
- struct ggml_backend_cuda_buffer_type_context {
-     int device;
-     std::string name;
-+    // a placed buffer type's (ggml_backend_cuda_buffer_type_placed)
-+    ggml_backend_cuda_place_fn place = nullptr;
-+    void * place_ctx = nullptr;
- };
- 
- static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
-@@ -1302,7 +1357,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
+@@ -1302,7 +1344,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
          return nullptr;
      }
  
@@ -220,47 +182,3 @@ index 42e2d77..6ab9062 100644
  
      return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
  }
-@@ -1369,6 +1424,43 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
-     return &ggml_backend_cuda_buffer_types[device];
- }
- 
-+static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_placed_alloc_n(ggml_backend_buffer_type_t buft, ggml_tensor ** tensors, int n_tensors) {
-+    ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
-+    return ctx->place(ctx->place_ctx, buft, tensors, n_tensors);
-+}
-+
-+static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_placed_alloc(ggml_backend_buffer_type_t buft, size_t size) {
-+    GGML_UNUSED(size);
-+    GGML_LOG_ERROR("%s: a placed buffer type allocates only its tensors (alloc_buffer_n)\n", ggml_backend_buft_name(buft));
-+    return nullptr;
-+}
-+
-+ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type_placed(int device, ggml_backend_cuda_place_fn alloc_n, void * ctx) {
-+    if (device < 0 || device >= ggml_backend_cuda_get_device_count() || alloc_n == nullptr) {
-+        return nullptr;
-+    }
-+    ggml_backend_buffer_type_i iface = ggml_backend_cuda_buffer_type_interface;
-+    iface.alloc_buffer   = ggml_backend_cuda_buffer_type_placed_alloc;
-+    iface.alloc_buffer_n = ggml_backend_cuda_buffer_type_placed_alloc_n;
-+    auto * buft_ctx = new ggml_backend_cuda_buffer_type_context{device, GGML_CUDA_NAME + std::to_string(device) + "_Placed", alloc_n, ctx};
-+    return new ggml_backend_buffer_type{
-+        /* .iface    = */ iface,
-+        /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
-+        /* .context  = */ buft_ctx,
-+    };
-+}
-+
-+ggml_backend_buffer_t ggml_backend_cuda_buffer_from_ptr(ggml_backend_buffer_type_t buft, void * ptr, size_t size,
-+                                                         void (*release)(void *), void * release_ctx) {
-+    GGML_ASSERT(ggml_backend_buft_is_cuda(buft));
-+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
-+    auto * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, ptr, size);
-+    ctx->external    = true;
-+    ctx->release     = release;
-+    ctx->release_ctx = release_ctx;
-+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
-+}
-+
- // Communication context for multi-GPU AllReduce during tensor parallelism.
- //
- // Created once per meta backend instance.  Resources for the selected mode

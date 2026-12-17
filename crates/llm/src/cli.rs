@@ -1,10 +1,10 @@
-//! Native zero-Python `cozy-llama` executor binary (also shipped under the temporary `cozy-llm`
-//! compatibility alias).
+//! Native zero-Python `cozy-llama` executor binary.
 //!
 //! Modes:
 //! 1. **Engine executor-api IPC seam**: `cozy-llama --connect <ENDPOINT> --root <dir>` (or `--socket <path> --root <dir>`, or `--listen <path> --root <dir>`)
 //! 2. **Standalone generation & benchmark**: `cozy-llama --generate (--store <dir> [--header <sha256>] | --gguf <path>) [--mmproj <path>] --prompt "..." --max-tokens 64 --temperature 0.0`
 //! 3. **CPU metadata inspection**: `cozy-llama --inspect-store <dir> --header <sha256>`
+//! 4. **Runtime self-check**: `cozy-llama --self-check [--require-gpu] [--json]`
 
 #![forbid(unsafe_code)]
 
@@ -173,6 +173,16 @@ struct Cli {
     #[arg(long)]
     no_varena: bool,
 
+    /// Verify this binary was built with `--features llama` + `libmtmd` and can load its shared
+    /// libraries (safe on CPU-only CI runners without `libcuda.so.1` or GPU hardware unless
+    /// `--require-gpu` is also passed).
+    #[arg(long)]
+    self_check: bool,
+
+    /// With `--self-check`, also verify the GPU backend reports at least one usable device.
+    #[arg(long, requires = "self_check")]
+    require_gpu: bool,
+
     /// Print structured JSON summary (text, tokens, timings, varena stats) to stdout.
     #[arg(long)]
     json: bool,
@@ -185,6 +195,38 @@ pub fn run() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
+
+    if cli.self_check {
+        match crate::ffi::self_check(cli.require_gpu) {
+            Ok(report) => {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&report).expect("serialize self-check report")
+                    );
+                } else {
+                    let devices = report
+                        .cuda_devices
+                        .map(|n| format!(" cuda_devices={n}"))
+                        .unwrap_or_default();
+                    println!(
+                        "cozy-llama {} self-check ok (llama={} mtmd={} backend={} tensor_overhead={}{})",
+                        report.version,
+                        report.llama,
+                        report.mtmd,
+                        report.backend,
+                        report.tensor_overhead,
+                        devices
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("self-check failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     if cli.generate {
         match run_generate(&cli) {
@@ -213,7 +255,7 @@ pub fn run() -> ExitCode {
 
     if cli.connect.is_none() && cli.listen.is_none() {
         eprintln!(
-            "error: provide --connect/--socket <endpoint> (Engine executor-api seam), --listen <path>, --generate (--store <dir> | --gguf <path>) --prompt \"...\", or --inspect-store <dir> --header <sha256>"
+            "error: provide --connect/--socket <endpoint> (Engine executor-api seam), --listen <path>, --self-check, --generate (--store <dir> | --gguf <path>) --prompt \"...\", or --inspect-store <dir> --header <sha256>"
         );
         return ExitCode::from(2);
     }
@@ -760,5 +802,25 @@ mod tests {
         assert!(cli.multi_client);
         assert_eq!(cli.max_loaded, Some(8));
         assert_eq!(cli.max_vram_bytes, Some(73_014_444_032));
+    }
+
+    #[test]
+    fn clap_parses_self_check_flags_and_rejects_stub_build() {
+        let cli = Cli::try_parse_from(["cozy-llama", "--self-check"]).expect("parse --self-check");
+        assert!(cli.self_check);
+        assert!(!cli.require_gpu);
+
+        let cli_gpu = Cli::try_parse_from(["cozy-llama", "--self-check", "--require-gpu", "--json"])
+            .expect("parse --self-check --require-gpu --json");
+        assert!(cli_gpu.self_check);
+        assert!(cli_gpu.require_gpu);
+        assert!(cli_gpu.json);
+
+        #[cfg(not(feature = "llama"))]
+        {
+            let err = crate::ffi::self_check(false)
+                .expect_err("stub build without --features llama must fail self-check");
+            assert!(err.contains("--features llama"), "unexpected error: {err}");
+        }
     }
 }

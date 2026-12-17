@@ -8,7 +8,7 @@ use crate::{
 };
 pub(crate) use executor_api::{
     Answer, Binding, ByteGrant, CallInterface, CallProgress, Cancel, CheckpointItem,
-    Command, Construction, Event, Fork, Frame, Hello, InputFile, InputMetadata, Invoke, Kind, Load,
+    Command, Construction, Event, Frame, Hello, InputFile, InputMetadata, Invoke, Kind, Load,
     Map, MemoSettings, ModelNeed, ModelPrefetch, OpenLane, Outcome, Output, PrepareRequest,
     Preview, Publish, Request, SavedFile, StageMemoStore, Start, RESULT_DOCUMENT,
 };
@@ -359,8 +359,6 @@ impl LaneStreamRegistry {
 
 pub(crate) struct DeviceExecutor {
     child: Option<Child>,
-    /// Forked from an import-only executor (`fork/1`), which is its parent and reaps it.
-    forked: bool,
     /// Attached as an additional concurrent lane on a shared node-wide `cozy-runtime` daemon
     /// (`Command::OpenLane`). Dropping/terminating a lane closes ONLY its lane IPC socket and
     /// never kills the shared node daemon process.
@@ -606,14 +604,6 @@ impl Cancellation {
     }
 }
 
-pub(crate) enum Forked {
-    Ready(Box<DeviceExecutor>),
-    /// No process was made; the configuration is free for a spawn.
-    Refused(Box<ExecutorConfig>, String),
-    /// The parent's channel failed (it died): no process was made, and it forks no more.
-    Lost(Box<ExecutorConfig>, String),
-}
-
 /// An exit status from its code.
 fn exit_status(code: i32) -> ExitStatus {
     #[cfg(unix)]
@@ -688,10 +678,6 @@ fn scope(config: &ExecutorConfig) -> io::Result<Option<Arc<platform::contain::Sc
         Err(error) if error.is_unsupported() => Ok(None),
         Err(error) => Err(error.into()),
     }
-}
-
-fn parent_of(pid: u32) -> io::Result<u32> {
-    Ok(platform::process::parent_of(pid)?)
 }
 
 /// The executor's end of the channel is gone: a write broke or no reply came.
@@ -981,63 +967,6 @@ impl DeviceExecutor {
         Self::connect(config, listener, launched, on_birth)
     }
 
-    /// An executor forked from this import-only one (`fork/1`), its imports done. It dials
-    /// its own seam and is checked exactly as a spawned one is, with this process as its
-    /// parent. Refused (no process exists) gives the configuration back for a spawn.
-    pub(crate) fn fork(
-        &mut self,
-        config: ExecutorConfig,
-        on_birth: impl FnOnce(&Birth, &Cancellation) -> io::Result<()>,
-    ) -> io::Result<Forked> {
-        let (listener, environment) = endpoint(&config)?;
-        let scope = scope(&config)?;
-        let mut forked = environment.clone();
-        if let Some((name, token)) = scope.as_deref().and_then(platform::contain::Scope::environment) {
-            forked.insert(name.into(), token.into());
-        }
-        let reply = self.command(
-            &Command::Fork(Fork {
-                socket: config.socket.clone(),
-                root: config.root.clone(),
-                environment: forked,
-            }),
-            &mut Baseline,
-        );
-        let pid = match reply {
-            Ok(reply) if reply.ok && reply.hello.pid != 0 => reply.hello.pid,
-            refused => {
-                drop(listener);
-                fs::remove_file(&config.socket)?;
-                // A child the parent made before its channel failed carries the token too.
-                if let Err(error) = scope.as_deref().map_or(Ok(0), platform::contain::Scope::end) {
-                    tracing::warn!("refused fork's scope not ended: {error}");
-                }
-                return Ok(match refused {
-                    Ok(reply) => Forked::Refused(
-                        Box::new(config),
-                        format!("{}: {}", reply.code, reply.detail),
-                    ),
-                    Err(error) => Forked::Lost(Box::new(config), error.to_string()),
-                });
-            }
-        };
-        // A fork starts in its parent's cgroup: move it into its own before it dials, so
-        // ending it never touches the import-only parent. A token came with its environment.
-        if let Some(scope) = &scope {
-            scope.adopt(pid)?;
-        }
-        let launched = Unready {
-            pid,
-            parent: self.birth.pid,
-            child: None,
-            exact: None,
-            birth: None,
-            scope,
-        };
-        Self::connect(config, listener, launched, on_birth)
-            .map(|executor| Forked::Ready(Box::new(executor)))
-    }
-
     /// Wait for the launched process to dial or end, prove the connection is that process,
     /// and take its Hello. Until then every early return kills and reaps it: nothing
     /// authored has run, so no measurement is needed to end it.
@@ -1054,12 +983,6 @@ impl DeviceExecutor {
             .with_scope(unready.scope.clone());
         unready.exact = Some(exact.try_clone()?);
         unready.birth = Some(birth.clone());
-        if unready.child.is_none() && parent_of(pid)? != unready.parent {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "forked executor is not a child of the process it was forked from",
-            ));
-        }
         let cancellation = Cancellation {
             enabled: Arc::new(Mutex::new(true)),
             exact: Arc::new(exact.try_clone()?),
@@ -1093,7 +1016,6 @@ impl DeviceExecutor {
         let stderr_root = config.root.clone();
         let mut executor = Self {
             child: None,
-            forked: unready.child.is_none(),
             lane_attached: false,
             lane_streams: lane_streams.clone(),
             lane_registration: None,
@@ -1231,7 +1153,6 @@ impl DeviceExecutor {
         let token = self.lane_streams.register(stream.try_clone()?);
         let mut lane = Self {
             child: None,
-            forked: false,
             lane_attached: true,
             lane_streams: LaneStreamRegistry::default(),
             lane_registration: Some((self.lane_streams.clone(), token)),
@@ -1700,7 +1621,6 @@ impl DeviceExecutor {
         Ending {
             exact: self.exact.try_clone().map_err(io::Error::from),
             child: self.child.take(),
-            forked: std::mem::take(&mut self.forked),
             lane_attached: std::mem::take(&mut self.lane_attached),
             retained: std::mem::take(&mut self.retained),
             socket: std::mem::take(&mut self.socket),
@@ -1712,7 +1632,7 @@ impl DeviceExecutor {
 #[cfg(test)]
 impl DeviceExecutor {
     /// Builds a minimal `DeviceExecutor` backed by a real child process and optional `retained`
-    /// drop hooks, for unit tests that exercise `Zygote` lifecycle and teardown ordering.
+    /// drop hooks, for unit tests that exercise executor lifecycle and teardown ordering.
     pub(crate) fn stub_for_test(child: Child, mut retained: Vec<Box<dyn Send>>) -> io::Result<Self> {
         let birth = Birth::of(child.id())?;
         let exact = Exact::open(&birth)?
@@ -1731,7 +1651,6 @@ impl DeviceExecutor {
         };
         Ok(Self {
             child: Some(child),
-            forked: false,
             lane_attached: false,
             lane_streams: LaneStreamRegistry::default(),
             lane_registration: None,
@@ -1826,7 +1745,6 @@ fn end_channel_at_exit(
 struct Ending {
     exact: io::Result<Exact>,
     child: Option<Child>,
-    forked: bool,
     lane_attached: bool,
     retained: Vec<Box<dyn Send>>,
     socket: PathBuf,
@@ -1885,7 +1803,7 @@ impl Ending {
             let _ = exact.kill();
         }
         // Followers (degree > 1) stay in the leader's group and are ended too.
-        let mut ended = match reap_group(exact, self.child.take()) {
+        let ended = match reap_group(exact, self.child.take()) {
             Ok(ended) => ended,
             Err(error) => {
                 // Stuck in the kernel: what it retains goes once it exits, if ever.
@@ -1909,9 +1827,6 @@ impl Ending {
                 return Err(error);
             }
         };
-        if self.forked {
-            ended.status = zombie_status(exact.birth()).unwrap_or(ended.status);
-        }
         if !self.socket.as_os_str().is_empty() {
             let _ = fs::remove_file(&self.socket);
         }
@@ -1930,7 +1845,6 @@ impl Ending {
 impl Drop for DeviceExecutor {
     fn drop(&mut self) {
         if self.child.is_none()
-            && !self.forked
             && !self.lane_attached
             && self.retained.is_empty()
         {
@@ -2489,7 +2403,6 @@ mod tests {
         };
         let executor = DeviceExecutor {
             child: None,
-            forked: false,
             lane_attached: true,
             lane_streams: LaneStreamRegistry::default(),
             lane_registration: None,
@@ -2703,7 +2616,6 @@ mod tests {
         };
         let mut executor = DeviceExecutor {
             child: Some(child),
-            forked: false,
             lane_attached: false,
             lane_streams: LaneStreamRegistry::default(),
             lane_registration: None,
