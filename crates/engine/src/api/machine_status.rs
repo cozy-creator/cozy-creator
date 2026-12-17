@@ -222,6 +222,8 @@ struct Held {
     drive: Option<f64>,
     serving: u32,
     nvlink: bool,
+    interconnect: Option<v1::InterconnectClass>,
+    dedicated_te_gpus: Vec<i32>,
     /// The caller's lists' runs (`ahead`), never among `runs`: their states, and their downloads in its activity.
     ahead: Vec<v1::RunState>,
 }
@@ -269,6 +271,8 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
             drive: crate::estimate::drive(service),
             serving: service.pool().map_or(0, |pool| pool.serving_width() as u32),
             nvlink: service.pool().is_some_and(|pool| pool.hardware_class().1),
+            interconnect: service.pool().map(|pool| pool.interconnect()),
+            dedicated_te_gpus: service.pool().map_or_else(Vec::new, |pool| pool.dedicated_te_gpus()),
             ahead: {
                 let listed = crate::ahead::listed(&reader);
                 let mut states = listed.iter().filter_map(|id| runs.listed_state(actor, id).ok()).collect();
@@ -367,7 +371,7 @@ fn host() -> &'static (String, u64) {
 }
 
 fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) -> v1::StatusFrame {
-    let Held { runs, environments, warm, models, mut memory, lost, mut out, queue, times, link, drive, serving, nvlink, mut ahead } = held;
+    let Held { runs, environments, warm, models, mut memory, lost, mut out, queue, times, link, drive, serving, nvlink, interconnect, dedicated_te_gpus, mut ahead } = held;
     let (updates, lifecycle) = (&identity.updates, &identity.lifecycle);
     let activity = crate::activity::listed(|id| runs.iter().any(|run| run.id == id) || ahead.iter().any(|own| own.id == id));
     crate::ahead::progress(&mut ahead, &activity);
@@ -466,6 +470,8 @@ fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) 
         drive_bytes_per_s: drive,
         serving_gpus: serving,
         nvlink,
+        interconnect,
+        dedicated_te_gpus,
         ahead,
         ..base
     }

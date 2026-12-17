@@ -23,6 +23,7 @@
 
 use strassen::ctx::StepCtx;
 use strassen::graph::{StepGraph, geometry_hash};
+use strassen::internal::dist::UlyssesPlan;
 use strassen::nn::{
     self, AttnSpec, Attention, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode,
 };
@@ -302,6 +303,8 @@ impl MultiheadAttention {
         attn_bias: Option<&Tensor>,
         layer_idx: usize,
         allow_ulysses: bool,
+        global_seq_q: Option<usize>,
+        global_seq_kv: Option<usize>,
     ) -> strassen::Result<Tensor> {
         let b = q_in.dim(0)?;
         let sq = q_in.dim(1)?;
@@ -347,6 +350,14 @@ impl MultiheadAttention {
                 } else {
                     UlyssesMode::Disabled
                 });
+            if allow_ulysses {
+                if let Some(gq) = global_seq_q {
+                    spec = spec.with_global_seq(gq);
+                }
+                if let Some(gkv) = global_seq_kv {
+                    spec = spec.with_global_kv_seq(gkv);
+                }
+            }
             if let Some(bias) = attn_bias {
                 spec = spec.with_row_bias(bias);
             }
@@ -413,9 +424,9 @@ impl TransformerEncoderBlock {
             let (ff_shift, ff_scale, ff_gate) = (&parts[3], &parts[4], &parts[5]);
 
             let h_sa = self.attn_norm.forward_adaln(s, x, sa_shift, sa_scale)?;
-            let out_sa = self
-                .attn
-                .forward(s, &h_sa, &h_sa, Some(rope), Some(rope), attn_bias, layer_idx, false)?;
+            let out_sa = self.attn.forward(
+                s, &h_sa, &h_sa, Some(rope), Some(rope), attn_bias, layer_idx, false, None, None,
+            )?;
             nn::gate_residual_in_place(s, x, &out_sa, Some(sa_gate))?;
 
             let h_ff = self.ff_norm.forward_adaln(s, x, ff_shift, ff_scale)?;
@@ -538,6 +549,8 @@ impl FusedTransformerDecoderBlock {
         aud_rope: Option<&RopeTable>,
         text_attn_bias: Option<&Tensor>,
         block_idx: usize,
+        global_vis_seq: usize,
+        global_aud_seq: usize,
     ) -> strassen::Result<()> {
         ctx.scope(|s| {
             let mut vis = vis;
@@ -556,7 +569,16 @@ impl FusedTransformerDecoderBlock {
                     .self_attention_norm
                     .forward_adaln(s, v, &vp[0], &vp[1])?;
                 let out_sa = self.video_dec_block.self_attention.forward(
-                    s, &h_sa, &h_sa, Some(vr), Some(vr), None, block_idx, true,
+                    s,
+                    &h_sa,
+                    &h_sa,
+                    Some(vr),
+                    Some(vr),
+                    None,
+                    block_idx,
+                    true,
+                    Some(global_vis_seq),
+                    Some(global_vis_seq),
                 )?;
                 nn::gate_residual_in_place(s, v, &out_sa, Some(&vp[2]))?;
 
@@ -565,7 +587,7 @@ impl FusedTransformerDecoderBlock {
                     .cross_attention_norm
                     .forward_adaln(s, v, &vp[3], &vp[4])?;
                 let vis_out_t = self.video_dec_block.cross_attention.forward(
-                    s, &vis_pre_ca, tv, None, None, text_attn_bias, block_idx, false,
+                    s, &vis_pre_ca, tv, None, None, text_attn_bias, block_idx, false, None, None,
                 )?;
                 vis_saved = Some((
                     vis_pre_ca,
@@ -590,7 +612,16 @@ impl FusedTransformerDecoderBlock {
                     .self_attention_norm
                     .forward_adaln(s, a, &ap[0], &ap[1])?;
                 let out_sa = self.audio_dec_block.self_attention.forward(
-                    s, &h_sa, &h_sa, Some(ar), Some(ar), None, block_idx, false,
+                    s,
+                    &h_sa,
+                    &h_sa,
+                    Some(ar),
+                    Some(ar),
+                    None,
+                    block_idx,
+                    true,
+                    Some(global_aud_seq),
+                    Some(global_aud_seq),
                 )?;
                 nn::gate_residual_in_place(s, a, &out_sa, Some(&ap[2]))?;
 
@@ -599,7 +630,7 @@ impl FusedTransformerDecoderBlock {
                     .cross_attention_norm
                     .forward_adaln(s, a, &ap[3], &ap[4])?;
                 let aud_out_t = self.audio_dec_block.cross_attention.forward(
-                    s, &aud_pre_ca, ta, None, None, text_attn_bias, block_idx, false,
+                    s, &aud_pre_ca, ta, None, None, text_attn_bias, block_idx, false, None, None,
                 )?;
                 nn::gate_residual_in_place(s, a, &aud_out_t, Some(&ap[5]))?;
 
@@ -666,10 +697,28 @@ impl FusedTransformerDecoderBlock {
                         (None, None)
                     };
                     let vis_from_aud = self.va_cross_attention.forward(
-                        s, &vis_for_va, &aud_pre_ca, rq_v, rk_a, None, block_idx, false,
+                        s,
+                        &vis_for_va,
+                        &aud_pre_ca,
+                        rq_v,
+                        rk_a,
+                        None,
+                        block_idx,
+                        true,
+                        Some(global_vis_seq),
+                        Some(global_aud_seq),
                     )?;
                     let aud_from_vis = self.av_cross_attention.forward(
-                        s, &aud_for_av, vis_pre_ca, rk_a, rq_v, None, block_idx, false,
+                        s,
+                        &aud_for_av,
+                        vis_pre_ca,
+                        rk_a,
+                        rq_v,
+                        None,
+                        block_idx,
+                        true,
+                        Some(global_aud_seq),
+                        Some(global_vis_seq),
                     )?;
 
                     // Swapped gates when `cross_gates == true`:
@@ -1432,8 +1481,8 @@ impl Kandinsky6Dit {
                 )
             };
 
-        // 2. Streamed fused CrossDiT blocks with StepGraph capture (only enabled when persistent
-        //    fixed-VA `work` buffers are provided, avoiding stale scratch-VA graph replay!).
+        // 2. Streamed fused CrossDiT blocks with optional StepGraph capture (single-GPU) or
+        //    transparent 1x..8x Ulysses Sequence Parallelism across video & audio streams.
         let v_tok = vis_ref.as_deref().map_or(0, |t| t.dim(1).unwrap_or(0));
         let a_tok = aud_ref.as_deref().map_or(0, |t| t.dim(1).unwrap_or(0));
         let b_dim = vis_ref
@@ -1441,45 +1490,158 @@ impl Kandinsky6Dit {
             .or(aud_ref.as_deref())
             .map_or(1, |t| t.dim(0).unwrap_or(1));
         let txt_len = projected_text.video_text.dim(1)?;
-        let geom_hash = geometry_hash(&[
-            b_dim,
-            v_tok,
-            a_tok,
-            txt_len,
-            self.config.model_dim,
-            self.config.model_dim_a,
-            usize::from(text_attn_bias.is_some()),
-            usize::from(visual_token_type_ids.is_some()),
-        ]);
 
-        let active_graphs = if has_work { graphs } else { None };
-        self.blocks
-            .for_each_with_geometry(ctx, geom_hash, active_graphs, |s, idx, blk| {
-                blk.forward_in_place(
-                    s,
-                    vis_ref.as_deref_mut(),
-                    aud_ref.as_deref_mut(),
-                    v_te_ref,
-                    a_te_ref,
-                    v_tm_ref,
-                    a_tm_ref,
-                    vis_rope,
-                    aud_rope,
-                    text_attn_bias,
-                    idx,
-                )
-            })?;
+        let dist_pg = ctx
+            .dist()
+            .filter(|pg| pg.is_distributed() && b_dim == 1)
+            .cloned();
+
+        let (gathered_vis, gathered_aud) = if let Some(ref pg) = dist_pg {
+            let world_size = pg.world_size();
+            let rank = pg.rank();
+            let v_plan = if v_tok > 0 {
+                Some(UlyssesPlan::new(
+                    world_size,
+                    v_tok,
+                    self.config.num_heads(),
+                    self.config.head_dim(),
+                )?)
+            } else {
+                None
+            };
+            let a_plan = if a_tok > 0 {
+                Some(UlyssesPlan::new(
+                    world_size,
+                    a_tok,
+                    self.config.num_heads_a(),
+                    self.config.head_dim_a(),
+                )?)
+            } else {
+                None
+            };
+
+            let mut vis_local = match (vis_ref.as_deref(), v_plan.as_ref()) {
+                (Some(v), Some(vp)) => Some(
+                    v.narrow(1, vp.seq_offset(rank), vp.seq_count(rank))?
+                        .contiguous(ctx)?,
+                ),
+                _ => None,
+            };
+            let mut aud_local = match (aud_ref.as_deref(), a_plan.as_ref()) {
+                (Some(a), Some(ap)) => Some(
+                    a.narrow(1, ap.seq_offset(rank), ap.seq_count(rank))?
+                        .contiguous(ctx)?,
+                ),
+                _ => None,
+            };
+            let vis_rope_local = match (vis_rope, v_plan.as_ref()) {
+                (Some(vr), Some(vp)) => {
+                    let s0 = vp.seq_offset(rank);
+                    Some(vr.slice(s0..s0 + vp.seq_count(rank))?)
+                }
+                _ => None,
+            };
+            let aud_rope_local = match (aud_rope, a_plan.as_ref()) {
+                (Some(ar), Some(ap)) => {
+                    let s0 = ap.seq_offset(rank);
+                    Some(ar.slice(s0..s0 + ap.seq_count(rank))?)
+                }
+                _ => None,
+            };
+
+            let geom_hash = geometry_hash(&[
+                b_dim,
+                v_tok,
+                a_tok,
+                world_size,
+                rank,
+                txt_len,
+                self.config.model_dim,
+                self.config.model_dim_a,
+                usize::from(text_attn_bias.is_some()),
+                usize::from(visual_token_type_ids.is_some()),
+            ]);
+
+            // Disable CUDA graph capture around NCCL Ulysses collectives.
+            self.blocks
+                .for_each_with_geometry(ctx, geom_hash, None, |s, idx, blk| {
+                    blk.forward_in_place(
+                        s,
+                        vis_local.as_mut(),
+                        aud_local.as_mut(),
+                        v_te_ref,
+                        a_te_ref,
+                        v_tm_ref,
+                        a_tm_ref,
+                        vis_rope_local.as_ref(),
+                        aud_rope_local.as_ref(),
+                        text_attn_bias,
+                        idx,
+                        v_tok,
+                        a_tok,
+                    )
+                })?;
+
+            let v_full = match (vis_local.as_ref(), v_plan.as_ref()) {
+                (Some(vl), Some(vp)) => {
+                    Some(ctx.all_gather_sequence_ragged_dim(vl, 1, vp.seq_counts())?)
+                }
+                _ => None,
+            };
+            let a_full = match (aud_local.as_ref(), a_plan.as_ref()) {
+                (Some(al), Some(ap)) => {
+                    Some(ctx.all_gather_sequence_ragged_dim(al, 1, ap.seq_counts())?)
+                }
+                _ => None,
+            };
+            (v_full, a_full)
+        } else {
+            let geom_hash = geometry_hash(&[
+                b_dim,
+                v_tok,
+                a_tok,
+                txt_len,
+                self.config.model_dim,
+                self.config.model_dim_a,
+                usize::from(text_attn_bias.is_some()),
+                usize::from(visual_token_type_ids.is_some()),
+            ]);
+
+            let active_graphs = if has_work { graphs } else { None };
+            self.blocks
+                .for_each_with_geometry(ctx, geom_hash, active_graphs, |s, idx, blk| {
+                    blk.forward_in_place(
+                        s,
+                        vis_ref.as_deref_mut(),
+                        aud_ref.as_deref_mut(),
+                        v_te_ref,
+                        a_te_ref,
+                        v_tm_ref,
+                        a_tm_ref,
+                        vis_rope,
+                        aud_rope,
+                        text_attn_bias,
+                        idx,
+                        v_tok,
+                        a_tok,
+                    )
+                })?;
+            (None, None)
+        };
+
+        let final_vis = gathered_vis.as_ref().or(vis_ref.as_deref());
+        let final_aud = gathered_aud.as_ref().or(aud_ref.as_deref());
 
         // 3. Output heads (`OutLayerVideo` & double-LN `OutLayerAudio`) + optional PiFlow grid reshape.
         let (raw_video, raw_audio) = self.shared.with_pinned(ctx, |sh| {
             let v_out = if let (Some(v), Some([tp, hp, wp]), Some(tm_v)) =
-                (vis_ref.as_deref(), vis_grid, v_tm_ref)
+                (final_vis, vis_grid, v_tm_ref)
             {
                 Some(sh.out_layer.forward(ctx, v, tm_v, tp, hp, wp)?)
             } else {
                 None
             };
-            let a_out = if let (Some(a), Some(tm_a)) = (aud_ref.as_deref(), a_tm_ref) {
+            let a_out = if let (Some(a), Some(tm_a)) = (final_aud, a_tm_ref) {
                 Some(sh.audio_out_layer.forward(ctx, a, tm_a)?)
             } else {
                 None

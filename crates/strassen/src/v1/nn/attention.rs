@@ -836,19 +836,669 @@ impl Attention {
             } else {
                 (ctx.alloc([b, s_q, h_q, d], out.dtype())?, true)
             };
-            let out_t_va = cuda.resolve_va(&out_target)?;
-            pg.ulysses_cross_sdpa_bf16(
-                ctx.engine(),
-                cuda.resolve_va(&q_c)?,
-                cuda.resolve_va(&k_c)?,
-                cuda.resolve_va(&v_c)?,
-                out_t_va,
+
+            let policy = ctx.attn_policy();
+            let eff_prefix = if spec.protected_prefix_tokens > 0 {
+                spec.protected_prefix_tokens
+            } else {
+                policy.protected_prefix
+            };
+            let resolved_backend = policy.effective_backend(
+                ctx.engine().arch(),
+                spec.layer_idx,
+                spec.step_idx,
+                spec.total_steps,
                 global_seq_q,
-                global_seq_kv,
-                h_q,
-                d,
-                scale,
+                eff_prefix,
+                spec.is_exact_layer,
             )?;
+            let arch = ctx.engine().arch();
+            let max_h_local = cross_plan.head_count(pg.rank());
+
+            #[derive(Clone, Copy)]
+            enum UlyssesLocalPlan {
+                AttnFwd { mode: i32, ws_bytes: usize },
+                LegacyInt8Dense { ws_bytes: usize },
+                SolAttnFwd { mode: i32, ws_bytes: usize, prefix_clamped: usize },
+                LegacySolInt8 { ws_bytes: usize, prefix_clamped: usize },
+                Attn4 { padded_k: usize, q_groups: usize, k_blocks: usize },
+                Dense,
+            }
+
+            let mut local_plan = UlyssesLocalPlan::Dense;
+            if d == 128 && max_h_local > 0 && global_seq_q > 0 && global_seq_kv > 0 {
+                use crate::kernels::abi::StrassenAttnDesc;
+                match resolved_backend {
+                    AttentionBackend::Int8Dense => {
+                        if cuda.ops().has_attn_fwd() {
+                            let ws_bytes = cuda.ops().attn_workspace_bytes(
+                                1,
+                                max_h_local as i32,
+                                global_seq_q as i32,
+                                global_seq_kv as i32,
+                                d as i32,
+                                StrassenAttnDesc::MODE_INT8_DENSE,
+                            )?;
+                            local_plan = UlyssesLocalPlan::AttnFwd {
+                                mode: StrassenAttnDesc::MODE_INT8_DENSE,
+                                ws_bytes,
+                            };
+                        } else if cuda.ops().has_int8_attn() {
+                            let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
+                                1,
+                                max_h_local as i32,
+                                global_seq_q as i32,
+                                global_seq_kv as i32,
+                                d as i32,
+                                false,
+                                false,
+                            )?;
+                            local_plan = UlyssesLocalPlan::LegacyInt8Dense { ws_bytes };
+                        } else {
+                            static WARN_MISSING_INT8_ULYSSES: Once = Once::new();
+                            handle_missing_attn_sidecar_symbol(
+                                resolved_backend,
+                                "strassen_attn_fwd",
+                                arch,
+                                policy.explicit_backend,
+                                &WARN_MISSING_INT8_ULYSSES,
+                            )?;
+                        }
+                    }
+                    AttentionBackend::Sage2Fp8 => {
+                        if !arch.spec().has_wgmma {
+                            static WARN_SAGE2_ULYSSES_NON_SM90: Once = Once::new();
+                            handle_unimplemented_attn_backend(
+                                resolved_backend,
+                                "Sage2Fp8 WGMMA attention requires Hopper sm_90a",
+                                arch,
+                                policy.explicit_backend,
+                                &WARN_SAGE2_ULYSSES_NON_SM90,
+                            )?;
+                        } else if cuda.ops().has_attn_fwd() {
+                            let ws_bytes = cuda.ops().attn_workspace_bytes(
+                                1,
+                                max_h_local as i32,
+                                global_seq_q as i32,
+                                global_seq_kv as i32,
+                                d as i32,
+                                StrassenAttnDesc::MODE_SAGE2_FP8,
+                            )?;
+                            local_plan = UlyssesLocalPlan::AttnFwd {
+                                mode: StrassenAttnDesc::MODE_SAGE2_FP8,
+                                ws_bytes,
+                            };
+                        } else {
+                            static WARN_MISSING_SAGE2_ULYSSES: Once = Once::new();
+                            handle_missing_attn_sidecar_symbol(
+                                resolved_backend,
+                                "strassen_attn_fwd",
+                                arch,
+                                policy.explicit_backend,
+                                &WARN_MISSING_SAGE2_ULYSSES,
+                            )?;
+                        }
+                    }
+                    AttentionBackend::Fp8Dense => {
+                        if !arch.spec().has_tcgen05 {
+                            static WARN_FP8_ULYSSES_NON_TCGEN05: Once = Once::new();
+                            handle_unimplemented_attn_backend(
+                                resolved_backend,
+                                "Fp8Dense tcgen05 attention requires Blackwell sm_100a/sm_103a",
+                                arch,
+                                policy.explicit_backend,
+                                &WARN_FP8_ULYSSES_NON_TCGEN05,
+                            )?;
+                        } else if cuda.ops().has_attn_fwd() {
+                            let ws_bytes = cuda.ops().attn_workspace_bytes(
+                                1,
+                                max_h_local as i32,
+                                global_seq_q as i32,
+                                global_seq_kv as i32,
+                                d as i32,
+                                StrassenAttnDesc::MODE_FP8_DENSE,
+                            )?;
+                            local_plan = UlyssesLocalPlan::AttnFwd {
+                                mode: StrassenAttnDesc::MODE_FP8_DENSE,
+                                ws_bytes,
+                            };
+                        } else {
+                            static WARN_MISSING_FP8_ULYSSES: Once = Once::new();
+                            handle_missing_attn_sidecar_symbol(
+                                resolved_backend,
+                                "strassen_attn_fwd",
+                                arch,
+                                policy.explicit_backend,
+                                &WARN_MISSING_FP8_ULYSSES,
+                            )?;
+                        }
+                    }
+                    AttentionBackend::Sol
+                    | AttentionBackend::SolInt8
+                    | AttentionBackend::SolWgmma
+                    | AttentionBackend::SolFp8 => {
+                        let concrete_sol = if resolved_backend == AttentionBackend::Sol {
+                            crate::v1::adapter::ArchClass::from_sm_arch(arch).sol_sparse_backend()
+                        } else {
+                            resolved_backend
+                        };
+                        let sol_mode = match concrete_sol {
+                            AttentionBackend::SolInt8 => {
+                                if !arch.spec().has_int8_tc {
+                                    static WARN_SOL_ULYSSES_SM103: Once = Once::new();
+                                    handle_unimplemented_attn_backend(
+                                        concrete_sol,
+                                        "Sol INT8 MMA attention is unsupported on sm_103 (no hardware INT8 Tensor Cores)",
+                                        arch,
+                                        policy.explicit_backend,
+                                        &WARN_SOL_ULYSSES_SM103,
+                                    )?;
+                                    None
+                                } else {
+                                    Some(StrassenAttnDesc::MODE_SOL_INT8)
+                                }
+                            }
+                            AttentionBackend::SolWgmma => {
+                                if !arch.spec().has_wgmma {
+                                    static WARN_SOL_WGMMA_ULYSSES: Once = Once::new();
+                                    handle_unimplemented_attn_backend(
+                                        concrete_sol,
+                                        "SolWgmma attention requires Hopper sm_90a",
+                                        arch,
+                                        policy.explicit_backend,
+                                        &WARN_SOL_WGMMA_ULYSSES,
+                                    )?;
+                                    None
+                                } else {
+                                    Some(StrassenAttnDesc::MODE_SOL_WGMMA)
+                                }
+                            }
+                            AttentionBackend::SolFp8 => {
+                                if !arch.spec().has_tcgen05 {
+                                    static WARN_SOL_FP8_ULYSSES: Once = Once::new();
+                                    handle_unimplemented_attn_backend(
+                                        concrete_sol,
+                                        "SolFp8 tcgen05 attention requires Blackwell sm_100a/sm_103a",
+                                        arch,
+                                        policy.explicit_backend,
+                                        &WARN_SOL_FP8_ULYSSES,
+                                    )?;
+                                    None
+                                } else {
+                                    Some(StrassenAttnDesc::MODE_SOL_FP8)
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(mode) = sol_mode
+                            && global_seq_q == global_seq_kv
+                        {
+                            let prefix_clamped = eff_prefix.min(global_seq_q);
+                            if cuda.ops().has_attn_fwd() {
+                                let ws_bytes = cuda.ops().attn_workspace_bytes(
+                                    1,
+                                    max_h_local as i32,
+                                    global_seq_q as i32,
+                                    global_seq_kv as i32,
+                                    d as i32,
+                                    mode,
+                                )?;
+                                local_plan = UlyssesLocalPlan::SolAttnFwd {
+                                    mode,
+                                    ws_bytes,
+                                    prefix_clamped,
+                                };
+                            } else if mode == StrassenAttnDesc::MODE_SOL_INT8
+                                && cuda.ops().has_sol_attn()
+                            {
+                                let ws_bytes = cuda.ops().attn_sol_workspace_bytes(
+                                    1,
+                                    max_h_local as i32,
+                                    global_seq_q as i32,
+                                    global_seq_kv as i32,
+                                    d as i32,
+                                    true,
+                                    false,
+                                )?;
+                                local_plan = UlyssesLocalPlan::LegacySolInt8 {
+                                    ws_bytes,
+                                    prefix_clamped,
+                                };
+                            } else {
+                                static WARN_MISSING_SOL_ULYSSES: Once = Once::new();
+                                handle_missing_attn_sidecar_symbol(
+                                    resolved_backend,
+                                    "strassen_attn_fwd",
+                                    arch,
+                                    policy.explicit_backend,
+                                    &WARN_MISSING_SOL_ULYSSES,
+                                )?;
+                            }
+                        }
+                    }
+                    AttentionBackend::Attn4 => {
+                        if cuda.ops().has_attn4() {
+                            const CTA_K: usize = 64;
+                            let padded_k = global_seq_kv.div_ceil(CTA_K) * CTA_K;
+                            let q_groups = global_seq_q.div_ceil(128) * 4;
+                            let k_blocks = global_seq_kv.div_ceil(CTA_K);
+                            local_plan = UlyssesLocalPlan::Attn4 {
+                                padded_k,
+                                q_groups,
+                                k_blocks,
+                            };
+                        } else {
+                            static WARN_MISSING_ATTN4_ULYSSES: Once = Once::new();
+                            handle_missing_attn_sidecar_symbol(
+                                resolved_backend,
+                                "strassen_attn4_fwd",
+                                arch,
+                                policy.explicit_backend,
+                                &WARN_MISSING_ATTN4_ULYSSES,
+                            )?;
+                        }
+                    }
+                    AttentionBackend::Sage3 => {
+                        static WARN_UNSUPPORTED_SAGE3_ULYSSES: Once = Once::new();
+                        handle_unimplemented_attn_backend(
+                            resolved_backend,
+                            "Sage3 4-bit FP4 attention is not wired and is never auto-selected",
+                            arch,
+                            policy.explicit_backend,
+                            &WARN_UNSUPPORTED_SAGE3_ULYSSES,
+                        )?;
+                    }
+                    AttentionBackend::Auto
+                    | AttentionBackend::Cudnn9
+                    | AttentionBackend::Fa2 => {}
+                }
+            }
+
+            // Pre-allocate any policy workspace ONCE before resolving Q/K/V/O VAs so pipelined
+            // `comm_stream` transfers NEVER race with a scratch-slab reallocation (`Xid 31`).
+            ctx.scope(|ws_ctx| {
+                let ws_buf = match local_plan {
+                    UlyssesLocalPlan::AttnFwd { ws_bytes, .. }
+                    | UlyssesLocalPlan::LegacyInt8Dense { ws_bytes }
+                    | UlyssesLocalPlan::SolAttnFwd { ws_bytes, .. }
+                    | UlyssesLocalPlan::LegacySolInt8 { ws_bytes, .. } => {
+                        Some((ws_ctx.alloc([ws_bytes.max(256)], DType::U8)?, ws_bytes))
+                    }
+                    _ => None,
+                };
+                let attn4_bufs = if let UlyssesLocalPlan::Attn4 {
+                    padded_k,
+                    q_groups,
+                    k_blocks,
+                } = local_plan
+                {
+                    Some((
+                        ws_ctx.alloc([max_h_local * global_seq_q * 64], DType::U8)?,
+                        ws_ctx.alloc([max_h_local * global_seq_kv * 64], DType::U8)?,
+                        ws_ctx.alloc([max_h_local * 128 * padded_k], DType::U8)?,
+                        ws_ctx.alloc([max_h_local * q_groups * 8], DType::F32)?,
+                        ws_ctx.alloc([max_h_local * k_blocks * 4], DType::F32)?,
+                        ws_ctx.alloc([max_h_local * 128], DType::F32)?,
+                        ws_ctx.alloc([max_h_local * 128 * 8], DType::U8)?,
+                    ))
+                } else {
+                    None
+                };
+
+                let q_seq_va = cuda.resolve_va(&q_c)?;
+                let k_seq_va = cuda.resolve_va(&k_c)?;
+                let v_seq_va = cuda.resolve_va(&v_c)?;
+                let out_t_va = cuda.resolve_va(&out_target)?;
+                let ws_va = match ws_buf.as_ref() {
+                    Some((t, bytes)) => Some((cuda.resolve_va(t)?, *bytes)),
+                    None => None,
+                };
+                let attn4_vas = match attn4_bufs.as_ref() {
+                    Some((q4, k4, v8, qs, ks, vs, ksum)) => Some((
+                        cuda.resolve_va(q4)?,
+                        cuda.resolve_va(k4)?,
+                        cuda.resolve_va(v8)?,
+                        cuda.resolve_va(qs)?,
+                        cuda.resolve_va(ks)?,
+                        cuda.resolve_va(vs)?,
+                        cuda.resolve_va(ksum)?,
+                    )),
+                    None => None,
+                };
+
+                let use_cudnn_dense = match resolved_backend {
+                    AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
+                    AttentionBackend::Fa2 => false,
+                    _ => {
+                        select_sdpa_backend(arch, d, cuda.ops().cudnn_sdpa_available())
+                            == SdpaBackend::Cudnn9Flash
+                    }
+                };
+                let use_cudnn_pref = match policy.exact_backend {
+                    AttentionBackend::Cudnn9 => cuda.ops().cudnn_sdpa_available(),
+                    AttentionBackend::Fa2 => false,
+                    _ => {
+                        select_sdpa_backend(arch, d, cuda.ops().cudnn_sdpa_available())
+                            == SdpaBackend::Cudnn9Flash
+                    }
+                };
+                let use_scalar_fallback =
+                    select_sdpa_backend(arch, d, false) == SdpaBackend::StrassenFlashScalar;
+                let stream = cuda.compute_stream();
+
+                pg.ulysses_cross_sdpa_with_local(
+                    ctx.engine(),
+                    q_seq_va,
+                    k_seq_va,
+                    v_seq_va,
+                    out_t_va,
+                    global_seq_q,
+                    global_seq_kv,
+                    h_q,
+                    d,
+                    |q_va, k_va, v_va, out_va, h_local| {
+                        let stride = (h_local * d) as i64;
+                        match local_plan {
+                            UlyssesLocalPlan::AttnFwd { mode, .. } => {
+                                let (w_va, w_bytes) = ws_va.expect("preallocated attn_fwd ws");
+                                cuda.ops().attn_fwd(
+                                    q_va,
+                                    k_va,
+                                    v_va,
+                                    out_va,
+                                    None,
+                                    None,
+                                    None,
+                                    w_va,
+                                    w_bytes,
+                                    1,
+                                    h_local as i32,
+                                    global_seq_q as i32,
+                                    global_seq_kv as i32,
+                                    d as i32,
+                                    mode,
+                                    0,
+                                    0,
+                                    0,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    scale,
+                                    0.0,
+                                    stream,
+                                )
+                            }
+                            UlyssesLocalPlan::LegacyInt8Dense { .. } => {
+                                let (w_va, w_bytes) = ws_va.expect("preallocated int8 ws");
+                                cuda.ops().attn_int8_dense_bf16(
+                                    q_va,
+                                    k_va,
+                                    v_va,
+                                    out_va,
+                                    None,
+                                    w_va,
+                                    w_bytes,
+                                    1,
+                                    h_local as i32,
+                                    global_seq_q as i32,
+                                    global_seq_kv as i32,
+                                    d as i32,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    scale,
+                                    None,
+                                    None,
+                                    stream,
+                                )
+                            }
+                            UlyssesLocalPlan::SolAttnFwd {
+                                mode,
+                                prefix_clamped,
+                                ..
+                            } => {
+                                let (w_va, w_bytes) = ws_va.expect("preallocated sol ws");
+                                cuda.ops().attn_fwd(
+                                    q_va,
+                                    k_va,
+                                    v_va,
+                                    out_va,
+                                    None,
+                                    None,
+                                    None,
+                                    w_va,
+                                    w_bytes,
+                                    1,
+                                    h_local as i32,
+                                    global_seq_q as i32,
+                                    global_seq_kv as i32,
+                                    d as i32,
+                                    mode,
+                                    prefix_clamped as i32,
+                                    0,
+                                    prefix_clamped as i32,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    scale,
+                                    policy.tau,
+                                    stream,
+                                )?;
+                                if prefix_clamped > 0 {
+                                    if use_cudnn_pref {
+                                        cuda.ops().cudnn_sdpa_bf16(
+                                            q_va,
+                                            k_va,
+                                            v_va,
+                                            out_va,
+                                            1,
+                                            h_local as i32,
+                                            prefix_clamped as i32,
+                                            global_seq_kv as i32,
+                                            d as i32,
+                                            stride,
+                                            stride,
+                                            stride,
+                                            stride,
+                                            scale,
+                                            stream,
+                                        )?;
+                                    } else {
+                                        cuda.ops().flash_sdpa_bf16(
+                                            q_va,
+                                            k_va,
+                                            v_va,
+                                            out_va,
+                                            1,
+                                            h_local as i32,
+                                            prefix_clamped as i32,
+                                            global_seq_kv as i32,
+                                            d as i32,
+                                            stride,
+                                            stride,
+                                            stride,
+                                            stride,
+                                            scale,
+                                            stream,
+                                        )?;
+                                    }
+                                }
+                                Ok(())
+                            }
+                            UlyssesLocalPlan::LegacySolInt8 { prefix_clamped, .. } => {
+                                let (w_va, w_bytes) = ws_va.expect("preallocated legacy sol ws");
+                                cuda.ops().attn_sol_bf16(
+                                    q_va,
+                                    k_va,
+                                    v_va,
+                                    out_va,
+                                    None,
+                                    w_va,
+                                    w_bytes,
+                                    1,
+                                    h_local as i32,
+                                    global_seq_q as i32,
+                                    global_seq_kv as i32,
+                                    d as i32,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    stride,
+                                    scale,
+                                    policy.tau,
+                                    0,
+                                    prefix_clamped as i32,
+                                    None,
+                                    None,
+                                    stream,
+                                )?;
+                                if prefix_clamped > 0 {
+                                    if use_cudnn_pref {
+                                        cuda.ops().cudnn_sdpa_bf16(
+                                            q_va,
+                                            k_va,
+                                            v_va,
+                                            out_va,
+                                            1,
+                                            h_local as i32,
+                                            prefix_clamped as i32,
+                                            global_seq_kv as i32,
+                                            d as i32,
+                                            stride,
+                                            stride,
+                                            stride,
+                                            stride,
+                                            scale,
+                                            stream,
+                                        )?;
+                                    } else {
+                                        cuda.ops().flash_sdpa_bf16(
+                                            q_va,
+                                            k_va,
+                                            v_va,
+                                            out_va,
+                                            1,
+                                            h_local as i32,
+                                            prefix_clamped as i32,
+                                            global_seq_kv as i32,
+                                            d as i32,
+                                            stride,
+                                            stride,
+                                            stride,
+                                            stride,
+                                            scale,
+                                            stream,
+                                        )?;
+                                    }
+                                }
+                                Ok(())
+                            }
+                            UlyssesLocalPlan::Attn4 { .. } => {
+                                const CTA_K: i32 = 64;
+                                let (q4, k4, v8, qs, ks, vs, ksum) =
+                                    attn4_vas.expect("preallocated attn4 buffers");
+                                let q_strides = [
+                                    (global_seq_q * h_local * d) as i64,
+                                    d as i64,
+                                    stride,
+                                ];
+                                let kv_strides = [
+                                    (global_seq_kv * h_local * d) as i64,
+                                    d as i64,
+                                    stride,
+                                ];
+                                cuda.ops().attn4_fwd(
+                                    cuda.device(),
+                                    q_va,
+                                    k_va,
+                                    v_va,
+                                    out_va,
+                                    q4,
+                                    k4,
+                                    v8,
+                                    qs,
+                                    ks,
+                                    vs,
+                                    ksum,
+                                    1,
+                                    h_local as i32,
+                                    h_local as i32,
+                                    global_seq_q as i32,
+                                    global_seq_kv as i32,
+                                    CTA_K,
+                                    true,
+                                    scale,
+                                    q_strides,
+                                    kv_strides,
+                                    kv_strides,
+                                    q_strides,
+                                    stream,
+                                )
+                            }
+                            UlyssesLocalPlan::Dense => {
+                                if use_cudnn_dense {
+                                    cuda.ops().cudnn_sdpa_bf16(
+                                        q_va,
+                                        k_va,
+                                        v_va,
+                                        out_va,
+                                        1,
+                                        h_local as i32,
+                                        global_seq_q as i32,
+                                        global_seq_kv as i32,
+                                        d as i32,
+                                        stride,
+                                        stride,
+                                        stride,
+                                        stride,
+                                        scale,
+                                        stream,
+                                    )
+                                } else if use_scalar_fallback {
+                                    cuda.ops().flash_sdpa_bf16_scalar(
+                                        q_va,
+                                        k_va,
+                                        v_va,
+                                        out_va,
+                                        1,
+                                        h_local as i32,
+                                        global_seq_q as i32,
+                                        global_seq_kv as i32,
+                                        d as i32,
+                                        stride,
+                                        stride,
+                                        stride,
+                                        stride,
+                                        scale,
+                                        stream,
+                                    )
+                                } else {
+                                    cuda.ops().flash_sdpa_bf16(
+                                        q_va,
+                                        k_va,
+                                        v_va,
+                                        out_va,
+                                        1,
+                                        h_local as i32,
+                                        global_seq_q as i32,
+                                        global_seq_kv as i32,
+                                        d as i32,
+                                        stride,
+                                        stride,
+                                        stride,
+                                        stride,
+                                        scale,
+                                        stream,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                )
+            })?;
             if let Some(gate) = spec.head_gate {
                 let g_c = contiguous(ctx, gate)?;
                 cuda.ops().attn_head_gate_bf16(

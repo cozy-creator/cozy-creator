@@ -1396,6 +1396,10 @@ impl Drop for ServingHold {
 #[derive(Default)]
 struct NodeDaemonEntry {
     state: Mutex<Option<NodeDaemonState>>,
+    /// Truthful runtime-advertised multi-GPU capabilities from `Hello::parallel_capabilities`.
+    capabilities: Mutex<Vec<executor_api::ParallelCapability>>,
+    /// Dedicated multi-TE GPU ordinals from `Hello::dedicated_te_gpus`.
+    dedicated_te_gpus: Mutex<Vec<i32>>,
 }
 
 /// Cooldown after a failed cold multi-lane capability probe before another speculative probe
@@ -1469,6 +1473,8 @@ pub(crate) struct Pool {
     devices: Vec<Device>,
     /// Every pair of its GPUs reaches the other over NVLink (NVML): the link a group crosses.
     nvlinked: bool,
+    /// Rich pairwise GPU interconnect topology probed once at startup via NVML.
+    interconnect: api::machine::InterconnectClass,
     /// Measured peaks, persisted per GPU model.
     peaks: memory::Peaks,
     /// Woken by memory events alongside the GPU permits' scheduling events.
@@ -1844,6 +1850,22 @@ impl Pool {
                     .map_err(|error| tracing::warn!("memory: no memory observation events: {error}"))
                     .ok(),
             };
+            let probed_interconnect = match platform::gpu::probe_interconnect(
+                &envelope.iter().map(String::as_str).collect::<Vec<_>>(),
+            ) {
+                platform::gpu::InterconnectClass::NvSwitchFull => {
+                    api::machine::InterconnectClass::NvSwitchFull
+                }
+                platform::gpu::InterconnectClass::NvLinkIslands { island_size } => {
+                    api::machine::InterconnectClass::NvLinkIslands { island_size }
+                }
+                platform::gpu::InterconnectClass::PcieFast => {
+                    api::machine::InterconnectClass::PcieFast
+                }
+                platform::gpu::InterconnectClass::PcieSlow => {
+                    api::machine::InterconnectClass::PcieSlow
+                }
+            };
             Self {
                 exits: std::sync::OnceLock::new(),
                 disk_watch: Mutex::new(None),
@@ -1851,7 +1873,11 @@ impl Pool {
                 root: root.to_path_buf(),
                 serving: Arc::default(),
                 allocations: crate::gpu_allocation::Allocations::new(envelope.len()),
-                nvlinked: platform::gpu::nvlinked(&envelope.iter().map(String::as_str).collect::<Vec<_>>()),
+                nvlinked: matches!(
+                    probed_interconnect,
+                    api::machine::InterconnectClass::NvSwitchFull
+                ) && envelope.len() > 1,
+                interconnect: probed_interconnect,
                 devices,
                 peaks,
                 engine: Default::default(),
@@ -2624,6 +2650,25 @@ impl Pool {
     pub(crate) fn hardware_class(&self) -> (String, bool) {
         let card = self.devices.first().and_then(|d| self.inventory(&d.entry)).map(|g| g.device_name.clone());
         (card.unwrap_or_default(), self.nvlinked)
+    }
+    /// Probed pairwise GPU interconnect topology (probed once at startup via NVML).
+    pub(crate) fn interconnect(&self) -> api::machine::InterconnectClass {
+        self.interconnect
+    }
+    /// Logical GPU ordinals currently advertised by the live/cached `cozy-runtime` daemon as
+    /// dedicated multi-TE cache GPUs (`Hello::dedicated_te_gpus`).
+    pub(crate) fn dedicated_te_gpus(&self) -> Vec<i32> {
+        let entries: Vec<Arc<NodeDaemonEntry>> = {
+            let map = self.node_daemons.lock().unwrap();
+            map.values().cloned().collect()
+        };
+        for entry in entries {
+            let gpus = entry.dedicated_te_gpus.lock().unwrap();
+            if !gpus.is_empty() {
+                return gpus.clone();
+            }
+        }
+        Vec::new()
     }
     /// The first `degree` GPUs as the lane rule reads them; one the inventory does not name
     /// runs no native format.
@@ -4032,6 +4077,86 @@ impl Pool {
         self.degree_for_with_probe(entry, generation, wanted, false)
     }
 
+    /// Conservative allowlist of `(canonical_family, entrypoint)` pairs eligible to trigger a
+    /// cold-pool `Hello` capability probe before any lane has been opened. Warm daemons always
+    /// read their cached `Hello::parallel_capabilities` directly for any `(family, entrypoint)`.
+    fn is_cold_probe_ulysses_candidate(canonical_family: &str, entrypoint: &str) -> bool {
+        match canonical_family {
+            "minimax-h3" => matches!(
+                entrypoint,
+                "generate"
+                    | "fl2va_segment"
+                    | "ref2va_segment"
+                    | "edit"
+                    | "retake"
+                    | "regenerate_shot"
+                    | "orbit"
+            ),
+            "minimax-h3-image" => matches!(entrypoint, "generate" | "edit"),
+            "ltx25" => matches!(entrypoint, "generate" | "retake"),
+            "kandinsky-6" => entrypoint == "generate",
+            _ => false,
+        }
+    }
+
+    /// Look up truthful multi-GPU degrees for `(package, entrypoint)` solely from the runtime's
+    /// advertised `Hello::parallel_capabilities`. Returns `None` whenever the runtime has not
+    /// advertised multi-GPU support for `(package, entrypoint)` (fail-closed single-GPU).
+    fn runtime_parallel_degrees(
+        &self,
+        native_executor: Option<&crate::native_executor::NativeExecutor>,
+        package: &str,
+        entrypoint: &str,
+        allow_probe: bool,
+    ) -> Option<Vec<u32>> {
+        if self.devices.len() <= 1 || self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let leaf = package.rsplit('/').next().unwrap_or(package);
+        let canonical_family = match leaf {
+            "ltx-2.5" => "ltx25",
+            other => other,
+        };
+        let (binary, multi_call) = node_daemon_strassen_binary(native_executor)?;
+        let effective_probe =
+            allow_probe && Self::is_cold_probe_ulysses_candidate(canonical_family, entrypoint);
+        if !self.node_daemon_supports_multi_lane(binary, multi_call, effective_probe) {
+            return None;
+        }
+        let canonical_path = fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+        let daemon_key = strassen_daemon_key(&canonical_path, multi_call);
+        let entry = {
+            let map = self.node_daemons.lock().unwrap();
+            map.get(&daemon_key).cloned()
+        }?;
+        let caps = entry.capabilities.lock().unwrap().clone();
+        if caps.is_empty() {
+            return None;
+        }
+        let cap = caps.iter().find(|cap| {
+            (cap.family == canonical_family || cap.family == leaf)
+                && (cap.entrypoints.is_empty()
+                    || cap.entrypoints.iter().any(|ep| ep == entrypoint))
+        })?;
+        let avail = self.devices.len() as u32;
+        let mut degrees: Vec<u32> = cap
+            .supported_degrees
+            .iter()
+            .copied()
+            .filter(|&d| d >= 1 && d <= avail)
+            .collect();
+        if !degrees.contains(&1) {
+            degrees.push(1);
+        }
+        degrees.sort_unstable();
+        degrees.dedup();
+        if degrees.iter().any(|&d| d > 1) {
+            Some(degrees)
+        } else {
+            None
+        }
+    }
+
     fn degree_for_with_probe(
         &self,
         entry: &serde_json::Value,
@@ -4039,6 +4164,28 @@ impl Pool {
         wanted: u32,
         allow_probe: bool,
     ) -> u32 {
+        if entry.get("accelerator").and_then(serde_json::Value::as_bool) != Some(false) {
+            if let Some(generation_rec) = generation {
+                if let Some(ep_name) = entry.get("name").and_then(serde_json::Value::as_str) {
+                    if let Some(degrees) = self.runtime_parallel_degrees(
+                        generation_rec.native_executor.as_ref(),
+                        &generation_rec.package,
+                        ep_name,
+                        allow_probe,
+                    ) {
+                        if wanted > 0 {
+                            return degrees
+                                .iter()
+                                .copied()
+                                .filter(|&d| d <= wanted)
+                                .max()
+                                .unwrap_or(1);
+                        }
+                        return degrees.last().copied().unwrap_or(1);
+                    }
+                }
+            }
+        }
         let max_degree = self.degree_capped_quiet(entry, wanted, true);
         let multi_gpu = max_degree > 1
             && generation.is_none_or(|g| self.supports_multi_gpu_for_with_probe(g, allow_probe));
@@ -4227,13 +4374,63 @@ impl Pool {
         wanted: u32,
         allow_probe: bool,
     ) -> Vec<u32> {
-        let models: Vec<_> = (entry.get("models").and_then(serde_json::Value::as_array).into_iter().flatten())
-            .filter(|model| constructed(model)).cloned().collect();
-        let max_degree = self.degree_capped_quiet(entry, wanted, true);
+        let ep_name = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let is_accelerator_false =
+            entry.get("accelerator").and_then(serde_json::Value::as_bool) == Some(false);
         let has_calls = entry
             .get("calls")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|calls| !calls.is_empty());
+
+        // Truthful code-derived capabilities from `Hello::parallel_capabilities`:
+        // direct GPU entrypoints OR orchestrator roots (`accelerator: false` with `calls`)
+        // whose child entrypoints are wired for multi-GPU Ulysses execution.
+        if self.devices.len() > 1 && (!is_accelerator_false || has_calls) {
+            let mut runtime_degrees = self.runtime_parallel_degrees(
+                generation.native_executor.as_ref(),
+                &generation.package,
+                ep_name,
+                allow_probe,
+            );
+            if runtime_degrees.is_none() && has_calls {
+                if let Some(calls) = entry.get("calls").and_then(serde_json::Value::as_array) {
+                    for call in calls {
+                        if let Some(fn_name) =
+                            call.get("function").and_then(serde_json::Value::as_str)
+                        {
+                            if let Some(found) = self.runtime_parallel_degrees(
+                                generation.native_executor.as_ref(),
+                                &generation.package,
+                                fn_name,
+                                allow_probe,
+                            ) {
+                                runtime_degrees = Some(found);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(degrees) = runtime_degrees {
+                if wanted > 0 {
+                    let picked = degrees
+                        .iter()
+                        .copied()
+                        .filter(|&d| d <= wanted)
+                        .max()
+                        .unwrap_or(1);
+                    return vec![picked];
+                }
+                return degrees;
+            }
+        }
+
+        let models: Vec<_> = (entry.get("models").and_then(serde_json::Value::as_array).into_iter().flatten())
+            .filter(|model| constructed(model)).cloned().collect();
+        let max_degree = self.degree_capped_quiet(entry, wanted, true);
         let could_use_multi_gpu = self.devices.len() > 1
             && (max_degree > 1
                 || (max_degree == 0
@@ -4337,7 +4534,27 @@ impl Pool {
                 ));
             }
         }
-        let degree = self.degree_capped(entry, degree, multi_gpu_group);
+        let runtime_degrees = if multi_gpu_group
+            && entry.get("accelerator").and_then(serde_json::Value::as_bool) != Some(false)
+        {
+            self.runtime_parallel_degrees(native_executor, &installed.package, entrypoint, true)
+        } else {
+            None
+        };
+        let degree = if let Some(degrees) = runtime_degrees {
+            if degree > 0 {
+                degrees
+                    .iter()
+                    .copied()
+                    .filter(|&d| d <= degree)
+                    .max()
+                    .unwrap_or(1)
+            } else {
+                degrees.last().copied().unwrap_or(1)
+            }
+        } else {
+            self.degree_capped(entry, degree, multi_gpu_group)
+        };
         let (mut planned, mut sources) = (vec![], vec![]);
         for (model, (path, parameter, source_path, canonical_path, canonical_param)) in
             models.iter().zip(&slots)
@@ -6666,11 +6883,15 @@ impl Pool {
         } else {
             false
         };
+        *entry.capabilities.lock().unwrap() = control.hello.parallel_capabilities.clone();
+        *entry.dedicated_te_gpus.lock().unwrap() = control.hello.dedicated_te_gpus.clone();
         tracing::info!(
             pid = control.birth.pid,
             binary = %binary,
             devices = %seal.devices,
             runtime = %control.hello.runtime_version,
+            parallel_families = control.hello.parallel_capabilities.len(),
+            dedicated_te_gpus = ?control.hello.dedicated_te_gpus,
             "started node-wide multi-lane cozy-runtime daemon (Phase 3 #4346)"
         );
         *guard = Some(NodeDaemonState::Active {

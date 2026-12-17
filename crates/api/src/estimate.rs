@@ -91,6 +91,17 @@ impl Scaling {
     /// Until two widths have run: 2 GPUs near 1.8x, 4 near 3x, about what fast-linked cards do.
     pub const PRIOR: Scaling = Scaling { serial: 0.1 };
 
+    /// Interconnect-calibrated default scaling prior when no measured multi-width runs or
+    /// hardware `KNOWN` rows exist yet.
+    pub fn for_interconnect(interconnect: v1::InterconnectClass) -> Self {
+        match interconnect {
+            v1::InterconnectClass::NvSwitchFull => Self { serial: 0.10 },
+            v1::InterconnectClass::NvLinkIslands { .. } => Self { serial: 0.16 },
+            v1::InterconnectClass::PcieFast => Self { serial: 0.22 },
+            v1::InterconnectClass::PcieSlow => Self { serial: 0.32 },
+        }
+    }
+
     /// From its times at two widths.
     pub fn of((a, at_a): (u32, f64), (b, at_b): (u32, f64)) -> Self {
         let (a, b, r) = (f64::from(a), f64::from(b), at_a / at_b);
@@ -256,6 +267,374 @@ fn choose(free: &mut [Gpu], job: &Job) -> Option<u32> {
         Some(now) => soonest(&mut fits.iter().copied().filter(|width| *width == now || *width > now && end(*width).is_some())),
         None => soonest(&mut fits.iter().copied()),
     }
+}
+
+/// Default TE reclaim + next-request reload penalty (ms) charged when a multi-GPU gang preempts
+/// a dedicated multi-TE GPU (e.g. 34 GiB Qwen3-VL on GPU `N-1`).
+pub const DEFAULT_TE_RECLAIM_PENALTY_MS: f64 = 20_000.0;
+
+/// Inputs for deterministic, 100% automatic multi-GPU Ulysses width selection shared verbatim
+/// between Calcifer quoting (`api::estimate::quote`) and Engine scheduling (`engine::estimate`).
+#[derive(Clone, Debug)]
+pub struct AutoWidthInput<'a> {
+    /// Truthful supported degrees from `Hello::parallel_capabilities` (e.g. `[1]` or `[1,2,3,4,7,8]`).
+    pub supported_degrees: &'a [u32],
+    /// Estimated total packed sequence tokens for this request.
+    pub workload_tokens: usize,
+    /// Estimated 1-GPU compute time (ms) from measured history or benchmarks.
+    pub one_gpu_ms: Option<f64>,
+    /// Optional measured scaling override; when `None`, uses `Scaling::for_interconnect`.
+    pub scaling: Option<Scaling>,
+    /// Probed once at startup via NVML.
+    pub interconnect: v1::InterconnectClass,
+    /// Total in-service GPUs on this node (`N`).
+    pub total_gpus: usize,
+    /// Dedicated multi-TE GPUs advertised in `Hello::dedicated_te_gpus` (e.g. `[3]` on 4x, `[7]` on 8x).
+    pub dedicated_te_gpus: &'a [i32],
+    /// Number of ready/queued GPU jobs (including this job) competing for GPUs right now.
+    pub ready_queue_depth: usize,
+    /// Estimated TE reclaim + future reload penalty if a dedicated TE GPU is preempted (ms).
+    pub te_reclaim_penalty_ms: f64,
+    /// Free-time schedule of all GPUs (ms from now; `None` = held by untimed work).
+    pub gpu_free_ms: &'a [Option<f64>],
+    /// Soonest this job can start (ms from now).
+    pub ready_ms: Option<f64>,
+    /// Optional model-declared minimum token floor on NVLink (`0` uses global interconnect default).
+    pub min_tokens_nvlink: usize,
+    /// Optional model-declared minimum token floor on PCIe (`0` uses global interconnect default).
+    pub min_tokens_pcie: usize,
+}
+
+/// Minimum packed sequence tokens required before Ulysses width `w` is worthwhile on `interconnect`.
+pub fn min_tokens_for_width(
+    interconnect: v1::InterconnectClass,
+    width: u32,
+    min_tokens_nvlink: usize,
+    min_tokens_pcie: usize,
+) -> usize {
+    if width <= 1 {
+        return 0;
+    }
+    let base = match interconnect {
+        v1::InterconnectClass::NvSwitchFull => match width {
+            2 => 10_000,
+            3 | 4 => 24_000,
+            _ => 40_000,
+        },
+        v1::InterconnectClass::NvLinkIslands { island_size } => match width {
+            2 => 10_000,
+            w if w <= island_size => 24_000,
+            3 | 4 => 40_000,
+            _ => 72_000,
+        },
+        v1::InterconnectClass::PcieFast => match width {
+            2 => 24_000,
+            3 | 4 => 48_000,
+            _ => 80_000,
+        },
+        v1::InterconnectClass::PcieSlow => match width {
+            2 => 40_000,
+            _ => usize::MAX,
+        },
+    };
+    let model_floor = match interconnect {
+        v1::InterconnectClass::NvSwitchFull | v1::InterconnectClass::NvLinkIslands { .. } => {
+            min_tokens_nvlink
+        }
+        v1::InterconnectClass::PcieFast | v1::InterconnectClass::PcieSlow => min_tokens_pcie,
+    };
+    base.max(model_floor)
+}
+
+/// Maximum automatic Ulysses width allowed on `interconnect` for a node with `total_gpus`.
+pub fn max_auto_width_for_interconnect(
+    interconnect: v1::InterconnectClass,
+    total_gpus: usize,
+) -> u32 {
+    let cap = match interconnect {
+        v1::InterconnectClass::NvSwitchFull | v1::InterconnectClass::NvLinkIslands { .. } => {
+            total_gpus
+        }
+        v1::InterconnectClass::PcieFast => total_gpus.min(4),
+        v1::InterconnectClass::PcieSlow => total_gpus.min(2),
+    };
+    cap.max(1) as u32
+}
+
+/// Estimate total packed attention sequence tokens from canonical function name and [`JobSize`].
+pub fn estimate_workload_tokens(function: &str, size: &JobSize) -> usize {
+    if let Some(explicit) = size.get("tokens")
+        && explicit >= 100.0
+    {
+        return explicit.round() as usize;
+    }
+    let mp = size.get("megapixels").or_else(|| {
+        let w = size.get("width")?;
+        let h = size.get("height")?;
+        (w > 0.0 && h > 0.0).then_some((w * h) / 1_000_000.0)
+    });
+    let lower = function.to_ascii_lowercase();
+    if lower.contains("minimax-h3-image") {
+        // 32x32 pixel patches -> 1024 tokens / MP; add ~256 text tokens + reference image tokens.
+        let target_toks = (mp.unwrap_or(1.0).max(0.25) * 1024.0).round() as usize;
+        let refs = size.refs.unwrap_or(0) as usize;
+        let per_ref_toks = target_toks.clamp(1024, 4096);
+        return target_toks + 256 + refs.saturating_mul(per_ref_toks);
+    }
+    if lower.contains("minimax-h3") {
+        // 768p default ~0.98 MP, 4x temporal compression + ~25 tok/s audio + text.
+        let mp_eff = mp.unwrap_or(0.98).max(0.25);
+        let frames = size
+            .get("frames")
+            .or_else(|| size.get("duration").map(|d| d * 24.0))
+            .unwrap_or(121.0)
+            .max(1.0);
+        let t_lat = ((frames - 1.0).max(0.0) / 4.0).floor() + 1.0;
+        let video_toks = (mp_eff * 1024.0 * t_lat).round() as usize;
+        let audio_toks = ((frames / 24.0) * 25.0).round() as usize;
+        let refs = size.refs.unwrap_or(0) as usize;
+        return video_toks + audio_toks + 256 + refs.saturating_mul(1024);
+    }
+    if lower.contains("ltx-2.5") || lower.contains("ltx25") {
+        // 32x32 spatial stride, 8x temporal stride + audio tokens.
+        let mp_eff = mp.unwrap_or(1.0).max(0.25);
+        let frames = size
+            .get("frames")
+            .or_else(|| size.get("duration").map(|d| d * 24.0))
+            .unwrap_or(121.0)
+            .max(1.0);
+        let t_lat = ((frames - 1.0).max(0.0) / 8.0).floor() + 1.0;
+        let video_toks = (mp_eff * 1024.0 * t_lat).round() as usize;
+        let audio_toks = ((frames / 24.0) * 25.0).round() as usize;
+        return video_toks + audio_toks;
+    }
+    if lower.contains("kandinsky-6") {
+        // 16x16 spatial patch*VAE stride, 4x temporal stride.
+        let mp_eff = mp.unwrap_or(0.5).max(0.25);
+        let frames = size
+            .get("frames")
+            .or_else(|| size.get("duration").map(|d| d * 24.0))
+            .unwrap_or(121.0)
+            .max(1.0);
+        let t_lat = ((frames - 1.0).max(0.0) / 4.0).floor() + 1.0;
+        return (mp_eff * 4096.0 * t_lat).round() as usize;
+    }
+    let mp_eff = mp.unwrap_or(1.0).max(0.25);
+    let frames = size.get("frames").unwrap_or(1.0).max(1.0);
+    let t_lat = ((frames - 1.0).max(0.0) / 4.0).floor() + 1.0;
+    (mp_eff * 1024.0 * t_lat).round() as usize
+}
+
+/// Deterministic automatic Ulysses width selector (#4651 §3.3).
+///
+/// Enforces:
+/// 1. Truthful capability & interconnect-calibrated token-count floor (never slows down small jobs).
+/// 2. Dedicated multi-TE GPU protection (`N-1` default on `4x`/`8x` nodes unless marginal speedup
+///    strictly beats `te_reclaim_penalty_ms` on a solo job).
+/// 3. Queue-depth concurrency control (caps width at `fair_share = max(1, compute_pool / depth)`
+///    so concurrent jobs run data-parallel instead of serializing behind wide gangs).
+pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
+    if input.total_gpus == 0 || input.supported_degrees.is_empty() {
+        return 0;
+    }
+    let max_cap = max_auto_width_for_interconnect(input.interconnect, input.total_gpus)
+        .min(input.total_gpus as u32);
+    let compute_pool = input
+        .total_gpus
+        .saturating_sub(input.dedicated_te_gpus.len())
+        .max(1) as u32;
+    let queue_depth = input.ready_queue_depth.max(1);
+    let fair_share = if queue_depth >= 2 {
+        (compute_pool as usize / queue_depth).max(1) as u32
+    } else {
+        max_cap
+    };
+
+    let mut candidates: Vec<u32> = input
+        .supported_degrees
+        .iter()
+        .copied()
+        .filter(|&w| {
+            if w == 0 || w > max_cap {
+                return false;
+            }
+            if w == 1 {
+                return true;
+            }
+            if queue_depth >= 2 && (w > fair_share || w > compute_pool) {
+                return false;
+            }
+            let floor = min_tokens_for_width(
+                input.interconnect,
+                w,
+                input.min_tokens_nvlink,
+                input.min_tokens_pcie,
+            );
+            input.workload_tokens >= floor
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return 1;
+    }
+    if candidates.len() == 1 {
+        return candidates[0];
+    }
+
+    let scaling = input
+        .scaling
+        .unwrap_or_else(|| Scaling::for_interconnect(input.interconnect));
+    let raw_free: Vec<Option<f64>> = if input.gpu_free_ms.is_empty() {
+        vec![Some(0.0); input.total_gpus]
+    } else {
+        input.gpu_free_ms.to_vec()
+    };
+    let mut tagged_free: Vec<(Option<f64>, bool)> = raw_free
+        .into_iter()
+        .enumerate()
+        .map(|(gpu_idx, free_ms)| {
+            let is_te = input.dedicated_te_gpus.contains(&(gpu_idx as i32));
+            (free_ms, is_te)
+        })
+        .collect();
+    // Sort by earliest availability, breaking ties by preferring non-TE GPUs first.
+    tagged_free.sort_by(|a, b| sooner(a.0, b.0).then(a.1.cmp(&b.1)));
+    let non_te_free: Vec<Option<f64>> = tagged_free
+        .iter()
+        .filter(|(_, is_te)| !*is_te)
+        .map(|(free_ms, _)| *free_ms)
+        .collect();
+    let te_penalty_ms = input.te_reclaim_penalty_ms.max(0.0);
+
+    // Evaluate best `(effective_start_plus_penalty, raw_start, touches_te)` for width `w`:
+    // compares taking the `w` soonest GPUs overall (incurring `te_penalty_ms` if any of those
+    // `w` GPUs is a dedicated TE GPU, e.g. when GPU 0 is busy and dedicated TE GPU 3 is idle)
+    // against waiting for the `w` soonest non-TE GPUs (with 0 TE penalty).
+    let best_placement = |w: u32| -> (Option<f64>, Option<f64>, bool) {
+        let count = (w as usize).clamp(1, tagged_free.len());
+        let any_start = later(input.ready_ms, tagged_free[count - 1].0);
+        let any_uses_te = tagged_free[..count].iter().any(|(_, is_te)| *is_te);
+        let any_cost = any_start.map(|s| s + if any_uses_te { te_penalty_ms } else { 0.0 });
+
+        if count <= non_te_free.len() {
+            let clean_start = later(input.ready_ms, non_te_free[count - 1]);
+            if sooner(clean_start, any_cost) != Ordering::Greater {
+                return (clean_start, clean_start, false);
+            }
+        }
+        (any_cost, any_start, any_uses_te)
+    };
+    let start_for = |w: u32| -> Option<f64> { best_placement(w).1 };
+    let touches_te = |w: u32| -> bool { best_placement(w).2 };
+    let effective_finish = |w: u32| -> Option<f64> {
+        let one_ms = input.one_gpu_ms?;
+        let cost = best_placement(w).0?;
+        Some(cost + one_ms * scaling.at(w))
+    };
+
+    // If 1-GPU compute time is known, minimize exact effective finish time (start + run + TE penalty).
+    if input.one_gpu_ms.is_some() {
+        return candidates
+            .into_iter()
+            .min_by(|&a, &b| {
+                sooner(effective_finish(a), effective_finish(b))
+                    .then(sooner(start_for(a), start_for(b)))
+                    // Prefer keeping dedicated TE GPUs untouched on near-ties, then wider.
+                    .then(touches_te(a).cmp(&touches_te(b)))
+                    .then(b.cmp(&a))
+            })
+            .unwrap_or(1);
+    }
+
+    // Untimed fallback: pick the widest candidate that fits currently-idle non-TE compute GPUs
+    // without reclaiming dedicated TE GPUs (`<= compute_pool`), else widest candidate `<= compute_pool`.
+    let idle_non_te = non_te_free
+        .iter()
+        .filter(|free| matches!((free, input.ready_ms), (Some(f), Some(r)) if f <= r))
+        .count() as u32;
+    let non_te: Vec<u32> = candidates
+        .iter()
+        .copied()
+        .filter(|&w| w <= compute_pool)
+        .collect();
+    let pool = if !non_te.is_empty() { non_te } else { candidates };
+    pool.iter()
+        .copied()
+        .filter(|&w| w <= idle_non_te.max(1))
+        .max()
+        .or_else(|| pool.into_iter().max())
+        .unwrap_or(1)
+}
+
+/// Pack `jobs` on `gpus` GPUs using [`select_auto_width`] for every multi-width job (sharing
+/// exact token-floor, interconnect, dedicated-TE, and queue-depth concurrency rules between
+/// Calcifer quoting and Engine dispatch).
+pub fn pack_auto(
+    gpus: usize,
+    jobs: &[Job],
+    workload_tokens: &[usize],
+    interconnect: v1::InterconnectClass,
+    dedicated_te_gpus: &[i32],
+) -> Vec<Placed> {
+    if gpus <= 1 || jobs.is_empty() {
+        return pack(gpus, jobs);
+    }
+    let mut free = vec![Gpu { free_ms: Some(0.0) }; gpus];
+    let mut placed = vec![Placed::default(); jobs.len()];
+    for (at, job) in jobs.iter().enumerate() {
+        if let Some((width, left)) = job.running {
+            let width = width.min(gpus as u32);
+            take(&mut free, width, Some(0.0), left);
+            placed[at] = Placed { width, start_ms: Some(0.0), finish_ms: left, position: 0 };
+        }
+    }
+    let mut waiting: Vec<usize> = (0..jobs.len()).filter(|&at| jobs[at].running.is_none()).collect();
+    waiting.sort_by(|&a, &b| sooner(jobs[a].ready_ms, jobs[b].ready_ms).then(a.cmp(&b)));
+    for (position, &at) in waiting.iter().enumerate() {
+        let job = &jobs[at];
+        let place_res = if job.widths.len() > 1 {
+            let this_ready = job.ready_ms;
+            let ready_depth = waiting[position..]
+                .iter()
+                .filter(|&&idx| {
+                    !jobs[idx].widths.is_empty()
+                        && match (jobs[idx].ready_ms, this_ready) {
+                            (Some(r), Some(t)) => r <= t + 1_000.0,
+                            _ => idx == at,
+                        }
+                })
+                .count()
+                .max(1);
+            let gpu_free: Vec<Option<f64>> = free.iter().map(|g| g.free_ms).collect();
+            let width = select_auto_width(&AutoWidthInput {
+                supported_degrees: &job.widths,
+                workload_tokens: workload_tokens.get(at).copied().unwrap_or(0),
+                one_gpu_ms: job.one_ms,
+                scaling: Some(job.scaling),
+                interconnect,
+                total_gpus: gpus,
+                dedicated_te_gpus,
+                ready_queue_depth: ready_depth,
+                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                gpu_free_ms: &gpu_free,
+                ready_ms: job.ready_ms,
+                min_tokens_nvlink: 0,
+                min_tokens_pcie: 0,
+            });
+            if width == 0 {
+                Placed { width: 0, start_ms: job.ready_ms, finish_ms: plus(job.ready_ms, job.ms(1)), position }
+            } else {
+                let ms = job.ms(width);
+                let start_ms = take(&mut free, width, job.ready_ms, ms);
+                Placed { width, start_ms, finish_ms: plus(start_ms, ms), position }
+            }
+        } else {
+            Placed { position, ..place(&mut free, job) }
+        };
+        placed[at] = place_res;
+    }
+    placed
 }
 
 /// Holds the `width` GPUs of `free` free soonest, from `ready` or once they are, for `ms`: when it starts.
@@ -894,6 +1273,10 @@ pub struct Machine<'r> {
     /// The most of its card's memory a run may use; 0: unknown.
     pub memory: u64,
     pub nvlink: bool,
+    /// Probed GPU-to-GPU interconnect topology (`None` falls back to `InterconnectClass::from_nvlink`).
+    pub interconnect: Option<v1::InterconnectClass>,
+    /// Dedicated multi-TE GPU ordinals reported by `cozy-runtime` (`Hello::dedicated_te_gpus`).
+    pub dedicated_te_gpus: Vec<i32>,
     /// Each function's newest runs there.
     pub times: HashMap<String, Vec<TimedRun>>,
     /// Its clock now, Unix ms.
@@ -986,6 +1369,8 @@ impl<'r> Machine<'r> {
             card: frame.gpus.first().map(|gpu| gpu.name.clone()).unwrap_or_default(),
             memory: card_memory(frame),
             nvlink: frame.nvlink,
+            interconnect: frame.interconnect,
+            dedicated_te_gpus: frame.dedicated_te_gpus.clone(),
             times,
             now_ms,
             references: Some(references),
@@ -998,6 +1383,10 @@ impl<'r> Machine<'r> {
                 })
                 .collect(),
         }
+    }
+
+    pub fn interconnect_class(&self) -> v1::InterconnectClass {
+        self.interconnect.unwrap_or_else(|| v1::InterconnectClass::from_nvlink(self.nvlink))
     }
 
     /// How long `fetch` takes to land here (`fetch_ms`).
@@ -1048,7 +1437,11 @@ impl<'r> Machine<'r> {
     #[allow(clippy::too_many_arguments)]
     pub fn timed(&self, function: &str, named: &str, size: &JobSize, slot: Runs, shape: &Shape, prior: &[TimedRun], widths: Vec<u32>, warm: bool) -> (Time, Vec<u32>) {
         let known = self.proven(function, named, slot);
-        let scaling = known.iter().max_by_key(|(width, _)| *width).map(|(width, speedup)| Scaling::of((1, *speedup), (*width, 1.0)));
+        let scaling = known
+            .iter()
+            .max_by_key(|(width, _)| *width)
+            .map(|(width, speedup)| Scaling::of((1, *speedup), (*width, 1.0)))
+            .or_else(|| Some(Scaling::for_interconnect(self.interconnect_class())));
         let runs = self.times.get(function).map_or(&[][..], Vec::as_slice);
         let mut time = time(runs, size, shape, scaling, warm);
         if time.basis == Basis::None {
@@ -1371,6 +1764,10 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         .iter()
         .map(|root| (!root.function.is_empty()).then(|| root.function.clone()))
         .collect();
+    let mut pack_tokens: Vec<usize> = queue
+        .iter()
+        .map(|root| estimate_workload_tokens(&root.function, &root.size))
+        .collect();
     let mut running_slots: usize = 0;
     let mut running_by_fn: HashMap<String, usize> = HashMap::new();
     let mut running_by_model: HashMap<String, usize> = HashMap::new();
@@ -1537,10 +1934,21 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         // After work whose end is unknown, its start is too.
         let ready_ms = (!job.after_untimed).then_some(ready);
         packed.push(Job { widths, one_ms: time.one_ms, scaling: time.scaling, ready_ms, running: None });
+        pack_tokens.push(estimate_workload_tokens(&timed_as, &job.size));
         pack_keys.push((!function.is_empty()).then_some(function));
         asked.push((Some(packed.len() - 1), quote));
     }
-    let placed = pack_warm_coalescing(machine.gpus, &packed, &pack_keys, MAX_COALESCE_BATCH);
+    let placed = if machine.gpus > 1 {
+        pack_auto(
+            machine.gpus,
+            &packed,
+            &pack_tokens,
+            machine.interconnect_class(),
+            &machine.dedicated_te_gpus,
+        )
+    } else {
+        pack_warm_coalescing(machine.gpus, &packed, &pack_keys, MAX_COALESCE_BATCH)
+    };
     (asked.into_iter())
         .map(|(at, mut quote)| {
             if let Some(place) = at.map(|at| placed[at]) {
@@ -1974,5 +2382,152 @@ mod residency_tests {
         // h3-5 runs at position 4 (start = 300s), after qwen-1!
         assert_eq!(placed[4].position, 4, "h3-5 must wait behind qwen-1 after batch cap");
         assert_eq!(placed[4].start_ms, Some(300_000.0));
+    }
+
+    #[test]
+    fn select_auto_width_enforces_token_floor_te_protection_queue_depth_and_interconnect() {
+        let h3_degrees = [1u32, 2, 3, 4, 7, 8];
+        let idle4 = [Some(0.0); 4];
+        let idle8 = [Some(0.0); 8];
+
+        // 1. minimax-h3-image 4 MP T2I (~4.3k tokens) stays single-GPU (zero All-to-All overhead).
+        assert_eq!(
+            select_auto_width(&AutoWidthInput {
+                supported_degrees: &h3_degrees,
+                workload_tokens: 4_352,
+                one_gpu_ms: Some(12_000.0),
+                scaling: None,
+                interconnect: v1::InterconnectClass::NvSwitchFull,
+                total_gpus: 4,
+                dedicated_te_gpus: &[3],
+                ready_queue_depth: 1,
+                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                gpu_free_ms: &idle4,
+                ready_ms: Some(0.0),
+                min_tokens_nvlink: 10_000,
+                min_tokens_pcie: 24_000,
+            }),
+            1
+        );
+
+        // 2. minimax-h3-image 16 MP (16.7k tokens) on 4x H100 NVLink -> auto width = 2.
+        assert_eq!(
+            select_auto_width(&AutoWidthInput {
+                supported_degrees: &h3_degrees,
+                workload_tokens: 16_700,
+                one_gpu_ms: Some(40_000.0),
+                scaling: None,
+                interconnect: v1::InterconnectClass::NvSwitchFull,
+                total_gpus: 4,
+                dedicated_te_gpus: &[3],
+                ready_queue_depth: 1,
+                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                gpu_free_ms: &idle4,
+                ready_ms: Some(0.0),
+                min_tokens_nvlink: 10_000,
+                min_tokens_pcie: 24_000,
+            }),
+            2
+        );
+
+        // 3. Solo 15s H3 Turbo clip on 4x H100 with dedicated TE GPU 3 -> width = 3 (preserves TE).
+        assert_eq!(
+            select_auto_width(&AutoWidthInput {
+                supported_degrees: &h3_degrees,
+                workload_tokens: 50_000,
+                one_gpu_ms: Some(170_000.0),
+                scaling: None,
+                interconnect: v1::InterconnectClass::NvSwitchFull,
+                total_gpus: 4,
+                dedicated_te_gpus: &[3],
+                ready_queue_depth: 1,
+                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                gpu_free_ms: &idle4,
+                ready_ms: Some(0.0),
+                min_tokens_nvlink: 10_000,
+                min_tokens_pcie: 24_000,
+            }),
+            3
+        );
+
+        // 4. Heavy 30-step non-turbo H3 solo on 4x H100 -> marginal 4th GPU beats TE penalty -> width = 4.
+        assert_eq!(
+            select_auto_width(&AutoWidthInput {
+                supported_degrees: &h3_degrees,
+                workload_tokens: 50_000,
+                one_gpu_ms: Some(500_000.0),
+                scaling: None,
+                interconnect: v1::InterconnectClass::NvSwitchFull,
+                total_gpus: 4,
+                dedicated_te_gpus: &[3],
+                ready_queue_depth: 1,
+                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                gpu_free_ms: &idle4,
+                ready_ms: Some(0.0),
+                min_tokens_nvlink: 10_000,
+                min_tokens_pcie: 24_000,
+            }),
+            4
+        );
+
+        // 5. Solo 15s H3 clip on 8x H100 with dedicated TE GPU 7 -> width = 7 (preserves TE).
+        assert_eq!(
+            select_auto_width(&AutoWidthInput {
+                supported_degrees: &h3_degrees,
+                workload_tokens: 50_000,
+                one_gpu_ms: Some(170_000.0),
+                scaling: None,
+                interconnect: v1::InterconnectClass::NvSwitchFull,
+                total_gpus: 8,
+                dedicated_te_gpus: &[7],
+                ready_queue_depth: 1,
+                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                gpu_free_ms: &idle8,
+                ready_ms: Some(0.0),
+                min_tokens_nvlink: 10_000,
+                min_tokens_pcie: 24_000,
+            }),
+            7
+        );
+
+        // 6. 4x concurrent queued jobs on 4x H100 -> width = 1 each (4x data-parallel).
+        assert_eq!(
+            select_auto_width(&AutoWidthInput {
+                supported_degrees: &h3_degrees,
+                workload_tokens: 50_000,
+                one_gpu_ms: Some(170_000.0),
+                scaling: None,
+                interconnect: v1::InterconnectClass::NvSwitchFull,
+                total_gpus: 4,
+                dedicated_te_gpus: &[3],
+                ready_queue_depth: 4,
+                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                gpu_free_ms: &idle4,
+                ready_ms: Some(0.0),
+                min_tokens_nvlink: 10_000,
+                min_tokens_pcie: 24_000,
+            }),
+            1
+        );
+
+        // 7. 4x RTX 4090 PcieSlow caps auto width at 2 instead of thrashing PCIe.
+        assert_eq!(
+            select_auto_width(&AutoWidthInput {
+                supported_degrees: &h3_degrees,
+                workload_tokens: 50_000,
+                one_gpu_ms: Some(300_000.0),
+                scaling: None,
+                interconnect: v1::InterconnectClass::PcieSlow,
+                total_gpus: 4,
+                dedicated_te_gpus: &[3],
+                ready_queue_depth: 1,
+                te_reclaim_penalty_ms: DEFAULT_TE_RECLAIM_PENALTY_MS,
+                gpu_free_ms: &idle4,
+                ready_ms: Some(0.0),
+                min_tokens_nvlink: 10_000,
+                min_tokens_pcie: 24_000,
+            }),
+            2
+        );
     }
 }

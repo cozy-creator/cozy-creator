@@ -51,6 +51,8 @@ use crate::media_io::{
 #[cfg(test)]
 use crate::media_io::is_vram_oom_error;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
+#[cfg(feature = "cuda")]
+use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey, WarmRunner};
@@ -675,6 +677,33 @@ fn maybe_expand_minimax_h3_image_prompt(
 /// [`H3ImageVaeBridge`] (works identically on both CPU and CUDA engines!).
 ///
 /// Returns `(images, rewritten_prompt, cancelled, peak_vram_bytes)`.
+#[cfg(feature = "cuda")]
+struct H3ImageFollowerCallbacks {
+    cancel: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "cuda")]
+impl strassen::model::RunCallbacks for H3ImageFollowerCallbacks {
+    fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    fn on_progress(&mut self, _step: usize, _total_steps: usize, _sigma: f64) {}
+}
+
+#[cfg(feature = "cuda")]
+struct H3ImageMultiGpuConfig<'a> {
+    target_devices: &'a [i32],
+    ulysses_runtime: Arc<UlyssesRuntime>,
+    primary_checkpoint: Arc<Checkpoint>,
+    lora_slots: Vec<(String, Arc<Checkpoint>, f32)>,
+    requested_adapters: Vec<WarmAdapterKey>,
+    vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    sidecar_path: &'a Path,
+    quant_policy: QuantPolicy,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     request_id: &str,
@@ -685,6 +714,36 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     llm_cfg: &LlmClientConfig,
     expander_slot: Option<&H3ImageExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
+    cancel_flag: Arc<AtomicBool>,
+    writer: &mut W,
+) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
+    execute_minimax_h3_image_with_components_inner(
+        request_id,
+        req,
+        pipeline,
+        vae_bridge,
+        face_identity_bindings,
+        llm_cfg,
+        expander_slot,
+        llm_cache,
+        #[cfg(feature = "cuda")]
+        None,
+        cancel_flag,
+        writer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
+    request_id: &str,
+    req: &MinimaxH3ImageRequest,
+    pipeline: &mut MinimaxH3ImagePipeline,
+    vae_bridge: &mut H3ImageVaeBridge,
+    face_identity_bindings: &FaceIdentityBindings,
+    llm_cfg: &LlmClientConfig,
+    expander_slot: Option<&H3ImageExpanderSlot>,
+    llm_cache: Option<&SharedLlmClientCache>,
+    #[cfg(feature = "cuda")] multi_gpu: Option<&H3ImageMultiGpuConfig<'_>>,
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<(Vec<GeneratedImage>, Option<String>, bool, u64)> {
@@ -894,34 +953,213 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         let patch_dim = cfg.dit.video_patch_dim() as usize;
         let (ref_rows_f32, target_rows_f32) = packed_image_rows.split_at(ref_row_count * patch_dim);
 
-        // 5. Execute 6-step PDD denoising.
+        // 5. Execute 6-step PDD denoising (single-GPU or multi-GPU Ulysses SP).
         if img_idx == 0 && !cancel_flag.load(Ordering::Acquire) {
             let _ = send_progress_frame(writer, request_id, "denoising", 0, total_steps_all, 0.0, 0);
         }
-        let mut cbs = IpcStepCallbacks::new(
-            request_id,
-            "denoising",
-            u64::from(img_idx) * (H3_IMAGE_STEPS as u64),
-            Some(total_steps_all),
-            Arc::clone(&cancel_flag),
-            writer,
-        );
-        let denoise_res = pipeline.denoise_6step(
-            &layout,
-            &text_hs.hidden_states_bf16,
-            ref_rows_f32,
-            target_rows_f32,
-            QuantPolicy::auto(),
-            AttentionPolicy::auto(),
-            &mut cbs,
-        );
-        if let Some(io_err) = cbs.take_io_error() {
-            return Err(Error::Io(io_err));
-        }
-        if cancel_flag.load(Ordering::Acquire) {
-            return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
-        }
-        let (denoised_rows, _step_ms) = denoise_res?;
+        let denoised_rows = {
+            #[cfg(feature = "cuda")]
+            let mg_active = multi_gpu.filter(|mg| mg.target_devices.len() > 1);
+            #[cfg(not(feature = "cuda"))]
+            let mg_active: Option<()> = None;
+
+            #[cfg(feature = "cuda")]
+            if let Some(mg) = mg_active {
+                let shared_layout = Arc::new(layout.clone());
+                let shared_text_bf16 = Arc::new(text_hs.hidden_states_bf16.clone());
+                let shared_ref_f32 = Arc::new(ref_rows_f32.to_vec());
+                let shared_tgt_f32 = Arc::new(target_rows_f32.to_vec());
+                let follower_rt = Arc::clone(&mg.ulysses_runtime);
+                let follower_ck = Arc::clone(&mg.primary_checkpoint);
+                let follower_loras = mg.lora_slots.clone();
+                let follower_adapters = mg.requested_adapters.clone();
+                let follower_vram_budget = mg.vram_budget_bytes;
+                let follower_vram_cap = mg.vram_cap_bytes;
+                let follower_sidecar = mg.sidecar_path.to_path_buf();
+                let follower_quant = mg.quant_policy.clone();
+                let follower_cancel = Arc::clone(&cancel_flag);
+
+                let rows_res = mg.ulysses_runtime.run_rank0_and_followers(
+                    mg.target_devices,
+                    Arc::clone(&cancel_flag),
+                    |_dev0, pg0| {
+                        pipeline.engine().make_current()?;
+                        pipeline.set_dist(Some(pg0));
+                        let mut cbs = IpcStepCallbacks::new(
+                            request_id,
+                            "denoising",
+                            u64::from(img_idx) * (H3_IMAGE_STEPS as u64),
+                            Some(total_steps_all),
+                            Arc::clone(&cancel_flag),
+                            writer,
+                        );
+                        let res = pipeline.denoise_6step(
+                            &layout,
+                            &text_hs.hidden_states_bf16,
+                            ref_rows_f32,
+                            target_rows_f32,
+                            QuantPolicy::auto(),
+                            AttentionPolicy::auto(),
+                            &mut cbs,
+                        );
+                        if let Some(io_err) = cbs.take_io_error() {
+                            return Err(Error::Io(io_err));
+                        }
+                        let (r, _step_ms) = res?;
+                        Ok(r)
+                    },
+                    move |_rank, dev, pg| {
+                        let slot =
+                            follower_rt.follower_warm_cache(dev, ModelFamily::MinimaxH3Image);
+                        let follower_key = WarmRunnerKey::new(
+                            ModelFamily::MinimaxH3Image,
+                            dev,
+                            follower_vram_budget,
+                            &follower_ck.id().sha256,
+                            "dit-only-follower",
+                            follower_quant.clone(),
+                        );
+                        let (cached, evicted_dev) = slot.take_matching_or_evict(&follower_key);
+                        if let Some(ev) = evicted_dev {
+                            let _ = strassen::internal::alloc::reclaim_idle(ev, true);
+                        }
+                        let (mut f_pipeline, f_active_adapters) = match cached {
+                            Some(FollowerDitRunner::MinimaxH3Image {
+                                mut pipeline,
+                                active_adapters,
+                            }) => {
+                                if active_adapters != follower_adapters {
+                                    let lora_set = crate::lora_slots::load_transformer_lora_set(
+                                        "minimax-h3-image",
+                                        &follower_loras,
+                                    )?;
+                                    pipeline.set_loras(lora_set);
+                                }
+                                (*pipeline, follower_adapters.clone())
+                            }
+                            _ => {
+                                let f_eng = Engine::cuda(
+                                    EngineConfig::new()
+                                        .with_device(dev)
+                                        .with_sidecar_path(&follower_sidecar)
+                                        .with_optional_vram_budget_bytes(follower_vram_cap),
+                                )?;
+                                let dit_comp = follower_ck
+                                    .component("transformer")
+                                    .map_err(|e| Error::Weights(e.to_string()))?;
+                                let f_cfg = MinimaxH3ImageConfig::from_component(dit_comp)
+                                    .map_err(|e| Error::Config(e.to_string()))?;
+                                let dit_loader = WeightLoader::from_checkpoint_live(
+                                    Arc::clone(&f_eng),
+                                    Arc::clone(&follower_ck),
+                                    "transformer",
+                                    follower_quant.clone(),
+                                )?
+                                .with_vram_budget(f_eng.vram_budget_bytes(), 512 * 1024 * 1024);
+                                let weights = MinimaxH3ImageWeights::load(&f_cfg, &dit_loader)?;
+                                let lora_set = crate::lora_slots::load_transformer_lora_set(
+                                    "minimax-h3-image",
+                                    &follower_loras,
+                                )?;
+                                let pipe = MinimaxH3ImagePipeline::new(Arc::clone(&f_eng), weights)
+                                    .with_loras(lora_set);
+                                (pipe, follower_adapters.clone())
+                            }
+                        };
+                        f_pipeline.engine().make_current()?;
+                        f_pipeline.set_dist(Some(pg));
+                        let mut cb = H3ImageFollowerCallbacks {
+                            cancel: Arc::clone(&follower_cancel),
+                        };
+                        let res = f_pipeline
+                            .denoise_6step(
+                                &shared_layout,
+                                &shared_text_bf16,
+                                &shared_ref_f32,
+                                &shared_tgt_f32,
+                                QuantPolicy::auto(),
+                                AttentionPolicy::auto(),
+                                &mut cb,
+                            )
+                            .map(|_| ());
+                        f_pipeline.set_dist(None);
+                        f_pipeline.engine().release_ephemeral_buffers();
+                        if res.is_ok() {
+                            slot.insert(
+                                follower_key,
+                                FollowerDitRunner::MinimaxH3Image {
+                                    pipeline: Box::new(f_pipeline),
+                                    active_adapters: f_active_adapters,
+                                },
+                            );
+                        }
+                        res
+                    },
+                );
+                pipeline.set_dist(None);
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
+                }
+                rows_res?
+            } else {
+                let _ = mg_active;
+                pipeline.set_dist(None);
+                let mut cbs = IpcStepCallbacks::new(
+                    request_id,
+                    "denoising",
+                    u64::from(img_idx) * (H3_IMAGE_STEPS as u64),
+                    Some(total_steps_all),
+                    Arc::clone(&cancel_flag),
+                    writer,
+                );
+                let denoise_res = pipeline.denoise_6step(
+                    &layout,
+                    &text_hs.hidden_states_bf16,
+                    ref_rows_f32,
+                    target_rows_f32,
+                    QuantPolicy::auto(),
+                    AttentionPolicy::auto(),
+                    &mut cbs,
+                );
+                if let Some(io_err) = cbs.take_io_error() {
+                    return Err(Error::Io(io_err));
+                }
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
+                }
+                let (rows, _step_ms) = denoise_res?;
+                rows
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = mg_active;
+                let mut cbs = IpcStepCallbacks::new(
+                    request_id,
+                    "denoising",
+                    u64::from(img_idx) * (H3_IMAGE_STEPS as u64),
+                    Some(total_steps_all),
+                    Arc::clone(&cancel_flag),
+                    writer,
+                );
+                let denoise_res = pipeline.denoise_6step(
+                    &layout,
+                    &text_hs.hidden_states_bf16,
+                    ref_rows_f32,
+                    target_rows_f32,
+                    QuantPolicy::auto(),
+                    AttentionPolicy::auto(),
+                    &mut cbs,
+                );
+                if let Some(io_err) = cbs.take_io_error() {
+                    return Err(Error::Io(io_err));
+                }
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Ok((Vec::new(), rewritten_prompt, true, peak_vram_bytes));
+                }
+                let (rows, _step_ms) = denoise_res?;
+                rows
+            }
+        };
         if let Some((used, _)) = engine.mem_info() {
             peak_vram_bytes = peak_vram_bytes.max(used);
         }
@@ -1117,6 +1355,8 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     lora_slots: &[(String, Arc<Checkpoint>, f32)],
     warm_cache: &ConstructionWarmCache,
     device: i32,
+    target_devices: &[i32],
+    ulysses_runtime: Option<Arc<UlyssesRuntime>>,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
@@ -1254,7 +1494,24 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     let _incoming_engine_guard = llm_cache
         .map(|cache| cache.register_incoming_engine_scoped(Arc::clone(warm.pipeline.engine())));
 
-    let res = execute_minimax_h3_image_with_components(
+    let multi_gpu_cfg = if target_devices.len() > 1 {
+        ulysses_runtime.map(|rt| H3ImageMultiGpuConfig {
+            target_devices,
+            ulysses_runtime: rt,
+            primary_checkpoint: Arc::clone(&primary_checkpoint),
+            lora_slots: lora_slots.to_vec(),
+            requested_adapters: warm.active_adapters.clone(),
+            vram_budget_bytes,
+            vram_cap_bytes,
+            sidecar_path,
+            quant_policy: QuantPolicy::auto(),
+        })
+    } else {
+        warm.pipeline.set_dist(None);
+        None
+    };
+
+    let res = execute_minimax_h3_image_with_components_inner(
         request_id,
         req,
         &mut warm.pipeline,
@@ -1263,6 +1520,7 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
         llm_cfg,
         expander_slot,
         llm_cache,
+        multi_gpu_cfg.as_ref(),
         cancel_flag,
         writer,
     );

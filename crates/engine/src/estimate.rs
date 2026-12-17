@@ -254,6 +254,8 @@ pub(crate) fn widths(service: &Service, pool: &crate::gpu_service::Pool) -> io::
         }
     }
     let (card, nvlink) = pool.hardware_class();
+    let interconnect = pool.interconnect();
+    let dedicated_te_gpus = pool.dedicated_te_gpus();
     let link = link(service);
     let machine = estimate::Machine {
         gpus: pool.serving_width(),
@@ -262,6 +264,8 @@ pub(crate) fn widths(service: &Service, pool: &crate::gpu_service::Pool) -> io::
         card,
         memory: 0,
         nvlink,
+        interconnect: Some(interconnect),
+        dedicated_te_gpus: dedicated_te_gpus.clone(),
         times,
         now_ms: crate::machine::lifecycle::now_ms(),
         // Its own packing knows no release's benchmarks (cl-1024): what it never ran here is untimed; Calcifer's quotes know them.
@@ -269,8 +273,18 @@ pub(crate) fn widths(service: &Service, pool: &crate::gpu_service::Pool) -> io::
         named: HashMap::new(),
     };
     let queued: Vec<v1::Queued> = roots.iter().map(|root| root.queued.clone()).collect();
+    let tokens: Vec<usize> = queued
+        .iter()
+        .map(|root| estimate::estimate_workload_tokens(&root.function, &root.size))
+        .collect();
     let (jobs, _) = machine.queue(&queued);
-    let placed = estimate::pack(machine.gpus, &jobs);
+    let placed = estimate::pack_auto(
+        machine.gpus,
+        &jobs,
+        &tokens,
+        interconnect,
+        &dedicated_te_gpus,
+    );
     Ok((roots.into_iter().zip(jobs).zip(placed))
         .filter(|((root, job), place)| job.running.is_none() && root.queued.chooses && place.width > 0)
         .map(|((root, _), place)| (root.id, Start { width: place.width, wait_ms: place.start_ms.map(|ms| ms.max(0.0) as u64) }))

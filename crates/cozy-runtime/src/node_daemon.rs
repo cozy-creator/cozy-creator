@@ -33,6 +33,7 @@ use crate::server::{ExecutorSession, ServerConfig, serve_ipc_stream_with_session
 use crate::te_placement::{
     TeGpuTopologyPolicy, TePlacementMode, TePlacementRouter, VisibleGpuInfo, discover_visible_gpus,
 };
+use crate::ulysses_runtime::UlyssesRuntime;
 use crate::vram_authority::{GpuMemoryAuthority, ModelResidencyTier};
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -547,6 +548,7 @@ pub struct NodeDaemonState {
     te_placement_router: Arc<TePlacementRouter>,
     pre_encode_cache: Arc<PreEncodeCache>,
     pre_encode_mode: PreEncodeMode,
+    ulysses_runtime: Arc<UlyssesRuntime>,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: SharedFlux2VaeCache,
     next_lane_id: AtomicU64,
@@ -612,6 +614,7 @@ impl NodeDaemonState {
                 te_placement_router,
                 pre_encode_cache,
                 pre_encode_mode,
+                ulysses_runtime: Arc::new(UlyssesRuntime::new()),
                 #[cfg(any(feature = "cuda", feature = "metal"))]
                 shared_flux2_vae: SharedFlux2VaeCache::new(),
                 next_lane_id: AtomicU64::new(1),
@@ -635,6 +638,7 @@ impl NodeDaemonState {
         }
         drop(guard);
         self.cuda_poisoned.store(true, Ordering::Release);
+        self.ulysses_runtime.clear_all();
     }
 
     /// Returns `true` once any lane in this process has hit a sticky fatal CUDA driver fault.
@@ -668,6 +672,12 @@ impl NodeDaemonState {
     /// Shared intra-node opportunistic TE placement router.
     pub fn te_placement_router(&self) -> Arc<TePlacementRouter> {
         Arc::clone(&self.te_placement_router)
+    }
+
+    /// Shared multi-GPU Ulysses runtime (cached NCCL cliques, persistent per-GPU `RankPool`,
+    /// RAII cancel guards, and follower DiT-only warm caches).
+    pub fn ulysses_runtime(&self) -> Arc<UlyssesRuntime> {
+        Arc::clone(&self.ulysses_runtime)
     }
 
     /// Shared bounded, TTL-evicted, single-flight in-memory `PreEncodeText` cache.
@@ -893,6 +903,9 @@ impl NodeDaemonState {
     ) -> GangQuiesceReport {
         let gpus = normalize_target_gpus(target_gpus);
         let mut report = GangQuiesceReport::default();
+        self.ulysses_runtime
+            .clique_cache()
+            .release_idle_workspaces_for_devices(&gpus);
 
         // 1. Collect candidate demotable sibling models outside the execution path.
         let candidates: Vec<Arc<dyn DemotableLaneModel>> = {

@@ -61,19 +61,25 @@ use crate::server::{
 };
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
 #[cfg(feature = "cuda")]
+use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
+#[cfg(feature = "cuda")]
 use crate::warm_cache::{ConstructionWarmCache, WarmRunner};
 
 #[cfg(feature = "cuda")]
 use ltx_2_5::read_ic_lora_metadata_from_component;
 #[cfg(feature = "cuda")]
-use ltx_2_5::runner::Ltx25Weights;
+use ltx_2_5::runner::{
+    ConditionedDenoiseOutput, Ltx25MultiRankDriver, Ltx25Weights, MaskedDenoiseOutput,
+};
 #[cfg(feature = "cuda")]
 use ltx_2_5::{
-    Ltx25AudioVaeConfig, Ltx25Config, Ltx25ConnectorsConfig, Ltx25LatentUpsamplerConfig,
-    Ltx25VideoVaeConfig, Ltx25VocoderWithBweConfig,
+    Ltx25AudioVaeConfig, Ltx25Config, Ltx25ConnectorsConfig, Ltx25Error, Ltx25ExtendedVideoState,
+    Ltx25LatentUpsamplerConfig, Ltx25VideoVaeConfig, Ltx25VocoderWithBweConfig, TemporalRegionMask,
 };
 #[cfg(feature = "cuda")]
 use strassen::engine::{Engine, EngineConfig};
+#[cfg(feature = "cuda")]
+use strassen::model::RunCallbacks;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
 #[cfg(feature = "cuda")]
@@ -1912,6 +1918,347 @@ impl WarmLtx25Runner {
     }
 }
 
+#[cfg(feature = "cuda")]
+fn build_ltx25_follower_warm_key(
+    device: i32,
+    vram_budget_bytes: u64,
+    primary_sha256: &str,
+    quant_policy: QuantPolicy,
+) -> WarmRunnerKey {
+    WarmRunnerKey::new(
+        ModelFamily::Ltx25,
+        device,
+        vram_budget_bytes,
+        primary_sha256,
+        "dit-only",
+        quant_policy,
+    )
+}
+
+#[cfg(feature = "cuda")]
+struct FollowerCancelCallbacks {
+    cancel: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "cuda")]
+impl RunCallbacks for FollowerCancelCallbacks {
+    fn on_progress(&mut self, _step: usize, _total_steps: usize, _sigma: f64) {}
+
+    fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn ltx25_err_to_strassen(err: Ltx25Error) -> Error {
+    match err {
+        Ltx25Error::Dit(e) => e,
+        Ltx25Error::Config(m) => Error::Config(m),
+        Ltx25Error::Io(e) => Error::Io(e),
+        other => Error::Kernel(other.to_string()),
+    }
+}
+
+/// Multi-rank Ulysses Sequence Parallelism driver for [`Ltx25Pipeline`].
+///
+/// Connectors, upsampler, Video VAE, Audio VAE, and BigVGAN vocoder stay resident on rank 0
+/// only; follower ranks `1..P-1` cache strictly DiT-only [`Ltx25Pipeline`] instances in
+/// [`UlyssesRuntime::follower_warm_cache`] and mirror rank 0's active [`LoraSet`] on every stage
+/// (Stage 1 user LoRAs, Stage 2 non-IC LoRAs, and DFR detailing IC-LoRA).
+#[cfg(feature = "cuda")]
+struct UlyssesLtx25Driver {
+    target_devices: Vec<i32>,
+    ulysses_runtime: Arc<UlyssesRuntime>,
+    primary_checkpoint: Arc<Checkpoint>,
+    vram_budget_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+    sidecar_path: PathBuf,
+    quant_policy: QuantPolicy,
+}
+
+#[cfg(feature = "cuda")]
+impl UlyssesLtx25Driver {
+    fn acquire_follower_pipeline(
+        &self,
+        device: i32,
+        active_loras: &Arc<LoraSet>,
+    ) -> Result<(
+        Arc<crate::warm_cache::WarmRunnerCache<FollowerDitRunner>>,
+        WarmRunnerKey,
+        Box<Ltx25Pipeline>,
+    )> {
+        let f_cache = self
+            .ulysses_runtime
+            .follower_warm_cache(device, ModelFamily::Ltx25);
+        let f_key = build_ltx25_follower_warm_key(
+            device,
+            self.vram_budget_bytes,
+            &self.primary_checkpoint.id().sha256,
+            self.quant_policy.clone(),
+        );
+        let (cached, evicted_dev) = f_cache.take_matching_or_evict(&f_key);
+        if let Some(ev_dev) = evicted_dev {
+            let _ = strassen::internal::alloc::reclaim_idle(ev_dev, true);
+        }
+        let mut pipeline = match cached {
+            Some(FollowerDitRunner::Ltx25 { pipeline }) => pipeline,
+            _ => {
+                let engine = Engine::cuda(
+                    EngineConfig::new()
+                        .with_device(device)
+                        .with_sidecar_path(&self.sidecar_path)
+                        .with_optional_vram_budget_bytes(self.vram_cap_bytes),
+                )?;
+                let dit_comp = self
+                    .primary_checkpoint
+                    .component("transformer")
+                    .map_err(|e| Error::Weights(e.to_string()))?;
+                let dit_cfg = Ltx25Config::from_component(dit_comp)
+                    .map_err(|e| Error::Config(e.to_string()))?;
+                let dit_loader = WeightLoader::from_checkpoint_live(
+                    Arc::clone(&engine),
+                    Arc::clone(&self.primary_checkpoint),
+                    "transformer",
+                    self.quant_policy.clone(),
+                )?
+                .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+                let dit_weights = Ltx25Weights::load(&dit_cfg, &dit_loader)?;
+                Box::new(Ltx25Pipeline::new(Arc::clone(&engine), dit_weights, false))
+            }
+        };
+        pipeline.set_loras(Arc::clone(active_loras));
+        Ok((f_cache, f_key, pipeline))
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Ltx25MultiRankDriver for UlyssesLtx25Driver {
+    fn denoise_masked(
+        &self,
+        rank0: &mut Ltx25Pipeline,
+        mask: &TemporalRegionMask,
+        clean_video_f32: &[f32],
+        clean_audio_f32: &[f32],
+        initial_video_f32: &[f32],
+        initial_audio_f32: &[f32],
+        text_video_f32: &[f32],
+        text_audio_f32: &[f32],
+        text_tokens: usize,
+        sigmas: &[f64],
+        eta: f64,
+        seed: u64,
+        step_offset: usize,
+        quant_policy: QuantPolicy,
+        attn_policy: AttentionPolicy,
+        cb: &mut dyn RunCallbacks,
+    ) -> ltx_2_5::Result<MaskedDenoiseOutput> {
+        let cancel_flag = cb.cancel_token();
+        let active_loras = Arc::clone(rank0.loras());
+        let mask_f = Arc::new(mask.clone());
+        let clean_v_f = Arc::new(clean_video_f32.to_vec());
+        let clean_a_f = Arc::new(clean_audio_f32.to_vec());
+        let init_v_f = Arc::new(initial_video_f32.to_vec());
+        let init_a_f = Arc::new(initial_audio_f32.to_vec());
+        let text_v_f = Arc::new(text_video_f32.to_vec());
+        let text_a_f = Arc::new(text_audio_f32.to_vec());
+        let sigmas_f = Arc::new(sigmas.to_vec());
+        let ulysses_for_f = Arc::clone(&self.ulysses_runtime);
+        let primary_for_f = Arc::clone(&self.primary_checkpoint);
+        let sidecar_for_f = self.sidecar_path.clone();
+        let vram_budget = self.vram_budget_bytes;
+        let vram_cap = self.vram_cap_bytes;
+        let driver_qp = self.quant_policy.clone();
+        let call_qp = quant_policy.clone();
+        let call_ap = attn_policy.clone();
+        let cancel_for_f = Arc::clone(&cancel_flag);
+        let target_devices_f = self.target_devices.clone();
+
+        self.ulysses_runtime
+            .run_rank0_and_followers(
+                &self.target_devices,
+                cancel_flag,
+                move |_dev0, pg0| {
+                    rank0.engine().make_current()?;
+                    rank0.set_dist(Some(pg0));
+                    let res = rank0.denoise_masked_rank(
+                        mask,
+                        clean_video_f32,
+                        clean_audio_f32,
+                        initial_video_f32,
+                        initial_audio_f32,
+                        text_video_f32,
+                        text_audio_f32,
+                        text_tokens,
+                        sigmas,
+                        eta,
+                        seed,
+                        step_offset,
+                        quant_policy,
+                        attn_policy,
+                        cb,
+                    );
+                    rank0.set_dist(None);
+                    res.map_err(ltx25_err_to_strassen)
+                },
+                move |_rank, f_dev, f_pg| {
+                    let helper = UlyssesLtx25Driver {
+                        target_devices: target_devices_f.clone(),
+                        ulysses_runtime: Arc::clone(&ulysses_for_f),
+                        primary_checkpoint: Arc::clone(&primary_for_f),
+                        vram_budget_bytes: vram_budget,
+                        vram_cap_bytes: vram_cap,
+                        sidecar_path: sidecar_for_f.clone(),
+                        quant_policy: driver_qp.clone(),
+                    };
+                    let (f_cache, f_key, mut pipeline) =
+                        helper.acquire_follower_pipeline(f_dev, &active_loras)?;
+                    pipeline.engine().make_current()?;
+                    pipeline.set_dist(Some(f_pg));
+                    let mut f_cb = FollowerCancelCallbacks {
+                        cancel: Arc::clone(&cancel_for_f),
+                    };
+                    let res = pipeline.denoise_masked_rank(
+                        &mask_f,
+                        &clean_v_f,
+                        &clean_a_f,
+                        &init_v_f,
+                        &init_a_f,
+                        &text_v_f,
+                        &text_a_f,
+                        text_tokens,
+                        &sigmas_f,
+                        eta,
+                        seed,
+                        step_offset,
+                        call_qp.clone(),
+                        call_ap.clone(),
+                        &mut f_cb,
+                    );
+                    pipeline.set_dist(None);
+                    pipeline.deactivate_plan();
+                    pipeline.engine().release_ephemeral_buffers();
+                    if res.is_ok() {
+                        f_cache.insert(f_key, FollowerDitRunner::Ltx25 { pipeline });
+                    }
+                    res.map(|_| ()).map_err(ltx25_err_to_strassen)
+                },
+            )
+            .map_err(Ltx25Error::Dit)
+    }
+
+    fn denoise_conditioned(
+        &self,
+        rank0: &mut Ltx25Pipeline,
+        video_state: &Ltx25ExtendedVideoState,
+        audio_token_mask: &[f32],
+        clean_audio_f32: &[f32],
+        initial_audio_f32: &[f32],
+        text_video_f32: &[f32],
+        text_audio_f32: &[f32],
+        text_tokens: usize,
+        sigmas: &[f64],
+        eta: f64,
+        seed: u64,
+        step_offset: usize,
+        ancestral_seed_offset: u64,
+        quant_policy: QuantPolicy,
+        attn_policy: AttentionPolicy,
+        cb: &mut dyn RunCallbacks,
+    ) -> ltx_2_5::Result<ConditionedDenoiseOutput> {
+        let cancel_flag = cb.cancel_token();
+        let active_loras = Arc::clone(rank0.loras());
+        let video_state_f = Arc::new(video_state.clone());
+        let audio_mask_f = Arc::new(audio_token_mask.to_vec());
+        let clean_a_f = Arc::new(clean_audio_f32.to_vec());
+        let init_a_f = Arc::new(initial_audio_f32.to_vec());
+        let text_v_f = Arc::new(text_video_f32.to_vec());
+        let text_a_f = Arc::new(text_audio_f32.to_vec());
+        let sigmas_f = Arc::new(sigmas.to_vec());
+        let ulysses_for_f = Arc::clone(&self.ulysses_runtime);
+        let primary_for_f = Arc::clone(&self.primary_checkpoint);
+        let sidecar_for_f = self.sidecar_path.clone();
+        let vram_budget = self.vram_budget_bytes;
+        let vram_cap = self.vram_cap_bytes;
+        let driver_qp = self.quant_policy.clone();
+        let call_qp = quant_policy.clone();
+        let call_ap = attn_policy.clone();
+        let cancel_for_f = Arc::clone(&cancel_flag);
+        let target_devices_f = self.target_devices.clone();
+
+        self.ulysses_runtime
+            .run_rank0_and_followers(
+                &self.target_devices,
+                cancel_flag,
+                move |_dev0, pg0| {
+                    rank0.engine().make_current()?;
+                    rank0.set_dist(Some(pg0));
+                    let res = rank0.denoise_conditioned_rank(
+                        video_state,
+                        audio_token_mask,
+                        clean_audio_f32,
+                        initial_audio_f32,
+                        text_video_f32,
+                        text_audio_f32,
+                        text_tokens,
+                        sigmas,
+                        eta,
+                        seed,
+                        step_offset,
+                        ancestral_seed_offset,
+                        quant_policy,
+                        attn_policy,
+                        cb,
+                    );
+                    rank0.set_dist(None);
+                    res.map_err(ltx25_err_to_strassen)
+                },
+                move |_rank, f_dev, f_pg| {
+                    let helper = UlyssesLtx25Driver {
+                        target_devices: target_devices_f.clone(),
+                        ulysses_runtime: Arc::clone(&ulysses_for_f),
+                        primary_checkpoint: Arc::clone(&primary_for_f),
+                        vram_budget_bytes: vram_budget,
+                        vram_cap_bytes: vram_cap,
+                        sidecar_path: sidecar_for_f.clone(),
+                        quant_policy: driver_qp.clone(),
+                    };
+                    let (f_cache, f_key, mut pipeline) =
+                        helper.acquire_follower_pipeline(f_dev, &active_loras)?;
+                    pipeline.engine().make_current()?;
+                    pipeline.set_dist(Some(f_pg));
+                    let mut f_cb = FollowerCancelCallbacks {
+                        cancel: Arc::clone(&cancel_for_f),
+                    };
+                    let res = pipeline.denoise_conditioned_rank(
+                        &video_state_f,
+                        &audio_mask_f,
+                        &clean_a_f,
+                        &init_a_f,
+                        &text_v_f,
+                        &text_a_f,
+                        text_tokens,
+                        &sigmas_f,
+                        eta,
+                        seed,
+                        step_offset,
+                        ancestral_seed_offset,
+                        call_qp.clone(),
+                        call_ap.clone(),
+                        &mut f_cb,
+                    );
+                    pipeline.set_dist(None);
+                    pipeline.deactivate_plan();
+                    pipeline.engine().release_ephemeral_buffers();
+                    if res.is_ok() {
+                        f_cache.insert(f_key, FollowerDitRunner::Ltx25 { pipeline });
+                    }
+                    res.map(|_| ()).map_err(ltx25_err_to_strassen)
+                },
+            )
+            .map_err(Ltx25Error::Dit)
+    }
+}
+
 /// Live CUDA GPU execution for `ModelFamily::Ltx25`.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -1921,7 +2268,8 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
     checkpoints: &Ltx25Checkpoints,
     lora_slots: &[(String, Arc<Checkpoint>, f32)],
     warm_cache: &ConstructionWarmCache,
-    device: i32,
+    target_devices: &[i32],
+    ulysses_runtime: Option<Arc<UlyssesRuntime>>,
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
@@ -1932,6 +2280,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
     cancel_flag: Arc<AtomicBool>,
     writer: &mut W,
 ) -> Result<Ltx25Output> {
+    let device = target_devices.first().copied().unwrap_or(0);
     let find_comp = |opt_ck: Option<&Arc<Checkpoint>>, names: &[&str], label: &str| -> Result<(Arc<Checkpoint>, String)> {
         if let Some(ck) = opt_ck {
             for &name in names {
@@ -2101,7 +2450,7 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
                 Arc::clone(&engine),
                 conn_ck,
                 &conn_name,
-                quant_policy,
+                quant_policy.clone(),
             )?;
             let connectors = Ltx25TextConnectors::load(conn_cfg, &conn_loader)
                 .map_err(|e| Error::Config(e.to_string()))?;
@@ -2222,6 +2571,30 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
         (None, Ltx25IcLoraMetadata::default())
     };
 
+    // Attach multi-rank Ulysses Sequence Parallelism driver when scheduled across >1 GPU.
+    if target_devices.len() > 1
+        && let Some(ulysses) = ulysses_runtime
+    {
+        tracing::info!(
+            target_devices = ?target_devices,
+            world_size = target_devices.len(),
+            "ltx-2.5 attaching multi-GPU Ulysses Sequence Parallelism driver"
+        );
+        warm.pipeline
+            .set_multi_rank_driver(Some(Arc::new(UlyssesLtx25Driver {
+                target_devices: target_devices.to_vec(),
+                ulysses_runtime: ulysses,
+                primary_checkpoint: Arc::clone(&checkpoints.primary),
+                vram_budget_bytes,
+                vram_cap_bytes,
+                sidecar_path: sidecar_path.to_path_buf(),
+                quant_policy,
+            })));
+    } else {
+        warm.pipeline.set_multi_rank_driver(None);
+        warm.pipeline.set_dist(None);
+    }
+
     // Register the active engine while held out of `warm_cache` so `ensure_vram_for_llm_load` and
     // `LlmClientCheckout::drop` account for its live VRAM across `cozy-llama` calls.
     let _incoming_engine_guard = llm_cache
@@ -2247,6 +2620,8 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
         cancel_flag,
         writer,
     );
+    warm.pipeline.set_multi_rank_driver(None);
+    warm.pipeline.set_dist(None);
     if res.is_ok() {
         warm_cache.insert(warm_key, WarmRunner::Ltx25(Box::new(warm)));
     }

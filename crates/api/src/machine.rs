@@ -1444,6 +1444,29 @@ pub enum Basis {
 
 // ---- Status ---------------------------------------------------------------------------------
 
+/// Probed GPU-to-GPU interconnect topology reported once at machine startup via NVML.
+/// Drives automatic multi-GPU Ulysses width selection and interconnect-calibrated latency scaling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InterconnectClass {
+    /// All-to-all NVSwitch / full-mesh NVLink (H100/H200/B200 SXM, ~300–900 GB/s/GPU).
+    NvSwitchFull,
+    /// Pairwise NVLink islands (e.g. 2-GPU NVLink bridges on 4x/8x PCIe boards).
+    NvLinkIslands { island_size: u32 },
+    /// PCIe Gen4/Gen5 with P2P or fast host-pinned copy (~25–64 GB/s/GPU).
+    PcieFast,
+    /// PCIe Gen3 / cross-NUMA / no-P2P host bounce (~10–16 GB/s/GPU).
+    PcieSlow,
+}
+
+impl InterconnectClass {
+    /// Coarse fallback derived from the legacy `StatusFrame::nvlink` boolean when `interconnect`
+    /// is absent on an older node status frame.
+    pub fn from_nvlink(nvlink: bool) -> Self {
+        if nvlink { Self::NvSwitchFull } else { Self::PcieFast }
+    }
+}
+
 /// The machine's picture. Without a machine-scope cap, `GET /v1/status` answers identity,
 /// version and the readiness `receipt` only. With one it answers all of it,
 /// and as SSE (`Accept: text/event-stream`) sends the whole frame again whenever it changes. An
@@ -1519,6 +1542,13 @@ pub struct StatusFrame {
     /// Its GPUs talk over NVLink.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub nvlink: bool,
+    /// Probed GPU-to-GPU interconnect class (reported once from startup NVML topology probe).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interconnect: Option<InterconnectClass>,
+    /// Logical GPU ordinals currently designated by the runtime as dedicated multi-TE cache GPUs
+    /// (e.g. `[3]` on 4x nodes, `[7]` on 8x nodes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dedicated_te_gpus: Vec<i32>,
     /// The caller's lists' items (`PUT /v1/upcoming`, `/v1/prepare`), each as its run stands: ready once it succeeded.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ahead: Vec<RunState>,

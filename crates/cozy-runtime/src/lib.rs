@@ -47,6 +47,7 @@ pub mod relayvsr_app;
 pub mod sdxl_app;
 pub mod server;
 pub mod te_placement;
+pub mod ulysses_runtime;
 pub mod upscale_dat2_app;
 pub mod vram_authority;
 pub mod warm_cache;

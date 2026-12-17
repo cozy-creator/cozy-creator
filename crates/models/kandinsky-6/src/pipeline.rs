@@ -428,6 +428,11 @@ impl Kandinsky6Pipeline {
         self.loras = loras;
     }
 
+    /// Return the active runtime [`LoraSet`].
+    pub fn loras(&self) -> &Arc<LoraSet> {
+        &self.loras
+    }
+
     /// Run end-to-end Kandinsky 6.0 generation (T2AV / T2V / I2AV / FLF2AV / A2V / V2A) with
     /// optional per-step progress callback `on_step(step_idx_1based, total_steps)`.
     pub fn generate<F>(
@@ -634,6 +639,7 @@ impl Kandinsky6Pipeline {
             };
             let segments = sched.segments(steps)?;
             for (i, seg) in segments.iter().enumerate() {
+                ctx.check_cancelled()?;
                 ctx.begin_step();
                 let cond_in = build_visual_cond_input(
                     &video_latents,
@@ -701,6 +707,7 @@ impl Kandinsky6Pipeline {
             };
             let sigmas = sched.sigmas(steps);
             for i in 0..steps {
+                ctx.check_cancelled()?;
                 ctx.begin_step();
                 let sigma_cur = sigmas[i];
                 let sigma_next = sigmas[i + 1];
@@ -810,8 +817,10 @@ impl Kandinsky6Pipeline {
         let gen_elems = t_gen * h_lat * w_lat * c_v;
         video_latents.truncate(gen_elems);
 
-        // 7. Decode video RGB8 frames if requested and `video_vae` is loaded.
-        let video_rgb8 = if params.decode_video
+        // 7. Decode video RGB8 frames on rank 0 only (followers hold DiT-only and skip VAE decode).
+        let is_rank0 = ctx.rank() == 0;
+        let video_rgb8 = if is_rank0
+            && params.decode_video
             && let Some(ref vae) = self.video_vae
         {
             let v_thwc = ctx.from_host_f32(&video_latents, [1, t_gen, h_lat, w_lat, c_v])?;
@@ -824,8 +833,9 @@ impl Kandinsky6Pipeline {
             None
         };
 
-        // 8. Decode 44.1 kHz mono audio waveform if requested and `audio_vae` + `vocoder` are loaded.
-        let audio_pcm_f32 = if params.decode_audio
+        // 8. Decode 44.1 kHz mono audio waveform on rank 0 only.
+        let audio_pcm_f32 = if is_rank0
+            && params.decode_audio
             && let (Some(a_lat), Some(avae), Some(voc)) =
                 (&audio_latents, &self.audio_vae, &self.vocoder)
         {
