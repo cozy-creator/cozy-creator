@@ -139,13 +139,8 @@ fn resolve_key_for_cli(key: &str) -> Result<&'static config::KeySpec, Error> {
     if let Some(spec) = config::key_spec(key) {
         return Ok(spec);
     }
-    // Check retired keys via `Config::parse`-compatible messaging.
-    if matches!(key.trim(), "dev_mode" | "calcifer.dev_mode") {
-        return Err(Error::new(
-            Kind::Usage,
-            "config_retired",
-            format!("`{key}` is retired; use top-level `dev` (`cozy config set dev true`)"),
-        ));
+    if let Some(err) = config::retired_key_error(key) {
+        return Err(err);
     }
     Err(Error::new(
         Kind::Usage,

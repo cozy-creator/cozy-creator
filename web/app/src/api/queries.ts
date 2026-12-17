@@ -50,7 +50,16 @@ export function withAssets(
   })
   assets.push(...fresh.values())
   const covered = cursor && !isCursorAtOrPast(state.covered, cursor) ? cursor : (state.covered ?? cursor ?? undefined)
-  return { ...(head ?? state), assets, covered, heads: head?.heads ?? state.heads, headsOf: { ...state.headsOf, ...heads }, wholeBegan: state.wholeBegan }
+  const entities = head?.entities ?? state.entities
+  return {
+    ...(head ?? state),
+    ...(entities !== undefined ? { entities } : {}),
+    assets,
+    covered,
+    heads: head?.heads ?? state.heads,
+    headsOf: { ...state.headsOf, ...heads },
+    wholeBegan: state.wholeBegan,
+  }
 }
 
 export const projectQuery = (client: Client, stream: EventStream, id: string) =>
