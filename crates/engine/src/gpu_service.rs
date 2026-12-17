@@ -646,7 +646,7 @@ struct Session {
     /// Why its Runtime serves its GPUs none of its native kernels, as its Start said (cl-913); empty: it does.
     kernels_absent: String,
     /// Whose call or predicted request it served last (`load_ahead`): another's model is never evicted for a guess.
-    user: Option<load_ahead::Scope>,
+    user: Option<load_ahead::SessionUse>,
     /// The on-demand models a predicted request's load built in it ahead, as `<construction>#<parameter>` (cl-1123).
     built: std::collections::BTreeSet<String>,
 }
@@ -5980,7 +5980,7 @@ impl Pool {
         // A shared executor's memoized stages are this run's project's, or the machine's for a run of none (cl-984).
         let mut session = session;
         let actor = engine.get(id).ok().and_then(|record| record.submission).map(|s| s.actor).unwrap_or_default();
-        session.user = Some((actor, private.as_ref().map(|scope| scope.project_id.clone())));
+        session.user.get_or_insert_default().scope = (actor, private.as_ref().map(|scope| scope.project_id.clone()));
         session.executor.keep_memo(match &private { Some(scope) => Some(self.memo_for_private(scope)?), None => self.memo.clone() });
         // A development Runtime build is named by its build, not only its version.
         let hello = &session.executor.hello;
@@ -7112,6 +7112,7 @@ impl Pool {
         engine.notify_activity(); // Queued work may have arrived before this executor became ready.
         self.invoked(id);
         if degree > 0 && !plan.slots.is_empty() {
+            session.user.get_or_insert_default().last_invoked = Some(construction.clone());
             self.record_active_gpu_level(&session, &construction);
         }
         let invoke_cmd = Command::Invoke(Box::new(Invoke {
