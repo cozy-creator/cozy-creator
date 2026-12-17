@@ -595,6 +595,458 @@ pub fn moe_combine_scatter_add(
     Ok(out)
 }
 
+/// Device-resident Mixture-of-Experts routing state produced by [`moe_route_topk_device`].
+///
+/// Contains zero host-side synchronization or D2H round-trips on CUDA, enabling full CUDA Graph
+/// capture across Hunyuan-Image-3 and other MoE models when paired with
+/// [`moe_gather_rows_device`], [`moe_grouped_gemm_bf16`], and [`moe_combine_scatter_add_device`].
+#[derive(Debug, Clone)]
+pub struct MoeRoutingDevice {
+    /// Number of input tokens `T`.
+    pub num_tokens: usize,
+    /// Total number of routed experts `E`.
+    pub num_experts: usize,
+    /// Number of active experts selected per token `K`.
+    pub top_k: usize,
+    /// Selected expert IDs `[T * K]` (`I32`).
+    pub topk_indices: Tensor,
+    /// Normalized FP32 routing weights `[T * K]` (`F32`) in `(token * K + slot)` order.
+    pub topk_weights: Tensor,
+    /// Per-expert assignment counts `[E]` (`I32`).
+    pub expert_counts: Tensor,
+    /// Exclusive prefix sum of counts `[E + 1]` (`I32`, `expert_offsets[E] == T * K`).
+    pub expert_offsets: Tensor,
+    /// Source token index `[T * K]` (`I32`) for each expert-sorted row.
+    pub sorted_token_indices: Tensor,
+    /// Normalized FP32 routing weight `[T * K]` (`F32`) for each expert-sorted row.
+    pub sorted_weights: Tensor,
+    /// Inverse permutation `[T * K]` (`I32`): `inv_pos[token * K + slot] = sorted_pos`.
+    pub inv_pos: Tensor,
+}
+
+/// GPU-native FP32 top-k MoE router (`HunyuanTopKGate`) producing 100% device-resident routing
+/// tensors with zero host synchronization on CUDA (CUDA Graph capturable!).
+pub fn moe_route_topk_device(
+    ctx: &StepCtx,
+    hidden_states: &Tensor,
+    gate_weight: &WeightTensor,
+    top_k: usize,
+) -> Result<MoeRoutingDevice> {
+    hidden_states.validate_live()?;
+    if hidden_states.ndim() < 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_route_topk_device expects rank >= 2 hidden_states, got {:?}",
+            hidden_states.shape()
+        )));
+    }
+    if gate_weight.shape.len() != 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_route_topk_device expects 2D [E, D] gate_weight, got {:?}",
+            gate_weight.shape.as_slice()
+        )));
+    }
+    let hidden_dim = hidden_states.dim(-1)?;
+    let num_experts = gate_weight.shape[0];
+    let gate_in = gate_weight.shape[1];
+    if hidden_dim != gate_in {
+        return Err(Error::Config(format!(
+            "nn::moe_route_topk_device hidden_dim {hidden_dim} != gate_weight in_dim {gate_in}"
+        )));
+    }
+    if top_k == 0 || top_k > num_experts || top_k > 16 {
+        return Err(Error::Config(format!(
+            "nn::moe_route_topk_device invalid top_k={top_k} for num_experts={num_experts} (supported: 1..=min(E, 16))"
+        )));
+    }
+
+    let num_tokens = hidden_states.numel() / hidden_dim;
+    let total_assignments = num_tokens * top_k;
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        if cuda.ops().has_moe_gpu_routing()
+            && let (Ok(t_i32), Ok(e_i32), Ok(k_i32)) = (
+                i32::try_from(num_tokens),
+                i32::try_from(num_experts),
+                i32::try_from(top_k),
+            )
+        {
+            let topk_indices = ctx.alloc([total_assignments], DType::I32)?;
+            let topk_weights = ctx.alloc([total_assignments], DType::F32)?;
+            let expert_counts = ctx.alloc([num_experts], DType::I32)?;
+            let expert_offsets = ctx.alloc([num_experts + 1], DType::I32)?;
+            let sorted_token_indices = ctx.alloc([total_assignments], DType::I32)?;
+            let sorted_weights = ctx.alloc([total_assignments], DType::F32)?;
+            let inv_pos = ctx.alloc([total_assignments], DType::I32)?;
+
+            ctx.scope(|s| {
+                let logits = if num_tokens == 0 {
+                    s.alloc([0, num_experts], DType::F32)?
+                } else {
+                    let h_c = contiguous(s, hidden_states)?;
+                    let h_2d = h_c.view([num_tokens, hidden_dim])?;
+                    let h_f32 = to_dtype(s, &h_2d, DType::F32)?;
+                    let w_f32 = to_dtype(s, gate_weight.as_tensor(), DType::F32)?;
+                    bmm_nt_f32(s, &h_f32, &w_f32)?
+                };
+                // Resolve all VAs strictly AFTER all `alloc` calls!
+                let logits_va = cuda.resolve_va(&logits)?;
+                let idx_va = cuda.resolve_va(&topk_indices)?;
+                let w_va = cuda.resolve_va(&topk_weights)?;
+                let counts_va = cuda.resolve_va(&expert_counts)?;
+                let offsets_va = cuda.resolve_va(&expert_offsets)?;
+                let sorted_tok_va = cuda.resolve_va(&sorted_token_indices)?;
+                let sorted_w_va = cuda.resolve_va(&sorted_weights)?;
+                let inv_va = cuda.resolve_va(&inv_pos)?;
+                let stream = cuda.compute_stream();
+
+                cuda.ops().moe_route_topk_f32(
+                    logits_va, idx_va, w_va, counts_va, t_i32, e_i32, k_i32, stream,
+                )?;
+                cuda.ops().moe_permute_indices_i32(
+                    idx_va,
+                    w_va,
+                    counts_va,
+                    offsets_va,
+                    sorted_tok_va,
+                    sorted_w_va,
+                    inv_va,
+                    t_i32,
+                    e_i32,
+                    k_i32,
+                    stream,
+                )
+            })?;
+
+            return Ok(MoeRoutingDevice {
+                num_tokens,
+                num_experts,
+                top_k,
+                topk_indices,
+                topk_weights,
+                expert_counts,
+                expert_offsets,
+                sorted_token_indices,
+                sorted_weights,
+                inv_pos,
+            });
+        }
+    }
+
+    // CPU / older-sidecar fallback: compute deterministic routing and materialize tensors.
+    let host = moe_route_topk(ctx, hidden_states, gate_weight, top_k)?;
+    let topk_indices_i32: Vec<i32> = host.topk_indices.iter().map(|&v| v as i32).collect();
+    let counts_i32: Vec<i32> = host.counts.iter().map(|&v| v as i32).collect();
+    let mut offsets_i32: Vec<i32> = host.offsets.iter().map(|&v| v as i32).collect();
+    offsets_i32.push(total_assignments as i32);
+    let sorted_tok_i32: Vec<i32> = host
+        .sorted_token_indices
+        .iter()
+        .map(|&v| v as i32)
+        .collect();
+    let mut inv_pos_i32 = vec![0i32; total_assignments];
+    for (pos, &orig_slot) in host.order.iter().enumerate() {
+        inv_pos_i32[orig_slot] = pos as i32;
+    }
+
+    let topk_indices = ctx.from_host_i32(&topk_indices_i32, [total_assignments])?;
+    let topk_weights = ctx.from_host_f32(&host.topk_weights, [total_assignments])?;
+    let expert_counts = ctx.from_host_i32(&counts_i32, [num_experts])?;
+    let expert_offsets = ctx.from_host_i32(&offsets_i32, [num_experts + 1])?;
+    let sorted_token_indices = ctx.from_host_i32(&sorted_tok_i32, [total_assignments])?;
+    let sorted_weights = ctx.from_host_f32(&host.sorted_weights, [total_assignments])?;
+    let inv_pos = ctx.from_host_i32(&inv_pos_i32, [total_assignments])?;
+
+    Ok(MoeRoutingDevice {
+        num_tokens,
+        num_experts,
+        top_k,
+        topk_indices,
+        topk_weights,
+        expert_counts,
+        expert_offsets,
+        sorted_token_indices,
+        sorted_weights,
+        inv_pos,
+    })
+}
+
+/// Gather rows `[T, D] -> [T * K, D]` directly from device-resident [`MoeRoutingDevice`]
+/// (`sorted_token_indices`) with zero H2D transfer on CUDA.
+pub fn moe_gather_rows_device(
+    ctx: &StepCtx,
+    x: &Tensor,
+    routing: &MoeRoutingDevice,
+) -> Result<Tensor> {
+    x.validate_live()?;
+    routing.sorted_token_indices.validate_live()?;
+    if x.ndim() != 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_gather_rows_device expects 2D [T, D] tensor, got {:?}",
+            x.shape()
+        )));
+    }
+    let (t, d) = (x.dim(0)?, x.dim(1)?);
+    if t != routing.num_tokens {
+        return Err(Error::Config(format!(
+            "nn::moe_gather_rows_device token dim {t} != routing.num_tokens {}",
+            routing.num_tokens
+        )));
+    }
+    let total = routing.num_tokens * routing.top_k;
+    let x_c = contiguous(ctx, x)?;
+    let out = ctx.alloc([total, d], x_c.dtype())?;
+    if total == 0 || d == 0 {
+        return Ok(out);
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda()
+        && x_c.dtype() == DType::Bf16
+        && let Ok(cols_i32) = i32::try_from(d)
+    {
+        let cuda = ctx.engine().cuda_inner()?;
+        if cuda.ops().has_moe_ops() {
+            let src_va = cuda.resolve_va(&x_c)?;
+            let idx_va = cuda.resolve_va(&routing.sorted_token_indices)?;
+            let dst_va = cuda.resolve_va(&out)?;
+            cuda.ops().gather_rows_bf16(
+                src_va,
+                idx_va,
+                dst_va,
+                total as i64,
+                cols_i32,
+                cuda.compute_stream(),
+            )?;
+            return Ok(out);
+        }
+    }
+
+    let idx_bytes = ctx.to_host_bytes(&routing.sorted_token_indices)?;
+    let indices: Vec<usize> = idx_bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
+        .collect();
+    moe_gather_rows(ctx, &x_c, &indices)
+}
+
+/// Persistent Tensor Core BF16 Grouped GEMM across all routed experts in one CUDA Graph-capturable
+/// launch: `Y[offsets[e]..offsets[e+1], N] = X[offsets[e]..offsets[e+1], K] @ W[e, N, K]^T + B?[e, N]`.
+///
+/// `weights_stacked` has shape `[E, N, K]` (`BF16` on CUDA; `BF16` or `F32` on CPU).
+pub fn moe_grouped_gemm_bf16(
+    ctx: &StepCtx,
+    x_sorted: &Tensor,
+    weights_stacked: &WeightTensor,
+    biases_stacked: Option<&WeightTensor>,
+    routing: &MoeRoutingDevice,
+) -> Result<Tensor> {
+    x_sorted.validate_live()?;
+    routing.expert_offsets.validate_live()?;
+    if x_sorted.ndim() != 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_bf16 expects 2D [T*K, K] input, got {:?}",
+            x_sorted.shape()
+        )));
+    }
+    if weights_stacked.shape.len() != 3 {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_bf16 expects 3D [E, N, K] stacked weights, got {:?}",
+            weights_stacked.shape.as_slice()
+        )));
+    }
+    let total_tokens = routing.num_tokens * routing.top_k;
+    let (rows, k_in) = (x_sorted.dim(0)?, x_sorted.dim(1)?);
+    let (e_w, n_out, k_w) = (
+        weights_stacked.shape[0],
+        weights_stacked.shape[1],
+        weights_stacked.shape[2],
+    );
+    if rows != total_tokens || e_w != routing.num_experts || k_w != k_in {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_bf16 shape mismatch: x=[{rows},{k_in}], w=[{e_w},{n_out},{k_w}], routing=(T*K={total_tokens}, E={})",
+            routing.num_experts
+        )));
+    }
+    if let Some(b) = biases_stacked
+        && b.shape.as_slice() != [routing.num_experts, n_out]
+    {
+        return Err(Error::Config(format!(
+            "nn::moe_grouped_gemm_bf16 bias shape {:?} != [{}, {n_out}]",
+            b.shape.as_slice(),
+            routing.num_experts
+        )));
+    }
+
+    let x_c = contiguous(ctx, x_sorted)?;
+    let out = ctx.alloc([total_tokens, n_out], x_c.dtype())?;
+    if total_tokens == 0 || n_out == 0 || k_in == 0 {
+        return Ok(out);
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        if x_c.dtype() != DType::Bf16 || weights_stacked.dtype != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::moe_grouped_gemm_bf16 requires BF16 input & weights (got x={}, w={})",
+                x_c.dtype(),
+                weights_stacked.dtype
+            )));
+        }
+        if let Some(b) = biases_stacked
+            && b.dtype != DType::Bf16
+        {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::moe_grouped_gemm_bf16 requires BF16 bias (got {})",
+                b.dtype
+            )));
+        }
+        let cuda = ctx.engine().cuda_inner()?;
+        let x_va = cuda.resolve_va(&x_c)?;
+        let w_va = cuda.resolve_va(weights_stacked.as_tensor())?;
+        let b_va = match biases_stacked {
+            Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
+            None => None,
+        };
+        let off_va = cuda.resolve_va(&routing.expert_offsets)?;
+        let y_va = cuda.resolve_va(&out)?;
+        cuda.ops().moe_grouped_gemm_bf16(
+            x_va,
+            Some(w_va),
+            None,
+            b_va,
+            None,
+            off_va,
+            y_va,
+            i32::try_from(routing.num_experts)
+                .map_err(|_| Error::Config("num_experts overflows i32".into()))?,
+            i32::try_from(total_tokens)
+                .map_err(|_| Error::Config("total_tokens overflows i32".into()))?,
+            i32::try_from(n_out).map_err(|_| Error::Config("n_out overflows i32".into()))?,
+            i32::try_from(k_in).map_err(|_| Error::Config("k_in overflows i32".into()))?,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
+    }
+
+    let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
+    let w_vals = ctx.engine().read_weight_f32_cpu(weights_stacked)?;
+    let b_vals = match biases_stacked {
+        Some(b) => Some(ctx.engine().read_weight_f32_cpu(b)?),
+        None => None,
+    };
+    let off_bytes = ctx.to_host_bytes(&routing.expert_offsets)?;
+    let offsets: Vec<usize> = off_bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
+        .collect();
+    let mut y_vals = vec![0.0f32; total_tokens * n_out];
+    for e in 0..routing.num_experts {
+        let start = offsets[e];
+        let end = offsets[e + 1];
+        let w_base = e * n_out * k_in;
+        for r in start..end {
+            let x_row = &x_vals[r * k_in..(r + 1) * k_in];
+            let y_row = &mut y_vals[r * n_out..(r + 1) * n_out];
+            for o in 0..n_out {
+                let mut acc = b_vals.as_ref().map_or(0.0f32, |b| b[e * n_out + o]);
+                let w_row = &w_vals[w_base + o * k_in..w_base + (o + 1) * k_in];
+                for ki in 0..k_in {
+                    acc += x_row[ki] * w_row[ki];
+                }
+                y_row[o] = acc;
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(&out, &y_vals)?;
+    Ok(out)
+}
+
+/// Combine sorted expert outputs `[T * K, D]` back into `[T, D]` directly using device-resident
+/// [`MoeRoutingDevice`] (`inv_pos` and `topk_weights`) with zero H2D transfer on CUDA.
+pub fn moe_combine_scatter_add_device(
+    ctx: &StepCtx,
+    expert_outputs: &Tensor,
+    routing: &MoeRoutingDevice,
+) -> Result<Tensor> {
+    expert_outputs.validate_live()?;
+    routing.inv_pos.validate_live()?;
+    routing.topk_weights.validate_live()?;
+    if expert_outputs.ndim() != 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_combine_scatter_add_device expects 2D [T*K, D] tensor, got {:?}",
+            expert_outputs.shape()
+        )));
+    }
+    let expected_rows = routing.num_tokens * routing.top_k;
+    let (rows, d) = (expert_outputs.dim(0)?, expert_outputs.dim(1)?);
+    if rows != expected_rows {
+        return Err(Error::Config(format!(
+            "nn::moe_combine_scatter_add_device rows {rows} != T*K ({expected_rows})"
+        )));
+    }
+    let dtype = expert_outputs.dtype();
+    if routing.num_tokens == 0 || d == 0 {
+        return ctx.alloc([routing.num_tokens, d], dtype);
+    }
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda()
+        && dtype == DType::Bf16
+        && let (Ok(topk_i32), Ok(cols_i32)) = (i32::try_from(routing.top_k), i32::try_from(d))
+    {
+        let cuda = ctx.engine().cuda_inner()?;
+        if cuda.ops().has_moe_ops() {
+            let out = ctx.alloc([routing.num_tokens, d], dtype)?;
+            let exp_c = contiguous(ctx, expert_outputs)?;
+            let exp_va = cuda.resolve_va(&exp_c)?;
+            let pos_va = cuda.resolve_va(&routing.inv_pos)?;
+            let w_va = cuda.resolve_va(&routing.topk_weights)?;
+            let out_va = cuda.resolve_va(&out)?;
+            cuda.ops().moe_combine_bf16(
+                exp_va,
+                pos_va,
+                w_va,
+                out_va,
+                routing.num_tokens as i64,
+                topk_i32,
+                cols_i32,
+                cuda.compute_stream(),
+            )?;
+            return Ok(out);
+        }
+    }
+
+    let exp_c = contiguous(ctx, expert_outputs)?;
+    let exp_vals = ctx.to_host_f32(&exp_c)?;
+    let inv_bytes = ctx.to_host_bytes(&routing.inv_pos)?;
+    let inv_pos: Vec<usize> = inv_bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
+        .collect();
+    let w_vals = ctx.to_host_f32(&routing.topk_weights)?;
+    let mut acc = vec![0.0f32; routing.num_tokens * d];
+    for tok in 0..routing.num_tokens {
+        for slot in 0..routing.top_k {
+            let orig = tok * routing.top_k + slot;
+            let pos = inv_pos[orig];
+            let w = w_vals[orig];
+            let src_row = &exp_vals[pos * d..(pos + 1) * d];
+            let dst_row = &mut acc[tok * d..(tok + 1) * d];
+            for c in 0..d {
+                dst_row[c] += src_row[c] * w;
+            }
+        }
+    }
+    let out_f32 = ctx.from_host_f32(&acc, [routing.num_tokens, d])?;
+    if dtype == DType::F32 {
+        Ok(out_f32)
+    } else {
+        to_dtype(ctx, &out_f32, dtype)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -734,5 +1186,56 @@ mod tests {
         let logits = vec![f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let r = route_from_fp32_logits(&logits, 1, 3, 2).unwrap();
         assert!(r.topk_weights.iter().all(|w| w.is_finite()));
+    }
+
+    #[test]
+    fn moe_device_pipeline_grouped_gemm_matches_reference() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let mut map = BTreeMap::new();
+        // 4 experts, D = 2 -> N = 2: expert e has W_e = (e + 1) * I_2, bias_e = [0.5 * e, -0.5 * e]
+        let wg_vals = vec![1.0f32, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0];
+        let mut stacked_w = Vec::new();
+        let mut stacked_b = Vec::new();
+        for e in 0..4 {
+            let s = (e + 1) as f32;
+            stacked_w.extend_from_slice(&[s, 0.0, 0.0, s]);
+            stacked_b.extend_from_slice(&[0.5 * e as f32, -0.5 * e as f32]);
+        }
+        map.insert("gate.wg.weight".to_owned(), f32_to_le_bytes(&wg_vals));
+        map.insert("experts.weight".to_owned(), f32_to_le_bytes(&stacked_w));
+        map.insert("experts.bias".to_owned(), f32_to_le_bytes(&stacked_b));
+        let loader = WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), map, 0);
+        let (wg, ew, eb) = loader
+            .pinned_group("moe", |g| {
+                let wg = g.tensor_dtype("gate.wg.weight", [4, 2], DType::F32)?;
+                let ew = g.tensor_dtype("experts.weight", [4, 2, 2], DType::F32)?;
+                let eb = g.tensor_dtype("experts.bias", [4, 2], DType::F32)?;
+                Ok((wg, ew, eb))
+            })
+            .unwrap();
+
+        let ctx = StepCtx::with_engine(engine, 64 * 1024).unwrap();
+        let h_host = [2.0f32, 1.0, -1.0, 3.0, 0.0, -2.0];
+        let h = ctx.from_host_f32(&h_host, [3, 2]).unwrap();
+
+        let dev_routing = moe_route_topk_device(&ctx, &h, &wg, 2).unwrap();
+        let gathered = moe_gather_rows_device(&ctx, &h, &dev_routing).unwrap();
+        let exp_out = moe_grouped_gemm_bf16(&ctx, &gathered, &ew, Some(&eb), &dev_routing).unwrap();
+        let combined = moe_combine_scatter_add_device(&ctx, &exp_out, &dev_routing).unwrap();
+        let got = ctx.to_host_f32(&combined).unwrap();
+
+        let host_routing = moe_route_topk(&ctx, &h, &wg, 2).unwrap();
+        for t in 0..3 {
+            let mut exp_t = [0.0f32; 2];
+            for k in 0..2 {
+                let e = host_routing.topk_indices[t * 2 + k];
+                let w = host_routing.topk_weights[t * 2 + k];
+                let scale = (e + 1) as f32;
+                exp_t[0] += (h_host[t * 2] * scale + 0.5 * e as f32) * w;
+                exp_t[1] += (h_host[t * 2 + 1] * scale - 0.5 * e as f32) * w;
+            }
+            assert!((got[t * 2] - exp_t[0]).abs() < 1e-5);
+            assert!((got[t * 2 + 1] - exp_t[1]).abs() < 1e-5);
+        }
     }
 }

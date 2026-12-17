@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Runtime-loaded cuDNN 9 Flash SDPA (Hopper sm_90 WGMMA / Blackwell sm_100/sm_103 tcgen05 UMMA)
-// and NHWC cuDNN 9 Graph Tensor Core BF16 Conv2d backend via `dlopen("libcudnn.so.9")`.
+// Runtime-loaded cuDNN 9 Flash SDPA (Hopper sm_90 WGMMA / Blackwell sm_100/sm_103 tcgen05 UMMA),
+// NHWC cuDNN 9 Graph Tensor Core BF16 Conv2d, and NDHWC cuDNN 9 Graph 5D Conv3d (BF16 + FP32
+// with native asymmetric causal padding) backend via `dlopen("libcudnn.so.9")`.
 //
 // Zero compile-time cuDNN header dependency, zero Python, zero PyTorch:
 // - All cuDNN 9 C-API enum constants are verified directly against NVIDIA cuDNN 9 headers.
@@ -283,6 +284,70 @@ cudaError_t launch_batched_transpose_bf16(
     return cudaGetLastError();
 }
 
+__global__ void tiled_transpose_f32_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int batch,
+    int64_t rows,
+    int64_t cols) {
+    __shared__ float tile[kTransTile][kTransTile + 1];
+    const int64_t mat_elems = rows * cols;
+    const int64_t num_tiles_y = (rows + kTransTile - 1) / kTransTile;
+    const int64_t bx = static_cast<int64_t>(blockIdx.x);
+
+    for (int b = static_cast<int>(blockIdx.z); b < batch; b += static_cast<int>(gridDim.z)) {
+        const int64_t b_off = static_cast<int64_t>(b) * mat_elems;
+        for (int64_t by = static_cast<int64_t>(blockIdx.y); by < num_tiles_y; by += gridDim.y) {
+            const int64_t x_in = bx * kTransTile + threadIdx.x;
+            const int64_t y_in_base = by * kTransTile + threadIdx.y;
+#pragma unroll
+            for (int j = 0; j < kTransTile; j += kTransBlockRows) {
+                const int64_t y = y_in_base + j;
+                if (y < rows && x_in < cols) {
+                    tile[threadIdx.y + j][threadIdx.x] = src[b_off + y * cols + x_in];
+                }
+            }
+            __syncthreads();
+
+            const int64_t x_out = by * kTransTile + threadIdx.x;
+            const int64_t y_out_base = bx * kTransTile + threadIdx.y;
+#pragma unroll
+            for (int j = 0; j < kTransTile; j += kTransBlockRows) {
+                const int64_t y = y_out_base + j;
+                if (y < cols && x_out < rows) {
+                    dst[b_off + y * rows + x_out] = tile[threadIdx.x][threadIdx.y + j];
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+cudaError_t launch_batched_transpose_f32(
+    const void* src,
+    void* dst,
+    int batch,
+    int64_t rows,
+    int64_t cols,
+    cudaStream_t stream) {
+    if (batch <= 0 || rows <= 0 || cols <= 0) {
+        return cudaSuccess;
+    }
+    const int64_t tiles_x = (cols + kTransTile - 1) / kTransTile;
+    const int64_t tiles_y = (rows + kTransTile - 1) / kTransTile;
+    const unsigned int gy = static_cast<unsigned int>(tiles_y < 65535 ? tiles_y : 65535);
+    const unsigned int gz = static_cast<unsigned int>(batch < 65535 ? batch : 65535);
+    const dim3 grid(static_cast<unsigned int>(tiles_x), gy, gz);
+    const dim3 block(kTransTile, kTransBlockRows, 1);
+    tiled_transpose_f32_kernel<<<grid, block, 0, stream>>>(
+        static_cast<const float*>(src),
+        static_cast<float*>(dst),
+        batch,
+        rows,
+        cols);
+    return cudaGetLastError();
+}
+
 inline size_t align_up_256(size_t n) {
     return (n + 255u) & ~static_cast<size_t>(255u);
 }
@@ -293,6 +358,14 @@ inline int align_for_nhwc(int channels, uintptr_t ptr) {
     if ((c_bytes & 7u) == 0u && (ptr & 7u) == 0u) return 8;
     if ((c_bytes & 3u) == 0u && (ptr & 3u) == 0u) return 4;
     return 2;
+}
+
+inline int align_for_ndhwc(int channels, size_t elem_bytes, uintptr_t ptr) {
+    const size_t c_bytes = static_cast<size_t>(channels) * elem_bytes;
+    if ((c_bytes & 15u) == 0u && (ptr & 15u) == 0u) return 16;
+    if ((c_bytes & 7u) == 0u && (ptr & 7u) == 0u) return 8;
+    if ((c_bytes & 3u) == 0u && (ptr & 3u) == 0u) return 4;
+    return static_cast<int>(elem_bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -559,6 +632,7 @@ struct SdpaPlanKeyHash {
 // host/driver descriptor growth across multi-day multi-resolution / multi-aspect workloads.
 constexpr size_t kMaxCachedSdpaPlans = 512;
 constexpr size_t kMaxCachedConvPlans = 512;
+constexpr size_t kMaxCachedConv3dPlans = 512;
 
 struct CachedSdpaPlan {
     cudnnBackendDescriptor_t plan = nullptr;
@@ -630,6 +704,86 @@ struct CachedConvPlan {
     std::list<ConvPlanKey>::iterator lru_it;
 };
 
+struct Conv3dPlanKey {
+    int device;
+    int data_type;
+    int n;
+    int c_in;
+    int d_in;
+    int h_in;
+    int w_in;
+    int c_out;
+    int kt;
+    int kh;
+    int kw;
+    int stride_t;
+    int stride_h;
+    int stride_w;
+    int pad_t_left;
+    int pad_t_right;
+    int pad_h;
+    int pad_w;
+    int dilation_t;
+    int dilation_h;
+    int dilation_w;
+    int x_align;
+    int w_align;
+    int y_align;
+
+    bool operator==(const Conv3dPlanKey& o) const {
+        return device == o.device && data_type == o.data_type && n == o.n && c_in == o.c_in &&
+               d_in == o.d_in && h_in == o.h_in && w_in == o.w_in && c_out == o.c_out &&
+               kt == o.kt && kh == o.kh && kw == o.kw && stride_t == o.stride_t &&
+               stride_h == o.stride_h && stride_w == o.stride_w &&
+               pad_t_left == o.pad_t_left && pad_t_right == o.pad_t_right &&
+               pad_h == o.pad_h && pad_w == o.pad_w && dilation_t == o.dilation_t &&
+               dilation_h == o.dilation_h && dilation_w == o.dilation_w &&
+               x_align == o.x_align && w_align == o.w_align && y_align == o.y_align;
+    }
+};
+
+struct Conv3dPlanKeyHash {
+    size_t operator()(const Conv3dPlanKey& k) const {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        auto mix = [&h](uint64_t v) {
+            h ^= v;
+            h *= 0x100000001b3ULL;
+        };
+        mix(static_cast<uint64_t>(k.device));
+        mix(static_cast<uint64_t>(k.data_type));
+        mix(static_cast<uint64_t>(k.n));
+        mix(static_cast<uint64_t>(k.c_in));
+        mix(static_cast<uint64_t>(k.d_in));
+        mix(static_cast<uint64_t>(k.h_in));
+        mix(static_cast<uint64_t>(k.w_in));
+        mix(static_cast<uint64_t>(k.c_out));
+        mix(static_cast<uint64_t>(k.kt));
+        mix(static_cast<uint64_t>(k.kh));
+        mix(static_cast<uint64_t>(k.kw));
+        mix(static_cast<uint64_t>(k.stride_t));
+        mix(static_cast<uint64_t>(k.stride_h));
+        mix(static_cast<uint64_t>(k.stride_w));
+        mix(static_cast<uint64_t>(k.pad_t_left));
+        mix(static_cast<uint64_t>(k.pad_t_right));
+        mix(static_cast<uint64_t>(k.pad_h));
+        mix(static_cast<uint64_t>(k.pad_w));
+        mix(static_cast<uint64_t>(k.dilation_t));
+        mix(static_cast<uint64_t>(k.dilation_h));
+        mix(static_cast<uint64_t>(k.dilation_w));
+        mix(static_cast<uint64_t>(k.x_align));
+        mix(static_cast<uint64_t>(k.w_align));
+        mix(static_cast<uint64_t>(k.y_align));
+        return static_cast<size_t>(h);
+    }
+};
+
+struct CachedConv3dPlan {
+    cudnnBackendDescriptor_t plan = nullptr;
+    int64_t workspace_bytes = 0;
+    bool supported = false;
+    std::list<Conv3dPlanKey>::iterator lru_it;
+};
+
 struct DeviceCudnnState {
     cudnnHandle_t handle = nullptr;
     void* workspace = nullptr;
@@ -649,10 +803,13 @@ struct GlobalState {
     std::list<SdpaPlanKey> sdpa_lru;
     std::unordered_map<ConvPlanKey, CachedConvPlan, ConvPlanKeyHash> conv_plans;
     std::list<ConvPlanKey> conv_lru;
+    std::unordered_map<Conv3dPlanKey, CachedConv3dPlan, Conv3dPlanKeyHash> conv3d_plans;
+    std::list<Conv3dPlanKey> conv3d_lru;
 };
 
 using SdpaPlanMap = std::unordered_map<SdpaPlanKey, CachedSdpaPlan, SdpaPlanKeyHash>;
 using ConvPlanMap = std::unordered_map<ConvPlanKey, CachedConvPlan, ConvPlanKeyHash>;
+using Conv3dPlanMap = std::unordered_map<Conv3dPlanKey, CachedConv3dPlan, Conv3dPlanKeyHash>;
 
 SdpaPlanMap::iterator find_sdpa_plan_locked(GlobalState& g, const SdpaPlanKey& key) {
     auto it = g.sdpa_plans.find(key);
@@ -730,6 +887,44 @@ ConvPlanMap::iterator insert_conv_plan_locked(
     return g.conv_plans.emplace(key, built).first;
 }
 
+Conv3dPlanMap::iterator find_conv3d_plan_locked(GlobalState& g, const Conv3dPlanKey& key) {
+    auto it = g.conv3d_plans.find(key);
+    if (it != g.conv3d_plans.end()) {
+        g.conv3d_lru.splice(g.conv3d_lru.begin(), g.conv3d_lru, it->second.lru_it);
+    }
+    return it;
+}
+
+Conv3dPlanMap::iterator insert_conv3d_plan_locked(
+    GlobalState& g,
+    const Conv3dPlanKey& key,
+    CachedConv3dPlan built) {
+    auto existing = g.conv3d_plans.find(key);
+    if (existing != g.conv3d_plans.end()) {
+        if (existing->second.plan != nullptr && existing->second.plan != built.plan) {
+            g.api.backend_destroy_desc(existing->second.plan);
+        }
+        g.conv3d_lru.splice(g.conv3d_lru.begin(), g.conv3d_lru, existing->second.lru_it);
+        built.lru_it = existing->second.lru_it;
+        existing->second = built;
+        return existing;
+    }
+    while (g.conv3d_plans.size() >= kMaxCachedConv3dPlans && !g.conv3d_lru.empty()) {
+        const Conv3dPlanKey evict_key = g.conv3d_lru.back();
+        g.conv3d_lru.pop_back();
+        auto evict_it = g.conv3d_plans.find(evict_key);
+        if (evict_it != g.conv3d_plans.end()) {
+            if (evict_it->second.plan != nullptr) {
+                g.api.backend_destroy_desc(evict_it->second.plan);
+            }
+            g.conv3d_plans.erase(evict_it);
+        }
+    }
+    g.conv3d_lru.push_front(key);
+    built.lru_it = g.conv3d_lru.begin();
+    return g.conv3d_plans.emplace(key, built).first;
+}
+
 GlobalState& state() {
     // Intentionally leaked process-global singleton so CUDA/cuDNN teardown order at process
     // exit never dereferences a destroyed CUDA primary context.
@@ -792,12 +987,13 @@ struct DescScope {
     }
 };
 
-cudnnBackendDescriptor_t make_tensor_desc(
+cudnnBackendDescriptor_t make_tensor_desc_nd(
     DescScope& scope,
     int64_t uid,
     int data_type,
-    const int64_t dims[4],
-    const int64_t strides[4],
+    int64_t rank,
+    const int64_t* dims,
+    const int64_t* strides,
     int64_t alignment,
     bool is_virtual,
     bool is_by_value) {
@@ -808,8 +1004,8 @@ cudnnBackendDescriptor_t make_tensor_desc(
     }
     if (api.backend_set_attr(t, kCudnnAttrTensorUniqueId, kCudnnTypeInt64, 1, &uid) != kCudnnStatusSuccess ||
         api.backend_set_attr(t, kCudnnAttrTensorDataType, kCudnnTypeDataType, 1, &data_type) != kCudnnStatusSuccess ||
-        api.backend_set_attr(t, kCudnnAttrTensorDimensions, kCudnnTypeInt64, 4, dims) != kCudnnStatusSuccess ||
-        api.backend_set_attr(t, kCudnnAttrTensorStrides, kCudnnTypeInt64, 4, strides) != kCudnnStatusSuccess ||
+        api.backend_set_attr(t, kCudnnAttrTensorDimensions, kCudnnTypeInt64, rank, dims) != kCudnnStatusSuccess ||
+        api.backend_set_attr(t, kCudnnAttrTensorStrides, kCudnnTypeInt64, rank, strides) != kCudnnStatusSuccess ||
         api.backend_set_attr(t, kCudnnAttrTensorByteAlignment, kCudnnTypeInt64, 1, &alignment) != kCudnnStatusSuccess) {
         return nullptr;
     }
@@ -829,6 +1025,19 @@ cudnnBackendDescriptor_t make_tensor_desc(
         return nullptr;
     }
     return t;
+}
+
+cudnnBackendDescriptor_t make_tensor_desc(
+    DescScope& scope,
+    int64_t uid,
+    int data_type,
+    const int64_t dims[4],
+    const int64_t strides[4],
+    int64_t alignment,
+    bool is_virtual,
+    bool is_by_value) {
+    return make_tensor_desc_nd(
+        scope, uid, data_type, 4, dims, strides, alignment, is_virtual, is_by_value);
 }
 
 cudnnBackendDescriptor_t make_matmul_op(
@@ -1846,6 +2055,483 @@ int execute_conv2d_nchw_impl(
         workspace, workspace_bytes, capturing, stream);
 }
 
+// ---------------------------------------------------------------------------
+// Native cuDNN 9 Graph 5D Conv3d (NDHWC BF16 + FP32, asymmetric causal padding)
+// ---------------------------------------------------------------------------
+
+CachedConv3dPlan build_conv3d_ndhwc_plan_locked(
+    GlobalState& g,
+    DeviceCudnnState& ds,
+    const Conv3dPlanKey& key) {
+    CachedConv3dPlan result;
+    const auto& api = g.api;
+    DescScope scope(api);
+
+    const int64_t n = key.n;
+    const int64_t c_in = key.c_in;
+    const int64_t d_in = key.d_in;
+    const int64_t h_in = key.h_in;
+    const int64_t w_in = key.w_in;
+    const int64_t c_out = key.c_out;
+    const int64_t kt = key.kt;
+    const int64_t kh = key.kh;
+    const int64_t kw = key.kw;
+
+    const int64_t eff_kt = (kt - 1) * key.dilation_t + 1;
+    const int64_t eff_kh = (kh - 1) * key.dilation_h + 1;
+    const int64_t eff_kw = (kw - 1) * key.dilation_w + 1;
+    const int64_t d_out = (d_in + key.pad_t_left + key.pad_t_right - eff_kt) / key.stride_t + 1;
+    const int64_t h_out = (h_in + 2 * key.pad_h - eff_kh) / key.stride_h + 1;
+    const int64_t w_out = (w_in + 2 * key.pad_w - eff_kw) / key.stride_w + 1;
+    if (d_out <= 0 || h_out <= 0 || w_out <= 0) {
+        return result;
+    }
+
+    // Logical 5D dims are [N, C, D, H, W] and [K, C, T, R, S]; NDHWC / KTRSC layout via strides.
+    const int64_t x_dims[5] = {n, c_in, d_in, h_in, w_in};
+    const int64_t x_strides[5] = {
+        d_in * h_in * w_in * c_in,
+        1,
+        h_in * w_in * c_in,
+        w_in * c_in,
+        c_in,
+    };
+    const int64_t w_dims[5] = {c_out, c_in, kt, kh, kw};
+    const int64_t w_strides[5] = {
+        kt * kh * kw * c_in,
+        1,
+        kh * kw * c_in,
+        kw * c_in,
+        c_in,
+    };
+    const int64_t y_dims[5] = {n, c_out, d_out, h_out, w_out};
+    const int64_t y_strides[5] = {
+        d_out * h_out * w_out * c_out,
+        1,
+        h_out * w_out * c_out,
+        w_out * c_out,
+        c_out,
+    };
+
+    auto t_x = make_tensor_desc_nd(
+        scope, kUidConvX, key.data_type, 5, x_dims, x_strides, key.x_align, false, false);
+    auto t_w = make_tensor_desc_nd(
+        scope, kUidConvW, key.data_type, 5, w_dims, w_strides, key.w_align, false, false);
+    auto t_y = make_tensor_desc_nd(
+        scope, kUidConvY, key.data_type, 5, y_dims, y_strides, key.y_align, false, false);
+    if (!t_x || !t_w || !t_y) {
+        return result;
+    }
+
+    auto conv_desc = scope.create(kCudnnBackendConvDesc);
+    auto op_conv = scope.create(kCudnnBackendOpConvFwdDesc);
+    if (conv_desc == nullptr || op_conv == nullptr) {
+        return result;
+    }
+
+    const int comp_type = kCudnnDataFloat;
+    const int conv_mode = kCudnnCrossCorrelation;
+    const int64_t spatial_dims = 3;
+    const int64_t pre_pads[3] = {key.pad_t_left, key.pad_h, key.pad_w};
+    const int64_t post_pads[3] = {key.pad_t_right, key.pad_h, key.pad_w};
+    const int64_t strides[3] = {key.stride_t, key.stride_h, key.stride_w};
+    const int64_t dilations[3] = {key.dilation_t, key.dilation_h, key.dilation_w};
+
+    if (api.backend_set_attr(conv_desc, kCudnnAttrConvCompType, kCudnnTypeDataType, 1, &comp_type) != kCudnnStatusSuccess ||
+        api.backend_set_attr(conv_desc, kCudnnAttrConvMode, kCudnnTypeConvMode, 1, &conv_mode) != kCudnnStatusSuccess ||
+        api.backend_set_attr(conv_desc, kCudnnAttrConvSpatialDims, kCudnnTypeInt64, 1, &spatial_dims) != kCudnnStatusSuccess ||
+        api.backend_set_attr(conv_desc, kCudnnAttrConvPrePaddings, kCudnnTypeInt64, 3, pre_pads) != kCudnnStatusSuccess ||
+        api.backend_set_attr(conv_desc, kCudnnAttrConvPostPaddings, kCudnnTypeInt64, 3, post_pads) != kCudnnStatusSuccess ||
+        api.backend_set_attr(conv_desc, kCudnnAttrConvDilations, kCudnnTypeInt64, 3, dilations) != kCudnnStatusSuccess ||
+        api.backend_set_attr(conv_desc, kCudnnAttrConvFilterStrides, kCudnnTypeInt64, 3, strides) != kCudnnStatusSuccess ||
+        api.backend_finalize(conv_desc) != kCudnnStatusSuccess) {
+        return result;
+    }
+
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    if (api.backend_set_attr(op_conv, kCudnnAttrOpConvFwdX, kCudnnTypeBackendDescriptor, 1, &t_x) != kCudnnStatusSuccess ||
+        api.backend_set_attr(op_conv, kCudnnAttrOpConvFwdW, kCudnnTypeBackendDescriptor, 1, &t_w) != kCudnnStatusSuccess ||
+        api.backend_set_attr(op_conv, kCudnnAttrOpConvFwdY, kCudnnTypeBackendDescriptor, 1, &t_y) != kCudnnStatusSuccess ||
+        api.backend_set_attr(op_conv, kCudnnAttrOpConvFwdConvDesc, kCudnnTypeBackendDescriptor, 1, &conv_desc) != kCudnnStatusSuccess ||
+        api.backend_set_attr(op_conv, kCudnnAttrOpConvFwdAlpha, kCudnnTypeFloat, 1, &alpha) != kCudnnStatusSuccess ||
+        api.backend_set_attr(op_conv, kCudnnAttrOpConvFwdBeta, kCudnnTypeFloat, 1, &beta) != kCudnnStatusSuccess ||
+        api.backend_finalize(op_conv) != kCudnnStatusSuccess) {
+        return result;
+    }
+
+    auto op_graph = scope.create(kCudnnBackendOpGraphDesc);
+    if (op_graph == nullptr ||
+        api.backend_set_attr(op_graph, kCudnnAttrOpGraphHandle, kCudnnTypeHandle, 1, &ds.handle) != kCudnnStatusSuccess ||
+        api.backend_set_attr(op_graph, kCudnnAttrOpGraphOps, kCudnnTypeBackendDescriptor, 1, &op_conv) != kCudnnStatusSuccess ||
+        api.backend_finalize(op_graph) != kCudnnStatusSuccess) {
+        return result;
+    }
+
+    const int heur_modes[3] = {kCudnnHeurModeA, kCudnnHeurModeB, kCudnnHeurModeFallback};
+    for (int mode : heur_modes) {
+        DescScope heur_scope(api);
+        auto heur = heur_scope.create(kCudnnBackendEngineHeurDesc);
+        if (heur == nullptr) {
+            continue;
+        }
+        if (api.backend_set_attr(heur, kCudnnAttrEngineHeurOpGraph, kCudnnTypeBackendDescriptor, 1, &op_graph) != kCudnnStatusSuccess ||
+            api.backend_set_attr(heur, kCudnnAttrEngineHeurMode, kCudnnTypeHeurMode, 1, &mode) != kCudnnStatusSuccess ||
+            api.backend_finalize(heur) != kCudnnStatusSuccess) {
+            continue;
+        }
+        int64_t cfg_count = 0;
+        if (api.backend_get_attr(
+                heur, kCudnnAttrEngineHeurResults, kCudnnTypeBackendDescriptor, 0, &cfg_count, nullptr) != kCudnnStatusSuccess ||
+            cfg_count <= 0) {
+            continue;
+        }
+        if (cfg_count > 16) {
+            cfg_count = 16;
+        }
+        std::vector<cudnnBackendDescriptor_t> cfgs(static_cast<size_t>(cfg_count), nullptr);
+        bool alloc_ok = true;
+        for (int64_t i = 0; i < cfg_count; ++i) {
+            cfgs[static_cast<size_t>(i)] = heur_scope.create(kCudnnBackendEngineCfgDesc);
+            if (cfgs[static_cast<size_t>(i)] == nullptr) {
+                alloc_ok = false;
+                break;
+            }
+        }
+        if (!alloc_ok) {
+            continue;
+        }
+        int64_t returned = 0;
+        if (api.backend_get_attr(
+                heur,
+                kCudnnAttrEngineHeurResults,
+                kCudnnTypeBackendDescriptor,
+                cfg_count,
+                &returned,
+                cfgs.data()) != kCudnnStatusSuccess) {
+            continue;
+        }
+        for (int64_t i = 0; i < returned; ++i) {
+            cudnnBackendDescriptor_t plan = nullptr;
+            if (api.backend_create_desc(kCudnnBackendExecutionPlanDesc, &plan) != kCudnnStatusSuccess ||
+                plan == nullptr) {
+                continue;
+            }
+            if (api.backend_set_attr(plan, kCudnnAttrExecPlanHandle, kCudnnTypeHandle, 1, &ds.handle) == kCudnnStatusSuccess &&
+                api.backend_set_attr(plan, kCudnnAttrExecPlanEngineConfig, kCudnnTypeBackendDescriptor, 1, &cfgs[static_cast<size_t>(i)]) == kCudnnStatusSuccess &&
+                api.backend_finalize(plan) == kCudnnStatusSuccess) {
+                int64_t ws_bytes = 0;
+                int64_t ws_cnt = 0;
+                if (api.backend_get_attr(
+                        plan, kCudnnAttrExecPlanWorkspaceSize, kCudnnTypeInt64, 1, &ws_cnt, &ws_bytes) != kCudnnStatusSuccess) {
+                    ws_bytes = 0;
+                }
+                result.plan = plan;
+                result.workspace_bytes = ws_bytes > 0 ? ws_bytes : 0;
+                result.supported = true;
+                return result;
+            }
+            api.backend_destroy_desc(plan);
+        }
+    }
+
+    return result;
+}
+
+int execute_conv3d_ndhwc_graph_locked(
+    GlobalState& g,
+    DeviceCudnnState& ds,
+    const Conv3dPlanKey& key,
+    const void* x_ndhwc,
+    const void* w_ndhwc,
+    void* y_ndhwc,
+    void* caller_ws,
+    size_t caller_ws_bytes,
+    bool capturing,
+    cudaStream_t stream) {
+    if (!g.api.graph_ready) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    auto it = find_conv3d_plan_locked(g, key);
+    if (it == g.conv3d_plans.end()) {
+        if (capturing) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        auto built = build_conv3d_ndhwc_plan_locked(g, ds, key);
+        it = insert_conv3d_plan_locked(g, key, built);
+    }
+    if (!it->second.supported || it->second.plan == nullptr) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+
+    void* ws_ptr = nullptr;
+    const size_t ws_needed =
+        it->second.workspace_bytes > 0 ? static_cast<size_t>(it->second.workspace_bytes) : 0u;
+    if (ws_needed > 0) {
+        if (caller_ws != nullptr && caller_ws_bytes >= ws_needed) {
+            ws_ptr = caller_ws;
+        } else if (ds.workspace != nullptr && ds.workspace_cap >= ws_needed) {
+            ws_ptr = ds.workspace;
+        } else {
+            return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
+        }
+    }
+
+    const auto& api = g.api;
+    if (api.set_stream(ds.handle, stream) != kCudnnStatusSuccess) {
+        return static_cast<int>(cudaErrorUnknown);
+    }
+
+    cudnnBackendDescriptor_t vpack = nullptr;
+    if (api.backend_create_desc(kCudnnBackendVariantPackDesc, &vpack) != kCudnnStatusSuccess ||
+        vpack == nullptr) {
+        return static_cast<int>(cudaErrorUnknown);
+    }
+
+    const int64_t uids[3] = {kUidConvX, kUidConvW, kUidConvY};
+    void* ptrs[3] = {
+        const_cast<void*>(x_ndhwc),
+        const_cast<void*>(w_ndhwc),
+        y_ndhwc,
+    };
+
+    int rc = static_cast<int>(cudaErrorUnknown);
+    if (api.backend_set_attr(vpack, kCudnnAttrVariantPackUniqueIds, kCudnnTypeInt64, 3, uids) ==
+            kCudnnStatusSuccess &&
+        api.backend_set_attr(vpack, kCudnnAttrVariantPackDataPtrs, kCudnnTypeVoidPtr, 3, ptrs) ==
+            kCudnnStatusSuccess &&
+        api.backend_set_attr(vpack, kCudnnAttrVariantPackWorkspace, kCudnnTypeVoidPtr, 1, &ws_ptr) ==
+            kCudnnStatusSuccess &&
+        api.backend_finalize(vpack) == kCudnnStatusSuccess &&
+        api.backend_execute(ds.handle, it->second.plan, vpack) == kCudnnStatusSuccess) {
+        rc = static_cast<int>(cudaSuccess);
+    }
+    api.backend_destroy_desc(vpack);
+    return rc;
+}
+
+int execute_conv3d_ndhwc_impl(
+    const void* x_ndhwc,
+    const void* w_ndhwc,
+    void* y_ndhwc,
+    int data_type,
+    size_t elem_bytes,
+    int n,
+    int c_in,
+    int d_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int stride_t,
+    int stride_h,
+    int stride_w,
+    int pad_t_left,
+    int pad_t_right,
+    int pad_h,
+    int pad_w,
+    int dilation_t,
+    int dilation_h,
+    int dilation_w,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    if (x_ndhwc == nullptr || w_ndhwc == nullptr || y_ndhwc == nullptr ||
+        n <= 0 || c_in <= 0 || d_in <= 0 || h_in <= 0 || w_in <= 0 ||
+        c_out <= 0 || kt <= 0 || kh <= 0 || kw <= 0 ||
+        stride_t <= 0 || stride_h <= 0 || stride_w <= 0 ||
+        pad_t_left < 0 || pad_t_right < 0 || pad_h < 0 || pad_w < 0 ||
+        dilation_t <= 0 || dilation_h <= 0 || dilation_w <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t eff_kt = static_cast<int64_t>(kt - 1) * dilation_t + 1;
+    const int64_t eff_kh = static_cast<int64_t>(kh - 1) * dilation_h + 1;
+    const int64_t eff_kw = static_cast<int64_t>(kw - 1) * dilation_w + 1;
+    const int64_t d_out = (static_cast<int64_t>(d_in) + pad_t_left + pad_t_right - eff_kt) / stride_t + 1;
+    const int64_t h_out = (static_cast<int64_t>(h_in) + 2LL * pad_h - eff_kh) / stride_h + 1;
+    const int64_t w_out = (static_cast<int64_t>(w_in) + 2LL * pad_w - eff_kw) / stride_w + 1;
+    if (d_out <= 0 || h_out <= 0 || w_out <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    const bool capturing = stream_is_capturing(stream);
+    auto& g = state();
+    std::lock_guard<std::mutex> lock(g.mu);
+    g.api.ensure_loaded();
+    if (!g.api.graph_ready) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const int dev = current_cuda_device();
+    auto* ds = ensure_device_handle_locked(g, dev, !capturing);
+    if (ds == nullptr) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const Conv3dPlanKey key{
+        dev, data_type, n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw,
+        stride_t, stride_h, stride_w, pad_t_left, pad_t_right, pad_h, pad_w,
+        dilation_t, dilation_h, dilation_w,
+        align_for_ndhwc(c_in, elem_bytes, reinterpret_cast<uintptr_t>(x_ndhwc)),
+        align_for_ndhwc(c_in, elem_bytes, reinterpret_cast<uintptr_t>(w_ndhwc)),
+        align_for_ndhwc(c_out, elem_bytes, reinterpret_cast<uintptr_t>(y_ndhwc)),
+    };
+    return execute_conv3d_ndhwc_graph_locked(
+        g, *ds, key, x_ndhwc, w_ndhwc, y_ndhwc, workspace, workspace_bytes, capturing, stream);
+}
+
+int execute_conv3d_ncdhw_impl(
+    const void* x,
+    const void* w,
+    void* y,
+    int data_type,
+    size_t elem_bytes,
+    int n,
+    int c_in,
+    int d_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int stride_t,
+    int stride_h,
+    int stride_w,
+    int pad_t_left,
+    int pad_t_right,
+    int pad_h,
+    int pad_w,
+    int dilation_t,
+    int dilation_h,
+    int dilation_w,
+    void* ndhwc_scratch,
+    size_t ndhwc_scratch_bytes,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    if (x == nullptr || w == nullptr || y == nullptr ||
+        n <= 0 || c_in <= 0 || d_in <= 0 || h_in <= 0 || w_in <= 0 ||
+        c_out <= 0 || kt <= 0 || kh <= 0 || kw <= 0 ||
+        stride_t <= 0 || stride_h <= 0 || stride_w <= 0 ||
+        pad_t_left < 0 || pad_t_right < 0 || pad_h < 0 || pad_w < 0 ||
+        dilation_t <= 0 || dilation_h <= 0 || dilation_w <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t eff_kt = static_cast<int64_t>(kt - 1) * dilation_t + 1;
+    const int64_t eff_kh = static_cast<int64_t>(kh - 1) * dilation_h + 1;
+    const int64_t eff_kw = static_cast<int64_t>(kw - 1) * dilation_w + 1;
+    const int64_t d_out = (static_cast<int64_t>(d_in) + pad_t_left + pad_t_right - eff_kt) / stride_t + 1;
+    const int64_t h_out = (static_cast<int64_t>(h_in) + 2LL * pad_h - eff_kh) / stride_h + 1;
+    const int64_t w_out = (static_cast<int64_t>(w_in) + 2LL * pad_w - eff_kw) / stride_w + 1;
+    if (d_out <= 0 || h_out <= 0 || w_out <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    const bool capturing = stream_is_capturing(stream);
+    auto& g = state();
+    std::lock_guard<std::mutex> lock(g.mu);
+    g.api.ensure_loaded();
+    if (!g.api.graph_ready) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const int dev = current_cuda_device();
+    auto* ds = ensure_device_handle_locked(g, dev, !capturing);
+    if (ds == nullptr) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+
+    const size_t x_bytes = align_up_256(
+        static_cast<size_t>(n) * c_in * d_in * h_in * w_in * elem_bytes);
+    const size_t w_bytes = align_up_256(
+        static_cast<size_t>(c_out) * c_in * kt * kh * kw * elem_bytes);
+    const size_t y_bytes = align_up_256(
+        static_cast<size_t>(n) * c_out * static_cast<size_t>(d_out) *
+        static_cast<size_t>(h_out) * static_cast<size_t>(w_out) * elem_bytes);
+    const size_t scratch_needed = x_bytes + w_bytes + y_bytes;
+
+    const int x_align = align_for_ndhwc(c_in, elem_bytes, 0);
+    const int y_align = align_for_ndhwc(c_out, elem_bytes, 0);
+    const Conv3dPlanKey key{
+        dev, data_type, n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw,
+        stride_t, stride_h, stride_w, pad_t_left, pad_t_right, pad_h, pad_w,
+        dilation_t, dilation_h, dilation_w,
+        x_align, x_align, y_align,
+    };
+
+    auto it = find_conv3d_plan_locked(g, key);
+    if (it == g.conv3d_plans.end() && !capturing) {
+        auto built = build_conv3d_ndhwc_plan_locked(g, *ds, key);
+        it = insert_conv3d_plan_locked(g, key, built);
+    }
+    if (it == g.conv3d_plans.end() || !it->second.supported || it->second.plan == nullptr) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+
+    const size_t ws_needed =
+        it->second.workspace_bytes > 0 ? static_cast<size_t>(it->second.workspace_bytes) : 0u;
+    void* scratch_base = nullptr;
+    void* conv_ws = workspace;
+    size_t conv_ws_bytes = workspace_bytes;
+    if (ndhwc_scratch != nullptr && ndhwc_scratch_bytes >= scratch_needed) {
+        scratch_base = ndhwc_scratch;
+    } else if (ds->conv_nhwc_scratch != nullptr && ds->conv_nhwc_scratch_cap >= scratch_needed) {
+        scratch_base = ds->conv_nhwc_scratch;
+    } else if (workspace != nullptr && workspace_bytes >= scratch_needed + ws_needed) {
+        scratch_base = workspace;
+        conv_ws = static_cast<uint8_t*>(workspace) + scratch_needed;
+        conv_ws_bytes = workspace_bytes - scratch_needed;
+    } else {
+        return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
+    }
+
+    // Verify cuDNN execution workspace capacity BEFORE launching NCDHW -> NDHWC transposes so
+    // an undersized workspace returns `cudaErrorMemoryAllocation` immediately without wasted work.
+    if (ws_needed > 0) {
+        const bool caller_ws_ok = (conv_ws != nullptr && conv_ws_bytes >= ws_needed);
+        const bool device_ws_ok = (ds->workspace != nullptr && ds->workspace_cap >= ws_needed);
+        if (!caller_ws_ok && !device_ws_ok) {
+            return static_cast<int>(capturing ? cudaErrorNotSupported : cudaErrorMemoryAllocation);
+        }
+    }
+
+    auto* base = static_cast<uint8_t*>(scratch_base);
+    void* x_ndhwc = base;
+    void* w_ndhwc_buf = base + x_bytes;
+    void* y_ndhwc = base + x_bytes + w_bytes;
+
+    const bool skip_w_transpose =
+        (kt == 1 && kh == 1 && kw == 1 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0u);
+    const void* w_ndhwc = skip_w_transpose ? w : w_ndhwc_buf;
+
+    const auto launch_tx = [&](const void* src, void* dst, int batch, int64_t rows, int64_t cols) {
+        return (data_type == kCudnnDataFloat)
+            ? launch_batched_transpose_f32(src, dst, batch, rows, cols, stream)
+            : launch_batched_transpose_bf16(src, dst, batch, rows, cols, stream);
+    };
+
+    const cudaError_t tx_err = launch_tx(
+        x, x_ndhwc, n, c_in, static_cast<int64_t>(d_in) * h_in * w_in);
+    if (tx_err != cudaSuccess) {
+        return static_cast<int>(tx_err);
+    }
+    if (!skip_w_transpose) {
+        const cudaError_t tw_err = launch_tx(
+            w, w_ndhwc_buf, c_out, c_in, static_cast<int64_t>(kt) * kh * kw);
+        if (tw_err != cudaSuccess) {
+            return static_cast<int>(tw_err);
+        }
+    }
+    const int conv_rc = execute_conv3d_ndhwc_graph_locked(
+        g, *ds, key, x_ndhwc, w_ndhwc, y_ndhwc, conv_ws, conv_ws_bytes, capturing, stream);
+    if (conv_rc != static_cast<int>(cudaSuccess)) {
+        return conv_rc;
+    }
+    const cudaError_t ty_err = launch_tx(
+        y_ndhwc, y, n, d_out * h_out * w_out, c_out);
+    return static_cast<int>(ty_err);
+}
+
 }  // namespace strassen_cudnn
 
 extern "C" {
@@ -2229,6 +2915,229 @@ STRASSEN_EXPORT int strassen_cudnn_conv2d_bf16(
         x, w, y, n, c_in, h_in, w_in, c_out, kh, kw,
         stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
         nullptr, 0u, workspace, workspace_bytes, stream);
+}
+
+STRASSEN_EXPORT int64_t strassen_cudnn_conv3d_workspace_bytes(
+    int n,
+    int c_in,
+    int d_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int stride_t,
+    int stride_h,
+    int stride_w,
+    int pad_t_left,
+    int pad_t_right,
+    int pad_h,
+    int pad_w,
+    int dilation_t,
+    int dilation_h,
+    int dilation_w,
+    int is_f32,
+    int is_ndhwc,
+    size_t* out_ndhwc_scratch_bytes) {
+    if (out_ndhwc_scratch_bytes != nullptr) {
+        *out_ndhwc_scratch_bytes = 0u;
+    }
+    if (n <= 0 || c_in <= 0 || d_in <= 0 || h_in <= 0 || w_in <= 0 ||
+        c_out <= 0 || kt <= 0 || kh <= 0 || kw <= 0 ||
+        stride_t <= 0 || stride_h <= 0 || stride_w <= 0 ||
+        pad_t_left < 0 || pad_t_right < 0 || pad_h < 0 || pad_w < 0 ||
+        dilation_t <= 0 || dilation_h <= 0 || dilation_w <= 0) {
+        return -1;
+    }
+    const int64_t eff_kt = static_cast<int64_t>(kt - 1) * dilation_t + 1;
+    const int64_t eff_kh = static_cast<int64_t>(kh - 1) * dilation_h + 1;
+    const int64_t eff_kw = static_cast<int64_t>(kw - 1) * dilation_w + 1;
+    const int64_t d_out = (static_cast<int64_t>(d_in) + pad_t_left + pad_t_right - eff_kt) / stride_t + 1;
+    const int64_t h_out = (static_cast<int64_t>(h_in) + 2LL * pad_h - eff_kh) / stride_h + 1;
+    const int64_t w_out = (static_cast<int64_t>(w_in) + 2LL * pad_w - eff_kw) / stride_w + 1;
+    if (d_out <= 0 || h_out <= 0 || w_out <= 0) {
+        return -1;
+    }
+
+    auto& g = strassen_cudnn::state();
+    std::lock_guard<std::mutex> lock(g.mu);
+    g.api.ensure_loaded();
+    if (!g.api.graph_ready) {
+        return -1;
+    }
+    const int dev = strassen_cudnn::current_cuda_device();
+    auto* ds = strassen_cudnn::ensure_device_handle_locked(g, dev, true);
+    if (ds == nullptr) {
+        return -1;
+    }
+    const int data_type = (is_f32 != 0) ? strassen_cudnn::kCudnnDataFloat : strassen_cudnn::kCudnnDataBfloat16;
+    const size_t elem_bytes = (is_f32 != 0) ? 4u : 2u;
+    const int x_align = strassen_cudnn::align_for_ndhwc(c_in, elem_bytes, 0);
+    const int y_align = strassen_cudnn::align_for_ndhwc(c_out, elem_bytes, 0);
+    const strassen_cudnn::Conv3dPlanKey key{
+        dev, data_type, n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw,
+        stride_t, stride_h, stride_w, pad_t_left, pad_t_right, pad_h, pad_w,
+        dilation_t, dilation_h, dilation_w,
+        x_align, x_align, y_align,
+    };
+    auto it = strassen_cudnn::find_conv3d_plan_locked(g, key);
+    if (it == g.conv3d_plans.end()) {
+        auto built = strassen_cudnn::build_conv3d_ndhwc_plan_locked(g, *ds, key);
+        it = strassen_cudnn::insert_conv3d_plan_locked(g, key, built);
+    }
+    if (!it->second.supported || it->second.plan == nullptr) {
+        return -1;
+    }
+    if (is_ndhwc == 0 && out_ndhwc_scratch_bytes != nullptr) {
+        const size_t x_bytes = strassen_cudnn::align_up_256(
+            static_cast<size_t>(n) * c_in * d_in * h_in * w_in * elem_bytes);
+        const size_t w_bytes = strassen_cudnn::align_up_256(
+            static_cast<size_t>(c_out) * c_in * kt * kh * kw * elem_bytes);
+        const size_t y_bytes = strassen_cudnn::align_up_256(
+            static_cast<size_t>(n) * c_out * static_cast<size_t>(d_out) *
+            static_cast<size_t>(h_out) * static_cast<size_t>(w_out) * elem_bytes);
+        *out_ndhwc_scratch_bytes = x_bytes + w_bytes + y_bytes;
+    }
+    return it->second.workspace_bytes > 0 ? it->second.workspace_bytes : 0;
+}
+
+STRASSEN_EXPORT int strassen_cudnn_conv3d_ndhwc_bf16(
+    const void* x_ndhwc,
+    const void* w_ndhwc,
+    void* y_ndhwc,
+    int n,
+    int c_in,
+    int d_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int stride_t,
+    int stride_h,
+    int stride_w,
+    int pad_t_left,
+    int pad_t_right,
+    int pad_h,
+    int pad_w,
+    int dilation_t,
+    int dilation_h,
+    int dilation_w,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_conv3d_ndhwc_impl(
+        x_ndhwc, w_ndhwc, y_ndhwc, strassen_cudnn::kCudnnDataBfloat16, 2u,
+        n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw,
+        stride_t, stride_h, stride_w, pad_t_left, pad_t_right, pad_h, pad_w,
+        dilation_t, dilation_h, dilation_w, workspace, workspace_bytes, stream);
+}
+
+STRASSEN_EXPORT int strassen_cudnn_conv3d_ndhwc_f32(
+    const void* x_ndhwc,
+    const void* w_ndhwc,
+    void* y_ndhwc,
+    int n,
+    int c_in,
+    int d_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int stride_t,
+    int stride_h,
+    int stride_w,
+    int pad_t_left,
+    int pad_t_right,
+    int pad_h,
+    int pad_w,
+    int dilation_t,
+    int dilation_h,
+    int dilation_w,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_conv3d_ndhwc_impl(
+        x_ndhwc, w_ndhwc, y_ndhwc, strassen_cudnn::kCudnnDataFloat, 4u,
+        n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw,
+        stride_t, stride_h, stride_w, pad_t_left, pad_t_right, pad_h, pad_w,
+        dilation_t, dilation_h, dilation_w, workspace, workspace_bytes, stream);
+}
+
+STRASSEN_EXPORT int strassen_cudnn_conv3d_bf16_ex(
+    const void* x,
+    const void* w,
+    void* y,
+    int n,
+    int c_in,
+    int d_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int stride_t,
+    int stride_h,
+    int stride_w,
+    int pad_t_left,
+    int pad_t_right,
+    int pad_h,
+    int pad_w,
+    int dilation_t,
+    int dilation_h,
+    int dilation_w,
+    void* ndhwc_scratch,
+    size_t ndhwc_scratch_bytes,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_conv3d_ncdhw_impl(
+        x, w, y, strassen_cudnn::kCudnnDataBfloat16, 2u,
+        n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw,
+        stride_t, stride_h, stride_w, pad_t_left, pad_t_right, pad_h, pad_w,
+        dilation_t, dilation_h, dilation_w,
+        ndhwc_scratch, ndhwc_scratch_bytes, workspace, workspace_bytes, stream);
+}
+
+STRASSEN_EXPORT int strassen_cudnn_conv3d_f32_ex(
+    const void* x,
+    const void* w,
+    void* y,
+    int n,
+    int c_in,
+    int d_in,
+    int h_in,
+    int w_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int stride_t,
+    int stride_h,
+    int stride_w,
+    int pad_t_left,
+    int pad_t_right,
+    int pad_h,
+    int pad_w,
+    int dilation_t,
+    int dilation_h,
+    int dilation_w,
+    void* ndhwc_scratch,
+    size_t ndhwc_scratch_bytes,
+    void* workspace,
+    size_t workspace_bytes,
+    cudaStream_t stream) {
+    return strassen_cudnn::execute_conv3d_ncdhw_impl(
+        x, w, y, strassen_cudnn::kCudnnDataFloat, 4u,
+        n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw,
+        stride_t, stride_h, stride_w, pad_t_left, pad_t_right, pad_h, pad_w,
+        dilation_t, dilation_h, dilation_w,
+        ndhwc_scratch, ndhwc_scratch_bytes, workspace, workspace_bytes, stream);
 }
 
 }  // extern "C"

@@ -5,14 +5,15 @@ using NVIDIA `nvcc` and MSVC with zero Python, PyTorch, or Triton dependencies.
 
 .DESCRIPTION
 Compiles `strassen_elementwise.cu`, `strassen_cudnn.cu`, `strassen_conv_vae.cu`,
-`strassen_vae_3d.cu`, and `strassen_audio_f32.cu`
+`strassen_vae_3d.cu`, `strassen_audio_f32.cu`, `strassen_nvfp4.cu`, and `strassen_moe.cu`
 (plus optional `cozy-runtime/kernels/csrc/` `rms_rope`, `rotate`, `conv8`, `svdq`, `gemm_sm80`,
-and `strassen_cozy_shim.cu` when `-CozyRuntimeDir` / `COZY_RUNTIME_DIR` / `COZY_RUNTIME_KERNELS`
-is supplied) into a single native Windows DLL exporting all `STRASSEN_EXPORT` C-ABI symbols.
+MSVC-safe `strassen_win_gemm_fp8.cu` for `sm_120`+, and `strassen_cozy_shim.cu` when
+`-CozyRuntimeDir` / `COZY_RUNTIME_DIR` / `COZY_RUNTIME_KERNELS` is supplied) into a single
+native Windows DLL exporting all `STRASSEN_EXPORT` C-ABI symbols.
 
-Note: CUTLASS TMA GEMMs (`gemm_tma.cu` and `gemm_fp8.cu`) pass 128-byte-aligned TMA parameter
-structs by value, which MSVC rejects (C2719), so those two units are Linux-only and their
-`STRASSEN_HAVE_TMA_GEMM` / `STRASSEN_HAVE_FP8_GEMM` guards remain unset on Windows builds.
+Note: `strassen_win_gemm_fp8.cu` wraps CUTLASS TMA `Kernel::Params` in an 8-byte-aligned carrier
+to eliminate MSVC C2719 on Windows `sm_120`+ (`STRASSEN_HAVE_FP8_GEMM`), while `gemm_tma.cu`
+(Hopper/B200 INT8 TMA) remains Linux-only (`STRASSEN_HAVE_TMA_GEMM` unset on Windows).
 
 Precision policy:
 - `strassen_elementwise.cu`, `strassen_cudnn.cu`, and `strassen_conv_vae.cu` are
@@ -136,6 +137,22 @@ try {
     $ObjAudioF32 = Join-Path $BuildTmp "strassen_audio_f32.obj"
     Invoke-Nvcc ($CommonFlags + @("-c", (Join-Path $CsrcDir "strassen_audio_f32.cu"), "-o", $ObjAudioF32))
     $Objs.Add($ObjAudioF32)
+
+    $Nvfp4Src = Join-Path $CsrcDir "strassen_nvfp4.cu"
+    if (Test-Path -LiteralPath $Nvfp4Src -PathType Leaf) {
+        Write-Host "[strassen-kernels] compiling strassen_nvfp4.cu for sm_$NormArch (plain block-scaled NVFP4 GEMM/GEMV)..."
+        $ObjNvfp4 = Join-Path $BuildTmp "strassen_nvfp4.obj"
+        Invoke-Nvcc ($CommonFlags + @("-c", $Nvfp4Src, "-o", $ObjNvfp4))
+        $Objs.Add($ObjNvfp4)
+    }
+
+    $MoeSrc = Join-Path $CsrcDir "strassen_moe.cu"
+    if (Test-Path -LiteralPath $MoeSrc -PathType Leaf) {
+        Write-Host "[strassen-kernels] compiling strassen_moe.cu for sm_$NormArch (GPU-native MoE Top-K, stable permute & Grouped GEMM)..."
+        $ObjMoe = Join-Path $BuildTmp "strassen_moe.obj"
+        Invoke-Nvcc ($CommonFlags + @("-c", $MoeSrc, "-o", $ObjMoe))
+        $Objs.Add($ObjMoe)
+    }
 
     $AttnDir = Join-Path $CsrcDir "attn"
     if (Test-Path -LiteralPath $AttnDir -PathType Container) {
@@ -368,8 +385,40 @@ try {
                 $ShimFlags.Add("-DSTRASSEN_NO_MMA_SYNC_GEMM")
             }
 
-            if (@("90", "100", "103", "120", "121") -contains $NormArch) {
-                Write-Host "[strassen-kernels] note: skipping Linux-only CUTLASS TMA GEMMs (gemm_tma.cu / gemm_fp8.cu) on Windows MSVC (C2719)"
+            $CozyFamilyDefine = switch ($NormArch) {
+                "90"  { "COZY_WGMMA" }
+                "100" { "COZY_TCGEN05" }
+                "103" { "COZY_TCGEN05" }
+                "120" { "COZY_MMA_SYNC" }
+                "121" { "COZY_MMA_SYNC" }
+                default { "" }
+            }
+
+            $WinFp8Src = Join-Path $CsrcDir "strassen_win_gemm_fp8.cu"
+            if (-not [string]::IsNullOrWhiteSpace($CozyFamilyDefine) -and (Test-Path -LiteralPath $WinFp8Src -PathType Leaf)) {
+                Write-Host "[strassen-kernels] compiling strassen_win_gemm_fp8.cu ($CozyFamilyDefine, MSVC C2719-safe TMA FP8 GEMM) for sm_${NormArch}a..."
+                $ObjWinFp8 = Join-Path $BuildTmp "strassen_win_gemm_fp8.obj"
+                Invoke-Nvcc ($CommonAFlags + @(
+                    "--expt-relaxed-constexpr",
+                    "-Xcompiler", "/Zc:__cplusplus",
+                    "-Xcompiler", "/Zc:preprocessor",
+                    "-D$CozyFamilyDefine",
+                    "-DCUTLASS_ENABLE_GDC_FOR_SM90",
+                    "-DCUTLASS_ENABLE_GDC_FOR_SM100",
+                    "-I$CozyCsrc",
+                    "-I$(Join-Path $CozyCsrc 'gemm')",
+                    "-I$(Join-Path $CutlassDir 'include')",
+                    "-I$(Join-Path $CutlassDir 'tools\util\include')",
+                    "-c", $WinFp8Src,
+                    "-o", $ObjWinFp8
+                ))
+                $Objs.Add($ObjWinFp8)
+                $ShimFlags.Add("-DSTRASSEN_HAVE_FP8_GEMM")
+                $ShimFlags.Add("-D$CozyFamilyDefine")
+            }
+
+            if (@("90", "100") -contains $NormArch) {
+                Write-Host "[strassen-kernels] note: skipping Linux-only INT8 TMA GEMM (gemm_tma.cu) on Windows"
             }
         } else {
             Write-Warning "[strassen-kernels] CUTLASS_DIR not found; skipping gemm_sm80.cu (pass -CutlassDir <DIR> to enable int8.convrot GEMM)"

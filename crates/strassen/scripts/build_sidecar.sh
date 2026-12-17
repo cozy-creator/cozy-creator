@@ -151,6 +151,22 @@ echo "[strassen-kernels] compiling strassen_audio_f32.cu for sm_${ARCH} (strict-
     -o "${BUILD_TMP}/strassen_audio_f32.o"
 OBJS+=("${BUILD_TMP}/strassen_audio_f32.o")
 
+if [[ -f "${CSRC_DIR}/strassen_nvfp4.cu" ]]; then
+    echo "[strassen-kernels] compiling strassen_nvfp4.cu for sm_${ARCH} (plain block-scaled NVFP4 GEMM/GEMV)..."
+    "${NVCC}" "${COMMON_FLAGS[@]}" \
+        -c "${CSRC_DIR}/strassen_nvfp4.cu" \
+        -o "${BUILD_TMP}/strassen_nvfp4.o"
+    OBJS+=("${BUILD_TMP}/strassen_nvfp4.o")
+fi
+
+if [[ -f "${CSRC_DIR}/strassen_moe.cu" ]]; then
+    echo "[strassen-kernels] compiling strassen_moe.cu for sm_${ARCH} (GPU-native MoE Top-K, stable permute & Grouped GEMM)..."
+    "${NVCC}" "${COMMON_FLAGS[@]}" \
+        -c "${CSRC_DIR}/strassen_moe.cu" \
+        -o "${BUILD_TMP}/strassen_moe.o"
+    OBJS+=("${BUILD_TMP}/strassen_moe.o")
+fi
+
 if [[ -d "${CSRC_DIR}/attn" ]]; then
     echo "[strassen-kernels] compiling attn/{quant_prep,sol_route,sol_approx_merge_tc,attn_int8_sm80,attn_wgmma_sm90,attn_tcgen05_sm100}.cu for sm_${ARCH} (Class-A/B/C quantized & Sol block-sparse attention, exact IEEE fp32 — NO --use_fast_math)..."
     for attn_unit in quant_prep sol_route sol_approx_merge_tc attn_int8_sm80; do
