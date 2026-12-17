@@ -29,7 +29,7 @@ use std::{
 use futures_util::{Stream, StreamExt};
 use v1::path;
 use tower_service::Service as _;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{Engine as _, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
 
 /// A refusal as its envelope, at the status its kind names unless the protocol names another.
 #[derive(Debug)]
@@ -68,6 +68,32 @@ pub(crate) async fn date_header_middleware(
     response
 }
 
+pub(crate) async fn vault_scope_middleware(
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let scope = match request
+        .headers()
+        .get(v1::PROJECT_SCOPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(scope) => {
+            if let Err(msg) = crate::sealed_vault::validate_scope_id(scope) {
+                return Refusal::from(Error::validation("invalid_project_scope", msg))
+                    .into_response();
+            }
+            Some(scope.to_owned())
+        }
+        None => None,
+    };
+    match scope {
+        Some(scope) => crate::sealed_vault::in_scope(scope, next.run(request)).await,
+        None => next.run(request).await,
+    }
+}
+
 pub(crate) fn router(identity: Arc<MachineIdentity>, runs: Arc<Runs>) -> Router {
     let vaults = super::vault::router(identity.clone());
     routes()
@@ -76,6 +102,7 @@ pub(crate) fn router(identity: Arc<MachineIdentity>, runs: Arc<Runs>) -> Router 
         .route(path::LOCAL_PRIVATE, get(private_request).head(private_request).post(private_request).put(private_request).delete(private_request))
         .with_state(Machine { identity, runs })
         .merge(vaults)
+        .layer(axum::middleware::from_fn(vault_scope_middleware))
         .layer(axum::middleware::from_fn(date_header_middleware))
 }
 
@@ -92,6 +119,12 @@ fn routes() -> Router<Machine> {
         .route(path::RUN_ARTIFACTS, delete(delete_run_artifacts))
         .route(path::ARTIFACTS_LEASE, post(lease_artifact))
         .route(path::ARTIFACT_LEASE, delete(release_artifact_lease))
+        .route(path::OUTPUTS_SAVED, post(mark_outputs_saved).layer(DefaultBodyLimit::max(4 << 20)))
+        .route(path::UNLOCK, post(unlock_rental).layer(DefaultBodyLimit::max(64 << 10)))
+        .route(path::LOCK, post(lock_rental))
+        .route(path::VAULT_SCOPE_UNLOCK, post(unlock_vault_scope).layer(DefaultBodyLimit::max(64 << 10)))
+        .route(path::VAULT_SCOPE_LOCK, post(lock_vault_scope))
+        .route(path::VAULT_SCOPE_RECIPIENTS, post(register_vault_recipient).layer(DefaultBodyLimit::max(64 << 10)))
         .route(path::OUTPUT, get(output))
         .route(path::PREVIEW, get(preview))
         .route(path::LOG, get(log))
@@ -334,7 +367,56 @@ impl Machine {
         if let Some(said) = headers.get(v1::CLIENT).and_then(|value| value.to_str().ok()) {
             crate::clients::heard(&crate::runs::actor_id(actor), said);
         }
+        // Automatically register an authorized client's ML-KEM-1024 public key in `__rental__`'s
+        // keybag (no-op if already registered, locked, or non-sealed).
+        if grant.action == capability::MACHINE {
+            if let Some(kem_pk) = parse_client_kem_header(headers) {
+                if let Some(vault) = self.runs.service.engine.sealed_vault() {
+                    let _ = vault.register_recipient(
+                        crate::sealed_vault::RENTAL_SCOPE,
+                        &actor_id(actor),
+                        &kem_pk,
+                    );
+                }
+            }
+        }
         Ok(Caller { actor, grant })
+    }
+
+    /// Checks whether the active vault scope is locked (or inaccessible to `caller` when
+    /// `client_key_only == true`) before entering a data handler, returning `423 Locked`
+    /// (`machine_locked` or `project_locked`) with the caller's ML-KEM-1024 wrapped slot (ONLY
+    /// when `!client_key_only`) so authorized clients can unwrap & unlock in one round trip.
+    fn require_scope_unlocked(&self, headers: &HeaderMap, caller: &Caller) -> Result<(), Refusal> {
+        let Some(vault) = self.runs.service.engine.sealed_vault() else {
+            return Ok(());
+        };
+        let scope = crate::sealed_vault::active_scope();
+        let actor = actor_id(caller.actor);
+        if vault.is_scope_accessible(&scope, &actor) {
+            return Ok(());
+        }
+        let caller_kid = parse_client_kem_header(headers)
+            .map(|pk| project_vault::wrap::mlkem1024_key_id(&pk));
+        let (client_key_only, slot) = vault.locked_slot_info(&scope, caller_kid.as_deref());
+        let (code, msg) = if scope == crate::sealed_vault::RENTAL_SCOPE {
+            (
+                "machine_locked",
+                "this machine's encrypted vault is locked; unlock with your device key",
+            )
+        } else {
+            (
+                "project_locked",
+                "this project's encrypted vault scope is locked; unlock with the project vault key",
+            )
+        };
+        let mut err = Error::conflict(code, msg).with_status(Some(423));
+        err.metadata = Some(serde_json::json!({
+            "scope": scope,
+            "client_key_only": client_key_only,
+            "slot": slot,
+        }));
+        Err(Refusal(err, Some(StatusCode::LOCKED)))
     }
 
     fn require_owner(&self, caller: &Caller, code: &'static str, message: &'static str) -> Result<(), Error> {
@@ -371,9 +453,23 @@ pub(crate) async fn blocking<T: Send + 'static>(
 ) -> Result<T, Error> {
     let runs = runs.clone();
     let scope = crate::private_io::current();
-    tokio::task::spawn_blocking(move || crate::private_io::within_http(scope, || f(&runs)))
-        .await
-        .map_err(|_| Error::internal("machine_operation_stopped", "machine operation stopped"))?
+    let vault_scope = crate::sealed_vault::current_scope();
+    tokio::task::spawn_blocking(move || {
+        crate::sealed_vault::within_optional_scope(vault_scope, || {
+            crate::private_io::within_http(scope, || f(&runs))
+        })
+    })
+    .await
+    .map_err(|_| Error::internal("machine_operation_stopped", "machine operation stopped"))?
+}
+
+fn parse_client_kem_header(headers: &HeaderMap) -> Option<Vec<u8>> {
+    let raw = headers.get(v1::CLIENT_KEM)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let pk = STANDARD.decode(raw).ok()?;
+    (pk.len() == project_vault::wrap::ML_KEM_1024_PK_BYTES).then_some(pk)
 }
 
 fn unix_now() -> i64 {
@@ -420,12 +516,21 @@ async fn status(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     let Some(caller) = caller else {
         return Ok(json(StatusCode::OK, &super::machine_status::identity_frame(&m.identity)));
     };
+    let caller_kem_key_id = parse_client_kem_header(&headers)
+        .map(|pk| project_vault::wrap::mlkem1024_key_id(&pk));
     if !wants_events(&headers) {
-        let frame = super::machine_status::frame(&m.identity, &m.runs, caller.actor).await?;
+        let frame =
+            super::machine_status::frame(&m.identity, &m.runs, caller.actor, caller_kem_key_id)
+                .await?;
         return Ok(json(StatusCode::OK, &frame));
     }
-    let frames = super::machine_status::watch(m.identity.clone(), m.runs.clone(), caller.actor)
-        .map(|frame| frame.and_then(|frame| event("status", &frame)));
+    let frames = super::machine_status::watch(
+        m.identity.clone(),
+        m.runs.clone(),
+        caller.actor,
+        caller_kem_key_id,
+    )
+    .map(|frame| frame.and_then(|frame| event("status", &frame)));
     Ok(sse(m.authority(&caller), frames))
 }
 
@@ -528,7 +633,10 @@ async fn keepalive(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     let lifecycle = m.identity.lifecycle.clone();
     // The idle ledger is written durably, so on the blocking pool.
     m.call(move |_| lifecycle.renew()).await?;
-    let frame = super::machine_status::frame(&m.identity, &m.runs, caller.actor).await?;
+    let caller_kem_key_id = parse_client_kem_header(&headers)
+        .map(|pk| project_vault::wrap::mlkem1024_key_id(&pk));
+    let frame =
+        super::machine_status::frame(&m.identity, &m.runs, caller.actor, caller_kem_key_id).await?;
     Ok(json(StatusCode::OK, &frame))
 }
 
@@ -665,8 +773,15 @@ async fn remove_model(State(m): State<Machine>, headers: HeaderMap, body: Bytes)
         let result = runs.service.engine.store.remove_cached_model(&model)
             .map_err(|e| Error::internal("model_remove_failed", e.to_string()))?;
         if result.removed {
-            runs.service.engine.with_journal(|journal| journal.move_catalog())
-                .map_err(|e| Error::internal("model_remove_failed", e.to_string()))?;
+            if !runs
+                .service
+                .engine
+                .sealed_vault()
+                .is_some_and(|v| v.is_rental_locked())
+            {
+                runs.service.engine.with_journal(|journal| journal.move_catalog())
+                    .map_err(|e| Error::internal("model_remove_failed", e.to_string()))?;
+            }
             runs.service.engine.notify_activity();
         }
         Ok(v1::RemovedModel { model, removed: result.removed, cache_bytes_removed: result.cache_bytes_removed, retained_bytes: result.retained_bytes })
@@ -706,6 +821,7 @@ async fn update(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> An
 async fn submit(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let mut batch: v1::RunBatch = serde_json::from_slice(&body)
         .map_err(|e| Error::validation("invalid_request", format!("the run batch is not JSON: {e}")))?;
     for request in &batch.runs {
@@ -761,6 +877,7 @@ async fn prepare(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> A
 async fn listed(m: Machine, headers: HeaderMap, prefix: &'static str, items: Vec<v1::Predicted>) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     for item in &items {
         run_id(&format!("{prefix}{}", item.key))?;
     }
@@ -783,6 +900,7 @@ struct Page {
 async fn list(State(m): State<Machine>, headers: HeaderMap, page: Result<Query<Page>, QueryRejection>) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let (Page { before, limit }, actor) = (query(page)?, caller.actor);
     let list = m.call(move |runs| runs.list(actor, before, limit)).await?;
     Ok(json(StatusCode::OK, &list))
@@ -807,12 +925,15 @@ async fn events(
     let last = headers.get("last-event-id").and_then(|v| v.to_str().ok()?.trim().parse().ok());
     let after = last.unwrap_or(query(after)?.after);
     let (identity, actor, owned) = (m.identity.clone(), caller.actor, id.clone());
-    if m.call(move |runs| super::machine_update::owns(&identity, runs, actor, &owned)).await? {
+    if m.call(move |runs| super::machine_update::owns(&identity, runs, actor, &owned))
+        .await?
+    {
         caller.machine()?;
         let events = super::machine_update::events(m.identity.clone(), id, after).await?;
         let events = followed(&m.identity, events.map(|e| e.and_then(|e| run_event(&e))));
         return Ok(sse(m.authority(&caller), events));
     }
+    m.require_scope_unlocked(&headers, &caller)?;
     let events = super::machine_runs::follow(m.runs.clone(), caller.actor, id, after, caller.limit()).await?;
     let events = received(events);
     Ok(sse(m.authority(&caller), followed(&m.identity, events.map(|e| e.and_then(|e| run_event(&e))))))
@@ -853,6 +974,7 @@ async fn cancel(State(m): State<Machine>, Path(id): Path<String>, headers: Heade
     if m.call(move |runs| super::machine_update::owns(&identity, runs, actor, &owned)).await? {
         return Ok(json(StatusCode::OK, &super::machine_update::cancel(&m.identity, &id).await?));
     }
+    m.require_scope_unlocked(&headers, &caller)?;
     Ok(json(StatusCode::OK, &m.call(move |runs| runs.cancel(actor, &id)).await?))
 }
 
@@ -865,16 +987,245 @@ async fn delete_run_artifacts(
 ) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     run_id(&id)?;
     let actor = caller.actor;
     m.call(move |runs| runs.purge_artifacts(actor, &id)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// `POST /v1/outputs/saved`: marks outputs as durably saved on the client (SHA-256 verified) so
+/// disk-pressure reclaim may evict saved outputs while NEVER evicting unsaved outputs.
+async fn mark_outputs_saved(
+    State(m): State<Machine>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
+    let req: v1::SavedOutputsRequest = serde_json::from_slice(&body).map_err(|e| {
+        Error::validation(
+            "invalid_request",
+            format!("the saved outputs request is not JSON: {e}"),
+        )
+    })?;
+    let actor = actor_id(caller.actor);
+    let marked = m
+        .call(move |runs| {
+            runs.objects
+                .mark_outputs_saved(&actor, &req.outputs)
+                .map_err(Error::from)
+        })
+        .await?;
+    Ok(json(StatusCode::OK, &v1::SavedOutputsResponse { marked }))
+}
+
+/// `POST /v1/unlock`: unlocks the default encrypted rental vault scope (`__rental__`).
+async fn unlock_rental(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
+    unlock_scope_inner(m, headers, crate::sealed_vault::RENTAL_SCOPE.to_owned(), body).await
+}
+
+/// `POST /v1/lock`: locks the default encrypted rental vault scope (`__rental__`).
+async fn lock_rental(State(m): State<Machine>, headers: HeaderMap) -> Answer {
+    lock_scope_inner(m, headers, crate::sealed_vault::RENTAL_SCOPE.to_owned()).await
+}
+
+/// `POST /v1/vault-scopes/{scope}/unlock`: unlocks or initializes an encrypted worker vault scope.
+async fn unlock_vault_scope(
+    State(m): State<Machine>,
+    Path(scope): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Answer {
+    unlock_scope_inner(m, headers, scope, body).await
+}
+
+/// `POST /v1/vault-scopes/{scope}/lock`: flushes `journal.czvb1`, drops SQLite, and zeroizes `K_scope`.
+async fn lock_vault_scope(
+    State(m): State<Machine>,
+    Path(scope): Path<String>,
+    headers: HeaderMap,
+) -> Answer {
+    lock_scope_inner(m, headers, scope).await
+}
+
+/// `POST /v1/vault-scopes/{scope}/recipients`: registers an authorized client's ML-KEM-1024 public key.
+async fn register_vault_recipient(
+    State(m): State<Machine>,
+    Path(scope): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    if let Err(msg) = crate::sealed_vault::validate_scope_id(&scope) {
+        return Err(Error::validation("invalid_project_scope", msg).into());
+    }
+    let req: v1::VaultRecipientRequest = serde_json::from_slice(&body).map_err(|e| {
+        Error::validation(
+            "invalid_request",
+            format!("the recipient registration request is not JSON: {e}"),
+        )
+    })?;
+    let pk = STANDARD.decode(req.public_key_b64.trim()).map_err(|_| {
+        Error::validation("invalid_request", "public_key_b64 must be standard base64")
+    })?;
+    if pk.len() != project_vault::wrap::ML_KEM_1024_PK_BYTES {
+        return Err(Error::validation(
+            "invalid_request",
+            "public_key_b64 must be a 1568-byte FIPS 203 ML-KEM-1024 public key",
+        )
+        .into());
+    }
+    let actor = actor_id(caller.actor);
+    m.call(move |runs| {
+        let Some(vault) = runs.service.engine.sealed_vault() else {
+            return Ok(());
+        };
+        vault
+            .register_recipient(&scope, &actor, &pk)
+            .map(|_| ())
+            .map_err(|e| Error::internal("vault_recipient_failed", e.to_string()))
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn unlock_scope_inner(
+    m: Machine,
+    headers: HeaderMap,
+    scope: String,
+    body: Bytes,
+) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    if let Err(msg) = crate::sealed_vault::validate_scope_id(&scope) {
+        return Err(Error::validation("invalid_project_scope", msg).into());
+    }
+    let req: v1::VaultUnlockRequest = serde_json::from_slice(&body).map_err(|e| {
+        Error::validation(
+            "invalid_request",
+            format!("the vault unlock request is not JSON: {e}"),
+        )
+    })?;
+    let key_vec = zeroize::Zeroizing::new(
+        STANDARD
+            .decode(req.key_b64.trim())
+            .map_err(|_| Error::validation("invalid_request", "key_b64 must be standard base64"))?,
+    );
+    let key_bytes: [u8; 32] = key_vec
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::validation("invalid_request", "key_b64 must decode to 32 bytes"))?;
+    let caller_kem_pk = match req.client_kem_pk_b64.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let pk = STANDARD.decode(raw.trim()).map_err(|_| {
+                Error::validation("invalid_request", "client_kem_pk_b64 must be standard base64")
+            })?;
+            if pk.len() != project_vault::wrap::ML_KEM_1024_PK_BYTES {
+                return Err(Error::validation(
+                    "invalid_request",
+                    "client_kem_pk_b64 must be a 1568-byte ML-KEM-1024 public key",
+                )
+                .into());
+            }
+            Some(pk)
+        }
+        _ => parse_client_kem_header(&headers),
+    };
+    let actor = actor_id(caller.actor);
+    let client_key_only = req.client_key_only;
+    let resp = m
+        .call(move |runs| {
+            let Some(vault) = runs.service.engine.sealed_vault() else {
+                return Ok(v1::VaultScopeResponse {
+                    scope,
+                    locked: false,
+                    client_key_only: false,
+                });
+            };
+            let was_locked = vault.is_scope_locked(&scope);
+            let resp = vault
+                .unlock_scope(
+                    &scope,
+                    key_bytes,
+                    client_key_only,
+                    &actor,
+                    caller_kem_pk.as_deref(),
+                )
+                .map_err(|err| match err {
+                    crate::sealed_vault::UnlockError::InvalidScope(msg) => {
+                        Error::validation("invalid_project_scope", msg)
+                    }
+                    crate::sealed_vault::UnlockError::InvalidKey => Error::forbidden(
+                        "vault_key_invalid",
+                        "the supplied key does not match this vault scope's keybag",
+                    ),
+                    crate::sealed_vault::UnlockError::Io(e) => {
+                        Error::internal("vault_unlock_failed", e.to_string())
+                    }
+                })?;
+            if was_locked {
+                crate::sealed_vault::within_scope(Some(scope.clone()), || {
+                    let _ = runs.service.engine.reconcile();
+                    let _ = crate::objects::restore(&runs.service.engine);
+                    if scope == crate::sealed_vault::RENTAL_SCOPE {
+                        let _ = runs.restore_warm_sets();
+                        let _ = crate::runs::resume(runs);
+                    }
+                });
+            }
+            runs.service.engine.notify_activity();
+            crate::activity::status_changed();
+            Ok(resp)
+        })
+        .await?;
+    Ok(json(StatusCode::OK, &resp))
+}
+
+async fn lock_scope_inner(m: Machine, headers: HeaderMap, scope: String) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    if let Err(msg) = crate::sealed_vault::validate_scope_id(&scope) {
+        return Err(Error::validation("invalid_project_scope", msg).into());
+    }
+    let resp = m
+        .call(move |runs| {
+            let Some(vault) = runs.service.engine.sealed_vault() else {
+                return Err(Error::conflict(
+                    "vault_not_sealed",
+                    "this machine does not have an encrypted worker vault enabled",
+                ));
+            };
+            let resp = vault.lock_scope(&scope).map_err(|err| match err {
+                crate::sealed_vault::LockError::InvalidScope(msg) => {
+                    Error::validation("invalid_project_scope", msg)
+                }
+                crate::sealed_vault::LockError::NotFound => {
+                    Error::not_found("vault_scope_not_found", "no such vault scope exists")
+                }
+                crate::sealed_vault::LockError::Busy => Error::conflict(
+                    "vault_scope_busy",
+                    "cannot lock vault scope while runs are still active",
+                ),
+                crate::sealed_vault::LockError::Io(e) => {
+                    Error::internal("vault_lock_failed", e.to_string())
+                }
+            })?;
+            runs.service.engine.notify_activity();
+            crate::activity::status_changed();
+            Ok(resp)
+        })
+        .await?;
+    Ok(json(StatusCode::OK, &resp))
+}
+
 /// `POST /v1/artifacts/lease`: create or extend a TTL-capped lease on a retained artifact (`REMOTE_ARTIFACTS_V1`).
 async fn lease_artifact(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let req: v1::ArtifactLeaseRequest = serde_json::from_slice(&body).map_err(|e| {
         Error::validation(
             "invalid_request",
@@ -900,6 +1251,7 @@ async fn release_artifact_lease(
 ) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let actor = caller.actor;
     m.call(move |runs| runs.release_artifact_lease(actor, &id)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -910,6 +1262,7 @@ async fn release_artifact_lease(
 async fn preview(State(m): State<Machine>, Path(id): Path<String>, headers: HeaderMap) -> Answer {
     let caller = m.caller(&headers)?;
     caller.run(&id, None)?;
+    m.require_scope_unlocked(&headers, &caller)?;
     run_id(&id)?;
     let actor = caller.actor;
     let Some(preview) = m.call(move |runs| runs.preview(actor, &id)).await? else {
@@ -950,6 +1303,7 @@ async fn output(
     let Item { index, member } = query(item)?;
     let index = (index > 0).then_some(index);
     caller.run(&id, Some((&output, index)))?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let actor = caller.actor;
     let snapshot = m
         .call(move |runs| match member.as_str() {
@@ -1229,6 +1583,7 @@ async fn get_object(
     let caller = m.caller(&headers)?;
     crate::objects::valid(&digest).map_err(Error::from)?;
     let owner = caller.object_read(&digest)?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let digest_for_open = digest.clone();
     let Some((part, stat)) = m
         .call(move |runs| {
@@ -1293,6 +1648,7 @@ async fn head_object(
     let caller = m.caller(&headers)?;
     crate::objects::valid(&digest).map_err(Error::from)?;
     let owner = caller.object_read(&digest)?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let digest_for_stat = digest.clone();
     let Some(stat) = m
         .call(move |runs| {
@@ -1339,6 +1695,7 @@ async fn delete_object(
 ) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     crate::objects::valid(&digest).map_err(Error::from)?;
     let actor = actor_id(caller.actor);
     let digest_for_del = digest.clone();
@@ -1377,6 +1734,7 @@ async fn follow_object(
 ) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let length = query(length)?.length;
     let (runs, actor) = (m.runs.clone(), actor_id(caller.actor));
     let upload = blocking(&runs, move |runs| runs.objects.upload(&actor, &digest, length).map_err(Into::into)).await?;
@@ -1411,6 +1769,7 @@ async fn follow_object(
 async fn held_objects(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let ask: v1::HeldRequest = serde_json::from_slice(&body)
         .map_err(|e| Error::validation("invalid_request", format!("the held request is not JSON: {e}")))?;
     let (runs, actor) = (m.runs.clone(), actor_id(caller.actor));
@@ -1448,6 +1807,7 @@ async fn put_object(
 ) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     drop(m.admit()?);
     let background = is_background_transfer(&headers);
     let client_sealed = parse_client_sealed(&headers)?;
@@ -1473,13 +1833,16 @@ async fn put_object(
         };
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
         let private = crate::private_io::current();
+        let vault_scope = crate::sealed_vault::current_scope();
         let writer = tokio::task::spawn_blocking(move || {
-            crate::private_io::within(private, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
-                while let Some(data) = receiver.blocking_recv() {
-                    stream_upload.write(&data)?;
-                }
-                drop(receiver);
-                stream_upload.finish(&runs.objects)
+            crate::private_io::within(private, || {
+                crate::sealed_vault::within_scope(vault_scope, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
+                    while let Some(data) = receiver.blocking_recv() {
+                        stream_upload.write(&data)?;
+                    }
+                    drop(receiver);
+                    stream_upload.finish(&runs.objects)
+                })
             })
         });
         let mut frames = m.authority(&caller).wrap(Box::pin(body.into_data_stream().map(|frame| {
@@ -1518,8 +1881,9 @@ async fn put_object(
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
     let landing = upload.clone();
     let private = crate::private_io::current();
+    let vault_scope = crate::sealed_vault::current_scope();
     let said = private.is_none() && !m.runs.service.engine.is_zero_trace();
-    let writer = tokio::task::spawn_blocking(move || crate::private_io::within(private, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
+    let writer = tokio::task::spawn_blocking(move || crate::private_io::within(private, || crate::sealed_vault::within_scope(vault_scope, || -> Result<Vec<(u64, u64)>, crate::objects::Refused> {
         let mut at = start;
         let mut writer = landing.writer()?;
         let mut wrote = Ok(());
@@ -1528,6 +1892,7 @@ async fn put_object(
                 wrote = Err(crate::objects::Refused {
                     code: "object_length_exceeded",
                     message: "the body is longer than its Content-Range".into(),
+                    locked: None,
                 });
                 break;
             }
@@ -1545,7 +1910,7 @@ async fn put_object(
             tracing::info!("objects: {named} landed whole in parts, {length} bytes");
         }
         wrote.map(|()| held)
-    }));
+    })));
     let mut frames = m.authority(&caller).wrap(Box::pin(body.into_data_stream().map(|frame| {
         frame.map_err(|e| Error::validation("request_body_failed", e.to_string()))
     })));
@@ -1590,6 +1955,7 @@ const HEADER_LINE: usize = 4096;
 async fn put_objects(State(m): State<Machine>, headers: HeaderMap, body: Body) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     drop(m.admit()?);
     let background = is_background_transfer(&headers);
     let (runs, actor) = (m.runs.clone(), actor_id(caller.actor));
@@ -1686,6 +2052,7 @@ fn span(headers: &HeaderMap) -> Result<(u64, u64, u64), Error> {
 async fn create_workflow(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let request: v1::WorkflowRequest = serde_json::from_slice(&body).map_err(|e| {
         Error::validation("invalid_request", format!("the workflow request is not JSON: {e}"))
     })?;
@@ -1701,6 +2068,7 @@ async fn create_workflow(State(m): State<Machine>, headers: HeaderMap, body: Byt
 async fn list_workflows(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let actor = caller.actor;
     let list = m.call(move |runs| Ok(runs.workflows.list(actor))).await?;
     Ok(json(StatusCode::OK, &list))
@@ -1716,6 +2084,7 @@ async fn get_workflow(
 ) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     if !wants_events(&headers) {
         let actor = caller.actor;
         let state = m.call(move |runs| runs.workflows.get(actor, &id)).await?;
@@ -1755,6 +2124,7 @@ async fn cancel_workflow(
 ) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let actor = caller.actor;
     let state = m.call(move |runs| runs.workflows.cancel(actor, &id)).await?;
     Ok(json(StatusCode::OK, &state))
@@ -1769,6 +2139,7 @@ async fn get_workflow_output(
 ) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
+    m.require_scope_unlocked(&headers, &caller)?;
     let actor = caller.actor;
     let snapshot = m
         .call(move |runs| runs.workflows.open_output(runs, actor, &id, &name))
@@ -2003,7 +2374,20 @@ mod tests {
             hits.is_empty(),
             "canary plaintext leaked to disk during encrypted upload: {hits:?}"
         );
-        let sealed_path = runs.service.engine.ephemeral().unwrap().sealed_path(&hex);
+        let sealed_path = runs
+            .service
+            .engine
+            .active_scope()
+            .unwrap()
+            .object_path(&hex);
+        assert!(
+            !sealed_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&hex),
+            "on-disk sealed filename must be HMAC'd and never expose raw sha256 hex"
+        );
         assert!(std::fs::read(&sealed_path).unwrap().starts_with(project_vault::blob::BLOB_MAGIC));
 
         // 2. Also test ranged encrypted PUT for a second payload -> zero plaintext on disk.
@@ -2104,14 +2488,13 @@ mod tests {
         assert!(sse_text.contains("event: held"));
         assert!(sse_text.contains(&payload.len().to_string()));
 
-        // 6. shred_all() makes sealed object unreadable immediately BEFORE unlink!
+        // 6. Locking the scope zeroizes K_scope in RAM immediately BEFORE unlink, making reads return 423 Locked!
         runs.service
             .engine
-            .ephemeral()
+            .sealed_vault()
             .unwrap()
-            .keyring()
-            .unwrap()
-            .shred_all();
+            .lock_scope(v1::RENTAL_VAULT_SCOPE)
+            .unwrap();
         assert!(sealed_path.is_file());
         let resp = send(
             &mut app,
@@ -2123,7 +2506,7 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.status(), StatusCode::LOCKED);
     }
 
     #[tokio::test]
@@ -2330,7 +2713,14 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-        assert!(!runs.service.engine.ephemeral().unwrap().has_sealed(&hex_1));
+        assert!(
+            !runs
+                .service
+                .engine
+                .active_scope()
+                .unwrap()
+                .has_sealed(&hex_1)
+        );
 
         let resp = send(
             &mut app,
@@ -2427,5 +2817,796 @@ mod tests {
             project_vault::blob::open_bytes(&client_key, client_aad, &relayed_wire).unwrap();
         assert_eq!(decrypted, secret_plaintext);
         assert!(scan_dir_contains(dir.path(), secret_plaintext).is_empty());
+    }
+
+    fn scan_dir_names(dir: &std::path::Path, substr: &str) -> Vec<std::path::PathBuf> {
+        let mut hits = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_name().to_string_lossy().contains(substr) {
+                    hits.push(path.clone());
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+        hits
+    }
+
+    fn seed_completed_run_with_output(
+        runs: &Arc<Runs>,
+        actor_id: &str,
+        req_id: &str,
+        prompt_text: &str,
+        input_obj: &tensorfs::format::ObjectRef,
+        output_bytes: &[u8],
+    ) -> String {
+        let digest_raw = tensorfs::sha256::digest(output_bytes);
+        let out_hex = tensorfs::sha256::hex(&digest_raw);
+        let out_obj = tensorfs::format::ObjectRef {
+            sha256: out_hex.clone(),
+            length: output_bytes.len() as u64,
+        };
+        let spec_json = serde_json::json!({
+            "kind": "generate",
+            "prompt": prompt_text,
+        })
+        .to_string();
+        let req_digest = format!(
+            "sha256:{}",
+            tensorfs::sha256::hex(&tensorfs::sha256::digest(req_id.as_bytes()))
+        );
+        let (exec, _) = runs
+            .service
+            .engine
+            .accept_runs(
+                actor_id,
+                vec![crate::journal::Accepting {
+                    id: req_id,
+                    digest: &req_digest,
+                    invocation: crate::journal::Invocation {
+                        package: "test/pkg".into(),
+                        entrypoint: "generate".into(),
+                        ..Default::default()
+                    },
+                    objects: std::slice::from_ref(input_obj),
+                    spec: spec_json.as_bytes(),
+                }],
+                false,
+            )
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        let mut cursor = std::io::Cursor::new(output_bytes);
+        let native = crate::products::retain(
+            &runs.service.engine,
+            actor_id,
+            &exec.id,
+            &format!("owner:{req_id}:image:0"),
+            &mut cursor,
+            &out_obj,
+        )
+        .unwrap();
+        let product = crate::stored::RunProduct {
+            output: "image".into(),
+            checkpoint: None,
+            op: crate::stored::RunProductOp::Set as i32,
+            index: 0,
+            content: Some(crate::stored::Ref {
+                digest: digest_raw.to_vec(),
+                length: output_bytes.len() as u64,
+            }),
+            media_type: "image/png".into(),
+            label: String::new(),
+            source: Some(native),
+            parts: Vec::new(),
+        };
+        assert!(runs
+            .service
+            .engine
+            .with_journal(|j| j.claim(&exec.id, 0))
+            .unwrap());
+        runs.service
+            .engine
+            .append_product(&exec.id, |_| Ok(Some(crate::products::encode(&product))))
+            .unwrap();
+        runs.service
+            .engine
+            .finish(
+                &exec.id,
+                crate::journal::Outcome::Completed(crate::journal::ResultRecord {
+                    value: serde_json::json!({}),
+                    artifacts: Vec::new(),
+                    asset_bindings: Vec::new(),
+                    adjustments: Vec::new(),
+                }),
+            )
+            .unwrap();
+        format!("sha256:{out_hex}")
+    }
+
+    #[tokio::test]
+    async fn sealed_rental_persists_across_restart_locks_on_boot_and_unlocks_with_second_device_mlkem1024() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker_id = "worker-sealed-restart-1";
+        let key_a = ed25519_dalek::SigningKey::from_bytes(&[0x31u8; 32]);
+        let key_b = ed25519_dalek::SigningKey::from_bytes(&[0x32u8; 32]);
+        let kem_a = project_vault::wrap::MlKem1024Keypair::generate().unwrap();
+        let kem_b = project_vault::wrap::MlKem1024Keypair::generate().unwrap();
+        let auth_a = machine_cap(&key_a, worker_id);
+        let auth_b = machine_cap(&key_b, worker_id);
+        let kem_a_b64 = STANDARD.encode(kem_a.public_key());
+        let kem_b_b64 = STANDARD.encode(kem_b.public_key());
+        let actor_a_id = crate::runs::actor_id(VerifiedActor {
+            public_key: key_a.verifying_key().to_bytes(),
+            owner: true,
+        });
+
+        let prompt_canary = "CANARY_RESTART_PROMPT_SECRET_ASTRO_774411";
+        let input_canary = b"CANARY_RESTART_INPUT_BLOB_BYTES_885522";
+        let output_canary = b"\x89PNG\r\n\x1a\nCANARY_RESTART_OUTPUT_PIXELS_996633";
+        let input_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(input_canary));
+        let input_digest = format!("sha256:{input_hex}");
+        let out_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(output_canary));
+
+        {
+            let keys = crate::api::auth::Keys::fixed(vec![
+                key_a.verifying_key(),
+                key_b.verifying_key(),
+            ]);
+            let (mut app, runs) =
+                test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Ephemeral);
+
+            // Client A uploads input with its ML-KEM-1024 header (auto-registers device A).
+            let resp = send(
+                &mut app,
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/objects/{input_digest}"))
+                    .header(header::AUTHORIZATION, &auth_a)
+                    .header(v1::CLIENT_KEM, &kem_a_b64)
+                    .header(header::CONTENT_LENGTH, input_canary.len().to_string())
+                    .body(Body::from(input_canary.to_vec()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+            // Register Client B's ML-KEM-1024 public key as a second authorized device on the rental.
+            let resp = send(
+                &mut app,
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/vault-scopes/{}/recipients", v1::RENTAL_VAULT_SCOPE))
+                    .header(header::AUTHORIZATION, &auth_b)
+                    .body(Body::from(
+                        serde_json::to_vec(&v1::VaultRecipientRequest {
+                            public_key_b64: kem_b_b64.clone(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+            // Seed a completed run with canary prompt & canary output artifact.
+            let input_obj = tensorfs::format::ObjectRef {
+                sha256: input_hex.clone(),
+                length: input_canary.len() as u64,
+            };
+            seed_completed_run_with_output(
+                &runs,
+                &actor_a_id,
+                "run-restart-1",
+                prompt_canary,
+                &input_obj,
+                output_canary,
+            );
+
+            // Flush & drop (simulate engine restart / `cozy machine update`).
+            runs.service.engine.flush_and_lock_sealed();
+        }
+
+        // Full disk scan on worker root: zero plaintext prompt/input/output bytes, zero raw
+        // sha256 hex filenames, zero plaintext SQLite/WAL/SHM files!
+        let engine_dir = dir.path().join("root/var/lib/cozy/engine");
+        assert!(scan_dir_contains(&engine_dir, prompt_canary.as_bytes()).is_empty());
+        assert!(scan_dir_contains(&engine_dir, input_canary).is_empty());
+        assert!(scan_dir_contains(&engine_dir, output_canary).is_empty());
+        assert!(scan_dir_names(&engine_dir, &input_hex).is_empty());
+        assert!(scan_dir_names(&engine_dir, &out_hex).is_empty());
+        assert!(scan_dir_names(&engine_dir, ".sqlite3").is_empty());
+        assert!(scan_dir_names(&engine_dir, "-wal").is_empty());
+        assert!(scan_dir_names(&engine_dir, "-shm").is_empty());
+
+        // Boot a fresh engine on the SAME directory -> starts LOCKED!
+        let keys2 = crate::api::auth::Keys::fixed(vec![
+            key_a.verifying_key(),
+            key_b.verifying_key(),
+        ]);
+        let (mut app2, _runs2) =
+            test_router(dir.path(), worker_id, keys2, api::config::EncryptObjects::Ephemeral);
+
+        // Status returns 200 with vault_locked: true and Client B's ML-KEM-1024 wrapped slot!
+        let resp = send(
+            &mut app2,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/status")
+                .header(header::AUTHORIZATION, &auth_b)
+                .header(v1::CLIENT_KEM, &kem_b_b64)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let status_frame: v1::StatusFrame =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert!(status_frame.vault_locked);
+        let rental_status = status_frame
+            .vault_scopes
+            .iter()
+            .find(|s| s.scope == v1::RENTAL_VAULT_SCOPE)
+            .expect("rental scope status");
+        assert!(rental_status.locked);
+        assert!(!rental_status.client_key_only);
+        assert!(rental_status.slot.is_some());
+
+        // Data endpoints return 423 Locked (machine_locked) with Client B's wrapped slot!
+        let resp = send(
+            &mut app2,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/runs")
+                .header(header::AUTHORIZATION, &auth_b)
+                .header(v1::CLIENT_KEM, &kem_b_b64)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::LOCKED);
+        let env: api::error::Envelope =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(env.error.code, "machine_locked");
+        let slot_val = env.error.metadata.as_ref().unwrap().get("slot").unwrap().clone();
+        let wire_slot: v1::VaultWrappedSlot = serde_json::from_value(slot_val).unwrap();
+
+        let resp = send(
+            &mut app2,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{input_digest}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::LOCKED);
+
+        // Client B decapsulates K_rental via FIPS 203 ML-KEM-1024 and calls POST /v1/unlock!
+        let wrapped = project_vault::wrap::WrappedSlot {
+            algorithm: wire_slot.algorithm,
+            key_id: wire_slot.key_id,
+            kem_ct_b64: wire_slot.kem_ct_b64,
+            nonce_b64: wire_slot.nonce_b64,
+            wrapped_b64: wire_slot.wrapped_b64,
+        };
+        let aad = project_vault::wrap::WorkerKeybag::wrap_aad(v1::RENTAL_VAULT_SCOPE);
+        let recovered = project_vault::wrap::unwrap_key_mlkem1024(
+            &wrapped,
+            kem_b.secret_key(),
+            kem_b.public_key(),
+            &aad,
+        )
+        .expect("Client B ML-KEM-1024 unwrap");
+
+        let resp = send(
+            &mut app2,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/unlock")
+                .header(header::AUTHORIZATION, &auth_b)
+                .body(Body::from(
+                    serde_json::to_vec(&v1::VaultUnlockRequest {
+                        key_b64: STANDARD.encode(*recovered),
+                        client_key_only: false,
+                        client_kem_pk_b64: Some(kem_b_b64.clone()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // After unlock, all prior runs, prompts, inputs, and outputs are restored verbatim!
+        let resp = send(
+            &mut app2,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/runs")
+                .header(header::AUTHORIZATION, &auth_b)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list: v1::RunList =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert!(list.runs.iter().any(|r| r.id == "run-restart-1"));
+
+        let resp = send(
+            &mut app2,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{input_digest}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap().as_ref(),
+            input_canary
+        );
+
+        let resp = send(
+            &mut app2,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/runs/run-restart-1/outputs/image")
+                .header(header::AUTHORIZATION, &auth_b)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap().as_ref(),
+            output_canary
+        );
+    }
+
+    #[tokio::test]
+    async fn per_project_vault_firewall_blocks_device_key_and_other_projects_and_allows_second_client_with_project_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker_id = "worker-project-firewall-1";
+        let key_a = ed25519_dalek::SigningKey::from_bytes(&[0x41u8; 32]);
+        let key_b = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
+        let kem_a = project_vault::wrap::MlKem1024Keypair::generate().unwrap();
+        let auth_a = machine_cap(&key_a, worker_id);
+        let auth_b = machine_cap(&key_b, worker_id);
+        let kem_a_b64 = STANDARD.encode(kem_a.public_key());
+        let actor_a_id = crate::runs::actor_id(VerifiedActor {
+            public_key: key_a.verifying_key().to_bytes(),
+            owner: true,
+        });
+
+        let secret_p1 = [0xA1u8; 32];
+        let secret_p2 = [0xB2u8; 32];
+        let scope_1 = project_vault::wrap::worker_scope_id_from_raw(&secret_p1, "project-one", 1).unwrap();
+        let key_p1 = project_vault::wrap::worker_vault_key_from_raw(&secret_p1, &scope_1).unwrap();
+        let scope_2 = project_vault::wrap::worker_scope_id_from_raw(&secret_p2, "project-two", 1).unwrap();
+        let key_p2 = project_vault::wrap::worker_vault_key_from_raw(&secret_p2, &scope_2).unwrap();
+
+        let p1_prompt = "CANARY_PROJECT_1_PROMPT_ALPHA_1001";
+        let p1_input = b"CANARY_PROJECT_1_INPUT_BYTES_1002";
+        let p1_output = b"\x89PNG\r\n\x1a\nCANARY_PROJECT_1_OUTPUT_1003";
+        let p1_in_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(p1_input));
+        let p1_in_digest = format!("sha256:{p1_in_hex}");
+
+        let p2_prompt = "CANARY_PROJECT_2_TOP_SECRET_PROMPT_2001";
+        let p2_input = b"CANARY_PROJECT_2_TOP_SECRET_INPUT_2002";
+        let p2_output = b"\x89PNG\r\n\x1a\nCANARY_PROJECT_2_TOP_SECRET_OUTPUT_2003";
+        let p2_in_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(p2_input));
+        let p2_in_digest = format!("sha256:{p2_in_hex}");
+        let p2_out_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(p2_output));
+
+        let keys = crate::api::auth::Keys::fixed(vec![
+            key_a.verifying_key(),
+            key_b.verifying_key(),
+        ]);
+        let (mut app, runs) =
+            test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Ephemeral);
+
+        // Client A unlocks Project 1 and Project 2 on Machine B (`client_key_only: true`).
+        for (scope, key) in [(&scope_1, &key_p1), (&scope_2, &key_p2)] {
+            let resp = send(
+                &mut app,
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/vault-scopes/{scope}/unlock"))
+                    .header(header::AUTHORIZATION, &auth_a)
+                    .header(v1::CLIENT_KEM, &kem_a_b64)
+                    .body(Body::from(
+                        serde_json::to_vec(&v1::VaultUnlockRequest {
+                            key_b64: STANDARD.encode(key.as_bytes()),
+                            client_key_only: true,
+                            client_kem_pk_b64: Some(kem_a_b64.clone()),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Upload inputs & seed completed runs inside Project 1 and Project 2.
+        for (scope, digest, input_bytes, input_hex, run_id, prompt, output_bytes) in [
+            (&scope_1, &p1_in_digest, p1_input.as_slice(), &p1_in_hex, "run-proj-1", p1_prompt, p1_output.as_slice()),
+            (&scope_2, &p2_in_digest, p2_input.as_slice(), &p2_in_hex, "run-proj-2", p2_prompt, p2_output.as_slice()),
+        ] {
+            let resp = send(
+                &mut app,
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/objects/{digest}"))
+                    .header(header::AUTHORIZATION, &auth_a)
+                    .header(v1::PROJECT_SCOPE, scope.as_str())
+                    .header(header::CONTENT_LENGTH, input_bytes.len().to_string())
+                    .body(Body::from(input_bytes.to_vec()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+            let input_obj = tensorfs::format::ObjectRef {
+                sha256: input_hex.clone(),
+                length: input_bytes.len() as u64,
+            };
+            crate::sealed_vault::within_scope(Some(scope.clone()), || {
+                seed_completed_run_with_output(
+                    &runs,
+                    &actor_a_id,
+                    run_id,
+                    prompt,
+                    &input_obj,
+                    output_bytes,
+                );
+            });
+        }
+
+        // Cross-project isolation while BOTH are unlocked: Project 1 cannot see Project 2's object/run!
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{p2_in_digest}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .header(v1::PROJECT_SCOPE, scope_1.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Even while Client A has Project 2 unlocked, Client B (before proving ProjectSecret_2)
+        // is BLOCKED with 423 project_locked (slot: null)!
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/runs")
+                .header(header::AUTHORIZATION, &auth_b)
+                .header(v1::PROJECT_SCOPE, scope_2.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::LOCKED);
+
+        // Lock Project 2 -> key zeroized from RAM!
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/vault-scopes/{scope_2}/lock"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // (a) Client A with device key + Project 1 unlocked CANNOT read or unlock Project 2!
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{p2_in_digest}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .header(v1::PROJECT_SCOPE, scope_2.as_str())
+                .header(v1::CLIENT_KEM, &kem_a_b64)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::LOCKED);
+        let env: api::error::Envelope =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(env.error.code, "project_locked");
+        assert_eq!(env.error.metadata.as_ref().unwrap()["client_key_only"], true);
+        assert!(env.error.metadata.as_ref().unwrap()["slot"].is_null());
+
+        // Status also exposes ZERO wrapped slot for Project 2!
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/status")
+                .header(header::AUTHORIZATION, &auth_a)
+                .header(v1::CLIENT_KEM, &kem_a_b64)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let frame: v1::StatusFrame =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        let p2_status = frame
+            .vault_scopes
+            .iter()
+            .find(|s| s.scope == scope_2)
+            .expect("scope_2 status");
+        assert!(p2_status.locked);
+        assert!(p2_status.client_key_only);
+        assert!(p2_status.slot.is_none());
+
+        // Trying Project 1's key on Project 2 -> 403 Forbidden (vault_key_invalid)!
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/vault-scopes/{scope_2}/unlock"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::from(
+                    serde_json::to_vec(&v1::VaultUnlockRequest {
+                        key_b64: STANDARD.encode(key_p1.as_bytes()),
+                        client_key_only: true,
+                        client_kem_pk_b64: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // (b) Disk scan of Machine B finds ZERO plaintext prompt/input/output bytes or raw hashes for Project 2!
+        let engine_dir = dir.path().join("root/var/lib/cozy/engine");
+        assert!(scan_dir_contains(&engine_dir, p2_prompt.as_bytes()).is_empty());
+        assert!(scan_dir_contains(&engine_dir, p2_input).is_empty());
+        assert!(scan_dir_contains(&engine_dir, p2_output).is_empty());
+        assert!(scan_dir_names(&engine_dir, &p2_in_hex).is_empty());
+        assert!(scan_dir_names(&engine_dir, &p2_out_hex).is_empty());
+
+        // (c) Project 1 continues working normally while Project 2 is locked!
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/runs/run-proj-1/outputs/image")
+                .header(header::AUTHORIZATION, &auth_a)
+                .header(v1::PROJECT_SCOPE, scope_1.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap().as_ref(),
+            p1_output
+        );
+
+        // (d) Client B (a completely different Ed25519 device key!) holding Project 2's
+        // ProjectSecret derives `(scope_2, key_p2)`, unlocks Project 2, and reads back Project 2's
+        // exact runs, inputs, and outputs!
+        let key_p2_from_client_b =
+            project_vault::wrap::worker_vault_key_from_raw(&secret_p2, &scope_2).unwrap();
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/vault-scopes/{scope_2}/unlock"))
+                .header(header::AUTHORIZATION, &auth_b)
+                .body(Body::from(
+                    serde_json::to_vec(&v1::VaultUnlockRequest {
+                        key_b64: STANDARD.encode(key_p2_from_client_b.as_bytes()),
+                        client_key_only: true,
+                        client_kem_pk_b64: None,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/runs")
+                .header(header::AUTHORIZATION, &auth_b)
+                .header(v1::PROJECT_SCOPE, scope_2.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list: v1::RunList =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert!(list.runs.iter().any(|r| r.id == "run-proj-2"));
+        assert!(!list.runs.iter().any(|r| r.id == "run-proj-1"));
+
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{p2_in_digest}"))
+                .header(header::AUTHORIZATION, &auth_b)
+                .header(v1::PROJECT_SCOPE, scope_2.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap().as_ref(),
+            p2_input
+        );
+
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/runs/run-proj-2/outputs/image")
+                .header(header::AUTHORIZATION, &auth_b)
+                .header(v1::PROJECT_SCOPE, scope_2.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap().as_ref(),
+            p2_output
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_outputs_endpoint_protects_unsaved_outputs_under_disk_pressure_and_retains_without_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker_id = "worker-saved-marks-1";
+        let key_a = ed25519_dalek::SigningKey::from_bytes(&[0x51u8; 32]);
+        let auth_a = machine_cap(&key_a, worker_id);
+        let actor_a_id = crate::runs::actor_id(VerifiedActor {
+            public_key: key_a.verifying_key().to_bytes(),
+            owner: true,
+        });
+        let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
+        let (mut app, runs) =
+            test_router(dir.path(), worker_id, keys, api::config::EncryptObjects::Ephemeral);
+
+        // Upload an input object.
+        let input_bytes = b"INPUT_OBJECT_KEPT_UNTIL_DISK_PRESSURE";
+        let input_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(input_bytes));
+        let input_digest = format!("sha256:{input_hex}");
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/objects/{input_digest}"))
+                .header(header::AUTHORIZATION, &auth_a)
+                .header(header::CONTENT_LENGTH, input_bytes.len().to_string())
+                .body(Body::from(input_bytes.to_vec()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        let input_obj = tensorfs::format::ObjectRef {
+            sha256: input_hex.clone(),
+            length: input_bytes.len() as u64,
+        };
+        let out_a = b"\x89PNG\r\n\x1a\nUNSAVED_OUTPUT_MUST_NEVER_BE_EVICTED";
+        let out_b = b"\x89PNG\r\n\x1a\nSAVED_OUTPUT_MAY_BE_EVICTED_UNDER_PRESSURE";
+        let digest_a = seed_completed_run_with_output(
+            &runs,
+            &actor_a_id,
+            "run-unsaved-a",
+            "prompt-a",
+            &input_obj,
+            out_a,
+        );
+        let digest_b = seed_completed_run_with_output(
+            &runs,
+            &actor_a_id,
+            "run-saved-b",
+            "prompt-b",
+            &input_obj,
+            out_b,
+        );
+
+        // No ZERO_TRACE_TTL and no immediate input unlink: sweep leaves input + both outputs intact!
+        let _ = runs.objects.sweep();
+        assert!(runs.objects.stat(&actor_a_id, &input_digest).unwrap().is_some());
+        assert!(runs.objects.stat(&actor_a_id, &digest_a).unwrap().is_some());
+        assert!(runs.objects.stat(&actor_a_id, &digest_b).unwrap().is_some());
+
+        // Mark ONLY output B as durably saved via POST /v1/outputs/saved.
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/outputs/saved")
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::from(
+                    serde_json::to_vec(&v1::SavedOutputsRequest {
+                        outputs: vec![v1::SavedOutputMark {
+                            digest: digest_b.clone(),
+                            run_id: "run-saved-b".into(),
+                            output: "image".into(),
+                        }],
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved_resp: v1::SavedOutputsResponse =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(saved_resp.marked, 1);
+
+        // Simulate extreme disk pressure -> uploaded input and saved output B ARE evicted,
+        // while UNSAVED output A is NEVER evicted and remains readable via HTTP!
+        let (evicted, freed) = runs.objects.make_room_for(u64::MAX).unwrap();
+        assert!(evicted > 0 && freed > 0);
+        assert!(
+            runs.objects.stat(&actor_a_id, &input_digest).unwrap().is_none(),
+            "uploaded input may be evicted under disk pressure"
+        );
+        assert!(
+            runs.objects.stat(&actor_a_id, &digest_b).unwrap().is_none(),
+            "saved output B may be evicted under disk pressure"
+        );
+        assert!(
+            runs.objects.stat(&actor_a_id, &digest_a).unwrap().is_some(),
+            "UNSAVED output A must NEVER be evicted under disk pressure"
+        );
+        let resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/runs/run-unsaved-a/outputs/image")
+                .header(header::AUTHORIZATION, &auth_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap().as_ref(),
+            out_a
+        );
     }
 }

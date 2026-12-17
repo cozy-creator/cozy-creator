@@ -26,6 +26,7 @@ fn retired() -> Refused {
     Refused {
         code: "legacy_python_local_code_retired",
         message: "legacy Python local-code execution (`pyproject.toml`/`uv.lock`) is retired; use published Strassen packages or installed `.wasm` packages instead".into(),
+        locked: None,
     }
 }
 

@@ -386,7 +386,10 @@ impl EngineRunsDispatcher {
         let actor_key = self.actor_lease_key();
         let lease_id = format!("wf-{kind}:{}:{}:{hex}", self.workflow_id, self.lease_nonce);
         let now = now_ms();
-        let exp = now.saturating_add(ttl_ms.max(1_000));
+        let _ = ttl_ms;
+        // Owner decision (2026-12-16): No TTL lease expiry clocks; workflow pins are explicitly
+        // released when the workflow settles so settled intermediates become evictable under disk pressure.
+        let exp = i64::MAX;
         let object = tensorfs::format::ObjectRef {
             sha256: hex.to_owned(),
             length,
@@ -4390,21 +4393,17 @@ mod tests {
         let step1_hex = parse_sha256_hex(&step1_digest).unwrap();
         dispatcher.pin_active_object(step1_hex, step1_bytes.len() as u64);
 
-        // Simulate `ZERO_TRACE_TTL` elapsing mid-workflow: unpinned control run IS purged,
-        // while `step1` stays protected by its active `wf-pin` lease!
-        std::thread::sleep(Duration::from_millis(25));
-        runs.service
-            .engine
-            .purge_expired_zero_trace(Duration::from_millis(5))
-            .unwrap();
-        assert!(runs
-            .objects
-            .stat(&owner, &unpinned_digest)
-            .unwrap()
-            .is_none());
+        // Owner decision (2026-12-16): `ZERO_TRACE_TTL` and automatic TTL purges are deleted —
+        // both unpinned completed outputs and pinned workflow intermediates remain retained across
+        // sweeps until explicitly deleted or evicted under disk pressure after being marked saved.
+        let _ = runs.objects.sweep();
+        assert!(
+            runs.objects.stat(&owner, &unpinned_digest).unwrap().is_some(),
+            "terminal run outputs stay retained without TTL expiry"
+        );
         assert!(
             runs.open_output(actor_a, step1_req, "image", None).is_ok(),
-            "intermediate child output must survive zero-trace TTL while workflow is active"
+            "intermediate child output stays readable while workflow is active"
         );
 
         // Step 2 produces final output; emulate workflow success with final output pinned,

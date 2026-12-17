@@ -1351,7 +1351,7 @@ impl InProcessMachine {
     /// Fetches the machine's current status frame.
     pub async fn status(&self) -> Result<v1::StatusFrame, InProcessError> {
         self.scoped(async move {
-            let frame = machine_status::frame(&self.identity, &self.runs, self.actor).await?;
+            let frame = machine_status::frame(&self.identity, &self.runs, self.actor, None).await?;
             Ok(frame)
         })
         .await
@@ -1364,7 +1364,7 @@ impl InProcessMachine {
         let runs = self.runs.clone();
         let actor = self.actor;
         let frames = crate::private_io::request_optional(scope, async move {
-            machine_status::watch(identity, runs, actor)
+            machine_status::watch(identity, runs, actor, None)
         })
         .await;
         Ok(Box::pin(frames.map(|item| item.map_err(InProcessError::from))))
@@ -1381,7 +1381,7 @@ impl InProcessMachine {
         }
         let lifecycle = self.identity.lifecycle.clone();
         blocking(&self.runs, move |_| lifecycle.renew()).await?;
-        let frame = machine_status::frame(&self.identity, &self.runs, self.actor).await?;
+        let frame = machine_status::frame(&self.identity, &self.runs, self.actor, None).await?;
         Ok(frame)
     }
 
@@ -1805,6 +1805,7 @@ impl InProcessMachine {
                             wrote = Err(crate::objects::Refused {
                                 code: "object_length_exceeded",
                                 message: "the file grew past its expected length".into(),
+                                locked: None,
                             });
                             break;
                         }

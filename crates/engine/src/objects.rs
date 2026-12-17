@@ -15,11 +15,12 @@
 //! signer's object is neither readable nor reported as held, and a signer resumes only an upload it
 //! began.
 use crate::{
-    ephemeral::{EncryptedPartial, Part, PendingClientSealed, PendingSealedObject},
+    ephemeral::Part,
     execution::Engine,
     journal::{Artifact, Execution, HeldMemo, ResultRecord},
     project_objects::DeleteObjectOutcome,
     reclaim::Disk,
+    sealed_vault::{PendingScopeClientSealed, PendingScopeObject, ScopeEncryptedPartial},
     storage,
 };
 use project_vault::blob::{BLOB_CHUNK_BYTES, BLOB_MAGIC, MIN_SEALED_BYTES};
@@ -55,10 +56,10 @@ pub(crate) struct ObjectStat {
 
 pub(crate) struct Objects {
     engine: Arc<Engine>,
-    /// Uploads under way, by signer and digest.
-    uploads: Mutex<HashMap<(String, String), Weak<Upload>>>,
-    /// Resumable encrypted ranged partials across sequential HTTP PUT requests, by (actor, sha256).
-    encrypted_partials: Mutex<HashMap<(String, String), Arc<EncryptedPartial>>>,
+    /// Uploads under way, by (vault_scope, signer, digest).
+    uploads: Mutex<HashMap<(String, String, String), Weak<Upload>>>,
+    /// Resumable encrypted ranged partials across sequential HTTP PUT requests, by (vault_scope, actor, sha256).
+    encrypted_partials: Mutex<HashMap<(String, String, String), Arc<ScopeEncryptedPartial>>>,
     /// Who began the last upload of each digest not yet stored, and its length: the one signer
     /// who may take up what it left.
     begun: Mutex<HashMap<String, (String, u64)>>,
@@ -69,22 +70,36 @@ pub(crate) struct Objects {
 pub struct Refused {
     pub code: &'static str,
     pub message: String,
+    pub(crate) locked: Option<crate::sealed_vault::VaultLockedError>,
 }
 fn refused(code: &'static str, message: impl Into<String>) -> Refused {
     Refused {
         code,
         message: message.into(),
+        locked: None,
     }
 }
 impl From<io::Error> for Refused {
     fn from(error: io::Error) -> Self {
+        if let Some(locked) = crate::sealed_vault::downcast_locked(&error) {
+            let code = if locked.scope == crate::sealed_vault::RENTAL_SCOPE {
+                "machine_locked"
+            } else {
+                "project_locked"
+            };
+            return Refused {
+                code,
+                message: error.to_string(),
+                locked: Some(locked.clone()),
+            };
+        }
         refused("object_storage_failed", error.to_string())
     }
 }
 
 enum UploadBacking {
     Plain(Partial),
-    Encrypted(Arc<EncryptedPartial>),
+    Encrypted(Arc<ScopeEncryptedPartial>),
 }
 
 pub(crate) enum UploadWriter {
@@ -94,6 +109,7 @@ pub(crate) enum UploadWriter {
 
 /// One object's upload, shared by the writes that carry its ranges.
 pub(crate) struct Upload {
+    vault_scope: String,
     actor: String,
     storage: Arc<storage::Store>,
     private: Option<api::machine::LocalPrivateStorage>,
@@ -176,6 +192,7 @@ impl Upload {
 
 /// Single-pass streaming writer for a whole-object PUT in encrypted mode or with `Cozy-Sealed: czvb1`.
 pub(crate) struct WholeStreamUpload {
+    vault_scope: String,
     actor: String,
     object: ObjectRef,
     client_sealed: bool,
@@ -185,8 +202,8 @@ pub(crate) struct WholeStreamUpload {
 }
 
 enum WholeStreamSink {
-    WorkerSealed(PendingSealedObject),
-    ClientSealedEphemeral(PendingClientSealed),
+    WorkerSealed(PendingScopeObject),
+    ClientSealedEphemeral(PendingScopeClientSealed),
     ClientSealedStore {
         store: Arc<storage::Store>,
         tmp_path: PathBuf,
@@ -333,7 +350,7 @@ impl WholeStreamUpload {
             .encrypted_partials
             .lock()
             .unwrap()
-            .remove(&(actor.clone(), object.sha256.clone()));
+            .remove(&(self.vault_scope.clone(), actor.clone(), object.sha256.clone()));
         objects
             .engine
             .with_journal(|j| j.bind_object_sealed(&actor, &object, client_sealed))?;
@@ -390,6 +407,7 @@ fn root(engine: &Engine, unused: Duration, room: u64) -> io::Result<Vec<ObjectRe
         None => engine.run_store().clone(),
     };
     let encrypted = crate::private_io::current().is_none() && engine.is_encrypted_fallback();
+    let unsaved = engine.read_journal(|j| j.unsaved_output_digests())?;
     let mut keep = engine.with_journal(|j| j.needed_objects(since(crate::reclaim::IDLE)))?;
     let mut spare = vec![];
     for record in engine.with_journal(|j| j.native_outputs())? {
@@ -405,11 +423,23 @@ fn root(engine: &Engine, unused: Duration, room: u64) -> io::Result<Vec<ObjectRe
         let Some(roots) = crate::trees::roots_for(engine, &manifest) else {
             continue;
         };
+        // Owner decision (2026-12-16): NEVER evict an unsaved output under any circumstance,
+        // and never expire rental outputs by a TTL timer.
+        let has_unsaved = roots.iter().any(|r| unsaved.contains(&r.sha256));
+        if has_unsaved || (encrypted && room == 0) {
+            keep.extend(roots);
+            continue;
+        }
+        let scope = if encrypted {
+            engine.active_scope().ok()
+        } else {
+            None
+        };
         let used = roots
             .iter()
             .filter_map(|root| {
                 let path = if encrypted {
-                    engine.ephemeral()?.sealed_path(&root.sha256)
+                    scope.as_ref()?.object_path(&root.sha256)
                 } else {
                     store.path(root).ok()?
                 };
@@ -441,23 +471,15 @@ fn root(engine: &Engine, unused: Duration, room: u64) -> io::Result<Vec<ObjectRe
 /// Recomputes live object roots after a purge and updates the store's holds/leases.
 /// Caller MUST hold `engine.object_custody`.
 pub(crate) fn reroot_live(engine: &Engine) -> io::Result<Vec<ObjectRef>> {
-    let ttl = if engine.is_zero_trace() {
-        crate::reclaim::ZERO_TRACE_TTL
-    } else {
-        crate::reclaim::TTL
-    };
-    root(engine, ttl, u64::MAX)
+    let room = if engine.is_encrypted_fallback() { 0 } else { u64::MAX };
+    root(engine, crate::reclaim::TTL, room)
 }
 
 /// At the machine's start, before anything is admitted: what must not be evicted is held (`root`).
 pub(crate) fn restore(engine: &Engine) -> io::Result<()> {
     let _custody = engine.object_custody.lock().unwrap();
-    let ttl = if engine.is_zero_trace() {
-        crate::reclaim::ZERO_TRACE_TTL
-    } else {
-        crate::reclaim::TTL
-    };
-    root(engine, ttl, u64::MAX)?;
+    let room = if engine.is_encrypted_fallback() { 0 } else { u64::MAX };
+    root(engine, crate::reclaim::TTL, room)?;
     Ok(())
 }
 
@@ -495,17 +517,16 @@ impl Objects {
     /// journaled; called with `guard` held.
     pub(crate) fn retain(&self, objects: &[ObjectRef]) -> io::Result<()> {
         if crate::private_io::current().is_none() && self.engine.is_encrypted_fallback() {
-            if let Some(ephemeral) = self.engine.ephemeral() {
-                for object in objects {
-                    if !ephemeral.has_sealed(&object.sha256) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("object {} is absent", object.id()),
-                        ));
-                    }
+            let scope = self.engine.active_scope()?;
+            for object in objects {
+                if !scope.has_sealed(&object.sha256) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("object {} is absent", object.id()),
+                    ));
                 }
-                return self.root_current(objects);
             }
+            return self.root_current(objects);
         }
         let store = self.store()?;
         for object in objects {
@@ -520,65 +541,121 @@ impl Objects {
         self.root_current(objects)
     }
 
-    /// Holds what is needed now, expires stale artifact leases, lets go of outputs nothing used
-    /// for the TTL, and rotates the ephemeral key epoch when completely idle.
-    pub(crate) fn sweep(&self) -> io::Result<()> {
-        self.engine.purge_expired_artifact_leases()?;
-        if self.engine.is_zero_trace() {
-            self.engine
-                .purge_expired_zero_trace(crate::reclaim::ZERO_TRACE_TTL)?;
-            let keep = {
-                let _custody = self.guard();
-                root(&self.engine, crate::reclaim::ZERO_TRACE_TTL, u64::MAX)?
+    /// Marks outputs as durably saved on the client (`POST /v1/outputs/saved`) so disk-pressure
+    /// reclaim may evict them if space runs low, while unsaved outputs remain permanently protected.
+    pub(crate) fn mark_outputs_saved(
+        &self,
+        actor: &str,
+        marks: &[api::machine::SavedOutputMark],
+    ) -> Result<usize, Refused> {
+        let key = resource_actor(actor);
+        let mut normalized = Vec::with_capacity(marks.len());
+        for mark in marks {
+            let digest = if mark.digest.starts_with("sha256:") {
+                valid(&mark.digest)?
+            } else if mark.digest.len() == 64
+                && mark.digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                mark.digest.clone()
+            } else {
+                return Err(refused(
+                    "invalid_request",
+                    "saved output digest must be sha256:<64 lowercase hex>",
+                ));
             };
-            let _ = self
-                .engine
-                .run_store()
-                .collect_garbage(u64::MAX, crate::reclaim::ZERO_TRACE_TTL);
-            self.maybe_rotate_epoch(&keep)?;
-            return Ok(());
+            normalized.push((digest, mark.run_id.clone(), mark.output.clone()));
         }
-        let keep = {
-            let _custody = self.guard();
-            root(&self.engine, crate::reclaim::TTL, u64::MAX)?
-        };
-        self.maybe_rotate_epoch(&keep)?;
-        Ok(())
+        let now_ms = crate::machine::lifecycle::now_ms();
+        let count = self
+            .engine
+            .with_journal(|j| j.mark_outputs_saved(&key, &normalized, now_ms))?;
+        Ok(count)
     }
 
-    /// Rotates the ephemeral key ring epoch on idle sweep when zero active runs, leases,
-    /// objects, or in-flight uploads exist.
-    fn maybe_rotate_epoch(&self, keep: &[ObjectRef]) -> io::Result<()> {
-        if crate::private_io::current().is_some() || !self.engine.is_encrypted_fallback() {
-            return Ok(());
-        }
-        if !keep.is_empty() {
+    /// Holds what is needed now without any TTL-based deletion of rental/encrypted runs, inputs,
+    /// or outputs (Owner decision 2026-12-16).
+    pub(crate) fn sweep(&self) -> io::Result<()> {
+        if self.engine.is_encrypted_fallback() {
+            if let Some(vault) = self.engine.sealed_vault() {
+                for scope_id in vault.unlocked_scopes() {
+                    crate::sealed_vault::within_scope(Some(scope_id), || {
+                        let _custody = self.guard();
+                        let _ = root(&self.engine, crate::reclaim::TTL, 0);
+                    });
+                }
+            }
             return Ok(());
         }
         let _custody = self.guard();
-        {
-            let mut uploads = self.uploads.lock().unwrap();
-            uploads.retain(|_, upload| upload.strong_count() > 0);
-            if !uploads.is_empty() || !self.encrypted_partials.lock().unwrap().is_empty() {
-                return Ok(());
-            }
-        }
-        if self.engine.read_journal(|j| j.has_active_runs_or_leases())? {
-            return Ok(());
-        }
-        if let Some(ephemeral) = self.engine.ephemeral() {
-            let _ = ephemeral.rotate_epoch();
-        }
+        root(&self.engine, crate::reclaim::TTL, u64::MAX)?;
         Ok(())
     }
 
-    /// A disk still low after every cache: the store evicts what it may (idle models, objects no
-    /// run needs), and only then held outputs nothing used for `IDLE`, least recently used first,
-    /// until it isn't. How many objects the outputs let go freed, and their bytes.
-    pub(crate) fn make_room(&self) -> io::Result<(usize, u64)> {
-        let Some(short) = Disk::measure(self.store()?.root())?.short() else {
+    /// Disk-pressure reclaim: frees at least `short` bytes by evicting ONLY saved outputs,
+    /// uploaded inputs not referenced by live runs, and settled workflow intermediates —
+    /// NEVER an unsaved output.
+    pub(crate) fn make_room_for(&self, short: u64) -> io::Result<(usize, u64)> {
+        if short == 0 {
             return Ok((0, 0));
-        };
+        }
+        if crate::private_io::current().is_none() && self.engine.is_encrypted_fallback() {
+            let Some(vault) = self.engine.sealed_vault() else {
+                return Ok((0, 0));
+            };
+            let mut total_count = 0usize;
+            let mut total_bytes = 0u64;
+            for scope_id in vault.unlocked_scopes() {
+                if total_bytes >= short {
+                    break;
+                }
+                let remaining = short - total_bytes;
+                let (n, b) = crate::sealed_vault::within_scope(Some(scope_id), || -> io::Result<(usize, u64)> {
+                    let _custody = self.guard();
+                    let scope = self.engine.active_scope()?;
+                    let mut protected = self.engine.read_journal(|j| j.unsaved_output_digests())?;
+                    // Also protect native_outputs tree manifests/members that have not been marked saved.
+                    for record in self.engine.read_journal(|j| j.native_outputs())? {
+                        let req = crate::stored::decode::<crate::stored::NativeByteRetentionRequest>(&record).ok();
+                        let Some(manifest) = req.and_then(|r| r.source?.manifest) else {
+                            continue;
+                        };
+                        let manifest_ref = ObjectRef {
+                            sha256: sha256::hex(&manifest.digest),
+                            length: manifest.length,
+                        };
+                        if let Some(roots) = crate::trees::roots_for(&self.engine, &manifest_ref) {
+                            let all_saved = roots.iter().all(|r| {
+                                r.sha256 == manifest_ref.sha256
+                                    || self.engine.read_journal(|j| j.is_output_saved(&r.sha256)).unwrap_or(false)
+                            });
+                            if !all_saved {
+                                for r in roots {
+                                    protected.insert(r.sha256);
+                                }
+                            }
+                        }
+                    }
+                    let candidates = self.engine.read_journal(|j| j.evictable_objects(&protected))?;
+                    let mut count = 0usize;
+                    let mut freed = 0u64;
+                    for obj in candidates {
+                        if freed >= remaining {
+                            break;
+                        }
+                        let path = scope.object_path(&obj.sha256);
+                        let disk_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(obj.length);
+                        scope.remove_sealed(&obj.sha256);
+                        self.engine.with_journal(|j| j.evict_object_record(&obj.sha256))?;
+                        count += 1;
+                        freed = freed.saturating_add(disk_bytes.max(obj.length));
+                    }
+                    Ok((count, freed))
+                })?;
+                total_count += n;
+                total_bytes = total_bytes.saturating_add(b);
+            }
+            return Ok((total_count, total_bytes));
+        }
         let freed = self.store()?.make_room(0).map_err(storage::io_error)?.bytes;
         if freed >= short {
             return Ok((0, 0));
@@ -591,6 +668,23 @@ impl Objects {
         Ok((freed.objects as usize, freed.bytes))
     }
 
+    /// A disk still low after every cache: evicts saved outputs, uploaded inputs, and settled
+    /// workflow intermediates (NEVER unsaved outputs) least recently used first until space is ok.
+    pub(crate) fn make_room(&self) -> io::Result<(usize, u64)> {
+        let probe_path = if self.engine.is_encrypted_fallback() {
+            self.engine
+                .sealed_vault()
+                .map_or(self.engine.root.as_path(), |v| v.vault_root())
+                .to_path_buf()
+        } else {
+            self.store()?.root().to_path_buf()
+        };
+        let Some(short) = Disk::measure(&probe_path)?.short() else {
+            return Ok((0, 0));
+        };
+        self.make_room_for(short)
+    }
+
     /// Existence and plaintext length (plus `client_sealed` tag) of a stored object this signer
     /// wrote, without ever exposing raw filesystem paths.
     pub(crate) fn stat(&self, actor: &str, digest: &str) -> io::Result<Option<ObjectStat>> {
@@ -599,16 +693,24 @@ impl Objects {
         let Some(hex) = hex(digest) else {
             return Ok(None);
         };
-        let Some((length, client_sealed)) =
-            self.engine.read_journal(|j| j.object_meta(actor, &hex))?
+        let shared_project_scope = crate::private_io::current().is_none()
+            && self
+                .engine
+                .sealed_vault()
+                .is_some_and(|v| v.is_active_scope_client_key_only());
+        let Some((length, client_sealed)) = self.engine.read_journal(|j| {
+            match j.object_meta(actor, &hex)? {
+                Some(meta) => Ok(Some(meta)),
+                None if shared_project_scope => j.object_meta_any(&hex),
+                None => Ok(None),
+            }
+        })?
         else {
             return Ok(None);
         };
         let present =
             if crate::private_io::current().is_none() && self.engine.is_encrypted_fallback() {
-                self.engine
-                    .ephemeral()
-                    .is_some_and(|ephemeral| ephemeral.has_sealed(&hex))
+                self.engine.active_scope()?.has_sealed(&hex)
             } else {
                 self.store()?
                     .path(&ObjectRef {
@@ -758,8 +860,8 @@ impl Objects {
                 keep.iter().map(|o| o.sha256.as_str()).collect();
             if !keep_set.contains(obj.sha256.as_str()) {
                 if crate::private_io::current().is_none() && self.engine.is_encrypted_fallback() {
-                    if let Some(ephemeral) = self.engine.ephemeral() {
-                        ephemeral.remove_sealed(&obj.sha256);
+                    if let Ok(scope) = self.engine.active_scope() {
+                        scope.remove_sealed(&obj.sha256);
                     }
                 }
                 let store = self.store()?;
@@ -980,18 +1082,17 @@ impl Objects {
             return Ok(None);
         }
         let private = crate::private_io::current();
+        let vault_scope = crate::sealed_vault::active_scope();
         let object = ObjectRef {
             sha256: hex.clone(),
             length,
         };
         let sink = if private.is_none() && self.engine.is_encrypted_fallback() {
-            let ephemeral = self.engine.ephemeral().ok_or_else(|| {
-                refused("object_storage_failed", "ephemeral root missing for encrypted store")
-            })?;
+            let scope = self.engine.active_scope()?;
             if client_sealed {
-                WholeStreamSink::ClientSealedEphemeral(ephemeral.begin_client_sealed(&hex, length)?)
+                WholeStreamSink::ClientSealedEphemeral(scope.begin_client_sealed(&hex, length)?)
             } else {
-                WholeStreamSink::WorkerSealed(ephemeral.begin_object_seal(&hex)?)
+                WholeStreamSink::WorkerSealed(scope.begin_object_seal(&hex)?)
             }
         } else if client_sealed {
             let store = self.store()?;
@@ -1017,6 +1118,7 @@ impl Objects {
             ));
         };
         Ok(Some(WholeStreamUpload {
+            vault_scope,
             actor: actor.to_string(),
             object,
             client_sealed,
@@ -1041,6 +1143,7 @@ impl Objects {
         let actor = key.as_str();
         let hex = valid(digest)?;
         // Under custody a settle of this upload has not begun or has stored the object (`upload`).
+        let vault_scope = crate::sealed_vault::active_scope();
         let upload = {
             let _custody = self.guard();
             if let Some(length) = self.renew(actor, digest)? {
@@ -1049,14 +1152,14 @@ impl Objects {
             self.uploads
                 .lock()
                 .unwrap()
-                .get(&(actor.to_string(), hex.clone()))
+                .get(&(vault_scope.clone(), actor.to_string(), hex.clone()))
                 .and_then(Weak::upgrade)
         };
         let begun = self
             .begun
             .lock()
             .unwrap()
-            .get(&begun_key(actor, &hex))
+            .get(&begun_key(&vault_scope, actor, &hex))
             .filter(|(by, _)| by == actor)
             .map(|(_, length)| *length);
         let upload = match (upload, begun) {
@@ -1095,7 +1198,8 @@ impl Objects {
         if self.renew(actor, digest)? == Some(length) {
             return Ok(None);
         }
-        let key = (actor.to_string(), hex.clone());
+        let vault_scope = crate::sealed_vault::active_scope();
+        let key = (vault_scope.clone(), actor.to_string(), hex.clone());
         let mut uploads = self.uploads.lock().unwrap();
         uploads.retain(|_, upload| upload.strong_count() > 0);
         if let Some(upload) = uploads.get(&key).and_then(Weak::upgrade) {
@@ -1115,9 +1219,7 @@ impl Objects {
         let private = crate::private_io::current();
 
         if private.is_none() && self.engine.is_encrypted_fallback() {
-            let ephemeral = self.engine.ephemeral().ok_or_else(|| {
-                refused("object_storage_failed", "ephemeral root missing for encrypted store")
-            })?;
+            let scope = self.engine.active_scope()?;
             let partial = {
                 let mut partials = self.encrypted_partials.lock().unwrap();
                 if let Some(existing) = partials.get(&key) {
@@ -1129,7 +1231,7 @@ impl Objects {
                     }
                     Arc::clone(existing)
                 } else {
-                    let fresh = Arc::new(EncryptedPartial::new(Arc::clone(ephemeral), object.clone())?);
+                    let fresh = Arc::new(ScopeEncryptedPartial::new(scope, object.clone())?);
                     partials.insert(key.clone(), Arc::clone(&fresh));
                     fresh
                 }
@@ -1137,10 +1239,11 @@ impl Objects {
             self.begun
                 .lock()
                 .unwrap()
-                .insert(begun_key(actor, &hex), (actor.to_string(), length));
+                .insert(begun_key(&vault_scope, actor, &hex), (actor.to_string(), length));
             let landed_bytes: u64 = partial.held().iter().map(|(s, e)| e - s).sum();
             let landed = tokio::sync::watch::Sender::new(landed_bytes);
             let upload = Arc::new(Upload {
+                vault_scope,
                 actor: actor.to_string(),
                 storage,
                 private,
@@ -1175,7 +1278,7 @@ impl Objects {
             .begun
             .lock()
             .unwrap()
-            .insert(begun_key(actor, &hex), (actor.to_string(), length))
+            .insert(begun_key(&vault_scope, actor, &hex), (actor.to_string(), length))
             .is_some_and(|(by, was)| by == actor && was == length);
         if !mine && !partial.held().is_empty() {
             // Bytes another signer, or this machine before a restart, left of it: never this
@@ -1187,6 +1290,7 @@ impl Objects {
         let landed =
             tokio::sync::watch::Sender::new(partial.held().iter().map(|(s, e)| e - s).sum());
         let upload = Arc::new(Upload {
+            vault_scope,
             actor: actor.to_string(),
             storage,
             private,
@@ -1254,15 +1358,15 @@ impl Objects {
         self.uploads
             .lock()
             .unwrap()
-            .remove(&(upload.actor.clone(), upload.object.sha256.clone()));
+            .remove(&(upload.vault_scope.clone(), upload.actor.clone(), upload.object.sha256.clone()));
         self.encrypted_partials
             .lock()
             .unwrap()
-            .remove(&(upload.actor.clone(), upload.object.sha256.clone()));
+            .remove(&(upload.vault_scope.clone(), upload.actor.clone(), upload.object.sha256.clone()));
         self.begun
             .lock()
             .unwrap()
-            .remove(&begun_key(&upload.actor, &upload.object.sha256));
+            .remove(&begun_key(&upload.vault_scope, &upload.actor, &upload.object.sha256));
         let backing = upload
             .backing
             .lock()
@@ -1294,11 +1398,11 @@ fn resource_actor(actor: &str) -> String {
     crate::private_io::resource_key(actor)
 }
 
-fn begun_key(actor: &str, digest: &str) -> String {
+fn begun_key(vault_scope: &str, actor: &str, digest: &str) -> String {
     if crate::private_io::current().is_some() {
-        format!("{actor}:{digest}")
+        format!("{vault_scope}:{actor}:{digest}")
     } else {
-        digest.to_owned()
+        format!("{vault_scope}:{digest}")
     }
 }
 
@@ -1337,6 +1441,15 @@ pub(crate) fn refusal(code: &str, message: impl Into<String>) -> api::error::Err
 
 impl From<Refused> for api::error::Error {
     fn from(refused: Refused) -> Self {
+        if let Some(locked) = refused.locked {
+            let mut err = api::error::Error::conflict(refused.code, refused.message)
+                .with_status(Some(423));
+            err.metadata = Some(serde_json::json!({
+                "scope": locked.scope,
+                "client_key_only": locked.client_key_only,
+            }));
+            return err;
+        }
         refusal(refused.code, refused.message)
     }
 }

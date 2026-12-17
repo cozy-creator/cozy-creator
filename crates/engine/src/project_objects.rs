@@ -168,9 +168,9 @@ pub(crate) fn delete_object(
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM objects WHERE sha256=?1) \
                OR EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1) \
-               OR EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1 AND expires_at_ms>?2) \
+               OR EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1) \
                OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1)",
-            params![sha256, now_ms()],
+            params![sha256],
             |row| row.get(0),
         )
         .map_err(failed)?;
@@ -338,10 +338,10 @@ pub(crate) fn needed(
     }
     {
         let mut statement = conn
-            .prepare("SELECT sha256,length FROM artifact_leases WHERE expires_at_ms>?1")
+            .prepare("SELECT sha256,length FROM artifact_leases")
             .map_err(failed)?;
         let rows = statement
-            .query_map([now_ms()], |row| {
+            .query_map([], |row| {
                 Ok(ObjectRef {
                     sha256: row.get(0)?,
                     length: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
@@ -368,8 +368,8 @@ pub(crate) fn releasable(
 ) -> io::Result<bool> {
     let active_lease: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1 AND expires_at_ms>?2)",
-            params![sha256, now_ms()],
+            "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1)",
+            params![sha256],
             |row| row.get(0),
         )
         .map_err(failed)?;
@@ -460,15 +460,15 @@ pub(crate) fn extend_lease(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failed)?;
-    let existing: Option<(String, String, i64, i64)> = tx
+    let existing: Option<(String, String, i64)> = tx
         .query_row(
-            "SELECT actor,sha256,length,expires_at_ms FROM artifact_leases WHERE id=?1",
+            "SELECT actor,sha256,length FROM artifact_leases WHERE id=?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(failed)?;
-    let Some((owner, sha256, length_i64, current_exp)) = existing else {
+    let Some((owner, sha256, length_i64)) = existing else {
         return Ok(None);
     };
     if owner != actor {
@@ -477,12 +477,7 @@ pub(crate) fn extend_lease(
             "artifact lease belongs to another actor",
         ));
     }
-    if current_exp <= now_ms {
-        tx.execute("DELETE FROM artifact_leases WHERE id=?1", [id])
-            .map_err(failed)?;
-        tx.commit().map_err(failed)?;
-        return Ok(None);
-    }
+    let _ = now_ms;
     let length = u64::try_from(length_i64).unwrap_or(0);
     let object = ObjectRef {
         sha256: sha256.clone(),
@@ -502,16 +497,6 @@ pub(crate) fn extend_lease(
         length,
         expires_at_ms,
     }))
-}
-
-/// Earliest `expires_at_ms` among all per-project artifact leases, if any exist.
-pub(crate) fn next_lease_expiry(conn: &Connection) -> io::Result<Option<i64>> {
-    conn.query_row(
-        "SELECT MIN(expires_at_ms) FROM artifact_leases",
-        [],
-        |row| row.get(0),
-    )
-    .map_err(failed)
 }
 
 /// Outcome of deleting one per-project lease in `objects.sqlite3`.
@@ -537,12 +522,13 @@ fn release_unleased_in_tx(
     let mut candidate_objects = Vec::new();
     let mut owned_uses = BTreeSet::new();
     let mut seen_sha = BTreeSet::new();
+    let _ = now_ms;
     for (actor, sha256, length) in released {
         let actor_held: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE actor=?1 AND sha256=?2 AND expires_at_ms>?3) \
+                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE actor=?1 AND sha256=?2) \
                    OR EXISTS(SELECT 1 FROM held_memo_objects WHERE actor=?1 AND sha256=?2)",
-                params![actor, sha256, now_ms],
+                params![actor, sha256],
                 |row| row.get(0),
             )
             .map_err(failed)?;
@@ -580,11 +566,11 @@ fn release_unleased_in_tx(
 
         let still_referenced: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1 AND expires_at_ms>?2) \
+                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1) \
                    OR EXISTS(SELECT 1 FROM objects WHERE sha256=?1) \
                    OR EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1) \
                    OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1)",
-                params![sha256, now_ms],
+                params![sha256],
                 |row| row.get(0),
             )
             .map_err(failed)?;
@@ -651,45 +637,4 @@ pub(crate) fn delete_lease(
         candidate_objects,
         owned_uses,
     })
-}
-
-/// Purges all expired per-project leases (`expires_at_ms <= now_ms`) and returns unreferenced
-/// objects and released `(actor, sha256)` pairs.
-pub(crate) fn purge_expired_leases(
-    conn: &mut Connection,
-    now_ms: i64,
-    live_runs: &HashSet<i64>,
-    terminal_runs_by_actor: &HashMap<String, HashSet<i64>>,
-) -> io::Result<(Vec<(String, String)>, Vec<ObjectRef>, Vec<String>)> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(failed)?;
-    let expired: Vec<(String, String, String, u64)> = {
-        let mut stmt = tx
-            .prepare("SELECT id,actor,sha256,length FROM artifact_leases WHERE expires_at_ms<=?1")
-            .map_err(failed)?;
-        let rows = stmt
-            .query_map([now_ms], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                ))
-            })
-            .map_err(failed)?;
-        rows.collect::<Result<_, _>>().map_err(failed)?
-    };
-    if expired.is_empty() {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
-    }
-    let mut released = Vec::with_capacity(expired.len());
-    for (id, actor, sha256, length) in expired {
-        tx.execute("DELETE FROM artifact_leases WHERE id=?1", [&id])
-            .map_err(failed)?;
-        released.push((actor, sha256, length));
-    }
-    let result = release_unleased_in_tx(&tx, &released, now_ms, live_runs, terminal_runs_by_actor)?;
-    tx.commit().map_err(failed)?;
-    Ok(result)
 }

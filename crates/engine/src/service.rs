@@ -183,28 +183,33 @@ impl Service {
         let mut seen = HashSet::new();
         let mut startup_gpu_births = vec![];
         let started_ticks = Birth::own()?.start_ticks;
-        loop {
-            let page = engine.gpu_births_after(cursor, 256)?;
-            if page.is_empty() {
-                break;
-            }
-            for (id, birth) in page {
-                cursor = id;
-                let alive = !birth.ended().unwrap_or(false)
-                    || crate::process::group_outlives(&birth, started_ticks);
-                if alive && seen.insert((birth.pid, birth.boot_id.clone(), birth.start_ticks)) {
-                    // A follower left behind by a leader that already ended is ended too.
-                    for member in platform::process::group_members(&birth) {
-                        if member.start_ticks < started_ticks {
-                            if let Ok(Some(exact)) = platform::process::Exact::open(&member) {
-                                let _ = exact.kill();
+        let rental_locked_at_boot = engine
+            .sealed_vault()
+            .is_some_and(|v| v.is_rental_locked());
+        if !rental_locked_at_boot {
+            loop {
+                let page = engine.gpu_births_after(cursor, 256)?;
+                if page.is_empty() {
+                    break;
+                }
+                for (id, birth) in page {
+                    cursor = id;
+                    let alive = !birth.ended().unwrap_or(false)
+                        || crate::process::group_outlives(&birth, started_ticks);
+                    if alive && seen.insert((birth.pid, birth.boot_id.clone(), birth.start_ticks)) {
+                        // A follower left behind by a leader that already ended is ended too.
+                        for member in platform::process::group_members(&birth) {
+                            if member.start_ticks < started_ticks {
+                                if let Ok(Some(exact)) = platform::process::Exact::open(&member) {
+                                    let _ = exact.kill();
+                                }
                             }
                         }
+                        if let Err(error) = engine.end_orphan(birth.clone()) {
+                            tracing::warn!("GPU startup birth remains fenced: {error}");
+                        }
+                        startup_gpu_births.push(birth);
                     }
-                    if let Err(error) = engine.end_orphan(birth.clone()) {
-                        tracing::warn!("GPU startup birth remains fenced: {error}");
-                    }
-                    startup_gpu_births.push(birth);
                 }
             }
         }
@@ -235,23 +240,25 @@ impl Service {
             reclaim_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reclaim_thread: Mutex::new(None),
         });
-        service.engine.reconcile()?;
-        // Its first sweep is the reclaim thread's (`reclaim_loop`): a long one never delays serving.
-        // Keep queued runs' generations alive, including a prior boot's.
-        for record in service.engine.nonterminal(usize::MAX)? {
-            if let Ok(held) = service.catalog.resolve(&record.invocation.generation) {
-                service
-                    .retained
-                    .lock()
-                    .unwrap()
-                    .insert(record.id.clone(), held.retention());
-            }
-            if let Some(pending) = record.pending_completion {
-                for birth in pending.processes {
+        if !rental_locked_at_boot {
+            service.engine.reconcile()?;
+            // Its first sweep is the reclaim thread's (`reclaim_loop`): a long one never delays serving.
+            // Keep queued runs' generations alive, including a prior boot's.
+            for record in service.engine.nonterminal(usize::MAX)? {
+                if let Ok(held) = service.catalog.resolve(&record.invocation.generation) {
+                    service
+                        .retained
+                        .lock()
+                        .unwrap()
+                        .insert(record.id.clone(), held.retention());
+                }
+                if let Some(pending) = record.pending_completion {
+                    for birth in pending.processes {
+                        service.engine.end_orphan(birth)?;
+                    }
+                } else if let Some(birth) = record.process {
                     service.engine.end_orphan(birth)?;
                 }
-            } else if let Some(birth) = record.process {
-                service.engine.end_orphan(birth)?;
             }
         }
         let owner = service.clone();
@@ -430,7 +437,7 @@ impl Service {
         if let Some(pool) = self.pool() {
             pool.stop()?;
         }
-        self.engine.wipe_ephemeral();
+        self.engine.flush_and_lock_sealed();
         self.engine.notify_activity();
         crate::reclaim::wake_all();
         Ok(true)
@@ -466,7 +473,7 @@ impl Service {
                 let _ = handle.join();
             }
         }
-        self.engine.wipe_ephemeral();
+        self.engine.flush_and_lock_sealed();
         pool_result
     }
     fn dispatch_loop(self: Arc<Self>) {
@@ -475,17 +482,36 @@ impl Service {
             if *self.stopped.lock().unwrap() {
                 return;
             }
-            if let Err(error) = self.engine.reconcile() {
-                tracing::warn!("executor birth observation: {error}");
-            }
-            self.retained.lock().unwrap().retain(|id, _| {
-                self.engine
-                    .get(id)
-                    .map(|r| !r.state.terminal())
-                    .unwrap_or(true)
-            });
-            if let Err(error) = self.dispatch_ready() {
-                tracing::warn!("dispatch observation: {error}");
+            if let Some(vault) = self.engine.sealed_vault() {
+                for scope_id in vault.unlocked_scopes() {
+                    crate::sealed_vault::within_scope(Some(scope_id), || {
+                        if let Err(error) = self.engine.reconcile() {
+                            tracing::warn!("executor birth observation: {error}");
+                        }
+                        self.retained.lock().unwrap().retain(|id, _| {
+                            self.engine
+                                .get(id)
+                                .map(|r| !r.state.terminal())
+                                .unwrap_or(true)
+                        });
+                        if let Err(error) = self.dispatch_ready() {
+                            tracing::warn!("dispatch observation: {error}");
+                        }
+                    });
+                }
+            } else {
+                if let Err(error) = self.engine.reconcile() {
+                    tracing::warn!("executor birth observation: {error}");
+                }
+                self.retained.lock().unwrap().retain(|id, _| {
+                    self.engine
+                        .get(id)
+                        .map(|r| !r.state.terminal())
+                        .unwrap_or(true)
+                });
+                if let Err(error) = self.dispatch_ready() {
+                    tracing::warn!("dispatch observation: {error}");
+                }
             }
             // Dispatch wakes on events: an arrival, an exit, a cancel, freed room; when a told GPU wait says its next minute
             // (cl-1233), or when a queued GPU run's fence wait timeout expires.
@@ -504,28 +530,11 @@ impl Service {
     fn reclaim_loop(weak: std::sync::Weak<Self>, stop: Arc<std::sync::atomic::AtomicBool>) {
         platform::process::background_thread(); // nice 19, idle I/O: a big cleanup never crowds out work
         let mut swept: Option<std::time::Instant> = None;
-        let mut lease_backoff = false;
         loop {
             if stop.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
-            let sweep_wait = swept.map(|at| SWEEP_EVERY.saturating_sub(at.elapsed()));
-            let lease_wait = weak.upgrade().and_then(|service| {
-                if *service.stopped.lock().unwrap() {
-                    return None;
-                }
-                service.engine.next_artifact_lease_wait().map(|wait| {
-                    if lease_backoff {
-                        wait.max(std::time::Duration::from_secs(1))
-                    } else {
-                        wait
-                    }
-                })
-            });
-            let wait = match (sweep_wait, lease_wait) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let wait = swept.map(|at| SWEEP_EVERY.saturating_sub(at.elapsed()));
             let mut asked = crate::reclaim::wait_asked_or_stopped(wait, &stop);
             if stop.load(std::sync::atomic::Ordering::Acquire)
                 || weak.upgrade().is_none_or(|service| *service.stopped.lock().unwrap())
@@ -542,7 +551,6 @@ impl Service {
             }
             match weak.upgrade() {
                 Some(service) if !*service.stopped.lock().unwrap() => {
-                    lease_backoff = service.engine.purge_expired_artifact_leases().is_err();
                     let due = swept.map_or_else(|| service.publisher.lock().unwrap().is_some(), |at| at.elapsed() >= SWEEP_EVERY);
                     if due {
                         service.reclaim();

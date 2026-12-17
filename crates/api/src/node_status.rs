@@ -28,6 +28,9 @@ pub mod node_cap {
     pub const REMOTE_ARTIFACTS_V1: &str = "remote_artifacts_v1";
     /// Accepts fingerprint-bound capabilities (`m = sha256:<leaf_der>`) and emits RFC 7231 `Date` on every response.
     pub const FINGERPRINT_AUTH_V1: &str = "fingerprint_auth_v1";
+    /// Supports encrypted-at-rest worker vaults (`POST /v1/unlock`, `/v1/lock`, `/v1/vault-scopes/*`,
+    /// `POST /v1/outputs/saved`, and `Cozy-Project-Scope` project-boundary isolation).
+    pub const SEALED_VAULT_V1: &str = "sealed_vault_v1";
 }
 
 /// Lifecycle phase of a node.

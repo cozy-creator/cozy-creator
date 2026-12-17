@@ -48,6 +48,7 @@ mod process;
 pub(crate) mod private_io;
 mod products;
 mod seam;
+pub(crate) mod sealed_vault;
 mod published;
 mod reclaim;
 mod runs;

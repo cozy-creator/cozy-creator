@@ -389,7 +389,7 @@ impl Calcifer {
             let (run, items) = match self.next_exports(id) {
                 Ok(Some(next)) => next,
                 Ok(None) => {
-                    self.purge_remote_artifacts(id);
+                    self.mark_remote_outputs_saved(id);
                     return self.release_run(id);
                 }
                 Err(StoreError::Locked(code)) if code!="project_busy" => return,
@@ -520,11 +520,12 @@ impl Calcifer {
         next
     }
 
-    /// On non-local machines, immediately purges a settled run's artifacts, blobs, staging/scratch,
-    /// and journal rows once all non-`stays` outputs have landed locally (and no `stays` output is
-    /// intentionally left remote). Dispatched asynchronously via `spawn_task` so a slow/unreachable
-    /// remote host never delays `release_run`. Tolerates `404` for older engines without the endpoint.
-    fn purge_remote_artifacts(&self, id: &RunId) {
+    /// On non-local machines, marks a settled run's durably exported outputs as saved
+    /// (`POST /v1/outputs/saved`) once all non-`stays` outputs have landed locally with verified
+    /// digests. Outputs, inputs, prompts, and run records stay encrypted on the worker until the
+    /// rental ends (or explicit deletion), and disk pressure may only evict saved outputs, never
+    /// unsaved ones (cl-1357; Owner decision 2026-12-16).
+    fn mark_remote_outputs_saved(&self, id: &RunId) {
         let Ok(Some(row)) = self.with_run_store(id.as_str(), |store| store.run(id.as_str())) else {
             return;
         };
@@ -540,7 +541,24 @@ impl Calcifer {
         let Ok(record) = self.record(&row) else {
             return;
         };
-        if record.output.iter().any(|item| item.stays && item.path.is_none()) {
+        let sent_id = row.sent_id().as_str().to_owned();
+        let marks: Vec<v1::SavedOutputMark> = record
+            .output
+            .into_iter()
+            .filter_map(|o| {
+                let path = o.path?;
+                let sha256 = o.sha256?;
+                if !path.exists() {
+                    return None;
+                }
+                Some(v1::SavedOutputMark {
+                    digest: sha256.to_string(),
+                    run_id: sent_id.clone(),
+                    output: o.name,
+                })
+            })
+            .collect();
+        if marks.is_empty() {
             return;
         }
         let Ok((machine, Some(link), _, _)) = self.machine(machine_name) else {
@@ -550,17 +568,18 @@ impl Calcifer {
             return;
         }
         {
-            let mut purged = lock(&self.exports.purged);
-            if purged.len() > 4096 {
-                purged.clear();
+            let mut marked = lock(&self.exports.purged);
+            if marked.len() > 4096 {
+                marked.clear();
             }
-            if !purged.insert(id.clone()) {
+            if !marked.insert(id.clone()) {
                 return;
             }
         }
+        let req = v1::SavedOutputsRequest { outputs: marks };
         self.spawn_task(async move {
-            if let Err(error) = link.purge_artifacts(&row.sent_id()).await {
-                export_warning(&row, format_args!("remote artifact purge failed: {error}"));
+            if let Err(error) = link.mark_outputs_saved(&req).await {
+                export_warning(&row, format_args!("marking remote outputs saved failed: {error}"));
             }
         });
     }

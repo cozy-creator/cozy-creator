@@ -38,14 +38,13 @@ pub(crate) fn put_for(engine: &Engine, run: &str, owner: &str, files: BTreeMap<S
     if engine.private_storage(run)?.is_none() && engine.is_encrypted_fallback() {
         let doc = document(&files);
         let manifest = engine.put_run_object(Some(run), &doc[..], None)?;
-        if let Some(ephemeral) = engine.ephemeral() {
-            for file in files.values() {
-                if !ephemeral.has_sealed(&file.sha256) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("object {} is absent", file.id()),
-                    ));
-                }
+        let scope = engine.active_scope()?;
+        for file in files.values() {
+            if !scope.has_sealed(&file.sha256) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("object {} is absent", file.id()),
+                ));
             }
         }
         return Ok(Tree {
