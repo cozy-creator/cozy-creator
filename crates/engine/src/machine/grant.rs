@@ -48,9 +48,11 @@ pub(crate) struct Grant {
     pub lifetime: Lifetime,
     pub layout: Layout,
     pub listen_host: IpAddr,
-    /// `listen_host` was configured: it never follows authorization.
-    pub listen_configured: bool,
-    pub worker_id: String,
+    /// Optional explicit listen address (`COZY_LISTEN_HOST` / `machine.listen_host`); picks WHICH
+    /// interface to bind once a listener is needed, never opens one by itself.
+    pub configured_listen_host: Option<IpAddr>,
+    /// Hub-assigned worker id on a rental; `None` on a home machine (whose id is its leaf's fingerprint).
+    pub worker_id: Option<String>,
     /// The API's port; None on this computer: any free port, kept across restarts.
     pub worker_port: Option<u16>,
     pub webrtc_port: Option<u16>,
@@ -120,15 +122,31 @@ impl Grant {
                 clean_absolute(path, name)?;
             }
         }
-        // This computer's machine listens on every interface once another computer's controller is
-        // authorized (every call still needs an admitted key), else on loopback.
+        // `listen_host` picks an address when a listener is open; it never opens one by itself.
+        // A home machine binds beyond loopback only while a peer is admitted (or an offer is open).
+        let configured_listen_host: Option<IpAddr> = match get(&raw.listen_host) {
+            Some(text) => Some(
+                text.parse()
+                    .map_err(|_| invalid("COZY_LISTEN_HOST must be an IP address"))?,
+            ),
+            None => None,
+        };
         let open = rental || authorized(home);
-        let listen_host: IpAddr = get(&raw.listen_host).unwrap_or(if open { "0.0.0.0" } else { "127.0.0.1" }).parse()
-            .map_err(|_| invalid("COZY_LISTEN_HOST must be an IP address"))?;
-        let worker_id = get(&raw.worker_id).unwrap_or(if rental { "" } else { "local" }).to_owned();
-        if worker_id.is_empty() || worker_id.len() > 256 || worker_id.trim() != worker_id {
-            return Err(invalid("COZY_WORKER_ID must be one identifier of at most 256 bytes"));
-        }
+        let listen_host: IpAddr = if open {
+            configured_listen_host.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+        } else {
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        };
+        let worker_id = if rental {
+            let id = get(&raw.worker_id).unwrap_or("").to_owned();
+            if id.is_empty() || id.len() > 256 || id.trim() != id {
+                return Err(invalid("COZY_WORKER_ID must be one identifier of at most 256 bytes"));
+            }
+            Some(id)
+        } else {
+            // Home machines derive their id from their persisted TLS leaf fingerprint (`sha256:…`).
+            None
+        };
         let worker_port = raw.port.filter(|p| *p > 0);
         if rental && worker_port.is_none() {
             return Err(invalid("COZY_WORKER_INTERNAL_PORT is required"));
@@ -148,7 +166,7 @@ impl Grant {
                 Some(HubGrant {
                     origin: origin(get(&raw.hub_origin), "TENSORHUB_ORIGIN")?
                         .ok_or_else(|| invalid("TENSORHUB_ORIGIN is required for a rental"))?,
-                    worker_id: worker_id.clone(),
+                    worker_id: worker_id.clone().expect("rental requires worker_id"),
                     ca_der,
                     object_hosts: raw.object_storage_hosts.clone(),
                 })
@@ -167,7 +185,7 @@ impl Grant {
             lifetime,
             layout: Layout { cache: raw.cache.clone(), ..Layout::new(&root, store) },
             listen_host,
-            listen_configured: get(&raw.listen_host).is_some(),
+            configured_listen_host,
             worker_id,
             worker_port,
             webrtc_port,
@@ -210,17 +228,14 @@ fn home_stamp(home: &Home) -> crate::api::auth::Stamp {
     };
     [
         at(home.keys().join("owner.pem")),
-        at(home.keys().join("authorized")),
         at(peers_file(home)),
     ]
 }
 
-/// The controllers the home admits, besides a rental's lease, together with their trust tiers:
-/// - `keys/owner.pem` (this computer's own Calcifer): `PeerTier::VaultPeer`
+/// The controllers the home admits, besides a rental's lease, together with peer trust tiers:
+/// - `keys/owner.pem` (this computer's own Calcifer): admitted as the machine's owner role
+///   (checked via [`crate::api::auth::Keys::owns`], NOT counted as a `PeerTier::VaultPeer`)
 /// - `keys/peers.json`: structured `PeerEntry` records with explicit `PeerTier`
-/// - `keys/authorized` (legacy): bare unpadded base64url Ed25519 keys, loaded as `PeerTier::Compute`
-///
-/// When a key appears in both `peers.json` and `authorized`, its structured `peers.json` tier wins.
 pub(crate) fn home_keys_with_tiers(home: &Home) -> io::Result<crate::api::auth::HomeKeys> {
     let mut keys: Vec<VerifyingKey> = Vec::new();
     let mut tiers: HashMap<String, PeerTier> = HashMap::new();
@@ -234,20 +249,12 @@ pub(crate) fn home_keys_with_tiers(home: &Home) -> io::Result<crate::api::auth::
         }
     }
 
-    // Apply the local owner key after `peers.json` so a manual `peers.json` entry can never
-    // accidentally downgrade `owner.pem` below `PeerTier::VaultPeer`.
+    // Owner is its own role (checked by `Keys::owns`), never a peer entry in `tiers`.
     if let Some(owner) = home_owner(home)? {
-        tiers.insert(encode_public_key(&owner), PeerTier::VaultPeer);
+        let owner_encoded = encode_public_key(&owner);
+        tiers.remove(&owner_encoded);
         if !keys.contains(&owner) {
             keys.push(owner);
-        }
-    }
-
-    for vk in authorized_keys(home)? {
-        let encoded = encode_public_key(&vk);
-        tiers.entry(encoded).or_insert(PeerTier::Compute);
-        if !keys.contains(&vk) {
-            keys.push(vk);
         }
     }
 
@@ -295,23 +302,10 @@ pub(crate) fn write_peer_entries(home: &Home, entries: &[PeerEntry]) -> io::Resu
     platform::durable::replace(&path, &bytes, 0o600).map_err(io::Error::other)
 }
 
-/// The keys of `keys/authorized`: other computers' controllers (legacy flat file, `PeerTier::Compute`).
-fn authorized_keys(home: &Home) -> io::Result<Vec<VerifyingKey>> {
-    let text = match fs::read_to_string(home.keys().join("authorized")) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(e) => return Err(e),
-    };
-    let lines = text.lines().map(|l| l.split('#').next().unwrap_or_default().trim());
-    lines.filter(|line| !line.is_empty()).map(public_key).collect()
-}
-
-/// Whether another computer's controller is authorized to use this computer's machine (via
-/// either `keys/authorized` or `keys/peers.json`), which then stays up when idle.
-/// An unreadable file authorizes nobody.
+/// Whether another computer's peer is admitted to use this computer's machine
+/// (via `keys/peers.json`), which then stays up when idle. An unreadable file authorizes nobody.
 pub(crate) fn authorized(home: &Home) -> bool {
-    authorized_keys(home).is_ok_and(|keys| !keys.is_empty())
-        || peer_entries(home).is_ok_and(|entries| !entries.is_empty())
+    peer_entries(home).is_ok_and(|entries| !entries.is_empty())
 }
 
 fn encode_public_key(key: &VerifyingKey) -> String {
@@ -372,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn peers_json_and_legacy_authorized_load_with_expected_tiers_and_hot_reload() {
+    fn peers_json_loads_with_expected_tiers_and_ignores_legacy_authorized() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::under(dir.path());
         fs::create_dir_all(home.keys()).unwrap();
@@ -382,15 +376,15 @@ mod tests {
         let (vk_compute, key_compute) = key_pair(3);
         let (_vk_unknown, key_unknown) = key_pair(4);
 
-        // Legacy `authorized` alone: loads bare key as `PeerTier::Compute`.
+        // Retired legacy `authorized` file is never read or trusted.
         fs::write(
             home.keys().join("authorized"),
-            format!("# legacy controller\n{key_legacy}\n{key_vault}\n"),
+            format!("# legacy controller\n{key_legacy}\n"),
         )
         .unwrap();
-        assert!(authorized(&home));
+        assert!(!authorized(&home));
 
-        // Structured `peers.json`: overrides `key_vault` to `VaultPeer` and adds `key_compute`.
+        // Structured `peers.json` is the sole peer allowlist.
         write_peer_entries(
             &home,
             &[
@@ -409,6 +403,7 @@ mod tests {
             ],
         )
         .unwrap();
+        assert!(authorized(&home));
 
         let home_for_source = home.clone();
         let home_for_stamp = home.clone();
@@ -420,17 +415,17 @@ mod tests {
         .unwrap();
 
         let admitted = keys.admitted();
-        assert_eq!(admitted.len(), 3, "duplicate key across peers.json and authorized must be deduplicated");
-        assert!(admitted.contains(&vk_legacy));
+        assert_eq!(admitted.len(), 2);
+        assert!(!admitted.contains(&vk_legacy));
         assert!(admitted.contains(&vk_vault));
         assert!(admitted.contains(&vk_compute));
 
-        assert_eq!(keys.tier_for(&key_legacy), Some(PeerTier::Compute));
+        assert_eq!(keys.tier_for(&key_legacy), None);
         assert_eq!(keys.tier_for(&key_vault), Some(PeerTier::VaultPeer));
         assert_eq!(keys.tier_for(&key_compute), Some(PeerTier::Compute));
         assert_eq!(keys.tier_for(&key_unknown), None);
 
-        // Hot-reload: remove `key_compute` from `peers.json` and promote `key_legacy` to `VaultPeer`.
+        // Hot-reload: remove `key_compute` from `peers.json` and add `key_legacy` as `VaultPeer`.
         write_peer_entries(
             &home,
             &[

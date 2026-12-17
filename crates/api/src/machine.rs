@@ -227,6 +227,8 @@ pub mod path {
     pub const PAIR_OFFER: &str = "/v1/pair/offer";
     /// `POST` unauthenticated over pinned TLS: redeems a single-use pairing token with Ed25519 proof of possession.
     pub const PAIR_CLAIM: &str = "/v1/pair/claim";
+    /// `POST` with a peer's machine-scope cap: removes the caller's own key from this machine's `peers.json`.
+    pub const PAIR_LEAVE: &str = "/v1/pair/leave";
     /// `GET`: list encrypted project vaults held by this machine (`VaultPeer` only).
     pub const VAULTS: &str = "/v1/vaults";
     /// `PUT`/`GET`: store or fetch a vault's encrypted portable keybag (`VaultPeer` only).

@@ -448,12 +448,11 @@ for name in queue-a queue-b; do
     -keyout "$OUT/$name.key" -out "$OUT/$name.pem" > /dev/null 2>&1 || { check "plan queue: $name's certificate"; break; }
   port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
   python3 "$here/fakemachine.py" --port "$port" --cert "$OUT/$name.pem" --key "$OUT/$name.key" --frame "$OUT/$name.frame.json" \
-    > "$OUT/$name.log" 2>&1 & pid=$!
+    --pair-token-out "$OUT/$name.token" > "$OUT/$name.log" 2>&1 & pid=$!
   pids+=("$pid")
-  for _ in $(seq 50); do curl -skf "https://127.0.0.1:$port/v1/status" > /dev/null 2>&1 && break; sleep 0.2; done
-  fp=$(openssl x509 -in "$OUT/$name.pem" -outform der | sha256sum | cut -c1-64)
-  cozy --json machine add "$name" "127.0.0.1:$port" --fingerprint "sha256:$fp" > "$OUT/$name-add.json" 2> "$OUT/$name-add.err" \
-    || check "plan queue: machine add $name: $(tail -c 300 "$OUT/$name-add.json") $(tail -c 300 "$OUT/$name-add.err")"
+  for _ in $(seq 50); do curl -skf "https://127.0.0.1:$port/v1/status" > /dev/null 2>&1 && [ -s "$OUT/$name.token" ] && break; sleep 0.2; done
+  cozy --json machine join "$(cat "$OUT/$name.token")" --name "$name" > "$OUT/$name-add.json" 2> "$OUT/$name-add.err" \
+    || check "plan queue: machine join $name: $(tail -c 300 "$OUT/$name-add.json") $(tail -c 300 "$OUT/$name-add.err")"
 done
 in_project "$P" --json machine use "queue-a,queue-b" > "$OUT/queue-use.json" 2>&1 \
   || check "plan queue: machine use queue-a,queue-b: $(tail -c 300 "$OUT/queue-use.json")"
@@ -519,12 +518,11 @@ for name in known-a unknown-b; do
     -keyout "$OUT/$name.key" -out "$OUT/$name.pem" > /dev/null 2>&1 || { check "plan unknown: $name's certificate"; break; }
   port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
   python3 "$here/fakemachine.py" --port "$port" --cert "$OUT/$name.pem" --key "$OUT/$name.key" --frame "$OUT/$name.frame.json" \
-    > "$OUT/$name.log" 2>&1 & pid=$!
+    --pair-token-out "$OUT/$name.token" > "$OUT/$name.log" 2>&1 & pid=$!
   pids+=("$pid")
-  for _ in $(seq 50); do curl -skf "https://127.0.0.1:$port/v1/status" > /dev/null 2>&1 && break; sleep 0.2; done
-  fp=$(openssl x509 -in "$OUT/$name.pem" -outform der | sha256sum | cut -c1-64)
-  cozy --json machine add "$name" "127.0.0.1:$port" --fingerprint "sha256:$fp" > "$OUT/$name-add.json" 2> "$OUT/$name-add.err" \
-    || check "plan unknown: machine add $name: $(tail -c 300 "$OUT/$name-add.json") $(tail -c 300 "$OUT/$name-add.err")"
+  for _ in $(seq 50); do curl -skf "https://127.0.0.1:$port/v1/status" > /dev/null 2>&1 && [ -s "$OUT/$name.token" ] && break; sleep 0.2; done
+  cozy --json machine join "$(cat "$OUT/$name.token")" --name "$name" > "$OUT/$name-add.json" 2> "$OUT/$name-add.err" \
+    || check "plan unknown: machine join $name: $(tail -c 300 "$OUT/$name-add.json") $(tail -c 300 "$OUT/$name-add.err")"
 done
 in_project "$P" --json machine use "unknown-b,known-a" > "$OUT/unknown-use.json" 2>&1 \
   || check "plan unknown: machine use unknown-b,known-a: $(tail -c 300 "$OUT/unknown-use.json")"

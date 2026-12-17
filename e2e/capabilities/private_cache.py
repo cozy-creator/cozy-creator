@@ -123,7 +123,9 @@ class Fixture:
         self.cases: dict[str, object] = {}
         self.key = Ed25519PrivateKey.generate()
         self.machine_public = self.key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-        self.cli("machine", "authorize", b64(self.machine_public))
+        share = cast(Object, json.loads(self.cli("machine", "share")))
+        token_raw = cast(str, share["token"]).removeprefix("cozy-pair://v1/")
+        token_data = cast(Object, json.loads(base64.urlsafe_b64decode(token_raw + "=" * (-len(token_raw) % 4))))
         machine = cast(MachineDetail, json.loads(self.cli("machine", "show", "local")))
         (self.out / "machine-endpoint.json").write_text(json.dumps(machine, indent=2) + "\n")
         address = machine["address"]
@@ -136,11 +138,19 @@ class Fixture:
         assert ipaddress.ip_address(host).is_loopback
         self.machine_host = host
         self.fingerprint = machine["fingerprint"].removeprefix("sha256:")
-        status = cast(MachineStatus, json.loads(self.machine("GET", "/v1/status", authorized=False)))
+        secret_b64 = cast(str, token_data["secret"])
+        secret_bytes = base64.urlsafe_b64decode(secret_b64 + "=" * (-len(secret_b64) % 4))
+        claim_worker = cast(str, token_data["worker_id"])
+        claim_fp = cast(str, token_data["fp"])
+        claim_payload = b"cozy-pair-claim/1\0" + claim_worker.encode() + b"\0" + claim_fp.encode() + b"\0" + secret_bytes
+        self.machine("POST", "/v1/pair/claim", {
+            "secret": secret_b64,
+            "public_key": b64(self.machine_public),
+            "device_name": "private-cache",
+            "signature": b64(self.key.sign(claim_payload)),
+        }, authorized=False)
+        status = cast(MachineStatus, json.loads(self.machine("GET", "/v1/status")))
         self.workload = status["workload_key"]
-        grant = json.dumps({"m": status["worker_id"], "a": "machine", "e": int(time.time()) + 1800,
-                            "k": b64(hashlib.sha256(self.machine_public).digest()[:16])}).encode()
-        self.control = b64(grant) + "." + b64(self.key.sign(b"cozy-capability/1\0" + grant))
         self.metadata = cast(HubMetadata, self.http("/.well-known/oauth-protected-resource"))
         self.origin = self.metadata["resource"]
         issuer = self.metadata["authorization_servers"][0]
@@ -180,6 +190,11 @@ class Fixture:
         value = encoded({"alg": "EdDSA", "typ": "authkit-capability+jwt", "kid": key["device_key_id"]}) + "." + encoded(claims)
         return value + "." + b64(Ed25519PrivateKey.from_private_bytes(seed).sign(value.encode()))
 
+    def mint_control(self) -> str:
+        grant = json.dumps({"m": "sha256:" + self.fingerprint, "a": "machine", "e": int(time.time()) + 300,
+                            "k": b64(hashlib.sha256(self.machine_public).digest()[:16])}).encode()
+        return b64(grant) + "." + b64(self.key.sign(b"cozy-capability/1\0" + grant))
+
     @overload
     def machine(self, method: str, path: str, value: object = None, *, authorized: bool = True,
                 stream: Literal[False] = False) -> bytes: ...
@@ -202,7 +217,7 @@ class Fixture:
         body = None if value is None else json.dumps(value).encode()
         headers = {"Content-Type": "application/json"}
         if authorized:
-            headers["Authorization"] = "Cozy-Cap " + self.control
+            headers["Authorization"] = "Cozy-Cap " + self.mint_control()
         if stream:
             headers["Accept"] = "text/event-stream"
         connection.request(method, path, body, headers)
@@ -434,7 +449,7 @@ class Fixture:
         self.warm("legacy_v4_private_answer_is_quarantined", release=self.args.b_version, succeeds=False)
 
     def close(self) -> None:
-        self.cli("machine", "authorize", b64(self.machine_public), "--remove")
+        self.cli("machine", "unshare", "private-cache")
 
 
 def main() -> None:

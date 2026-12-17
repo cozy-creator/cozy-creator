@@ -26,6 +26,8 @@ pub mod node_cap {
     pub const WORKFLOWS_V1: &str = "workflows_v1";
     /// Supports lease-aware zero-round-trip remote artifact retention (`POST /v1/artifacts/lease`, `DELETE /v1/artifacts/lease/{id}`).
     pub const REMOTE_ARTIFACTS_V1: &str = "remote_artifacts_v1";
+    /// Accepts fingerprint-bound capabilities (`m = sha256:<leaf_der>`) and emits RFC 7231 `Date` on every response.
+    pub const FINGERPRINT_AUTH_V1: &str = "fingerprint_auth_v1";
 }
 
 /// Lifecycle phase of a node.

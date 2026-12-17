@@ -26,7 +26,7 @@ use platform::durable;
 use serde::Deserialize;
 
 use super::{
-    auth::{Authority, StreamAuthority, VerifiedActor},
+    auth::{Authority, StreamAuthority},
     capability,
     http::Refusal,
     v1::{self, path},
@@ -62,18 +62,13 @@ impl VaultApi {
             .ok_or_else(|| {
                 Error::credential("capability_absent", "the call carries no Cozy-Cap")
             })?;
-        let (grant, signer) = self
+        let (grant, actor) = self
             .authority
-            .keys
-            .check(|keys| capability::verify(token, &self.authority.worker_id, keys, unix_now(), ""))
+            .verify(token, unix_now(), "")
             .map_err(|refusal| match refusal {
-                capability::Refusal::Clock => Error::credential(
-                    "machine_clock",
-                    format!(
-                        "{refusal} (this machine reads {} Unix seconds): set right whichever is wrong",
-                        unix_now()
-                    ),
-                ),
+                capability::Refusal::Expired => {
+                    Error::credential("capability_expired", refusal.to_string())
+                }
                 refusal => Error::credential("capability_invalid", refusal.to_string()),
             })?;
         if grant.action != capability::MACHINE {
@@ -97,18 +92,16 @@ impl VaultApi {
             )
             .into());
         };
-        let caller_key = URL_SAFE_NO_PAD.encode(signer.as_bytes());
-        if self.authority.keys.tier_for(&caller_key) != Some(PeerTier::VaultPeer) {
+        let caller_key = URL_SAFE_NO_PAD.encode(actor.public_key);
+        let allowed = self.authority.keys.owns(&actor.public_key)
+            || self.authority.keys.tier_for(&caller_key) == Some(PeerTier::VaultPeer);
+        if !allowed {
             return Err(Error::forbidden(
                 "vault_tier_required",
                 "vault sync requires a vault_peer trust tier",
             )
             .into());
         }
-        let actor = VerifiedActor {
-            public_key: signer.to_bytes(),
-            owner: self.authority.keys.granted(&signer),
-        };
         let stream_auth = StreamAuthority::new(self.authority.keys.clone(), actor, None);
         Ok((Arc::clone(store), stream_auth))
     }
@@ -133,6 +126,7 @@ pub(crate) fn router_for_peer(
         lifecycle,
         vault_store,
     })
+    .layer(axum::middleware::from_fn(super::http::date_header_middleware))
 }
 
 #[rustfmt::skip]
@@ -591,7 +585,7 @@ mod tests {
             capability::Grant {
                 machine: WORKER_ID.into(),
                 action: capability::MACHINE.into(),
-                expires: unix_now() + 3600,
+                expires: unix_now() + 300,
                 ..Default::default()
             },
         );
@@ -608,7 +602,7 @@ mod tests {
             keys: vec![c_vk, v_vk],
             tiers,
         };
-        Keys::read(vec![], move || Ok(home.clone()), || [(0, None); 3]).expect("keys")
+        Keys::read(vec![], move || Ok(home.clone()), || [(0, None); 2]).expect("keys")
     }
 
     async fn send(
@@ -673,6 +667,8 @@ mod tests {
         let mut app = router_with_state(VaultApi {
             authority: Authority {
                 worker_id: WORKER_ID.into(),
+                fingerprint: WORKER_ID.into(),
+                rental: false,
                 boot_id: "boot-1".into(),
                 keys,
             },
@@ -934,6 +930,8 @@ mod tests {
         let mut disabled_app = router_with_state(VaultApi {
             authority: Authority {
                 worker_id: WORKER_ID.into(),
+                fingerprint: WORKER_ID.into(),
+                rental: false,
                 boot_id: "boot-disabled".into(),
                 keys: build_keys(&compute_key, &vault_key),
             },
@@ -960,6 +958,8 @@ mod tests {
         let mut rental_app = router_with_state(VaultApi {
             authority: Authority {
                 worker_id: WORKER_ID.into(),
+                fingerprint: WORKER_ID.into(),
+                rental: true,
                 boot_id: "boot-rental".into(),
                 keys: build_keys(&compute_key, &vault_key),
             },
@@ -1012,6 +1012,8 @@ mod tests {
         let mut app = router_with_state(VaultApi {
             authority: Authority {
                 worker_id: WORKER_ID.into(),
+                fingerprint: WORKER_ID.into(),
+                rental: false,
                 boot_id: "boot-zk".into(),
                 keys: build_keys(&compute_key, &vault_key),
             },
@@ -1113,6 +1115,8 @@ mod tests {
         let mut app = router_with_state(VaultApi {
             authority: Authority {
                 worker_id: WORKER_ID.into(),
+                fingerprint: WORKER_ID.into(),
+                rental: false,
                 boot_id: "boot-quota".into(),
                 keys: build_keys(&compute_key, &vault_key),
             },

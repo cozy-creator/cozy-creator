@@ -31,28 +31,29 @@ pub(crate) async fn presents_leaf(port: u16, leaf: &[u8]) -> bool {
 
 /// True when the listener refuses a call whose Cozy-Cap is well formed, names this machine and
 /// is unexpired, but is signed by a key made for this one probe.
-pub(crate) async fn refuses_foreign_capability(port: u16, leaf: &[u8], worker_id: &str) -> bool {
+pub(crate) async fn refuses_foreign_capability(port: u16, leaf: &[u8], audience: &str, rental: bool) -> bool {
     match super::identity::random::<32>() {
         Ok(seed) => {
             let foreign = ed25519_dalek::SigningKey::from_bytes(&seed);
-            refuses_capability_of(port, leaf, worker_id, &foreign).await
+            refuses_capability_of(port, leaf, audience, rental, &foreign).await
         }
         Err(_) => false,
     }
 }
 
 /// True when `GET /v1/status` carrying a machine-scope Cozy-Cap signed by `key` is refused as a
-/// credential while the same call with no capability answers: the refusal is the credential's,
-/// not a closed door.
+/// credential while an unauthenticated call answers as expected for this machine kind (identity
+/// frame on a rental; `capability_absent` on a home machine).
 pub(crate) async fn refuses_capability_of(
     port: u16,
     leaf: &[u8],
-    worker_id: &str,
+    audience: &str,
+    rental: bool,
     key: &ed25519_dalek::SigningKey,
 ) -> bool {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let grant = capability::Grant {
-        machine: worker_id.into(),
+        machine: audience.into(),
         action: capability::MACHINE.into(),
         expires: now + 300,
         ..Default::default()
@@ -60,8 +61,12 @@ pub(crate) async fn refuses_capability_of(
     let signed = format!("{}{}", capability::SCHEME, capability::mint(key, grant));
     let open = status(port, leaf, None).await;
     let refused = status(port, leaf, Some(&signed)).await;
-    open.is_some_and(|(status, body)| status.is_success() && serde_json::from_slice::<StatusFrame>(&body).is_ok())
-        && refused.is_some_and(|(status, _)| status == StatusCode::UNAUTHORIZED)
+    let open_ok = if rental {
+        open.is_some_and(|(status, body)| status.is_success() && serde_json::from_slice::<StatusFrame>(&body).is_ok())
+    } else {
+        open.is_some_and(|(status, _)| status == StatusCode::UNAUTHORIZED)
+    };
+    open_ok && refused.is_some_and(|(status, _)| status == StatusCode::UNAUTHORIZED)
 }
 
 /// `GET /v1/status` on the listener, with `authorization` when given: its status and body.

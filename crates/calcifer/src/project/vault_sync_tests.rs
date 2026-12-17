@@ -122,7 +122,8 @@ fn client_for(server: &VaultPeerServer, signing_key: SigningKey) -> Machine {
         server.cert_pin(),
         Auth::Key {
             key: Arc::new(signing_key),
-            worker: server.worker_id().to_owned(),
+            pin: server.cert_pin(),
+            legacy_rental_worker: None,
         },
     )
     .expect("construct pinned-TLS machine client")

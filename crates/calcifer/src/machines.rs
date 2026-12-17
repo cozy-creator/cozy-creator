@@ -37,7 +37,7 @@ use api::{
     },
     config,
     error::{Error, Kind},
-    ids::{Digest, RunId},
+    ids::RunId,
     machine as v1,
 };
 use ed25519_dalek::{
@@ -243,6 +243,7 @@ impl Machines {
             calcifer,
         });
         me.calcifer.serve_with(&me);
+        me.migrate_machine_trust_v1();
         match (me.store().hub_listings(), me.store().machines()) {
             (Ok(kept), Ok(rows)) => me.hubs.load_listings(kept, &rows),
             (Err(e), _) | (_, Err(e)) => warn!("reading the Hubs' last listing: {e}"),
@@ -252,6 +253,9 @@ impl Machines {
                 // `local` is followed once recorded, while its engine runs.
                 let others = rows.iter().filter(|r| r.kind != MachineKind::Local);
                 for row in others.filter(|r| r.state != MachineState::Ended) {
+                    if me.peer_needs_pairing(row) {
+                        continue;
+                    }
                     match row.endpoint {
                         Some(_) => me.watch(row),
                         None if row.kind == MachineKind::Rental => me.follow_boot(row.clone()),
@@ -530,99 +534,96 @@ impl Machines {
         link.with_private(scope).status().await.map(|frame| frame.environments).unwrap_or_default()
     }
 
-    /// Adds another computer's machine: it must present the leaf `fingerprint` names and admit
-    /// this controller's key before anything is recorded.
-    pub(crate) async fn add(
-        self: &Arc<Self>,
-        name: &str,
-        address: &str,
-        fingerprint: &Digest,
-    ) -> Result<Machine, Error> {
-        let name = &name.to_ascii_lowercase();
-        valid_name(name)?;
-        let rows = self.store().machines_named(name).map_err(internal)?;
-        if (rows.iter()).any(|row| row.state != MachineState::Ended || row.kind != MachineKind::Peer) {
-            return Err(Error::new(
-                Kind::Conflict,
-                "machine_name_taken",
-                format!("There's already a machine named {name}."),
-            )
-            .next(format!("cozy machine show {name}")));
+    /// Whether `row` is a legacy peer row still referencing `keys/owner.pem` that must be re-paired
+    /// with a dedicated per-peer link key before any calls are sent to it.
+    pub(crate) fn peer_needs_pairing(&self, row: &MachineRow) -> bool {
+        row.kind == MachineKind::Peer && row.key == self.home.owner_key()
+    }
+
+    /// One-time machine-trust v1 migration (cl-1358):
+    /// - Drops retired `keys/authorized` and pre-migration `keys/peers.json` (which held other homes' `owner.pem` keys).
+    /// - Marks any live peer row signed by `owner.pem` as needing re-pairing (never signing peer calls with `owner.pem`).
+    fn migrate_machine_trust_v1(&self) {
+        let marker = self.home.keys().join(".machine-trust-v1");
+        if marker.exists() {
+            return;
         }
-        let unreachable = |e: LinkError| {
-            Error::new(
-                Kind::Unavailable,
-                "machine_unreachable",
-                format!("Cozy couldn't reach {address}: {e}."),
-            )
-            .remedy("Check the address that computer shows for itself, then try again.")
-            .next("cozy machine show local")
-        };
-        let leaf: [u8; 32] =
-            Sha256::digest(link::presented_leaf(address).await.map_err(unreachable)?).into();
-        let local = self.store().machine("local").map_err(internal)?.and_then(|row| row.endpoint);
-        if local.is_some_and(|endpoint| endpoint.pin == leaf) {
-            return Err(Error::new(
-                Kind::Conflict,
-                "machine_is_local",
-                format!("{address} is this computer, which Cozy already uses."),
-            )
-            .next("cozy machine show local"));
+        let legacy_authorized = self.home.keys().join("authorized");
+        if legacy_authorized.exists() {
+            let _ = std::fs::remove_file(&legacy_authorized);
         }
-        if &leaf != fingerprint.bytes() {
-            return Err(Error::new(
-                Kind::Credential,
-                "fingerprint_mismatch",
-                format!(
-                    "{address} has a different fingerprint than the one you gave: it presents {}, not {fingerprint}.",
-                    Digest::from_bytes(leaf)
-                ),
-            )
-            .remedy("Ask the machine's owner for its fingerprint again."));
+        let peers_path = self.home.keys().join("peers.json");
+        if peers_path.exists() {
+            let _ = std::fs::remove_file(&peers_path);
         }
-        let identity = Link::identity(address, leaf).await.map_err(unreachable)?;
-        let key = self.owner_key()?;
-        let mut row = MachineRow {
-            name: name.into(),
-            kind: MachineKind::Peer,
-            hub: String::new(),
-            rental_id: None,
-            endpoint: Some(Endpoint {
-                worker_id: identity.node.worker_id,
-                address: address.into(),
-                addresses: vec![address.into()],
-                pin: leaf,
-            }),
-            key: key.clone(),
-            state: MachineState::Ready,
-            served: true,
-            reason: None,
-            tier: Some(wire::PeerTier::Compute),
-        };
-        let link =
-            Link::new(row.endpoint.as_ref().expect("set"), signer(&key)?).map_err(unreachable)?;
-        let frame = link.status().await.map_err(|e| match e {
-            LinkError::Unauthorized(_) => match self.controller_key() {
-                Ok(public) => Error::new(
-                    Kind::Credential,
-                    "machine_unauthorized",
-                    format!("{address} doesn't accept this computer's key."),
+        if let Ok(rows) = self.store().live_machines() {
+            for mut row in rows {
+                if row.kind == MachineKind::Peer
+                    && row.state != MachineState::Ended
+                    && row.key == self.home.owner_key()
+                {
+                    row.reason = Some(format!(
+                        "Pair again: on {} run `cozy machine share`, here `cozy machine join <token>`.",
+                        row.name
+                    ));
+                    if let Err(e) = self.calcifer.put_machine(&row) {
+                        warn!(machine = %row.name, "marking migrated peer as needing pairing: {e}");
+                    }
+                }
+            }
+        }
+        if let Some(dir) = marker.parent() {
+            let _ = durable::private_dir(dir);
+            let _ = durable::replace(&marker, b"1\n", 0o600);
+        }
+    }
+
+    /// Best-effort notification to a paired peer (`POST /v1/pair/leave`) and deletion of this
+    /// computer's dedicated per-peer link key (`keys/links/<fp>.pem`, never `owner.pem`).
+    pub(crate) async fn leave_peer(&self, row: &MachineRow) {
+        if row.kind != MachineKind::Peer {
+            return;
+        }
+        if !self.peer_needs_pairing(row)
+            && let Some(endpoint) = &row.endpoint
+            && let Ok(signing_key) = signer(&row.key)
+        {
+            let auth = crate::machine_client::Auth::Key {
+                key: Arc::new(signing_key),
+                pin: endpoint.pin,
+                legacy_rental_worker: None,
+            };
+            if let Ok(client) = crate::machine_client::Machine::with_addresses(
+                &endpoint.address,
+                &endpoint.addresses,
+                endpoint.pin,
+                auth,
+            ) {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    client.pair_leave(),
                 )
-                .remedy("Authorize this computer's key on that computer, then try again.")
-                .next(format!("cozy machine authorize {public}")),
-                Err(e) => e,
-            },
-            e => unreachable(e),
-        })?;
-        if let Some(endpoint) = &mut row.endpoint {
-            endpoint.addresses = v1::order_peer_addresses(
-                std::iter::once(address.to_owned()).chain(frame.reach_addresses.iter().cloned()),
-            );
+                .await;
+            }
         }
-        self.calcifer.put_machine(&row).map_err(internal)?;
-        self.observe(name, frame);
-        self.watch(&row);
-        self.picture(&row)
+        // Only ever delete a dedicated per-peer link key under `keys/links/`, never `owner.pem`.
+        if row.key.starts_with(self.home.links_dir()) {
+            let _ = std::fs::remove_file(&row.key);
+        }
+    }
+
+    /// Removes a peer from this computer's allowlist (`keys/peers.json`), ending its open streams
+    /// immediately and closing the remote listener if no peers or offers remain.
+    pub(crate) async fn unshare(self: &Arc<Self>, target: &str) -> Result<wire::UnsharedPeer, Error> {
+        api::calcifer::local_usable("local")?;
+        let removed = self.local.unshare(target)?;
+        self.calcifer.machine_changed();
+        let machine = self.show("local").await?;
+        Ok(wire::UnsharedPeer {
+            name: target.trim().to_owned(),
+            removed,
+            machine,
+        })
     }
 
     fn name_taken(&self, name: &str) -> Result<bool, Error> {
@@ -704,7 +705,8 @@ impl Machines {
             let key = signer(&self.owner_key()?)?;
             let auth = crate::machine_client::Auth::Key {
                 key: Arc::new(key),
-                worker: endpoint.worker_id.clone(),
+                pin: endpoint.pin,
+                legacy_rental_worker: None,
             };
             let client =
                 crate::machine_client::Machine::new(&endpoint.address, endpoint.pin, auth)
@@ -758,11 +760,22 @@ impl Machines {
             )
             .next("cozy machine show local"));
         }
+        let existing_rows = self.store().live_machines().map_err(internal)?;
+        let re_pair_target = existing_rows.iter().find(|row| {
+            self.peer_needs_pairing(row)
+                && row
+                    .endpoint
+                    .as_ref()
+                    .is_some_and(|ep| &ep.pin == parsed.fp.bytes())
+        });
         let explicit_name = match ask.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
                 let name = raw.to_ascii_lowercase();
                 valid_name(&name)?;
-                if self.name_taken(&name)? {
+                let replacing_stale = existing_rows
+                    .iter()
+                    .any(|row| row.name == name && self.peer_needs_pairing(row));
+                if !replacing_stale && self.name_taken(&name)? {
                     return Err(Error::new(
                         Kind::Conflict,
                         "machine_name_taken",
@@ -772,7 +785,7 @@ impl Machines {
                 }
                 Some(name)
             }
-            None => None,
+            None => re_pair_target.map(|row| row.name.clone()),
         };
         let first = parsed.addrs.first().ok_or_else(|| {
             Error::validation("pair_token_invalid", "Pairing token carries no addresses.")
@@ -790,9 +803,12 @@ impl Machines {
             )
         })?;
 
-        let key_path = self.owner_key()?;
-        let signing_key = signer(&key_path)?;
+        // Mint a fresh per-peer Ed25519 link key (`keys/links/<fingerprint>.pem`), never `owner.pem`.
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).expect("the OS provides randomness");
+        let signing_key = SigningKey::from_bytes(&seed);
         let public_key = URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes());
+        let host_id = parsed.fp.to_string();
         let signature =
             v1::pair::sign_claim(&signing_key, &parsed.worker_id, &parsed.fp, &secret_bytes);
         let device_name =
@@ -833,8 +849,23 @@ impl Machines {
 
         let name = match explicit_name {
             Some(name) => name,
-            None => self.choose_peer_name(parsed.name.as_deref(), &claimed.worker_id)?,
+            None => self.choose_peer_name(parsed.name.as_deref(), &host_id)?,
         };
+        let default_key_path = self.home.link_key(parsed.fp.bytes());
+        let key_in_use_by_other = existing_rows
+            .iter()
+            .any(|row| row.name != name && row.key == default_key_path);
+        let key_path = if key_in_use_by_other {
+            let mut hex = String::with_capacity(64);
+            for b in parsed.fp.bytes() {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            self.home.links_dir().join(format!("{hex}-{name}.pem"))
+        } else {
+            default_key_path
+        };
+        write_key(&key_path, &signing_key)?;
         let ordered_addresses = v1::order_peer_addresses(
             std::iter::once(winner.clone())
                 .chain(claimed.addresses.iter().cloned())
@@ -846,7 +877,8 @@ impl Machines {
             hub: String::new(),
             rental_id: None,
             endpoint: Some(Endpoint {
-                worker_id: claimed.worker_id,
+                // Always bind peer audience to the pinned TLS leaf fingerprint, never host-reported id.
+                worker_id: host_id,
                 address: winner,
                 addresses: ordered_addresses,
                 pin: *parsed.fp.bytes(),
@@ -857,7 +889,7 @@ impl Machines {
             reason: None,
             tier: Some(claimed.tier),
         };
-        let link = Link::new(row.endpoint.as_ref().expect("set"), signing_key).map_err(|e| {
+        let link = Link::new(row.endpoint.as_ref().expect("set"), signing_key, false).map_err(|e| {
             Error::new(
                 Kind::Unavailable,
                 "machine_unreachable",
@@ -1184,6 +1216,24 @@ impl Machines {
                 abandoned: vec![],
             });
         }
+        if row.kind == MachineKind::Peer {
+            let owed = self.calcifer.owed_on(&row.name).map_err(internal)?;
+            let pending = self.pending_end(&row.name)?;
+            if pending.is_none() && (force || owed.is_empty()) {
+                self.leave_peer(&row).await;
+                self.ended(&row.name, "removed from this computer");
+                let abandoned = match force {
+                    true => owed.iter().map(ToString::to_string).collect(),
+                    false => vec![],
+                };
+                let machine = self.picture(&self.row(&row.name)?)?;
+                return Ok(Ended {
+                    machine,
+                    changed: true,
+                    abandoned,
+                });
+            }
+        }
         self.end_here(row, force)
     }
 
@@ -1410,6 +1460,17 @@ impl Machines {
                 .next("cozy machine share --vault-sync"));
             }
         }
+        if self.peer_needs_pairing(&row) {
+            return Err(Error::new(
+                Kind::Credential,
+                "peer_needs_pairing",
+                format!(
+                    "Pair again: on {} run `cozy machine share --tier vault`, here `cozy machine join <token>`.",
+                    row.name
+                ),
+            )
+            .next("cozy machine join <token>"));
+        }
         let endpoint = row.endpoint.as_ref().ok_or_else(|| {
             Error::new(
                 Kind::Unavailable,
@@ -1421,7 +1482,8 @@ impl Machines {
         let key = signer(&row.key)?;
         let auth = crate::machine_client::Auth::Key {
             key: Arc::new(key),
-            worker: endpoint.worker_id.clone(),
+            pin: endpoint.pin,
+            legacy_rental_worker: None,
         };
         let client = crate::machine_client::Machine::with_addresses(
             &endpoint.address,
@@ -1470,9 +1532,19 @@ impl Machines {
         let row = again.as_ref().unwrap_or(row);
         let mut machine = Machine::from(row);
         if row.kind == MachineKind::Local {
-            machine.controller_key = self.controller_key().ok();
             machine.reach = self.local.reach();
             machine.addresses = self.local.reach_addresses();
+            machine.peers = self.local.admitted_peers();
+            machine.pairing_open_until_ms = self.local.pairing_open_until_ms();
+        }
+        if self.peer_needs_pairing(row) {
+            machine.needs_pairing = true;
+            if machine.reason.is_none() {
+                machine.reason = Some(format!(
+                    "Pair again: on {} run `cozy machine share`, here `cozy machine join <token>`.",
+                    row.name
+                ));
+            }
         }
         machine.alias = store.alias(&row.name).map_err(internal)?;
         let load = self.calcifer.machine_load().map_err(internal)?;
@@ -1764,7 +1836,7 @@ impl Machines {
         let endpoint = row
             .endpoint
             .clone()
-            .filter(|_| row.state != MachineState::Ended);
+            .filter(|_| row.state != MachineState::Ended && !self.peer_needs_pairing(row));
         let local_gen = (row.kind == MachineKind::Local)
             .then(|| self.local.host_generation())
             .flatten();
@@ -1910,18 +1982,24 @@ impl Machines {
         if let Some(text) = frame.machine_log.take() {
             self.keep_log(name, &text);
         }
-        if !frame.reach_addresses.is_empty()
-            && let Ok(Some(row)) = self.store().machine(name)
-            && row.kind == MachineKind::Peer
+        if let Ok(Some(row)) = self.store().machine(name)
             && let Some(endpoint) = &row.endpoint
         {
-            let merged = v1::order_peer_addresses(
-                std::iter::once(endpoint.address.clone()).chain(frame.reach_addresses.iter().cloned()),
-            );
-            if merged != endpoint.addresses
-                && let Err(e) = self.store().update_machine_addresses(name, &merged)
-            {
-                warn!(machine = name, "updating peer addresses: {e}");
+            if row.kind == MachineKind::Rental {
+                crate::machine_client::record_fingerprint_auth(
+                    endpoint.pin,
+                    frame.node.has_capability(v1::node_cap::FINGERPRINT_AUTH_V1),
+                );
+            }
+            if !frame.reach_addresses.is_empty() && row.kind == MachineKind::Peer {
+                let merged = v1::order_peer_addresses(
+                    std::iter::once(endpoint.address.clone()).chain(frame.reach_addresses.iter().cloned()),
+                );
+                if merged != endpoint.addresses
+                    && let Err(e) = self.store().update_machine_addresses(name, &merged)
+                {
+                    warn!(machine = name, "updating peer addresses: {e}");
+                }
             }
         }
         self.calcifer.observe_warm(name, frame.warm.clone());
@@ -2553,39 +2631,13 @@ impl Machines {
         }
     }
 
-    /// Where a job goes instead when the machines it names are gone or can't take it (cl-920, cl-1066): as `automatic`, but this
-    /// computer and this account's rentals alone, never a peer machine, which may be someone else's computer.
-    pub(crate) fn fallback(&self) -> Vec<On> {
-        let peer = |name: &str| self.store().machine(name).ok().flatten().is_some_and(|row| row.kind == MachineKind::Peer);
-        let set: Vec<On> = self.automatic().into_iter().filter(|on| !matches!(on, On::Machine(name) if peer(name))).collect();
-        match set.is_empty() {
-            true => vec![On::Machine("local".into())],
-            false => set,
-        }
-    }
-
-    /// Where a render's job goes with no machine chosen (`api::calcifer::render_set`), by what's held here this moment.
-    pub(crate) fn automatic(&self) -> Vec<On> {
-        let here = platform::Os::CURRENT.local_inference();
-        let rows = self.store().live_machines().unwrap_or_default();
-        let listed = |row: &&MachineRow| row.state != MachineState::Ended && (here || row.kind != MachineKind::Local);
-        let machines: Vec<Machine> = rows.iter().filter(listed).filter_map(|row| self.picture(row).ok()).collect();
-        wire::render_set(&machines)
-    }
-
-    /// This controller's signer for its own and added machines, minted on first use.
+    /// This controller's signer for its own local machine only (never leaves this computer), minted on first use.
     pub(crate) fn owner_key(&self) -> Result<PathBuf, Error> {
         let path = self.home.owner_key();
         if !path.exists() {
             mint_key(&path)?;
         }
         Ok(path)
-    }
-
-    /// The owner key's public half, as `cozy machine authorize` takes it.
-    pub(crate) fn controller_key(&self) -> Result<String, Error> {
-        let key = signer(&self.owner_key()?)?;
-        Ok(URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()))
     }
 }
 
@@ -2755,14 +2807,7 @@ pub(crate) async fn quote(
         agreed: _,
         ssh_key,
         image,
-    } = parse::<NewMachine>(&body)?
-    else {
-        return Err(Refusal(Error::new(
-            Kind::Usage,
-            "quote_needs_rent",
-            "Only a rental has a price.",
-        )));
-    };
+    } = parse::<NewMachine>(&body)?;
     let hub = crate::hub::origin(&api, Some(&hub))?.to_string();
     // The product asked for is honoured or refused, never widened to another.
     let sku = api.machines.spelled_sku(&hub, &sku).await;
@@ -2861,14 +2906,6 @@ pub(crate) async fn create(
             };
             Ok((status, Json(rented)).into_response())
         }
-        NewMachine::Add {
-            name,
-            address,
-            fingerprint,
-        } => {
-            let added = api.machines.add(&name, &address, &fingerprint).await;
-            Ok(Json(added.map_err(Refusal)?).into_response())
-        }
     }
 }
 
@@ -2892,6 +2929,14 @@ pub(crate) async fn join(
 ) -> Result<Json<Machine>, Refusal> {
     let ask: wire::JoinMachine = parse(&body)?;
     Ok(Json(api.machines.join(ask).await.map_err(Refusal)?))
+}
+
+/// `DELETE /v1/machines/local/peers/{name}`: unshares this computer's machine with a peer.
+pub(crate) async fn unshare(
+    State(api): State<Arc<Api>>,
+    UrlPath(name): UrlPath<String>,
+) -> Result<Json<wire::UnsharedPeer>, Refusal> {
+    Ok(Json(api.machines.unshare(&name).await.map_err(Refusal)?))
 }
 
 /// 202 while its Hub has not affirmed the end, 200 once it is over.
@@ -3684,5 +3729,127 @@ mod fitting_tests {
         assert_eq!(super::sanitize_peer_name("Studio-MacBook.local"), "studio-macbook");
         assert_eq!(super::sanitize_peer_name("4090_box"), "peer-4090-box");
         assert_eq!(super::sanitize_peer_name("local"), "peer");
+    }
+
+    #[tokio::test]
+    async fn join_uses_dedicated_link_key_and_end_removes_it_without_touching_owner() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::SigningKey;
+        use engine::in_process::{InProcessMachine, LocalBootOptions};
+        use ed25519_dalek::pkcs8::{EncodePrivateKey as _, spki::der::pem::LineEnding};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Host B: real home machine with remote listener enabled.
+        let home_b = platform::paths::Home::under(&dir.path().join("home-b"));
+        home_b.open().unwrap();
+        let owner_b = SigningKey::from_bytes(&[51_u8; 32]);
+        std::fs::create_dir_all(home_b.owner_key().parent().unwrap()).unwrap();
+        std::fs::write(
+            home_b.owner_key(),
+            owner_b.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let mut cfg_b = api::config::Config::default();
+        cfg_b.machine.root = Some(dir.path().join("root-b"));
+        cfg_b.machine.store = Some(dir.path().join("store-b"));
+        cfg_b.machine.visible_devices = Some(String::new());
+        cfg_b.machine.listen_host = None;
+        let host_b = InProcessMachine::boot_local(LocalBootOptions {
+            home: home_b.clone(),
+            config: cfg_b,
+            actor_public_key: owner_b.verifying_key().to_bytes(),
+            enable_webrtc: false,
+            enable_remote_listener: true,
+            on_restart: None,
+            on_idle_stop: None,
+        })
+        .await
+        .expect("boot host_b");
+
+        let offer = host_b
+            .create_pair_offer(api::machine::PairOfferRequest {
+                tier: api::machine::PeerTier::Compute,
+                ttl_secs: Some(300),
+                machine_name: Some("box-b".into()),
+            })
+            .expect("create_pair_offer");
+        // Rewrite token address to loopback so this test connects over 127.0.0.1 regardless of host NICs.
+        let mut parsed = api::machine::pair::PairingToken::decode(&offer.token).unwrap();
+        let port = host_b
+            .reach()
+            .expect("reach open")
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .to_owned();
+        parsed.addrs = vec![format!("127.0.0.1:{port}")];
+        let token = parsed.encode().unwrap();
+
+        // Controller A: Calcifer with its own owner.pem.
+        let home_a = platform::paths::Home::under(&dir.path().join("home-a"));
+        home_a.open().unwrap();
+        std::fs::create_dir_all(home_a.calcifer()).unwrap();
+        let owner_a = SigningKey::from_bytes(&[52_u8; 32]);
+        std::fs::create_dir_all(home_a.owner_key().parent().unwrap()).unwrap();
+        std::fs::write(
+            home_a.owner_key(),
+            owner_a.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let owner_a_pub = URL_SAFE_NO_PAD.encode(owner_a.verifying_key().to_bytes());
+        let calcifer_a = crate::Calcifer::open(&home_a.calcifer()).unwrap();
+        let cfg_a = api::config::Config {
+            hub_url: api::config::Origin::parse("http://127.0.0.1:9").unwrap(),
+            ..Default::default()
+        };
+        let machines_a = super::Machines::start(calcifer_a.clone(), home_a.clone(), dir.path(), &cfg_a);
+
+        // Join B from A.
+        let joined = machines_a
+            .join(api::calcifer::JoinMachine {
+                token,
+                name: Some("box-b".into()),
+            })
+            .await
+            .expect("join box-b");
+        assert_eq!(joined.name, "box-b");
+
+        // Verify A created a dedicated link key under keys/links/<fp>.pem, distinct from owner.pem.
+        let link_key_path = home_a.link_key(&host_b.cert_pin());
+        assert!(link_key_path.is_file(), "link key file must be created");
+        let link_signer = super::signer(&link_key_path).expect("load link key");
+        let link_pub = URL_SAFE_NO_PAD.encode(link_signer.verifying_key().to_bytes());
+        assert_ne!(
+            link_pub, owner_a_pub,
+            "peer link key must NEVER equal owner.pem"
+        );
+
+        // Verify B's peers.json admitted ONLY the link key, NEVER A's owner.pem.
+        let peers_path = home_b.keys().join("peers.json");
+        let peers_raw = std::fs::read_to_string(&peers_path).unwrap();
+        assert!(peers_raw.contains(&link_pub), "B must admit A's link key");
+        assert!(
+            !peers_raw.contains(&owner_a_pub),
+            "B must NEVER see A's owner.pem public key"
+        );
+
+        // Ending B from A deletes A's link key, notifies B (/v1/pair/leave), and leaves A's owner.pem intact.
+        let _ = machines_a.end("box-b", true).await.expect("end box-b");
+        assert!(
+            !link_key_path.exists(),
+            "ending peer must delete its dedicated link key"
+        );
+        assert!(
+            home_a.owner_key().is_file(),
+            "ending peer must never touch owner.pem"
+        );
+        let peers_after = std::fs::read_to_string(&peers_path).unwrap_or_default();
+        assert!(
+            !peers_after.contains(&link_pub),
+            "ending peer must notify B via /v1/pair/leave so B drops the link key"
+        );
+
+        host_b.shutdown();
     }
 }

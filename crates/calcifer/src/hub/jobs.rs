@@ -92,13 +92,16 @@ async fn plan_scoped(api: &Arc<Api>, key: &str, hub: &Origin, ask: &RunRequest) 
         _ => return Err(Refusal(Error::new(Kind::Usage, "on_one", format!("{} runs on one machine. Pick one.", ask.target)))),
     };
     let on = if let Some(named) = ask.project.as_deref() {
-        let (project, root) = {
-            let store = api.projects.store(api, named).await.map_err(Refusal)?;
-            let (project, root) = store.execution_scope();
-            (project.to_owned(), root.to_owned())
-        };
-        crate::private_io::check_project_placement(&project, &root, &[on]).map_err(Refusal)?.into_iter().next()
-            .ok_or_else(|| Refusal(Error::new(Kind::Unavailable, "project_execution_unavailable", "None of this project's machines can take this right now.")))?
+        let _store = api.projects.store(api, named).await.map_err(Refusal)?;
+        crate::placement::candidates(
+            api,
+            &crate::placement::Work::named(Some(named), std::slice::from_ref(&on)),
+        )
+        .map_err(Refusal)?
+        .machines
+        .into_iter()
+        .next()
+        .ok_or_else(|| Refusal(Error::new(Kind::Unavailable, "project_execution_unavailable", "None of this project's machines can take this right now.")))?
     } else { on };
     let agreed = ask.agreed;
     // Calcifer's pick is refused as a named machine is, where this OS runs no models itself.

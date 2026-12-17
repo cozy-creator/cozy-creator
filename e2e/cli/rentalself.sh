@@ -65,8 +65,8 @@ slow_link() {
 step "a rental whose first download stays under its lease's floor tells its Hub once; over it, the pace it sustained (th-405)"
 [ "${RUNNER_OS:-}" = Linux ] && [ "${GITHUB_ACTIONS:-}" = true ] || { echo "slow link: a fresh GitHub Linux runner only"; return 0; }
 local key minio
-key=$(cozy --json machine show local | jq -r '.controller_key // empty')
-[ -n "$key" ] || { check "slow link: machine show local names no controller key"; return; }
+key=$(openssl pkey -in "$HOME/.cozy/keys/owner.pem" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 | tr '+/' '-_' | tr -d '=\n')
+[ -n "$key" ] || { check "slow link: owner public key not readable from $HOME/.cozy/keys/owner.pem"; return; }
 minio=$(pgrep -af minio | grep -oE -- '--address[ =]127\.0\.0\.1:[0-9]+' | grep -oE '[0-9]+$' | head -1) || true
 [ -n "$minio" ] || { check "slow link: the isolated Hub's MinIO port wasn't found: $(pgrep -af minio | head -2)"; return; }
 slow_link_case slow 60 "$key" "$minio"
@@ -107,12 +107,19 @@ slow_link_case() {
   done
   [ -s "$d/leaf.der" ] || { check "slow link $case: the rental never served on $port: $(tail -c 800 "$d/machine.log")"; slow_link_quit; return; }
   fp=$(sha256sum < "$d/leaf.der" | cut -c1-64)
-  for _ in $(seq 60); do
-    code=0; cozy --json machine add "$name" "127.0.0.1:$port" --fingerprint "sha256:$fp" > "$d/add.json" 2>&1 || code=$?
-    [ "$code" = 0 ] && break
-    sleep 1
-  done
-  [ "$code" = 0 ] || { check "slow link $case: machine add $name: $(tail -c 400 "$d/add.json") $(tail -c 400 "$d/machine.log")"; slow_link_quit; return; }
+  systemctl --user stop cozy-calcifer || { check "slow link $case: Calcifer didn't stop"; slow_link_quit; return; }
+  python3 -I - "$HOME/.cozy/calcifer/state.db" "$name" "slowlink-$case" "127.0.0.1:$port" "$fp" "$HOME/.cozy/keys/owner.pem" <<'PY' \
+    || { check "slow link $case: stand-in rental wasn't recorded"; slow_link_quit; return; }
+import sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute(
+    "INSERT OR REPLACE INTO machines(name, kind, hub, rental_id, worker_id, address, pin, key, state, served, created_at, addresses) VALUES(?, 'rental', 'http://127.0.0.1:1', ?, ?, ?, ?, ?, 'ready', 0, ?, '[]')",
+    (sys.argv[2], f"rental-{sys.argv[2]}", sys.argv[3], sys.argv[4], bytes.fromhex(sys.argv[5]), sys.argv[6], int(time.time() * 1000)),
+)
+db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+PY
+  systemctl --user start cozy-calcifer || { check "slow link $case: Calcifer didn't start"; slow_link_quit; return; }
+  for _ in $(seq 60); do cozy --json machine show "$name" 2>/dev/null | jq -e '.status.phase == "ready"' >/dev/null 2>&1 && break; sleep 1; done
   sudo tc qdisc del dev lo root 2> /dev/null || true
   sudo ip link set dev lo mtu 1500 && sudo tc qdisc add dev lo root handle 1: prio \
     && sudo tc qdisc add dev lo parent 1:3 handle 30: tbf rate "${wide}mbit" burst 1mb latency 200ms \

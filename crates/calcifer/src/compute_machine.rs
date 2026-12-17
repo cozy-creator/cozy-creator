@@ -265,10 +265,15 @@ pub(crate) struct RemoteMachine {
 }
 
 impl RemoteMachine {
-    pub(crate) fn new(endpoint: &store::Endpoint, key: SigningKey) -> Result<Self, LinkError> {
+    pub(crate) fn new(
+        endpoint: &store::Endpoint,
+        key: SigningKey,
+        is_rental: bool,
+    ) -> Result<Self, LinkError> {
         let auth = Auth::Key {
             key: Arc::new(key),
-            worker: endpoint.worker_id.clone(),
+            pin: endpoint.pin,
+            legacy_rental_worker: is_rental.then(|| endpoint.worker_id.clone()),
         };
         Ok(Self {
             machine: Machine::with_addresses(&endpoint.address, &endpoint.addresses, endpoint.pin, auth)?,

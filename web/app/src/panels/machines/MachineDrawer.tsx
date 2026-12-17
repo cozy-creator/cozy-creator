@@ -89,6 +89,17 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
   const ended = machine.state === "ended"
   const status = machine.status
   const rental = machine.rental
+  const peers = machine.peers ?? []
+  const reachability = machine.kind === "local"
+    ? machine.reach
+      ? peers.length
+        ? `Reachable at ${machine.reach} by ${peers.map((peer) => peer.name).join(", ")}`
+        : `Reachable at ${machine.reach}`
+      : "This computer only"
+    : ""
+  const pairingOpen = machine.pairing_open_until_ms && machine.pairing_open_until_ms > now
+    ? `Pairing open until ${new Date(machine.pairing_open_until_ms).toLocaleTimeString()}`
+    : ""
   return (
     <div className="sect machine-details">
       <KV
@@ -102,14 +113,26 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
         ["Disk", !status?.disk_total_bytes && rental?.disk_gb ? `${rental.disk_gb}GB` : ""],
         ["Address", machine.address],
         ["Fingerprint", machine.fingerprint],
-        ["Public key", machine.controller_key],
-        ["Address for other computers", machine.reach],
+        ["Reachability", reachability],
+        ["Pairing", pairingOpen],
         ["Location", rental?.placement_note],
         ["Why it failed", rental?.failure],
         ["Why it ended", machine.reason],
         ["Couldn't end", machine.end_failed],
       ]}
       />
+      {Boolean(peers.length) && (
+        <Section title="Admitted peers">
+          <ul className="rows">
+            {peers.map((peer) => (
+              <li className="heldrow" key={peer.public_key}>
+                <span className="nm">{peer.name}</span>
+                <small>{[peer.tier, new Date(peer.admitted_at_ms).toLocaleDateString()].join(" · ")}</small>
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
       {machine.ssh && (
         <Section title="SSH">
           <Copyable text={machine.ssh.line} />
@@ -130,8 +153,8 @@ function Details({ machine, now }: { machine: Machine; now: number }) {
           </ul>
         </Section>
       )}
-      {machine.state === "ready" && <Update machine={machine} />}
-      {!ended && <MachineLogs machine={machine} />}
+      {machine.state === "ready" && machine.kind !== "peer" && <Update machine={machine} />}
+      {!ended && machine.kind !== "peer" && <MachineLogs machine={machine} />}
     </div>
   )
 }
@@ -207,6 +230,9 @@ export function MachineDrawer() {
       )}
       {machine.state === "ending" && machine.reason && (
         <p className="warn">It's ending ({machine.reason}), so it takes no runs. Its Hub destroys it, and it costs nothing after that.</p>
+      )}
+      {machine.needs_pairing && !ended && (
+        <p className="warn">Pair again: on {machine.name} run <code>cozy machine share</code>, here <code>cozy machine join &lt;token&gt;</code>.</p>
       )}
       {brokenWords(machine) && <p className="warn">{brokenWords(machine)}</p>}
       {machine.unreachable && !ended && <p className="muted">It didn't respond just now ({machine.unreachable}), so this is from its last report.</p>}

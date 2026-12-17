@@ -11,10 +11,11 @@ use sha2::{Digest as _, Sha256};
 
 const DOMAIN: &[u8] = b"cozy-capability/1\0";
 
-/// How far past its expiry a machine still takes a machine-scope capability, for a clock ahead of
-/// its signer's (one rental booted 675 s ahead). These are minted per request and sent only to a
-/// pinned machine. A run-scope play link's expiry is its signer's choice, so it stays exact.
-const CLOCK_SKEW_SECONDS: i64 = 1800;
+/// Maximum seconds ahead of the machine's own clock a machine-scope capability's expiry may sit.
+/// Caps are minted per request on the machine's observed clock (~300 s ahead), so anything past
+/// `expires` or more than 600 s ahead is refused as expired (prompting a single retry after reading
+/// the machine's `Date` header).
+pub const MAX_MACHINE_CAP_AHEAD_SECONDS: i64 = 600;
 
 /// The scheme of the `authorization` metadata value.
 pub const SCHEME: &str = "Cozy-Cap ";
@@ -27,7 +28,8 @@ pub const MACHINE: &str = "machine";
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Grant {
-    /// The machine's worker id.
+    /// The audience machine's pinned TLS leaf fingerprint (`sha256:<64 hex>`), or a legacy
+    /// rental's Hub worker id during the 0.29 skew window.
     #[serde(rename = "m")]
     pub machine: String,
     /// A run id on that machine, or empty for an action.
@@ -46,7 +48,7 @@ pub struct Grant {
     /// `scope`'s generation as the link was made: an encryption or a rekey since ends the link.
     #[serde(rename = "g", default, skip_serializing_if = "is_zero")]
     pub generation: u64,
-    /// Unix seconds.
+    /// Unix seconds on the target machine's clock.
     #[serde(rename = "e")]
     pub expires: i64,
     /// The signer's [`key_id`]; [`mint`] fills it.
@@ -76,10 +78,10 @@ pub enum Refusal {
     Invalid,
     #[error("the capability has expired")]
     Expired,
-    #[error("the clocks of this machine and the computer asking differ by over {} minutes", CLOCK_SKEW_SECONDS / 60)]
-    Clock,
     #[error("the capability does not grant this")]
     Scope,
+    #[error("this machine requires fingerprint-bound capabilities; run `cozy update`")]
+    LegacyLocal,
 }
 
 /// A public key's compact name: base64url of the first 16 bytes of its SHA-256.
@@ -108,6 +110,18 @@ pub fn mint(key: &SigningKey, mut grant: Grant) -> String {
 pub fn verify(
     token: &str,
     machine: &str,
+    keys: &[VerifyingKey],
+    now: i64,
+    binding: &str,
+) -> Result<(Grant, VerifyingKey), Refusal> {
+    verify_for(token, &[machine], keys, now, binding)
+}
+
+/// Like [`verify`], accepting any audience string in `audiences` (for example, a rental accepting
+/// both its TLS leaf fingerprint and its Hub worker id during the 0.29 skew window).
+pub fn verify_for(
+    token: &str,
+    audiences: &[&str],
     keys: &[VerifyingKey],
     now: i64,
     binding: &str,
@@ -147,15 +161,109 @@ pub fn verify(
     if !grant.grantor.is_empty() && grant.grantor != hex::encode(signer.as_bytes()) {
         return Err(Refusal::Invalid);
     }
-    if grant.machine != machine || !grant.binding.is_empty() && grant.binding != binding {
+    if !audiences.iter().any(|&aud| !aud.is_empty() && grant.machine == aud) {
+        if grant.machine == "local" {
+            return Err(Refusal::LegacyLocal);
+        }
         return Err(Refusal::Invalid);
     }
-    match grant.action == MACHINE {
-        true if now >= grant.expires + CLOCK_SKEW_SECONDS => return Err(Refusal::Clock),
-        false if now >= grant.expires => return Err(Refusal::Expired),
-        _ => {}
+    if !grant.binding.is_empty() && grant.binding != binding {
+        return Err(Refusal::Invalid);
+    }
+    if now >= grant.expires {
+        return Err(Refusal::Expired);
+    }
+    if grant.action == MACHINE && grant.expires > now.saturating_add(MAX_MACHINE_CAP_AHEAD_SECONDS)
+    {
+        return Err(Refusal::Expired);
     }
     Ok((grant, signer))
+}
+
+/// Formats `unix_secs` as an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`).
+pub fn format_http_date(unix_secs: i64) -> String {
+    let days = unix_secs.div_euclid(86_400);
+    let sod = unix_secs.rem_euclid(86_400) as u32;
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    let second = sod % 60;
+    // 1970-01-01 was a Thursday (index 4 where Sun=0).
+    let dow = (days + 4).rem_euclid(7) as usize;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        DAYS[dow],
+        day,
+        MONTHS[(month - 1) as usize],
+        year,
+        hour,
+        minute,
+        second
+    )
+}
+
+/// Parses an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix seconds.
+pub fn parse_http_date(raw: &str) -> Option<i64> {
+    // Format: "Sun, 06 Nov 1994 08:49:37 GMT"
+    let s = raw.trim();
+    let (_, rest) = s.split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day: i64 = parts.next()?.parse().ok()?;
+    let mon = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    let tz = parts.next()?;
+    if tz != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    let mut hms = time.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let minute: i64 = hms.next()?.parse().ok()?;
+    let second: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    // Howard Hinnant's days-from-civil inverse.
+    let y = year - i64::from(mon <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let mp = if mon > 2 { mon - 3 } else { mon + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second.min(59))
 }
 
 impl Grant {
@@ -255,5 +363,96 @@ mod tests {
             verify(&bad_token, "worker-1", &[vk_a], 1000, ""),
             Err(Refusal::Invalid)
         );
+    }
+
+    #[test]
+    fn http_date_formats_and_parses_rfc7231() {
+        assert_eq!(format_http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            format_http_date(784_111_777),
+            "Sun, 06 Nov 1994 08:49:37 GMT"
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        let ts = 1_797_465_600; // 2026-12-17 00:00:00 UTC
+        assert_eq!(parse_http_date(&format_http_date(ts)), Some(ts));
+        assert_eq!(parse_http_date("not a date"), None);
+    }
+
+    #[test]
+    fn machine_cap_enforces_exact_expiry_and_600s_ahead_bound() {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let vk = key.verifying_key();
+        let fp = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let now = 1_797_465_600;
+
+        let valid = mint(
+            &key,
+            Grant {
+                machine: fp.into(),
+                action: MACHINE.into(),
+                expires: now + 300,
+                ..Default::default()
+            },
+        );
+        assert!(verify(&valid, fp, &[vk], now, "").is_ok());
+        // Past expiry by even 1 second -> Expired (no 1800 s skew tolerance!).
+        assert_eq!(verify(&valid, fp, &[vk], now + 300, ""), Err(Refusal::Expired));
+        assert_eq!(verify(&valid, fp, &[vk], now + 360, ""), Err(Refusal::Expired));
+
+        // More than 600 s ahead -> Expired.
+        let too_far = mint(
+            &key,
+            Grant {
+                machine: fp.into(),
+                action: MACHINE.into(),
+                expires: now + 601,
+                ..Default::default()
+            },
+        );
+        assert_eq!(verify(&too_far, fp, &[vk], now, ""), Err(Refusal::Expired));
+
+        // Exactly 600 s ahead -> OK.
+        let at_limit = mint(
+            &key,
+            Grant {
+                machine: fp.into(),
+                action: MACHINE.into(),
+                expires: now + 600,
+                ..Default::default()
+            },
+        );
+        assert!(verify(&at_limit, fp, &[vk], now, "").is_ok());
+
+        // Wrong audience -> Invalid.
+        let other_fp = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        assert_eq!(verify(&valid, other_fp, &[vk], now, ""), Err(Refusal::Invalid));
+
+        // Legacy literal "local" audience -> LegacyLocal.
+        let legacy = mint(
+            &key,
+            Grant {
+                machine: "local".into(),
+                action: MACHINE.into(),
+                expires: now + 300,
+                ..Default::default()
+            },
+        );
+        assert_eq!(verify(&legacy, fp, &[vk], now, ""), Err(Refusal::LegacyLocal));
+
+        // Run-scope play link may exceed 600 s ahead (e.g. 24 h).
+        let play = mint(
+            &key,
+            Grant {
+                machine: fp.into(),
+                run: "run-123".into(),
+                expires: now + 86_400,
+                ..Default::default()
+            },
+        );
+        assert!(verify(&play, fp, &[vk], now, "").is_ok());
     }
 }

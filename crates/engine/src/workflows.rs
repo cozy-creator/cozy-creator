@@ -3589,6 +3589,8 @@ mod tests {
 
         let authority = crate::api::auth::Authority {
             worker_id: worker_id.to_owned(),
+            fingerprint: worker_id.to_owned(),
+            rental: false,
             boot_id: "boot-wf-test-1".into(),
             keys,
         };
@@ -4042,7 +4044,7 @@ mod tests {
                     tiers: HashMap::new(),
                 })
             },
-            || [(0, None); 3],
+            || [(0, None); 2],
         )
         .unwrap();
 
@@ -4124,7 +4126,7 @@ mod tests {
                 crate::api::capability::Grant {
                     machine: worker_id.into(),
                     action: crate::api::capability::MACHINE.into(),
-                    expires: (now_ms() / 1000) + 3600,
+                    expires: (now_ms() / 1000) + 300,
                     ..Default::default()
                 },
             );

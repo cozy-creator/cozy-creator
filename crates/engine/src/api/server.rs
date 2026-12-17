@@ -25,13 +25,22 @@ impl Leaf {
     /// The pod or computer machine: its lifetime files under the machine root, keys from its
     /// grant (a rental's Hub answer replaces them) and this boot's readiness receipt.
     pub(crate) fn machine(
-        worker_id: String,
+        worker_id: Option<String>,
+        rental: bool,
         keys: super::auth::Keys,
         lifetime: crate::machine::identity::Lifetime,
         readiness: Arc<Readiness>,
     ) -> std::io::Result<Self> {
+        let fingerprint = api::ids::Digest::of(&lifetime.cert_der).to_string();
+        let worker_id = worker_id.unwrap_or_else(|| fingerprint.clone());
         Ok(Self {
-            authority: Authority { worker_id, boot_id: lifetime.boot_id, keys },
+            authority: Authority {
+                worker_id,
+                fingerprint,
+                rental,
+                boot_id: lifetime.boot_id,
+                keys,
+            },
             cert_pem: lifetime.cert_pem,
             key_pem: lifetime.key_pem,
             cert_der: lifetime.cert_der,
@@ -229,6 +238,7 @@ pub(crate) fn booting(
             version: ::api::VERSION.into(),
             commit: api::COMMIT.into(),
             phase: super::v1::NodePhase::Booting,
+            capabilities: vec![super::v1::node_cap::FINGERPRINT_AUTH_V1.into()],
             ..Default::default()
         },
         boot_id: identity.authority.boot_id.clone(),
@@ -242,7 +252,8 @@ pub(crate) fn booting(
         .fallback(|| async {
             let error = api::error::Error::unavailable("machine_booting", "the machine is starting; ask again once it serves");
             (StatusCode::SERVICE_UNAVAILABLE, Json(api::error::Envelope { error }))
-        });
+        })
+        .layer(axum::middleware::from_fn(super::http::date_header_middleware));
     let service = TowerToHyperService::new(app);
     let http = Arc::new(auto::Builder::new(TokioExecutor::new()));
     Ok(async move {
@@ -313,7 +324,8 @@ fn keepalive(stream: &tokio::net::TcpStream) {
 }
 
 struct MeasuredIdentity {
-    worker_id: String,
+    fingerprint: String,
+    rental: bool,
     boot_id: String,
     cert_der: Vec<u8>,
     webrtc_port: Option<u16>,
@@ -322,7 +334,8 @@ struct MeasuredIdentity {
 impl MeasuredIdentity {
     fn of(identity: &MachineIdentity) -> Self {
         Self {
-            worker_id: identity.authority.worker_id.clone(),
+            fingerprint: identity.authority.fingerprint.clone(),
+            rental: identity.authority.rental,
             boot_id: identity.authority.boot_id.clone(),
             cert_der: identity.cert_der.clone(),
             webrtc_port: None,
@@ -336,7 +349,7 @@ impl MeasuredIdentity {
 async fn prove_readiness(port: u16, readiness: Arc<Readiness>, id: MeasuredIdentity) {
     let listener_bound = crate::machine::probe::presents_leaf(port, &id.cert_der).await;
     let foreign_credential_refused =
-        crate::machine::probe::refuses_foreign_capability(port, &id.cert_der, &id.worker_id).await;
+        crate::machine::probe::refuses_foreign_capability(port, &id.cert_der, &id.fingerprint, id.rental).await;
     let gpus = match readiness.measures_gpus() {
         false => vec![],
         true => id.gpus,

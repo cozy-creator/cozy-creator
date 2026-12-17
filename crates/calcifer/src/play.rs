@@ -17,7 +17,7 @@ use serde::Deserialize;
 
 use crate::{
     api::{Api, Refusal, RunPath, find_scoped},
-    store::{State as RunState, now_ms},
+    store::State as RunState,
 };
 
 /// The static player page (GitHub Pages' build of `web/player`).
@@ -141,13 +141,23 @@ pub(crate) async fn play(
         }
         _ => (String::new(), 0),
     };
-    let expires = i64::try_from(expires_s).ok().and_then(|s| (now_ms() / 1000).checked_add(s))
+    let machine_clock_now = crate::machine_client::machine_now(endpoint.pin);
+    let expires = i64::try_from(expires_s).ok().and_then(|s| machine_clock_now.checked_add(s))
         .ok_or_else(|| refuse(Kind::Internal, "play_expires_invalid", "This computer's clock is past what a link can say.".into()))?;
     // The run as its machine knows it: sent again, `<id>~<attempt>`.
     let sent = row.sent_id();
     let url_for = |token: &str| link(address, &webrtc.fingerprint, token, &sent, &ask.output);
+    let audience = if machine.kind == api::calcifer::MachineKind::Rental
+        && !frame
+            .node
+            .has_capability(api::machine::node_cap::FINGERPRINT_AUTH_V1)
+    {
+        endpoint.worker_id
+    } else {
+        api::ids::Digest::from_bytes(endpoint.pin).to_string()
+    };
     let token = capability::mint(&signer, Grant {
-        machine: endpoint.worker_id,
+        machine: audience,
         run: sent.to_string(),
         outputs: vec![ask.output.clone()],
         scope,

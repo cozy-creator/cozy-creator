@@ -74,7 +74,6 @@ fn fixture_status(os_user: String) -> serde_json::Value {
         heap_bytes: 0,
         home: PathBuf::new(),
         os_user,
-        controller_key: String::new(),
     })
     .unwrap()
 }

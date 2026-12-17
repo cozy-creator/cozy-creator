@@ -183,12 +183,11 @@ fn stage(
         Error::validation("invalid_payload", format!("an update payload is a JSON object: {e}"))
     })?;
     check_unknown_fields(&cohort)?;
-    // A build no release vouches for (a staged file) only the machine's owner installs (xs-196): its own
-    // Calcifer or a rental owner's devices, never a controller `cozy machine authorize` let in.
-    if !owns && !spec.inputs.is_empty() {
+    // Every machine update (any version, runtime, settings, or staged file) is owner-only.
+    if !owns {
         return Err(Error::forbidden(
             "update_owner_only",
-            "only the machine owner's keys install a build no release vouches for (a staged file): name released versions",
+            "only this machine's owner may update it",
         ));
     }
     if cohort.source.is_some() {

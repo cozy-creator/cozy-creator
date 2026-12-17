@@ -41,18 +41,36 @@ def connect(timeout: int = 60) -> http.client.HTTPSConnection:
     return connection
 
 
-connection = connect()
-connection.request("GET", "/v1/status")
-worker = json.loads(connection.getresponse().read())["worker_id"]
-grant = json.dumps({"m": worker, "a": "machine", "e": int(time.time()) + 1800,
-                    "k": b64(hashlib.sha256(key.public_key().public_bytes_raw()).digest()[:16])}).encode()
-domain = b"cozy-capability/1\0"  # api::machine::capability's DOMAIN, then the grant
-token = f"{b64(grant)}.{b64(key.sign(domain + grant))}"
+def mint_cap() -> str:
+    grant = json.dumps({"m": fingerprint, "a": "machine", "e": int(time.time()) + 300,
+                        "k": b64(hashlib.sha256(key.public_key().public_bytes_raw()).digest()[:16])}).encode()
+    domain = b"cozy-capability/1\0"  # api::machine::capability's DOMAIN, then the grant
+    return f"{b64(grant)}.{b64(key.sign(domain + grant))}"
+
+
+pair_token = os.environ.get("COZY_E2E_PAIR_TOKEN", "")
+if pair_token:
+    raw_token = pair_token.strip().removeprefix("cozy-pair://v1/")
+    data = json.loads(base64.urlsafe_b64decode(raw_token + "=" * (-len(raw_token) % 4)))
+    secret_bytes = base64.urlsafe_b64decode(data["secret"] + "=" * (-len(data["secret"]) % 4))
+    payload = b"cozy-pair-claim/1\0" + data["worker_id"].encode() + b"\0" + data["fp"].encode() + b"\0" + secret_bytes
+    claim_body = json.dumps({
+        "secret": data["secret"],
+        "public_key": b64(key.public_key().public_bytes_raw()),
+        "device_name": "e2e-egress",
+        "signature": b64(key.sign(payload)),
+    }).encode()
+    connection = connect()
+    connection.request("POST", "/v1/pair/claim", body=claim_body,
+                       headers={"content-type": "application/json", "content-length": str(len(claim_body))})
+    claim_resp = connection.getresponse()
+    claim_raw = claim_resp.read()
+    assert claim_resp.status == 200, f"POST /v1/pair/claim: {claim_resp.status} {claim_raw[:300]!r}"
 
 
 def call(method: str, path: str, body: bytes = b"") -> tuple[int, bytes]:
     connection = connect()
-    connection.request(method, path, body=body, headers={"content-length": str(len(body)), "authorization": f"Cozy-Cap {token}"})
+    connection.request(method, path, body=body, headers={"content-length": str(len(body)), "authorization": f"Cozy-Cap {mint_cap()}"})
     answer = connection.getresponse()
     return answer.status, answer.read()
 
@@ -67,7 +85,7 @@ def put(data: bytes) -> str:
 def outcome(run: str) -> dict[str, object]:
     """The run's outcome, read from its event stream."""
     connection = connect(timeout=900)
-    connection.request("GET", f"/v1/runs/{run}/events", headers={"authorization": f"Cozy-Cap {token}", "accept": "text/event-stream"})
+    connection.request("GET", f"/v1/runs/{run}/events", headers={"authorization": f"Cozy-Cap {mint_cap()}", "accept": "text/event-stream"})
     answer, event = connection.getresponse(), ""
     for raw in answer:
         line = raw.decode().rstrip("\n")

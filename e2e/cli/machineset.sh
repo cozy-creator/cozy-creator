@@ -14,19 +14,16 @@ stand_as() {
     "/opt/cozy-$name/cozy" "$@" < /dev/null 2>> "$OUT/$name.err")
 }
 
-# stand_in <name>: the machine of a user of this runner, authorized for this controller and added here as <name>.
+# stand_in <name>: the machine of a user of this runner, paired here as <name>.
 stand_in() {
-  local name=$1 key reach fp
+  local name=$1 token
   id "cozy-$name" > /dev/null 2>&1 || sudo useradd -m "cozy-$name" || { check "$name: no user"; return 1; }
   sudo install -D -m 755 "$COZY" "/opt/cozy-$name/cozy" || { check "$name: cozy not installed for its user"; return 1; }
-  stand_as "$name" --json machine show local > "$OUT/$name-local.json" || { check "$name: machine show local: $(tail -c 300 "$OUT/$name.err")"; return 1; }
-  fp=$(jq -r '.fingerprint // empty' "$OUT/$name-local.json")
-  key=$(jq -r '.controller_key // empty' "$OUT/set-local.json")
-  stand_as "$name" --json machine authorize "$key" > "$OUT/$name-authorize.json" \
-    || { check "$name: authorize: $(tail -c 300 "$OUT/$name.err")"; return 1; }
-  reach=$(jq -r '.machine.reach // empty' "$OUT/$name-authorize.json")
-  cozy --json machine add "$name" "$reach" --fingerprint "$fp" > "$OUT/$name-add.json" 2> "$OUT/$name-add.err" \
-    || { check "$name: machine add $reach: $(head -c 300 "$OUT/$name-add.json") $(tail -c 300 "$OUT/$name-add.err")"; return 1; }
+  stand_as "$name" --json machine share > "$OUT/$name-share.json" \
+    || { check "$name: share: $(tail -c 300 "$OUT/$name.err")"; return 1; }
+  token=$(jq -r '.token // empty' "$OUT/$name-share.json")
+  cozy --json machine join "$token" --name "$name" > "$OUT/$name-add.json" 2> "$OUT/$name-add.err" \
+    || { check "$name: machine join: $(head -c 300 "$OUT/$name-add.json") $(tail -c 300 "$OUT/$name-add.err")"; return 1; }
   # A build no release vouches for only its machine's owner installs, never a controller it authorized (xs-196
   # `update_owner_only`): the stand-in's own cozy moves its machine to the candidates, a wheel from its own copy.
   local args=() flag candidate

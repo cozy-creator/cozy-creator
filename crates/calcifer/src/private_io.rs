@@ -88,19 +88,6 @@ fn error(detail: &'static str) -> Error {
     Error::new(Kind::Conflict, "private_storage_unavailable", detail)
 }
 
-/// Validate the local canonical owner before placement. Choosing a remote machine
-/// keeps the existing remote working-copy flow; its provider storage is external.
-pub(crate) fn check_project_placement(
-    project_id: &str,
-    project_root: &Path,
-    on: &[api::calcifer::On],
-) -> Result<Vec<api::calcifer::On>, Error> {
-    if project_id.is_empty() || !project_root.is_absolute() {
-        return Err(error("This project isn't open right now. Open it, then try again."));
-    }
-    Ok(on.to_vec())
-}
-
 /// Native project identity is checked before creating or reusing its owner proof. Preparation,
 /// source planning and uploads use this same scope, before any placement is accepted.
 pub(crate) fn scope_for_project(project_id: &str, project_root: &Path) -> Result<Scope, Error> {
@@ -125,14 +112,37 @@ pub(crate) fn scope_for_project(project_id: &str, project_root: &Path) -> Result
     Ok(scope)
 }
 
-/// Called with the admitted project's identity/root after its bounded DB operation has ended.
+/// Called with the admitted project's identity/root and a [`crate::placement::Placed`] proof token
+/// after its bounded DB operation has ended.
 pub(crate) async fn execution_link(
+    project_id: &str,
+    project_root: &Path,
+    placed: &crate::placement::Placed,
+    base: &crate::link::Link,
+) -> Result<crate::link::Link, Error> {
+    execution_link_inner(project_id, project_root, placed.machine(), base).await
+}
+
+/// For reading outputs of a run already dispatched (for example, work that started on a peer before
+/// the project was encrypted): never used for placing or dispatching new work.
+pub(crate) async fn existing_run_link(
     project_id: &str,
     project_root: &Path,
     machine: &str,
     base: &crate::link::Link,
 ) -> Result<crate::link::Link, Error> {
-    check_project_placement(project_id, project_root, &[api::calcifer::On::Machine(machine.into())])?;
+    if project_id.is_empty() || !project_root.is_absolute() {
+        return Err(error("This project isn't open right now. Open it, then try again."));
+    }
+    execution_link_inner(project_id, project_root, machine, base).await
+}
+
+async fn execution_link_inner(
+    project_id: &str,
+    project_root: &Path,
+    machine: &str,
+    base: &crate::link::Link,
+) -> Result<crate::link::Link, Error> {
     let scope = scope_for_project(project_id, project_root)?;
     // Never send this computer's mounted path or proof token to a remote worker.
     // Canonical inputs, history and downloaded results remain in this project.

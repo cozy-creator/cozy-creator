@@ -81,12 +81,15 @@ test = "pr: candidates"
 "--engine" = "pr: candidates"
 "--gpu-memory-limit" = "gate: stress, the 8/6/3 GiB caps"
 "--mode" = "gate: cli cells, shared then dedicated, each as machine show says it (sessions vram-yield and retained-pressure set shared mode with it)"
-["machine add"]
-test = "pr: this runner's own machine by its address, refused (release-gate session multi-machine: one pod adds another, runs on it, removes it)"
-"--fingerprint" = "pr: this runner's own machine, refused"
-["machine authorize"]
-test = "pr: a new controller's key, then where to add the machine (session multi-machine: another pod adds it, and a removed key is refused)"
-"--remove" = "pr: the key taken back (session multi-machine: its next call refused)"
+["machine share"]
+test = "pr: mint a single-use pairing token and open the remote listener"
+"--tier" = "pr: compute or vault trust tier"
+"--ttl" = "pr: pairing token lifetime"
+["machine join"]
+test = "pr: this runner's own pairing token refused as machine_is_local (session multi-machine: pair with another computer using a per-peer link key)"
+"--name" = "pr: local alias for joined peer"
+["machine unshare"]
+test = "pr: remove an admitted peer from this computer's allowlist"
 ["machine end"]
 test = "pr: local, refused (release: a rental; session multi-machine: an added pod removed)"
 "--force" = "pr: rental_end, the isolated Hub's docker rental refused signed out and with a revoked key, then ended (release: a rental ended with a run still going)"
