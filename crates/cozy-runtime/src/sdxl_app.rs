@@ -2369,6 +2369,9 @@ fn run_sdxl_denoise_loop<W: Write + ?Sized>(
     writer: &mut W,
     peak_vram_bytes: &mut u64,
 ) -> Result<SdxlDenoiseBatch> {
+    // The warm UNet keeps its streamed stages alive after this loop. Release
+    // their GPU phase before VAE decode and the next model, including on cancel.
+    let _plan_guard = ctx.engine().denoise_plan_guard();
     let num_images = params.num_images.max(1);
     let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
     let mut global_step = 0u64;
