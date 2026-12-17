@@ -12,7 +12,7 @@
 // Hardware dispatch architecture (`cr-372`):
 // - `1 <= M <= 8` (all SMs): Bandwidth-bound warp-per-channel GEMV (`nvfp4_gemv_kernel`).
 // - `M > 8` on Blackwell GeForce/Workstation `sm_120a`/`sm_121a` (RTX 5090 / 5070 Ti / PRO 6000 /
-//   GB10) when `STRASSEN_NVFP4_HW != 0` (default enabled):
+//   GB10):
 //   Fused zero-workspace hardware FP4 Tensor Core GEMM (`nvfp4_gemm_sm120_hw_kernel`):
 //   * CTA tile `BM=128, BN=128, BK=64`, 8 warps (`4x2`, each warp computes `32x64`), grouped
 //     CTA swizzle (`kGroupM=8`) for L2 weight reuse across concurrent SMs.
@@ -24,7 +24,7 @@
 //     `mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3`
 //     (operand/scale fragment layout verified verbatim against `cozy-runtime/kernels/csrc/gemm/svdq.cu`
 //     and CUTLASS `include/cute/arch/mma_sm120.hpp`).
-//   * Runtime A/B switch: `STRASSEN_NVFP4_HW=1|0` (or `strassen_nvfp4_set_hw_mode(0|1)`).
+//   * Direct A/B benchmark switch: `strassen_nvfp4_set_hw_mode(0|1)` (no env-var logic gate).
 // - `M > 8` on Blackwell Datacenter `sm_100a`/`sm_103a` (B200/B300):
 //   NOTE (Rule 17 / B200 roadmap): Datacenter Blackwell (`sm_100a`/`sm_103a`) does NOT implement
 //   warp-level `mma.sync...kind::mxf4nvf4`; instead it executes block-scaled NVFP4 via 5th-gen
@@ -35,7 +35,7 @@
 //   requires a workspace-backed dynamic A quantize+swizzle pass plus a B200 pod for Rule 17
 //   qualification. Until B200 qualification lands, `sm_100a`/`sm_103a` cleanly routes to the
 //   verified BF16/FP16 Tensor Core fallback below.
-// - `M > 8` on SM80/SM86/SM89/SM90 (or when `STRASSEN_NVFP4_HW=0`):
+// - `M > 8` on SM80/SM86/SM89/SM90 (or when forced to SW via `strassen_nvfp4_set_hw_mode(0)`):
 //   Software E2M1/E4M3 register dequantization + BF16/FP16 `mma.sync.aligned.m16n8k16` GEMM.
 
 #include <cuda_bf16.h>
@@ -929,38 +929,14 @@ __global__ void nvfp4_gemm_mma_kernel(
 }
 
 // ============================================================================
-// 4. Runtime Dispatch & `STRASSEN_NVFP4_HW=1|0` A/B Control (Zero Alloc, Graph Safe)
+// 4. Runtime Dispatch & Direct Benchmark A/B Control (Zero Alloc, Graph Safe)
 // ============================================================================
 
-// -1 = read env once; 0 = force SW LUT fallback; 1 = enable HW FP4 when SM120a/SM121a binary loaded.
+// -1 = default (enable HW FP4 when SM120a/SM121a binary loaded);
+//  0 = force SW LUT fallback (for standalone Rule 17 A/B benchmarking);
+//  1 = enable HW FP4 when SM120a/SM121a binary loaded.
 std::atomic<int> g_hw_mode_override{-1};
-std::atomic<int> g_cached_env_hw{-1};
 std::atomic<int> g_cached_sm120_binary{-1};
-
-bool read_env_hw_default() {
-    int cached = g_cached_env_hw.load(std::memory_order_acquire);
-    if (cached >= 0) {
-        return cached != 0;
-    }
-    bool enabled = true;
-#ifdef _WIN32
-    char* val = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&val, &len, "STRASSEN_NVFP4_HW") == 0 && val != nullptr) {
-        if (val[0] == '0' && val[1] == '\0') {
-            enabled = false;
-        }
-        std::free(val);
-    }
-#else
-    const char* val = std::getenv("STRASSEN_NVFP4_HW");
-    if (val != nullptr && val[0] == '0' && val[1] == '\0') {
-        enabled = false;
-    }
-#endif
-    g_cached_env_hw.store(enabled ? 1 : 0, std::memory_order_release);
-    return enabled;
-}
 
 bool sm120_hw_binary_available() {
     int cached = g_cached_sm120_binary.load(std::memory_order_acquire);
@@ -990,9 +966,6 @@ bool sm120_hw_binary_available() {
 bool should_use_sm120_hw() {
     const int ov = g_hw_mode_override.load(std::memory_order_acquire);
     if (ov == 0) {
-        return false;
-    }
-    if (ov < 0 && !read_env_hw_default()) {
         return false;
     }
     return sm120_hw_binary_available();
@@ -1039,7 +1012,7 @@ cudaError_t launch_nvfp4_gemm(
 
 extern "C" {
 
-// Optional A/B control for Rule 17 benchmarking: mode < 0 resets to `STRASSEN_NVFP4_HW` env,
+// Optional A/B control for Rule 17 benchmarking: mode < 0 resets to default SM120a/SM121a HW path,
 // mode == 0 forces SW LUT fallback, mode > 0 enables SM120a/SM121a hardware FP4 Tensor Cores.
 STRASSEN_EXPORT int strassen_nvfp4_set_hw_mode(int mode) {
     const int norm = (mode < 0) ? -1 : (mode == 0 ? 0 : 1);
