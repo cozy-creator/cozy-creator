@@ -127,9 +127,11 @@ pub fn plan(path: &Path) -> Result<SourcePlan, Error> {
                 names.push(sibling_named);
             }
         }
-        let sibling_default = beside.join("interface.json");
-        if sibling_default.is_file() {
-            names.push(sibling_default);
+        for candidate in ["manifest.json", "interface.json"] {
+            let sibling_default = beside.join(candidate);
+            if sibling_default.is_file() {
+                names.push(sibling_default);
+            }
         }
         names.sort();
         names.dedup();
@@ -142,10 +144,13 @@ pub fn plan(path: &Path) -> Result<SourcePlan, Error> {
         });
     }
     let script = package.is_file();
+    let is_cozy_pkg_dir = !script
+        && (package.join("manifest.json").is_file() || package.join("cozy.toml").is_file());
     let beside = if script { package.parent().unwrap_or(&package).to_owned() } else { package.clone() };
-    let locals = match script {
-        true => script_dependencies(&package)?,
-        false => {
+    let locals = match (script, is_cozy_pkg_dir) {
+        (true, _) => script_dependencies(&package)?,
+        (false, true) => vec![],
+        (false, false) => {
             // Its first-party siblings come along, with their own path dependencies: its lock takes them by path (cl-1211).
             let mut locals = path_dependencies(&package)?;
             for sibling in siblings(&package).into_values() {

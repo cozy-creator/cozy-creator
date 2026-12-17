@@ -162,212 +162,32 @@ pub(crate) fn open(layout: &Layout) -> io::Result<Lifetime> {
     })
 }
 
-/// What signs this machine's worker requests to its Hub: the leaf's own key, which the Hub pinned
-/// when it reached the machine at its provider's address. It is never sent anywhere.
+/// What signs this machine's worker requests to its Hub: the leaf's own FIPS 204 `ML-DSA-65`
+/// key, which the Hub pinned when it reached the machine at its provider's address. It is never
+/// sent anywhere.
 pub(crate) fn worker_signer(key_pem: &str) -> io::Result<::api::hub::WorkerSigner> {
-    use aws_lc_rs::{rand::SystemRandom, signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING}};
+    use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65_SIGNING};
     use rustls::pki_types::{pem::PemObject, PrivatePkcs8KeyDer};
     let der = PrivatePkcs8KeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|_| invalid("the machine leaf's key is not PKCS#8"))?;
-    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, der.secret_pkcs8_der())
-        .map_err(|_| invalid("the machine leaf's key is not P-256"))?;
-    let random = SystemRandom::new();
+    let key = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, der.secret_pkcs8_der())
+        .map_err(|_| invalid("the machine leaf's key is not ML-DSA-65"))?;
     Ok(std::sync::Arc::new(move |message: &[u8]| {
-        (key.sign(&random, message).map(|signature| signature.as_ref().to_vec()))
+        let mut sig = vec![0u8; ML_DSA_65_SIGNING.signature_len()];
+        key.sign(message, &mut sig)
+            .map(|len| {
+                sig.truncate(len);
+                sig
+            })
             .map_err(|_| "the machine leaf could not sign".to_owned())
     }))
 }
 
-/// The leaf the Hub pins: P-256 (browsers' WebRTC DTLS takes no Ed25519), self-signed, exactly the
-/// DNS SAN `cozy-worker`, usable as both TLS server and Tensorhub client, valid until year 9999
-/// (clients pin the bytes). Minted once per machine root; its key is this machine's credential.
+/// The leaf the Hub pins: pure FIPS 204 `ML-DSA-65` (RFC 9881 OID `id-ml-dsa-65`), self-signed,
+/// carrying DNS SAN `cozy-worker`, usable as both TLS server and TensorHub client, valid until
+/// year 9999 (clients pin the leaf DER SHA-256). Minted once per machine root.
 fn mint_leaf() -> io::Result<(String, String)> {
-    use aws_lc_rs::{
-        rand::SystemRandom,
-        signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING},
-    };
-    let rng = SystemRandom::new();
-    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
-        .map_err(|_| io::Error::other("could not generate P-256 key"))?;
-    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
-        .map_err(|_| io::Error::other("could not load generated P-256 key"))?;
-
-    let mut serial = random::<16>()?;
-    serial[0] &= 0x7F;
-    if serial.iter().all(|&b| b == 0) {
-        serial[15] = 1;
-    }
-
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .saturating_sub(300) as i64;
-    let not_before = der_utc_or_generalized_time(now_secs);
-    // RFC 5280 §4.1.2.5 sentinel for a certificate with no well-defined expiration date.
-    let not_after = der_tlv(0x18, b"99991231235959Z");
-    let validity = der_seq(&[&not_before, &not_after]);
-
-    // AlgorithmIdentifier for ecdsa-with-SHA256 (1.2.840.10045.4.3.2); RFC 5758 §3.2 omits parameters.
-    const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
-    const OID_EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
-    const OID_PRIME256V1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
-    const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
-    const OID_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x0F];
-    const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
-    const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
-    const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x25];
-    const OID_EKU_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
-    const OID_EKU_CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
-
-    let sig_alg = der_seq(&[&der_oid(OID_ECDSA_WITH_SHA256)]);
-    let cn = der_seq(&[&der_oid(OID_COMMON_NAME), &der_tlv(0x0C, b"engine")]);
-    let name = der_seq(&[&der_tlv(0x31, &cn)]);
-
-    let spki_alg = der_seq(&[&der_oid(OID_EC_PUBLIC_KEY), &der_oid(OID_PRIME256V1)]);
-    let spki_key = der_bit_string(0, key.public_key().as_ref());
-    let spki = der_seq(&[&spki_alg, &spki_key]);
-
-    // Extensions: BasicConstraints (cA=FALSE), KeyUsage (digitalSignature), EKU (serverAuth, clientAuth), SAN (dNSName).
-    let ext_bc = der_extension(OID_BASIC_CONSTRAINTS, true, &der_seq(&[]));
-    let ext_ku = der_extension(OID_KEY_USAGE, true, &der_bit_string(7, &[0x80]));
-    let ext_eku = der_extension(
-        OID_EXT_KEY_USAGE,
-        false,
-        &der_seq(&[&der_oid(OID_EKU_SERVER_AUTH), &der_oid(OID_EKU_CLIENT_AUTH)]),
-    );
-    let ext_san = der_extension(
-        OID_SUBJECT_ALT_NAME,
-        false,
-        &der_seq(&[&der_tlv(0x82, api::machine::SERVER_NAME.as_bytes())]),
-    );
-    let extensions = der_tlv(0xA3, &der_seq(&[&ext_bc, &ext_ku, &ext_eku, &ext_san]));
-
-    let version = der_tlv(0xA0, &der_int_unsigned(&[2]));
-    let serial_der = der_int_unsigned(&serial);
-    let tbs = der_seq(&[&version, &serial_der, &sig_alg, &name, &validity, &name, &spki, &extensions]);
-
-    let sig = key
-        .sign(&rng, &tbs)
-        .map_err(|_| io::Error::other("could not sign machine leaf certificate"))?;
-    let cert_der = der_seq(&[&tbs, &sig_alg, &der_bit_string(0, sig.as_ref())]);
-
-    Ok((
-        encode_pem("CERTIFICATE", &cert_der),
-        encode_pem("PRIVATE KEY", pkcs8.as_ref()),
-    ))
-}
-
-fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let len = content.len();
-    let mut out = Vec::with_capacity(2 + 4 + len);
-    out.push(tag);
-    if len < 128 {
-        out.push(len as u8);
-    } else {
-        let be = len.to_be_bytes();
-        let first = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
-        let len_bytes = &be[first..];
-        out.push(0x80 | len_bytes.len() as u8);
-        out.extend_from_slice(len_bytes);
-    }
-    out.extend_from_slice(content);
-    out
-}
-
-fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
-    let total: usize = parts.iter().map(|p| p.len()).sum();
-    let mut body = Vec::with_capacity(total);
-    for part in parts {
-        body.extend_from_slice(part);
-    }
-    der_tlv(0x30, &body)
-}
-
-fn der_oid(encoded: &[u8]) -> Vec<u8> {
-    der_tlv(0x06, encoded)
-}
-
-fn der_int_unsigned(bytes: &[u8]) -> Vec<u8> {
-    let first = bytes.iter().position(|&b| b != 0);
-    let Some(first) = first else {
-        return der_tlv(0x02, &[0]);
-    };
-    let trimmed = &bytes[first..];
-    if trimmed[0] & 0x80 != 0 {
-        let mut padded = Vec::with_capacity(trimmed.len() + 1);
-        padded.push(0);
-        padded.extend_from_slice(trimmed);
-        der_tlv(0x02, &padded)
-    } else {
-        der_tlv(0x02, trimmed)
-    }
-}
-
-fn der_bit_string(unused_bits: u8, data: &[u8]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(1 + data.len());
-    body.push(unused_bits);
-    body.extend_from_slice(data);
-    der_tlv(0x03, &body)
-}
-
-fn der_extension(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
-    let oid_der = der_oid(oid);
-    let val_der = der_tlv(0x04, value);
-    if critical {
-        let crit_der = der_tlv(0x01, &[0xFF]);
-        der_seq(&[&oid_der, &crit_der, &val_der])
-    } else {
-        der_seq(&[&oid_der, &val_der])
-    }
-}
-
-/// Converts Unix timestamp seconds to `(year, month, day, hour, minute, second)` in UTC
-/// using Howard Hinnant's civil-from-days formula.
-fn utc_ymdhms(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = unix_secs.div_euclid(86_400);
-    let sod = unix_secs.rem_euclid(86_400) as u32;
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-    let second = sod % 60;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32, hour, minute, second)
-}
-
-fn der_utc_or_generalized_time(unix_secs: i64) -> Vec<u8> {
-    let (year, month, day, hour, minute, second) = utc_ymdhms(unix_secs);
-    if (1950..=2049).contains(&year) {
-        let s = format!("{:02}{:02}{:02}{:02}{:02}{:02}Z", year % 100, month, day, hour, minute, second);
-        der_tlv(0x17, s.as_bytes())
-    } else {
-        let s = format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z");
-        der_tlv(0x18, s.as_bytes())
-    }
-}
-
-fn encode_pem(label: &str, der: &[u8]) -> String {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
-    let mut out = String::with_capacity(b64.len() + label.len() * 2 + 64);
-    out.push_str("-----BEGIN ");
-    out.push_str(label);
-    out.push_str("-----\n");
-    for chunk in b64.as_bytes().chunks(64) {
-        out.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
-        out.push('\n');
-    }
-    out.push_str("-----END ");
-    out.push_str(label);
-    out.push_str("-----\n");
-    out
+    ::api::tls::mint_mldsa65_leaf(::api::machine::SERVER_NAME)
 }
 
 pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
@@ -414,42 +234,13 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn utc_ymdhms_matches_known_dates() {
-        assert_eq!(utc_ymdhms(0), (1970, 1, 1, 0, 0, 0));
-        assert_eq!(utc_ymdhms(1_709_251_199), (2024, 2, 29, 23, 59, 59)); // leap day
-        assert_eq!(utc_ymdhms(2_524_607_999), (2049, 12, 31, 23, 59, 59));
-        assert_eq!(utc_ymdhms(2_524_608_000), (2050, 1, 1, 0, 0, 0));
-        // RFC 5280 §4.1.2.5: <= 2049 uses UTCTime (0x17), >= 2050 uses GeneralizedTime (0x18).
-        assert_eq!(der_utc_or_generalized_time(2_524_607_999)[0], 0x17);
-        assert_eq!(der_utc_or_generalized_time(2_524_608_000)[0], 0x18);
-    }
-
-    #[test]
-    fn der_primitives_encode_canonical_lengths_and_integers() {
-        // Short-form (< 128) and long-form (>= 128, >= 256) definite lengths.
-        assert_eq!(der_tlv(0x04, &[0xAA; 3]), vec![0x04, 0x03, 0xAA, 0xAA, 0xAA]);
-        let len128 = der_tlv(0x04, &[0xBB; 128]);
-        assert_eq!(&len128[..3], &[0x04, 0x81, 0x80]);
-        assert_eq!(len128.len(), 3 + 128);
-        let len260 = der_tlv(0x04, &[0xCC; 260]);
-        assert_eq!(&len260[..4], &[0x04, 0x82, 0x01, 0x04]);
-        assert_eq!(len260.len(), 4 + 260);
-
-        // Positive DER INTEGER: minimal encoding, leading 0x00 only when MSB >= 0x80.
-        assert_eq!(der_int_unsigned(&[0x00, 0x00]), vec![0x02, 0x01, 0x00]);
-        assert_eq!(der_int_unsigned(&[0x00, 0x7F]), vec![0x02, 0x01, 0x7F]);
-        assert_eq!(der_int_unsigned(&[0x80]), vec![0x02, 0x02, 0x00, 0x80]);
-        assert_eq!(der_int_unsigned(&[0x00, 0x00, 0xFF, 0x01]), vec![0x02, 0x03, 0x00, 0xFF, 0x01]);
-    }
-
-    #[test]
     fn minted_leaf_completes_live_rustls_tls13_handshake_and_signs() {
         use aws_lc_rs::signature::{self, KeyPair as _};
         use rustls::{
             client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
             crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
             pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
-            ClientConfig, ClientConnection, DigitallySignedStruct, ServerConfig, ServerConnection, SignatureScheme,
+            ClientConfig, ClientConnection, DigitallySignedStruct, NamedGroup, ServerConfig, ServerConnection, SignatureScheme,
         };
 
         let (cert_pem, key_pem) = mint_leaf().expect("mint_leaf");
@@ -459,28 +250,30 @@ mod tests {
         assert_eq!(certs.len(), 1);
         let cert_der = certs[0].clone();
 
-        // Private key loads as PKCS#8 P-256 and `worker_signer` produces a verifiable signature.
+        // Private key loads as PKCS#8 ML-DSA-65 and `worker_signer` produces a 3309-byte verifiable signature.
         let pkcs8 = PrivatePkcs8KeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse PKCS#8 PEM");
-        let key_pair = signature::EcdsaKeyPair::from_pkcs8(
-            &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+        let key_pair = signature::PqdsaKeyPair::from_pkcs8(
+            &signature::ML_DSA_65_SIGNING,
             pkcs8.secret_pkcs8_der(),
         )
-        .expect("P-256 key pair");
+        .expect("ML-DSA-65 key pair");
         let signer = worker_signer(&key_pem).expect("worker_signer");
         let msg = b"cozy-worker-identity-test";
         let sig = signer(msg).expect("sign message");
+        assert_eq!(sig.len(), api::machine::capability::ML_DSA_65_SIGNATURE_BYTES);
         let pub_key = signature::UnparsedPublicKey::new(
-            &signature::ECDSA_P256_SHA256_ASN1,
+            &signature::ML_DSA_65,
             key_pair.public_key().as_ref(),
         );
-        pub_key.verify(msg, &sig).expect("verify worker_signer signature");
+        pub_key.verify(msg, &sig).expect("verify worker_signer ML-DSA-65 signature");
 
-        // Verify the certificate's own ECDSA-P256-SHA256 self-signature over TBSCertificate.
+        // Verify the certificate's own ML-DSA-65 self-signature over TBSCertificate.
         let (tbs, cert_sig) = split_x509_tbs_and_sig(cert_der.as_ref());
-        pub_key.verify(tbs, cert_sig).expect("verify X.509 self-signature");
+        pub_key.verify(tbs, cert_sig).expect("verify X.509 ML-DSA-65 self-signature");
 
-        // Verify a full in-memory rustls TLS 1.3 handshake with signature verification succeeds.
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        // Verify a full in-memory rustls TLS 1.3 handshake using the PURE PQ provider
+        // (`[MLKEM1024, MLKEM768]` + `[ML_DSA_65, ML_DSA_87]`, ZERO ECC!).
+        let provider = api::tls::pq_crypto_provider();
         let server_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("server key");
         let server_cfg = Arc::new(
             ServerConfig::builder_with_provider(provider.clone())
@@ -522,6 +315,7 @@ mod tests {
                 cert: &CertificateDer<'_>,
                 dss: &DigitallySignedStruct,
             ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                assert_eq!(dss.scheme, SignatureScheme::ML_DSA_65);
                 verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
             }
             fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -544,28 +338,47 @@ mod tests {
         let mut client = ClientConnection::new(client_cfg, server_name).expect("ClientConnection");
         let mut server = ServerConnection::new(server_cfg).expect("ServerConnection");
 
-        // Drive the handshake to completion over in-memory buffers.
+        // Drive the handshake to completion over in-memory buffers (draining all fragmented
+        // TLS 1.3 records for the ML-DSA-65 cert + ML-KEM-1024 key share).
         let mut buf = Vec::new();
-        for _ in 0..16 {
+        for _ in 0..32 {
             if !client.is_handshaking() && !server.is_handshaking() {
                 break;
             }
             buf.clear();
-            let _ = client.write_tls(&mut buf);
+            while client.wants_write() {
+                client.write_tls(&mut buf).expect("client write_tls");
+            }
             if !buf.is_empty() {
-                server.read_tls(&mut buf.as_slice()).expect("server read_tls");
-                server.process_new_packets().expect("server process");
+                let mut slice = buf.as_slice();
+                while !slice.is_empty() {
+                    server.read_tls(&mut slice).expect("server read_tls");
+                    server.process_new_packets().expect("server process");
+                }
             }
             buf.clear();
-            let _ = server.write_tls(&mut buf);
+            while server.wants_write() {
+                server.write_tls(&mut buf).expect("server write_tls");
+            }
             if !buf.is_empty() {
-                client.read_tls(&mut buf.as_slice()).expect("client read_tls");
-                client.process_new_packets().expect("client process");
+                let mut slice = buf.as_slice();
+                while !slice.is_empty() {
+                    client.read_tls(&mut slice).expect("client read_tls");
+                    client.process_new_packets().expect("client process");
+                }
             }
         }
         assert!(!client.is_handshaking() && !server.is_handshaking());
+        assert_eq!(
+            client.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(NamedGroup::MLKEM1024)
+        );
+        assert_eq!(
+            server.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(NamedGroup::MLKEM1024)
+        );
 
-        // Exchange application bytes across the established TLS 1.3 session.
+        // Exchange application bytes across the established PQ TLS 1.3 session.
         client.writer().write_all(b"ping").expect("client write");
         buf.clear();
         client.write_tls(&mut buf).expect("client flush");

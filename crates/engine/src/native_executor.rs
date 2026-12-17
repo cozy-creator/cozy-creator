@@ -328,10 +328,39 @@ impl NativeDiscovery {
         }
     }
 
-    /// Select the native Rust executor binary for `package` (e.g. `"cozy-creator/flux-2"`).
-    pub(crate) fn select(&self, package: &str) -> Result<NativeExecutor, NativeRefusal> {
-        match classify_package(package) {
-            Some(NativeFamily::Llm) => match self.llm_bin.clone()? {
+    /// Select the native Rust executor binary for `package` based on its `cozy.package/1`
+    /// manifest (`family` field, or exact embedded built-in fallback for older Hub cards).
+    ///
+    /// Refuses cleanly with `package_not_runnable` for legacy Python-only packages that declare
+    /// neither a built-in `family` nor a `.wasm` `module`, BEFORE any weights download starts.
+    pub(crate) fn select_for_manifest(
+        &self,
+        package: &str,
+        interface: &serde_json::Value,
+    ) -> Result<NativeExecutor, NativeRefusal> {
+        if let Some(req) = api::interface::cozy_req(interface) {
+            if let Err(detail) =
+                api::package_manifest::check_cozy_compat(req, env!("CARGO_PKG_VERSION"))
+            {
+                return Err(NativeRefusal {
+                    code: "cozy_version_incompatible",
+                    detail,
+                });
+            }
+        }
+        let family = classify_from_manifest(package, interface)?;
+        self.select_family(package, family)
+    }
+
+    /// Select the native Rust executor binary for a resolved [`NativeFamily`], probing only
+    /// the binary required by that family (`#4734`).
+    pub(crate) fn select_family(
+        &self,
+        package: &str,
+        family: NativeFamily,
+    ) -> Result<NativeExecutor, NativeRefusal> {
+        match family {
+            NativeFamily::Llm => match self.llm_bin.clone()? {
                 Some(path) => Ok(NativeExecutor::Llm(path)),
                 None => Err(missing_binary_refusal(
                     LLM_BIN_NAME,
@@ -339,7 +368,7 @@ impl NativeDiscovery {
                     "Strassen native execution",
                 )),
             },
-            Some(NativeFamily::Strassen) | None => match self.runtime_bin.clone()? {
+            NativeFamily::Strassen => match self.runtime_bin.clone()? {
                 Some(resolved) => Ok(resolved.into_strassen_executor()),
                 None => Err(missing_embedded_runtime_refusal(
                     package,
@@ -355,106 +384,45 @@ pub(crate) fn status_executor_backend() -> &'static str {
     "strassen"
 }
 
-/// Classify a package name (`org/name` or bare `name`) into a natively supported Rust executor family.
+/// Resolve the built-in executor family from a `cozy.package/1` manifest (`family` field),
+/// falling back ONLY to exact built-in registry lookup for older first-party Hub cards.
 ///
-/// Uses strict separator-bounded matching and excludes utility suffixes (`-tools`, `-utils`) so
-/// unrelated or helper Python packages (for example `"cozy-creator/minimax-h3-tools"`,
-/// `"acme/llm-eval"`, `"acme/pullman"`, or `"acme/sdxlator"`) never misroute to native binaries.
-pub(crate) fn classify_package(package: &str) -> Option<NativeFamily> {
-    let bare = package
-        .rsplit('/')
-        .next()
-        .unwrap_or(package)
-        .split(['@', ':'])
-        .next()
-        .unwrap_or_default();
-    let normalized = normalize_slug(bare);
-    if normalized.is_empty() {
-        return None;
-    }
-
-    // Companion utility / tooling packages stay on Python even when they share a model prefix.
-    if normalized.ends_with("-tools") || normalized.ends_with("-utils") {
-        return None;
-    }
-
-    // Native Strassen diffusion / video DiT / vision families (`crates/models/*` + `cozy-runtime`).
-    const STRASSEN_PREFIXES: &[&str] = &[
-        "flux-2",
-        "flux2",
-        "flux-3-klein",
-        "flux3-klein",
-        "flux-3",
-        "hunyuan-image-3",
-        "hunyuan-image3",
-        "sdxl",
-        "stable-diffusion-xl",
-        "qwen-image-2",
-        "qwen-image2",
-        "minimax-h3",
-        "minimax-h3-image",
-        "minimaxh3",
-        "p-h3-image",
-        "ph3-image",
-        "orbit",
-        "ltx-2-5",
-        "ltx2-5",
-        "ltx25",
-        "krea-2",
-        "krea2",
-        "moss-image",
-        "relayvsr",
-        "relay-vsr",
-        "upscale-models",
-        "upscale-dat2",
-        "birefnet",
-        "anima",
-        "hidream-o1",
-        "kandinsky-6",
-        "kandinsky6",
-        "hy-nomas",
-        "hynomas",
-        "ideogram-4-6",
-        "ideogram46",
-    ];
-    if STRASSEN_PREFIXES
-        .iter()
-        .any(|prefix| matches_prefix_boundary(&normalized, prefix))
-    {
-        return Some(NativeFamily::Strassen);
-    }
-
-    // Native libllama LLM families (`cozy-llm`): exact `"llm"` or known native LLM slugs/prefixes
-    // (`qwen3`, `qwen3.5`, `qwen3.6`, `qwen-3*`, `qwen4`, `qwen-4*`, `cozy-llm*`, `cozy-llama*`).
-    const LLM_PREFIXES: &[&str] = &["qwen3", "qwen-3", "qwen4", "qwen-4", "cozy-llm", "cozy-llama"];
-    if normalized == "llm"
-        || LLM_PREFIXES
-            .iter()
-            .any(|prefix| matches_prefix_boundary(&normalized, prefix))
-    {
-        return Some(NativeFamily::Llm);
-    }
-
-    None
-}
-
-fn normalize_slug(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.trim().chars().map(|c| c.to_ascii_lowercase()) {
-        let ch = if matches!(ch, '_' | '.') { '-' } else { ch };
-        if ch == '-' && out.ends_with('-') {
-            continue;
+/// Legacy Python-only packages with neither `family` nor `.wasm` `module` are refused loudly
+/// with `package_not_runnable` (`xs-247`, owner decision 2026-12-16).
+pub(crate) fn classify_from_manifest(
+    package: &str,
+    interface: &serde_json::Value,
+) -> Result<NativeFamily, NativeRefusal> {
+    if let Some(declared) = api::interface::family(interface) {
+        if declared == "llm" {
+            return Ok(NativeFamily::Llm);
         }
-        out.push(ch);
+        if api::builtins::all()
+            .iter()
+            .any(|b| b.model_family == Some(declared))
+        {
+            return Ok(NativeFamily::Strassen);
+        }
+        return Err(NativeRefusal {
+            code: "package_family_unknown",
+            detail: format!(
+                "package `{package}` declares built-in family `{declared}`, which this cozy build does not support; upgrade cozy or install a `.wasm` package"
+            ),
+        });
     }
-    out.trim_matches('-').to_owned()
-}
-
-fn matches_prefix_boundary(slug: &str, prefix: &str) -> bool {
-    slug == prefix
-        || slug
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('-'))
+    if let Some(builtin) = api::builtins::find(package) {
+        return Ok(if builtin.runtime == api::builtins::BuiltinRuntime::Llm {
+            NativeFamily::Llm
+        } else {
+            NativeFamily::Strassen
+        });
+    }
+    Err(NativeRefusal {
+        code: "package_not_runnable",
+        detail: format!(
+            "package `{package}` declares neither a built-in runtime family nor a `.wasm` module; legacy Python packages are retired"
+        ),
+    })
 }
 
 fn missing_embedded_runtime_refusal(package: &str, reason: &str) -> NativeRefusal {
@@ -690,125 +658,58 @@ mod tests {
     }
 
     #[test]
-    fn classify_package_matches_flagship_strassen_and_llm_with_boundaries() {
-        for pkg in [
-            "cozy-creator/flux-2",
-            "cozy/flux-2-dev",
-            "cozy/flux2",
-            "cozy-creator/flux-3-klein",
-            "cozy-creator/flux.3-klein",
-            "cozy/flux3-klein",
-            "cozy-creator/flux-3",
-            "cozy/sdxl",
-            "cozy/sdxl-turbo",
-            "cozy-creator/qwen-image-2",
-            "cozy-creator/qwen_image_2",
-            "cozy-creator/minimax-h3",
-            "cozy-creator/minimax-h3-image",
-            "cozy-creator/minimax_h3_image",
-            "prunaai/p-h3-image",
-            "prunaai/p_h3_image@0.2.1",
-            "cozy/ph3-image",
-            "cozy-creator/orbit",
-            "cozy/orbit-loop",
-            "cozy-creator/ltx-2.5",
-            "cozy-creator/ltx-2-5",
-            "ltx-2.5@1.0.0",
-            "cozy-creator/krea-2",
-            "cozy-creator/krea-2-turbo",
-            "cozy/krea2",
-            "cozy-creator/moss-image",
-            "cozy-creator/moss_image",
-            "cozy-creator/relayvsr",
-            "cozy-creator/relay-vsr",
-            "cozy-creator/upscale-models",
-            "cozy-creator/upscale_models",
-            "cozy-creator/upscale-dat2",
-            "cozy-creator/upscale_dat2",
-            "cozy-creator/birefnet",
-            "cozy/birefnet-hr",
-            "_/kandinsky-6",
-            "cozy-creator/kandinsky-6",
-            "cozy/kandinsky6",
-            "kandinsky-6.0@0.1.0",
-            "_/ideogram-4-6",
-            "cozy-creator/ideogram-4-6",
-            "cozy-creator/ideogram-4.6",
-            "cozy/ideogram46",
-            "ideogram-4-6@0.1.0",
-        ] {
+    fn classify_from_manifest_routes_all_builtins_and_refuses_legacy_python() {
+        for builtin in api::builtins::all() {
+            let iface = builtin.interface_value();
+            let expected = if builtin.runtime == api::builtins::BuiltinRuntime::Llm {
+                NativeFamily::Llm
+            } else {
+                NativeFamily::Strassen
+            };
             assert_eq!(
-                classify_package(pkg),
-                Some(NativeFamily::Strassen),
-                "expected Strassen for {pkg}"
+                classify_from_manifest(builtin.package, &iface).unwrap(),
+                expected,
+                "unexpected family for builtin {}",
+                builtin.package
             );
         }
 
         // Explicitly confirm `qwen-image-2` routes to Strassen and NOT Llm.
-        assert_ne!(
-            classify_package("cozy-creator/qwen-image-2"),
-            Some(NativeFamily::Llm)
+        let qi2 = api::builtins::find("_/qwen-image-2").unwrap().interface_value();
+        assert_eq!(
+            classify_from_manifest("_/qwen-image-2", &qi2).unwrap(),
+            NativeFamily::Strassen
         );
 
-        for pkg in [
-            "cozy-creator/qwen3",
-            "cozy-creator/qwen3-8b",
-            "cozy-creator/qwen3.5",
-            "cozy-creator/qwen3.6",
-            "cozy/qwen-3-32b",
-            "qwen4",
-            "_/qwen4",
-            "cozy-creator/qwen4",
-            "cozy-creator/qwen4-35b-a3b",
-            "cozy/qwen-4",
-            "cozy-creator/llm",
-            "cozy/cozy-llm",
-            "cozy/cozy-llama",
-        ] {
-            assert_eq!(
-                classify_package(pkg),
-                Some(NativeFamily::Llm),
-                "expected Llm for {pkg}"
-            );
-        }
+        // Unknown built-in family refuses loudly.
+        let unknown_family = serde_json::json!({
+            "format": "cozy.package/1",
+            "family": "future-dit-99"
+        });
+        assert_eq!(
+            classify_from_manifest("_/future", &unknown_family)
+                .unwrap_err()
+                .code,
+            "package_family_unknown"
+        );
 
-        // Negative tests: helper/tools/eval/unported packages & innocent words must never match.
+        // Legacy Python-only packages with no `family` and no `.wasm` refuse in one line.
+        let legacy_python = serde_json::json!({
+            "format": "cozy.package.interface/1",
+            "application": "pan2:app",
+            "entrypoints": []
+        });
         for pkg in [
             "cozy-creator/minimax-h3-tools",
-            "cozy-creator/p-h3-image-tools",
-            "cozy-creator/flux-2-utils",
-            "cozy-creator/flux-3-tools",
-            "cozy-creator/krea-2-utils",
-            "cozy-creator/moss-tools",
-            "cozy-creator/moss-image-utils",
-            "cozy-creator/relayvsr-utils",
-            "cozy-creator/orbit-tools",
-            "cozy-creator/birefnet-utils",
-            "cozy-creator/upscale-models-tools",
-            "acme/ph3-images",
-            "acme/krea2000",
-            "acme/mossy",
-            "acme/relayvsring",
-            "acme/orbital",
-            "acme/upscaler",
-            "acme/birefnetting",
+            "acme/pan2",
             "acme/llm-eval",
-            "acme/chat-llm",
-            "acme/pullman",
-            "acme/animal",
-            "acme/allman-style",
-            "acme/sdxlator",
-            "acme/flux-1",
-            "acme/qwen-image-1",
-            "acme/qwen2",
-            "acme/ltx-1.0",
-            "acme/custom-audio",
+            "acme/custom-python",
             "",
         ] {
             assert_eq!(
-                classify_package(pkg),
-                None,
-                "expected None for unported/innocent package {pkg}"
+                classify_from_manifest(pkg, &legacy_python).unwrap_err().code,
+                "package_not_runnable",
+                "expected package_not_runnable for legacy package {pkg}"
             );
         }
     }
@@ -969,34 +870,45 @@ mod tests {
         let cozy = PathBuf::from("/opt/cozy/bin/cozy");
         let llm = PathBuf::from("/opt/cozy/bin/cozy-llama");
 
-        // 1. Unified multi-call `cozy` + `cozy-llama` routes diffusion/custom to `StrassenMultiCall` and LLMs to `cozy-llama`.
+        let flux2_manifest = api::builtins::find("_/flux-2").unwrap().interface_value();
+        let anima_manifest = api::builtins::find("_/anima").unwrap().interface_value();
+        let ltx_manifest = api::builtins::find("_/ltx-2.5").unwrap().interface_value();
+        let qwen3_manifest = api::builtins::find("_/qwen3").unwrap().interface_value();
+        let legacy_manifest = serde_json::json!({"format": "cozy.package.interface/1", "entrypoints": []});
+        let future_cozy = serde_json::json!({
+            "format": "cozy.package/1",
+            "family": "flux2",
+            "cozy": ">=99.0.0"
+        });
+
+        // 1. Unified multi-call `cozy` + `cozy-llama` routes by manifest `family`.
         let unified = NativeDiscovery {
             runtime_bin: Ok(Some(ResolvedRuntime::multi_call(cozy.clone()))),
             llm_bin: Ok(Some(llm.clone())),
         };
         assert_eq!(
-            unified.select("cozy-creator/flux-2").unwrap(),
+            unified.select_for_manifest("_/flux-2", &flux2_manifest).unwrap(),
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
         assert_eq!(
-            unified.select("cozy-creator/anima").unwrap(),
+            unified.select_for_manifest("_/anima", &anima_manifest).unwrap(),
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
         assert_eq!(
-            unified.select("cozy-creator/ltx-2.5").unwrap(),
+            unified.select_for_manifest("_/ltx-2.5", &ltx_manifest).unwrap(),
             NativeExecutor::StrassenMultiCall(cozy.clone())
         );
         assert_eq!(
-            unified.select("cozy-creator/qwen3").unwrap(),
+            unified.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap(),
             NativeExecutor::Llm(llm.clone())
         );
         assert_eq!(
-            unified.select("cozy-creator/llm").unwrap(),
-            NativeExecutor::Llm(llm.clone())
+            unified.select_for_manifest("acme/legacy-python", &legacy_manifest).unwrap_err().code,
+            "package_not_runnable"
         );
         assert_eq!(
-            unified.select("acme/custom-dit").unwrap(),
-            NativeExecutor::StrassenMultiCall(cozy.clone())
+            unified.select_for_manifest("_/flux-2", &future_cozy).unwrap_err().code,
+            "cozy_version_incompatible"
         );
         assert_eq!(
             unified.select_runtime_for_wasm("acme/plugin").unwrap(),
@@ -1009,11 +921,11 @@ mod tests {
             llm_bin: Ok(None),
         };
         assert_eq!(
-            missing.select("cozy-creator/flux-2").unwrap_err().code,
+            missing.select_for_manifest("_/flux-2", &flux2_manifest).unwrap_err().code,
             "native_executor_missing"
         );
         assert_eq!(
-            missing.select("cozy-creator/qwen3").unwrap_err().code,
+            missing.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap_err().code,
             "native_executor_missing"
         );
 
@@ -1026,7 +938,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            bad_override.select("cozy-creator/qwen3").unwrap_err().code,
+            bad_override.select_for_manifest("_/qwen3", &qwen3_manifest).unwrap_err().code,
             "native_executor_config_invalid"
         );
     }

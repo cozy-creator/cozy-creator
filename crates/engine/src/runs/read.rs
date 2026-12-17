@@ -1233,15 +1233,9 @@ fn entrypoint<'a>(interface: &'a Value, name: &str) -> Result<&'a Value, Error> 
 }
 fn problem(error: io::Error) -> Error {
     if let Some(locked) = crate::sealed_vault::downcast_locked(&error) {
-        let code = if locked.scope == crate::sealed_vault::RENTAL_SCOPE {
-            "machine_locked"
-        } else {
-            "project_locked"
-        };
-        let mut err = Error::conflict(code, error.to_string()).with_status(Some(423));
+        let mut err = Error::conflict("vault_locked", error.to_string()).with_status(Some(423));
         err.metadata = Some(serde_json::json!({
             "scope": locked.scope,
-            "client_key_only": locked.client_key_only,
         }));
         return err;
     }

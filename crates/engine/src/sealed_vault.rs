@@ -1,18 +1,20 @@
-//! Per-scope encrypted-at-rest worker vaults (`__rental__` and `project:<opaque_id>`).
+//! Per-scope encrypted-at-rest worker vaults (`project:<opaque_id>` and `scratch:<opaque_id>`).
 //!
-//! Each scope lives in an isolated `0o700` directory under `<engine_root>/vault-scopes/<sha256(scope)>`:
-//! - `keybag.json` (`0o600`): `WorkerKeybag` (ML-KEM-1024 wrapped slots for `__rental__`, or empty
-//!   `slots: {}` with `client_key_only: true` for encrypted project-secret-bound scopes).
-//! - `journal.czvb1` (`0o600`): `CZVB1`-encrypted serialized in-memory SQLite journal. Zero
-//!   plaintext `.sqlite3`, `-wal`, or `-shm` files ever touch disk.
-//! - `sealed/` (`0o700`): `CZVB1`-encrypted objects with HMAC-SHA256 filenames (`hmac_blob_name`).
-//! - `results/` (`0o700`): `CZVB1`-encrypted run result files with HMAC-SHA256 filenames.
-//! - `partials/` (`0o700`): `CZVB1`-encrypted ranged upload segments with random directory names.
+//! Uniform client-key-only RAM-only model:
+//! - The engine boots with zero keys in RAM; every scope on disk starts locked.
+//! - Each scope lives in an isolated `0o700` directory under `<engine_root>/vault-scopes/<sha256(scope)>`:
+//!   - `keybag.json` (`0o600`): `WorkerKeybag` v2 (`{ version: 2, scope_id, key_check_mac }`) —
+//!     ZERO key bytes and ZERO wrapped slots ever touch worker disk.
+//!   - `journal.czvb1` (`0o600`): `CZVB1`-encrypted serialized in-memory SQLite journal. Zero
+//!     plaintext `.sqlite3`, `-wal`, or `-shm` files ever touch disk.
+//!   - `sealed/` (`0o700`): `CZVB1`-encrypted objects with HMAC-SHA256 filenames (`hmac_blob_name`).
+//!   - `results/` (`0o700`): `CZVB1`-encrypted run result files with HMAC-SHA256 filenames.
+//!   - `partials/` (`0o700`): `CZVB1`-encrypted ranged upload segments with random directory names.
 //!
-//! Locking a scope flushes `journal.czvb1`, drops the in-memory SQLite `Connection`, and drops
-//! `UnlockedScope` (zeroizing `K_scope` in RAM). On engine restart, any scope with an existing
-//! `keybag.json` starts locked until unlocked via `POST /v1/unlock` or
-//! `POST /v1/vault-scopes/{scope}/unlock`.
+//! Locking a scope flushes `journal.czvb1`, drops the in-memory SQLite `Connection`, clears
+//! `authorized_actors`, and drops `UnlockedScope` (zeroizing `K_scope` in RAM). On engine restart,
+//! every scope with an existing `keybag.json` starts locked until unlocked via
+//! `POST /v1/vault-scopes/{scope}/unlock` by an authorized client supplying `K_scope_worker_W`.
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -24,23 +26,20 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
-use api::machine::{RENTAL_VAULT_SCOPE, VaultScopeResponse, VaultScopeStatus, VaultWrappedSlot};
+use api::machine::{VaultScopeResponse, VaultScopeStatus};
 use aws_lc_rs::hkdf;
 use project_vault::{
     blob::{
         BLOB_CHUNK_BYTES, BLOB_MAGIC, BlobAadContext, BlobKey, ChunkedEncryptingWriter,
         DecryptingFileReader, MIN_SEALED_BYTES, open_stream, seal_stream,
     },
-    wrap::{WorkerKeybag, WrappedSlot, hmac_blob_name, mlkem1024_key_id},
+    wrap::{WorkerKeybag, hmac_blob_name},
 };
 use sha2::{Digest as _, Sha256};
 use tensorfs::{format::ObjectRef, sha256};
 use zeroize::Zeroizing;
 
 use crate::{ephemeral::Part, journal::Journal};
-
-/// Default rental vault scope identifier (`__rental__`).
-pub(crate) const RENTAL_SCOPE: &str = RENTAL_VAULT_SCOPE;
 
 const SUBKEY_SALT: &[u8] = b"cozy-worker-vault-subkey/1\0";
 const JOURNAL_AAD_DOMAIN: &[u8] = b"cozy-engine-journal/1\0";
@@ -68,21 +67,19 @@ thread_local! {
     static THREAD_VAULT_SCOPE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// Validates a vault scope identifier (`__rental__` or `project:<1..=96 safe ASCII chars>`).
+/// Validates a vault scope identifier (`project:<1..=96 safe ASCII>` or `scratch:<1..=96 safe ASCII>`).
 pub(crate) fn validate_scope_id(scope: &str) -> Result<(), &'static str> {
-    if scope == RENTAL_SCOPE {
-        return Ok(());
-    }
-    let Some(rest) = scope.strip_prefix("project:") else {
-        return Err("vault scope must be '__rental__' or 'project:<opaque_id>'");
-    };
+    let rest = scope
+        .strip_prefix("project:")
+        .or_else(|| scope.strip_prefix("scratch:"))
+        .ok_or("vault scope must be 'project:<opaque_id>' or 'scratch:<opaque_id>'")?;
     if rest.is_empty()
         || rest.len() > 96
         || !rest
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        return Err("invalid project vault scope identifier");
+        return Err("invalid vault scope identifier");
     }
     Ok(())
 }
@@ -95,33 +92,17 @@ pub(crate) fn current_scope() -> Option<String> {
     THREAD_VAULT_SCOPE.with(|cell| cell.borrow().clone())
 }
 
-/// Returns the active vault scope (`current_scope()` or `__rental__`).
-pub(crate) fn active_scope() -> String {
-    current_scope().unwrap_or_else(|| RENTAL_SCOPE.to_owned())
-}
-
 /// Runs an async future with `scope` bound as the active task-local vault scope.
 pub(crate) async fn in_scope<F: Future>(scope: String, fut: F) -> F::Output {
     TASK_VAULT_SCOPE.scope(scope, fut).await
 }
 
 /// Runs synchronous closure `f` with `scope` bound as the thread-local vault scope.
-pub(crate) fn within_scope<R>(scope: Option<String>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<String>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let prev = self.0.take();
-            THREAD_VAULT_SCOPE.with(|cell| {
-                *cell.borrow_mut() = prev;
-            });
-        }
-    }
-    let prev = THREAD_VAULT_SCOPE.with(|cell| cell.borrow_mut().replace(scope.unwrap_or_else(|| RENTAL_SCOPE.to_owned())));
-    let _guard = Restore(prev);
-    f()
+pub(crate) fn within_scope<R>(scope: String, f: impl FnOnce() -> R) -> R {
+    within_optional_scope(Some(scope), f)
 }
 
-/// Runs synchronous closure `f` with an explicit optional scope (leaving `None` as unset/default).
+/// Runs synchronous closure `f` with an explicit optional scope (leaving `None` as unset).
 pub(crate) fn within_optional_scope<R>(scope: Option<String>, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<String>);
     impl Drop for Restore {
@@ -141,28 +122,29 @@ pub(crate) fn within_optional_scope<R>(scope: Option<String>, f: impl FnOnce() -
 #[derive(Clone, Debug)]
 pub(crate) struct VaultLockedError {
     pub scope: String,
-    pub client_key_only: bool,
 }
 
 impl fmt::Display for VaultLockedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.scope == RENTAL_SCOPE {
-            write!(f, "machine encrypted vault is locked")
-        } else {
-            write!(f, "project encrypted vault scope {} is locked", self.scope)
-        }
+        write!(f, "encrypted worker vault scope {} is locked", self.scope)
     }
 }
 
 impl std::error::Error for VaultLockedError {}
 
-pub(crate) fn locked_io_error(scope: &str, client_key_only: bool) -> io::Error {
+pub(crate) fn locked_io_error(scope: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         VaultLockedError {
             scope: scope.to_owned(),
-            client_key_only,
         },
+    )
+}
+
+pub(crate) fn missing_scope_io_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "this worker has an encrypted vault enabled; supply Cozy-Project-Scope",
     )
 }
 
@@ -221,16 +203,6 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 
 fn create_private_file(path: &Path) -> io::Result<File> {
     platform::durable::Mode::mode(OpenOptions::new().write(true).create_new(true), 0o600).open(path)
-}
-
-fn slot_to_wire(slot: &WrappedSlot) -> VaultWrappedSlot {
-    VaultWrappedSlot {
-        algorithm: slot.algorithm.clone(),
-        key_id: slot.key_id.clone(),
-        kem_ct_b64: slot.kem_ct_b64.clone(),
-        nonce_b64: slot.nonce_b64.clone(),
-        wrapped_b64: slot.wrapped_b64.clone(),
-    }
 }
 
 /// Active unlocked state of a single vault scope.
@@ -292,10 +264,6 @@ impl UnlockedScope {
             scope.flush_journal(&mut j)?;
         }
         Ok(scope)
-    }
-
-    pub(crate) fn master_key(&self) -> &[u8; 32] {
-        self.key.as_bytes()
     }
 
     pub(crate) fn subkey(&self, subscope: &str) -> io::Result<BlobKey> {
@@ -949,12 +917,10 @@ fn insert_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
 struct ScopeEntryState {
     keybag: WorkerKeybag,
     unlocked: Option<Arc<UnlockedScope>>,
-    /// Maps Ed25519 actor ID -> ML-KEM-1024 key_id registered by that actor for revocation pruning.
-    actor_kem_ids: HashMap<String, String>,
     /// Actors that have cryptographically proven possession of `K_scope` via `unlock_scope`.
-    /// Enforced for `client_key_only` project scopes so another device authenticated to the same
-    /// worker CANNOT piggyback on an already-unlocked project scope without its own proof of
-    /// `ProjectSecret` (cleared immediately on `lock_scope` / restart).
+    /// Enforced uniformly for EVERY scope so another device authenticated to the same worker
+    /// CANNOT piggyback on an already-unlocked scope without proving `K_scope` itself (cleared
+    /// immediately on `lock_scope` / restart).
     authorized_actors: HashSet<String>,
 }
 
@@ -976,11 +942,9 @@ pub(crate) struct SealedVaultManager {
 impl SealedVaultManager {
     /// Opens or initializes the sealed worker vault manager under `engine_root`.
     ///
-    /// - Existing scopes on disk (with `keybag.json`) are loaded in **locked** state (zero key
-    ///   bytes or SQLite connections in RAM) so restarts require authorized client unlock.
-    /// - On a brand-new boot (no `__rental__` `keybag.json` on disk yet), generates a fresh
-    ///   `K_rental`, saves `keybag.json` (`client_key_only: false`), and starts `__rental__`
-    ///   unlocked.
+    /// Boots with **zero keys in RAM**: every existing scope on disk (with a valid v2
+    /// `keybag.json`) is loaded in **locked** state until an authorized client proves `K_scope`
+    /// via `POST /v1/vault-scopes/{scope}/unlock`.
     pub(crate) fn open(engine_root: &Path, register_global: bool) -> io::Result<Arc<Self>> {
         fs::create_dir_all(engine_root)?;
         platform::durable::set_mode(engine_root, 0o700)?;
@@ -1010,6 +974,14 @@ impl SealedVaultManager {
                 }
                 match WorkerKeybag::load(&bag_path) {
                     Ok(keybag) => {
+                        if validate_scope_id(&keybag.scope_id).is_err() {
+                            tracing::warn!(
+                                path = %bag_path.display(),
+                                scope = %keybag.scope_id,
+                                "ignoring unsupported worker vault scope on startup"
+                            );
+                            continue;
+                        }
                         let scope_id = keybag.scope_id.clone();
                         loaded_scopes.insert(
                             scope_id,
@@ -1018,7 +990,6 @@ impl SealedVaultManager {
                                 state: Mutex::new(ScopeEntryState {
                                     keybag,
                                     unlocked: None,
-                                    actor_kem_ids: HashMap::new(),
                                     authorized_actors: HashSet::new(),
                                 }),
                             }),
@@ -1032,29 +1003,6 @@ impl SealedVaultManager {
                     }
                 }
             }
-        }
-
-        // Fresh boot (no prior `__rental__/keybag.json` on disk): generate fresh `K_rental` and
-        // start unlocked so first-boot requests work seamlessly and register device KEM keys.
-        if !loaded_scopes.contains_key(RENTAL_SCOPE) {
-            let dir = vault_root.join(scope_dir_hash(RENTAL_SCOPE));
-            create_private_dir(&dir)?;
-            let key = BlobKey::generate().map_err(vault_io_error)?;
-            let keybag = WorkerKeybag::new(RENTAL_SCOPE, key.as_bytes(), false);
-            keybag.save(&dir.join(KEYBAG_FILE)).map_err(vault_io_error)?;
-            let unlocked = UnlockedScope::open_or_create(dir.clone(), RENTAL_SCOPE.to_owned(), key)?;
-            loaded_scopes.insert(
-                RENTAL_SCOPE.to_owned(),
-                Arc::new(ScopeEntry {
-                    dir,
-                    state: Mutex::new(ScopeEntryState {
-                        keybag,
-                        unlocked: Some(unlocked),
-                        actor_kem_ids: HashMap::new(),
-                        authorized_actors: HashSet::new(),
-                    }),
-                }),
-            );
         }
 
         let manager = Arc::new(Self {
@@ -1084,12 +1032,7 @@ impl SealedVaultManager {
         &self.store
     }
 
-    /// Returns whether the default `__rental__` scope is currently locked.
-    pub(crate) fn is_rental_locked(&self) -> bool {
-        self.is_scope_locked(RENTAL_SCOPE)
-    }
-
-    /// Returns whether `scope_id` is locked (or not yet unlocked).
+    /// Returns whether `scope_id` is locked (or not yet initialized/unlocked).
     pub(crate) fn is_scope_locked(&self, scope_id: &str) -> bool {
         let scopes = self.scopes.read().unwrap();
         let Some(entry) = scopes.get(scope_id) else {
@@ -1100,51 +1043,39 @@ impl SealedVaultManager {
     }
 
     /// Returns whether `actor_id` is allowed to access `scope_id` right now:
-    /// - The scope MUST be unlocked.
-    /// - If `client_key_only == true` (a `ProjectSecret`-bound project vault), `actor_id` MUST
-    ///   have proven possession of `K_proj_remote` via `unlock_scope` since the last lock/restart.
+    /// - The scope MUST be unlocked in RAM.
+    /// - `actor_id` MUST have proven possession of `K_scope` via `unlock_scope` since the last
+    ///   lock or restart.
     pub(crate) fn is_scope_accessible(&self, scope_id: &str, actor_id: &str) -> bool {
         let scopes = self.scopes.read().unwrap();
         let Some(entry) = scopes.get(scope_id) else {
             return false;
         };
         let state = entry.state.lock().unwrap();
-        if state.unlocked.is_none() {
-            return false;
-        }
-        if state.keybag.client_key_only {
-            return !actor_id.is_empty() && state.authorized_actors.contains(actor_id);
-        }
-        true
-    }
-
-    /// Returns whether the currently active scope is a `client_key_only` project vault.
-    pub(crate) fn is_active_scope_client_key_only(&self) -> bool {
-        let scope_id = active_scope();
-        let scopes = self.scopes.read().unwrap();
-        let Some(entry) = scopes.get(&scope_id) else {
-            return false;
-        };
-        let is_client_only = entry.state.lock().unwrap().keybag.client_key_only;
-        is_client_only
+        state.unlocked.is_some()
+            && !actor_id.is_empty()
+            && state.authorized_actors.contains(actor_id)
     }
 
     /// Returns the `UnlockedScope` handle for `scope_id`, or a typed `VaultLockedError` io::Error.
     pub(crate) fn unlocked_scope(&self, scope_id: &str) -> io::Result<Arc<UnlockedScope>> {
         let scopes = self.scopes.read().unwrap();
         let Some(entry) = scopes.get(scope_id) else {
-            return Err(locked_io_error(scope_id, scope_id != RENTAL_SCOPE));
+            return Err(locked_io_error(scope_id));
         };
         let state = entry.state.lock().unwrap();
         match &state.unlocked {
             Some(unlocked) => Ok(Arc::clone(unlocked)),
-            None => Err(locked_io_error(scope_id, state.keybag.client_key_only)),
+            None => Err(locked_io_error(scope_id)),
         }
     }
 
     /// Returns the `UnlockedScope` handle for the currently active task/thread scope.
     pub(crate) fn active_unlocked(&self) -> io::Result<Arc<UnlockedScope>> {
-        self.unlocked_scope(&active_scope())
+        let Some(scope) = current_scope() else {
+            return Err(missing_scope_io_error());
+        };
+        self.unlocked_scope(&scope)
     }
 
     /// Lists all currently unlocked scope IDs (used by `dispatch_loop` / `reclaim`).
@@ -1164,22 +1095,16 @@ impl SealedVaultManager {
             .collect()
     }
 
-    /// Returns lock/unlock status for every known scope, attaching the caller's ML-KEM-1024
-    /// wrapped slot ONLY for non-`client_key_only` scopes where the caller is registered.
-    pub(crate) fn scope_statuses(&self, caller_kem_key_id: Option<&str>) -> Vec<VaultScopeStatus> {
+    /// Returns lock/unlock status for every known scope (`{ scope, locked }`).
+    pub(crate) fn scope_statuses(&self) -> Vec<VaultScopeStatus> {
         let scopes = self.scopes.read().unwrap();
         let mut out: Vec<VaultScopeStatus> = scopes
             .values()
             .map(|entry| {
                 let state = entry.state.lock().unwrap();
-                let slot = caller_kem_key_id
-                    .and_then(|kid| state.keybag.slot_for_key_id(kid))
-                    .map(slot_to_wire);
                 VaultScopeStatus {
                     scope: state.keybag.scope_id.clone(),
                     locked: state.unlocked.is_none(),
-                    client_key_only: state.keybag.client_key_only,
-                    slot,
                 }
             })
             .collect();
@@ -1187,110 +1112,33 @@ impl SealedVaultManager {
         out
     }
 
-    /// Returns `(client_key_only, caller_slot)` for `scope_id` (used when building `423 Locked`).
-    pub(crate) fn locked_slot_info(
-        &self,
-        scope_id: &str,
-        caller_kem_key_id: Option<&str>,
-    ) -> (bool, Option<VaultWrappedSlot>) {
-        let scopes = self.scopes.read().unwrap();
-        let Some(entry) = scopes.get(scope_id) else {
-            return (scope_id != RENTAL_SCOPE, None);
-        };
-        let state = entry.state.lock().unwrap();
-        let slot = caller_kem_key_id
-            .and_then(|kid| state.keybag.slot_for_key_id(kid))
-            .map(slot_to_wire);
-        (state.keybag.client_key_only, slot)
-    }
-
-    /// Registers an authorized client's ML-KEM-1024 public key in `scope_id`'s keybag.
-    ///
-    /// Strictly a no-op (returns `Ok(false)`) when `client_key_only == true` or when the scope is
-    /// currently locked.
-    pub(crate) fn register_recipient(
-        &self,
-        scope_id: &str,
-        actor_id: &str,
-        kem_pk: &[u8],
-    ) -> io::Result<bool> {
-        let entry = {
-            let scopes = self.scopes.read().unwrap();
-            scopes.get(scope_id).cloned()
-        };
-        let Some(entry) = entry else {
-            return Ok(false);
-        };
-        let mut state = entry.state.lock().unwrap();
-        if state.keybag.client_key_only {
-            return Ok(false);
-        }
-        let Some(unlocked) = state.unlocked.as_ref() else {
-            return Ok(false);
-        };
-        let key_bytes = *unlocked.master_key();
-        let added = state
-            .keybag
-            .add_recipient(&key_bytes, kem_pk)
-            .map_err(vault_io_error)?;
-        let key_id = mlkem1024_key_id(kem_pk);
-        if !actor_id.is_empty() {
-            state.actor_kem_ids.insert(actor_id.to_owned(), key_id);
-        }
-        if added {
-            state
-                .keybag
-                .save(&entry.dir.join(KEYBAG_FILE))
-                .map_err(vault_io_error)?;
-        }
-        Ok(added)
-    }
-
-    /// Prunes ML-KEM-1024 slots belonging to Ed25519 actors no longer in `allowed_actor_ids`.
+    /// Prunes revoked actors from every scope's in-RAM `authorized_actors` set so revoked
+    /// devices immediately lose access to any scope they previously unlocked.
     pub(crate) fn prune_revoked_actors(&self, allowed_actor_ids: &HashSet<String>) {
-        let entry = {
-            let scopes = self.scopes.read().unwrap();
-            scopes.get(RENTAL_SCOPE).cloned()
+        let entries: Vec<Arc<ScopeEntry>> = {
+            self.scopes
+                .read()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect()
         };
-        let Some(entry) = entry else {
-            return;
-        };
-        let mut state = entry.state.lock().unwrap();
-        if state.keybag.client_key_only || state.actor_kem_ids.is_empty() {
-            return;
-        }
-        let revoked_kids: Vec<String> = state
-            .actor_kem_ids
-            .iter()
-            .filter(|(actor, _)| !allowed_actor_ids.contains(*actor))
-            .map(|(_, kid)| kid.clone())
-            .collect();
-        state
-            .actor_kem_ids
-            .retain(|actor, _| allowed_actor_ids.contains(actor));
-        let mut changed = false;
-        for kid in revoked_kids {
-            // Only remove if no other still-authorized actor shares the same KEM key_id.
-            if !state.actor_kem_ids.values().any(|other| other == &kid) {
-                changed |= state.keybag.remove_recipient(&kid);
-            }
-        }
-        if changed {
-            if let Err(err) = state.keybag.save(&entry.dir.join(KEYBAG_FILE)) {
-                tracing::warn!("failed updating worker keybag after actor revocation: {err}");
-            }
+        for entry in entries {
+            let mut state = entry.state.lock().unwrap();
+            state
+                .authorized_actors
+                .retain(|actor| allowed_actor_ids.contains(actor));
         }
     }
 
     /// Unlocks an existing scope (verifying `key_bytes` against `keybag.key_check_mac` in constant
-    /// time) or initializes a new scope (e.g., first unlock of `project:<opaque_id>`).
+    /// time) or initializes a new client-key-only scope (`project:<opaque_id>` or
+    /// `scratch:<opaque_id>`).
     pub(crate) fn unlock_scope(
         &self,
         scope_id: &str,
         key_bytes: [u8; 32],
-        client_key_only: bool,
         actor_id: &str,
-        caller_kem_pk: Option<&[u8]>,
     ) -> Result<VaultScopeResponse, UnlockError> {
         if let Err(msg) = validate_scope_id(scope_id) {
             return Err(UnlockError::InvalidScope(msg));
@@ -1316,46 +1164,16 @@ impl SealedVaultManager {
             if !actor_id.is_empty() {
                 state.authorized_actors.insert(actor_id.to_owned());
             }
-            if !state.keybag.client_key_only {
-                if let Some(pk) = caller_kem_pk {
-                    if let Ok(added) = state.keybag.add_recipient(&key_bytes, pk) {
-                        if !actor_id.is_empty() {
-                            state
-                                .actor_kem_ids
-                                .insert(actor_id.to_owned(), mlkem1024_key_id(pk));
-                        }
-                        if added {
-                            let _ = state.keybag.save(&entry.dir.join(KEYBAG_FILE));
-                        }
-                    }
-                }
-            }
             return Ok(VaultScopeResponse {
                 scope: scope_id.to_owned(),
                 locked: false,
-                client_key_only: state.keybag.client_key_only,
             });
         }
 
-        // First-time creation of a new scope (e.g. `project:<opaque_id>`).
-        let effective_client_key_only = if scope_id == RENTAL_SCOPE {
-            client_key_only
-        } else {
-            // Per-project scopes are ALWAYS client-key-only unless explicitly created otherwise,
-            // and never wrap to device keys when `client_key_only` is requested.
-            client_key_only || scope_id.starts_with("project:")
-        };
+        // First-time creation of a new scope (`project:<opaque_id>` or `scratch:<opaque_id>`).
         let dir = self.vault_root.join(scope_dir_hash(scope_id));
         create_private_dir(&dir).map_err(UnlockError::Io)?;
-        let mut keybag = WorkerKeybag::new(scope_id, &key_bytes, effective_client_key_only);
-        let mut actor_kem_ids = HashMap::new();
-        if !effective_client_key_only {
-            if let Some(pk) = caller_kem_pk {
-                if keybag.add_recipient(&key_bytes, pk).is_ok() && !actor_id.is_empty() {
-                    actor_kem_ids.insert(actor_id.to_owned(), mlkem1024_key_id(pk));
-                }
-            }
-        }
+        let keybag = WorkerKeybag::new(scope_id, &key_bytes);
         keybag
             .save(&dir.join(KEYBAG_FILE))
             .map_err(|e| UnlockError::Io(vault_io_error(e)))?;
@@ -1374,7 +1192,6 @@ impl SealedVaultManager {
             state: Mutex::new(ScopeEntryState {
                 keybag,
                 unlocked: Some(unlocked),
-                actor_kem_ids,
                 authorized_actors,
             }),
         });
@@ -1385,13 +1202,13 @@ impl SealedVaultManager {
         Ok(VaultScopeResponse {
             scope: scope_id.to_owned(),
             locked: false,
-            client_key_only: effective_client_key_only,
         })
     }
 
     /// Locks `scope_id`: refuses with `LockError::Busy` if any run in that scope is still
     /// non-terminal; otherwise flushes `journal.czvb1`, drops the in-memory SQLite `Connection`,
-    /// and zeroizes `K_scope` from worker RAM while preserving ciphertext + `keybag.json` on disk.
+    /// clears `authorized_actors`, and zeroizes `K_scope` from worker RAM while preserving
+    /// ciphertext + `keybag.json` on disk.
     pub(crate) fn lock_scope(&self, scope_id: &str) -> Result<VaultScopeResponse, LockError> {
         if let Err(msg) = validate_scope_id(scope_id) {
             return Err(LockError::InvalidScope(msg));
@@ -1404,7 +1221,6 @@ impl SealedVaultManager {
             return Err(LockError::NotFound);
         };
         let mut state = entry.state.lock().unwrap();
-        let client_key_only = state.keybag.client_key_only;
         if let Some(unlocked) = state.unlocked.as_ref() {
             let mut journal = unlocked.journal.lock().unwrap();
             if journal.has_nonterminal_runs().map_err(LockError::Io)? {
@@ -1418,7 +1234,6 @@ impl SealedVaultManager {
         Ok(VaultScopeResponse {
             scope: scope_id.to_owned(),
             locked: true,
-            client_key_only,
         })
     }
 
@@ -1563,7 +1378,7 @@ fn cleanup_stale_tmp_fragments(scope_dir: &Path) {
 mod tests {
     use super::*;
     use project_vault::wrap::{
-        MlKem1024Keypair, unwrap_key_mlkem1024, worker_scope_id_from_raw, worker_vault_key_from_raw,
+        scratch_scope_id, scratch_vault_key, worker_scope_id_from_raw, worker_vault_key_from_raw,
     };
 
     fn scan_dir_for_bytes(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
@@ -1605,12 +1420,14 @@ mod tests {
     }
 
     #[test]
-    fn sealed_journal_and_hmac_objects_survive_restart_and_lock_zeroizes_ram() {
+    fn sealed_journal_and_hmac_objects_survive_restart_and_boot_with_zero_ram_keys() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("engine");
 
-        let kem_a = MlKem1024Keypair::generate().unwrap();
-        let kem_b = MlKem1024Keypair::generate().unwrap();
+        let scratch_secret = [0x77u8; 32];
+        let worker_spki = [0x33u8; 32];
+        let scope_id = scratch_scope_id(&scratch_secret, &worker_spki).unwrap();
+        let scope_key = scratch_vault_key(&scratch_secret, &scope_id, &worker_spki).unwrap();
 
         let prompt_canary = b"CANARY_SECRET_PROMPT_NEBULA_CASTLE_998877";
         let input_canary = b"CANARY_SECRET_INPUT_IMAGE_BYTES_1122334455";
@@ -1624,11 +1441,18 @@ mod tests {
         let result_rel;
         {
             let mgr = SealedVaultManager::open(&root, false).unwrap();
-            assert!(!mgr.is_rental_locked());
-            assert!(mgr.register_recipient(RENTAL_SCOPE, "actor-a", kem_a.public_key()).unwrap());
-            assert!(mgr.register_recipient(RENTAL_SCOPE, "actor-b", kem_b.public_key()).unwrap());
+            // Fresh boot MUST start with zero scopes unlocked in RAM!
+            assert!(mgr.unlocked_scopes().is_empty());
+            assert!(mgr.is_scope_locked(&scope_id));
 
-            let scope = mgr.unlocked_scope(RENTAL_SCOPE).unwrap();
+            mgr.unlock_scope(&scope_id, *scope_key.as_bytes(), "actor-a")
+                .unwrap();
+            assert!(!mgr.is_scope_locked(&scope_id));
+            assert!(mgr.is_scope_accessible(&scope_id, "actor-a"));
+            // Actor B cannot piggyback on Actor A's unlocked scratch scope without proving K_scope!
+            assert!(!mgr.is_scope_accessible(&scope_id, "actor-b"));
+
+            let scope = mgr.unlocked_scope(&scope_id).unwrap();
             scope.seal_object(&input_obj, input_canary).unwrap();
             let (_, len, rel) = scope
                 .seal_result_stream("exec-1", 0, Cursor::new(result_canary))
@@ -1664,45 +1488,42 @@ mod tests {
         } // Drop flushes journal.czvb1 and zeroizes RAM keys while preserving ciphertext on disk!
 
         // Full disk audit: zero plaintext prompt/input/output bytes, zero raw sha256 filenames,
-        // zero plaintext SQLite/WAL/SHM files!
+        // zero plaintext SQLite/WAL/SHM files, zero key bytes!
         assert!(scan_dir_for_bytes(&root, prompt_canary).is_empty());
         assert!(scan_dir_for_bytes(&root, input_canary).is_empty());
         assert!(scan_dir_for_bytes(&root, result_canary).is_empty());
+        assert!(scan_dir_for_bytes(&root, scope_key.as_bytes()).is_empty());
         assert!(scan_dir_filenames(&root, &input_hex).is_empty());
         assert!(scan_dir_filenames(&root, ".sqlite3").is_empty());
         assert!(scan_dir_filenames(&root, "-wal").is_empty());
         assert!(scan_dir_filenames(&root, "-shm").is_empty());
 
-        // Simulated engine restart: boots LOCKED because keybag.json exists on disk!
+        // Simulated engine restart: boots LOCKED with zero keys in RAM!
         let mgr2 = SealedVaultManager::open(&root, false).unwrap();
-        assert!(mgr2.is_rental_locked());
-        assert!(mgr2.unlocked_scope(RENTAL_SCOPE).is_err());
+        assert!(mgr2.unlocked_scopes().is_empty());
+        assert!(mgr2.is_scope_locked(&scope_id));
+        assert!(mgr2.unlocked_scope(&scope_id).is_err());
 
-        // Client B fetches its ML-KEM-1024 wrapped slot, decapsulates K_rental, and unlocks!
-        let statuses = mgr2.scope_statuses(Some(&kem_b.key_id()));
-        let rental_status = statuses
+        let statuses = mgr2.scope_statuses();
+        let status = statuses
             .iter()
-            .find(|s| s.scope == RENTAL_SCOPE)
-            .expect("rental scope status");
-        assert!(rental_status.locked);
-        assert!(!rental_status.client_key_only);
-        let wire_slot = rental_status.slot.as_ref().expect("slot for device B");
-        let wrapped = WrappedSlot {
-            algorithm: wire_slot.algorithm.clone(),
-            key_id: wire_slot.key_id.clone(),
-            kem_ct_b64: wire_slot.kem_ct_b64.clone(),
-            nonce_b64: wire_slot.nonce_b64.clone(),
-            wrapped_b64: wire_slot.wrapped_b64.clone(),
-        };
-        let aad = WorkerKeybag::wrap_aad(RENTAL_SCOPE);
-        let recovered = unwrap_key_mlkem1024(&wrapped, kem_b.secret_key(), kem_b.public_key(), &aad)
-            .expect("ML-KEM-1024 unwrap by device B");
+            .find(|s| s.scope == scope_id)
+            .expect("persisted scratch scope status");
+        assert!(status.locked);
 
-        mgr2.unlock_scope(RENTAL_SCOPE, *recovered, false, "actor-b", Some(kem_b.public_key()))
-            .expect("unlock with recovered K_rental");
-        assert!(!mgr2.is_rental_locked());
+        // Wrong key rejected!
+        assert!(matches!(
+            mgr2.unlock_scope(&scope_id, [0x99u8; 32], "actor-a"),
+            Err(UnlockError::InvalidKey)
+        ));
 
-        let scope2 = mgr2.unlocked_scope(RENTAL_SCOPE).unwrap();
+        // Re-deriving K_scratch_worker_W unlocks cleanly and restores everything verbatim!
+        let recovered = scratch_vault_key(&scratch_secret, &scope_id, &worker_spki).unwrap();
+        mgr2.unlock_scope(&scope_id, *recovered.as_bytes(), "actor-a")
+            .expect("unlock with re-derived K_scratch_worker_W");
+        assert!(!mgr2.is_scope_locked(&scope_id));
+
+        let scope2 = mgr2.unlocked_scope(&scope_id).unwrap();
         assert_eq!(scope2.open_object(&input_obj).unwrap(), input_canary);
         let mut result_buf = Vec::new();
         let res_file = File::open(scope2.result_path(&result_rel)).unwrap();
@@ -1728,25 +1549,24 @@ mod tests {
         let root = dir.path().join("engine");
         let mgr = SealedVaultManager::open(&root, false).unwrap();
 
-        let kem_a = MlKem1024Keypair::generate().unwrap();
+        let worker_spki = [0x44u8; 32];
         let secret_1 = [0x11u8; 32];
         let secret_2 = [0x22u8; 32];
-        let scope_1 = worker_scope_id_from_raw(&secret_1, "project-alpha", 1).unwrap();
-        let key_1 = worker_vault_key_from_raw(&secret_1, &scope_1).unwrap();
-        let scope_2 = worker_scope_id_from_raw(&secret_2, "project-beta", 1).unwrap();
-        let key_2 = worker_vault_key_from_raw(&secret_2, &scope_2).unwrap();
+        let scope_1 = worker_scope_id_from_raw(&secret_1, "project-alpha", 1, &worker_spki).unwrap();
+        let key_1 =
+            worker_vault_key_from_raw(&secret_1, "project-alpha", 1, &scope_1, &worker_spki).unwrap();
+        let scope_2 = worker_scope_id_from_raw(&secret_2, "project-beta", 1, &worker_spki).unwrap();
+        let key_2 =
+            worker_vault_key_from_raw(&secret_2, "project-beta", 1, &scope_2, &worker_spki).unwrap();
 
-        mgr.unlock_scope(&scope_1, *key_1.as_bytes(), true, "actor-a", Some(kem_a.public_key()))
-            .unwrap();
-        mgr.unlock_scope(&scope_2, *key_2.as_bytes(), true, "actor-a", Some(kem_a.public_key()))
-            .unwrap();
+        // Legacy `__rental__` scope is strictly rejected!
+        assert!(matches!(
+            mgr.unlock_scope("__rental__", [0x55u8; 32], "actor-a"),
+            Err(UnlockError::InvalidScope(_))
+        ));
 
-        // Even if someone calls register_recipient on a client_key_only scope, slots MUST stay empty!
-        assert!(!mgr.register_recipient(&scope_2, "actor-a", kem_a.public_key()).unwrap());
-        let statuses = mgr.scope_statuses(Some(&kem_a.key_id()));
-        let s2 = statuses.iter().find(|s| s.scope == scope_2).unwrap();
-        assert!(s2.client_key_only);
-        assert!(s2.slot.is_none(), "client_key_only scope must NEVER wrap key to device KEM");
+        mgr.unlock_scope(&scope_1, *key_1.as_bytes(), "actor-a").unwrap();
+        mgr.unlock_scope(&scope_2, *key_2.as_bytes(), "actor-a").unwrap();
 
         // Another actor (actor-c) CANNOT access scope_2 even while actor-a has it unlocked!
         assert!(mgr.is_scope_accessible(&scope_2, "actor-a"));
@@ -1772,7 +1592,7 @@ mod tests {
 
         // Wrong key (Project 1's key) is rejected with InvalidKey!
         assert!(matches!(
-            mgr.unlock_scope(&scope_2, *key_1.as_bytes(), true, "actor-a", None),
+            mgr.unlock_scope(&scope_2, *key_1.as_bytes(), "actor-a"),
             Err(UnlockError::InvalidKey)
         ));
 
@@ -1781,8 +1601,9 @@ mod tests {
         assert!(scan_dir_filenames(&root, &p2_hex).is_empty());
 
         // Client B (different actor) with Project 2's secret unlocks scope_2 and reads exact data!
-        let key_2_client_b = worker_vault_key_from_raw(&secret_2, &scope_2).unwrap();
-        mgr.unlock_scope(&scope_2, *key_2_client_b.as_bytes(), true, "actor-b", None)
+        let key_2_client_b =
+            worker_vault_key_from_raw(&secret_2, "project-beta", 1, &scope_2, &worker_spki).unwrap();
+        mgr.unlock_scope(&scope_2, *key_2_client_b.as_bytes(), "actor-b")
             .unwrap();
         assert!(mgr.is_scope_accessible(&scope_2, "actor-b"));
         assert!(!mgr.is_scope_accessible(&scope_2, "actor-a"));

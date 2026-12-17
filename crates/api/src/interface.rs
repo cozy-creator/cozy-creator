@@ -10,23 +10,56 @@ pub use crate::custom_kernels::{
     CustomKernelBundle, CustomKernelFormat, CustomKernelFunctionSignature, CustomKernelParamType,
     WasmTrustTier,
 };
+pub use crate::package_manifest::{
+    LabelRule, ModuleArtifact, PackageKind, PackageManifest, PromptDialectProfile, PromptOutput,
+    PromptProfileSet, PromptSpec, RewriterSampling,
+};
 
-/// The member that lists the entrypoints, for a reader that rewrites the document.
+/// The member that lists the entrypoints/functions, for a reader that rewrites the document.
 pub const ENTRYPOINTS: &str = "entrypoints";
 
-/// Its format, `cozy.package.interface/<n>`; empty when it names none.
+/// Canonical `cozy.package/1` functions key.
+pub const FUNCTIONS: &str = "functions";
+
+/// Its format, `cozy.package/<n>` or `cozy.package.interface/<n>`; empty when it names none.
 pub fn format(document: &Value) -> &str {
-    document["format"].as_str().unwrap_or_default()
+    document["format"]
+        .as_str()
+        .or_else(|| document["schema"].as_str())
+        .unwrap_or_default()
 }
 
-/// Its App, `module:attribute`.
+/// First-party model family declared on a `cozy.package/1` manifest.
+pub fn family(document: &Value) -> Option<&str> {
+    document["family"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Minimum compatible `cozy` SemVer requirement declared on a `cozy.package/1` manifest.
+pub fn cozy_req(document: &Value) -> Option<&str> {
+    document["cozy"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Its App, `module:attribute` (legacy) or synthesized from `family` (`<family>:app`) / `module` (`wasm:app`).
 pub fn application(document: &Value) -> Option<&str> {
-    document["application"].as_str()
+    document["application"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
-/// Every entrypoint it declares, in its order.
+/// Every entrypoint/function it declares, in its order (reads `functions` in `cozy.package/1` or `entrypoints`).
 pub fn entrypoints(document: &Value) -> impl Iterator<Item = &Value> {
-    document[ENTRYPOINTS].as_array().into_iter().flatten()
+    let arr = document
+        .get(FUNCTIONS)
+        .and_then(Value::as_array)
+        .or_else(|| document.get(ENTRYPOINTS).and_then(Value::as_array));
+    arr.into_iter().flatten()
 }
 
 /// The entrypoint named `name`.
@@ -59,7 +92,7 @@ pub fn uses_custom_gpu_kernels(document: &Value) -> bool {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
         Some(_) => true,
     };
-    let bundles_trigger = match document.get("custom_kernel_bundles") {
+    let bundles_trigger = match document.get("kernels").or_else(|| document.get("custom_kernel_bundles")) {
         None | Some(Value::Null) => false,
         Some(Value::Array(items)) => !items.is_empty(),
         Some(_) => true,
@@ -67,20 +100,20 @@ pub fn uses_custom_gpu_kernels(document: &Value) -> bool {
     flag_triggers || bundles_trigger
 }
 
-/// Strictly parse top-level `custom_kernel_bundles`, failing closed on wrong-typed fields or
+/// Strictly parse top-level `kernels` / `custom_kernel_bundles`, failing closed on wrong-typed fields or
 /// malformed bundle entries (never silently dropping invalid entries).
 pub fn parse_custom_kernel_bundles(document: &Value) -> Result<Vec<CustomKernelBundle>, String> {
-    match document.get("custom_kernel_bundles") {
+    match document.get("kernels").or_else(|| document.get("custom_kernel_bundles")) {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => items
             .iter()
             .enumerate()
             .map(|(idx, raw)| {
                 CustomKernelBundle::deserialize(raw)
-                    .map_err(|err| format!("invalid custom_kernel_bundles[{idx}]: {err}"))
+                    .map_err(|err| format!("invalid kernels[{idx}]: {err}"))
             })
             .collect(),
-        Some(_) => Err("custom_kernel_bundles must be a JSON array".into()),
+        Some(_) => Err("kernels must be a JSON array".into()),
     }
 }
 
@@ -114,9 +147,17 @@ pub fn models(entry: &Value) -> &[Value] {
     entry["models"].as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-/// A model slot's path, `<entrypoint>.models.<param>`.
+/// A model slot's path (`<entrypoint>.models.<param>`) or short `slot` name (`cozy.package/1`).
 pub fn slot_path(slot: &Value) -> Option<&str> {
-    slot["path"].as_str()
+    slot["path"].as_str().or_else(|| slot["slot"].as_str())
+}
+
+/// A model slot's parameter name, whether written as `path: "<fn>.models.<param>"` or `slot: "<param>"`.
+pub fn slot_param(slot: &Value) -> Option<&str> {
+    if let Some(short) = slot["slot"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(short);
+    }
+    slot["path"].as_str()?.rsplit_once(".models.").map(|(_, p)| p)
 }
 
 /// Whether it never opens a GPU (`accelerator: false`).
@@ -127,8 +168,9 @@ pub fn cpu(entry: &Value) -> bool {
 /// One declared model slot: `<callable>.models.<param>`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Slot {
+    #[serde(default, deserialize_with = "or_default")]
     pub path: String,
-    #[serde(skip)]
+    #[serde(default, alias = "slot", deserialize_with = "or_default")]
     pub param: String,
     #[serde(default, deserialize_with = "or_default")]
     pub class: String,
@@ -173,7 +215,9 @@ impl Slot {
     /// `<callable>.models.<param>`.
     pub fn read(raw: &Value) -> Result<Self, String> {
         let mut slot = Self::deserialize(raw).map_err(|e| e.to_string())?;
-        slot.param = Self::param_of(&slot.path)?;
+        if slot.param.is_empty() {
+            slot.param = Self::param_of(&slot.path)?;
+        }
         Ok(slot)
     }
 
@@ -242,6 +286,16 @@ pub struct Interface {
     pub uses_custom_gpu_kernels: bool,
     /// Declared custom GPU kernel bundles for this package.
     pub custom_kernel_bundles: Vec<CustomKernelBundle>,
+    /// Declared builtin model family (`cozy.package/1`), if this is a first-party manifest-only package.
+    pub family: Option<String>,
+    /// Declared minimum compatible `cozy` SemVer requirement (`cozy.package/1`).
+    pub cozy: Option<String>,
+    /// Declared `.wasm` module artifact (`cozy.package/1`), if this package ships a WebAssembly component.
+    pub module: Option<ModuleArtifact>,
+    /// Named prompting profile sets keyed by set name -> dialect (`xs-251`).
+    pub prompting: BTreeMap<String, PromptProfileSet>,
+    /// Package-wide retired fields that fail loudly before warn-and-drop (Owner Rule #2).
+    pub retired_fields: BTreeMap<String, String>,
 }
 
 /// The entrypoint a package with recipes runs them through (`cozy model quantize`).
@@ -284,7 +338,11 @@ pub struct Callable {
     pub internal: bool,
     #[serde(default, deserialize_with = "or_default")]
     pub models: Vec<Slot>,
+    #[serde(default, deserialize_with = "or_default")]
     pub request: Struct,
+    /// Canonical `cozy.package/1` top-level field list (merged into `request.fields` during `checked()`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub fields: Vec<Field>,
     #[serde(default, deserialize_with = "or_default")]
     pub result: Struct,
     #[serde(default, deserialize_with = "or_default")]
@@ -305,6 +363,12 @@ pub struct Callable {
     /// `estimate=`: its size variables and its cost, as CEL over its request (cl-1286, `needs::Cost`). Null: none declared.
     #[serde(default)]
     pub estimate: Value,
+    /// Explicitly retired input fields that fail loudly with their configured refusal message (Owner Rule #2).
+    #[serde(default, deserialize_with = "or_default")]
+    pub retired_fields: BTreeMap<String, String>,
+    /// Named prompting profile set in [`Interface::prompting`] (`xs-251`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub prompting: Option<String>,
 }
 
 /// `@app.tool`: what a box of it is, beyond its types.
@@ -326,6 +390,12 @@ pub struct ToolDecl {
 pub struct Call {
     pub package: String,
     pub function: String,
+    /// Optional pinned release SemVer version (lockfile/digest pinning under `cozy.package/1`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub release: Option<String>,
+    /// Optional pinned release digest (`sha256:<64-hex>`) from `cozy.lock`.
+    #[serde(default, deserialize_with = "or_default")]
+    pub digest: Option<String>,
     /// Written only as false: it never opens a GPU.
     #[serde(default, deserialize_with = "or_default")]
     pub accelerator: Option<bool>,
@@ -545,8 +615,8 @@ pub enum Type {
     Struct(Box<Struct>),
     /// A file: `image`, `video`, `audio`, `latents` or `file`, by its hash.
     Asset(String),
-    /// Text and what it mentions, of these kinds of file.
-    Prompt(Vec<String>),
+    /// Text and what it mentions, with reference label rules and max count (`xs-253`).
+    Prompt(PromptSpec),
     /// A file of `kind` with its description, and the extras of the version it holds.
     Media { kind: String, extras: Box<Struct> },
     /// What a gesture fills: a take and where it's picked up.
@@ -572,20 +642,42 @@ impl PartialEq for Struct {
 }
 
 impl Interface {
-    /// Reads a card's `package_interface`. Only a document that is not an interface at all refuses.
+    /// Reads a card's `manifest` (`cozy.package/1`) or legacy `package_interface` (`cozy.package.interface/1`).
+    /// Only a document that is neither refuses.
     pub fn parse(document: &Value) -> Result<Self, String> {
         let format = format(document);
-        if !format.starts_with("cozy.package.interface/") {
-            return Err(format!("not a package interface (format {format:?})"));
+        if !format.starts_with("cozy.package/") && !format.starts_with("cozy.package.interface/") {
+            return Err(format!("not a package manifest/interface (format {format:?})"));
         }
-        let mut out = Self::default();
+        let mut out = Self {
+            family: family(document).map(str::to_owned),
+            cozy: cozy_req(document).map(str::to_owned),
+            module: document
+                .get("module")
+                .and_then(|v| serde_json::from_value::<ModuleArtifact>(v.clone()).ok()),
+            prompting: crate::package_manifest::extract_prompting(document),
+            retired_fields: document
+                .get("retired_fields")
+                .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+                .unwrap_or_default(),
+            ..Self::default()
+        };
         for raw in entrypoints(document) {
             let name = name(raw).unwrap_or_default().to_owned();
             match Callable::deserialize(raw).map_err(|e| e.to_string()) {
-                Ok(callable) => match callable.checked() {
-                    Ok(callable) => out.callables.push(callable),
-                    Err(why) => out.unavailable.push((name, why)),
-                },
+                Ok(mut callable) => {
+                    // Inherit package-level retired fields when not overridden per-function.
+                    for (k, v) in &out.retired_fields {
+                        callable
+                            .retired_fields
+                            .entry(k.clone())
+                            .or_insert_with(|| v.clone());
+                    }
+                    match callable.checked() {
+                        Ok(callable) => out.callables.push(callable),
+                        Err(why) => out.unavailable.push((name, why)),
+                    }
+                }
                 Err(why) => out.unavailable.push((name, why)),
             }
         }
@@ -664,8 +756,15 @@ impl Interface {
 
 impl Callable {
     fn checked(mut self) -> Result<Self, String> {
+        if self.request.fields.is_empty() && !self.fields.is_empty() {
+            self.request.fields = std::mem::take(&mut self.fields);
+        }
         let prefix = format!("{}.models.", self.name);
         for slot in &mut self.models {
+            if slot.path.is_empty() && !slot.param.is_empty() {
+                slot.path = format!("{prefix}{}", slot.param);
+                continue;
+            }
             match slot.path.strip_prefix(&prefix) {
                 Some(param) if !param.is_empty() && !param.contains('.') => {
                     slot.param = param.to_owned()
@@ -679,7 +778,9 @@ impl Callable {
             }
         }
         for slot in self.calls.iter_mut().flat_map(|call| &mut call.models) {
-            slot.param = Slot::param_of(&slot.path)?;
+            if slot.param.is_empty() {
+                slot.param = Slot::param_of(&slot.path)?;
+            }
         }
         Ok(self)
     }
@@ -760,8 +861,20 @@ impl Type {
         if let Some(kind) = object.get("asset") {
             return Type::Asset(kind.as_str().unwrap_or("file").to_owned());
         }
-        if let Some(Value::Array(kinds)) = object.get("prompt") {
-            return Type::Prompt(kinds.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+        if let Some(prompt_val) = object.get("prompt") {
+            match prompt_val {
+                Value::Array(kinds) => {
+                    return Type::Prompt(PromptSpec::from_kinds(
+                        kinds.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+                    ));
+                }
+                Value::Object(_) => {
+                    if let Ok(spec) = serde_json::from_value::<PromptSpec>(prompt_val.clone()) {
+                        return Type::Prompt(spec);
+                    }
+                }
+                _ => {}
+            }
         }
         if let Some(kind) = object.get("media").and_then(Value::as_str) {
             let extras = Struct::deserialize(Value::Object(object.clone())).unwrap_or_default();

@@ -49,9 +49,9 @@ use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManife
 
 pub use crate::reference::{
     MAX_PIXELS, MAX_REFERENCE_ASPECT, MAX_REFERENCES, MAX_SIDE, MIN_PIXELS, MIN_SIDE,
-    MULTI_REFERENCE_PIXELS, MentionRewriteResult, ReferencePrepPlan, SINGLE_REFERENCE_PIXELS,
-    UPSCALE_PROMPT, center_crop_rgb, fit_canvas_size, plan_reference_prep, prepare_reference_rgb,
-    prepare_reference_size, resize_rgb_lanczos, rewrite_prompt_mentions, validate_canvas_size,
+    MULTI_REFERENCE_PIXELS, ReferencePrepPlan, SINGLE_REFERENCE_PIXELS, UPSCALE_PROMPT,
+    center_crop_rgb, fit_canvas_size, plan_reference_prep, prepare_reference_rgb,
+    prepare_reference_size, resize_rgb_lanczos, validate_canvas_size,
 };
 pub use strassen::scheduler::FLUX2_TURBO_SIGMAS;
 

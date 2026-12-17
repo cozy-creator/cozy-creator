@@ -45,14 +45,19 @@ export type Rent = Omit<Extract<NewMachine, { kind: "rent" }>, "kind">
  *  read of the whole project began; a read of some of its boxes says nothing of the others (`began` is that read's). */
 export type Project = ProjectState & { began?: number; wholeBegan?: number; entities?: Entity[]; headsOf?: Record<string, string[]> }
 
-/** What the page reads of a target's `interface` (`cozy.package.interface/1`), which the API sends as JSON. */
+/** A callable function declared by `cozy.package/1` (`functions`) or legacy `cozy.package.interface/1` (`entrypoints`). */
+export interface TargetFunction {
+  name: string
+  description?: string
+  summary?: string
+  models?: { slot?: string; path?: string; default?: string }[]
+  assets?: { parameter: string; kinds?: { kind: string; media_types?: string[]; max_count?: number }[] }
+}
+
+/** What the page reads of a target's `interface` (`cozy.package/1` or legacy `cozy.package.interface/1`), which the API sends as JSON. */
 export interface TargetInterface {
-  entrypoints?: {
-    name: string
-    description?: string
-    models?: { path: string; default?: string }[]
-    assets?: { parameter: string; kinds?: { kind: string; media_types?: string[]; max_count?: number }[] }
-  }[]
+  functions?: TargetFunction[]
+  entrypoints?: TargetFunction[]
 }
 
 /** What the page reads of a target's `request` schema (`--describe --json`), JSON too. */

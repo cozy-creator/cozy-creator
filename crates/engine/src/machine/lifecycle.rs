@@ -517,19 +517,19 @@ struct Lease {
 }
 
 /// The keys of the kept lease; none when there is none.
-pub(crate) fn kept_lease(state: &std::path::Path) -> Vec<ed25519_dalek::VerifyingKey> {
+pub(crate) fn kept_lease(state: &std::path::Path) -> Vec<api::machine::capability::MlDsa65VerifyingKey> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     let Ok(raw) = std::fs::read(state.join("lease.json")) else { return vec![] };
     let Ok(lease) = serde_json::from_slice::<Lease>(&raw) else { return vec![] };
     (lease.keys.iter())
-        .filter_map(|key| URL_SAFE_NO_PAD.decode(key).ok()?.try_into().ok())
-        .filter_map(|raw: [u8; 32]| ed25519_dalek::VerifyingKey::from_bytes(&raw).ok())
+        .filter_map(|key| URL_SAFE_NO_PAD.decode(key).ok())
+        .filter_map(|raw| api::machine::capability::MlDsa65VerifyingKey::from_bytes(&raw).ok())
         .collect()
 }
 
-fn keep_lease(state: &std::path::Path, keys: &[ed25519_dalek::VerifyingKey]) {
+fn keep_lease(state: &std::path::Path, keys: &[api::machine::capability::MlDsa65VerifyingKey]) {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let lease = Lease { keys: keys.iter().map(|key| URL_SAFE_NO_PAD.encode(key.to_bytes())).collect() };
+    let lease = Lease { keys: keys.iter().map(|key| URL_SAFE_NO_PAD.encode(key.as_bytes())).collect() };
     let written = serde_json::to_vec(&lease)
         .map_err(io::Error::from)
         .and_then(|raw| super::identity::write_atomic(&state.join("lease.json"), &raw, 0o600));

@@ -1,17 +1,17 @@
 //! A machine's workload identity at a Hub (cl-675): AuthKit's jwt-bearer grant (RFC 7523) with a
 //! capability the owner's device key signed for the machine's key, and DPoP (RFC 9449) binding
-//! every token to that key. The key is made in memory and never written.
+//! every token to that key. Pure post-quantum NIST FIPS 204 `ML-DSA-65` (zero ECC), kept in
+//! memory only and never written.
 use aws_lc_rs::{
     digest::{SHA256, digest},
     rand::{SecureRandom, SystemRandom},
-    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::Serialize;
 use reqwest::{
     Url,
     header::{AGE, DATE, HeaderMap, HeaderName},
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -19,26 +19,30 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::hub::{Client, Error, types::WorkloadToken};
+use crate::{
+    hub::{Client, Error, types::WorkloadToken},
+    machine::capability::MlDsa65Keypair,
+};
 
 /// The OAuth client every machine redeems capabilities as (external TensorHub AuthKit `WorkloadClient`).
 pub(crate) const CLIENT: &str = "tensord";
 const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
-/// A P-256 key: what a machine's capabilities bind (`cnf.jkt`) and its tokens prove.
+/// An ephemeral `ML-DSA-65` key: what a machine's capabilities bind (`cnf.jkt`) and its tokens prove.
 pub struct WorkloadKey {
-    key: EcdsaKeyPair,
+    key: MlDsa65Keypair,
     jwk: Jwk,
     thumbprint: String,
 }
 
-/// A P-256 public key as a proof's header carries it: kty, crv, x and y only.
+/// An `ML-DSA-65` public key as a proof's header carries it (`draft-ietf-cose-dilithium` /
+/// `AKP` JWK: `kty`, `alg`, and unpadded base64url `pub`).
 #[derive(Serialize)]
 pub(crate) struct Jwk {
     kty: &'static str,
-    crv: &'static str,
-    x: String,
-    y: String,
+    alg: &'static str,
+    #[serde(rename = "pub")]
+    pub_key: String,
 }
 
 /// A JWS protected header (RFC 7515), its members in this order.
@@ -54,7 +58,11 @@ pub(crate) struct Header<'a> {
 
 /// `header.claims.signature` (JWS compact serialization), each part unpadded base64url;
 /// `sign` signs the first two as they are joined.
-pub(crate) fn jws(header: &Header<'_>, claims: &Value, sign: impl FnOnce(&[u8]) -> Vec<u8>) -> String {
+pub(crate) fn jws(
+    header: &Header<'_>,
+    claims: &Value,
+    sign: impl FnOnce(&[u8]) -> Vec<u8>,
+) -> String {
     fn part(value: &impl Serialize) -> String {
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(value).expect("a JWS part serializes"))
     }
@@ -66,23 +74,25 @@ pub(crate) fn jws(header: &Header<'_>, claims: &Value, sign: impl FnOnce(&[u8]) 
 }
 
 impl WorkloadKey {
-    /// A new key, in memory only.
+    /// A new `ML-DSA-65` key, in memory only.
     pub fn generate() -> Self {
-        let random = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &random).expect("a P-256 key");
-        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).expect("a P-256 key");
-        // The uncompressed point: 0x04, x, y.
-        let point = key.public_key().as_ref();
+        let key = MlDsa65Keypair::generate().expect("an ML-DSA-65 workload key");
         let jwk = Jwk {
-            kty: "EC",
-            crv: "P-256",
-            x: URL_SAFE_NO_PAD.encode(&point[1..33]),
-            y: URL_SAFE_NO_PAD.encode(&point[33..65]),
+            kty: "AKP",
+            alg: "ML-DSA-65",
+            pub_key: URL_SAFE_NO_PAD.encode(key.public_key()),
         };
-        // RFC 7638: the required members, in lexicographic order, without whitespace.
-        let members = format!(r#"{{"crv":"{}","kty":"{}","x":"{}","y":"{}"}}"#, jwk.crv, jwk.kty, jwk.x, jwk.y);
+        // RFC 7638 thumbprint: required AKP members in lexicographic order, without whitespace.
+        let members = format!(
+            r#"{{"alg":"{}","kty":"{}","pub":"{}"}}"#,
+            jwk.alg, jwk.kty, jwk.pub_key
+        );
         let thumbprint = URL_SAFE_NO_PAD.encode(digest(&SHA256, members.as_bytes()));
-        Self { key, jwk, thumbprint }
+        Self {
+            key,
+            jwk,
+            thumbprint,
+        }
     }
 
     /// The RFC 7638 thumbprint, unpadded base64url.
@@ -91,10 +101,14 @@ impl WorkloadKey {
     }
 
     fn sign(&self, typ: &str, claims: &Value) -> String {
-        let header = Header { typ, alg: "ES256", jwk: Some(&self.jwk), kid: None };
+        let header = Header {
+            typ,
+            alg: "ML-DSA-65",
+            jwk: Some(&self.jwk),
+            kid: None,
+        };
         jws(&header, claims, |signed| {
-            let signature = self.key.sign(&SystemRandom::new(), signed).expect("ES256 signs");
-            signature.as_ref().to_vec()
+            self.key.sign(signed).expect("ML-DSA-65 signs")
         })
     }
 
@@ -129,27 +143,51 @@ impl Client {
             .authorization_servers
             .first()
             .ok_or_else(|| Error::Answer("the Hub names no authorization server".into()))?;
-        let url = format!("{}/.well-known/oauth-authorization-server", issuer.trim_end_matches('/'));
-        tensorfs::fetch::check_url(&url).await.map_err(|e| Error::Answer(e.detail))?;
-        let response = self.http().get(url).send().await.map_err(|e| Error::unanswered(&e))?;
+        let url = format!(
+            "{}/.well-known/oauth-authorization-server",
+            issuer.trim_end_matches('/')
+        );
+        tensorfs::fetch::check_url(&url)
+            .await
+            .map_err(|e| Error::Answer(e.detail))?;
+        let response = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| Error::unanswered(&e))?;
         observe(response.url(), response.headers());
         if !response.status().is_success() {
             return Err(Error::refused(response).await);
         }
-        let metadata: Value = response.json().await.map_err(|e| Error::Answer(e.to_string()))?;
+        let metadata: Value = response
+            .json()
+            .await
+            .map_err(|e| Error::Answer(e.to_string()))?;
         let endpoint = metadata["token_endpoint"]
             .as_str()
             .filter(|endpoint| !endpoint.is_empty())
             .map(str::to_owned)
-            .ok_or_else(|| Error::Answer("the authorization server names no token endpoint".into()))?;
-        tensorfs::fetch::check_url(&endpoint).await.map_err(|e| Error::Answer(e.detail))?;
+            .ok_or_else(|| {
+                Error::Answer("the authorization server names no token endpoint".into())
+            })?;
+        tensorfs::fetch::check_url(&endpoint)
+            .await
+            .map_err(|e| Error::Answer(e.detail))?;
         Ok(endpoint)
     }
 
     /// `capability` redeemed at `token_endpoint` for a token bound to `key`. A proof refused on a
     /// clock its answer corrected is made again, once, in the Hub's time.
-    pub async fn redeem(&self, key: &WorkloadKey, token_endpoint: &str, capability: &str) -> Result<WorkloadToken, Error> {
-        tensorfs::fetch::check_url(token_endpoint).await.map_err(|e| Error::Answer(e.detail))?;
+    pub async fn redeem(
+        &self,
+        key: &WorkloadKey,
+        token_endpoint: &str,
+        capability: &str,
+    ) -> Result<WorkloadToken, Error> {
+        tensorfs::fetch::check_url(token_endpoint)
+            .await
+            .map_err(|e| Error::Answer(e.detail))?;
         let mut again = true;
         loop {
             let signed_at = hub_now(token_endpoint);
@@ -166,13 +204,19 @@ impl Client {
             let response = request.send().await.map_err(|e| Error::unanswered(&e))?;
             observe(response.url(), response.headers());
             let status = response.status().as_u16();
-            let body: Value = response.json().await.map_err(|e| Error::Answer(e.to_string()))?;
+            let body: Value = response
+                .json()
+                .await
+                .map_err(|e| Error::Answer(e.to_string()))?;
             if status == 200 {
                 return serde_json::from_value(body).map_err(|e| Error::Answer(e.to_string()));
             }
             let text = |name: &str| body[name].as_str().unwrap_or_default().to_owned();
             let (error, reason) = (text("error"), text("reason"));
-            if std::mem::take(&mut again) && error == "invalid_dpop_proof" && hub_now(token_endpoint).abs_diff(signed_at) > SKEWED_S as u64 {
+            if std::mem::take(&mut again)
+                && error == "invalid_dpop_proof"
+                && hub_now(token_endpoint).abs_diff(signed_at) > SKEWED_S as u64
+            {
                 continue;
             }
             return Err(Error::Hub {
@@ -202,7 +246,9 @@ pub(crate) fn observe(url: &Url, headers: &HeaderMap) {
     let Some(date) = text(DATE).and_then(parse_http_date) else {
         return;
     };
-    let age = text(AGE).and_then(|age| age.trim().parse::<i64>().ok()).unwrap_or(0);
+    let age = text(AGE)
+        .and_then(|age| age.trim().parse::<i64>().ok())
+        .unwrap_or(0);
     let hub = date.as_second().max(0) + age;
     let ahead = hub - local_now() as i64;
     let origin = url.origin().ascii_serialization();
@@ -214,8 +260,6 @@ pub(crate) fn observe(url: &Url, headers: &HeaderMap) {
 }
 
 /// Parses an RFC 9110 §5.6.7 HTTP-date (`IMF-fixdate`, obsolete `rfc850-date`, or `asctime-date`).
-/// Obsolete two-digit years use `jiff`'s deterministic `%y` window (`1970–2068` after the epoch
-/// check) rather than consulting the local clock this function helps correct.
 fn parse_http_date(value: &str) -> Option<jiff::Timestamp> {
     const FORMATS: [&str; 3] = [
         "%a, %d %b %Y %H:%M:%S GMT",
@@ -236,13 +280,17 @@ fn parse_http_date(value: &str) -> Option<jiff::Timestamp> {
 
 /// Now on the clock of the Hub that serves `url`; this host's until that Hub has answered.
 fn hub_now(url: &str) -> u64 {
-    let origin = Url::parse(url).map(|url| url.origin().ascii_serialization()).unwrap_or_default();
+    let origin = Url::parse(url)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_default();
     let ahead = AHEAD.lock().unwrap().get(&origin).copied().unwrap_or(0);
     local_now().saturating_add_signed(ahead)
 }
 
 fn local_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// 128 random bits, unpadded base64url.
@@ -254,20 +302,57 @@ pub(crate) fn jti() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_http_date;
+    use super::{WorkloadKey, parse_http_date};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    #[test]
+    fn workload_key_signs_verifiable_mldsa65_dpop_jws() {
+        let wk = WorkloadKey::generate();
+        let proof = wk.proof("POST", "https://hub.example/oauth/token", None);
+        let parts: Vec<&str> = proof.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["alg"], "ML-DSA-65");
+        assert_eq!(header["typ"], "dpop+jwt");
+        assert_eq!(header["jwk"]["kty"], "AKP");
+        assert_eq!(header["jwk"]["alg"], "ML-DSA-65");
+        let sig = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        assert_eq!(sig.len(), crate::machine::capability::ML_DSA_65_SIGNATURE_BYTES);
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        wk.key
+            .verifying_key()
+            .verify_strict(signing_input.as_bytes(), &sig)
+            .expect("ML-DSA-65 DPoP proof verifies");
+    }
 
     #[test]
     fn parses_rfc9110_http_date_formats() {
-        // Canonical RFC 9110 §5.6.7 examples all represent 1994-11-06T08:49:37Z.
         const EXPECTED: i64 = 784_111_777;
-        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").map(|ts| ts.as_second()), Some(EXPECTED));
-        assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT").map(|ts| ts.as_second()), Some(EXPECTED));
-        assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994").map(|ts| ts.as_second()), Some(EXPECTED));
-        // Two-digit day in asctime and modern 20xx RFC 850 year.
-        assert_eq!(parse_http_date("Wed Nov 16 08:49:37 1994").map(|ts| ts.as_second()), Some(784_975_777));
-        assert_eq!(parse_http_date("Monday, 07-Dec-26 19:44:49 GMT").map(|ts| ts.as_second()), Some(1_796_672_689));
-        // Trims surrounding HTTP OWS.
-        assert_eq!(parse_http_date("  Sun, 06 Nov 1994 08:49:37 GMT  ").map(|ts| ts.as_second()), Some(EXPECTED));
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").map(|ts| ts.as_second()),
+            Some(EXPECTED)
+        );
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT").map(|ts| ts.as_second()),
+            Some(EXPECTED)
+        );
+        assert_eq!(
+            parse_http_date("Sun Nov  6 08:49:37 1994").map(|ts| ts.as_second()),
+            Some(EXPECTED)
+        );
+        assert_eq!(
+            parse_http_date("Wed Nov 16 08:49:37 1994").map(|ts| ts.as_second()),
+            Some(784_975_777)
+        );
+        assert_eq!(
+            parse_http_date("Monday, 07-Dec-26 19:44:49 GMT").map(|ts| ts.as_second()),
+            Some(1_796_672_689)
+        );
+        assert_eq!(
+            parse_http_date("  Sun, 06 Nov 1994 08:49:37 GMT  ").map(|ts| ts.as_second()),
+            Some(EXPECTED)
+        );
     }
 
     #[test]
