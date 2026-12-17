@@ -1194,11 +1194,11 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Checkout pinned NVIDIA CUTLASS
+      - name: Checkout pinned NVIDIA CUTLASS (v4.9.0)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: NVIDIA/cutlass
-          ref: 098de2a652cf8f00fd70b2df54051c7eccbb855a
+          ref: 0383f97e16189dd5872503395e2f9be7dcf26c3f
           path: third_party/cutlass
           fetch-depth: 1
           persist-credentials: false
@@ -1245,10 +1245,17 @@ jobs:
               strassen_int8_gemv
               strassen_window_attention_na3d
               strassen_na3d
+              strassen_ck_adaln_bf16
+              strassen_ck_rms_adaln_bf16
+              strassen_ck_group_norm_pad3d_workspace_bytes
+              strassen_ck_group_norm_stats3d
+              strassen_ck_group_norm_pad3d
+              strassen_ck_cutlass_conv3d_fp16
             )
             if [ "$sm" != "103" ]; then
               required_syms+=(
                 cozy_int8_mma_sync_gemm
+                strassen_ck_int8_gemm
                 strassen_w4a8_gemm
                 strassen_conv8
                 strassen_attn_sol_workspace_bytes
@@ -1342,11 +1349,11 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Checkout pinned NVIDIA CUTLASS
+      - name: Checkout pinned NVIDIA CUTLASS (v4.9.0)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: NVIDIA/cutlass
-          ref: 098de2a652cf8f00fd70b2df54051c7eccbb855a
+          ref: 0383f97e16189dd5872503395e2f9be7dcf26c3f
           path: third_party/cutlass
           fetch-depth: 1
           persist-credentials: false
@@ -1451,6 +1458,7 @@ jobs:
               "strassen_fp8_quantize",
               "strassen_int8_gemv",
               "cozy_int8_mma_sync_gemm",
+              "strassen_ck_int8_gemm",
               "strassen_w4a8_gemm",
               "strassen_conv8",
               "strassen_attn_sol_workspace_bytes",
@@ -1459,7 +1467,13 @@ jobs:
               "strassen_window_attention_na3d",
               "strassen_na3d",
               "strassen_comfy_kitchen_sol_bf16",
-              "strassen_comfy_kitchen_sage_int8_bf16"
+              "strassen_comfy_kitchen_sage_int8_bf16",
+              "strassen_ck_adaln_bf16",
+              "strassen_ck_rms_adaln_bf16",
+              "strassen_ck_group_norm_pad3d_workspace_bytes",
+              "strassen_ck_group_norm_stats3d",
+              "strassen_ck_group_norm_pad3d",
+              "strassen_ck_cutlass_conv3d_fp16"
             )
             if ($Sm -eq "120" -or $Sm -eq "121") {
               $RequiredSyms += @(

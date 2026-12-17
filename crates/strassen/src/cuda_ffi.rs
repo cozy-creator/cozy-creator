@@ -6905,6 +6905,8 @@ impl StrassenKernelOps {
     }
 
     /// Execute `cozy-runtime` SM80+ `int8.convrot` MMA GEMM `out[m, n] = (q @ w^T) * scales * w_scale`.
+    /// When `STRASSEN_CK_INT8_GEMM=1` is set and the sidecar exports `strassen_ck_int8_gemm`,
+    /// dispatches to `comfy-kitchen v0.2.44` `ops/cutlass_gemm_int8.cu` (#351) first.
     #[allow(clippy::too_many_arguments)]
     pub fn int8_mma_sync_gemm(
         &self,
@@ -6921,37 +6923,17 @@ impl StrassenKernelOps {
         workspace: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<()> {
-        let func = self.sidecar.quant().int8_mma_sync_gemm.ok_or_else(|| {
-            Error::Kernel(
-                "loaded sidecar does not export cozy_int8_mma_sync_gemm; rebuild with COZY_RUNTIME_DIR + CUTLASS_DIR"
-                    .into(),
-            )
-        })?;
-        // SAFETY: Caller supplies valid INT8/F32/BF16 device pointers, workspace, and live stream.
-        check_cu("cozy_int8_mma_sync_gemm", unsafe {
-            func(
-                q as *const i8,
-                w as *const i8,
-                scales as *const f32,
-                w_scale as *const f32,
-                std::ptr::null(),
-                out as *mut c_void,
-                ldo,
-                false,
-                m,
-                n,
-                k,
-                sms,
-                -1,
-                workspace.ptr() as *mut c_void,
-                workspace.bytes(),
-                stream.raw(),
-            )
-        })
+        self.int8_mma_sync_gemm_with_bias(
+            q, w, scales, w_scale, None, out, ldo, false, m, n, k, sms, -1, workspace, stream,
+        )
     }
 
-    /// Execute `cozy-runtime` SM80+ `int8.convrot` MMA GEMM with optional row-broadcast bias:
+    /// Execute SM80+ `int8.convrot` MMA GEMM with optional row-broadcast bias:
     /// `out[m, n] = (q[m, k] @ w[n, k]^T) * scales[m] * w_scale[n] + bias[n]`.
+    ///
+    /// Set `STRASSEN_CK_INT8_GEMM=1` to route through `comfy-kitchen v0.2.44`
+    /// `ops/cutlass_gemm_int8.cu` (`strassen_ck_int8_gemm`, #351 L2 `prefer_bands`/`cache_band`
+    /// swizzle) for A/B benchmarking against `cozy_int8_mma_sync_gemm` (`gemm_sm80.cu`).
     #[allow(clippy::too_many_arguments)]
     pub fn int8_mma_sync_gemm_with_bias(
         &self,
@@ -6971,13 +6953,43 @@ impl StrassenKernelOps {
         workspace: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<()> {
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        if ck_int8_gemm_enabled()
+            && let Some(ck_func) = self.sidecar.quant().ck_int8_gemm
+        {
+            // SAFETY: Caller supplies valid INT8/F32/FP16-or-BF16 device pointers and live stream.
+            let rc = unsafe {
+                ck_func(
+                    q as *const i8,
+                    w as *const i8,
+                    scales as *const f32,
+                    w_scale as *const f32,
+                    bias_ptr,
+                    out as *mut c_void,
+                    ldo,
+                    out_half,
+                    m,
+                    n,
+                    k,
+                    config,
+                    stream.raw(),
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            // Fall back to `cozy_int8_mma_sync_gemm` only when upstream declined the shape/config
+            // (`cudaErrorNotSupported == 801`); propagate real CUDA launch errors.
+            if rc != 801 {
+                return check_cu("strassen_ck_int8_gemm", rc);
+            }
+        }
         let func = self.sidecar.quant().int8_mma_sync_gemm.ok_or_else(|| {
             Error::Kernel(
                 "loaded sidecar does not export cozy_int8_mma_sync_gemm; rebuild with COZY_RUNTIME_DIR + CUTLASS_DIR"
                     .into(),
             )
         })?;
-        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
         // SAFETY: Caller supplies valid INT8/F32/BF16 device pointers, workspace, and live stream.
         check_cu("cozy_int8_mma_sync_gemm", unsafe {
             func(
@@ -10178,6 +10190,377 @@ impl StrassenKernelOps {
         })
     }
 
+    /// Returns `true` if the loaded sidecar exports `comfy-kitchen v0.2.44` `ops/adaln.cu`
+    /// (`strassen_ck_adaln_bf16` and `strassen_ck_rms_adaln_bf16`).
+    #[inline]
+    pub fn has_ck_adaln_bf16(&self) -> bool {
+        let ew = self.ew();
+        ew.ck_adaln_bf16.is_some() && ew.ck_rms_adaln_bf16.is_some()
+    }
+
+    /// Execute `comfy-kitchen v0.2.44` `ops/adaln.cu` fused BF16 LayerNorm AdaLN (#349):
+    /// `out[r, c] = LayerNorm(x[r], eps)[c] * (1 + scale[r / scale_group, c]) + shift[r / shift_group, c]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ck_adaln_bf16(
+        &self,
+        x: CuDevicePtr,
+        scale: CuDevicePtr,
+        shift: CuDevicePtr,
+        out: CuDevicePtr,
+        n_rows: i64,
+        dim: i64,
+        scale_group: i64,
+        shift_group: i64,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().ck_adaln_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_ck_adaln_bf16; rebuild with --comfy-kitchen-dir"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid contiguous BF16 device buffers matching `(n_rows, dim)` and groups.
+        check_cu("strassen_ck_adaln_bf16", unsafe {
+            func(
+                x as *const c_void,
+                scale as *const c_void,
+                shift as *const c_void,
+                out as *mut c_void,
+                n_rows,
+                dim,
+                scale_group,
+                shift_group,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Execute `comfy-kitchen v0.2.44` `ops/adaln.cu` fused BF16 RMSNorm AdaLN (#349):
+    /// `out[r, c] = RMSNorm(x[r], eps)[c] * (1 + scale[r / scale_group, c]) + shift[r / shift_group, c]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ck_rms_adaln_bf16(
+        &self,
+        x: CuDevicePtr,
+        scale: CuDevicePtr,
+        shift: CuDevicePtr,
+        out: CuDevicePtr,
+        n_rows: i64,
+        dim: i64,
+        scale_group: i64,
+        shift_group: i64,
+        eps: f32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.ew().ck_rms_adaln_bf16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_ck_rms_adaln_bf16; rebuild with --comfy-kitchen-dir"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid contiguous BF16 device buffers matching `(n_rows, dim)` and groups.
+        check_cu("strassen_ck_rms_adaln_bf16", unsafe {
+            func(
+                x as *const c_void,
+                scale as *const c_void,
+                shift as *const c_void,
+                out as *mut c_void,
+                n_rows,
+                dim,
+                scale_group,
+                shift_group,
+                eps,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Returns `true` if the loaded sidecar exports `comfy-kitchen v0.2.44` `ops/group_norm_pad3d.cu`.
+    #[inline]
+    pub fn has_ck_group_norm_pad3d(&self) -> bool {
+        let q = self.sidecar.quant();
+        q.ck_group_norm_pad3d_workspace_bytes.is_some()
+            && q.ck_group_norm_stats3d.is_some()
+            && q.ck_group_norm_pad3d.is_some()
+    }
+
+    /// Query deterministic workspace bytes for `comfy-kitchen v0.2.44` `ops/group_norm_pad3d.cu`.
+    pub fn ck_group_norm_pad3d_workspace_bytes(
+        &self,
+        batch: i32,
+        channels: i32,
+        t_in: i32,
+        h_in: i32,
+        w_in: i32,
+        groups: i32,
+    ) -> Result<usize> {
+        let Some(func) = self.sidecar.quant().ck_group_norm_pad3d_workspace_bytes else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_ck_group_norm_pad3d_workspace_bytes; rebuild with --comfy-kitchen-dir"
+                    .into(),
+            ));
+        };
+        let mut bytes: usize = 0;
+        // SAFETY: Pure host-side workspace calculation writing into stack `bytes`.
+        check_cu("strassen_ck_group_norm_pad3d_workspace_bytes", unsafe {
+            func(batch, channels, t_in, h_in, w_in, groups, &mut bytes)
+        })?;
+        Ok(bytes)
+    }
+
+    /// Compute per-frame 3D GroupNorm statistics (`[B * T * G]` float2 `(mean, rstd)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ck_group_norm_stats3d(
+        &self,
+        x: CuDevicePtr,
+        workspace: CuDevicePtr,
+        workspace_bytes: usize,
+        stats: CuDevicePtr,
+        batch: i32,
+        channels: i32,
+        t_in: i32,
+        h_in: i32,
+        w_in: i32,
+        groups: i32,
+        eps: f32,
+        row_stride: i64,
+        dtype_code: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.quant().ck_group_norm_stats3d else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_ck_group_norm_stats3d; rebuild with --comfy-kitchen-dir"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid FP16/BF16 input, float2 workspace, and float2 stats buffers.
+        check_cu("strassen_ck_group_norm_stats3d", unsafe {
+            func(
+                x as *const c_void,
+                workspace as *mut c_void,
+                workspace_bytes,
+                stats as *mut c_void,
+                batch,
+                channels,
+                t_in,
+                h_in,
+                w_in,
+                groups,
+                eps,
+                row_stride,
+                dtype_code,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Execute fused per-frame 3D GroupNorm + optional SiLU + causal 3D pad (`ops/group_norm_pad3d.cu`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ck_group_norm_pad3d(
+        &self,
+        x: CuDevicePtr,
+        gamma: Option<CuDevicePtr>,
+        beta: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        workspace: Option<CuDevicePtr>,
+        workspace_bytes: usize,
+        stats_in: Option<CuDevicePtr>,
+        batch: i32,
+        channels: i32,
+        t_in: i32,
+        h_in: i32,
+        w_in: i32,
+        groups: i32,
+        eps: f32,
+        pad_left: i32,
+        pad_right: i32,
+        pad_top: i32,
+        pad_bottom: i32,
+        pad_front: i32,
+        silu: bool,
+        zero_pad: bool,
+        row_stride: i64,
+        dtype_code: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.quant().ck_group_norm_pad3d else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_ck_group_norm_pad3d; rebuild with --comfy-kitchen-dir"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid FP16/BF16 device buffers matching shape/padding and workspace sizing.
+        check_cu("strassen_ck_group_norm_pad3d", unsafe {
+            func(
+                x as *const c_void,
+                gamma.map_or(std::ptr::null(), |p| p as *const c_void),
+                beta.map_or(std::ptr::null(), |p| p as *const c_void),
+                out as *mut c_void,
+                workspace.map_or(std::ptr::null_mut(), |p| p as *mut c_void),
+                workspace_bytes,
+                stats_in.map_or(std::ptr::null(), |p| p as *const c_void),
+                batch,
+                channels,
+                t_in,
+                h_in,
+                w_in,
+                groups,
+                eps,
+                pad_left,
+                pad_right,
+                pad_top,
+                pad_bottom,
+                pad_front,
+                i32::from(silu),
+                i32::from(zero_pad),
+                row_stride,
+                dtype_code,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Returns `true` if the loaded sidecar exports `comfy-kitchen v0.2.44` `ops/cutlass_conv3d_fp16.cu`.
+    #[inline]
+    pub fn has_ck_cutlass_conv3d_fp16(&self) -> bool {
+        self.sidecar.quant().ck_cutlass_conv3d_fp16.is_some()
+    }
+
+    /// Execute CUTLASS FP16 NDHWC 3D convolution with fused bias and optional residual
+    /// (`comfy-kitchen v0.2.44` `ops/cutlass_conv3d_fp16.cu`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ck_cutlass_conv3d_fp16(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        bias: CuDevicePtr,
+        resid: CuDevicePtr,
+        resid_full: bool,
+        out: CuDevicePtr,
+        n: i32,
+        d: i32,
+        h: i32,
+        w_in: i32,
+        c: i32,
+        k: i32,
+        t: i32,
+        r: i32,
+        s: i32,
+        z: i32,
+        p: i32,
+        q: i32,
+        sd: i32,
+        sh: i32,
+        sw: i32,
+        config: i32,
+        xs_w: i32,
+        xs_h: i32,
+        xs_d: i32,
+        xs_n: i32,
+        os_w: i32,
+        os_h: i32,
+        os_d: i32,
+        os_n: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.quant().ck_cutlass_conv3d_fp16 else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_ck_cutlass_conv3d_fp16; rebuild with --comfy-kitchen-dir and --cutlass-dir"
+                    .into(),
+            ));
+        };
+        // SAFETY: Caller supplies valid FP16 NDHWC device buffers matching `(n,d,h,w_in,c)`, `(k,t,r,s,c)`, and `(n,z,p,q,k)`.
+        check_cu("strassen_ck_cutlass_conv3d_fp16", unsafe {
+            func(
+                x as *const c_void,
+                w as *const c_void,
+                bias as *const c_void,
+                resid as *const c_void,
+                i32::from(resid_full),
+                out as *mut c_void,
+                n,
+                d,
+                h,
+                w_in,
+                c,
+                k,
+                t,
+                r,
+                s,
+                z,
+                p,
+                q,
+                sd,
+                sh,
+                sw,
+                config,
+                xs_w,
+                xs_h,
+                xs_d,
+                xs_n,
+                os_w,
+                os_h,
+                os_d,
+                os_n,
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Returns `true` if the loaded sidecar exports `comfy-kitchen v0.2.44` `ops/cutlass_gemm_int8.cu`
+    /// (`strassen_ck_int8_gemm`).
+    #[inline]
+    pub fn has_ck_int8_gemm(&self) -> bool {
+        self.sidecar.quant().ck_int8_gemm.is_some()
+    }
+
+    /// Execute `comfy-kitchen v0.2.44` `ops/cutlass_gemm_int8.cu` INT8 EVT GEMM (#351 L2 bands)
+    /// directly via `strassen_ck_int8_gemm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ck_int8_gemm(
+        &self,
+        q: CuDevicePtr,
+        w: CuDevicePtr,
+        scales: CuDevicePtr,
+        w_scale: CuDevicePtr,
+        bias: Option<CuDevicePtr>,
+        out: CuDevicePtr,
+        ldo: i64,
+        out_half: bool,
+        m: i32,
+        n: i32,
+        k: i32,
+        config: i32,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let Some(func) = self.sidecar.quant().ck_int8_gemm else {
+            return Err(Error::Kernel(
+                "loaded sidecar is missing strassen_ck_int8_gemm; rebuild with --comfy-kitchen-dir and --cutlass-dir"
+                    .into(),
+            ));
+        };
+        let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
+        // SAFETY: Caller supplies valid INT8/F32/FP16-or-BF16 device pointers and live stream.
+        check_cu("strassen_ck_int8_gemm", unsafe {
+            func(
+                q as *const i8,
+                w as *const i8,
+                scales as *const f32,
+                w_scale as *const f32,
+                bias_ptr,
+                out as *mut c_void,
+                ldo,
+                out_half,
+                m,
+                n,
+                k,
+                config,
+                stream.raw(),
+            )
+        })
+    }
+
     /// Optional `cozy::attn4` INT4 QK^T attention (`sm_80`/`sm_86`/`sm_89`).
     #[allow(clippy::too_many_arguments)]
     pub fn attn4_fwd(
@@ -11229,6 +11612,22 @@ fn check_cu(op: &'static str, code: CuResult) -> Result<()> {
 
 fn check_cublas(op: &'static str, code: c_int) -> Result<()> {
     crate::cuda_errors::check_cublas(op, code)
+}
+
+/// Optional A/B toggle (`STRASSEN_CK_INT8_GEMM=1|0`) for routing SM80+ INT8 `mma.sync` GEMMs
+/// through `comfy-kitchen v0.2.44` `ops/cutlass_gemm_int8.cu` (#351 L2 `prefer_bands`/`cache_band`).
+/// Defaults to `false` (preserving `varena`-backed `cozy_int8_mma_sync_gemm` until A/B verified).
+fn ck_int8_gemm_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let Ok(raw) = std::env::var("STRASSEN_CK_INT8_GEMM") else {
+            return false;
+        };
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 // ============================================================================

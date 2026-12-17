@@ -1,0 +1,11 @@
+# Rule 17 build-time register-spill allowlist for `scripts/ci/check-kernel-spills.sh`.
+#
+# Format: one POSIX Extended Regular Expression (ERE) per line (matched against
+# both the mangled and demangled kernel/device-function name). Blank lines and
+# `#` comments are ignored.
+#
+# Policy:
+# - All new and hot-path kernels MUST achieve 0 bytes spill stores and 0 bytes
+#   spill loads across sm_86, sm_89, sm_90, sm_100, and sm_120.
+# - Only explicitly justified legacy/cold fallback kernels may be listed here
+#   with a comment referencing the owning issue/reason.

@@ -148,10 +148,17 @@ impl ArchSpec {
             "strassen_int8_gemv",
             "strassen_window_attention_na3d",
             "strassen_na3d",
+            "strassen_ck_adaln_bf16",
+            "strassen_ck_rms_adaln_bf16",
+            "strassen_ck_group_norm_pad3d_workspace_bytes",
+            "strassen_ck_group_norm_stats3d",
+            "strassen_ck_group_norm_pad3d",
+            "strassen_ck_cutlass_conv3d_fp16",
         ];
         if self.has_int8_tc {
             syms.extend_from_slice(&[
                 "cozy_int8_mma_sync_gemm",
+                "strassen_ck_int8_gemm",
                 "strassen_w4a8_gemm",
                 "strassen_conv8",
                 "strassen_attn_sol_workspace_bytes",
@@ -1703,9 +1710,19 @@ mod tests {
             assert!(win_syms.contains(&"strassen_window_attention_na3d"));
             assert!(linux_syms.contains(&"strassen_na3d"));
             assert!(win_syms.contains(&"strassen_na3d"));
+            assert!(linux_syms.contains(&"strassen_ck_adaln_bf16"));
+            assert!(win_syms.contains(&"strassen_ck_adaln_bf16"));
+            assert!(linux_syms.contains(&"strassen_ck_rms_adaln_bf16"));
+            assert!(win_syms.contains(&"strassen_ck_rms_adaln_bf16"));
+            assert!(linux_syms.contains(&"strassen_ck_group_norm_pad3d"));
+            assert!(win_syms.contains(&"strassen_ck_group_norm_pad3d"));
+            assert!(linux_syms.contains(&"strassen_ck_cutlass_conv3d_fp16"));
+            assert!(win_syms.contains(&"strassen_ck_cutlass_conv3d_fp16"));
 
             if spec.has_int8_tc {
                 assert!(linux_syms.contains(&"cozy_int8_mma_sync_gemm"));
+                assert!(linux_syms.contains(&"strassen_ck_int8_gemm"));
+                assert!(win_syms.contains(&"strassen_ck_int8_gemm"));
                 assert!(linux_syms.contains(&"strassen_attn_sol_bf16"));
                 assert!(linux_syms.contains(&"strassen_attn_int8_dense_bf16"));
                 assert!(linux_syms.contains(&"strassen_comfy_kitchen_sol_bf16"));
@@ -1717,6 +1734,8 @@ mod tests {
                 assert!(win_syms.contains(&"strassen_comfy_kitchen_sage_int8_bf16"));
             } else {
                 assert!(!linux_syms.contains(&"cozy_int8_mma_sync_gemm"));
+                assert!(!linux_syms.contains(&"strassen_ck_int8_gemm"));
+                assert!(!win_syms.contains(&"strassen_ck_int8_gemm"));
                 assert!(!linux_syms.contains(&"strassen_w4a8_gemm"));
                 assert!(!linux_syms.contains(&"strassen_conv8"));
                 assert!(!linux_syms.contains(&"strassen_attn_sol_bf16"));

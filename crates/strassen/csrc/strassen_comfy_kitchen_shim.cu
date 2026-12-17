@@ -12,6 +12,10 @@
 #include <cstddef>
 #include <cstdint>
 
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_GROUP_NORM_PAD3D
+#include "group_norm_config.h"
+#endif
+
 #ifdef _WIN32
 #define STRASSEN_EXPORT __declspec(dllexport)
 #else
@@ -274,6 +278,147 @@ extern "C" bool launch_turing_short_int8(
 }
 #endif
 
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_ADALN
+extern "C" void launch_adaln_kernel(
+    const void* x,
+    const void* scale,
+    const void* shift,
+    void* out,
+    int64_t N,
+    int64_t D,
+    int64_t scale_group,
+    int64_t shift_group,
+    float eps,
+    int dtype_code,
+    bool subtract_mean,
+    cudaStream_t stream);
+#endif
+
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_GROUP_NORM_PAD3D
+extern "C" void launch_group_norm_stats3d(
+    const void* x,
+    void* workspace,
+    void* stats,
+    int B,
+    int C,
+    int T,
+    int H,
+    int W,
+    int G,
+    float eps,
+    int64_t row_stride,
+    int dtype_code,
+    cudaStream_t stream);
+
+extern "C" void launch_group_norm_silu_pad3d(
+    const void* x,
+    const void* gamma,
+    const void* beta,
+    void* out,
+    void* workspace,
+    const void* stats_in,
+    int B,
+    int C,
+    int T,
+    int H,
+    int W,
+    int G,
+    float eps,
+    int left,
+    int right,
+    int top,
+    int bottom,
+    int front,
+    bool silu,
+    bool zero_pad,
+    int64_t row_stride,
+    int dtype_code,
+    cudaStream_t stream);
+#endif
+
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_CUTLASS_CONV3D
+extern "C" bool launch_cutlass_fp16_conv3d(
+    const void* x,
+    const void* w,
+    const void* bias,
+    const void* resid,
+    bool resid_full,
+    void* out,
+    int N,
+    int D,
+    int H,
+    int W,
+    int C,
+    int K,
+    int T,
+    int R,
+    int S,
+    int Z,
+    int P,
+    int Q,
+    int sd,
+    int sh,
+    int sw,
+    int config,
+    int xs_w,
+    int xs_h,
+    int xs_d,
+    int xs_n,
+    int os_w,
+    int os_h,
+    int os_d,
+    int os_n,
+    cudaStream_t stream);
+#endif
+
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_CUTLASS_INT8
+extern "C" bool launch_cutlass_int8_dequant_strided(
+    const void* A,
+    const void* B,
+    const void* xs,
+    const void* ws,
+    const void* bias,
+    void* D,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t output_stride,
+    int out_dtype_code,
+    cudaStream_t stream);
+
+extern "C" bool launch_cutlass_int8_dequant_config(
+    const void* A,
+    const void* B,
+    const void* xs,
+    const void* ws,
+    void* D,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int out_dtype_code,
+    int config,
+    cudaStream_t stream);
+
+// Strassen targets SM80+; stub out the SM75 Turing helper referenced by unmodified
+// `ops/cutlass_gemm_int8.cu` so it links cleanly without compiling `ops/turing_int8.cu`.
+extern "C" bool launch_cutlass_turing_int8_dequant_strided(
+    const void*,
+    const void*,
+    const void*,
+    const void*,
+    const void*,
+    void*,
+    int64_t,
+    int64_t,
+    int64_t,
+    int64_t,
+    int,
+    bool,
+    cudaStream_t) {
+    return false;
+}
+#endif
+
 namespace {
 
 constexpr int kNa3dMaxWindows = 8;
@@ -356,6 +501,41 @@ inline bool is_16b_aligned_ptr(const void* ptr) {
 
 inline bool is_8b_aligned_ptr(const void* ptr) {
     return (reinterpret_cast<uintptr_t>(ptr) & 7u) == 0u;
+}
+#endif
+
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_ADALN
+inline int run_ck_adaln_bf16(
+    const void* x,
+    const void* scale,
+    const void* shift,
+    void* out,
+    int64_t n_rows,
+    int64_t dim,
+    int64_t scale_group,
+    int64_t shift_group,
+    float eps,
+    bool subtract_mean,
+    cudaStream_t stream) {
+    if (n_rows == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (x == nullptr || scale == nullptr || shift == nullptr || out == nullptr ||
+        n_rows < 0 || dim <= 0 || scale_group <= 0 || shift_group <= 0 ||
+        n_rows > INT_MAX || dim > INT_MAX ||
+        scale_group > INT_MAX || shift_group > INT_MAX) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    try {
+        launch_adaln_kernel(
+            x, scale, shift, out,
+            n_rows, dim, scale_group, shift_group,
+            eps, /*dtype_code=BF16*/ 2, subtract_mean, stream);
+        return static_cast<int>(cudaGetLastError());
+    } catch (...) {
+        const cudaError_t err = cudaGetLastError();
+        return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
+    }
 }
 #endif
 
@@ -728,5 +908,305 @@ STRASSEN_EXPORT int strassen_comfy_kitchen_sage_int8_bf16(
 }
 
 #endif  // STRASSEN_HAVE_COMFY_KITCHEN_SAGE_SOL
+
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_ADALN
+
+// Fused LayerNorm AdaLN (`comfy-kitchen v0.2.44` `ops/adaln.cu`, BF16):
+// `out[r, c] = LayerNorm(x[r], eps)[c] * (1 + scale[r / scale_group, c]) + shift[r / shift_group, c]`.
+STRASSEN_EXPORT int strassen_ck_adaln_bf16(
+    const void* x,
+    const void* scale,
+    const void* shift,
+    void* out,
+    int64_t n_rows,
+    int64_t dim,
+    int64_t scale_group,
+    int64_t shift_group,
+    float eps,
+    cudaStream_t stream) {
+    return run_ck_adaln_bf16(
+        x, scale, shift, out, n_rows, dim, scale_group, shift_group, eps, /*subtract_mean=*/true, stream);
+}
+
+// Fused RMSNorm AdaLN (`comfy-kitchen v0.2.44` `ops/adaln.cu`, BF16):
+// `out[r, c] = RMSNorm(x[r], eps)[c] * (1 + scale[r / scale_group, c]) + shift[r / shift_group, c]`.
+STRASSEN_EXPORT int strassen_ck_rms_adaln_bf16(
+    const void* x,
+    const void* scale,
+    const void* shift,
+    void* out,
+    int64_t n_rows,
+    int64_t dim,
+    int64_t scale_group,
+    int64_t shift_group,
+    float eps,
+    cudaStream_t stream) {
+    return run_ck_adaln_bf16(
+        x, scale, shift, out, n_rows, dim, scale_group, shift_group, eps, /*subtract_mean=*/false, stream);
+}
+
+#endif  // STRASSEN_HAVE_COMFY_KITCHEN_ADALN
+
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_GROUP_NORM_PAD3D
+
+// Deterministic workspace size (bytes) for `comfy-kitchen v0.2.44` `ops/group_norm_pad3d.cu`.
+// Covers both partial sums `(B * T * chunks * C)` and per-frame stats `(B * T * G)` float2 buffers.
+STRASSEN_EXPORT int strassen_ck_group_norm_pad3d_workspace_bytes(
+    int batch,
+    int channels,
+    int t_in,
+    int h_in,
+    int w_in,
+    int groups,
+    size_t* out_bytes) {
+    if (out_bytes == nullptr || batch <= 0 || channels <= 0 || t_in <= 0 || h_in <= 0 || w_in <= 0 ||
+        groups <= 0 || groups > 1024 || (channels % 8) != 0 || channels > 2048 ||
+        (channels % groups) != 0 || static_cast<int64_t>(batch) * t_in > 65535) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t frames = static_cast<int64_t>(batch) * t_in;
+    const int64_t rows = static_cast<int64_t>(h_in) * w_in;
+    const int64_t chunks = comfy::group_norm_chunks(frames, channels, rows);
+    const size_t total_float2 =
+        static_cast<size_t>(frames) * static_cast<size_t>(chunks) * static_cast<size_t>(channels) +
+        static_cast<size_t>(frames) * static_cast<size_t>(groups);
+    *out_bytes = align_up_128(total_float2 * sizeof(float2));
+    return static_cast<int>(cudaSuccess);
+}
+
+// Per-frame 3D GroupNorm statistics (`comfy-kitchen v0.2.44` `ops/group_norm_pad3d.cu`):
+// writes `[B * T * G]` float2 `(mean, rstd)` into `stats`.
+// `row_stride == -t_in` for contiguous NCDHW; otherwise NDHWC row pitch in elements.
+STRASSEN_EXPORT int strassen_ck_group_norm_stats3d(
+    const void* x,
+    void* workspace,
+    size_t workspace_bytes,
+    void* stats,
+    int batch,
+    int channels,
+    int t_in,
+    int h_in,
+    int w_in,
+    int groups,
+    float eps,
+    int64_t row_stride,
+    int dtype_code,
+    cudaStream_t stream) {
+    if (x == nullptr || workspace == nullptr || stats == nullptr ||
+        batch <= 0 || channels <= 0 || t_in <= 0 || h_in <= 0 || w_in <= 0 ||
+        groups <= 0 || groups > 1024 || (channels % 8) != 0 || channels > 2048 ||
+        (channels % groups) != 0 || static_cast<int64_t>(batch) * t_in > 65535 ||
+        (dtype_code != 1 && dtype_code != 2)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t frames = static_cast<int64_t>(batch) * t_in;
+    const int64_t rows = static_cast<int64_t>(h_in) * w_in;
+    const int64_t chunks = comfy::group_norm_chunks(frames, channels, rows);
+    const size_t min_ws_bytes =
+        static_cast<size_t>(frames) * static_cast<size_t>(chunks) * static_cast<size_t>(channels) *
+        sizeof(float2);
+    if (workspace_bytes < min_ws_bytes) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    try {
+        launch_group_norm_stats3d(
+            x, workspace, stats,
+            batch, channels, t_in, h_in, w_in, groups, eps, row_stride, dtype_code, stream);
+        return static_cast<int>(cudaGetLastError());
+    } catch (...) {
+        const cudaError_t err = cudaGetLastError();
+        return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
+    }
+}
+
+// Fused per-frame 3D GroupNorm + optional SiLU + causal 3D padding (`comfy-kitchen v0.2.44`
+// `ops/group_norm_pad3d.cu`): NCDHW (`row_stride = -t_in`) or NDHWC in, NDHWC out.
+// Pass `gamma == nullptr && beta == nullptr` for pad/SiLU-only mode; pass `stats_in` from
+// `strassen_ck_group_norm_stats3d` for tiled strips, or `nullptr` to compute stats using `workspace`.
+STRASSEN_EXPORT int strassen_ck_group_norm_pad3d(
+    const void* x,
+    const void* gamma,
+    const void* beta,
+    void* out,
+    void* workspace,
+    size_t workspace_bytes,
+    const void* stats_in,
+    int batch,
+    int channels,
+    int t_in,
+    int h_in,
+    int w_in,
+    int groups,
+    float eps,
+    int pad_left,
+    int pad_right,
+    int pad_top,
+    int pad_bottom,
+    int pad_front,
+    int silu,
+    int zero_pad,
+    int64_t row_stride,
+    int dtype_code,
+    cudaStream_t stream) {
+    if (x == nullptr || out == nullptr || (gamma == nullptr) != (beta == nullptr) ||
+        batch <= 0 || channels <= 0 || t_in <= 0 || h_in <= 0 || w_in <= 0 ||
+        (channels % 8) != 0 || channels > 2048 ||
+        pad_left < 0 || pad_right < 0 || pad_top < 0 || pad_bottom < 0 || pad_front < 0 ||
+        static_cast<int64_t>(batch) * (static_cast<int64_t>(t_in) + pad_front) > 65535 ||
+        (dtype_code != 1 && dtype_code != 2)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (zero_pad == 0 && (pad_left >= w_in || pad_right >= w_in || pad_top >= h_in || pad_bottom >= h_in)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (gamma != nullptr) {
+        if (groups <= 0 || groups > 1024 || (channels % groups) != 0) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        if (stats_in == nullptr) {
+            size_t required_bytes = 0;
+            const int rc = strassen_ck_group_norm_pad3d_workspace_bytes(
+                batch, channels, t_in, h_in, w_in, groups, &required_bytes);
+            if (rc != static_cast<int>(cudaSuccess) || workspace == nullptr ||
+                workspace_bytes < required_bytes) {
+                return static_cast<int>(cudaErrorInvalidValue);
+            }
+        }
+    }
+    try {
+        launch_group_norm_silu_pad3d(
+            x, gamma, beta, out, workspace, stats_in,
+            batch, channels, t_in, h_in, w_in, groups, eps,
+            pad_left, pad_right, pad_top, pad_bottom, pad_front,
+            silu != 0, zero_pad != 0, row_stride, dtype_code, stream);
+        return static_cast<int>(cudaGetLastError());
+    } catch (...) {
+        const cudaError_t err = cudaGetLastError();
+        return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
+    }
+}
+
+#endif  // STRASSEN_HAVE_COMFY_KITCHEN_GROUP_NORM_PAD3D
+
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_CUTLASS_CONV3D
+
+// CUTLASS implicit-GEMM FP16 NDHWC 3D convolution with fused bias and optional residual
+// (`comfy-kitchen v0.2.44` `ops/cutlass_conv3d_fp16.cu`, zero workspace, 100% CUDA Graph safe).
+// When `resid_full == 0`, `resid` must point to a K-element FP16 broadcast vector (e.g. zeros).
+// Returns `cudaErrorNotSupported` if the shape/config should fall back to cuDNN.
+STRASSEN_EXPORT int strassen_ck_cutlass_conv3d_fp16(
+    const void* x,
+    const void* w,
+    const void* bias,
+    const void* resid,
+    int resid_full,
+    void* out,
+    int n,
+    int d,
+    int h,
+    int w_in,
+    int c,
+    int k,
+    int t,
+    int r,
+    int s,
+    int z,
+    int p,
+    int q,
+    int sd,
+    int sh,
+    int sw,
+    int config,
+    int xs_w,
+    int xs_h,
+    int xs_d,
+    int xs_n,
+    int os_w,
+    int os_h,
+    int os_d,
+    int os_n,
+    cudaStream_t stream) {
+    if (x == nullptr || w == nullptr || bias == nullptr || resid == nullptr || out == nullptr ||
+        n <= 0 || d <= 0 || h <= 0 || w_in <= 0 || c <= 0 || k <= 0 ||
+        t <= 0 || r <= 0 || s <= 0 || z <= 0 || p <= 0 || q <= 0 ||
+        sd <= 0 || sh <= 0 || sw <= 0 || d < t || h < r || w_in < s) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if ((c % 8) != 0 || (k % 8) != 0) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    try {
+        const bool ok = launch_cutlass_fp16_conv3d(
+            x, w, bias, resid, resid_full != 0, out,
+            n, d, h, w_in, c, k, t, r, s, z, p, q,
+            sd, sh, sw, config,
+            xs_w, xs_h, xs_d, xs_n, os_w, os_h, os_d, os_n,
+            stream);
+        if (!ok) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        return static_cast<int>(cudaGetLastError());
+    } catch (...) {
+        const cudaError_t err = cudaGetLastError();
+        return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
+    }
+}
+
+#endif  // STRASSEN_HAVE_COMFY_KITCHEN_CUTLASS_CONV3D
+
+#ifdef STRASSEN_HAVE_COMFY_KITCHEN_CUTLASS_INT8
+
+// CUTLASS SM80+ INT8 GEMM with fused EVT dequant + optional bias (`comfy-kitchen v0.2.44`
+// `ops/cutlass_gemm_int8.cu`, including #351 L2 `prefer_bands`/`cache_band` Stream-K swizzle):
+// `out[m, n] = (q[m, k] @ w[n, k]^T) * scales[m] * w_scale[n] + bias[n]?`.
+// Returns `cudaErrorNotSupported` if the shape/config is declined so callers fall back cleanly.
+STRASSEN_EXPORT int strassen_ck_int8_gemm(
+    const int8_t* q,
+    const int8_t* w,
+    const float* scales,
+    const float* w_scale,
+    const void* bias,
+    void* out,
+    int64_t ldo,
+    bool out_half,
+    int m,
+    int n,
+    int k,
+    int config,
+    cudaStream_t stream) {
+    if (m == 0 || n == 0 || k == 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (q == nullptr || w == nullptr || scales == nullptr || w_scale == nullptr || out == nullptr ||
+        m < 0 || n < 0 || k < 0 || ldo < n) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (ldo > INT_MAX || static_cast<int64_t>(m) * ldo > INT_MAX) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const int out_dtype_code = out_half ? 1 : 2;
+    try {
+        bool ok = false;
+        if (config >= 0) {
+            if (bias != nullptr || ldo != n || out_dtype_code != 2) {
+                return static_cast<int>(cudaErrorNotSupported);
+            }
+            ok = launch_cutlass_int8_dequant_config(
+                q, w, scales, w_scale, out, m, n, k, out_dtype_code, config, stream);
+        } else {
+            ok = launch_cutlass_int8_dequant_strided(
+                q, w, scales, w_scale, bias, out, m, n, k, ldo, out_dtype_code, stream);
+        }
+        if (!ok) {
+            return static_cast<int>(cudaErrorNotSupported);
+        }
+        return static_cast<int>(cudaGetLastError());
+    } catch (...) {
+        const cudaError_t err = cudaGetLastError();
+        return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
+    }
+}
+
+#endif  // STRASSEN_HAVE_COMFY_KITCHEN_CUTLASS_INT8
 
 }  // extern "C"

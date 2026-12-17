@@ -22,6 +22,24 @@ use crate::{Error, Result};
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalBufSlice, MetalDType};
 
+/// Optional runtime A/B toggle (`STRASSEN_CK_ADALN=1|0`) for routing non-affine BF16 AdaLN
+/// (`LayerNorm::forward_adaln` and `RMSNorm::forward_adaln`) through `comfy-kitchen v0.2.44`
+/// `ops/adaln.cu` (#349). Defaults to `true` when the sidecar exports `strassen_ck_adaln_bf16`;
+/// set `STRASSEN_CK_ADALN=0` to force the legacy `strassen_fused_adaln_*_bf16` path.
+#[cfg(feature = "cuda")]
+fn ck_adaln_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let Ok(raw) = std::env::var("STRASSEN_CK_ADALN") else {
+            return true;
+        };
+        !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
 /// Root-Mean-Square normalization (`[... , dim] -> [..., dim]`), supporting optional affine
 /// `weight`, Gemma/Qwen-style `zero_center` (`1 + weight`), and fused AdaLN modulation
 /// (`forward_adaln`) in both BF16 and FP32.
@@ -801,6 +819,28 @@ impl RMSNorm {
                         self.eps,
                         cuda.compute_stream(),
                     )?;
+                } else if w_va.is_none()
+                    && let (Some(sh), Some(sc)) = (sh_va, sc_va)
+                    && rows > 0
+                    && rows <= i32::MAX as usize
+                    && cols <= i32::MAX as usize
+                    && rows_per_mod > 0
+                    && rows_per_mod <= i32::MAX as i64
+                    && ck_adaln_enabled()
+                    && cuda.ops().has_ck_adaln_bf16()
+                {
+                    cuda.ops().ck_rms_adaln_bf16(
+                        x_va,
+                        sc,
+                        sh,
+                        out_va,
+                        rows as i64,
+                        cols as i64,
+                        rows_per_mod,
+                        rows_per_mod,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
                 } else {
                     cuda.ops().fused_adaln_rmsnorm_bf16(
                         out_va,
@@ -1460,6 +1500,33 @@ impl LayerNorm {
                         out_va,
                         rows,
                         cols,
+                        self.eps,
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(());
+                }
+                if w_va.is_none()
+                    && b_va.is_none()
+                    && let (Some(sh), Some(sc)) = (sh_va, sc_va)
+                    && sh_c.as_ref().is_some_and(|t| t.dtype() == DType::Bf16)
+                    && sc_c.as_ref().is_some_and(|t| t.dtype() == DType::Bf16)
+                    && rows > 0
+                    && rows <= i32::MAX as usize
+                    && cols <= i32::MAX as usize
+                    && rows_per_mod > 0
+                    && rows_per_mod <= i32::MAX as i64
+                    && ck_adaln_enabled()
+                    && cuda.ops().has_ck_adaln_bf16()
+                {
+                    cuda.ops().ck_adaln_bf16(
+                        x_va,
+                        sc,
+                        sh,
+                        out_va,
+                        rows as i64,
+                        cols as i64,
+                        rows_per_mod,
+                        rows_per_mod,
                         self.eps,
                         cuda.compute_stream(),
                     )?;
