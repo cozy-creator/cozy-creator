@@ -2,8 +2,7 @@
 """Visual parity runner: Cozy Strassen (`cozy run`) vs fal.ai Oracle side-by-side contact sheets."""
 from __future__ import annotations
 
-import argparse, base64, io, json, mimetypes, os, re, shutil, subprocess, sys, tempfile, textwrap, time, urllib.error, urllib.request
-from concurrent.futures import Future, ThreadPoolExecutor
+import argparse, base64, io, json, mimetypes, os, re, shutil, subprocess, tempfile, textwrap, time, urllib.error, urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
@@ -207,27 +206,6 @@ def run_fal(spec: ModelSpec, prompt: str, refs: list[Path], out_png: Path, seed:
         return {"status": "error", "note": str(e)[:120], "sec": round(time.monotonic() - t0, 2)}
 
 
-def _extract_ask_texts(obj: object) -> list[str]:
-    if not isinstance(obj, dict):
-        return []
-    candidates: list[object] = [obj.get("texts")]
-    for key in ("result", "outputs"):
-        sub = obj.get(key)
-        if isinstance(sub, dict):
-            candidates.append(sub.get("texts"))
-    run_obj = obj.get("run")
-    if isinstance(run_obj, dict):
-        run_res = run_obj.get("result")
-        if isinstance(run_res, dict):
-            candidates.append(run_res.get("texts"))
-    for cand in candidates:
-        if isinstance(cand, list):
-            strs = [item.strip() for item in cand if isinstance(item, str) and item.strip()]
-            if strs:
-                return strs
-    return []
-
-
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -280,67 +258,192 @@ def _extract_cozy_error(stderr: str, stdout: str, fallback: str = "cozy run fail
     return (non_empty[-1] if non_empty else fallback)[:max_len]
 
 
-def rewrite_prompt(prompt: str, refs: list[Path], model: str, spec: ModelSpec, proj_dir: Path, proj_id: str | None, machine: str, calcifer_url: str) -> str:
-    if calcifer_url and proj_id and not refs:
-        try:
-            body = json.dumps({"tool": spec.cozy, "field": "instructions", "prompt": prompt}).encode()
-            req = urllib.request.Request(f"{calcifer_url.rstrip('/')}/v1/projects/{proj_id}/rewrite", data=body, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=90) as r:
-                for line in r.read().decode("utf-8", "ignore").splitlines():
-                    if line.startswith("data:") and '"prompt"' in line:
-                        parsed = json.loads(line[5:])
-                        rewritten = parsed.get("prompt") if isinstance(parsed, dict) else None
-                        if isinstance(rewritten, str) and rewritten.strip():
-                            return rewritten.strip()
-        except Exception as e:
-            print(f"[rewrite] Calcifer rewrite failed ({e}); falling back to qwen4/ask", file=sys.stderr)
-    req_path = proj_dir / f"rw_{time.monotonic_ns()}.json"
-    sys_msg = f"Rewrite into one concrete production prompt for {model}. Keep every constraint, exact quoted text, and <refN>/<edit:refN> token verbatim. Output ONLY the prompt."
-    req_path.write_text(json.dumps({"system": sys_msg, "prompt": prompt, "images": [str(p.resolve()) for p in refs], "temperature": 0, "max_tokens": 768}), encoding="utf-8")
-    try:
-        proc = subprocess.run(["cozy", "run", "qwen4/ask", "--on", machine, "--input", str(req_path), "--json"], cwd=proj_dir, capture_output=True, text=True, timeout=240)
-        for line in reversed(proc.stdout.splitlines()):
-            if '"texts"' in line:
-                texts = _extract_ask_texts(json.loads(line))
-                if texts:
-                    return texts[0]
-        if proc.returncode != 0:
-            err = _extract_cozy_error(proc.stderr, proc.stdout, "qwen4/ask failed", max_len=200)
-            print(f"[rewrite] qwen4/ask exited {proc.returncode}: {err}; using raw prompt", file=sys.stderr)
-        else:
-            print("[rewrite] qwen4/ask returned no texts in JSON output; using raw prompt", file=sys.stderr)
-    except Exception as e:
-        print(f"[rewrite] qwen4/ask exception ({e}); using raw prompt", file=sys.stderr)
-    finally:
-        req_path.unlink(missing_ok=True)
-    return prompt
+# These are Canvas recipes, not claims about private provider internals.
+RECIPES = {
+    "qwen-image-2": (40, False), "fibo-2": (50, False),
+    "flux-2": (4, False), "flux.3-klein": (16, True),
+    "ideogram-4-6": (12, False), "krea-2": (8, True),
+    "minimax-h3-image": (6, True),
+}
 
 
-def run_cozy(spec: ModelSpec, prompt: str, refs: list[Path], out_png: Path, seed: int, proj_dir: Path, machine: str) -> dict[str, object]:
-    t0 = time.monotonic()
-    exp_dir = Path(tempfile.mkdtemp(prefix="cozy-out-", dir=proj_dir))
-    payload: dict[str, object] = {"instructions": prompt, "seed": seed, "megapixels": spec.mp}
-    if refs:
-        payload["references"] = [{"name": f"ref{i}", "image": str(p.resolve())} for i, p in enumerate(refs, 1)]
-    else:
+def cli(project: Path, *args: str, data=None) -> dict:
+    process = subprocess.run(
+        ["cozy", "--json", "--full", *args], cwd=project, text=True, capture_output=True,
+        input=None if data is None else json.dumps(data),
+    )
+    if process.returncode:
+        raise RuntimeError(_extract_cozy_error(process.stderr, process.stdout, args[0]))
+    return json.loads(process.stdout.splitlines()[-1])
+
+
+def require(ok: bool, message: str) -> None:
+    if not ok:
+        raise RuntimeError(message)
+
+
+def receipt(project: Path, run_id: str, model: str, refs: list[Path], seed: int, machine: str,
+            image_path: Path, out: Path, seconds: float) -> dict:
+    import hashlib
+    run = cli(project, "run", "show", run_id)
+    require(run.get("status") == "completed" and run.get("machine") == machine,
+            f"{run_id}: run failed or moved off {machine}")
+    require(not (run.get("memo") or {}).get("memoized"), f"{run_id}: memoized sample")
+    result = run["result"]
+    meta = result["metadata"]
+    roles = meta["ref_roles"]
+    require(type(meta["bound_refs"]) is int and meta["bound_refs"] == len(roles) == len(refs),
+            f"{run_id}: reference count {meta.get('bound_refs')} != {len(refs)}")
+    require(all(role in ("edit", "reference") for role in roles), f"{run_id}: unexpected roles")
+    require(type(meta["steps"]) is int and meta["steps"] > 0 and type(meta["turbo"]) is bool,
+            f"{run_id}: missing sampler settings")
+    if model in RECIPES:
+        steps, turbo = RECIPES[model]
+        require(meta["steps"] == steps and meta["turbo"] is turbo, f"{run_id}: wrong recipe {meta}")
+    require(result.get("seed") == seed, f"{run_id}: seed mismatch")
+    require(run.get("execution_ms", 0) > 0 and seconds > 0, f"{run_id}: missing timing")
+    w, h = save_png(image_path.read_bytes(), out)
+    require(meta["resolution"] == f"{w}x{h}", f"{run_id}: export size disagrees with runtime")
+    measurements = run.get("measurements", {})
+    return {
+        "status": "ok", "path": str(out), "sha256": hashlib.sha256(out.read_bytes()).hexdigest(),
+        "w": w, "h": h, "sec": round(seconds, 3), "execution_ms": run["execution_ms"],
+        "machine": machine, "run": run["id"], "seed": seed, "metadata": meta,
+        "software": measurements.get("software"), "models": measurements.get("models"),
+    }
+
+
+def sampler_inputs(spec: ModelSpec, prompt: str, refs: list[Path], seed: int) -> dict:
+    payload = {"instructions": prompt, "seed": seed, "megapixels": spec.mp}
+    if not refs:
         payload["aspect_ratio"] = "1:1"
     if spec.turbo is not None:
         payload["turbo"] = spec.turbo
-    (exp_dir / "req.json").write_text(json.dumps(payload), encoding="utf-8")
-    try:
-        proc = subprocess.run(["cozy", "run", spec.cozy, "--on", machine, "--input", str(exp_dir / "req.json"), "-o", str(exp_dir)], cwd=proj_dir, capture_output=True, text=True, timeout=600)
-        if proc.returncode != 0:
-            err = _extract_cozy_error(proc.stderr, proc.stdout, "cozy run failed", max_len=240)
-            return {"status": "error", "note": err, "sec": round(time.monotonic() - t0, 2)}
-        imgs = sorted(p for p in exp_dir.iterdir() if p.suffix.lower() in {".png", ".webp", ".jpg", ".jpeg"})
-        if not imgs:
-            return {"status": "error", "note": "no image exported", "sec": round(time.monotonic() - t0, 2)}
-        w, h = save_png(imgs[0].read_bytes(), out_png)
-        return {"status": "ok", "path": str(out_png), "w": w, "h": h, "sec": round(time.monotonic() - t0, 2)}
-    except Exception as e:
-        return {"status": "error", "note": str(e)[:120], "sec": round(time.monotonic() - t0, 2)}
-    finally:
-        shutil.rmtree(exp_dir, ignore_errors=True)
+    return payload
+
+
+def run_cozy(spec: ModelSpec, prompt: str, refs: list[Path], out_png: Path, seed: int,
+             proj_dir: Path, machine: str) -> dict:
+    """Direct public CLI arm. A successful export alone cannot prove that refs were used."""
+    payload = sampler_inputs(spec, prompt, refs, seed)
+    if refs:
+        payload["references"] = [{"name": f"ref{i}", "image": str(p.resolve())}
+                                 for i, p in enumerate(refs, 1)]
+    with tempfile.TemporaryDirectory(prefix="cozy-out-", dir=proj_dir) as exp:
+        path = Path(exp) / "req.json"
+        path.write_text(json.dumps(payload))
+        start = time.monotonic()
+        final = cli(proj_dir, "run", spec.cozy, "--on", machine, "--input", str(path), "-o", exp)
+        wall = time.monotonic() - start
+        run = final.get("run", final)
+        images = [p for p in Path(exp).iterdir() if p.suffix.lower() in (".webp", ".jpg", ".jpeg", ".png")]
+        require(len(images) == 1, f"{spec.cozy}: expected one exported image")
+        return receipt(proj_dir, run["id"], spec.cozy.split("/")[0], refs, seed, machine,
+                       images[0], out_png, wall)
+
+
+def open_asset(page, name: str) -> None:
+    board = page.get_by_role("region", name="Project canvas")
+    page.locator(f'[role="option"][data-asset="{name}"]').wait_for(state="attached")
+    board.focus()
+    for _ in range(page.get_by_role("option").count() + 1):
+        board.press("ArrowRight")
+        page.wait_for_timeout(180)
+        if page.locator(f'[data-asset="{name}"][aria-selected="true"]').count():
+            board.press("Enter")
+            page.locator(f'[data-focused-asset="{name}"]').wait_for()
+            return
+    raise RuntimeError(f"Cannot focus {name} on Canvas")
+
+
+def rewrite_prompt(page, project: Path, spec: ModelSpec, prompt: str, refs: list[Path],
+                   seed: int, shot: Path, native: bool = False) -> dict:
+    """Use the same project, asset, rewriter picker and Rewrite button as a Canvas user."""
+    import hashlib
+    nodes = {f"ref{i}": {"kind": "image", "takes": [{"file": str(p.resolve())}]}
+             for i, p in enumerate(refs, 1)}
+    name = "candidate"
+    nodes[name] = {spec.cozy: sampler_inputs(spec, prompt, refs, seed)}
+    require(cli(project, "apply", "-f", "-", data=nodes)["applied"], "could not create Canvas inputs")
+    ctx = cli(project, "get", name, "--prompt-context", "instructions", "--prompt-source", "original")
+    digests = ["sha256:" + hashlib.sha256(p.read_bytes()).hexdigest() for p in refs]
+    require(ctx["image_digests"] == digests, "wrong rewrite input photos or order")
+    page.goto(cli(project, "open")["url"], wait_until="domcontentloaded")
+    open_asset(page, name)
+    if native:
+        page.get_by_role("button", name="Overrides", exact=True).click()
+        page.locator('[data-model-slot="__rewriter"]').click()
+        group = page.get_by_role("radiogroup", name="Prompt Rewriter")
+        group.get_by_role("radio", name=re.compile("Fibo", re.I)).click()
+        page.keyboard.press("Escape")
+    started = time.monotonic()
+    with page.expect_response(lambda response: response.url.endswith("/rewrite"), timeout=0) as pending:
+        page.get_by_role("button", name="Rewrite Instructions", exact=True).click()
+    response = pending.value
+    require(response.ok, f"Rewrite HTTP {response.status}")
+    # A browser can discard the SSE response body. Inspect the persisted Enhanced entry
+    # and the actual VLM run that supplied it, just as the consumer sees them.
+    request = response.request.post_data_json
+    require(request.get("asset") == name and request["prompt"] == prompt, "wrong rewrite request")
+    model_key = ctx["model_key"]
+    while True:
+        page.wait_for_timeout(500)
+        runs = cli(project, "run", "ls")["runs"]
+        if runs and runs[0]["status"] in ("failed", "canceled"):
+            raise RuntimeError(f"VLM {runs[0]['id']} {runs[0]['status']}")
+        saved = cli(project, "get", name)["nodes"][name]
+        entry = (saved.get("enhanced") or {}).get(model_key, {})
+        if entry.get("prompt") and runs and runs[0]["status"] == "completed":
+            break
+        if not page.get_by_role("button", name=re.compile("Stop")).count() and time.monotonic() - started > 5:
+            # A finished job may need another board save tick. Active work is never
+            # rejected on elapsed time alone.
+            if not runs or runs[0]["status"] == "completed":
+                raise RuntimeError("Rewrite stopped without persisting the enhanced prompt")
+    run = runs[0]
+    if native:
+        require(saved.get("rewriter") == "native" or request.get("rewriter") == "native",
+                "native rewriter was not selected")
+    else:
+        require("qwen4/ask" in run["target"], f"expected Qwen-4, received {run['target']}")
+    rewritten = entry["prompt"]
+    require(rewritten.strip() and rewritten != prompt, "empty or unchanged rewrite")
+    if spec.mode == "fibo" or rewritten.lstrip().startswith("{"):
+        require(isinstance(json.loads(rewritten), dict), "invalid structured rewrite")
+    done = {**entry, "model_key": model_key, "profile": ctx["profile"],
+            "rewriter": "native" if native else "default", "run": run["id"],
+            "machine": run["machine"], "target": run["target"],
+            "sec": round(time.monotonic() - started, 3), "image_digests": digests}
+    require(saved[spec.cozy]["instructions"] == prompt, "Original prompt was overwritten")
+    planned = cli(project, "plan", name)["targets"][0]
+    require([item["files"]["image"] for item in planned["inputs"]] == digests,
+            "render plan lost or reordered photos")
+    page.screenshot(path=str(shot))
+    return done
+
+
+def render_enhanced(project: Path, model: str, refs: list[Path], seed: int, machine: str, out: Path) -> dict:
+    start = time.monotonic()
+    final = cli(project, "render", "candidate", "--on", machine)
+    wall = time.monotonic() - start
+    take, = final["takes"]
+    require(take["state"] == "done" and take["name"] == "candidate", "missing Canvas take")
+    return receipt(project, str(take["run"]), model, refs, seed, machine, Path(take["file"]), out, wall)
+
+
+def compare_settings(cozy: dict, fal: dict) -> dict:
+    """Fail on declared mismatches. Undisclosed hosted settings cannot establish parity."""
+    axes = ("turbo", "steps", "precision")
+    unknown = []
+    for field in axes:
+        actual, expected = cozy["metadata"].get(field), fal.get(field)
+        if expected is None or actual is None:
+            unknown.append(field)
+        else:
+            require(actual == expected, f"unmatched {field}: {actual} vs {expected}")
+    if (fal["w"], fal["h"]) != (cozy["w"], cozy["h"]):
+        unknown.append("different output sizes")
+    return {"matched": not unknown, "unverified": unknown}
 
 
 def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -413,87 +516,123 @@ def render_contact_sheet(model: str, rows: list[ParityRow], out_path: Path, mach
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Side-by-side Cozy Strassen vs fal.ai visual parity runner.")
-    p.add_argument("--models", required=True, help=f"Comma-separated models ({','.join(MODELS)})")
-    p.add_argument("--on", default="any", help="Cozy machine target for `cozy run --on` (default: any)")
-    p.add_argument("--out", required=True, type=Path, help="Output directory for PNGs, summaries, and contact sheets")
-    p.add_argument("--prompts", default="t2i,poster,edit,multi_char,same_subject", help="Comma-separated prompt keys")
-    p.add_argument("--refs-dir", type=Path, default=default_refs_dir(), help="Benchmark reference images directory")
-    p.add_argument("--same-subject-refs", default="", help="Comma-separated custom ref paths for same_subject")
-    p.add_argument("--seed", type=int, default=42, help="Seed for Cozy and fal.ai (default: 42)")
-    p.add_argument("--fal-only", action="store_true", help="Run fal.ai oracle only")
-    p.add_argument("--cozy-only", action="store_true", help="Run Cozy only")
-    p.add_argument("--rewrite", action="store_true", help="Rewrite prompts via Calcifer or qwen4/ask (keeps raw + rewritten edit)")
-    p.add_argument("--calcifer-url", default=os.environ.get("CALCIFER_URL", ""), help="Optional Calcifer URL for --rewrite")
-    args = p.parse_args()
-    if args.fal_only and args.cozy_only:
-        sys.exit("error: --fal-only and --cozy-only are mutually exclusive")
-    models = [m.strip() for m in args.models.split(",") if m.strip()]
-    pkeys = [k.strip() for k in args.prompts.split(",") if k.strip()]
-    for m in models:
-        if m not in MODELS:
-            sys.exit(f"error: unknown model {m!r}; expected one of {', '.join(MODELS)}")
-    for k in pkeys:
-        if k not in PROMPTS:
-            sys.exit(f"error: unknown prompt {k!r}; expected one of {', '.join(PROMPTS)}")
+    from contextlib import ExitStack
 
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--models", required=True, help="Comma-separated model names")
+    parser.add_argument("--on", help="One named machine for all Cozy runs, including the VLM")
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--prompts", default=",".join(PROMPTS))
+    parser.add_argument("--refs-dir", type=Path, default=default_refs_dir())
+    parser.add_argument("--same-subject-refs", default="")
+    parser.add_argument("--seed", type=int, default=42)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fal-only", action="store_true")
+    mode.add_argument("--cozy-only", action="store_true")
+    parser.add_argument("--rewrite", action="store_true", help="Add a real Canvas Qwen-4 arm")
+    parser.add_argument("--native", action="store_true", help="Add the Fibo native rewriter arm")
+    parser.add_argument("--require-matched", action="store_true",
+                        help="Refuse comparison if the provider hides settings or sizes differ")
+    args = parser.parse_args()
+    if not args.fal_only and (not args.on or args.on in ("any", "new") or "," in args.on):
+        parser.error("choose one machine with --on")
+    if args.fal_only and (args.rewrite or args.native):
+        parser.error("rewriting needs the Cozy arm")
+    if args.require_matched and (args.fal_only or args.cozy_only):
+        parser.error("matching needs both arms")
+    models = [m.strip() for m in args.models.split(",")]
+    keys = [k.strip() for k in args.prompts.split(",")]
+    if set(models) - MODELS.keys() or set(keys) - PROMPTS.keys():
+        parser.error("unknown model or prompt")
     fal_key = "" if args.cozy_only else load_fal_key()
-    scratch, proj_id = None, None
-    if not args.fal_only or args.rewrite:
-        scratch = Path(tempfile.mkdtemp(prefix="cozy-oracle-parity-"))
-        init = subprocess.run(["cozy", "new", "--unencrypted", "--no-open", "--yes", "--json", str(scratch)], capture_output=True, text=True)
-        if init.returncode != 0:
-            shutil.rmtree(scratch, ignore_errors=True)
-            sys.exit(f"error: scratch project creation failed: {init.stderr.strip()}")
-        for line in init.stdout.splitlines():
-            try:
-                proj_id = json.loads(line).get("id") or proj_id
-            except json.JSONDecodeError:
-                pass
-    try:
-        custom_ss = [Path(s.strip()) for s in args.same_subject_refs.split(",") if s.strip()]
+    require(args.cozy_only or bool(fal_key), "fal key missing")
+    with ExitStack() as stack:
+        browser = None
+        if args.rewrite or args.native:
+            from playwright.sync_api import sync_playwright
+            pw = stack.enter_context(sync_playwright())
+            browser = pw.chromium.launch(executable_path=shutil.which("google-chrome"))
+            stack.callback(browser.close)
         for model in models:
-            spec, mdir = MODELS[model], args.out / model
-            jobs: list[JobSpec] = []
-            mdir.mkdir(parents=True, exist_ok=True)
-            for key in pkeys:
-                ref_names, edit_role, tmpl = PROMPTS[key]
-                refs = custom_ss if (key == "same_subject" and custom_ss) else [args.refs_dir / r for r in ref_names]
-                if missing := [str(r) for r in refs if not r.is_file()]:
-                    sys.exit(f"error: missing ref(s) for {key}: {', '.join(missing)}")
-                variants = [(key, False), (f"{key}_rewritten", True)] if (args.rewrite and key == "edit") else [(key, args.rewrite)]
-                for name, do_rw in variants:
-                    cp = format_cozy_prompt(tmpl, len(refs), edit_role)
-                    if do_rw and scratch:
-                        cp = rewrite_prompt(cp, refs, model, spec, scratch, proj_id, args.on, args.calcifer_url)
-                    fp = cozy_to_fal_tags(cp, len(refs), spec.ref_style) if refs else cp
-                    jobs.append({"name": name, "refs": refs, "cozy_prompt": cp, "fal_prompt": fp})
-            with ThreadPoolExecutor(max_workers=min(5, max(1, len(jobs)))) as pool:
-                futs: dict[str, Future[dict[str, object]] | None] = {
-                    j["name"]: (
-                        pool.submit(run_fal, spec, j["fal_prompt"], j["refs"], mdir / f"{j['name']}_fal.png", args.seed, fal_key)
-                        if not args.cozy_only
-                        else None
-                    )
-                    for j in jobs
-                }
-                rows: list[ParityRow] = []
-                for j in jobs:
-                    fut = futs[j["name"]]
-                    cozy_res: dict[str, object] = (
-                        {"status": "skipped", "note": "--fal-only"}
-                        if (args.fal_only or not scratch)
-                        else run_cozy(spec, j["cozy_prompt"], j["refs"], mdir / f"{j['name']}_cozy.png", args.seed, scratch, args.on)
-                    )
-                    fal_res: dict[str, object] = fut.result() if fut is not None else {"status": "skipped", "note": "--cozy-only"}
-                    rows.append({**j, "cozy": cozy_res, "fal": fal_res})
-            sheet = mdir / "contact_sheet.png"
-            render_contact_sheet(model, rows, sheet, args.on, args.seed)
-            (mdir / "summary.json").write_text(json.dumps([{**r, "refs": [str(p) for p in r["refs"]]} for r in rows], indent=2), encoding="utf-8")
-            print(f"[{model}] contact sheet -> {sheet}")
-    finally:
-        if scratch:
-            shutil.rmtree(scratch, ignore_errors=True)
+            spec = MODELS[model]
+            folder = args.out.resolve() / model
+            folder.mkdir(parents=True, exist_ok=True)
+            summary = folder / "summary.json"
+            require(not summary.exists(), f"{summary} exists, use a fresh output directory")
+            rows = []
+            warmed = set()
+            for key in keys:
+                filenames, edit, template = PROMPTS[key]
+                refs = [(args.refs_dir / path).resolve() for path in filenames]
+                if key == "same_subject" and args.same_subject_refs:
+                    refs = [Path(f.strip()).resolve() for f in args.same_subject_refs.split(",")]
+                if refs and not spec.fal_edit and not args.cozy_only:
+                    continue
+                require(all(p.is_file() for p in refs), f"missing image for {key}")
+                raw = format_cozy_prompt(template, len(refs), edit)
+                fp = cozy_to_fal_tags(raw, len(refs), spec.ref_style)
+                row = {"name": key, "refs": refs, "cozy_prompt": raw, "fal_prompt": fp}
+                if not args.fal_only:
+                    print(model, key, "raw", flush=True)
+                    with tempfile.TemporaryDirectory(prefix="cozy-oracle-", dir="/tmp") as tmp:
+                        project = Path(tmp)
+                        cli(project, "new", ".", "--unencrypted", "--no-open", "--yes")
+                        if "raw" not in warmed:
+                            warm = run_cozy(spec, raw, refs, project / "warm.png", args.seed + 1, project, args.on)
+                            warmed.add("raw")
+                        row["cozy"] = run_cozy(spec, raw, refs, folder / f"{key}_cozy.png", args.seed, project, args.on)
+                        row["cozy"].update(warmup=True, warmup_run=warm["run"])
+                if not args.cozy_only:
+                    endpoint = spec.fal_edit if refs else spec.fal_t2i
+                    if endpoint not in warmed:
+                        first = run_fal(spec, fp, refs, folder / f"{key}_warm_fal.png", args.seed + 1, fal_key)
+                        require(first["status"] == "ok", f"{endpoint} warmup failed: {first.get('note')}")
+                        warmed.add(endpoint)
+                    hosted = run_fal(spec, fp, refs, folder / f"{key}_fal.png", args.seed, fal_key)
+                    require(hosted["status"] == "ok", f"{endpoint}: {hosted.get('note')}")
+                    hosted["warmup"] = True
+                    row["fal"] = hosted
+                    if "cozy" in row:
+                        match = compare_settings(row["cozy"], hosted)
+                        require(not args.require_matched or match["matched"], f"unverified oracle: {match}")
+                        row["comparison"] = match
+                rows.append(row)
+            require(bool(rows), f"no applicable cases for {model}")
+            raw_rows = list(rows)
+            for native in (False, True):
+                if not (args.native and model == "fibo-2" if native else args.rewrite):
+                    continue
+                # Batch rewrites first, then warm the renderer again after the VLM.
+                with ExitStack() as projects:
+                    jobs = []
+                    for row in raw_rows:
+                        label = row["name"] + ("_native" if native else "_rewritten")
+                        print(model, label, "Canvas", flush=True)
+                        project = Path(projects.enter_context(tempfile.TemporaryDirectory(prefix="cozy-oracle-", dir="/tmp")))
+                        cli(project, "new", ".", "--unencrypted", "--no-open", "--yes")
+                        cli(project, "machine", "use", args.on)
+                        page = browser.new_page(viewport={"width": 1440, "height": 960})
+                        try:
+                            event = rewrite_prompt(page, project, spec, row["cozy_prompt"], row["refs"],
+                                                   args.seed, folder / f"{label}_canvas.png", native)
+                        finally:
+                            page.close()
+                        require(event["machine"] == args.on, "wrong rewrite machine")
+                        jobs.append((project, row, label, event))
+                    first = jobs[0][0]
+                    # Different seed prevents a memo hit on the measured render.
+                    warm = run_cozy(spec, "A clean studio photograph of an orange.", [],
+                             first / "rewarm.png", args.seed + 2 + int(native), first, args.on)
+                    for project, row, label, event in jobs:
+                        print(model, label, "render", flush=True)
+                        result = render_enhanced(project, model, row["refs"], args.seed, args.on, folder / f"{label}_cozy.png")
+                        result.update(warmup=True, warmup_run=warm["run"])
+                        rows.append({"name": label, "refs": row["refs"], "cozy": result, "rewrite": event,
+                                     "cozy_prompt": event["prompt"], "original": row["cozy_prompt"]})
+            if not args.fal_only and not args.cozy_only:
+                render_contact_sheet(model, raw_rows, folder / "contact_sheet.png", args.on, args.seed)
+            summary.write_text(json.dumps(rows, indent=2, default=str))
+            print(f"{summary} · {len(rows)} rows to review", flush=True)
     return 0
 
 
