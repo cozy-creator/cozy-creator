@@ -40,6 +40,14 @@ struct ActiveCalls {
 /// Whom an executor served last: an actor, and its local private project.
 pub(super) type Scope = (String, Option<String>);
 
+/// A prediction can use the same executor, but only a real invocation changes
+/// which construction should stay warm for the next foreground request.
+#[derive(Default)]
+pub(super) struct SessionUse {
+    pub(super) scope: Scope,
+    pub(super) last_invoked: Option<String>,
+}
+
 /// A predicted request the machine may load: its list item's run, by its caller's id, and the call it plans.
 pub(crate) struct Predicted {
     /// `cozy:upcoming:<key>` or `cozy:prepare:<key>`.
@@ -819,6 +827,15 @@ impl Pool {
             self.ahead.loading.lock().unwrap().take();
             return Err(("a run holds the GPU".into(), true));
         };
+        // A foreground call can return its warm executor between ranking and acquiring
+        // the permit. Check the chosen lane again before any cross-executor retirement.
+        if item.predicted.caller.starts_with(crate::ahead::PREPARE) {
+            if let Err(why) = self.room(item, start..start + degree, protected, level) {
+                self.ahead.loading.lock().unwrap().take();
+                drop(permit);
+                return Err((why, false));
+            }
+        }
         // Its slot is the load's to give back from here: a call that came while it was placed has it at once.
         let mut loading = self.ahead.loading.lock().unwrap();
         match loading.as_mut().filter(|loading| loading.halted.is_none()) {
@@ -872,7 +889,7 @@ impl Pool {
         match result {
             Ok(pid) if level != Level::Gpu => {
                 if let Some(session) = self.sessions.lock().unwrap().get_mut(&session_key(&plan.executor, start)) {
-                    session.user = Some(item.scope());
+                    session.user.get_or_insert_default().scope = item.scope();
                 }
                 item.state.lock().unwrap().in_ram = Some(pid);
                 if !self.in_ram(item) {
@@ -902,7 +919,7 @@ impl Pool {
             Ok(pid) => {
                 let held = self.holdings(start, pid).map_or(0, |(held, _)| held);
                 if let Some(session) = self.sessions.lock().unwrap().get_mut(&session_key(&plan.executor, start)) {
-                    session.user = Some(item.scope());
+                    session.user.get_or_insert_default().scope = item.scope();
                 }
                 let displaced = if halted.is_none() {
                     displaced_protected(
@@ -1041,7 +1058,7 @@ impl Pool {
         let scope = item.scope();
         let plan = &item.predicted.plan;
         let own = &plan.construction;
-        let warm: BTreeSet<String> = self
+        let mut warm: BTreeSet<String> = self
             .members
             .lock()
             .unwrap()
@@ -1119,13 +1136,24 @@ impl Pool {
                         }
                     }
                 }
+                // A speculative prepare must not evict the last model a real run used.
+                // Starting another process would retire it even with ample free VRAM,
+                // including on the Host fallback. Leave the guess to stage_next instead.
+                // Same-daemon preparations can still share spare VRAM, and upcoming
+                // jobs, explicit warm sets and foreground calls retain their priorities.
+                if item.predicted.caller.starts_with(crate::ahead::PREPARE) {
+                    let last = session.user.as_ref().and_then(|usage| usage.last_invoked.as_ref());
+                    if let Some(held) = last.filter(|key| constructions.contains(*key)) {
+                        warm.insert(held.clone());
+                    }
+                }
                 IdleSessionSnapshot {
                     env: session.env.as_str(),
                     start: session.start,
                     degree: session.degree,
                     lane_attached: session.executor.is_lane_attached(),
                     birth_pid: session.executor.birth.pid,
-                    user: session.user.as_ref(),
+                    user: session.user.as_ref().map(|usage| &usage.scope),
                     constructions,
                 }
             })
@@ -1275,7 +1303,7 @@ fn check_lane_room(query: &LaneRoomQuery<'_>) -> Result<(), String> {
                 && (query.protected.contains(loaded) || query.warm.contains(loaded))
         }) {
             return Err(
-                "another predicted request or a warm set holds this GPU in another executor".into(),
+                "another predicted request or warm model holds this GPU in another executor".into(),
             );
         }
     }

@@ -1,0 +1,1 @@
+After an image or video render, speculative prefetch leaves the last model warm when starting a different executor would evict it. The predicted weights can still stage in host memory, and other GPUs remain available for preloading.
