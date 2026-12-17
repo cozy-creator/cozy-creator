@@ -2866,7 +2866,8 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
             || lock.walk.numbered.contains_key(&from_key);
         let saved_reads = lock.assets.values().flat_map(|held| held.on_record())
             .chain(lock.pending.values().map(|pending| &pending.version)).filter_map(|version| version.fields.as_ref())
-            .any(|fields| fields.values().any(|value| graph::mentions_in(value).iter().any(|name| graph::mention_moved(name, &from, &to).is_some())));
+            .any(|fields| fields.iter().any(|(key, value)| key != format::ENHANCED
+                && graph::mentions_in(value).iter().any(|name| graph::mention_moved(name, &from, &to).is_some())));
         let stamps = restamps(folder, &doc, &back, &from, &to, &said);
         canvas::moved(folder, id, &from, &to)?;
         if follows || old.is_some() || has_lock_row || !stamps.is_empty() || saved_reads {
@@ -2956,7 +2957,7 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
     let key = name_key(from);
     let move_snapshot = |version: &mut Version| {
         if let Some(fields) = &mut version.fields {
-            fields.values_mut().for_each(|value| written::mentions_renamed(value, &|name| graph::mention_moved(name, from, to)));
+            fields.iter_mut().for_each(|(key, value)| written::rename_field_mentions(key, value, &|name| graph::mention_moved(name, from, to)));
         }
     };
     for version in lock.assets.values_mut().flat_map(|held| held.versions.iter_mut().chain(&mut held.discarded)) {
