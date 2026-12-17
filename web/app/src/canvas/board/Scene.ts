@@ -322,7 +322,14 @@ export class Scene {
     if (picture.glimpse) return { source: { kind: "output" as const, run: picture.glimpse.run, output: picture.glimpse.output, index: picture.glimpse.index, rev: picture.glimpse.rev }, width: size, local: false }
     if (!picture.sha256) return null
     const sha256 = hexOf(picture.sha256)
-    if (size > 512 && picture.kind === "image" && picture.path) return { source: { kind: "file" as const, sha256, path: picture.path }, width: size, local: false }
+    if (size > 512 && picture.kind === "image" && picture.path) {
+      return {
+        source: { kind: "file" as const, sha256, path: picture.path },
+        width: size,
+        local: false,
+        standIn: { source: { kind: "thumb" as const, sha256 }, width: 512 },
+      }
+    }
     return { source: { kind: "thumb" as const, sha256 }, width: Math.min(size, 512), local: false }
   }
 

@@ -96,7 +96,6 @@ export class Media {
   private owed = false
   /** Pictures landed while others were still on their way: told together, one frame for all of them (cl-1018). */
   private landed = new Set<Entry>()
-  private landing?: ReturnType<typeof setTimeout>
   private soon?: ReturnType<typeof setTimeout>
 
   constructor(private o: { client: Client; project: string; changed(): void }) {}
@@ -254,7 +253,6 @@ export class Media {
 
   destroy() {
     this.stopped = true
-    clearTimeout(this.landing)
     clearTimeout(this.soon)
     this.landed.clear()
     for (const entry of [...this.entries.values()]) this.discard(entry)
@@ -274,17 +272,13 @@ export class Media {
     })
   }
 
-  /** What landed is told once nothing else is on its way, or 100 ms after the first of it: a software-rendered frame costs ~100 ms, and
-   *  N pictures landing together then cost one frame, not N. */
+  /** Notify landed textures immediately; `this.tell()` already coalesces redraws per animation frame. */
   private land() {
     if (!this.landed.size || this.stopped) return
-    if (this.active > 0) { this.landing ??= setTimeout(() => { this.landing = undefined; this.tellLanded() }, 100); return }
     this.tellLanded()
   }
 
   private tellLanded() {
-    clearTimeout(this.landing)
-    this.landing = undefined
     const landed = [...this.landed]
     this.landed.clear()
     for (const entry of landed) if (this.entries.get(entry.key) === entry) for (const listener of [...entry.listeners]) this.tell(listener)
@@ -310,17 +304,21 @@ export class Media {
     const { source, width } = entry.request
     if ((source.kind === "thumb" || source.kind === "file") && !entry.asked) {
       // Its first ask goes through its asking, as every viewer's does: one another viewer gave up on says so at once.
+      let readyNow = false
+      let starting = true
       entry.waiting = true
       entry.asked = asking(this.o.project, source.sha256, this.path(source), () => {
         entry.waiting = false
-        this.pumpSoon()
+        if (starting) readyNow = true
+        else this.pump()
       }, () => {
         entry.failed = true
         this.landed.add(entry)
         this.land()
       })
       entry.asked.start()
-      return
+      starting = false
+      if (!readyNow) return
     }
     const asked = entry.asked
     const loading = (entry.loading = new AbortController())
@@ -351,8 +349,15 @@ export class Media {
         if (!response.ok || response.status === 202) { await response.body?.cancel(); throw new Error("unavailable") }
         const blob = await response.blob()
         if (!live()) return
-        // An original may be a camera's JPEG, turned by its EXIF as it's decoded: its header's size isn't the picture's.
-        const size = source.kind === "file" ? null : naturalSize(new Uint8Array(await blob.slice(0, 256 * 1024).arrayBuffer()))
+        // Camera JPEGs can be rotated by EXIF on decode, so only JPEGs skip header sizing;
+        // generated WebP/PNG/GIF files decode in a single resized `createImageBitmap` pass.
+        let size: { width: number; height: number } | null = null
+        if (source.kind === "file") {
+          const head = new Uint8Array(await blob.slice(0, 64).arrayBuffer())
+          if (!(head[0] === 0xff && head[1] === 0xd8)) size = naturalSize(head)
+        } else {
+          size = naturalSize(new Uint8Array(await blob.slice(0, 256 * 1024).arrayBuffer()))
+        }
         if (!live()) return
         if (size) {
           entry.aspect = size.width / size.height

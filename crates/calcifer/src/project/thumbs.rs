@@ -332,7 +332,7 @@ fn admitted(drawing: &Drawing) -> Result<Option<Option<super::vault::Read>>, Err
 
 /// The thumbnail called `name` in `dir`, if it is there.
 fn kept(dir: &FsPath, name: &str) -> Option<PathBuf> {
-    ["png", "jpg", "mp4", "flac"].iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|at| at.is_file())
+    ["webp", "png", "jpg", "mp4", "flac"].iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|at| at.is_file())
 }
 
 /// `drawing` drawn into its project's store, unless it's there already. `None`: a lock waits for its project, or holds it.
@@ -342,6 +342,24 @@ async fn make(host: Host, mut drawing: Drawing) -> Result<Option<PathBuf>, Error
         let Some(_access) = admitted(&drawing)? else { return Ok(None) };
         let dir = super::vault::resolve_path(&drawing.root)?.join(STORE);
         if let Some(at) = kept(&dir, &name) {
+            return Ok(Some(at));
+        }
+    }
+    // Standard lossless WebP and 8-bit PNG images thumbnail in-process without spawning ffmpeg
+    // or waiting behind video thumbnails on `FFMPEGS`.
+    if drawing.field == "image" {
+        let Some(access) = admitted(&drawing)? else { return Ok(None) };
+        let dir = super::vault::resolve_path(&drawing.root)?.join(STORE);
+        let source = super::vault::resolve_path(&drawing.source)?;
+        let width = drawing.width;
+        let thumb_name = name.clone();
+        let fast = tokio::task::spawn_blocking(move || {
+            let _access = access.map(super::vault::Read::here);
+            draw_image_fast(&source, width, &dir, &thumb_name)
+        })
+        .await
+        .map_err(|e| Error::new(Kind::Internal, "thumb_failed", e.to_string()))?;
+        if let Some(at) = fast {
             return Ok(Some(at));
         }
     }
@@ -365,6 +383,153 @@ async fn make(host: Host, mut drawing: Drawing) -> Result<Option<PathBuf>, Error
     .map(Some)
 }
 
+/// Fast pure-Rust thumbnailer for standard lossless WebP (`VP8L`) and 8-bit PNG images.
+/// Returns `None` on unsupported formats (JPEG/EXIF, GIF, lossy WebP, exotic PNG) or I/O errors
+/// so callers fall back cleanly to `ffmpeg`.
+fn draw_image_fast(source: &FsPath, max_width: u32, dir: &FsPath, name: &str) -> Option<PathBuf> {
+    use std::io::Write as _;
+    let (src_w, src_h, rgba) = tools::decode_image_rgba_fast(source)?;
+    let dst_w = src_w.min(max_width).max(1) as usize;
+    let dst_h = if src_w <= max_width {
+        src_h.max(1) as usize
+    } else if src_h <= 1 {
+        1
+    } else {
+        // Match ffmpeg `scale='min(iw,w)':-2`: proportional height rounded to nearest even >= 2.
+        let scaled = ((f64::from(src_h) * (dst_w as f64) / f64::from(src_w)) / 2.0).round() as usize * 2;
+        scaled.max(2).min(src_h as usize)
+    };
+    let resized = if dst_w == src_w as usize && dst_h == src_h as usize {
+        rgba
+    } else {
+        downscale_rgba_area(&rgba, src_w as usize, src_h as usize, dst_w, dst_h)
+    };
+    let encoded = engine::strassen_media::encode_webp_rgba(&resized, dst_w as u32, dst_h as u32).ok()?;
+    std::fs::create_dir_all(dir).ok()?;
+    let mut part = tempfile::Builder::new().prefix(".making").suffix(".webp").tempfile_in(dir).ok()?;
+    part.write_all(&encoded).ok()?;
+    let at = dir.join(format!("{name}.webp"));
+    part.persist(&at).ok()?;
+    Some(at)
+}
+
+/// Anti-aliased premultiplied-alpha box/area downscaler (`dst_w <= src_w`, `dst_h <= src_h`)
+/// using an L1-resident single-row accumulator with zero intermediate full-image allocations.
+fn downscale_rgba_area(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+    let scale_x = src_w as f32 / dst_w as f32;
+    let scale_y = src_h as f32 / dst_h as f32;
+    let inv_area = 1.0_f32 / (scale_x * scale_y);
+    let has_alpha = engine::strassen_media::rgba8_has_transparency(src);
+
+    // Precompute horizontal span + edge overlap weights per output column.
+    let mut x_spans: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(dst_w);
+    for dx in 0..dst_w {
+        let sx0 = dx as f32 * scale_x;
+        let sx1 = ((dx + 1) as f32 * scale_x).min(src_w as f32);
+        let ix0 = (sx0.floor() as usize).min(src_w - 1);
+        let ix1 = (sx1.ceil() as usize).clamp(ix0 + 1, src_w);
+        let w_first = ((ix0 + 1) as f32).min(sx1) - sx0;
+        let w_last = if ix1 > ix0 + 1 { sx1 - (ix1 - 1) as f32 } else { w_first };
+        x_spans.push((ix0, ix1, w_first, w_last));
+    }
+
+    let mut dst = vec![0u8; dst_w * dst_h * 4];
+    let mut row_acc = vec![[0.0_f32; 4]; dst_w];
+
+    for dy in 0..dst_h {
+        let sy0 = dy as f32 * scale_y;
+        let sy1 = ((dy + 1) as f32 * scale_y).min(src_h as f32);
+        let iy0 = (sy0.floor() as usize).min(src_h - 1);
+        let iy1 = (sy1.ceil() as usize).clamp(iy0 + 1, src_h);
+        row_acc.fill([0.0; 4]);
+
+        for sy in iy0..iy1 {
+            let vy = ((sy + 1) as f32).min(sy1) - (sy as f32).max(sy0);
+            let row = &src[sy * src_w * 4..(sy + 1) * src_w * 4];
+            if !has_alpha {
+                for (dx, &(ix0, ix1, w_first, w_last)) in x_spans.iter().enumerate() {
+                    let mut r = 0.0_f32;
+                    let mut g = 0.0_f32;
+                    let mut b = 0.0_f32;
+                    let p0 = ix0 * 4;
+                    r += f32::from(row[p0]) * w_first;
+                    g += f32::from(row[p0 + 1]) * w_first;
+                    b += f32::from(row[p0 + 2]) * w_first;
+                    if ix1 > ix0 + 2 {
+                        for sx in (ix0 + 1)..(ix1 - 1) {
+                            let p = sx * 4;
+                            r += f32::from(row[p]);
+                            g += f32::from(row[p + 1]);
+                            b += f32::from(row[p + 2]);
+                        }
+                    }
+                    if ix1 > ix0 + 1 {
+                        let pl = (ix1 - 1) * 4;
+                        r += f32::from(row[pl]) * w_last;
+                        g += f32::from(row[pl + 1]) * w_last;
+                        b += f32::from(row[pl + 2]) * w_last;
+                    }
+                    let acc = &mut row_acc[dx];
+                    acc[0] += r * vy;
+                    acc[1] += g * vy;
+                    acc[2] += b * vy;
+                }
+            } else {
+                for (dx, &(ix0, ix1, w_first, w_last)) in x_spans.iter().enumerate() {
+                    let mut r = 0.0_f32;
+                    let mut g = 0.0_f32;
+                    let mut b = 0.0_f32;
+                    let mut a = 0.0_f32;
+                    for sx in ix0..ix1 {
+                        let wx = if sx == ix0 {
+                            w_first
+                        } else if sx + 1 == ix1 {
+                            w_last
+                        } else {
+                            1.0
+                        };
+                        let p = sx * 4;
+                        let alpha = f32::from(row[p + 3]) * wx;
+                        r += f32::from(row[p]) * alpha;
+                        g += f32::from(row[p + 1]) * alpha;
+                        b += f32::from(row[p + 2]) * alpha;
+                        a += alpha;
+                    }
+                    let acc = &mut row_acc[dx];
+                    acc[0] += r * vy;
+                    acc[1] += g * vy;
+                    acc[2] += b * vy;
+                    acc[3] += a * vy;
+                }
+            }
+        }
+
+        let dst_row = &mut dst[dy * dst_w * 4..(dy + 1) * dst_w * 4];
+        if !has_alpha {
+            for (dx, acc) in row_acc.iter().enumerate() {
+                let p = dx * 4;
+                dst_row[p] = (acc[0] * inv_area + 0.5).clamp(0.0, 255.0) as u8;
+                dst_row[p + 1] = (acc[1] * inv_area + 0.5).clamp(0.0, 255.0) as u8;
+                dst_row[p + 2] = (acc[2] * inv_area + 0.5).clamp(0.0, 255.0) as u8;
+                dst_row[p + 3] = 255;
+            }
+        } else {
+            for (dx, acc) in row_acc.iter().enumerate() {
+                let p = dx * 4;
+                let alpha = (acc[3] * inv_area + 0.5).clamp(0.0, 255.0) as u8;
+                if acc[3] > 1e-6 {
+                    let inv_a = 1.0_f32 / acc[3];
+                    dst_row[p] = (acc[0] * inv_a + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[p + 1] = (acc[1] * inv_a + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[p + 2] = (acc[2] * inv_a + 0.5).clamp(0.0, 255.0) as u8;
+                }
+                dst_row[p + 3] = alpha;
+            }
+        }
+    }
+    dst
+}
+
 /// Runs ffmpeg writing its one picture over `out`. Err: what it said.
 fn run(ffmpeg: &FsPath, before: &[OsString], after: &[OsString], out: &FsPath) -> Result<(), String> {
     ran(ffmpeg, &[before, after, &strs(&["-frames:v", "1", "-update", "1"])].concat(), out)
@@ -372,8 +537,8 @@ fn run(ffmpeg: &FsPath, before: &[OsString], after: &[OsString], out: &FsPath) -
 
 /// Runs ffmpeg with `args` writing over `out`. Err: what it said.
 fn ran(ffmpeg: &FsPath, args: &[OsString], out: &FsPath) -> Result<(), String> {
-    // One thread each, two at a time (`FFMPEGS`): a page drawing beside it keeps the rest.
-    let done = Media::new(ffmpeg).args(["-y", "-v", "error", "-nostdin", "-filter_threads", "1"]).args(args).args(["-threads", "1"]).arg(out).output();
+    // Bounded threads per fallback ffmpeg job (video/JPEG): fast while keeping cores free for the page.
+    let done = Media::new(ffmpeg).args(["-y", "-v", "error", "-nostdin", "-filter_threads", "2"]).args(args).args(["-threads", "2"]).arg(out).output();
     let done = done.map_err(|e| e.to_string())?;
     let written = std::fs::metadata(out).is_ok_and(|meta| meta.len() > 0);
     match done.status.success() && written {

@@ -289,20 +289,21 @@ export function reconcileRenderFromRun(
   const watchTakeId = watchTakeOf({ render: nextRender } as never)
   const suppressed = suppressedTakesOf({ render: nextRender } as never)
 
-  // Once a run leaves `making`: keep its glimpse ONLY while its absent version is actively arriving;
-  // when completed with no owed outputs (e.g. remote `stays` output), clear immediately so Stage never stays rendering.
+  // Once a run leaves `making`: keep its glimpse while its absent version is downloading OR has
+  // already exported locally (`glimpseFromRun(run)`) before `project.changed` clears `shownAbsent`;
+  // when completed with no owed outputs and no local URL (e.g. remote `stays` output), clear immediately.
   if (!opts.making.length) {
-    if (prevGlimpse?.number === run.number) {
-      if (run.status === "completed" && !hasArrivingOutput(run) && opts.shownAbsent) {
+    const localGlimpse = run.status === "completed" ? glimpseFromRun(run) : undefined
+    if (prevGlimpse?.number === run.number || (opts.currentRunNumber === run.number && opts.shownAbsent && Boolean(localGlimpse))) {
+      if (run.status === "completed" && !hasArrivingOutput(run) && !localGlimpse && opts.shownAbsent) {
         return {
           render: normalizeQuietOrQueued(takes, watchTakeId, null, false, suppressed),
           nextRun: undefined,
           updateRun: true,
         }
       }
-      if (hasArrivingOutput(run)) {
-        const nextGlimpse = glimpseFromRun(run)
-        const kept = nextGlimpse && !sameGlimpse(nextGlimpse, prevGlimpse) ? nextGlimpse : prevGlimpse
+      if (hasArrivingOutput(run) || (opts.shownAbsent && Boolean(localGlimpse))) {
+        const kept = localGlimpse && !sameGlimpse(localGlimpse, prevGlimpse) ? localGlimpse : (prevGlimpse ?? localGlimpse)
         return {
           render: { kind: "arriving", runNumber: run.number, glimpse: kept, suppressedTakes: suppressed },
           nextRun: run,
@@ -419,12 +420,23 @@ export function reconcileRenderFromSnapshot(
   let clearVideoDraftMode = false
 
   const latestSucceeded = (candidate?: Asset) => [...(candidate?.prefixes ?? [])].reverse().find((version) => !version.failure)
+  const matchingImageGlimpse = (
+    latest: NonNullable<Asset["prefixes"]>[number] | undefined,
+    latestRun?: Run,
+  ): GlimpseFrame | undefined => {
+    if (!latest?.main?.absent || latestRun?.status !== "completed") return undefined
+    const candidate = glimpseFromRun(latestRun)
+    if (!candidate || candidate.media !== "image" || latest.run !== candidate.number) return undefined
+    if (candidate.sha256 && latest.main.sha256 && candidate.sha256 !== latest.main.sha256) return undefined
+    return candidate
+  }
 
   if (opts.prevAsset !== asset) {
     const latest = latestSucceeded(asset)
     const prevLatest = latestSucceeded(opts.prevAsset)
     const newest = latest?.number
-    const latestArriving = Boolean(latest?.main?.absent && hasArrivingOutput(opts.latestRun))
+    const latestGlimpse = matchingImageGlimpse(latest, opts.latestRun)
+    const latestArriving = Boolean(latest?.main?.absent && (hasArrivingOutput(opts.latestRun) || Boolean(latestGlimpse)))
 
     if (!asset.making?.length) {
       const keepCancelingRun = Boolean(canceling && asset.standing === "making" && opts.prevRun && !settled(opts.prevRun))
@@ -438,6 +450,9 @@ export function reconcileRenderFromSnapshot(
       }
     } else if (glimpse && latest && latest.run === glimpse.number && (!latest.main?.absent || !latestArriving)) {
       glimpse = undefined
+    }
+    if (!glimpse && latestArriving && latestGlimpse && latest?.run === latestGlimpse.number) {
+      glimpse = latestGlimpse
     }
 
     // Reconcile watched take
@@ -470,7 +485,8 @@ export function reconcileRenderFromSnapshot(
 
   const making = asset.making ?? []
   const latest = latestSucceeded(asset)
-  const latestArriving = Boolean(latest?.main?.absent && hasArrivingOutput(opts.latestRun))
+  const latestGlimpse = matchingImageGlimpse(latest, opts.latestRun)
+  const latestArriving = Boolean(latest?.main?.absent && (hasArrivingOutput(opts.latestRun) || Boolean(latestGlimpse)))
 
   let nextRender: RenderOverlay
   if (making.length) {

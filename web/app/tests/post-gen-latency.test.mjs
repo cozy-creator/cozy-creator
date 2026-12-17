@@ -180,3 +180,125 @@ test("Bridge preserves READ_GAP_MS coalescing for historical absent v1 and for h
   assert.ok(dtWhole >= 180, `expected held.whole refresh to coalesce under READ_GAP_MS, took ${dtWhole.toFixed(1)}ms`)
   h.bridge.forgetProject(id)
 })
+
+test("single-image glimpse bridges shown.absent once local output url lands (no blank flash or remote note)", async () => {
+  const { QUIET_RENDER, reconcileRenderFromRun, glimpseOf } = await loadTs("canvas/state/index.ts")
+  const { present } = await loadTs("canvas/board/presentation.ts")
+
+  const exportedRun = {
+    id: "run-42",
+    project_id: "proj-glimpse",
+    number: 42,
+    status: "completed",
+    created_at_ms: 1000,
+    output: [{ name: "image", index: 0, rev: 1, url: "/v1/runs/run-42/outputs/image", media_type: "image/webp" }],
+  }
+  const next = reconcileRenderFromRun(QUIET_RENDER, exportedRun, {
+    making: [],
+    shownAbsent: true,
+    currentRunNumber: 42,
+  })
+  assert.equal(next.render.kind, "arriving")
+  assert.equal(glimpseOf({ render: next.render })?.number, 42)
+
+  const store = {
+    projectId: "proj-glimpse",
+    tools: { get: () => new Map() },
+    get: () => undefined,
+    shownName: (n) => n,
+    waitsFor: () => null,
+    aheadOf: () => undefined,
+    preparing: () => undefined,
+    boxOfRun: () => undefined,
+    mentionedPictures: () => [],
+    mentionOf: () => undefined,
+  }
+  const node = {
+    id: "n-glimpse",
+    name: "hero",
+    box: { x: 0, y: 0, w: 240, h: 240 },
+    selected: false,
+    view: {
+      id: "n-glimpse",
+      localName: "hero",
+      serverName: "hero",
+      asset: {
+        name: "hero",
+        standing: "current",
+        kind: "image",
+        noun: "version",
+        tool: "flux-2/image",
+        versions: 1,
+        version: 1,
+        absent: true,
+        machine: "gpu-pod-1",
+        status: "",
+        prefixes: [{ number: 1, run: 42, prefix: "abc", main: { sha256: "sha256:abc", absent: true, field: "image", machine: "gpu-pod-1" } }],
+        fields: { node_kind: "image" },
+      },
+      overlay: { kind: "idle" },
+      pose: { kind: "synced", card: { x: 0, y: 0, w: 240 } },
+      render: next.render,
+      run: exportedRun,
+      ui: {},
+    },
+  }
+  const shown = present(store, node, 2000)
+  assert.equal(shown.picture?.kind, "image")
+  assert.equal(shown.picture?.glimpse?.number, 42)
+  assert.equal(shown.note, "")
+})
+
+test("Bridge flushes completed run.updated immediately even when arriving <16ms after in_progress (no flushing deadlock)", async () => {
+  const id = "proj-run-flush"
+  const delivered = []
+  const queries = {
+    getQueryCache: () => ({
+      find: () => ({ getObserversCount: () => 1, promise: null, invalidate() {} }),
+      findAll: () => [],
+    }),
+    getQueryData: () => undefined,
+    getQueriesData: () => [],
+    setQueryData: () => {},
+    isFetching: () => 0,
+    invalidateQueries: async () => {},
+    refetchQueries: async () => {},
+  }
+  const client = {
+    readAssets: async () => ({ found: [], heads: [] }),
+    projectHead: async () => undefined,
+    allowProject() {},
+    retireProject() {},
+  }
+  const bridge = new Bridge(queries, client, () => {})
+  const unsubscribe = bridge.onRun((run) => delivered.push(run))
+
+  // Simulate in_progress scheduling the 16ms timer, followed synchronously (<16ms) by completed.
+  bridge.handle({
+    type: "run.updated",
+    run: { id: "run-99", project_id: id, number: 99, status: "in_progress", output: [] },
+  })
+  bridge.handle({
+    type: "run.updated",
+    run: { id: "run-99", project_id: id, number: 99, status: "completed", output: [] },
+  })
+
+  // Must flush on the very next microtask (never deadlocked and never delayed 16ms).
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].status, "completed")
+
+  // Subsequent run updates must continue delivering normally.
+  bridge.handle({
+    type: "run.updated",
+    run: { id: "run-100", project_id: id, number: 100, status: "completed", output: [] },
+  })
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(delivered.length, 2)
+  assert.equal(delivered[1].number, 100)
+
+  unsubscribe()
+  bridge.forgetProject(id)
+})

@@ -908,7 +908,11 @@ pub(crate) fn measured(ffmpeg: &Path, ffprobe: &Path, path: &Path, field: &str) 
         return (duration_ms > 0).then(|| folder::File { duration_ms, sample_rate, audio_measured: true, ..Default::default() });
     }
     if field != "video" && let Some((width, height, may_have_alpha)) = image_header_info(path) {
-        let alpha = if may_have_alpha { transparent_share(ffmpeg, path) } else { 0.0 };
+        let alpha = if may_have_alpha {
+            transparent_share_fast(path).unwrap_or_else(|| transparent_share(ffmpeg, path))
+        } else {
+            0.0
+        };
         return Some(folder::File {
             width: u64::from(width),
             height: u64::from(height),
@@ -1336,6 +1340,60 @@ pub(crate) fn files_in(value: &Value, folder: &Folder, lock: &Lock, clips: &Hash
     let mut found = vec![];
     walk(value, String::new(), folder, lock, clips, &mut found);
     found
+}
+
+/// Maximum file size decoded in-process on the pure-Rust image fast path (64 MiB).
+const MAX_FAST_IMAGE_BYTES: u64 = 64 << 20;
+/// Maximum pixel count decoded in-process on the pure-Rust image fast path (64 MP -> 256 MiB RGBA).
+const MAX_FAST_IMAGE_PIXELS: usize = 64_000_000;
+
+/// Pure-Rust in-process RGBA8 decoder for standard lossless WebP (`VP8L`) and 8-bit non-interlaced
+/// PNG images, avoiding `ffmpeg` subprocess overhead for generated outputs. Returns `None` for
+/// JPEGs, GIFs, lossy WebP, exotic PNGs, or oversized inputs so callers fall back to `ffmpeg`.
+pub(crate) fn decode_image_rgba_fast(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FAST_IMAGE_BYTES {
+        return None;
+    }
+    let (width, height, _) = image_header_info(path)?;
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    if pixels == 0 || pixels > MAX_FAST_IMAGE_PIXELS {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() >= 16 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" && &bytes[12..16] == b"VP8L" {
+        let (rgba, w, h) = engine::strassen_media::decode_webp_lossless_rgba(&bytes).ok()?;
+        return Some((w, h, rgba));
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return engine::strassen_media::image::try_decode_png(&bytes, true);
+    }
+    None
+}
+
+/// Pure-Rust share of fully transparent pixels (`alpha == 0`) for standard WebP `VP8L` and 8-bit
+/// PNG images; returns `None` to fall back to `ffmpeg alphaextract` for other formats.
+pub(crate) fn transparent_share_fast(path: &Path) -> Option<f64> {
+    let (w, h, rgba) = decode_image_rgba_fast(path)?;
+    let total = (w as usize).checked_mul(h as usize)?;
+    if total == 0 {
+        return Some(0.0);
+    }
+    let transparent = rgba.as_chunks::<4>().0.iter().filter(|px| px[3] == 0).count();
+    Some(transparent as f64 / total as f64)
+}
+
+/// Fast in-process image measurements (`width`, `height`, `alpha`) without spawning `ffprobe` or
+/// `ffmpeg`. Returns `None` if the image format requires `ffmpeg` fallback.
+pub(crate) fn image_facts_fast(path: &Path) -> Option<folder::File> {
+    let (width, height, may_have_alpha) = image_header_info(path)?;
+    let alpha = if may_have_alpha { transparent_share_fast(path)? } else { 0.0 };
+    Some(folder::File {
+        width: u64::from(width),
+        height: u64::from(height),
+        alpha,
+        ..Default::default()
+    })
 }
 
 /// The share of `picture`'s pixels that are fully transparent; none if it can't be read.

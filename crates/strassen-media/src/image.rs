@@ -288,6 +288,15 @@ fn quantize_vae_pixel(v: f32) -> u8 {
     (unit * 255.0).round() as u8
 }
 
+fn parallel_workers(work_items: usize, min_items: usize) -> usize {
+    if work_items < min_items {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(1)
+}
+
 /// Convert decoded VAE `[C, H, W]` (`C == 3` or `C == 4`) f32 pixels in `[-1, 1]` to uniform
 /// interleaved RGBA8 `[H, W, 4]` u8 while computing float-domain integrity stats BEFORE
 /// clamping/quantization:
@@ -318,26 +327,113 @@ pub fn f32_chw_to_rgba_u8(
         )));
     }
 
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut sum = 0.0_f64;
-    let mut sum_sq = 0.0_f64;
-    let mut non_finite = 0usize;
-    for &v in pixels_chw {
+    let rgba_bytes = hw
+        .checked_mul(4)
+        .ok_or_else(|| MediaError::Geometry("image RGBA byte count overflow".into()))?;
+    let mut rgba = vec![0u8; rgba_bytes];
+    let r_plane = &pixels_chw[0..hw];
+    let g_plane = &pixels_chw[hw..2 * hw];
+    let b_plane = &pixels_chw[2 * hw..3 * hw];
+    let a_plane = if channels == 4 {
+        Some(&pixels_chw[3 * hw..4 * hw])
+    } else {
+        None
+    };
+
+    #[inline]
+    fn accum_stat(
+        v: f32,
+        min_v: &mut f32,
+        max_v: &mut f32,
+        sum: &mut f64,
+        sum_sq: &mut f64,
+        non_finite: &mut usize,
+    ) {
         if v.is_finite() {
-            if v < min_v {
-                min_v = v;
+            if v < *min_v {
+                *min_v = v;
             }
-            if v > max_v {
-                max_v = v;
+            if v > *max_v {
+                *max_v = v;
             }
             let vf = f64::from(v);
-            sum += vf;
-            sum_sq += vf * vf;
+            *sum += vf;
+            *sum_sq += vf * vf;
         } else {
-            non_finite += 1;
+            *non_finite += 1;
         }
     }
+
+    let run_chunk = |out: &mut [u8], r: &[f32], g: &[f32], b: &[f32], a: Option<&[f32]>| {
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        let mut sum = 0.0_f64;
+        let mut sum_sq = 0.0_f64;
+        let mut non_finite = 0usize;
+        if let Some(a) = a {
+            for (p, dst) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (rv, gv, bv, av) = (r[p], g[p], b[p], a[p]);
+                accum_stat(rv, &mut min_v, &mut max_v, &mut sum, &mut sum_sq, &mut non_finite);
+                accum_stat(gv, &mut min_v, &mut max_v, &mut sum, &mut sum_sq, &mut non_finite);
+                accum_stat(bv, &mut min_v, &mut max_v, &mut sum, &mut sum_sq, &mut non_finite);
+                accum_stat(av, &mut min_v, &mut max_v, &mut sum, &mut sum_sq, &mut non_finite);
+                dst[0] = quantize_vae_pixel(rv);
+                dst[1] = quantize_vae_pixel(gv);
+                dst[2] = quantize_vae_pixel(bv);
+                dst[3] = quantize_vae_pixel(av);
+            }
+        } else {
+            for (p, dst) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (rv, gv, bv) = (r[p], g[p], b[p]);
+                accum_stat(rv, &mut min_v, &mut max_v, &mut sum, &mut sum_sq, &mut non_finite);
+                accum_stat(gv, &mut min_v, &mut max_v, &mut sum, &mut sum_sq, &mut non_finite);
+                accum_stat(bv, &mut min_v, &mut max_v, &mut sum, &mut sum_sq, &mut non_finite);
+                dst[0] = quantize_vae_pixel(rv);
+                dst[1] = quantize_vae_pixel(gv);
+                dst[2] = quantize_vae_pixel(bv);
+                dst[3] = 255;
+            }
+        }
+        (min_v, max_v, sum, sum_sq, non_finite)
+    };
+
+    let workers = parallel_workers(hw, 65_536);
+    let (min_v, max_v, sum, sum_sq, non_finite) = if workers <= 1 {
+        run_chunk(&mut rgba, r_plane, g_plane, b_plane, a_plane)
+    } else {
+        let chunk_px = hw.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for (idx, out_chunk) in rgba.chunks_mut(chunk_px * 4).enumerate() {
+                let start = idx * chunk_px;
+                let end = (start + out_chunk.len() / 4).min(hw);
+                let r_s = &r_plane[start..end];
+                let g_s = &g_plane[start..end];
+                let b_s = &b_plane[start..end];
+                let a_s = a_plane.map(|p| &p[start..end]);
+                handles.push(scope.spawn(move || run_chunk(out_chunk, r_s, g_s, b_s, a_s)));
+            }
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            let mut sum = 0.0_f64;
+            let mut sum_sq = 0.0_f64;
+            let mut non_finite = 0usize;
+            for h in handles {
+                let (lo, hi, s, sq, nf) = h.join().expect("f32_chw_to_rgba_u8 worker panicked");
+                if lo < min_v {
+                    min_v = lo;
+                }
+                if hi > max_v {
+                    max_v = hi;
+                }
+                sum += s;
+                sum_sq += sq;
+                non_finite += nf;
+            }
+            (min_v, max_v, sum, sum_sq, non_finite)
+        })
+    };
+
     let finite = expected.saturating_sub(non_finite);
     let mean = if finite > 0 {
         sum / (finite as f64)
@@ -359,32 +455,6 @@ pub fn f32_chw_to_rgba_u8(
         mean,
         std: var.sqrt(),
     };
-
-    let rgba_bytes = hw
-        .checked_mul(4)
-        .ok_or_else(|| MediaError::Geometry("image RGBA byte count overflow".into()))?;
-    let mut rgba = vec![0u8; rgba_bytes];
-    let r_plane = &pixels_chw[0..hw];
-    let g_plane = &pixels_chw[hw..2 * hw];
-    let b_plane = &pixels_chw[2 * hw..3 * hw];
-    if channels == 4 {
-        let a_plane = &pixels_chw[3 * hw..4 * hw];
-        for p in 0..hw {
-            let base = p * 4;
-            rgba[base] = quantize_vae_pixel(r_plane[p]);
-            rgba[base + 1] = quantize_vae_pixel(g_plane[p]);
-            rgba[base + 2] = quantize_vae_pixel(b_plane[p]);
-            rgba[base + 3] = quantize_vae_pixel(a_plane[p]);
-        }
-    } else {
-        for p in 0..hw {
-            let base = p * 4;
-            rgba[base] = quantize_vae_pixel(r_plane[p]);
-            rgba[base + 1] = quantize_vae_pixel(g_plane[p]);
-            rgba[base + 2] = quantize_vae_pixel(b_plane[p]);
-            rgba[base + 3] = 255;
-        }
-    }
     Ok((rgba, stats))
 }
 
@@ -854,10 +924,11 @@ pub fn encode_webp_rgb(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
             rgb.len()
         )));
     }
-    encode_vp8l_pixels(width, height, false, pixel_count, |i| {
-        let base = i * 3;
-        (rgb[base], rgb[base + 1], rgb[base + 2], 255u8)
-    })
+    let mut pixels = Vec::with_capacity(pixel_count);
+    for px in rgb.as_chunks::<3>().0 {
+        pixels.push([px[0], px[1], px[2], 255u8]);
+    }
+    encode_vp8l_pixels(width, height, false, &pixels)
 }
 
 /// Encode interleaved 8-bit RGBA pixels (`width * height * 4` bytes) into a valid RFC 9649
@@ -873,11 +944,9 @@ pub fn encode_webp_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>>
             rgba.len()
         )));
     }
-    let alpha_is_used = rgba.as_chunks::<4>().0.iter().any(|px| px[3] != 255);
-    encode_vp8l_pixels(width, height, alpha_is_used, pixel_count, |i| {
-        let base = i * 4;
-        (rgba[base], rgba[base + 1], rgba[base + 2], rgba[base + 3])
-    })
+    let pixels = rgba.as_chunks::<4>().0;
+    let alpha_is_used = pixels.iter().any(|px| px[3] != 255);
+    encode_vp8l_pixels(width, height, alpha_is_used, pixels)
 }
 
 fn validate_webp_dims(width: u32, height: u32) -> Result<usize> {
@@ -959,6 +1028,7 @@ fn vp8l_clamp_add_subtract_half(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
     ]
 }
 
+#[cfg(test)]
 #[inline]
 fn vp8l_predict_pixel(
     mode: u8,
@@ -967,7 +1037,34 @@ fn vp8l_predict_pixel(
     tr: [u8; 4],
     tl: [u8; 4],
 ) -> Result<[u8; 4]> {
-    Ok(match mode {
+    if mode > 13 {
+        return Err(MediaError::Codec(format!(
+            "invalid VP8L predictor mode {mode} (expected 0..=13)"
+        )));
+    }
+    Ok(vp8l_predict_pixel_valid(mode, l, t, tr, tl))
+}
+
+#[inline]
+fn vp8l_predict_candidate(mode: u8, l: [u8; 4], t: [u8; 4], tl: [u8; 4]) -> [u8; 4] {
+    match mode {
+        1 => l,
+        2 => t,
+        7 => vp8l_avg2(l, t),
+        11 => vp8l_select_predictor(l, t, tl),
+        _ => vp8l_clamp_add_subtract_full(l, t, tl),
+    }
+}
+
+#[inline]
+fn vp8l_predict_pixel_valid(
+    mode: u8,
+    l: [u8; 4],
+    t: [u8; 4],
+    tr: [u8; 4],
+    tl: [u8; 4],
+) -> [u8; 4] {
+    match mode {
         0 => [0, 0, 0, 255],
         1 => l,
         2 => t,
@@ -981,91 +1078,215 @@ fn vp8l_predict_pixel(
         10 => vp8l_avg2(vp8l_avg2(l, tl), vp8l_avg2(t, tr)),
         11 => vp8l_select_predictor(l, t, tl),
         12 => vp8l_clamp_add_subtract_full(l, t, tl),
-        13 => vp8l_clamp_add_subtract_half(vp8l_avg2(l, t), tl),
-        other => {
-            return Err(MediaError::Codec(format!(
-                "invalid VP8L predictor mode {other} (expected 0..=13)"
-            )));
-        }
-    })
+        _ => vp8l_clamp_add_subtract_half(vp8l_avg2(l, t), tl),
+    }
 }
 
-fn select_vp8l_predictor_modes(
+struct Vp8lHistograms {
+    g: [u32; 280],
+    r: [u32; 256],
+    b: [u32; 256],
+    a: [u32; 256],
+}
+
+impl Vp8lHistograms {
+    fn new() -> Self {
+        Self {
+            g: [0u32; 280],
+            r: [0u32; 256],
+            b: [0u32; 256],
+            a: [0u32; 256],
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for (dst, &src) in self.g.iter_mut().zip(other.g.iter()) {
+            *dst += src;
+        }
+        for (dst, &src) in self.r.iter_mut().zip(other.r.iter()) {
+            *dst += src;
+        }
+        for (dst, &src) in self.b.iter_mut().zip(other.b.iter()) {
+            *dst += src;
+        }
+        for (dst, &src) in self.a.iter_mut().zip(other.a.iter()) {
+            *dst += src;
+        }
+    }
+}
+
+/// Fused parallel block predictor selection + lossless residual/SubtractGreen transform + channel
+/// histogramming. Subsamples 1/4 of interior pixels (2x2 stride) during mode scoring for ~4x less
+/// search work while computing exact bit-for-bit lossless residuals across every pixel.
+fn compute_vp8l_predictor_and_residuals(
     pixels: &[[u8; 4]],
     w: usize,
     h: usize,
     size_bits: usize,
     alpha_is_used: bool,
-) -> (usize, usize, Vec<u8>) {
+) -> (Vec<u8>, Vec<[u8; 4]>, Vp8lHistograms) {
     let block_size = 1usize << size_bits;
     let bw = w.div_ceil(block_size);
     let bh = h.div_ceil(block_size);
     let mut modes = vec![1u8; bw * bh];
+    let mut residuals = vec![[0u8; 4]; w * h];
 
-    for by in 0..bh {
-        let y0 = by << size_bits;
-        let y1 = (y0 + block_size).min(h);
-        let iy0 = y0.max(1);
-        for bx in 0..bw {
-            let x0 = bx << size_bits;
-            let x1 = (x0 + block_size).min(w);
-            let ix0 = x0.max(1);
-            let mut best_mode = VP8L_PREDICTOR_CANDIDATES[0];
-            let mut best_cost = u64::MAX;
+    let process_band = |by_start: usize,
+                        by_end: usize,
+                        modes_band: &mut [u8],
+                        res_band: &mut [[u8; 4]]|
+     -> Vp8lHistograms {
+        let mut hist = Vp8lHistograms::new();
+        let band_y0 = by_start << size_bits;
+        for by in by_start..by_end {
+            let y0 = by << size_bits;
+            let y1 = (y0 + block_size).min(h);
+            let iy0 = y0.max(1);
+            let step_y = if y1.saturating_sub(iy0) >= 4 { 2 } else { 1 };
+            let mode_row = (by - by_start) * bw;
 
-            for &cand in &VP8L_PREDICTOR_CANDIDATES {
-                let mut cost = 0u64;
-                for y in iy0..y1 {
-                    let row = y * w;
-                    for x in ix0..x1 {
-                        let idx = row + x;
-                        let pred = vp8l_predict_pixel(
-                            cand,
-                            pixels[idx - 1],
-                            pixels[idx - w],
-                            pixels[idx - w + 1],
-                            pixels[idx - w - 1],
-                        )
-                        .expect("candidate predictor mode is in 0..=13");
-                        let px = pixels[idx];
-                        let dr = px[0].wrapping_sub(pred[0]);
-                        let dg = px[1].wrapping_sub(pred[1]);
-                        let db = px[2].wrapping_sub(pred[2]);
-                        let dr_sg = dr.wrapping_sub(dg);
-                        let db_sg = db.wrapping_sub(dg);
-                        cost += u64::from(dr_sg.min(dr_sg.wrapping_neg()));
-                        cost += u64::from(dg.min(dg.wrapping_neg()));
-                        cost += u64::from(db_sg.min(db_sg.wrapping_neg()));
-                        if alpha_is_used {
-                            let da = px[3].wrapping_sub(pred[3]);
-                            cost += u64::from(da.min(da.wrapping_neg()));
+            for bx in 0..bw {
+                let x0 = bx << size_bits;
+                let x1 = (x0 + block_size).min(w);
+                let ix0 = x0.max(1);
+                let step_x = if x1.saturating_sub(ix0) >= 4 { 2 } else { 1 };
+
+                let mut best_mode = VP8L_PREDICTOR_CANDIDATES[0];
+                let mut best_cost = u64::MAX;
+                for &cand in &VP8L_PREDICTOR_CANDIDATES {
+                    let mut cost = 0u64;
+                    let mut y = iy0;
+                    while y < y1 {
+                        let row = y * w;
+                        let mut x = ix0;
+                        while x < x1 {
+                            let idx = row + x;
+                            let pred = vp8l_predict_candidate(
+                                cand,
+                                pixels[idx - 1],
+                                pixels[idx - w],
+                                pixels[idx - w - 1],
+                            );
+                            let px = pixels[idx];
+                            let dr = px[0].wrapping_sub(pred[0]);
+                            let dg = px[1].wrapping_sub(pred[1]);
+                            let db = px[2].wrapping_sub(pred[2]);
+                            let dr_sg = dr.wrapping_sub(dg);
+                            let db_sg = db.wrapping_sub(dg);
+                            cost += u64::from(dr_sg.min(dr_sg.wrapping_neg()));
+                            cost += u64::from(dg.min(dg.wrapping_neg()));
+                            cost += u64::from(db_sg.min(db_sg.wrapping_neg()));
+                            if alpha_is_used {
+                                let da = px[3].wrapping_sub(pred[3]);
+                                cost += u64::from(da.min(da.wrapping_neg()));
+                            }
+                            x += step_x;
                         }
+                        if cost >= best_cost {
+                            break;
+                        }
+                        y += step_y;
+                    }
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_mode = cand;
                     }
                 }
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_mode = cand;
+                modes_band[mode_row + bx] = best_mode;
+
+                // Compute exact lossless residuals for this block while source rows are hot in L1/L2.
+                for y in y0..y1 {
+                    let row = y * w;
+                    let res_row = (y - band_y0) * w;
+                    for x in x0..x1 {
+                        let idx = row + x;
+                        let pred = if y == 0 && x == 0 {
+                            [0, 0, 0, 255]
+                        } else if y == 0 {
+                            pixels[idx - 1]
+                        } else if x == 0 {
+                            pixels[idx - w]
+                        } else {
+                            vp8l_predict_candidate(
+                                best_mode,
+                                pixels[idx - 1],
+                                pixels[idx - w],
+                                pixels[idx - w - 1],
+                            )
+                        };
+                        let p = pixels[idx];
+                        let dr = p[0].wrapping_sub(pred[0]);
+                        let dg = p[1].wrapping_sub(pred[1]);
+                        let db = p[2].wrapping_sub(pred[2]);
+                        let da = p[3].wrapping_sub(pred[3]);
+                        let r_sg = dr.wrapping_sub(dg);
+                        let b_sg = db.wrapping_sub(dg);
+                        res_band[res_row + x] = [r_sg, dg, b_sg, da];
+                        hist.g[usize::from(dg)] += 1;
+                        hist.r[usize::from(r_sg)] += 1;
+                        hist.b[usize::from(b_sg)] += 1;
+                        hist.a[usize::from(da)] += 1;
+                    }
                 }
             }
-            modes[by * bw + bx] = best_mode;
         }
-    }
+        hist
+    };
 
-    (bw, bh, modes)
+    let workers = parallel_workers(w * h, 65_536).min(bh.max(1));
+    let hist = if workers <= 1 {
+        process_band(0, bh, &mut modes, &mut residuals)
+    } else {
+        let block_rows_per_worker = bh.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let mut rem_modes = modes.as_mut_slice();
+            let mut rem_res = residuals.as_mut_slice();
+            let mut by_start = 0usize;
+            while by_start < bh {
+                let by_end = (by_start + block_rows_per_worker).min(bh);
+                let m_len = (by_end - by_start) * bw;
+                let (m_band, next_m) = rem_modes.split_at_mut(m_len);
+                rem_modes = next_m;
+                let y_start = by_start << size_bits;
+                let y_end = (by_end << size_bits).min(h);
+                let r_len = (y_end - y_start) * w;
+                let (r_band, next_r) = rem_res.split_at_mut(r_len);
+                rem_res = next_r;
+                handles.push(
+                    scope.spawn(move || process_band(by_start, by_end, m_band, r_band)),
+                );
+                by_start = by_end;
+            }
+            let mut total = Vp8lHistograms::new();
+            for handle in handles {
+                let part = handle.join().expect("vp8l predictor worker panicked");
+                total.merge(&part);
+            }
+            total
+        })
+    };
+
+    (modes, residuals, hist)
 }
 
 fn write_vp8l_image_data(bw: &mut BitWriter, pixels: &[[u8; 4]], is_main_image: bool) {
-    let mut g_counts = [0u32; 280];
-    let mut r_counts = [0u32; 256];
-    let mut b_counts = [0u32; 256];
-    let mut a_counts = [0u32; 256];
+    let mut hist = Vp8lHistograms::new();
     for &[r, g, b, a] in pixels {
-        g_counts[usize::from(g)] += 1;
-        r_counts[usize::from(r)] += 1;
-        b_counts[usize::from(b)] += 1;
-        a_counts[usize::from(a)] += 1;
+        hist.g[usize::from(g)] += 1;
+        hist.r[usize::from(r)] += 1;
+        hist.b[usize::from(b)] += 1;
+        hist.a[usize::from(a)] += 1;
     }
+    write_vp8l_image_data_with_hist(bw, pixels, &hist, is_main_image);
+}
 
+fn write_vp8l_image_data_with_hist(
+    bw: &mut BitWriter,
+    pixels: &[[u8; 4]],
+    hist: &Vp8lHistograms,
+    is_main_image: bool,
+) {
     // No color cache (0); main `spatially-coded-image` also carries `use_meta` (0), while
     // transform sub-images (`entropy-coded-image`) omit `use_meta` per RFC 9649 §4.
     bw.write_bits(0, 1);
@@ -1073,19 +1294,28 @@ fn write_vp8l_image_data(bw: &mut BitWriter, pixels: &[[u8; 4]], is_main_image: 
         bw.write_bits(0, 1);
     }
 
-    let g_table = write_vp8l_prefix_code(bw, &g_counts);
-    let r_table = write_vp8l_prefix_code(bw, &r_counts);
-    let b_table = write_vp8l_prefix_code(bw, &b_counts);
-    let a_table = write_vp8l_prefix_code(bw, &a_counts);
+    let g_table = write_vp8l_prefix_code(bw, &hist.g);
+    let r_table = write_vp8l_prefix_code(bw, &hist.r);
+    let b_table = write_vp8l_prefix_code(bw, &hist.b);
+    let a_table = write_vp8l_prefix_code(bw, &hist.a);
     let mut dist_counts = [0u32; 40];
     dist_counts[0] = 1;
     let _ = write_vp8l_prefix_code(bw, &dist_counts);
 
-    for &[r, g, b, a] in pixels {
-        g_table.write(bw, usize::from(g));
-        r_table.write(bw, usize::from(r));
-        b_table.write(bw, usize::from(b));
-        a_table.write(bw, usize::from(a));
+    let alpha_constant = a_table.lengths.iter().all(|&l| l == 0);
+    if alpha_constant {
+        for &[r, g, b, _] in pixels {
+            g_table.write(bw, usize::from(g));
+            r_table.write(bw, usize::from(r));
+            b_table.write(bw, usize::from(b));
+        }
+    } else {
+        for &[r, g, b, a] in pixels {
+            g_table.write(bw, usize::from(g));
+            r_table.write(bw, usize::from(r));
+            b_table.write(bw, usize::from(b));
+            a_table.write(bw, usize::from(a));
+        }
     }
 }
 
@@ -1140,15 +1370,9 @@ fn encode_vp8l_pixels(
     width: u32,
     height: u32,
     alpha_is_used: bool,
-    pixel_count: usize,
-    pixel_at: impl Fn(usize) -> (u8, u8, u8, u8),
+    pixels: &[[u8; 4]],
 ) -> Result<Vec<u8>> {
-    let mut pixels = Vec::with_capacity(pixel_count);
-    for i in 0..pixel_count {
-        let (r, g, b, a) = pixel_at(i);
-        pixels.push([r, g, b, a]);
-    }
-
+    let pixel_count = pixels.len();
     let mut bw = BitWriter::with_capacity(64 + pixel_count * 2);
     // VP8L 5-byte header: signature + 14b width-1 + 14b height-1 + 1b alpha_is_used (bit 28) + 3b version=0.
     bw.write_bits(u32::from(VP8L_SIGNATURE), 8);
@@ -1165,38 +1389,8 @@ fn encode_vp8l_pixels(
         // distortion in averaging/clamping predictors, and SubtractGreen second decorrelates the
         // RGB residuals (`dR - dG`, `dG`, `dB - dG`).
         let size_bits = if w >= 32 && h >= 32 { 4usize } else { 3usize };
-        let (bw_blocks, _bh_blocks, modes) =
-            select_vp8l_predictor_modes(&pixels, w, h, size_bits, alpha_is_used);
-
-        let mut residuals = Vec::with_capacity(pixel_count);
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let idx = row + x;
-                let pred = if y == 0 && x == 0 {
-                    [0, 0, 0, 255]
-                } else if y == 0 {
-                    pixels[idx - 1]
-                } else if x == 0 {
-                    pixels[idx - w]
-                } else {
-                    let mode = modes[(y >> size_bits) * bw_blocks + (x >> size_bits)];
-                    vp8l_predict_pixel(
-                        mode,
-                        pixels[idx - 1],
-                        pixels[idx - w],
-                        pixels[idx - w + 1],
-                        pixels[idx - w - 1],
-                    )?
-                };
-                let p = pixels[idx];
-                let dr = p[0].wrapping_sub(pred[0]);
-                let dg = p[1].wrapping_sub(pred[1]);
-                let db = p[2].wrapping_sub(pred[2]);
-                let da = p[3].wrapping_sub(pred[3]);
-                residuals.push([dr.wrapping_sub(dg), dg, db.wrapping_sub(dg), da]);
-            }
-        }
+        let (modes, residuals, hist) =
+            compute_vp8l_predictor_and_residuals(pixels, w, h, size_bits, alpha_is_used);
 
         // 1. Predictor transform (`transform_type = 0`, 3-bit `size_bits - 2`, sub-image of modes).
         bw.write_bits(1, 1);
@@ -1211,19 +1405,20 @@ fn encode_vp8l_pixels(
 
         // End of transforms (0) + main `spatially-coded-image`.
         bw.write_bits(0, 1);
-        write_vp8l_image_data(&mut bw, &residuals, true);
+        write_vp8l_image_data_with_hist(&mut bw, &residuals, &hist, true);
     } else if pixel_count >= 4 {
-        for px in &mut pixels {
+        let mut transformed: Vec<[u8; 4]> = pixels.to_vec();
+        for px in &mut transformed {
             px[0] = px[0].wrapping_sub(px[1]);
             px[2] = px[2].wrapping_sub(px[1]);
         }
         bw.write_bits(1, 1);
         bw.write_bits(VP8L_TRANSFORM_SUBTRACT_GREEN, 2);
         bw.write_bits(0, 1);
-        write_vp8l_image_data(&mut bw, &pixels, true);
+        write_vp8l_image_data(&mut bw, &transformed, true);
     } else {
         bw.write_bits(0, 1);
-        write_vp8l_image_data(&mut bw, &pixels, true);
+        write_vp8l_image_data(&mut bw, pixels, true);
     }
 
     let vp8l = bw.finish();
@@ -1386,8 +1581,14 @@ pub fn decode_webp_lossless_rgba(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
                 bw,
                 modes,
             } => {
+                if let Some(&bad) = modes.iter().find(|&&m| m > 13) {
+                    return Err(MediaError::Codec(format!(
+                        "invalid VP8L predictor mode {bad} (expected 0..=13)"
+                    )));
+                }
                 for y in 0..h {
                     let row = y * w;
+                    let mode_row = (y >> size_bits) * bw;
                     for x in 0..w {
                         let idx = row + x;
                         let pred = if y == 0 && x == 0 {
@@ -1397,14 +1598,14 @@ pub fn decode_webp_lossless_rgba(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
                         } else if x == 0 {
                             rgba_pixel_at(&rgba, idx - w)
                         } else {
-                            let mode = modes[(y >> size_bits) * bw + (x >> size_bits)];
-                            vp8l_predict_pixel(
+                            let mode = modes[mode_row + (x >> size_bits)];
+                            vp8l_predict_pixel_valid(
                                 mode,
                                 rgba_pixel_at(&rgba, idx - 1),
                                 rgba_pixel_at(&rgba, idx - w),
                                 rgba_pixel_at(&rgba, idx - w + 1),
                                 rgba_pixel_at(&rgba, idx - w - 1),
-                            )?
+                            )
                         };
                         let base = idx * 4;
                         rgba[base] = rgba[base].wrapping_add(pred[0]);
@@ -1443,14 +1644,19 @@ impl BitWriter {
         let mask = (1u64 << nbits) - 1;
         self.acc |= (u64::from(val) & mask) << self.bits;
         self.bits += u32::from(nbits);
+        if self.bits >= 32 {
+            self.buf.extend_from_slice(&(self.acc as u32).to_le_bytes());
+            self.acc >>= 32;
+            self.bits -= 32;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
         while self.bits >= 8 {
             self.buf.push((self.acc & 0xff) as u8);
             self.acc >>= 8;
             self.bits -= 8;
         }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
         if self.bits > 0 {
             self.buf.push((self.acc & 0xff) as u8);
         }
@@ -1475,14 +1681,19 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline]
     fn refill(&mut self, needed: u32) {
-        while self.bits < needed && self.byte_pos < self.data.len() {
+        if self.bits >= needed {
+            return;
+        }
+        while self.bits <= 56 && self.byte_pos < self.data.len() {
             self.acc |= u64::from(self.data[self.byte_pos]) << self.bits;
             self.byte_pos += 1;
             self.bits += 8;
         }
     }
 
+    #[inline]
     fn read_bits(&mut self, nbits: u8) -> Result<u32> {
         let need = u32::from(nbits);
         if need == 0 {
@@ -1732,15 +1943,39 @@ fn write_vp8l_prefix_code(bw: &mut BitWriter, counts: &[u32]) -> PrefixEncodeTab
     PrefixEncodeTable { codes, lengths }
 }
 
+const VP8L_FAST_BITS: usize = 9;
+const VP8L_FAST_SIZE: usize = 1 << VP8L_FAST_BITS;
+const VP8L_FAST_MASK: u64 = (VP8L_FAST_SIZE as u64) - 1;
+
 enum PrefixDecoder {
     Single(usize),
     Canonical {
         max_len: usize,
         by_len: Vec<(u32, Vec<usize>)>,
+        /// 9-bit flat LSB-first Huffman lookup table packing `((len as u16) << 12) | (sym as u16)`.
+        fast: Box<[u16; VP8L_FAST_SIZE]>,
     },
 }
 
 impl PrefixDecoder {
+    fn from_two(sym0: usize, sym1: usize) -> Self {
+        debug_assert!(sym0 < 4096 && sym1 < 4096);
+        let mut by_len = vec![(0u32, Vec::new()); 2];
+        by_len[1] = (0, vec![sym0, sym1]);
+        let mut fast = Box::new([0u16; VP8L_FAST_SIZE]);
+        let e0 = (1u16 << 12) | (sym0 as u16);
+        let e1 = (1u16 << 12) | (sym1 as u16);
+        for pair in fast.chunks_exact_mut(2) {
+            pair[0] = e0;
+            pair[1] = e1;
+        }
+        Self::Canonical {
+            max_len: 1,
+            by_len,
+            fast,
+        }
+    }
+
     fn from_lengths(lengths: &[u8], max_bits: usize) -> Result<Self> {
         let active: Vec<usize> = lengths
             .iter()
@@ -1773,13 +2008,52 @@ impl PrefixDecoder {
             code = (code + by_len[bits - 1].1.len() as u32) << 1;
             by_len[bits].0 = code;
         }
-        Ok(Self::Canonical { max_len, by_len })
+        let mut fast = Box::new([0u16; VP8L_FAST_SIZE]);
+        for (bits, (first, syms)) in by_len
+            .iter()
+            .enumerate()
+            .take(max_len.min(VP8L_FAST_BITS) + 1)
+            .skip(1)
+        {
+            let step = 1usize << bits;
+            for (offset, &sym) in syms.iter().enumerate() {
+                debug_assert!(sym < 4096);
+                let msb = *first + offset as u32;
+                let rev = reverse_bits(msb, bits as u8) as usize;
+                let entry = ((bits as u16) << 12) | (sym as u16);
+                let mut idx = rev;
+                while idx < VP8L_FAST_SIZE {
+                    fast[idx] = entry;
+                    idx += step;
+                }
+            }
+        }
+        Ok(Self::Canonical {
+            max_len,
+            by_len,
+            fast,
+        })
     }
 
+    #[inline]
     fn decode(&self, br: &mut BitReader<'_>) -> Result<usize> {
         match self {
             Self::Single(sym) => Ok(*sym),
-            Self::Canonical { max_len, by_len } => {
+            Self::Canonical {
+                max_len,
+                by_len,
+                fast,
+            } => {
+                br.refill(15);
+                let entry = fast[(br.acc & VP8L_FAST_MASK) as usize];
+                if entry != 0 {
+                    let len = u32::from(entry >> 12);
+                    if br.bits >= len {
+                        br.acc >>= len;
+                        br.bits -= len;
+                        return Ok((entry & 0x0fff) as usize);
+                    }
+                }
                 let mut code = 0u32;
                 for (first, syms) in by_len.iter().take(*max_len + 1).skip(1) {
                     code = (code << 1) | br.read_bits(1)?;
@@ -1808,9 +2082,7 @@ fn read_vp8l_prefix_code(br: &mut BitReader<'_>, alphabet_size: usize) -> Result
             return Ok(PrefixDecoder::Single(sym0));
         }
         let sym1 = br.read_bits(8)? as usize;
-        let mut by_len = vec![(0u32, Vec::new()); 2];
-        by_len[1] = (0, vec![sym0, sym1]);
-        return Ok(PrefixDecoder::Canonical { max_len: 1, by_len });
+        return Ok(PrefixDecoder::from_two(sym0, sym1));
     }
 
     let num_code_lengths = (br.read_bits(4)? as usize) + 4;

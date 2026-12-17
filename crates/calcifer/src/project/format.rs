@@ -258,6 +258,7 @@ pub(crate) fn starter() -> Written {
 }
 
 /// One asset as its box says it, after defaults.
+#[derive(PartialEq)]
 pub(crate) struct Asset {
     pub name: String,
     /// Its box's stable identity (`Boxed::id`), when the document stores one: what finds the row a delete of it set aside.
@@ -384,7 +385,7 @@ pub(crate) enum State {
 }
 
 /// An asset's state now, and the memo key it stands on.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Standing {
     pub state: State,
     /// Its files; None is no state.
@@ -406,7 +407,7 @@ impl Standing {
 }
 
 /// What an operation reads now.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ReadNow {
     pub name: String,
     pub asset: usize,

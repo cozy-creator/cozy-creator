@@ -52,6 +52,7 @@ mod published;
 mod reclaim;
 mod runs;
 pub mod serve;
+pub use strassen_media;
 mod slowed;
 mod queue;
 mod service;
