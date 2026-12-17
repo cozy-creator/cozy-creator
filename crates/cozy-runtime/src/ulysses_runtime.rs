@@ -911,7 +911,7 @@ impl MultiRankWarmCache {
             }
         }
         if evicted_any {
-            let _ = strassen::internal::alloc::reclaim_idle(device, true);
+            let _ = crate::vram_authority::reclaim_after_eviction(device);
         }
         target
     }
@@ -925,10 +925,18 @@ impl MultiRankWarmCache {
                 .map(|(_, c)| Arc::clone(c))
                 .collect()
         };
+        let mut demoted_any = false;
         for cache in slots {
-            let _ = cache.demote_to_ram_with(|runner| runner.release_gpu_ephemera());
+            if cache
+                .demote_to_ram_with(|runner| runner.release_gpu_ephemera())
+                .is_some()
+            {
+                demoted_any = true;
+            }
         }
-        let _ = strassen::internal::alloc::reclaim_idle(device, true);
+        if demoted_any {
+            let _ = crate::vram_authority::reclaim_after_eviction(device);
+        }
     }
 
     /// Clear and drop every cached follower DiT runner outside locks.

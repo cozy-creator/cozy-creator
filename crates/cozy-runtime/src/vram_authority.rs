@@ -1653,8 +1653,141 @@ impl CudaDeviceVramReclaimer {
 
     /// Tier-4 device-wide idle `varena` working slab sweep on `gpu_id`.
     pub(crate) fn reclaim_device_idle_bytes(&self) -> u64 {
-        strassen::internal::alloc::reclaim_idle(self.gpu_id, true).unwrap_or(0) as u64
+        varena::reclaim_idle(self.gpu_id, true).unwrap_or(0) as u64
     }
+}
+
+/// Minimum live free VRAM headroom required after evicting a stale warm runner before skipping
+/// a full device-wide idle VMM sweep (`4 GiB`).
+#[cfg(feature = "cuda")]
+const EVICTION_RECLAIM_HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Query live free GPU VRAM bytes on `gpu_id`, preferring `varena::device_free_bytes` (NVML)
+/// and falling back to a bound CUDA driver `cuMemGetInfo` probe when NVML is unavailable.
+#[cfg(feature = "cuda")]
+pub(crate) fn query_cuda_free_vram_bytes(gpu_id: i32) -> Option<u64> {
+    if gpu_id < 0 {
+        return None;
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if let Some(free) = varena::device_free_bytes(gpu_id) {
+        return Some(free);
+    }
+    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device(gpu_id, 0)
+        .ok()
+        .and_then(|rt| rt.driver_arc().mem_info().ok())
+        .map(|(free, _)| free as u64)
+}
+
+/// Pure headroom-checked reclaim decision helper: always trims non-weight working slabs first,
+/// and invokes `reclaim_idle_fn` ONLY when `min_free_bytes == 0`, live free VRAM cannot be
+/// queried, or live free VRAM remains strictly below `min_free_bytes`.
+#[cfg(any(test, feature = "cuda"))]
+fn ensure_free_vram_with(
+    min_free_bytes: u64,
+    mut trim_working_fn: impl FnMut() -> u64,
+    query_free_fn: impl Fn() -> Option<u64>,
+    mut reclaim_idle_fn: impl FnMut() -> u64,
+) -> u64 {
+    let freed = trim_working_fn();
+    if min_free_bytes > 0
+        && let Some(free) = query_free_fn()
+        && free >= min_free_bytes
+    {
+        return freed;
+    }
+    freed.saturating_add(reclaim_idle_fn())
+}
+
+/// Trim ONLY completed/idle `varena` working slabs, retired/contentless regions, and idle graph
+/// pools on `gpu_id` — NEVER evicting resident model weight regions.
+pub(crate) fn trim_working_slabs(gpu_id: i32) -> u64 {
+    #[cfg(feature = "cuda")]
+    {
+        if gpu_id < 0 {
+            return 0;
+        }
+        varena::trim_working(gpu_id).unwrap_or(0) as u64
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
+/// Ensure at least `min_free_bytes` of free GPU VRAM on `gpu_id` by first trimming non-weight
+/// working slabs and ONLY sweeping idle VMM weight pages when live free VRAM remains strictly
+/// below `min_free_bytes`.
+///
+/// Owner decision (2026-12-17): all idle VMM reclamation in `cozy-runtime` routes exclusively
+/// through `vram_authority` and checks live free VRAM so warm model weights are NEVER wiped
+/// unconditionally when ample headroom is already free.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn ensure_free_vram(gpu_id: i32, min_free_bytes: u64) -> u64 {
+    #[cfg(feature = "cuda")]
+    {
+        if gpu_id < 0 {
+            return 0;
+        }
+        ensure_free_vram_with(
+            min_free_bytes,
+            || trim_working_slabs(gpu_id),
+            || query_cuda_free_vram_bytes(gpu_id),
+            || varena::reclaim_idle(gpu_id, true).unwrap_or(0) as u64,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (gpu_id, min_free_bytes);
+        0
+    }
+}
+
+/// Reclaim working slabs and retired regions after a warm runner was actually evicted or demoted
+/// on `gpu_id`, sweeping remaining idle VMM weight pages ONLY when live free VRAM is still below
+/// [`EVICTION_RECLAIM_HEADROOM_BYTES`].
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+pub(crate) fn reclaim_after_eviction(gpu_id: i32) -> u64 {
+    #[cfg(feature = "cuda")]
+    {
+        ensure_free_vram(gpu_id, EVICTION_RECLAIM_HEADROOM_BYTES)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
+/// Force a full device-wide idle `varena` VMM reclamation on `gpu_id` (only for explicit
+/// OOM-retry paths or `GpuMemoryAuthority` hard-eviction actions that already verified free
+/// VRAM is insufficient).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn reclaim_device_vram(gpu_id: i32) -> u64 {
+    #[cfg(feature = "cuda")]
+    {
+        if gpu_id < 0 {
+            return 0;
+        }
+        varena::reclaim_idle(gpu_id, true).unwrap_or(0) as u64
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
+/// Release process-wide cuDNN scratch and sweep idle `varena` VMM pages on `gpu_id` (only for
+/// explicit server-level teardown, hard eviction, or OOM recovery).
+#[cfg(feature = "cuda")]
+pub(crate) fn reclaim_device_vram_with_cudnn(gpu_id: i32) -> u64 {
+    if gpu_id < 0 {
+        return 0;
+    }
+    strassen::internal::cuda_ffi::release_loaded_cudnn_scratch(gpu_id);
+    varena::reclaim_idle(gpu_id, true).unwrap_or(0) as u64
 }
 
 /// Check whether host pinned-memory admission has room to hold demoted VMM weights.
@@ -2223,5 +2356,61 @@ mod tests {
             64 * mib
         );
         assert_eq!(shared_flux2_vae_trim_freed_bytes(false, 0, 0), 0);
+    }
+
+    #[test]
+    fn ensure_free_vram_with_skips_idle_weight_sweep_when_headroom_suffices() {
+        // B200-class GPU with 100 GiB free and 4 GiB headroom target: trims working slabs ONLY
+        // and never runs device-wide `reclaim_idle`.
+        let mut trimmed = 0u32;
+        let mut swept = 0u32;
+        let freed = ensure_free_vram_with(
+            4 * GIB,
+            || {
+                trimmed += 1;
+                256 * MIB
+            },
+            || Some(100 * GIB),
+            || {
+                swept += 1;
+                166 * GIB
+            },
+        );
+        assert_eq!(trimmed, 1);
+        assert_eq!(swept, 0);
+        assert_eq!(freed, 256 * MIB);
+
+        // Tight GPU with 1 GiB free and 4 GiB headroom target: escalates to idle sweep.
+        let mut trimmed = 0u32;
+        let mut swept = 0u32;
+        let freed = ensure_free_vram_with(
+            4 * GIB,
+            || {
+                trimmed += 1;
+                128 * MIB
+            },
+            || Some(GIB),
+            || {
+                swept += 1;
+                8 * GIB
+            },
+        );
+        assert_eq!(trimmed, 1);
+        assert_eq!(swept, 1);
+        assert_eq!(freed, 128 * MIB + 8 * GIB);
+
+        // Unknown free VRAM (`None`): conservatively runs idle sweep.
+        let mut swept = 0u32;
+        let freed = ensure_free_vram_with(
+            4 * GIB,
+            || 0,
+            || None,
+            || {
+                swept += 1;
+                2 * GIB
+            },
+        );
+        assert_eq!(swept, 1);
+        assert_eq!(freed, 2 * GIB);
     }
 }

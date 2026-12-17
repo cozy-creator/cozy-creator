@@ -778,8 +778,8 @@ pub(crate) struct CudaEngineInner {
     /// that did not explicitly call `.acquire_pin(ctx)`) is accessed after `reclaim_own_vmm_weights`.
     /// Declared strictly BEFORE `weight_regions` and `runtime` for safe teardown order.
     auto_pinned_regions: Mutex<HashMap<String, ActiveRegionPin>>,
-    /// Weight group names whose auto-pins were released by `release_ephemeral_buffers`,
-    /// `reclaim_own_vmm_weights`, or `reclaim_driver_room` while captured graphs may still exist;
+    /// Weight group names whose auto-pins were released by `release_ephemeral_buffers`
+    /// or `reclaim_own_vmm_weights` while captured graphs may still exist;
     /// re-pinned automatically by `launch_graph` before `cuGraphLaunch`.
     evicted_auto_pin_groups: Mutex<HashSet<String>>,
     auto_pins_evicted: AtomicBool,
@@ -1503,24 +1503,6 @@ impl Engine {
         None
     }
 
-    /// Reclaim all idle, unpinned VMM pages on GPU (e.g. between UNet denoising and VAE decoding on
-    /// constrained 6 GiB GPUs), draining any pending retired fences first. Also trims the CUDA
-    /// Graph memory pool and releases persistent cuDNN scratch when supported. No-op on CPU or
-    /// when VMM streaming is disabled.
-    pub fn reclaim_driver_room(&self) {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(c) = &self.backend {
-            let _ctx = c.driver.push_context(c.context).ok();
-            c.deactivate_vmm_plans();
-            let _ = c.sync_compute_stream();
-            let _ = c.driver.synchronize_stream(c.copy_stream);
-            c.release_auto_pinned_regions(true);
-            let _ = c.driver.device_graph_mem_trim(c.device);
-            let _ = c.ops.cudnn_release_scratch(c.device);
-            let _ = varena::reclaim_idle(c.device, true);
-        }
-    }
-
     /// Execute a splittable GPU operation at the coarsest (fastest) granularity that fits live
     /// VRAM without OOM, stepping down reactively on `Error::OutOfMemory` via `varena::run_adaptive`
     /// on CUDA (suppressing pinned-host spillover while stepping down, caching proven levels per
@@ -2174,6 +2156,7 @@ impl Engine {
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let _ctx = cuda.driver.push_context(cuda.context).ok();
+                cuda.deactivate_vmm_plans();
                 let _ = cuda.sync_compute_stream();
                 let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
                 let _ = cuda.varena_upload.sync_copy_stream();
@@ -2215,6 +2198,7 @@ impl Engine {
                     .clear();
                 let _ = cuda.driver.device_graph_mem_trim(cuda.device);
                 let _ = cuda.ops.cudnn_release_scratch(cuda.device);
+                let _ = varena::trim_working(cuda.device);
             }
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => {

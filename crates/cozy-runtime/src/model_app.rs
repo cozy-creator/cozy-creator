@@ -1053,7 +1053,7 @@ impl<A: ModelApp> ErasedModelApp for A {
                     WarmRunner::ModelApp(Box::new(WarmModelAppRunner(Box::new(runner))))
                 },
                 |ev_dev| {
-                    crate::server::reclaim_gpu_idle(ev_dev);
+                    let _ = crate::vram_authority::reclaim_after_eviction(ev_dev);
                 },
                 || A::load(bind, &warm_key, load_ctx),
             )?;
