@@ -1799,13 +1799,13 @@ fn prepare_sdxl_control_inputs(
             )
             .map_err(|e| Error::Config(e.to_string()))?;
             // Preserve unmasked original RGB pixels resized to target `(width, height)` using the
-            // exact same non-cropping full-frame geometry as `preprocess_control_inpaint_rgba_u8`
+            // exact same zero-stretch cover-crop geometry as `preprocess_control_inpaint_rgba_u8`
             // so latent blending and final feathered compositing stay pixel-aligned with the mask.
             let mut orig_rgb_src = Vec::with_capacity((cw as usize) * (ch as usize) * 3);
             for px in rgba.chunks_exact(4) {
                 orig_rgb_src.extend_from_slice(&px[..3]);
             }
-            let orig_rgb_u8 = strassen_media::resize::resize_lanczos3_rgb8(
+            let orig_rgb_u8 = strassen_media::resize::resize_cover_crop_rgb8(
                 &orig_rgb_src,
                 cw as usize,
                 ch as usize,

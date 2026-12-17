@@ -505,6 +505,13 @@ fn extract_rope_theta(text_cfg: &TextConfigView<'_>, default: f32) -> f32 {
                 .and_then(|rp| rp.get("rope_theta"))
                 .and_then(Json::as_f64)
         })
+        .or_else(|| {
+            text_cfg
+                .get("rope_scaling")
+                .and_then(Json::as_object)
+                .and_then(|rp| rp.get("rope_theta"))
+                .and_then(Json::as_f64)
+        })
         .or_else(|| text_cfg.get("rope_theta").and_then(Json::as_f64))
         .map_or(default, |v| v as f32)
 }
@@ -1561,7 +1568,7 @@ pub fn synthesize_hf_gguf_metadata(
                 format!("{arch}.attention.value_length"),
                 GgufValue::Uint32(head_dim),
             );
-            let rope_theta = extract_rope_theta(&text_cfg, 10_000.0);
+            let rope_theta = extract_rope_theta(&text_cfg, 5_000_000.0);
             push_kv(
                 &mut kv,
                 format!("{arch}.rope.freq_base"),

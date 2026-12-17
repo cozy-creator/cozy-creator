@@ -54,7 +54,6 @@ use crate::media_io::{
     is_vram_oom_error, maybe_preserve_edit_rgb8_masked, parse_reference_role_field,
     reclaim_vram_for_vae_decode, record_edit_reference_index,
 };
-use crate::minimax_h3_app::resize_rgb8;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
 use crate::warm_cache::WarmRunnerKey;
 #[cfg(feature = "cuda")]
@@ -561,7 +560,15 @@ fn prepare_p_h3_image_conditioning_inner(
         let resized = if vw == *w && vh == *h {
             rgb.clone()
         } else {
-            resize_rgb8(rgb, *w, *h, vw, vh)
+            strassen_media::resize::resize_cover_crop_rgb8(
+                rgb,
+                *w as usize,
+                *h as usize,
+                vw as usize,
+                vh as usize,
+                strassen_media::resize::RoundingMode::HalfAwayFromZero,
+            )
+            .map_err(|e| Error::Config(e.to_string()))?
         };
         llm_refs.push(LlmRefMedia::Image(LlmRgbImage::new(vw, vh, resized)?));
     }
@@ -973,7 +980,15 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         let vae_rgb = if vw == *w && vh == *h {
             rgb.clone()
         } else {
-            resize_rgb8(rgb, *w, *h, vw, vh)
+            strassen_media::resize::resize_cover_crop_rgb8(
+                rgb,
+                *w as usize,
+                *h as usize,
+                vw as usize,
+                vh as usize,
+                strassen_media::resize::RoundingMode::HalfAwayFromZero,
+            )
+            .map_err(|e| Error::Config(e.to_string()))?
         };
         ref_vae_resized.push((vw, vh, vae_rgb));
     }

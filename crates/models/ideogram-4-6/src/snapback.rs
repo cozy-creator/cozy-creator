@@ -75,7 +75,20 @@ pub fn diff_snapback(
     let ref_img: &RgbImage = if reference.width == w && reference.height == h {
         reference
     } else {
-        ref_resized_storage = resize_rgb_lanczos3(reference, w, h);
+        let data = strassen_media::resize::resize_cover_crop_rgb8(
+            &reference.data,
+            reference.width,
+            reference.height,
+            w,
+            h,
+            strassen_media::resize::RoundingMode::HalfAwayFromZero,
+        )
+        .map_err(|e| Error::Config(format!("diff_snapback reference resize failed: {e}")))?;
+        ref_resized_storage = RgbImage {
+            width: w,
+            height: h,
+            data,
+        };
         &ref_resized_storage
     };
 
@@ -84,7 +97,20 @@ pub fn diff_snapback(
     let cref_img: &RgbImage = if cref_src.width == w && cref_src.height == h {
         cref_src
     } else {
-        cref_resized_storage = resize_rgb_lanczos3(cref_src, w, h);
+        let data = strassen_media::resize::resize_cover_crop_rgb8(
+            &cref_src.data,
+            cref_src.width,
+            cref_src.height,
+            w,
+            h,
+            strassen_media::resize::RoundingMode::HalfAwayFromZero,
+        )
+        .map_err(|e| Error::Config(format!("diff_snapback change_reference resize failed: {e}")))?;
+        cref_resized_storage = RgbImage {
+            width: w,
+            height: h,
+            data,
+        };
         &cref_resized_storage
     };
 
@@ -119,10 +145,12 @@ pub fn diff_snapback(
                 mask_bytes.len()
             )));
         }
+        let crop = strassen_media::resize::cover_crop_region(mw, mh, w, h)
+            .map_err(|e| Error::Config(format!("diff_snapback mask cover-crop failed: {e}")))?;
         for y in 0..h {
-            let sy = (y * mh) / h;
+            let sy = crop.y + ((y * crop.height) / h).min(crop.height - 1);
             for x in 0..w {
-                let sx = (x * mw) / w;
+                let sx = crop.x + ((x * crop.width) / w).min(crop.width - 1);
                 if mask_bytes[sy * mw + sx] > 127 {
                     core[y * w + x] = true;
                     any_core = true;
@@ -474,98 +502,3 @@ fn lab_to_rgb_u8(l: f32, a: f32, b: f32) -> (u8, u8, u8) {
     (r, g, b_u8)
 }
 
-#[inline]
-fn lanczos3_weight(x: f64) -> f64 {
-    let ax = x.abs();
-    if ax < 1e-12 {
-        1.0
-    } else if ax >= 3.0 {
-        0.0
-    } else {
-        let px = std::f64::consts::PI * ax;
-        let px3 = px / 3.0;
-        (px.sin() / px) * (px3.sin() / px3)
-    }
-}
-
-/// Separable Lanczos-3 resize matching PIL `Image.Resampling.LANCZOS`.
-fn resize_rgb_lanczos3(src: &RgbImage, dst_w: usize, dst_h: usize) -> RgbImage {
-    let sw = src.width;
-    let sh = src.height;
-    let scale_x = (sw as f64) / (dst_w as f64);
-    let scale_y = (sh as f64) / (dst_h as f64);
-    let filter_x = scale_x.max(1.0);
-    let filter_y = scale_y.max(1.0);
-    let support_x = 3.0 * filter_x;
-    let support_y = 3.0 * filter_y;
-
-    // Horizontal pass -> f32 intermediate [sh, dst_w, 3].
-    let mut tmp = vec![0.0_f32; sh * dst_w * 3];
-    for dx in 0..dst_w {
-        let center = (dx as f64 + 0.5) * scale_x - 0.5;
-        let left = (center - support_x).floor() as isize;
-        let right = (center + support_x).ceil() as isize;
-        let mut weights = Vec::with_capacity((right - left + 1).max(1) as usize);
-        let mut w_sum = 0.0_f64;
-        for sx in left..=right {
-            let wv = lanczos3_weight((sx as f64 - center) / filter_x);
-            if wv != 0.0 {
-                let csx = sx.clamp(0, (sw as isize) - 1) as usize;
-                weights.push((csx, wv));
-                w_sum += wv;
-            }
-        }
-        let inv = if w_sum != 0.0 { 1.0 / w_sum } else { 1.0 };
-        for sy in 0..sh {
-            let mut acc = [0.0_f64; 3];
-            for &(csx, wv) in &weights {
-                let p = (sy * sw + csx) * 3;
-                acc[0] += f64::from(src.data[p]) * wv;
-                acc[1] += f64::from(src.data[p + 1]) * wv;
-                acc[2] += f64::from(src.data[p + 2]) * wv;
-            }
-            let dp = (sy * dst_w + dx) * 3;
-            tmp[dp] = (acc[0] * inv) as f32;
-            tmp[dp + 1] = (acc[1] * inv) as f32;
-            tmp[dp + 2] = (acc[2] * inv) as f32;
-        }
-    }
-
-    // Vertical pass -> u8 [dst_h, dst_w, 3].
-    let mut out = vec![0u8; dst_h * dst_w * 3];
-    for dy in 0..dst_h {
-        let center = (dy as f64 + 0.5) * scale_y - 0.5;
-        let top = (center - support_y).floor() as isize;
-        let bottom = (center + support_y).ceil() as isize;
-        let mut weights = Vec::with_capacity((bottom - top + 1).max(1) as usize);
-        let mut w_sum = 0.0_f64;
-        for sy in top..=bottom {
-            let wv = lanczos3_weight((sy as f64 - center) / filter_y);
-            if wv != 0.0 {
-                let csy = sy.clamp(0, (sh as isize) - 1) as usize;
-                weights.push((csy, wv));
-                w_sum += wv;
-            }
-        }
-        let inv = if w_sum != 0.0 { 1.0 / w_sum } else { 1.0 };
-        for dx in 0..dst_w {
-            let mut acc = [0.0_f64; 3];
-            for &(csy, wv) in &weights {
-                let p = (csy * dst_w + dx) * 3;
-                acc[0] += f64::from(tmp[p]) * wv;
-                acc[1] += f64::from(tmp[p + 1]) * wv;
-                acc[2] += f64::from(tmp[p + 2]) * wv;
-            }
-            let dp = (dy * dst_w + dx) * 3;
-            out[dp] = (acc[0] * inv).clamp(0.0, 255.0).round() as u8;
-            out[dp + 1] = (acc[1] * inv).clamp(0.0, 255.0).round() as u8;
-            out[dp + 2] = (acc[2] * inv).clamp(0.0, 255.0).round() as u8;
-        }
-    }
-
-    RgbImage {
-        width: dst_w,
-        height: dst_h,
-        data: out,
-    }
-}

@@ -16,14 +16,17 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use strassen_media::{RoundingMode, resize_lanczos3_rgb8};
+use strassen_media::{RoundingMode, resize_cover_crop_rgb8, resize_lanczos3_rgb8};
 
 /// Floating-point tolerance used for identity, crop/outpaint boundary, and overlap checks.
 const FRAME_EPS: f64 = 1e-6;
 /// Maximum allowed normalized frame width or height (`8x` original dimension).
 const MAX_FRAME_SPAN: f64 = 8.0;
-/// Aspect-ratio mismatch threshold (`5%`) above which an unframed edit target falls back to
-/// centered letterbox/outpaint framing instead of cropping or stretching source pixels.
+/// Aspect-ratio mismatch threshold (`5%`) above which an unframed edit target switches from
+/// zero-stretch identity cover-crop (`prepare_edit_frame(&EditFrame::identity())`, `mask_gray = None`)
+/// to centered letterbox/outpaint framing (`mask_gray = Some(...)`). Even below this threshold,
+/// callers must still resize via `prepare_edit_frame(&EditFrame::identity())` or
+/// `strassen_media::resize::resize_cover_crop_*` — NEVER raw non-uniform stretch.
 const ASPECT_MISMATCH_TOLERANCE: f64 = 0.05;
 /// Default internal-boundary mask feather width in pixels for outpaint seams.
 pub const DEFAULT_EDIT_FRAME_FEATHER_PX: u32 = 4;
@@ -297,7 +300,27 @@ pub fn prepare_edit_frame_with_feather(
     let frame_h_px = frame.h * src_hf;
 
     if !frame.has_outpaint() {
-        // Pure crop or identity: cover-fit at a single uniform scale `s` so pixels are NEVER
+        if frame.is_identity() {
+            // Identity frame: delegate directly to the shared zero-stretch cover-crop resizer
+            // so even sub-tolerance grid-snapping deltas use uniform scale + minimal center crop.
+            let resized = resize_cover_crop_rgb8(
+                src_rgb,
+                src_w as usize,
+                src_h as usize,
+                target_w as usize,
+                target_h as usize,
+                RoundingMode::HalfAwayFromZero,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(PreparedEditFrame {
+                rgb: resized,
+                mask_gray: None,
+                width: target_w,
+                height: target_h,
+                overlap_rect: (0, 0, target_w, target_h),
+            });
+        }
+        // Pure crop: cover-fit at a single uniform scale `s` so pixels are NEVER
         // stretched even if `(target_w, target_h)` was snapped to a model grid multiple.
         let sx = f64::from(target_w) / frame_w_px;
         let sy = f64::from(target_h) / frame_h_px;
@@ -833,10 +856,28 @@ mod tests {
             crop
         );
 
-        // Within 5% grid-snapping tolerance (1920x1080 -> 1344x768, ~1.6% delta) stays identity.
+        // Within 5% grid-snapping tolerance (1920x1080 -> 1344x768, ~1.6% delta) stays identity,
+        // and `prepare_edit_frame(&EditFrame::identity())` still applies zero-stretch cover-crop.
         let snapped = resolve_effective_edit_frame(None, 1920, 1080, 1344, 768);
         assert_eq!(snapped, EditFrame::identity());
         assert!(!snapped.has_outpaint());
+        let mut barred = vec![0u8; 102 * 100 * 3];
+        for y in 0..100usize {
+            for x in 0..102usize {
+                let off = (y * 102 + x) * 3;
+                if x == 0 || x == 101 {
+                    barred[off] = 255;
+                } else {
+                    barred[off + 1] = 255;
+                }
+            }
+        }
+        // 102x100 -> 100x100 (2% delta, below 5% tolerance): identity cover-crop trims 1px
+        // left/right border cleanly with zero stretch and no outpaint mask.
+        let id_prep = prepare_edit_frame(&barred, 102, 100, &EditFrame::identity(), 100, 100)
+            .expect("identity cover-crop");
+        assert!(id_prep.mask_gray.is_none());
+        assert!(id_prep.rgb.chunks_exact(3).all(|px| px == [0, 255, 0]));
 
         // 3:4 portrait forced to 16:9 landscape -> centered horizontal outpaint preserving full subject.
         let wide = resolve_effective_edit_frame(None, 768, 1024, 1344, 768);

@@ -231,8 +231,10 @@ pub fn preprocess_control_rgb_u8(
     }
 
     let src_f32: Vec<f32> = rgb.iter().map(|&b| f32::from(b) / 255.0).collect();
-    let resized =
-        resize_bicubic_interleaved_f32(&src_f32, src_width, src_height, dst_width, dst_height, 3);
+    let resized = strassen_media::resize::resize_cover_crop_bicubic_interleaved_f32(
+        &src_f32, src_width, src_height, dst_width, dst_height, 3,
+    )
+    .map_err(|e| SdxlError::Config(format!("RGB control cover-crop resize failed: {e}")))?;
     let mut chw = vec![0.0f32; dst_len];
     for y in 0..dst_height {
         for x in 0..dst_width {
@@ -288,8 +290,10 @@ pub fn preprocess_control_inpaint_rgba_u8(
     }
 
     let src_f32: Vec<f32> = rgba.iter().map(|&b| f32::from(b) / 255.0).collect();
-    let resized =
-        resize_bicubic_interleaved_f32(&src_f32, src_width, src_height, dst_width, dst_height, 4);
+    let resized = strassen_media::resize::resize_cover_crop_bicubic_interleaved_f32(
+        &src_f32, src_width, src_height, dst_width, dst_height, 4,
+    )
+    .map_err(|e| SdxlError::Config(format!("RGBA inpaint cover-crop resize failed: {e}")))?;
     let mut chw = vec![0.0f32; 3 * plane];
     let mut redraw_mask = vec![0.0f32; plane];
     for y in 0..dst_height {

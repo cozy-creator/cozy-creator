@@ -125,13 +125,50 @@ pub fn resolve_qwen_image_2_size(
     };
     let mut w = snap((area * ratio).sqrt());
     let mut h = snap((area / ratio).sqrt());
-    while u64::from(w) * u64::from(h) > MAX_PIXELS {
-        if w >= h && w > MIN_SIDE {
-            w -= GRID;
-        } else if h > MIN_SIDE {
-            h -= GRID;
+    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        let mut best: Option<(u32, u32, f64, u64)> = None;
+        for dw in [-1i32, 0, 1] {
+            let cw_i = (w as i32).saturating_add(dw * (GRID as i32));
+            if cw_i < (MIN_SIDE as i32) || cw_i > (MAX_SIDE as i32) {
+                continue;
+            }
+            let cw = cw_i as u32;
+            for dh in [-1i32, 0, 1] {
+                let ch_i = (h as i32).saturating_add(dh * (GRID as i32));
+                if ch_i < (MIN_SIDE as i32) || ch_i > (MAX_SIDE as i32) {
+                    continue;
+                }
+                let ch = ch_i as u32;
+                let cand_area = u64::from(cw) * u64::from(ch);
+                if cand_area > MAX_PIXELS {
+                    continue;
+                }
+                let cand_err = ((f64::from(cw) / f64::from(ch)) / ratio - 1.0).abs();
+                let is_better = match best {
+                    None => true,
+                    Some((_, _, best_err, best_area)) => {
+                        cand_err + 1e-12 < best_err
+                            || ((cand_err - best_err).abs() <= 1e-12 && cand_area > best_area)
+                    }
+                };
+                if is_better {
+                    best = Some((cw, ch, cand_err, cand_area));
+                }
+            }
+        }
+        if let Some((bw, bh, _, _)) = best {
+            w = bw;
+            h = bh;
         } else {
-            break;
+            while u64::from(w) * u64::from(h) > MAX_PIXELS {
+                if w >= h && w > MIN_SIDE {
+                    w -= GRID;
+                } else if h > MIN_SIDE {
+                    h -= GRID;
+                } else {
+                    break;
+                }
+            }
         }
     }
     Ok((w, h))
@@ -1888,7 +1925,7 @@ fn resize_rgba8_and_rgb8(
         raw_rgb.extend_from_slice(&px[..3]);
         alpha.push(px[3]);
     }
-    let resized_raw_rgb = strassen_media::resize::resize_lanczos3_rgb8(
+    let resized_raw_rgb = strassen_media::resize::resize_cover_crop_rgb8(
         &raw_rgb,
         src_w as usize,
         src_h as usize,
@@ -1897,7 +1934,7 @@ fn resize_rgba8_and_rgb8(
         strassen_media::resize::RoundingMode::TiesToEven,
     )
     .map_err(|e| Error::Config(format!("Qwen-Image 2.1 RGB resize failed: {e}")))?;
-    let resized_alpha = strassen_media::resize::resize_lanczos3_plane_u8(
+    let resized_alpha = strassen_media::resize::resize_cover_crop_plane_u8(
         &alpha,
         src_w as usize,
         src_h as usize,
@@ -1906,7 +1943,7 @@ fn resize_rgba8_and_rgb8(
         strassen_media::resize::RoundingMode::TiesToEven,
     )
     .map_err(|e| Error::Config(format!("Qwen-Image 2.1 alpha resize failed: {e}")))?;
-    let resized_rgb_over_white = strassen_media::resize::resize_lanczos3_rgb8(
+    let resized_rgb_over_white = strassen_media::resize::resize_cover_crop_rgb8(
         &rgb_over_white,
         src_w as usize,
         src_h as usize,
@@ -2816,6 +2853,11 @@ mod tests {
         assert_eq!(resolve_qwen_image_2_size(1, 1, 1.0).unwrap(), (1024, 1024));
         assert_eq!(resolve_qwen_image_2_size(1, 1, 2.0).unwrap(), (1440, 1440));
         assert_eq!(resolve_qwen_image_2_size(1, 1, 4.0).unwrap(), (2048, 2048));
+        assert_eq!(resolve_qwen_image_2_size(2, 3, 4.0).unwrap(), (1664, 2496));
+        assert_eq!(resolve_qwen_image_2_size(3, 4, 4.0).unwrap(), (1760, 2368));
+        // Overflow trim minimizes aspect error rather than trimming only the longer side:
+        // ratio 1.32 at 4 MP initially snaps to 2368x1792 (>4 MiP); optimal pair is 2336x1760 (0.55% err).
+        assert_eq!(resolve_qwen_image_2_size(132, 100, 4.0).unwrap(), (2336, 1760));
 
         let (up_w16, up_h16) =
             resolve_qwen_image_2_upscale_dimensions(2048, 2048, &up, Some((1280, 720))).unwrap();

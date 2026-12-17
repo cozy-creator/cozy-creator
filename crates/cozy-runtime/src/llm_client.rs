@@ -989,6 +989,10 @@ pub struct LlmHiddenStateQuery {
     /// When `true`, also append `HiddenStateTarget::FinalNorm` (`result_norm`) after `layers`
     /// (used by `p-h3-image` Qwen3-VL-4B layers `[12, 18, 24, 30]` + post-final-norm layer `35`).
     pub include_final_norm: bool,
+    /// When `true`, capture the last transformer block's raw pre-final-RMSNorm output
+    /// (`HiddenStateTarget::LastPreNorm` -> `l_out-{n_layer - 1}`, e.g. `l_out-35` for 36-layer
+    /// Qwen3-VL-8B, used by Qwen-Image 2.1 matching Diffusers `pipeline_qwenimage21.py:303-316`).
+    pub pre_final_norm: bool,
     pub concat_layers: bool,
     pub add_special_tokens: bool,
     pub parse_special: bool,
@@ -1035,6 +1039,7 @@ impl LlmHiddenStateQuery {
             packing: None,
             hf_hidden_state_index: false,
             include_final_norm: false,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -1068,6 +1073,7 @@ impl LlmHiddenStateQuery {
             packing: Some("gemma_interleaved".into()),
             hf_hidden_state_index: false,
             include_final_norm: false,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -1099,6 +1105,7 @@ impl LlmHiddenStateQuery {
             packing: None,
             hf_hidden_state_index: false,
             include_final_norm: false,
+            pre_final_norm: false,
             concat_layers: false,
             add_special_tokens: false,
             parse_special: true,
@@ -1136,9 +1143,11 @@ impl LlmHiddenStateQuery {
         Self::minimax_h3_qwen3_vl(prompt, mode, references, expected_hidden_dim)
     }
 
-    /// Build a Qwen-Image 2.1 Qwen3-VL hidden-state request (final-norm `[S, 4096]` BF16,
-    /// always using `Qwen3VlMode::QwenImage2` for both T2I and TI2I edits, with dynamic or
-    /// explicit `drop_idx` system-prompt prefix slicing and `image_pad_mask`).
+    /// Build a Qwen-Image 2.1 Qwen3-VL hidden-state request targeting the last decoder block's
+    /// raw pre-final-RMSNorm output (`l_out-{n_layer - 1}`, `[S, 4096]` BF16, matching Diffusers
+    /// `pipeline_qwenimage21.py:303-316` forward hook neutralizing `text_model.norm`), always using
+    /// `Qwen3VlMode::QwenImage2` for both T2I and TI2I edits, with dynamic or explicit `drop_idx`
+    /// system-prompt prefix slicing and `image_pad_mask`.
     pub fn qwen_image_2(
         prompt: impl Into<String>,
         references: Vec<LlmRefMedia>,
@@ -1147,11 +1156,12 @@ impl LlmHiddenStateQuery {
     ) -> Self {
         Self {
             prompt: prompt.into(),
-            layers: Vec::new(), // empty -> `HiddenStateTarget::FinalNorm`
+            layers: Vec::new(), // empty + `pre_final_norm = true` -> `HiddenStateTarget::LastPreNorm`
             gemma4_all_layers: None,
             packing: None,
             hf_hidden_state_index: false,
             include_final_norm: false,
+            pre_final_norm: true,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -1184,6 +1194,7 @@ impl LlmHiddenStateQuery {
             packing: Some("gemma_interleaved".into()),
             hf_hidden_state_index: false,
             include_final_norm: false,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: true,
             parse_special: true,
@@ -1249,6 +1260,7 @@ impl LlmHiddenStateQuery {
             packing: None,
             hf_hidden_state_index: false,
             include_final_norm: false,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: true,
             parse_special: true,
@@ -1305,6 +1317,7 @@ impl LlmHiddenStateQuery {
             packing: None,
             hf_hidden_state_index: false,
             include_final_norm: true,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -1343,6 +1356,7 @@ impl LlmHiddenStateQuery {
             packing: None,
             hf_hidden_state_index: true,
             include_final_norm: false,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -1380,6 +1394,7 @@ impl LlmHiddenStateQuery {
             packing: None,
             hf_hidden_state_index: false,
             include_final_norm: false,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -1432,6 +1447,7 @@ impl LlmHiddenStateQuery {
             packing: None,
             hf_hidden_state_index: false,
             include_final_norm: false,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -1466,6 +1482,7 @@ impl LlmHiddenStateQuery {
             packing: None,
             hf_hidden_state_index: false,
             include_final_norm: false,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -1502,6 +1519,7 @@ impl LlmHiddenStateQuery {
             packing: None,
             hf_hidden_state_index: false,
             include_final_norm: false,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -1535,6 +1553,7 @@ impl LlmHiddenStateQuery {
             packing: None,
             hf_hidden_state_index: false,
             include_final_norm: false,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: true,
@@ -1569,6 +1588,7 @@ impl LlmHiddenStateQuery {
             packing: None,
             hf_hidden_state_index: false,
             include_final_norm: true,
+            pre_final_norm: false,
             concat_layers: true,
             add_special_tokens: false,
             parse_special: false,
@@ -1595,6 +1615,9 @@ impl LlmHiddenStateQuery {
             return vec!["gemma_interleaved".to_owned()];
         }
         if self.layers.is_empty() {
+            if self.pre_final_norm {
+                return vec!["last_pre_norm".to_owned()];
+            }
             return vec!["result_norm".to_owned()];
         }
         let prefix = if self.hf_hidden_state_index {
@@ -1603,6 +1626,9 @@ impl LlmHiddenStateQuery {
             "l_out-"
         };
         let mut out: Vec<String> = self.layers.iter().map(|l| format!("{prefix}{l}")).collect();
+        if self.pre_final_norm {
+            out.push("last_pre_norm".to_owned());
+        }
         if self.include_final_norm {
             out.push("result_norm".to_owned());
         }
@@ -1630,6 +1656,9 @@ impl LlmHiddenStateQuery {
         obj.insert("hf_hidden_state_index".into(), json!(self.hf_hidden_state_index));
         if self.include_final_norm {
             obj.insert("include_final_norm".into(), json!(true));
+        }
+        if self.pre_final_norm {
+            obj.insert("pre_final_norm".into(), json!(true));
         }
         obj.insert(
             "dtype".into(),
@@ -9949,21 +9978,28 @@ pub(crate) mod tests {
         assert_eq!(ltx_wire["packing"], json!("gemma_interleaved"));
         assert_eq!(ltx_wire["gemma4_all_layers"], json!(48));
 
-        // Qwen-Image 2.1 T2I (0 references) MUST still set qwen3vl_mode = "qwen_image_2".
+        // Qwen-Image 2.1 T2I (0 references) MUST set qwen3vl_mode = "qwen_image_2" and
+        // request pre-final-RMSNorm (`pre_final_norm = true` -> `l_out-{n_layer-1}`).
         let q2_t2i = LlmHiddenStateQuery::qwen_image_2("ceramic teapot", vec![], 0, Some(4096));
         assert_eq!(q2_t2i.qwen3vl_mode, Some(Qwen3VlMode::QwenImage2));
+        assert!(q2_t2i.pre_final_norm);
+        assert!(!q2_t2i.include_final_norm);
         let q2_t2i_wire = q2_t2i.to_prepare_payload();
         assert_eq!(q2_t2i_wire["qwen3vl_mode"], json!("qwen_image_2"));
+        assert_eq!(q2_t2i_wire["pre_final_norm"], json!(true));
+        assert!(q2_t2i_wire.get("include_final_norm").is_none());
         assert_eq!(q2_t2i_wire["return_image_pad_mask"], json!(true));
         assert!(q2_t2i_wire.get("drop_idx").is_none());
 
-        // Qwen-Image 2.1 Edit (1+ references) ALSO sets qwen3vl_mode = "qwen_image_2".
+        // Qwen-Image 2.1 Edit (1+ references) ALSO sets qwen3vl_mode = "qwen_image_2" + pre_final_norm.
         let img = LlmRefMedia::Image(LlmRgbImage::new(2, 2, vec![0u8; 12]).unwrap());
         let q2_edit =
             LlmHiddenStateQuery::qwen_image_2("make sky twilight", vec![img], 0, Some(4096));
         assert_eq!(q2_edit.qwen3vl_mode, Some(Qwen3VlMode::QwenImage2));
+        assert!(q2_edit.pre_final_norm);
         let q2_edit_wire = q2_edit.to_prepare_payload();
         assert_eq!(q2_edit_wire["qwen3vl_mode"], json!("qwen_image_2"));
+        assert_eq!(q2_edit_wire["pre_final_norm"], json!(true));
         assert_eq!(
             serde_json::to_string(&Qwen3VlMode::QwenImage2).unwrap(),
             "\"qwen_image_2\""

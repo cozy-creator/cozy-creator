@@ -213,6 +213,10 @@ impl HiddenStateRequest {
             .get("include_final_norm")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let pre_final_norm = obj
+            .get("pre_final_norm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         /// Upper bound on `gemma4_all_layers` to prevent DoS via untrusted huge `Vec::with_capacity`.
         const MAX_GEMMA4_ALL_LAYERS: usize = 4096;
@@ -228,7 +232,11 @@ impl HiddenStateRequest {
                 })?;
             gemma4_all_layer_targets(n)
         } else if layer_indices.is_empty() {
-            vec![HiddenStateTarget::FinalNorm]
+            if pre_final_norm {
+                vec![HiddenStateTarget::LastPreNorm]
+            } else {
+                vec![HiddenStateTarget::FinalNorm]
+            }
         } else {
             layer_indices
                 .into_iter()
@@ -241,6 +249,9 @@ impl HiddenStateRequest {
                 })
                 .collect()
         };
+        if pre_final_norm && !targets.contains(&HiddenStateTarget::LastPreNorm) {
+            targets.push(HiddenStateTarget::LastPreNorm);
+        }
         if include_final_norm && !targets.contains(&HiddenStateTarget::FinalNorm) {
             targets.push(HiddenStateTarget::FinalNorm);
         }
@@ -5759,6 +5770,17 @@ mod tests {
         }))
         .expect("parse final-only hs");
         assert_eq!(final_only.spec.targets, vec![HiddenStateTarget::FinalNorm]);
+
+        // Empty layers + pre_final_norm=true targets LastPreNorm (l_out-{n_layer-1}) without FinalNorm.
+        let pre_norm_only = HiddenStateRequest::from_payload(&json!({
+            "mode": "encode_hidden_states",
+            "prompt": "ceramic teapot",
+            "layers": [],
+            "pre_final_norm": true,
+            "qwen3vl_mode": "qwen_image_2",
+        }))
+        .expect("parse pre-final-norm hs");
+        assert_eq!(pre_norm_only.spec.targets, vec![HiddenStateTarget::LastPreNorm]);
         assert_eq!(
             g4_hs.spec.packing,
             HiddenStatePacking::GemmaLtx2Normalized {

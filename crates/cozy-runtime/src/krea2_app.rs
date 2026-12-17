@@ -1292,7 +1292,15 @@ fn encode_krea2_conditioning(
         let ctrl_rgb = if cw == width && ch == height {
             crgb
         } else {
-            resize_rgb8(&crgb, cw, ch, width, height)
+            strassen_media::resize::resize_cover_crop_rgb8(
+                &crgb,
+                cw as usize,
+                ch as usize,
+                width as usize,
+                height as usize,
+                strassen_media::resize::RoundingMode::HalfAwayFromZero,
+            )
+            .map_err(|e| Error::Config(e.to_string()))?
         };
 
         let mask_01: Option<Vec<f32>> = match extras.mask_image {
@@ -1301,7 +1309,15 @@ fn encode_krea2_conditioning(
                 let mask_rgb = if mw == width && mh == height {
                     mrgb
                 } else {
-                    resize_rgb8(&mrgb, mw, mh, width, height)
+                    strassen_media::resize::resize_cover_crop_rgb8(
+                        &mrgb,
+                        mw as usize,
+                        mh as usize,
+                        width as usize,
+                        height as usize,
+                        strassen_media::resize::RoundingMode::HalfAwayFromZero,
+                    )
+                    .map_err(|e| Error::Config(e.to_string()))?
                 };
                 let hw = (width as usize) * (height as usize);
                 let mut mask = Vec::with_capacity(hw);
@@ -1443,7 +1459,15 @@ fn encode_krea2_conditioning(
         let sized = if tw == rw && th == rh {
             rrgb
         } else {
-            resize_rgb8(&rrgb, rw, rh, tw, th)
+            strassen_media::resize::resize_cover_crop_rgb8(
+                &rrgb,
+                rw as usize,
+                rh as usize,
+                tw as usize,
+                th as usize,
+                strassen_media::resize::RoundingMode::HalfAwayFromZero,
+            )
+            .map_err(|e| Error::Config(e.to_string()))?
         };
         let lat = ctx.scope(|s| {
             let pixels = upload_rgb8_nchw_bf16(s, &sized, tw as usize, th as usize, None)?;
@@ -1483,7 +1507,15 @@ fn encode_krea2_conditioning(
             let sized = if iw == width && ih == height {
                 irgb
             } else {
-                resize_rgb8(&irgb, iw, ih, width, height)
+                strassen_media::resize::resize_cover_crop_rgb8(
+                    &irgb,
+                    iw as usize,
+                    ih as usize,
+                    width as usize,
+                    height as usize,
+                    strassen_media::resize::RoundingMode::HalfAwayFromZero,
+                )
+                .map_err(|e| Error::Config(e.to_string()))?
             };
             let lat = ctx.scope(|s| {
                 let pixels =

@@ -13186,8 +13186,9 @@ fn parse_generation_params(
     {
         let aspect = match aspect_ratio.as_deref() {
             Some(ar) => {
-                let (w, h) = resolve_aspect_ratio(ar)?;
-                f64::from(w) / f64::from(h)
+                let (w, h) = strassen_media::aspect::parse_aspect_pair(ar)
+                    .map_err(|e| e.to_string())?;
+                w / h
             }
             None => 1.0,
         };
@@ -13203,26 +13204,17 @@ fn parse_generation_params(
         )?
     } else if family == ModelFamily::Flux2 {
         let target_mp = explicit_megapixels.unwrap_or(4.0);
-        let (rw, rh) = match aspect_ratio.as_deref() {
-            Some(ar) => resolve_aspect_ratio(ar)?,
-            None => (1, 1),
-        };
+        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         let (w, h, _warns) =
             flux_2::fit_canvas_size(rw, rh, target_mp).map_err(|e| e.to_string())?;
         (w, h)
     } else if family == ModelFamily::Flux3Klein {
         let target_mp = explicit_megapixels.unwrap_or(4.0);
-        let (rw, rh) = match aspect_ratio.as_deref() {
-            Some(ar) => resolve_aspect_ratio(ar)?,
-            None => (1, 1),
-        };
+        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::flux3_klein_app::resolve_flux3_klein_size(rw, rh, target_mp)?
     } else if family == ModelFamily::QwenImage2 {
         let target_mp = explicit_megapixels.unwrap_or(4.0);
-        let (rw, rh) = match aspect_ratio.as_deref() {
-            Some(ar) => resolve_aspect_ratio(ar)?,
-            None => (1, 1),
-        };
+        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::qwen_image_2_app::resolve_qwen_image_2_size(rw, rh, target_mp)?
     } else if family == ModelFamily::Krea2 {
         let target_mp = explicit_megapixels.unwrap_or(if turbo || variant.contains("turbo") {
@@ -13230,10 +13222,7 @@ fn parse_generation_params(
         } else {
             crate::krea2_app::KREA2_RAW_DEFAULT_MEGAPIXELS
         });
-        let (rw, rh) = match aspect_ratio.as_deref() {
-            Some(ar) => resolve_aspect_ratio(ar)?,
-            None => (1, 1),
-        };
+        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::krea2_app::resolve_krea2_size(rw, rh, target_mp)?
     } else if family == ModelFamily::MossImage {
         let target_mp = explicit_megapixels.unwrap_or(if ep_upscale {
@@ -13241,27 +13230,18 @@ fn parse_generation_params(
         } else {
             moss_image::MOSS_EDIT_DEFAULT_MEGAPIXELS
         });
-        let (rw, rh) = match aspect_ratio.as_deref() {
-            Some(ar) => resolve_aspect_ratio(ar)?,
-            None => (1, 1),
-        };
+        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::moss_image_app::resolve_moss_size(rw, rh, target_mp)?
     } else if family == ModelFamily::Ideogram46 {
         let target_mp = explicit_megapixels
             .unwrap_or(crate::ideogram_4_6_app::IDEOGRAM46_DEFAULT_MEGAPIXELS);
-        let (rw, rh) = match aspect_ratio.as_deref() {
-            Some(ar) => resolve_aspect_ratio(ar)?,
-            None => (1, 1),
-        };
+        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::ideogram_4_6_app::resolve_ideogram_4_6_size(rw, rh, target_mp)?
     } else if family == ModelFamily::Sdxl {
         // Owner decision (2026-12-13): default SDXL (`generate`/`image`) to 4 MP (`2048×2048` at
         // 1:1 via auto-HiDiffusion > 1.5 MP) while keeping `upscale` at 8 MP.
         let target_mp = explicit_megapixels.unwrap_or(if ep_upscale { 8.0 } else { 4.0 });
-        let (rw, rh) = match aspect_ratio.as_deref() {
-            Some(ar) => resolve_aspect_ratio(ar)?,
-            None => (1, 1),
-        };
+        let (rw, rh) = parse_exact_aspect_u32(aspect_ratio.as_deref())?;
         crate::sdxl_app::resolve_sdxl_size(rw, rh, target_mp)?
     } else if family == ModelFamily::HunyuanImage3 {
         crate::hunyuan_image_3_app::resolve_hunyuan_image_3_size(
@@ -13448,6 +13428,25 @@ fn parse_generation_params(
 
 fn resolve_aspect_ratio(raw: &str) -> std::result::Result<(u32, u32), String> {
     strassen_media::aspect::resolve_standard_aspect_ratio(raw).map_err(|e| e.to_string())
+}
+
+/// Parse an optional `W:H` aspect-ratio string directly via `strassen_media::aspect::parse_aspect_pair`
+/// into an exact `(rw, rh)` integer ratio pair without passing through the 1 MP preset table
+/// (eliminating 1.6%–3.7% double-snapping aspect distortion at 2 MP / 4 MP / 8 MP targets).
+fn parse_exact_aspect_u32(aspect_ratio: Option<&str>) -> std::result::Result<(u32, u32), String> {
+    let Some(ar) = aspect_ratio else {
+        return Ok((1, 1));
+    };
+    let (aw, ah) = strassen_media::aspect::parse_aspect_pair(ar).map_err(|e| e.to_string())?;
+    let max_comp = aw.max(ah);
+    let scale = if aw.fract() == 0.0 && ah.fract() == 0.0 && max_comp <= 1_000_000.0 {
+        1.0
+    } else {
+        1_000_000.0 / max_comp
+    };
+    let rw = ((aw * scale).round() as u32).max(1);
+    let rh = ((ah * scale).round() as u32).max(1);
+    Ok((rw, rh))
 }
 
 fn render_deterministic_rgb(width: u32, height: u32, seed: u64) -> Vec<u8> {
@@ -17575,7 +17574,7 @@ mod tests {
             "ideogram-4-6-dev",
         )
         .unwrap();
-        assert_eq!((id46_16_9.width, id46_16_9.height), (2704, 1552));
+        assert_eq!((id46_16_9.width, id46_16_9.height), (2736, 1536));
         let id46_1mp = parse_generation_params(
             &json!({"megapixels": 1}),
             "generate",
@@ -17586,8 +17585,8 @@ mod tests {
         assert_eq!((id46_1mp.width, id46_1mp.height), (1024, 1024));
 
         // 7. SDXL: honors megapixels 1|2|4|8|16, defaults generate/image to 4 MP (2048×2048 at
-        //    1:1 and 2688×1536 at 16:9 via Owner decision 2026-12-13 auto-HiDiffusion), upscale
-        //    defaults to 8 MP + production upscale prompts, 30 steps default across generate / image / upscale.
+        //    1:1 and 2752×1536 at exact 16:9 via auto-HiDiffusion), upscale defaults to 8 MP +
+        //    production upscale prompts, 30 steps default across generate / image / upscale.
         let sdxl_gen = parse_generation_params(&json!({}), "generate", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!(sdxl_gen.steps, 30);
         assert!((sdxl_gen.guidance_scale - 7.0).abs() < 1e-6);
@@ -17600,7 +17599,33 @@ mod tests {
             "sdxl",
         )
         .unwrap();
-        assert_eq!((sdxl_16_9.width, sdxl_16_9.height), (2688, 1536));
+        assert_eq!((sdxl_16_9.width, sdxl_16_9.height), (2752, 1536));
+
+        // 8. Zero double-snapping: exact 2:3 and 3:4 aspect ratios at 4 MP on QwenImage2 / Flux3Klein.
+        let q2_2_3 = parse_generation_params(
+            &json!({"aspect_ratio": "2:3"}),
+            "generate",
+            ModelFamily::QwenImage2,
+            "qwen-image-2",
+        )
+        .unwrap();
+        assert_eq!((q2_2_3.width, q2_2_3.height), (1664, 2496));
+        let q2_3_4 = parse_generation_params(
+            &json!({"aspect_ratio": "3:4"}),
+            "generate",
+            ModelFamily::QwenImage2,
+            "qwen-image-2",
+        )
+        .unwrap();
+        assert_eq!((q2_3_4.width, q2_3_4.height), (1760, 2368));
+        let f3_2_3 = parse_generation_params(
+            &json!({"aspect_ratio": "2:3"}),
+            "generate",
+            ModelFamily::Flux3Klein,
+            "flux-3-klein",
+        )
+        .unwrap();
+        assert_eq!((f3_2_3.width, f3_2_3.height), (1664, 2496));
 
         let sdxl_img = parse_generation_params(&json!({}), "image", ModelFamily::Sdxl, "sdxl").unwrap();
         assert_eq!(sdxl_img.steps, 30);
