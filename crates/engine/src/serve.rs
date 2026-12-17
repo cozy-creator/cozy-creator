@@ -234,13 +234,23 @@ fn run_machine(
         encrypt_objects,
         true,
     )?;
-    crate::objects::restore(&service.engine)?;
+    let rental_locked = service
+        .engine
+        .sealed_vault()
+        .is_some_and(|v| v.is_rental_locked());
+    if !rental_locked {
+        crate::objects::restore(&service.engine)?;
+    }
     // A short store admit frees the machine's garbage before the store evicts a model.
     let reclaimer = Arc::downgrade(&service);
     store.on_short(move |incoming| reclaimer.upgrade().is_some_and(|service| service.reclaim_for(incoming)));
     // The jobs this root held (a preparation the restart ended counts as ended now): Status
     // reports the true deadline from the first frame.
-    let (working, ended_ms) = service.engine.jobs(0)?;
+    let (working, ended_ms) = if rental_locked {
+        (false, 0)
+    } else {
+        service.engine.jobs(0)?
+    };
     lifecycle.observe(crate::machine::lifecycle::Jobs { working, ended_ms }, lifecycle.epoch());
     // An update's activation holds queued runs; one that ends without its restart lets them start.
     // An admission or a follower letting go may start the idle clock.
@@ -445,6 +455,26 @@ fn run_machine(
         let check_ins = crate::machine::hub::Hub::for_check_ins(&hub)?;
         let leased = state.clone();
         let check_in_lifecycle = lifecycle.clone();
+        let mut vault_changes = keys.subscribe();
+        let keys_for_prune = keys.clone();
+        let vault_for_prune = service.engine.sealed_vault().cloned();
+        runtime.spawn(async move {
+            while vault_changes.changed().await.is_ok() {
+                if let Some(vault) = &vault_for_prune {
+                    let allowed: std::collections::HashSet<String> = keys_for_prune
+                        .admitted()
+                        .into_iter()
+                        .map(|vk| {
+                            crate::runs::actor_id(crate::api::auth::VerifiedActor {
+                                public_key: vk.to_bytes(),
+                                owner: false,
+                            })
+                        })
+                        .collect();
+                    vault.prune_revoked_actors(&allowed);
+                }
+            }
+        });
         std::thread::Builder::new().name("rental-check-ins".into()).spawn(move || {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(own) => own.block_on(crate::machine::lifecycle::keep_authority(
@@ -568,8 +598,14 @@ pub(crate) fn wire_runs(
         }
     }));
     crate::calls::Calls::configure(service, machine.clone(), Some(&runs))?;
-    runs.restore_warm_sets()?;
-    crate::runs::resume(&runs)?;
+    if !service
+        .engine
+        .sealed_vault()
+        .is_some_and(|v| v.is_rental_locked())
+    {
+        runs.restore_warm_sets()?;
+        crate::runs::resume(&runs)?;
+    }
     Ok(runs)
 }
 

@@ -32,6 +32,7 @@ struct Watching {
     identity: Arc<MachineIdentity>,
     runs: Arc<Runs>,
     actor: VerifiedActor,
+    caller_kem_key_id: Option<String>,
     private: Option<api::machine::LocalPrivateStorage>,
     read: Arc<Mutex<Option<(u64, Held)>>>,
     changes: tokio::sync::watch::Receiver<u64>,
@@ -51,11 +52,13 @@ pub(crate) fn watch(
     identity: Arc<MachineIdentity>,
     runs: Arc<Runs>,
     actor: VerifiedActor,
+    caller_kem_key_id: Option<String>,
 ) -> impl Stream<Item = Result<v1::StatusFrame, Error>> + Send {
     let watching = Watching {
         identity,
         runs,
         actor,
+        caller_kem_key_id,
         private: crate::private_io::current(),
         read: Arc::default(),
         changes: crate::activity::status_changes(),
@@ -135,7 +138,13 @@ fn machine_log(dir: &std::path::Path, seen: Option<LogStamp>) -> (Option<LogStam
 
 /// One read of the whole picture.
 async fn look(watching: &Watching) -> Result<v1::StatusFrame, Error> {
-    let (identity, runs, read, actor) = (watching.identity.clone(), watching.runs.clone(), watching.read.clone(), watching.actor);
+    let (identity, runs, read, actor, caller_kem_key_id) = (
+        watching.identity.clone(),
+        watching.runs.clone(),
+        watching.read.clone(),
+        watching.actor,
+        watching.caller_kem_key_id.clone(),
+    );
     crate::private_io::request_optional(watching.private.clone(), async move {
         if let Some(scope) = crate::private_io::current() {
             tokio::task::spawn_blocking(move || crate::private_io::resolve(&scope)).await
@@ -154,7 +163,7 @@ async fn look(watching: &Watching) -> Result<v1::StatusFrame, Error> {
                 held
             }
         };
-        pictured(identity, &runs, held, actor).await
+        pictured(identity, &runs, held, actor, caller_kem_key_id).await
     }).await
 }
 
@@ -179,6 +188,7 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
         v1::node_cap::OBJECTS_BATCH.into(),
         v1::node_cap::REMOTE_ARTIFACTS_V1.into(),
         v1::node_cap::FINGERPRINT_AUTH_V1.into(),
+        v1::node_cap::SEALED_VAULT_V1.into(),
     ];
     #[cfg(feature = "wasm")]
     capabilities.push(v1::node_cap::WORKFLOWS_V1.into());
@@ -235,6 +245,31 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
     let store = identity.store.clone();
     blocking(runs, move |runs| {
         let service = &runs.service;
+        let machine = service.publisher().map(|publisher| publisher.machine().clone());
+        let rental_locked = service
+            .engine
+            .sealed_vault()
+            .is_some_and(|v| v.is_rental_locked());
+        if rental_locked {
+            return Ok(Held {
+                queue: Vec::new(),
+                times: Vec::new(),
+                link: crate::estimate::link(service),
+                drive: crate::estimate::drive(service),
+                serving: service.pool().map_or(0, |pool| pool.serving_width() as u32),
+                nvlink: service.pool().is_some_and(|pool| pool.hardware_class().1),
+                interconnect: service.pool().map(|pool| pool.interconnect()),
+                dedicated_te_gpus: service.pool().map_or_else(Vec::new, |pool| pool.dedicated_te_gpus()),
+                ahead: Vec::new(),
+                runs: Vec::new(),
+                environments: Vec::new(),
+                warm: Vec::new(),
+                models: crate::held_models::listing(&store, machine.as_ref()),
+                memory: runs.memory(),
+                lost: runs.lost(),
+                out: runs.out_of_service(),
+            });
+        }
         let problem = |error: std::io::Error| Error::internal("status_unreadable", error.to_string());
         let reader = crate::runs::actor_id(actor);
         let roots = crate::estimate::roots(service).map_err(problem)?;
@@ -253,8 +288,6 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
             })
             .collect();
         let mut times = service.engine.all_run_times(api::estimate::HISTORY).map_err(problem)?;
-        // Its NFS drive's downloader, which says what the drive holds of what the store lacks (cl-1282); none without one.
-        let machine = service.publisher().map(|publisher| publisher.machine().clone());
         // What each function's newest run here read, and of it what isn't here now (cl-967).
         for (function, read) in service.engine.function_reads().map_err(problem)? {
             let said = crate::access::said(&service.engine.store, &read, machine.as_ref());
@@ -294,16 +327,38 @@ async fn held_now(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: Veri
     .await
 }
 
-pub(crate) async fn frame(identity: &Arc<MachineIdentity>, runs: &Arc<Runs>, actor: VerifiedActor) -> Result<v1::StatusFrame, Error> {
-    pictured(identity.clone(), runs, held_now(identity, runs, actor).await?, actor).await
+pub(crate) async fn frame(
+    identity: &Arc<MachineIdentity>,
+    runs: &Arc<Runs>,
+    actor: VerifiedActor,
+    caller_kem_key_id: Option<String>,
+) -> Result<v1::StatusFrame, Error> {
+    pictured(
+        identity.clone(),
+        runs,
+        held_now(identity, runs, actor).await?,
+        actor,
+        caller_kem_key_id,
+    )
+    .await
 }
 
 /// `picture` on the blocking pool: it reads the disk (the store's space, the installed software,
 /// the kernels' verdicts) and `/proc`.
-async fn pictured(identity: Arc<MachineIdentity>, runs: &Arc<Runs>, held: Held, actor: VerifiedActor) -> Result<v1::StatusFrame, Error> {
+async fn pictured(
+    identity: Arc<MachineIdentity>,
+    runs: &Arc<Runs>,
+    held: Held,
+    actor: VerifiedActor,
+    caller_kem_key_id: Option<String>,
+) -> Result<v1::StatusFrame, Error> {
     blocking(runs, move |runs| {
         let resident = runs.service.pool().map(|pool| pool.resident()).unwrap_or_default();
         let mut frame = picture(&identity, held, resident);
+        if let Some(vault) = runs.service.engine.sealed_vault() {
+            frame.vault_locked = vault.is_rental_locked();
+            frame.vault_scopes = vault.scope_statuses(caller_kem_key_id.as_deref());
+        }
         if identity.authority.keys.owns(&actor.public_key) && identity.updates.accepts_source() {
             apply_remote_build_fields(
                 &mut frame.node,

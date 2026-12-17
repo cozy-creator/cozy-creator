@@ -13,6 +13,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
@@ -30,10 +31,12 @@ use url::Url;
 use api::{
     error::{Envelope, Kind},
     machine::{
-        Event, GpuUse, HELD, HeldAnswer, HeldBytes, HeldObject, HeldRequest, LogLines, Ranges,
-        PREVIEW_STEP, RunBatch, RunBatchAnswer, RunEvent, RunList, RunRequest, RunState, SERVER_NAME, StatusFrame,
-        WorkflowEvent, WorkflowList, WorkflowRequest, WorkflowState, capability, parse_held,
-        path,
+        CLIENT_KEM, Event, GpuUse, HELD, HeldAnswer, HeldBytes, HeldObject, HeldRequest, LogLines,
+        PREVIEW_STEP, PROJECT_SCOPE, RENTAL_VAULT_SCOPE, Ranges, RunBatch, RunBatchAnswer,
+        RunEvent, RunList, RunRequest, RunState, SERVER_NAME, SavedOutputsRequest,
+        SavedOutputsResponse, StatusFrame, VaultRecipientRequest, VaultScopeResponse,
+        VaultUnlockRequest, VaultWrappedSlot, WorkflowEvent, WorkflowList, WorkflowRequest,
+        WorkflowState, capability, parse_held, path,
     },
 };
 
@@ -178,6 +181,34 @@ impl Auth {
     }
 }
 
+/// Per-home cached FIPS 203 ML-KEM-1024 device keypair used for post-quantum rental vault
+/// unlock across restarts (`<cozy_home>/keys/device_kem.json`).
+static DEVICE_KEMS: LazyLock<Mutex<HashMap<std::path::PathBuf, Arc<project_vault::wrap::MlKem1024Keypair>>>> =
+    LazyLock::new(Mutex::default);
+
+/// Loads (or creates on first use with `0o600`) this device's FIPS 203 ML-KEM-1024 keypair at
+/// `<home>/keys/device_kem.json`.
+pub(crate) fn load_device_kem(
+    home: &platform::paths::Home,
+) -> Option<Arc<project_vault::wrap::MlKem1024Keypair>> {
+    let path = home.keys().join("device_kem.json");
+    let mut cache = DEVICE_KEMS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.get(&path) {
+        return Some(existing.clone());
+    }
+    match project_vault::wrap::MlKem1024Keypair::load_or_create(&path) {
+        Ok(kp) => {
+            let kp = Arc::new(kp);
+            cache.insert(path, kp.clone());
+            Some(kp)
+        }
+        Err(error) => {
+            tracing::warn!(path = %path.display(), "failed to load/create device ML-KEM-1024 keypair: {error}");
+            None
+        }
+    }
+}
+
 /// One machine, reached at `address` (`host:port`) — or across multiple candidate peer addresses
 /// (LAN, Tailscale/CGNAT, public) — through its pinned leaf.
 #[derive(Clone)]
@@ -188,6 +219,8 @@ pub(crate) struct Machine {
     auth: Auth,
     control: reqwest::Client,
     private: Option<crate::private_io::Scope>,
+    kem: Option<Arc<project_vault::wrap::MlKem1024Keypair>>,
+    project_scope: Option<String>,
 }
 
 /// What a ranged `GET` of an output answered: the revision, the output's whole length, the
@@ -238,6 +271,8 @@ impl Machine {
             auth,
             control,
             private: None,
+            kem: None,
+            project_scope: None,
         })
     }
 
@@ -262,6 +297,14 @@ impl Machine {
 
     pub(crate) fn with_private(&self, scope: crate::private_io::Scope) -> Self {
         Self { private: Some(scope), ..self.clone() }
+    }
+
+    pub(crate) fn with_kem(&self, kem: Arc<project_vault::wrap::MlKem1024Keypair>) -> Self {
+        Self { kem: Some(kem), ..self.clone() }
+    }
+
+    pub(crate) fn with_project_scope(&self, scope: impl Into<String>) -> Self {
+        Self { project_scope: Some(scope.into()), ..self.clone() }
     }
 
     /// Which worker this is: its address and certificate pin.
@@ -309,15 +352,110 @@ impl Machine {
 
     /// Sends a request built by `build`, recording the response's `Date` header on every answer
     /// (including `401`/`403` refusals). If refused with `401 capability_expired`, retries once
-    /// with a freshly minted capability on the target machine's observed clock.
+    /// with a freshly minted capability on the target machine's observed clock. If refused with
+    /// `423 machine_locked` (default rental scope locked after worker restart), unwraps the
+    /// ML-KEM-1024 wrapped slot using this device's KEM keypair, calls `POST /v1/unlock`, and
+    /// retries once seamlessly. (`423 project_locked` is NEVER auto-unlocked by a device key.)
     async fn send(&self, build: impl Fn() -> RequestBuilder) -> Result<Response, Error> {
         self.ensure_rental_audience().await;
         match send_with_pin(self.pin, build()).await {
             Err(Error::Refused { status: 401, error }) if error.code == "capability_expired" => {
                 send_with_pin(self.pin, build()).await
             }
+            Err(Error::Refused { status: 423, error }) if error.code == "machine_locked" => {
+                if self.try_auto_unlock_rental(&error).await? {
+                    send_with_pin(self.pin, build()).await
+                } else {
+                    Err(Error::Refused { status: 423, error })
+                }
+            }
             other => other,
         }
+    }
+
+    /// Attempts to unwrap the `__rental__` scope key from a `423 machine_locked` refusal (or
+    /// fresh `GET /v1/status`) using this device's FIPS 203 ML-KEM-1024 keypair and call
+    /// `POST /v1/unlock`. Never touches `client_key_only` project vaults.
+    async fn try_auto_unlock_rental(&self, error: &api::error::Error) -> Result<bool, Error> {
+        let Some(kem) = self.kem.as_ref() else {
+            return Ok(false);
+        };
+        let slot_from_meta = error
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.get("slot"))
+            .and_then(|v| serde_json::from_value::<VaultWrappedSlot>(v.clone()).ok());
+        let slot = match slot_from_meta {
+            Some(slot) => Some(slot),
+            None => {
+                let req = self
+                    .request(Method::GET, path::STATUS, &[])
+                    .timeout(STATUS_WAIT)
+                    .header(header::ACCEPT, "application/json");
+                let resp = send_with_pin(self.pin, req).await?;
+                let frame: StatusFrame = json(resp).await?;
+                frame
+                    .vault_scopes
+                    .into_iter()
+                    .find(|s| s.scope == RENTAL_VAULT_SCOPE && !s.client_key_only && s.locked)
+                    .and_then(|s| s.slot)
+            }
+        };
+        let Some(slot) = slot else {
+            return Ok(false);
+        };
+        self.unwrap_and_unlock_rental_slot(kem, &slot).await
+    }
+
+    /// Proactively unlocks the `__rental__` scope when a `StatusFrame` reports `vault_locked == true`
+    /// and carries a wrapped ML-KEM-1024 slot for this device.
+    pub(crate) async fn unlock_rental_from_frame(&self, frame: &StatusFrame) -> Result<bool, Error> {
+        if !frame.vault_locked {
+            return Ok(false);
+        }
+        let Some(kem) = self.kem.as_ref() else {
+            return Ok(false);
+        };
+        let Some(slot) = frame
+            .vault_scopes
+            .iter()
+            .find(|s| s.scope == RENTAL_VAULT_SCOPE && !s.client_key_only && s.locked)
+            .and_then(|s| s.slot.as_ref())
+        else {
+            return Ok(false);
+        };
+        self.unwrap_and_unlock_rental_slot(kem, slot).await
+    }
+
+    async fn unwrap_and_unlock_rental_slot(
+        &self,
+        kem: &project_vault::wrap::MlKem1024Keypair,
+        slot: &VaultWrappedSlot,
+    ) -> Result<bool, Error> {
+        let wrapped = project_vault::wrap::WrappedSlot {
+            algorithm: slot.algorithm.clone(),
+            key_id: slot.key_id.clone(),
+            kem_ct_b64: slot.kem_ct_b64.clone(),
+            nonce_b64: slot.nonce_b64.clone(),
+            wrapped_b64: slot.wrapped_b64.clone(),
+        };
+        let aad = project_vault::wrap::WorkerKeybag::wrap_aad(RENTAL_VAULT_SCOPE);
+        let Ok(key) = project_vault::wrap::unwrap_key_mlkem1024(
+            &wrapped,
+            kem.secret_key(),
+            kem.public_key(),
+            &aad,
+        ) else {
+            return Ok(false);
+        };
+        let body = VaultUnlockRequest {
+            key_b64: STANDARD.encode(*key),
+            client_key_only: false,
+            client_kem_pk_b64: Some(STANDARD.encode(kem.public_key())),
+        };
+        let req = self.request(Method::POST, path::UNLOCK, &[]).json(&body);
+        send_with_pin(self.pin, req).await?;
+        Ok(true)
     }
 
     /// Feature/authentication probe before any private file bytes cross the wire.
@@ -348,16 +486,24 @@ impl Machine {
         self.send(|| self.request(Method::POST, path::PRIVATE_CLOSE, &[&scope.storage.project_id])).await.map(|_| ())
     }
 
-    fn private_headers(&self, request: RequestBuilder) -> RequestBuilder {
-        match &self.private {
-            Some(scope) => {
-                let mut token = header::HeaderValue::from_str(scope.token()).expect("a verified hexadecimal proof token");
-                token.set_sensitive(true);
-                request.header(api::machine::LOCAL_PRIVATE_DESCRIPTOR, scope.descriptor_header())
-                    .header(api::machine::LOCAL_PRIVATE_TOKEN, token)
-            },
-            None => request,
+    fn private_headers(&self, mut request: RequestBuilder) -> RequestBuilder {
+        if let Some(scope) = &self.private {
+            let mut token = header::HeaderValue::from_str(scope.token())
+                .expect("a verified hexadecimal proof token");
+            token.set_sensitive(true);
+            request = request
+                .header(api::machine::LOCAL_PRIVATE_DESCRIPTOR, scope.descriptor_header())
+                .header(api::machine::LOCAL_PRIVATE_TOKEN, token);
         }
+        if matches!(self.auth, Auth::Key { .. })
+            && let Some(kem) = &self.kem
+        {
+            request = request.header(CLIENT_KEM, STANDARD.encode(kem.public_key()));
+        }
+        if let Some(scope) = &self.project_scope {
+            request = request.header(PROJECT_SCOPE, scope.as_str());
+        }
+        request
     }
 
     /// A bulk lane: HTTP/1.1 connections of its own. Dropping it closes them.
@@ -710,6 +856,87 @@ impl Machine {
             Err(Error::Refused { status: 404, .. }) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    /// Marks exported outputs as durably saved on the client (`POST /v1/outputs/saved`) so
+    /// disk-pressure reclaim on the worker may evict saved outputs while never evicting unsaved
+    /// ones. Tolerates `404` for older engines.
+    pub(crate) async fn mark_outputs_saved(
+        &self,
+        req: &SavedOutputsRequest,
+    ) -> Result<SavedOutputsResponse, Error> {
+        if req.outputs.is_empty() {
+            return Ok(SavedOutputsResponse::default());
+        }
+        match self
+            .send(|| self.request(Method::POST, path::OUTPUTS_SAVED, &[]).json(req))
+            .await
+        {
+            Ok(resp) => json(resp).await,
+            Err(Error::Refused { status: 404, .. }) => Ok(SavedOutputsResponse::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Unlocks (or initializes) a worker vault scope (`POST /v1/unlock` when `scope` is `None`,
+    /// or `POST /v1/vault-scopes/{scope}/unlock` when `Some`).
+    pub(crate) async fn unlock_vault(
+        &self,
+        scope: Option<&str>,
+        key: &[u8; 32],
+        client_key_only: bool,
+    ) -> Result<VaultScopeResponse, Error> {
+        let body = VaultUnlockRequest {
+            key_b64: STANDARD.encode(key),
+            client_key_only,
+            client_kem_pk_b64: (!client_key_only)
+                .then(|| self.kem.as_ref().map(|k| STANDARD.encode(k.public_key())))
+                .flatten(),
+        };
+        let resp = match scope {
+            None => {
+                self.send(|| self.request(Method::POST, path::UNLOCK, &[]).json(&body))
+                    .await?
+            }
+            Some(scope) => {
+                self.send(|| {
+                    self.request(Method::POST, path::VAULT_SCOPE_UNLOCK, &[scope])
+                        .json(&body)
+                })
+                .await?
+            }
+        };
+        json(resp).await
+    }
+
+    /// Locks a worker vault scope (`POST /v1/lock` when `scope` is `None`, or
+    /// `POST /v1/vault-scopes/{scope}/lock` when `Some`), immediately zeroizing its key in RAM.
+    pub(crate) async fn lock_vault(&self, scope: Option<&str>) -> Result<VaultScopeResponse, Error> {
+        let resp = match scope {
+            None => self.send(|| self.request(Method::POST, path::LOCK, &[])).await?,
+            Some(scope) => {
+                self.send(|| self.request(Method::POST, path::VAULT_SCOPE_LOCK, &[scope]))
+                    .await?
+            }
+        };
+        json(resp).await
+    }
+
+    /// Registers an ML-KEM-1024 public key as a recipient for a device-key-wrapped scope.
+    pub(crate) async fn register_vault_recipient(
+        &self,
+        scope: &str,
+        public_key: &[u8],
+    ) -> Result<(), Error> {
+        let body = VaultRecipientRequest {
+            public_key_b64: STANDARD.encode(public_key),
+        };
+        self.send(|| {
+            self.request(Method::POST, path::VAULT_SCOPE_RECIPIENTS, &[scope])
+                .json(&body)
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Launches a detached sandboxed `.wasm` workflow (`POST /v1/workflows`).
@@ -2075,5 +2302,169 @@ mod tests {
 
             task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn machine_client_auto_unlocks_mlkem1024_rental_and_never_auto_unlocks_project_scope() {
+        use axum::{
+            Router,
+            body::Bytes,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use ed25519_dalek::SigningKey;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let signing_key = SigningKey::from_bytes(&[77_u8; 32]);
+        let kem = Arc::new(project_vault::wrap::MlKem1024Keypair::generate().unwrap());
+        let rental_key: [u8; 32] = [0xAB; 32];
+        let aad = project_vault::wrap::WorkerKeybag::wrap_aad(api::machine::RENTAL_VAULT_SCOPE);
+        let wrapped = project_vault::wrap::wrap_key_mlkem1024(&rental_key, kem.public_key(), &aad)
+            .unwrap();
+        let api_slot = api::machine::VaultWrappedSlot {
+            algorithm: wrapped.algorithm,
+            key_id: wrapped.key_id,
+            kem_ct_b64: wrapped.kem_ct_b64,
+            nonce_b64: wrapped.nonce_b64,
+            wrapped_b64: wrapped.wrapped_b64,
+        };
+
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let unlock_calls = Arc::new(AtomicUsize::new(0));
+        let saw_kem_header = Arc::new(AtomicBool::new(false));
+
+        let router = Router::new()
+            .route(
+                "/v1/runs",
+                get({
+                    let unlocked = unlocked.clone();
+                    let api_slot = api_slot.clone();
+                    let saw_kem_header = saw_kem_header.clone();
+                    move |headers: HeaderMap| {
+                        let unlocked = unlocked.clone();
+                        let api_slot = api_slot.clone();
+                        let saw_kem_header = saw_kem_header.clone();
+                        async move {
+                            if headers.contains_key(api::machine::CLIENT_KEM) {
+                                saw_kem_header.store(true, Ordering::SeqCst);
+                            }
+                            if headers.contains_key(api::machine::PROJECT_SCOPE) {
+                                // Encrypted project scope: client_key_only, slot: null -> NEVER auto-unlocked!
+                                return (
+                                    StatusCode::LOCKED,
+                                    axum::Json(serde_json::json!({
+                                        "error": {
+                                            "kind": "conflict",
+                                            "code": "project_locked",
+                                            "message": "project scope locked",
+                                            "metadata": {
+                                                "scope": "project:secret",
+                                                "client_key_only": true,
+                                                "slot": null
+                                            }
+                                        }
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            if !unlocked.load(Ordering::SeqCst) {
+                                return (
+                                    StatusCode::LOCKED,
+                                    axum::Json(serde_json::json!({
+                                        "error": {
+                                            "kind": "conflict",
+                                            "code": "machine_locked",
+                                            "message": "rental vault locked after restart",
+                                            "metadata": {
+                                                "scope": api::machine::RENTAL_VAULT_SCOPE,
+                                                "client_key_only": false,
+                                                "slot": api_slot
+                                            }
+                                        }
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            (
+                                StatusCode::OK,
+                                axum::Json(api::machine::RunList {
+                                    runs: vec![],
+                                    ..Default::default()
+                                }),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/unlock",
+                post({
+                    let unlocked = unlocked.clone();
+                    let unlock_calls = unlock_calls.clone();
+                    move |body: Bytes| {
+                        let unlocked = unlocked.clone();
+                        let unlock_calls = unlock_calls.clone();
+                        async move {
+                            let req: api::machine::VaultUnlockRequest =
+                                serde_json::from_slice(&body).unwrap();
+                            let got = STANDARD.decode(&req.key_b64).unwrap();
+                            assert_eq!(got.as_slice(), &rental_key);
+                            assert!(!req.client_key_only);
+                            unlock_calls.fetch_add(1, Ordering::SeqCst);
+                            unlocked.store(true, Ordering::SeqCst);
+                            (
+                                StatusCode::OK,
+                                axum::Json(api::machine::VaultScopeResponse {
+                                    scope: api::machine::RENTAL_VAULT_SCOPE.into(),
+                                    locked: false,
+                                    client_key_only: false,
+                                }),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            );
+
+        let (addr, pin, task) = spawn_pinned_tls_router(router).await;
+        let machine = super::Machine::new(
+            &addr,
+            pin,
+            super::Auth::Key {
+                key: Arc::new(signing_key),
+                pin,
+                legacy_rental_worker: None,
+            },
+        )
+        .unwrap()
+        .with_kem(kem);
+
+        // 1. Default rental scope auto-unwraps ML-KEM-1024 slot -> POST /v1/unlock -> retries seamlessly!
+        let list = machine.runs(0, 10).await.expect("auto-unlock + retry should succeed");
+        assert!(list.runs.is_empty());
+        assert_eq!(unlock_calls.load(Ordering::SeqCst), 1);
+        assert!(saw_kem_header.load(Ordering::SeqCst));
+
+        // 2. Project-scoped 423 project_locked is NEVER auto-unlocked by device KEM key!
+        let project_machine = machine.with_project_scope("project:secret");
+        let err = project_machine
+            .runs(0, 10)
+            .await
+            .expect_err("project_locked must never be auto-unlocked with device key");
+        match err {
+            super::Error::Refused { status: 423, error } => {
+                assert_eq!(error.code, "project_locked");
+            }
+            other => panic!("expected 423 project_locked, got {other:?}"),
+        }
+        assert_eq!(unlock_calls.load(Ordering::SeqCst), 1);
+
+        task.abort();
     }
 }

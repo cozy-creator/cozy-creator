@@ -260,26 +260,22 @@ impl Runs {
             })
     }
 
-    /// Creates or extends a remote artifact lease (`POST /v1/artifacts/lease`).
-    /// Returns `(created, lease)` where `created` is `true` for a new lease and `false` for an extension.
+    /// Creates or extends a remote artifact pin/lease (`POST /v1/artifacts/lease`).
+    /// Owner decision (2026-12-16): Leases do not expire by TTL timers; they persist until
+    /// explicitly released (`DELETE /v1/artifacts/lease/{id}`) or rental teardown.
     pub(crate) fn lease_artifact(
         &self,
         actor: VerifiedActor,
         req: &v1::ArtifactLeaseRequest,
     ) -> Result<(bool, v1::ArtifactLease), Error> {
-        let _ = self.service.engine.purge_expired_artifact_leases();
         if req.ttl_secs == Some(0) {
             return Err(Error::validation(
                 "invalid_ttl",
                 "ttl_secs must be greater than zero",
             ));
         }
-        let ttl_secs = req
-            .ttl_secs
-            .unwrap_or(v1::ARTIFACT_LEASE_DEFAULT_TTL_SECS)
-            .min(v1::ARTIFACT_LEASE_MAX_TTL_SECS);
         let now_ms = crate::machine::lifecycle::now_ms();
-        let expires_at_ms = now_ms.saturating_add((ttl_secs as i64).saturating_mul(1000));
+        let expires_at_ms = i64::MAX;
         let raw_actor = actor_id(actor);
         let actor_key = crate::private_io::resource_key(&raw_actor);
 
@@ -309,14 +305,6 @@ impl Runs {
                     "this artifact lease belongs to another actor",
                 ));
             }
-            if existing.expires_at_ms <= now_ms {
-                drop(_custody);
-                let _ = self.service.engine.purge_expired_artifact_leases_at(now_ms);
-                return Err(Error::not_found(
-                    "lease_expired",
-                    "this artifact lease has already expired",
-                ));
-            }
             let digest = format!("sha256:{}", existing.sha256);
             if self.objects.stat(&raw_actor, &digest).map_err(problem)?.is_none() {
                 drop(_custody);
@@ -326,7 +314,6 @@ impl Runs {
                     "the leased artifact bytes are no longer held",
                 ));
             }
-            // Extend BEFORE calling `retain` so an already-expired lease is never re-touched or re-rooted.
             let updated = self
                 .service
                 .engine
@@ -339,11 +326,9 @@ impl Runs {
                     _ => problem(err),
                 })?;
             let Some(row) = updated else {
-                drop(_custody);
-                let _ = self.service.engine.purge_expired_artifact_leases_at(now_ms);
                 return Err(Error::not_found(
-                    "lease_expired",
-                    "this artifact lease has already expired",
+                    "lease_not_found",
+                    "this machine holds no such artifact lease",
                 ));
             };
             let object = ObjectRef {
@@ -351,7 +336,6 @@ impl Runs {
                 length: row.length,
             };
             self.objects.retain(std::slice::from_ref(&object)).map_err(gone(problem))?;
-            crate::reclaim::wake_all();
             return Ok((
                 false,
                 v1::ArtifactLease {
@@ -783,7 +767,6 @@ impl Runs {
         output: &str,
         index: Option<u32>,
     ) -> Result<OutputSnapshot, Error> {
-        let _ = self.service.engine.purge_expired_artifact_leases();
         let absent = || Error::not_found("output_not_found", "this machine has no such run or output");
         let record = self.record(actor, id)?;
         let terminal = record.state.terminal();
@@ -903,7 +886,6 @@ impl Runs {
         sha256_hex: &str,
         media_type_hint: Option<&str>,
     ) -> Result<OutputSnapshot, Error> {
-        let _ = self.service.engine.purge_expired_artifact_leases();
         let held = self
             .service
             .engine
@@ -1197,6 +1179,19 @@ fn entrypoint<'a>(interface: &'a Value, name: &str) -> Result<&'a Value, Error> 
         .ok_or_else(|| Error::validation("invalid_request", "entrypoint is not declared by this held package: `cozy run <package>` lists its functions"))
 }
 fn problem(error: io::Error) -> Error {
+    if let Some(locked) = crate::sealed_vault::downcast_locked(&error) {
+        let code = if locked.scope == crate::sealed_vault::RENTAL_SCOPE {
+            "machine_locked"
+        } else {
+            "project_locked"
+        };
+        let mut err = Error::conflict(code, error.to_string()).with_status(Some(423));
+        err.metadata = Some(serde_json::json!({
+            "scope": locked.scope,
+            "client_key_only": locked.client_key_only,
+        }));
+        return err;
+    }
     match error.kind() {
         io::ErrorKind::NotFound => Error::not_found("not_found", error.to_string()),
         io::ErrorKind::AlreadyExists => Error::conflict("already_exists", error.to_string()),

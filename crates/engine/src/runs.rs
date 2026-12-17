@@ -378,6 +378,7 @@ fn refused(code: &'static str, message: impl Into<String>) -> Refused {
     Refused {
         code,
         message: message.into(),
+        locked: None,
     }
 }
 
@@ -590,7 +591,6 @@ impl Runs {
     /// or why it was refused, alone. An accepted run is answered before its inputs are checked:
     /// they may be gone since.
     pub(crate) fn admit(self: &Arc<Self>, actor: &str, runs: Vec<(String, Spec)>) -> io::Result<Vec<Result<(Execution, bool), Refused>>> {
-        let _ = self.service.engine.purge_expired_artifact_leases();
         // Object sweeps stay out from validation through acceptance.
         let custody = self.objects.guard();
         let mut answers: Vec<Option<Result<(Execution, bool), Refused>>> = vec![];
@@ -814,7 +814,7 @@ impl Runs {
             let ended = match outcome {
                 Ok(None) => Ok(()),
                 Ok(Some(result)) => this.service.engine.end_preparation(&run, Outcome::Completed(result)).map(drop),
-                Err(Refused { code, message }) => {
+                Err(Refused { code, message, .. }) => {
                     let origin = if code.starts_with("invalid")
                         || code.ends_with("_absent")
                         || code == executor_api::INPUT_NOT_STAGED_CODE

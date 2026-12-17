@@ -15,6 +15,8 @@
 pub mod blob;
 #[cfg(feature = "keybag")]
 pub mod sync;
+#[cfg(feature = "wrap")]
+pub mod wrap;
 
 use std::io;
 

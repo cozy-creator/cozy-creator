@@ -904,7 +904,8 @@ impl Machines {
             reason: None,
             tier: Some(claimed.tier),
         };
-        let link = Link::new(row.endpoint.as_ref().expect("set"), signing_key, false).map_err(|e| {
+        let kem = crate::machine_client::load_device_kem(&self.home);
+        let link = Link::new(row.endpoint.as_ref().expect("set"), signing_key, false, kem).map_err(|e| {
             Error::new(
                 Kind::Unavailable,
                 "machine_unreachable",
@@ -2016,6 +2017,23 @@ impl Machines {
                     warn!(machine = name, "updating peer addresses: {e}");
                 }
             }
+        }
+        if frame.vault_locked
+            && let Ok((_, Some(link), _, _)) = self.calcifer.machine(name)
+        {
+            let frame_for_unlock = frame.clone();
+            let machine_name = name.to_owned();
+            self.calcifer.spawn_task(async move {
+                match link.unlock_rental_from_frame(&frame_for_unlock).await {
+                    Ok(true) => {
+                        tracing::info!(machine = %machine_name, "auto-unlocked sealed rental vault after worker restart");
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(machine = %machine_name, "auto-unlocking sealed rental vault failed: {error}");
+                    }
+                }
+            });
         }
         self.calcifer.observe_warm(name, frame.warm.clone());
         self.calcifer.observe_downloads(name, &frame.activity);

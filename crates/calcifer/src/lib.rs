@@ -2755,8 +2755,16 @@ impl Calcifer {
                         ));
                     }
                     let key = machines::signer(&row.key).map_err(|e| e.into_message())?;
-                    let link = Link::new(endpoint, key, row.kind == ::api::calcifer::MachineKind::Rental)
-                        .map_err(|e| e.to_string())?;
+                    let kem = self
+                        .machines()
+                        .and_then(|m| crate::machine_client::load_device_kem(m.hubs.home()));
+                    let link = Link::new(
+                        endpoint,
+                        key,
+                        row.kind == ::api::calcifer::MachineKind::Rental,
+                        kem,
+                    )
+                    .map_err(|e| e.to_string())?;
                     entry.link = Some((endpoint.clone(), link.clone()));
                     Some(link)
                 }

@@ -548,7 +548,7 @@ impl Publisher {
         progress: &(dyn Fn(&str, u64, u64) + Sync),
     ) -> Result<Made, Refused> {
         self.make(source, profiles, trained_on, providers, stop, progress)
-            .map_err(|(code, message)| Refused { code, message })
+            .map_err(|(code, message)| Refused { code, message, locked: None })
     }
 
     /// A provider source or a written file made into a local model (`make_source`), one maker per source.
@@ -918,7 +918,7 @@ impl Publisher {
         room: &dyn Fn(u64) -> Result<(), String>,
         bytes: &(dyn Fn(u64, u64) + Sync),
     ) -> Result<(Named, Landed), Refused> {
-        let failed = |(code, message)| Refused { code, message };
+        let failed = |(code, message)| Refused { code, message, locked: None };
         // One Hub call (xs-210): a grant resolves it and lists what comes, unless its answer is held (then one of its commit).
         let granted = Mutex::new(None);
         let ask = |named: &Named| self.granted(source, named, hardware, structure, stop, &granted);
@@ -3122,11 +3122,11 @@ pub(crate) fn card_wasm_sha256(card_bytes: &[u8]) -> Option<String> {
 /// or `.wasm` artifact it names, which a run takes custody of: one not written is refused, as a
 /// local source's is.
 pub(crate) fn card_objects(objects: &crate::objects::Objects, actor: &str, digest: &str) -> Result<Vec<ObjectRef>, Refused> {
-    let unwritten = |what: &str| Refused { code: "release_card_incomplete", message: format!("{what} of the release's install card was not written to this machine") };
+    let unwritten = |what: &str| Refused { code: "release_card_incomplete", message: format!("{what} of the release's install card was not written to this machine"), locked: None };
     let card_bytes = objects.read(actor, digest)?.ok_or_else(|| unwritten("the card"))?;
     let length = card_bytes.len() as u64;
     let card: Card = serde_json::from_slice(&card_bytes)
-        .map_err(|e| Refused { code: "release_card_invalid", message: format!("the release's install card: {e}") })?;
+        .map_err(|e| Refused { code: "release_card_invalid", message: format!("the release's install card: {e}"), locked: None })?;
     let mut held = vec![ObjectRef { sha256: digest.trim_start_matches("sha256:").to_owned(), length }];
     for wheel in &card.wheels {
         match objects.stat(actor, &format!("sha256:{}", wheel.sha256))? {
@@ -3145,6 +3145,7 @@ pub(crate) fn card_objects(objects: &crate::objects::Objects, actor: &str, diges
             return Err(Refused {
                 code: "wasm_sha256_invalid",
                 message: format!("the release's install card carries an invalid wasm sha256: {:?}", wasm.sha256),
+                locked: None,
             });
         }
         match objects.stat(actor, &format!("sha256:{sha}"))? {

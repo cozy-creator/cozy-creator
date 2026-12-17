@@ -103,8 +103,11 @@ impl Link {
         endpoint: &store::Endpoint,
         key: SigningKey,
         is_rental: bool,
+        kem: Option<Arc<project_vault::wrap::MlKem1024Keypair>>,
     ) -> Result<Self, LinkError> {
-        Ok(Self::from_machine(Arc::new(RemoteMachine::new(endpoint, key, is_rental)?)))
+        Ok(Self::from_machine(Arc::new(RemoteMachine::new(
+            endpoint, key, is_rental, kem,
+        )?)))
     }
 
     /// A `Link` backed by any [`ComputeMachine`] implementation.
@@ -280,6 +283,24 @@ impl Link {
     /// staging/scratch, and journal rows once all outputs have landed locally.
     pub(crate) async fn purge_artifacts(&self, id: &store::Sent) -> Result<(), LinkError> {
         Ok(self.machine.purge_artifacts(id.as_str()).await?)
+    }
+
+    /// Marks exported outputs as durably saved on the client (`POST /v1/outputs/saved`) so
+    /// disk-pressure reclaim may evict saved outputs while never evicting unsaved ones.
+    pub(crate) async fn mark_outputs_saved(
+        &self,
+        req: &v1::SavedOutputsRequest,
+    ) -> Result<v1::SavedOutputsResponse, LinkError> {
+        Ok(self.machine.mark_outputs_saved(req).await?)
+    }
+
+    /// Proactively unlocks the `__rental__` scope when a `StatusFrame` reports `vault_locked` and
+    /// carries a wrapped ML-KEM-1024 slot for this device.
+    pub(crate) async fn unlock_rental_from_frame(
+        &self,
+        frame: &v1::StatusFrame,
+    ) -> Result<bool, LinkError> {
+        Ok(self.machine.unlock_rental_from_frame(frame).await?)
     }
 
     /// Launches a detached sandboxed `.wasm` workflow (`WORKFLOWS_V1`).

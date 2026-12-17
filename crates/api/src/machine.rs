@@ -201,6 +201,18 @@ pub mod path {
     pub const ARTIFACTS_LEASE: &str = "/v1/artifacts/lease";
     /// `DELETE`: explicitly releases a remote artifact lease early, unlinking its bytes when zero active leases remain.
     pub const ARTIFACT_LEASE: &str = "/v1/artifacts/lease/{id}";
+    /// `POST`: marks run outputs as durably saved on the client so disk-pressure reclaim may evict them (never unsaved outputs).
+    pub const OUTPUTS_SAVED: &str = "/v1/outputs/saved";
+    /// `POST`: unlocks the default encrypted rental vault scope (`__rental__`) after restart or explicit lock.
+    pub const UNLOCK: &str = "/v1/unlock";
+    /// `POST`: locks the default encrypted rental vault scope (`__rental__`), flushing `journal.czvb1` and zeroizing RAM keys.
+    pub const LOCK: &str = "/v1/lock";
+    /// `POST`: unlocks or initializes an encrypted worker vault scope (`__rental__` or `project:<opaque_id>`).
+    pub const VAULT_SCOPE_UNLOCK: &str = "/v1/vault-scopes/{scope}/unlock";
+    /// `POST`: locks an encrypted worker vault scope, flushing `journal.czvb1`, dropping SQLite, and zeroizing RAM keys.
+    pub const VAULT_SCOPE_LOCK: &str = "/v1/vault-scopes/{scope}/lock";
+    /// `POST`: registers an authorized client's ML-KEM-1024 public key for a device-wrapped scope (`__rental__`).
+    pub const VAULT_SCOPE_RECIPIENTS: &str = "/v1/vault-scopes/{scope}/recipients";
     /// `GET` with `Range` and `If-Match`; `?index=&member=`.
     pub const OUTPUT: &str = "/v1/runs/{id}/outputs/{output}";
     /// `GET`: the run's newest preview (cr-282), `ETag: "p<n>"`, its step in `Cozy-Preview-Step`; 204
@@ -330,6 +342,100 @@ pub const HELD: &str = "cozy-held";
 pub const SEALED: &str = "cozy-sealed";
 /// Canonical value of [`SEALED`] for streaming `CZVB1` client-sealed blobs.
 pub const SEALED_CZVB1: &str = "czvb1";
+/// Optional header selecting an isolated per-project encrypted worker vault scope (`project:<opaque_id>`).
+pub const PROJECT_SCOPE: &str = "cozy-project-scope";
+/// Optional header carrying the caller's base64-encoded 1568-byte FIPS 203 ML-KEM-1024 public key
+/// so a rental worker can wrap `__rental__`'s key for seamless post-restart unlock.
+pub const CLIENT_KEM: &str = "cozy-client-kem";
+/// Default rental vault scope identifier.
+pub const RENTAL_VAULT_SCOPE: &str = "__rental__";
+
+/// One output artifact durably saved by a client with SHA-256 verified (`POST /v1/outputs/saved`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedOutputMark {
+    /// Content digest (`sha256:<hex>` or raw 64-char hex).
+    pub digest: String,
+    /// Optional run ID that produced this output.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
+    /// Optional output field name within `run_id`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output: String,
+}
+
+/// `POST /v1/outputs/saved`: records durably saved outputs so disk-pressure reclaim may evict
+/// saved outputs, uploaded inputs, and settled workflow intermediates while NEVER evicting
+/// unsaved outputs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedOutputsRequest {
+    pub outputs: Vec<SavedOutputMark>,
+}
+
+/// Response to `POST /v1/outputs/saved`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedOutputsResponse {
+    pub marked: usize,
+}
+
+/// Wire representation of one ML-KEM-1024 wrapped worker vault key slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultWrappedSlot {
+    pub algorithm: String,
+    pub key_id: String,
+    pub kem_ct_b64: String,
+    pub nonce_b64: String,
+    pub wrapped_b64: String,
+}
+
+/// Public lock/unlock status of one encrypted worker vault scope reported in [`StatusFrame`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultScopeStatus {
+    pub scope: String,
+    pub locked: bool,
+    #[serde(default)]
+    pub client_key_only: bool,
+    /// Caller's ML-KEM-1024 wrapped slot for this scope (always `None` when `client_key_only` is true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<VaultWrappedSlot>,
+}
+
+/// `POST /v1/unlock` or `POST /v1/vault-scopes/{scope}/unlock`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultUnlockRequest {
+    /// Standard base64 of the 32-byte scope vault key `K_scope`.
+    pub key_b64: String,
+    /// When `true` (project-secret-bound scope), the worker keeps `slots: {}` empty so no device
+    /// key can ever unwrap this scope's key.
+    #[serde(default)]
+    pub client_key_only: bool,
+    /// Optional standard base64 of the caller's 1568-byte ML-KEM-1024 public key (ignored when
+    /// `client_key_only` is `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_kem_pk_b64: Option<String>,
+}
+
+/// `POST /v1/vault-scopes/{scope}/recipients`: registers an authorized client's ML-KEM-1024 public key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultRecipientRequest {
+    pub public_key_b64: String,
+}
+
+/// Response to lock/unlock endpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultScopeResponse {
+    pub scope: String,
+    pub locked: bool,
+    #[serde(default)]
+    pub client_key_only: bool,
+}
 
 /// Marks speculative background transfers (such as prefetch object uploads) so the machine does
 /// not reset its rental idle clock on them.
@@ -1564,6 +1670,12 @@ pub struct StatusFrame {
     /// gone (cl-1012). On a stream, absent: as its last frame said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine_log: Option<String>,
+    /// True when the machine's default encrypted vault (`__rental__`) is locked (e.g. after engine restart).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vault_locked: bool,
+    /// Encrypted worker vault scopes present on this machine, with the caller's wrapped slot (if any).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vault_scopes: Vec<VaultScopeStatus>,
     /// Non-loopback candidate `host:port` endpoints where peers can reach this machine
     /// (LAN first, then Tailscale/WireGuard CGNAT `100.64.0.0/10`, then optional public address).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

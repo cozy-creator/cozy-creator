@@ -19,6 +19,14 @@ pub(crate) fn owns(
     actor: VerifiedActor,
     id: &str,
 ) -> Result<bool, Error> {
+    if runs
+        .service
+        .engine
+        .sealed_vault()
+        .is_some_and(|v| v.is_rental_locked())
+    {
+        return Ok(identity.updates.update(id).is_some());
+    }
     let actor = actor_id(actor);
     // Another signer's machine-wide update never shadows this actor's own run.
     match runs.service.engine.get_public(Some(&actor), id) {
@@ -84,15 +92,25 @@ pub(crate) async fn submit(
     let owner = actor_id(actor);
     let stopped = |_| Error::internal("machine_operation_stopped", "machine operation stopped");
     let (reserving, reserved) = (runs.clone(), id.clone());
-    tokio::task::spawn_blocking(move || {
-        reserving.service.engine.with_journal(|journal| journal.reserve_update_run(&owner, &reserved))
-    })
-    .await
-    .map_err(stopped)?
-    .map_err(|error| match error.kind() {
-        std::io::ErrorKind::AlreadyExists => Error::conflict("run_id_conflict", error.to_string()),
-        _ => Error::internal("journal_unreadable", error.to_string()),
-    })?;
+    if !reserving
+        .service
+        .engine
+        .sealed_vault()
+        .is_some_and(|v| v.is_rental_locked())
+    {
+        tokio::task::spawn_blocking(move || {
+            reserving
+                .service
+                .engine
+                .with_journal(|journal| journal.reserve_update_run(&owner, &reserved))
+        })
+        .await
+        .map_err(stopped)?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => Error::conflict("run_id_conflict", error.to_string()),
+            _ => Error::internal("journal_unreadable", error.to_string()),
+        })?;
+    }
     tokio::task::spawn_blocking(move || {
         // One submission at a time, its check and its staging together: a client resending
         // an update it lost attaches to the first, even while that one is still staging

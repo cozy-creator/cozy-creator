@@ -57,6 +57,7 @@ fn not_staged(path: &str) -> Refused {
     Refused {
         code: INPUT_NOT_STAGED_CODE,
         message: format!("{path} names no file sent with this run"),
+        locked: None,
     }
 }
 

@@ -853,6 +853,8 @@ fn init_schema(connection: &Connection) -> io::Result<String> {
             CREATE TABLE IF NOT EXISTS artifact_leases(id TEXT PRIMARY KEY,actor TEXT NOT NULL,sha256 TEXT NOT NULL,length INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL,created_at_ms INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS artifact_leases_sha256 ON artifact_leases(sha256);
             CREATE INDEX IF NOT EXISTS artifact_leases_expires ON artifact_leases(expires_at_ms);
+            CREATE TABLE IF NOT EXISTS saved_outputs(actor TEXT NOT NULL,sha256 TEXT NOT NULL,run_id TEXT NOT NULL DEFAULT '',output TEXT NOT NULL DEFAULT '',saved_at_ms INTEGER NOT NULL,PRIMARY KEY(actor,sha256));
+            CREATE INDEX IF NOT EXISTS saved_outputs_sha256 ON saved_outputs(sha256);
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_request ON executions(actor,request_id) WHERE actor IS NOT NULL;
             CREATE UNIQUE INDEX IF NOT EXISTS executions_actor_submission ON executions(actor,submission_id) WHERE actor IS NOT NULL;
             CREATE INDEX IF NOT EXISTS executions_actor_order ON executions(actor,id) WHERE actor IS NOT NULL; COMMIT;").map_err(db_error)?;
@@ -956,9 +958,212 @@ impl Journal {
         }
     }
 
+    /// Opens a standalone in-memory SQLite journal for an encrypted worker vault scope
+    /// (`journal.czvb1`), with `PRAGMA temp_store=MEMORY` so zero plaintext SQLite files ever
+    /// touch disk.
+    pub(crate) fn open_sealed_memory() -> io::Result<Self> {
+        let connection = Connection::open_in_memory().map_err(db_error)?;
+        connection
+            .execute_batch(
+                "PRAGMA temp_store=MEMORY; PRAGMA synchronous=OFF; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;",
+            )
+            .map_err(db_error)?;
+        let workspace_id = init_schema(&connection)?;
+        Ok(Self {
+            connection,
+            workspace_id,
+            synchronous: "OFF",
+            in_memory: true,
+        })
+    }
+
+    /// Loads an in-memory SQLite journal from decrypted `journal.czvb1` bytes using SQLite's
+    /// `sqlite3_deserialize` (`read_only = false`, `FREEONCLOSE | RESIZEABLE`).
+    pub(crate) fn open_from_serialized(bytes: &[u8]) -> io::Result<Self> {
+        let mut connection = Connection::open_in_memory().map_err(db_error)?;
+        connection
+            .deserialize_read_exact(
+                rusqlite::MAIN_DB,
+                io::Cursor::new(bytes),
+                bytes.len(),
+                false,
+            )
+            .map_err(db_error)?;
+        connection
+            .execute_batch(
+                "PRAGMA temp_store=MEMORY; PRAGMA synchronous=OFF; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;",
+            )
+            .map_err(db_error)?;
+        let workspace_id = init_schema(&connection)?;
+        Ok(Self {
+            connection,
+            workspace_id,
+            synchronous: "OFF",
+            in_memory: true,
+        })
+    }
+
+    /// Serializes the in-memory SQLite database (`MAIN_DB`) to a contiguous byte buffer for
+    /// `CZVB1` sealing into `journal.czvb1`.
+    pub(crate) fn serialize_db(&mut self) -> io::Result<rusqlite::serialize::Data<'_>> {
+        self.connection.serialize(rusqlite::MAIN_DB).map_err(db_error)
+    }
+
+    /// Whether any execution in this journal is still non-terminal (`queued`/`starting`/`running`).
+    pub(crate) fn has_nonterminal_runs(&self) -> io::Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE state NOT IN ('completed','failed','canceled'))",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_error)
+    }
+
+    /// Records durably saved output marks (`POST /v1/outputs/saved`) so disk-pressure reclaim may
+    /// evict saved outputs while never evicting unsaved outputs.
+    pub(crate) fn mark_outputs_saved(
+        &mut self,
+        actor: &str,
+        marks: &[(String, String, String)],
+        now_ms: i64,
+    ) -> io::Result<usize> {
+        if marks.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let mut count = 0usize;
+        for (sha256, run_id, output) in marks {
+            tx.execute(
+                "INSERT INTO saved_outputs(actor,sha256,run_id,output,saved_at_ms) \
+                 VALUES(?1,?2,?3,?4,?5) \
+                 ON CONFLICT(actor,sha256) DO UPDATE SET run_id=excluded.run_id, output=excluded.output, saved_at_ms=excluded.saved_at_ms",
+                params![actor, sha256, run_id, output, now_ms],
+            )
+            .map_err(db_error)?;
+            count += 1;
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(count)
+    }
+
+    /// Whether `sha256` has been marked durably saved by any client via `POST /v1/outputs/saved`.
+    pub(crate) fn is_output_saved(&self, sha256: &str) -> io::Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM saved_outputs WHERE sha256=?1)",
+                [sha256],
+                |row| row.get(0),
+            )
+            .map_err(db_error)
+    }
+
+    /// All output artifact SHA-256 digests produced by completed runs in this journal that have
+    /// NOT yet been marked durably saved via `POST /v1/outputs/saved`.
+    ///
+    /// Disk-pressure reclaim MUST NEVER evict any digest returned here.
+    pub(crate) fn unsaved_output_digests(&self) -> io::Result<std::collections::HashSet<String>> {
+        let mut saved = std::collections::HashSet::new();
+        {
+            let mut stmt = self
+                .connection
+                .prepare("SELECT sha256 FROM saved_outputs")
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(db_error)?;
+            for row in rows {
+                saved.insert(row.map_err(db_error)?);
+            }
+        }
+        let mut unsaved = std::collections::HashSet::new();
+        let mut stmt = self
+            .connection
+            .prepare("SELECT record FROM executions WHERE state='completed'")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(db_error)?;
+        for row in rows {
+            let raw = row.map_err(db_error)?;
+            if let Ok(exec) = decoded_execution(&raw) {
+                if let Some(result) = exec.result {
+                    for artifact in result.artifacts {
+                        if !saved.contains(&artifact.sha256) {
+                            unsaved.insert(artifact.sha256);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(unsaved)
+    }
+
+    /// Returns objects eligible for disk-pressure eviction ordered oldest-first (`used_ms ASC`),
+    /// strictly excluding `protected` digests (unsaved outputs), objects referenced by
+    /// non-terminal runs, and explicitly leased artifacts.
+    pub(crate) fn evictable_objects(
+        &self,
+        protected: &std::collections::HashSet<String>,
+    ) -> io::Result<Vec<tensorfs::format::ObjectRef>> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT u.sha256, u.length FROM object_uses u \
+                 WHERE NOT EXISTS ( \
+                     SELECT 1 FROM run_objects r JOIN executions e ON e.id=r.execution \
+                     WHERE r.sha256=u.sha256 AND e.state NOT IN ('completed','failed','canceled') \
+                 ) \
+                   AND NOT EXISTS (SELECT 1 FROM artifact_leases l WHERE l.sha256=u.sha256) \
+                 ORDER BY u.used_ms ASC",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(tensorfs::format::ObjectRef {
+                    sha256: row.get(0)?,
+                    length: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                })
+            })
+            .map_err(db_error)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let obj = row.map_err(db_error)?;
+            if !protected.contains(&obj.sha256) {
+                out.push(obj);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Drops journal references to an object evicted under disk pressure (caller unlinks file).
+    pub(crate) fn evict_object_record(&mut self, sha256: &str) -> io::Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        tx.execute(
+            "DELETE FROM run_objects WHERE sha256=?1 \
+             AND execution IN (SELECT id FROM executions WHERE state IN ('completed','failed','canceled'))",
+            [sha256],
+        )
+        .map_err(db_error)?;
+        tx.execute("DELETE FROM objects WHERE sha256=?1", [sha256])
+            .map_err(db_error)?;
+        tx.execute("DELETE FROM object_uses WHERE sha256=?1", [sha256])
+            .map_err(db_error)?;
+        tx.execute("DELETE FROM saved_outputs WHERE sha256=?1", [sha256])
+            .map_err(db_error)?;
+        tx.commit().map_err(db_error)
+    }
+
     /// Opens a shared in-memory SQLite journal (`file:cozy_engine_journal_<id>?mode=memory&cache=shared`)
     /// with `PRAGMA temp_store=MEMORY` so zero SQLite files (`executions.sqlite3`, `-wal`, `-shm`)
     /// ever touch disk. Used in remote zero-trace mode.
+    #[allow(dead_code)]
     pub(crate) fn open_in_memory(uri: &str) -> io::Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
@@ -981,6 +1186,7 @@ impl Journal {
     }
 
     /// Opens a reader connection attached to the same unique shared in-memory URI as [`Self::open_in_memory`].
+    #[allow(dead_code)]
     pub(crate) fn open_reader_in_memory(uri: &str) -> io::Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_URI
@@ -1314,6 +1520,20 @@ impl Journal {
             None => crate::project_objects::object_meta(&self.connection, actor, sha256),
         }
     }
+    /// Looks up object metadata across all actors in the active scope's journal.
+    /// ONLY called inside `client_key_only` project vaults where every caller has already proven
+    /// possession of `ProjectSecret` (`K_proj_remote`) so a second authorized device can sync
+    /// project blobs uploaded by another device.
+    pub(crate) fn object_meta_any(&self, sha256: &str) -> io::Result<Option<(u64, bool)>> {
+        self.connection
+            .query_row(
+                "SELECT length, client_sealed FROM objects WHERE sha256=?1 LIMIT 1",
+                params![sha256],
+                |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? != 0)),
+            )
+            .optional()
+            .map_err(db_error)
+    }
     pub(crate) fn object(&self, actor: &str, sha256: &str) -> io::Result<Option<u64>> {
         Ok(self.object_meta(actor, sha256)?.map(|(length, _)| length))
     }
@@ -1387,14 +1607,14 @@ impl Journal {
             &actor_terminal_runs,
         )
     }
+    #[allow(dead_code)]
     pub(crate) fn has_active_runs_or_leases(&self) -> io::Result<bool> {
-        let now_ms = timestamp();
         self.connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM executions WHERE state NOT IN ('completed','failed','canceled')) \
-                   OR EXISTS(SELECT 1 FROM artifact_leases WHERE expires_at_ms>?1) \
+                   OR EXISTS(SELECT 1 FROM artifact_leases) \
                    OR EXISTS(SELECT 1 FROM objects)",
-                params![now_ms],
+                [],
                 |row| row.get(0),
             )
             .map_err(db_error)
@@ -1430,13 +1650,12 @@ impl Journal {
             let live = self.live_runs(&scope.project_id, since_ms)?;
             return crate::project_objects::needed(&crate::project_objects::open(&scope)?, since_ms, &live);
         }
-        let now_ms = timestamp();
         let mut statement = self.connection.prepare("SELECT sha256,length FROM object_uses WHERE used_ms>=?1
             UNION SELECT r.sha256,r.length FROM run_objects r JOIN executions e ON e.id=r.execution
               WHERE json_extract(e.invocation,'$.local_private.project_id') IS NULL
                 AND (e.updated_ms>=?1 OR e.state NOT IN ('completed','failed','canceled'))
-            UNION SELECT sha256,length FROM artifact_leases WHERE expires_at_ms>?2").map_err(db_error)?;
-        let rows = statement.query_map(params![since_ms, now_ms], |row| Ok(tensorfs::format::ObjectRef { sha256: row.get(0)?, length: row.get(1)? })).map_err(db_error)?;
+            UNION SELECT sha256,length FROM artifact_leases").map_err(db_error)?;
+        let rows = statement.query_map(params![since_ms], |row| Ok(tensorfs::format::ObjectRef { sha256: row.get(0)?, length: row.get(1)? })).map_err(db_error)?;
         rows.collect::<Result<_, _>>().map_err(db_error)
     }
 
@@ -1463,12 +1682,11 @@ impl Journal {
             let live = self.live_runs(&scope.project_id, before_ms)?;
             return crate::project_objects::releasable(&crate::project_objects::open(&scope)?, sha256, before_ms, &live);
         }
-        let now_ms = timestamp();
         let active_lease: bool = self
             .connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1 AND expires_at_ms>?2)",
-                params![sha256, now_ms],
+                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1)",
+                params![sha256],
                 |row| row.get(0),
             )
             .map_err(db_error)?;
@@ -1692,138 +1910,7 @@ impl Journal {
         Ok(purged)
     }
 
-    /// Immediately drops input object references for terminal run `id` when no other live/queued
-    /// run references those digests, excluding `keep_digests` (such as the run's own outputs).
-    pub(crate) fn release_terminal_inputs(
-        &mut self,
-        id: &str,
-        inputs: &[InputFile],
-        keep_digests: &std::collections::HashSet<String>,
-    ) -> io::Result<PurgedExecution> {
-        if inputs.is_empty() {
-            return Ok(PurgedExecution::default());
-        }
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        let actor: Option<String> = tx
-            .query_row("SELECT actor FROM executions WHERE id=?1", [id], |row| row.get(0))
-            .optional()
-            .map_err(db_error)?
-            .flatten();
-        let mut candidates = std::collections::BTreeMap::<String, u64>::new();
-        let mut owned_uses = std::collections::BTreeSet::<String>::new();
-        for input in inputs {
-            let hex = input.digest.trim_start_matches("sha256:");
-            if hex.len() != 64 || keep_digests.contains(hex) {
-                continue;
-            }
-            let now_ms = timestamp();
-            let other_live: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM run_objects r JOIN executions e ON e.id=r.execution \
-                       WHERE r.sha256=?1 AND CAST(e.id AS TEXT)!=?2 \
-                         AND e.state NOT IN ('completed','failed','canceled')) \
-                     OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1) \
-                     OR EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1 AND expires_at_ms>?3)",
-                    params![hex, id, now_ms],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?;
-            if other_live {
-                continue;
-            }
-            tx.execute(
-                "DELETE FROM run_objects WHERE execution=?1 AND sha256=?2",
-                params![id, hex],
-            )
-            .map_err(db_error)?;
-            let still_named: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1)",
-                    [hex],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?;
-            if !still_named {
-                if let Some(ref actor) = actor {
-                    tx.execute(
-                        "DELETE FROM objects WHERE actor=?1 AND sha256=?2",
-                        params![actor, hex],
-                    )
-                    .map_err(db_error)?;
-                }
-                let any_owner: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM objects WHERE sha256=?1)",
-                        [hex],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_error)?;
-                if !any_owner {
-                    tx.execute("DELETE FROM object_uses WHERE sha256=?1", [hex])
-                        .map_err(db_error)?;
-                    if hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        owned_uses.insert(hex.to_owned());
-                    }
-                    candidates.insert(hex.to_owned(), input.length);
-                }
-            }
-        }
-        tx.commit().map_err(db_error)?;
-        let candidate_objects: Vec<tensorfs::format::ObjectRef> = candidates
-            .into_iter()
-            .map(|(sha256, length)| tensorfs::format::ObjectRef { sha256, length })
-            .collect();
-        let purged = !candidate_objects.is_empty();
-        Ok(PurgedExecution {
-            execution_ids: Vec::new(),
-            candidate_objects,
-            owned_uses: owned_uses.into_iter().collect(),
-            purged,
-        })
-    }
-
-    /// Purges terminal executions older than `before_ms` (fallback TTL in zero-trace mode).
-    pub(crate) fn purge_expired_terminal(&mut self, before_ms: i64) -> io::Result<PurgedExecution> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        let now_ms = timestamp();
-        let ids: Vec<(i64, Option<String>)> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT id, actor FROM executions \
-                     WHERE state IN ('completed','failed','canceled') AND updated_ms < ?1 \
-                       AND NOT EXISTS ( \
-                           SELECT 1 FROM run_objects ro JOIN artifact_leases al ON al.sha256 = ro.sha256 \
-                           WHERE ro.execution = executions.id AND al.expires_at_ms > ?2 \
-                       ) \
-                       AND (json_extract(invocation,'$.root') IS NULL \
-                            OR json_extract(invocation,'$.root') = '' \
-                            OR NOT EXISTS ( \
-                                SELECT 1 FROM executions parent \
-                                WHERE CAST(parent.id AS TEXT) = json_extract(executions.invocation,'$.root') \
-                                  AND parent.state NOT IN ('completed','failed','canceled') \
-                            ))",
-                )
-                .map_err(db_error)?;
-            let rows = stmt
-                .query_map(params![before_ms, now_ms], |row| Ok((row.get(0)?, row.get(1)?)))
-                .map_err(db_error)?;
-            rows.collect::<Result<_, _>>().map_err(db_error)?
-        };
-        if ids.is_empty() {
-            return Ok(PurgedExecution::default());
-        }
-        let purged = purge_execution_ids(&tx, &ids)?;
-        tx.commit().map_err(db_error)?;
-        Ok(purged)
-    }
-
-    /// Creates a new remote artifact lease for `actor` on `object` expiring at `expires_at_ms`.
+    /// Creates a new remote artifact lease for `actor` on `object`.
     /// Under a `local-private:` scope, persists exclusively in `.vault-machine/objects.sqlite3`.
     pub(crate) fn create_artifact_lease(
         &mut self,
@@ -1911,15 +1998,15 @@ impl Journal {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        let existing: Option<(String, String, i64, i64)> = tx
+        let existing: Option<(String, String, i64)> = tx
             .query_row(
-                "SELECT actor,sha256,length,expires_at_ms FROM artifact_leases WHERE id=?1",
+                "SELECT actor,sha256,length FROM artifact_leases WHERE id=?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(db_error)?;
-        let Some((owner, sha256, length_i64, current_exp)) = existing else {
+        let Some((owner, sha256, length_i64)) = existing else {
             return Ok(None);
         };
         if owner != actor {
@@ -1928,12 +2015,7 @@ impl Journal {
                 "artifact lease belongs to another actor",
             ));
         }
-        if current_exp <= now_ms {
-            tx.execute("DELETE FROM artifact_leases WHERE id=?1", [id])
-                .map_err(db_error)?;
-            tx.commit().map_err(db_error)?;
-            return Ok(None);
-        }
+        let _ = now_ms;
         let length = u64::try_from(length_i64).unwrap_or(0);
         let object = tensorfs::format::ObjectRef {
             sha256: sha256.clone(),
@@ -1953,19 +2035,6 @@ impl Journal {
             length,
             expires_at_ms,
         }))
-    }
-
-    /// Earliest `expires_at_ms` among artifact leases in the current scope, if any exist.
-    pub(crate) fn next_artifact_lease_expiry_ms(&self) -> io::Result<Option<i64>> {
-        if let Some(scope) = crate::private_io::current() {
-            let project = crate::project_objects::open(&scope)?;
-            return crate::project_objects::next_lease_expiry(&project);
-        }
-        self.connection
-            .query_row("SELECT MIN(expires_at_ms) FROM artifact_leases", [], |row| {
-                row.get(0)
-            })
-            .map_err(db_error)
     }
 
     fn unfinished_project_runs(&self, project_id: &str) -> io::Result<std::collections::HashSet<i64>> {
@@ -2103,87 +2172,7 @@ impl Journal {
         })
     }
 
-    /// Purges all expired leases (`expires_at_ms <= now_ms`) in the current scope and releases
-    /// unreferenced artifacts.
-    pub(crate) fn purge_expired_leases(
-        &mut self,
-        now_ms: i64,
-    ) -> io::Result<(
-        PurgedExecution,
-        Vec<(String, String, tensorfs::format::ObjectRef, String)>,
-    )> {
-        if let Some(scope) = crate::private_io::current() {
-            let live_runs = self.unfinished_project_runs(&scope.project_id)?;
-            let terminal_by_actor = self.terminal_project_runs_by_actor(&scope.project_id)?;
-            let mut project = crate::project_objects::open(&scope)?;
-            let (released_actors, candidate_objects, owned_uses) =
-                crate::project_objects::purge_expired_leases(
-                    &mut project,
-                    now_ms,
-                    &live_runs,
-                    &terminal_by_actor,
-                )?;
-            let mut native_candidates = Vec::new();
-            for (rel_actor, rel_sha) in &released_actors {
-                if let Some(execs) = terminal_by_actor.get(rel_actor) {
-                    let exec_vec: Vec<i64> = execs.iter().copied().collect();
-                    collect_native_candidates_for_execs(
-                        &self.connection,
-                        rel_actor,
-                        &exec_vec,
-                        rel_sha,
-                        &mut native_candidates,
-                    )?;
-                }
-            }
-            let purged = !candidate_objects.is_empty();
-            return Ok((
-                PurgedExecution {
-                    execution_ids: Vec::new(),
-                    candidate_objects,
-                    owned_uses,
-                    purged,
-                },
-                native_candidates,
-            ));
-        }
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        let expired: Vec<(String, String, String, u64)> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT id,actor,sha256,length FROM artifact_leases WHERE expires_at_ms<=?1",
-                )
-                .map_err(db_error)?;
-            let rows = stmt
-                .query_map([now_ms], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                    ))
-                })
-                .map_err(db_error)?;
-            rows.collect::<Result<_, _>>().map_err(db_error)?
-        };
-        if expired.is_empty() {
-            return Ok((PurgedExecution::default(), Vec::new()));
-        }
-        let mut released = Vec::with_capacity(expired.len());
-        for (id, actor, sha256, length) in expired {
-            tx.execute("DELETE FROM artifact_leases WHERE id=?1", [&id])
-                .map_err(db_error)?;
-            released.push((actor, sha256, length));
-        }
-        let (purged, native_candidates) = release_unleased_objects(&tx, &released, now_ms)?;
-        tx.commit().map_err(db_error)?;
-        Ok((purged, native_candidates))
-    }
-
-    /// Removes specific `native_outputs` rows whose tree payload was unlinked on lease release/expiry.
+    /// Removes specific `native_outputs` rows whose tree payload was unlinked on lease release.
     pub(crate) fn delete_native_outputs(&mut self, rows: &[(String, String)]) -> io::Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -2615,14 +2604,13 @@ fn purge_execution_ids(
         delete_execution(tx, *exec_id)?;
     }
     let mut candidate_objects = Vec::new();
-    let now_ms = timestamp();
     for (sha256, length) in candidates {
         let still_referenced: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1) \
                    OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1) \
-                   OR EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1 AND expires_at_ms>?2)",
-                params![&sha256, now_ms],
+                   OR EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1)",
+                params![&sha256],
                 |row| row.get(0),
             )
             .map_err(db_error)?;
@@ -2725,13 +2713,14 @@ fn release_unleased_objects(
     let mut native_candidates = Vec::new();
     let mut seen_sha = std::collections::BTreeSet::<String>::new();
     for (actor, sha256, length) in released {
+        let _ = now_ms;
         let actor_held: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE actor=?1 AND sha256=?2 AND expires_at_ms>?3) \
+                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE actor=?1 AND sha256=?2) \
                    OR EXISTS(SELECT 1 FROM run_objects r JOIN executions e ON e.id=r.execution \
                              WHERE e.actor=?1 AND r.sha256=?2 AND e.state NOT IN ('completed','failed','canceled')) \
                    OR EXISTS(SELECT 1 FROM held_memo_objects WHERE actor=?1 AND sha256=?2)",
-                params![actor, sha256, now_ms],
+                params![actor, sha256],
                 |row| row.get(0),
             )
             .map_err(db_error)?;
@@ -2767,11 +2756,11 @@ fn release_unleased_objects(
         .map_err(db_error)?;
         let still_referenced: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1 AND expires_at_ms>?2) \
+                "SELECT EXISTS(SELECT 1 FROM artifact_leases WHERE sha256=?1) \
                    OR EXISTS(SELECT 1 FROM run_objects WHERE sha256=?1) \
                    OR EXISTS(SELECT 1 FROM objects WHERE sha256=?1) \
                    OR EXISTS(SELECT 1 FROM held_memo_objects WHERE sha256=?1)",
-                params![sha256, now_ms],
+                params![sha256],
                 |row| row.get(0),
             )
             .map_err(db_error)?;

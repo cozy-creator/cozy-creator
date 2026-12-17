@@ -30,8 +30,6 @@ use std::{
 use platform::durable::{self, FileId};
 
 pub(crate) const TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// Short fallback TTL for un-purged artifacts in remote zero-trace mode (10 minutes).
-pub(crate) const ZERO_TRACE_TTL: Duration = Duration::from_secs(10 * 60);
 /// Installed or used within one sweep period counts as in use, even on a low disk: an
 /// install is never evicted between its creation and its first run or binding.
 pub(crate) const IDLE: Duration = Duration::from_secs(10 * 60);

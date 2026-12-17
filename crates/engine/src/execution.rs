@@ -95,7 +95,7 @@ fn bounded(text: &str, max: usize) -> String {
 /// pages) is done on the status reader's connection, which holds that reader off (`Engine::empty_wal`).
 struct Journaled<'a> {
     journal: Option<std::sync::MutexGuard<'a, Journal>>,
-    reader: &'a Mutex<Journal>,
+    reader: Option<&'a Mutex<Journal>>,
     zero_trace: bool,
 }
 
@@ -116,18 +116,20 @@ impl Drop for Journaled<'_> {
     fn drop(&mut self) {
         drop(self.journal.take());
         if !self.zero_trace && Journal::wal_retry() {
-            self.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).empty_wal();
+            if let Some(reader) = self.reader {
+                reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).empty_wal();
+            }
         }
     }
 }
 
 pub(crate) struct Engine {
     pub root: PathBuf,
-    /// True on remote/rental machines (`!lifecycle.is_local()`): in-memory SQLite journal,
-    /// RAM-first / AES-256-GCM ephemeral run-data root, no disk triage/memos, immediate purge.
+    /// True on remote/rental machines (`!lifecycle.is_local()`): encrypted-at-rest per-scope
+    /// `journal.czvb1` + HMAC'd `CZVB1` objects/results, no disk triage/memos.
     zero_trace: bool,
-    /// Separate per-process ephemeral run-data root and run-objects store when `zero_trace` is true.
-    ephemeral: Option<Arc<crate::ephemeral::EphemeralRoot>>,
+    /// Per-scope encrypted worker vault manager when `zero_trace` or `encrypt_objects == Ephemeral`.
+    sealed_vault: Option<Arc<crate::sealed_vault::SealedVaultManager>>,
     /// RAM-only triage bundles in `zero_trace` mode (never written to `<root>/triage/`).
     triage_memory: Mutex<HashMap<String, (crate::triage::TriageRef, Vec<u8>)>>,
     /// The machine's persistent model-weights store (also holds run objects in local mode).
@@ -136,10 +138,10 @@ pub(crate) struct Engine {
     private_roots: Mutex<HashMap<String, crate::storage::Roots>>,
     /// Projects whose folders are gone, going as their last runs settle (cl-1031).
     gone: Mutex<HashSet<String>>,
-    journal: Mutex<Journal>,
-    /// The status reader's connection to the journal (cl-1202): what only reads takes it, never the writer's lock, so a commit
-    /// waiting for the disk delays only other writers. Nothing that writes takes it (cl-1225).
-    reader: Mutex<Journal>,
+    /// Local unencrypted SQLite writer (None when `sealed_vault` is active).
+    journal: Option<Mutex<Journal>>,
+    /// The status reader's connection to the local journal (cl-1202; None when `sealed_vault` is active).
+    reader: Option<Mutex<Journal>>,
     /// Held while a run takes object references, and while unneeded roots are released.
     pub(crate) object_custody: Mutex<()>,
     /// Each supervised attempt's stop.
@@ -294,21 +296,17 @@ impl Engine {
         encrypt_objects: api::config::EncryptObjects,
         register_global: bool,
     ) -> io::Result<Arc<Self>> {
-        let ephemeral = if zero_trace {
-            Some(Arc::new(crate::ephemeral::EphemeralRoot::open(
+        crate::ephemeral::sweep_stale(root);
+        let sealed_vault = if zero_trace || encrypt_objects == api::config::EncryptObjects::Ephemeral
+        {
+            Some(crate::sealed_vault::SealedVaultManager::open(
                 root,
                 register_global,
-            )?))
-        } else if encrypt_objects == api::config::EncryptObjects::Ephemeral {
-            Some(Arc::new(crate::ephemeral::EphemeralRoot::open_encrypted(
-                root,
-                register_global,
-            )?))
+            )?)
         } else {
-            crate::ephemeral::sweep_stale(root);
             None
         };
-        Self::init(root, store, zero_trace, ephemeral)
+        Self::init(root, store, zero_trace, sealed_vault)
     }
 
     #[cfg(test)]
@@ -316,29 +314,23 @@ impl Engine {
         root: &Path,
         store: Arc<crate::storage::Store>,
     ) -> io::Result<Arc<Self>> {
-        let ephemeral = Some(Arc::new(
-            crate::ephemeral::EphemeralRoot::open_encrypted_fallback(root)?,
-        ));
-        Self::init(root, store, true, ephemeral)
+        Self::open_with_options(
+            root,
+            store,
+            true,
+            api::config::EncryptObjects::Ephemeral,
+            false,
+        )
     }
 
     fn init(
         root: &Path,
         store: Arc<crate::storage::Store>,
         zero_trace: bool,
-        ephemeral: Option<Arc<crate::ephemeral::EphemeralRoot>>,
+        sealed_vault: Option<Arc<crate::sealed_vault::SealedVaultManager>>,
     ) -> io::Result<Arc<Self>> {
-        let (journal, reader) = if zero_trace {
-            Journal::remove_stale_disk_files(root);
-            let uri = format!(
-                "file:cozy_engine_journal_{}?mode=memory&cache=shared",
-                crate::uuid::simple()
-            );
-            let mut journal = Journal::open_in_memory(&uri)?;
-            journal.forget_lists()?;
-            journal.interrupt_preparations()?;
-            let reader = Journal::open_reader_in_memory(&uri)?;
-            (journal, reader)
+        let (journal, reader) = if sealed_vault.is_some() {
+            (None, None)
         } else {
             fs::create_dir_all(root)?;
             platform::durable::set_mode(root, 0o700)?;
@@ -352,22 +344,19 @@ impl Engine {
             let reader = Journal::open_reader(root)?;
             // What an earlier run owed its WAL (a reader outside Engine held a retirement's pages) goes now, before any reader here.
             journal.empty_wal();
-            (journal, reader)
+            (Some(Mutex::new(journal)), Some(Mutex::new(reader)))
         };
-        if zero_trace {
-            journal.empty_wal();
-        }
         Ok(Arc::new(Self {
             root: root.to_path_buf(),
             zero_trace,
-            ephemeral,
+            sealed_vault,
             triage_memory: Mutex::new(HashMap::new()),
             store,
             roots: Mutex::default(),
             private_roots: Mutex::default(),
             gone: Mutex::default(),
-            journal: Mutex::new(journal),
-            reader: Mutex::new(reader),
+            journal,
+            reader,
             object_custody: Mutex::new(()),
             active: Mutex::new(HashMap::new()),
             owned: Watched::default(),
@@ -388,45 +377,50 @@ impl Engine {
     }
 
     pub(crate) fn is_encrypted_fallback(&self) -> bool {
-        self.ephemeral
-            .as_ref()
-            .is_some_and(|ephemeral| ephemeral.keyring().is_some())
+        self.sealed_vault.is_some()
     }
 
-    /// Root directory for per-run files (`staging/`, `results/`, `scratch/`, `tmp/`, `executors/`).
-    /// Points into `/dev/shm` tmpfs (or encrypted fallback dir) in zero-trace mode, else `self.root`.
-    pub(crate) fn run_data_root(&self) -> &Path {
-        self.ephemeral
+    pub(crate) fn sealed_vault(&self) -> Option<&Arc<crate::sealed_vault::SealedVaultManager>> {
+        self.sealed_vault.as_ref()
+    }
+
+    pub(crate) fn active_scope(&self) -> io::Result<Arc<crate::sealed_vault::UnlockedScope>> {
+        self.sealed_vault
             .as_ref()
-            .map_or(self.root.as_path(), |ephemeral| ephemeral.root())
+            .ok_or_else(|| io::Error::other("active_scope called without sealed vault"))?
+            .active_unlocked()
+    }
+
+    /// Root directory for transient per-run working files (`staging/`, `scratch/`, `tmp/`, `executors/`).
+    pub(crate) fn run_data_root(&self) -> &Path {
+        self.sealed_vault
+            .as_ref()
+            .map_or(self.root.as_path(), |vault| vault.scratch_root())
     }
 
     /// TensorFS store for per-run input/output objects. Separate from persistent model weights
-    /// (`self.store`) in zero-trace mode so checkpoints stay cached while run data stays ephemeral.
+    /// (`self.store`) in encrypted/rental mode so checkpoints stay cached while run data stays sealed.
     pub(crate) fn run_store(&self) -> &Arc<crate::storage::Store> {
-        self.ephemeral
+        self.sealed_vault
             .as_ref()
-            .map_or(&self.store, |ephemeral| ephemeral.store())
+            .map_or(&self.store, |vault| vault.store())
     }
 
-    pub(crate) fn ephemeral(&self) -> Option<&Arc<crate::ephemeral::EphemeralRoot>> {
-        self.ephemeral.as_ref()
-    }
-
-    pub(crate) fn wipe_ephemeral(&self) {
-        let _ = self.journal().clear_artifact_leases();
-        if let Some(ephemeral) = &self.ephemeral {
-            ephemeral.wipe();
+    /// Gracefully flushes all unlocked sealed journals and zeroizes RAM keys while preserving
+    /// encrypted ciphertext + `keybag.json` on disk for restart recovery.
+    pub(crate) fn flush_and_lock_sealed(&self) {
+        if let Some(vault) = &self.sealed_vault {
+            vault.flush_and_lock_all();
         }
     }
 
-    /// Read connection: in zero-trace mode serializes on the in-memory SQLite connection to avoid
-    /// shared-cache `SQLITE_LOCKED` contention; in local WAL mode uses the dedicated reader.
-    fn read_conn(&self) -> std::sync::MutexGuard<'_, Journal> {
-        if self.zero_trace {
-            self.journal.lock().unwrap()
+    /// True rental teardown: clears keys in RAM immediately and deletes the entire sealed vault
+    /// and scratch directory from disk.
+    pub(crate) fn wipe_ephemeral(&self) {
+        if let Some(vault) = &self.sealed_vault {
+            vault.wipe_all();
         } else {
-            self.reader.lock().unwrap()
+            let _ = self.with_journal(|j| j.clear_artifact_leases());
         }
     }
 
@@ -459,16 +453,17 @@ impl Engine {
     pub(crate) fn get(&self, id: &str) -> io::Result<Execution> {
         let owned = self.owned.shown();
         let progress = self.progress.shown();
-        let mut record = self.read_conn().get(id)?;
+        let mut record = self.read_journal(|j| j.get(id))?;
         overlay_observation(&mut record, &owned, &progress);
         Ok(record)
     }
     pub(crate) fn workspace_id(&self) -> String {
-        self.read_conn().workspace_id().into()
+        self.read_journal(|j| Ok(j.workspace_id().to_owned()))
+            .unwrap_or_default()
     }
 
     pub(crate) fn private_storage(&self, id: &str) -> io::Result<Option<api::machine::LocalPrivateStorage>> {
-        let scope = self.read_conn().private_descriptor(id)?;
+        let scope = self.read_journal(|j| j.private_descriptor(id))?;
         scope.map(|scope| crate::private_io::resolve(&scope)).transpose()
     }
     pub(crate) fn private_root(&self, id: &str) -> io::Result<Option<PathBuf>> {
@@ -494,7 +489,7 @@ impl Engine {
         }
     }
     pub(crate) fn assert_private_idle(&self, project_id: &str) -> io::Result<()> {
-        if self.read_conn().private_active(project_id)? {
+        if self.read_journal(|j| j.private_active(project_id))? {
             return Err(io::Error::new(io::ErrorKind::ResourceBusy, "private executions must finish or cancel before closing their storage"));
         }
         Ok(())
@@ -502,22 +497,22 @@ impl Engine {
     pub(crate) fn close_private_storage(&self, project_id: &str) -> io::Result<()> {
         self.assert_private_idle(project_id)?;
         self.private_roots.lock().unwrap().remove(project_id);
-        self.journal().retire_project(project_id)?;
+        self.with_journal(|j| j.retire_project(project_id))?;
         self.empty_wal();
         Ok(())
     }
     /// After a retirement: the WAL emptied on the status reader's connection, so that reader is held off and only one outside
     /// Engine can hold an older snapshot of the retired pages. One that does leaves it owed, said once, to the next write.
     fn empty_wal(&self) {
-        if !self.zero_trace {
-            self.reader.lock().unwrap().empty_wal();
+        if let Some(reader) = &self.reader {
+            reader.lock().unwrap().empty_wal();
         }
     }
-    /// The journal, for a write: once it lets go, an emptying its WAL owes is done (`Journaled`).
-    fn journal(&self) -> Journaled<'_> {
+    /// Local unencrypted journal guard (only used when `self.sealed_vault` is `None`).
+    fn local_journal(&self) -> Journaled<'_> {
         Journaled {
-            journal: Some(self.journal.lock().unwrap()),
-            reader: &self.reader,
+            journal: Some(self.journal.as_ref().expect("local journal").lock().unwrap()),
+            reader: self.reader.as_ref(),
             zero_trace: self.zero_trace,
         }
     }
@@ -530,12 +525,12 @@ impl Engine {
     /// [`Engine::forget_project`], `ended` (a view a lock ended without this machine, cl-1064) not counted as holding it: its
     /// sealed mount point refuses every read, which reads as held.
     fn forget_project_but(&self, project_id: &str, actor: &str, ended: Option<&std::path::Path>) -> io::Result<bool> {
-        let roots = self.read_conn().project_roots()?.remove(project_id);
+        let roots = self.read_journal(|j| j.project_roots())?.remove(project_id);
         if roots.is_some_and(|roots| roots.iter().any(|root| ended != Some(root.as_ref()) && holds_project(root, project_id))) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "a folder this project ran in still holds it"));
         }
         self.gone.lock().unwrap().insert(project_id.to_owned());
-        let active = self.read_conn().private_active_ids(project_id)?;
+        let active = self.read_journal(|j| j.private_active_ids(project_id))?;
         for id in active {
             if let Err(error) = self.cancel(&id, actor) { tracing::warn!("run {id} of a project whose folder is gone: {error}"); }
         }
@@ -550,7 +545,7 @@ impl Engine {
         if self.forget_project_but(project_id, actor, Some(view))? {
             return Ok(());
         }
-        let active = self.read_conn().private_active_ids(project_id)?;
+        let active = self.read_journal(|j| j.private_active_ids(project_id))?;
         let mut stopped = 0;
         for id in &active {
             let stop = self.active.lock().unwrap().get(id).cloned();
@@ -572,7 +567,7 @@ impl Engine {
         }
         self.private_roots.lock().unwrap().remove(project_id);
         crate::private_io::forget(project_id);
-        self.journal().retire_project(project_id)?;
+        self.with_journal(|j| j.retire_project(project_id))?;
         self.empty_wal();
         self.gone.lock().unwrap().remove(project_id);
         tracing::warn!("a view a lock ended: {} run(s) still going there, {stopped} stopped and ended; its records retired", active.len());
@@ -580,17 +575,17 @@ impl Engine {
     }
     /// The projects journaled here as having run in vault view `view` (cl-1064).
     pub(crate) fn projects_at(&self, view: &std::path::Path) -> io::Result<Vec<String>> {
-        let projects = self.read_conn().project_roots()?;
+        let projects = self.read_journal(|j| j.project_roots())?;
         Ok(projects.into_iter().filter(|(_, roots)| roots.iter().any(|root| root == view)).map(|(project, _)| project).collect())
     }
     /// A project `forget_project` was told is gone goes once none of its runs is active. Answers whether it went.
     fn retire_if_gone(&self, project_id: &str) -> io::Result<bool> {
-        if !self.gone.lock().unwrap().contains(project_id) || self.read_conn().private_active(project_id)? {
+        if !self.gone.lock().unwrap().contains(project_id) || self.read_journal(|j| j.private_active(project_id))? {
             return Ok(false);
         }
         self.private_roots.lock().unwrap().remove(project_id);
         crate::private_io::forget(project_id);
-        self.journal().retire_project(project_id)?;
+        self.with_journal(|j| j.retire_project(project_id))?;
         self.empty_wal();
         self.gone.lock().unwrap().remove(project_id);
         Ok(true)
@@ -598,7 +593,10 @@ impl Engine {
     /// At start: every project journaled here none of whose folders holds it any more is forgotten (cl-1031), as Calcifer
     /// asks when it finds a folder gone and this machine wasn't running to hear it.
     pub(crate) fn forget_gone_projects(&self) {
-        let projects = match self.read_conn().project_roots() {
+        if self.sealed_vault.as_ref().is_some_and(|v| v.is_rental_locked()) {
+            return;
+        }
+        let projects = match self.read_journal(|j| j.project_roots()) {
             Ok(projects) => projects,
             Err(error) => return tracing::warn!("the projects journaled here could not be read: {error}"),
         };
@@ -641,12 +639,8 @@ impl Engine {
             Some(id) => self.private_storage(id)?,
             None => crate::private_io::current(),
         };
-        if scope.is_none() {
-            if let Some(ephemeral) = self.ephemeral.as_ref() {
-                if ephemeral.keyring().is_some() {
-                    return ephemeral.seal_object_stream(src, expect);
-                }
-            }
+        if scope.is_none() && self.sealed_vault.is_some() {
+            return self.active_scope()?.seal_object_stream(src, expect);
         }
         let store = match scope {
             Some(scope) => crate::private_io::store(&scope)?,
@@ -666,12 +660,8 @@ impl Engine {
             Some(id) => self.private_storage(id)?,
             None => crate::private_io::current(),
         };
-        if scope.is_none() {
-            if let Some(ephemeral) = self.ephemeral.as_ref() {
-                if ephemeral.keyring().is_some() {
-                    return ephemeral.open_object(object);
-                }
-            }
+        if scope.is_none() && self.sealed_vault.is_some() {
+            return self.active_scope()?.open_object(object);
         }
         let store = match scope {
             Some(scope) => crate::private_io::store(&scope)?,
@@ -690,12 +680,8 @@ impl Engine {
             Some(id) => self.private_storage(id)?,
             None => crate::private_io::current(),
         };
-        if scope.is_none() {
-            if let Some(ephemeral) = self.ephemeral.as_ref() {
-                if ephemeral.keyring().is_some() {
-                    return ephemeral.open_object_part(object);
-                }
-            }
+        if scope.is_none() && self.sealed_vault.is_some() {
+            return self.active_scope()?.open_object_part(object);
         }
         let store = match scope {
             Some(scope) => crate::private_io::store(&scope)?,
@@ -710,12 +696,8 @@ impl Engine {
         object: &tensorfs::format::ObjectRef,
     ) -> io::Result<crate::ephemeral::Part> {
         let scope = crate::private_io::current();
-        if scope.is_none() {
-            if let Some(ephemeral) = self.ephemeral.as_ref() {
-                if ephemeral.keyring().is_some() {
-                    return ephemeral.open_client_sealed_part(object);
-                }
-            }
+        if scope.is_none() && self.sealed_vault.is_some() {
+            return self.active_scope()?.open_client_sealed_part(object);
         }
         let store = match scope {
             Some(scope) => crate::private_io::store(&scope)?,
@@ -729,36 +711,49 @@ impl Engine {
         actor: &str,
         alias: &str,
     ) -> io::Result<Option<crate::journal::Installation>> {
-        self.read_conn().installation(actor, alias)
+        self.read_journal(|j| j.installation(actor, alias))
     }
     pub(crate) fn installation_for_generation(
         &self,
         actor: &str,
         generation: &str,
     ) -> io::Result<Option<crate::journal::Installation>> {
-        self.read_conn()
-            .installation_for_generation(actor, generation)
+        self.read_journal(|j| j.installation_for_generation(actor, generation))
     }
     pub(crate) fn bound_generations(&self) -> io::Result<std::collections::HashSet<String>> {
-        self.read_conn().bound_generations()
+        self.read_journal(|j| j.bound_generations())
     }
     pub(crate) fn installations(&self, actor: &str) -> io::Result<Vec<crate::journal::Installation>> {
-        self.read_conn().installations(actor)
+        self.read_journal(|j| j.installations(actor))
     }
-    /// Short journal reads and writes that need no execution state transition.
+    /// Durable journal mutation: routes to the active encrypted scope's in-memory SQLite and
+    /// atomically flushes `journal.czvb1` when sealed vaults are active.
     pub(crate) fn with_journal<T>(&self, f: impl FnOnce(&mut Journal) -> io::Result<T>) -> io::Result<T> {
-        f(&mut self.journal())
+        if let Some(vault) = &self.sealed_vault {
+            let scope = vault.active_unlocked()?;
+            let mut journal = scope.journal.lock().unwrap();
+            let out = f(&mut journal)?;
+            scope.flush_journal(&mut journal)?;
+            return Ok(out);
+        }
+        f(&mut self.local_journal())
     }
-    /// `f` on the status reader's connection: the last committed state, never waiting on a writer (cl-1202). Reads only: what
-    /// writes, even a use, takes `with_journal` (cl-1225).
+    /// Read-only journal query: routes to the active encrypted scope (returning `VaultLockedError`
+    /// when locked), or to the dedicated WAL reader on local unencrypted machines.
     pub(crate) fn read_journal<T>(&self, f: impl FnOnce(&Journal) -> io::Result<T>) -> io::Result<T> {
-        f(&self.read_conn())
+        if let Some(vault) = &self.sealed_vault {
+            let scope = vault.active_unlocked()?;
+            let journal = scope.journal.lock().unwrap();
+            return f(&journal);
+        }
+        let guard = self.reader.as_ref().expect("local reader").lock().unwrap();
+        f(&guard)
     }
     pub(crate) fn bind_installation(
         &self,
         record: crate::journal::Installation,
     ) -> io::Result<crate::journal::Installation> {
-        self.journal().bind_installation(record)
+        self.with_journal(|j| j.bind_installation(record))
     }
 
     pub(crate) fn preparation(
@@ -766,25 +761,25 @@ impl Engine {
         actor: &str,
         id: &str,
     ) -> io::Result<Option<crate::journal::Preparation>> {
-        self.read_conn().preparation(actor, id)
+        self.read_journal(|j| j.preparation(actor, id))
     }
 
     pub(crate) fn bind_preparation(
         &self,
         record: crate::journal::Preparation,
     ) -> io::Result<crate::journal::Preparation> {
-        self.journal().bind_preparation(record)
+        self.with_journal(|j| j.bind_preparation(record))
     }
 
     /// The attempt stays with its dispatcher, awaiting a fresh executor; false if a cancel
     /// ended it.
     pub(crate) fn redeliver(&self, id: &str) -> io::Result<bool> {
-        let record = self.journal().redeliver(id)?;
+        let record = self.with_journal(|j| j.redeliver(id))?;
         self.notify_activity();
         Ok(record.state == State::Starting)
     }
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
-        self.read_conn().public_terminal(id)
+        self.read_journal(|j| j.public_terminal(id))
     }
     pub(crate) fn bind_native_output_for(
         &self,
@@ -793,8 +788,7 @@ impl Engine {
         owner: &str,
         source: &[u8],
     ) -> io::Result<()> {
-        self.journal()
-            .bind_native_output_for(execution_id, actor, owner, source)
+        self.with_journal(|j| j.bind_native_output_for(execution_id, actor, owner, source))
     }
     /// Journal one product. `decide` sees the run's earlier products and returns the product
     /// to append, or `None` when it would change nothing (sequence 0).
@@ -804,28 +798,26 @@ impl Engine {
         decide: impl FnOnce(&[crate::journal::StoredProduct]) -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<u64> {
         let progress = self.progress.lock();
-        let mut journal = self.journal();
-        let Some(product) = decide(&journal.products(id)?)? else {
-            return Ok(0);
-        };
-        let sequence = journal.append_product(id, progress.get(id), &product)?;
-        drop(journal);
+        let sequence = self.with_journal(|journal| {
+            let Some(product) = decide(&journal.products(id)?)? else {
+                return Ok(0);
+            };
+            journal.append_product(id, progress.get(id), &product)
+        })?;
         drop(progress);
-        self.notify_activity();
+        if sequence > 0 {
+            self.notify_activity();
+        }
         Ok(sequence)
     }
     pub(crate) fn products(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        self.read_conn().products(id)
+        self.read_journal(|j| j.products(id))
     }
     /// A line the machine writes to the run's log (`{"level", "text"}`).
     pub(crate) fn append_log(&self, id: &str, level: &str, text: &str) -> io::Result<u64> {
         let line = serde_json::to_vec(&serde_json::json!({"level": level, "text": text}))?;
         let progress = self.progress.lock();
-        let sequence = self
-            .journal
-            .lock()
-            .unwrap()
-            .append_log(id, progress.get(id), &line)?;
+        let sequence = self.with_journal(|j| j.append_log(id, progress.get(id), &line))?;
         drop(progress);
         self.notify_activity();
         Ok(sequence)
@@ -835,7 +827,7 @@ impl Engine {
     pub(crate) fn append_coded_warning(&self, id: &str, code: &str, text: &str) -> io::Result<u64> {
         let line = serde_json::to_vec(&serde_json::json!({"level": "warning", "text": text, "code": code}))?;
         let progress = self.progress.lock();
-        let sequence = self.journal().append_log(id, progress.get(id), &line)?;
+        let sequence = self.with_journal(|j| j.append_log(id, progress.get(id), &line))?;
         drop(progress);
         self.notify_activity();
         Ok(sequence)
@@ -846,12 +838,13 @@ impl Engine {
     /// `id`'s success is held for no later call, nor is that of any memoized run that called it:
     /// whether that is news for `id`.
     pub(crate) fn unmemoize(&self, id: &str, why: &str) -> io::Result<bool> {
-        let mut journal = self.journal();
-        let (first, mut parent) = journal.unmemoize(id, why)?;
-        while !parent.is_empty() {
-            parent = journal.unmemoize(&parent, why)?.1;
-        }
-        Ok(first)
+        self.with_journal(|journal| {
+            let (first, mut parent) = journal.unmemoize(id, why)?;
+            while !parent.is_empty() {
+                parent = journal.unmemoize(&parent, why)?.1;
+            }
+            Ok(first)
+        })
     }
 
     pub(crate) fn append_warning(&self, id: &str, text: &str) -> io::Result<u64> {
@@ -867,16 +860,16 @@ impl Engine {
     /// notice and later ones are dropped (`Journal::append_package_log`).
     pub(crate) fn append_package_log(&self, id: &str, level: &str, text: &str) -> io::Result<()> {
         let progress = self.progress.lock();
-        let mut journal = self.journal();
-        let record = journal.get(id)?;
-        let (root, text) = match record.invocation.root.as_str() {
-            "" => (id, text.to_string()),
-            root => (root, format!("{}: {text}", record.invocation.entrypoint)),
-        };
-        let text = bounded(&text, PACKAGE_LOG_LINE);
-        let line = serde_json::to_vec(&serde_json::json!({"level": level, "text": text}))?;
-        let appended = journal.append_package_log(root, progress.get(root), &line)?;
-        drop(journal);
+        let appended = self.with_journal(|journal| {
+            let record = journal.get(id)?;
+            let (root, text) = match record.invocation.root.as_str() {
+                "" => (id, text.to_string()),
+                root => (root, format!("{}: {text}", record.invocation.entrypoint)),
+            };
+            let text = bounded(&text, PACKAGE_LOG_LINE);
+            let line = serde_json::to_vec(&serde_json::json!({"level": level, "text": text}))?;
+            journal.append_package_log(root, progress.get(root), &line)
+        })?;
         drop(progress);
         if appended {
             self.notify_activity();
@@ -886,43 +879,39 @@ impl Engine {
     /// A root's GPU allocation changed: a `gpu` entry in its log (`gpu_service::note_gpus`).
     /// See `Journal::fetched`.
     pub(crate) fn fetched(&self, id: &str, from: u64, to: u64) -> io::Result<()> {
-        self.journal().fetched(id, from, to)
+        self.with_journal(|j| j.fetched(id, from, to))
     }
     /// See `Journal::set_width`.
     pub(crate) fn set_width(&self, id: &str, width: u32) -> io::Result<()> {
-        self.journal().set_width(id, width)
+        self.with_journal(|j| j.set_width(id, width))
     }
     /// See `Journal::needs`.
     pub(crate) fn needs(&self, id: &str, account: crate::journal::Account) -> io::Result<()> {
-        self.journal().needs(id, account)
+        self.with_journal(|j| j.needs(id, account))
     }
     /// See `Journal::size`.
     pub(crate) fn size(&self, id: &str, size: api::machine::JobSize) -> io::Result<()> {
-        self.journal.lock().unwrap().size(id, size)
+        self.with_journal(|j| j.size(id, size))
     }
     pub(crate) fn append_gpu(&self, id: &str, entry: &serde_json::Value) -> io::Result<u64> {
         let line = serde_json::to_vec(entry)?;
         let progress = self.progress.lock();
-        let sequence = self.journal().append_log(id, progress.get(id), &line)?;
+        let sequence = self.with_journal(|j| j.append_log(id, progress.get(id), &line))?;
         drop(progress);
         self.notify_activity();
         Ok(sequence)
     }
     /// A call of the run applied its attention pin (its executor said so).
     pub(crate) fn apply_attention(&self, id: &str) -> io::Result<()> {
-        self.journal().apply_attention(id)
+        self.with_journal(|j| j.apply_attention(id))
     }
     pub(crate) fn logs(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        self.read_conn().logs(id)
+        self.read_journal(|j| j.logs(id))
     }
     /// A settled call of the run (`call` names it), recorded in the run's log once.
     pub(crate) fn append_call(&self, id: &str, call: &str, body: &[u8]) -> io::Result<Option<u64>> {
         let progress = self.progress.lock();
-        let sequence = self
-            .journal
-            .lock()
-            .unwrap()
-            .append_call(id, progress.get(id), call, body)?;
+        let sequence = self.with_journal(|j| j.append_call(id, progress.get(id), call, body))?;
         drop(progress);
         if sequence.is_some() {
             self.notify_activity();
@@ -930,21 +919,29 @@ impl Engine {
         Ok(sequence)
     }
     pub(crate) fn calls(&self, id: &str) -> io::Result<Vec<crate::journal::StoredProduct>> {
-        self.read_conn().calls(id)
+        self.read_journal(|j| j.calls(id))
     }
     pub(crate) fn commit_public_terminal(
         &self,
         id: &str,
         events: Vec<u8>,
     ) -> io::Result<Vec<u8>> {
-        let committed = self
-            .journal
-            .lock()
-            .unwrap()
-            .commit_public_terminal(id, events)?;
+        let artifact_paths: Vec<String> = self
+            .get(id)
+            .ok()
+            .and_then(|r| r.result)
+            .map(|res| res.artifacts.into_iter().map(|a| a.path).collect())
+            .unwrap_or_default();
+        let committed = self.with_journal(|j| j.commit_public_terminal(id, events))?;
         // Once the public terminal is committed, every output has been retained in the object
-        // store; unlink `results/<id>/` immediately instead of waiting for `reclaim::sweep`.
-        if let Ok(root) = self.custody_root(id) {
+        // store; unlink `results/` copies immediately instead of waiting for `reclaim::sweep`.
+        if self.private_storage(id).ok().flatten().is_none() && self.sealed_vault.is_some() {
+            if let Ok(scope) = self.active_scope() {
+                for rel in artifact_paths {
+                    let _ = fs::remove_file(scope.result_path(&rel));
+                }
+            }
+        } else if let Ok(root) = self.custody_root(id) {
             let dir = root.join("results").join(id);
             if let Err(error) = fs::remove_dir_all(&dir) {
                 if error.kind() != io::ErrorKind::NotFound {
@@ -959,13 +956,13 @@ impl Engine {
     pub(crate) fn accept_runs(&self, actor: &str, runs: Vec<crate::journal::Accepting<'_>>, synced: bool) -> io::Result<Vec<io::Result<(Execution, bool)>>> {
         let began = std::time::Instant::now();
         let mut owned = self.owned.lock();
-        let mut journal = self.journal();
-        // What an acceptance waited for, said when it was long (cl-1123): another's hold of the journal, or the disk (`Journal`).
-        if began.elapsed() > std::time::Duration::from_millis(100) {
-            tracing::info!("an acceptance waited {} ms for the journal's lock", began.elapsed().as_millis());
-        }
-        let accepted = journal.accept_runs(actor, runs, synced)?;
-        drop(journal);
+        let accepted = self.with_journal(|journal| {
+            // What an acceptance waited for, said when it was long (cl-1123): another's hold of the journal, or the disk (`Journal`).
+            if began.elapsed() > std::time::Duration::from_millis(100) {
+                tracing::info!("an acceptance waited {} ms for the journal's lock", began.elapsed().as_millis());
+            }
+            journal.accept_runs(actor, runs, synced)
+        })?;
         owned.extend(accepted.iter().flatten().filter(|(_, new)| *new).map(|(record, _)| record.id.clone()));
         drop(owned);
         self.notify_activity();
@@ -987,11 +984,7 @@ impl Engine {
     ) -> io::Result<Execution> {
         let mut owned = self.owned.lock();
         let mut progress = self.progress.lock();
-        let record = self
-            .journal
-            .lock()
-            .unwrap()
-            .bind_prepared(id, invocation, preparation, memo, answer);
+        let record = self.with_journal(|j| j.bind_prepared(id, invocation, preparation, memo, answer));
         let held = progress.remove(id);
         if let (Ok(bound), Some(ProgressSnapshot { waits: Some((arriving, own)), .. })) = (&record, held) {
             if bound.state == State::Queued {
@@ -1022,7 +1015,7 @@ impl Engine {
     /// one lock so concurrent registration probes cannot start duplicate preparation threads.
     pub(crate) fn interrupted_for(&self, project_id: Option<&str>) -> io::Result<Vec<(String, String, Vec<u8>)>> {
         let mut owned = self.owned.lock();
-        let mut runs = self.read_conn().interrupted_for(project_id)?;
+        let mut runs = self.read_journal(|j| j.interrupted_for(project_id))?;
         runs.retain(|(id, _, _)| !owned.contains(id));
         owned.extend(runs.iter().map(|(id, _, _)| id.clone()));
         Ok(runs)
@@ -1031,7 +1024,7 @@ impl Engine {
     /// A preparing run a restart interrupted waits, `needs_access`, for its sender to send it again
     /// with the access that stayed off this machine's disk.
     pub(crate) fn park(&self, id: &str) -> io::Result<()> {
-        self.journal().park(id)?;
+        self.with_journal(|j| j.park(id))?;
         self.end_observation(id);
         Ok(())
     }
@@ -1039,7 +1032,7 @@ impl Engine {
     /// Run `id` prepares again if it waited `needs_access` (one sender of its access wins).
     pub(crate) fn unpark(&self, id: &str) -> io::Result<bool> {
         let mut owned = self.owned.lock();
-        let unparked = self.journal().unpark(id)?;
+        let unparked = self.with_journal(|j| j.unpark(id))?;
         if unparked {
             owned.insert(id.to_string());
         }
@@ -1050,7 +1043,7 @@ impl Engine {
 
     /// The preparing run ends undispatched (warm success or preparation failure).
     pub(crate) fn end_preparation(&self, id: &str, outcome: Outcome) -> io::Result<Execution> {
-        let record = self.journal().end_preparation(id, outcome);
+        let record = self.with_journal(|j| j.end_preparation(id, outcome));
         self.end_observation(id);
         record
     }
@@ -1065,7 +1058,7 @@ impl Engine {
     pub(crate) fn get_public(&self, actor: Option<&str>, request_id: &str) -> io::Result<Execution> {
         let owned = self.owned.shown();
         let progress = self.progress.shown();
-        let mut record = self.read_conn().get_public(actor, request_id)?;
+        let mut record = self.read_journal(|j| j.get_public(actor, request_id))?;
         overlay_observation(&mut record, &owned, &progress);
         Ok(record)
     }
@@ -1083,7 +1076,7 @@ impl Engine {
     }
     /// See `Journal::jobs`.
     pub(crate) fn jobs(&self, since: i64) -> io::Result<(bool, i64)> {
-        self.read_conn().jobs(since)
+        self.read_journal(|j| j.jobs(since))
     }
     /// Whether this machine run supervises `id`.
     pub(crate) fn owns(&self, id: &str) -> bool {
@@ -1093,34 +1086,34 @@ impl Engine {
     /// See `Journal::fail_unstarted`.
     pub(crate) fn fail_unstarted(&self, id: &str, code: &str, reason: impl Into<String>) -> io::Result<Execution> {
         let failure = crate::journal::Failure::machine(code, reason);
-        let record = self.journal().fail_unstarted(id, failure)?;
+        let record = self.with_journal(|j| j.fail_unstarted(id, failure))?;
         self.notify_activity();
         Ok(record)
     }
 
     /// Every run ready to dispatch, by its root's acceptance, then its own.
     pub(crate) fn ready(&self) -> io::Result<Vec<Execution>> {
-        self.read_conn().ready()
+        self.read_journal(|j| j.ready())
     }
     pub(crate) fn gpu_births_after(
         &self,
         after: u64,
         limit: usize,
     ) -> io::Result<Vec<(u64, Birth)>> {
-        self.read_conn().gpu_births_after(after, limit)
+        self.read_journal(|j| j.gpu_births_after(after, limit))
     }
     /// See `Journal::run_times`.
     pub(crate) fn run_times(&self, function: &str, limit: usize) -> io::Result<Vec<crate::journal::RunTime>> {
-        self.read_conn().run_times(function, limit)
+        self.read_journal(|j| j.run_times(function, limit))
     }
     pub(crate) fn all_run_times(&self, limit: usize) -> io::Result<Vec<api::machine::Timed>> {
-        self.read_conn().all_run_times(limit)
+        self.read_journal(|j| j.all_run_times(limit))
     }
     pub(crate) fn record_reads(&self, function: &str, reads: &[crate::journal::FunctionRead]) -> io::Result<()> {
-        self.journal().record_reads(function, reads)
+        self.with_journal(|j| j.record_reads(function, reads))
     }
     pub(crate) fn function_reads(&self) -> io::Result<Vec<(String, crate::journal::FunctionRead)>> {
-        self.read_conn().function_reads()
+        self.read_journal(|j| j.function_reads())
     }
     pub(crate) fn nonterminal(&self, limit: usize) -> io::Result<Vec<Execution>> {
         self.select(|journal| journal.nonterminal(limit))
@@ -1134,7 +1127,7 @@ impl Engine {
     ) -> io::Result<Vec<Execution>> {
         let owned = self.owned.shown();
         let progress = self.progress.shown();
-        let mut records = query(&self.read_conn())?;
+        let mut records = self.read_journal(query)?;
         for record in &mut records {
             overlay_observation(record, &owned, &progress);
         }
@@ -1214,7 +1207,7 @@ impl Engine {
         F: FnOnce(Arc<Self>, String) -> io::Result<()> + Send + 'static,
     {
         let mut owned = self.owned.lock();
-        if owned.contains(id) || !self.journal().claim(id, width)? {
+        if owned.contains(id) || !self.with_journal(|j| j.claim(id, width))? {
             return Ok(false);
         }
         owned.insert(id.into());
@@ -1224,32 +1217,35 @@ impl Engine {
         let engine = self.clone();
         let id = id.to_owned();
         let thread_id = id.clone();
+        let active_scope = crate::sealed_vault::current_scope();
         let launched = std::thread::Builder::new()
             .name(format!("execution-{id}"))
             .spawn(move || {
-                if let Err(error) = run(engine.clone(), thread_id.clone()) {
-                    if !engine.is_zero_trace() && matches!(engine.private_storage(&thread_id), Ok(None)) {
-                        tracing::warn!("execution {thread_id}: {error}");
-                    } else {
-                        tracing::warn!(execution = %thread_id, "execution failed; diagnostic details stay out of machine logs");
+                crate::sealed_vault::within_optional_scope(active_scope, move || {
+                    if let Err(error) = run(engine.clone(), thread_id.clone()) {
+                        if !engine.is_zero_trace() && matches!(engine.private_storage(&thread_id), Ok(None)) {
+                            tracing::warn!("execution {thread_id}: {error}");
+                        } else {
+                            tracing::warn!(execution = %thread_id, "execution failed; diagnostic details stay out of machine logs");
+                        }
                     }
-                }
-                if engine
-                    .get(&thread_id)
-                    .is_ok_and(|record| !matches!(record.state, State::Starting | State::Running))
-                {
-                    engine.active.lock().unwrap().remove(&thread_id);
-                }
-                // A run its preparation left queued may already be told what it waits for.
-                let mut progress = engine.progress.lock();
-                if progress.get(&thread_id).is_none_or(|held| held.waiting.is_none()) {
-                    progress.remove(&thread_id);
-                }
-                drop(progress);
-                engine.previews.lock().unwrap().remove(&thread_id);
-                engine.texts.lock().unwrap().remove(&thread_id);
-                engine.owned.lock().remove(&thread_id);
-                engine.notify_activity();
+                    if engine
+                        .get(&thread_id)
+                        .is_ok_and(|record| !matches!(record.state, State::Starting | State::Running))
+                    {
+                        engine.active.lock().unwrap().remove(&thread_id);
+                    }
+                    // A run its preparation left queued may already be told what it waits for.
+                    let mut progress = engine.progress.lock();
+                    if progress.get(&thread_id).is_none_or(|held| held.waiting.is_none()) {
+                        progress.remove(&thread_id);
+                    }
+                    drop(progress);
+                    engine.previews.lock().unwrap().remove(&thread_id);
+                    engine.texts.lock().unwrap().remove(&thread_id);
+                    engine.owned.lock().remove(&thread_id);
+                    engine.notify_activity();
+                });
             });
         if let Err(error) = launched {
             self.owned.lock().remove(&id);
@@ -1266,7 +1262,7 @@ impl Engine {
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
             let (mut record, halt) = stop_preparation(&preparations, id, || {
-                self.journal().cancel_observed(id, actor, progress.get(id))
+                self.with_journal(|j| j.cancel_observed(id, actor, progress.get(id)))
             })?;
             progress.remove(id);
             overlay_observation(&mut record, &owned, &progress);
@@ -1283,12 +1279,14 @@ impl Engine {
             let preparations = self.preparations.lock().unwrap();
             let owned = self.owned.lock();
             let mut progress = self.progress.lock();
-            let mut journal = self.journal();
-            let prior = journal.reserve_run_cancellation(actor, id)?;
-            let (mut record, halt) = stop_preparation(&preparations, &prior.id, || {
-                journal.cancel_observed(&prior.id, actor, progress.get(&prior.id))
+            let (mut record, halt, prior_id) = self.with_journal(|journal| {
+                let prior = journal.reserve_run_cancellation(actor, id)?;
+                let (record, halt) = stop_preparation(&preparations, &prior.id, || {
+                    journal.cancel_observed(&prior.id, actor, progress.get(&prior.id))
+                })?;
+                Ok((record, halt, prior.id))
             })?;
-            progress.remove(&prior.id);
+            progress.remove(&prior_id);
             overlay_observation(&mut record, &owned, &progress);
             (record, halt)
         };
@@ -1319,12 +1317,12 @@ impl Engine {
     }
 
     pub(crate) fn children(&self, parent: &str) -> io::Result<Vec<Execution>> {
-        self.read_conn().children(parent)
+        self.read_journal(|j| j.children(parent))
     }
 
     /// When root `root`'s first call on a GPU took it, ended or not; 0: none has yet (cl-1107).
     pub(crate) fn first_gpu_claim(&self, root: &str) -> io::Result<u64> {
-        self.read_conn().first_gpu_claim(root)
+        self.read_journal(|j| j.first_gpu_claim(root))
     }
 
     /// Run `id` as its caller names it (the id it was submitted under), else as this machine does.
@@ -1353,8 +1351,7 @@ impl Engine {
         if progress.get(id).map_or(reason.is_none(), |held| held.waiting == reason && held.place == place) {
             return Ok(());
         }
-        let mut journal = self.journal();
-        let mut record = journal.get(id)?;
+        let mut record = self.read_journal(|j| j.get(id))?;
         if record.state != State::Queued {
             return Ok(());
         }
@@ -1362,7 +1359,7 @@ impl Engine {
             snapshot.overlay(&mut record);
         }
         if record.revision >= record.revision_ceiling {
-            record = journal.reserve_observations(id, progress.get(id))?;
+            record = self.with_journal(|j| j.reserve_observations(id, progress.get(id)))?;
         }
         let waits = progress.get(id).and_then(|held| held.waits.clone());
         progress.insert(
@@ -1380,7 +1377,7 @@ impl Engine {
                 at_ms: crate::machine::lifecycle::now_ms() as u64,
             },
         );
-        drop((progress, journal));
+        drop(progress);
         self.notify_observed();
         Ok(())
     }
@@ -1423,8 +1420,7 @@ impl Engine {
             detail.truncate(end);
         }
         let mut progress = self.progress.lock();
-        let mut journal = self.journal();
-        let mut record = journal.get(id)?;
+        let mut record = self.read_journal(|j| j.get(id))?;
         if record.state.terminal() {
             return Ok(());
         }
@@ -1441,7 +1437,7 @@ impl Engine {
             return Ok(());
         }
         if record.revision >= record.revision_ceiling {
-            record = journal.reserve_observations(id, progress.get(id))?;
+            record = self.with_journal(|j| j.reserve_observations(id, progress.get(id)))?;
         }
         // Weights still arriving show over it; it shows once they are here.
         let (detail, waits) = match waits {
@@ -1463,7 +1459,7 @@ impl Engine {
                 at_ms: crate::machine::lifecycle::now_ms() as u64,
             },
         );
-        drop((progress, journal));
+        drop(progress);
         self.notify_observed(); // wakes event long-polls; nothing durable is written
         Ok(())
     }
@@ -1627,9 +1623,7 @@ impl Engine {
         if waits.is_none() && progress.get(id).is_none_or(|snapshot| snapshot.waits.is_none()) {
             return Ok(());
         }
-        let held = progress.get(id);
-        let mut journal = self.journal();
-        let mut record = journal.get(id)?;
+        let mut record = self.read_journal(|j| j.get(id))?;
         if !record.observed() || (!owned && record.state != State::Queued) {
             // Downloads that landed as the run left the queue (it is starting) stop showing over
             // its own progress, though it is not observed now: the meter's last word is this.
@@ -1642,6 +1636,7 @@ impl Engine {
             }
             return Ok(());
         }
+        let held = progress.get(id);
         if let Some(snapshot) = held {
             snapshot.overlay(&mut record);
         }
@@ -1650,7 +1645,7 @@ impl Engine {
             None => record.progress.clone().unwrap_or_default(),
         };
         if record.revision >= record.revision_ceiling {
-            record = journal.reserve_observations(id, progress.get(id))?;
+            record = self.with_journal(|j| j.reserve_observations(id, progress.get(id)))?;
         }
         let (detail, waits) = match waits {
             Some(arriving) => (arriving.over(&own), Some((arriving, own))),
@@ -1671,7 +1666,7 @@ impl Engine {
                 at_ms: crate::machine::lifecycle::now_ms() as u64,
             },
         );
-        drop((progress, journal));
+        drop(progress);
         self.notify_observed();
         Ok(())
     }
@@ -1704,24 +1699,24 @@ impl Engine {
         let outcome = self.faulted(id, outcome);
         let held = self.held_memo(id, &outcome);
         let mut progress = self.progress.lock();
-        let mut journal = self.journal();
-        if matches!(outcome, Outcome::Completed(_)) {
-            // A warning never stands between a run and its result.
-            if let Err(error) = journal.warn_unapplied_attention(id, progress.get(id)) {
-                if !self.zero_trace && journal.private_descriptor(id).is_ok_and(|scope| scope.is_none()) {
-                    tracing::warn!("run {id}: attention pin warning not logged: {error}");
-                } else {
-                    tracing::warn!(run = %id, "run attention warning could not be journaled");
+        let began = std::time::Instant::now();
+        let record = self.with_journal(|journal| {
+            if matches!(outcome, Outcome::Completed(_)) {
+                // A warning never stands between a run and its result.
+                if let Err(error) = journal.warn_unapplied_attention(id, progress.get(id)) {
+                    if !self.zero_trace && journal.private_descriptor(id).is_ok_and(|scope| scope.is_none()) {
+                        tracing::warn!("run {id}: attention pin warning not logged: {error}");
+                    } else {
+                        tracing::warn!(run = %id, "run attention warning could not be journaled");
+                    }
                 }
             }
-        }
-        let began = std::time::Instant::now();
-        let record = journal.finish_observed(id, outcome, progress.get(id), held)?;
+            journal.finish_observed(id, outcome, progress.get(id), held)
+        })?;
         // An fsync behind a busy disk: said, so a run that sat at its end can be explained.
         if began.elapsed() > std::time::Duration::from_secs(1) {
             tracing::warn!("run {id}: recording its end took {:.1} s", began.elapsed().as_secs_f64());
         }
-        drop(journal);
         if record.state.terminal() {
             progress.remove(id);
         }
@@ -1731,13 +1726,9 @@ impl Engine {
         if let Some(settled) = self.settled.get().filter(|_| record.state.terminal() && record.invocation.parent.is_empty()) {
             settled(&record);
         }
-        // In zero-trace mode, immediately drop & unlink input object blobs on terminal completion
-        // if no other live/queued run references them (outputs stay until client retrieval/purge).
-        if self.zero_trace && record.state.terminal() {
-            if let Err(error) = self.release_terminal_inputs(&record) {
-                tracing::warn!(run = %id, "zero-trace terminal input cleanup failed: {error}");
-            }
-        }
+        // Owner decision (2026-12-16): All inputs, outputs, and prompts stay encrypted on disk on
+        // the worker until explicitly deleted or evicted under disk pressure (never unlinked
+        // immediately on terminal completion and never expired by a TTL timer).
         // The last run of a project whose folder is gone takes its records with it (cl-1031).
         if let Some(scope) = record.invocation.local_private.as_ref().filter(|_| record.state.terminal()) {
             if let Err(error) = self.retire_if_gone(&scope.project_id) { tracing::warn!("a project whose folder is gone keeps its records here: {error}"); }
@@ -1751,7 +1742,7 @@ impl Engine {
     ) -> io::Result<()> {
         let outcome = self.faulted(id, outcome);
         let progress = self.progress.lock();
-        self.journal().defer_completion(id, outcome, processes, progress.get(id))?;
+        self.with_journal(|j| j.defer_completion(id, outcome, processes, progress.get(id)))?;
         Ok(())
     }
 
@@ -1783,126 +1774,33 @@ impl Engine {
         })
     }
 
-    /// Immediately drops input object references & unlinks input blobs for a completed run when no
-    /// other live/queued run references them (keeping any digest that is also an output of `record`).
-    fn release_terminal_inputs(&self, record: &Execution) -> io::Result<()> {
-        if record.invocation.inputs.is_empty() {
-            return Ok(());
-        }
-        let mut keep_outputs = HashSet::new();
-        if let Some(result) = &record.result {
-            for artifact in &result.artifacts {
-                keep_outputs.insert(artifact.sha256.clone());
-            }
-        }
-        let _custody = self.object_custody.lock().unwrap();
-        let purged = self
-            .journal()
-            .release_terminal_inputs(&record.id, &record.invocation.inputs, &keep_outputs)?;
-        if purged.purged {
-            self.reclaim_purged_artifacts(&purged)?;
-        }
-        Ok(())
-    }
-
-    /// Immediately unlinks all output/input blobs, `results/<id>/`, `staging/<id>/`, `scratch/<id>/`,
+    /// Immediately unlinks all output/input blobs, `results/`, `staging/<id>/`, `scratch/<id>/`,
     /// in-memory triage/previews/texts, and purges the run's journal rows. Idempotent if already purged.
     pub(crate) fn purge_run_artifacts(&self, actor: Option<&str>, request_id: &str) -> io::Result<bool> {
         let _custody = self.object_custody.lock().unwrap();
-        let purged = match actor {
-            Some(actor) => self.journal().purge_execution_for_actor(Some(actor), request_id)?,
-            None => self.journal().purge_execution(request_id)?,
-        };
+        let result_paths: Vec<String> = self
+            .get_public(actor, request_id)
+            .ok()
+            .and_then(|r| r.result)
+            .map(|res| res.artifacts.into_iter().map(|a| a.path).collect())
+            .unwrap_or_default();
+        let purged = self.with_journal(|j| match actor {
+            Some(actor) => j.purge_execution_for_actor(Some(actor), request_id),
+            None => j.purge_execution(request_id),
+        })?;
         if !purged.purged {
             return Ok(false);
+        }
+        if crate::private_io::current().is_none() && self.sealed_vault.is_some() {
+            if let Ok(scope) = self.active_scope() {
+                for rel in result_paths {
+                    let _ = fs::remove_file(scope.result_path(&rel));
+                }
+            }
         }
         self.reclaim_purged_artifacts(&purged)?;
         self.notify_activity();
         Ok(true)
-    }
-
-    /// Fallback TTL sweep for zero-trace mode: purges terminal runs older than `ttl` whose clients
-    /// disconnected before calling `DELETE /v1/runs/{id}/artifacts`.
-    pub(crate) fn purge_expired_zero_trace(&self, ttl: Duration) -> io::Result<()> {
-        if !self.zero_trace {
-            return Ok(());
-        }
-        let before_ms = crate::machine::lifecycle::now_ms().saturating_sub(ttl.as_millis() as i64);
-        let _custody = self.object_custody.lock().unwrap();
-        let purged = self.journal().purge_expired_terminal(before_ms)?;
-        if purged.purged {
-            self.reclaim_purged_artifacts(&purged)?;
-            self.notify_activity();
-        }
-        Ok(())
-    }
-
-    /// Returns the duration until the earliest active artifact lease expires across the global
-    /// journal and all verified live private project scopes, or `None` if no leases exist.
-    pub(crate) fn next_artifact_lease_wait(&self) -> Option<Duration> {
-        let mut earliest: Option<i64> = self
-            .read_journal(|j| j.next_artifact_lease_expiry_ms())
-            .ok()
-            .flatten();
-        for scope in crate::private_io::verified_scopes() {
-            let scoped = crate::private_io::within(Some(scope), || {
-                self.read_journal(|j| j.next_artifact_lease_expiry_ms())
-            })
-            .ok()
-            .flatten();
-            if let Some(exp) = scoped {
-                earliest = Some(match earliest {
-                    Some(cur) => cur.min(exp),
-                    None => exp,
-                });
-            }
-        }
-        let exp = earliest?;
-        let now_ms = crate::machine::lifecycle::now_ms();
-        let remaining_ms = exp.saturating_sub(now_ms).max(0) as u64;
-        Some(Duration::from_millis(remaining_ms))
-    }
-
-    /// Expires all stale remote artifact leases and immediately unlinks any blobs in `/dev/shm`
-    /// or encrypted fallback storage that no longer have active leases or live runs.
-    pub(crate) fn purge_expired_artifact_leases(&self) -> io::Result<usize> {
-        self.purge_expired_artifact_leases_at(crate::machine::lifecycle::now_ms())
-    }
-
-    pub(crate) fn purge_expired_artifact_leases_at(&self, now_ms: i64) -> io::Result<usize> {
-        if crate::private_io::current().is_some() {
-            return self.purge_expired_artifact_leases_in_current_scope(now_ms);
-        }
-        let mut total = self.purge_expired_artifact_leases_in_current_scope(now_ms)?;
-        let mut first_err: Option<io::Error> = None;
-        for scope in crate::private_io::verified_scopes() {
-            match crate::private_io::within(Some(scope), || {
-                self.purge_expired_artifact_leases_in_current_scope(now_ms)
-            }) {
-                Ok(n) => total += n,
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(total)
-    }
-
-    fn purge_expired_artifact_leases_in_current_scope(&self, now_ms: i64) -> io::Result<usize> {
-        let _custody = self.object_custody.lock().unwrap();
-        let (mut purged, native_candidates) = self.journal().purge_expired_leases(now_ms)?;
-        let count = purged.candidate_objects.len();
-        self.retire_matching_native_outputs(&mut purged, native_candidates)?;
-        if purged.purged {
-            self.reclaim_purged_artifacts(&purged)?;
-            self.notify_activity();
-        }
-        Ok(count)
     }
 
     /// Explicitly deletes lease `id` for `actor` and immediately unlinks backing bytes when zero
@@ -1914,7 +1812,7 @@ impl Engine {
     ) -> io::Result<crate::journal::DeleteLeaseOutcome> {
         let now_ms = crate::machine::lifecycle::now_ms();
         let _custody = self.object_custody.lock().unwrap();
-        let outcome = self.journal().delete_artifact_lease(id, actor, now_ms)?;
+        let outcome = self.with_journal(|j| j.delete_artifact_lease(id, actor, now_ms))?;
         if let crate::journal::DeleteLeaseOutcome::Deleted {
             sha256,
             mut purged,
@@ -1969,7 +1867,7 @@ impl Engine {
             }
         }
         if !to_delete.is_empty() {
-            self.journal().delete_native_outputs(&to_delete)?;
+            self.with_journal(|j| j.delete_native_outputs(&to_delete))?;
             purged.candidate_objects.extend(extra_manifests);
             purged.owned_uses.extend(extra_uses);
         }
@@ -1999,13 +1897,11 @@ impl Engine {
         if !purged.candidate_objects.is_empty() {
             let keep_set: HashSet<&str> = keep.iter().map(|o| o.sha256.as_str()).collect();
             let private = crate::private_io::current();
-            if private.is_none() {
-                if let Some(ephemeral) = self.ephemeral.as_ref() {
-                    if ephemeral.keyring().is_some() {
-                        for obj in &purged.candidate_objects {
-                            if !keep_set.contains(obj.sha256.as_str()) {
-                                ephemeral.remove_sealed(&obj.sha256);
-                            }
+            if private.is_none() && self.sealed_vault.is_some() {
+                if let Ok(scope) = self.active_scope() {
+                    for obj in &purged.candidate_objects {
+                        if !keep_set.contains(obj.sha256.as_str()) {
+                            scope.remove_sealed(&obj.sha256);
                         }
                     }
                 }
@@ -2081,10 +1977,7 @@ impl Engine {
         birth: Birth,
         cancel: Halt,
     ) -> io::Result<()> {
-        self.journal
-            .lock()
-            .unwrap()
-            .register_process(id, birth.clone())?;
+        self.with_journal(|j| j.register_process(id, birth.clone()))?;
         self.watch_process(birth)?;
         self.active
             .lock()
@@ -2102,7 +1995,7 @@ impl Engine {
     /// owned by the same managed worker; restart reconciliation must not wait on a later borrower.
     pub(crate) fn returned_managed(&self, id: &str, birth: &Birth) -> io::Result<()> {
         let progress = self.progress.lock();
-        self.journal().returned_process(id, birth, progress.get(id))?;
+        self.with_journal(|j| j.returned_process(id, birth, progress.get(id)))?;
         drop(progress);
         self.notify_activity();
         Ok(())
@@ -2113,7 +2006,7 @@ impl Engine {
         id: &str,
         executor: Option<crate::journal::ExecutorFacts>,
     ) -> io::Result<bool> {
-        match self.journal().running(id, executor) {
+        match self.with_journal(|j| j.running(id, executor)) {
             Ok(_) => {
                 self.notify_activity();
                 Ok(true)
@@ -2133,12 +2026,12 @@ impl Engine {
                     .lock()
                     .unwrap()
                     .insert(id.to_owned(), (triage_ref.clone(), bytes));
-                self.journal().bind_triage(id, &triage_ref)
+                self.with_journal(|j| j.bind_triage(id, &triage_ref))
             })
         } else {
             self.custody_root(id)
                 .and_then(|root| crate::triage::write(&root, facts, executor.as_ref()))
-                .and_then(|triage| self.journal().bind_triage(id, &triage))
+                .and_then(|triage| self.with_journal(|j| j.bind_triage(id, &triage)))
         };
         let private = !matches!(self.private_storage(id), Ok(None));
         if let Err(error) = result {
@@ -2165,7 +2058,7 @@ impl Engine {
         if self.zero_trace {
             return Ok(self.triage_memory.lock().unwrap().get(id).cloned());
         }
-        let Some(triage) = self.read_conn().triage(id)? else {
+        let Some(triage) = self.read_journal(|j| j.triage(id))? else {
             return Ok(None);
         };
         let bytes = crate::triage::read(&self.custody_root(id)?, &triage)?;
@@ -2219,60 +2112,61 @@ impl Engine {
     /// A live/unknown process birth keeps its obligation charged and nonterminal.
     pub(crate) fn reconcile(&self) -> io::Result<Vec<Execution>> {
         let owned = self.owned.lock();
-        let mut journal = self.journal();
-        let mut changed = false;
-        for record in journal.active(usize::MAX)? {
-            if !matches!(record.state, State::Starting | State::Running)
-                || owned.contains(&record.id)
-            {
-                continue;
-            }
-            if let Some(pending) = record.pending_completion {
-                match pending.exited() {
-                    Ok(true) => {
-                        journal.finish(&record.id, pending.outcome)?;
-                        changed = true;
-                    }
-                    Ok(false) => (),
-                    Err(error) => tracing::warn!("execution {}: pending exit unproven: {error}", record.id),
+        let changed = self.with_journal(|journal| {
+            let mut changed = false;
+            for record in journal.active(usize::MAX)? {
+                if !matches!(record.state, State::Starting | State::Running)
+                    || owned.contains(&record.id)
+                {
+                    continue;
                 }
-                continue; // A known outcome is never requeued or replaced by owner loss.
-            }
-            let ended = match &record.process {
-                Some(birth) => match birth.ended() {
-                    Ok(ended) => ended,
-                    Err(error) => {
-                        tracing::warn!(
-                            "execution {}: cannot prove executor termination: {error}",
-                            record.id
-                        );
-                        continue;
+                if let Some(pending) = record.pending_completion {
+                    match pending.exited() {
+                        Ok(true) => {
+                            journal.finish(&record.id, pending.outcome)?;
+                            changed = true;
+                        }
+                        Ok(false) => (),
+                        Err(error) => tracing::warn!("execution {}: pending exit unproven: {error}", record.id),
                     }
-                },
-                None => true,
-            };
-            if !ended {
-                continue;
-            }
-            if record.state == State::Starting {
-                journal.requeue_unstarted(&record.id)?;
-            } else if record.cancel_actor.is_some() {
-                // A journaled cancel ends it CANCELED, however it stopped.
-                journal.finish(&record.id, Outcome::Canceled)?;
-            } else {
-                // One plain line for its user (cl-1268); how this incarnation knows, in its log.
-                let failure = if record.process.is_none() {
-                    tracing::warn!(execution = %record.id, "owner lost after executor return and before durable output custody; CPU output work is not replayed; the historical executor is not owned by this invocation");
-                    crate::journal::Failure::machine("output_owner_lost", "<machine>'s worker stopped as this run's outputs were being saved, so the run did not finish. Nothing was saved from it; run it again.")
-                } else {
-                    tracing::warn!(execution = %record.id, "owner lost before durable result custody; exact executor birth has ended; started work will not be replayed");
-                    crate::journal::Failure::machine("machine_stopped", "<machine>'s worker stopped while this run was going, so the run did not finish. Nothing was saved from it; run it again.")
+                    continue; // A known outcome is never requeued or replaced by owner loss.
+                }
+                let ended = match &record.process {
+                    Some(birth) => match birth.ended() {
+                        Ok(ended) => ended,
+                        Err(error) => {
+                            tracing::warn!(
+                                "execution {}: cannot prove executor termination: {error}",
+                                record.id
+                            );
+                            continue;
+                        }
+                    },
+                    None => true,
                 };
-                journal.finish(&record.id, Outcome::Failed(failure))?;
+                if !ended {
+                    continue;
+                }
+                if record.state == State::Starting {
+                    journal.requeue_unstarted(&record.id)?;
+                } else if record.cancel_actor.is_some() {
+                    // A journaled cancel ends it CANCELED, however it stopped.
+                    journal.finish(&record.id, Outcome::Canceled)?;
+                } else {
+                    // One plain line for its user (cl-1268); how this incarnation knows, in its log.
+                    let failure = if record.process.is_none() {
+                        tracing::warn!(execution = %record.id, "owner lost after executor return and before durable output custody; CPU output work is not replayed; the historical executor is not owned by this invocation");
+                        crate::journal::Failure::machine("output_owner_lost", "<machine>'s worker stopped as this run's outputs were being saved, so the run did not finish. Nothing was saved from it; run it again.")
+                    } else {
+                        tracing::warn!(execution = %record.id, "owner lost before durable result custody; exact executor birth has ended; started work will not be replayed");
+                        crate::journal::Failure::machine("machine_stopped", "<machine>'s worker stopped while this run was going, so the run did not finish. Nothing was saved from it; run it again.")
+                    };
+                    journal.finish(&record.id, Outcome::Failed(failure))?;
+                }
+                changed = true;
             }
-            changed = true;
-        }
-        drop(journal);
+            Ok(changed)
+        })?;
         drop(owned);
         if changed {
             self.active.lock().unwrap().retain(|id, _| {
@@ -2318,20 +2212,18 @@ impl Engine {
         value: Value,
         paths: Vec<String>,
     ) -> io::Result<ResultRecord> {
+        let encrypt = self.private_storage(id)?.is_none() && self.is_encrypted_fallback();
         let storage_root = self.custody_root(id)?;
         let destination = storage_root.join("results").join(id);
-        fs::create_dir_all(&destination)?;
-        let encrypt = self.private_storage(id)?.is_none() && self.is_encrypted_fallback();
+        if !encrypt {
+            fs::create_dir_all(&destination)?;
+        }
         let mut artifacts = Vec::new();
         for (index, name) in paths.into_iter().enumerate() {
             let mut source = open_artifact(output_root, Path::new(&name))?;
             if encrypt {
-                let ephemeral = self
-                    .ephemeral
-                    .as_ref()
-                    .expect("encrypted fallback requires ephemeral root");
-                let (digest, length, rel) =
-                    ephemeral.seal_result_stream(&destination, id, index, source)?;
+                let scope = self.active_scope()?;
+                let (digest, length, rel) = scope.seal_result_stream(id, index, source)?;
                 artifacts.push(Artifact {
                     name,
                     path: rel,
@@ -2407,14 +2299,12 @@ impl Engine {
                     "durable result artifact is unavailable",
                 )
             })?;
-        let file = open_artifact(&self.custody_root(id)?, Path::new(&artifact.path))?;
         if self.private_storage(id)?.is_none() && self.is_encrypted_fallback() {
-            let ephemeral = self
-                .ephemeral
-                .as_ref()
-                .expect("encrypted fallback requires ephemeral root");
-            return ephemeral.open_result_part(file, id, index, artifact.length);
+            let scope = self.active_scope()?;
+            let file = File::open(scope.result_path(&artifact.path))?;
+            return scope.open_result_part(file, id, index, artifact.length);
         }
+        let file = open_artifact(&self.custody_root(id)?, Path::new(&artifact.path))?;
         if file.metadata()?.len() != artifact.length {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2817,13 +2707,15 @@ mod tests {
         // held_memos must be disabled in zero_trace mode.
         assert!(objects.keep(&record, &result).unwrap().is_none());
 
-        // Claim & finish the run -> stores `result` in the in-memory journal and immediately
-        // drops & unlinks unshared input blobs on terminal completion.
+        // Claim & finish the run -> stores `result` in the sealed journal.
+        // Owner decision (2026-12-16): inputs stay encrypted on disk after terminal completion
+        // (never immediately unlinked) until explicit deletion or disk-pressure reclaim.
         assert!(engine.with_journal(|j| j.claim(&exec_id, 0)).unwrap());
         engine.finish(&exec_id, Outcome::Completed(result)).unwrap();
-        assert!(
-            objects.read(actor, &input_digest).unwrap().is_none(),
-            "unshared input blob must be unlinked immediately on terminal completion"
+        assert_eq!(
+            objects.read(actor, &input_digest).unwrap().as_deref(),
+            Some(canary_input.as_slice()),
+            "input blob stays encrypted and readable after terminal completion until deleted"
         );
 
         // Retain output into run-objects store from custody result (as `Runs::terminal` does).
@@ -2940,9 +2832,10 @@ mod tests {
     #[test]
     fn ephemeral_key_ring_shred_all_and_epoch_rotation_invalidate_sealed_blobs() {
         let dir = tempfile::tempdir().unwrap();
-        let store = crate::storage::open(&dir.path().join("weights")).unwrap();
-        let engine = Engine::open_zero_trace_encrypted_fallback(&dir.path().join("engine"), store).unwrap();
-        let ephemeral = Arc::clone(engine.ephemeral().expect("ephemeral root"));
+        let ephemeral = Arc::new(
+            crate::ephemeral::EphemeralRoot::open_encrypted(&dir.path().join("ephemeral"), false)
+                .unwrap(),
+        );
         let keyring = ephemeral.keyring().expect("keyring");
 
         let payload: Vec<u8> = (0..180_000usize).map(|i| ((i * 53 + 11) % 251) as u8).collect();
@@ -3096,7 +2989,10 @@ mod tests {
             "artifact must stay retained while lease-2 is active"
         );
 
-        // 4. Releasing lease-2 (zero active leases remain) immediately unlinks the blob from ephemeral storage.
+        // 4. Releasing lease-2 (zero active leases remain) immediately unlinks the sealed blob.
+        // Note: TTL-based lease expiry clocks (`purge_expired_artifact_leases_at` / `next_artifact_lease_wait`)
+        // were explicitly removed by Owner decision (2026-12-16): rental artifacts stay encrypted on disk
+        // until explicitly released/deleted or evicted under disk pressure after being marked saved.
         assert!(matches!(
             engine.release_artifact_lease(actor, "lease-2").unwrap(),
             crate::journal::DeleteLeaseOutcome::Deleted { .. }
@@ -3105,29 +3001,7 @@ mod tests {
             objects.stat(actor, &digest).unwrap().is_none(),
             "artifact must be unlinked once zero active leases remain"
         );
-        if encrypted_fallback {
-            assert!(!engine.ephemeral().unwrap().has_sealed(&hex));
-        } else {
-            let obj_path = engine.run_store().path(&object).unwrap();
-            assert!(!obj_path.exists(), "ephemeral /dev/shm blob must be unlinked");
-        }
-
-        // 5. Re-upload, create a short lease, and verify expiry sweep scrubs it immediately.
-        objects.carried(actor, &digest, payload).unwrap();
-        let short_exp = now_ms + 5_000;
-        engine
-            .with_journal(|j| j.create_artifact_lease("lease-exp", actor, &object, short_exp, now_ms))
-            .unwrap();
-        assert_eq!(engine.purge_expired_artifact_leases_at(short_exp - 1).unwrap(), 0);
-        assert!(objects.stat(actor, &digest).unwrap().is_some());
-        assert_eq!(engine.purge_expired_artifact_leases_at(short_exp + 1).unwrap(), 1);
-        assert!(objects.stat(actor, &digest).unwrap().is_none());
-        if encrypted_fallback {
-            assert!(!engine.ephemeral().unwrap().has_sealed(&hex));
-        } else {
-            let obj_path = engine.run_store().path(&object).unwrap();
-            assert!(!obj_path.exists(), "expired /dev/shm blob must be unlinked");
-        }
+        assert!(!engine.active_scope().unwrap().has_sealed(&hex));
     }
 
     #[test]
@@ -3161,7 +3035,6 @@ mod tests {
 
         objects.carried(actor_a, &digest, payload).unwrap();
         objects.carried(actor_b, &digest, payload).unwrap();
-        assert!(engine.next_artifact_lease_wait().is_none());
 
         let now_ms = crate::machine::lifecycle::now_ms();
         engine
@@ -3174,10 +3047,6 @@ mod tests {
                 j.create_artifact_lease("lease-b", actor_b, &object, now_ms + 90_000, now_ms)
             })
             .unwrap();
-        let wait = engine
-            .next_artifact_lease_wait()
-            .expect("earliest lease wait must be reported");
-        assert!(wait <= Duration::from_secs(31));
 
         // Actor A releasing its lease drops ONLY actor A's ownership; actor B keeps the object.
         assert!(matches!(
@@ -3189,19 +3058,17 @@ mod tests {
             objects.stat(actor_b, &digest).unwrap().is_some(),
             "releasing actor A's lease must never remove actor B's object ownership"
         );
-        let obj_path = engine.run_store().path(&object).unwrap();
         assert!(
-            obj_path.exists(),
-            "backing blob must stay alive while actor B holds a lease"
+            engine.active_scope().unwrap().has_sealed(&hex),
+            "backing sealed blob must stay alive while actor B holds a lease"
         );
 
-        // Once actor B also releases, the blob is unlinked and no lease wait remains.
+        // Once actor B also releases, the sealed blob is unlinked.
         assert!(matches!(
             engine.release_artifact_lease(actor_b, "lease-b").unwrap(),
             crate::journal::DeleteLeaseOutcome::Deleted { .. }
         ));
         assert!(objects.stat(actor_b, &digest).unwrap().is_none());
-        assert!(!obj_path.exists());
-        assert!(engine.next_artifact_lease_wait().is_none());
+        assert!(!engine.active_scope().unwrap().has_sealed(&hex));
     }
 }
