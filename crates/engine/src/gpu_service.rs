@@ -4149,7 +4149,19 @@ impl Pool {
             "ltx-2.5" => "ltx25",
             other => other,
         };
-        let (binary, multi_call) = node_daemon_strassen_binary(native_executor)?;
+        let (binary, multi_call) = match native_executor {
+            Some(crate::native_executor::NativeExecutor::Strassen(path)) => (path.as_path(), false),
+            Some(crate::native_executor::NativeExecutor::StrassenMultiCall(path)) => {
+                (path.as_path(), true)
+            }
+            Some(crate::native_executor::NativeExecutor::StrassenWasm {
+                binary,
+                multi_call,
+                uses_custom_gpu_kernels: false,
+                ..
+            }) => (binary.as_path(), *multi_call),
+            _ => return None,
+        };
         let effective_probe =
             allow_probe && Self::is_cold_probe_ulysses_candidate(canonical_family, entrypoint);
         if !self.node_daemon_supports_multi_lane(binary, multi_call, effective_probe) {
