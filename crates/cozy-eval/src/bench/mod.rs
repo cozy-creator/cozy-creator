@@ -26,7 +26,7 @@ pub use cache::{
 };
 pub use report::{
     BenchReportConfig, BenchScorers, GeneratedReportSummary, generate_report,
-    score_record_if_needed,
+    resolve_record_ref_paths, score_record_if_needed,
 };
 pub use runners::{
     ComfyRunner, CozyRunner, CozyRunnerConfig, DEFAULT_FAL_ENV_PATH, DEFAULT_POD_COMFY_DIR,
@@ -35,6 +35,6 @@ pub use runners::{
 pub use schema::{
     BenchEvalScore, CacheRecord, DEFAULT_REFS_DIR, GPU_PROFILES, GpuProfile, KernelTelemetry,
     ModelBenchSpec, PromptCase, TARGET_GPU_IDS, default_model_specs, default_prompt_cases,
-    find_model_spec, gpu_profile, load_prompt_suite, normalize_gpu_id,
+    fallback_ref_paths_for_case, find_model_spec, gpu_profile, load_prompt_suite, normalize_gpu_id,
 };
 pub use serve::{DEFAULT_REPORTS_DIR, DiscoveredReport, discover_reports, serve_reports};

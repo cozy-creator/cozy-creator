@@ -20,10 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
-use super::cache::{BenchCache, CacheStatus, eval_cache_key};
+use super::cache::{BenchCache, CacheStatus, DEFAULT_V010_DIR, eval_cache_key};
 use super::schema::{
     BenchEvalScore, CacheRecord, GPU_PROFILES, ModelBenchSpec, PromptCase, default_model_specs,
-    default_prompt_cases, gpu_profile, normalize_gpu_id,
+    default_prompt_cases, fallback_ref_paths_for_case, gpu_profile, normalize_gpu_id,
 };
 use crate::metrics::clip::NativeClipScorer;
 use crate::metrics::dinov2::NativeDinov2Scorer;
@@ -32,7 +32,7 @@ use crate::metrics::ssim::{
     CopyPasteConfig, compute_copy_paste_report, compute_image_signal_stats,
 };
 use crate::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
-use crate::protocols::grade_ocr_item;
+use crate::protocols::{grade_ocr_item, score_ocr_targets};
 use crate::Result;
 
 /// Optional native & VLM scorers plugged directly into [`generate_report`] to populate
@@ -109,6 +109,49 @@ pub struct GeneratedReportSummary {
     pub kernel_alerts: usize,
 }
 
+/// Resolve existing reference image paths for `rec`, checking cache-relative `blobs/...` paths
+/// and absolute paths on `rec.ref_paths` first, then falling back cleanly to `case.ref_paths` and
+/// [`fallback_ref_paths_for_case`] whenever any recorded path is missing or stale.
+pub fn resolve_record_ref_paths(
+    cache: &BenchCache,
+    rec: &CacheRecord,
+    case: Option<&PromptCase>,
+) -> Vec<PathBuf> {
+    let resolve_all = |paths: &[String]| -> Option<Vec<PathBuf>> {
+        if paths.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(paths.len());
+        for rp in paths {
+            let p = cache.blob_abs_path(rp);
+            if p.is_file() {
+                out.push(p);
+            } else {
+                return None;
+            }
+        }
+        Some(out)
+    };
+
+    if let Some(found) = resolve_all(&rec.ref_paths) {
+        return found;
+    }
+    if let Some(c) = case
+        && let Some(found) = resolve_all(&c.ref_paths)
+    {
+        return found;
+    }
+    let fb = fallback_ref_paths_for_case(&rec.case_id, Some(Path::new(DEFAULT_V010_DIR)));
+    if let Some(found) = resolve_all(&fb) {
+        return found;
+    }
+    rec.ref_paths
+        .iter()
+        .map(|rp| cache.blob_abs_path(rp))
+        .filter(|p| p.is_file())
+        .collect()
+}
+
 /// Score a single cached media record using `cozy-eval`'s own pipeline and cache the result.
 pub fn score_record_if_needed(
     cache: &BenchCache,
@@ -135,8 +178,34 @@ pub fn score_record_if_needed(
     } else {
         ""
     };
-    let judge_tag = scorers.judge_tag();
-    let ekey = eval_cache_key(sha, &rec.case_id, prompt_orig, &rec.ref_sha256s, &judge_tag)?;
+    let resolved_ref_paths = resolve_record_ref_paths(cache, rec, case);
+    let effective_ref_sha256s: Vec<String> = if !rec.ref_sha256s.is_empty()
+        && rec.ref_sha256s.len() == resolved_ref_paths.len()
+        && !rec.ref_sha256s.iter().any(|s| s.starts_with("missing:"))
+    {
+        rec.ref_sha256s.clone()
+    } else {
+        resolved_ref_paths
+            .iter()
+            .map(|p| BenchCache::file_sha256(p))
+            .collect()
+    };
+
+    let has_seeded_ocr = scorers.vlm_judge.is_none()
+        && case.is_some_and(|c| !c.expected_text.is_empty())
+        && rec.metadata.contains_key("v010_ocr_text");
+    let judge_tag = if has_seeded_ocr {
+        format!("{}|ocr-meta", scorers.judge_tag())
+    } else {
+        scorers.judge_tag()
+    };
+    let ekey = eval_cache_key(
+        sha,
+        &rec.case_id,
+        prompt_orig,
+        &effective_ref_sha256s,
+        &judge_tag,
+    )?;
     if !rescore
         && let Some(cached) = cache.get_eval(&ekey)?
     {
@@ -158,31 +227,38 @@ pub fn score_record_if_needed(
         score.failure_flags.push("degenerate_signal".to_owned());
     }
 
-    // 2. Decode available reference images for SSIM / FaceID / CLIP-I / DINOv2-I / VLM.
-    let ref_paths_slice: &[String] = if !rec.ref_paths.is_empty() {
-        &rec.ref_paths
-    } else if let Some(c) = case {
-        &c.ref_paths
-    } else {
-        &[]
-    };
+    // 2. Decode available reference images for Wang-2004 SSIM / 5-scale MS-SSIM / PSNR /
+    //    copy-paste preservation guard / FaceID / CLIP-I / DINOv2-I / VLM.
     let mut ref_imgs = Vec::new();
-    for rp in ref_paths_slice {
-        let p = Path::new(rp);
-        if p.is_file()
-            && let Ok((rw, rh, rrgb)) = decode_image_file_rgb(p)
+    for p in &resolved_ref_paths {
+        if let Ok((rw, rh, rrgb)) = decode_image_file_rgb(p)
             && let Ok(img) = RgbImage::new(rw as usize, rh as usize, rrgb)
         {
             ref_imgs.push(img);
         }
     }
 
+    let check_copy_paste_guard = case.is_some_and(|c| {
+        c.expect_scene_change || c.category.eq_ignore_ascii_case("edit")
+    });
     if let Some(first_ref) = ref_imgs.first() {
         if let Ok(cp) = compute_copy_paste_report(first_ref, &out_img, &CopyPasteConfig::default())
         {
             score.ssim = Some(round4(cp.ssim_luma));
             score.ms_ssim = Some(round4(cp.ms_ssim));
             score.psnr_db = Some(round2(cp.psnr_db));
+            if check_copy_paste_guard {
+                let verbatim_copy = cp.ssim_luma >= 0.96 && cp.frac_changed <= 0.03;
+                score.copy_paste_detected = Some(verbatim_copy);
+                if verbatim_copy
+                    && !score
+                        .failure_flags
+                        .iter()
+                        .any(|f| f == "copy_paste_detected")
+                {
+                    score.failure_flags.push("copy_paste_detected".to_owned());
+                }
+            }
         }
         let is_human = case.map(|c| c.is_human).unwrap_or(false);
         if is_human
@@ -220,7 +296,10 @@ pub fn score_record_if_needed(
                     media_kind: rec.media_kind.clone(),
                     prompt: prompt_orig.to_owned(),
                     cozy_prompt: None,
-                    ref_paths: rec.ref_paths.clone(),
+                    ref_paths: resolved_ref_paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
                     ref_roles: Vec::new(),
                     seed: rec.seed.unwrap_or(42),
                     width: rec.width,
@@ -250,7 +329,12 @@ pub fn score_record_if_needed(
             score.viescore_o = Some(round2(vie.overall));
             score.vlm_rationale = Some(vie.rationale);
             score.copy_paste_detected = Some(vie.copy_paste_detected);
-            if vie.copy_paste_detected {
+            if vie.copy_paste_detected
+                && !score
+                    .failure_flags
+                    .iter()
+                    .any(|f| f == "copy_paste_detected")
+            {
                 score.failure_flags.push("copy_paste_detected".to_owned());
             }
         }
@@ -262,6 +346,18 @@ pub fn score_record_if_needed(
             score.ocr_fuzzy = Some(round4(ocr.normalized_levenshtein));
             score.ocr_text = Some(ocr.extracted_text);
         }
+    }
+
+    // 4. Pure-Rust OCR grading from seeded v0.1.0 extracted text when VLM OCR was not run.
+    if score.ocr_exact.is_none()
+        && let Some(c) = case
+        && !c.expected_text.is_empty()
+        && let Some(extracted) = rec.metadata.get("v010_ocr_text").and_then(Value::as_str)
+    {
+        let ocr = score_ocr_targets(&c.expected_text, extracted);
+        score.ocr_exact = Some(round4(ocr.exact_match_accuracy));
+        score.ocr_fuzzy = Some(round4(ocr.normalized_levenshtein));
+        score.ocr_text = Some(ocr.extracted_text);
     }
 
     cache.put_eval(&ekey, &score)?;
@@ -362,7 +458,8 @@ pub fn generate_report(
             _ => None,
         };
         let case = case_map.get(case_id);
-        let refs = copy_refs_to_assets(&assets_dir, &fal_rec.ref_paths, &mut copied_assets);
+        let resolved_refs = resolve_record_ref_paths(cache, fal_rec, case);
+        let refs = copy_refs_to_assets(&assets_dir, &resolved_refs, &mut copied_assets);
         let fal_asset = copy_blob_to_assets(cache, &assets_dir, fal_rec, &mut copied_assets);
         let cozy_asset =
             cozy_rec.and_then(|r| copy_blob_to_assets(cache, &assets_dir, r, &mut copied_assets));
@@ -422,7 +519,10 @@ pub fn generate_report(
         let sample = cur_raw.or(old_raw).or(qwen4_pe).or(official_pe);
         let case = case_map.get(case_id);
         let refs = sample
-            .map(|r| copy_refs_to_assets(&assets_dir, &r.ref_paths, &mut copied_assets))
+            .map(|r| {
+                let resolved_refs = resolve_record_ref_paths(cache, r, case);
+                copy_refs_to_assets(&assets_dir, &resolved_refs, &mut copied_assets)
+            })
             .unwrap_or_default();
         let old_asset =
             old_raw.and_then(|r| copy_blob_to_assets(cache, &assets_dir, r, &mut copied_assets));
@@ -498,13 +598,34 @@ pub fn generate_report(
         let gpu_name = gpu_profile(gpu_id)
             .map(|p| p.name)
             .unwrap_or(gpu_id.as_str());
-        let precision_note = model_specs
+        let base_precision_note = model_specs
             .get(model)
             .and_then(|s| s.precision_note.as_deref());
+        let fallback_notice = comfy_rec
+            .metadata
+            .get("precision_fallback_reason")
+            .or_else(|| comfy_rec.metadata.get("precision_mismatch_reason"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                cozy_rec.and_then(|r| {
+                    r.metadata
+                        .get("precision_fallback_reason")
+                        .or_else(|| r.metadata.get("precision_mismatch_reason"))
+                        .and_then(Value::as_str)
+                })
+            });
+        let precision_note: Option<String> = match (base_precision_note, fallback_notice) {
+            (Some(base), Some(fb)) if !base.contains(fb) => Some(format!("{base} — {fb}")),
+            (Some(base), _) => Some(base.to_owned()),
+            (None, Some(fb)) => Some(fb.to_owned()),
+            (None, None) => None,
+        };
         let cozy_asset =
             cozy_rec.and_then(|r| copy_blob_to_assets(cache, &assets_dir, r, &mut copied_assets));
         let comfy_asset = copy_blob_to_assets(cache, &assets_dir, comfy_rec, &mut copied_assets);
         let case = case_map.get(case_id);
+        let resolved_refs = resolve_record_ref_paths(cache, comfy_rec, case);
+        let refs = copy_refs_to_assets(&assets_dir, &resolved_refs, &mut copied_assets);
 
         comfy_rows.push(json!({
             "gpu_id": gpu_id,
@@ -513,6 +634,7 @@ pub fn generate_report(
             "model_name": model_display_name(model, &model_specs),
             "case_id": case_id,
             "case_title": case_display_title(case_id, case),
+            "refs": refs,
             "speed_verdict": speed_verdict,
             "speedup_vs_comfy": speedup_vs_comfy,
             "precision_note": precision_note,
@@ -604,12 +726,11 @@ fn copy_blob_to_assets(
 
 fn copy_refs_to_assets(
     assets_dir: &Path,
-    ref_paths: &[String],
+    ref_paths: &[PathBuf],
     copied_assets: &mut BTreeSet<String>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    for rp in ref_paths {
-        let src = Path::new(rp);
+    for src in ref_paths {
         if !src.is_file() {
             continue;
         }

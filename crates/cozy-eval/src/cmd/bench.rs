@@ -211,13 +211,14 @@ impl SeedCacheArgs {
         let cache = BenchCache::open(&self.cache_dir)?;
         let summary = cache.seed_from_v010(&self.v010_dir)?;
         println!(
-            "Seeded cache at {} from {} | +{} fal, +{} cozy, +{} comfyui, +{} blobs ({} skipped existing)",
+            "Seeded cache at {} from {} | +{} fal, +{} cozy, +{} comfyui, +{} blobs ({} updated, {} skipped existing)",
             cache.root().display(),
             self.v010_dir.display(),
             summary.fal_added,
             summary.cozy_added,
             summary.comfyui_added,
             summary.blobs_written,
+            summary.updated_existing,
             summary.skipped_existing,
         );
         Ok(ExitCode::SUCCESS)

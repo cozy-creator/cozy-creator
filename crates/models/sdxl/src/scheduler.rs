@@ -955,6 +955,18 @@ impl DdimSchedulerConfig {
     }
 }
 
+/// Closed-form linear coefficients for one unclipped DDIM denoising step:
+/// `x_{t-1} = sample_coeff * x_t + model_coeff * model_output + noise_coeff * variance_noise`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DdimStepCoeffs {
+    /// Multiplier applied to the current latent `x_t`.
+    pub sample_coeff: f64,
+    /// Multiplier applied to the CFG-blended UNet output (`epsilon` or `v_prediction`).
+    pub model_coeff: f64,
+    /// Standard deviation applied to unit Gaussian `variance_noise` (`0.0` when `eta == 0.0`).
+    pub noise_coeff: f64,
+}
+
 /// Pure-Rust HuggingFace Diffusers `DDIMScheduler` supporting both deterministic DDIM (`eta = 0.0`)
 /// and stochastic DDIM (`eta = 1.0`, used by HiDiffusion), `Epsilon` and `VPrediction`, and
 /// img2img (`img2img_start_step` + `add_noise`).
@@ -1124,6 +1136,59 @@ impl DdimScheduler {
         let beta_prod_t = 1.0 - alpha_prod_t;
         let beta_prod_t_prev = 1.0 - alpha_prod_t_prev;
         ((beta_prod_t_prev / beta_prod_t) * (1.0 - alpha_prod_t / alpha_prod_t_prev)).max(0.0)
+    }
+
+    /// Compute the exact closed-form linear update coefficients (`sample_coeff`, `model_coeff`,
+    /// `noise_coeff`) for one unclipped DDIM step at `step_idx` so GPU-resident FP32 stepping
+    /// stays algebraically identical to [`Self::step_in_place`].
+    pub fn step_coeffs(&self, step_idx: usize, eta: f64) -> DdimStepCoeffs {
+        assert!(
+            step_idx < self.timesteps.len(),
+            "step_idx ({step_idx}) out of bounds for {} inference steps",
+            self.timesteps.len()
+        );
+        let steps = self.timesteps.len();
+        let n = self.config.num_train_timesteps.max(2);
+        let timestep = self.timesteps[step_idx];
+        let prev_timestep = (timestep as isize) - ((n / steps) as isize);
+
+        let alpha_prod_t = self.alphas_cumprod[timestep];
+        let alpha_prod_t_prev = if prev_timestep >= 0 {
+            self.alphas_cumprod[prev_timestep as usize]
+        } else {
+            self.final_alpha_cumprod
+        };
+        let beta_prod_t = 1.0 - alpha_prod_t;
+        let sqrt_alpha_t = alpha_prod_t.sqrt();
+        let sqrt_beta_t = beta_prod_t.sqrt();
+        let sqrt_alpha_prev = alpha_prod_t_prev.sqrt();
+
+        let variance = self.variance(timestep, prev_timestep);
+        let std_dev_t = eta * variance.sqrt();
+        let dir_coeff = (1.0 - alpha_prod_t_prev - std_dev_t * std_dev_t)
+            .max(0.0)
+            .sqrt();
+
+        let (sample_coeff, model_coeff) = match self.config.prediction_type {
+            PredictionType::Epsilon => (
+                sqrt_alpha_prev / sqrt_alpha_t,
+                dir_coeff - (sqrt_alpha_prev * sqrt_beta_t) / sqrt_alpha_t,
+            ),
+            PredictionType::VPrediction => (
+                sqrt_alpha_prev * sqrt_alpha_t + dir_coeff * sqrt_beta_t,
+                dir_coeff * sqrt_alpha_t - sqrt_alpha_prev * sqrt_beta_t,
+            ),
+        };
+        let noise_coeff = if eta > 0.0 && std_dev_t > 0.0 {
+            std_dev_t
+        } else {
+            0.0
+        };
+        DdimStepCoeffs {
+            sample_coeff,
+            model_coeff,
+            noise_coeff,
+        }
     }
 
     /// Execute one exact Diffusers `DDIMScheduler.step` update at `step_idx` with stochasticity
@@ -1771,6 +1836,52 @@ mod tests {
                     1e-5,
                     &format!("ddim_analytic_{pred:?}_alpha1_{set_alpha_to_one}"),
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn ddim_step_coeffs_matches_step_in_place_for_epsilon_and_v_prediction() {
+        let sample_init = [0.42_f32, -1.15, 0.77, 1.85, -0.33, 0.09];
+        let model_out = [-0.55_f32, 0.91, -0.18, 0.64, 1.12, -0.47];
+        let var_noise = [0.25_f32, -0.60, 0.85, -0.15, 0.40, -0.95];
+
+        for pred in [PredictionType::Epsilon, PredictionType::VPrediction] {
+            let mut sched = DdimScheduler::new(DdimSchedulerConfig {
+                prediction_type: pred,
+                ..DdimSchedulerConfig::sdxl_ddim()
+            });
+            sched.set_timesteps(30);
+            for eta in [0.0_f64, 1.0_f64] {
+                for step_idx in [0usize, 8, 15, 29] {
+                    let expected = sched.step(
+                        &model_out,
+                        step_idx,
+                        &sample_init,
+                        eta,
+                        (eta > 0.0).then_some(var_noise.as_slice()),
+                    );
+                    let coeffs = sched.step_coeffs(step_idx, eta);
+                    let actual: Vec<f32> = sample_init
+                        .iter()
+                        .zip(model_out.iter())
+                        .zip(var_noise.iter())
+                        .map(|((&x, &m), &vn)| {
+                            let mut y = x * (coeffs.sample_coeff as f32)
+                                + m * (coeffs.model_coeff as f32);
+                            if coeffs.noise_coeff > 0.0 {
+                                y += vn * (coeffs.noise_coeff as f32);
+                            }
+                            y
+                        })
+                        .collect();
+                    assert_slice_close(
+                        &actual,
+                        &expected,
+                        1e-5,
+                        &format!("ddim_coeffs_{pred:?}_eta{eta}_step{step_idx}"),
+                    );
+                }
             }
         }
     }

@@ -81,8 +81,8 @@ pub use crate::ip_adapter::{
     sdxl_ip_adapter_site_map,
 };
 pub use crate::scheduler::{
-    DdimScheduler, DdimSchedulerConfig, DpmSolverMultistepConfig, DpmSolverMultistepScheduler,
-    FinalSigmasType, PredictionType,
+    DdimScheduler, DdimSchedulerConfig, DdimStepCoeffs, DpmSolverMultistepConfig,
+    DpmSolverMultistepScheduler, FinalSigmasType, PredictionType,
 };
 pub use crate::vae::{
     VaeConfig, VaeDecoder, VaeDecoderModel, VaeEncoder, VaeEncoderModel, VaeTileConfig,
