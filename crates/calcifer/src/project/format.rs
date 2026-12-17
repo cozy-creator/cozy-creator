@@ -22,7 +22,7 @@ use super::{
 /// The name that cancels every asset's work.
 pub(crate) const ALL: &str = "all";
 /// What the platform reads of an asset. Any other key is an input.
-const PLATFORM: [&str; 10] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, STARRED, ENHANCED];
+const PLATFORM: [&str; 11] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED];
 /// What goes on a function's first call, beside its input.
 const MADE: [&str; 2] = ["models", "lora"];
 pub(super) const KINDS: [&str; 3] = ["image", "video", "audio"];
@@ -36,6 +36,7 @@ pub(super) const ASSET_TYPE: &str = "asset_type";
 pub(super) const CLEANED: &str = "cleaned";
 /// The exact current media version, independently of whether two versions contain identical bytes.
 pub(super) const SELECTED_VERSION: &str = "selected_version";
+pub(super) const SELECTED_VERSION_ID: &str = "selected_version_id";
 /// A person's star on an asset, to find it again (cl-892): no input, so it's in no key.
 pub(super) const STARRED: &str = "starred";
 /// Per-model enhanced prompt map (`enhanced[model_key] -> { prompt, negative_prompt }`).
@@ -186,6 +187,14 @@ pub(super) fn selected_version(value: Option<&Value>) -> Result<Option<u32>, Err
             .map(Some).ok_or_else(|| invalid(SELECTED_VERSION, "selected_version must be a version number above 0.".into())),
     }
 }
+
+pub(super) fn selected_version_id(value: Option<&Value>) -> Result<Option<String>, Error> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if !id.trim().is_empty() => Ok(Some(id.clone())),
+        Some(_) => Err(invalid(SELECTED_VERSION_ID, "selected_version_id must be a non-empty string.".into())),
+    }
+}
 /// The reserved package Calcifer runs itself.
 const COZY: &str = "cozy";
 const FRAME: &str = "cozy/frame";
@@ -261,6 +270,8 @@ pub(crate) struct Asset {
     pub asset_type: Option<String>,
     /// The exact version selected by navigation; `pin` retains compatibility with existing file pins.
     pub selected_version: Option<u32>,
+    /// Stable take identity paired with `selected_version` so pins survive offline renumbering cleanly.
+    pub selected_version_id: Option<String>,
     /// Whether anything said that.
     pub tool_makes: bool,
     /// What makes it, as the memo holds it: no release, no root namespace, and local code by its directory's name.
@@ -500,6 +511,7 @@ impl Doc {
             else { node_kind(body.get(NODE_KIND)).expect("node kind was validated").map(str::to_owned) };
         let asset_type = asset_type(body.get(ASSET_TYPE)).expect("asset type was validated").map(str::to_owned);
         let selected_version = selected_version(body.get(SELECTED_VERSION)).ok().flatten();
+        let selected_version_id = selected_version_id(body.get(SELECTED_VERSION_ID)).ok().flatten();
         let mut pin = None;
         match body.get("approved") {
             None | Some(Value::Null) => {}
@@ -555,7 +567,7 @@ impl Doc {
         self.index.insert(key, self.assets.len());
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
         let enhanced = enhanced_map(body.get(ENHANCED)).expect("enhanced was validated");
-        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, active_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
+        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, active_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
     }
 
     /// Each mention of a text asset in what a tool is given replaced by its words, and theirs in turn. Only here: what's read, what's sent and
@@ -1121,7 +1133,9 @@ impl Doc {
         let held = self.held(i, lock);
         let versions = held.map(|held| held.versions.as_slice()).unwrap_or_default();
         if let Some(sha256) = &asset.pin {
-            return match asset.selected_version.and_then(|number| versions.iter().find(|version| !version.is_failed() && version.number == number && version.main() == Some(sha256)))
+            return match asset.selected_version_id.as_deref()
+                .and_then(|id| versions.iter().find(|version| !version.is_failed() && version.id == id && version.main() == Some(sha256)))
+                .or_else(|| asset.selected_version.and_then(|number| versions.iter().find(|version| !version.is_failed() && version.number == number && version.main() == Some(sha256))))
                 .or_else(|| versions.iter().rev().find(|version| !version.is_failed() && version.main() == Some(sha256))) {
                 Some(version) => stand(State::Pinned { version: Some(version.number) }, Some(version.files.clone())),
                 None => stand(State::Pinned { version: None }, Some(Files::from([(asset.kind.clone(), sha256.clone())]))),

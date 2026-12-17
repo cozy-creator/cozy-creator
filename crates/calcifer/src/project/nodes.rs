@@ -24,14 +24,14 @@ use serde_json::{Map, Value, json};
 
 use super::{
     folder::{self, Folder, Lock},
-    format::{self, ASSET_TYPE, ENHANCED, EnhancedPrompt, NODE_KIND, SELECTED_VERSION, STARRED, TEXT},
+    format::{self, ASSET_TYPE, ENHANCED, EnhancedPrompt, NODE_KIND, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT},
     graph::name_key,
     written::{Boxed, Written},
 };
 use crate::api::{Api, Refusal};
 
 /// What a box holds that is no field of its tool: the node's own keys say these.
-const OWN: [&str; 9] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, STARRED, ENHANCED];
+const OWN: [&str; 10] = ["tool", "approved", "description", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED];
 
 /// A box as its node says it.
 #[derive(Clone, Debug)]
@@ -63,8 +63,11 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
     let pin = format::approved_file(held.get("approved"), lock);
     let versions = lock.asset(&boxed.name).map(|asset| asset.versions.as_slice()).unwrap_or_default();
     let selected = format::selected_version(held.get(SELECTED_VERSION)).ok().flatten();
+    let selected_id = format::selected_version_id(held.get(SELECTED_VERSION_ID)).ok().flatten();
     let approved = pin.as_ref().and_then(|pin| {
-        let chosen = selected.and_then(|number| versions.iter().find(|version| version.number == number && version.main() == Some(pin)));
+        let chosen = selected_id.as_deref()
+            .and_then(|id| versions.iter().find(|version| version.id == id && version.main() == Some(pin)))
+            .or_else(|| selected.and_then(|number| versions.iter().find(|version| version.number == number && version.main() == Some(pin))));
         chosen.or_else(|| versions.iter().rev().find(|version| version.main() == Some(pin))).map(|version| version.number)
     });
     // As the reader says it (`Doc::declare`): what its tool makes here, its kind, its approved file, its newest take, what its tool made.

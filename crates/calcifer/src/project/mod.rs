@@ -3706,15 +3706,18 @@ fn element(project: &Project, id: &str, wanted: &str, at: Option<api::calcifer::
         })?;
         // Imported media starts at v1. Its file and numbered version are committed with the box.
         let number = std::cell::Cell::new(0);
+        let version_id = std::cell::RefCell::new(None::<String>);
         folder.update_lock(|lock| {
             lock.claim(&name);
             let row = lock.files.entry(file.file.sha256.clone()).or_default();
             (row.sha256, row.path, row.here) = (file.file.sha256.clone(), file.file.path.clone(), true);
-            number.set(lock.joined_import(&name, file.field, Files::from([(file.field.to_owned(), file.file.sha256.clone())])).0);
+            let given = lock.joined_import(&name, file.field, Files::from([(file.field.to_owned(), file.file.sha256.clone())])).0;
+            number.set(given);
+            *version_id.borrow_mut() = lock.asset(&name).and_then(|held| held.version(given)).filter(|v| !v.id.is_empty()).map(|v| v.id.clone());
         })?;
         folder.keep_shapes([&file])?;
         folder.edit(|written| {
-            written.selected(&name, number.get(), &file.file.sha256)?;
+            written.selected_version(&name, number.get(), version_id.borrow().as_deref(), &file.file.sha256)?;
             if api::calcifer::tool::MEDIA.contains(&file.field) {
                 written.set(&name, &Map::from_iter([(format::NODE_KIND.to_owned(), json!(file.field))]))?;
             }
@@ -3886,7 +3889,7 @@ async fn approve(
     // Its answer is kept with it, in its transaction (cl-885): what it approved. What settling found, its answer after says.
     let approved = folder.act(|| {
         folder.edit(|written| match version {
-            Some(version) => written.selected(&name, version.number, &chosen),
+            Some(version) => written.selected_version(&name, version.number, (!version.id.is_empty()).then_some(version.id.as_str()), &chosen),
             None => written.approved(&name, &chosen),
         })?;
         let etag = folder.reading_boxes(|written| written.get(&name).map(written::Boxed::etag))?;
@@ -7904,7 +7907,7 @@ impl Walk {
                 held.failed = None;
             })?;
             if approve && let Some(sha256) = version.main() {
-                self.folder().edit(|written| written.selected(name, number, sha256))?;
+                self.folder().edit(|written| written.selected_version(name, number, (!version.id.is_empty()).then_some(version.id.as_str()), sha256))?;
             }
             Ok(())
         })?;
@@ -7917,6 +7920,7 @@ impl Walk {
     #[allow(clippy::too_many_arguments)]
     fn record(&self, key: Option<&str>, name: &str, kind: &str, mut version: Version, noun: &str, approve: bool, settle: impl Fn(&mut Lock)) -> Result<(), Error> {
         let number = std::cell::Cell::new(version.number);
+        let version_id = std::cell::RefCell::new(None::<String>);
         self.folder().act(|| {
             self.folder().update_lock(|lock| {
                 if let Some(key) = key {
@@ -7930,11 +7934,12 @@ impl Walk {
                 let mut listed = version.clone();
                 listed.number = given;
                 held.list(listed);
+                *version_id.borrow_mut() = held.version(given).filter(|v| !v.id.is_empty()).map(|v| v.id.clone());
                 held.tried = None;
                 held.failed = None;
             })?;
             if approve && let Some(sha256) = version.main() {
-                self.folder().edit(|written| written.selected(name, number.get(), sha256))?;
+                self.folder().edit(|written| written.selected_version(name, number.get(), version_id.borrow().as_deref(), sha256))?;
             }
             Ok(())
         })?;

@@ -688,7 +688,8 @@ fn persist_cropped_staged(
             );
         }
 
-        folder.edit(|written| written.selected(&name, number, &kept.file.sha256))?;
+        let version_id = folder.lock()?.asset(&name).and_then(|held| held.version(number)).filter(|v| !v.id.is_empty()).map(|v| v.id.clone());
+        folder.edit(|written| written.selected_version(&name, number, version_id.as_deref(), &kept.file.sha256))?;
 
         let answer = CropAssetResponse {
             version: number,

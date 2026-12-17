@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     folder::prefix_of,
-    format::{ASSET_TYPE, ENHANCED, NODE_KIND, SELECTED_VERSION, STARRED, TEXT, canonical, end_trimmed},
+    format::{ASSET_TYPE, ENHANCED, NODE_KIND, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, TEXT, canonical, end_trimmed},
     graph::{mention, mention_moved, name_key},
 };
 
@@ -18,7 +18,7 @@ use super::{
 pub(super) const TOOL: &str = "tool";
 const SECTION: &str = "assets";
 /// What a box holds whatever its tool: the platform's words.
-const BOX: [&str; 11] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, STARRED, ENHANCED];
+const BOX: [&str; 12] = ["tool", "approved", "description", "models", "lora", "text", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED];
 
 /// A project's boxes and what else it says, in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -135,6 +135,7 @@ impl Written {
         super::format::node_kind(fields.get(NODE_KIND))?;
         super::format::asset_type(fields.get(ASSET_TYPE))?;
         super::format::selected_version(fields.get(SELECTED_VERSION))?;
+        super::format::selected_version_id(fields.get(SELECTED_VERSION_ID))?;
         super::format::enhanced_map(fields.get(ENHANCED))?;
         // An Edit's points count frames at its rate: a new rate moves them with it, whoever writes it (the page, PATCH, `cozy apply`).
         let held = self.get(name).filter(|_| fields.contains_key("fps"));
@@ -150,6 +151,9 @@ impl Written {
         let (mut translated, said) = super::tools::in_the_file(fields)?;
         if fields.contains_key("approved") && !fields.contains_key(SELECTED_VERSION) {
             translated.insert(SELECTED_VERSION.to_owned(), Value::Null);
+            if !fields.contains_key(SELECTED_VERSION_ID) {
+                translated.insert(SELECTED_VERSION_ID.to_owned(), Value::Null);
+            }
         }
         let held = self.get_mut(name)?;
         for (field, mut value) in translated {
@@ -258,21 +262,37 @@ impl Written {
         self.set(name, &Map::from_iter([
             ("approved".to_owned(), json!(prefix_of(sha256))),
             (SELECTED_VERSION.to_owned(), Value::Null),
+            (SELECTED_VERSION_ID.to_owned(), Value::Null),
         ])).map(drop)
     }
 
     /// Selecting a version retains its exact number even when another version has identical media.
     pub(crate) fn selected(&mut self, name: &str, number: u32, sha256: &str) -> Result<(), Error> {
-        self.set(name, &Map::from_iter([
+        self.selected_version(name, number, None, sha256)
+    }
+
+    /// Selecting a version retains its immutable take ID alongside its display number and content pin.
+    pub(crate) fn selected_version(&mut self, name: &str, number: u32, version_id: Option<&str>, sha256: &str) -> Result<(), Error> {
+        let mut fields = Map::from_iter([
             ("approved".to_owned(), json!(prefix_of(sha256))),
             (SELECTED_VERSION.to_owned(), json!(number)),
-        ])).map(drop)
+        ]);
+        match version_id.filter(|id| !id.is_empty()) {
+            Some(id) => {
+                fields.insert(SELECTED_VERSION_ID.to_owned(), json!(id));
+            }
+            None => {
+                fields.insert(SELECTED_VERSION_ID.to_owned(), Value::Null);
+            }
+        }
+        self.set(name, &fields).map(drop)
     }
 
     pub(crate) fn unapproved(&mut self, name: &str) -> Result<(), Error> {
         self.set(name, &Map::from_iter([
             ("approved".to_owned(), Value::Null),
             (SELECTED_VERSION.to_owned(), Value::Null),
+            (SELECTED_VERSION_ID.to_owned(), Value::Null),
         ])).map(drop)
     }
 

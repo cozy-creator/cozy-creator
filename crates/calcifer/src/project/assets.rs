@@ -695,7 +695,8 @@ fn pictures(folder: &folder::Folder, name: &str, tool: &str, write: bool) -> Res
     let newest = lock.asset(&asset.name).and_then(folder::Asset::latest_succeeded).map(|version| version.number);
     let Some(pin) = &asset.pin else { return kinded(newest) };
     let number = |lock: &folder::Lock| lock.asset(&asset.name).and_then(|held|
-        asset.selected_version.and_then(|number| held.versions.iter().find(|version| version.number == number && version.main() == Some(pin)))
+        asset.selected_version_id.as_deref().and_then(|id| held.versions.iter().find(|version| version.id == id && version.main() == Some(pin)))
+            .or_else(|| asset.selected_version.and_then(|number| held.versions.iter().find(|version| version.number == number && version.main() == Some(pin))))
             .or_else(|| held.versions.iter().rev().find(|version| version.main() == Some(pin))))
         .map(|version| version.number);
     if let Some(number) = number(&lock) {
@@ -778,10 +779,14 @@ pub(super) async fn discard(State(api): State<Arc<Api>>, Path((id, name, number)
     let main = held.version(number).and_then(folder::Version::main);
     let discarded_failed = held.version(number).is_some_and(folder::Version::is_failed);
     let discarded_run = held.version(number).and_then(|version| version.run);
-    let approved = doc.assets[i].selected_version.map_or_else(
-        || doc.assets[i].pin.as_ref().is_some_and(|pin| main == Some(pin) && !held.versions.iter().any(|other| other.number != number && other.main() == Some(pin))),
-        |selected| selected == number,
-    );
+    let discarded_id = held.version(number).map(|version| version.id.as_str()).filter(|id| !id.is_empty());
+    let approved = doc.assets[i].selected_version_id.as_deref()
+        .zip(discarded_id)
+        .map(|(selected, id)| selected == id)
+        .unwrap_or_else(|| doc.assets[i].selected_version.map_or_else(
+            || doc.assets[i].pin.as_ref().is_some_and(|pin| main == Some(pin) && !held.versions.iter().any(|other| other.number != number && other.main() == Some(pin))),
+            |selected| selected == number,
+        ));
     let read_by = doc.read_by(i, number);
     folder
         .act(|| {
@@ -846,7 +851,8 @@ pub(super) fn joined(folder: &folder::Folder, doc: &Doc, i: usize, kept: &folder
             history::take(folder, &name, number, noun(doc, &folder.lock()?, i), Took::Absent, Took::Listed);
         }
         if initialize {
-            folder.edit(|written| written.selected(&name, number, &kept.file.sha256))?;
+            let version_id = folder.lock()?.asset(&name).and_then(|held| held.version(number)).filter(|v| !v.id.is_empty()).map(|v| v.id.clone());
+            folder.edit(|written| written.selected_version(&name, number, version_id.as_deref(), &kept.file.sha256))?;
         }
         Ok((number, already))
     })
