@@ -4388,6 +4388,65 @@ impl<E> ExpertBank<E> {
         self.total_runs.fetch_add(1, Ordering::Relaxed);
         Ok(out)
     }
+
+    /// Attempt to pin every listed active expert in `layer` simultaneously on GPU and execute
+    /// `f(&[(expert_id, &E)])` so grouped MoE kernels (`strassen_moe_grouped_gemm_swiglu_bf16` /
+    /// `strassen_moe_grouped_gemm_bf16`) can dispatch all active experts in one launch.
+    ///
+    /// Returns `Ok(None)` cleanly (dropping any partial pins without error) when `expert_ids` is
+    /// empty, `ctx.is_capturing()` is `true`, or VRAM capacity cannot hold all active experts
+    /// simultaneously, allowing callers to fall back seamlessly to per-expert [`Self::with_expert`].
+    pub fn try_with_experts_pinned<R>(
+        &self,
+        ctx: &StepCtx,
+        layer: usize,
+        expert_ids: &[usize],
+        f: impl FnOnce(&[(usize, &E)]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        ctx.check_cancelled()?;
+        if expert_ids.is_empty() || ctx.is_capturing() {
+            return Ok(None);
+        }
+        let mut indices = Vec::with_capacity(expert_ids.len());
+        for &expert in expert_ids {
+            indices.push((expert, self.flat_index(layer, expert)?));
+        }
+
+        #[cfg(feature = "cuda")]
+        let active_pins = if let Some(ref bank) = self.cuda_bank {
+            let cuda = bank.engine.cuda_inner()?;
+            let stream = cuda.compute_stream();
+            let mut pins = Vec::with_capacity(indices.len());
+            for &(_, idx) in &indices {
+                match bank.regions[idx].acquire_pin(stream) {
+                    Ok(pin) => pins.push(pin),
+                    Err(_) => {
+                        drop(pins);
+                        return Ok(None);
+                    }
+                }
+            }
+            Some(pins)
+        } else {
+            None
+        };
+
+        let borrowed: Vec<(usize, &E)> = indices
+            .iter()
+            .map(|&(exp_id, idx)| (exp_id, &self.experts[idx]))
+            .collect();
+        let res = f(&borrowed);
+
+        #[cfg(feature = "cuda")]
+        if active_pins.is_some() {
+            drop(active_pins);
+        }
+
+        let out = res?;
+        self.total_runs
+            .fetch_add(indices.len() as u64, Ordering::Relaxed);
+        Ok(Some(out))
+    }
 }
 
 #[cfg(test)]

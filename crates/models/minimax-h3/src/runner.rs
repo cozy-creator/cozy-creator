@@ -20,9 +20,9 @@ use strassen::engine::{Engine, ProcessGroup};
 use strassen::QuantLane;
 use strassen::model::RunCallbacks;
 use strassen::nn::{
-    AttnSpec, Attention, GateMode, Linear, PreparedW4a8Weight, RMSNorm, RopeLayout, RopeTable,
-    UlyssesMode,
-    add_in_place, cat, copy_into, euler_step_in_place, gate_residual_in_place, silu, to_dtype,
+    AttnSpec, Attention, GateMode, Linear, LinearPrologue, PreparedW4a8Weight, RMSNorm, RopeLayout,
+    RopeTable, UlyssesMode, add_in_place, cat, copy_into, euler_step_in_place,
+    gate_residual_in_place, silu, to_dtype,
 };
 use strassen::scheduler::f32_to_bf16_bits;
 use strassen::graph::{GraphStats, StepGraph, geometry_hash};
@@ -797,6 +797,82 @@ fn gate_residual_chunk(
     Ok(())
 }
 
+/// Fused per-segment `packed_hidden[lo..hi] += gate * linear(prologue(x_chunk[lo-start..hi-start]))`
+/// using the `sm_120a` CUTLASS FP8 EVT epilogue when every overlapping segment is EVT-eligible,
+/// falling back to `linear.forward_with_prologue` + [`gate_residual_chunk`] otherwise.
+#[allow(clippy::too_many_arguments)]
+fn linear_gate_residual_chunk(
+    ctx: &StepCtx,
+    linear: &Linear,
+    x_chunk: &Tensor,
+    prologue: LinearPrologue<'_>,
+    w4a8: Option<&PreparedW4a8Weight>,
+    packed_hidden: &mut Tensor,
+    adaln_mod: Option<&Tensor>,
+    segments: &[PackedSegment],
+    range: std::ops::Range<usize>,
+    gate_slot: usize,
+) -> strassen::Result<()> {
+    let chunk_len = range.end - range.start;
+    if linear.can_use_cutlass_evt_sm120(ctx, chunk_len, packed_hidden.dtype()) {
+        let Some(am) = adaln_mod else {
+            let mut h_sub = packed_hidden.narrow(0, range.start, chunk_len)?;
+            return linear.forward_with_prologue_residual_gate_into(
+                ctx,
+                x_chunk,
+                prologue,
+                None,
+                GateMode::Linear,
+                &mut h_sub,
+            );
+        };
+        let mut any_overlap = false;
+        let mut all_evt_ok = true;
+        for seg in segments {
+            let lo = seg.start.max(range.start);
+            let hi = (seg.start + seg.len).min(range.end);
+            if lo < hi {
+                any_overlap = true;
+                if hi - lo < 16 {
+                    all_evt_ok = false;
+                    break;
+                }
+            }
+        }
+        if any_overlap && all_evt_ok {
+            for seg in segments {
+                let lo = seg.start.max(range.start);
+                let hi = (seg.start + seg.len).min(range.end);
+                if lo >= hi {
+                    continue;
+                }
+                let x_sub = x_chunk.narrow(0, lo - range.start, hi - lo)?;
+                let mut h_sub = packed_hidden.narrow(0, lo, hi - lo)?;
+                let gt = adaln_param(am, seg.t_slot, seg.tag, gate_slot)?;
+                linear.forward_with_prologue_residual_gate_into(
+                    ctx,
+                    &x_sub,
+                    prologue.clone(),
+                    Some(&gt),
+                    GateMode::Linear,
+                    &mut h_sub,
+                )?;
+            }
+            return Ok(());
+        }
+    }
+    let delta = linear.forward_with_prologue_w4a8(ctx, x_chunk, prologue, w4a8)?;
+    gate_residual_chunk(
+        ctx,
+        packed_hidden,
+        &delta,
+        adaln_mod,
+        segments,
+        range,
+        gate_slot,
+    )
+}
+
 /// Persistent Q/K/V/O buffers allocated ONLY for multi-GPU CUDA Ulysses (`world_size > 1`) so
 /// `StepCtx::no_graph(...)` can execute NCCL All-to-All between captured CUDA graph segments
 /// with fixed step-invariant VAs (0 extra VRAM on single-GPU 6 GiB runs).
@@ -980,7 +1056,9 @@ impl MinimaxH3Block {
             // so `ff_in` (`[chunk, 2*ffn_dim]`) never spikes 4-8 GiB of transient VRAM on long sequences!
             // Fuses `gate_residual(slot 2)` + `norm2_adaln(slots 3, 4)` (`cr-370`) per chunk, plus
             // direct rowwise FP8 quantization into `ff_in` on single-segment chunks when `ff_in`
-            // runs on `Fp8Rowwise` with zero active runtime LoRAs.
+            // runs on `Fp8Rowwise` with zero active runtime LoRAs, and fuses `ff_out` + SwiGLU
+            // prologue + gated residual (`slot 5`) via `strassen_cutlass_evt_sm120` on SM120/SM121
+            // FP8 rowwise (falling back cleanly to `PreparedW4a8Weight` reuse + `gate_residual_chunk`).
             // When running 2+ FFN chunks on W4A8ConvRot, unpack `ff_in` & `ff_out` once into `s_ffn`
             // scratch and reuse across all chunks (automatically discarded on scope exit, CUDA-Graph safe).
             let ffn_chunk = eff_chunk.min(8192);
@@ -1052,16 +1130,13 @@ impl MinimaxH3Block {
                         )?;
                         self.ffn.ff_in.forward_with_w4a8(cs, &n2, &ff_in_w4a8)?
                     };
-                    let ff_out = self.ffn.ff_out.forward_with_swiglu_prologue_w4a8(
+                    linear_gate_residual_chunk(
                         cs,
+                        &self.ffn.ff_out,
                         &ff0,
-                        false,
-                        &ff_out_w4a8,
-                    )?;
-                    gate_residual_chunk(
-                        cs,
+                        LinearPrologue::SwiGlu { gate_first: false },
+                        Some(&ff_out_w4a8),
                         packed_hidden,
-                        &ff_out,
                         adaln_mod,
                         segments,
                         range,

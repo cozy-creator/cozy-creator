@@ -9,7 +9,8 @@ use std::ops::Range;
 use strassen::nn::{
     Attention, AttnSpec, KvCacheOp, Linear, MoeRouting, RMSNorm, RopeLayout, RopeTable,
     UlyssesMode, add_in_place, cat, contiguous, copy_into, embedding_lookup,
-    moe_combine_scatter_add, moe_gather_rows, moe_route_topk,
+    has_moe_grouped_gemm_swiglu, moe_combine_scatter_add, moe_gather_rows,
+    moe_grouped_gemm_ptrs_bf16, moe_grouped_gemm_swiglu_ptrs_bf16, moe_route_topk,
 };
 use strassen::ctx::StepCtx;
 use strassen::tensor::{DType, Tensor};
@@ -628,26 +629,86 @@ impl HunyuanDecoderLayerDense {
         let _ = experts.prefetch(ctx, self.layer_idx, &active[..initial_prefetch]);
 
         let selected = moe_gather_rows(ctx, &x_flat, &routing.sorted_token_indices)?;
-        let mut expert_outs = Vec::with_capacity(active.len());
 
-        for (pos_in_active, &exp_id) in active.iter().enumerate() {
-            if let Some(&ahead_id) = active.get(pos_in_active + EXPERT_PREFETCH_LOOKAHEAD) {
-                let _ = experts.prefetch(ctx, self.layer_idx, &[ahead_id]);
-            }
-            let start = routing.offsets[exp_id];
-            let count = routing.counts[exp_id];
-            let x_exp = selected.narrow(0, start, count)?;
-            let y_exp = experts.with_expert(ctx, self.layer_idx, exp_id, |exp| {
-                exp.forward(ctx, &x_exp)
-            })?;
-            expert_outs.push(y_exp);
-        }
+        // Fast path: fuse all active BF16 experts' `gate_and_up_proj + SwiGLU` into ONE persistent
+        // Tensor Core launch (`strassen_moe_grouped_gemm_swiglu_bf16`, `gate_first = false` for
+        // Hunyuan-Image-3's `[up | gate]` layout) followed by ONE `strassen_moe_grouped_gemm_bf16`
+        // launch for `down_proj`, eliminating the `[total_tokens, 2*inter_dim]` HBM round-trip and
+        // per-expert kernel launch overhead whenever all active experts fit pinned in VRAM.
+        let can_use_grouped_swiglu = has_moe_grouped_gemm_swiglu(ctx)
+            && selected.dtype() == DType::Bf16
+            && active.iter().all(|&exp_id| {
+                experts.get(self.layer_idx, exp_id).is_some_and(|exp| {
+                    exp.gate_and_up_proj.is_unquantized_bf16_no_lora(ctx)
+                        && exp.down_proj.is_unquantized_bf16_no_lora(ctx)
+                        && exp.gate_and_up_proj.bias.is_none()
+                        && exp.down_proj.bias.is_none()
+                })
+            });
 
-        let all_exp_out = if expert_outs.len() == 1 {
-            expert_outs.into_iter().next().unwrap()
+        let grouped_exp_out = if can_use_grouped_swiglu {
+            experts.try_with_experts_pinned(ctx, self.layer_idx, &active, |pinned| {
+                let total_tokens = routing.num_tokens * routing.top_k;
+                let mut offsets_i32 = Vec::with_capacity(routing.num_experts + 1);
+                for &off in &routing.offsets {
+                    offsets_i32.push(i32::try_from(off).map_err(|_| {
+                        Error::Config(format!("MoE expert offset {off} overflows i32"))
+                    })?);
+                }
+                offsets_i32.push(i32::try_from(total_tokens).map_err(|_| {
+                    Error::Config(format!("MoE total_tokens {total_tokens} overflows i32"))
+                })?);
+                let expert_offsets = ctx.from_host_i32(&offsets_i32, [routing.num_experts + 1])?;
+
+                let mut gate_up_ws: Vec<Option<&WeightTensor>> = vec![None; routing.num_experts];
+                let mut down_ws: Vec<Option<&WeightTensor>> = vec![None; routing.num_experts];
+                for &(exp_id, exp) in pinned {
+                    gate_up_ws[exp_id] = Some(&exp.gate_and_up_proj.weight);
+                    down_ws[exp_id] = Some(&exp.down_proj.weight);
+                }
+                let inter_dim = pinned[0].1.down_proj.in_features;
+
+                // Hunyuan-Image-3 `gate_and_up_proj` is `[up | gate]` => `gate_first = false`.
+                let swiglu_out = moe_grouped_gemm_swiglu_ptrs_bf16(
+                    ctx,
+                    &selected,
+                    &gate_up_ws,
+                    None,
+                    &expert_offsets,
+                    inter_dim,
+                    false,
+                )?;
+                moe_grouped_gemm_ptrs_bf16(ctx, &swiglu_out, &down_ws, None, &expert_offsets, d)
+            })?
         } else {
-            let refs: Vec<&Tensor> = expert_outs.iter().collect();
-            cat(ctx, &refs, 0)?
+            None
+        };
+
+        let all_exp_out = match grouped_exp_out {
+            Some(out) => out,
+            None => {
+                let mut expert_outs = Vec::with_capacity(active.len());
+
+                for (pos_in_active, &exp_id) in active.iter().enumerate() {
+                    if let Some(&ahead_id) = active.get(pos_in_active + EXPERT_PREFETCH_LOOKAHEAD) {
+                        let _ = experts.prefetch(ctx, self.layer_idx, &[ahead_id]);
+                    }
+                    let start = routing.offsets[exp_id];
+                    let count = routing.counts[exp_id];
+                    let x_exp = selected.narrow(0, start, count)?;
+                    let y_exp = experts.with_expert(ctx, self.layer_idx, exp_id, |exp| {
+                        exp.forward(ctx, &x_exp)
+                    })?;
+                    expert_outs.push(y_exp);
+                }
+
+                if expert_outs.len() == 1 {
+                    expert_outs.into_iter().next().unwrap()
+                } else {
+                    let refs: Vec<&Tensor> = expert_outs.iter().collect();
+                    cat(ctx, &refs, 0)?
+                }
+            }
         };
 
         let mut combined = moe_combine_scatter_add(ctx, &all_exp_out, &routing)?.view([b, s, d])?;

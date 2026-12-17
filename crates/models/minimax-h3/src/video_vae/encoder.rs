@@ -8,9 +8,9 @@
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
 use strassen::nn::{
-    Conv3d, Conv3dConfig, GroupNorm, add_in_place, cat, causal_pad3d, copy_into,
+    Conv3d, Conv3dConfig, GroupNorm, add_in_place, cat, causal_pad3d, copy_into, to_layout,
 };
-use strassen::tensor::Tensor;
+use strassen::tensor::{Layout, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader};
 
 use crate::video_vae::tiling::{
@@ -248,26 +248,56 @@ impl H3ResnetBlock3d {
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let (b, t, h_dim, w_dim) = (x.dim(0)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
+        let is_ndhwc = x.layout() == Layout::Nhwc;
+        let (b, t, h_dim, w_dim) = if is_ndhwc {
+            (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?)
+        } else {
+            (x.dim(0)?, x.dim(2)?, x.dim(3)?, x.dim(4)?)
+        };
         let out_ch = self.conv2.conv.config.out_channels;
-        let out = ctx.scoped_out([b, out_ch, t, h_dim, w_dim], x.dtype(), |s, out| {
-            let h = self.norm1.forward_time_isolated(s, x, true)?;
-            let h = self
-                .conv1
-                .forward(s, &h)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
-            let h = self.norm2.forward_time_isolated(s, &h, true)?;
-            let mut h = self
-                .conv2
-                .forward(s, &h)
-                .map_err(|e| strassen::Error::Config(e.to_string()))?;
-            let residual = match &self.conv_shortcut {
-                Some(sc) => sc.forward(s, x)?,
-                None => x.clone(),
-            };
-            add_in_place(s, &mut h, &residual)?;
-            copy_into(s, &h, out)
-        })?;
+        let out_shape = if is_ndhwc {
+            [b, t, h_dim, w_dim, out_ch]
+        } else {
+            [b, out_ch, t, h_dim, w_dim]
+        };
+        let out = ctx
+            .scoped_out(out_shape, x.dtype(), |s, out| {
+                // Fused per-frame GroupNorm + SiLU + causal 3D pad (zero temporal front + reflect
+                // spatial) via `comfy-kitchen` `ops/group_norm_pad3d.cu` on CUDA (NDHWC out), with
+                // exact NCDHW fallback on CPU/F32/older sidecars.
+                let h = self.norm1.forward_silu_causal_pad3d(
+                    s,
+                    x,
+                    self.conv1.pad_t_left,
+                    self.conv1.spatial_pad,
+                    true,
+                    false,
+                )?;
+                let h = self.conv1.conv.forward(s, &h)?;
+                let h = self.norm2.forward_silu_causal_pad3d(
+                    s,
+                    &h,
+                    self.conv2.pad_t_left,
+                    self.conv2.spatial_pad,
+                    true,
+                    false,
+                )?;
+                let h = self.conv2.conv.forward(s, &h)?;
+                let mut h = if is_ndhwc && h.layout() != Layout::Nhwc {
+                    to_layout(s, &h, Layout::Nhwc)?
+                } else if !is_ndhwc && h.layout() == Layout::Nhwc {
+                    to_layout(s, &h, Layout::Nchw)?.with_layout(x.layout())
+                } else {
+                    h
+                };
+                let residual = match &self.conv_shortcut {
+                    Some(sc) => sc.forward(s, x)?,
+                    None => x.clone(),
+                };
+                add_in_place(s, &mut h, &residual)?;
+                copy_into(s, &h, out)
+            })?
+            .with_layout(x.layout());
         Ok(out)
     }
 }
@@ -489,17 +519,37 @@ impl H3VaeEncoder {
                     .conv_in
                     .forward(s, x)
                     .map_err(|e| strassen::Error::Config(e.to_string()))?;
+                // Stay in NDHWC end-to-end across every ResNet block, Downsampler, `norm_out +
+                // conv_out`, and `quant_conv` whenever `comfy-kitchen` `group_norm_pad3d` is active
+                // on CUDA, eliminating all per-block NCDHW<->NDHWC transposes.
+                if w.norm_out.can_use_ck_group_norm_pad3d(s, h.dtype())
+                    && w.down_blocks.iter().all(|blk| {
+                        blk.resnets.iter().all(|r| {
+                            r.norm1.can_use_ck_group_norm_pad3d(s, h.dtype())
+                                && r.norm2.can_use_ck_group_norm_pad3d(s, h.dtype())
+                        })
+                    })
+                {
+                    h = to_layout(s, &h, Layout::Nhwc)?;
+                }
                 for block in &w.down_blocks {
                     h = block
                         .forward(s, &h)
                         .map_err(|e| strassen::Error::Config(e.to_string()))?;
                 }
-                h = w.norm_out.forward_time_isolated(s, &h, true)?;
-                h = w
-                    .conv_out
-                    .forward(s, &h)
-                    .map_err(|e| strassen::Error::Config(e.to_string()))?;
-                let q = w.quant_conv.forward(s, &h)?;
+                h = w.norm_out.forward_silu_causal_pad3d(
+                    s,
+                    &h,
+                    w.conv_out.pad_t_left,
+                    w.conv_out.spatial_pad,
+                    true,
+                    false,
+                )?;
+                h = w.conv_out.conv.forward(s, &h)?;
+                let mut q = w.quant_conv.forward(s, &h)?;
+                if q.layout() == Layout::Nhwc {
+                    q = to_layout(s, &q, Layout::Nchw)?.with_layout(Layout::Contiguous);
+                }
                 let mut out_p = s.alloc_persistent(q.dim_vec(), q.dtype())?;
                 copy_into(s, &q, &mut out_p)?;
                 Ok(out_p)

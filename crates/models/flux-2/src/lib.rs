@@ -37,7 +37,7 @@ use strassen::internal::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::nn::{
-    self, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeTable,
+    self, AttnSpec, Attention, GateMode, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeTable,
 };
 use strassen::scheduler::{FlowScheduleKind, build_schedule};
 use strassen::adapter::{
@@ -664,10 +664,20 @@ impl Flux2DoubleBlock {
                 .view([s_total, d])?;
 
             s.scope(|in_s| {
-                let io = self.to_out.forward(in_s, &attn_out.narrow(0, txt_tokens, img_tokens)?)?;
-                nn::gate_residual_in_place(in_s, &mut img, &io, Some(&im[2]))?;
-                let to = self.to_add_out.forward(in_s, &attn_out.narrow(0, 0, txt_tokens)?)?;
-                nn::gate_residual_in_place(in_s, &mut txt, &to, Some(&tm[2]))
+                self.to_out.forward_residual_gate_into(
+                    in_s,
+                    &attn_out.narrow(0, txt_tokens, img_tokens)?,
+                    Some(&im[2]),
+                    GateMode::Linear,
+                    &mut img,
+                )?;
+                self.to_add_out.forward_residual_gate_into(
+                    in_s,
+                    &attn_out.narrow(0, 0, txt_tokens)?,
+                    Some(&tm[2]),
+                    GateMode::Linear,
+                    &mut txt,
+                )
             })
         })?;
 
@@ -682,12 +692,14 @@ impl Flux2DoubleBlock {
                     eps: NORM_EPS,
                 },
             )?;
-            let o_img = self.ff_out.forward_with_prologue(
+            self.ff_out.forward_with_prologue_residual_gate_into(
                 s,
                 &h_img,
                 LinearPrologue::SwiGlu { gate_first: true },
-            )?;
-            nn::gate_residual_in_place(s, &mut img, &o_img, Some(&im[5]))
+                Some(&im[5]),
+                GateMode::Linear,
+                &mut img,
+            )
         })?;
         ctx.scope(|s| {
             let h_txt = self.ff_ctx_in.forward_with_prologue(
@@ -699,12 +711,14 @@ impl Flux2DoubleBlock {
                     eps: NORM_EPS,
                 },
             )?;
-            let o_txt = self.ff_ctx_out.forward_with_prologue(
+            self.ff_ctx_out.forward_with_prologue_residual_gate_into(
                 s,
                 &h_txt,
                 LinearPrologue::SwiGlu { gate_first: true },
-            )?;
-            nn::gate_residual_in_place(s, &mut txt, &o_txt, Some(&tm[5]))
+                Some(&tm[5]),
+                GateMode::Linear,
+                &mut txt,
+            )
         })
     }
 }
@@ -798,8 +812,13 @@ impl Flux2SingleBlock {
             })?;
             let mut mlp_dst = concat.narrow(1, d, ff)?;
             nn::swiglu_into(s, &qkv_mlp.narrow(1, 3 * d, 2 * ff)?, true, &mut mlp_dst)?;
-            let out = self.to_out.forward(s, &concat)?;
-            nn::gate_residual_in_place(s, joint_hidden, &out, Some(&sm[2]))
+            self.to_out.forward_residual_gate_into(
+                s,
+                &concat,
+                Some(&sm[2]),
+                GateMode::Linear,
+                joint_hidden,
+            )
         })
     }
 }

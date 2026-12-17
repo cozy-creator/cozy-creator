@@ -1016,7 +1016,8 @@ pub fn snake_beta(
 }
 
 /// 4-for-1 H3 Video/Image VAE asymmetric reflect spatial pad `(pad_l, pad_r, pad_t, pad_b)` +
-/// causal zero temporal prepend `pad_t_left` on 5D `[N, C, T, H, W]` (supports both BF16 & FP32).
+/// causal zero temporal prepend `pad_t_left` on 5D `[N, C, T, H, W]` (NCDHW) or
+/// `[N, T, H, W, C]` (`Layout::Nhwc`, using `comfy-kitchen` pad-only `ck_group_norm_pad3d` on CUDA).
 pub fn causal_pad3d(
     ctx: &StepCtx,
     x: &Tensor,
@@ -1026,11 +1027,16 @@ pub fn causal_pad3d(
     x.validate_live()?;
     if x.ndim() != 5 {
         return Err(Error::Config(format!(
-            "nn::causal_pad3d expects 5D [N, C, T, H, W] input, got shape {:?}",
+            "nn::causal_pad3d expects 5D [N, C, T, H, W] or NDHWC [N, T, H, W, C] input, got shape {:?}",
             x.shape()
         )));
     }
-    let (n, c, t_in, h_in, w_in) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?);
+    let is_ndhwc = x.layout() == Layout::Nhwc;
+    let (n, c, t_in, h_in, w_in) = if is_ndhwc {
+        (x.dim(0)?, x.dim(4)?, x.dim(1)?, x.dim(2)?, x.dim(3)?)
+    } else {
+        (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?, x.dim(4)?)
+    };
     let (pad_l, pad_r, pad_t, pad_b) = spatial_pad;
     if (pad_l > 0 && pad_l >= w_in)
         || (pad_r > 0 && pad_r >= w_in)
@@ -1041,10 +1047,95 @@ pub fn causal_pad3d(
             "nn::causal_pad3d reflect pad {spatial_pad:?} must be strictly less than spatial dims (H={h_in}, W={w_in})"
         )));
     }
-    let x_c = contiguous(ctx, x)?;
     let t_out = t_in + pad_t_left;
     let h_out = h_in + pad_t + pad_b;
     let w_out = w_in + pad_l + pad_r;
+
+    if is_ndhwc {
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() && matches!(x.dtype(), DType::Fp16 | DType::Bf16) {
+            let cuda = ctx.engine().cuda_inner()?;
+            if cuda.ops().has_ck_group_norm_pad3d()
+                && n > 0
+                && c > 0
+                && t_in > 0
+                && h_in > 0
+                && w_in > 0
+                && c.is_multiple_of(8)
+                && c <= 2048
+                && (n as i64) * (t_out as i64) <= 65_535
+                && let (
+                    Ok(n_i),
+                    Ok(c_i),
+                    Ok(t_i),
+                    Ok(h_i),
+                    Ok(w_i),
+                    Ok(pl_i),
+                    Ok(pr_i),
+                    Ok(pt_i),
+                    Ok(pb_i),
+                    Ok(pf_i),
+                ) = (
+                    i32::try_from(n),
+                    i32::try_from(c),
+                    i32::try_from(t_in),
+                    i32::try_from(h_in),
+                    i32::try_from(w_in),
+                    i32::try_from(pad_l),
+                    i32::try_from(pad_r),
+                    i32::try_from(pad_t),
+                    i32::try_from(pad_b),
+                    i32::try_from(pad_t_left),
+                )
+            {
+                let dtype_code = if x.dtype() == DType::Fp16 { 1 } else { 2 };
+                return ctx
+                    .scoped_out([n, t_out, h_out, w_out, c], x.dtype(), |s, out| {
+                        let x_c = contiguous(s, x)?;
+                        // Resolve all VAs strictly AFTER all scratch allocations!
+                        let x_va = cuda.resolve_va(&x_c)?;
+                        let out_va = cuda.resolve_va(out)?;
+                        cuda.ops().ck_group_norm_pad3d(
+                            x_va,
+                            None,
+                            None,
+                            out_va,
+                            None,
+                            0,
+                            None,
+                            n_i,
+                            c_i,
+                            t_i,
+                            h_i,
+                            w_i,
+                            1,
+                            0.0,
+                            pl_i,
+                            pr_i,
+                            pt_i,
+                            pb_i,
+                            pf_i,
+                            false,
+                            false,
+                            (w_in * c) as i64,
+                            dtype_code,
+                            cuda.compute_stream(),
+                        )
+                    })
+                    .map(|t| t.with_layout(Layout::Nhwc));
+            }
+        }
+        return ctx
+            .scoped_out([n, t_out, h_out, w_out, c], x.dtype(), |s, out| {
+                let x_ncdhw = to_layout(s, x, Layout::Nchw)?;
+                let padded_ncdhw = causal_pad3d(s, &x_ncdhw, pad_t_left, spatial_pad)?;
+                let padded_ndhwc = to_layout(s, &padded_ncdhw, Layout::Nhwc)?;
+                copy_into(s, &padded_ndhwc, out)
+            })
+            .map(|t| t.with_layout(Layout::Nhwc));
+    }
+
+    let x_c = contiguous(ctx, x)?;
     let out = ctx.alloc([n, c, t_out, h_out, w_out], x_c.dtype())?;
 
     #[cfg(feature = "cuda")]
@@ -2192,6 +2283,82 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
             }
 
             let permuted = x_c.permute(&[0, 3, 1, 2])?;
+            let vals = ctx.engine().read_tensor_f32_cpu(&permuted)?;
+            ctx.engine().write_tensor_f32_cpu(&out, &vals)?;
+            Ok(out)
+        }
+        (Layout::Nchw | Layout::Contiguous, Layout::Nhwc) if x.ndim() == 5 => {
+            let x_c = contiguous(ctx, x)?;
+            let (n, c, t, h, w) = (x_c.dim(0)?, x_c.dim(1)?, x_c.dim(2)?, x_c.dim(3)?, x_c.dim(4)?);
+            #[cfg(feature = "cuda")]
+            if ctx.engine().is_cuda() {
+                let cuda = ctx.engine().cuda_inner()?;
+                if x_c.dtype() == DType::Bf16
+                    && let Some(conv_ops) = cuda.conv_vae_ops()
+                {
+                    let out = ctx
+                        .alloc([n, t, h, w, c], x_c.dtype())?
+                        .with_layout(Layout::Nhwc);
+                    conv_ops.nchw_to_nhwc_bf16(
+                        cuda.resolve_va(&x_c)?,
+                        cuda.resolve_va(&out)?,
+                        n,
+                        c,
+                        t * h * w,
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(out);
+                }
+                return Ok(
+                    contiguous(ctx, &x_c.permute(&[0, 2, 3, 4, 1])?)?.with_layout(Layout::Nhwc),
+                );
+            }
+            let permuted = x_c.permute(&[0, 2, 3, 4, 1])?;
+            #[cfg(feature = "metal")]
+            if ctx.engine().is_metal() {
+                return Ok(contiguous(ctx, &permuted)?.with_layout(Layout::Nhwc));
+            }
+            let out = ctx
+                .alloc([n, t, h, w, c], x_c.dtype())?
+                .with_layout(Layout::Nhwc);
+            let vals = ctx.engine().read_tensor_f32_cpu(&permuted)?;
+            ctx.engine().write_tensor_f32_cpu(&out, &vals)?;
+            Ok(out)
+        }
+        (Layout::Nhwc | Layout::Contiguous, Layout::Nchw) if x.ndim() == 5 => {
+            let x_c = contiguous(ctx, x)?;
+            let (n, t, h, w, c) = (x_c.dim(0)?, x_c.dim(1)?, x_c.dim(2)?, x_c.dim(3)?, x_c.dim(4)?);
+            #[cfg(feature = "cuda")]
+            if ctx.engine().is_cuda() {
+                let cuda = ctx.engine().cuda_inner()?;
+                if x_c.dtype() == DType::Bf16
+                    && let Some(conv_ops) = cuda.conv_vae_ops()
+                {
+                    let out = ctx
+                        .alloc([n, c, t, h, w], x_c.dtype())?
+                        .with_layout(Layout::Nchw);
+                    conv_ops.nhwc_to_nchw_bf16(
+                        cuda.resolve_va(&x_c)?,
+                        cuda.resolve_va(&out)?,
+                        n,
+                        c,
+                        t * h * w,
+                        cuda.compute_stream(),
+                    )?;
+                    return Ok(out);
+                }
+                return Ok(
+                    contiguous(ctx, &x_c.permute(&[0, 4, 1, 2, 3])?)?.with_layout(Layout::Nchw),
+                );
+            }
+            let permuted = x_c.permute(&[0, 4, 1, 2, 3])?;
+            #[cfg(feature = "metal")]
+            if ctx.engine().is_metal() {
+                return Ok(contiguous(ctx, &permuted)?.with_layout(Layout::Nchw));
+            }
+            let out = ctx
+                .alloc([n, c, t, h, w], x_c.dtype())?
+                .with_layout(Layout::Nchw);
             let vals = ctx.engine().read_tensor_f32_cpu(&permuted)?;
             ctx.engine().write_tensor_f32_cpu(&out, &vals)?;
             Ok(out)

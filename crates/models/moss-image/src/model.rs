@@ -565,10 +565,14 @@ impl MossDiTBlock {
                     )
                 },
             )?;
-            let mlp = self
-                .ffn_down
-                .forward_with_prologue(block_s, &up_gate, LinearPrologue::SiTU)?;
-            nn::gate_residual_in_place(block_s, hidden, &mlp, Some(&m[5]))
+            self.ffn_down.forward_with_prologue_residual_gate_into(
+                block_s,
+                &up_gate,
+                LinearPrologue::SiTU,
+                Some(&m[5]),
+                GateMode::Linear,
+                hidden,
+            )
         })
     }
 
@@ -740,10 +744,14 @@ impl MossDiTBlock {
                     )
                 },
             )?;
-            let mlp = self
-                .ffn_down
-                .forward_with_prologue(block_s, &up_gate, LinearPrologue::SiTU)?;
-            nn::gate_residual_in_place(block_s, joint_packed, &mlp, Some(&m[5]))
+            self.ffn_down.forward_with_prologue_residual_gate_into(
+                block_s,
+                &up_gate,
+                LinearPrologue::SiTU,
+                Some(&m[5]),
+                GateMode::Linear,
+                joint_packed,
+            )
         })
     }
 }

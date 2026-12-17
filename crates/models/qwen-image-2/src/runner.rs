@@ -13,9 +13,9 @@ use strassen::engine::Engine;
 use strassen::QuantLane;
 use strassen::model::RunCallbacks;
 use strassen::nn::{
-    AttnSpec, Attention, GateMode, KvCacheOp, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
-    cat, copy_into, euler_step_in_place, gate_residual_in_place_with_mode, gelu_tanh, silu,
-    to_dtype,
+    AttnSpec, Attention, GateMode, KvCacheOp, LayerNorm, Linear, LinearPrologue, RMSNorm,
+    RopeLayout, RopeTable, cat, copy_into, euler_step_in_place, gate_residual_in_place_with_mode,
+    gelu_tanh, silu, to_dtype,
 };
 use strassen::internal::ops::{AttnBackend, BenchWeightLane};
 use strassen::scheduler::f32_to_bf16_bits;
@@ -574,16 +574,27 @@ impl QwenImage2Block {
                         .with_kv_cache(KvCacheOp::StaticPrefix { k_prefix, v_prefix }),
                 )?
                 .view([t_len, self.hidden_dim])?;
-            let proj = self.to_out.forward(s, &attn_out)?;
-            gate_residual_in_place_with_mode(s, h_target, &proj, Some(&m.gate1_t), GateMode::Tanh)?;
+            self.to_out.forward_residual_gate_into(
+                s,
+                &attn_out,
+                Some(&m.gate1_t),
+                GateMode::Tanh,
+                h_target,
+            )?;
 
             let n2 = ln.forward_adaln_opt(s, h_target, None, &m.scale2_t)?;
             let prep_mlp =
                 Linear::prepare_int8_input(s, &n2, &[&self.gate_layer, &self.mlp_proj])?;
             let gate = self.gate_layer.forward_prepared(s, &prep_mlp)?;
             let up = self.mlp_proj.forward_prepared(s, &prep_mlp)?;
-            let mlp = self.mlp_out.forward_swiglu_split(s, &gate, &up)?;
-            gate_residual_in_place_with_mode(s, h_target, &mlp, Some(&m.gate2_t), GateMode::Tanh)
+            self.mlp_out.forward_with_prologue_residual_gate_into(
+                s,
+                &gate,
+                LinearPrologue::SwiGluSplit { up: &up },
+                Some(&m.gate2_t),
+                GateMode::Tanh,
+                h_target,
+            )
         })
     }
 }

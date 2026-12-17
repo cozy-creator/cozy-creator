@@ -13,7 +13,10 @@ use crate::v1::ctx::StepCtx;
 use crate::v1::nn::norm::{LayerNorm, RMSNorm};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::v1::nn::ops::{cat, copy_into};
-use crate::v1::nn::ops::{contiguous, gelu_tanh, silu, situ, swiglu, swiglu_split};
+use crate::v1::nn::ops::{
+    GateMode, contiguous, gate_residual_in_place_with_mode, gelu_tanh, silu, situ, swiglu,
+    swiglu_split,
+};
 use crate::v1::tensor::{DType, Tensor};
 #[cfg(feature = "cuda")]
 use crate::v1::weights::is_row_concatenable_lane;
@@ -1169,6 +1172,288 @@ impl Linear {
         let out_shape = self.validated_out_shape(x, &prologue)?;
         ctx.scoped_out(out_shape, x.dtype(), |s, out| {
             self.forward_with_prologue_w4a8_into(s, x, prologue, w4a8, out)
+        })
+    }
+
+    /// Whether this [`Linear`] executes as a single contiguous unquantized BF16 weight with no
+    /// active runtime LoRA deltas (eligible for grouped BF16 MoE GEMM dispatch).
+    #[inline]
+    pub fn is_unquantized_bf16_no_lora(&self, ctx: &StepCtx) -> bool {
+        if self.weight.dtype != DType::Bf16
+            || self.weight.concat_info().is_some()
+            || self.bias.as_ref().is_some_and(|b| b.dtype != DType::Bf16)
+            || self.has_active_loras(ctx.loras())
+        {
+            return false;
+        }
+        #[cfg(feature = "cuda")]
+        if ctx.engine().is_cuda() {
+            let arch = ctx.engine().arch();
+            return self.resolved_effective_lane(ctx.quant_policy(), arch) == Some(QuantLane::Bf16);
+        }
+        true
+    }
+
+    /// Whether this [`Linear`] can execute its FP8 E4M3 rowwise GEMM + residual/gate epilogue
+    /// via the native CUTLASS 4.x `sm_120a` EVT kernel (`strassen_cutlass_fp8_gemm_evt_res_gate_sm120`)
+    /// for `(rows, out_dtype)`.
+    #[inline]
+    pub fn can_use_cutlass_evt_sm120(
+        &self,
+        ctx: &StepCtx,
+        rows: usize,
+        out_dtype: DType,
+    ) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            if !ctx.engine().is_cuda() {
+                return false;
+            }
+            let arch = ctx.engine().arch();
+            if !matches!(
+                arch,
+                crate::kernels::SmArch::Sm120 | crate::kernels::SmArch::Sm121
+            ) {
+                return false;
+            }
+            let Ok(cuda) = ctx.engine().cuda_inner() else {
+                return false;
+            };
+            if !cuda.ops().has_cutlass_fp8_gemm_evt_sm120() || !cuda.ops().has_fp8_quantize() {
+                return false;
+            }
+            if self.resolved_effective_lane(ctx.quant_policy(), arch) != Some(QuantLane::Fp8Rowwise)
+            {
+                return false;
+            }
+            if self.has_active_loras(ctx.loras()) {
+                return false;
+            }
+            if !matches!(out_dtype, DType::Bf16 | DType::Fp16) {
+                return false;
+            }
+            if self.bias.as_ref().is_some_and(|b| b.dtype != out_dtype) {
+                return false;
+            }
+            let k = self.in_features;
+            let n = self.out_features;
+            rows >= 16
+                && k > 0
+                && k.is_multiple_of(16)
+                && k <= 32_768
+                && n > 0
+                && n.is_multiple_of(16)
+                && rows <= i32::MAX as usize
+                && k <= i32::MAX as usize
+                && n <= i32::MAX as usize
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (ctx, rows, out_dtype);
+            false
+        }
+    }
+
+    /// Execute `residual_in_out += gate_eff * (x @ W^T + bias?)` in-place, fusing the residual
+    /// addition and optional per-channel `[N]` linear or `tanh` gate directly into the CUTLASS 4.x
+    /// `sm_120a` FP8 rowwise EVT epilogue when eligible, and falling back cleanly to
+    /// `self.forward` + [`gate_residual_in_place_with_mode`] on every other GPU, lane, or shape.
+    pub fn forward_residual_gate_into(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        gate: Option<&Tensor>,
+        gate_mode: GateMode,
+        residual_in_out: &mut Tensor,
+    ) -> Result<()> {
+        self.forward_with_prologue_residual_gate_into(
+            ctx,
+            x,
+            LinearPrologue::None,
+            gate,
+            gate_mode,
+            residual_in_out,
+        )
+    }
+
+    /// Execute `residual_in_out += gate_eff * (prologue(x) @ W^T + bias?)` in-place, fusing BOTH
+    /// supported activation prologues (into `fp8_quantize`) AND residual+gate epilogue (into
+    /// `strassen_cutlass_fp8_gemm_evt_res_gate_sm120`) on `sm_120`/`sm_121` FP8 rowwise lanes,
+    /// with an exact fallback to `self.forward_with_prologue` + [`gate_residual_in_place_with_mode`].
+    pub fn forward_with_prologue_residual_gate_into(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        prologue: LinearPrologue<'_>,
+        gate: Option<&Tensor>,
+        gate_mode: GateMode,
+        residual_in_out: &mut Tensor,
+    ) -> Result<()> {
+        x.validate_live()?;
+        residual_in_out.validate_live()?;
+        if let Some(g) = gate {
+            g.validate_live()?;
+        }
+        let expected_out = self.validated_out_shape(x, &prologue)?;
+        if residual_in_out.shape() != expected_out.as_slice() {
+            return Err(Error::Config(format!(
+                "Linear {:?} forward_residual_gate_into residual shape mismatch: expected {:?}, got {:?}",
+                self.name(),
+                expected_out.as_slice(),
+                residual_in_out.shape()
+            )));
+        }
+        if residual_in_out.dtype() != x.dtype() {
+            return Err(Error::Config(format!(
+                "Linear {:?} forward_residual_gate_into dtype mismatch: x={}, residual={}",
+                self.name(),
+                x.dtype(),
+                residual_in_out.dtype()
+            )));
+        }
+
+        #[cfg(feature = "cuda")]
+        if self.try_forward_cutlass_evt_sm120_into(
+            ctx,
+            x,
+            &prologue,
+            gate,
+            gate_mode,
+            residual_in_out,
+        )? {
+            return Ok(());
+        }
+
+        ctx.scope(|s| {
+            let y = self.forward_with_prologue(s, x, prologue)?;
+            gate_residual_in_place_with_mode(s, residual_in_out, &y, gate, gate_mode)
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn try_forward_cutlass_evt_sm120_into(
+        &self,
+        ctx: &StepCtx,
+        x: &Tensor,
+        prologue: &LinearPrologue<'_>,
+        gate: Option<&Tensor>,
+        gate_mode: GateMode,
+        residual_in_out: &mut Tensor,
+    ) -> Result<bool> {
+        let k = self.in_features;
+        let n = self.out_features;
+        let m = residual_in_out.numel() / n;
+        if !self.can_use_cutlass_evt_sm120(ctx, m, residual_in_out.dtype())
+            || !residual_in_out.is_contiguous()
+        {
+            return Ok(false);
+        }
+        // `strassen_cutlass_fp8_gemm_evt_res_gate_sm120` broadcasts a single `[N]` gate row across
+        // all `M` rows; fall back cleanly for per-batch (`B > 1`) or per-token gates.
+        if let Some(g) = gate
+            && (g.dtype() != residual_in_out.dtype() || g.numel() != n)
+        {
+            return Ok(false);
+        }
+
+        let cuda = ctx.engine().cuda_inner()?;
+        let Some((w_va, Some(ws_w_va))) =
+            self.resolve_weight_and_scale_vas_cuda(cuda, QuantLane::Fp8Rowwise)?
+        else {
+            return Ok(false);
+        };
+        if !w_va.is_multiple_of(16) {
+            return Ok(false);
+        }
+
+        let out_half = residual_in_out.dtype() == DType::Fp16;
+        let tanh_gate = gate.is_some() && gate_mode == GateMode::Tanh;
+        let m_i32 = m as i32;
+        let n_i32 = n as i32;
+        let k_i32 = k as i32;
+        let ws_bytes = cuda.ops().cutlass_fp8_gemm_evt_workspace_bytes(
+            m_i32, n_i32, k_i32, out_half, true, tanh_gate,
+        )?;
+
+        ctx.scope(|s| {
+            let can_fuse_quant_prologue =
+                can_fuse_quant_prologue_for_lane(QuantLane::Fp8Rowwise, prologue);
+            let x_for_gemm = if can_fuse_quant_prologue {
+                contiguous(s, x)?
+            } else {
+                apply_prologue_tensor(s, x, prologue.clone())?
+            };
+            // Allocate EVERY scratch buffer strictly BEFORE calling `build_cozy_int8_prologue` or
+            // resolving any VA so geometric scratch slab growth cannot leave a stale `CuDevicePtr`.
+            let q_act = s.alloc([m, k], DType::Fp8E4m3)?;
+            let act_scales = s.alloc([m], DType::F32)?;
+            let gate_c = match gate {
+                Some(g) => Some(contiguous(s, g)?),
+                None => None,
+            };
+            let ws_buf = if ws_bytes > 0 {
+                Some(s.alloc([ws_bytes], DType::U8)?)
+            } else {
+                None
+            };
+            let quant_prologue_opt = if can_fuse_quant_prologue {
+                build_cozy_int8_prologue(s, cuda, prologue, m, k)?
+            } else {
+                None
+            };
+
+            let x_va = cuda.resolve_va(&x_for_gemm)?;
+            let q_va = cuda.resolve_va(&q_act)?;
+            let as_va = cuda.resolve_va(&act_scales)?;
+            let res_va = cuda.resolve_va(residual_in_out)?;
+            if !(q_va | w_va | res_va).is_multiple_of(16) {
+                return Ok(false);
+            }
+            let gate_va = match &gate_c {
+                Some(g) => Some(cuda.resolve_va(g)?),
+                None => None,
+            };
+            let bias_va = match &self.bias {
+                Some(b) => Some(cuda.resolve_va(b.as_tensor())?),
+                None => None,
+            };
+            let ws_va = match &ws_buf {
+                Some(ws) => Some(cuda.resolve_va(ws)?),
+                None => None,
+            };
+
+            cuda.ops().fp8_quantize(
+                x_va,
+                x_for_gemm.dtype() == DType::Fp16,
+                q_va,
+                as_va,
+                m_i32,
+                k_i32,
+                quant_prologue_opt.as_ref().map(|p| &p.c),
+                cuda.compute_stream(),
+            )?;
+            cuda.ops().cutlass_fp8_gemm_evt_res_gate_sm120(
+                q_va,
+                w_va,
+                Some(as_va),
+                Some(ws_w_va),
+                bias_va,
+                gate_va,
+                Some(res_va),
+                res_va,
+                n as i64,
+                n as i64,
+                out_half,
+                tanh_gate,
+                m_i32,
+                n_i32,
+                k_i32,
+                s.engine().sm_count(),
+                ws_va,
+                ws_bytes,
+                cuda.compute_stream(),
+            )?;
+            Ok(true)
         })
     }
 

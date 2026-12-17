@@ -1188,6 +1188,36 @@ impl StepCtx {
         Tensor::from_persistent(handle, shape, DType::I32)
     }
 
+    /// Upload a host `u64` device-pointer / index table into a stream-ordered persistent `I64`
+    /// tensor; rejected loudly while CUDA graph capture is active.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn from_host_u64(&self, data: &[u64], shape: impl IntoShape) -> Result<Tensor> {
+        self.reject_if_capturing("from_host_u64")?;
+        let shape = shape.into_shape()?;
+        let expected_elems = shape.numel()?;
+        if data.len() != expected_elems {
+            return Err(Error::Config(format!(
+                "from_host_u64 length {} does not match shape {:?} ({expected_elems} elems)",
+                data.len(),
+                shape.as_slice()
+            )));
+        }
+        let mut bytes = Vec::with_capacity(data.len() * 8);
+        for &v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.record_host_transfer();
+        let id = self.next_persistent_id.fetch_add(1, Ordering::Relaxed);
+        let backing = self.engine.upload_persistent_bytes(&bytes)?;
+        let handle = Arc::new(PersistentHandle::with_backing(
+            id,
+            bytes.len(),
+            None,
+            backing,
+        ));
+        Tensor::from_persistent(handle, shape, DType::I64)
+    }
+
     /// Upload a host F32 slice encoded as BF16 into a device/engine-backed persistent tensor.
     pub fn from_host_f32_as_bf16(&self, data: &[f32], shape: impl IntoShape) -> Result<Tensor> {
         let shape = shape.into_shape()?;
