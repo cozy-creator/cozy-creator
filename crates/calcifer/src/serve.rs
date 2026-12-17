@@ -63,13 +63,15 @@ pub fn main_with_home(explicit_home: Option<PathBuf>) -> ExitCode {
     let pre_warnings = match ::api::env::sanitize_daemon_process("calcifer", false) {
         Ok(warnings) => warnings,
         Err(error) => {
-            eprintln!("{error}");
             let fallback_home = explicit_home
                 .as_deref()
                 .map(Home::at)
                 .or_else(|| std::env::home_dir().map(|u| Home::under(&u)));
-            if let Some(home) = fallback_home {
-                let _ = refuse(&home, error);
+            match fallback_home {
+                Some(home) => {
+                    let _ = refuse(&home, error);
+                }
+                None => emit_refusal_stderr(&error),
             }
             return ExitCode::FAILURE;
         }
@@ -121,7 +123,10 @@ pub fn main_with_home(explicit_home: Option<PathBuf>) -> ExitCode {
                 .or_else(|| std::env::home_dir().map(|u| Home::under(&u)));
             match fallback_home {
                 Some(home) => Err(refuse(&home, error)),
-                None => Err(error),
+                None => {
+                    emit_refusal_stderr(&error);
+                    Err(error)
+                }
             }
         }
     };
@@ -195,9 +200,42 @@ fn runtime(_loaded: &Loaded) -> Result<tokio::runtime::Runtime, Error> {
         .map_err(|e| Error::new(Kind::Internal, "calcifer_runtime", e.to_string()))
 }
 
+/// Error codes whose message and remedy never contain project paths or secrets and are therefore
+/// safe to print directly to `stderr` (for `journalctl --user -u cozy-calcifer`).
+fn is_safe_startup_diagnostic(code: &str) -> bool {
+    code.starts_with("config_")
+        || matches!(
+            code,
+            "use_ssh_requires_dev_mode"
+                | "no_home"
+                | "calcifer_port"
+                | "calcifer_development_web"
+                | "calcifer_home"
+                | "calcifer_working_directory"
+                | "calcifer_runtime"
+                | "calcifer_health"
+                | "calcifer_service"
+                | "calcifer_store"
+        )
+}
+
+fn emit_refusal_stderr(error: &Error) {
+    if is_safe_startup_diagnostic(&error.code) {
+        eprintln!("calcifer could not start ({}): {}", error.code, error.message);
+        if let Some(remedy) = error.remedy.as_deref().filter(|r| !r.is_empty()) {
+            eprintln!("remedy: {remedy}");
+        }
+    } else {
+        eprintln!("calcifer could not start ({}); run `cozy doctor`", error.code);
+    }
+}
+
 /// Logs why Calcifer cannot start (`<cache_dir>/logs/health.log`) and leaves it in
 /// `<runtime_dir>/refused.json` for the CLI: the failed step's code as its cause, never its message.
+/// Always writes an actionable non-secret diagnostic to `stderr` so service logs never show a
+/// silent exit-1 failure.
 fn refuse(home: &Home, error: Error) -> Error {
+    emit_refusal_stderr(&error);
     crate::health::service_health(crate::health::HealthEvent::StartRefused);
     // Its code only (a message may name a project: health.rs, never project detail).
     error!(target: "cozy.service_health", code = %error.code, "Calcifer could not start");

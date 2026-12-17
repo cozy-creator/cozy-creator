@@ -461,12 +461,24 @@ class Bridge {
           }
           const at = event.heads ?? []
           const heads: Record<string, string[]> = Object.fromEntries(at.length ? filteredRows.map((asset) => [asset.name, at]) : [])
-          const headState = event.state ? ({ ...event.state } as Project) : undefined
-          if (state) {
+          const needsAssetFetch = Boolean(event.assets?.length && event.rows == null)
+          const needsHeadFetch = Boolean(event.head && event.state == null)
+          const inlineCursor = needsAssetFetch || needsHeadFetch ? null : event.cursor
+          if (state && (filteredRows.length || gone.length || event.state != null || inlineCursor)) {
             this.queries.setQueryData<Project>(["project", event.id], (prev) =>
-              prev && { ...withAssets(prev, filteredRows, gone, headState, heads, event.cursor), began },
+              prev && {
+                ...withAssets(
+                  prev,
+                  filteredRows,
+                  gone,
+                  event.state ? { ...event.state, ...(prev.entities !== undefined ? { entities: prev.entities } : {}) } : undefined,
+                  heads,
+                  inlineCursor,
+                ),
+                began,
+              },
             )
-            if (event.cursor) this.stream.setCursor(event.id, event.cursor)
+            if (inlineCursor) this.stream.setCursor(event.id, inlineCursor)
           }
           if (event.canvas) {
             this.canvases.get(event.id)?.applyRows(event.canvas, event.canvas_seq ?? 0)
@@ -481,6 +493,13 @@ class Bridge {
             for (const sha256 of event.thumbs) {
               heardThumb({ type: "thumb", project: event.id, sha256 })
             }
+          }
+          if (needsAssetFetch || needsHeadFetch) {
+            this.changed(event.id, {
+              assets: needsAssetFetch ? event.assets : [],
+              head: needsHeadFetch,
+              cursor: event.cursor,
+            })
           }
           break
         }
