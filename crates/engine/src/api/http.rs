@@ -72,22 +72,8 @@ pub(crate) fn router(identity: Arc<MachineIdentity>, runs: Arc<Runs>) -> Router 
     let vaults = super::vault::router(identity.clone());
     routes()
         .route(path::PRIVATE_CLOSE, post(private_close_request))
-        .route(
-            path::PROJECT_EXECUTION,
-            get(private_request)
-                .head(private_request)
-                .post(private_request)
-                .put(private_request)
-                .delete(private_request),
-        )
-        .route(
-            path::LOCAL_PRIVATE,
-            get(private_request)
-                .head(private_request)
-                .post(private_request)
-                .put(private_request)
-                .delete(private_request),
-        )
+        .route(path::PROJECT_EXECUTION, get(private_request).head(private_request).post(private_request).put(private_request).delete(private_request))
+        .route(path::LOCAL_PRIVATE, get(private_request).head(private_request).post(private_request).put(private_request).delete(private_request))
         .with_state(Machine { identity, runs })
         .merge(vaults)
         .layer(axum::middleware::from_fn(date_header_middleware))
@@ -109,13 +95,7 @@ fn routes() -> Router<Machine> {
         .route(path::OUTPUT, get(output))
         .route(path::PREVIEW, get(preview))
         .route(path::LOG, get(log))
-        .route(
-            path::OBJECT,
-            put(put_object)
-                .get(get_object)
-                .head(head_object)
-                .delete(delete_object),
-        )
+        .route(path::OBJECT, put(put_object).get(get_object).head(head_object).delete(delete_object))
         .route(path::OBJECTS_HELD, post(held_objects).layer(DefaultBodyLimit::max(16 << 20)))
         .route(path::OBJECTS, put(put_objects))
         .route(path::UPCOMING, put(upcoming))
