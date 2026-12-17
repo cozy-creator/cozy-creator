@@ -487,7 +487,7 @@ A machine is this computer's (`local`, started when used), a rental, or another 
   - A machine that cannot answer is answered from the copy Calcifer kept.
 - `PUT /v1/machines/local/authorized-keys/{key}` and `DELETE …/{key}` answer `Authorized {key, file, changed,
   machine, image}`: the controllers of other computers that this computer's machine admits.
-  - `key` is an Ed25519 public key, 32 bytes of unpadded base64url.
+  - `key` is a FIPS 204 ML-DSA-65 public key, 1952 bytes of unpadded base64url (2603 characters).
   - The answer comes at once. `local` reads its keys again on the call this makes, then listens on every
     interface once it is idle, and `machine.reach` says where other computers add it.
   - A removed key's next call is refused.
