@@ -168,6 +168,15 @@ struct Cli {
     #[arg(long)]
     budget_mb: Option<u64>,
 
+    /// Optional TensorFS store directory passed by Engine (replaces `TENSORFS_HOME`, `cr-365`).
+    #[arg(long = "tensorfs-store", value_name = "DIR")]
+    tensorfs_store: Option<PathBuf>,
+
+    /// Optional comma-separated operator-declared local origins passed by Engine
+    /// (replaces `TENSORFS_LOCAL_ORIGINS`, `cl-1379`).
+    #[arg(long = "local-origins", value_name = "ORIGINS")]
+    local_origins: Option<String>,
+
     /// Disable `VarenaBackend` in `--generate` even when compiled with `--features cuda`
     /// (for A/B comparison against stock `cudaMalloc`).
     #[arg(long)]
@@ -273,11 +282,14 @@ pub fn run() -> ExitCode {
         srv
     };
 
-    let env_max_vram = std::env::var(crate::server::ENV_COZY_LLAMA_MAX_VRAM_BYTES).ok();
+    // `cozy-llama` operates strictly on local TensorFS stores (`tensorfs` without `net` feature);
+    // accept `--tensorfs-store` and `--local-origins` from the launcher cleanly.
+    let _ = (&cli.tensorfs_store, &cli.local_origins);
+
     let (max_loaded, max_vram_bytes) = resolve_cli_residency_limits(
         cli.max_loaded,
         cli.max_vram_bytes,
-        env_max_vram.as_deref(),
+        None,
         cli.multi_client,
     );
     server.set_max_loaded_constructions(max_loaded);

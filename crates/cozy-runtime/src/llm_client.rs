@@ -277,44 +277,13 @@ impl Default for LlmClientConfig {
 }
 
 impl LlmClientConfig {
-    /// Construct configuration populated from process environment variables (`COZY_LLAMA_SOCKET` /
-    /// `COZY_LLM_SOCKET`, `COZY_LLAMA_MODEL_SNAPSHOT`, `COZY_LLAMA_MODEL_STORE`,
-    /// `COZY_LLAMA_MODEL_COMPONENT`, `COZY_LLAMA_SHARED`, and `COZY_LLAMA_SHARED_DIR`), with
-    /// `auto_spawn` and `shared_daemon` enabled for live pods.
-    ///
-    /// Precomputed `.safetensors` hidden-state overrides are never loaded implicitly from the
-    /// environment in production; pass `--precomputed-hidden-states` or set
-    /// `precomputed_safetensors` explicitly for offline/test parity runs.
+    /// Construct live-pod defaults (`auto_spawn = true`, `shared_daemon = true`) without reading
+    /// any steering environment variables (`cr-365`). All paths arrive on argv (`--llm-socket`,
+    /// `--llm-bin`, `--precomputed-hidden-states`).
     pub fn from_env() -> Self {
-        let endpoint = std::env::var_os(ENV_COZY_LLAMA_SOCKET)
-            .or_else(|| std::env::var_os(ENV_COZY_LLM_SOCKET))
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let model_snapshot = std::env::var_os(ENV_COZY_LLAMA_MODEL_SNAPSHOT)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let model_store = std::env::var_os(ENV_COZY_LLAMA_MODEL_STORE)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let model_component = std::env::var(ENV_COZY_LLAMA_MODEL_COMPONENT)
-            .ok()
-            .filter(|v| !v.is_empty());
-        let shared_daemon = std::env::var(ENV_COZY_LLAMA_SHARED)
-            .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
-            .unwrap_or(true);
-        let shared_daemon_dir = std::env::var_os(ENV_COZY_LLAMA_SHARED_DIR)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
         Self {
-            endpoint,
-            model_snapshot,
-            model_store,
-            model_component,
-            precomputed_safetensors: None,
             auto_spawn: true,
-            shared_daemon,
-            shared_daemon_dir,
+            shared_daemon: true,
             ..Self::default()
         }
     }
@@ -7456,22 +7425,18 @@ fn discover_companion_llama_binary_with_cozy_home(
 }
 
 fn discover_companion_llama_binary(config: &LlmClientConfig) -> Result<PathBuf> {
-    let env_bin = std::env::var_os(ENV_COZY_NATIVE_LLM_BIN)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let home_dir = home_directory();
-    let cozy_home = std::env::var_os("COZY_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    // Never read `COZY_NATIVE_LLM_BIN`, `COZY_HOME`, or `~/.cozy/sidecars` from the runtime
+    // (`cl-1379`, `cl-1380`): Engine resolves `cozy-llama` once and passes `--llm-bin` on argv,
+    // falling back only to a sibling of the current executable.
     discover_companion_llama_binary_with_cozy_home(
         config.companion_bin.as_deref(),
-        env_bin.as_deref(),
+        None,
         exe_dir.as_deref(),
-        home_dir.as_deref(),
-        cozy_home.as_deref(),
+        None,
+        None,
         COMPANION_BIN_NAMES,
     )
 }
@@ -8233,11 +8198,6 @@ fn connect_or_spawn_shared_llama(
     let root_dir = config
         .companion_root
         .clone()
-        .or_else(|| {
-            std::env::var_os("COZY_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
         .or_else(|| config.spool_root.clone())
         .unwrap_or_else(|| parent.to_path_buf());
     let stderr_path = socket_path.with_extension("stderr.log");
@@ -8466,11 +8426,6 @@ fn spawn_companion_llama_with(
 
     let root_dir = root_override
         .map(Path::to_path_buf)
-        .or_else(|| {
-            std::env::var_os("COZY_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
         .or_else(|| spool_root.map(Path::to_path_buf))
         .unwrap_or_else(|| socket_dir.clone());
 

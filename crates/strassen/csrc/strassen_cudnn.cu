@@ -412,14 +412,10 @@ struct CudnnApi {
             try_dlopen("libcudnn_graph.so.9");
             try_dlopen("libcudnn_cnn.so.9");
         } else {
-            try_dir(std::getenv("CUDNN_LIB_DIR"));
             static const char* kFallbackDirs[] = {
                 "/usr/lib/x86_64-linux-gnu",
                 "/usr/lib/aarch64-linux-gnu",
                 "/usr/local/cuda/lib64",
-                "/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib",
-                "/usr/local/lib/python3.11/dist-packages/nvidia/cudnn/lib",
-                "/usr/local/lib/python3.13/dist-packages/nvidia/cudnn/lib",
             };
             for (const char* dir : kFallbackDirs) {
                 try_dir(dir);
@@ -441,8 +437,8 @@ struct CudnnApi {
         if (num_libs == 0) {
             std::fprintf(
                 stderr,
-                "[strassen_cudnn] WARNING: cuDNN 9 (libcudnn.so.9) not found on LD_LIBRARY_PATH, "
-                "CUDNN_LIB_DIR, or standard Linux/wheel paths; falling back to strip-tiled im2col + cuBLASLt\n");
+                "[strassen_cudnn] WARNING: cuDNN 9 (libcudnn.so.9) not found on standard loader "
+                "or system library paths; falling back to strip-tiled im2col + cuBLASLt\n");
             return;
         }
 

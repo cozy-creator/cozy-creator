@@ -81,25 +81,9 @@ impl Default for GgufCacheConfig {
 }
 
 impl GgufCacheConfig {
-    /// Load configuration from defaults plus optional environment variable overrides:
-    /// - `COZY_LLM_GGUF_CACHE`: `"0"`, `"false"`, `"off"`, `"no"` disables the cache.
-    /// - `COZY_LLM_GGUF_CACHE_MAX_BYTES` / `COZY_LLM_GGUF_CACHE_MAX_GIB`: optional explicit cap
-    ///   (unset = no fixed GiB cap, governed by real free disk headroom).
-    /// - `COZY_LLM_GGUF_CACHE_MIN_FREE_BYTES` / `COZY_LLM_GGUF_CACHE_MIN_FREE_GIB`
+    /// Returns the measured default headroom configuration without reading env vars (`cr-365`).
     pub fn from_env() -> Self {
-        Self::from_env_values(
-            std::env::var("COZY_LLM_GGUF_CACHE").ok().as_deref(),
-            std::env::var("COZY_LLM_GGUF_CACHE_MAX_BYTES")
-                .ok()
-                .as_deref(),
-            std::env::var("COZY_LLM_GGUF_CACHE_MAX_GIB").ok().as_deref(),
-            std::env::var("COZY_LLM_GGUF_CACHE_MIN_FREE_BYTES")
-                .ok()
-                .as_deref(),
-            std::env::var("COZY_LLM_GGUF_CACHE_MIN_FREE_GIB")
-                .ok()
-                .as_deref(),
-        )
+        Self::default()
     }
 
     fn from_env_values(

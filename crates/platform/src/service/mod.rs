@@ -5,6 +5,7 @@
 //! started. A program a service starts on demand (`detach`) outlives that service.
 use crate::{Result, paths::Home, process::Detached};
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
 };
@@ -14,7 +15,7 @@ use std::{
 #[cfg_attr(windows, path = "windows.rs")]
 mod sys;
 
-/// A user service to run: its name, command line and early log.
+/// A user service to run: its name, command line, early log, and constructed environment.
 #[derive(Clone, Debug)]
 pub struct ServiceSpec {
     /// `calcifer`, `engine`.
@@ -23,6 +24,9 @@ pub struct ServiceSpec {
     pub args: Vec<OsString>,
     /// Where stdout and stderr append. `None` discards both streams, including before startup.
     pub log: Option<PathBuf>,
+    /// Constructed environment for detached/direct starts (cl-1379): `Some` clears inherited shell
+    /// variables before setting only this map.
+    pub environment: Option<BTreeMap<String, String>>,
 }
 
 /// One home's user services, defined for this OS's manager (systemd, launchd, the `Run` key).
@@ -91,9 +95,10 @@ impl Services {
     /// of its own is enough.
     pub fn detach(&self, spec: &ServiceSpec) -> Result<Detached> {
         let log = spec.log.as_deref();
+        let env = spec.environment.as_ref();
         match sys::scope(spec).filter(|_| self.available()) {
-            Some((program, args)) => crate::process::detach(&program, &args, log),
-            None => crate::process::detach(&spec.program, &spec.args, log),
+            Some((program, args)) => crate::process::detach_with_env(&program, &args, log, env),
+            None => crate::process::detach_with_env(&spec.program, &spec.args, log, env),
         }
     }
 }

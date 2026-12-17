@@ -69,6 +69,32 @@ struct Cli {
     #[arg(long = "sidecar", value_name = "PATH")]
     sidecar: Option<PathBuf>,
 
+    /// Optional explicit path to the precompiled Apple Silicon Metal shader library
+    /// (`strassen_kernels_apple.metallib`, replaces `STRASSEN_METALLIB_PATH`, `cl-1379`).
+    #[arg(long = "metallib", value_name = "PATH")]
+    metallib: Option<PathBuf>,
+
+    /// Optional explicit `cozy-llama` binary path resolved by Engine (replaces `COZY_NATIVE_LLM_BIN`, `cl-1379`).
+    #[arg(long = "llm-bin", value_name = "PATH")]
+    llm_bin: Option<PathBuf>,
+
+    /// Optional executor home directory passed by Engine (replaces `COZY_HOME`, `cl-1380`).
+    #[arg(long = "home", value_name = "DIR")]
+    home: Option<PathBuf>,
+
+    /// Optional persistent kernel cache directory passed by Engine (replaces `COZY_KERNEL_CACHE`, `cr-365`).
+    #[arg(long = "kernel-cache", value_name = "DIR")]
+    kernel_cache: Option<PathBuf>,
+
+    /// Optional TensorFS store directory passed by Engine (replaces `TENSORFS_HOME`, `cr-365`).
+    #[arg(long = "tensorfs-store", value_name = "DIR")]
+    tensorfs_store: Option<PathBuf>,
+
+    /// Optional comma-separated operator-declared local origins passed by Engine
+    /// (replaces `TENSORFS_LOCAL_ORIGINS`, `cl-1379`).
+    #[arg(long = "local-origins", value_name = "ORIGINS")]
+    local_origins: Option<String>,
+
     /// Optional `cozy-llama` IPC endpoint (Unix domain socket or Windows Named Pipe) for Qwen3-VL /
     /// Mistral / Qwen3 hidden-state extraction (`minimax-h3`, `flux-2`).
     #[arg(long = "llm-socket", value_name = "ENDPOINT")]
@@ -320,6 +346,20 @@ fn run(cli: Cli) -> strassen::Result<()> {
         ));
     }
 
+    if let Some(raw_origins) = cli.local_origins.as_deref() {
+        let origins: Vec<&str> = raw_origins
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !origins.is_empty() {
+            tensorfs::fetch::declare_local(origins).map_err(|e| {
+                strassen::Error::Config(format!("invalid --local-origins: {}", e.detail))
+            })?;
+        }
+    }
+    let _ = (&cli.kernel_cache, &cli.tensorfs_store);
+
     let env_llm = LlmClientConfig::from_env();
     let llm_client = if cli.isolated_custom_gpu_worker {
         // Isolated custom-GPU-kernel workers own a dedicated GPU context and never spawn or share
@@ -330,6 +370,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             allow_synthetic_fallback: false,
             auto_spawn: false,
             shared_daemon: false,
+            companion_bin: None,
             companion_root: None,
             ..LlmClientConfig::default()
         }
@@ -341,10 +382,13 @@ fn run(cli: Cli) -> strassen::Result<()> {
                 .or(env_llm.precomputed_safetensors),
             allow_synthetic_fallback: false,
             auto_spawn: env_llm.auto_spawn,
-            companion_root: cli.root.clone().or(env_llm.companion_root),
+            companion_bin: cli.llm_bin.or(env_llm.companion_bin),
+            companion_root: cli.root.clone().or(cli.home.clone()).or(env_llm.companion_root),
             ..env_llm
         }
     };
+
+    let sidecar_override = cli.sidecar.or(cli.metallib);
 
     if let Some(endpoint) = cli.connect {
         let cfg = ServerConfig {
@@ -354,7 +398,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             target_arch_explicit: explicit_arch.is_some(),
             transport_challenge: cli.challenge,
             root: cli.root,
-            sidecar_path: cli.sidecar,
+            sidecar_path: sidecar_override,
             host_ram_budget_bytes: None,
             llm_client,
             wasm_module: cli.wasm,
@@ -374,7 +418,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             target_arch_explicit: explicit_arch.is_some(),
             transport_challenge: cli.challenge,
             root: cli.root,
-            sidecar_path: cli.sidecar,
+            sidecar_path: sidecar_override,
             host_ram_budget_bytes: None,
             llm_client,
             wasm_module: cli.wasm,

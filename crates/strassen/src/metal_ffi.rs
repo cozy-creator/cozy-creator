@@ -444,9 +444,8 @@ pub(crate) struct Im2ColParams {
 /// Ordered search paths for the precompiled `strassen_kernels_apple.metallib`.
 ///
 /// Checks, in priority order:
-/// 1. Explicit override path (file or directory containing `strassen_kernels_apple.metallib`)
-/// 2. `STRASSEN_METALLIB_PATH` environment variable (file or directory)
-/// 3. `<exe_dir>/strassen_kernels_apple.metallib`
+/// 1. Explicit override path (file or directory containing `strassen_kernels_apple.metallib`, e.g. `--metallib`)
+/// 2. `<exe_dir>/strassen_kernels_apple.metallib`
 /// 4. `<exe_dir>/../lib/cozy/strassen/strassen_kernels_apple.metallib`
 /// 5. `<exe_dir>/../lib/strassen_kernels_apple.metallib`
 /// 6. `<exe_dir>/lib/strassen_kernels_apple.metallib`
@@ -468,11 +467,6 @@ pub fn metallib_search_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     };
     if let Some(p) = explicit {
         push_path_or_dir(&mut out, p);
-    }
-    if let Ok(env_path) = std::env::var("STRASSEN_METALLIB_PATH")
-        && !env_path.is_empty()
-    {
-        push_path_or_dir(&mut out, Path::new(&env_path));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -521,20 +515,14 @@ pub fn discover_metallib_path(explicit: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Ordered search paths for the MSL source fallback (`strassen_kernels.metal`) in dev builds.
+/// Never reads `STRASSEN_METAL_SOURCE_PATH` from the environment (`cl-1379`).
 pub fn metal_source_search_candidates() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(env_path) = std::env::var("STRASSEN_METAL_SOURCE_PATH")
-        && !env_path.is_empty()
-    {
-        out.push(PathBuf::from(env_path));
-    }
-    out.push(
+    vec![
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("csrc")
             .join("metal")
             .join(DEFAULT_METAL_SOURCE_FILENAME),
-    );
-    out
+    ]
 }
 
 #[cfg(target_os = "macos")]
@@ -1446,7 +1434,7 @@ impl MetalContext {
                 last_err.unwrap_or_else(|| {
                     Error::Kernel(format!(
                         "could not find {DEFAULT_METALLIB_FILENAME} or {DEFAULT_METAL_SOURCE_FILENAME}; \
-                         build with crates/strassen/scripts/build_metallib.sh or set STRASSEN_METALLIB_PATH"
+                         build with crates/strassen/scripts/build_metallib.sh or pass --metallib"
                     ))
                 })
             })?;

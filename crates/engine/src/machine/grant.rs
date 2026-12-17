@@ -48,8 +48,8 @@ pub(crate) struct Grant {
     pub lifetime: Lifetime,
     pub layout: Layout,
     pub listen_host: IpAddr,
-    /// Optional explicit listen address (`COZY_LISTEN_HOST` / `machine.listen_host`); picks WHICH
-    /// interface to bind once a listener is needed, never opens one by itself.
+    /// Optional explicit listen address (`machine.listen_host`); picks WHICH interface to bind
+    /// once a listener is needed, never opens one by itself.
     pub configured_listen_host: Option<IpAddr>,
     /// Hub-assigned worker id on a rental; `None` on a home machine (whose id is its leaf's fingerprint).
     pub worker_id: Option<String>,
@@ -107,7 +107,7 @@ impl Layout {
 }
 
 impl Grant {
-    pub(crate) fn new(lifetime: Lifetime, raw: &MachineConfig, webrtc_reach: super::player::Reach, home: &Home) -> io::Result<Self> {
+    pub(crate) fn new(lifetime: Lifetime, raw: &MachineConfig, webrtc_reach: super::player::Reach, home: &Home, dev: bool) -> io::Result<Self> {
         fn get(text: &Option<String>) -> Option<&str> {
             text.as_deref().filter(|v| !v.is_empty())
         }
@@ -116,8 +116,8 @@ impl Grant {
             (None, true) => PathBuf::from("/"),
             _ => raw.root(home),
         };
-        clean_absolute(&root, "COZY_MACHINE_ROOT")?;
-        for (path, name) in [(&raw.store, "COZY_TENSORFS_ROOT"), (&raw.cache, "COZY_TENSORFS_CACHE")] {
+        clean_absolute(&root, "machine.root")?;
+        for (path, name) in [(&raw.store, "machine.store"), (&raw.cache, "machine.cache")] {
             if let Some(path) = path {
                 clean_absolute(path, name)?;
             }
@@ -127,7 +127,7 @@ impl Grant {
         let configured_listen_host: Option<IpAddr> = match get(&raw.listen_host) {
             Some(text) => Some(
                 text.parse()
-                    .map_err(|_| invalid("COZY_LISTEN_HOST must be an IP address"))?,
+                    .map_err(|_| invalid("machine.listen_host must be an IP address"))?,
             ),
             None => None,
         };
@@ -173,10 +173,14 @@ impl Grant {
             }
         };
         let store = match (&raw.store, rental) {
-            (None, false) => Some(tensorfs::home::resolve(None).map_err(|e| invalid(&e.to_string()))?),
+            (None, false) => {
+                let user_home = std::env::home_dir()
+                    .ok_or_else(|| invalid("cannot determine user home directory for TensorFS store"))?;
+                Some(user_home.join(".cache").join("tensorfs"))
+            }
             (named, _) => named.clone(),
         };
-        let idle_ms = match raw.idle_seconds {
+        let idle_ms = match raw.idle_seconds.filter(|_| dev) {
             None => super::lifecycle::IDLE_GRACE_MS,
             Some(seconds) if seconds > 0 => i64::from(seconds) * 1000,
             Some(_) => return Err(invalid("idle_seconds must be a positive number of seconds")),

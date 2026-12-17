@@ -38,19 +38,9 @@ impl Default for DiskCacheConfig {
 }
 
 impl DiskCacheConfig {
-    /// Load configuration from defaults plus `<prefix>_MAX_BYTES`, `<prefix>_MAX_GIB`,
-    /// `<prefix>_MIN_FREE_BYTES`, and `<prefix>_MIN_FREE_GIB` environment variables.
-    pub fn from_env_prefix(prefix: &str) -> Self {
-        Self::from_env_values(
-            std::env::var(format!("{prefix}_MAX_BYTES")).ok().as_deref(),
-            std::env::var(format!("{prefix}_MAX_GIB")).ok().as_deref(),
-            std::env::var(format!("{prefix}_MIN_FREE_BYTES"))
-                .ok()
-                .as_deref(),
-            std::env::var(format!("{prefix}_MIN_FREE_GIB"))
-                .ok()
-                .as_deref(),
-        )
+    /// Returns the measured default headroom configuration without reading env vars (`cr-365`).
+    pub fn from_env_prefix(_prefix: &str) -> Self {
+        Self::default()
     }
 
     /// Parse explicit optional env-var strings into a [`DiskCacheConfig`].

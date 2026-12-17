@@ -44,15 +44,12 @@ base = {
     "PATH": "/usr/local/bin:/usr/bin:/bin",
     "LANG": "C.UTF-8",
     "CUDA_VISIBLE_DEVICES": "",
-    "COZY_RC_AUTOUPDATE": "0",
-    "COZY_STRASSEN_AUTOUPDATE": "0",
 }
+(control / ".cozy/config.toml").write_text(f'[machine]\nroot = "{control / ".cozy/machine"}"\nstore = "{control / ".cache/tensorfs"}"\n')
 env = dict(
     base,
     HOME=str(control),
-    COZY_MACHINE_ROOT=str(control / ".cozy/machine"),
     XDG_CACHE_HOME=str(control / ".cache"),
-    TENSORFS_HOME=str(control / ".cache/tensorfs"),
 )
 controller = [binary, "--json", "-y"]
 running = []
@@ -157,18 +154,17 @@ def register():
     shutil.copy2(binary, worker / "bin/cozy")
     (worker / "home/.cargo").mkdir()
     (worker / "home/.cargo/bin").symlink_to(cargo / "bin")
-    (worker / "home/.cozy/config.toml").write_text("[machine]\nidle_seconds = 3600\n")
+    (worker / "home/.cozy/config.toml").write_text(
+        f'dev = true\n[machine]\nidle_seconds = 3600\nroot = "{worker / "root"}"\nlisten_host = "127.0.0.1"\nprovider_api_origin = "http://127.0.0.1:{provider}"\n'
+    )
     environment = dict(
         base,
         HOME=str(worker / "home"),
         RUSTUP_HOME=str(rustup),
-        COZY_MACHINE_ROOT=str(worker / "root"),
         COZY_WORKER_ID="fixture",
         COZY_WORKER_INTERNAL_PORT=str(port),
-        COZY_LISTEN_HOST="127.0.0.1",
         TENSORHUB_ORIGIN=f"https://127.0.0.1:{hub}",
         TENSORHUB_CA_DER_B64URL=ca,
-        COZY_PROVIDER_API_ORIGIN=f"http://127.0.0.1:{provider}",
         CONTAINER_ID="4242",
         CONTAINER_API_KEY="local-rentalself-fixture",
     )

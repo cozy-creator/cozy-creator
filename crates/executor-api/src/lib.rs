@@ -27,18 +27,15 @@ pub const RESULT_DOCUMENT: &str = "result.canonical";
 /// (matching Engine's `seam::MAX_FRAME` and Runtime's `seam.MAX_FRAME`).
 pub const MAX_FRAME: usize = 256 * 1024 * 1024;
 
-/// Environment variable names that Engine's launch seal imposes on an executor and verifies in
-/// its `hello` reply (`Hello::sealed`).
+/// Third-party environment variable names that Engine's launch seal imposes on an executor and
+/// verifies in its `hello` reply (`Hello::sealed`). Cozy's own paths (`--home`, `--kernel-cache`,
+/// `--tensorfs-store`, `--local-origins`, `--sidecar`, `--metallib`, `--llm-bin`) pass on argv.
 pub const SEALED_ENV_NAMES: &[&str] = &[
     "CUDA_VISIBLE_DEVICES",
     "CUDA_DEVICE_ORDER",
     "OMP_NUM_THREADS",
-    "COZY_HOME",
     "TMPDIR",
     "CUDA_CACHE_PATH",
-    "COZY_KERNEL_CACHE",
-    "TENSORFS_HOME",
-    "TENSORFS_LOCAL_ORIGINS",
     "NCCL_NVLS_ENABLE",
 ];
 
@@ -1518,8 +1515,9 @@ mod tests {
             std::io::ErrorKind::InvalidInput
         );
         assert!(SEALED_ENV_NAMES.contains(&"CUDA_VISIBLE_DEVICES"));
-        assert!(SEALED_ENV_NAMES.contains(&"TENSORFS_HOME"));
         assert!(SEALED_ENV_NAMES.contains(&"NCCL_NVLS_ENABLE"));
+        assert!(!SEALED_ENV_NAMES.contains(&"TENSORFS_HOME"));
+        assert!(!SEALED_ENV_NAMES.contains(&"COZY_HOME"));
     }
 
     #[test]

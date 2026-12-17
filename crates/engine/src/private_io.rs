@@ -466,24 +466,6 @@ pub(crate) fn generation_path(identity: &str) -> io::Result<Option<PathBuf>> {
     Ok(found)
 }
 
-/// Child tools can copy private sources while building/editing packages. Pin their
-/// cwd, temporary files, uv cache and bytecode to the same protected mount.
-pub(crate) fn protect_command(command: &mut std::process::Command) -> io::Result<bool> {
-    let Some(scope) = current() else { return Ok(false) };
-    let root = root(&scope)?;
-    let temp = root.join("tmp");
-    fs::create_dir_all(&temp)?;
-    command.current_dir(&root)
-        .env("UV_CACHE_DIR", root.join("uv-cache"))
-        .env("UV_TOOL_DIR", root.join("uv-tools"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("PYTHONPYCACHEPREFIX", root.join("bytecode"))
-        .env("MPLCONFIGDIR", root.join("matplotlib"))
-        .env("TMPDIR", &temp).env("TEMP", &temp).env("TMP", &temp)
-        .env("PYTHONDONTWRITEBYTECODE", "1");
-    Ok(true)
-}
-
 /// Global machine logs keep only opaque run identity for protected (or unresolved)
 /// storage. Detailed failures remain in the authenticated run's private journal.
 pub(crate) fn warning(engine: &crate::execution::Engine, run: &str, detail: impl std::fmt::Display) {

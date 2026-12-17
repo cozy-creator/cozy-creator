@@ -117,12 +117,21 @@ pub(crate) struct GpuConfig {
     /// Explicitly configured locations; the executor seal is imposed on top of them.
     #[serde(default)]
     pub environment: BTreeMap<String, String>,
+    /// Verified provisioned sidecar directory passed to Strassen executors on argv (`cl-1379`).
+    #[serde(default)]
+    pub sidecar_dir: Option<PathBuf>,
+    /// Verified `cozy-llama` binary path passed to Strassen executors on argv (`cl-1379`).
+    #[serde(default)]
+    pub llm_bin: Option<PathBuf>,
     #[serde(default)]
     pub host: HostOptions,
-    /// A dev machine (`dev = true` in its config.toml): sent in Start, its executors audit their CUDA
-    /// graphs' replays.
+    /// Top-level `dev = true`: unhides dev-only options.
     #[serde(default)]
     pub dev: bool,
+    /// Dev-only flag (`dev = true` + `machine.cuda_graph_replay_audit = true`): sent in Start,
+    /// executors audit CUDA graph replays.
+    #[serde(default)]
+    pub cuda_graph_replay_audit: bool,
     /// Tests only: recorded GPU readings every call reads in place of its GPUs' own (`machine.gpu_samples`, cl-913).
     #[serde(default)]
     pub gpu_samples: Option<PathBuf>,
@@ -5688,8 +5697,9 @@ impl Pool {
         *self.sidecar_healer.lock().unwrap() = Some(healer);
     }
 
-    fn executor_environment_with_sidecars(&self) -> BTreeMap<String, String> {
+    fn executor_environment_with_sidecars(&self) -> (BTreeMap<String, String>, Option<PathBuf>) {
         let mut environment = self.config.environment.clone();
+        let mut sidecar_dir = self.config.sidecar_dir.clone();
         let healer = self.sidecar_healer.lock().unwrap().clone();
         if let Some(healer) = healer {
             if let Some(provisioned) = healer.ensure_ready() {
@@ -5697,9 +5707,10 @@ impl Pool {
                     &mut environment,
                     &provisioned,
                 );
+                sidecar_dir = Some(provisioned.lib_dir);
             }
         }
-        environment
+        (environment, sidecar_dir)
     }
 
     fn maybe_heal_sidecars_after_error(&self, message: &str) {
@@ -5728,7 +5739,7 @@ impl Pool {
         seal.group = degree > 1;
         seal.tensorfs_home = Some(self.store.root().to_path_buf());
         seal.ephemeral_tmp = self.ephemeral_tmp()?;
-        let environment = self.executor_environment_with_sidecars();
+        let (environment, sidecar_dir) = self.executor_environment_with_sidecars();
         let native = held.record.native_executor.clone().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -5746,6 +5757,8 @@ impl Pool {
                 self.root.parent().unwrap_or(&self.root),
             )),
             ephemeral_logs: self.config.zero_trace,
+            sidecar_dir,
+            llm_bin: self.config.llm_bin.clone(),
         })
     }
 
@@ -6394,17 +6407,20 @@ impl Pool {
                 }
                 None => crate::native_executor::NativeExecutor::Strassen(binary_path.to_path_buf()),
             };
+            let (environment, sidecar_dir) = self.executor_environment_with_sidecars();
             let config = ExecutorConfig {
                 native,
                 root: root.clone(),
                 socket,
-                environment: self.executor_environment_with_sidecars(),
+                environment,
                 seal: seal.clone(),
                 generation_hold: held.map(HeldGeneration::retention),
                 cgroup_namespace: Some(platform::contain::namespace(
                     self.root.parent().unwrap_or(&self.root),
                 )),
                 ephemeral_logs: self.config.zero_trace,
+                sidecar_dir,
+                llm_bin: self.config.llm_bin.clone(),
             };
             let control = DeviceExecutor::spawn_owned(config, &self.launcher, |_, _| Ok(()))?;
             cleanup_root.0 = None;
@@ -6837,7 +6853,7 @@ impl Pool {
                     shared: self.config.host.mode == HostMode::Shared,
                     display_limit: self.display_limit(&lane),
                     display_pace: self.display_pace(gpus),
-                    dev: self.config.dev,
+                    dev: self.config.cuda_graph_replay_audit,
                     wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
                     wasm_sha256: wasm.map(|(_, s)| s.to_owned()),
                 }),
@@ -9272,8 +9288,7 @@ import json, os, socket, struct, sys, threading
 
 SEALED_NAMES = [
     "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
-    "COZY_HOME", "TMPDIR", "CUDA_CACHE_PATH", "COZY_KERNEL_CACHE",
-    "TENSORFS_HOME", "TENSORFS_LOCAL_ORIGINS", "NCCL_NVLS_ENABLE",
+    "TMPDIR", "CUDA_CACHE_PATH", "NCCL_NVLS_ENABLE",
 ]
 MULTI_LANE = {multi_lane}
 
@@ -10094,8 +10109,7 @@ import json, os, socket, struct, sys, threading
 
 SEALED_NAMES = [
     "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
-    "COZY_HOME", "TMPDIR", "CUDA_CACHE_PATH", "COZY_KERNEL_CACHE",
-    "TENSORFS_HOME", "TENSORFS_LOCAL_ORIGINS", "NCCL_NVLS_ENABLE",
+    "TMPDIR", "CUDA_CACHE_PATH", "NCCL_NVLS_ENABLE",
 ]
 MULTI_LANE = {multi_lane}
 MODE = {mode:?}
@@ -10987,8 +11001,7 @@ import json, os, socket, struct, sys
 
 SEALED_NAMES = [
     "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
-    "COZY_HOME", "TMPDIR", "CUDA_CACHE_PATH", "COZY_KERNEL_CACHE",
-    "TENSORFS_HOME", "TENSORFS_LOCAL_ORIGINS", "NCCL_NVLS_ENABLE",
+    "TMPDIR", "CUDA_CACHE_PATH", "NCCL_NVLS_ENABLE",
 ]
 
 def recv_exact(sock, n):
@@ -11141,8 +11154,7 @@ import json, os, socket, struct, sys
 
 SEALED_NAMES = [
     "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
-    "COZY_HOME", "TMPDIR", "CUDA_CACHE_PATH", "COZY_KERNEL_CACHE",
-    "TENSORFS_HOME", "TENSORFS_LOCAL_ORIGINS", "NCCL_NVLS_ENABLE",
+    "TMPDIR", "CUDA_CACHE_PATH", "NCCL_NVLS_ENABLE",
 ]
 MAP_LOG = {map_log:?}
 

@@ -15,7 +15,7 @@ use std::{
 };
 
 use api::{
-    calcifer::{Kind, Settings},
+    calcifer::{ConfigSetRequest, ConfigSetResponse, Kind, Settings},
     config,
     error::{Error, Kind as ErrorKind},
     machine::{self as v1, JobSize},
@@ -107,31 +107,65 @@ impl Reports {
 
 impl Machines {
     pub(crate) fn settings(&self) -> Settings {
-        let (dev_mode, use_ssh) = *lock(&self.dev_ssh);
+        let (dev, use_ssh) = *lock(&self.dev_ssh);
+        let send_performance_data = self.reports.send.load(Ordering::Relaxed);
+        let mut cfg = std::fs::read_to_string(self.home.config())
+            .ok()
+            .and_then(|text| config::Config::parse(&text, &self.home.config().display().to_string()).ok())
+            .map(|(cfg, _)| cfg)
+            .unwrap_or_default();
+        cfg.dev = dev;
+        cfg.calcifer.use_ssh = use_ssh;
+        cfg.calcifer.send_performance_data = Some(send_performance_data);
+        let entries = config::list_entries(&self.home, &cfg, false);
         Settings {
-            send_performance_data: self.reports.send.load(Ordering::Relaxed),
-            dev_mode,
+            send_performance_data,
+            dev,
             use_ssh,
+            entries,
         }
     }
 
     /// Changes this computer's settings: written to config.toml first, so a Calcifer started next keeps them. Turned off, what
     /// waits is dropped and the install ID deleted.
     pub(crate) fn change_settings(&self, settings: &Settings) -> Result<Settings, Error> {
-        config::validate_dev_ssh(settings.dev_mode, settings.use_ssh)?;
+        config::validate_dev_ssh(settings.dev, settings.use_ssh)?;
         config::set_calcifer_settings(
             &self.home,
             settings.send_performance_data,
-            settings.dev_mode,
+            settings.dev,
             settings.use_ssh,
         )?;
         self.reports.send.store(settings.send_performance_data, Ordering::Relaxed);
-        *lock(&self.dev_ssh) = (settings.dev_mode, settings.use_ssh);
+        *lock(&self.dev_ssh) = (settings.dev, settings.use_ssh);
         if !settings.send_performance_data {
             *lock(&self.reports.waiting) = Waiting::default();
             self.reports.forget();
         }
         Ok(self.settings())
+    }
+
+    /// Atomically sets or unsets one key in `config.toml`, applying live settings immediately (`cl-1380`).
+    pub(crate) fn patch_setting(&self, ask: &ConfigSetRequest) -> Result<ConfigSetResponse, Error> {
+        let (parsed, entry) = config::set_key(&self.home, &ask.key, ask.value.as_deref())?;
+        let mut applied_live = entry.applies_live;
+        match entry.key.as_str() {
+            "calcifer.send_performance_data" => {
+                let send = parsed.calcifer.send_performance_data.unwrap_or(true);
+                self.reports.send.store(send, Ordering::Relaxed);
+                if !send {
+                    *lock(&self.reports.waiting) = Waiting::default();
+                    self.reports.forget();
+                }
+                applied_live = true;
+            }
+            "dev" | "calcifer.use_ssh" => {
+                *lock(&self.dev_ssh) = (parsed.dev, parsed.calcifer.use_ssh);
+                applied_live = true;
+            }
+            _ => {}
+        }
+        Ok(ConfigSetResponse { entry, applied_live })
     }
 
     /// Queues a settled run's report, unless performance data is off or the run is not one to report.
@@ -384,6 +418,18 @@ pub(crate) async fn change(
         .await
         .map_err(|e| crate::api::Refusal(Error::new(ErrorKind::Internal, "settings_write", e.to_string())))?;
     changed.map(axum::Json).map_err(crate::api::Refusal)
+}
+
+/// `PATCH /v1/settings`: set or unset a single configuration key in `config.toml`.
+pub(crate) async fn patch(
+    axum::extract::State(api): axum::extract::State<Arc<crate::api::Api>>,
+    axum::Json(ask): axum::Json<ConfigSetRequest>,
+) -> Result<axum::Json<ConfigSetResponse>, crate::api::Refusal> {
+    let machines = api.machines.clone();
+    let updated = tokio::task::spawn_blocking(move || machines.patch_setting(&ask))
+        .await
+        .map_err(|e| crate::api::Refusal(Error::new(ErrorKind::Internal, "settings_write", e.to_string())))?;
+    updated.map(axum::Json).map_err(crate::api::Refusal)
 }
 
 /// Whether a settled run was warm, by its measurements (`measured`): its executor was prepared before it started. None: they don't say.

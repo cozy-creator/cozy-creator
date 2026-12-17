@@ -1,117 +1,199 @@
-//! `cozy config`: this computer's settings Calcifer holds (`GET` and `PUT /v1/settings`), in config.toml's `[calcifer]`.
+//! `cozy config`: inspect and update `~/.cozy/config.toml` through Calcifer (`GET`/`PATCH /v1/settings`, `cl-1380`).
+use std::io::{self, BufRead as _, Write as _};
 use std::process::ExitCode;
 
 use api::{
-    calcifer::Settings,
+    calcifer::{ConfigEntry, ConfigSetRequest, ConfigSetResponse, Settings},
+    config,
     error::{Error, Kind},
 };
-use clap::ValueEnum;
 
 use crate::{calcifer_client::path, context::Context, output};
 
-/// Show or change this computer's settings.
+/// Show or change this computer's settings in `~/.cozy/config.toml`.
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
-    /// None: list them.
+    /// None: list every key this build reads.
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(clap::Subcommand, Debug)]
 enum Command {
-    /// Every setting and its value.
+    /// Every setting this build reads, with its value and source.
     #[command(alias = "ls")]
     List,
     /// One setting's value.
-    Get { key: Key },
-    /// Change one setting: true or false.
-    Set { key: Key, value: String },
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Key {
-    /// Send anonymous performance data: each run's function, package, versions, GPU, size and times, never its prompts,
-    /// inputs, outputs or names, and nothing that says who ran it.
-    #[value(name = "send_performance_data")]
-    SendPerformanceData,
-    /// Developer mode: unlocks dev-only features such as `use_ssh`.
-    #[value(name = "dev_mode")]
-    DevMode,
-    /// Automatically attach your default SSH public key (`~/.ssh/id_ed25519.pub` or `id_rsa.pub`) to every rental; requires `dev_mode = true`.
-    #[value(name = "use_ssh")]
-    UseSsh,
-}
-
-impl Key {
-    fn name(self) -> &'static str {
-        match self {
-            Key::SendPerformanceData => "send_performance_data",
-            Key::DevMode => "dev_mode",
-            Key::UseSsh => "use_ssh",
-        }
-    }
-
-    fn of(self, settings: &Settings) -> bool {
-        match self {
-            Key::SendPerformanceData => settings.send_performance_data,
-            Key::DevMode => settings.dev_mode,
-            Key::UseSsh => settings.use_ssh,
-        }
-    }
+    Get { key: String },
+    /// Change one setting. Secrets are prompted at the terminal, never passed on argv.
+    Set {
+        key: String,
+        value: Option<String>,
+    },
+    /// Remove a setting from `config.toml` (revert to default).
+    Unset { key: String },
 }
 
 pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     let client = ctx.calcifer().await?;
     let at = path(&["v1", "settings"]);
-    let mut settings: Settings = client.get(&at).await?;
-    let (shown, all) = match args.command.unwrap_or(Command::List) {
-        Command::List => (Key::value_variants().to_vec(), true),
-        Command::Get { key } => (vec![key], false),
+    match args.command.unwrap_or(Command::List) {
+        Command::List => {
+            let settings: Settings = client.get(&at).await?;
+            if ctx.json {
+                output::json(&settings);
+                return Ok(ExitCode::SUCCESS);
+            }
+            for entry in &settings.entries {
+                println!(
+                    "{} = {} ({})",
+                    entry.key,
+                    display_value(entry),
+                    entry.source.label()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Get { key } => {
+            let spec = resolve_key_for_cli(&key)?;
+            let settings: Settings = client.get(&at).await?;
+            let entry = settings
+                .entries
+                .iter()
+                .find(|e| e.key == spec.key)
+                .ok_or_else(|| {
+                    Error::new(
+                        Kind::Usage,
+                        "config_dev_hidden",
+                        format!("`{}` requires `dev = true`", spec.key),
+                    )
+                    .remedy("Enable `dev = true` with `cozy config set dev true`")
+                })?;
+            if ctx.json {
+                output::json(entry);
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!(
+                "{} = {} ({})",
+                entry.key,
+                display_value(entry),
+                entry.source.label()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Set { key, value } => {
-            let value = boolean(&value)?;
-            apply_setting(&mut settings, key, value)?;
-            settings = client.put(&at, &settings).await?;
-            (vec![key], false)
+            let spec = resolve_key_for_cli(&key)?;
+            let raw = if spec.secret {
+                if value.is_some() {
+                    return Err(Error::new(
+                        Kind::Usage,
+                        "secret_on_argv",
+                        format!(
+                            "`{}` is a secret and must not be passed on the command line",
+                            spec.key
+                        ),
+                    )
+                    .remedy(format!("Run `cozy config set {}` and enter it at the prompt", spec.key)));
+                }
+                read_secret_from_terminal(spec.key)?
+            } else {
+                value.ok_or_else(|| {
+                    Error::new(
+                        Kind::Usage,
+                        "setting_value",
+                        format!("missing value for `{}`", spec.key),
+                    )
+                    .remedy(format!("cozy config set {} <value>", spec.key))
+                })?
+            };
+            let req = ConfigSetRequest {
+                key: spec.key.to_owned(),
+                value: Some(raw),
+            };
+            let resp: ConfigSetResponse = client.patch(&at, &req).await?;
+            if ctx.json {
+                output::json(&resp);
+                return Ok(ExitCode::SUCCESS);
+            }
+            print_updated(&resp);
+            Ok(ExitCode::SUCCESS)
         }
+        Command::Unset { key } => {
+            let spec = resolve_key_for_cli(&key)?;
+            let req = ConfigSetRequest {
+                key: spec.key.to_owned(),
+                value: None,
+            };
+            let resp: ConfigSetResponse = client.patch(&at, &req).await?;
+            if ctx.json {
+                output::json(&resp);
+                return Ok(ExitCode::SUCCESS);
+            }
+            print_updated(&resp);
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn resolve_key_for_cli(key: &str) -> Result<&'static config::KeySpec, Error> {
+    if let Some(spec) = config::key_spec(key) {
+        return Ok(spec);
+    }
+    // Check retired keys via `Config::parse`-compatible messaging.
+    if matches!(key.trim(), "dev_mode" | "calcifer.dev_mode") {
+        return Err(Error::new(
+            Kind::Usage,
+            "config_retired",
+            format!("`{key}` is retired; use top-level `dev` (`cozy config set dev true`)"),
+        ));
+    }
+    Err(Error::new(
+        Kind::Usage,
+        "config_unknown_key",
+        format!("`{key}` is not a setting this cozy reads"),
+    )
+    .remedy("Run `cozy config list` to see available keys"))
+}
+
+fn display_value(entry: &ConfigEntry) -> &str {
+    if entry.value.is_empty() {
+        "(unset)"
+    } else {
+        &entry.value
+    }
+}
+
+fn print_updated(resp: &ConfigSetResponse) {
+    let when = if resp.applied_live {
+        "applied live"
+    } else {
+        "applies at the next `cozy restart`"
     };
-    if ctx.json {
-        if all {
-            output::json(&settings);
-        } else {
-            output::json(&json_for_keys(&shown, &settings));
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-    for key in shown {
-        println!("{} = {}", key.name(), key.of(&settings));
-    }
-    Ok(ExitCode::SUCCESS)
+    println!(
+        "{} = {} ({when})",
+        resp.entry.key,
+        display_value(&resp.entry)
+    );
 }
 
-fn apply_setting(settings: &mut Settings, key: Key, value: bool) -> Result<(), Error> {
-    match key {
-        Key::SendPerformanceData => settings.send_performance_data = value,
-        Key::DevMode => settings.dev_mode = value,
-        Key::UseSsh => settings.use_ssh = value,
+fn read_secret_from_terminal(key: &str) -> Result<String, Error> {
+    let mut stderr = io::stderr().lock();
+    let _ = write!(stderr, "Enter value for {key}: ");
+    let _ = stderr.flush();
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| Error::new(Kind::Usage, "secret_read", format!("could not read secret: {e}")))?;
+    let trimmed = line.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(Error::new(
+            Kind::Usage,
+            "secret_empty",
+            format!("empty secret for `{key}`; use `cozy config unset {key}` to clear it"),
+        ));
     }
-    api::config::validate_dev_ssh(settings.dev_mode, settings.use_ssh)
-}
-
-fn json_for_keys(keys: &[Key], settings: &Settings) -> serde_json::Map<String, serde_json::Value> {
-    let mut map = serde_json::Map::with_capacity(keys.len());
-    for &key in keys {
-        map.insert(key.name().to_owned(), serde_json::Value::Bool(key.of(settings)));
-    }
-    map
-}
-
-fn boolean(value: &str) -> Result<bool, Error> {
-    match value.to_ascii_lowercase().as_str() {
-        "true" | "on" | "yes" => Ok(true),
-        "false" | "off" | "no" => Ok(false),
-        _ => Err(Error::new(Kind::Usage, "setting_value", format!("{value:?} is not true or false"))
-            .remedy("cozy config set send_performance_data false")),
-    }
+    Ok(trimmed)
 }
 
 #[cfg(test)]
@@ -126,40 +208,35 @@ mod tests {
     }
 
     #[test]
-    fn config_ls_alias_and_get_json_only_emit_requested_key() {
+    fn config_ls_alias_get_set_and_unset_parse() {
         for alias in ["ls", "list"] {
             let parsed = ConfigCli::try_parse_from(["config", alias]).unwrap();
             assert!(matches!(parsed.args.command, Some(Command::List)));
         }
         let parsed = ConfigCli::try_parse_from(["config", "get", "send_performance_data"]).unwrap();
-        let Some(Command::Get { key }) = parsed.args.command else { panic!("expected get") };
-        let settings = Settings {
-            send_performance_data: false,
-            dev_mode: false,
-            use_ssh: false,
-        };
-        let out = json_for_keys(&[key], &settings);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out.get("send_performance_data"), Some(&serde_json::Value::Bool(false)));
+        assert!(matches!(parsed.args.command, Some(Command::Get { .. })));
+
+        let parsed_set = ConfigCli::try_parse_from(["config", "set", "dev", "true"]).unwrap();
+        assert!(matches!(parsed_set.args.command, Some(Command::Set { .. })));
+
+        let parsed_unset = ConfigCli::try_parse_from(["config", "unset", "machine.listen_host"]).unwrap();
+        assert!(matches!(parsed_unset.args.command, Some(Command::Unset { .. })));
     }
 
     #[test]
-    fn config_set_enforces_use_ssh_requires_dev_mode() {
-        let parsed = ConfigCli::try_parse_from(["config", "set", "use_ssh", "true"]).unwrap();
-        assert!(matches!(parsed.args.command, Some(Command::Set { key: Key::UseSsh, .. })));
-        let parsed_dev = ConfigCli::try_parse_from(["config", "set", "dev_mode", "true"]).unwrap();
-        assert!(matches!(parsed_dev.args.command, Some(Command::Set { key: Key::DevMode, .. })));
+    fn retired_dev_mode_key_is_refused_loudly() {
+        let err = resolve_key_for_cli("dev_mode").unwrap_err();
+        assert_eq!(err.code, "config_retired");
+        let err2 = resolve_key_for_cli("calcifer.dev_mode").unwrap_err();
+        assert_eq!(err2.code, "config_retired");
+    }
 
-        let mut settings = Settings::default();
-        let err = apply_setting(&mut settings, Key::UseSsh, true).unwrap_err();
-        assert_eq!(err.code, "use_ssh_requires_dev_mode");
-
-        let mut enabled = Settings::default();
-        apply_setting(&mut enabled, Key::DevMode, true).unwrap();
-        apply_setting(&mut enabled, Key::UseSsh, true).unwrap();
-        assert!(enabled.dev_mode && enabled.use_ssh);
-
-        let err_disable = apply_setting(&mut enabled, Key::DevMode, false).unwrap_err();
-        assert_eq!(err_disable.code, "use_ssh_requires_dev_mode");
+    #[test]
+    fn shorthand_and_dotted_keys_resolve_canonically() {
+        assert_eq!(resolve_key_for_cli("send_performance_data").unwrap().key, "calcifer.send_performance_data");
+        assert_eq!(resolve_key_for_cli("use_ssh").unwrap().key, "calcifer.use_ssh");
+        assert_eq!(resolve_key_for_cli("dev").unwrap().key, "dev");
+        assert_eq!(resolve_key_for_cli("machine.gpu_memory_limit").unwrap().key, "machine.gpu_memory_limit");
+        assert!(resolve_key_for_cli("huggingface_token").unwrap().secret);
     }
 }

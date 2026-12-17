@@ -406,7 +406,6 @@ pub mod gpu {
 
     use std::fs::File;
     use std::io::Write;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
@@ -539,7 +538,6 @@ pub mod gpu {
                 let cache = config
                     .store_cache_path
                     .clone()
-                    .or_else(|| std::env::var_os("TENSORFS_STORE").map(PathBuf::from))
                     .map(Store::open)
                     .transpose()?;
                 let ck = Arc::new(Checkpoint::folder(store_path, cache.as_ref())?);

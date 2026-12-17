@@ -48,13 +48,14 @@ pub struct Config {
 }
 
 impl Config {
+    /// Default TensorFS client configuration with zero implicit environment reads (`cl-1379`, `cr-365`).
     pub fn from_env() -> Self {
         Self {
             endpoint: crate::fetch::token::default_endpoint(),
             // Validation belongs to Client::new. An absent location must never
             // turn into a store in the process's working directory.
             cache_dir: crate::home::resolve(None).unwrap_or_default(),
-            mirror: std::env::var_os("TENSORFS_MIRROR").map(PathBuf::from),
+            mirror: None,
             token: None,
             ca_der: None,
         }

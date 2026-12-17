@@ -12553,21 +12553,10 @@ fn discover_sidecar_path(override_path: Option<&Path>, arch: SmArch) -> Option<P
     if let Some(found) = override_path.and_then(|p| resolve_override_sidecar(p, arch)) {
         return Some(found);
     }
-    if let Some(env_p) = std::env::var_os("COZY_STRASSEN_SIDECAR")
-        && let Some(found) = resolve_override_sidecar(Path::new(&env_p), arch)
-    {
-        return Some(found);
-    }
     if let Some(found) = strassen::internal::kernels::catalog::discover_sidecar_path(arch) {
         return Some(found);
     }
     let filename = arch.sidecar_filename();
-    if let Some(cache) = std::env::var_os("COZY_KERNEL_CACHE") {
-        let candidate = PathBuf::from(cache).join(&filename);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
     let cwd_candidate = PathBuf::from(&filename);
     cwd_candidate.is_file().then_some(cwd_candidate)
 }

@@ -32,13 +32,10 @@ impl Home {
         }
     }
 
-    /// Resolves the active Cozy home from the process environment: explicit `COZY_HOME` via
-    /// [`Home::at`], else `<user_home>/.cozy` via [`Home::under`].
-    pub fn from_env() -> Option<Self> {
-        if let Some(cozy_home) = std::env::var_os("COZY_HOME").filter(|v| !v.is_empty()) {
-            return Some(Self::at(cozy_home));
-        }
-        std::env::home_dir().map(|user_home| Self::under(&user_home))
+    /// Whether this home was explicitly specified (`--home` / `COZY_HOME`) rather than derived
+    /// from `<user_home>/.cozy`.
+    pub fn is_explicit(&self) -> bool {
+        self.explicit_root
     }
 
     /// Creates the root, private to this user: it holds keys, tokens and run payloads.
@@ -50,11 +47,11 @@ impl Home {
         &self.root
     }
 
-    /// Whether this home is the OS login user's default `~/.cozy` and `COZY_HOME` is not explicitly
-    /// overriding it. Isolated homes (tests, CI sandboxes, explicit `COZY_HOME`) keep runtime and
+    /// Whether this home is the OS login user's default `~/.cozy` and not explicitly overridden.
+    /// Isolated homes (tests, CI sandboxes, explicit `--home` / `COZY_HOME`) keep runtime and
     /// cache state under `<root>/run` and `<root>/cache` for 100% isolation.
     fn uses_os_dirs(&self) -> bool {
-        if self.explicit_root || std::env::var_os("COZY_HOME").is_some_and(|v| !v.is_empty()) {
+        if self.explicit_root {
             return false;
         }
         let Some(login) = login_home() else {
@@ -120,7 +117,6 @@ impl Home {
     /// [`Home::at`] overrides the home root.
     pub fn binary(&self) -> PathBuf {
         if !self.explicit_root
-            && std::env::var_os("COZY_HOME").is_none_or(|v| v.is_empty())
             && let Some(user_home) = self.root.parent()
         {
             return user_home.join(".local").join("bin").join(exe("cozy"));

@@ -43,8 +43,7 @@ pub(crate) async fn exec(ctx: &Context, rent: Rent) -> Result<ExitCode, Error> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(api::config::rental_image);
+        .map(str::to_owned);
     let Some(sku) = rent.sku else {
         return catalog(ctx, hub).await;
     };

@@ -171,7 +171,7 @@ pub(super) fn output(command:&mut Command)->io::Result<Output> {
     let mut running=Running::new(&root);
     drop(admission);
     let scratch=root.join(".vault-calcifer");
-    for dir in ["processes","tmp","uv-cache","uv-tools","python","cache","data","config","state","bytecode"] {
+    for dir in ["processes","tmp","cache","data","config","state"] {
         platform::durable::private_dir(&scratch.join(dir)).map_err(error)?;
     }
     let temporary=tempfile::Builder::new().prefix("tool-").tempdir_in(scratch.join("processes"))?;
@@ -188,10 +188,7 @@ pub(super) fn output(command:&mut Command)->io::Result<Output> {
     for (key,value) in command.get_envs() { if let Some(value)=value { owned.env(key,value); } else { owned.env_remove(key); } }
     owned.env("HOME",&root).env("XDG_CACHE_HOME",scratch.join("cache")).env("XDG_CONFIG_HOME",scratch.join("config"))
         .env("XDG_DATA_HOME",scratch.join("data")).env("XDG_STATE_HOME",scratch.join("state"))
-        .env("UV_CACHE_DIR",scratch.join("uv-cache")).env("UV_TOOL_DIR",scratch.join("uv-tools"))
-        .env("UV_PYTHON_INSTALL_DIR",scratch.join("python")).env("TMPDIR",scratch.join("tmp"))
-        .env("TEMP",scratch.join("tmp")).env("TMP",scratch.join("tmp"))
-        .env("PYTHONPYCACHEPREFIX",scratch.join("bytecode")).env("PYTHONDONTWRITEBYTECODE","1")
+        .env("TMPDIR",scratch.join("tmp")).env("TEMP",scratch.join("tmp")).env("TMP",scratch.join("tmp"))
         .stdin(Stdio::from(stdin.try_clone()?)).stdout(Stdio::from(stdout.as_file().try_clone()?)).stderr(Stdio::from(stderr.as_file().try_clone()?));
     // These are direct tools, without the worker's cgroup trampoline.
     let process_scope=match SCOPED {

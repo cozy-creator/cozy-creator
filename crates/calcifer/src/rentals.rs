@@ -473,7 +473,7 @@ impl Machines {
         let mut shape = shape;
         let (dev_mode, use_ssh) = *lock(&self.dev_ssh);
         shape.ssh_key = resolve_rental_ssh_key(shape.ssh_key, dev_mode, use_ssh, &self.user_home)?;
-        shape.image = resolve_rental_image(shape.image, config::rental_image().as_deref());
+        shape.image = resolve_rental_image(shape.image);
         let mut intent = serde_json::json!({"hub": origin, "sku": sku, "gpus": shape.gpus,
             "disk_gb": shape.disk_gb});
         // Its SSH key, provider and image are part of what it asks: a rent with another key or
@@ -2298,7 +2298,7 @@ pub(crate) fn hub_refusal(origin: &str, e: ::api::hub::Error) -> Error {
 
 /// `cozy login` for the Hub at `origin`, spelled by the config as it is now.
 pub(crate) fn login(origin: &str) -> String {
-    config::load().map(|loaded| loaded.config).unwrap_or_default().login(origin)
+    config::load_daemon(None).map(|loaded| loaded.config).unwrap_or_default().login(origin)
 }
 
 /// A refusal in one line, in words: what an ask records. A refused sign-in says what to do about it.
@@ -2602,20 +2602,13 @@ fn resolve_rental_ssh_key(
     Ok(None)
 }
 
-/// Resolve the effective rental image override: explicit `requested` value wins over `env_val`;
-/// empty or whitespace-only values normalize to `None`.
-fn resolve_rental_image(requested: Option<String>, env_val: Option<&str>) -> Option<String> {
-    requested
-        .and_then(|value| {
-            let trimmed = value.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        })
-        .or_else(|| {
-            env_val.and_then(|value| {
-                let trimmed = value.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_owned())
-            })
-        })
+/// Normalize an explicit rental image override (`--image`); empty or whitespace-only values
+/// normalize to `None`.
+fn resolve_rental_image(requested: Option<String>) -> Option<String> {
+    requested.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
 }
 
 /// The machine a rent asks for, beyond its SKU, and the most its renter agreed to pay.
@@ -2643,10 +2636,6 @@ const HANDLE: &str = "rent-";
 
 /// The Hub's request for renting `sku` in `shape`, under a fresh alias and signing key.
 fn request(sku: &str, shape: Shape) -> (types::RentalRequest, String, SigningKey) {
-    request_with_env(sku, shape, config::rental_image().as_deref())
-}
-
-fn request_with_env(sku: &str, shape: Shape, env_image: Option<&str>) -> (types::RentalRequest, String, SigningKey) {
     let mut random = [0; 68];
     getrandom::fill(&mut random).expect("the OS provides randomness");
     let alias = format!("{HANDLE}{}", hex::encode(&random[..4]));
@@ -2663,7 +2652,7 @@ fn request_with_env(sku: &str, shape: Shape, env_image: Option<&str>) -> (types:
         sku: sku.to_owned(),
         development: shape.ssh_key.map(|ssh_public_key| types::RentalDevelopment { ssh_public_key }),
         max_usd_micros_per_hour: shape.agreed.map(|agreed| agreed.usd_micros_per_hour),
-        image: resolve_rental_image(shape.image, env_image),
+        image: resolve_rental_image(shape.image),
     };
     (request, alias, signer)
 }
@@ -2843,10 +2832,9 @@ mod tests {
         std::fs::write(ssh_dir.join("id_ed25519.pub"), format!("{ed_pub}\n")).unwrap();
         let auto_key = resolve_rental_ssh_key(None, true, true, dir.path()).unwrap();
         assert_eq!(auto_key.as_deref(), Some(ed_pub));
-        let (req, _, _) = request_with_env(
+        let (req, _, _) = request(
             "rtx-5090",
             Shape { ssh_key: auto_key, ..Shape::default() },
-            None,
         );
         assert_eq!(
             req.development.as_ref().map(|d| d.ssh_public_key.as_str()),
@@ -2875,37 +2863,34 @@ mod tests {
     }
 
     #[test]
-    fn rental_request_forwards_explicit_image_or_env_fallback_and_omits_when_unset() {
-        // Unset both -> `image: None` and omitted on the wire.
-        let (req_none, _, _) = request_with_env("rtx-5090", Shape::default(), None);
+    fn rental_request_forwards_explicit_image_and_omits_when_unset() {
+        // Unset -> `image: None` and omitted on the wire.
+        let (req_none, _, _) = request("rtx-5090", Shape::default());
         assert_eq!(req_none.image, None);
         let wire_none = serde_json::to_value(&req_none).unwrap();
         assert!(wire_none.get("image").is_none());
 
-        // Whitespace-only env value -> treated as unset.
-        let (req_blank, _, _) = request_with_env("rtx-5090", Shape::default(), Some("   "));
+        // Whitespace-only -> treated as unset.
+        let (req_blank, _, _) = request(
+            "rtx-5090",
+            Shape {
+                image: Some("   ".into()),
+                ..Shape::default()
+            },
+        );
         assert_eq!(req_blank.image, None);
 
-        // Falls back to `COZY_RENTAL_IMAGE` when explicit `shape.image` is absent.
-        let (req_env, _, _) = request_with_env(
-            "rtx-5090",
-            Shape::default(),
-            Some("strassen-cu132-linux-x86"),
-        );
-        assert_eq!(req_env.image.as_deref(), Some("strassen-cu132-linux-x86"));
-        let wire_env = serde_json::to_value(&req_env).unwrap();
-        assert_eq!(wire_env["image"], "strassen-cu132-linux-x86");
-
-        // Explicit `shape.image` overrides `COZY_RENTAL_IMAGE`.
-        let (req_explicit, _, _) = request_with_env(
+        // Explicit `shape.image` is forwarded cleanly.
+        let (req_explicit, _, _) = request(
             "rtx-5090",
             Shape {
                 image: Some("strassen-cu132-custom".into()),
                 ..Shape::default()
             },
-            Some("strassen-cu132-linux-x86"),
         );
         assert_eq!(req_explicit.image.as_deref(), Some("strassen-cu132-custom"));
+        let wire_explicit = serde_json::to_value(&req_explicit).unwrap();
+        assert_eq!(wire_explicit["image"], "strassen-cu132-custom");
     }
 
     fn owed_item(number: u64, length: u64, moved: u64) -> crate::outputs::Owed {

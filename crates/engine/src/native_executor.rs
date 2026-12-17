@@ -5,7 +5,7 @@
 //! binary for LLM workloads.
 
 use std::{
-    env::{self, VarError},
+    env,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -13,12 +13,6 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-
-/// Environment variable overriding the native `cozy-llama` binary path.
-pub(crate) const ENV_LLM_BIN: &str = "COZY_NATIVE_LLM_BIN";
-
-/// All environment variables read by native executor discovery (registered as known in `config`).
-pub(crate) const KNOWN_ENV_NAMES: &[&str] = &[ENV_LLM_BIN];
 
 /// Hidden multi-call subcommand intercepted by the unified `cozy` binary (`#4429`).
 pub(crate) const RUNTIME_SUBCOMMAND: &str = "__cozy_runtime";
@@ -285,18 +279,29 @@ pub(crate) struct NativeDiscovery {
 }
 
 impl NativeDiscovery {
-    /// Discover installed native binaries from the current process environment.
+    /// Discover installed native binaries for the active home without reading any environment
+    /// variable overrides (`cl-1379`, `cl-1380`).
     ///
     /// Strassen diffusion/video workloads always launch the embedded `cozy __cozy_runtime`
-    /// subcommand (`cl-1359`); no standalone `cozy-runtime` lookup or override exists.
+    /// subcommand (`cl-1359`); `cozy-llama` is located only beside the current executable or
+    /// under `<home>/sidecars/v<version>/`.
     pub(crate) fn from_env() -> Self {
+        let cozy_home = std::env::home_dir().map(|u| platform::paths::Home::under(&u));
+        Self::discover(cozy_home.as_ref().map(|h| h.root()))
+    }
+
+    /// Discover installed native binaries strictly within `home` (never falling back to another
+    /// home's `~/.cozy` binaries, `cl-1380`).
+    pub(crate) fn for_home(home: &platform::paths::Home) -> Self {
+        Self::discover(Some(home.root()))
+    }
+
+    fn discover(cozy_home: Option<&Path>) -> Self {
         let current_exe = current_executable();
         let exe_dir = current_exe
             .as_deref()
             .and_then(Path::parent)
             .map(Path::to_path_buf);
-        let home_dir = home_directory();
-        let cozy_home = cozy_home_directory();
         let multi_call_enabled = is_multi_call_runtime_enabled();
 
         let runtime_bin = locate_embedded_runtime(if multi_call_enabled {
@@ -304,14 +309,7 @@ impl NativeDiscovery {
         } else {
             None
         });
-        let llm_bin = locate_binary_candidates_with_cozy_home(
-            env::var(ENV_LLM_BIN),
-            exe_dir.as_deref(),
-            home_dir.as_deref(),
-            cozy_home.as_deref(),
-            LLM_BIN_CANDIDATES,
-            ENV_LLM_BIN,
-        );
+        let llm_bin = locate_binary_in_home(exe_dir.as_deref(), cozy_home, LLM_BIN_CANDIDATES);
 
         Self {
             runtime_bin,
@@ -340,7 +338,6 @@ impl NativeDiscovery {
                 Some(path) => Ok(NativeExecutor::Llm(path)),
                 None => Err(missing_binary_refusal(
                     LLM_BIN_NAME,
-                    ENV_LLM_BIN,
                     package,
                     "Strassen native execution",
                 )),
@@ -475,7 +472,6 @@ fn missing_embedded_runtime_refusal(package: &str, reason: &str) -> NativeRefusa
 
 fn missing_binary_refusal(
     bin_name: &str,
-    override_env: &str,
     package: &str,
     reason: &str,
 ) -> NativeRefusal {
@@ -483,7 +479,7 @@ fn missing_binary_refusal(
         code: "native_executor_missing",
         detail: format!(
             "{reason} requires native `{bin_name}` for `{package}`, but no executable was found \
-             (checked {override_env}, sibling of current executable, and ~/.cozy/sidecars/v{}/{bin_name})",
+             (checked sibling of current executable and <cozy_home>/sidecars/v{}/{bin_name})",
             env!("CARGO_PKG_VERSION")
         ),
     }
@@ -514,118 +510,14 @@ fn current_executable() -> Option<PathBuf> {
         .or_else(|| env::current_exe().ok().filter(|path| is_executable_file(path)))
 }
 
-/// Locate and canonicalize a native executor binary in priority order:
-/// 1. Explicit override env var (`COZY_NATIVE_RUNTIME_BIN` / `COZY_NATIVE_LLM_BIN`) — when set,
-///    invalid/empty/non-UTF-8/missing/non-file/non-executable values fail loudly with
-///    `native_executor_config_invalid` (never silently falling back to Python),
-/// 2. Sibling of the current executable,
-/// 3. `~/.cozy/bin/<bin_name>`.
-#[cfg(test)]
-pub(crate) fn locate_binary(
-    override_env_val: Result<String, VarError>,
-    exe_dir: Option<&Path>,
-    home_dir: Option<&Path>,
-    bin_name: &str,
-    override_env: &str,
-) -> Result<Option<PathBuf>, NativeRefusal> {
-    locate_binary_candidates(
-        override_env_val,
-        exe_dir,
-        home_dir,
-        &[bin_name],
-        override_env,
-    )
-}
-
-fn validate_explicit_override(
-    override_env_val: Result<String, VarError>,
-    override_env: &str,
-) -> Result<Option<PathBuf>, NativeRefusal> {
-    match override_env_val {
-        Err(VarError::NotPresent) => Ok(None),
-        Err(VarError::NotUnicode(_)) => Err(NativeRefusal {
-            code: "native_executor_config_invalid",
-            detail: format!("{override_env} is not valid UTF-8"),
-        }),
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(NativeRefusal {
-                    code: "native_executor_config_invalid",
-                    detail: format!("{override_env} is set but empty"),
-                });
-            }
-            let explicit = Path::new(trimmed);
-            let metadata = fs::metadata(explicit).map_err(|err| NativeRefusal {
-                code: "native_executor_config_invalid",
-                detail: format!(
-                    "{override_env} points to {}, which is not accessible: {err}",
-                    explicit.display()
-                ),
-            })?;
-            if !metadata.is_file() {
-                return Err(NativeRefusal {
-                    code: "native_executor_config_invalid",
-                    detail: format!(
-                        "{override_env} points to {}, which is not a regular file",
-                        explicit.display()
-                    ),
-                });
-            }
-            if !is_executable_file(explicit) {
-                return Err(NativeRefusal {
-                    code: "native_executor_config_invalid",
-                    detail: format!(
-                        "{override_env} points to {}, which is not executable",
-                        explicit.display()
-                    ),
-                });
-            }
-            let canonical = fs::canonicalize(explicit).map_err(|err| NativeRefusal {
-                code: "native_executor_config_invalid",
-                detail: format!(
-                    "{override_env} points to {}, which could not be canonicalized: {err}",
-                    explicit.display()
-                ),
-            })?;
-            Ok(Some(canonical))
-        }
-    }
-}
-
 /// Locate and canonicalize the first matching native executor binary among `bin_names` in priority
-/// order (explicit override env var, sibling of current executable checking `bin_names` in order,
-/// then `~/.cozy/bin/` checking `bin_names` in order).
-#[cfg(test)]
-pub(crate) fn locate_binary_candidates(
-    override_env_val: Result<String, VarError>,
+/// order: sibling of the current executable, then strictly `<cozy_home>/sidecars/v<version>/`.
+/// Never falls back to another home's `~/.cozy` binaries or reads `COZY_NATIVE_LLM_BIN` (`cl-1379`, `cl-1380`).
+pub(crate) fn locate_binary_in_home(
     exe_dir: Option<&Path>,
-    home_dir: Option<&Path>,
-    bin_names: &[&str],
-    override_env: &str,
-) -> Result<Option<PathBuf>, NativeRefusal> {
-    locate_binary_candidates_with_cozy_home(
-        override_env_val,
-        exe_dir,
-        home_dir,
-        None,
-        bin_names,
-        override_env,
-    )
-}
-
-fn locate_binary_candidates_with_cozy_home(
-    override_env_val: Result<String, VarError>,
-    exe_dir: Option<&Path>,
-    home_dir: Option<&Path>,
     cozy_home: Option<&Path>,
     bin_names: &[&str],
-    override_env: &str,
 ) -> Result<Option<PathBuf>, NativeRefusal> {
-    if let Some(canonical) = validate_explicit_override(override_env_val, override_env)? {
-        return Ok(Some(canonical));
-    }
-
     if let Some(dir) = exe_dir {
         for &bin_name in bin_names {
             let sibling = dir.join(bin_name);
@@ -637,18 +529,8 @@ fn locate_binary_candidates_with_cozy_home(
         }
     }
 
-    let mut search_roots: Vec<PathBuf> = Vec::new();
     if let Some(root) = cozy_home {
-        search_roots.push(root.to_path_buf());
-    }
-    if let Some(home) = home_dir {
-        let default_cozy = home.join(".cozy");
-        if !search_roots.contains(&default_cozy) {
-            search_roots.push(default_cozy);
-        }
-    }
-    let version_dir = format!("v{}", env!("CARGO_PKG_VERSION"));
-    for root in search_roots {
+        let version_dir = format!("v{}", env!("CARGO_PKG_VERSION"));
         let sidecars_dir = root.join("sidecars").join(&version_dir);
         for &bin_name in bin_names {
             let installed = sidecars_dir.join(bin_name);
@@ -661,28 +543,6 @@ fn locate_binary_candidates_with_cozy_home(
     }
 
     Ok(None)
-}
-
-fn cozy_home_directory() -> Option<PathBuf> {
-    env::var_os("COZY_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-fn home_directory() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        env::var_os("USERPROFILE")
-            .or_else(|| env::var_os("HOME"))
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    }
 }
 
 /// True when `path` exists, is a regular file, and carries execute permission on Unix.
@@ -957,164 +817,53 @@ mod tests {
     }
 
     #[test]
-    fn locate_binary_validates_overrides_loudly_and_canonicalizes_paths() {
+    fn locate_binary_in_home_prefers_sibling_then_own_home_without_cross_home_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        let override_bin = dir.path().join("override").join(LLM_BIN_NAME);
         let exe_dir = dir.path().join("exe");
         let sibling_bin = exe_dir.join(LLM_BIN_NAME);
-        let home_dir = dir.path().join("home");
-        let home_bin = home_dir
-            .join(".cozy")
+        let cozy_home = dir.path().join("cozy-home");
+        let home_bin = cozy_home
             .join("sidecars")
             .join(format!("v{}", env!("CARGO_PKG_VERSION")))
             .join(LLM_BIN_NAME);
 
         // Nothing installed -> Ok(None).
         assert_eq!(
-            locate_binary(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_NAME,
-                ENV_LLM_BIN
-            )
-            .unwrap(),
+            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), &[LLM_BIN_NAME]).unwrap(),
             None
         );
 
-        // Only ~/.cozy/sidecars present -> canonicalized ~/.cozy/sidecars.
+        // Only <cozy_home>/sidecars/v<ver>/ present -> canonicalized path.
         make_fake_exec(&home_bin);
         let home_canon = fs::canonicalize(&home_bin).unwrap();
         assert_eq!(
-            locate_binary(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_NAME,
-                ENV_LLM_BIN
-            )
-            .unwrap(),
+            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), &[LLM_BIN_NAME]).unwrap(),
             Some(home_canon)
         );
 
-        // Sibling of current exe takes precedence over ~/.cozy/sidecars and is canonicalized.
+        // Another home does NOT fall back to the first home's binaries.
+        let other_home = dir.path().join("other-home");
+        assert_eq!(
+            locate_binary_in_home(Some(&exe_dir), Some(&other_home), &[LLM_BIN_NAME]).unwrap(),
+            None
+        );
+
+        // Sibling of current exe takes precedence over <cozy_home>/sidecars and is canonicalized.
         make_fake_exec(&sibling_bin);
         let sibling_canon = fs::canonicalize(&sibling_bin).unwrap();
         assert_eq!(
-            locate_binary(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_NAME,
-                ENV_LLM_BIN
-            )
-            .unwrap(),
+            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), &[LLM_BIN_NAME]).unwrap(),
             Some(sibling_canon)
         );
-
-        // Explicit override takes precedence and canonicalizes non-normalized paths (`..`).
-        make_fake_exec(&override_bin);
-        let override_canon = fs::canonicalize(&override_bin).unwrap();
-        let unnormalized = dir
-            .path()
-            .join("override")
-            .join(".")
-            .join("..")
-            .join("override")
-            .join(LLM_BIN_NAME);
-        let found = locate_binary(
-            Ok(unnormalized.to_string_lossy().into_owned()),
-            Some(&exe_dir),
-            Some(&home_dir),
-            LLM_BIN_NAME,
-            ENV_LLM_BIN,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(found.is_absolute());
-        assert_eq!(found, override_canon);
-
-        // Explicit override errors fail loudly (never silently fall back to sibling or Python).
-        assert_eq!(
-            locate_binary(
-                Ok("   ".into()),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_NAME,
-                ENV_LLM_BIN
-            )
-            .unwrap_err()
-            .code,
-            "native_executor_config_invalid"
-        );
-        assert_eq!(
-            locate_binary(
-                Err(VarError::NotUnicode(OsString::from("bad"))),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_NAME,
-                ENV_LLM_BIN
-            )
-            .unwrap_err()
-            .code,
-            "native_executor_config_invalid"
-        );
-        let missing = dir.path().join("does-not-exist");
-        assert_eq!(
-            locate_binary(
-                Ok(missing.to_string_lossy().into_owned()),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_NAME,
-                ENV_LLM_BIN
-            )
-            .unwrap_err()
-            .code,
-            "native_executor_config_invalid"
-        );
-        // Directory override must be refused loudly.
-        assert_eq!(
-            locate_binary(
-                Ok(exe_dir.to_string_lossy().into_owned()),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_NAME,
-                ENV_LLM_BIN
-            )
-            .unwrap_err()
-            .code,
-            "native_executor_config_invalid"
-        );
-        // Non-executable regular file override must be refused loudly on Unix.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let non_exec = dir.path().join("not-executable");
-            fs::write(&non_exec, b"hello").unwrap();
-            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(
-                locate_binary(
-                    Ok(non_exec.to_string_lossy().into_owned()),
-                    Some(&exe_dir),
-                    Some(&home_dir),
-                    LLM_BIN_NAME,
-                    ENV_LLM_BIN
-                )
-                .unwrap_err()
-                .code,
-                "native_executor_config_invalid"
-            );
-        }
     }
 
     #[test]
     fn llm_binary_discovery_resolves_only_cozy_llama_and_rejects_retired_cozy_llm_alias() {
         let dir = tempfile::tempdir().unwrap();
         let exe_dir = dir.path().join("exe");
-        let home_dir = dir.path().join("home");
+        let cozy_home = dir.path().join("cozy-home");
         let exe_llama = exe_dir.join(LLM_BIN_NAME);
-        let sidecars = home_dir
-            .join(".cozy")
+        let sidecars = cozy_home
             .join("sidecars")
             .join(format!("v{}", env!("CARGO_PKG_VERSION")));
         let home_llama = sidecars.join(LLM_BIN_NAME);
@@ -1122,43 +871,22 @@ mod tests {
 
         // 1. Neither installed -> None.
         assert_eq!(
-            locate_binary_candidates(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_CANDIDATES,
-                ENV_LLM_BIN
-            )
-            .unwrap(),
+            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), LLM_BIN_CANDIDATES).unwrap(),
             None
         );
 
         // 2. Retired `cozy-llm` alias alone is ignored (`cr-361`).
         make_fake_exec(&home_retired_alias);
         assert_eq!(
-            locate_binary_candidates(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_CANDIDATES,
-                ENV_LLM_BIN
-            )
-            .unwrap(),
+            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), LLM_BIN_CANDIDATES).unwrap(),
             None
         );
 
-        // 3. `cozy-llama` in ~/.cozy/sidecars/v<ver>/ resolves cleanly.
+        // 3. `cozy-llama` in <cozy_home>/sidecars/v<ver>/ resolves cleanly.
         make_fake_exec(&home_llama);
         let home_llama_canon = fs::canonicalize(&home_llama).unwrap();
         assert_eq!(
-            locate_binary_candidates(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_CANDIDATES,
-                ENV_LLM_BIN
-            )
-            .unwrap(),
+            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), LLM_BIN_CANDIDATES).unwrap(),
             Some(home_llama_canon)
         );
 
@@ -1166,14 +894,7 @@ mod tests {
         make_fake_exec(&exe_llama);
         let exe_llama_canon = fs::canonicalize(&exe_llama).unwrap();
         assert_eq!(
-            locate_binary_candidates(
-                Err(VarError::NotPresent),
-                Some(&exe_dir),
-                Some(&home_dir),
-                LLM_BIN_CANDIDATES,
-                ENV_LLM_BIN
-            )
-            .unwrap(),
+            locate_binary_in_home(Some(&exe_dir), Some(&cozy_home), LLM_BIN_CANDIDATES).unwrap(),
             Some(exe_llama_canon)
         );
     }
@@ -1764,6 +1485,8 @@ mod tests {
             generation_hold: Some(held.retention()),
             cgroup_namespace: None,
             ephemeral_logs: false,
+            sidecar_dir: None,
+            llm_bin: None,
         };
         let launcher = ChildLauncher::new().unwrap();
         let mut saw_birth = false;

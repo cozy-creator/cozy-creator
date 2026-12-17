@@ -1211,13 +1211,20 @@ impl Client {
         }
     }
 
-    /// Calcifer's service: the installed cozy's `cozy calcifer`.
+    /// Calcifer's service: the installed cozy's `cozy calcifer`, started in a constructed daemon
+    /// environment (never inheriting the CLI's shell) with explicit `--home` when non-default (`cl-1379`).
     fn spec(&self, installed: PathBuf) -> ServiceSpec {
+        let mut args: Vec<std::ffi::OsString> = vec!["calcifer".into()];
+        if self.0.home.is_explicit() {
+            args.push("--home".into());
+            args.push(self.0.home.root().as_os_str().to_owned());
+        }
         ServiceSpec {
             name: "calcifer".into(),
             program: installed,
-            args: vec!["calcifer".into()],
+            args,
             log: None,
+            environment: Some(::api::env::daemon_launch_environment(false)),
         }
     }
 
@@ -1678,7 +1685,12 @@ impl Sse {
 /// A path from segments, each percent-encoded.
 /// `cozy calcifer`, detached, saying anything before its own log opens into that log.
 fn spawn(spec: &ServiceSpec) -> platform::Result<Detached> {
-    process::detach(&spec.program, &spec.args, spec.log.as_deref())
+    process::detach_with_env(
+        &spec.program,
+        &spec.args,
+        spec.log.as_deref(),
+        spec.environment.as_ref(),
+    )
 }
 
 async fn stream_body_to_file(

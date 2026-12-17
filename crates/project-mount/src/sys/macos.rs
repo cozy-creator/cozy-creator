@@ -198,7 +198,7 @@ pub(crate) fn configure_securefs_mount(command: &mut Command) {
 
 #[cfg(debug_assertions)]
 pub(crate) fn debug_readiness(view: &Path, supervisor: u32) {
-    let Some(path) = std::env::var_os("COZY_VAULT_PROVIDER_DIAGNOSTICS") else {
+    let Some(path) = crate::diagnostics_log() else {
         return;
     };
     let Ok(mut file) = OpenOptions::new().append(true).create(true).open(path) else {

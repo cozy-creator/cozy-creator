@@ -1010,12 +1010,6 @@ mod cuda_bench {
             }
             return Err(format!("sidecar library not found at {}", p.display()));
         }
-        if let Ok(env_path) = std::env::var("STRASSEN_SIDECAR_PATH") {
-            let p = PathBuf::from(env_path);
-            if p.is_file() {
-                return Ok(p);
-            }
-        }
         let runtime = CudaBlockGraphRuntime::new_on_device(0, 0).map_err(|e| e.to_string())?;
         let sm = runtime.sm_code().map_err(|e| e.to_string())?;
         let arch = strassen::SmArch::from_sm_code(sm);
