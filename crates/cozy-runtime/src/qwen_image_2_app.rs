@@ -40,9 +40,10 @@ use crate::llm_client::{
     SharedLlmClientCache, resolve_hidden_states_cached, resolve_qwen_image_2_expander_caption,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, IpcStepCallbacks, decode_with_vram_guard_and_retry,
-    encode_rgba_with_format, maybe_preserve_edit_rgba8_masked, parse_reference_role_field,
-    query_engine_free_vram, reclaim_vram_for_vae_decode, record_edit_reference_index,
+    ImageFormat, ImageInputSource, IpcStepCallbacks, StagedInputError, StagedInputs,
+    decode_with_vram_guard_and_retry, encode_rgba_with_format, maybe_preserve_edit_rgba8_masked,
+    parse_reference_role_field, query_engine_free_vram, reclaim_vram_for_vae_decode,
+    record_edit_reference_index,
 };
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
@@ -193,7 +194,6 @@ pub struct QwenImage2RequestExtras {
     pub edit_from_init_image: bool,
     pub drop_idx: usize,
     pub output_format: ImageFormat,
-    pub hidden_states_path: Option<PathBuf>,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
     /// Whether this request targets the `upscale` entrypoint.
@@ -222,7 +222,6 @@ impl Default for QwenImage2RequestExtras {
             edit_from_init_image: false,
             drop_idx: 0,
             output_format: ImageFormat::Webp,
-            hidden_states_path: None,
             profile: InferenceProfile::Quality,
             attention_backend: None,
             upscale: false,
@@ -421,9 +420,9 @@ impl QwenImage2RequestExtras {
     /// Parse Qwen-Image 2.1 extensions from a `PrepareRequest` / `Invoke` payload.
     pub fn from_payload(
         payload: &Value,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
-        Self::from_payload_with_entrypoint(payload, "", inputs_map)
+        Self::from_payload_with_entrypoint(payload, "", staged)
     }
 
     /// Parse Qwen-Image 2.1 extensions honoring the invoked entrypoint (`upscale` routes `image`
@@ -432,7 +431,7 @@ impl QwenImage2RequestExtras {
     pub fn from_payload_with_entrypoint(
         payload: &Value,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let ep_upscale = entrypoint.to_ascii_lowercase().contains("upscale");
         let Some(obj) = payload.as_object() else {
@@ -498,7 +497,7 @@ impl QwenImage2RequestExtras {
                 }
                 let src = ImageInputSource::from_json(
                     item,
-                    inputs_map,
+                    staged,
                     &format!("reference_images[{i}]"),
                 )?;
                 let idx = reference_images.len();
@@ -517,7 +516,7 @@ impl QwenImage2RequestExtras {
             }
         }
         if reference_images.is_empty() {
-            let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            let mut extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
             if extracted.image_references.len() > QWEN2_MAX_REFERENCES {
                 return Err(format!(
                     "Qwen-Image 2.1 supports at most {QWEN2_MAX_REFERENCES} reference images (got {})",
@@ -540,7 +539,7 @@ impl QwenImage2RequestExtras {
         let mut init_image_has_edit_role = false;
         let init_image = if ep_upscale {
             if let Some(img_val) = obj.get("image").filter(|v| !v.is_null()) {
-                let src = ImageInputSource::from_json(img_val, inputs_map, "image")?;
+                let src = ImageInputSource::from_json(img_val, staged, "image")?;
                 reference_images.insert(0, src);
                 reference_keys.insert(0, String::new());
                 if reference_images.len() > QWEN2_MAX_REFERENCES {
@@ -552,7 +551,7 @@ impl QwenImage2RequestExtras {
             }
             obj.get("init_image")
                 .filter(|v| !v.is_null())
-                .map(|v| ImageInputSource::from_json(v, inputs_map, "init_image"))
+                .map(|v| ImageInputSource::from_json(v, staged, "init_image"))
                 .transpose()?
         } else if let Some(v) = obj
             .get("init_image")
@@ -569,7 +568,7 @@ impl QwenImage2RequestExtras {
                 }
                 init_image_has_edit_role = true;
             }
-            Some(ImageInputSource::from_json(v, inputs_map, "init_image")?)
+            Some(ImageInputSource::from_json(v, staged, "init_image")?)
         } else {
             None
         };
@@ -602,12 +601,6 @@ impl QwenImage2RequestExtras {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
         };
-
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
 
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
             None => upscale.then_some(4.0),
@@ -660,7 +653,6 @@ impl QwenImage2RequestExtras {
             edit_from_init_image,
             drop_idx,
             output_format,
-            hidden_states_path,
             profile,
             attention_backend,
             upscale,
@@ -672,13 +664,17 @@ impl QwenImage2RequestExtras {
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         for r in &mut self.reference_images {
-            r.resolve_inputs(inputs_map);
+            r.resolve_inputs(staged)?;
         }
         if let Some(ref mut src) = self.init_image {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 
     pub fn default_steps(turbo: bool) -> usize {
@@ -1042,7 +1038,6 @@ fn maybe_expand_qwen_image_2_prompt(
     if !extras.prompt_upsampling
         || extras.upscale
         || params.prompt.trim().is_empty()
-        || extras.hidden_states_path.is_some()
     {
         return Ok(None);
     }
@@ -1147,7 +1142,6 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     if extras.prompt_upsampling
         && !extras.upscale
         && !params.prompt.trim().is_empty()
-        && extras.hidden_states_path.is_none()
         && expander_slots.select(!ref_decoded.is_empty()).is_some()
     {
         let _ = send_stage_frame(writer, request_id, "upsampling prompt");
@@ -1336,7 +1330,7 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
         cfg.context_in_dim as usize,
         llm_cfg,
         llm_cache,
-        extras.hidden_states_path.as_deref(),
+        None,
     )?;
 
     // 3. Encode optional reference images & img2img start canvas via wired QwenImage21Vae.
@@ -2145,7 +2139,7 @@ mod tests {
 
     #[test]
     fn qwen_image_2_retires_keep_unchanged_and_wires_edit_role_and_reference_framing() {
-        let inputs = BTreeMap::new();
+        let inputs = StagedInputs::empty();
         // 1. Plain T2I -> has_edit_target == false
         let t2i = QwenImage2RequestExtras::from_payload(&serde_json::json!({}), &inputs).unwrap();
         assert!(!t2i.has_edit_target);
@@ -2689,9 +2683,9 @@ mod tests {
 
     #[test]
     fn qwen_image_2_preserves_reference_keys_and_rewrites_mentions_single_and_multi() {
-        let mut inputs = BTreeMap::new();
-        inputs.insert("in0".into(), PathBuf::from("/tmp/kyogre.png"));
-        inputs.insert("in1".into(), PathBuf::from("/tmp/beach.png"));
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("in0", PathBuf::from("/tmp/kyogre.png"));
+        inputs.insert("in1", PathBuf::from("/tmp/beach.png"));
 
         // Single reference: `<image_1>`, `<hero>`, and dotted `<kyogre.2>` all rewrite to `<image1>`
         // so the prompt matches Qwen3-VL's `<image1><__media__>` vision prefix.
@@ -2700,7 +2694,7 @@ mod tests {
                 "instructions": {
                     "text": "make <image_1> wear sunglasses",
                     "references": [
-                        {"key": "image_1", "type": "image", "input": "in0"}
+                        {"key": "image_1", "type": "image", "file": "in0"}
                     ]
                 }
             }),
@@ -2721,7 +2715,7 @@ mod tests {
                 "instructions": {
                     "text": "place <hero> in golden hour light",
                     "references": [
-                        {"key": "hero", "type": "image", "input": "in0"}
+                        {"key": "hero", "type": "image", "file": "in0"}
                     ]
                 }
             }),
@@ -2742,7 +2736,7 @@ mod tests {
                 "instructions": {
                     "text": "paint <kyogre.2> swimming",
                     "references": [
-                        {"key": "kyogre.2", "type": "image", "input": "in0"}
+                        {"key": "kyogre.2", "type": "image", "file": "in0"}
                     ]
                 }
             }),
@@ -2765,8 +2759,8 @@ mod tests {
                 "prompt": {
                     "text": "composite <hero> into <bg>",
                     "references": [
-                        {"key": "hero", "type": "image", "input": "in0"},
-                        {"key": "bg", "type": "image", "input": "in1"}
+                        {"key": "hero", "type": "image", "file": "in0"},
+                        {"key": "bg", "type": "image", "file": "in1"}
                     ]
                 }
             }),
@@ -2787,8 +2781,8 @@ mod tests {
                 "prompt": {
                     "text": "put <image2> on <beach>",
                     "references": [
-                        {"key": "image2", "type": "image", "input": "in0"},
-                        {"key": "beach", "type": "image", "input": "in1"}
+                        {"key": "image2", "type": "image", "file": "in0"},
+                        {"key": "beach", "type": "image", "file": "in1"}
                     ]
                 }
             }),
@@ -2804,9 +2798,9 @@ mod tests {
 
     #[test]
     fn qwen_image_2_upscale_routes_image_to_references_and_allows_10_references() {
-        let mut inputs = BTreeMap::new();
-        inputs.insert("in0".into(), PathBuf::from("/tmp/src.png"));
-        inputs.insert("in1".into(), PathBuf::from("/tmp/detail.png"));
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("in0", PathBuf::from("/tmp/src.png"));
+        inputs.insert("in1", PathBuf::from("/tmp/detail.png"));
 
         // 1. `upscale` routes `image` to `reference_images[0]` (leaving `init_image == None`)
         //    and keeps prompt references right after it.
@@ -2815,7 +2809,7 @@ mod tests {
                 "image": {"file": "in0"},
                 "prompt": {
                     "text": "sharpen eyes from <ref1>",
-                    "references": [{"key": "ref1", "type": "image", "input": "in1"}]
+                    "references": [{"key": "ref1", "type": "image", "file": "in1"}]
                 }
             }),
             "upscale",
@@ -2834,7 +2828,7 @@ mod tests {
         let ten: Vec<Value> = (0..10).map(|i| serde_json::json!(format!("img-{i}.png"))).collect();
         let ok_ten = QwenImage2RequestExtras::from_payload(
             &serde_json::json!({"reference_images": ten}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(ok_ten.reference_images.len(), 10);
@@ -2843,7 +2837,7 @@ mod tests {
         assert!(
             QwenImage2RequestExtras::from_payload(
                 &serde_json::json!({"reference_images": eleven}),
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -2936,24 +2930,24 @@ mod tests {
         use tensorfs::store::Store;
 
         // 1. `prompt_upsampling` defaults false, toggles on, rejects non-bool, and rejects upscale+true.
-        let def = QwenImage2RequestExtras::from_payload(&json!({}), &BTreeMap::new()).unwrap();
+        let def = QwenImage2RequestExtras::from_payload(&json!({}), &StagedInputs::empty()).unwrap();
         assert!(!def.prompt_upsampling);
         let null_val = QwenImage2RequestExtras::from_payload(
             &json!({"prompt_upsampling": null}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(!null_val.prompt_upsampling);
         let on = QwenImage2RequestExtras::from_payload(
             &json!({"prompt_upsampling": true}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(on.prompt_upsampling);
         assert!(
             QwenImage2RequestExtras::from_payload(
                 &json!({"prompt_upsampling": "true"}),
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -2961,7 +2955,7 @@ mod tests {
             QwenImage2RequestExtras::from_payload_with_entrypoint(
                 &json!({"prompt_upsampling": true}),
                 "upscale",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -3157,7 +3151,7 @@ mod tests {
 
     #[test]
     fn qwen2_transparent_flag_applies_official_wrapper_without_prompt_sniffing() {
-        let empty = BTreeMap::new();
+        let empty = StagedInputs::empty();
         let off = QwenImage2RequestExtras::from_payload(&serde_json::json!({}), &empty).unwrap();
         assert!(!off.transparent);
         // Even if prompt mentions "transparent", flag=false does NOT sniff or rewrite it.

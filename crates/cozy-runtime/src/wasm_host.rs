@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use executor_api::Output;
+use executor_api::{Output, StagedInputs};
 use platform::durable;
 use strassen_media::{
     RoundingMode, decode_webp_lossless_header, decode_webp_lossless_rgba, encode_png_rgb,
@@ -221,7 +221,7 @@ pub struct WasmInvokeContext {
     pub request_json: String,
     pub spool: PathBuf,
     pub max_output_bytes: u64,
-    pub allowed_inputs: BTreeMap<String, PathBuf>,
+    pub allowed_inputs: StagedInputs,
     pub cancel_flag: Arc<AtomicBool>,
     pub deadline: Option<Instant>,
 }
@@ -1042,7 +1042,7 @@ mod runtime {
         max_builtin_calls: u32,
         builtin_calls: u32,
         total_output_bytes: u64,
-        allowed_inputs: BTreeMap<String, PathBuf>,
+        allowed_inputs: StagedInputs,
         outputs: Vec<Output>,
         sink: Box<dyn EventSink>,
         builtins: Box<dyn BuiltinCaller>,
@@ -1503,7 +1503,7 @@ mod runtime {
                 max_builtin_calls: 0,
                 builtin_calls: 0,
                 total_output_bytes: 0,
-                allowed_inputs: BTreeMap::new(),
+                allowed_inputs: StagedInputs::empty(),
                 outputs: Vec::new(),
                 sink: Box::new(NullEventSink),
                 builtins: Box::new(UnavailableBuiltinCaller),

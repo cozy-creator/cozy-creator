@@ -3542,18 +3542,9 @@ impl ExecutorServer {
                 }
             }
             PreparedRequest::QwenVlm(vlm_req) => {
-                let store_root = invoke
-                    .store
-                    .as_deref()
-                    .or_else(|| {
-                        self.constructions
-                            .get(&invoke.construction)
-                            .map(|c| c.store_root.as_path())
-                    })
-                    .or(Some(self.root.as_path()));
                 let turn_requests = match vlm_req.materialize_turns(
                     &invoke.inputs,
-                    store_root,
+                    None,
                     invoke.scratch.as_deref(),
                     Some(&cancel_flag),
                 ) {
@@ -3570,11 +3561,16 @@ impl ExecutorServer {
                                 detail,
                             ));
                         }
+                        let code = if detail.contains(executor_api::INPUT_NOT_STAGED_CODE) {
+                            executor_api::INPUT_NOT_STAGED_CODE
+                        } else {
+                            "invalid_request"
+                        };
                         return Ok(invoke_failure(
                             &invoke.request_id,
                             "refused",
                             "request",
-                            "invalid_request",
+                            code,
                             detail,
                         ));
                     }

@@ -47,8 +47,8 @@ use crate::llm_client::{
     resolve_ideogram46_magic_prompt_caption,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, encode_rgba_with_format, maybe_preserve_edit_rgba8,
-    parse_reference_role_field, record_edit_reference_index,
+    ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgba_with_format,
+    maybe_preserve_edit_rgba8, parse_reference_role_field, record_edit_reference_index,
 };
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
@@ -153,7 +153,6 @@ pub struct Ideogram46RequestExtras {
     /// Optional resolution-shift slope `alpha` override (default `0.25`).
     pub alpha: f64,
     pub output_format: ImageFormat,
-    pub hidden_states_path: Option<PathBuf>,
 }
 
 impl Default for Ideogram46RequestExtras {
@@ -171,7 +170,6 @@ impl Default for Ideogram46RequestExtras {
             std: IDEOGRAM46_DEFAULT_STD,
             alpha: IDEOGRAM46_DEFAULT_ALPHA,
             output_format: ImageFormat::Webp,
-            hidden_states_path: None,
         }
     }
 }
@@ -180,7 +178,7 @@ impl Ideogram46RequestExtras {
     /// Parse Ideogram 4.6 extensions from a `PrepareRequest` / `Invoke` JSON payload.
     pub fn from_payload(
         payload: &Value,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let Some(obj) = payload.as_object() else {
             return Ok(Self {
@@ -204,7 +202,7 @@ impl Ideogram46RequestExtras {
         let mut references = Vec::new();
         let mut reference_keys = Vec::new();
         let mut has_edit_target = false;
-        let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let mut extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
         if !extracted.image_references.is_empty() {
             has_edit_target = extracted.promote_edit_to_front();
             for (key, src) in extracted.image_references {
@@ -239,7 +237,7 @@ impl Ideogram46RequestExtras {
                     record_edit_reference_index(&mut edit_idx, idx, role)?;
                     references.push(ImageInputSource::from_json(
                         item,
-                        inputs_map,
+                        staged,
                         &format!("reference_images[{i}]"),
                     )?);
                     reference_keys.push(ref_key);
@@ -265,7 +263,7 @@ impl Ideogram46RequestExtras {
                     .unwrap_or("")
                     .to_owned();
                 has_edit_target = role == crate::media_io::ReferenceRole::Edit;
-                references.push(ImageInputSource::from_json(single, inputs_map, "image")?);
+                references.push(ImageInputSource::from_json(single, staged, "image")?);
                 reference_keys.push(ref_key);
             }
         }
@@ -274,7 +272,7 @@ impl Ideogram46RequestExtras {
             .get("mask")
             .or_else(|| obj.get("mask_image"))
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "mask"))
+            .map(|v| ImageInputSource::from_json(v, staged, "mask"))
             .transpose()?;
 
         let magic_prompt = obj
@@ -321,11 +319,6 @@ impl Ideogram46RequestExtras {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
         };
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
         let edit_frame = EditFrame::parse_field(obj)?;
 
         Ok(Self {
@@ -341,17 +334,20 @@ impl Ideogram46RequestExtras {
             std,
             alpha,
             output_format,
-            hidden_states_path,
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         for r in &mut self.references {
-            r.resolve_inputs(inputs_map);
+            r.resolve_inputs(staged)?;
         }
         if let Some(ref mut m) = self.mask {
-            m.resolve_inputs(inputs_map);
+            m.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 
     pub fn default_steps() -> usize {
@@ -543,7 +539,6 @@ fn maybe_expand_ideogram46_prompt(
 ) -> Result<Option<String>> {
     if !extras.magic_prompt
         || params.prompt.trim().is_empty()
-        || extras.hidden_states_path.is_some()
     {
         return Ok(None);
     }
@@ -791,7 +786,6 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
     //     prompt expansion never prematurely triggers `pool.stepped()` or misreports token counts.
     if extras.magic_prompt
         && !effective_params.prompt.trim().is_empty()
-        && extras.hidden_states_path.is_none()
         && magic_prompt_slot.is_some()
     {
         let _ = send_stage_frame(writer, request_id, "expanding prompt");
@@ -817,7 +811,7 @@ pub(crate) fn prepare_ideogram46_inputs<W: Write + Send>(
     let hs = crate::llm_client::resolve_hidden_states_cached_with_stage(
         llm_cfg,
         llm_cache,
-        extras.hidden_states_path.as_deref(),
+        None,
         &LlmHiddenStateQuery::ideogram_4_6(effective_prompt, has_references, Some(llm_dim)),
         "Ideogram 4.6 Qwen3-VL-8B hidden states",
         |stage| {
@@ -1333,7 +1327,7 @@ mod tests {
             "prompt": {
                 "text": "change the teapot to emerald ceramic",
                 "references": [
-                    { "type": "image", "key": "teapot", "file": { "path": "/tmp/a.png" } }
+                    { "type": "image", "key": "teapot", "file": "a_ref" }
                 ]
             },
             "mu": 1.3,
@@ -1341,7 +1335,11 @@ mod tests {
             "alpha": 0.2,
             "output_format": "webp"
         });
-        let extras = Ideogram46RequestExtras::from_payload(&payload, &BTreeMap::new()).unwrap();
+        let mut staged = StagedInputs::empty();
+        staged.insert("a_ref", PathBuf::from("/tmp/a.png"));
+        staged.insert("hat_ref", PathBuf::from("/tmp/hat.png"));
+        staged.insert("scene_ref", PathBuf::from("/tmp/scene.png"));
+        let extras = Ideogram46RequestExtras::from_payload(&payload, &staged).unwrap();
         assert_eq!(extras.references.len(), 1);
         assert!(!extras.has_edit_target);
         assert!((extras.mu - 1.3).abs() < 1e-12);
@@ -1354,17 +1352,17 @@ mod tests {
             "prompt": {
                 "text": "put <hat> on <scene>",
                 "references": [
-                    { "type": "image", "key": "hat", "file": { "path": "/tmp/hat.png" }, "role": "reference" },
-                    { "type": "image", "key": "scene", "file": { "path": "/tmp/scene.png" }, "role": "edit" }
+                    { "type": "image", "key": "hat", "file": "hat_ref", "role": "reference" },
+                    { "type": "image", "key": "scene", "file": "scene_ref", "role": "edit" }
                 ]
             }
         });
         let edit_extras =
-            Ideogram46RequestExtras::from_payload(&edit_payload, &BTreeMap::new()).unwrap();
+            Ideogram46RequestExtras::from_payload(&edit_payload, &staged).unwrap();
         assert!(edit_extras.has_edit_target);
         assert_eq!(
             edit_extras.references[0],
-            ImageInputSource::Path(PathBuf::from("/tmp/scene.png"))
+            ImageInputSource::Staged(PathBuf::from("/tmp/scene.png"))
         );
         assert_eq!(
             edit_extras.reference_keys,
@@ -1380,7 +1378,7 @@ mod tests {
             for val in [json!(true), json!(false), Value::Null] {
                 let err = Ideogram46RequestExtras::from_payload(
                     &json!({ retired_key: val }),
-                    &BTreeMap::new(),
+                    &StagedInputs::empty(),
                 )
                 .unwrap_err();
                 assert!(err.contains(retired_key), "{err}");
@@ -1410,26 +1408,26 @@ mod tests {
 
     #[test]
     fn ideogram46_extras_magic_prompt_defaults_false_and_toggles_on() {
-        let def = Ideogram46RequestExtras::from_payload(&json!({}), &BTreeMap::new()).unwrap();
+        let def = Ideogram46RequestExtras::from_payload(&json!({}), &StagedInputs::empty()).unwrap();
         assert!(!def.magic_prompt, "magic_prompt must default to false");
 
         let null_val = Ideogram46RequestExtras::from_payload(
             &json!({"magic_prompt": null}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(!null_val.magic_prompt, "null magic_prompt must default to false");
 
         let off = Ideogram46RequestExtras::from_payload(
             &json!({"magic_prompt": false}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(!off.magic_prompt);
 
         let on = Ideogram46RequestExtras::from_payload(
             &json!({"magic_prompt": true}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(on.magic_prompt);
@@ -2012,7 +2010,7 @@ mod tests {
         .unwrap();
         std::fs::write(&ref_png_path, ref_png).unwrap();
         let i2i_extras = Ideogram46RequestExtras {
-            references: vec![ImageInputSource::Path(ref_png_path)],
+            references: vec![ImageInputSource::Staged(ref_png_path)],
             magic_prompt: true,
             ..Default::default()
         };
@@ -2134,8 +2132,8 @@ mod tests {
 
     #[test]
     fn ideogram46_parses_and_validates_edit_frame() {
-        let mut inputs = BTreeMap::new();
-        inputs.insert("in0".into(), PathBuf::from("/tmp/portrait.png"));
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("in0", PathBuf::from("/tmp/portrait.png"));
 
         let parsed = Ideogram46RequestExtras::from_payload(
             &serde_json::json!({

@@ -325,8 +325,8 @@ fn wasm_component_full_host_imports_and_describe() {
     let input_file = tmp.path().join("prompt.txt");
     fs::write(&input_file, b"hello from allowlisted input").unwrap();
 
-    let mut allowed_inputs = BTreeMap::new();
-    allowed_inputs.insert("prompt_file".to_owned(), input_file);
+    let mut allowed_inputs = executor_api::StagedInputs::empty();
+    allowed_inputs.insert("prompt_file", input_file);
 
     let events = Arc::new(Mutex::new(Vec::new()));
     let builtins = Arc::new(Mutex::new(Vec::new()));
@@ -411,7 +411,7 @@ fn wasm_sandbox_fuel_exhaustion() {
                 request_json: "{}".into(),
                 spool: tmp.path().to_path_buf(),
                 max_output_bytes: 1024,
-                allowed_inputs: BTreeMap::new(),
+                allowed_inputs: executor_api::StagedInputs::empty(),
                 cancel_flag: Arc::new(AtomicBool::new(false)),
                 deadline: None,
             },
@@ -440,7 +440,7 @@ fn wasm_sandbox_memory_limit_rejected() {
                 request_json: "{}".into(),
                 spool: tmp.path().to_path_buf(),
                 max_output_bytes: 1024,
-                allowed_inputs: BTreeMap::new(),
+                allowed_inputs: executor_api::StagedInputs::empty(),
                 cancel_flag: Arc::new(AtomicBool::new(false)),
                 deadline: None,
             },
@@ -817,8 +817,8 @@ fn wasm_sandbox_enforces_builtin_call_output_count_and_result_json_caps() {
     let tmp = tempfile::tempdir().unwrap();
     let input_file = tmp.path().join("in.txt");
     fs::write(&input_file, b"ok").unwrap();
-    let mut allowed = BTreeMap::new();
-    allowed.insert("prompt_file".to_owned(), input_file);
+    let mut allowed = executor_api::StagedInputs::empty();
+    allowed.insert("prompt_file", input_file);
 
     struct OkBuiltin;
     impl BuiltinCaller for OkBuiltin {
@@ -997,7 +997,7 @@ fn wasm_sandbox_prevents_guest_from_swallowing_cancellation() {
                 request_json: "{}".into(),
                 spool: tmp.path().to_path_buf(),
                 max_output_bytes: 1024,
-                allowed_inputs: BTreeMap::new(),
+                allowed_inputs: executor_api::StagedInputs::empty(),
                 cancel_flag: Arc::clone(&cancel_flag),
                 deadline: None,
             },
@@ -1063,7 +1063,7 @@ fn wasm_sandbox_enforces_cumulative_memory_cap_across_multiple_memories() {
                 request_json: "{}".into(),
                 spool: tmp.path().to_path_buf(),
                 max_output_bytes: 1024,
-                allowed_inputs: BTreeMap::new(),
+                allowed_inputs: executor_api::StagedInputs::empty(),
                 cancel_flag: Arc::new(AtomicBool::new(false)),
                 deadline: None,
             },
@@ -1507,7 +1507,7 @@ fn shared_engine_epoch_timeout_does_not_interrupt_sibling_invocation() {
                 request_json: "{}".into(),
                 spool: tmp.path().to_path_buf(),
                 max_output_bytes: 1024,
-                allowed_inputs: BTreeMap::new(),
+                allowed_inputs: executor_api::StagedInputs::empty(),
                 cancel_flag: Arc::new(AtomicBool::new(false)),
                 deadline: Some(Instant::now() + Duration::from_millis(30)),
             },

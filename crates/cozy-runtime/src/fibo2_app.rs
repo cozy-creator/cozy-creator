@@ -51,8 +51,9 @@ use crate::llm_client::{
     resolve_fibo2_upsampler_caption,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, ReferenceRole, encode_rgba_with_format,
-    maybe_preserve_edit_rgba8_masked, parse_reference_role_field, record_edit_reference_index,
+    ImageFormat, ImageInputSource, ReferenceRole, StagedInputError, StagedInputs,
+    encode_rgba_with_format, maybe_preserve_edit_rgba8_masked, parse_reference_role_field,
+    record_edit_reference_index,
 };
 use crate::sdxl_app::deterministic_gaussian_f32;
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
@@ -216,8 +217,6 @@ pub struct Fibo2RequestExtras {
     /// Whether this invocation targets the `image` canvas box (`model` = Turbo, `full` = Dev).
     pub is_canvas_box: bool,
     pub output_format: ImageFormat,
-    pub hidden_states_path: Option<PathBuf>,
-    pub negative_hidden_states_path: Option<PathBuf>,
     /// Optional target output area in binary megapixels (`1024²`, default `1.0`) used to preserve
     /// `images[0]`'s aspect ratio when editing without explicit `aspect_ratio`/`width`/`height`.
     pub megapixels: Option<f64>,
@@ -241,8 +240,6 @@ impl Default for Fibo2RequestExtras {
             render_text_images: true,
             is_canvas_box: false,
             output_format: ImageFormat::Webp,
-            hidden_states_path: None,
-            negative_hidden_states_path: None,
             megapixels: None,
             explicit_dimensions: true,
             edit_frame: None,
@@ -271,9 +268,9 @@ impl Fibo2RequestExtras {
     pub fn from_payload(
         payload: &Value,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
-        Self::from_payload_with_app(payload, "", entrypoint, inputs_map)
+        Self::from_payload_with_app(payload, "", entrypoint, staged)
     }
 
     /// Parse Fibo 2.0 (or `rmbg_3:app` / `remove_background`) extensions from a `PrepareRequest` /
@@ -282,7 +279,7 @@ impl Fibo2RequestExtras {
         payload: &Value,
         construction_app: &str,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         if is_rmbg3_request(construction_app, entrypoint) {
             let obj = payload
@@ -296,7 +293,7 @@ impl Fibo2RequestExtras {
                 .ok_or_else(|| {
                     "rmbg-3 requires an input image (`image`, `picture`, or `input`)".to_owned()
                 })?;
-            let image = ImageInputSource::from_json(img_val, inputs_map, "image")?;
+            let image = ImageInputSource::from_json(img_val, staged, "image")?;
             let rmbg_mode_val = obj
                 .get("output_mode")
                 .filter(|v| !v.is_null())
@@ -321,11 +318,6 @@ impl Fibo2RequestExtras {
                     );
                 }
             };
-            let hidden_states_path = obj
-                .get("hidden_states_path")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
             return Ok(Self {
                 images: vec![image],
                 reference_keys: Vec::new(),
@@ -335,8 +327,6 @@ impl Fibo2RequestExtras {
                 render_text_images: false,
                 is_canvas_box: false,
                 output_format,
-                hidden_states_path,
-                negative_hidden_states_path: None,
                 megapixels: Some(1.0),
                 explicit_dimensions: false,
                 edit_frame: None,
@@ -361,7 +351,7 @@ impl Fibo2RequestExtras {
         // 1. Structured `Prompt[Image]` object on `prompt` or `instructions`:
         //    promotes `<edit:name>` (`role == "edit"`) to index `0` BEFORE mention rewriting and
         //    before truncating to `FIBO2_MAX_EDIT_PICTURES` (4).
-        let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let mut extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
         if !extracted.image_references.is_empty() {
             has_edit_target = extracted.promote_edit_to_front();
             for (key, src) in extracted.image_references {
@@ -397,7 +387,7 @@ impl Fibo2RequestExtras {
                         .to_owned();
                     images.push(ImageInputSource::from_json(
                         item,
-                        inputs_map,
+                        staged,
                         &format!("images[{i}]"),
                     )?);
                     reference_keys.push(key);
@@ -414,7 +404,7 @@ impl Fibo2RequestExtras {
             } else if let Some(single) = obj.get("image").filter(|v| !v.is_null()) {
                 let role = parse_reference_role_field(single)?;
                 has_edit_target = role == ReferenceRole::Edit;
-                images.push(ImageInputSource::from_json(single, inputs_map, "image")?);
+                images.push(ImageInputSource::from_json(single, staged, "image")?);
             }
         }
 
@@ -434,7 +424,7 @@ impl Fibo2RequestExtras {
             .get("mask")
             .or_else(|| obj.get("mask_image"))
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "mask"))
+            .map(|v| ImageInputSource::from_json(v, staged, "mask"))
             .transpose()?;
         if mask.is_some() && images.len() != 1 {
             return Err("Fibo 2.0 `mask` requires exactly one edit image".into());
@@ -452,16 +442,6 @@ impl Fibo2RequestExtras {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
         };
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let negative_hidden_states_path = obj
-            .get("negative_hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
 
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
             None => None,
@@ -493,8 +473,6 @@ impl Fibo2RequestExtras {
             render_text_images,
             is_canvas_box,
             output_format,
-            hidden_states_path,
-            negative_hidden_states_path,
             megapixels,
             explicit_dimensions,
             edit_frame,
@@ -502,13 +480,17 @@ impl Fibo2RequestExtras {
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         for img in &mut self.images {
-            img.resolve_inputs(inputs_map);
+            img.resolve_inputs(staged)?;
         }
         if let Some(ref mut m) = self.mask {
-            m.resolve_inputs(inputs_map);
+            m.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 
     pub fn default_steps(variant: &str, turbo: bool) -> usize {
@@ -882,7 +864,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         crate::llm_client::resolve_fibo2_bundles_cached_with_stage(
             llm_cfg,
             llm_cache,
-            extras.hidden_states_path.as_deref(),
+            None,
             &formatted_prompt,
             prompt_llm_images,
             layer_dim,
@@ -918,7 +900,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
         Some(resolve_fibo2_bundles_cached(
             llm_cfg,
             llm_cache,
-            extras.negative_hidden_states_path.as_deref(),
+            None,
             &neg_fmt,
             Vec::new(),
             layer_dim,
@@ -1560,8 +1542,8 @@ mod tests {
                 "instructions": {
                     "text": "Put <cat.1> on <sofa.2>",
                     "references": {
-                        "cat.1": {"type": "image", "data_uri": "data:image/png;base64,AA=="},
-                        "sofa.2": {"type": "image", "data_uri": "data:image/png;base64,AA=="}
+                        "cat.1": {"type": "image", "file": "cat_ref"},
+                        "sofa.2": {"type": "image", "file": "sofa_ref"}
                     }
                 },
                 "turbo": false,
@@ -1569,7 +1551,7 @@ mod tests {
                 "output_format": "png"
             }),
             "image",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(extras.is_canvas_box);
@@ -1593,28 +1575,28 @@ mod tests {
                 "prompt_upsampling": false
             }),
             "generate_turbo",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(array_extras.reference_keys, vec!["fox", "snow"]);
         assert_eq!(array_extras.images.len(), 2);
-        let mut invoke_inputs = BTreeMap::new();
+        let mut invoke_inputs = StagedInputs::empty();
         invoke_inputs.insert(
-            "prompt.references.0.file".to_owned(),
+            "prompt.references.0.file",
             PathBuf::from("/tmp/fox.png"),
         );
         invoke_inputs.insert(
-            "prompt.references.2.file".to_owned(),
+            "prompt.references.2.file",
             PathBuf::from("/tmp/snow.png"),
         );
-        array_extras.resolve_inputs(&invoke_inputs);
+        array_extras.resolve_inputs(&invoke_inputs).unwrap();
         assert!(matches!(
             &array_extras.images[0],
-            ImageInputSource::Path(p) if p == Path::new("/tmp/fox.png")
+            ImageInputSource::Staged(p) if p == Path::new("/tmp/fox.png")
         ));
         assert!(matches!(
             &array_extras.images[1],
-            ImageInputSource::Path(p) if p == Path::new("/tmp/snow.png")
+            ImageInputSource::Staged(p) if p == Path::new("/tmp/snow.png")
         ));
 
         // 1c. Array-form `instructions.references` on the `"image"` canvas box uses `instructions.*` prefix
@@ -1627,20 +1609,20 @@ mod tests {
                 "turbo": true
             }),
             "image",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(box_array.is_canvas_box);
         assert_eq!(box_array.reference_keys, vec!["fox"]);
-        let mut box_inputs = BTreeMap::new();
+        let mut box_inputs = StagedInputs::empty();
         box_inputs.insert(
-            "instructions.references.0.file".to_owned(),
+            "instructions.references.0.file",
             PathBuf::from("/tmp/box_fox.png"),
         );
-        box_array.resolve_inputs(&box_inputs);
+        box_array.resolve_inputs(&box_inputs).unwrap();
         assert!(matches!(
             &box_array.images[0],
-            ImageInputSource::Path(p) if p == Path::new("/tmp/box_fox.png")
+            ImageInputSource::Staged(p) if p == Path::new("/tmp/box_fox.png")
         ));
 
         // 2. End-to-end live mock `cozy-llama` (both VLM `generate` + 15-layer F32
@@ -1823,7 +1805,7 @@ mod tests {
         };
         assert!(!Fibo2RequestExtras::default().prompt_upsampling);
         assert!(
-            !Fibo2RequestExtras::from_payload(&json!({}), "image", &BTreeMap::new())
+            !Fibo2RequestExtras::from_payload(&json!({}), "image", &StagedInputs::empty())
                 .unwrap()
                 .prompt_upsampling
         );
@@ -1927,7 +1909,7 @@ mod tests {
                 "image": "/tmp/wide.png"
             }),
             "edit",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(!edit_extras.explicit_dimensions);
@@ -1949,7 +1931,7 @@ mod tests {
                 "aspect_ratio": "1:1"
             }),
             "edit",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(explicit.explicit_dimensions);
@@ -1989,7 +1971,7 @@ mod tests {
                 "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
             }),
             "image",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(
@@ -2010,7 +1992,7 @@ mod tests {
             Fibo2RequestExtras::from_payload(
                 &serde_json::json!({"edit_frame": {"x": 1.5, "y": 0.0, "w": 1.0, "h": 1.0}}),
                 "image",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -2027,21 +2009,20 @@ mod tests {
         assert_eq!(RMBG3_STEPS, 4);
         assert_eq!(RMBG3_GUIDANCE, 1.0);
 
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("rmbg.png");
         let rgb = [40u8, 120, 220].repeat(6 * 4);
-        let img_json = serde_json::json!({
-            "width": 6,
-            "height": 4,
-            "rgb_base64": crate::llm_client::encode_base64(&rgb),
-        });
+        std::fs::write(&img_path, strassen_media::image::encode_png_rgb(&rgb, 6, 4).unwrap()).unwrap();
+        let staged = StagedInputs::from_pairs([("image", img_path)]);
         let req = Fibo2RequestExtras::from_payload_with_app(
             &serde_json::json!({
-                "image": img_json,
+                "image": "image",
                 "output_mode": "rgba",
                 "output_format": "png",
             }),
             "rmbg_3:app",
             "remove_background",
-            &BTreeMap::new(),
+            &staged,
         )
         .unwrap();
         assert_eq!(req.rmbg3_mode, Some(Rmbg3OutputMode::RgbaCutout));
@@ -2056,26 +2037,26 @@ mod tests {
                 &serde_json::json!({}),
                 "rmbg_3:app",
                 "remove_background",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
         // Non-string output_mode / output_format refused loudly instead of silently defaulting.
         assert!(
             Fibo2RequestExtras::from_payload_with_app(
-                &serde_json::json!({ "image": img_json, "output_mode": 123 }),
+                &serde_json::json!({ "image": "image", "output_mode": 123 }),
                 "rmbg_3:app",
                 "remove_background",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
         assert!(
             Fibo2RequestExtras::from_payload_with_app(
-                &serde_json::json!({ "image": img_json, "output_format": true }),
+                &serde_json::json!({ "image": "image", "output_format": true }),
                 "rmbg_3:app",
                 "remove_background",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );

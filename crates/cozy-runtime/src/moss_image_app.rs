@@ -39,8 +39,9 @@ use crate::llm_client::{
     SharedLlmClientCache, resolve_hidden_states_cached, resolve_hidden_states_with_client,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, IpcStepCallbacks, encode_rgba_with_format,
-    maybe_preserve_edit_rgba8, parse_reference_role_field, record_edit_reference_index,
+    ImageFormat, ImageInputSource, IpcStepCallbacks, StagedInputError, StagedInputs,
+    encode_rgba_with_format, maybe_preserve_edit_rgba8, parse_reference_role_field,
+    record_edit_reference_index,
 };
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey, canonical_f32_bits};
@@ -96,8 +97,6 @@ pub struct MossImageRequestExtras {
     pub upscale: bool,
     pub regions: Vec<LayoutRegion>,
     pub output_format: ImageFormat,
-    pub hidden_states_path: Option<PathBuf>,
-    pub negative_hidden_states_path: Option<PathBuf>,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
     /// Optional target output area in binary megapixels (`1024²`, default `2.0`) used when edit
@@ -121,8 +120,6 @@ impl Default for MossImageRequestExtras {
             upscale: false,
             regions: Vec::new(),
             output_format: ImageFormat::Webp,
-            hidden_states_path: None,
-            negative_hidden_states_path: None,
             profile: InferenceProfile::Quality,
             attention_backend: None,
             megapixels: None,
@@ -138,7 +135,7 @@ impl MossImageRequestExtras {
     pub fn from_payload(
         payload: &Value,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let ep_lower = entrypoint.to_ascii_lowercase();
         let is_i2i = ep_lower == "image_to_image" || ep_lower == "img2img";
@@ -200,7 +197,7 @@ impl MossImageRequestExtras {
                     .filter(|v| !v.is_null())
                     .unwrap_or(item);
                 let src =
-                    ImageInputSource::from_json(src_val, inputs_map, &format!("references[{i}]"))?;
+                    ImageInputSource::from_json(src_val, staged, &format!("references[{i}]"))?;
                 let idx = references.len();
                 record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                 references.push((key, src));
@@ -214,7 +211,7 @@ impl MossImageRequestExtras {
             }
         }
         if references.is_empty() {
-            let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            let mut extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
             if extracted.image_references.len() > MOSS_MAX_REFERENCES {
                 return Err(format!(
                     "MOSS-Image supports at most {MOSS_MAX_REFERENCES} reference images (got {})",
@@ -234,7 +231,7 @@ impl MossImageRequestExtras {
             .get("init_image")
             .or_else(|| obj.get("image"))
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "init_image"))
+            .map(|v| ImageInputSource::from_json(v, staged, "init_image"))
             .transpose()?;
 
         let denoise = match obj
@@ -264,17 +261,6 @@ impl MossImageRequestExtras {
             Some(s) => ImageFormat::parse(s)?,
             None => ImageFormat::Webp,
         };
-
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let negative_hidden_states_path = obj
-            .get("negative_hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
 
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
             None => upscale.then_some(4.0),
@@ -315,8 +301,6 @@ impl MossImageRequestExtras {
             upscale,
             regions,
             output_format,
-            hidden_states_path,
-            negative_hidden_states_path,
             profile,
             attention_backend,
             megapixels,
@@ -326,13 +310,17 @@ impl MossImageRequestExtras {
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         for (_, r) in &mut self.references {
-            r.resolve_inputs(inputs_map);
+            r.resolve_inputs(staged)?;
         }
         if let Some(ref mut src) = self.init_image {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 
     /// Returns `true` when this invocation carries reference images (MOSS-Image-Edit mode).
@@ -698,7 +686,7 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
             expected_dim,
             active_llm_cfg,
             client,
-            extras.hidden_states_path.as_deref(),
+            None,
         )?;
         let neg = if use_cfg {
             Some(prepare_moss_image_conditioning_with_client(
@@ -706,7 +694,7 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
                 expected_dim,
                 active_llm_cfg,
                 client,
-                extras.negative_hidden_states_path.as_deref(),
+                None,
             )?)
         } else {
             None
@@ -714,9 +702,7 @@ pub(crate) fn execute_moss_image_with_pipeline<W: Write + Send>(
         Ok((pos, neg))
     };
     let eff_llm_cfg = llm_cfg.with_env_defaults();
-    let needs_live_llm = eff_llm_cfg.precomputed_safetensors.is_none()
-        && (extras.hidden_states_path.is_none()
-            || (use_cfg && extras.negative_hidden_states_path.is_none()));
+    let needs_live_llm = eff_llm_cfg.precomputed_safetensors.is_none();
     let (pos_hs, neg_hs) = match (llm_cache, needs_live_llm) {
         (Some(cache), true) => cache.with_checked_out_routed(&eff_llm_cfg, encode_pair)?,
         (Some(cache), false) => cache.with_checked_out(|c| encode_pair(c, llm_cfg))?,
@@ -1056,7 +1042,7 @@ mod tests {
                 "output_format": "webp"
             }),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(extras.regions.len(), 1);
@@ -1073,7 +1059,7 @@ mod tests {
                 }]
             }),
             "image",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(wire_extras.regions.len(), 1);
@@ -1391,14 +1377,14 @@ mod tests {
                 "prompt": {
                     "text": "Put <cat.1> on <sofa.2>",
                     "references": [
-                        {"key": "cat.1", "type": "image", "data_uri": "data:image/png;base64,AA=="},
-                        {"key": "sofa.2", "type": "image", "data_uri": "data:image/png;base64,AA=="}
+                        {"key": "cat.1", "type": "image", "file": "cat_ref"},
+                        {"key": "sofa.2", "type": "image", "file": "sofa_ref"}
                     ]
                 },
                 "megapixels": "1.5"
             }),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(extras.is_edit());
@@ -1427,16 +1413,10 @@ mod tests {
 
         // Exceeding MOSS_MAX_REFERENCES (4) is rejected loudly.
         let five_refs = json!({
-            "references": [
-                {"data_uri": "data:image/png;base64,AA=="},
-                {"data_uri": "data:image/png;base64,AA=="},
-                {"data_uri": "data:image/png;base64,AA=="},
-                {"data_uri": "data:image/png;base64,AA=="},
-                {"data_uri": "data:image/png;base64,AA=="}
-            ]
+            "references": ["r0", "r1", "r2", "r3", "r4"]
         });
         assert!(
-            MossImageRequestExtras::from_payload(&five_refs, "generate", &BTreeMap::new()).is_err()
+            MossImageRequestExtras::from_payload(&five_refs, "generate", &StagedInputs::empty()).is_err()
         );
     }
 
@@ -1552,13 +1532,13 @@ mod tests {
             "instructions": {
                 "text": "<img_7312>  <img_7311> create a character sheet",
                 "references": [
-                    {"key": "img_7312", "type": "image", "data_uri": "data:image/png;base64,AA=="},
-                    {"key": "img_7311", "type": "image", "data_uri": "data:image/png;base64,AA=="}
+                    {"key": "img_7312", "type": "image", "file": "img_7312_ref"},
+                    {"key": "img_7311", "type": "image", "file": "img_7311_ref"}
                 ]
             },
             "seed": 1880017548
         });
-        let extras = MossImageRequestExtras::from_payload(&canvas_payload, "image", &BTreeMap::new())
+        let extras = MossImageRequestExtras::from_payload(&canvas_payload, "image", &StagedInputs::empty())
             .expect("canvas image payload with instructions.references must parse");
         assert!(extras.is_edit());
         assert_eq!(extras.references.len(), 2);
@@ -1576,11 +1556,11 @@ mod tests {
 
     #[test]
     fn moss_image_upscale_i2i_denoise_megapixels_and_prompt_parity() {
-        let empty = BTreeMap::new();
+        let empty = StagedInputs::empty();
 
         // 1. `upscale` entrypoint defaults `denoise = 0.4`, `megapixels = 4.0`, and `MOSS_UPSCALE_PROMPT`.
         let up = MossImageRequestExtras::from_payload(
-            &json!({"image": {"data_uri": "data:image/png;base64,AA=="}}),
+            &json!({"image": "img_ref"}),
             "upscale",
             &empty,
         )
@@ -1593,7 +1573,7 @@ mod tests {
 
         // 2. `image_to_image` entrypoint defaults `denoise/strength = 0.75` and preserves `megapixels`.
         let i2i = MossImageRequestExtras::from_payload(
-            &json!({"image": {"data_uri": "data:image/png;base64,AA=="}, "megapixels": 2}),
+            &json!({"image": "img_ref", "megapixels": 2}),
             "image_to_image",
             &empty,
         )

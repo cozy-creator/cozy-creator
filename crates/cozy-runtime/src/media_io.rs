@@ -14,134 +14,113 @@ use strassen::engine::Engine;
 use strassen::model::RunCallbacks;
 use strassen::{Error, Result};
 
-use crate::llm_client::{SharedLlmClientCache, decode_base64};
+use crate::llm_client::SharedLlmClientCache;
 use crate::server::send_progress_frame;
 
-/// Strictly parse a `"sha256:<64-lowercase-hex>"` TensorFS digest reference.
+pub use executor_api::{
+    INPUT_NOT_STAGED_CODE, StagedInputError, StagedInputs, parse_sha256_digest,
+};
+
+/// A staged file reference parsed from a request payload (audio, video, latents, etc.).
 ///
-/// Returns the bare 64-character lowercase hex digest on success, or `None` for any malformed
-/// input (wrong prefix, wrong length, uppercase, non-hex, or path traversal characters).
-pub fn parse_sha256_digest(raw: &str) -> Option<&str> {
-    let hex = raw.trim().strip_prefix("sha256:")?;
-    if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        Some(hex)
-    } else {
-        None
+/// During `PrepareRequest` (before `Invoke.inputs` arrives), holds `Ref { field, value }`.
+/// During `Invoke`, `resolve(&staged)` binds it to `Staged(PathBuf)` or returns
+/// `Err(StagedInputError)` (`input_not_staged`). An unresolved `Ref` can never be opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedFileRef {
+    Ref { field: String, value: String },
+    Staged(PathBuf),
+}
+
+impl StagedFileRef {
+    /// Parse a staged file reference from a JSON string or Calcifer `{"file": ...}` / `{"asset": ...}` object.
+    pub fn from_json(
+        val: &Value,
+        staged: &StagedInputs,
+        field_name: &str,
+    ) -> std::result::Result<Self, String> {
+        let reference = parse_staged_ref_str(val, field_name)?;
+        Self::from_reference(field_name, reference, staged)
     }
-}
 
-/// Compute `<store_root>/blobs/<d[0..2]>/<d[2..4]>/<d>` for a validated 64-char lowercase hex digest.
-pub fn tensorfs_blob_path(store_root: &Path, hex_digest: &str) -> PathBuf {
-    store_root
-        .join("blobs")
-        .join(&hex_digest[0..2])
-        .join(&hex_digest[2..4])
-        .join(hex_digest)
-}
-
-/// Internal key carrying the active TensorFS store root inside an `inputs_map` so
-/// `resolve_inputs(&input_paths)` can resolve `"sha256:<64-hex>"` blob refs without needing
-/// global state or changing every app's `resolve_inputs` signature. Contains NUL so it can never
-/// collide with any JSON field path or OS path key.
-pub const TENSORFS_ROOT_INPUT_KEY: &str = "\0cozy_tensorfs_root";
-
-/// Build the `inputs_map` passed to `resolve_inputs` from Engine's `Invoke.inputs` plus an
-/// optional active TensorFS store root (`Invoke.store` or `Start.root`).
-///
-/// Indexes every staged [`executor_api::InputFile`] by:
-/// - its field key (e.g. `"image"`, `"video.file"`, `"prompt.references.0.file"`),
-/// - its full digest (e.g. `"sha256:<64-hex>"`), and
-/// - its bare 64-char hex digest when valid.
-///
-/// Never allows caller-controlled keys to overwrite [`TENSORFS_ROOT_INPUT_KEY`].
-pub fn build_invoke_input_paths(
-    inputs: &BTreeMap<String, executor_api::InputFile>,
-    tensorfs_root: Option<&Path>,
-) -> BTreeMap<String, PathBuf> {
-    let mut map = BTreeMap::new();
-    for (field, file) in inputs {
-        if field != TENSORFS_ROOT_INPUT_KEY {
-            map.insert(field.clone(), file.local.clone());
+    /// Construct a staged file reference from an already-extracted reference string.
+    pub fn from_reference(
+        field_name: &str,
+        reference: impl Into<String>,
+        staged: &StagedInputs,
+    ) -> std::result::Result<Self, String> {
+        let reference = reference.into();
+        let trimmed = reference.trim();
+        if trimmed.is_empty() {
+            return Err(format!("`{field_name}` must not be empty"));
         }
-        let digest = file.digest.trim();
-        if !digest.is_empty() && digest != TENSORFS_ROOT_INPUT_KEY {
-            map.insert(digest.to_owned(), file.local.clone());
-            if let Some(hex) = parse_sha256_digest(digest) {
-                map.insert(hex.to_owned(), file.local.clone());
+        if let Some(path) = staged.get(trimmed) {
+            return Ok(Self::Staged(path.to_path_buf()));
+        }
+        if !staged.is_empty() {
+            return Err(StagedInputError::new(field_name, trimmed).to_string());
+        }
+        Ok(Self::Ref {
+            field: field_name.to_owned(),
+            value: trimmed.to_owned(),
+        })
+    }
+
+    /// Resolve an unresolved `Ref` against Engine's staged `Invoke.inputs`.
+    pub fn resolve(&mut self, staged: &StagedInputs) -> std::result::Result<(), StagedInputError> {
+        match self {
+            Self::Staged(_) => Ok(()),
+            Self::Ref { field, value } => {
+                let path = staged.resolve(field, value)?;
+                *self = Self::Staged(path);
+                Ok(())
             }
         }
     }
-    if let Some(root) = tensorfs_root {
-        map.insert(TENSORFS_ROOT_INPUT_KEY.to_owned(), root.to_path_buf());
-    }
-    map
-}
 
-/// Resolve a media input path (uploaded file field key, `"sha256:<64-hex>"` TensorFS blob ref,
-/// or filesystem path) against Engine's `Invoke.inputs` map and the active TensorFS store root.
-///
-/// Lookup order:
-/// 1. Exact key match in `inputs_map` (field path like `"image"` or `"video.file"`, or digest key
-///    `"sha256:<64-hex>"`), strictly rejecting [`TENSORFS_ROOT_INPUT_KEY`].
-/// 2. Bare 64-hex digest match in `inputs_map` when `path` is `"sha256:<64-hex>"`.
-/// 3. TensorFS blob path `<root>/blobs/<d[0..2]>/<d[2..4]>/<d>` using `tensorfs_root`, or
-///    `TENSORFS_ROOT_INPUT_KEY` in `inputs_map`, or (when NOT in `PrepareRequest` where
-///    `inputs_map` is `Some(empty)`) `TENSORFS_HOME` / `COZY_TENSORFS_ROOT`.
-/// 4. Original `path` unchanged.
-pub fn resolve_media_input_path(
-    path: &Path,
-    inputs_map: Option<&BTreeMap<String, PathBuf>>,
-    tensorfs_root: Option<&Path>,
-) -> PathBuf {
-    resolve_media_input_path_with_env(path, inputs_map, tensorfs_root, || {
-        for env_key in ["TENSORFS_HOME", "COZY_TENSORFS_ROOT"] {
-            if let Some(root) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-                return Some(PathBuf::from(root));
+    /// Borrow the verified staged path, or fail with `input_not_staged` if unresolved.
+    pub fn staged_path(&self) -> Result<&Path> {
+        match self {
+            Self::Staged(path) => Ok(path.as_path()),
+            Self::Ref { field, value } => {
+                Err(Error::Config(StagedInputError::new(field, value).to_string()))
             }
         }
-        None
-    })
+    }
 }
 
-fn resolve_media_input_path_with_env(
-    path: &Path,
-    inputs_map: Option<&BTreeMap<String, PathBuf>>,
-    tensorfs_root: Option<&Path>,
-    env_root: impl FnOnce() -> Option<PathBuf>,
-) -> PathBuf {
-    let Some(raw) = path.to_str() else {
-        return path.to_path_buf();
+pub(crate) fn parse_staged_ref_str<'a>(
+    val: &'a Value,
+    field_name: &str,
+) -> std::result::Result<&'a str, String> {
+    let raw = match val {
+        Value::String(s) => s.trim(),
+        Value::Object(obj) => obj
+            .get("file")
+            .or_else(|| obj.get("asset"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "`{field_name}` must be a staged input reference string or `{{\"file\": ...}}` / `{{\"asset\": ...}}` object"
+                )
+            })?,
+        _ => {
+            return Err(format!(
+                "`{field_name}` must be a staged input reference string or `{{\"file\": ...}}` / `{{\"asset\": ...}}` object"
+            ));
+        }
     };
-    let trimmed = raw.trim();
-    if let Some(map) = inputs_map {
-        if trimmed != TENSORFS_ROOT_INPUT_KEY {
-            if let Some(mapped) = map.get(trimmed) {
-                return mapped.clone();
-            }
-        }
-        if let Some(hex) = parse_sha256_digest(trimmed) {
-            if let Some(mapped) = map.get(hex) {
-                return mapped.clone();
-            }
-        }
+    if raw.is_empty() {
+        return Err(format!("`{field_name}` must not be empty"));
     }
-    if let Some(hex) = parse_sha256_digest(trimmed) {
-        if let Some(root) = tensorfs_root
-            .or_else(|| inputs_map.and_then(|m| m.get(TENSORFS_ROOT_INPUT_KEY).map(PathBuf::as_path)))
-        {
-            return tensorfs_blob_path(root, hex);
-        }
-        // During `PrepareRequest`, callers pass `Some(&BTreeMap::new())` before `Invoke.inputs`
-        // arrives. Preserve `"sha256:<64-hex>"` rather than prematurely rewriting via host env
-        // vars so `Invoke`'s verified staged spool path in `Invoke.inputs` takes precedence.
-        let is_prepare_phase = inputs_map.is_some_and(BTreeMap::is_empty);
-        if !is_prepare_phase {
-            if let Some(root) = env_root() {
-                return tensorfs_blob_path(&root, hex);
-            }
-        }
+    if raw.starts_with("data:") {
+        return Err(format!(
+            "`{field_name}` inline data URIs are not supported; pass a staged input reference"
+        ));
     }
-    path.to_path_buf()
+    Ok(raw)
 }
 
 /// Semantic role of a prompt-referenced image (`<name>` = `Reference`, `<edit:name>` = `Edit`).
@@ -270,7 +249,7 @@ pub fn extract_prompt_value_text(
 /// Rejects invalid non-string / non-object values cleanly.
 pub fn extract_prompt_and_references(
     obj: &serde_json::Map<String, Value>,
-    inputs_map: &BTreeMap<String, PathBuf>,
+    staged: &StagedInputs,
 ) -> std::result::Result<ExtractedPrompt, String> {
     let (field_prefix, val) = if let Some(v) = obj.get("prompt").filter(|v| !v.is_null()) {
         ("prompt", v)
@@ -293,23 +272,6 @@ pub fn extract_prompt_and_references(
     let mut edit_reference_index = None;
     let mut reference_descriptions = BTreeMap::new();
 
-    let has_image_locator = |m: &serde_json::Map<String, Value>| -> bool {
-        [
-            "path",
-            "asset_ref",
-            "sha256",
-            "digest",
-            "rgb_base64",
-            "rgba_base64",
-            "base64",
-            "image_base64",
-            "data_uri",
-            "url",
-        ]
-        .iter()
-        .any(|k| m.get(*k).is_some_and(|v| !v.is_null()))
-    };
-
     if let Some(p_obj) = val.as_object()
         && let Some(refs_val) = p_obj.get("references").filter(|v| !v.is_null())
     {
@@ -319,7 +281,7 @@ pub fn extract_prompt_and_references(
                     let placeholder_key = format!("{field_prefix}.references.{i}.file");
                     if let Some(s) = item.as_str() {
                         if !s.trim().is_empty() {
-                            let src = ImageInputSource::from_json(item, inputs_map, &placeholder_key)?;
+                            let src = ImageInputSource::from_json(item, staged, &placeholder_key)?;
                             image_references.push((format!("image_{}", i + 1), src));
                             reference_roles.push(ReferenceRole::Reference);
                         }
@@ -349,13 +311,19 @@ pub fn extract_prompt_and_references(
                         .or_else(|| item_obj.get("image"))
                         .filter(|v| !v.is_null())
                     {
-                        ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
-                    } else if has_image_locator(item_obj) {
-                        ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
-                    } else if let Some(mapped) = inputs_map.get(&placeholder_key) {
-                        ImageInputSource::Path(mapped.clone())
+                        if file_val.as_str().is_some_and(|s| s.trim().is_empty()) {
+                            continue;
+                        }
+                        ImageInputSource::from_json(file_val, staged, &placeholder_key)?
+                    } else if let Some(mapped) = staged.get(&placeholder_key) {
+                        ImageInputSource::Staged(mapped.to_path_buf())
+                    } else if !staged.is_empty() {
+                        return Err(StagedInputError::new(&placeholder_key, &placeholder_key).to_string());
                     } else {
-                        ImageInputSource::Path(PathBuf::from(placeholder_key))
+                        ImageInputSource::Ref {
+                            field: placeholder_key.clone(),
+                            value: placeholder_key,
+                        }
                     };
                     let idx = image_references.len();
                     record_edit_reference_index(&mut edit_reference_index, idx, role)?;
@@ -384,19 +352,25 @@ pub fn extract_prompt_and_references(
                             .or_else(|| item_obj.get("image"))
                             .filter(|v| !v.is_null())
                         {
-                            ImageInputSource::from_json(file_val, inputs_map, &placeholder_key)?
-                        } else if has_image_locator(item_obj) {
-                            ImageInputSource::from_json(item, inputs_map, &placeholder_key)?
-                        } else if let Some(mapped) = inputs_map.get(&placeholder_key) {
-                            ImageInputSource::Path(mapped.clone())
+                            if file_val.as_str().is_some_and(|s| s.trim().is_empty()) {
+                                continue;
+                            }
+                            ImageInputSource::from_json(file_val, staged, &placeholder_key)?
+                        } else if let Some(mapped) = staged.get(&placeholder_key) {
+                            ImageInputSource::Staged(mapped.to_path_buf())
+                        } else if !staged.is_empty() {
+                            return Err(StagedInputError::new(&placeholder_key, &placeholder_key).to_string());
                         } else {
-                            ImageInputSource::Path(PathBuf::from(placeholder_key))
+                            ImageInputSource::Ref {
+                                field: placeholder_key.clone(),
+                                value: placeholder_key,
+                            }
                         };
                         (role, src)
                     } else {
                         (
                             ReferenceRole::Reference,
-                            ImageInputSource::from_json(item, inputs_map, &placeholder_key)?,
+                            ImageInputSource::from_json(item, staged, &placeholder_key)?,
                         )
                     };
                     let idx = image_references.len();
@@ -457,127 +431,65 @@ impl ImageFormat {
     }
 }
 
-/// Image input source supporting TensorD `Invoke.inputs` paths, inline RGB24, inline RGBA32,
-/// and base64 / data-URI encoded image files (PNG/JPEG/WebP/PPM).
+/// Image input source bound strictly through Engine's staged `Invoke.inputs` (`StagedInputs`).
+///
+/// Untrusted request text only constructs [`Self::Ref`]; opening or decoding requires resolving
+/// against [`StagedInputs`] into [`Self::Staged`]. Inline pixel buffers (`InlineRgb`, `InlineRgba`)
+/// are constructible only in Rust by internal callers/tests, never parsed from request JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageInputSource {
-    Path(PathBuf),
+    /// Unresolved input reference parsed during `PrepareRequest`; never opened as a raw path.
+    Ref { field: String, value: String },
+    /// Verified read-only staged file path resolved through [`StagedInputs`].
+    Staged(PathBuf),
+    /// Internal-only in-memory RGB24 buffer (never parsed from request JSON).
     InlineRgb {
         width: u32,
         height: u32,
         rgb: Vec<u8>,
     },
+    /// Internal-only in-memory RGBA32 buffer (never parsed from request JSON).
     InlineRgba {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
     },
-    InlineEncoded(Vec<u8>),
 }
 
 impl ImageInputSource {
-    /// Parse an image input from a JSON string (file path, `Invoke.inputs` key, or
-    /// `data:image/...;base64,...` data URI) or object (`path`, `asset_ref`, `rgb_base64`,
-    /// `rgba_base64`, `base64`, `image_base64`, `data_uri`, or `url`).
+    /// Parse an image input reference from a JSON string (staged field key or `sha256:` digest)
+    /// or a Calcifer `{"file": ...}` / `{"asset": ...}` object.
+    ///
+    /// Never accepts inline base64, data URIs, or raw filesystem fallbacks.
     pub fn from_json(
         val: &Value,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
         field_name: &str,
     ) -> std::result::Result<Self, String> {
-        if let Some(s) = val.as_str() {
-            if s.trim().is_empty() {
-                return Err(format!("`{field_name}` path must not be empty"));
-            }
-            if let Some(encoded) = try_decode_image_data_uri(s, field_name)? {
-                return Ok(Self::InlineEncoded(encoded));
-            }
-            let resolved = resolve_media_input_path(Path::new(s), Some(inputs_map), None);
-            return Ok(Self::Path(resolved));
+        let reference = parse_staged_ref_str(val, field_name)?;
+        if let Some(path) = staged.get(reference) {
+            return Ok(Self::Staged(path.to_path_buf()));
         }
-        let obj = val.as_object().ok_or_else(|| {
-            format!("`{field_name}` must be a path string or JSON object")
-        })?;
-        if let Some(b64) = obj.get("rgba_base64").and_then(Value::as_str) {
-            let width = parse_dim(obj, "width", field_name)?;
-            let height = parse_dim(obj, "height", field_name)?;
-            let rgba = decode_base64(b64)
-                .map_err(|e| format!("invalid `{field_name}.rgba_base64`: {e}"))?;
-            let expected = (width as usize) * (height as usize) * 4;
-            if rgba.len() != expected {
-                return Err(format!(
-                    "`{field_name}` rgba_base64 bytes ({}) != {width}x{height}x4 ({expected})",
-                    rgba.len()
-                ));
-            }
-            return Ok(Self::InlineRgba {
-                width,
-                height,
-                rgba,
-            });
+        if !staged.is_empty() {
+            return Err(StagedInputError::new(field_name, reference).to_string());
         }
-        if let Some(b64) = obj.get("rgb_base64").and_then(Value::as_str) {
-            let width = parse_dim(obj, "width", field_name)?;
-            let height = parse_dim(obj, "height", field_name)?;
-            let rgb = decode_base64(b64)
-                .map_err(|e| format!("invalid `{field_name}.rgb_base64`: {e}"))?;
-            let expected = (width as usize) * (height as usize) * 3;
-            if rgb.len() != expected {
-                return Err(format!(
-                    "`{field_name}` rgb_base64 bytes ({}) != {width}x{height}x3 ({expected})",
-                    rgb.len()
-                ));
-            }
-            return Ok(Self::InlineRgb { width, height, rgb });
-        }
-        if let Some(raw_b64) = obj
-            .get("base64")
-            .or_else(|| obj.get("image_base64"))
-            .or_else(|| obj.get("data_uri"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            let bytes = if let Some(decoded) = try_decode_image_data_uri(raw_b64, field_name)? {
-                decoded
-            } else {
-                decode_base64(raw_b64)
-                    .map_err(|e| format!("invalid `{field_name}` base64 payload: {e}"))?
-            };
-            if bytes.is_empty() {
-                return Err(format!("`{field_name}` base64 payload is empty"));
-            }
-            return Ok(Self::InlineEncoded(bytes));
-        }
-        if let Some(url) = obj.get("url").and_then(Value::as_str)
-            && let Some(decoded) = try_decode_image_data_uri(url, field_name)?
-        {
-            return Ok(Self::InlineEncoded(decoded));
-        }
-        let path_str = obj
-            .get("path")
-            .or_else(|| obj.get("asset_ref"))
-            .or_else(|| obj.get("sha256"))
-            .or_else(|| obj.get("digest"))
-            .or_else(|| obj.get("file"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "`{field_name}` object requires `path`, `asset_ref`, `sha256`, `digest`, `file`, `rgb_base64`, `rgba_base64`, `base64`, or `data_uri`"
-                )
-            })?;
-        if let Some(decoded) = try_decode_image_data_uri(path_str, field_name)? {
-            return Ok(Self::InlineEncoded(decoded));
-        }
-        let resolved = resolve_media_input_path(Path::new(path_str), Some(inputs_map), None);
-        Ok(Self::Path(resolved))
+        Ok(Self::Ref {
+            field: field_name.to_owned(),
+            value: reference.to_owned(),
+        })
     }
 
-    /// Resolve an asset reference or `sha256:<64-hex>` path against Engine's `Invoke.inputs`
-    /// map and TensorFS store root.
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        if let Self::Path(p) = self {
-            *p = resolve_media_input_path(p, Some(inputs_map), None);
+    /// Resolve an unresolved [`Self::Ref`] against Engine's staged [`StagedInputs`], returning
+    /// `Err(StagedInputError)` (`input_not_staged`) if the reference was not sent with this run.
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        if let Self::Ref { field, value } = self {
+            let path = staged.resolve(field, value)?;
+            *self = Self::Staged(path);
         }
+        Ok(())
     }
 
     /// Decode to `(width, height, rgba8)` bytes.
@@ -595,8 +507,10 @@ impl ImageInputSource {
                 }
                 Ok((*width, *height, rgba))
             }
-            Self::InlineEncoded(bytes) => decode_encoded_bytes_rgba(bytes),
-            Self::Path(path) => decode_file_rgba(path),
+            Self::Staged(path) => decode_file_rgba(path),
+            Self::Ref { field, value } => {
+                Err(Error::Config(StagedInputError::new(field, value).to_string()))
+            }
         }
     }
 
@@ -615,156 +529,12 @@ impl ImageInputSource {
                 }
                 Ok((*width, *height, rgb))
             }
-            Self::InlineEncoded(bytes) => decode_encoded_bytes_rgb(bytes),
-            Self::Path(path) => decode_file_rgb(path),
-        }
-    }
-}
-
-fn try_decode_image_data_uri(
-    raw: &str,
-    field_name: &str,
-) -> std::result::Result<Option<Vec<u8>>, String> {
-    let trimmed = raw.trim();
-    if !trimmed.starts_with("data:image/") {
-        return Ok(None);
-    }
-    let Some((header, body)) = trimmed.split_once(',') else {
-        return Err(format!("`{field_name}` data URI missing ',' delimiter"));
-    };
-    if !header.to_ascii_lowercase().ends_with(";base64") {
-        return Err(format!(
-            "`{field_name}` data URI must use `;base64` encoding"
-        ));
-    }
-    let bytes = decode_base64(body)
-        .map_err(|e| format!("invalid `{field_name}` data URI base64 payload: {e}"))?;
-    if bytes.is_empty() {
-        return Err(format!("`{field_name}` data URI payload is empty"));
-    }
-    Ok(Some(bytes))
-}
-
-fn decode_encoded_bytes_with_temp<F>(bytes: &[u8], decode_fn: F) -> Result<(u32, u32, Vec<u8>)>
-where
-    F: FnOnce(&Path) -> Result<(u32, u32, Vec<u8>)>,
-{
-    use std::io::Write as _;
-    use std::sync::atomic::AtomicU64;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TempFileGuard(PathBuf);
-    impl Drop for TempFileGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let ext = if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
-        "png"
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        "jpg"
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "webp"
-    } else {
-        "img"
-    };
-
-    let pid = std::process::id();
-    let dir = std::env::temp_dir();
-    let mut created: Option<(TempFileGuard, std::fs::File)> = None;
-    for _ in 0..64 {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0u128, |d| d.as_nanos());
-        let candidate = dir.join(format!("cozy_runtime_inline_img_{pid}_{nanos:x}_{seq}.{ext}"));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => {
-                created = Some((TempFileGuard(candidate), file));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(Error::Media(format!(
-                    "failed to stage inline image buffer for decoding: {e}"
-                )));
+            Self::Staged(path) => decode_file_rgb(path),
+            Self::Ref { field, value } => {
+                Err(Error::Config(StagedInputError::new(field, value).to_string()))
             }
         }
     }
-    let (guard, mut file) = created.ok_or_else(|| {
-        Error::Media("failed to allocate unique temp file for inline image decoding".into())
-    })?;
-    file.write_all(bytes).map_err(|e| {
-        Error::Media(format!(
-            "failed to write inline image buffer for decoding: {e}"
-        ))
-    })?;
-    file.flush().map_err(|e| {
-        Error::Media(format!(
-            "failed to flush inline image buffer for decoding: {e}"
-        ))
-    })?;
-    drop(file);
-    decode_fn(&guard.0)
-}
-
-fn decode_encoded_bytes_rgb(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    if let Some(ppm) = strassen_media::image::try_decode_ppm_p6(bytes) {
-        return Ok(ppm);
-    }
-    if bytes.len() >= 12
-        && &bytes[0..4] == b"RIFF"
-        && &bytes[8..12] == b"WEBP"
-        && let Ok((rgba, w, h)) = strassen_media::image::decode_webp_lossless_rgba(bytes)
-    {
-        let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-        for px in rgba.as_chunks::<4>().0 {
-            rgb.extend_from_slice(&px[..3]);
-        }
-        return Ok((w, h, rgb));
-    }
-    decode_encoded_bytes_with_temp(bytes, decode_file_rgb)
-}
-
-fn decode_encoded_bytes_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    if bytes.len() >= 12
-        && &bytes[0..4] == b"RIFF"
-        && &bytes[8..12] == b"WEBP"
-        && let Ok((rgba, w, h)) = strassen_media::image::decode_webp_lossless_rgba(bytes)
-    {
-        return Ok((w, h, rgba));
-    }
-    if let Some((w, h, rgb)) = strassen_media::image::try_decode_ppm_p6(bytes) {
-        let mut rgba = Vec::with_capacity((rgb.len() / 3) * 4);
-        for px in rgb.as_chunks::<3>().0 {
-            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-        }
-        return Ok((w, h, rgba));
-    }
-    decode_encoded_bytes_with_temp(bytes, decode_file_rgba)
-}
-
-fn parse_dim(
-    obj: &serde_json::Map<String, Value>,
-    key: &str,
-    field_name: &str,
-) -> std::result::Result<u32, String> {
-    let v = obj
-        .get(key)
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|&n| n > 0)
-        .ok_or_else(|| format!("inline `{field_name}` requires positive integer `{key}`"))?;
-    Ok(v)
 }
 
 fn precheck_image_input_file(original: &Path, resolved: &Path, kind: &str) -> Result<()> {
@@ -867,17 +637,15 @@ fn classify_media_decode_error(resolved: &Path, kind: &str, err_text: &str) -> E
 }
 
 fn decode_file_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    let resolved = resolve_media_input_path(path, None, None);
-    precheck_image_input_file(path, &resolved, "RGBA")?;
-    strassen_media::image::decode_image_file_rgba(&resolved)
-        .map_err(|e| classify_media_decode_error(&resolved, "RGBA", &e.to_string()))
+    precheck_image_input_file(path, path, "RGBA")?;
+    strassen_media::image::decode_image_file_rgba(path)
+        .map_err(|e| classify_media_decode_error(path, "RGBA", &e.to_string()))
 }
 
 fn decode_file_rgb(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    let resolved = resolve_media_input_path(path, None, None);
-    precheck_image_input_file(path, &resolved, "RGB")?;
-    strassen_media::image::decode_image_file_rgb(&resolved)
-        .map_err(|e| classify_media_decode_error(&resolved, "RGB", &e.to_string()))
+    precheck_image_input_file(path, path, "RGB")?;
+    strassen_media::image::decode_image_file_rgb(path)
+        .map_err(|e| classify_media_decode_error(path, "RGB", &e.to_string()))
 }
 
 /// Pure-Rust 8-bit RGBA PNG encoder (`color_type = 6`, zlib IDAT, IEEE-802.3 CRC32).
@@ -1341,151 +1109,92 @@ mod tests {
     }
 
     #[test]
-    fn resolves_calcifer_sha256_inputs_via_invoke_inputs_and_tensorfs_store_without_traversal() {
+    fn resolves_staged_inputs_strictly_and_refuses_raw_paths_and_unstaged_blobs() {
         let dir = tempfile::tempdir().unwrap();
         let digest_hex = "1fee14ffdc1355d48c00110db8c3049e8a29e5bc7c6faf1fea0e7d504ecc807a";
         let digest_ref = format!("sha256:{digest_hex}");
         let staged_path = dir.path().join("spool/inputs/000-image");
         std::fs::create_dir_all(staged_path.parent().unwrap()).unwrap();
+        let ppm: &[u8] = b"P6\n1 1\n255\n\x0c\x22\x38";
+        std::fs::write(&staged_path, ppm).unwrap();
+
+        // Real file on disk outside `Invoke.inputs` that must NEVER be opened.
+        let secret_file = dir.path().join("secret.ppm");
+        std::fs::write(&secret_file, ppm).unwrap();
 
         // 1. Staged `Invoke.inputs` keyed by field `"image"` with `digest: "sha256:..."`
-        //    must resolve a payload value `"sha256:..."` to the verified spool file.
+        //    resolves `"sha256:..."` cleanly and decodes the staged file.
         let mut invoke_inputs = BTreeMap::new();
         invoke_inputs.insert(
             "image".into(),
             executor_api::InputFile {
                 local: staged_path.clone(),
-                media_type: "image/png".into(),
+                media_type: "image/x-portable-pixmap".into(),
                 digest: digest_ref.clone(),
-                length: 2526238,
+                length: ppm.len() as u64,
                 order: 0,
             },
         );
-        let input_paths = build_invoke_input_paths(&invoke_inputs, Some(dir.path()));
+        let staged = StagedInputs::from_invoke(&invoke_inputs);
         let mut img_src = ImageInputSource::from_json(
             &serde_json::json!(digest_ref),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
             "image",
         )
         .unwrap();
-        img_src.resolve_inputs(&input_paths);
-        assert_eq!(img_src, ImageInputSource::Path(staged_path));
+        assert!(matches!(img_src, ImageInputSource::Ref { .. }));
+        // Decoding an unresolved Ref refuses with `input_not_staged` without opening anything.
+        let unres_err = img_src.decode_rgb().unwrap_err();
+        assert!(unres_err.to_string().contains("input_not_staged"), "{unres_err}");
 
-        // 2. Without `Invoke.inputs`, `"sha256:<64-hex>"` resolves directly into the TensorFS
-        //    blob store `<root>/blobs/<d[0..2]>/<d[2..4]>/<d>`.
-        let tfs_root = dir.path().join("tensorfs");
-        let blob_path = tensorfs_blob_path(&tfs_root, digest_hex);
-        std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
-        // Use binary PPM P6 so `decode_image_file_rgb` decodes in pure Rust without requiring
-        // `ffmpeg` on macOS CI runners while exercising the exact blob-resolution + decode path.
-        let ppm: &[u8] = b"P6\n1 1\n255\n\x0c\x22\x38";
-        std::fs::write(&blob_path, ppm).unwrap();
-
-        let root_only_paths = build_invoke_input_paths(&BTreeMap::new(), Some(&tfs_root));
-        let mut blob_src = ImageInputSource::from_json(
-            &serde_json::json!({ "sha256": digest_ref }),
-            &BTreeMap::new(),
-            "image",
-        )
-        .unwrap();
-        blob_src.resolve_inputs(&root_only_paths);
-        assert_eq!(blob_src, ImageInputSource::Path(blob_path));
-        let (w, h, rgb) = blob_src.decode_rgb().unwrap();
+        img_src.resolve_inputs(&staged).unwrap();
+        assert_eq!(img_src, ImageInputSource::Staged(staged_path));
+        let (w, h, rgb) = img_src.decode_rgb().unwrap();
         assert_eq!((w, h), (1, 1));
         assert_eq!(rgb, vec![12, 34, 56]);
 
-        // 3. Strict validation: path traversal, uppercase hex, or wrong length must NEVER parse as
-        //    a TensorFS digest.
+        // 2. Raw filesystem path (real existing file!) MUST be refused with `input_not_staged`.
+        let mut raw_src = ImageInputSource::from_json(
+            &serde_json::json!(secret_file.to_string_lossy()),
+            &StagedInputs::empty(),
+            "image",
+        )
+        .unwrap();
+        let err = raw_src.resolve_inputs(&staged).unwrap_err();
+        assert_eq!(err.code(), INPUT_NOT_STAGED_CODE);
+        assert!(raw_src.decode_rgb().unwrap_err().to_string().contains("input_not_staged"));
+
+        // 3. Unstaged sha256 digest MUST be refused even with empty `StagedInputs`.
+        let other_digest = format!("sha256:{}", "b".repeat(64));
+        let mut unstaged_src = ImageInputSource::from_json(
+            &serde_json::json!(other_digest),
+            &StagedInputs::empty(),
+            "image",
+        )
+        .unwrap();
+        assert_eq!(
+            unstaged_src.resolve_inputs(&staged).unwrap_err().code(),
+            INPUT_NOT_STAGED_CODE
+        );
+
+        // 4. Inline base64 / data-URI / extra locator spellings MUST be rejected at parse time.
         for bad in [
-            "sha256:../etc/passwd",
-            "sha256:1FEE14ffdc1355d48c00110db8c3049e8a29e5bc7c6faf1fea0e7d504ecc807a",
-            "sha256:1fee14",
-            "sha256:zzzz14ffdc1355d48c00110db8c3049e8a29e5bc7c6faf1fea0e7d504ecc807a",
+            serde_json::json!("data:image/png;base64,AA=="),
+            serde_json::json!({ "data_uri": "data:image/png;base64,AA==" }),
+            serde_json::json!({ "rgb_base64": "AAAA", "width": 1, "height": 1 }),
+            serde_json::json!({ "path": "/etc/passwd" }),
         ] {
             assert!(
-                parse_sha256_digest(bad).is_none(),
-                "malformed digest {bad:?} must be rejected"
-            );
-            assert_eq!(
-                resolve_media_input_path(Path::new(bad), None, Some(&tfs_root)),
-                PathBuf::from(bad)
+                ImageInputSource::from_json(&bad, &StagedInputs::empty(), "image").is_err(),
+                "disallowed image input form {bad} must fail"
             );
         }
-
-        // 4. PrepareRequest phase (`Some(empty_map)`) MUST NOT eagerly resolve `"sha256:<64-hex>"`
-        //    via `TENSORFS_HOME` env vars so `Invoke`'s staged spool copy always wins at invoke time.
-        let empty = BTreeMap::new();
-        let prep_resolved = resolve_media_input_path_with_env(
-            Path::new(&digest_ref),
-            Some(&empty),
-            None,
-            || Some(tfs_root.clone()),
-        );
-        assert_eq!(
-            prep_resolved,
-            PathBuf::from(&digest_ref),
-            "PrepareRequest with empty inputs_map must preserve sha256 ref even when TENSORFS_HOME is set"
-        );
-        let mut prepared_src = ImageInputSource::from_json(
-            &serde_json::json!(digest_ref),
-            &empty,
-            "image",
-        )
-        .unwrap();
-        assert_eq!(prepared_src, ImageInputSource::Path(PathBuf::from(&digest_ref)));
-        prepared_src.resolve_inputs(&input_paths);
-        assert_eq!(
-            prepared_src,
-            ImageInputSource::Path(dir.path().join("spool/inputs/000-image")),
-            "Invoke resolve_inputs must select staged spool path over host TENSORFS_HOME"
-        );
-        // Meanwhile direct decode (`inputs_map == None`) DOES use the env fallback.
-        let decode_resolved = resolve_media_input_path_with_env(
-            Path::new(&digest_ref),
-            None,
-            None,
-            || Some(tfs_root.clone()),
-        );
-        assert_eq!(decode_resolved, tensorfs_blob_path(&tfs_root, digest_hex));
-
-        // 5. Security: caller-controlled `TENSORFS_ROOT_INPUT_KEY` sentinel must never resolve to
-        //    or leak the host TensorFS root path, nor overwrite it via `Invoke.inputs`.
-        let mut poisoned_inputs = BTreeMap::new();
-        poisoned_inputs.insert(
-            TENSORFS_ROOT_INPUT_KEY.to_owned(),
-            executor_api::InputFile {
-                local: PathBuf::from("/attacker/override"),
-                media_type: "image/png".into(),
-                digest: TENSORFS_ROOT_INPUT_KEY.to_owned(),
-                length: 1,
-                order: 0,
-            },
-        );
-        let guarded_paths = build_invoke_input_paths(&poisoned_inputs, Some(&tfs_root));
-        assert_eq!(
-            guarded_paths.get(TENSORFS_ROOT_INPUT_KEY),
-            Some(&tfs_root),
-            "trusted tensorfs_root must not be overwritten by poisoned Invoke.inputs"
-        );
-        assert_eq!(
-            resolve_media_input_path(Path::new(TENSORFS_ROOT_INPUT_KEY), Some(&guarded_paths), None),
-            PathBuf::from(TENSORFS_ROOT_INPUT_KEY),
-            "sentinel key in payload must never resolve to host TensorFS root"
-        );
-        let mut sentinel_src = ImageInputSource::from_json(
-            &serde_json::json!(TENSORFS_ROOT_INPUT_KEY),
-            &guarded_paths,
-            "image",
-        )
-        .unwrap();
-        sentinel_src.resolve_inputs(&guarded_paths);
-        assert_eq!(sentinel_src, ImageInputSource::Path(PathBuf::from(TENSORFS_ROOT_INPUT_KEY)));
     }
 
     #[test]
     fn extract_prompt_and_references_handles_string_and_calcifer_structured_objects() {
         let digest = format!("sha256:{}", "a".repeat(64));
-        let mut inputs = BTreeMap::new();
+        let mut inputs = StagedInputs::empty();
         inputs.insert(digest.clone(), PathBuf::from("/spool/ref0.png"));
 
         // Structured Calcifer `prompt` with image reference.
@@ -1504,7 +1213,7 @@ mod tests {
         assert_eq!(extracted.image_references[0].0, "fox");
         assert_eq!(
             extracted.image_references[0].1,
-            ImageInputSource::Path(PathBuf::from("/spool/ref0.png"))
+            ImageInputSource::Staged(PathBuf::from("/spool/ref0.png"))
         );
 
         // Structured `instructions` fallback (e.g. `_/qwen-image-2/image`).
@@ -1544,14 +1253,14 @@ mod tests {
 
         // 1. Missing file must report Error::Media (never Error::Config / "invalid configuration").
         let missing = dir.path().join("does-not-exist.png");
-        let err = ImageInputSource::Path(missing.clone()).decode_rgb().unwrap_err();
+        let err = ImageInputSource::Staged(missing.clone()).decode_rgb().unwrap_err();
         assert!(matches!(err, Error::Media(_)), "expected Error::Media, got: {err:?}");
         let msg = err.to_string();
         assert!(msg.contains("not found"), "{msg}");
         assert!(!msg.contains("invalid configuration"), "{msg}");
 
         // 2. Directory passed instead of file.
-        let dir_err = ImageInputSource::Path(dir.path().to_path_buf())
+        let dir_err = ImageInputSource::Staged(dir.path().to_path_buf())
             .decode_rgba()
             .unwrap_err();
         assert!(matches!(dir_err, Error::Media(_)), "{dir_err:?}");
@@ -1560,7 +1269,7 @@ mod tests {
         // 3. Empty (0-byte) file.
         let empty = dir.path().join("empty.png");
         std::fs::write(&empty, b"").unwrap();
-        let empty_err = ImageInputSource::Path(empty).decode_rgb().unwrap_err();
+        let empty_err = ImageInputSource::Staged(empty).decode_rgb().unwrap_err();
         assert!(matches!(empty_err, Error::Media(_)), "{empty_err:?}");
         assert!(empty_err.to_string().contains("empty"), "{empty_err}");
 
@@ -1589,7 +1298,7 @@ mod tests {
 
     #[test]
     fn extract_prompt_parses_edit_role_promotes_to_front_and_rejects_multiple_edits() {
-        let inputs = BTreeMap::new();
+        let inputs = StagedInputs::empty();
 
         // 1. Array form: `role: "edit"` at index 1 promotes to index 0 while preserving roles & descriptions.
         let arr_payload = serde_json::json!({

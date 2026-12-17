@@ -28,6 +28,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod inputs;
 mod model_folder;
 mod read;
 mod sent;
@@ -695,6 +696,16 @@ impl Runs {
                 references.extend(crate::published::card_objects(&self.objects, actor, card)?);
             }
         }
+        // cr-359: enforce staged-input allowlist synchronously at admission whenever the callable's
+        // interface is already locally known (installations, builtins, or sent install cards);
+        // `prepare()` enforces the same check unconditionally before any executor sees the run.
+        if !spec.warm && !spec.remove && spec.set.is_none() && !spec.entrypoint.is_empty() {
+            if let Some(interface) = self.draft_interface(actor, spec)? {
+                if let Some(entry) = api::interface::entrypoint(&interface, &spec.entrypoint) {
+                    inputs::validate_request_inputs(entry, &spec.input, &spec.inputs)?;
+                }
+            }
+        }
         // A written file a warm run makes into a model (`object://sha256:<hex>/<file>`).
         for choice in &spec.models {
             // A folder is bound to one retained input tree, never an arbitrary store path.
@@ -739,6 +750,34 @@ impl Runs {
         Ok(Drafted::New(Box::new(draft), references))
     }
 
+    /// Locally available package interface at admission time (`Runs::draft`), without network I/O.
+    fn draft_interface(&self, actor: &str, spec: &Spec) -> Result<Option<Value>, Refused> {
+        match &spec.source {
+            Source::Installation(alias) => {
+                let Some(installed) = self.service.engine.installation(actor, alias)? else {
+                    return Ok(None);
+                };
+                let Ok(view) = self.callee_view(installed, &spec.application) else {
+                    return Ok(None);
+                };
+                Ok(serde_json::from_slice::<Value>(&view.interface).ok())
+            }
+            Source::Release { package, card, .. } => {
+                if !card.is_empty() {
+                    if let Ok(Some(bytes)) = self.sent_card(actor, card) {
+                        if let Ok(card_val) = serde_json::from_slice::<Value>(&bytes) {
+                            if let Some(iface) = card_val.get("package_interface").cloned() {
+                                return Ok(Some(iface));
+                            }
+                        }
+                    }
+                }
+                Ok(api::builtins::find(package).map(|builtin| builtin.interface_value()))
+            }
+            Source::Local(_) | Source::Models => Ok(None),
+        }
+    }
+
     /// The GPUs `run`'s root took; 0: none, or not yet, as while the machine has yet to choose them (cl-1187): its call then takes
     /// its widest, fitted to its root's lane as it binds.
     fn root_width(&self, run: &str) -> u32 {
@@ -776,7 +815,14 @@ impl Runs {
                 Ok(None) => Ok(()),
                 Ok(Some(result)) => this.service.engine.end_preparation(&run, Outcome::Completed(result)).map(drop),
                 Err(Refused { code, message }) => {
-                    let origin = if code.starts_with("invalid") || code.ends_with("_absent") { 6 } else { 3 };
+                    let origin = if code.starts_with("invalid")
+                        || code.ends_with("_absent")
+                        || code == executor_api::INPUT_NOT_STAGED_CODE
+                    {
+                        6
+                    } else {
+                        3
+                    };
                     let failure = Failure { status: 3, cause: 7, origin, code: code.into(), message };
                     this.service.engine.end_preparation(&run, Outcome::Failed(failure)).map(drop)
                 }
@@ -1239,7 +1285,7 @@ impl Runs {
 
     /// The run's code and models made ready: Ok(None) once it is dispatchable, Ok(Some) for a
     /// warm run's result.
-    fn prepare(self: &Arc<Self>, actor: &str, id: &str, spec: Spec, stoppable: &Stoppable) -> Result<Option<ResultRecord>, Refused> {
+    fn prepare(self: &Arc<Self>, actor: &str, id: &str, mut spec: Spec, stoppable: &Stoppable) -> Result<Option<ResultRecord>, Refused> {
         let engine = self.service.engine.clone();
         let run = id.to_string();
         // Byte counts arrive per chunk: a new stage and a finished count show at once, bytes at
@@ -1359,6 +1405,22 @@ impl Runs {
         )?;
         let interface: Value = serde_json::from_slice(&installation.interface)
             .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+        let declared = api::interface::entrypoint(&interface, &spec.entrypoint);
+        if declared.is_none() && !install_only {
+            return Err(refused(
+                "invalid_entrypoint",
+                format!("{} has no function called {:?}.", installation.package, spec.entrypoint),
+            ));
+        }
+        if !spec.warm {
+            if let Some(entry) = declared {
+                let ignored = inputs::validate_and_strip_request(entry, &mut spec.input, &spec.inputs)?;
+                let target = format!("{}/{}", installation.package, spec.entrypoint);
+                if let Some(warning) = inputs::unknown_fields_warning(&target, &ignored) {
+                    self.warn(id, "unknown_field", &warning);
+                }
+            }
+        }
         let generation = self.service.catalog.resolve(&installation.generation)?;
         let admitted = needs::Admitted::of(&interface);
         for fault in admitted.faults() {
@@ -1505,13 +1567,6 @@ impl Runs {
             if let Err(error) = self.service.engine.append_warning(id, &warning) {
                 crate::private_io::warning(&self.service.engine, id, format_args!("{warning} ({error})"));
             }
-        }
-        let declared = api::interface::entrypoint(&interface, &spec.entrypoint);
-        if declared.is_none() && !install_only {
-            return Err(refused(
-                "invalid_entrypoint",
-                format!("{} has no function called {:?}.", installation.package, spec.entrypoint),
-            ));
         }
         if spec.parent.is_empty() {
             if let Some(entry) = declared {

@@ -105,8 +105,9 @@ use tensorfs::store::Checkpoint;
 
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
-    LlmVideoClip, Qwen3VlMode, SharedLlmClientCache, decode_base64, resolve_hidden_states_cached,
+    LlmVideoClip, Qwen3VlMode, SharedLlmClientCache, resolve_hidden_states_cached,
 };
+use crate::media_io::{StagedInputError, StagedInputs};
 use crate::server::{send_progress_frame, send_stage_frame};
 #[cfg(feature = "cuda")]
 use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
@@ -122,11 +123,14 @@ pub const H3_DEFAULT_FULL_STEPS: usize = 30;
 /// Default PDD-8 Turbo denoising steps for MiniMax-H3.
 pub const H3_DEFAULT_TURBO_STEPS: usize = 8;
 
-/// Input media source accepted in MiniMax-H3 requests (local path / Engine asset input, or
-/// inline decoded buffers for deterministic tests).
+/// Input media source accepted in MiniMax-H3 requests (staged Engine asset input, or internal
+/// in-memory buffers for Orbit orchestration and tests — never parsed from untrusted JSON).
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaSource {
-    Path(PathBuf),
+    /// Unresolved reference parsed during `PrepareRequest` before `Invoke.inputs` arrives.
+    Ref { field: String, value: String },
+    /// Staged path verified against `Invoke.inputs`.
+    Staged(PathBuf),
     InlineRgb {
         width: u32,
         height: u32,
@@ -150,13 +154,17 @@ pub enum MediaSource {
 }
 
 impl MediaSource {
-    /// Resolve any asset reference key stored as a `MediaSource::Path` against Engine's
-    /// `Invoke.inputs` map (where `PrepareRequest` had an empty map and `Invoke` supplies the
-    /// materialized local file paths).
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        if let Self::Path(path) = self {
-            *path = crate::media_io::resolve_media_input_path(path, Some(inputs_map), None);
+    /// Resolve an unresolved `MediaSource::Ref` against Engine's staged `Invoke.inputs` allowlist.
+    /// Returns `Err(StagedInputError)` (`input_not_staged`) if the reference was not staged.
+    pub fn resolve_inputs(
+        &mut self,
+        staged_inputs: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        if let Self::Ref { field, value } = self {
+            let resolved = staged_inputs.resolve(field, value)?;
+            *self = Self::Staged(resolved);
         }
+        Ok(())
     }
 }
 
@@ -210,7 +218,6 @@ pub struct MinimaxH3Request {
     pub continuation: Option<ContinuationRequest>,
     pub retake: Option<RetakeRequest>,
     pub turbo: bool,
-    pub pdd8_overlay_path: Option<PathBuf>,
     pub duration_s: u32,
     pub num_frames: u32,
     pub width: u32,
@@ -218,11 +225,12 @@ pub struct MinimaxH3Request {
     pub aspect_ratio: Option<String>,
     pub steps: usize,
     pub seed: u64,
+    /// Runtime LoRAs populated strictly from trusted internal bindings (e.g. Orbit's worker-extracted
+    /// `orb360` LoRA slot); never populated from raw filesystem paths in request JSON.
     pub loras: Vec<H3LoraRequest>,
     pub export_av_context: bool,
     pub successor_carry_frames: u32,
     pub successor_carry_audio: bool,
-    pub precomputed_hidden_states: Option<PathBuf>,
     /// Optional Steppe-H3-Video latent 2× spatial / 2× temporal upscaling applied directly to
     /// normalized `[1, 24, T, H, W]` video latents right before `H3ViTDecoder`.
     pub steppe_upscale: Option<SteppeUpscaleOptions>,
@@ -237,11 +245,11 @@ pub struct MinimaxH3Request {
 }
 
 impl MinimaxH3Request {
-    /// Parse and validate a Cozy `minimax-h3` JSON payload + optional Engine `invoke.inputs` map.
+    /// Parse and validate a Cozy `minimax-h3` JSON payload + Engine staged `Invoke.inputs` allowlist.
     pub fn from_payload(
         payload: &Value,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged_inputs: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let empty = serde_json::Map::new();
         let obj = match payload {
@@ -250,7 +258,7 @@ impl MinimaxH3Request {
             _ => return Err("minimax-h3 request payload must be a JSON object".into()),
         };
 
-        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let extracted_prompt = crate::media_io::extract_prompt_and_references(obj, staged_inputs)?;
         let mut prompt = extracted_prompt.text;
         let mut story_base_text = prompt.clone();
         let mut beats_duration_s: Option<u32> = None;
@@ -317,7 +325,7 @@ impl MinimaxH3Request {
                                 rmap,
                                 None,
                                 Some(&field_key),
-                                inputs_map,
+                                staged_inputs,
                                 &mut anon_counts,
                             )?;
                             let dedup_key = (
@@ -341,7 +349,7 @@ impl MinimaxH3Request {
                                 rmap,
                                 Some(key.as_str()),
                                 Some(&field_key),
-                                inputs_map,
+                                staged_inputs,
                                 &mut anon_counts,
                             )?;
                             let dedup_key = (
@@ -522,8 +530,8 @@ impl MinimaxH3Request {
                 _ => return Err("`edit`/`edit_mode` must be a string".into()),
             };
             let guide = match explicit_guide_raw.or(plate_raw) {
-                Some(v) => Some(parse_media_source(v, MediaKindHint::Video, inputs_map)?),
-                None => inputs_map.get("plate").map(|p| MediaSource::Path(p.clone())),
+                Some(v) => Some(parse_media_source(v, MediaKindHint::Video, staged_inputs, "plate")?),
+                None => staged_inputs.get("plate").map(|p| MediaSource::Staged(p.to_path_buf())),
             };
             (mode, guide)
         } else if let Some(p_val) = plate_raw {
@@ -532,7 +540,8 @@ impl MinimaxH3Request {
                 Value::String(s)
                     if (!is_edit_entrypoint
                         || explicit_guide_raw.is_some()
-                        || (!inputs_map.contains_key("plate") && !inputs_map.contains_key(s))) =>
+                        || (staged_inputs.get("plate").is_none()
+                            && staged_inputs.get(s).is_none())) =>
                 {
                     PlateMode::parse(s).ok().map(Some)
                 }
@@ -540,13 +549,13 @@ impl MinimaxH3Request {
             };
             if let Some(mode) = legacy_mode {
                 let guide = explicit_guide_raw
-                    .map(|v| parse_media_source(v, MediaKindHint::Video, inputs_map))
+                    .map(|v| parse_media_source(v, MediaKindHint::Video, staged_inputs, "guide_video"))
                     .transpose()?;
                 (mode, guide)
             } else if is_edit_entrypoint || p_val.is_object() {
                 let guide = match explicit_guide_raw {
-                    Some(v) => Some(parse_media_source(v, MediaKindHint::Video, inputs_map)?),
-                    None => Some(parse_media_source(p_val, MediaKindHint::Video, inputs_map)?),
+                    Some(v) => Some(parse_media_source(v, MediaKindHint::Video, staged_inputs, "guide_video")?),
+                    None => Some(parse_media_source(p_val, MediaKindHint::Video, staged_inputs, "plate")?),
                 };
                 let mode = if is_edit_entrypoint {
                     Some(PlateMode::VfxEdit)
@@ -565,11 +574,11 @@ impl MinimaxH3Request {
             }
         } else {
             let guide = explicit_guide_raw
-                .map(|v| parse_media_source(v, MediaKindHint::Video, inputs_map))
+                .map(|v| parse_media_source(v, MediaKindHint::Video, staged_inputs, "guide_video"))
                 .transpose()?
                 .or_else(|| {
                     if is_edit_entrypoint {
-                        inputs_map.get("plate").map(|p| MediaSource::Path(p.clone()))
+                        staged_inputs.get("plate").map(|p| MediaSource::Staged(p.to_path_buf()))
                     } else {
                         None
                     }
@@ -598,16 +607,17 @@ impl MinimaxH3Request {
             let arr = refs_val
                 .as_array()
                 .ok_or_else(|| "`references` must be a JSON array".to_owned())?;
-            for item in arr {
+            for (idx, item) in arr.iter().enumerate() {
                 let rmap = item
                     .as_object()
                     .ok_or_else(|| "each entry in `references` must be a JSON object".to_owned())?;
+                let field_key = format!("references.{idx}.file");
                 parsed_refs.push(parse_story_reference_entry(
                     item,
                     rmap,
                     None,
-                    None,
-                    inputs_map,
+                    Some(&field_key),
+                    staged_inputs,
                     &mut anon_counts,
                 )?);
             }
@@ -617,8 +627,13 @@ impl MinimaxH3Request {
                     let arr = val
                         .as_array()
                         .ok_or_else(|| format!("`{key}` must be a JSON array"))?;
-                    for item in arr {
-                        let source = parse_media_source(item, MediaKindHint::Image, inputs_map)?;
+                    for (idx, item) in arr.iter().enumerate() {
+                        let source = parse_media_source(
+                            item,
+                            MediaKindHint::Image,
+                            staged_inputs,
+                            &format!("{key}.{idx}"),
+                        )?;
                         anon_counts[0] += 1;
                         let name = format!("Image {}", anon_counts[0]);
                         parsed_refs.push(ParsedStoryRef {
@@ -639,12 +654,17 @@ impl MinimaxH3Request {
                     let arr = val
                         .as_array()
                         .ok_or_else(|| format!("`{key}` must be a JSON array"))?;
-                    for item in arr {
+                    for (idx, item) in arr.iter().enumerate() {
                         let has_audio = item
                             .get("use_audio")
                             .or_else(|| item.get("has_audio"))
                             .and_then(Value::as_bool);
-                        let source = parse_media_source(item, MediaKindHint::Video, inputs_map)?;
+                        let source = parse_media_source(
+                            item,
+                            MediaKindHint::Video,
+                            staged_inputs,
+                            &format!("{key}.{idx}"),
+                        )?;
                         anon_counts[1] += 1;
                         let name = format!("Video {}", anon_counts[1]);
                         parsed_refs.push(ParsedStoryRef {
@@ -666,8 +686,13 @@ impl MinimaxH3Request {
                     let arr = val
                         .as_array()
                         .ok_or_else(|| format!("`{key}` must be a JSON array"))?;
-                    for item in arr {
-                        let source = parse_media_source(item, MediaKindHint::Audio, inputs_map)?;
+                    for (idx, item) in arr.iter().enumerate() {
+                        let source = parse_media_source(
+                            item,
+                            MediaKindHint::Audio,
+                            staged_inputs,
+                            &format!("{key}.{idx}"),
+                        )?;
                         anon_counts[2] += 1;
                         let name = format!("Audio {}", anon_counts[2]);
                         parsed_refs.push(ParsedStoryRef {
@@ -688,12 +713,12 @@ impl MinimaxH3Request {
         let first_frame = obj
             .get("first_frame")
             .filter(|v| !v.is_null())
-            .map(|v| parse_media_source(v, MediaKindHint::Image, inputs_map))
+            .map(|v| parse_media_source(v, MediaKindHint::Image, staged_inputs, "first_frame"))
             .transpose()?;
         let last_frame = obj
             .get("last_frame")
             .filter(|v| !v.is_null())
-            .map(|v| parse_media_source(v, MediaKindHint::Image, inputs_map))
+            .map(|v| parse_media_source(v, MediaKindHint::Image, staged_inputs, "last_frame"))
             .transpose()?;
 
         // Continuation (`AVContext` v3).
@@ -701,7 +726,7 @@ impl MinimaxH3Request {
             .get("continuation")
             .or_else(|| obj.get("av_context"))
             .filter(|v| !v.is_null())
-            .map(|v| parse_continuation_request(v, inputs_map))
+            .map(|v| parse_continuation_request(v, staged_inputs))
             .transpose()?;
 
         // Wire any `kind: "anchor_video" | "plate"` entry from `references[]` into `guide_video`
@@ -825,7 +850,7 @@ impl MinimaxH3Request {
         // Retake (`[start_s, end_s]`, nested object, or top-level `video` + `start_s` + `end_s`
         // matching `minimax-h3.json` `retake` entrypoint).
         let retake = if let Some(retake_val) = obj.get("retake").filter(|v| !v.is_null()) {
-            Some(parse_retake_request(retake_val, guide_video.as_ref(), inputs_map)?)
+            Some(parse_retake_request(retake_val, guide_video.as_ref(), staged_inputs)?)
         } else if entrypoint.eq_ignore_ascii_case("retake") {
             let start_s = obj
                 .get("start_s")
@@ -842,20 +867,20 @@ impl MinimaxH3Request {
                 .get("video")
                 .or_else(|| obj.get("source_video"))
                 .filter(|v| !v.is_null())
-                .map(|v| parse_media_source(v, MediaKindHint::Video, inputs_map))
+                .map(|v| parse_media_source(v, MediaKindHint::Video, staged_inputs, "video"))
                 .transpose()?
                 .or_else(|| guide_video.clone())
                 .or_else(|| {
-                    inputs_map
+                    staged_inputs
                         .get("video.file")
-                        .or_else(|| inputs_map.get("video"))
-                        .map(|p| MediaSource::Path(p.clone()))
+                        .or_else(|| staged_inputs.get("video"))
+                        .map(|p| MediaSource::Staged(p.to_path_buf()))
                 });
             let suffix_context = obj
                 .get("suffix_av_context")
                 .or_else(|| obj.get("suffix"))
                 .filter(|v| !v.is_null())
-                .map(|v| parse_media_source(v, MediaKindHint::Binary, inputs_map))
+                .map(|v| parse_media_source(v, MediaKindHint::Binary, staged_inputs, "suffix_av_context"))
                 .transpose()?;
             Some(RetakeRequest {
                 start_s,
@@ -977,23 +1002,6 @@ impl MinimaxH3Request {
                 .ok_or_else(|| "`seed` must be a non-negative integer".to_owned())?,
         };
 
-        let pdd8_overlay_path = obj
-            .get("pdd8_overlay_path")
-            .or_else(|| obj.get("turbo_lora_path"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-
-        let mut loras = Vec::new();
-        if let Some(loras_val) = obj.get("loras").filter(|v| !v.is_null()) {
-            let arr = loras_val
-                .as_array()
-                .ok_or_else(|| "`loras` must be an array".to_owned())?;
-            for (idx, item) in arr.iter().enumerate() {
-                loras.push(parse_lora_entry(item, idx, plate)?);
-            }
-        }
-
         let export_av_context = obj
             .get("export_av_context")
             .and_then(Value::as_bool)
@@ -1012,12 +1020,6 @@ impl MinimaxH3Request {
             Carry::new(successor_carry_frames, successor_carry_audio)
                 .map_err(|e| format!("invalid carry config: {e}"))?;
         }
-
-        let precomputed_hidden_states = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
 
         let steppe_upscale = obj
             .get("steppe_upscale")
@@ -1063,7 +1065,6 @@ impl MinimaxH3Request {
             continuation,
             retake,
             turbo,
-            pdd8_overlay_path,
             duration_s,
             num_frames,
             width,
@@ -1071,15 +1072,115 @@ impl MinimaxH3Request {
             aspect_ratio,
             steps,
             seed,
-            loras,
+            loras: Vec::new(),
             export_av_context,
             successor_carry_frames,
             successor_carry_audio,
-            precomputed_hidden_states,
             steppe_upscale,
             profile,
             attention_backend,
             warnings,
+        })
+    }
+
+    /// Construct a `MinimaxH3Request` internally for the `orbit` (`orb360`) orchestrator without
+    /// serializing inline RGB frames or raw LoRA paths through untrusted request JSON.
+    pub(crate) fn for_orbit(
+        caption: &str,
+        subject_rgb: Vec<u8>,
+        subject_w: u32,
+        subject_h: u32,
+        resized_frame_rgb: Vec<u8>,
+        width: u32,
+        height: u32,
+        generated_frames: u32,
+        seed: u64,
+        turbo: bool,
+        pin_last_frame: bool,
+        orb360_lora_path: Option<PathBuf>,
+    ) -> Result<Self> {
+        let num_frames = align_num_frames(generated_frames)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let duration_s = num_frames.div_ceil(H3_FPS).max(1);
+        let steps = if turbo {
+            H3_DEFAULT_TURBO_STEPS
+        } else {
+            H3_DEFAULT_FULL_STEPS
+        };
+        let story_refs = vec![
+            StoryReference::new("Image 1", StoryReferenceKind::Character).with_source_index(0),
+        ];
+        let mut forced = BTreeSet::new();
+        forced.insert("Image 1".to_owned());
+        let opts = SegmentCallOptions {
+            soundscape: String::new(),
+            music: String::new(),
+            index: 0,
+            forced,
+            retained: BTreeMap::new(),
+            added: BTreeSet::new(),
+            keyframes: true,
+            continues: false,
+        };
+        let call = h3_story::segment_call(caption, &story_refs, &opts);
+        let effective_prompt = h3_story::encoder_prompt(false, &call.prompt);
+
+        let first_frame = Some(MediaSource::InlineRgb {
+            width,
+            height,
+            rgb: resized_frame_rgb.clone(),
+        });
+        let last_frame = pin_last_frame.then_some(MediaSource::InlineRgb {
+            width,
+            height,
+            rgb: resized_frame_rgb,
+        });
+        let loras = orb360_lora_path
+            .map(|path| {
+                vec![H3LoraRequest {
+                    name: "orb360".to_owned(),
+                    path: Some(path),
+                    model_ref: None,
+                    strength: 1.0,
+                    kind: H3AdapterKind::Orb360,
+                }]
+            })
+            .unwrap_or_default();
+
+        Ok(Self {
+            prompt: caption.to_owned(),
+            effective_prompt,
+            references: vec![H3ReferenceInput {
+                kind: RefKind::Image,
+                source: MediaSource::InlineRgb {
+                    width: subject_w,
+                    height: subject_h,
+                    rgb: subject_rgb,
+                },
+                has_audio: Some(false),
+            }],
+            first_frame,
+            last_frame,
+            plate: None,
+            guide_video: None,
+            continuation: None,
+            retake: None,
+            turbo,
+            duration_s,
+            num_frames,
+            width,
+            height,
+            aspect_ratio: None,
+            steps,
+            seed,
+            loras,
+            export_av_context: true,
+            successor_carry_frames: 22,
+            successor_carry_audio: true,
+            steppe_upscale: None,
+            profile: InferenceProfile::Fast,
+            attention_backend: None,
+            warnings: call.warnings,
         })
     }
 
@@ -1179,51 +1280,36 @@ impl MinimaxH3Request {
         f
     }
 
-    /// Resolve all media/context/adapter asset keys in this request against Engine's
-    /// `Invoke.inputs` path map (and active TensorFS store root for `sha256:<64-hex>` refs).
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    /// Resolve all media/context asset keys in this request against Engine's staged
+    /// `Invoke.inputs` allowlist. Refuses any unstaged path or digest with `input_not_staged`.
+    pub fn resolve_inputs(
+        &mut self,
+        staged_inputs: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         for r in &mut self.references {
-            r.source.resolve_inputs(inputs_map);
+            r.source.resolve_inputs(staged_inputs)?;
         }
         if let Some(ref mut src) = self.first_frame {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged_inputs)?;
         }
         if let Some(ref mut src) = self.last_frame {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged_inputs)?;
         }
         if let Some(ref mut src) = self.guide_video {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged_inputs)?;
         }
         if let Some(ref mut cont) = self.continuation {
-            cont.source.resolve_inputs(inputs_map);
+            cont.source.resolve_inputs(staged_inputs)?;
         }
         if let Some(ref mut retake) = self.retake {
             if let Some(ref mut src) = retake.source_video {
-                src.resolve_inputs(inputs_map);
+                src.resolve_inputs(staged_inputs)?;
             }
             if let Some(ref mut suf) = retake.suffix_context {
-                suf.resolve_inputs(inputs_map);
+                suf.resolve_inputs(staged_inputs)?;
             }
         }
-        if let Some(ref mut path) = self.pdd8_overlay_path
-            && let Some(key) = path.to_str()
-            && let Some(resolved) = inputs_map.get(key)
-        {
-            *path = resolved.clone();
-        }
-        for lora in &mut self.loras {
-            if let Some(ref mut path) = lora.path
-                && let Some(key) = path.to_str()
-                && let Some(resolved) = inputs_map.get(key)
-            {
-                *path = resolved.clone();
-            } else if lora.path.is_none()
-                && let Some(ref r) = lora.model_ref
-                && let Some(resolved) = inputs_map.get(r)
-            {
-                lora.path = Some(resolved.clone());
-            }
-        }
+        Ok(())
     }
 }
 
@@ -1716,7 +1802,7 @@ pub fn build_h3_adapter_stack(
 
 /// Variant of [`build_h3_adapter_stack`] that also resolves PDD-8 Turbo (`fl2va_turbo` /
 /// `ref2va_turbo`) directly from a companion TensorFS `Checkpoint` when `req.turbo == true` and
-/// no explicit `pdd8_overlay_path` or `pdd8_overlay_bytes` override was supplied.
+/// no explicit `pdd8_overlay_bytes` override was supplied.
 pub fn build_h3_adapter_stack_with_checkpoint(
     req: &MinimaxH3Request,
     pdd8_overlay_bytes: Option<&[u8]>,
@@ -1823,15 +1909,7 @@ fn build_h3_adapter_stack_for_trunk(
     if req.turbo {
         let owned_pdd8_bytes: Vec<u8>;
         let mut ck_layout: Option<AdalnTableLayout> = None;
-        let raw_bytes: Option<&[u8]> = if let Some(ref path) = req.pdd8_overlay_path {
-            owned_pdd8_bytes = fs::read(path).map_err(|e| {
-                Error::Config(format!(
-                    "failed to read PDD-8 Turbo overlay {}: {e}",
-                    path.display()
-                ))
-            })?;
-            Some(owned_pdd8_bytes.as_slice())
-        } else if let Some(bytes) = pdd8_overlay_bytes {
+        let raw_bytes: Option<&[u8]> = if let Some(bytes) = pdd8_overlay_bytes {
             Some(bytes)
         } else if let Some(ck) = pdd8_checkpoint {
             let (st_bytes, layout) = extract_pdd8_component_safetensors(ck, trunk)?;
@@ -2392,7 +2470,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     let hs: ExtractedHiddenStates = crate::llm_client::resolve_hidden_states_cached_with_stage(
         llm_cfg,
         llm_cache,
-        req.precomputed_hidden_states.as_deref(),
+        None,
         &LlmHiddenStateQuery::minimax_h3_qwen3_vl(
             &req.effective_prompt,
             qwen_mode,
@@ -3022,7 +3100,7 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
         .map_err(|e| Error::Config(format!("Mp4StreamWriter::finish failed: {e}")))?;
 
     let final_mp4_path = if let Some(ref retake) = req.retake
-        && let Some(MediaSource::Path(ref src_video)) = retake.source_video
+        && let Some(MediaSource::Staged(ref src_video)) = retake.source_video
     {
         let spliced_path = work_dir.join(format!("{request_id}-spliced.mp4"));
         let start_f = (retake.start_s * f64::from(H3_FPS)).round() as u32;
@@ -3250,9 +3328,7 @@ pub(crate) fn minimax_h3_adapter_keys(
 ) -> Vec<WarmAdapterKey> {
     let mut out = Vec::new();
     if req.turbo {
-        let pdd8_identity = if let Some(ref path) = req.pdd8_overlay_path {
-            Some(local_file_fingerprint(path))
-        } else if let Some(bytes) = pdd8_overlay_bytes {
+        let pdd8_identity = if let Some(bytes) = pdd8_overlay_bytes {
             Some(format!("bytes:{}", hex_digest(bytes)))
         } else {
             pdd8_checkpoint_sha256.map(|sha| format!("checkpoint:{sha}"))
@@ -3459,18 +3535,14 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
 
 /// Live CUDA GPU execution entrypoint for `ModelFamily::MinimaxH3` (and `orbit`) with unified
 /// Guard invoked at the MiniMax-H3 GPU execution boundary: when `req.turbo == true`, at least one
-/// PDD-8 overlay source (`pdd8_overlay_path`, `pdd8_overlay_bytes`, or `pdd8_checkpoint`) MUST be
+/// PDD-8 overlay source (`pdd8_overlay_bytes` or `pdd8_checkpoint`) MUST be
 /// bound so we never silently run the 8-step PDD-8 schedule on the un-distilled base model.
 pub(crate) fn ensure_h3_turbo_overlay_present(
     req: &MinimaxH3Request,
     has_overlay_bytes: bool,
     has_pdd8_checkpoint: bool,
 ) -> Result<()> {
-    if req.turbo
-        && req.pdd8_overlay_path.is_none()
-        && !has_overlay_bytes
-        && !has_pdd8_checkpoint
-    {
+    if req.turbo && !has_overlay_bytes && !has_pdd8_checkpoint {
         return Err(Error::Config(
             "minimax-h3 turbo mode (default) requires a bound turbo_lora / PDD-8 overlay; bind turbo_lora or pass turbo=false"
                 .into(),
@@ -3604,7 +3676,6 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
 
     let build_runtime_h3_adapters = |cfg: &MinimaxH3Config| -> Result<BuiltH3Adapters> {
         let (extracted_pdd8_bytes, extracted_adaln_layout) = if req.turbo
-            && req.pdd8_overlay_path.is_none()
             && checkpoints.pdd8_overlay_bytes.is_none()
             && let Some(ref pdd8_ck) = checkpoints.pdd8_checkpoint
         {
@@ -4051,7 +4122,8 @@ fn inject_plate_trigger_preserving_sections(prompt: &str, mode: PlateMode) -> St
 
 fn media_source_dedup_key(source: &MediaSource) -> String {
     match source {
-        MediaSource::Path(p) => format!("path:{}", p.to_string_lossy()),
+        MediaSource::Ref { field, value } => format!("ref:{field}:{value}"),
+        MediaSource::Staged(p) => format!("staged:{}", p.to_string_lossy()),
         MediaSource::InlineRgb { width, height, rgb } => {
             format!("rgb:{width}x{height}:{}", hex_digest(rgb))
         }
@@ -4079,7 +4151,7 @@ fn parse_story_reference_entry(
     obj: &serde_json::Map<String, Value>,
     fallback_key: Option<&str>,
     inputs_field_key: Option<&str>,
-    inputs_map: &BTreeMap<String, PathBuf>,
+    staged_inputs: &StagedInputs,
     anon_counts: &mut [usize; 3],
 ) -> std::result::Result<ParsedStoryRef, String> {
     let follow_loose = obj
@@ -4221,10 +4293,11 @@ fn parse_story_reference_entry(
         }
     };
 
+    let field_label = inputs_field_key.unwrap_or("references");
     let source = if let Some(fkey) = inputs_field_key
-        && let Some(path) = inputs_map.get(fkey)
+        && let Some(path) = staged_inputs.get(fkey)
     {
-        MediaSource::Path(path.clone())
+        MediaSource::Staged(path.to_path_buf())
     } else {
         let dedicated = match ref_kind {
             RefKind::Image => obj.get("image"),
@@ -4234,8 +4307,8 @@ fn parse_story_reference_entry(
         .filter(|v| !v.is_null())
         .or_else(|| obj.get("file").filter(|v| !v.is_null()));
         match dedicated {
-            Some(sub) => parse_media_source(sub, hint, inputs_map)?,
-            None => parse_media_source(item, hint, inputs_map)?,
+            Some(sub) => parse_media_source(sub, hint, staged_inputs, field_label)?,
+            None => parse_media_source(item, hint, staged_inputs, field_label)?,
         }
     };
 
@@ -4250,8 +4323,9 @@ fn parse_story_reference_entry(
                     None
                 }
             });
+        let voice_field = format!("{field_label}.voice");
         voice_val
-            .map(|v| parse_media_source(v, MediaKindHint::Audio, inputs_map))
+            .map(|v| parse_media_source(v, MediaKindHint::Audio, staged_inputs, &voice_field))
             .transpose()?
     } else {
         None
@@ -4282,172 +4356,57 @@ fn parse_story_reference_entry(
 fn parse_media_source(
     value: &Value,
     hint: MediaKindHint,
-    inputs_map: &BTreeMap<String, PathBuf>,
+    staged_inputs: &StagedInputs,
+    field_name: &str,
 ) -> std::result::Result<MediaSource, String> {
-        if let Some(s) = value.as_str() {
-            if s.trim().is_empty() {
-                return Err("media path/asset_ref must not be empty".into());
+    let raw = match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(format!("`{field_name}` reference must not be empty"));
             }
-            let resolved = crate::media_io::resolve_media_input_path(
-                Path::new(s),
-                Some(inputs_map),
-                None,
-            );
-            return Ok(MediaSource::Path(resolved));
+            trimmed.to_owned()
         }
-    let obj = value
-        .as_object()
-        .ok_or_else(|| "media reference must be a path string or JSON object".to_owned())?;
-
-    if let Some(b64) = obj.get("rgb_base64").and_then(Value::as_str) {
-        let width = obj
-            .get("width")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| "inline image with `rgb_base64` requires integer `width`".to_owned())?;
-        let height = obj
-            .get("height")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| "inline image with `rgb_base64` requires integer `height`".to_owned())?;
-        let rgb = decode_base64(b64).map_err(|e| format!("invalid `rgb_base64`: {e}"))?;
-        let expected = (width as usize) * (height as usize) * 3;
-        if rgb.len() != expected {
+        Value::Object(obj) => {
+            let kind_field = match hint {
+                MediaKindHint::Image => obj.get("image"),
+                MediaKindHint::Video => obj.get("video"),
+                MediaKindHint::Audio => obj.get("audio"),
+                MediaKindHint::Binary => None,
+            };
+            let inner = obj
+                .get("file")
+                .or_else(|| obj.get("asset"))
+                .or(kind_field)
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| {
+                    format!(
+                        "`{field_name}` must be a staged asset reference string or `{{\"file\": ...}}` / `{{\"asset\": ...}}` object"
+                    )
+                })?;
+            crate::media_io::parse_staged_ref_str(inner, field_name)?.to_owned()
+        }
+        _ => {
             return Err(format!(
-                "inline `rgb_base64` byte len ({}) != {width}x{height}x3 ({expected})",
-                rgb.len()
+                "`{field_name}` must be a staged asset reference string or object"
             ));
         }
-        return Ok(MediaSource::InlineRgb { width, height, rgb });
-    }
-
-    if let Some(frames_arr) = obj.get("frames").and_then(Value::as_array) {
-        if frames_arr.is_empty() {
-            return Err("inline video `frames` array must not be empty".into());
-        }
-        let mut width = 0u32;
-        let mut height = 0u32;
-        let mut all_rgb = Vec::new();
-        for (idx, f_val) in frames_arr.iter().enumerate() {
-            let MediaSource::InlineRgb {
-                width: fw,
-                height: fh,
-                rgb,
-            } = parse_media_source(f_val, MediaKindHint::Image, inputs_map)?
-            else {
-                return Err("inline video `frames` entries must contain `rgb_base64`".into());
-            };
-            if idx == 0 {
-                width = fw;
-                height = fh;
-            } else if fw != width || fh != height {
-                return Err("all frames in an inline video must share identical dimensions".into());
-            }
-            all_rgb.extend_from_slice(&rgb);
-        }
-        let fps = obj
-            .get("fps")
-            .or_else(|| obj.get("source_fps"))
-            .and_then(Value::as_f64)
-            .unwrap_or(f64::from(H3_FPS));
-        let audio_stereo = parse_inline_stereo_audio(obj)?;
-        return Ok(MediaSource::InlineVideo {
-            width,
-            height,
-            rgb_frames: all_rgb,
-            num_frames: frames_arr.len(),
-            fps,
-            audio_stereo,
-        });
-    }
-
-    if matches!(hint, MediaKindHint::Audio)
-        && let Some((left, right)) = parse_inline_stereo_audio(obj)?
-    {
-        let sr = obj
-            .get("sample_rate")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(H3_AUDIO_SAMPLING_RATE);
-        return Ok(MediaSource::InlineAudio {
-            left,
-            right,
-            sample_rate: sr,
-        });
-    }
-
-    if let Some(b64) = obj
-        .get("bytes_base64")
-        .or_else(|| obj.get("safetensors_base64"))
-        .and_then(Value::as_str)
-    {
-        let raw = decode_base64(b64).map_err(|e| format!("invalid base64 bytes: {e}"))?;
-        return Ok(MediaSource::InlineBytes(raw));
-    }
-
-    let path_str = obj
-        .get("path")
-        .or_else(|| obj.get("asset_ref"))
-        .or_else(|| obj.get("sha256"))
-        .or_else(|| obj.get("digest"))
-        .or_else(|| obj.get("file"))
-        .or_else(|| obj.get("url"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| match hint {
-            MediaKindHint::Binary => {
-                "binary source requires `path`, `asset_ref`, `sha256`, `digest`, or `safetensors_base64`".to_owned()
-            }
-            _ => "media object requires `path`, `asset_ref`, `sha256`, `digest`, `file`, `rgb_base64`, or `frames`".to_owned(),
-        })?;
-    let resolved = crate::media_io::resolve_media_input_path(
-        Path::new(path_str),
-        Some(inputs_map),
-        None,
-    );
-    Ok(MediaSource::Path(resolved))
-}
-
-type StereoPcmF32 = (Vec<f32>, Vec<f32>);
-
-fn parse_inline_stereo_audio(
-    obj: &serde_json::Map<String, Value>,
-) -> std::result::Result<Option<StereoPcmF32>, String> {
-    let Some(left_arr) = obj.get("pcm_left").and_then(Value::as_array) else {
-        return Ok(None);
     };
-    let left: Vec<f32> = left_arr
-        .iter()
-        .map(|v| {
-            v.as_f64()
-                .map(|f| f as f32)
-                .ok_or_else(|| "`pcm_left` entries must be numbers".to_owned())
-        })
-        .collect::<std::result::Result<_, _>>()?;
-    let right = if let Some(right_arr) = obj.get("pcm_right").and_then(Value::as_array) {
-        right_arr
-            .iter()
-            .map(|v| {
-                v.as_f64()
-                    .map(|f| f as f32)
-                    .ok_or_else(|| "`pcm_right` entries must be numbers".to_owned())
-            })
-            .collect::<std::result::Result<_, _>>()?
-    } else {
-        left.clone()
-    };
-    if left.len() != right.len() {
-        return Err("`pcm_left` and `pcm_right` must have equal length".into());
+    if let Ok(resolved) = staged_inputs.resolve(field_name, &raw) {
+        return Ok(MediaSource::Staged(resolved));
     }
-    Ok(Some((left, right)))
+    Ok(MediaSource::Ref {
+        field: field_name.to_owned(),
+        value: raw,
+    })
 }
 
 fn parse_continuation_request(
     val: &Value,
-    inputs_map: &BTreeMap<String, PathBuf>,
+    staged_inputs: &StagedInputs,
 ) -> std::result::Result<ContinuationRequest, String> {
     if val.is_string() {
-        let source = parse_media_source(val, MediaKindHint::Binary, inputs_map)?;
+        let source = parse_media_source(val, MediaKindHint::Binary, staged_inputs, "continuation")?;
         return Ok(ContinuationRequest {
             source,
             carry_frames: 22,
@@ -4456,11 +4415,11 @@ fn parse_continuation_request(
     }
     let obj = val
         .as_object()
-        .ok_or_else(|| "`continuation`/`av_context` must be a path string or JSON object".to_owned())?;
+        .ok_or_else(|| "`continuation`/`av_context` must be a staged asset reference string or JSON object".to_owned())?;
     let source = if let Some(inner) = obj.get("av_context").or_else(|| obj.get("context")) {
-        parse_media_source(inner, MediaKindHint::Binary, inputs_map)?
+        parse_media_source(inner, MediaKindHint::Binary, staged_inputs, "continuation")?
     } else {
-        parse_media_source(val, MediaKindHint::Binary, inputs_map)?
+        parse_media_source(val, MediaKindHint::Binary, staged_inputs, "continuation")?
     };
     let carry_frames = obj
         .get("carry_frames")
@@ -4483,7 +4442,7 @@ fn parse_continuation_request(
 fn parse_retake_request(
     val: &Value,
     fallback_video: Option<&MediaSource>,
-    inputs_map: &BTreeMap<String, PathBuf>,
+    staged_inputs: &StagedInputs,
 ) -> std::result::Result<RetakeRequest, String> {
     if let Some(arr) = val.as_array() {
         if arr.len() != 2 {
@@ -4521,14 +4480,14 @@ fn parse_retake_request(
         .get("source_video")
         .or_else(|| obj.get("video"))
         .filter(|v| !v.is_null())
-        .map(|v| parse_media_source(v, MediaKindHint::Video, inputs_map))
+        .map(|v| parse_media_source(v, MediaKindHint::Video, staged_inputs, "retake.source_video"))
         .transpose()?
         .or_else(|| fallback_video.cloned());
     let suffix_context = obj
         .get("suffix_av_context")
         .or_else(|| obj.get("suffix"))
         .filter(|v| !v.is_null())
-        .map(|v| parse_media_source(v, MediaKindHint::Binary, inputs_map))
+        .map(|v| parse_media_source(v, MediaKindHint::Binary, staged_inputs, "retake.suffix_av_context"))
         .transpose()?;
     Ok(RetakeRequest {
         start_s,
@@ -4547,88 +4506,17 @@ fn validate_retake_bounds(start_s: f64, end_s: f64) -> std::result::Result<(), S
     Ok(())
 }
 
-fn parse_lora_entry(
-    val: &Value,
-    idx: usize,
-    plate: Option<PlateMode>,
-) -> std::result::Result<H3LoraRequest, String> {
-    if let Some(s) = val.as_str() {
-        return Ok(H3LoraRequest {
-            name: format!("lora-{idx}"),
-            path: Some(PathBuf::from(s)),
-            model_ref: None,
-            strength: 1.0,
-            kind: H3AdapterKind::User,
-        });
-    }
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "each `loras` entry must be a string or object".to_owned())?;
-    let path = obj
-        .get("path")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let model_ref = obj
-        .get("ref")
-        .or_else(|| obj.get("model_ref"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| model_ref.clone())
-        .or_else(|| {
-            path.as_ref()
-                .and_then(|p| p.file_stem())
-                .map(|s| s.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| format!("lora-{idx}"));
-    let strength = obj
-        .get("strength")
-        .or_else(|| obj.get("scale"))
-        .and_then(Value::as_f64)
-        .unwrap_or(1.0) as f32;
-    if !strength.is_finite() || strength < 0.0 || strength > 4.0 {
-        return Err(format!(
-            "LoRA {name:?} strength ({strength}) must be finite and in 0.0..=4.0"
-        ));
-    }
-    let kind = match obj.get("kind").and_then(Value::as_str) {
-        Some("pdd8_turbo") | Some("turbo") => H3AdapterKind::Pdd8Turbo,
-        Some("orb360") => H3AdapterKind::Orb360,
-        Some("regenerate_2k") => H3AdapterKind::Regenerate2k,
-        Some("plate") => H3AdapterKind::Plate(
-            plate.ok_or_else(|| "LoRA with kind=`plate` requires request `plate` mode".to_owned())?,
-        ),
-        Some("user") | None => H3AdapterKind::User,
-        Some(other) => {
-            if let Ok(pm) = PlateMode::parse(other) {
-                H3AdapterKind::Plate(pm)
-            } else {
-                return Err(format!("unsupported LoRA kind {other:?}"));
-            }
-        }
-    };
-    Ok(H3LoraRequest {
-        name,
-        path,
-        model_ref,
-        strength,
-        kind,
-    })
-}
-
 fn read_media_raw_bytes(src: &MediaSource) -> Result<Vec<u8>> {
     match src {
-        MediaSource::Path(p) => fs::read(p).map_err(|e| {
+        MediaSource::Ref { field, value } => Err(Error::Config(
+            StagedInputError::new(field.clone(), value.clone()).to_string(),
+        )),
+        MediaSource::Staged(p) => fs::read(p).map_err(|e| {
             Error::Config(format!("failed to read media file {}: {e}", p.display()))
         }),
         MediaSource::InlineBytes(b) => Ok(b.clone()),
         _ => Err(Error::Config(
-            "expected binary file path or inline bytes for AVContext v3".into(),
+            "expected staged binary asset or inline bytes for AVContext v3".into(),
         )),
     }
 }
@@ -4739,7 +4627,10 @@ fn decode_image_source(src: &MediaSource) -> Result<(u32, u32, Vec<u8>)> {
             }
             Ok((*width, *height, rgb.clone()))
         }
-        MediaSource::Path(path) => {
+        MediaSource::Ref { field, value } => Err(Error::Config(
+            StagedInputError::new(field.clone(), value.clone()).to_string(),
+        )),
+        MediaSource::Staged(path) => {
             let (w, h, rgba) = strassen_media::image::decode_image_file_rgba(path).map_err(|e| {
                 Error::Config(format!("failed to decode image {}: {e}", path.display()))
             })?;
@@ -4880,7 +4771,10 @@ fn decode_video_source(
                 },
             })
         }
-        MediaSource::Path(path) => {
+        MediaSource::Ref { field, value } => Err(Error::Config(
+            StagedInputError::new(field.clone(), value.clone()).to_string(),
+        )),
+        MediaSource::Staged(path) => {
             let probe = Mp4Reader::probe(path).map_err(|e| {
                 Error::Config(format!("Mp4Reader::probe {} failed: {e}", path.display()))
             })?;
@@ -4933,7 +4827,10 @@ fn decode_video_source(
 fn decode_audio_source(src: &MediaSource) -> Result<(Vec<f32>, Vec<f32>)> {
     match src {
         MediaSource::InlineAudio { left, right, .. } => Ok((left.clone(), right.clone())),
-        MediaSource::Path(path) => {
+        MediaSource::Ref { field, value } => Err(Error::Config(
+            StagedInputError::new(field.clone(), value.clone()).to_string(),
+        )),
+        MediaSource::Staged(path) => {
             let raw = fs::read(path).map_err(|e| {
                 Error::Config(format!("failed to read audio file {}: {e}", path.display()))
             })?;
@@ -5377,8 +5274,6 @@ pub struct MinimaxH3UpscaleRequest {
     pub preset: RegeneratePreset,
     pub seed: Option<u64>,
     pub warnings: Vec<String>,
-    pub precomputed_hidden_states: Option<PathBuf>,
-    pub regenerate_lora_path: Option<PathBuf>,
     /// Quality-to-speed inference profile (`exact | quality | fast [default] | aggressive`).
     /// Owner decision (2026-12-11): defaults to `Fast` (1+rest Sol on Regenerate-2K).
     pub profile: InferenceProfile,
@@ -5388,7 +5283,7 @@ pub struct MinimaxH3UpscaleRequest {
 
 impl MinimaxH3UpscaleRequest {
     /// Parse and validate a `minimax-h3/upscale` JSON payload (matching `UPSCALE.md` and `h3.py`):
-    /// - `video` (required: path/asset_ref string, media object, or `ShotVideo` `{file, latents, description}`)
+    /// - `video` (required: staged asset ref string, media object, or `ShotVideo` `{file, latents, description}`)
     /// - `latents` (optional `.safetensors` latent input, overriding `video.latents`)
     /// - `prompt` (optional string; falls back to `video.description`; strips `<Name>` mentions)
     /// - `to` / `resolution` (`768p` | `1080p` | `1440p` [default] | `2160p`)
@@ -5397,7 +5292,7 @@ impl MinimaxH3UpscaleRequest {
     /// - `seed` (optional; deterministic sha256 of video identifier when omitted)
     pub fn from_payload(
         payload: &Value,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged_inputs: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let empty = serde_json::Map::new();
         let obj = match payload {
@@ -5421,11 +5316,11 @@ impl MinimaxH3UpscaleRequest {
                 .get("file")
                 .filter(|v| !v.is_null())
                 .ok_or_else(|| "`video.file` must be non-null".to_owned())?;
-            let vid = parse_media_source(file_val, MediaKindHint::Video, inputs_map)?;
+            let vid = parse_media_source(file_val, MediaKindHint::Video, staged_inputs, "video.file")?;
             let lats = vobj
                 .get("latents")
                 .filter(|v| !v.is_null())
-                .map(|v| parse_media_source(v, MediaKindHint::Binary, inputs_map))
+                .map(|v| parse_media_source(v, MediaKindHint::Binary, staged_inputs, "video.latents"))
                 .transpose()?;
             let desc = vobj
                 .get("description")
@@ -5433,7 +5328,7 @@ impl MinimaxH3UpscaleRequest {
                 .map(str::to_owned);
             (vid, lats, desc)
         } else {
-            let vid = parse_media_source(video_val, MediaKindHint::Video, inputs_map)?;
+            let vid = parse_media_source(video_val, MediaKindHint::Video, staged_inputs, "video")?;
             (vid, None, None)
         };
 
@@ -5441,11 +5336,11 @@ impl MinimaxH3UpscaleRequest {
             .get("latents")
             .or_else(|| obj.get("input_latents"))
             .filter(|v| !v.is_null())
-            .map(|v| parse_media_source(v, MediaKindHint::Binary, inputs_map))
+            .map(|v| parse_media_source(v, MediaKindHint::Binary, staged_inputs, "latents"))
             .transpose()?;
         let latents = top_latents.or(shot_latents);
 
-        let raw_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?.text;
+        let raw_prompt = crate::media_io::extract_prompt_and_references(obj, staged_inputs)?.text;
 
         let mut warnings = Vec::new();
         let mut prompt = strip_h3_mention_brackets(&raw_prompt);
@@ -5507,19 +5402,6 @@ impl MinimaxH3UpscaleRequest {
             ),
         };
 
-        let precomputed_hidden_states = obj
-            .get("precomputed_hidden_states")
-            .or_else(|| obj.get("hidden_states_path"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-
-        let regenerate_lora_path = obj
-            .get("regenerate_lora_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-
         // Owner decision (2026-12-11): `minimax-h3` upscale/regenerate defaults to
         // `InferenceProfile::Fast` (`1+rest` Hybrid Sol); `"quality": "full"|"standard"|"draft"`
         // maps cleanly when explicit `"profile"` is absent, and explicit `"profile"` overrides it.
@@ -5542,8 +5424,6 @@ impl MinimaxH3UpscaleRequest {
             preset,
             seed,
             warnings,
-            precomputed_hidden_states,
-            regenerate_lora_path,
             profile,
             attention_backend,
         })
@@ -5559,11 +5439,15 @@ impl MinimaxH3UpscaleRequest {
         }
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        self.video.resolve_inputs(inputs_map);
+    pub fn resolve_inputs(
+        &mut self,
+        staged_inputs: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        self.video.resolve_inputs(staged_inputs)?;
         if let Some(ref mut lats) = self.latents {
-            lats.resolve_inputs(inputs_map);
+            lats.resolve_inputs(staged_inputs)?;
         }
+        Ok(())
     }
 
     pub fn summary_features(&self) -> BTreeMap<String, Value> {
@@ -5594,7 +5478,8 @@ impl MinimaxH3UpscaleRequest {
             return s;
         }
         let id_str = match &self.video {
-            MediaSource::Path(p) => p.to_string_lossy().into_owned(),
+            MediaSource::Ref { value, .. } => value.clone(),
+            MediaSource::Staged(p) => p.to_string_lossy().into_owned(),
             MediaSource::InlineVideo {
                 width,
                 height,
@@ -5741,7 +5626,10 @@ fn decode_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> 
                 raw_mp4_bytes: None,
             })
         }
-        MediaSource::Path(path) => {
+        MediaSource::Ref { field, value } => Err(Error::Config(
+            StagedInputError::new(field.clone(), value.clone()).to_string(),
+        )),
+        MediaSource::Staged(path) => {
             let probe = Mp4Reader::probe(path).map_err(|e| {
                 Error::Config(format!(
                     "minimax-h3/upscale Mp4Reader::probe {} failed: {e}",
@@ -6244,7 +6132,7 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     let hs = resolve_hidden_states_cached(
         llm_cfg,
         llm_cache,
-        req.precomputed_hidden_states.as_deref(),
+        None,
         &LlmHiddenStateQuery::minimax_h3_qwen3_vl(
             &encoder_prompt,
             Qwen3VlMode::Fl2va,
@@ -6262,37 +6150,16 @@ pub fn execute_minimax_h3_upscale_with_components<W: Write + Send>(
     pipeline.set_pdd8_heads(None);
     pipeline.set_loras(None);
     pipeline.set_adaln_tables(None);
-    let mut overlay_had_lora = false;
     if let Some(overlay) = prebuilt_overlay {
         if !overlay.adapter_name.is_empty() {
             adapter_names.push(overlay.adapter_name);
         }
         if let Some(loras) = overlay.lora_set {
             pipeline.set_loras(Some(loras));
-            overlay_had_lora = true;
         }
         if let Some(tables) = overlay.adaln_tables {
             pipeline.set_adaln_tables(Some(tables));
         }
-    }
-    if !overlay_had_lora && let Some(ref lora_path) = req.regenerate_lora_path {
-        let bytes = fs::read(lora_path).map_err(|e| {
-            Error::Config(format!(
-                "failed to read Regenerate-2K LoRA {}: {e}",
-                lora_path.display()
-            ))
-        })?;
-        let loaded = load_h3_adapter_safetensors(
-            "fl2va_regenerate",
-            H3AdapterKind::Regenerate2k,
-            &bytes,
-            1.0,
-        )
-        .map_err(|e| Error::Config(format!("invalid Regenerate-2K LoRA: {e}")))?;
-        let mut stack = H3AdapterStack::new();
-        stack.push(loaded);
-        pipeline.set_loras(Some(Arc::new(stack.to_lora_set())));
-        adapter_names.push("fl2va_regenerate".to_owned());
     }
 
     // 7. Patchify upscaled latents and mix with deterministic Gaussian start noise:
@@ -7065,11 +6932,10 @@ fn decode_h3_video_with_canonical_tiling_and_oom_retry<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm_client::encode_base64;
 
     #[test]
     fn parse_minimax_h3_request_all_modes_and_audio_only_refusal() {
-        let empty_inputs = BTreeMap::new();
+        let empty_inputs = StagedInputs::empty();
 
         // 1. T2VA default canvas (1344x768, 5s -> 124 aligned frames).
         // Owner decision (2026-12-13): omitted `turbo` defaults to `true` (8 steps); explicit
@@ -7100,9 +6966,9 @@ mod tests {
         let ref2va = MinimaxH3Request::from_payload(
             &json!({
                 "prompt": "the character from <Picture 1> sings in <Video 1>",
-                "image_references": ["/tmp/hero.png"],
-                "video_references": [{"path": "/tmp/bg.mp4", "has_audio": true}],
-                "audio_references": ["/tmp/voice.wav"],
+                "image_references": ["image_references.0"],
+                "video_references": [{"file": "video_references.0", "has_audio": true}],
+                "audio_references": ["audio_references.0"],
                 "aspect_ratio": "1:1",
                 "duration_s": 3,
                 "seed": 99
@@ -7162,11 +7028,12 @@ mod tests {
         let cont_retake = MinimaxH3Request::from_payload(
             &json!({
                 "prompt": "continue tracking shot",
-                "av_context": { "path": "/tmp/prev_av_context.safetensors", "carry_frames": 39, "carry_audio": true },
+                "av_context": { "file": "av_context", "carry_frames": 39, "carry_audio": true },
                 "retake": [1.5, 3.5],
-                "source_video": "/tmp/original.mp4",
+                "source_video": "source_video",
                 "turbo": true,
-                "loras": [{"name": "film-grain", "ref": "cozy/film-grain@1.0.0", "strength": 0.75}]
+                // Request JSON `loras` is ignored (never opens raw paths).
+                "loras": [{"name": "film-grain", "path": "/etc/passwd", "strength": 0.75}]
             }),
             "generate_turbo",
             &empty_inputs,
@@ -7177,7 +7044,7 @@ mod tests {
         assert_eq!(cont_retake.continuation.as_ref().unwrap().carry_frames, 39);
         assert_eq!(cont_retake.retake.as_ref().unwrap().start_s, 1.5);
         assert_eq!(cont_retake.retake.as_ref().unwrap().end_s, 3.5);
-        assert_eq!(cont_retake.loras.len(), 1);
+        assert!(cont_retake.loras.is_empty());
 
         // 5. Audio-only Ref2VA MUST be refused loudly!
         let audio_only = MinimaxH3Request::from_payload(
@@ -7207,56 +7074,64 @@ mod tests {
                 "last_frame": "asset:last-kf",
                 "av_context": "asset:prev-ctx",
                 "retake": { "start_s": 1.0, "end_s": 2.0, "source_video": "asset:src-vid", "suffix_av_context": "asset:suf-ctx" },
-                "pdd8_overlay_path": "asset:pdd8",
-                "loras": [{ "name": "plate-lora", "ref": "asset:plate-lora", "kind": "plate", "strength": 1.0 }]
+                // Legacy raw-path fields in JSON are ignored.
+                "pdd8_overlay_path": "/etc/passwd",
+                "loras": [{ "name": "plate-lora", "path": "/etc/passwd", "kind": "plate", "strength": 1.0 }]
             }),
             "edit",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
 
-        let mut inputs = BTreeMap::new();
-        inputs.insert("asset:img-ref".into(), PathBuf::from("/spool/in/hero.png"));
-        inputs.insert("asset:plate-vid".into(), PathBuf::from("/spool/in/plate.mp4"));
-        inputs.insert("asset:first-kf".into(), PathBuf::from("/spool/in/first.png"));
-        inputs.insert("asset:last-kf".into(), PathBuf::from("/spool/in/last.png"));
-        inputs.insert("asset:prev-ctx".into(), PathBuf::from("/spool/in/prev.safetensors"));
-        inputs.insert("asset:src-vid".into(), PathBuf::from("/spool/in/src.mp4"));
-        inputs.insert("asset:suf-ctx".into(), PathBuf::from("/spool/in/suf.safetensors"));
-        inputs.insert("asset:pdd8".into(), PathBuf::from("/spool/in/pdd8.safetensors"));
-        inputs.insert("asset:plate-lora".into(), PathBuf::from("/spool/in/char_swap.safetensors"));
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("asset:img-ref", PathBuf::from("/spool/in/hero.png"));
+        inputs.insert("asset:plate-vid", PathBuf::from("/spool/in/plate.mp4"));
+        inputs.insert("asset:first-kf", PathBuf::from("/spool/in/first.png"));
+        inputs.insert("asset:last-kf", PathBuf::from("/spool/in/last.png"));
+        inputs.insert("asset:prev-ctx", PathBuf::from("/spool/in/prev.safetensors"));
+        inputs.insert("asset:src-vid", PathBuf::from("/spool/in/src.mp4"));
+        inputs.insert("asset:suf-ctx", PathBuf::from("/spool/in/suf.safetensors"));
 
-        req.resolve_inputs(&inputs);
+        req.resolve_inputs(&inputs).unwrap();
 
-        assert_eq!(req.references[0].source, MediaSource::Path(PathBuf::from("/spool/in/hero.png")));
-        assert_eq!(req.guide_video, Some(MediaSource::Path(PathBuf::from("/spool/in/plate.mp4"))));
-        assert_eq!(req.first_frame, Some(MediaSource::Path(PathBuf::from("/spool/in/first.png"))));
-        assert_eq!(req.last_frame, Some(MediaSource::Path(PathBuf::from("/spool/in/last.png"))));
+        assert_eq!(req.references[0].source, MediaSource::Staged(PathBuf::from("/spool/in/hero.png")));
+        assert_eq!(req.guide_video, Some(MediaSource::Staged(PathBuf::from("/spool/in/plate.mp4"))));
+        assert_eq!(req.first_frame, Some(MediaSource::Staged(PathBuf::from("/spool/in/first.png"))));
+        assert_eq!(req.last_frame, Some(MediaSource::Staged(PathBuf::from("/spool/in/last.png"))));
         assert_eq!(
             req.continuation.as_ref().unwrap().source,
-            MediaSource::Path(PathBuf::from("/spool/in/prev.safetensors"))
+            MediaSource::Staged(PathBuf::from("/spool/in/prev.safetensors"))
         );
         assert_eq!(
             req.retake.as_ref().unwrap().source_video,
-            Some(MediaSource::Path(PathBuf::from("/spool/in/src.mp4")))
+            Some(MediaSource::Staged(PathBuf::from("/spool/in/src.mp4")))
         );
         assert_eq!(
             req.retake.as_ref().unwrap().suffix_context,
-            Some(MediaSource::Path(PathBuf::from("/spool/in/suf.safetensors")))
+            Some(MediaSource::Staged(PathBuf::from("/spool/in/suf.safetensors")))
         );
-        assert_eq!(req.pdd8_overlay_path, Some(PathBuf::from("/spool/in/pdd8.safetensors")));
-        assert_eq!(req.loras[0].path, Some(PathBuf::from("/spool/in/char_swap.safetensors")));
+        assert!(req.loras.is_empty());
+
+        // Unstaged raw filesystem path must fail with `input_not_staged`.
+        let mut raw_req = MinimaxH3Request::from_payload(
+            &json!({ "prompt": "steal", "first_frame": "/etc/passwd" }),
+            "generate",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        let err = raw_req.resolve_inputs(&StagedInputs::empty()).unwrap_err();
+        assert_eq!(err.code(), executor_api::INPUT_NOT_STAGED_CODE);
 
         // Also verify `SdxlRequestExtras::resolve_inputs`.
         let mut sdxl_ex = crate::sdxl_app::SdxlRequestExtras::from_payload(
             &json!({ "init_image": "asset:img-ref", "strength": 0.6 }),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
-        sdxl_ex.resolve_inputs(&inputs);
+        sdxl_ex.resolve_inputs(&inputs).unwrap();
         assert_eq!(
             sdxl_ex.init_image,
-            Some(MediaSource::Path(PathBuf::from("/spool/in/hero.png")))
+            Some(MediaSource::Staged(PathBuf::from("/spool/in/hero.png")))
         );
     }
 
@@ -7387,23 +7262,24 @@ mod tests {
         };
 
         // Bound TensorFS plate + explicit `kind: "plate"` in `req.loras` must be refused.
-        let dup_req = MinimaxH3Request::from_payload(
+        let mut dup_req = MinimaxH3Request::from_payload(
             &json!({
                 "prompt": "follow",
                 "plate": "guide.mp4",
                 "edit": "motion_transfer",
-                "turbo": false,
-                "loras": [{
-                    "name": "local-plate",
-                    "path": &local_plate,
-                    "kind": "plate",
-                    "strength": 1.0
-                }]
+                "turbo": false
             }),
             "edit",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
+        dup_req.loras.push(H3LoraRequest {
+            name: "local-plate".into(),
+            path: Some(local_plate.clone()),
+            model_ref: None,
+            strength: 1.0,
+            kind: H3AdapterKind::Plate(PlateMode::MotionTransfer),
+        });
         let err = build_h3_adapter_stack_for_trunk(
             &dup_req,
             dup_req.target_trunk(),
@@ -7421,23 +7297,24 @@ mod tests {
         );
 
         // Bound TensorFS plate + explicit mismatched plate mode in `req.loras` must also be refused.
-        let mismatch_req = MinimaxH3Request::from_payload(
+        let mut mismatch_req = MinimaxH3Request::from_payload(
             &json!({
                 "prompt": "follow",
                 "plate": "guide.mp4",
                 "edit": "motion_transfer",
-                "turbo": false,
-                "loras": [{
-                    "name": "other-plate",
-                    "path": &local_plate,
-                    "kind": "style_transfer",
-                    "strength": 1.0
-                }]
+                "turbo": false
             }),
             "edit",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
+        mismatch_req.loras.push(H3LoraRequest {
+            name: "other-plate".into(),
+            path: Some(local_plate.clone()),
+            model_ref: None,
+            strength: 1.0,
+            kind: H3AdapterKind::Plate(PlateMode::StyleTransfer),
+        });
         let err = build_h3_adapter_stack_for_trunk(
             &mismatch_req,
             mismatch_req.target_trunk(),
@@ -7454,25 +7331,26 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // Legacy `generate` + `edit_mode` with an explicit local `req.loras` plate adapter
+        // Legacy `generate` + `edit_mode` with an internally attached plate adapter
         // (and no bound TensorFS plate) must remain supported.
-        let legacy_req = MinimaxH3Request::from_payload(
+        let mut legacy_req = MinimaxH3Request::from_payload(
             &json!({
                 "prompt": "follow",
                 "edit_mode": "motion_transfer",
                 "guide_video": "guide.mp4",
-                "turbo": false,
-                "loras": [{
-                    "name": "local-plate",
-                    "path": &local_plate,
-                    "kind": "plate",
-                    "strength": 1.0
-                }]
+                "turbo": false
             }),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
+        legacy_req.loras.push(H3LoraRequest {
+            name: "local-plate".into(),
+            path: Some(local_plate),
+            model_ref: None,
+            strength: 1.0,
+            kind: H3AdapterKind::Plate(PlateMode::MotionTransfer),
+        });
         assert_eq!(legacy_req.plate, Some(PlateMode::MotionTransfer));
         assert_eq!(legacy_req.loras.len(), 1);
         assert_eq!(
@@ -7495,7 +7373,7 @@ mod tests {
 
     #[test]
     fn minimax_h3_adapter_keys_distinguish_plate_and_turbo_transitions() {
-        let empty = BTreeMap::new();
+        let empty = StagedInputs::empty();
         let mk_req = |payload: Value, ep: &str| {
             MinimaxH3Request::from_payload(&payload, ep, &empty).unwrap()
         };
@@ -7744,7 +7622,7 @@ mod tests {
         let fl_req = MinimaxH3Request::from_payload(
             &json!({ "prompt": "calm ocean", "turbo": true }),
             "generate_turbo",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(fl_req.target_trunk(), MinimaxH3Variant::Fl2va);
@@ -7757,15 +7635,14 @@ mod tests {
         assert!(fl_built.lora_set.is_some());
 
         // 2. Ref2VA turbo request loads `ref2va_turbo` component and isolates from `fl2va_turbo`!
-        let img_b64 = encode_base64(&vec![120u8; 32 * 32 * 3]);
         let ref_req = MinimaxH3Request::from_payload(
             &json!({
                 "prompt": "subject in <Picture 1>",
-                "images": [{ "width": 32, "height": 32, "rgb_base64": img_b64 }],
+                "images": ["images.0"],
                 "turbo": true
             }),
             "generate_turbo",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(ref_req.target_trunk(), MinimaxH3Variant::Ref2va);
@@ -7781,15 +7658,21 @@ mod tests {
         let (base, plate_ck) = tiny_h3_plate_checkpoints(dir.path(), dim);
         let user_path = dir.path().join("user.safetensors");
         fs::write(&user_path, build_tiny_plate_lora_safetensors(dim, 4, 0.25)).unwrap();
-        let edit = MinimaxH3Request::from_payload(
+        let mut edit = MinimaxH3Request::from_payload(
             &json!({
-                "prompt": "follow", "edit": "motion_transfer", "plate": "guide.mp4", "turbo": true,
-                "loras": [{"name": "user", "path": user_path, "strength": 0.5}]
+                "prompt": "follow", "edit": "motion_transfer", "plate": "guide.mp4", "turbo": true
             }),
             "edit",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
+        edit.loras.push(H3LoraRequest {
+            name: "user".into(),
+            path: Some(user_path),
+            model_ref: None,
+            strength: 0.5,
+            kind: H3AdapterKind::User,
+        });
         let plate = BoundH3Plate {
             mode: PlateMode::MotionTransfer,
             checkpoint: &plate_ck,
@@ -7987,7 +7870,7 @@ mod tests {
         let turbo_req = MinimaxH3Request::from_payload(
             &json!({ "prompt": "city skyline", "turbo": true }),
             "generate_turbo",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         let built = build_h3_adapter_stack_for_trunk(
@@ -8239,7 +8122,7 @@ mod tests {
         let req_bytes = MinimaxH3Request::from_payload(
             &json!({ "prompt": "calm ocean", "turbo": true }),
             "generate_turbo",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         let built_bytes = build_h3_adapter_stack(&req_bytes, Some(&st_bytes), None).unwrap();
@@ -8248,18 +8131,7 @@ mod tests {
             Some(expected_manifest.as_str())
         );
 
-        // 2. Built from `pdd8_overlay_path` -> identical `sha256:<hex>` manifest recorded.
-        let overlay_path = dir.path().join("pdd8_turbo.safetensors");
-        fs::write(&overlay_path, &st_bytes).unwrap();
-        let mut req_file = req_bytes.clone();
-        req_file.pdd8_overlay_path = Some(overlay_path);
-        let built_file = build_h3_adapter_stack(&req_file, None, None).unwrap();
-        assert_eq!(
-            built_file.pdd8_manifest_sha256.as_deref(),
-            Some(expected_manifest.as_str())
-        );
-
-        // 3. Non-turbo request records `None`.
+        // 2. Non-turbo request records `None`.
         let mut req_base = req_bytes;
         req_base.turbo = false;
         let built_base = build_h3_adapter_stack(&req_base, Some(&st_bytes), None).unwrap();
@@ -8324,7 +8196,7 @@ mod tests {
 
     #[test]
     fn opt_in_profile_and_attention_backend_request_parsing_and_loud_refusals() {
-        let inputs = BTreeMap::new();
+        let inputs = StagedInputs::empty();
 
         // 1. Owner decision (2026-12-11) + Owner decision (2026-12-13): default MiniMax-H3
         //    `generate` request uses `turbo = true` + `InferenceProfile::Fast` (4+4 Hybrid Sol on
@@ -8591,7 +8463,7 @@ mod tests {
 
     #[test]
     fn minimax_h3_aspect_ratio_is_not_transposed_and_parses_beats_schema() {
-        let inputs = BTreeMap::new();
+        let inputs = StagedInputs::empty();
         let req_16_9 = MinimaxH3Request::from_payload(
             &json!({
                 "beats": [
@@ -8650,7 +8522,7 @@ mod tests {
 
     #[test]
     fn minimax_h3_legacy_python_parity_defaults_edit_retake_and_carried_frames() {
-        let empty = BTreeMap::new();
+        let empty = StagedInputs::empty();
 
         // 1. Omitted or null `turbo` defaults to `true` (8 steps); explicit `turbo: false` -> 30 steps.
         let omitted = MinimaxH3Request::from_payload(
@@ -8720,57 +8592,61 @@ mod tests {
         assert_eq!(seg_true.steps, 8);
 
         // 3. `edit` schema form: `plate` is the guide video asset, `edit` defaults to `vfx_edit`.
+        let mut staged_plate = StagedInputs::empty();
+        staged_plate.insert("plate", PathBuf::from("/spool/source_plate.mp4"));
         let edit_default = MinimaxH3Request::from_payload(
             &json!({
-                "plate": "/tmp/source_plate.mp4",
+                "plate": "plate",
                 "beats": [{ "description": { "text": "add golden snow" } }]
             }),
             "edit",
-            &empty,
+            &staged_plate,
         )
         .unwrap();
         assert_eq!(edit_default.plate, Some(PlateMode::VfxEdit));
         assert_eq!(
             edit_default.guide_video,
-            Some(MediaSource::Path(PathBuf::from("/tmp/source_plate.mp4")))
+            Some(MediaSource::Staged(PathBuf::from("/spool/source_plate.mp4")))
         );
         assert!(edit_default.effective_prompt.contains("vfx_edit:"));
         assert!(edit_default.turbo);
         assert_eq!(edit_default.steps, 8);
         assert_eq!(edit_default.duration_s, 15);
 
+        let mut staged_obj = StagedInputs::empty();
+        staged_obj.insert("plate", PathBuf::from("/spool/plate_obj.mp4"));
         let edit_char_swap = MinimaxH3Request::from_payload(
             &json!({
-                "plate": { "file": "/tmp/plate_obj.mp4" },
+                "plate": { "file": "plate" },
                 "edit": "character_swap",
                 "beats": [{ "duration": 6, "description": { "text": "swap hero" } }]
             }),
             "edit",
-            &empty,
+            &staged_obj,
         )
         .unwrap();
         assert_eq!(edit_char_swap.plate, Some(PlateMode::CharacterSwap));
         assert_eq!(
             edit_char_swap.guide_video,
-            Some(MediaSource::Path(PathBuf::from("/tmp/plate_obj.mp4")))
+            Some(MediaSource::Staged(PathBuf::from("/spool/plate_obj.mp4")))
         );
         assert_eq!(edit_char_swap.duration_s, 6);
 
         // Empty `edit: ""` on `entrypoint == "edit"` defaults to `vfx_edit`.
         let edit_empty_mode = MinimaxH3Request::from_payload(
             &json!({
-                "plate": "/tmp/plate_obj.mp4",
+                "plate": "plate",
                 "edit": "",
                 "beats": [{ "duration": 5, "description": { "text": "fog rolls in" } }]
             }),
             "edit",
-            &empty,
+            &staged_obj,
         )
         .unwrap();
         assert_eq!(edit_empty_mode.plate, Some(PlateMode::VfxEdit));
         assert_eq!(
             edit_empty_mode.guide_video,
-            Some(MediaSource::Path(PathBuf::from("/tmp/plate_obj.mp4")))
+            Some(MediaSource::Staged(PathBuf::from("/spool/plate_obj.mp4")))
         );
 
         // GPU boundary guard: turbo == true without any bound PDD-8 overlay MUST fail loudly!
@@ -8795,15 +8671,17 @@ mod tests {
         assert_eq!(carried.successor_carry_frames, 39);
 
         // 5. Top-level `retake` fields (`video`, `start_s`, `end_s`) matching `minimax-h3.json`.
+        let mut staged_retake = StagedInputs::empty();
+        staged_retake.insert("video", PathBuf::from("/spool/take.mp4"));
         let top_retake = MinimaxH3Request::from_payload(
             &json!({
-                "video": { "file": "/tmp/take.mp4", "latents": null, "own": false },
+                "video": { "file": "video", "latents": null, "own": false },
                 "start_s": 2.0,
                 "end_s": 4.5,
                 "prompt": { "text": "rain starts falling", "references": [] }
             }),
             "retake",
-            &empty,
+            &staged_retake,
         )
         .unwrap();
         let ret = top_retake.retake.as_ref().expect("top-level retake parsed");
@@ -8811,7 +8689,7 @@ mod tests {
         assert_eq!(ret.end_s, 4.5);
         assert_eq!(
             ret.source_video,
-            Some(MediaSource::Path(PathBuf::from("/tmp/take.mp4")))
+            Some(MediaSource::Staged(PathBuf::from("/spool/take.mp4")))
         );
         assert!(top_retake.turbo);
         assert_eq!(top_retake.steps, 8);
@@ -8819,7 +8697,7 @@ mod tests {
 
     #[test]
     fn minimax_h3_story_rs_end_to_end_payload_synthesis_and_plate_no_dangling_video_1() {
-        let empty = BTreeMap::new();
+        let empty = StagedInputs::empty();
 
         // 1. Multi-character + environment + loose world_state + character voice via `beats` + `references`.
         let req = MinimaxH3Request::from_payload(
@@ -8935,22 +8813,25 @@ mod tests {
 
         // 2b. `kind: "anchor_video"` in top-level `references[]` wires into `guide_video` (never silently dropped)
         //     and refuses duplicate plates loudly.
+        let mut staged_anchor = StagedInputs::empty();
+        staged_anchor.insert("references.0.file", PathBuf::from("/spool/theo.png"));
+        staged_anchor.insert("references.1.file", PathBuf::from("/spool/anchor.mp4"));
         let anchor_ref_req = MinimaxH3Request::from_payload(
             &json!({
                 "prompt": "Replace subject with <Theo>.",
                 "references": [
-                    { "name": "Theo", "asset_type": "character", "image": "/tmp/theo.png" },
-                    { "name": "SourcePlate", "kind": "anchor_video", "video": "/tmp/anchor.mp4" }
+                    { "name": "Theo", "asset_type": "character", "image": "references.0.file" },
+                    { "name": "SourcePlate", "kind": "anchor_video", "video": "references.1.file" }
                 ]
             }),
             "generate",
-            &empty,
+            &staged_anchor,
         )
         .unwrap();
         assert_eq!(anchor_ref_req.references.len(), 1);
         assert_eq!(
             anchor_ref_req.guide_video,
-            Some(MediaSource::Path(PathBuf::from("/tmp/anchor.mp4")))
+            Some(MediaSource::Staged(PathBuf::from("/spool/anchor.mp4")))
         );
         assert!(anchor_ref_req.effective_prompt.contains("[video editing + reference generation]"));
         assert!(!anchor_ref_req.effective_prompt.contains("<Video 1>"));
@@ -8973,13 +8854,13 @@ mod tests {
 
         // 3. Embedded Calcifer `summary.references` + `beats[0].description.references` deduplicates
         //    repeated `<Theo>` cleanly even when `inputs_map` maps distinct per-field spool paths!
-        let mut calcifer_inputs = BTreeMap::new();
+        let mut calcifer_inputs = StagedInputs::empty();
         calcifer_inputs.insert(
-            "summary.references.0.file".to_owned(),
+            "summary.references.0.file",
             PathBuf::from("/spool/000-summary.references.0.file"),
         );
         calcifer_inputs.insert(
-            "beats.0.description.references.0.file".to_owned(),
+            "beats.0.description.references.0.file",
             PathBuf::from("/spool/001-beats.0.description.references.0.file"),
         );
         let calcifer_ref2va = MinimaxH3Request::from_payload(
@@ -9087,7 +8968,7 @@ mod tests {
 
     #[test]
     fn minimax_h3_author_written_ref2va_headers_in_summary_pass_through_cleanly() {
-        let empty = BTreeMap::new();
+        let empty = StagedInputs::empty();
 
         // 1. Author writes canonical 3-block Ref2VA headers directly in `summary` (plus a second
         //    unlisted reference `<Dock>` mentioned in `beats` so `story.rs` auto-fills only what
@@ -9230,13 +9111,13 @@ mod tests {
 
         // 4. Embedded references in `summary`/`beats` are collected BEFORE `soundscape`/`music`
         //    so primary visual references in `summary` always claim `<Picture 1>` first.
-        let mut order_inputs = BTreeMap::new();
+        let mut order_inputs = StagedInputs::empty();
         order_inputs.insert(
-            "summary.references.0.file".to_owned(),
+            "summary.references.0.file",
             PathBuf::from("/spool/theo.png"),
         );
         order_inputs.insert(
-            "soundscape.references.0.file".to_owned(),
+            "soundscape.references.0.file",
             PathBuf::from("/spool/bell.png"),
         );
         let order_req = MinimaxH3Request::from_payload(
@@ -9265,12 +9146,12 @@ mod tests {
         assert_eq!(order_req.references.len(), 2);
         assert_eq!(
             order_req.references[0].source,
-            MediaSource::Path(PathBuf::from("/spool/theo.png")),
+            MediaSource::Staged(PathBuf::from("/spool/theo.png")),
             "summary reference must precede soundscape reference"
         );
         assert_eq!(
             order_req.references[1].source,
-            MediaSource::Path(PathBuf::from("/spool/bell.png"))
+            MediaSource::Staged(PathBuf::from("/spool/bell.png"))
         );
         assert!(
             order_req
@@ -9358,7 +9239,7 @@ mod tests {
         let png_bytes = strassen_media::image::encode_png_rgba(&rgba, 2, 2).unwrap();
         fs::write(&png_path, &png_bytes).unwrap();
 
-        let (w, h, decoded) = decode_image_source(&MediaSource::Path(png_path)).unwrap();
+        let (w, h, decoded) = decode_image_source(&MediaSource::Staged(png_path)).unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(decoded, expected_rgb);
     }
@@ -9624,19 +9505,22 @@ mod tests {
 
     #[test]
     fn minimax_h3_video_edit_role_classifies_as_anchor_video_plate_and_excludes_from_qwen_refs() {
+        let mut staged = StagedInputs::empty();
+        staged.insert("summary.references.0.file", PathBuf::from("/spool/plate.mp4"));
+        staged.insert("summary.references.1.file", PathBuf::from("/spool/hero.png"));
         let payload = serde_json::json!({
             "summary": {
                 "text": "Turn <clip> into twilight with <hero>",
                 "references": [
-                    { "key": "clip", "type": "video", "file": "/tmp/plate.mp4", "role": "edit" },
-                    { "key": "hero", "type": "image", "file": "/tmp/hero.png", "role": "reference" }
+                    { "key": "clip", "type": "video", "file": "summary.references.0.file", "role": "edit" },
+                    { "key": "hero", "type": "image", "file": "summary.references.1.file", "role": "reference" }
                 ]
             },
             "duration": 5.0
         });
-        let req = MinimaxH3Request::from_payload(&payload, "generate", &BTreeMap::new()).unwrap();
+        let req = MinimaxH3Request::from_payload(&payload, "generate", &staged).unwrap();
         assert!(
-            matches!(req.guide_video, Some(MediaSource::Path(ref p)) if p == Path::new("/tmp/plate.mp4")),
+            matches!(req.guide_video, Some(MediaSource::Staged(ref p)) if p == Path::new("/spool/plate.mp4")),
             "expected `<edit:clip>` video wired into guide_video, got {:?}",
             req.guide_video
         );

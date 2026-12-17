@@ -45,9 +45,9 @@ use crate::llm_client::{
     resolve_hidden_states_cached,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, encode_rgba_with_format, is_vram_oom_error,
-    maybe_preserve_edit_rgba8, parse_reference_role_field, query_engine_free_vram,
-    record_edit_reference_index, release_engine_ephemera_only,
+    ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgba_with_format,
+    is_vram_oom_error, maybe_preserve_edit_rgba8, parse_reference_role_field,
+    query_engine_free_vram, record_edit_reference_index, release_engine_ephemera_only,
 };
 use crate::minimax_h3_app::resize_rgb8;
 use crate::sdxl_app::deterministic_gaussian_f32;
@@ -173,8 +173,6 @@ pub struct Krea2RequestExtras {
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
     pub explicit_dimensions: bool,
     pub output_format: ImageFormat,
-    pub hidden_states_path: Option<PathBuf>,
-    pub negative_hidden_states_path: Option<PathBuf>,
 }
 
 impl Default for Krea2RequestExtras {
@@ -192,8 +190,6 @@ impl Default for Krea2RequestExtras {
             megapixels: None,
             explicit_dimensions: true,
             output_format: ImageFormat::Webp,
-            hidden_states_path: None,
-            negative_hidden_states_path: None,
         }
     }
 }
@@ -663,7 +659,7 @@ impl Krea2RequestExtras {
     pub fn from_payload(
         payload: &Value,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let ep_lower = entrypoint.to_ascii_lowercase();
         let (mut control_mode, mut explicit_control_mode) = if ep_lower.contains("depth") {
@@ -768,7 +764,7 @@ impl Krea2RequestExtras {
                     .ok_or_else(|| format!("Krea 2 `control[{idx}]` is missing `image`"))?;
                 let img_src = ImageInputSource::from_json(
                     img_val,
-                    inputs_map,
+                    staged,
                     &format!("control[{idx}].image"),
                 )?;
                 if strength > 0.0 {
@@ -793,18 +789,18 @@ impl Krea2RequestExtras {
             control_image = obj
                 .get("control_image")
                 .filter(|v| !v.is_null())
-                .map(|v| ImageInputSource::from_json(v, inputs_map, "control_image"))
+                .map(|v| ImageInputSource::from_json(v, staged, "control_image"))
                 .transpose()?;
         }
 
         let mut init_image = obj
             .get("init_image")
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "init_image"))
+            .map(|v| ImageInputSource::from_json(v, staged, "init_image"))
             .transpose()?;
 
         if let Some(img_val) = obj.get("image").filter(|v| !v.is_null()) {
-            let img_src = ImageInputSource::from_json(img_val, inputs_map, "image")?;
+            let img_src = ImageInputSource::from_json(img_val, staged, "image")?;
             // Preserve legacy callers passing `{"control_mode": "depth", "image": ...}` (no
             // `control` array, no `control_image`, no `denoise`), while routing `image` + `denoise`
             // or `control_mode = Base` to img2img `init_image`!
@@ -824,7 +820,7 @@ impl Krea2RequestExtras {
             .or_else(|| obj.get("inpaint_mask"))
             .or_else(|| obj.get("mask"))
             .filter(|v| !v.is_null())
-            .map(|v| ImageInputSource::from_json(v, inputs_map, "mask_image"))
+            .map(|v| ImageInputSource::from_json(v, staged, "mask_image"))
             .transpose()?;
 
         let mut reference_images = Vec::new();
@@ -860,7 +856,7 @@ impl Krea2RequestExtras {
                 record_edit_reference_index(&mut edit_ref_index, idx, role)?;
                 reference_images.push(ImageInputSource::from_json(
                     item,
-                    inputs_map,
+                    staged,
                     &format!("reference_images[{i}]"),
                 )?);
                 reference_keys.push(key);
@@ -876,7 +872,7 @@ impl Krea2RequestExtras {
             }
         }
         if reference_images.is_empty() {
-            let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            let mut extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
             if extracted.image_references.len() > 8 {
                 return Err(format!(
                     "Krea 2 supports at most 8 reference images (got {})",
@@ -927,17 +923,6 @@ impl Krea2RequestExtras {
             None => ImageFormat::Webp,
         };
 
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let negative_hidden_states_path = obj
-            .get("negative_hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-
         Ok(Self {
             control_mode,
             control_image,
@@ -951,24 +936,26 @@ impl Krea2RequestExtras {
             megapixels,
             explicit_dimensions,
             output_format,
-            hidden_states_path,
-            negative_hidden_states_path,
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         if let Some(ref mut src) = self.control_image {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged)?;
         }
         if let Some(ref mut mask) = self.mask_image {
-            mask.resolve_inputs(inputs_map);
+            mask.resolve_inputs(staged)?;
         }
         if let Some(ref mut init) = self.init_image {
-            init.resolve_inputs(inputs_map);
+            init.resolve_inputs(staged)?;
         }
         for r in &mut self.reference_images {
-            r.resolve_inputs(inputs_map);
+            r.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 
     pub fn default_steps(variant: &str, turbo: bool) -> usize {
@@ -1666,7 +1653,7 @@ fn execute_krea2_with_ctx<W: Write + Send>(
         expected_concat_dim,
         llm_cfg,
         llm_cache,
-        extras.hidden_states_path.as_deref(),
+        None,
     )?;
     let use_cfg = params.guidance_scale > 0.0;
     let neg_hs = if use_cfg {
@@ -1677,7 +1664,7 @@ fn execute_krea2_with_ctx<W: Write + Send>(
             expected_concat_dim,
             llm_cfg,
             llm_cache,
-            extras.negative_hidden_states_path.as_deref(),
+            None,
         )?)
     } else {
         None
@@ -2224,7 +2211,7 @@ mod tests {
         let extras = Krea2RequestExtras::from_payload(
             &json!({"control_mode": "depth", "output_format": "webp"}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(
@@ -2237,7 +2224,7 @@ mod tests {
             Krea2RequestExtras::from_payload(
                 &json!({"control_mode": "unknown"}),
                 "generate",
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );
@@ -2381,7 +2368,7 @@ mod tests {
         }
 
         // control_image on Base mode and mask_image on non-Inpaint mode must fail loudly.
-        let dummy_src = ImageInputSource::Path(PathBuf::from("dummy.png"));
+        let dummy_src = ImageInputSource::Staged(PathBuf::from("dummy.png"));
         assert!(
             validate_krea2_control_inputs(&Krea2RequestExtras {
                 control_mode: Krea2ControlMode::Base,
@@ -2529,7 +2516,7 @@ mod tests {
         //    and produces a distinct image from Base!
         let edit_extras = Krea2RequestExtras {
             control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit),
-            reference_images: vec![ImageInputSource::Path(ctrl_webp.clone())],
+            reference_images: vec![ImageInputSource::Staged(ctrl_webp.clone())],
             ..Krea2RequestExtras::default()
         };
         let edit_png = run_case(&mut pipeline, "edit", &edit_extras).unwrap();
@@ -2542,7 +2529,7 @@ mod tests {
         //    channel_control actually reached Krea2Transformer2DModel!).
         let depth_extras = Krea2RequestExtras {
             control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth),
-            control_image: Some(ImageInputSource::Path(ctrl_webp.clone())),
+            control_image: Some(ImageInputSource::Staged(ctrl_webp.clone())),
             ..Krea2RequestExtras::default()
         };
         assert!(
@@ -2580,8 +2567,8 @@ mod tests {
             .unwrap();
         let inpaint_extras = Krea2RequestExtras {
             control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Inpaint),
-            control_image: Some(ImageInputSource::Path(ctrl_webp.clone())),
-            mask_image: Some(ImageInputSource::Path(mask_webp)),
+            control_image: Some(ImageInputSource::Staged(ctrl_webp.clone())),
+            mask_image: Some(ImageInputSource::Staged(mask_webp)),
             ..Krea2RequestExtras::default()
         };
         let inpaint_png = run_case(&mut pipeline, "inpaint-ov", &inpaint_extras).unwrap();
@@ -2592,7 +2579,7 @@ mod tests {
         pipeline.transformer.set_img_in_override(None).unwrap();
         let img2img_extras = Krea2RequestExtras {
             control_mode: Krea2ControlMode::Base,
-            init_image: Some(ImageInputSource::Path(ctrl_webp)),
+            init_image: Some(ImageInputSource::Staged(ctrl_webp)),
             denoise: Some(0.55),
             ..Krea2RequestExtras::default()
         };
@@ -2608,15 +2595,15 @@ mod tests {
     #[test]
     fn krea2_schema_parsing_auto_edit_mentions_cap_and_img2img_validation() {
         // 1. Prompt with single image reference auto-selects Edit and preserves key.
-        let mut inputs = BTreeMap::new();
-        inputs.insert("in0".into(), PathBuf::from("/tmp/portrait.png"));
-        inputs.insert("in1".into(), PathBuf::from("/tmp/bg.png"));
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("in0", PathBuf::from("/tmp/portrait.png"));
+        inputs.insert("in1", PathBuf::from("/tmp/bg.png"));
         let edit_single = Krea2RequestExtras::from_payload(
             &json!({
                 "prompt": {
                     "text": "make <alice.1> smile in rain",
                     "references": [
-                        {"key": "alice.1", "type": "image", "input": "in0"}
+                        {"key": "alice.1", "type": "image", "file": "in0"}
                     ]
                 }
             }),
@@ -2644,8 +2631,8 @@ mod tests {
                 "instructions": {
                     "text": "place <subject> inside <scene.2>",
                     "references": [
-                        {"key": "subject", "type": "image", "input": "in0"},
-                        {"key": "scene.2", "type": "image", "input": "in1"}
+                        {"key": "subject", "type": "image", "file": "in0"},
+                        {"key": "scene.2", "type": "image", "file": "in1"}
                     ]
                 }
             }),
@@ -2832,9 +2819,9 @@ mod tests {
         // Edit + Depth request: selects edit, depth (with strength 0.8), and caller LoRA, not pose!
         let active_extras = Krea2RequestExtras {
             control_mode: Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth),
-            control_image: Some(ImageInputSource::Path(PathBuf::from("d.png"))),
+            control_image: Some(ImageInputSource::Staged(PathBuf::from("d.png"))),
             control_strength: 0.8,
-            reference_images: vec![ImageInputSource::Path(PathBuf::from("r.png"))],
+            reference_images: vec![ImageInputSource::Staged(PathBuf::from("r.png"))],
             ..Krea2RequestExtras::default()
         };
         let active_slots = extract_krea2_adapter_slots(&primary, all_slots, &active_extras);

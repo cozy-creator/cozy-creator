@@ -32,8 +32,8 @@ use crate::dispatch::ModelFamily;
 use strassen::{Error, Result};
 
 use crate::media_io::{
-    ImageFormat, ImageInputSource, encode_rgb_with_format, parse_reference_role_field,
-    record_edit_reference_index,
+    ImageFormat, ImageInputSource, StagedInputError, StagedInputs, encode_rgb_with_format,
+    parse_reference_role_field, record_edit_reference_index,
 };
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame};
 use crate::warm_cache::{WarmAdapterKey, WarmRunnerKey};
@@ -91,7 +91,7 @@ impl HunyuanImage3RequestExtras {
     /// Parse `Hunyuan-Image-3` extensions from a `PrepareRequest` / `Invoke` payload.
     pub fn from_payload(
         payload: &Value,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let Some(obj) = payload.as_object() else {
             return Ok(Self::default());
@@ -129,7 +129,7 @@ impl HunyuanImage3RequestExtras {
                         .to_owned();
                     let src = ImageInputSource::from_json(
                         img_val,
-                        inputs_map,
+                        staged,
                         &format!("pictures[{i}].image"),
                     )?;
                     pictures.push((name, src));
@@ -144,7 +144,7 @@ impl HunyuanImage3RequestExtras {
                         .unwrap_or("")
                         .to_owned();
                     let src =
-                        ImageInputSource::from_json(item, inputs_map, &format!("pictures[{i}]"))?;
+                        ImageInputSource::from_json(item, staged, &format!("pictures[{i}]"))?;
                     pictures.push((name, src));
                 }
             }
@@ -156,7 +156,7 @@ impl HunyuanImage3RequestExtras {
             }
         }
         if pictures.is_empty() {
-            let mut extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+            let mut extracted = crate::media_io::extract_prompt_and_references(obj, staged)?;
             if extracted.image_references.len() > HUNYUAN_MAX_PICTURES {
                 return Err(format!(
                     "Hunyuan-Image-3 supports at most {HUNYUAN_MAX_PICTURES} pictures (got {})",
@@ -227,10 +227,14 @@ impl HunyuanImage3RequestExtras {
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         for (_, src) in &mut self.pictures {
-            src.resolve_inputs(inputs_map);
+            src.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 
     pub const fn default_steps(turbo: bool) -> usize {
@@ -840,7 +844,7 @@ mod tests {
                 "max_new_tokens": 512,
                 "output_format": "webp"
             }),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(extras.target_size, Some((1280, 720)));
@@ -851,14 +855,14 @@ mod tests {
         // Omitting aspect_ratio leaves target_size = None (model picks its own size).
         let auto = HunyuanImage3RequestExtras::from_payload(
             &json!({ "prompt": "Auto size" }),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(auto.target_size, None);
         assert!(!auto.prompt_upsampling);
         let opt_in = HunyuanImage3RequestExtras::from_payload(
             &json!({ "prompt": "Opt-in think", "prompt_upsampling": true }),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(opt_in.prompt_upsampling);
@@ -1103,12 +1107,12 @@ mod tests {
     fn hunyuan_request_extras_megapixels_parsing_clamping_and_size_resolution() {
         // Default / omitted / null leaves megapixels = None (1 MP native path untouched).
         let omitted =
-            HunyuanImage3RequestExtras::from_payload(&json!({"prompt": "hi"}), &BTreeMap::new())
+            HunyuanImage3RequestExtras::from_payload(&json!({"prompt": "hi"}), &StagedInputs::empty())
                 .unwrap();
         assert_eq!(omitted.megapixels, None);
         let null_mp = HunyuanImage3RequestExtras::from_payload(
             &json!({"prompt": "hi", "megapixels": null}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(null_mp.megapixels, None);
@@ -1116,31 +1120,31 @@ mod tests {
         // Numeric and numeric-string inputs parse cleanly and clamp into 0.25..=4.0.
         let mp_1 = HunyuanImage3RequestExtras::from_payload(
             &json!({"prompt": "hi", "megapixels": 1}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(mp_1.megapixels, Some(1.0));
         let mp_2 = HunyuanImage3RequestExtras::from_payload(
             &json!({"prompt": "hi", "megapixels": "2"}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(mp_2.megapixels, Some(2.0));
         let mp_4 = HunyuanImage3RequestExtras::from_payload(
             &json!({"prompt": "hi", "megapixels": 4}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(mp_4.megapixels, Some(4.0));
         let mp_low = HunyuanImage3RequestExtras::from_payload(
             &json!({"prompt": "hi", "megapixels": 0.05}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(mp_low.megapixels, Some(HUNYUAN_MIN_MEGAPIXELS));
         let mp_high = HunyuanImage3RequestExtras::from_payload(
             &json!({"prompt": "hi", "megapixels": 16.0}),
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(mp_high.megapixels, Some(HUNYUAN_MAX_MEGAPIXELS));
@@ -1149,21 +1153,21 @@ mod tests {
         assert!(
             HunyuanImage3RequestExtras::from_payload(
                 &json!({"prompt": "hi", "megapixels": 0}),
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );
         assert!(
             HunyuanImage3RequestExtras::from_payload(
                 &json!({"prompt": "hi", "megapixels": -2.0}),
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );
         assert!(
             HunyuanImage3RequestExtras::from_payload(
                 &json!({"prompt": "hi", "megapixels": "huge"}),
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );
@@ -1193,9 +1197,9 @@ mod tests {
 
     #[test]
     fn hunyuan_request_extras_promotes_edit_reference_to_picture_1() {
-        let mut inputs = BTreeMap::new();
-        inputs.insert("in_alice".to_owned(), PathBuf::from("/tmp/alice.png"));
-        inputs.insert("in_cafe".to_owned(), PathBuf::from("/tmp/cafe.png"));
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("in_alice", PathBuf::from("/tmp/alice.png"));
+        inputs.insert("in_cafe", PathBuf::from("/tmp/cafe.png"));
         let payload = json!({
             "instructions": {
                 "text": "Place the woman from image 2 inside image 1",
@@ -1213,12 +1217,12 @@ mod tests {
         // Explicit top-level `pictures` array with `role: "edit"` also promotes to index 0.
         let explicit_payload = json!({
             "pictures": [
-                { "name": "alice", "image": { "path": "/tmp/alice.png" }, "role": "reference" },
-                { "name": "cafe", "image": { "path": "/tmp/cafe.png" }, "role": "edit" }
+                { "name": "alice", "image": "in_alice", "role": "reference" },
+                { "name": "cafe", "image": "in_cafe", "role": "edit" }
             ]
         });
         let explicit =
-            HunyuanImage3RequestExtras::from_payload(&explicit_payload, &BTreeMap::new()).unwrap();
+            HunyuanImage3RequestExtras::from_payload(&explicit_payload, &inputs).unwrap();
         assert_eq!(explicit.pictures.len(), 2);
         assert_eq!(explicit.pictures[0].0, "cafe");
         assert_eq!(explicit.pictures[1].0, "alice");

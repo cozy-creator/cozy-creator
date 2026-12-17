@@ -39,8 +39,7 @@ use tensorfs::sha256::hex_digest;
 
 #[cfg(feature = "cuda")]
 use crate::llm_client::{LlmClientConfig, SharedLlmClientCache};
-use crate::llm_client::encode_base64;
-use crate::media_io::ImageInputSource;
+use crate::media_io::{ImageInputSource, StagedInputError, StagedInputs};
 use crate::minimax_h3_app::{MinimaxH3Request, resize_rgb8};
 use crate::server::{
     send_progress_frame, validate_spool_dir_pub, write_spool_file_checked_pub,
@@ -90,8 +89,9 @@ pub struct OrbitRequest {
     pub height: u32,
     pub seed: u64,
     pub turbo: bool,
+    /// Internal worker-only path populated strictly from `Invoke.sources["lora"]` /
+    /// `loaded.slots["lora"]` (never parsed from untrusted request JSON).
     pub orb360_lora_path: Option<PathBuf>,
-    pub hidden_states_path: Option<PathBuf>,
     pub aspect_ratio: Option<String>,
 }
 
@@ -100,13 +100,13 @@ impl OrbitRequest {
     pub fn from_payload(
         payload: &Value,
         _entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged_inputs: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let obj = payload
             .as_object()
             .ok_or_else(|| "orbit request payload must be a JSON object".to_owned())?;
 
-        let extracted = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let extracted = crate::media_io::extract_prompt_and_references(obj, staged_inputs)?;
 
         let (subject, default_mention) = if let Some(subject_val) = obj
             .get("subject")
@@ -116,7 +116,7 @@ impl OrbitRequest {
             .filter(|v| !v.is_null())
         {
             (
-                ImageInputSource::from_json(subject_val, inputs_map, "subject")?,
+                ImageInputSource::from_json(subject_val, staged_inputs, "subject")?,
                 None,
             )
         } else if let Some((ref_key, ref_src)) = extracted.image_references.into_iter().next() {
@@ -206,19 +206,6 @@ impl OrbitRequest {
 
         let turbo = obj.get("turbo").and_then(Value::as_bool).unwrap_or(true);
 
-        let orb360_lora_path = obj
-            .get("orb360_lora")
-            .or_else(|| obj.get("lora_path"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-
         Ok(Self {
             subject,
             subject_mention,
@@ -228,14 +215,16 @@ impl OrbitRequest {
             height,
             seed,
             turbo,
-            orb360_lora_path,
-            hidden_states_path,
+            orb360_lora_path: None,
             aspect_ratio,
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
-        self.subject.resolve_inputs(inputs_map);
+    pub fn resolve_inputs(
+        &mut self,
+        staged_inputs: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
+        self.subject.resolve_inputs(staged_inputs)
     }
 
     pub fn summary_features(&self) -> BTreeMap<String, Value> {
@@ -310,45 +299,21 @@ pub fn build_orbit_h3_request(
     subject_w: u32,
     subject_h: u32,
 ) -> Result<MinimaxH3Request> {
-    let ref_obj = json!({
-        "width": subject_w,
-        "height": subject_h,
-        "rgb_base64": encode_base64(subject_rgb),
-    });
     let resized = resize_rgb8(subject_rgb, subject_w, subject_h, req.width, req.height);
-    let frame_obj = json!({
-        "width": req.width,
-        "height": req.height,
-        "rgb_base64": encode_base64(&resized),
-    });
-
-    let mut payload = serde_json::Map::new();
-    payload.insert("prompt".into(), json!(plan.caption));
-    payload.insert("images".into(), json!([ref_obj]));
-    payload.insert("width".into(), json!(req.width));
-    payload.insert("height".into(), json!(req.height));
-    payload.insert("num_frames".into(), json!(plan.generated_frames));
-    payload.insert("seed".into(), json!(req.seed));
-    payload.insert("turbo".into(), json!(req.turbo));
-    payload.insert("first_frame".into(), frame_obj.clone());
-    if req.loop_mode == OrbitLoopMode::Pinned {
-        payload.insert("last_frame".into(), frame_obj);
-    }
-    if let Some(ref lora_path) = req.orb360_lora_path {
-        payload.insert(
-            "loras".into(),
-            json!([{ "path": lora_path.to_string_lossy(), "kind": "orb360", "scale": 1.0 }]),
-        );
-    }
-    if let Some(ref hs_path) = req.hidden_states_path {
-        payload.insert(
-            "hidden_states_path".into(),
-            json!(hs_path.to_string_lossy()),
-        );
-    }
-
-    MinimaxH3Request::from_payload(&Value::Object(payload), "generate", &BTreeMap::new())
-        .map_err(Error::Config)
+    MinimaxH3Request::for_orbit(
+        &plan.caption,
+        subject_rgb.to_vec(),
+        subject_w,
+        subject_h,
+        resized,
+        req.width,
+        req.height,
+        plan.generated_frames,
+        req.seed,
+        req.turbo,
+        req.loop_mode == OrbitLoopMode::Pinned,
+        req.orb360_lora_path.clone(),
+    )
 }
 
 /// Serialize an `orb360` LoRA TensorFS checkpoint (e.g. `matlowai/orb360@0.1.1` delivered via
@@ -733,20 +698,26 @@ mod tests {
         assert!(is_orbit_request("minimax-h3", "generate", &json!({"orbit": true})));
         assert!(!is_orbit_request("minimax-h3", "generate", &json!({"prompt": "cat"})));
 
-        // White-backdrop 32x32 subject image.
+        // White-backdrop 32x32 subject image staged via `StagedInputs`.
+        let dir = tempfile::tempdir().unwrap();
         let white_rgb = vec![250u8; 32 * 32 * 3];
+        let subject_png = dir.path().join("statue.png");
+        fs::write(&subject_png, sdxl::png::encode_png_rgb(&white_rgb, 32, 32).unwrap()).unwrap();
+        let mut staged = StagedInputs::empty();
+        staged.insert("subject", subject_png);
         let payload = json!({
-            "subject": {
-                "width": 32,
-                "height": 32,
-                "rgb_base64": encode_base64(&white_rgb),
-            },
+            "subject": "subject",
             "subject_mention": "statue",
             "instructions": "<statue> marble finish",
             "loop_mode": "pinned",
             "seed": 123,
+            // Legacy raw-path fields are ignored (never opened).
+            "orb360_lora": "/etc/passwd",
+            "lora_path": "/etc/passwd",
+            "hidden_states_path": "/etc/passwd",
         });
-        let req = OrbitRequest::from_payload(&payload, "orbit", &BTreeMap::new()).unwrap();
+        let req = OrbitRequest::from_payload(&payload, "orbit", &staged).unwrap();
+        assert!(req.orb360_lora_path.is_none());
         let ((sw, sh, srgb), plan) = prepare_orbit_plan(&req).unwrap();
         assert_eq!((sw, sh), (32, 32));
         assert_eq!(plan.backdrop, OrbitBackdrop::White);
@@ -771,29 +742,40 @@ mod tests {
         assert!(h3_req.last_frame.is_some());
         assert!(h3_req.effective_prompt.contains("ORB360_CW."));
 
+        // Unstaged raw path fails with `input_not_staged`.
+        let mut raw_req = OrbitRequest::from_payload(
+            &json!({"subject": "/etc/passwd"}),
+            "orbit",
+            &StagedInputs::empty(),
+        )
+        .unwrap();
+        let err = raw_req.resolve_inputs(&StagedInputs::empty()).unwrap_err();
+        assert_eq!(err.code(), executor_api::INPUT_NOT_STAGED_CODE);
+
         // Missing subject must be refused loudly.
-        assert!(OrbitRequest::from_payload(&json!({}), "orbit", &BTreeMap::new()).is_err());
+        assert!(OrbitRequest::from_payload(&json!({}), "orbit", &StagedInputs::empty()).is_err());
     }
 
     #[test]
     fn orbit_accepts_calcifer_instructions_references_and_extracts_orb360_lora_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
         let white_rgb = vec![245u8; 16 * 16 * 3];
+        let hero_png = dir.path().join("hero.png");
+        fs::write(&hero_png, sdxl::png::encode_png_rgb(&white_rgb, 16, 16).unwrap()).unwrap();
+        let mut staged = StagedInputs::empty();
+        staged.insert("instructions.references.0.file", hero_png.clone());
         let payload = json!({
             "instructions": {
                 "text": "Smooth studio turn around <hero>",
                 "references": [{
                     "key": "hero",
                     "type": "image",
-                    "file": {
-                        "width": 16,
-                        "height": 16,
-                        "rgb_base64": encode_base64(&white_rgb),
-                    }
+                    "file": "instructions.references.0.file"
                 }]
             },
             "seed": 77
         });
-        let req = OrbitRequest::from_payload(&payload, "orbit", &BTreeMap::new()).unwrap();
+        let req = OrbitRequest::from_payload(&payload, "orbit", &staged).unwrap();
         assert_eq!(req.subject_mention, "hero");
         assert_eq!(req.instructions, "Smooth studio turn around <hero>");
         let ((sw, sh, _), plan) = prepare_orbit_plan(&req).unwrap();
@@ -801,7 +783,6 @@ mod tests {
         assert!(plan.caption.contains("ORB360_CW."));
 
         // Extract synthetic TensorFS `orb360` LoRA checkpoint into valid safetensors bytes.
-        let dir = tempfile::tempdir().unwrap();
         let store = tensorfs::store::Store::open(dir.path()).unwrap();
         let raw_a = vec![0u8; 8 * 4]; // [4, 2] f32
         let ref_a = store.put_bytes(&raw_a).unwrap();
@@ -841,39 +822,35 @@ mod tests {
         assert_eq!(st_bytes.len(), 8 + header_len + raw_a.len());
 
         // Map-shaped `references` with `"image"` and array-shaped with `"id"` (P2-3).
+        let mut map_staged = StagedInputs::empty();
+        map_staged.insert("instructions.references.bust.file", hero_png.clone());
         let map_payload = json!({
             "instructions": {
                 "text": "Turn around <bust>",
                 "references": {
                     "bust": {
                         "type": "image",
-                        "image": {
-                            "width": 16,
-                            "height": 16,
-                            "rgb_base64": encode_base64(&white_rgb),
-                        }
+                        "image": "instructions.references.bust.file"
                     }
                 }
             }
         });
-        let map_req = OrbitRequest::from_payload(&map_payload, "orbit", &BTreeMap::new()).unwrap();
+        let map_req = OrbitRequest::from_payload(&map_payload, "orbit", &map_staged).unwrap();
         assert_eq!(map_req.subject_mention, "bust");
 
+        let mut id_staged = StagedInputs::empty();
+        id_staged.insert("instructions.references.0.file", hero_png);
         let id_payload = json!({
             "instructions": {
                 "text": "Turn around <vase>",
                 "references": [{
                     "id": "vase",
                     "type": "image",
-                    "file": {
-                        "width": 16,
-                        "height": 16,
-                        "rgb_base64": encode_base64(&white_rgb),
-                    }
+                    "file": "instructions.references.0.file"
                 }]
             }
         });
-        let id_req = OrbitRequest::from_payload(&id_payload, "orbit", &BTreeMap::new()).unwrap();
+        let id_req = OrbitRequest::from_payload(&id_payload, "orbit", &id_staged).unwrap();
         assert_eq!(id_req.subject_mention, "vase");
 
         // Duplicate tensor key in orb360 checkpoint is rejected loudly at header construction (P2-3).

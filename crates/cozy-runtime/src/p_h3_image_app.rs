@@ -50,9 +50,9 @@ use crate::llm_client::{
     resolve_p_h3_image_hidden_states_cached, resolve_p_h3_image_upsampler_caption,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, encode_rgb_with_format,
-    is_vram_oom_error, maybe_preserve_edit_rgb8_masked, parse_reference_role_field,
-    reclaim_vram_for_vae_decode, record_edit_reference_index,
+    ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, StagedInputError, StagedInputs,
+    encode_rgb_with_format, is_vram_oom_error, maybe_preserve_edit_rgb8_masked,
+    parse_reference_role_field, reclaim_vram_for_vae_decode, record_edit_reference_index,
 };
 use crate::server::{GeneratedImage, GenerationParams, send_progress_frame, send_stage_frame};
 use crate::warm_cache::WarmRunnerKey;
@@ -96,7 +96,6 @@ pub struct PH3ImageRequest {
     pub seed: u64,
     pub num_images: u32,
     pub output_format: ImageFormat,
-    pub hidden_states_path: Option<PathBuf>,
 }
 
 /// Optional lazy `PrunaAI/P-Image-OSS` Qwen3.5-9B `prompt_upsampler` (`generate.models.expander`
@@ -220,7 +219,7 @@ impl PH3ImageRequest {
     pub fn from_payload(
         payload: &Value,
         entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let empty = serde_json::Map::new();
         let obj = match payload {
@@ -233,7 +232,7 @@ impl PH3ImageRequest {
         let upscale = entrypoint.to_ascii_lowercase().contains("upscale")
             || obj.get("upscale").and_then(Value::as_bool).unwrap_or(false);
 
-        let mut extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let mut extracted_prompt = crate::media_io::extract_prompt_and_references(obj, staged)?;
         let raw_prompt = if upscale && extracted_prompt.text.trim().is_empty() {
             PH3_IMAGE_UPSCALE_PROMPT.to_owned()
         } else {
@@ -369,7 +368,7 @@ impl PH3ImageRequest {
                 record_edit_reference_index(&mut edit_idx, idx, role)?;
                 references.push(ImageInputSource::from_json(
                     item,
-                    inputs_map,
+                    staged,
                     &format!("pictures[{i}]"),
                 )?);
                 reference_keys.push(key);
@@ -390,7 +389,7 @@ impl PH3ImageRequest {
         {
             let role = parse_reference_role_field(single)?;
             found_edit_target = role == ReferenceRole::Edit;
-            references.push(ImageInputSource::from_json(single, inputs_map, "image")?);
+            references.push(ImageInputSource::from_json(single, staged, "image")?);
         } else if !extracted_prompt.image_references.is_empty() {
             if extracted_prompt.image_references.len() > PH3_IMAGE_MAX_PICTURES {
                 return Err(format!(
@@ -451,12 +450,6 @@ impl PH3ImageRequest {
             );
         }
 
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-
         let edit_frame = EditFrame::parse_field(obj)?;
 
         Ok(Self {
@@ -475,14 +468,17 @@ impl PH3ImageRequest {
             seed,
             num_images,
             output_format,
-            hidden_states_path,
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         for r in &mut self.references {
-            r.resolve_inputs(inputs_map);
+            r.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 
     pub(crate) fn to_generation_params(&self) -> GenerationParams {
@@ -771,7 +767,6 @@ fn maybe_expand_p_h3_image_prompt(
     if !req.prompt_upsampling
         || req.upscale
         || req.prompt.trim().is_empty()
-        || req.hidden_states_path.is_some()
         || is_ph3_edit_prompt(&req.prompt)
     {
         return Ok(None);
@@ -930,7 +925,6 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
     if req.prompt_upsampling
         && !req.upscale
         && !req.prompt.trim().is_empty()
-        && req.hidden_states_path.is_none()
         && expander_slot.is_some()
     {
         let _ = send_stage_frame(writer, request_id, "expanding prompt");
@@ -1005,7 +999,7 @@ pub(crate) fn execute_p_h3_image_with_components<W: Write + Send>(
         Some(&vae_ctx),
         llm_cfg,
         llm_cache,
-        req.hidden_states_path.as_deref(),
+        None,
     )?;
 
     // 3. Encode reference pictures via shared `H3VaeEncoder` (`ENCODE_SEED = 42`, FP16 round-trip),
@@ -1571,7 +1565,7 @@ mod tests {
         let req_default_sq = PH3ImageRequest::from_payload(
             &json!({"prompt": "cobalt glass teapot"}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(req_default_sq.megapixels, 4.0);
@@ -1581,7 +1575,7 @@ mod tests {
         let req_default_16_9 = PH3ImageRequest::from_payload(
             &json!({"prompt": "cobalt glass teapot", "aspect_ratio": "16:9"}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(req_default_16_9.megapixels, 4.0);
@@ -1591,9 +1585,9 @@ mod tests {
         );
 
         let req_up_default = PH3ImageRequest::from_payload(
-            &json!({"image": {"data_uri": "data:image/png;base64,AA=="}}),
+            &json!({"image": "img_ref"}),
             "upscale",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(req_up_default.upscale);
@@ -1603,7 +1597,7 @@ mod tests {
         let req_8mp = PH3ImageRequest::from_payload(
             &json!({"prompt": "cobalt glass teapot", "aspect_ratio": "16:9", "megapixels": 8.0}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!((req_8mp.width, req_8mp.height), (3872, 2176));
@@ -1613,12 +1607,12 @@ mod tests {
             PH3ImageRequest::from_payload(
                 &json!({"megapixels": 0.5}),
                 "generate",
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );
         assert!(
-            PH3ImageRequest::from_payload(&json!({}), "upscale", &BTreeMap::new()).is_err()
+            PH3ImageRequest::from_payload(&json!({}), "upscale", &StagedInputs::empty()).is_err()
         );
 
         // 2. End-to-end 8-step CPU pipeline + mock `cozy-llama` Qwen3-VL-4B + FP32 TextConnector
@@ -1743,7 +1737,6 @@ mod tests {
             seed: 11,
             num_images: 1,
             output_format: ImageFormat::Png,
-            hidden_states_path: None,
         };
         let mut sink = Vec::new();
         let (images, rewritten, cancelled, _peak) = execute_p_h3_image_with_components(
@@ -1966,7 +1959,7 @@ mod tests {
             explicit_dimensions: true,
             megapixels: 16.0,
             aspect_ratio: Some("1:1".into()),
-            references: vec![ImageInputSource::Path(src_webp_path)],
+            references: vec![ImageInputSource::Staged(src_webp_path)],
             has_edit_target: false,
             edit_frame: None,
             prompt_upsampling: false,
@@ -1975,7 +1968,6 @@ mod tests {
             seed: 19,
             num_images: 1,
             output_format: ImageFormat::Png,
-            hidden_states_path: None,
         };
         let mut sink = Vec::new();
         let (images, rewritten, cancelled, _peak) = execute_p_h3_image_with_components(
@@ -2120,7 +2112,6 @@ mod tests {
             seed: 23,
             num_images: 1,
             output_format: ImageFormat::Png,
-            hidden_states_path: None,
         };
         let mut sink = Vec::new();
         let (images, rewritten, cancelled, _peak) = execute_p_h3_image_with_components(
@@ -2163,7 +2154,7 @@ mod tests {
 
     #[test]
     fn ph3_image_rewrites_mentions_enforces_max_pictures_and_inherits_aspect_ratio() {
-        let mut inputs = BTreeMap::new();
+        let mut inputs = StagedInputs::empty();
         for i in 0..9 {
             inputs.insert(format!("in{i}"), PathBuf::from(format!("/tmp/ref_{i}.png")));
         }
@@ -2174,8 +2165,8 @@ mod tests {
                 "instructions": {
                     "text": "put <hero.1> next to <castle> while keeping <hero.1> smiling",
                     "references": [
-                        {"key": "hero.1", "type": "image", "input": "in0"},
-                        {"key": "castle", "type": "image", "input": "in1"}
+                        {"key": "hero.1", "type": "image", "file": "in0"},
+                        {"key": "castle", "type": "image", "file": "in1"}
                     ]
                 },
                 "megapixels": 8.0
@@ -2405,7 +2396,7 @@ mod tests {
         let def = PH3ImageRequest::from_payload(
             &json!({"prompt": "a lantern"}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(!def.prompt_upsampling);
@@ -2414,7 +2405,7 @@ mod tests {
         let null_val = PH3ImageRequest::from_payload(
             &json!({"prompt": "a lantern", "prompt_upsampling": null}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(!null_val.prompt_upsampling);
@@ -2422,7 +2413,7 @@ mod tests {
         let off = PH3ImageRequest::from_payload(
             &json!({"prompt": "a lantern", "prompt_upsampling": false}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(!off.prompt_upsampling);
@@ -2430,7 +2421,7 @@ mod tests {
         let on = PH3ImageRequest::from_payload(
             &json!({"prompt": "a lantern", "prompt_upsampling": true}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert!(on.prompt_upsampling);
@@ -2440,7 +2431,7 @@ mod tests {
             PH3ImageRequest::from_payload(
                 &json!({"prompt": "a lantern", "prompt_upsampling": "on"}),
                 "generate",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -2448,7 +2439,7 @@ mod tests {
             PH3ImageRequest::from_payload(
                 &json!({"image": "a.png", "prompt_upsampling": true}),
                 "upscale",
-                &BTreeMap::new(),
+                &StagedInputs::empty(),
             )
             .is_err()
         );
@@ -2460,7 +2451,7 @@ mod tests {
                 "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}
             }),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(

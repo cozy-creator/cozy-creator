@@ -39,9 +39,10 @@ use crate::llm_client::{
     SharedLlmClientCache, resolve_minimax_h3_image_expander_caption,
 };
 use crate::media_io::{
-    ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, decode_with_vram_guard_and_retry,
-    encode_rgb_with_format, maybe_preserve_edit_rgb8_masked, parse_reference_role_field,
-    query_engine_free_vram, reclaim_vram_for_vae_decode, record_edit_reference_index,
+    ImageFormat, ImageInputSource, IpcStepCallbacks, ReferenceRole, StagedInputError, StagedInputs,
+    decode_with_vram_guard_and_retry, encode_rgb_with_format, maybe_preserve_edit_rgb8_masked,
+    parse_reference_role_field, query_engine_free_vram, reclaim_vram_for_vae_decode,
+    record_edit_reference_index,
 };
 #[cfg(test)]
 use crate::media_io::is_vram_oom_error;
@@ -129,7 +130,6 @@ pub struct MinimaxH3ImageRequest {
     pub seed: u64,
     pub num_images: u32,
     pub output_format: ImageFormat,
-    pub hidden_states_path: Option<PathBuf>,
 }
 
 /// Optional lazy `MiniMax-H3-Image-PE` (`generate.models.expander`) binding plus its
@@ -263,7 +263,7 @@ impl MinimaxH3ImageRequest {
     pub fn from_payload(
         payload: &Value,
         _entrypoint: &str,
-        inputs_map: &BTreeMap<String, PathBuf>,
+        staged: &StagedInputs,
     ) -> std::result::Result<Self, String> {
         let empty = serde_json::Map::new();
         let obj = match payload {
@@ -273,7 +273,7 @@ impl MinimaxH3ImageRequest {
         };
         let canonical = MinimaxH3ImageConfig::canonical();
 
-        let mut extracted_prompt = crate::media_io::extract_prompt_and_references(obj, inputs_map)?;
+        let mut extracted_prompt = crate::media_io::extract_prompt_and_references(obj, staged)?;
         let raw_prompt = extracted_prompt.text.clone();
 
         let megapixels = match obj.get("megapixels").filter(|v| !v.is_null()) {
@@ -382,7 +382,7 @@ impl MinimaxH3ImageRequest {
                 record_edit_reference_index(&mut edit_idx, idx, role)?;
                 references.push(ImageInputSource::from_json(
                     item,
-                    inputs_map,
+                    staged,
                     &format!("pictures[{i}]"),
                 )?);
                 reference_keys.push(key);
@@ -399,7 +399,7 @@ impl MinimaxH3ImageRequest {
         } else if let Some(single) = obj.get("image").filter(|v| !v.is_null()) {
             let role = parse_reference_role_field(single)?;
             has_edit_target = role == ReferenceRole::Edit;
-            references.push(ImageInputSource::from_json(single, inputs_map, "image")?);
+            references.push(ImageInputSource::from_json(single, staged, "image")?);
         } else if !extracted_prompt.image_references.is_empty() {
             if extracted_prompt.image_references.len() > H3_IMAGE_MAX_PICTURES {
                 return Err(format!(
@@ -450,11 +450,6 @@ impl MinimaxH3ImageRequest {
             None => ImageFormat::Webp,
         };
 
-        let hidden_states_path = obj
-            .get("hidden_states_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
         let edit_frame = EditFrame::parse_field(obj)?;
 
         Ok(Self {
@@ -471,14 +466,17 @@ impl MinimaxH3ImageRequest {
             seed,
             num_images,
             output_format,
-            hidden_states_path,
         })
     }
 
-    pub fn resolve_inputs(&mut self, inputs_map: &BTreeMap<String, PathBuf>) {
+    pub fn resolve_inputs(
+        &mut self,
+        staged: &StagedInputs,
+    ) -> std::result::Result<(), StagedInputError> {
         for r in &mut self.references {
-            r.resolve_inputs(inputs_map);
+            r.resolve_inputs(staged)?;
         }
+        Ok(())
     }
 
     pub(crate) fn to_generation_params(&self) -> GenerationParams {
@@ -597,7 +595,7 @@ fn maybe_expand_minimax_h3_image_prompt(
     expander_slot: Option<&H3ImageExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
 ) -> Result<Option<H3ImageExpansion>> {
-    if !req.prompt_upsampling || req.prompt.trim().is_empty() || req.hidden_states_path.is_some() {
+    if !req.prompt_upsampling || req.prompt.trim().is_empty() {
         return Ok(None);
     }
     let Some(slot) = expander_slot else {
@@ -813,7 +811,6 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
     // 1b. Optionally expand the prompt via MiniMax-H3-Image-PE (`prompt_upsampling: true`).
     if req.prompt_upsampling
         && !req.prompt.trim().is_empty()
-        && req.hidden_states_path.is_none()
         && expander_slot.is_some()
     {
         let _ = send_stage_frame(writer, request_id, "expanding prompt");
@@ -866,7 +863,7 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
         cfg.dit.text_dim as usize,
         llm_cfg,
         llm_cache,
-        req.hidden_states_path.as_deref(),
+        None,
         |stage| {
             let _ = send_stage_frame(writer, request_id, stage);
         },
@@ -1541,7 +1538,7 @@ mod tests {
         let req_default = MinimaxH3ImageRequest::from_payload(
             &json!({"prompt": "emerald teapot"}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(req_default.megapixels, 4.0);
@@ -1550,7 +1547,7 @@ mod tests {
         let req_default_16_9 = MinimaxH3ImageRequest::from_payload(
             &json!({"prompt": "emerald teapot", "aspect_ratio": "16:9"}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(req_default_16_9.megapixels, 4.0);
@@ -1559,7 +1556,7 @@ mod tests {
         let req_16mp = MinimaxH3ImageRequest::from_payload(
             &json!({"prompt": "emerald teapot", "aspect_ratio": "16:9", "megapixels": 16.0}),
             "generate",
-            &BTreeMap::new(),
+            &StagedInputs::empty(),
         )
         .unwrap();
         assert_eq!(req_16mp.megapixels, 16.0);
@@ -1568,7 +1565,7 @@ mod tests {
             MinimaxH3ImageRequest::from_payload(
                 &json!({"megapixels": 2.0}),
                 "generate",
-                &BTreeMap::new()
+                &StagedInputs::empty()
             )
             .is_err()
         );
@@ -1678,7 +1675,6 @@ mod tests {
             seed: 9,
             num_images: 1,
             output_format: ImageFormat::Png,
-            hidden_states_path: None,
         };
         let mut sink = Vec::new();
         let (images, rewritten, cancelled, _peak) = execute_minimax_h3_image_with_components(
@@ -1884,7 +1880,6 @@ mod tests {
             seed: 5,
             num_images: 1,
             output_format: ImageFormat::Png,
-            hidden_states_path: None,
         };
         let mut sink = Vec::new();
         let (images, _rewritten, cancelled, _peak) = execute_minimax_h3_image_with_components(
@@ -1928,17 +1923,17 @@ mod tests {
 
     #[test]
     fn minimax_h3_image_rewrites_mentions_and_inherits_picture_1_aspect_ratio() {
-        let mut inputs = BTreeMap::new();
-        inputs.insert("in0".into(), PathBuf::from("/tmp/portrait.png"));
-        inputs.insert("in1".into(), PathBuf::from("/tmp/jacket.png"));
+        let mut inputs = StagedInputs::empty();
+        inputs.insert("in0", PathBuf::from("/tmp/portrait.png"));
+        inputs.insert("in1", PathBuf::from("/tmp/jacket.png"));
 
         let req = MinimaxH3ImageRequest::from_payload(
             &json!({
                 "instructions": {
                     "text": "dress <model.1> in <jacket> on a rooftop",
                     "references": [
-                        {"key": "model.1", "type": "image", "input": "in0"},
-                        {"key": "jacket", "type": "image", "input": "in1"}
+                        {"key": "model.1", "type": "image", "file": "in0"},
+                        {"key": "jacket", "type": "image", "file": "in1"}
                     ]
                 },
                 "megapixels": 16.0
@@ -2306,7 +2301,6 @@ mod tests {
             seed: 42,
             num_images: 1,
             output_format: ImageFormat::Png,
-            hidden_states_path: None,
         };
         let cache = SharedLlmClientCache::new();
         let mut sink = Vec::new();
@@ -2480,7 +2474,6 @@ mod tests {
             seed: 42,
             num_images: 1,
             output_format: ImageFormat::Png,
-            hidden_states_path: None,
         };
         let (canvas, mask) =
             apply_explicit_h3_image_edit_frame(&plain_edit_req, &mut plain_edit_refs, H3_IMAGE_GRID)
