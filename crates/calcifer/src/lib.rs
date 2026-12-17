@@ -757,16 +757,25 @@ impl Calcifer {
 
     /// A project run that settled and owes no output stops holding its project open: its route goes, and the project closes
     /// once nothing else holds it (a later run, request or view opens it again).
-    /// A run of `project` that still writes into it (cl-1060): its driver going (settling, its log and journal rows, what stays on
-    /// its machine) or its exporter moving its outputs, latents among them, into the project (`export_moving`). The project's vault
-    /// clock and every lock wait for it; an exporter that stalls stops holding them.
+    /// A run of `project` that still writes into it (cl-1060, cl-1374): its driver going
+    /// (settling, its log and journal rows, what stays on its machine) or its exporter active.
     pub(crate) fn writing_into(&self, project: &str) -> Option<RunId> {
-        self.routed(project).into_iter().find(|id| (lock(&self.driving).contains(id) && !lock(&self.let_go).contains(id)) || self.export_moving(id))
+        self.routed(project)
+            .into_iter()
+            .find(|id| (lock(&self.driving).contains(id) && !lock(&self.let_go).contains(id)) || self.exporting(id))
     }
 
-    /// A run of `project` whose exporter is moving its outputs into it (`writing_into` without the drivers, cl-1082).
+    /// A run of `project` whose exporter is active (`writing_into` without the drivers, cl-1082, cl-1374).
     pub(crate) fn exporting_into(&self, project: &str) -> Option<RunId> {
-        self.routed(project).into_iter().find(|id| self.export_moving(id))
+        self.routed(project).into_iter().find(|id| self.exporting(id))
+    }
+
+    /// Stops every active exporter currently routed to `project`, leaving outputs owed (`cl-1374` §6).
+    pub(crate) fn stop_project_exports(&self, project: &str) {
+        let ids: Vec<RunId> = self.routed(project).into_iter().filter(|id| self.exporting(id)).collect();
+        if !ids.is_empty() {
+            self.end_exports_of(&ids);
+        }
     }
 
     /// Run `id`'s driver task going, until the returned guard drops with it (cl-1060).

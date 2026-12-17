@@ -76,6 +76,7 @@ pub(crate) struct Owed {
     pub index: u32,
     pub length: u64,
     pub moved: u64,
+    pub digest: String,
 }
 
 impl std::fmt::Display for Owed {
@@ -103,11 +104,9 @@ pub(crate) struct Exports {
     arriving: Mutex<HashMap<RunId, (String, std::collections::VecDeque<(Instant, u64)>)>>,
     /// Each machine's bytes a second into here, as its last exports of a MiB or more came (cl-921: a run's time left counts its results).
     rates: Mutex<HashMap<String, f64>>,
-    /// Each exporter's bytes in place as last seen, and since when (cl-1060): whether it still moves them.
-    seen: Mutex<HashMap<RunId, (u64, Instant)>>,
-    /// Each exporter's task: a lock that goes on past a stalled one ends it, and with it its open files in the project.
+    /// Each exporter's task: a lock stops it cleanly after its write batch in flight, leaving outputs owed (`cl-1374`).
     tasks: Mutex<HashMap<RunId, tokio::task::AbortHandle>>,
-    /// Terminal remote runs whose artifacts Calcifer already requested to purge (`DELETE /v1/runs/{id}/artifacts`).
+    /// Terminal remote runs whose artifacts Calcifer already marked saved (`POST /v1/outputs/saved`).
     purged: Mutex<std::collections::HashSet<RunId>>,
 }
 
@@ -115,7 +114,7 @@ pub(crate) struct Exports {
 pub(crate) const ARRIVING: &str = "downloading the result";
 
 /// Why an export stopped short.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Failure {
     /// A newer revision is recorded: that one is exported instead.
     Superseded,
@@ -155,7 +154,6 @@ impl Calcifer {
         lock(&self.exports.moving).retain(|(id,..),_|!ids.contains(id.as_str()));
         lock(&self.exports.arriving).retain(|id,_|!ids.contains(id.as_str()));
         lock(&self.exports.runs).retain(|id,wake| { if ids.contains(id.as_str()) { wake.notify_waiters(); false } else { true } });
-        lock(&self.exports.seen).retain(|id, _| !ids.contains(id.as_str()));
         lock(&self.exports.tasks).retain(|id, task| { if ids.contains(id.as_str()) { task.abort(); false } else { true } });
         lock(&self.exports.purged).retain(|id| !ids.contains(id.as_str()));
     }
@@ -213,8 +211,8 @@ impl Calcifer {
         tasks.spawn(task);
     }
 
-    /// Ends these runs' exporters (cl-1060), for a lock that cuts a save gone silent: each stops at its next write batch, which the
-    /// lock's turn holds off.
+    /// Stops these runs' exporters cleanly (`cl-1374` §6): each stops without deleting `.part`/`.held`
+    /// or failing any run, leaving outputs owed to resume at the next unlock.
     pub(crate) fn end_exports_of(&self, ids: &[RunId]) {
         self.retire_exports(&ids.iter().map(|id| id.to_string()).collect());
     }
@@ -222,42 +220,6 @@ impl Calcifer {
     /// Whether the run's exporter goes on.
     pub(super) fn exporting(&self, id: &RunId) -> bool {
         lock(&self.exports.runs).contains_key(id)
-    }
-
-    /// Its exports' bytes in place now, over every item in flight.
-    fn bytes_in_place(&self, id: &RunId) -> u64 {
-        lock(&self.exports.moving).iter().filter(|((run, ..), _)| run == id).map(|(_, (moved, _))| moved.load(Ordering::Relaxed)).sum()
-    }
-
-    /// An item of `id` landed (cl-1060): progress, as bytes past its high-water mark are; the mark starts again from what's left.
-    fn landed_progress(&self, id: &RunId) {
-        let left = self.bytes_in_place(id);
-        if let Some(seen) = lock(&self.exports.seen).get_mut(id) { *seen = (left, Instant::now()); }
-    }
-
-    /// Whether the run's exporter still moves its outputs into its project (cl-1060): bytes in place past their high-water mark, or
-    /// an item landed, within `EXPORT_SILENCE` (a new exporter has that long to start). Nothing else counts: an attempt that
-    /// starts again with nothing moved, a wake, a retry. One that stalls holds no vault open: its outputs stay owed.
-    pub(super) fn export_moving(&self, id: &RunId) -> bool {
-        self.export_moved_within(id, EXPORT_SILENCE)
-    }
-
-    /// The run's save judged anew from now (cl-1064): its machine came back after a long silence, which counts against it no more.
-    pub(super) fn export_fresh(&self, id: &RunId) {
-        let in_place = self.bytes_in_place(id);
-        lock(&self.exports.seen).insert(id.clone(), (in_place, Instant::now()));
-    }
-
-    /// Whether the run's exporter moved its outputs within `within` (`export_moving`'s test, by another silence): a lock that found
-    /// local not answering still lets a save from it land while its bytes come (cl-1064).
-    pub(super) fn export_moved_within(&self, id: &RunId, within: std::time::Duration) -> bool {
-        if !self.exporting(id) { return false; }
-        let in_place = self.bytes_in_place(id);
-        let now = Instant::now();
-        let mut seen = lock(&self.exports.seen);
-        let mark = seen.entry(id.clone()).or_insert((in_place, now));
-        if in_place > mark.0 { *mark = (in_place, now); }
-        now.duration_since(mark.1) < within
     }
 
     /// Starts the run's exporter, or wakes it.
@@ -270,8 +232,6 @@ impl Calcifer {
             }
             let wake = Arc::new(Notify::new());
             runs.insert(id.clone(), wake.clone());
-            // A new exporter has `EXPORT_SILENCE` to move its first bytes; one started again keeps its run's mark (cl-1060).
-            lock(&self.exports.seen).entry(id.clone()).or_insert((0, Instant::now()));
             wake
         };
         let (me, run) = (self.clone(), id.clone());
@@ -280,7 +240,6 @@ impl Calcifer {
         if self.closed() {
             drop(tasks);
             lock(&self.exports.runs).remove(id);
-            lock(&self.exports.seen).remove(id);
             return;
         }
         while tasks.try_join_next().is_some() {}
@@ -400,7 +359,9 @@ impl Calcifer {
                 }
             };
             // A job of Calcifer's lands nothing on this computer (cl-1028): what it made stays where it went (a checkpoint, the Hub).
+            // Auto-mark its remote outputs saved so `cozy machine end` never hangs waiting for internal/ephemeral runs (`cl-1374`).
             if run.project_root.is_none() {
+                self.mark_ephemeral_outputs_saved(&run, &items);
                 for item in &items {
                     let _ = self.with_run_store(id.as_str(), |store| store.export_failed(id.as_str(), &item.name, item.index, item.rev, "a job lands nothing here"));
                 }
@@ -506,7 +467,6 @@ impl Calcifer {
             Ok(None) => {
                 runs.remove(id);
                 lock(&self.exports.appended).retain(|(run, ..), _| run != id);
-                lock(&self.exports.seen).remove(id);
                 lock(&self.exports.tasks).remove(id);
             }
             // Its project closed: the exporter ends, and the project's next opening starts another.
@@ -542,14 +502,17 @@ impl Calcifer {
             return;
         };
         let sent_id = row.sent_id().as_str().to_owned();
+        let ephemeral = row.project_root.is_none() || is_ephemeral_target(&row.target);
         let marks: Vec<v1::SavedOutputMark> = record
             .output
             .into_iter()
             .filter_map(|o| {
-                let path = o.path?;
                 let sha256 = o.sha256?;
-                if !path.exists() {
-                    return None;
+                if !ephemeral {
+                    let path = o.path?;
+                    if !path.exists() {
+                        return None;
+                    }
                 }
                 Some(v1::SavedOutputMark {
                     digest: sha256.to_string(),
@@ -639,6 +602,44 @@ impl Calcifer {
         });
     }
 
+    /// Auto-marks remote outputs of internal/ephemeral Calcifer runs (`project_root.is_none()`,
+    /// VLM, prompt rewrites, router, inline reads) as saved on their machine so `cozy machine end`
+    /// never hangs forever waiting for them (`cl-1374` §5).
+    fn mark_ephemeral_outputs_saved(&self, row: &RunRow, items: &[OutputRow]) {
+        let Some(machine_name) = row.machine.as_deref() else {
+            return;
+        };
+        if machine_name == "local" {
+            return;
+        }
+        let sent_id = row.sent_id().as_str().to_owned();
+        let marks: Vec<v1::SavedOutputMark> = items
+            .iter()
+            .filter(|item| !item.digest.is_empty())
+            .map(|item| v1::SavedOutputMark {
+                digest: item.digest.clone(),
+                run_id: sent_id.clone(),
+                output: item.name.clone(),
+            })
+            .collect();
+        if marks.is_empty() {
+            return;
+        }
+        let Ok((machine, Some(link), _, _)) = self.machine(machine_name) else {
+            return;
+        };
+        if machine.state == MachineState::Ended {
+            return;
+        }
+        let req = v1::SavedOutputsRequest { outputs: marks };
+        let row = row.clone();
+        self.spawn_task(async move {
+            if let Err(error) = link.mark_outputs_saved(&req).await {
+                export_warning(&row, format_args!("marking ephemeral outputs saved failed: {error}"));
+            }
+        });
+    }
+
     /// The run's machine's connection, whose bulk lanes read; `changed` is told when the
     /// machine changes.
     async fn reach(
@@ -706,11 +707,33 @@ impl Calcifer {
                 Failure::Again(format!("couldn't create {}: {e}", out_dir.display()))
             })?;
             let staged = if item.media_type == tree::MEDIA {
-                fetch_tree(link, &target, item, &dest, &moved, &gate).await?
+                match fetch_tree(link, &target, item, &dest, &moved, &gate).await {
+                    Ok(staged) => staged,
+                    Err(Failure::Lost { code: "output_gone", why })
+                        if run.machine.as_deref() == Some("local") =>
+                    {
+                        match resume_tree_from_vault_objects(&gate, item, &dest, &moved).await? {
+                            Some(staged) => staged,
+                            None => return Err(Failure::Lost { code: "output_gone", why }),
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             } else {
                 let appended = (run.id.clone(), item_id(run.number, item), item.rev);
                 let appended = lock(&self.exports.appended).get(&appended).copied();
-                fetch_file(link, &target, item, &dest, appended, &moved, &gate).await?
+                match fetch_file(link, &target, item, &dest, appended, &moved, &gate).await {
+                    Ok(staged) => staged,
+                    Err(Failure::Lost { code: "output_gone", why })
+                        if run.machine.as_deref() == Some("local") =>
+                    {
+                        match resume_file_from_vault_objects(&gate, item, &dest, appended, &moved).await? {
+                            Some(staged) => staged,
+                            None => return Err(Failure::Lost { code: "output_gone", why }),
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             let measured = self.measured(item, &staged).await;
             let _batch = batch(&gate).await.map_err(Failure::Again)?;
@@ -765,7 +788,6 @@ impl Calcifer {
             }
         };
         lock(&self.exports.moving).remove(&key);
-        if done.is_ok() { self.landed_progress(&run.id); }
         if done.is_ok()
             && let Some(machine) = &run.machine
         {
@@ -840,6 +862,7 @@ impl Calcifer {
                 index,
                 length: owed.length,
                 moved,
+                digest: owed.digest,
             }
         });
         Ok(owed.collect())
@@ -1277,23 +1300,323 @@ fn remove(path: &Path) {
 }
 
 
-/// How long an exporter may move no byte past its high-water mark and land no item, and still count as saving (cl-1060): a lock
-/// waits that long on it before it cuts it. Progress is counted per chunk written (one body read's bytes, never a whole file) and
-/// at each landing. It can misjudge a writer that moves nothing for this long on a slow or busy disk, or one checking or measuring a
-/// very large file it fetched; a lock then cuts it: a remote machine's output stays owed and is saved at the next unlock, a local
-/// one is recorded not saved, its run failed and the lock's answer saying so.
-pub(crate) const EXPORT_SILENCE: std::time::Duration = std::time::Duration::from_secs(20);
+/// Whether `target` is an internal/ephemeral tool (VLM `_/qwen4/ask`, `_/qwen4/caption`,
+/// `_/qwen3/ask`, `_/qwen3/caption`, or checkpoint-only `quantize`) whose outputs must never
+/// block `cozy machine end` (`cl-1374`).
+pub(crate) fn is_ephemeral_target(target: &str) -> bool {
+    let base = target.split('@').next().unwrap_or(target);
+    let base = base.strip_prefix("_/").unwrap_or(base);
+    matches!(
+        base,
+        "qwen4/ask" | "qwen4/caption" | "qwen3/ask" | "qwen3/caption"
+    ) || base.ends_with("/quantize")
+}
 
-/// An ended save's half-written files in its project (cl-1060): none is seen half-written, and the next unlock fetches the outputs
-/// whole.
-pub(crate) fn drop_partials(run: &RunRow, owed: &[OutputRow]) {
-    let Ok(out_dir) = crate::project::vault::resolve_path(&run.out_dir) else { return };
-    for item in owed {
-        let dest = out_dir.join(file_name(run.number, &item.name, item.index, &item.media_type));
-        remove(&suffixed(&dest, ".part"));
-        remove(&suffixed(&dest, HELD));
-        remove(&suffixed(&dest, ".manifest.part"));
+#[derive(Deserialize)]
+struct VaultPartEntry {
+    sha256: String,
+    length: u64,
+}
+
+/// Resolves the vault view's `.vault-machine/objects` directory for a local project run.
+fn vault_machine_area(gate: &Option<crate::project::RunOwner>) -> Option<PathBuf> {
+    let owner = gate.as_ref()?;
+    let view = crate::project::vault::resolve_path(owner.root()).ok()?;
+    let area = view.join(".vault-machine");
+    area.join("objects").is_dir().then_some(area)
+}
+
+/// Resolves one or more object files in `.vault-machine/objects` for `digest`/`length`,
+/// supporting both single-object outputs and multi-part outputs recorded in `.vault-machine/parts/`.
+fn resolve_vault_object_sources(
+    area: &Path,
+    digest: &str,
+    length: u64,
+) -> Option<Vec<(PathBuf, u64)>> {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
+    let store = tensorfs::store::Store::open(area.join("objects")).ok()?;
+    let single = tensorfs::format::ObjectRef {
+        sha256: hex.to_owned(),
+        length,
+    };
+    if let Ok(path) = store.path(&single)
+        && path.is_file()
+    {
+        return Some(vec![(path, length)]);
+    }
+    let manifest_path = area.join("parts").join(format!("{hex}.json"));
+    let raw = std::fs::read(&manifest_path).ok()?;
+    let entries: Vec<VaultPartEntry> = serde_json::from_slice(&raw).ok()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut sources = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let obj = tensorfs::format::ObjectRef {
+            sha256: entry.sha256,
+            length: entry.length,
+        };
+        let path = store.path(&obj).ok()?;
+        if !path.is_file() {
+            return None;
+        }
+        total = total.checked_add(entry.length)?;
+        sources.push((path, entry.length));
+    }
+    (total == length).then_some(sources)
+}
+
+/// Copies the missing byte stretches `[start, end)` from `sources` (concatenated object files)
+/// into `part`, holding `batch(gate)` around each write batch and recording progress in `.part.held`
+/// so a subsequent vault lock mid-resume leaves `.part`/`.part.held` intact (`cl-1374` §6).
+async fn copy_missing_stretches_from_sources(
+    sources: &[(PathBuf, u64)],
+    held: &[(u64, u64)],
+    length: u64,
+    part: &Path,
+    journal: Option<&Path>,
+    moved: &Arc<AtomicU64>,
+    gate: &Option<crate::project::RunOwner>,
+) -> Result<(), Failure> {
+    use tokio::io::AsyncReadExt as _;
+    let missing = v1::missing(held, length);
+    let unwritable = |e: std::io::Error| {
+        Failure::Again(format!("couldn't write {}: {e}", part.display()))
+    };
+    let mut dest_file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(part)
+        .await
+        .map_err(unwritable)?;
+    let mut buf = vec![0u8; WRITE_BUFFER_BYTES];
+    for (start, end) in missing {
+        let at = Arc::new(AtomicU64::new(start));
+        let _stretch = Stretch {
+            journal: journal.map(Path::to_owned),
+            first: start,
+            at: at.clone(),
+        };
+        dest_file
+            .seek(SeekFrom::Start(start))
+            .await
+            .map_err(unwritable)?;
+        let mut cursor = start;
+        let mut src_offset = 0u64;
+        for (src_path, src_len) in sources {
+            let src_end = src_offset + *src_len;
+            if cursor >= end {
+                break;
+            }
+            if cursor >= src_end {
+                src_offset = src_end;
+                continue;
+            }
+            let local_start = cursor - src_offset;
+            let take_end = end.min(src_end);
+            let mut src_file = tokio::fs::File::open(src_path).await.map_err(|e| {
+                Failure::Again(format!("couldn't read {}: {e}", src_path.display()))
+            })?;
+            src_file
+                .seek(SeekFrom::Start(local_start))
+                .await
+                .map_err(|e| Failure::Again(format!("couldn't seek {}: {e}", src_path.display())))?;
+            while cursor < take_end {
+                let want = usize::try_from(take_end - cursor)
+                    .unwrap_or(buf.len())
+                    .min(buf.len());
+                let n = src_file.read(&mut buf[..want]).await.map_err(|e| {
+                    Failure::Again(format!("couldn't read {}: {e}", src_path.display()))
+                })?;
+                if n == 0 {
+                    return Err(Failure::Wrong("vault object ended early".into()));
+                }
+                let write_batch = batch(gate).await.map_err(Failure::Again)?;
+                dest_file
+                    .write_all(&buf[..n])
+                    .await
+                    .map_err(unwritable)?;
+                dest_file.flush().await.map_err(unwritable)?;
+                drop(write_batch);
+                cursor += n as u64;
+                at.store(cursor, Ordering::Relaxed);
+                moved.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            src_offset = src_end;
+        }
+    }
+    Ok(())
+}
+
+/// Resumes a local project file output from `<view>/.vault-machine/objects` after a vault lock
+/// retired the global engine journal (`cl-984` + `cl-1374` §6). Preserves `.part`/`.part.held`.
+async fn resume_file_from_vault_objects(
+    gate: &Option<crate::project::RunOwner>,
+    item: &OutputRow,
+    dest: &Path,
+    appended: Option<u64>,
+    moved: &Arc<AtomicU64>,
+) -> Result<Option<PathBuf>, Failure> {
+    let Some(area) = vault_machine_area(gate) else {
+        return Ok(None);
+    };
+    let Some(sources) = resolve_vault_object_sources(&area, &item.digest, item.length) else {
+        return Ok(None);
+    };
+    let (part, journal) = (suffixed(dest, ".part"), suffixed(dest, HELD));
+    let follows = item.exported_rev.is_some_and(|held| held + 1 == item.rev);
+    let mut from = appended.filter(|_| follows).unwrap_or(0);
+    loop {
+        let prepared = blocking({
+            let (part, dest, length, digest) =
+                (part.clone(), dest.to_owned(), item.length, item.digest.clone());
+            move || prepare(&part, &dest, from, length, &digest)
+        })
+        .await;
+        let held = match prepared {
+            Ok(held) => held,
+            Err(e) if from == 0 => {
+                return Err(Failure::Again(format!(
+                    "couldn't write {}: {e}",
+                    part.display()
+                )));
+            }
+            Err(_) => {
+                from = 0;
+                continue;
+            }
+        };
+        let in_place = v1::held_bytes(&held);
+        moved.store(in_place, Ordering::Relaxed);
+        copy_missing_stretches_from_sources(
+            &sources,
+            &held,
+            item.length,
+            &part,
+            Some(&journal),
+            moved,
+            gate,
+        )
+        .await?;
+        match check(&part, item.length, &item.digest).await {
+            Ok(()) => return Ok(Some(part)),
+            Err(Failure::Wrong(_)) if in_place > 0 => {
+                remove(&journal);
+                from = 0;
+            }
+            Err(failure) => {
+                remove(&journal);
+                return Err(failure);
+            }
+        }
+    }
+}
+
+/// Resumes a local project tree output from `<view>/.vault-machine/objects` after a vault lock
+/// retired the global engine journal (`cl-984` + `cl-1374` §6).
+async fn resume_tree_from_vault_objects(
+    gate: &Option<crate::project::RunOwner>,
+    item: &OutputRow,
+    dest: &Path,
+    moved: &Arc<AtomicU64>,
+) -> Result<Option<PathBuf>, Failure> {
+    let Some(area) = vault_machine_area(gate) else {
+        return Ok(None);
+    };
+    let Some(manifest_sources) = resolve_vault_object_sources(&area, &item.digest, item.length)
+    else {
+        return Ok(None);
+    };
+    let (stage, manifest) = (suffixed(dest, ".part"), suffixed(dest, ".manifest.part"));
+    let unwritable =
+        |e: std::io::Error| Failure::Again(format!("couldn't write {}: {e}", stage.display()));
+    let preparing = batch(gate).await.map_err(Failure::Again)?;
+    blocking({
+        let (stage, manifest, length) = (stage.clone(), manifest.clone(), item.length);
+        move || {
+            remove(&stage);
+            std::fs::create_dir_all(&stage)?;
+            let empty = std::fs::File::create(&manifest)?;
+            empty.set_len(length)
+        }
+    })
+    .await
+    .map_err(unwritable)?;
+    drop(preparing);
+    copy_missing_stretches_from_sources(
+        &manifest_sources,
+        &[],
+        item.length,
+        &manifest,
+        None,
+        moved,
+        gate,
+    )
+    .await?;
+    check(&manifest, item.length, &item.digest).await?;
+    let reading = batch(gate).await.map_err(Failure::Again)?;
+    let listed = blocking({
+        let manifest = manifest.clone();
+        move || {
+            let bytes = std::fs::read(&manifest)?;
+            let _ = std::fs::remove_file(&manifest);
+            Ok(bytes)
+        }
+    })
+    .await
+    .map_err(unwritable)?;
+    drop(reading);
+    let members = tree::parse(&listed).map_err(|e| Failure::Lost {
+        code: "output_unreadable",
+        why: format!("couldn't read the folder's manifest: {e}"),
+    })?;
+    let mut read: HashMap<String, PathBuf> = HashMap::new();
+    for (path, tree::Member { length, sha256, .. }) in members {
+        let digest = format!("sha256:{sha256}");
+        let file = stage.join(&path);
+        let duplicate = read.get(&digest).cloned();
+        let preparing = batch(gate).await.map_err(Failure::Again)?;
+        let copied = blocking({
+            let file = file.clone();
+            move || {
+                if let Some(parent) = file.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if let Some(first) = duplicate {
+                    std::fs::copy(&first, &file)?;
+                    return Ok(true);
+                }
+                let empty = std::fs::File::create(&file)?;
+                empty.set_len(length)?;
+                Ok(false)
+            }
+        })
+        .await
+        .map_err(unwritable)?;
+        drop(preparing);
+        if copied {
+            continue;
+        }
+        let Some(member_sources) = resolve_vault_object_sources(&area, &digest, length) else {
+            return Ok(None);
+        };
+        copy_missing_stretches_from_sources(
+            &member_sources,
+            &[],
+            length,
+            &file,
+            None,
+            moved,
+            gate,
+        )
+        .await?;
+        check(&file, length, &digest).await?;
+        read.insert(digest, file);
+    }
+    Ok(Some(stage))
 }
 
 /// A read of the project for one write batch into it (cl-1060): a lock waits for the batch, and no batch starts into a view a lock
@@ -1931,5 +2254,123 @@ mod security_tests {
         std::fs::write(&downloaded, "ffconcat version 1.0\nfile marker.mp4\n").unwrap();
         let measured = crate::project::measured(dir.path(), &downloaded, "video/mp4");
         assert!(measured.is_none(), "a downloaded playlist is not measured as a media file");
+    }
+
+    #[test]
+    fn ephemeral_targets_identified_for_auto_save() {
+        assert!(super::is_ephemeral_target("_/qwen4/ask"));
+        assert!(super::is_ephemeral_target("_/qwen4/ask@0.2.0"));
+        assert!(super::is_ephemeral_target("_/qwen4/caption"));
+        assert!(super::is_ephemeral_target("_/qwen3/ask"));
+        assert!(super::is_ephemeral_target("_/qwen3/caption"));
+        assert!(super::is_ephemeral_target("_/flux.3/quantize"));
+        assert!(super::is_ephemeral_target("qwen4/ask"));
+        assert!(super::is_ephemeral_target("qwen4/ask@0.2.0"));
+        assert!(super::is_ephemeral_target("qwen4/caption"));
+        assert!(super::is_ephemeral_target("qwen3/ask"));
+        assert!(super::is_ephemeral_target("qwen3/caption"));
+        assert!(super::is_ephemeral_target("flux.3/quantize"));
+        assert!(!super::is_ephemeral_target("_/ltx-2.5/generate"));
+        assert!(!super::is_ephemeral_target("ltx-2.5/generate"));
+        assert!(!super::is_ephemeral_target("_/flux.3/image"));
+        assert!(!super::is_ephemeral_target("flux.3/image"));
+        assert!(!super::is_ephemeral_target("_/qwen4/write"));
+        assert!(!super::is_ephemeral_target("qwen4/write"));
+    }
+
+    #[tokio::test]
+    async fn vault_lock_resume_from_vault_objects_preserves_part_and_held_single_and_multipart() {
+        use std::sync::{Arc, atomic::AtomicU64};
+
+        let dir = tempfile::tempdir().unwrap();
+        let view = dir.path().join("vault-view");
+        let area = view.join(".vault-machine");
+        let objects_dir = area.join("objects");
+        std::fs::create_dir_all(&objects_dir).unwrap();
+        let store = tensorfs::store::Store::open(&objects_dir).unwrap();
+
+        // 1. Single-object resume from `.vault-machine/objects` with an existing `.part` + `.part.held`
+        // prefix (left intact across a vault lock without `drop_partials`, `cl-1374` §6).
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        let obj = store.put_bytes(&payload).unwrap();
+        let digest = format!("sha256:{}", obj.sha256);
+
+        let out_dir = view.join(".runs");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let dest = out_dir.join("1-video.mp4");
+        let part = super::suffixed(&dest, ".part");
+        let journal = super::suffixed(&dest, super::HELD);
+        let prefix_len = 32 * 1024usize;
+        let mut partial = vec![0u8; payload.len()];
+        partial[..prefix_len].copy_from_slice(&payload[..prefix_len]);
+        std::fs::write(&part, &partial).unwrap();
+        std::fs::write(&journal, format!("{digest} {}\n0 {prefix_len}\n", payload.len())).unwrap();
+
+        let sources = super::resolve_vault_object_sources(&area, &digest, payload.len() as u64)
+            .expect("single vault object found");
+        let held = super::prepare(&part, &dest, 0, payload.len() as u64, &digest).unwrap();
+        assert_eq!(held, vec![(0, prefix_len as u64)]);
+        let moved = Arc::new(AtomicU64::new(prefix_len as u64));
+        super::copy_missing_stretches_from_sources(
+            &sources,
+            &held,
+            payload.len() as u64,
+            &part,
+            Some(&journal),
+            &moved,
+            &None,
+        )
+        .await
+        .expect("resume from vault objects succeeds");
+        super::check(&part, payload.len() as u64, &digest)
+            .await
+            .expect("resumed bytes match SHA-256");
+        assert_eq!(std::fs::read(&part).unwrap(), payload);
+
+        // 2. Multi-part resume via `.vault-machine/parts/<whole_hex>.json`.
+        let p1 = b"first-segment-of-multipart-output-".repeat(1000);
+        let p2 = b"second-segment-of-multipart-output".repeat(1000);
+        let mut combined = Vec::with_capacity(p1.len() + p2.len());
+        combined.extend_from_slice(&p1);
+        combined.extend_from_slice(&p2);
+        let obj1 = store.put_bytes(&p1).unwrap();
+        let obj2 = store.put_bytes(&p2).unwrap();
+        let whole_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(&combined));
+        let whole_digest = format!("sha256:{whole_hex}");
+        let parts_dir = area.join("parts");
+        std::fs::create_dir_all(&parts_dir).unwrap();
+        std::fs::write(
+            parts_dir.join(format!("{whole_hex}.json")),
+            serde_json::to_vec(&serde_json::json!([
+                {"sha256": obj1.sha256, "length": obj1.length},
+                {"sha256": obj2.sha256, "length": obj2.length}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let dest2 = out_dir.join("2-audio.wav");
+        let part2 = super::suffixed(&dest2, ".part");
+        let journal2 = super::suffixed(&dest2, super::HELD);
+        let sources2 =
+            super::resolve_vault_object_sources(&area, &whole_digest, combined.len() as u64)
+                .expect("multi-part vault sources resolved");
+        let held2 = super::prepare(&part2, &dest2, 0, combined.len() as u64, &whole_digest).unwrap();
+        let moved2 = Arc::new(AtomicU64::new(0));
+        super::copy_missing_stretches_from_sources(
+            &sources2,
+            &held2,
+            combined.len() as u64,
+            &part2,
+            Some(&journal2),
+            &moved2,
+            &None,
+        )
+        .await
+        .expect("multi-part resume succeeds");
+        super::check(&part2, combined.len() as u64, &whole_digest)
+            .await
+            .expect("multi-part bytes match SHA-256");
+        assert_eq!(std::fs::read(&part2).unwrap(), combined);
     }
 }

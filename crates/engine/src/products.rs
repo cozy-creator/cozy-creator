@@ -355,10 +355,41 @@ fn commit(
                 duration_us: part.duration_us,
             });
         }
+        let whole_digest = whole.finish().to_vec();
         product.content = Some(stored::Ref {
-            digest: whole.finish().to_vec(),
+            digest: whole_digest.clone(),
             length,
         });
+        // Persist part manifest inside the vault's `.vault-machine/parts/` so local multi-part
+        // outputs can resume cleanly after a vault lock/unlock (`cl-1374` §6) even after
+        // `retire_project` scrubs global `journal.sqlite` (`cl-984`).
+        if let Some(scope) = crate::private_io::current() {
+            if let Ok(area) = crate::private_io::root(&scope) {
+                let parts_dir = area.join("parts");
+                if std::fs::create_dir_all(&parts_dir).is_ok() {
+                    let _ = platform::durable::set_mode(&parts_dir, 0o700);
+                    let whole_hex = sha256::hex(&whole_digest);
+                    let entries: Vec<Value> = product
+                        .parts
+                        .iter()
+                        .filter_map(|p| p.content.as_ref())
+                        .map(|c| {
+                            json!({
+                                "sha256": sha256::hex(&c.digest),
+                                "length": c.length,
+                            })
+                        })
+                        .collect();
+                    if let Ok(bytes) = serde_json::to_vec(&entries) {
+                        let _ = platform::durable::replace(
+                            &parts_dir.join(format!("{whole_hex}.json")),
+                            &bytes,
+                            0o600,
+                        );
+                    }
+                }
+            }
+        }
     }
     let content = product.content.clone().unwrap_or_default();
     let sequence = engine.append_product(id, |prior| {

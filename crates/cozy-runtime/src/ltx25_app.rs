@@ -231,9 +231,10 @@ impl Ltx25Request {
             }
         }
 
+        // Default matches `crates/api/builtins/ltx-2.5.json` (`request/resolution = "1080p"`, `cl-1384`).
         let resolution = match obj.get("resolution").and_then(Value::as_str) {
-            None | Some("") | Some("720p") | Some("hd") => Ltx25Resolution::P720,
-            Some("1080p") | Some("fhd") => Ltx25Resolution::P1080,
+            None | Some("") | Some("1080p") | Some("fhd") => Ltx25Resolution::P1080,
+            Some("720p") | Some("hd") => Ltx25Resolution::P720,
             Some("4k") | Some("4K") | Some("uhd") | Some("UHD") => Ltx25Resolution::P4K,
             Some(other) => {
                 return Err(format!(
@@ -3758,8 +3759,23 @@ mod tests {
             req.width,
             req.height
         );
-        // Default LTX-2.5 resolution is 720p (1280x704 landscape -> 704x1280 portrait).
-        assert_eq!((req.width, req.height), (704, 1280));
+        // Default LTX-2.5 resolution matches interface `1080p` (1920x1088 landscape -> 1088x1920 portrait, cl-1384).
+        assert_eq!(req.resolution, Ltx25Resolution::P1080);
+        assert_eq!((req.width, req.height), (1088, 1920));
+
+        // Explicit 720p resolution tier with portrait first_frame -> 704x1280.
+        let req_720 = Ltx25Request::from_payload(
+            &json!({
+                "prompt": "a portrait fashion shot",
+                "resolution": "720p",
+                "first_frame": "first_frame"
+            }),
+            "generate",
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(req_720.resolution, Ltx25Resolution::P720);
+        assert_eq!((req_720.width, req_720.height), (704, 1280));
 
         // Explicit 1080p resolution tier with portrait first_frame -> 1088x1920.
         let req_1080 = Ltx25Request::from_payload(
@@ -3784,9 +3800,10 @@ mod tests {
             &StagedInputs::empty(),
         )
         .unwrap();
-        assert_eq!((deferred.width, deferred.height), (1280, 704));
+        assert_eq!(deferred.resolution, Ltx25Resolution::P1080);
+        assert_eq!((deferred.width, deferred.height), (1920, 1088));
         deferred.resolve_inputs(&inputs).unwrap();
-        assert_eq!((deferred.width, deferred.height), (704, 1280));
+        assert_eq!((deferred.width, deferred.height), (1088, 1920));
     }
 
     #[test]

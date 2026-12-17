@@ -136,7 +136,20 @@ pub(crate) fn try_spawn_detached_scoped(
 
 pub(crate) fn configure_detached_command(_ext: &ProviderExt, _command: &mut Command) {}
 
-pub(crate) fn configure_securefs_mount(_command: &mut Command) {}
+pub(crate) fn configure_securefs_mount(command: &mut Command) -> Result<()> {
+    // Bundled `securefs` v2.0.0 (`sources/commands.cpp:865`) hardcodes `-ouid=-1,gid=-1,umask=0`
+    // on Windows, which makes WinFsp report mode 0777 (granting `Everyone` full access) on every
+    // file in an unlocked encrypted project. Override with owner-only `umask=0077` AND an explicit
+    // protected DACL (`FileSecurity=O:<sid>G:<sid>D:P(A;;FA;;;<sid>)`) so only the mounting
+    // Windows account can read or write the decrypted vault (`cl-1384`). Fail closed if the
+    // current user SID cannot be determined.
+    let sid = platform::ipc::this_user()
+        .map_err(io_error("determine Windows account SID for encrypted mount"))?;
+    for arg in crate::windows_securefs_isolation_args(&sid)? {
+        command.arg(arg);
+    }
+    Ok(())
+}
 
 pub(crate) fn debug_readiness(_view: &Path, _supervisor: u32) {}
 

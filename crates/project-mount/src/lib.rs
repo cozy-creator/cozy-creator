@@ -1167,7 +1167,7 @@ fn supervise(arguments: &[OsString]) -> Result<()> {
         });
     }
     let mut command = provider.command("mount");
-    sys::configure_securefs_mount(&mut command);
+    sys::configure_securefs_mount(&mut command)?;
     let idle = number(6)?;
     if idle > 0 {
         command.arg("--max-idle-seconds").arg(idle.to_string());
@@ -1504,4 +1504,82 @@ fn install(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+/// Builds a strict owner-only WinFsp `FileSecurity` SDDL string (`O:<sid>G:<sid>D:P(A;;FA;;;<sid>)`)
+/// for a validated Windows SID (`S-1-...`). Rejects malformed or option-injecting SIDs (`cl-1384`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_owner_only_file_security_sddl(sid: &str) -> Result<String> {
+    let valid_sid = sid.starts_with("S-1-")
+        && sid.len() >= 7
+        && sid.len() <= 184
+        && sid
+            .strip_prefix("S-")
+            .is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .split('-')
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            });
+    if !valid_sid {
+        return Err(Error::Invalid("invalid Windows account SID for encrypted mount"));
+    }
+    Ok(format!("O:{sid}G:{sid}D:P(A;;FA;;;{sid})"))
+}
+
+/// Returns the `-o` arguments passed to bundled `securefs` on Windows to override its hardcoded
+/// `-ouid=-1,gid=-1,umask=0` (`0777` / `Everyone` full access) with single-user isolation
+/// (`umask=0077` + protected owner-only DACL via `FileSecurity`, `cl-1384`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_securefs_isolation_args(sid: &str) -> Result<Vec<String>> {
+    let sddl = windows_owner_only_file_security_sddl(sid)?;
+    Ok(vec![
+        "-o".to_owned(),
+        "umask=0077".to_owned(),
+        "-o".to_owned(),
+        format!("FileSecurity={sddl}"),
+    ])
+}
+
+#[cfg(test)]
+mod windows_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn windows_securefs_isolation_builds_protected_owner_only_dacl_and_umask() {
+        let sid = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        let args = windows_securefs_isolation_args(sid).expect("valid SID");
+        assert_eq!(
+            args,
+            vec![
+                "-o",
+                "umask=0077",
+                "-o",
+                "FileSecurity=O:S-1-5-21-3623811015-3361044348-30300820-1013G:S-1-5-21-3623811015-3361044348-30300820-1013D:P(A;;FA;;;S-1-5-21-3623811015-3361044348-30300820-1013)",
+            ]
+        );
+        // Must contain zero commas so WinFsp FUSE option parsing never splits the SDDL.
+        assert!(args.iter().all(|arg| !arg.contains(',')));
+        // Must never grant Everyone (WD) or Users (BU) access.
+        assert!(!args[3].contains("WD"));
+        assert!(!args[3].contains("BU"));
+    }
+
+    #[test]
+    fn windows_securefs_isolation_rejects_malformed_or_injected_sids() {
+        for bad in [
+            "",
+            "WD",
+            "S-1-5-21-100,allow_other",
+            "S-1-5-21-100)(A;;FA;;;WD",
+            "S-2-5-21-100",
+            "S-1-",
+            "S-1-5-abc",
+        ] {
+            assert!(
+                windows_securefs_isolation_args(bad).is_err(),
+                "expected SID {bad:?} to be rejected"
+            );
+        }
+    }
 }

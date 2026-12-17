@@ -191,9 +191,10 @@ pub(crate) fn configure_detached_command(_ext: &ProviderExt, command: &mut Comma
     unix_common::configure_unix_arg0(command);
 }
 
-pub(crate) fn configure_securefs_mount(command: &mut Command) {
+pub(crate) fn configure_securefs_mount(command: &mut Command) -> Result<()> {
     // FSKit avoids requiring Apple Silicon users to weaken boot policy for a kernel extension.
     command.args(["-o", "backend=fskit"]);
+    Ok(())
 }
 
 #[cfg(debug_assertions)]

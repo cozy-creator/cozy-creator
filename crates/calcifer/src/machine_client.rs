@@ -33,7 +33,8 @@ use api::{
         Event, GpuUse, HELD, HeldAnswer, HeldBytes, HeldObject, HeldRequest, LogLines,
         PREVIEW_STEP, PROJECT_SCOPE, Ranges, RunBatch, RunBatchAnswer, RunEvent, RunList,
         RunRequest, RunState, SERVER_NAME, SavedOutputsRequest, SavedOutputsResponse, StatusFrame,
-        VaultScopeResponse, VaultUnlockRequest, WorkflowEvent, WorkflowList, WorkflowRequest,
+        UnsavedOutputsResponse, VaultScopeResponse, VaultUnlockRequest, WorkflowEvent,
+        WorkflowList, WorkflowRequest,
         WorkflowState, capability, parse_held, path,
     },
 };
@@ -1012,6 +1013,40 @@ impl Machine {
             Err(error) => Err(error),
         }
     }
+
+    /// Lists non-ephemeral completed run outputs across all accessible unlocked scopes not yet
+    /// marked durably saved (`GET /v1/outputs/unsaved`, `cl-1374`).
+    ///
+    /// - When a project scope is explicitly bound on this link, sends `Cozy-Project-Scope` via
+    ///   [`Self::send`].
+    /// - Otherwise (base machine link used by `cozy machine end`), sends an unscoped request
+    ///   without attaching `scratch:*` or auto-creating a scratch scope on `423`, so the engine
+    ///   aggregates across all accessible unlocked `project:*` and `scratch:*` scopes and returns
+    ///   `423 vault_locked` if locked scopes exist while zero accessible scopes are unlocked.
+    pub(crate) async fn unsaved_outputs(&self) -> Result<UnsavedOutputsResponse, Error> {
+        let resp = if self.project_scope.is_some() {
+            self.send(|| self.request(Method::GET, path::OUTPUTS_UNSAVED, &[]))
+                .await?
+        } else {
+            self.ensure_rental_audience().await;
+            let build = || {
+                authorized(
+                    self.control.get(self.url(path::OUTPUTS_UNSAVED, &[])),
+                    &self.auth,
+                )
+            };
+            match send_with_pin(self.pin, build()).await {
+                Err(Error::Refused { status: 401, error })
+                    if error.code == "capability_expired" =>
+                {
+                    send_with_pin(self.pin, build()).await?
+                }
+                other => other?,
+            }
+        };
+        json(resp).await
+    }
+
 
     /// Locks a specific remote worker vault scope (`POST /v1/vault-scopes/{scope}/lock`),
     /// flushing its `journal.czvb1`, dropping its SQLite handle, and zeroizing its key in RAM.
