@@ -109,8 +109,6 @@ import {
   wontGoOn,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
-import { collectPrimaryPromptMentions } from "./referenceColumn"
-import { enhancedModelKey } from "./rewrite"
 import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
 import { rewriteStore } from "./rewriteStore"
@@ -984,20 +982,9 @@ export class CanvasStore {
   private mentionsOf(rec: NodeRecord): string[] {
     if (!rec.asset?.tool) return []
     const fields = fieldsOf(rec.asset, this.tools.get())
-    const primary = mainText(fields)
-    const modelKey = enhancedModelKey(rec.asset.tool, valueIn(rec, "models")) ?? ""
-    const enhancedRaw = valueIn(rec, "enhanced")
-    const resolver = {
-      mentionOf: (mention: string) => this.mentionOf(mention, rec.localName),
-      kindOf: (mention: string) => this.kindOf(mention, rec.localName),
-    }
-    return fields.flatMap((field) => {
-      const value = valueIn(rec, field.field)
-      if (primary && field.field === primary.field) {
-        return collectPrimaryPromptMentions(typeof value === "string" ? value : "", enhancedRaw, modelKey, resolver)
-      }
-      return textsIn(value).flatMap(mentionsIn)
-    })
+    // Enhanced may contain model labels that happen to be real asset names.
+    // Resolve media in the original field order, including version and role prefixes.
+    return fields.flatMap((field) => textsIn(valueIn(rec, field.field)).flatMap(mentionsIn))
   }
 
   editTargetOf(name: string): string | null {

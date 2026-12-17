@@ -11,9 +11,7 @@ import {
 } from "../CanvasStore"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
-import { effectivePromptText } from "../enhancedPrompts"
 import { ratioWords } from "../ratios"
-import { enhancedModelKey } from "../rewrite"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
 import { percentOf } from "../../panels/format"
 import { settled } from "../../panels/runs/words"
@@ -82,6 +80,8 @@ export interface Presentation {
   picture?: ScenePicture
   references: ScenePicture[]
   words: string
+  /** A submitted model prompt has separate structured attachments. */
+  literalWords?: boolean
   /** Mentions in `words` its tool can't use there (cl-944). */
   unused: string[]
   /** Mentions drawn struck through: gone, or of a kind its tool can't use (Paul, 11-12). */
@@ -185,20 +185,17 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const output = pictureOf(view)
   const onItsWay = asset?.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)
   const references: ScenePicture[] = []
+  let literalWords = false
   if (onItsWay && asset && makes(view) && !asset.timeline && ["image", "video"].includes(asset.kind) && asset.rendering == null) {
     const control = fieldsOf(asset, tools).find((field) => field.type === "prompt")
     const input = run?.request?.input
     const said = control && input?.[control.field]
     const asked = said && typeof said === "object" && !Array.isArray(said) ? (said as { text?: unknown }).text : said
     // A known run's own input is authoritative. Until its full read arrives, another edit cannot stand in for what it was sent.
-    if (run) { words = typeof asked === "string" ? asked : ""; at = control?.field }
+    if (run) { words = typeof asked === "string" ? asked : ""; at = control?.field; literalWords = true }
     const sent = sentPictures(input)
     if (sent) references.push(...sent.map((sha256) => ({ sha256, kind: "image" })))
-    else {
-      const activeWords = run ? words : effectivePromptText(words, values.enhanced, enhancedModelKey(asset.tool, values.models) ?? "")
-      const mentioned = run ? mentionsIn(activeWords) : [...new Set([...mentionsIn(words), ...mentionsIn(activeWords)])]
-      if (mentioned.length) references.push(...store.mentionedPictures(name, mentioned).map((picture) => ({ sha256: picture.sha256, kind: "image", shape: picture.shape })))
-    }
+    else if (!run) references.push(...store.mentionedPictures(name).map((picture) => ({ sha256: picture.sha256, kind: "image", shape: picture.shape })))
   }
   // Its run writing words: they stand in for what it showed, growing as they come, until its version lands with them (xs-209).
   const writing = asset?.tool && (onItsWay || arriving) ? streamedWords(run) : undefined
@@ -234,9 +231,9 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   else if (placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[placing.stage]
   else if (!output && !words) note = asset?.timeline ? "Drag videos and images here" : kind === "audio" ? "Audio" : kind === "file" ? "A file" : makes(view) ? kind === "video" ? "Video" : kind === "image" ? "Image" : "" : ""
   const unused = (asset?.unused ?? []).filter((one) => one.at === at).map((one) => one.mention)
-  const struck = mentionsIn(words).filter((mention) => asset?.missing?.includes(mention) || unused.includes(mention) || store.mentionOf(mention, name)?.gone)
+  const struck = literalWords ? [] : mentionsIn(words).filter((mention) => asset?.missing?.includes(mention) || unused.includes(mention) || store.mentionOf(mention, name)?.gone)
   return {
-    struck,
+    struck, literalWords,
     title: placing ? store.shownName(name) : view.localName,
     version: asset?.kind !== "text" && shown?.number !== undefined ? `v${shown.number}` : !asset && isPicture(view) ? "v1" : undefined,
     state: view.entity ? view.ui.linked === "failed" ? "failed" : view.ui.linked === "making" ? "running" : null : viewState(view),

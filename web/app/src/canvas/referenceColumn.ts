@@ -3,10 +3,8 @@ import { autoToolForKind, isAutoTool } from "./autoRoute"
 import { isRenderAsked, placingOf, type CanvasStore, type NodeRecord } from "./CanvasStore"
 import { fieldsOf, mainText } from "./controls"
 import { type CropRect, framePixelAspect } from "./cropMath"
-import { effectivePromptText, getEnhancedEntry, hasActiveEnhanced, withEnhancedEntry } from "./enhancedPrompts"
 import { nameKey } from "./names"
 import { angleOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, rangeOf, stripRolePrefix, timecode } from "./ranges"
-import { enhancedModelKey } from "./rewrite"
 import { shapeNear } from "./controls"
 import { SELF } from "./versions"
 import { mentionsIn, slotDisplayLabel, textsIn } from "./text"
@@ -64,11 +62,6 @@ function formatReferenceTitle(
   return base
 }
 
-export interface PromptMentionResolver {
-  mentionOf(mention: string): { name: string; number?: number; gone?: boolean } | null
-  kindOf(mention: string): string | undefined
-}
-
 function mentionDedupKey(
   mention: string,
   said: { name: string; number?: number } | null | undefined,
@@ -93,47 +86,6 @@ function mentionDedupKey(
 }
 
 /**
- * Resolves mentions on the primary prompt field matching #4612 (`binder.rs:overridden_original_prompt` +
- * `prompt_with_carried`):
- * - Keeps active Enhanced mentions first when Enhanced overrides Original.
- * - Carries forward Original media, `<slot:...>`, and `<edit:...>` mentions not already covered by
- *   canonical target key in Enhanced (carrying Original's `<edit:...>` when Enhanced omits angle brackets).
- * - Skips carried-only `text` boxes (already folded into Enhanced during rewrite).
- */
-export function collectPrimaryPromptMentions(
-  original: string,
-  enhancedRaw: unknown,
-  modelKey: string,
-  resolve: PromptMentionResolver,
-): string[] {
-  const effective = effectivePromptText(original, enhancedRaw, modelKey)
-  const enhancedMentions = mentionsIn(effective)
-  if (effective === original) return enhancedMentions
-
-  const covered = new Set<string>()
-  const out: string[] = []
-  let hasEnhancedEdit = false
-
-  for (const mention of enhancedMentions) {
-    if (isEditMention(mention)) hasEnhancedEdit = true
-    const key = mentionDedupKey(mention, resolve.mentionOf(mention))
-    covered.add(key)
-    out.push(mention)
-  }
-
-  for (const mention of mentionsIn(original)) {
-    if (resolve.kindOf(mention) === "text") continue
-    if (isEditMention(mention) && hasEnhancedEdit) continue
-    const key = mentionDedupKey(mention, resolve.mentionOf(mention))
-    if (covered.has(key)) continue
-    covered.add(key)
-    out.push(mention)
-  }
-
-  return out
-}
-
-/**
  * Collects all non-edit reference assets (`<name>`, `<name.N>`, `<slot:name>`, `<ref:name>`)
  * referenced by `name`'s active prompt/slot fields in Focus mode.
  *
@@ -150,27 +102,12 @@ export function collectFocusReferences(
   if (!asset?.tool) return []
 
   const fields = fieldsOf(asset, tools)
-  const primary = mainText(fields)
-  const modelKey = enhancedModelKey(asset.tool, store.valueOf(name, "models")) ?? ""
-  const enhancedRaw = store.valueOf(name, "enhanced")
-  const resolver: PromptMentionResolver = {
-    mentionOf: (mention) => store.mentionOf(mention, name),
-    kindOf: (mention) => store.kindOf(mention, name),
-  }
-
   const rawMentions: Array<{ mention: string; slotField?: (typeof fields)[number] }> = []
   for (const field of fields) {
     const val = store.valueOf(name, field.field)
-    if (primary && field.field === primary.field) {
-      const original = typeof val === "string" ? val : ""
-      for (const mention of collectPrimaryPromptMentions(original, enhancedRaw, modelKey, resolver)) {
-        rawMentions.push({ mention })
-      }
-    } else {
-      for (const text of textsIn(val)) {
-        for (const mention of mentionsIn(text)) {
-          rawMentions.push({ mention, slotField: field.type === "slot" ? field : undefined })
-        }
+    for (const text of textsIn(val)) {
+      for (const mention of mentionsIn(text)) {
+        rawMentions.push({ mention, slotField: field.type === "slot" ? field : undefined })
       }
     }
   }
@@ -285,14 +222,6 @@ export function ensureEditTargetInPrompt(prompt: string, targetVersion: number, 
   return `${editSelf} ${trimmed}`
 }
 
-/** Whether `modelKey`'s rewrite profile natively preserves Cozy `<name>` / `<edit:name>` angle-bracket mentions
- *  (currently only `minimax-h3` video; image/positional models omit angle brackets and carry Original refs via binder.rs). */
-export function modelUsesAngleMentions(modelKey: string | undefined): boolean {
-  if (!modelKey) return false
-  const pkg = modelKey.split("@")[0].split("/")[0].trim().toLowerCase()
-  return pkg === "minimax-h3"
-}
-
 export interface ApplyEditFramePatchInput {
   name: string
   view: NodeRecord
@@ -304,15 +233,7 @@ export interface ApplyEditFramePatchInput {
   currentValues: Record<string, unknown>
 }
 
-/**
- * Builds the atomic fields patch when saving an `edit_frame` onto a Focus card:
- * - Always writes `edit_frame: { x, y, w, h }` and matching `shape` (`aspect_ratio`) field.
- * - Checks BOTH `Original` fields and active `enhanced[modelKey].prompt` for any `<edit:...>` target
- *   so Original's carried `<edit:...>` is preserved without injecting a conflicting `<edit:self.N>` into Enhanced.
- * - When neither Original nor Enhanced has an `<edit:...>` and `targetVersion` is known (e.g. outpainting
- *   directly from an existing take), writes `<edit:self.${targetVersion}>` into Original (and into active Enhanced
- *   only for angle-mention models like `minimax-h3`; non-angle Enhanced prose stays clean as Original carries it).
- */
+/** Save crop geometry and its target together. Only Original fields can specify the edit target. */
 export function buildApplyEditFramePatch({
   name,
   view,
@@ -341,14 +262,8 @@ export function buildApplyEditFramePatch({
   const slotField = tool?.fields.find((field) => field.required && field.type === "slot" && field.accept === asset.kind)
   const primaryPrompt = mainText(declared)
 
-  // Check BOTH Original declared fields and active Enhanced prompt for an existing `<edit:...>` target.
   const allFieldMentions = declared.flatMap((field) => textsIn(currentValues[field.field])).flatMap(mentionsIn)
   const hasEditInFields = allFieldMentions.some(isEditMention)
-  const modelKey = enhancedModelKey(asset.tool, currentValues.models)
-  const enhancedEntry = modelKey ? getEnhancedEntry(currentValues.enhanced, modelKey) : undefined
-  const activeEnhancedPrompt = modelKey && hasActiveEnhanced(enhancedEntry) ? (enhancedEntry?.prompt ?? "") : ""
-  const hasEditInEnhanced = activeEnhancedPrompt ? mentionsIn(activeEnhancedPrompt).some(isEditMention) : false
-
   if (slotField && !primaryPrompt) {
     const slotVal = typeof currentValues[slotField.field] === "string" ? (currentValues[slotField.field] as string) : ""
     if (!slotVal.trim()) {
@@ -357,16 +272,9 @@ export function buildApplyEditFramePatch({
     return nextFields
   }
 
-  if (primaryPrompt && !hasEditInFields && !hasEditInEnhanced) {
+  if (primaryPrompt && !hasEditInFields) {
     const original = typeof currentValues[primaryPrompt.field] === "string" ? (currentValues[primaryPrompt.field] as string) : ""
     nextFields[primaryPrompt.field] = ensureEditTargetInPrompt(original, targetVersion, name)
-    if (modelKey && activeEnhancedPrompt && enhancedEntry && modelUsesAngleMentions(modelKey)) {
-      const updatedPrompt = ensureEditTargetInPrompt(activeEnhancedPrompt, targetVersion, name)
-      nextFields.enhanced = withEnhancedEntry(currentValues.enhanced, modelKey, {
-        ...enhancedEntry,
-        prompt: updatedPrompt,
-      })
-    }
   }
 
   return nextFields
