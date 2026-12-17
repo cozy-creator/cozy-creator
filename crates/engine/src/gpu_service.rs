@@ -283,7 +283,7 @@ impl Plan {
         if plan.id != preparation.id || plan.installation != preparation.installation {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "preparation differs from owned journal binding",
+                "The saved model setup on this machine is inconsistent with its journal record. Retry the run to rebuild it.",
             ));
         }
         // Derived again, so a preparation journaled under an earlier key shares executors too.
@@ -300,31 +300,6 @@ impl Plan {
             plan.executor = plan.construction.clone();
         }
         Ok(plan)
-    }
-    /// Whether two journaled `Preparation` records describe identical authored plan semantics,
-    /// ignoring runtime-resolved executor pool binding (`executor`, `executor_binary`) which may
-    /// legitimately change across `cozy machine update --strassen` binary swaps.
-    pub(crate) fn same_authored_semantics(prior: &Preparation, record: &Preparation) -> bool {
-        if prior.actor != record.actor
-            || prior.id != record.id
-            || prior.installation != record.installation
-        {
-            return false;
-        }
-        let (Ok(mut a), Ok(mut b)) = (Plan::of(prior), Plan::of(record)) else {
-            return false;
-        };
-        if a.executor_binary.is_some() != b.executor_binary.is_some() {
-            return false;
-        }
-        a.executor.clear();
-        b.executor.clear();
-        a.executor_binary = None;
-        b.executor_binary = None;
-        match (serde_json::to_value(&a), serde_json::to_value(&b)) {
-            (Ok(va), Ok(vb)) => va == vb,
-            _ => false,
-        }
     }
     /// Normalize an older journaled plan (without `executor_binary`) onto the unified Strassen
     /// executor pool when `native` is `NativeExecutor::Strassen(_)`. Non-Strassen executors
@@ -437,7 +412,10 @@ fn selected_bytes(store: &Store, manifest: &str, components: &[String]) -> io::R
     let mut encoded = 0;
     for name in components {
         let component = header.component(name).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::PermissionDenied, format!("selected component {name} is absent"))
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Model checkpoint is missing required component '{name}'."),
+            )
         })?;
         encoded += component
             .tensors
@@ -4227,9 +4205,14 @@ impl Pool {
         let interface: serde_json::Value =
             serde_json::from_slice(&installed.interface).map_err(io::Error::other)?;
         let entry = api::interface::entrypoint(&interface, entrypoint)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "declared entrypoint absent"))?;
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("The package does not define an entrypoint named '{entrypoint}'."),
+                )
+            })?;
         let application = api::interface::application(&interface)
-            .ok_or_else(|| invalid("declared application absent"))?;
+            .ok_or_else(|| invalid("The package metadata does not name an application."))?;
         let models = api::interface::models(entry).to_vec();
         let prefix = format!("{entrypoint}.models.");
         let slot_of = |model: &serde_json::Value| -> io::Result<(
@@ -4242,11 +4225,15 @@ impl Pool {
             let path = model
                 .get("path")
                 .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| invalid("declared model path absent"))?;
+                .ok_or_else(|| invalid("The package metadata is missing a model slot path."))?;
             let parameter = path
                 .strip_prefix(&prefix)
                 .filter(|v| !v.is_empty() && !v.contains('.'))
-                .ok_or_else(|| invalid("declared model path is not a root parameter"))?;
+                .ok_or_else(|| {
+                    invalid(&format!(
+                        "Model slot path '{path}' is not valid for entrypoint '{entrypoint}'."
+                    ))
+                })?;
             let source_path = model
                 .get("source_path")
                 .and_then(serde_json::Value::as_str)
@@ -4278,7 +4265,10 @@ impl Pool {
             }) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "model choice does not name a declared root slot",
+                    format!(
+                        "Unknown model slot '{}': this entrypoint does not declare that model.",
+                        choice.parameter
+                    ),
                 ));
             }
         }
@@ -4313,7 +4303,11 @@ impl Pool {
             let class = model
                 .get("class")
                 .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| invalid("declared model class absent"))?;
+                .ok_or_else(|| {
+                    invalid(&format!(
+                        "Model slot '{path}' is missing its model class in the package metadata."
+                    ))
+                })?;
             let has_model_override = |c: &&crate::stored::ModelChoice| {
                 !c.model.is_empty() || c.manifest.is_some() || !c.source.is_empty()
             };
@@ -4337,13 +4331,20 @@ impl Pool {
             let grant = grants
                 .iter()
                 .find(|grant| grant.package == installed.package && grant.slot == *path)
-                .ok_or_else(|| invalid(&format!("no model was resolved for {path}")))?;
+                .ok_or_else(|| invalid(&format!("No model checkpoint was resolved for slot '{path}'.")))?;
             if !constructed(model) {
                 let length = crate::storage::held(&self.store, &grant.manifest)
-                    .map_err(|_| invalid(&format!("the checkpoint of {path} is not held here")))?
+                    .map_err(|_| {
+                        invalid(&format!(
+                            "The model checkpoint for '{path}' is not downloaded on this machine yet."
+                        ))
+                    })?
                     .length;
                 if chosen.and_then(|c| c.manifest.as_ref()).is_some_and(|r| r.length != 0 && r.length != length) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "selected manifest length differs from cached bytes"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "The cached model checkpoint size does not match the requested manifest. Retry the run to re-verify it.",
+                    ));
                 }
                 sources.push(PlanSource {
                     parameter: parameter.clone(),
@@ -4413,7 +4414,7 @@ impl Pool {
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "selected manifest length differs from cached bytes",
+                        "The cached model checkpoint size does not match the requested manifest. Retry the run to re-verify it.",
                     ));
                 }
                 let binding = Binding {
@@ -7595,7 +7596,7 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
         .and_then(|inner| inner.downcast_ref::<device_executor::EndedBeforeStart>())
     {
         let pid = record.process.as_ref().map_or(0, |birth| birth.pid);
-        let fault = format!("executor exited before connecting ({})", ended.status);
+        let fault = format!("Model worker exited during startup ({})", ended.status);
         keep_lifecycle_triage(engine, id, pid, "executor_ended", &ended.to_string(), &ended.stderr_tail, &fault);
     }
     let outcome = if record.cancel_actor.is_some() {
@@ -7620,10 +7621,10 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
         Outcome::Failed(Failure::executor("failed", "runtime", &refusal.code, said))
     } else if record.state == State::Starting {
         Outcome::Failed(
-            Failure::abandoned(&format!("device executor did not start: {error}")),
+            Failure::abandoned(&format!("The model worker failed to start: {error}")),
         )
     } else if record.process.is_none() {
-        Outcome::Failed(Failure::custody(&format!("CPU output handling after executor return: {error}")))
+        Outcome::Failed(Failure::custody(&format!("Failed while saving the run's outputs: {error}")))
     } else {
         Outcome::Failed(Failure::abandoned(&error.to_string()))
     };

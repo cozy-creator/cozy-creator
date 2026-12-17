@@ -1350,7 +1350,7 @@ impl Updates {
     fn staged_binary(&self, request: &Request, choice: &Choice) -> io::Result<Binary> {
         let coded = |code, message| io::Error::other(Coded { code, message });
         let launch = super::binary::launch()
-            .ok_or_else(|| coded("binary_unsupported", "this machine was not started from a cozy binary".into()))?;
+            .ok_or_else(|| coded("binary_unsupported", "This machine was not started from a standalone cozy binary, so it cannot self-update.".into()))?;
         if launch.swapped() {
             self.rollback(launch)?;
             let placed = super::binary::version(&launch.path).ok();
@@ -1365,7 +1365,7 @@ impl Updates {
         fs::set_permissions(&staged, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         let version = super::binary::check(&staged).map_err(|why| coded("binary_incompatible", why))?;
         if choice.from_workspace && !::api::prerelease::dev(&version) {
-            return Err(coded("dev_build_only", "the source checkout must produce a development Engine".into()));
+            return Err(coded("dev_build_only", "A local workspace build must produce a development version of cozy (not a release version).".into()));
         }
         let named = request.cozy.as_ref().or((!choice.version.is_empty()).then_some(&choice.version));
         if let Some(named) = named.filter(|named| **named != version) {
@@ -1452,7 +1452,7 @@ impl Updates {
         if choice.version.is_empty() {
             return Err(invalid("an update member names a staged file or a version"));
         }
-        let machine = self.machine.as_ref().ok_or_else(|| invalid("this machine fetches no releases"))?;
+        let machine = self.machine.as_ref().ok_or_else(|| invalid("This machine is not configured to download software releases."))?;
         let stop = self.stop.lock().unwrap().clone();
         let downloads = self.paths.update("downloads");
         match distribution {
@@ -1517,7 +1517,7 @@ impl Updates {
                 let machine = self
                     .machine
                     .as_ref()
-                    .ok_or_else(|| invalid("this machine fetches no releases"))?;
+                    .ok_or_else(|| invalid("This machine is not configured to download software releases."))?;
                 let stop = self.stop.lock().unwrap().clone();
                 let downloads = self.paths.update("downloads");
                 let (archive, sha256) = super::release::strassen(&choice.version, &downloads, machine, &stop)?;

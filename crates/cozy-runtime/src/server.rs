@@ -3634,7 +3634,7 @@ impl ExecutorSession {
         let Some((primary_checkpoint, mut model)) = primary else {
             let detail = first_arch_err
                 .map(|e| e.to_string())
-                .unwrap_or_else(|| "no supported Tier-1/Tier-2 model found in load bindings".into());
+                .unwrap_or_else(|| "No supported model architecture was found in this run's model checkpoints.".into());
             return refusal("load", "unsupported_architecture", &detail);
         };
 

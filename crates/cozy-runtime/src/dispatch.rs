@@ -858,7 +858,7 @@ pub fn resolve_architecture(header: &Header) -> Result<Box<dyn DitArchitecture>>
         .map(|c| format!("{}:{}", c.name, c.class.name))
         .collect();
     Err(Error::UnsupportedArchitecture(format!(
-        "no supported Tier-1/Tier-2 DiT/UNet model component found in checkpoint (components: {})",
+        "No supported diffusion model architecture found in this checkpoint (components: {})",
         names.join(", ")
     )))
 }
@@ -908,7 +908,7 @@ pub fn resolve_model(header: &Header) -> Result<ResolvedModel> {
         .map(|c| format!("{}:{}", c.name, c.class.name))
         .collect();
     Err(Error::UnsupportedArchitecture(format!(
-        "no supported Tier-1/Tier-2 model component found in checkpoint (components: {})",
+        "No supported model architecture found in this checkpoint (components: {})",
         names.join(", ")
     )))
 }

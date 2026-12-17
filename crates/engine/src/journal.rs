@@ -124,7 +124,7 @@ impl std::fmt::Display for AdmissionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::BindingConflict => {
-                "request or submission is already bound to different authored semantics"
+                "This run or model setup conflicts with an existing record that has different settings. Retry the run to create a fresh request."
             }
         })
     }
@@ -1398,16 +1398,50 @@ impl Journal {
         Ok(found.into_values().collect())
     }
     pub(crate) fn bind_installation(&mut self, record: Installation) -> io::Result<Installation> {
-        validate_scope(&record.actor,&record.alias,&record.generation)?;
+        validate_scope(&record.actor, &record.alias, &record.generation)?;
         let scope = crate::private_io::current().filter(|_| record.package.starts_with("local/"));
         let actor = if scope.is_some() { metadata_actor(&record.actor) } else { record.actor.clone() };
-        let prior: Option<String> = self.connection.query_row("SELECT record FROM installations WHERE actor=?1 AND alias=?2",params![actor,record.alias],|row|row.get(0)).optional().map_err(db_error)?;
+        let prior: Option<String> = self
+            .connection
+            .query_row("SELECT record FROM installations WHERE actor=?1 AND alias=?2", params![actor, record.alias], |row| row.get(0))
+            .optional()
+            .map_err(db_error)?;
         if let Some(prior) = prior {
-            let prior: Installation = decoded_metadata(&prior,&format!("installation:{}:{}",record.actor,record.alias))?;
-            return if prior == record { Ok(prior) } else { Err(admission(AdmissionError::BindingConflict)) };
+            let prior: Installation = decoded_metadata(&prior, &format!("installation:{}:{}", record.actor, record.alias))?;
+            if prior == record {
+                return Ok(prior);
+            }
+            let body = encoded_metadata(
+                &record,
+                scope.as_ref(),
+                &format!("installation:{}:{}", record.actor, record.alias),
+                serde_json::json!({"generation": record.generation}),
+            )?;
+            let scoped_actor = metadata_actor(&record.actor);
+            let tx = self.connection.transaction().map_err(db_error)?;
+            if prior.generation != record.generation
+                || prior.interface != record.interface
+                || prior.package != record.package
+            {
+                for statement in [
+                    "DELETE FROM resolutions WHERE actor=?1 AND preparation IN
+                        (SELECT id FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2)",
+                    "DELETE FROM preparations WHERE actor=?1 AND json_extract(record,'$.installation')=?2",
+                    "DELETE FROM warm_sets WHERE actor=?1 AND json_extract(record,'$.installation')=?2",
+                ] {
+                    tx.execute(statement, params![scoped_actor, record.alias]).map_err(db_error)?;
+                }
+            }
+            tx.execute(
+                "UPDATE installations SET record=?3 WHERE actor=?1 AND alias=?2",
+                params![actor, record.alias, body],
+            )
+            .map_err(db_error)?;
+            tx.commit().map_err(db_error)?;
+            return Ok(record);
         }
-        let body = encoded_metadata(&record,scope.as_ref(),&format!("installation:{}:{}",record.actor,record.alias),serde_json::json!({"generation":record.generation}))?;
-        self.connection.execute("INSERT INTO installations(actor,alias,record) VALUES(?1,?2,?3)",params![actor,record.alias,body]).map_err(db_error)?;
+        let body = encoded_metadata(&record, scope.as_ref(), &format!("installation:{}:{}", record.actor, record.alias), serde_json::json!({"generation": record.generation}))?;
+        self.connection.execute("INSERT INTO installations(actor,alias,record) VALUES(?1,?2,?3)", params![actor, record.alias, body]).map_err(db_error)?;
         Ok(record)
     }
 
@@ -1762,28 +1796,33 @@ impl Journal {
         rows.map(|row|{let(id,body)=row.map_err(db_error)?;decoded_metadata(&body,&format!("preparation:{actor}:{id}"))}).collect()
     }
     pub(crate) fn bind_preparation(&mut self, record: Preparation) -> io::Result<Preparation> {
-        validate_scope(&record.actor,&record.id,&record.installation)?;
-        if self.installation(&record.actor,&record.installation)?.is_none() { return Err(admission(AdmissionError::BindingConflict)); }
-        if let Some(prior)=self.preparation(&record.actor,&record.id)? {
+        validate_scope(&record.actor, &record.id, &record.installation)?;
+        if self.installation(&record.actor, &record.installation)?.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Package installation '{}' is not registered on this machine. Retry the run to reinstall it.",
+                    record.installation
+                ),
+            ));
+        }
+        if let Some(prior) = self.preparation(&record.actor, &record.id)? {
             if prior == record {
                 return Ok(prior);
             }
-            if crate::gpu_service::Plan::same_authored_semantics(&prior, &record) {
-                let body = encoded_metadata(
-                    &record,
-                    crate::private_io::current().as_ref(),
-                    &format!("preparation:{}:{}", record.actor, record.id),
-                    serde_json::json!({"installation": record.installation}),
-                )?;
-                self.connection
-                    .execute(
-                        "UPDATE preparations SET record=?3 WHERE actor=?1 AND id=?2",
-                        params![metadata_actor(&record.actor), record.id, body],
-                    )
-                    .map_err(db_error)?;
-                return Ok(record);
-            }
-            return Err(admission(AdmissionError::BindingConflict));
+            let body = encoded_metadata(
+                &record,
+                crate::private_io::current().as_ref(),
+                &format!("preparation:{}:{}", record.actor, record.id),
+                serde_json::json!({"installation": record.installation}),
+            )?;
+            self.connection
+                .execute(
+                    "UPDATE preparations SET record=?3 WHERE actor=?1 AND id=?2",
+                    params![metadata_actor(&record.actor), record.id, body],
+                )
+                .map_err(db_error)?;
+            return Ok(record);
         }
         let body=encoded_metadata(&record,crate::private_io::current().as_ref(),&format!("preparation:{}:{}",record.actor,record.id),serde_json::json!({"installation":record.installation}))?;
         self.connection.execute("INSERT INTO preparations(actor,id,record) VALUES(?1,?2,?3)",params![metadata_actor(&record.actor),record.id,body]).map_err(db_error)?;
@@ -1806,7 +1845,12 @@ impl Journal {
     }
     pub(crate) fn bind_native_output(&mut self, actor: &str, owner: &str, source: &[u8]) -> io::Result<()> {
         let (actor,owner)=(metadata_actor(actor),metadata_actor(owner));
-        if self.native_owner(&owner)?.is_some_and(|held|metadata_actor(&held)!=actor) {return Err(io::Error::new(io::ErrorKind::PermissionDenied,"native retention is already owned by another actor"));}
+        if self.native_owner(&owner)?.is_some_and(|held| metadata_actor(&held) != actor) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "This retained output belongs to a different account and cannot be overwritten.",
+            ));
+        }
         if let Some(prior)=self.native_output(&actor,&owner)? {
             return if prior==source {Ok(())} else {Err(admission(AdmissionError::BindingConflict))};
         }
@@ -2279,7 +2323,7 @@ impl Journal {
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         if update_run_reserved(&tx, actor, id)? {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "software update runs do not support Control"));
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "Software update runs cannot be controlled with run control commands."));
         }
         if let Some(prior) = public_prior(&tx, actor, id, id)? {
             return decoded_execution(&prior);
@@ -2305,7 +2349,7 @@ impl Journal {
         let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         if public_prior(&tx, actor, id, id)?.is_some() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "this run id already names an ordinary run"));
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "This run ID is already in use by a regular run."));
         }
         tx.execute("INSERT OR IGNORE INTO update_run_ids(actor,id) VALUES(?1,?2)", params![actor, id])
             .map_err(db_error)?;
@@ -2338,7 +2382,7 @@ impl Journal {
                 let (root, family) = (std::mem::take(&mut record.invocation.root), std::mem::take(&mut record.invocation.family));
                 let local_private = record.invocation.local_private.clone();
                 if invocation.local_private.as_ref().is_some_and(|scope| local_private.as_ref().is_none_or(|parent| parent.project_id != scope.project_id)) {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "preparation cannot change its private workspace"));
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "A prepared model plan cannot be moved to a different private workspace."));
                 }
                 record.invocation = Invocation { root, family, local_private, ..invocation };
                 if let Some(submission) = record.submission.as_mut() {
@@ -2830,7 +2874,7 @@ fn accepting(tx: &rusqlite::Transaction<'_>, actor: &str, run: Accepting<'_>) ->
     validate_scope(actor, id, id)?;
     let key = format!("run:{}", encoded(&(actor, stored_id(invocation.local_private.as_ref(), id)))?);
     if update_run_reserved(tx, actor, id)? {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "this run id names a software update"));
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "This run ID is already in use by a software update."));
     }
     let prior: Option<String> = tx
         .query_row("SELECT record FROM executions WHERE idempotency_key=?1", [&key], |row| row.get(0))
@@ -2839,11 +2883,11 @@ fn accepting(tx: &rusqlite::Transaction<'_>, actor: &str, run: Accepting<'_>) ->
     if let Some(prior) = prior {
         let execution = decoded_execution(&prior)?;
         if execution.invocation.local_private.as_ref().map(|scope| &scope.project_id) != invocation.local_private.as_ref().map(|scope| &scope.project_id) {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "this run belongs to another workspace"));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "This run belongs to a different workspace and cannot be accessed here."));
         }
         let canceled = execution.canceled_before_acceptance && execution.state == State::Canceled;
         if !canceled && execution.submission.as_ref().map(|s| s.invocation_digest.as_str()) != Some(digest) {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "this run id already names another run spec"));
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "This run ID is already in use by a different request. Start a new run instead."));
         }
         return Ok((execution, false));
     }
@@ -2879,7 +2923,7 @@ fn insert(
             .map_err(db_error)?;
         let parent = decoded_execution(&parent)?;
         if invocation.local_private.as_ref().is_some_and(|scope| parent.invocation.local_private.as_ref().is_none_or(|parent| parent.project_id != scope.project_id)) {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "a child cannot change its private workspace"));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "A sub-task cannot be moved to a different private workspace."));
         }
         invocation.local_private = parent.invocation.local_private.clone();
         invocation.root = parent.root_seq().to_string();
@@ -4068,8 +4112,8 @@ mod synchronous_guard_tests {
     }
 
     #[test]
-    fn bind_preparation_allows_strassen_binary_swap_and_refuses_legacy_none_upgrade() {
-        use crate::gpu_service::{Plan, PlanSlot};
+    fn bind_preparation_upserts_cleanly_across_upgrades() {
+        use crate::gpu_service::{Plan, PlanSlot, PlanSource};
         use executor_api::Binding;
         use std::collections::BTreeMap;
 
@@ -4086,7 +4130,7 @@ mod synchronous_guard_tests {
         };
         journal.bind_installation(installation).unwrap();
 
-        let make_plan = |executor: &str, executor_binary: Option<&str>, entrypoint: &str| Plan {
+        let make_plan = |executor: &str, executor_binary: Option<&str>, entrypoint: &str, snapshot: &str| Plan {
             id: "plan-birefnet-remove-bg".into(),
             construction: "gpu-birefnet-c1".into(),
             executor: executor.into(),
@@ -4097,7 +4141,7 @@ mod synchronous_guard_tests {
             slots: vec![PlanSlot {
                 binding: Binding {
                     application: "birefnet:app".into(),
-                    snapshot: "sha256:birefnet-weights".into(),
+                    snapshot: snapshot.into(),
                     ..Binding::default()
                 },
                 lane: "bf16".into(),
@@ -4108,7 +4152,16 @@ mod synchronous_guard_tests {
                 adapted: None,
                 view: None,
             }],
-            sources: vec![],
+            sources: vec![PlanSource {
+                parameter: "weights".into(),
+                manifest: "sha256:source-weights".into(),
+                length: 1024,
+                model: "org/model".into(),
+                release: "1.0.0".into(),
+                lane: "bf16".into(),
+                precision: "bf16".into(),
+                components: vec!["transformer".into()],
+            }],
             unbound: BTreeMap::new(),
             degree: 1,
         };
@@ -4118,6 +4171,7 @@ mod synchronous_guard_tests {
             "env-strassen-unified-1",
             Some("/usr/local/bin/cozy-runtime"),
             "remove_background",
+            "sha256:birefnet-weights",
         );
         let initial_prep = Preparation {
             actor: "actor-1".into(),
@@ -4132,6 +4186,7 @@ mod synchronous_guard_tests {
             "env-strassen-unified-2",
             Some("/opt/cozy/bin/cozy-runtime"),
             "remove_background",
+            "sha256:birefnet-weights",
         );
         let swapped_prep = Preparation {
             actor: "actor-1".into(),
@@ -4148,38 +4203,175 @@ mod synchronous_guard_tests {
             Some("/opt/cozy/bin/cozy-runtime")
         );
 
-        // 3. Switching between `executor_binary: Some(...)` and `None` fails with BindingConflict.
-        let none_plan = make_plan("env-birefnet", None, "remove_background");
-        let none_prep = Preparation {
-            actor: "actor-1".into(),
-            id: none_plan.id.clone(),
-            installation: "birefnet".into(),
-            document: serde_json::to_vec(&none_plan).unwrap(),
-        };
-        let none_err = journal
-            .bind_preparation(none_prep)
-            .expect_err("executor_binary Some <-> None mismatch must fail with BindingConflict");
-        assert_eq!(none_err.kind(), io::ErrorKind::AlreadyExists);
-
-        // 4. Genuine authored semantics divergence under the same `id` STILL fails with BindingConflict!
-        let conflicting_plan = make_plan(
-            "env-strassen-unified-2",
-            Some("/opt/cozy/bin/cozy-runtime"),
-            "different_entrypoint",
+        // 3. Switching between `executor_binary: Some(...)` and `None` (and updating host/resolution
+        //    metadata such as expanded source components, selected_encoded_bytes, and unbound)
+        //    succeeds cleanly across Engine upgrades.
+        let mut upgraded_plan = make_plan(
+            "env-birefnet",
+            None,
+            "remove_background",
+            "sha256:birefnet-weights",
         );
-        let conflicting_prep = Preparation {
+        upgraded_plan.slots[0].selected_encoded_bytes = 4096;
+        upgraded_plan.sources[0].components.push("tokenizer".into());
+        upgraded_plan
+            .unbound
+            .insert("optional".into(), ("on_demand_unneeded".into(), "not needed".into()));
+        let upgraded_prep = Preparation {
             actor: "actor-1".into(),
-            id: conflicting_plan.id.clone(),
+            id: upgraded_plan.id.clone(),
             installation: "birefnet".into(),
-            document: serde_json::to_vec(&conflicting_plan).unwrap(),
+            document: serde_json::to_vec(&upgraded_plan).unwrap(),
         };
-        let err = journal
-            .bind_preparation(conflicting_prep)
-            .expect_err("different authored semantics must still fail with BindingConflict");
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert!(
-            err.to_string().contains("different authored semantics"),
-            "unexpected error: {err}"
+        let bound_none = journal
+            .bind_preparation(upgraded_prep)
+            .expect("executor_binary and runtime-field upgrade must not trigger BindingConflict");
+        assert_eq!(Plan::of(&bound_none).unwrap().executor_binary, None);
+
+        // And upgrading back from `None` -> `Some(...)` also succeeds cleanly.
+        let back_to_some = make_plan(
+            "env-strassen-unified-3",
+            Some("/usr/local/bin/cozy:multi_call"),
+            "remove_background",
+            "sha256:birefnet-weights",
+        );
+        let back_prep = Preparation {
+            actor: "actor-1".into(),
+            id: back_to_some.id.clone(),
+            installation: "birefnet".into(),
+            document: serde_json::to_vec(&back_to_some).unwrap(),
+        };
+        let bound_back = journal
+            .bind_preparation(back_prep)
+            .expect("None -> Some executor_binary upgrade must not trigger BindingConflict");
+        assert_eq!(
+            Plan::of(&bound_back).unwrap().executor_binary.as_deref(),
+            Some("/usr/local/bin/cozy:multi_call")
+        );
+
+        // 4. Rebinding an updated preparation under the same `id` upserts cleanly (never bricks a
+        //    run with BindingConflict after upgrades or card/schema changes).
+        let updated_plan = make_plan(
+            "env-strassen-unified-3",
+            Some("/usr/local/bin/cozy:multi_call"),
+            "different_entrypoint",
+            "sha256:different-weights",
+        );
+        let updated_prep = Preparation {
+            actor: "actor-1".into(),
+            id: updated_plan.id.clone(),
+            installation: "birefnet".into(),
+            document: serde_json::to_vec(&updated_plan).unwrap(),
+        };
+        let bound_updated = journal
+            .bind_preparation(updated_prep)
+            .expect("bind_preparation must upsert cleanly instead of failing with BindingConflict");
+        let restored_updated = Plan::of(&bound_updated).unwrap();
+        assert_eq!(restored_updated.entrypoint, "different_entrypoint");
+        assert_eq!(restored_updated.slots[0].binding.snapshot, "sha256:different-weights");
+    }
+
+    #[test]
+    fn bind_installation_updates_same_package_interface_and_clears_stale_preparations() {
+        use crate::gpu_service::{Plan, PlanSlot};
+        use executor_api::Binding;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(&dir.path().join("executions.sqlite3")).unwrap();
+
+        let alias = "native-v1:strassen:/usr/local/bin/cozy:multi_call";
+        let initial = Installation {
+            actor: "actor-1".into(),
+            alias: alias.into(),
+            generation: "gen-fir-v1".into(),
+            package: "_/fire-red".into(),
+            release: "0.29.0".into(),
+            interface: br#"{"version":1}"#.to_vec(),
+            hub: "https://tensorhub.com".into(),
+            manifest: String::new(),
+        };
+        journal.bind_installation(initial).unwrap();
+
+        let old_plan = Plan {
+            id: "plan-fir-v1".into(),
+            construction: "gpu-fir-c1".into(),
+            executor: "env-fir-1".into(),
+            executor_binary: Some("/usr/local/bin/cozy:multi_call".into()),
+            installation: alias.into(),
+            generation: "gen-fir-v1".into(),
+            entrypoint: "edit".into(),
+            slots: vec![PlanSlot {
+                binding: Binding {
+                    application: "fire_red:app".into(),
+                    snapshot: "sha256:fir-weights".into(),
+                    ..Binding::default()
+                },
+                lane: "bf16".into(),
+                precision: "bf16".into(),
+                selected_encoded_bytes: 1024,
+                on_demand: false,
+                placeable: vec![],
+                adapted: None,
+                view: None,
+            }],
+            sources: vec![],
+            unbound: BTreeMap::new(),
+            degree: 1,
+        };
+        journal
+            .bind_preparation(Preparation {
+                actor: "actor-1".into(),
+                id: old_plan.id.clone(),
+                installation: alias.into(),
+                document: serde_json::to_vec(&old_plan).unwrap(),
+            })
+            .unwrap();
+        journal
+            .bind_resolution("actor-1", "res-key-fir", "_/fire-red", &old_plan.id)
+            .unwrap();
+
+        // Engine upgrade updates the embedded built-in card interface & generation under the same alias.
+        let upgraded = Installation {
+            actor: "actor-1".into(),
+            alias: alias.into(),
+            generation: "gen-fir-v2".into(),
+            package: "_/fire-red".into(),
+            release: "0.29.0".into(),
+            interface: br#"{"version":2,"added_slot":true}"#.to_vec(),
+            hub: "https://tensorhub.com".into(),
+            manifest: String::new(),
+        };
+        let bound = journal
+            .bind_installation(upgraded.clone())
+            .expect("same-package interface/generation refresh must succeed cleanly");
+        assert_eq!(bound, upgraded);
+        assert_eq!(
+            journal.installation("actor-1", alias).unwrap(),
+            Some(upgraded)
+        );
+        // Stale preparation and cached resolution for the superseded generation must be cleared.
+        assert!(journal.preparation("actor-1", "plan-fir-v1").unwrap().is_none());
+        assert!(journal.resolution("actor-1", "res-key-fir").unwrap().is_none());
+
+        // Rebinding the alias (e.g. after a rename/upgrade) also upserts cleanly and clears stale rows.
+        let replaced = Installation {
+            actor: "actor-1".into(),
+            alias: alias.into(),
+            generation: "gen-other-v1".into(),
+            package: "_/other-package".into(),
+            release: "0.29.0".into(),
+            interface: br#"{"version":1}"#.to_vec(),
+            hub: "https://tensorhub.com".into(),
+            manifest: String::new(),
+        };
+        let bound_replaced = journal
+            .bind_installation(replaced.clone())
+            .expect("bind_installation must upsert cleanly instead of failing with BindingConflict");
+        assert_eq!(bound_replaced, replaced);
+        assert_eq!(
+            journal.installation("actor-1", alias).unwrap(),
+            Some(replaced)
         );
     }
 }

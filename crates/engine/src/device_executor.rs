@@ -205,7 +205,7 @@ impl Drop for Invoking {
 pub(crate) struct AbandonedPreparation;
 impl std::fmt::Display for AbandonedPreparation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("idle executor has an abandoned queued preparation")
+        f.write_str("The idle model worker had an abandoned queued job and could not be reused.")
     }
 }
 impl std::error::Error for AbandonedPreparation {}
@@ -657,7 +657,26 @@ pub(crate) struct EndedBeforeStart {
 }
 impl std::fmt::Display for EndedBeforeStart {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "executor exited before connecting ({})", self.status)
+        let detail = self
+            .stderr_tail
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty());
+        match detail {
+            Some(line) => {
+                let snippet = crate::triage::ends(line, 240);
+                write!(
+                    formatter,
+                    "Model worker exited during startup ({}): {snippet}",
+                    self.status
+                )
+            }
+            None => write!(
+                formatter,
+                "Model worker exited during startup ({})",
+                self.status
+            ),
+        }
     }
 }
 impl std::error::Error for EndedBeforeStart {}
@@ -746,7 +765,7 @@ fn tree_source(reference: &str) -> io::Result<TreeSource> {
     }
     match reference.rsplitn(3, '/').collect::<Vec<_>>().as_slice() {
         [name, "tree", _] => Ok(TreeSource::Directory(format!("tree-{name}"))),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "output tree: its reference names no spool directory")),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "The model returned an invalid output folder reference.")),
     }
 }
 
@@ -775,7 +794,7 @@ fn tree_binding(spool: &Path, output: &Output) -> io::Result<AssetBinding> {
                 files.insert(name, tensorfs::format::ObjectRef { sha256: sha, length });
             }
             if files.is_empty() {
-                return Err(invalid("it holds no file"));
+                return Err(invalid("the output folder contains no files"));
             }
             let manifest = crate::trees::document(&files);
             let name = format!("{directory}-manifest");
@@ -790,12 +809,12 @@ fn tree_binding(spool: &Path, output: &Output) -> io::Result<AssetBinding> {
     for object in files.values() {
         let member = format!("sha256-{}", object.sha256);
         if open_artifact(spool, Path::new(&member))?.metadata()?.len() != object.length {
-            return Err(invalid("a member differs from its manifest"));
+            return Err(invalid("a file in the output folder did not match its manifest"));
         }
         content += object.length;
     }
     if output.size_bytes.is_some_and(|size| size != content) {
-        return Err(invalid("its files differ from the size the SDK reported"));
+        return Err(invalid("the output folder size did not match what the model reported"));
     }
     Ok(AssetBinding {
         output_id: output.output_id.clone(),
@@ -830,7 +849,7 @@ fn spool_name(reference: &str) -> io::Result<String> {
         [name, kind, _] if !name.is_empty() && !name.contains(['/', '\0']) && *name != "." && *name != ".." => {
             Ok(format!("{kind}-{name}"))
         }
-        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "SDK output has no owned spool binding")),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "The model returned an invalid output file reference.")),
     }
 }
 
@@ -844,12 +863,12 @@ fn bind(spool: &Path, reply: &Frame) -> io::Result<Vec<AssetBinding>> {
         // Its bytes are read once, by custody; here only their length is bound.
         let length = open_artifact(spool, Path::new(&name))?.metadata()?.len();
         if output.size_bytes.is_some_and(|n| n != length) {
-            return Err(invalid("SDK output bytes changed before custody"));
+            return Err(invalid("An output file changed size before it could be saved."));
         }
         total += length;
         if reply.max_output_bytes.is_some_and(|limit| total > limit) {
             return Err(invalid(
-                "encoded output exceeds the authored aggregate allowance",
+                "The generated outputs exceed the maximum allowed size.",
             ));
         }
         bindings.push(AssetBinding {
@@ -862,6 +881,89 @@ fn bind(spool: &Path, reply: &Frame) -> io::Result<Vec<AssetBinding>> {
         });
     }
     Ok(bindings)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LlmCliCaps {
+    tensorfs_store: bool,
+    local_origins: bool,
+}
+
+fn parse_llm_cli_caps(help_output: &str) -> LlmCliCaps {
+    LlmCliCaps {
+        tensorfs_store: help_output.contains("--tensorfs-store"),
+        local_origins: help_output.contains("--local-origins"),
+    }
+}
+
+/// Probes `<binary> --help` (cached per `(path, len, mtime)`) so Engine only passes
+/// `--tensorfs-store` / `--local-origins` on argv when the installed `cozy-llama` binary
+/// actually supports them, falling back to `TENSORFS_HOME` / `TENSORFS_LOCAL_ORIGINS` env vars
+/// for older `cozy-llama` builds across rolling upgrades.
+fn llm_cli_caps(binary: &Path, environment: &BTreeMap<String, String>) -> LlmCliCaps {
+    type CacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<CacheKey, LlmCliCaps>>> =
+        OnceLock::new();
+
+    let key = fs::metadata(binary)
+        .ok()
+        .map(|meta| (binary.to_path_buf(), meta.len(), meta.modified().ok()));
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some(ref k) = key {
+        if let Some(&caps) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(k) {
+            return caps;
+        }
+    }
+
+    let mut cmd = std::process::Command::new(binary);
+    cmd.arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear();
+    for (name, value) in environment {
+        let keep = if cfg!(windows) {
+            name.eq_ignore_ascii_case("PATH")
+                || name.eq_ignore_ascii_case("SYSTEMROOT")
+                || name.eq_ignore_ascii_case("WINDIR")
+        } else if cfg!(target_os = "macos") {
+            name == "DYLD_LIBRARY_PATH" || name == "PATH"
+        } else {
+            name == "LD_LIBRARY_PATH" || name == "PATH"
+        };
+        if keep {
+            cmd.env(name, value);
+        }
+    }
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(err) => {
+            tracing::warn!(
+                binary = %binary.display(),
+                "could not probe cozy-llama CLI flags via --help; omitting optional argv flags: {err}"
+            );
+            return LlmCliCaps::default();
+        }
+    };
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        combined.push('\n');
+        combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    let caps = parse_llm_cli_caps(&combined);
+    let looks_like_help = output.status.success()
+        || combined.contains("Usage:")
+        || combined.contains("--connect")
+        || combined.contains("--listen");
+    if looks_like_help {
+        if let Some(k) = key {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(k, caps);
+        }
+    }
+    caps
 }
 
 impl DeviceExecutor {
@@ -878,21 +980,36 @@ impl DeviceExecutor {
         launcher: Option<&crate::child_launcher::ChildLauncher>,
         on_birth: impl FnOnce(&Birth, &Cancellation) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let (listener, environment) = endpoint(&config)?;
+        let (listener, mut environment) = endpoint(&config)?;
         let scope = scope(&config)?;
         let mut command = crate::launch_identity::native_command(config.native.binary())?;
         let mut args = config.native.spawn_args(&config.socket, &config.root);
         // Pass Cozy's own paths and origins on argv instead of environment variables (`cl-1379`, `cl-1380`).
+        // For `cozy-llama`, probe `--help` (cached) so older `cozy-llama` binaries that predate
+        // `--tensorfs-store` / `--local-origins` do not crash mid-rollout.
         match &config.native {
             crate::native_executor::NativeExecutor::Llm(_) => {
+                let caps = llm_cli_caps(config.native.binary(), &environment);
                 if let Some(store) = &config.seal.tensorfs_home {
-                    args.push("--tensorfs-store".into());
-                    args.push(store.as_os_str().to_os_string());
+                    if caps.tensorfs_store {
+                        args.push("--tensorfs-store".into());
+                        args.push(store.as_os_str().to_os_string());
+                    } else {
+                        environment.insert(
+                            "TENSORFS_HOME".into(),
+                            store.to_string_lossy().into_owned(),
+                        );
+                    }
                 }
                 let origins = config.seal.local_origins();
                 if !origins.is_empty() {
-                    args.push("--local-origins".into());
-                    args.push(origins.join(",").into());
+                    let joined = origins.join(",");
+                    if caps.local_origins {
+                        args.push("--local-origins".into());
+                        args.push(joined.into());
+                    } else {
+                        environment.insert("TENSORFS_LOCAL_ORIGINS".into(), joined);
+                    }
                 }
             }
             _ => {
@@ -1011,7 +1128,7 @@ impl DeviceExecutor {
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "device executor connection differs from launched process",
+                "Rejected a connection from an unexpected process instead of the launched model worker.",
             ));
         }
         let parent = unready.parent;
@@ -1053,8 +1170,8 @@ impl DeviceExecutor {
             || !mismatched.is_empty()
         {
             return Err(io::Error::other(format!(
-                "stock executor hello did not identify the launched, sealed process \
-                 (pid {}, parent {}, group {}; differing sealed names {mismatched:?})",
+                "Model worker startup handshake failed identity verification \
+                 (pid {}, parent {}, group {}; mismatched environment: {mismatched:?}).",
                 hello.hello.pid, hello.hello.ppid, hello.hello.pgid
             )));
         }
@@ -1129,7 +1246,7 @@ impl DeviceExecutor {
             let _ = fs::remove_file(&socket);
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "node daemon exited before connecting to opened lane socket",
+                "The shared GPU worker exited before opening a new execution lane.",
             ));
         };
         let credential = platform::handles::peer(&stream)?;
@@ -1140,7 +1257,7 @@ impl DeviceExecutor {
             let _ = fs::remove_file(&socket);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "opened lane connection differs from node daemon process",
+                "Rejected a lane connection from an unexpected process instead of the shared GPU worker.",
             ));
         }
 
@@ -1439,7 +1556,7 @@ impl DeviceExecutor {
                 Ok(None) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
-                        "stock executor EOF before reply",
+                        "The model worker closed unexpectedly before finishing.",
                     ));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -1452,7 +1569,7 @@ impl DeviceExecutor {
                     if self.cancellation.killed.load(Ordering::Acquire) {
                         return Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
-                            "executor was canceled and terminated",
+                            "The run was canceled and its model worker stopped.",
                         ));
                     }
                     let obs = sampler.sample(progress_count);
@@ -1462,7 +1579,7 @@ impl DeviceExecutor {
                         if report.evidence == Some(platform::liveness::Evidence::Exited) {
                             return Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
-                                "executor exited before reply",
+                                "The model worker exited unexpectedly before finishing.",
                             ));
                         }
                         return Err(self.executor_stalled(request, command.name(), report));
@@ -1538,7 +1655,7 @@ impl DeviceExecutor {
                     }
                 }
                 None => return Err(io::Error::other(format!(
-                    "out-of-order stock executor reply (reply={:?}, expected={:?}, reply_request_id={:?}, expected_request_id={:?}, ok={}, code={:?}, detail={:?})",
+                    "Received an unexpected out-of-order reply from the model worker (reply={:?}, expected={:?}, reply_request_id={:?}, expected_request_id={:?}, ok={}, code={:?}, detail={:?})",
                     frame.reply,
                     command.name(),
                     frame.request_id,
@@ -1860,18 +1977,18 @@ pub(crate) fn read_result(spool: &Path, reply: &Frame) -> io::Result<Value> {
             .is_none_or(|outcome| outcome.terminal != "succeeded")
     {
         return Err(io::Error::other(
-            "stock invocation has no successful typed outcome",
+            "The model run did not report a completed result.",
         ));
     }
     if !reply.quiescent || !reply.poisoned.is_empty() {
         return Err(io::Error::other(
-            "stock invocation did not settle quiescent",
+            "The model worker did not finish cleanly after completing the run.",
         ));
     }
     let reference = reply
         .result_ref
         .as_ref()
-        .ok_or_else(|| io::Error::other("stock invocation has no retained result reference"))?;
+        .ok_or_else(|| io::Error::other("The model run completed without returning a result payload."))?;
     let mut bytes = Vec::new();
     open_artifact(spool, Path::new(RESULT_DOCUMENT))?.read_to_end(&mut bytes)?;
     if bytes.len() as u64 != reference.length
@@ -1879,7 +1996,7 @@ pub(crate) fn read_result(spool: &Path, reply: &Frame) -> io::Result<Value> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "spooled result identity differs from executor reference",
+            "The saved result file does not match the digest reported by the model worker.",
         ));
     }
     serde_json::from_slice(&bytes).map_err(io::Error::other)
@@ -1959,7 +2076,7 @@ fn scan(value: &Value) -> io::Result<()> {
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "credential cannot cross device executor seam",
+                        "Refused to pass sensitive credentials to the model worker.",
                     ));
                 }
                 scan(value)?;
@@ -2651,5 +2768,35 @@ mod tests {
         );
         let _ = sibling.kill();
         let _ = sibling.wait();
+    }
+
+    #[test]
+    fn parse_llm_cli_caps_detects_new_and_legacy_cozy_llama_flags() {
+        let modern_help = "Usage: cozy-llama [OPTIONS]\n  --connect <ENDPOINT>\n  --tensorfs-store <DIR>\n  --local-origins <ORIGINS>\n";
+        assert_eq!(
+            parse_llm_cli_caps(modern_help),
+            LlmCliCaps {
+                tensorfs_store: true,
+                local_origins: true,
+            }
+        );
+
+        let legacy_help = "Usage: cozy-llama [OPTIONS]\n  --connect <ENDPOINT>\n  --root <ROOT>\n";
+        assert_eq!(
+            parse_llm_cli_caps(legacy_help),
+            LlmCliCaps {
+                tensorfs_store: false,
+                local_origins: false,
+            }
+        );
+
+        let partial_help = "Usage: cozy-llama [OPTIONS]\n  --tensorfs-store <DIR>\n";
+        assert_eq!(
+            parse_llm_cli_caps(partial_help),
+            LlmCliCaps {
+                tensorfs_store: true,
+                local_origins: false,
+            }
+        );
     }
 }

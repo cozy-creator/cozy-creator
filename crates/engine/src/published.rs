@@ -1193,6 +1193,9 @@ impl Publisher {
             return Ok(None);
         };
         let plan = gpu.plan(&preparation)?;
+        if plan.generation != installation.generation {
+            return Ok(None);
+        }
         // Its structure may have been reclaimed since; then the model resolves again. Held from here (tfs-302). An
         // object reclaimed is fetched again by whatever reads it.
         let Ok(holds) = gpu.hold_plan(&plan) else {
@@ -1234,7 +1237,7 @@ impl Publisher {
             _ if request.installed.is_some() => {
                 return Err((
                     "release_root_installation_absent",
-                    "this owner has not prepared the named installation".into(),
+                    "This package is not installed on the machine yet. Retry the run to install it.".into(),
                 ))
             }
             _ => self.install(service, actor, request, job)?,
@@ -1250,7 +1253,7 @@ impl Publisher {
         }
         let gpu = service.pool().ok_or((
             "capability_unavailable",
-            "this machine runs no functions".to_string(),
+            "This machine is not configured to run models.".to_string(),
         ))?;
         let (plan, warnings) = self.model(service, &gpu, actor, &installation, request, job)?;
         Ok(Prepared {
@@ -1275,7 +1278,7 @@ impl Publisher {
     ) -> Result<Installation, Failure> {
         let (org, name) = request.package.split_once('/').ok_or((
             "release_root_invalid",
-            "package must be org/name".to_string(),
+            "Package name must be in `org/name` format.".to_string(),
         ))?;
         let sent_card = request
             .card
@@ -1474,7 +1477,7 @@ impl Publisher {
             fs::write(&wasm_dest, &wasm_bytes).map_err(io_failure)?;
             let application = api::interface::application(&card.interface).ok_or((
                 "package_prepare_interface_invalid",
-                "the package interface names no application".to_string(),
+                "The package metadata is missing its application name.".to_string(),
             ))?;
             let record = json!({
                 "identity": identity,
@@ -1677,7 +1680,7 @@ impl Publisher {
         let pinned = |card: &Card| request.digest.is_empty() || card.digest == request.digest;
         // Its controller's, which holds it (cl-1127): no Hub read, the Hub up or down.
         if let Some(sent) = &request.card {
-            let invalid = |why: String| ("release_card_invalid", format!("the install card of {} {release} its controller sent: {why}", request.package));
+            let invalid = |why: String| ("release_card_invalid", format!("Invalid package metadata for {} {release}: {why}", request.package));
             let card: Card = serde_json::from_slice(sent).map_err(|e| invalid(e.to_string()))?;
             if !pinned(&card) {
                 return Err(invalid(format!("its digest is {}, not the {} this run was pinned to", card.digest, request.digest)));
@@ -1718,7 +1721,7 @@ impl Publisher {
     /// The installation the request's release will be, before its generation is published (cl-966): its card is its static
     /// reading, the interface its installation holds.
     pub(crate) fn reading(&self, service: &Service, actor: &str, request: &Request) -> Result<Installation, Failure> {
-        let (org, name) = request.package.split_once('/').ok_or(("release_root_invalid", "package must be org/name".to_string()))?;
+        let (org, name) = request.package.split_once('/').ok_or(("release_root_invalid", "Package name must be in `org/name` format.".to_string()))?;
         let catalog = || -> Result<Catalog, Failure> {
             let source = request.hub("a release")?;
             Catalog::new(source).map_err(|e| ("catalog_read_failed", e.0))
@@ -1813,11 +1816,11 @@ impl Publisher {
     /// The plan of a call of `request`'s function, from its installation's interface alone: each slot resolved and its structure
     /// landed, nothing journaled, so its environment need not be built yet (cl-966). None: it loads no model.
     pub(crate) fn predicted(&self, service: &Service, request: &Request, observe: Option<Observer>, stop: Option<&Stop>) -> Result<Option<Plan>, Failure> {
-        let installation = request.installed.as_ref().ok_or(("release_root_installation_absent", "no installation to read".to_string()))?;
+        let installation = request.installed.as_ref().ok_or(("release_root_installation_absent", "This package is not installed on the machine yet.".to_string()))?;
         if !declares_models(installation, &request.entrypoint) {
             return Ok(None);
         }
-        let gpu = service.pool().ok_or(("capability_unavailable", "this machine runs no functions".to_string()))?;
+        let gpu = service.pool().ok_or(("capability_unavailable", "This machine is not configured to run models.".to_string()))?;
         let job = Job { observer: observe, stop: stop.cloned(), order: request.order, caller: service.engine.caller_id(&request.run), ..Default::default() };
         let Granted { grants, unbound, .. } = self.grants(service, &gpu, installation, request, &job)?;
         let native_executor = installation_native_executor(service, installation);
@@ -1854,14 +1857,14 @@ impl Publisher {
         let interface: Value = serde_json::from_slice(&installation.interface).map_err(|_| {
             (
                 "package_prepare_interface_invalid",
-                "held interface is corrupt".to_string(),
+                "The cached package metadata on this machine is corrupted. Retry the run to refresh it.".to_string(),
             )
         })?;
         let slots = model_slots(&interface, &request.entrypoint)
             .filter(|slots| !slots.is_empty())
             .ok_or((
                 "package_prepare_interface_invalid",
-                "declared model slot absent".to_string(),
+                "This entrypoint does not declare any model slots in its package metadata.".to_string(),
             ))?;
         // The GPUs the call runs on (none for `accelerator=False`): what its models resolve for.
         let entry = api::interface::entrypoint(&interface, &request.entrypoint).cloned().unwrap_or_default();
@@ -2194,7 +2197,7 @@ fn make_source(
     let [converter] = match profiles {
         [] => [None],
         [one] => [Some(one.as_str())],
-        _ => return Err(("model_source_failed", "a source is converted by one table".into())),
+        _ => return Err(("model_source_failed", "Multiple conversion tables matched this model source; expected exactly one.".into())),
     };
     let listed = tensorfs::import::remote::parse(source)
         .and_then(|spec| tensorfs::import::remote::list(&spec, &access))
@@ -2901,7 +2904,7 @@ pub(crate) fn publish_native_generation(
     };
     let application = api::interface::application(&effective_interface).ok_or((
         "package_prepare_interface_invalid",
-        "the package interface names no application".to_string(),
+        "The package metadata is missing its application name.".to_string(),
     ))?;
     let record = json!({
         "identity": identity,
@@ -2967,7 +2970,7 @@ fn apply_adapters(
         } else if adapter.source.is_empty() {
             // By name, resolved at the Hub, or the owner's by hash (th-245).
             if adapter.model.is_empty() {
-                return Err(("adapter_absent", format!("an adapter of {} names no model", grant.slot)));
+                return Err(("adapter_absent", format!("A LoRA adapter selected for '{}' is missing its model name.", grant.slot)));
             }
             let tree = (!adapter.manifest.is_empty())
                 .then(|| ObjectRef { sha256: adapter.manifest.trim_start_matches("sha256:").into(), length: 0 });
@@ -3216,19 +3219,19 @@ fn hub_card(catalog: &Catalog, package: &str, release: &str, pinned: &str) -> Re
         format!("{package} has no release {release} at {}: browse packages with `cozy package ls {package}`", catalog.origin())
     }))?;
     if plan.release != release {
-        return Err(("catalog_read_failed", format!("{package}@{release} named another release")));
+        return Err(("catalog_read_failed", format!("The Hub returned metadata for a different release than requested ({package}@{release}).")));
     }
     let text = |what: &str, document: &::api::hub::types::ExactDocument| {
         base64::engine::general_purpose::STANDARD.decode(&document.canonical_bytes).ok().and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or(("package_prepare_plan_invalid", format!("the release's {what} is not base64 UTF-8")))
+            .ok_or(("package_prepare_plan_invalid", format!("The release metadata ({what}) could not be decoded as valid UTF-8.")))
     };
     let interface = serde_json::from_str::<Value>(&text("interface", &plan.package_interface)?).ok().filter(Value::is_object).ok_or((
         "package_prepare_interface_missing",
-        "the release carries no package interface".to_string(),
+        "The release metadata is missing its package interface.".to_string(),
     ))?;
     let wheels = plan.downloads.iter().map(|file| {
         HubFile::new(&file.url, &file.digest, &file.path, file.length.try_into().unwrap_or(0))
-            .ok_or(("package_prepare_plan_invalid", format!("the release's plan names an unusable file {}", file.path)))
+            .ok_or(("package_prepare_plan_invalid", format!("The release package contains an invalid file path: {}", file.path)))
     });
     let wasm = plan.wasm.clone().or_else(|| {
         plan.downloads

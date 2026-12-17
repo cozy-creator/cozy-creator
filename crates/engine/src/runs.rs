@@ -418,7 +418,7 @@ fn predicted_choices(
         return Ok(Vec::new());
     }
     let interface: Value = serde_json::from_slice(&installation.interface)
-        .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+        .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
     let mut own = child_choices(models, &installation.package, &interface, function);
     if let (Some(parent), Some(child)) = (
         api::interface::entrypoint(&interface, root),
@@ -490,7 +490,7 @@ fn predicted_choices(
 fn internal_models(installation: &Installation, callees: &[crate::catalog::Callee], entrypoint: &str, uncalled: &BTreeSet<String>)
     -> Result<Vec<String>, Refused> {
     let interface: Value = serde_json::from_slice(&installation.interface)
-        .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+        .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
     Ok(needs::callees(&interface, &others(callees), entrypoint, uncalled))
 }
 
@@ -530,7 +530,7 @@ fn wants_of(interface: &Value, callees: &[crate::catalog::Callee], spec: &Spec) 
 /// Whether `installation` declares a public entrypoint `name` for a warm set.
 fn declares(installation: &Installation, name: &str) -> Result<bool, Refused> {
     let interface: Value = serde_json::from_slice(&installation.interface)
-        .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+        .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
     let entry = api::interface::entrypoint(&interface, name);
     if let Some(entry) = entry {
         public_root(entry)?;
@@ -757,7 +757,7 @@ impl Runs {
         match self.service.engine.get_public(Some(actor), id) {
             Ok(run) if run.canceled_before_acceptance && run.state == crate::journal::State::Canceled => Ok(Some(run)),
             Ok(run) if run.submission.as_ref().is_some_and(|s| s.invocation_digest == digest) => Ok(Some(run)),
-            Ok(_) => Err(refused("run_id_conflict", "this run id already names another run spec")),
+            Ok(_) => Err(refused("run_id_conflict", "This run ID is already in use by a different request. Start a new run instead.")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -994,7 +994,7 @@ impl Runs {
             let outcome = std::panic::catch_unwind(prepared).unwrap_or_else(|panic| {
                 let text = panic.downcast_ref::<String>().cloned()
                     .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
-                Err(refused("preparation_failed", text.unwrap_or_else(|| "the preparation panicked".into())))
+                Err(refused("preparation_failed", text.unwrap_or_else(|| "Preparing this run failed unexpectedly on the machine. Retry the run.".into())))
             });
             let ended = match outcome {
                 Ok(None) => Ok(()),
@@ -1589,7 +1589,7 @@ impl Runs {
             Some(&stoppable.stop),
         )?;
         let interface: Value = serde_json::from_slice(&installation.interface)
-            .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+            .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
         let declared = api::interface::entrypoint(&interface, &spec.entrypoint);
         if declared.is_none() && !install_only {
             return Err(refused(
@@ -2047,7 +2047,7 @@ impl Runs {
         let wanted = (|| -> Result<(), Refused> {
             let installation = self.publisher.reading(&self.service, actor, &request).map_err(|(code, message)| refused(code, message))?;
             let interface: Value = serde_json::from_slice(&installation.interface)
-                .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+                .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
             // Its static reading: other packages' functions come once its environment, which holds them, is built (`fetch_internal`).
             let reads = self.needs(id, &installation, &[], hub, &asker, &spec.entrypoint, &wants_of(&interface, &[], spec), (&spec.models, &spec.lane), None, None, Some(stop))?;
             self.want_reads(id, fetches_ahead(spec), &fetch, &reads, true)
@@ -2204,7 +2204,7 @@ impl Runs {
             let (held, release) = match &item.source {
                 Source::Installation(alias) => {
                     let held = self.service.engine.installation(actor, alias)?;
-                    let absent = || refused("installation_absent", "this machine holds no such installation for this signer");
+                    let absent = || refused("installation_absent", "This package installation was not found on this machine for your account.");
                     (Some(held.ok_or_else(absent)?), None)
                 }
                 Source::Release { package, release, digest, card } => (None, Some((package.clone(), release.clone(), digest.clone(), card.clone()))),
@@ -2541,7 +2541,7 @@ impl Runs {
             return Ok(installed);
         }
         let (package, release, interface) = held.record.app(application).ok_or_else(|| {
-            refused("child_undeclared", format!("this environment holds no App {application}"))
+            refused("child_undeclared", format!("This machine does not have the app '{application}' installed."))
         })?;
         Ok(Installation {
             package: package.into(),
@@ -2564,10 +2564,10 @@ impl Runs {
         passed: &[stored::ModelChoice],
     ) -> Result<Spec, Refused> {
         let context = self.contexts.lock().unwrap().get(parent).cloned().ok_or_else(|| {
-            refused("child_call_refused", "the caller's preparation context is gone")
+            refused("child_call_refused", "The parent run's setup context is no longer available. Retry the run.")
         })?;
         let installed_parent = self.service.engine.installation(actor, &context.installation)?
-            .ok_or_else(|| refused("child_call_refused", "the caller's installation is gone"))?;
+            .ok_or_else(|| refused("child_call_refused", "The parent run's package installation is no longer available. Retry the run."))?;
         let caller = installed_parent.package.clone();
         let parent_is_wasm = self
             .service
@@ -2604,7 +2604,7 @@ impl Runs {
             (view, Source::Installation(context.installation.clone()), application.to_owned())
         };
         let callee_interface: Value = serde_json::from_slice(&installed.interface)
-            .map_err(|_| refused("package_interface_invalid", "held interface is corrupt"))?;
+            .map_err(|_| refused("package_interface_invalid", "The cached package metadata on this machine is corrupted. Retry the run to refresh it."))?;
         let prefix = format!("{entrypoint}.");
         let mut spec = Spec {
             local_private: self.service.engine.private_storage(parent)?,
@@ -3053,10 +3053,13 @@ mod model_need_tests {
 
         let invalid = [stored::ModelChoice { parameter: "typo".into(), ..Default::default() }];
         let error = predict("edit", &invalid).unwrap_err();
-        assert_eq!(error.to_string(), "model choice does not name a declared root slot");
+        // Updated from cryptic "model choice does not name a declared root slot" to plain user-facing wording.
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("Unknown model slot 'typo'"), "unexpected error: {error}");
         assert_eq!(predict(child, &[]).unwrap().id, plan.id);
         let missing = pool.prepare_root(&installed, child, &[], &[], BTreeMap::new(), 1, false, None).unwrap_err();
-        assert!(missing.to_string().contains("no model was resolved"));
+        assert_eq!(missing.kind(), io::ErrorKind::InvalidData);
+        assert!(missing.to_string().contains("No model checkpoint was resolved"), "unexpected error: {missing}");
     }
 
     #[test]
