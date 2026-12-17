@@ -1,6 +1,9 @@
 //! One Hub as one credential: a method per route cozy calls, each named for its operation in
 //! `api/openapi.yaml` and given its route as written there.
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
 
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH};
@@ -11,7 +14,7 @@ use serde_json::json;
 use platform::paths::Home;
 use crate::{config::Origin, error::Error as Refusal};
 
-use crate::hub::Error;
+use crate::hub::{Error, ParsedServerTime, ServerTimeSource};
 use crate::hub::datasets::{
     DatasetAnswer, DatasetCard, DatasetDeleted, DatasetGrantsRequest, DatasetGrantsResponse,
     DatasetRelease, DatasetSearch, DatasetSnapshot, DatasetUnpublished, DatasetUpdate,
@@ -53,6 +56,9 @@ pub struct Client {
     /// Optional dedicated bulk-transfer client (no 30s read_timeout) for presigned object PUT/GET.
     bulk_http: Option<reqwest::Client>,
     credential: Credential,
+    /// Signed seconds to add to local Unix time when signing `Credential::Worker` requests
+    /// (`worker.clock_skew` resync, th-439). Shared across clones and clients for the same Hub.
+    worker_clock_offset_s: Arc<AtomicI64>,
 }
 
 /// Explicit model/checkpoint JSON representation; legacy Hubs may ignore this on reads.
@@ -81,7 +87,20 @@ impl Client {
             http,
             bulk_http: None,
             credential,
+            worker_clock_offset_s: Arc::new(AtomicI64::new(0)),
         }
+    }
+
+    /// Shares a worker clock offset (signed seconds added to local Unix time when signing
+    /// `Credential::Worker` requests) across clients talking to the same Hub (th-439).
+    pub fn with_worker_clock_offset(mut self, offset_s: Arc<AtomicI64>) -> Self {
+        self.worker_clock_offset_s = offset_s;
+        self
+    }
+
+    /// Current signed worker clock offset in seconds (Hub clock minus local clock).
+    pub fn worker_clock_offset_s(&self) -> i64 {
+        self.worker_clock_offset_s.load(Ordering::Acquire)
     }
 
     /// Attaches a dedicated bulk-transfer HTTP client (from [`crate::hub::bulk_http`], without a
@@ -119,6 +138,7 @@ impl Client {
             http: self.http.clone(),
             bulk_http: self.bulk_http.clone(),
             credential,
+            worker_clock_offset_s: self.worker_clock_offset_s.clone(),
         }
     }
 
@@ -997,27 +1017,53 @@ impl Client {
     }
 
     /// Sends `request` as the credential. A refused Bearer logs in again, once; the first answer
-    /// stands when the second Bearer cannot be had. A 4xx or 5xx is the Hub's refusal.
+    /// stands when the second Bearer cannot be had. A worker request refused with
+    /// `worker.clock_skew` adjusts this client's Hub clock offset and retries once immediately.
+    /// A 4xx or 5xx is the Hub's refusal.
     async fn send(&self, request: RequestBuilder) -> Result<Response, Error> {
-        let response = self.send_raw(request).await?;
-        match response.status().is_client_error() || response.status().is_server_error() {
-            true => {
-                let (status, path) = (response.status(), response.url().path().to_owned());
-                let error = Error::refused(response).await;
-                if status.is_server_error() {
-                    tracing::warn!(%status, path, "the Hub failed: {error}");
-                }
-                Err(error)
-            }
-            false => Ok(response),
+        let request = request.build().map_err(|e| Error::Call(e.to_string()))?;
+        let retry_for_clock = matches!(self.credential, Credential::Worker { .. })
+            .then(|| request.try_clone())
+            .flatten();
+        let response = self.send_built(request).await?;
+        if !response.status().is_client_error() && !response.status().is_server_error() {
+            return Ok(response);
         }
+        let (status, path) = (response.status(), response.url().path().to_owned());
+        let (error, server_time) = Error::refused_with_server_time(response).await;
+        if status == StatusCode::UNAUTHORIZED
+            && matches!(&error, Error::Hub { code, .. } if code == "worker.clock_skew")
+            && let Some(again) = retry_for_clock
+            && self.sync_worker_clock(server_time)
+        {
+            let retried = self.send_built(again).await?;
+            if !retried.status().is_client_error() && !retried.status().is_server_error() {
+                return Ok(retried);
+            }
+            let (retry_status, retry_path) = (retried.status(), retried.url().path().to_owned());
+            let retry_error = Error::refused(retried).await;
+            if retry_status.is_server_error() {
+                tracing::warn!(status = %retry_status, path = retry_path, "the Hub failed: {retry_error}");
+            }
+            return Err(retry_error);
+        }
+        if status.is_server_error() {
+            tracing::warn!(%status, path, "the Hub failed: {error}");
+        }
+        Err(error)
     }
 
     /// Sends `request` with credential presentation and a single 401 refresh retry for `Credential::User`,
     /// returning the raw HTTP response regardless of status code.
     async fn send_raw(&self, request: RequestBuilder) -> Result<Response, Error> {
         let request = request.build().map_err(|e| Error::Call(e.to_string()))?;
-        let again = request.try_clone();
+        self.send_built(request).await
+    }
+
+    async fn send_built(&self, request: Request) -> Result<Response, Error> {
+        let again = matches!(self.credential, Credential::User(_))
+            .then(|| request.try_clone())
+            .flatten();
         let (request, bearer) = self.present(request).await?;
         let mut response = self.execute(request).await?;
         if let (Credential::User(session), Some(again), Some(bearer)) =
@@ -1031,6 +1077,65 @@ impl Client {
             }
         }
         Ok(response)
+    }
+
+    fn local_unix_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    }
+
+    fn worker_signing_unix(&self) -> u64 {
+        let local = Self::local_unix_secs();
+        let offset = self.worker_clock_offset_s.load(Ordering::Acquire);
+        match local.checked_add_signed(offset) {
+            Some(unix) if unix > 0 => unix,
+            _ => local,
+        }
+    }
+
+    fn sync_worker_clock(&self, server_time: ParsedServerTime) -> bool {
+        match server_time {
+            ParsedServerTime::Valid(server_unix_s, source) => {
+                let Some(local_unix_s) = i64::try_from(Self::local_unix_secs()).ok() else {
+                    return false;
+                };
+                let Some(new_offset_s) = server_unix_s.checked_sub(local_unix_s) else {
+                    return false;
+                };
+                let previous_offset_s = self
+                    .worker_clock_offset_s
+                    .swap(new_offset_s, Ordering::AcqRel);
+                let source_name = match source {
+                    ServerTimeSource::Body => "server_time",
+                    ServerTimeSource::DateHeader => "date_header",
+                };
+                tracing::warn!(
+                    origin = %self.origin,
+                    source = source_name,
+                    server_time = server_unix_s,
+                    local_time = local_unix_s,
+                    previous_offset_s,
+                    new_offset_s,
+                    "the Hub rejected a worker request for clock skew; adjusted worker signing clock offset and retrying once"
+                );
+                true
+            }
+            ParsedServerTime::Invalid => {
+                tracing::warn!(
+                    origin = %self.origin,
+                    "the Hub returned worker.clock_skew with a malformed or out-of-range server timestamp; ignoring and not retrying"
+                );
+                false
+            }
+            ParsedServerTime::Missing => {
+                tracing::warn!(
+                    origin = %self.origin,
+                    "the Hub returned worker.clock_skew without server_time or Date header; not retrying"
+                );
+                false
+            }
+        }
     }
 
     async fn execute(&self, request: Request) -> Result<Response, Error> {
@@ -1059,9 +1164,7 @@ impl Client {
             Credential::Bearer(token) => (vec![("authorization", format!("Bearer {token}"))], None),
             Credential::Worker { id, sign } => {
                 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-                let unix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |since| since.as_secs());
+                let unix = self.worker_signing_unix();
                 let url = request.url();
                 let uri = match url.query() {
                     Some(query) => format!("{}?{query}", url.path()),

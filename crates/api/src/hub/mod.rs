@@ -183,14 +183,22 @@ impl Error {
     /// (`{"error": code, "error_description": …}`), its missing fields made whole; anything else
     /// (a proxy's page, an empty body) is `http_<status>` with the start of what came back.
     async fn refused(response: reqwest::Response) -> Self {
+        Self::refused_with_server_time(response).await.0
+    }
+
+    pub(crate) async fn refused_with_server_time(
+        response: reqwest::Response,
+    ) -> (Self, ParsedServerTime) {
         let status = response.status();
         let retry_after_s = (response.headers().get(reqwest::header::RETRY_AFTER))
             .and_then(|value| value.to_str().ok()?.trim().parse().ok());
+        let date_header = response.headers().get(reqwest::header::DATE).cloned();
         let body = match response.bytes().await {
             Ok(body) => body,
-            Err(e) => return Self::unanswered(&e),
+            Err(e) => return (Self::unanswered(&e), ParsedServerTime::Missing),
         };
         let said: Value = serde_json::from_slice(&body).unwrap_or_default();
+        let server_time = extract_server_time(date_header.as_ref(), &said);
         let text = |value: &Value| value.as_str().map(str::to_owned);
         let (code, message, remedy) = match &said["error"] {
             Value::String(code) => (
@@ -212,13 +220,73 @@ impl Error {
                 (None, Some(start).filter(|s| !s.is_empty()), None)
             }
         };
-        Self::Hub {
-            status: status.as_u16(),
-            code: code.unwrap_or_else(|| format!("http_{}", status.as_u16())),
-            message: message.unwrap_or_else(|| status.to_string()),
-            remedy: remedy.unwrap_or_default(),
-            retry_after_s,
-            metadata: Some(said["error"]["metadata"].clone()).filter(|m| m.is_object()),
-        }
+        (
+            Self::Hub {
+                status: status.as_u16(),
+                code: code.unwrap_or_else(|| format!("http_{}", status.as_u16())),
+                message: message.unwrap_or_else(|| status.to_string()),
+                remedy: remedy.unwrap_or_default(),
+                retry_after_s,
+                metadata: Some(said["error"]["metadata"].clone()).filter(|m| m.is_object()),
+            },
+            server_time,
+        )
+    }
+}
+
+/// Minimum plausible Hub Unix timestamp in seconds (2023-11-14T22:13:20Z).
+pub(crate) const MIN_VALID_SERVER_UNIX_S: i64 = 1_700_000_000;
+/// Maximum plausible Hub Unix timestamp in seconds (2100-01-01T00:00:00Z).
+pub(crate) const MAX_VALID_SERVER_UNIX_S: i64 = 4_102_444_800;
+
+/// Where the Hub's clock reading came from on a `worker.clock_skew` refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerTimeSource {
+    Body,
+    DateHeader,
+}
+
+/// Outcome of reading the Hub's timestamp from a `worker.clock_skew` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParsedServerTime {
+    /// Plausible Unix seconds and which wire field carried it.
+    Valid(i64, ServerTimeSource),
+    /// A `server_time` JSON field or HTTP `Date` header was present, but malformed or out of range.
+    Invalid,
+    /// Neither `server_time` nor HTTP `Date` was present.
+    Missing,
+}
+
+fn valid_server_unix(unix_s: i64) -> bool {
+    (MIN_VALID_SERVER_UNIX_S..=MAX_VALID_SERVER_UNIX_S).contains(&unix_s)
+}
+
+fn extract_server_time(
+    date_header: Option<&reqwest::header::HeaderValue>,
+    said: &Value,
+) -> ParsedServerTime {
+    if let Some(raw) = said
+        .get("error")
+        .and_then(Value::as_object)
+        .and_then(|err| err.get("server_time"))
+        .filter(|value| !value.is_null())
+    {
+        return match raw.as_i64().filter(|&ts| valid_server_unix(ts)) {
+            Some(ts) => ParsedServerTime::Valid(ts, ServerTimeSource::Body),
+            None => ParsedServerTime::Invalid,
+        };
+    }
+    let Some(header) = date_header else {
+        return ParsedServerTime::Missing;
+    };
+    let parsed = header
+        .to_str()
+        .ok()
+        .and_then(crate::hub::workload::parse_http_date)
+        .map(|ts| ts.as_second())
+        .filter(|&ts| valid_server_unix(ts));
+    match parsed {
+        Some(ts) => ParsedServerTime::Valid(ts, ServerTimeSource::DateHeader),
+        None => ParsedServerTime::Invalid,
     }
 }
