@@ -2320,6 +2320,9 @@ impl MinimaxH3Pipeline {
             delta.eager_runs = stats_after
                 .eager_runs
                 .saturating_sub(stats_before.eager_runs);
+            delta.capture_fallbacks = stats_after
+                .capture_fallbacks
+                .saturating_sub(stats_before.capture_fallbacks);
             delta
         } else {
             stats_after

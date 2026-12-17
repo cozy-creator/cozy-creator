@@ -37,6 +37,8 @@ pub type CuContext = *mut c_void;
 pub type CuEvent = *mut c_void;
 /// Opaque CUDA graph handle (`CUgraph`).
 pub type CuGraph = *mut c_void;
+/// Opaque CUDA graph node handle (`CUgraphNode`).
+pub type CuGraphNode = *mut c_void;
 /// Opaque instantiated CUDA graph executable (`CUgraphExec`).
 pub type CuGraphExec = *mut c_void;
 /// Opaque cuBLASLt handle (`cublasLtHandle_t`).
@@ -197,10 +199,27 @@ type FnCuLaunchKernel = unsafe extern "system" fn(
     *mut *mut c_void,
     *mut *mut c_void,
 ) -> CuResult;
+/// Exact C-ABI layout of `CUDA_GRAPH_INSTANTIATE_PARAMS` from NVIDIA `cuda.h` (CUDA 12.0+).
+#[repr(C)]
+struct CudaGraphInstantiateParams {
+    flags: u64,
+    h_upload_stream: CuStream,
+    h_err_node_out: CuGraphNode,
+    result_out: c_int,
+}
+
 type FnCuStreamBeginCapture = unsafe extern "system" fn(CuStream, c_int) -> CuResult;
 type FnCuStreamEndCapture = unsafe extern "system" fn(CuStream, *mut CuGraph) -> CuResult;
 type FnCuGraphInstantiateWithFlags =
     unsafe extern "system" fn(*mut CuGraphExec, CuGraph, u64) -> CuResult;
+type FnCuGraphInstantiateWithParams = unsafe extern "system" fn(
+    *mut CuGraphExec,
+    CuGraph,
+    *mut CudaGraphInstantiateParams,
+) -> CuResult;
+type FnCuGraphGetNodes =
+    unsafe extern "system" fn(CuGraph, *mut CuGraphNode, *mut usize) -> CuResult;
+type FnCuGraphNodeGetType = unsafe extern "system" fn(CuGraphNode, *mut c_int) -> CuResult;
 type FnCuGraphLaunch = unsafe extern "system" fn(CuGraphExec, CuStream) -> CuResult;
 type FnCuGraphExecDestroy = unsafe extern "system" fn(CuGraphExec) -> CuResult;
 type FnCuGraphDestroy = unsafe extern "system" fn(CuGraph) -> CuResult;
@@ -253,6 +272,9 @@ pub struct CudaDriver {
     cu_stream_begin_capture: FnCuStreamBeginCapture,
     cu_stream_end_capture: FnCuStreamEndCapture,
     cu_graph_instantiate: FnCuGraphInstantiateWithFlags,
+    cu_graph_instantiate_with_params: Option<FnCuGraphInstantiateWithParams>,
+    cu_graph_get_nodes: Option<FnCuGraphGetNodes>,
+    cu_graph_node_get_type: Option<FnCuGraphNodeGetType>,
     cu_graph_launch: FnCuGraphLaunch,
     cu_graph_exec_destroy: FnCuGraphExecDestroy,
     cu_graph_destroy: FnCuGraphDestroy,
@@ -388,6 +410,12 @@ impl CudaDriver {
                 b"cuGraphInstantiateWithFlags\0",
                 FnCuGraphInstantiateWithFlags
             ),
+            cu_graph_instantiate_with_params: opt_sym!(
+                b"cuGraphInstantiateWithParams\0",
+                FnCuGraphInstantiateWithParams
+            ),
+            cu_graph_get_nodes: opt_sym!(b"cuGraphGetNodes\0", FnCuGraphGetNodes),
+            cu_graph_node_get_type: opt_sym!(b"cuGraphNodeGetType\0", FnCuGraphNodeGetType),
             cu_graph_launch: sym!(b"cuGraphLaunch\0", FnCuGraphLaunch),
             cu_graph_exec_destroy: sym!(b"cuGraphExecDestroy\0", FnCuGraphExecDestroy),
             cu_graph_destroy: sym!(b"cuGraphDestroy\0", FnCuGraphDestroy),
@@ -1118,33 +1146,195 @@ impl CudaDriver {
 
     /// # Safety
     /// `stream` must be a valid non-default CUDA stream not currently capturing.
-    pub unsafe fn stream_begin_capture(&self, stream: CuStream) -> Result<()> {
+    pub(crate) unsafe fn stream_begin_capture_classified(
+        &self,
+        stream: CuStream,
+    ) -> std::result::Result<(), (Error, bool)> {
         // SAFETY: Caller guarantees non-default idle stream.
-        check_cu("cuStreamBeginCapture_v2", unsafe {
+        let rc = unsafe {
             (self.cu_stream_begin_capture)(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
-        })
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let recoverable = !crate::cuda_errors::is_sticky_cu_result(rc);
+            Err((
+                check_cu("cuStreamBeginCapture_v2", rc).unwrap_err(),
+                recoverable,
+            ))
+        }
+    }
+
+    /// # Safety
+    /// `stream` must be a valid non-default CUDA stream not currently capturing.
+    pub unsafe fn stream_begin_capture(&self, stream: CuStream) -> Result<()> {
+        // SAFETY: Same non-default idle stream contract as `stream_begin_capture_classified`.
+        unsafe { self.stream_begin_capture_classified(stream) }.map_err(|(err, _)| err)
+    }
+
+    /// # Safety
+    /// `stream` must currently be in thread-local capture mode.
+    pub(crate) unsafe fn stream_end_capture_classified(
+        &self,
+        stream: CuStream,
+    ) -> std::result::Result<CuGraph, (Error, bool)> {
+        let mut graph = std::ptr::null_mut();
+        // SAFETY: Caller guarantees stream is actively capturing.
+        let rc = unsafe { (self.cu_stream_end_capture)(stream, &mut graph) };
+        if rc != 0 {
+            let recoverable = !crate::cuda_errors::is_sticky_cu_result(rc);
+            return Err((check_cu("cuStreamEndCapture", rc).unwrap_err(), recoverable));
+        }
+        if graph.is_null() {
+            return Err((
+                Error::Kernel("cuStreamEndCapture succeeded but returned null CUgraph".into()),
+                true,
+            ));
+        }
+        Ok(graph)
     }
 
     /// # Safety
     /// `stream` must currently be in thread-local capture mode.
     pub unsafe fn stream_end_capture(&self, stream: CuStream) -> Result<CuGraph> {
-        let mut graph = std::ptr::null_mut();
-        // SAFETY: Caller guarantees stream is actively capturing.
-        check_cu("cuStreamEndCapture", unsafe {
-            (self.cu_stream_end_capture)(stream, &mut graph)
-        })?;
-        Ok(graph)
+        // SAFETY: Same active-capture stream contract as `stream_end_capture_classified`.
+        unsafe { self.stream_end_capture_classified(stream) }.map_err(|(err, _)| err)
+    }
+
+    /// # Safety
+    /// `graph` must be a valid non-null live `CUgraph`.
+    unsafe fn graph_node_count(&self, graph: CuGraph) -> Option<usize> {
+        let get_nodes = self.cu_graph_get_nodes?;
+        if graph.is_null() {
+            return None;
+        }
+        let mut count: usize = 0;
+        // SAFETY: Caller guarantees `graph` is live; passing `NULL` nodes queries total node count.
+        let rc = unsafe { get_nodes(graph, std::ptr::null_mut(), &mut count) };
+        (rc == 0).then_some(count)
+    }
+
+    /// # Safety
+    /// `node` must be a valid `CUgraphNode` belonging to a live `CUgraph`.
+    unsafe fn graph_node_type(&self, node: CuGraphNode) -> Option<c_int> {
+        let get_type = self.cu_graph_node_get_type?;
+        if node.is_null() {
+            return None;
+        }
+        let mut node_type: c_int = -1;
+        // SAFETY: Caller guarantees `node` belongs to a live `CUgraph`.
+        let rc = unsafe { get_type(node, &mut node_type) };
+        (rc == 0).then_some(node_type)
+    }
+
+    /// Instantiate `graph`, preferring CUDA 12/13 `cuGraphInstantiateWithParams` (which reports
+    /// structured `result_out` + failing `hErrNode_out` diagnostics) and falling back to
+    /// `cuGraphInstantiateWithFlags` on CUDA 11.x drivers.
+    ///
+    /// Returns `Err((error, recoverable))` where `recoverable` is `true` iff the driver status
+    /// is non-sticky (safe for `StepGraph` to disable CUDA graphs and fall back to eager replay).
+    ///
+    /// # Safety
+    /// `graph` must be a valid captured `CUgraph`.
+    pub(crate) unsafe fn graph_instantiate_classified(
+        &self,
+        graph: CuGraph,
+    ) -> std::result::Result<CuGraphExec, (Error, bool)> {
+        if graph.is_null() {
+            return Err((
+                Error::Kernel("graph_instantiate called with null CUgraph".into()),
+                true,
+            ));
+        }
+        let mut exec: CuGraphExec = std::ptr::null_mut();
+        if let Some(with_params) = self.cu_graph_instantiate_with_params {
+            let mut params = CudaGraphInstantiateParams {
+                flags: 0,
+                h_upload_stream: std::ptr::null_mut(),
+                h_err_node_out: std::ptr::null_mut(),
+                result_out: 0,
+            };
+            // SAFETY: `graph` is validated non-null; `exec` and `params` match CUDA 12/13
+            // `cuGraphInstantiateWithParams` ABI.
+            let rc = unsafe { with_params(&mut exec, graph, &mut params) };
+            if rc == 0 && params.result_out == 0 && !exec.is_null() {
+                return Ok(exec);
+            }
+            if !exec.is_null() {
+                // SAFETY: Defensive cleanup if driver returned a non-null handle alongside an error.
+                let _ = unsafe { (self.cu_graph_exec_destroy)(exec) };
+            }
+            // SAFETY: `graph` remains live until caller destroys it.
+            let num_nodes = unsafe { self.graph_node_count(graph) };
+            // SAFETY: `params.h_err_node_out` (if non-null) references a node in live `graph`.
+            let err_node_type = unsafe { self.graph_node_type(params.h_err_node_out) };
+            let base = if rc != 0 {
+                crate::cuda_errors::format_cu_error("cuGraphInstantiateWithParams", rc)
+            } else {
+                "cuGraphInstantiateWithParams returned non-success result_out or null CUgraphExec"
+                    .to_owned()
+            };
+            let result_label =
+                crate::cuda_errors::describe_cu_graph_instantiate_result(params.result_out)
+                    .unwrap_or("CUDA_GRAPH_INSTANTIATE_UNKNOWN");
+            let mut details = format!(
+                "{base} [result_out={result_label} ({})",
+                params.result_out
+            );
+            if let Some(nt) = err_node_type {
+                let nt_label = crate::cuda_errors::describe_cu_graph_node_type(nt)
+                    .unwrap_or("CU_GRAPH_NODE_TYPE_UNKNOWN");
+                details.push_str(&format!(", err_node_type={nt_label} ({nt})"));
+            } else if !params.h_err_node_out.is_null() {
+                details.push_str(", err_node_type=unknown");
+            }
+            if let Some(n) = num_nodes {
+                details.push_str(&format!(", graph_nodes={n}"));
+            }
+            details.push(']');
+            let err = if rc == 2 {
+                Error::OutOfMemory(details)
+            } else {
+                Error::Kernel(details)
+            };
+            let recoverable = !crate::cuda_errors::is_sticky_cu_result(rc);
+            return Err((err, recoverable));
+        }
+
+        // Fallback for CUDA 11.x drivers lacking `cuGraphInstantiateWithParams`.
+        // SAFETY: `graph` is validated non-null and `exec` is a valid out-pointer.
+        let rc = unsafe { (self.cu_graph_instantiate)(&mut exec, graph, 0) };
+        if rc == 0 && !exec.is_null() {
+            return Ok(exec);
+        }
+        if !exec.is_null() {
+            // SAFETY: Defensive cleanup if driver returned a non-null handle alongside an error.
+            let _ = unsafe { (self.cu_graph_exec_destroy)(exec) };
+        }
+        // SAFETY: `graph` remains live until caller destroys it.
+        let num_nodes = unsafe { self.graph_node_count(graph) };
+        let mut details = if rc != 0 {
+            crate::cuda_errors::format_cu_error("cuGraphInstantiateWithFlags", rc)
+        } else {
+            "cuGraphInstantiateWithFlags returned null CUgraphExec".to_owned()
+        };
+        if let Some(n) = num_nodes {
+            details.push_str(&format!(" [graph_nodes={n}]"));
+        }
+        let err = if rc == 2 {
+            Error::OutOfMemory(details)
+        } else {
+            Error::Kernel(details)
+        };
+        let recoverable = !crate::cuda_errors::is_sticky_cu_result(rc);
+        Err((err, recoverable))
     }
 
     /// # Safety
     /// `graph` must be a valid captured `CUgraph`.
     pub unsafe fn graph_instantiate(&self, graph: CuGraph) -> Result<CuGraphExec> {
-        let mut exec = std::ptr::null_mut();
-        // SAFETY: Caller guarantees `graph` is valid.
-        check_cu("cuGraphInstantiateWithFlags", unsafe {
-            (self.cu_graph_instantiate)(&mut exec, graph, 0)
-        })?;
-        Ok(exec)
+        // SAFETY: Same valid `CUgraph` contract as `graph_instantiate_classified`.
+        unsafe { self.graph_instantiate_classified(graph) }.map_err(|(err, _)| err)
     }
 
     /// # Safety
@@ -2420,27 +2610,49 @@ impl CudaBlockGraphRuntime {
 
     /// Begin thread-local CUDA stream capture on `compute_stream` without holding `&mut self`
     /// across user recording code (enables breakable CUDA graphs via `StepCtx::no_graph`).
-    pub fn begin_stream_capture(&self) -> Result<()> {
+    pub(crate) fn begin_stream_capture_classified(&self) -> std::result::Result<(), (Error, bool)> {
         // SAFETY: `compute_stream` is a non-blocking stream idle before capture.
-        unsafe { self.driver.stream_begin_capture(self.compute_stream) }
+        unsafe {
+            self.driver
+                .stream_begin_capture_classified(self.compute_stream)
+        }
+    }
+
+    /// Begin thread-local CUDA stream capture on `compute_stream` without holding `&mut self`
+    /// across user recording code (enables breakable CUDA graphs via `StepCtx::no_graph`).
+    pub fn begin_stream_capture(&self) -> Result<()> {
+        self.begin_stream_capture_classified()
+            .map_err(|(err, _)| err)
     }
 
     /// End an active thread-local CUDA stream capture on `compute_stream`, instantiate the
     /// captured `CUgraph`, and store the resulting `CUgraphExec` into `block_graphs[block]`.
-    pub fn end_and_store_block_graph(&mut self, block: usize) -> Result<()> {
+    ///
+    /// Returns `Err((error, recoverable))` where `recoverable == true` indicates a non-sticky
+    /// capture or instantiation failure before any recorded kernels were launched on GPU.
+    pub(crate) fn end_and_store_block_graph_classified(
+        &mut self,
+        block: usize,
+    ) -> std::result::Result<(), (Error, bool)> {
         if block >= self.block_graphs.len() {
             // Drain stream capture so the stream never remains stuck in capture mode.
             self.abort_stream_capture();
-            return Err(Error::Schedule(format!(
-                "block index {block} out of range ({})",
-                self.block_graphs.len()
-            )));
+            return Err((
+                Error::Schedule(format!(
+                    "block index {block} out of range ({})",
+                    self.block_graphs.len()
+                )),
+                false,
+            ));
         }
         // SAFETY: Caller guarantees `compute_stream` is currently in capture mode.
-        let graph = unsafe { self.driver.stream_end_capture(self.compute_stream) }?;
-        // SAFETY: `graph` is a valid captured `CUgraph`.
-        let exec_res = unsafe { self.driver.graph_instantiate(graph) };
-        // SAFETY: `graph` is no longer needed once instantiated (or on failure).
+        let graph = unsafe {
+            self.driver
+                .stream_end_capture_classified(self.compute_stream)
+        }?;
+        // SAFETY: `graph` is a validated non-null captured `CUgraph`.
+        let exec_res = unsafe { self.driver.graph_instantiate_classified(graph) };
+        // SAFETY: `graph` is validated non-null and no longer needed once instantiated (or on failure).
         let _ = unsafe { self.driver.graph_destroy(graph) };
         let exec = exec_res?;
         if let Some(old) = self.block_graphs[block].replace(exec)
@@ -2450,6 +2662,13 @@ impl CudaBlockGraphRuntime {
             let _ = unsafe { self.driver.graph_exec_destroy(old) };
         }
         Ok(())
+    }
+
+    /// End an active thread-local CUDA stream capture on `compute_stream`, instantiate the
+    /// captured `CUgraph`, and store the resulting `CUgraphExec` into `block_graphs[block]`.
+    pub fn end_and_store_block_graph(&mut self, block: usize) -> Result<()> {
+        self.end_and_store_block_graph_classified(block)
+            .map_err(|(err, _)| err)
     }
 
     /// Abort an active stream capture on `compute_stream` and destroy the discarded `CUgraph`.
@@ -15426,5 +15645,24 @@ mod conv2d_fallback_tests {
             |_| Err("session.abort failed"),
         );
         assert_eq!(err, Err("session.abort failed"));
+    }
+
+    #[test]
+    fn cuda_graph_instantiate_params_abi_layout_matches_cuda_h() {
+        assert_eq!(std::mem::size_of::<CudaGraphInstantiateParams>(), 32);
+        assert_eq!(std::mem::align_of::<CudaGraphInstantiateParams>(), 8);
+        assert_eq!(std::mem::offset_of!(CudaGraphInstantiateParams, flags), 0);
+        assert_eq!(
+            std::mem::offset_of!(CudaGraphInstantiateParams, h_upload_stream),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(CudaGraphInstantiateParams, h_err_node_out),
+            16
+        );
+        assert_eq!(
+            std::mem::offset_of!(CudaGraphInstantiateParams, result_out),
+            24
+        );
     }
 }
