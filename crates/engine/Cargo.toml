@@ -40,7 +40,6 @@ bytes.workspace = true
 webpki-roots.workspace = true
 zip.workspace = true
 axum.workspace = true
-ed25519-dalek = { workspace = true, features = ["pem", "pkcs8"] }
 base64.workspace = true
 sha2.workspace = true
 rustls.workspace = true

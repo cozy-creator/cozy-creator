@@ -6,7 +6,7 @@
 use std::{fs, path::Path as FsPath, sync::Arc};
 
 use api::{error::Kind, machine::PeerTier};
-use ed25519_dalek::SigningKey;
+use api::machine::capability::MlDsa65Keypair;
 use engine::in_process::VaultPeerServer;
 use project_vault::{Credential, Keybag, SecretString, sync::SyncKeys};
 use sha2::{Digest as _, Sha256};
@@ -116,7 +116,7 @@ fn dir_contains_bytes(root: &FsPath, needle: &[u8]) -> bool {
     false
 }
 
-fn client_for(server: &VaultPeerServer, signing_key: SigningKey) -> Machine {
+fn client_for(server: &VaultPeerServer, signing_key: MlDsa65Keypair) -> Machine {
     Machine::new(
         server.address(),
         server.cert_pin(),
@@ -136,21 +136,15 @@ async fn push_clone_bidirectional_sync_idempotency_and_zero_knowledge() {
     let proj_a = temp.path().join("machine-a");
     let proj_b = temp.path().join("machine-b-clone");
 
-    let vault_peer_key = SigningKey::from_bytes(&[0x11u8; 32]);
-    let compute_only_key = SigningKey::from_bytes(&[0x22u8; 32]);
+    let vault_peer_key = MlDsa65Keypair::from_seed(&[0x11u8; 32]).unwrap();
+    let compute_only_key = MlDsa65Keypair::from_seed(&[0x22u8; 32]).unwrap();
     let server = VaultPeerServer::start(
         &peer_root,
         "home-nas-worker",
         64 << 20,
         vec![
-            (
-                vault_peer_key.verifying_key().to_bytes(),
-                PeerTier::VaultPeer,
-            ),
-            (
-                compute_only_key.verifying_key().to_bytes(),
-                PeerTier::Compute,
-            ),
+            (vault_peer_key.verifying_key(), PeerTier::VaultPeer),
+            (compute_only_key.verifying_key(), PeerTier::Compute),
         ],
     )
     .await
@@ -410,21 +404,15 @@ async fn clone_refuses_compute_tier_and_wrong_passphrase() {
     let peer_root = temp.path().join("peer-engine");
     let proj_a = temp.path().join("machine-a");
 
-    let vault_peer_key = SigningKey::from_bytes(&[0x33u8; 32]);
-    let compute_only_key = SigningKey::from_bytes(&[0x44u8; 32]);
+    let vault_peer_key = MlDsa65Keypair::from_seed(&[0x33u8; 32]).unwrap();
+    let compute_only_key = MlDsa65Keypair::from_seed(&[0x44u8; 32]).unwrap();
     let server = VaultPeerServer::start(
         &peer_root,
         "home-nas-worker-2",
         16 << 20,
         vec![
-            (
-                vault_peer_key.verifying_key().to_bytes(),
-                PeerTier::VaultPeer,
-            ),
-            (
-                compute_only_key.verifying_key().to_bytes(),
-                PeerTier::Compute,
-            ),
+            (vault_peer_key.verifying_key(), PeerTier::VaultPeer),
+            (compute_only_key.verifying_key(), PeerTier::Compute),
         ],
     )
     .await

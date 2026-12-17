@@ -72,6 +72,9 @@ pub(crate) struct MachineIdentity {
     pub player: crate::machine::player::Reach,
     /// The address `serve` bound it on.
     pub(crate) webrtc_bound: Option<std::net::SocketAddr>,
+    /// Separate browser-compatible ephemeral DTLS cert for `cozy/1` WebRTC playback (browsers do
+    /// not yet support ML-DSA DTLS, so WebRTC never reuses the machine's ML-DSA-65 TLS leaf).
+    pub(crate) webrtc_cert: std::sync::OnceLock<str0m::config::DtlsCert>,
     /// The store's directory; Status reports its filesystem.
     pub store: std::path::PathBuf,
     /// Where the store's logs rotate, and where Engine's own log rolls.
@@ -101,6 +104,22 @@ pub(crate) struct MachineIdentity {
     /// Persistent zero-knowledge encrypted project vault store (`<engine_root>/vaults/`).
     /// `Some` only on local machines with `machine.vault_enabled = true`; always `None` on rentals.
     pub vault_store: Option<Arc<crate::vault_store::VaultStore>>,
+}
+
+impl MachineIdentity {
+    /// Lazily generates (once per boot) a browser-compatible ephemeral DTLS certificate for the
+    /// `cozy/1` WebRTC listener, separate from the machine's pure FIPS 204 `ML-DSA-65` TLS leaf.
+    pub(crate) fn webrtc_dtls_cert(&self) -> std::io::Result<&str0m::config::DtlsCert> {
+        if let Some(cert) = self.webrtc_cert.get() {
+            return Ok(cert);
+        }
+        let generated = str0m::crypto::from_feature_flags()
+            .dtls_provider
+            .generate_certificate()
+            .ok_or_else(|| std::io::Error::other("str0m could not generate WebRTC DTLS certificate"))?;
+        let _ = self.webrtc_cert.set(generated);
+        Ok(self.webrtc_cert.get().expect("initialized above"))
+    }
 }
 
 pub(crate) async fn serve(
@@ -284,7 +303,7 @@ pub(crate) fn tls(key_pem: &str, cert_der: &[u8]) -> std::io::Result<rustls::Ser
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|e| std::io::Error::other(format!("the machine leaf's private key: {e}")))?;
     let leaf = rustls::pki_types::CertificateDer::from(cert_der.to_vec());
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = api::tls::pq_crypto_provider();
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .and_then(|config| config.with_no_client_auth().with_single_cert(vec![leaf], key))
@@ -376,5 +395,156 @@ async fn prove_readiness(port: u16, readiness: Arc<Readiness>, id: MeasuredIdent
             tracing::error!(target: crate::config::MACHINE, "readiness not proved: {error}");
             crate::machine::supervise::leave(78);
         }
+    }
+}
+
+#[cfg(test)]
+mod pq_tls_tests {
+    use super::*;
+    use rustls::{
+        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
+        pki_types::{CertificateDer, ServerName, UnixTime},
+        ClientConfig, DigitallySignedStruct, NamedGroup, ServerConfig, SignatureScheme,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsConnector;
+
+    #[derive(Debug)]
+    struct PinnedLeafVerifier {
+        expected_der: Vec<u8>,
+        provider: Arc<CryptoProvider>,
+    }
+
+    impl ServerCertVerifier for PinnedLeafVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            if end_entity.as_ref() == self.expected_der.as_slice() {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("leaf mismatch".into()))
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            assert_eq!(dss.scheme, SignatureScheme::ML_DSA_65);
+            verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.provider.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    fn client_config_for(provider: Arc<CryptoProvider>, expected_der: &[u8]) -> Arc<ClientConfig> {
+        Arc::new(
+            ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("TLS 1.3")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedLeafVerifier {
+                    expected_der: expected_der.to_vec(),
+                    provider,
+                }))
+                .with_no_client_auth(),
+        )
+    }
+
+    async fn loopback_handshake(
+        server_cfg: Arc<ServerConfig>,
+        client_cfg: Arc<ClientConfig>,
+    ) -> Result<(Option<NamedGroup>, Option<NamedGroup>), String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let acceptor = TlsAcceptor::from(server_cfg);
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let mut tls_stream = acceptor.accept(tcp).await.map_err(|e| e.to_string())?;
+            let kx = tls_stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name());
+            let mut buf = [0u8; 4];
+            tls_stream.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
+            assert_eq!(&buf, b"ping");
+            tls_stream.write_all(b"pong").await.map_err(|e| e.to_string())?;
+            tls_stream.flush().await.map_err(|e| e.to_string())?;
+            Ok::<_, String>(kx)
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| e.to_string())?;
+        let server_name = ServerName::try_from(api::machine::SERVER_NAME).unwrap();
+        let mut client_tls = TlsConnector::from(client_cfg)
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| e.to_string())?;
+        let client_kx = client_tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name());
+        client_tls.write_all(b"ping").await.map_err(|e| e.to_string())?;
+        client_tls.flush().await.map_err(|e| e.to_string())?;
+        let mut reply = [0u8; 4];
+        client_tls.read_exact(&mut reply).await.map_err(|e| e.to_string())?;
+        assert_eq!(&reply, b"pong");
+
+        let server_kx = server_task.await.map_err(|e| e.to_string())??;
+        Ok((client_kx, server_kx))
+    }
+
+    #[tokio::test]
+    async fn loopback_tls13_negotiates_pure_mlkem1024_and_mldsa65_and_refuses_ecc() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = crate::machine::grant::Layout::new(dir.path(), None);
+        let lifetime = crate::machine::identity::open(&layout).unwrap();
+
+        // 1) Engine's real `server::tls()` (ML-DSA-65 leaf + pure PQ provider) + pure PQ client
+        //    must negotiate pure FIPS 203 `NamedGroup::MLKEM1024` AND `ML_DSA_65` (ZERO ECC!).
+        let engine_server_cfg = Arc::new(tls(&lifetime.key_pem, &lifetime.cert_der).unwrap());
+        let pq_client_cfg = client_config_for(api::tls::pq_crypto_provider(), &lifetime.cert_der);
+        let (client_kx, server_kx) = loopback_handshake(engine_server_cfg.clone(), pq_client_cfg)
+            .await
+            .expect("Pure PQ TLS 1.3 handshake must succeed");
+        assert_eq!(client_kx, Some(NamedGroup::MLKEM1024));
+        assert_eq!(server_kx, Some(NamedGroup::MLKEM1024));
+
+        // 2) Classical-only ECC client (`X25519` only) MUST be refused (zero ECC fallback!).
+        let mut classical_provider = rustls::crypto::aws_lc_rs::default_provider();
+        classical_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let classical_client_cfg =
+            client_config_for(Arc::new(classical_provider), &lifetime.cert_der);
+        assert!(
+            loopback_handshake(engine_server_cfg, classical_client_cfg)
+                .await
+                .is_err(),
+            "pure PQ TLS 1.3 server must refuse classical ECC-only KX"
+        );
     }
 }

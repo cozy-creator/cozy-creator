@@ -2256,6 +2256,7 @@ mod tests {
             webrtc: None,
             player: crate::machine::player::Reach::default(),
             webrtc_bound: None,
+            webrtc_cert: std::sync::OnceLock::new(),
             store: store_dir,
             store_logs,
             logs,
@@ -2289,7 +2290,7 @@ mod tests {
         (router(identity, Arc::clone(&runs)), runs)
     }
 
-    fn machine_cap(key: &ed25519_dalek::SigningKey, worker_id: &str) -> String {
+    fn machine_cap(key: &api::machine::capability::MlDsa65Keypair, worker_id: &str) -> String {
         let token = capability::mint(
             key,
             Grant {
@@ -2303,7 +2304,7 @@ mod tests {
     }
 
     fn object_cap(
-        key: &ed25519_dalek::SigningKey,
+        key: &api::machine::capability::MlDsa65Keypair,
         worker_id: &str,
         digests: Vec<String>,
     ) -> String {
@@ -2342,7 +2343,7 @@ mod tests {
     #[tokio::test]
     async fn encrypted_streaming_upload_o1_range_read_shred_and_zero_plaintext_on_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[0x31u8; 32]);
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[0x31u8; 32]).unwrap();
         let worker_id = "worker-enc-http-1";
         let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
         let (mut app, runs) =
@@ -2416,7 +2417,7 @@ mod tests {
         assert!(scan_dir_contains(dir.path(), ranged_canary).is_empty());
         assert_eq!(
             runs.objects.read(&crate::runs::actor_id(VerifiedActor {
-                public_key: key_a.verifying_key().to_bytes(),
+                public_key: key_a.verifying_key().actor_bytes(),
                 owner: false,
             }), &ranged_digest).unwrap().as_deref(),
             Some(ranged_payload.as_slice())
@@ -2513,8 +2514,8 @@ mod tests {
     #[tokio::test]
     async fn direct_object_delete_scoped_multi_client_download_and_client_sealed_relay() {
         let dir = tempfile::tempdir().unwrap();
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[0x41u8; 32]);
-        let key_b = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[0x41u8; 32]).unwrap();
+        let key_b = api::machine::capability::MlDsa65Keypair::from_seed(&[0x42u8; 32]).unwrap();
         let worker_id = "worker-share-http-1";
         let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key(), key_b.verifying_key()]);
         let (mut app, runs) =
@@ -2522,7 +2523,7 @@ mod tests {
         let auth_a = machine_cap(&key_a, worker_id);
         let auth_b = machine_cap(&key_b, worker_id);
         let actor_a_id = crate::runs::actor_id(VerifiedActor {
-            public_key: key_a.verifying_key().to_bytes(),
+            public_key: key_a.verifying_key().actor_bytes(),
             owner: false,
         });
 
@@ -2938,8 +2939,8 @@ mod tests {
     async fn sealed_rental_persists_across_restart_locks_on_boot_and_unlocks_with_second_device_mlkem1024() {
         let dir = tempfile::tempdir().unwrap();
         let worker_id = "worker-sealed-restart-1";
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[0x31u8; 32]);
-        let key_b = ed25519_dalek::SigningKey::from_bytes(&[0x32u8; 32]);
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[0x31u8; 32]).unwrap();
+        let key_b = api::machine::capability::MlDsa65Keypair::from_seed(&[0x32u8; 32]).unwrap();
         let kem_a = project_vault::wrap::MlKem1024Keypair::generate().unwrap();
         let kem_b = project_vault::wrap::MlKem1024Keypair::generate().unwrap();
         let auth_a = machine_cap(&key_a, worker_id);
@@ -2947,7 +2948,7 @@ mod tests {
         let kem_a_b64 = STANDARD.encode(kem_a.public_key());
         let kem_b_b64 = STANDARD.encode(kem_b.public_key());
         let actor_a_id = crate::runs::actor_id(VerifiedActor {
-            public_key: key_a.verifying_key().to_bytes(),
+            public_key: key_a.verifying_key().actor_bytes(),
             owner: true,
         });
 
@@ -3185,14 +3186,14 @@ mod tests {
     async fn per_project_vault_firewall_blocks_device_key_and_other_projects_and_allows_second_client_with_project_secret() {
         let dir = tempfile::tempdir().unwrap();
         let worker_id = "worker-project-firewall-1";
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[0x41u8; 32]);
-        let key_b = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[0x41u8; 32]).unwrap();
+        let key_b = api::machine::capability::MlDsa65Keypair::from_seed(&[0x42u8; 32]).unwrap();
         let kem_a = project_vault::wrap::MlKem1024Keypair::generate().unwrap();
         let auth_a = machine_cap(&key_a, worker_id);
         let auth_b = machine_cap(&key_b, worker_id);
         let kem_a_b64 = STANDARD.encode(kem_a.public_key());
         let actor_a_id = crate::runs::actor_id(VerifiedActor {
-            public_key: key_a.verifying_key().to_bytes(),
+            public_key: key_a.verifying_key().actor_bytes(),
             owner: true,
         });
 
@@ -3496,10 +3497,10 @@ mod tests {
     async fn saved_outputs_endpoint_protects_unsaved_outputs_under_disk_pressure_and_retains_without_ttl() {
         let dir = tempfile::tempdir().unwrap();
         let worker_id = "worker-saved-marks-1";
-        let key_a = ed25519_dalek::SigningKey::from_bytes(&[0x51u8; 32]);
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[0x51u8; 32]).unwrap();
         let auth_a = machine_cap(&key_a, worker_id);
         let actor_a_id = crate::runs::actor_id(VerifiedActor {
-            public_key: key_a.verifying_key().to_bytes(),
+            public_key: key_a.verifying_key().actor_bytes(),
             owner: true,
         });
         let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
@@ -3609,5 +3610,326 @@ mod tests {
             axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap().as_ref(),
             out_a
         );
+    }
+
+    #[tokio::test]
+    async fn mldsa65_pair_claim_and_cozy_cap_authenticates_status_and_objects() {
+        use api::machine::{
+            capability::{mint, Grant, MlDsa65Keypair, MACHINE, ML_DSA_65_ALG, SCHEME},
+            pair::{encode_public_key, sign_claim},
+            PairClaimRequest, PairOfferRequest, PairOfferResponse, PairingToken, PeerTier,
+        };
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = platform::paths::Home::under(dir.path());
+        std::fs::create_dir_all(home.keys()).unwrap();
+
+        // Owner holds a FIPS 204 ML-DSA-65 key in `keys/owner.pem`.
+        let owner_key = MlDsa65Keypair::from_seed(&[0x71u8; 32]).unwrap();
+        let owner_pem = owner_key.to_pkcs8_pem().unwrap();
+        std::fs::write(home.keys().join("owner.pem"), owner_pem.as_bytes()).unwrap();
+
+        let home_source = home.clone();
+        let home_stamp = home.clone();
+        let home_owner = home.clone();
+        let keys = crate::api::auth::Keys::read(
+            vec![],
+            move || crate::machine::grant::home_keys_with_tiers(&home_source),
+            move || {
+                let at = |path: std::path::PathBuf| {
+                    std::fs::metadata(path)
+                        .map(|meta| (meta.len(), meta.modified().ok()))
+                        .unwrap_or((0, None))
+                };
+                [
+                    at(home_stamp.keys().join("owner.pem")),
+                    at(crate::machine::grant::peers_file(&home_stamp)),
+                ]
+            },
+        )
+        .unwrap()
+        .with_home_owner(move || {
+            let pem = std::fs::read_to_string(home_owner.keys().join("owner.pem")).ok()?;
+            Some(MlDsa65Keypair::from_pkcs8_pem(&pem).ok()?.verifying_key())
+        });
+
+        let cert_der = b"test-pq-http-leaf-cert".to_vec();
+        let fp = api::ids::Digest::of(&cert_der);
+        let fp_str = fp.to_string();
+        let root = dir.path().join("root");
+        let engine = root.join("var/lib/cozy/engine");
+        let generations = engine.join("generations");
+        let store_dir = dir.path().join("store");
+        let logs = dir.path().join("logs");
+        let store_logs = store_dir.join("logs");
+        std::fs::create_dir_all(&engine).unwrap();
+        std::fs::create_dir_all(&generations).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&store_logs).unwrap();
+
+        let store = crate::storage::open(&store_dir).unwrap();
+        let origin = crate::origin::Machine::new(store.clone(), None).unwrap();
+        let service = crate::service::Service::open_with_options(
+            &engine,
+            &generations,
+            1,
+            store,
+            false,
+            api::config::EncryptObjects::Off,
+            false,
+        )
+        .unwrap();
+        let objects = Arc::new(crate::objects::Objects::new(service.engine.clone()));
+        let paths = crate::machine::update::Paths::new(&engine, &root);
+        let publisher = crate::published::Publisher::new(origin.clone());
+        let lifecycle =
+            crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000)
+                .unwrap();
+        let updates = crate::machine::update::Updates::open(
+            paths.clone(),
+            service.engine.clone(),
+            Some(lifecycle.clone()),
+            Some(origin),
+        )
+        .unwrap();
+
+        let authority = crate::api::auth::Authority {
+            worker_id: fp_str.clone(),
+            fingerprint: fp_str.clone(),
+            rental: false,
+            boot_id: "boot-pq-http-1".into(),
+            keys,
+        };
+        let identity = Arc::new(crate::api::MachineIdentity {
+            authority,
+            cert_pem: String::new(),
+            key_pem: String::new(),
+            cert_der,
+            readiness: crate::machine::receipt::Readiness::open(None, false).unwrap(),
+            started_at_ms: 1,
+            lifecycle,
+            hubs: Vec::new(),
+            updates,
+            webrtc: None,
+            player: crate::machine::player::Reach::default(),
+            webrtc_bound: None,
+            webrtc_cert: std::sync::OnceLock::new(),
+            store: store_dir,
+            store_logs,
+            logs,
+            gpus: Vec::new(),
+            gpu_problems: Vec::new(),
+            gpu_memory_limit: None,
+            gpu_samples: None,
+            mode: "shared",
+            stuck: crate::machine::stuck::Before::watch(Vec::new(), paths, false),
+            broken: None,
+            reach_addresses: Arc::new(std::sync::RwLock::new(vec!["192.168.1.99:8443".into()])),
+            home: home.clone(),
+            pairing: Arc::new(crate::machine::pair::PairingStore::new()),
+            vault_store: None,
+        });
+        let runs = Arc::new(Runs {
+            service,
+            objects: objects.clone(),
+            local: Arc::new(crate::local_source::LocalSources::new(
+                objects,
+                publisher.clone(),
+                &generations,
+            )),
+            publisher,
+            own_hub: None,
+            contexts: Default::default(),
+            projection: Default::default(),
+            workflows: Arc::new(crate::workflows::WorkflowManager::new()),
+            need_fetches: Default::default(),
+        });
+        let mut app = router(identity, runs);
+
+        let now = unix_now();
+        let owner_auth = format!(
+            "{SCHEME}{}",
+            mint(
+                &owner_key,
+                Grant {
+                    machine: fp_str.clone(),
+                    action: MACHINE.into(),
+                    expires: now + 300,
+                    ..Default::default()
+                },
+            )
+        );
+
+        // 1) Owner creates a pairing offer via POST /v1/pair/offer (legacy Ed25519 cap).
+        let offer_resp = send(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/pair/offer")
+                .header(header::AUTHORIZATION, &owner_auth)
+                .body(Body::from(
+                    serde_json::to_vec(&PairOfferRequest {
+                        tier: PeerTier::Compute,
+                        ttl_secs: Some(300),
+                        machine_name: Some("pq-host".into()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(offer_resp.status(), StatusCode::OK);
+        let offer: PairOfferResponse = serde_json::from_slice(
+            &axum::body::to_bytes(offer_resp.into_body(), 1 << 20).await.unwrap(),
+        )
+        .unwrap();
+        let parsed_token = PairingToken::decode(&offer.token).unwrap();
+        let secret_bytes = parsed_token.secret_bytes().unwrap();
+
+        // 2) Joining peer with FIPS 204 ML-DSA-65 keypair redeems POST /v1/pair/claim.
+        let pq_kp = MlDsa65Keypair::from_seed(&[0x72u8; 32]).unwrap();
+        let pq_pub = encode_public_key(&pq_kp.verifying_key());
+        let claim_sig = sign_claim(&pq_kp, &fp_str, &fp, &secret_bytes);
+        let claim_resp = send(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/pair/claim")
+                .body(Body::from(
+                    serde_json::to_vec(&PairClaimRequest {
+                        secret: parsed_token.secret,
+                        public_key: pq_pub.clone(),
+                        device_name: "pq-client".into(),
+                        signature: claim_sig,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(claim_resp.status(), StatusCode::OK);
+
+        // Verify persisted `peers.json` carries `alg: "ml-dsa-65"`.
+        let persisted = crate::machine::grant::peer_entries(&home).unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].alg.as_deref(), Some(ML_DSA_65_ALG));
+        assert_eq!(persisted[0].public_key, pq_pub);
+
+        // 3) ML-DSA-65 Cozy-Cap authenticates GET /v1/status -> 200 OK.
+        let pq_token = mint(
+            &pq_kp,
+            Grant {
+                machine: fp_str.clone(),
+                action: MACHINE.into(),
+                expires: now + 300,
+                ..Default::default()
+            },
+        );
+        let pq_auth = format!("{SCHEME}{pq_token}");
+        let status_resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/status")
+                .header(header::AUTHORIZATION, &pq_auth)
+                .header(header::ACCEPT, "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status_resp.status(), StatusCode::OK);
+
+        // 4) ML-DSA-65 Cozy-Cap authenticates PUT & GET /v1/objects/{digest}.
+        let payload = b"post-quantum-mldsa65-object-bytes";
+        let digest = api::ids::Digest::of(payload).to_string();
+        let put_resp = send(
+            &mut app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/objects/{digest}"))
+                .header(header::AUTHORIZATION, &pq_auth)
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes 0-{}/{}", payload.len() - 1, payload.len()),
+                )
+                .body(Body::from(payload.to_vec()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(put_resp.status(), StatusCode::NO_CONTENT);
+
+        let get_resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/objects/{digest}"))
+                .header(header::AUTHORIZATION, &pq_auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(get_resp.into_body(), 1 << 20).await.unwrap().as_ref(),
+            payload
+        );
+
+        // 5) Tampered ML-DSA-65 signature -> 401 Unauthorized.
+        let (p_b64, s_b64) = pq_token.split_once('.').unwrap();
+        let mut bad_sig = URL_SAFE_NO_PAD.decode(s_b64).unwrap();
+        bad_sig[0] ^= 0xFF;
+        let tampered_auth = format!("{SCHEME}{p_b64}.{}", URL_SAFE_NO_PAD.encode(bad_sig));
+        let tampered_resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/status")
+                .header(header::AUTHORIZATION, &tampered_auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(tampered_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 6) Unregistered ML-DSA-65 key -> 401 Unauthorized.
+        let wrong_kp = MlDsa65Keypair::from_seed(&[0x73u8; 32]).unwrap();
+        let wrong_auth = format!(
+            "{SCHEME}{}",
+            mint(
+                &wrong_kp,
+                Grant {
+                    machine: fp_str.clone(),
+                    action: MACHINE.into(),
+                    expires: now + 300,
+                    ..Default::default()
+                },
+            )
+        );
+        let wrong_resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/status")
+                .header(header::AUTHORIZATION, &wrong_auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(wrong_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 7) Legacy Ed25519 owner cap still authenticates alongside ML-DSA-65 -> 200 OK.
+        let ed_resp = send(
+            &mut app,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/status")
+                .header(header::AUTHORIZATION, &owner_auth)
+                .header(header::ACCEPT, "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(ed_resp.status(), StatusCode::OK);
     }
 }

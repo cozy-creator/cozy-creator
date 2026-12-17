@@ -481,7 +481,7 @@ fn run_machine(
                         .into_iter()
                         .map(|vk| {
                             crate::runs::actor_id(crate::api::auth::VerifiedActor {
-                                public_key: vk.to_bytes(),
+                                public_key: vk.actor_bytes(),
                                 owner: false,
                             })
                         })
@@ -542,6 +542,7 @@ fn run_machine(
         webrtc,
         player: grant.webrtc_reach.clone(),
         webrtc_bound: None,
+        webrtc_cert: std::sync::OnceLock::new(),
         store_logs: store.root().join("logs"),
         store: layout.store.clone(),
         logs,
