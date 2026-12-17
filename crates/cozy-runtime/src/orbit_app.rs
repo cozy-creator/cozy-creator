@@ -472,7 +472,6 @@ pub(crate) fn run_orbit_real_gpu_pipeline<W: Write + Send>(
         vram_budget_bytes,
         vram_cap_bytes,
         sidecar_path,
-        &crate::face_identity_app::FaceIdentityBindings::default(),
         llm_cfg,
         llm_cache,
         None,

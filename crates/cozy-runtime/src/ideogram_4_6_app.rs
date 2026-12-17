@@ -42,9 +42,6 @@ use tensorfs::store::Checkpoint;
 use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
 };
-use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgba8_rgb_images,
-};
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, SharedLlmClientCache,
     resolve_ideogram46_magic_prompt_caption,
@@ -141,8 +138,6 @@ pub struct Ideogram46RequestExtras {
     pub has_edit_target: bool,
     /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
     pub edit_frame: Option<EditFrame>,
-    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
-    pub face_identity: FaceIdentityMode,
     /// Optional target output area in binary megapixels (`1024²`).
     pub megapixels: Option<f64>,
     /// Whether the request explicitly provided `width`, `height`, or `aspect_ratio`.
@@ -169,7 +164,6 @@ impl Default for Ideogram46RequestExtras {
             mask: None,
             has_edit_target: false,
             edit_frame: None,
-            face_identity: FaceIdentityMode::Off,
             megapixels: None,
             explicit_dimensions: true,
             magic_prompt: false,
@@ -333,7 +327,6 @@ impl Ideogram46RequestExtras {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         let edit_frame = EditFrame::parse_field(obj)?;
-        let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         Ok(Self {
             references,
@@ -341,7 +334,6 @@ impl Ideogram46RequestExtras {
             mask,
             has_edit_target,
             edit_frame,
-            face_identity,
             megapixels,
             explicit_dimensions,
             magic_prompt,
@@ -858,8 +850,6 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
     pipeline: &mut Ideogram46Pipeline,
     params: &GenerationParams,
     extras: &Ideogram46RequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
-    face_identity_engine: Option<Arc<strassen::engine::Engine>>,
     prepared: PreparedIdeogram46Inputs,
     rewritten_prompt: Option<String>,
     t_start: Instant,
@@ -961,31 +951,14 @@ pub(crate) fn execute_ideogram46_denoise_with_pipeline<W: Write + Send>(
 
         let out_w = out.image.width;
         let out_h = out.image.height;
-        let apply_face_pass = extras.face_identity.is_enabled() && !ref_images.is_empty();
-        let encoded = if use_shared_edit_preserve || apply_face_pass {
-            let mut rgba = if use_shared_edit_preserve {
-                maybe_preserve_edit_rgba8(
-                    raw_edit_source.as_ref(),
-                    out.image.rgba8,
-                    out_w,
-                    out_h,
-                    "ideogram-4-6",
-                )?
-            } else {
-                out.image.rgba8
-            };
-            if apply_face_pass {
-                rgba = apply_image_face_identity_post_pass_rgba8_rgb_images(
-                    extras.face_identity,
-                    rgba,
-                    out_w,
-                    out_h,
-                    &ref_images,
-                    face_identity_bindings,
-                    face_identity_engine.clone(),
-                    "ideogram-4-6",
-                )?;
-            }
+        let encoded = if use_shared_edit_preserve {
+            let rgba = maybe_preserve_edit_rgba8(
+                raw_edit_source.as_ref(),
+                out.image.rgba8,
+                out_w,
+                out_h,
+                "ideogram-4-6",
+            )?;
             encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?
         } else {
             match extras.output_format {
@@ -1026,8 +999,6 @@ pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send>(
     pipeline: &mut Ideogram46Pipeline,
     params: &GenerationParams,
     extras: &Ideogram46RequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
-    face_identity_engine: Option<Arc<strassen::engine::Engine>>,
     llm_cfg: &LlmClientConfig,
     magic_prompt_slot: Option<&Ideogram46MagicPromptSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
@@ -1055,8 +1026,6 @@ pub(crate) fn execute_ideogram46_with_pipeline<W: Write + Send>(
         pipeline,
         params,
         extras,
-        face_identity_bindings,
-        face_identity_engine,
         prepared,
         rewritten_prompt,
         t_start,
@@ -1137,7 +1106,6 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &Ideogram46RequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     magic_prompt_slot: Option<&Ideogram46MagicPromptSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
@@ -1233,8 +1201,6 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
                 &mut warm.pipeline,
                 params,
                 extras,
-                face_identity_bindings,
-                Some(Arc::clone(&warm.engine)),
                 llm_cfg,
                 magic_prompt_slot,
                 llm_cache,
@@ -1321,8 +1287,6 @@ pub(crate) fn run_ideogram46_real_gpu_pipeline<W: Write + Send>(
                 &mut warm.pipeline,
                 params,
                 extras,
-                face_identity_bindings,
-                Some(Arc::clone(&warm.engine)),
                 prepared,
                 rewritten_prompt,
                 t_start,
@@ -2009,8 +1973,6 @@ mod tests {
             &mut pipeline,
             &params,
             &t2i_extras,
-            &FaceIdentityBindings::default(),
-            None,
             &llm_cfg,
             Some(&slot),
             Some(&llm_cache),
@@ -2060,8 +2022,6 @@ mod tests {
             &mut pipeline,
             &params,
             &i2i_extras,
-            &FaceIdentityBindings::default(),
-            None,
             &llm_cfg,
             Some(&slot),
             Some(&llm_cache),

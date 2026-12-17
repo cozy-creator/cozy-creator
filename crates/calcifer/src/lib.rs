@@ -19,6 +19,7 @@ mod compute_machine;
 mod cozy;
 mod eta;
 mod events;
+mod face_workflow;
 mod files;
 mod git_code;
 mod hub;
@@ -2298,6 +2299,9 @@ impl Calcifer {
         let mut broken: Option<(Instant, u32)> = None;
         // The update it is held for, and whether its machine runs it, when the machine was last told someone waits on it (cl-1236).
         let mut kept_for: Option<(RunId, bool)> = None;
+        // Face crops attached to Step 2's spec for `sent_id`, preserved across `needs_access`
+        // retries after a machine restart so resending the spec keeps the exact same `spec.digest`.
+        let mut sent_face_crops: Option<(store::Sent, Vec<face_workflow::ExtractedFaceArtifact>)> = None;
         loop {
             let run = match self.with_run_store(id.as_str(), |store| store.run(id.as_str())) {
                 Ok(Some(run)) => run,
@@ -2552,7 +2556,7 @@ impl Calcifer {
                 }
             }
             match self
-                .step(&run, &name, &link, &sending, wake, &mut pause)
+                .step(&run, &name, &link, &sending, wake, &mut pause, &mut sent_face_crops)
                 .await
             {
                 Ok(()) => broken = None,
@@ -2731,6 +2735,7 @@ impl Calcifer {
     }
 
     /// Sends the run or attaches to it, then follows it until its outcome or the stream ends.
+    #[allow(clippy::too_many_arguments)]
     async fn step(
         &self,
         run: &RunRow,
@@ -2739,6 +2744,7 @@ impl Calcifer {
         sending: &tokio::sync::Mutex<()>,
         wake: &Notify,
         pause: &mut Pause,
+        sent_face_crops: &mut Option<(store::Sent, Vec<face_workflow::ExtractedFaceArtifact>)>,
     ) -> Result<(), Stop> {
         let project_scope = {
             match self.run_store(run.id.as_str())? {
@@ -2762,21 +2768,45 @@ impl Calcifer {
         // Its machine knows it by the id of this attempt (cl-935).
         let sent = run.sent_id();
         let mut canceled = false;
+        let requested_face = face_workflow::requested_mode(run);
+        let mut face_state: Option<face_workflow::FaceWorkflowState> = None;
         let (state, stream) = match run.state {
             State::Settled => return Ok(()),
             State::Queued => {
+                // Step 1 (Pre-step for `refine` / `lock`): crop & upscale reference faces via
+                // `_/face-identity/extract_faces` before Step 2 inference (fail-soft on error).
+                if let Some(mode) = requested_face {
+                    let state = self
+                        .run_face_extract_pre_step(run, machine, link, wake, mode)
+                        .await;
+                    if state.canceled {
+                        return Ok(());
+                    }
+                    face_state = Some(state);
+                }
                 // Race input uploads against cancellation / settlement for every run kind so large uploads cancel promptly.
                 let write = self.write_inputs(link, run, machine, CARRIED_TOTAL);
                 tokio::pin!(write);
                 let carried = loop {
                     tokio::select! {
-                        carried = &mut write => break carried?,
+                        carried = &mut write => match carried {
+                            Ok(carried) => break carried,
+                            Err(stop) => {
+                                if let Some(ref mut state) = face_state {
+                                    Self::cleanup_face_pre_subrun(link, state).await;
+                                }
+                                return Err(stop);
+                            }
+                        },
                         () = wake.notified() => {
                             let ended = self.with_run_store(run.id.as_str(), |store| store.run(run.id.as_str()));
                             if ended.ok().flatten().is_none_or(|row| row.state == State::Settled || row.cancel_requested)
                                 || lock(&self.canceling).contains(run.id.as_str())
                                 || (run.kind == ::api::calcifer::Kind::Update && self.yields(run, machine))
                             {
+                                if let Some(ref mut state) = face_state {
+                                    Self::cleanup_face_pre_subrun(link, state).await;
+                                }
                                 return Ok(());
                             }
                         }
@@ -2785,15 +2815,45 @@ impl Calcifer {
                 let _turn = sending.lock().await;
                 // Looked at again as it goes: work that came while it was written goes first (cl-1201).
                 if run.kind == ::api::calcifer::Kind::Update && self.yields(run, machine) {
+                    if let Some(ref mut state) = face_state {
+                        Self::cleanup_face_pre_subrun(link, state).await;
+                    }
                     return Ok(());
                 }
-                match self.deliver(run, machine, link, carried).await? {
-                    Some(delivered) => delivered,
+                let face_crops = face_state
+                    .as_ref()
+                    .map(|s| s.extracted_crops.as_slice());
+                if let Some(crops) = face_crops
+                    && !crops.is_empty()
+                {
+                    *sent_face_crops = Some((sent.clone(), crops.to_vec()));
+                } else {
+                    *sent_face_crops = None;
+                }
+                match self.deliver(run, machine, link, carried, face_crops).await {
+                    Ok(Some(delivered)) => delivered,
                     // Sent with another run of its batch, or canceled: as its row now says.
-                    None => return Ok(()),
+                    Ok(None) => {
+                        if let Some(ref mut state) = face_state {
+                            Self::cleanup_face_pre_subrun(link, state).await;
+                        }
+                        return Ok(());
+                    }
+                    Err(stop) => {
+                        if let Some(ref mut state) = face_state {
+                            Self::cleanup_face_pre_subrun(link, state).await;
+                        }
+                        return Err(stop);
+                    }
                 }
             }
             State::Sent | State::Accepted => {
+                if let Some(mode) = requested_face {
+                    face_state = Some(face_workflow::FaceWorkflowState::for_reattach(
+                        mode,
+                        face_workflow::extract_reference_images(&run.spec),
+                    ));
+                }
                 if run.cancel_requested {
                     link.cancel(&sent).await?;
                     canceled = true;
@@ -2821,13 +2881,34 @@ impl Calcifer {
                         if settle_if_canceled()? {
                             return Ok(());
                         }
+                        if let Some(mode) = requested_face {
+                            let state = self
+                                .run_face_extract_pre_step(run, machine, link, wake, mode)
+                                .await;
+                            if state.canceled {
+                                let _ = settle_if_canceled()?;
+                                return Ok(());
+                            }
+                            face_state = Some(state);
+                        }
                         let write = self.write_inputs(link, run, machine, CARRIED_TOTAL);
                         tokio::pin!(write);
                         let carried = loop {
                             tokio::select! {
-                                carried = &mut write => break carried?,
+                                carried = &mut write => match carried {
+                                    Ok(carried) => break carried,
+                                    Err(stop) => {
+                                        if let Some(ref mut state) = face_state {
+                                            Self::cleanup_face_pre_subrun(link, state).await;
+                                        }
+                                        return Err(stop);
+                                    }
+                                },
                                 () = wake.notified() => {
                                     if settle_if_canceled()? {
+                                        if let Some(ref mut state) = face_state {
+                                            Self::cleanup_face_pre_subrun(link, state).await;
+                                        }
                                         return Ok(());
                                     }
                                 }
@@ -2835,11 +2916,35 @@ impl Calcifer {
                         };
                         let _turn = sending.lock().await;
                         if settle_if_canceled()? {
+                            if let Some(ref mut state) = face_state {
+                                Self::cleanup_face_pre_subrun(link, state).await;
+                            }
                             return Ok(());
                         }
-                        match self.deliver(run, machine, link, carried).await? {
-                            Some(delivered) => delivered,
-                            None => return Ok(()),
+                        let face_crops = face_state
+                            .as_ref()
+                            .map(|s| s.extracted_crops.as_slice());
+                        if let Some(crops) = face_crops
+                            && !crops.is_empty()
+                        {
+                            *sent_face_crops = Some((sent.clone(), crops.to_vec()));
+                        } else {
+                            *sent_face_crops = None;
+                        }
+                        match self.deliver(run, machine, link, carried, face_crops).await {
+                            Ok(Some(delivered)) => delivered,
+                            Ok(None) => {
+                                if let Some(ref mut state) = face_state {
+                                    Self::cleanup_face_pre_subrun(link, state).await;
+                                }
+                                return Ok(());
+                            }
+                            Err(stop) => {
+                                if let Some(ref mut state) = face_state {
+                                    Self::cleanup_face_pre_subrun(link, state).await;
+                                }
+                                return Err(stop);
+                            }
                         }
                     }
                     // A restart while it prepared kept it without its access, which stays off the
@@ -2851,7 +2956,11 @@ impl Calcifer {
                             self.publish(&run.id, noted);
                         }
                         let _turn = sending.lock().await;
-                        let Some((state, _)) = self.deliver(run, machine, link, vec![]).await? else { return Ok(()) };
+                        let cached_crops = sent_face_crops
+                            .as_ref()
+                            .filter(|(s, _)| *s == sent)
+                            .map(|(_, crops)| crops.as_slice());
+                        let Some((state, _)) = self.deliver(run, machine, link, vec![], cached_crops).await? else { return Ok(()) };
                         (state, Some(events))
                     }
                     attached => {
@@ -2872,9 +2981,29 @@ impl Calcifer {
             }
             Acceptance::Again => {}
             Acceptance::Stale => {
+                if let Some(ref mut state) = face_state {
+                    Self::cleanup_face_pre_subrun(link, state).await;
+                }
                 link.cancel(&sent).await?;
                 return Ok(());
             }
+        }
+        // Flush any fail-soft Step 1 warnings now that the run is `Accepted`.
+        if let Some(ref mut state) = face_state
+            && !state.pre_warnings.is_empty()
+        {
+            let pre_warnings = std::mem::take(&mut state.pre_warnings);
+            let at = store::now_ms();
+            let logs = pre_warnings
+                .iter()
+                .map(|w| (at, "warning".to_owned(), w.message.clone()))
+                .collect();
+            let mut warn_batch = Batch {
+                logs,
+                warnings: pre_warnings,
+                ..Default::default()
+            };
+            let _ = self.record_batch(&run.id, &mut warn_batch);
         }
         // Its machine answered: what the run waited on before (its machine's silence) is over,
         // and it waits on what its state says now.
@@ -2892,11 +3021,15 @@ impl Calcifer {
             let _ = tokio::join!(self.fill_clock(run, machine), self.set_bar(run, machine));
             std::future::pending::<()>().await;
         };
-        tokio::select! {
+        let followed = tokio::select! {
             biased;
-            followed = self.follow(&run.id, (machine, &sent), stream, link, wake, canceled, state_now) => followed,
+            followed = self.follow(run, (machine, &sent), stream, link, wake, canceled, state_now, face_state.as_ref()) => followed,
             () = enrich => unreachable!(),
+        };
+        if let Some(ref mut state) = face_state {
+            Self::cleanup_face_pre_subrun(link, state).await;
         }
+        followed
     }
 
     /// Sends `run`, and every other run of its batch its machine hasn't accepted (`Store::batched`), under the machine's send lock
@@ -2909,6 +3042,7 @@ impl Calcifer {
         machine: &str,
         link: &Link,
         mut carried: Vec<v1::CarriedObject>,
+        face_crops: Option<&[face_workflow::ExtractedFaceArtifact]>,
     ) -> Result<Option<(v1::RunState, Option<link::Live<v1::RunEvent>>)>, Stop> {
         let mut sent = vec![];
         let own_scope = if machine == "local" { private_io::of_output(&run.out_dir).map_err(|error| {
@@ -2919,6 +3053,10 @@ impl Calcifer {
         })?.map(|scope| scope.storage.project_id) } else { None };
         for row in self.with_run_store(run.id.as_str(), |store| store.batched(run.id.as_str()))? {
             let own = row.id == run.id;
+            // Runs requesting the 3-step face workflow run their own Step 1 pre-step in their own driver.
+            if !own && face_workflow::requested_mode(&row).is_some() {
+                continue;
+            }
             if machine == "local" {
                 let candidate = match private_io::of_output(&row.out_dir) {
                     Ok(scope) => scope.map(|scope| scope.storage.project_id),
@@ -2937,6 +3075,7 @@ impl Calcifer {
             if own && row.state != run.state {
                 return Ok(None);
             }
+            let own_face_crops = own.then_some(face_crops).flatten();
             let spec = async {
                 let room = CARRIED_TOTAL.saturating_sub(carried.iter().map(|object| object.data.len() as u64).sum());
                 let carried = match own {
@@ -2944,7 +3083,7 @@ impl Calcifer {
                     true => vec![],
                 };
                 self.known_warm(&row, machine, link).await?;
-                Ok::<_, Stop>((self.sent_spec(&row).await?, carried))
+                Ok::<_, Stop>((self.sent_spec(&row, own_face_crops).await?, carried))
             };
             let spec = match spec.await {
                 Ok((spec, more)) => {
@@ -3013,21 +3152,27 @@ impl Calcifer {
     /// Records the run's frames until its outcome. Log lines, calls and products are durable,
     /// committed in one transaction per run of frames already received; progress, state and GPU
     /// frames are live and never move the cursor past what is recorded.
+    #[allow(clippy::too_many_arguments)]
     async fn follow(
         &self,
-        id: &RunId,
+        run: &RunRow,
         (machine, sent): (&str, &store::Sent),
         mut stream: impl Stream<Item = Result<v1::RunEvent, LinkError>> + Unpin,
         link: &Link,
         wake: &Notify,
         mut canceled: bool,
         mut state_now: String,
+        face_state: Option<&face_workflow::FaceWorkflowState>,
     ) -> Result<(), Stop> {
         use v1::Event as Frame;
         const BATCH_MAX_FRAMES: usize = 256;
         const BATCH_MAX_AGE: Duration = Duration::from_millis(100);
         const HEARD_MAX_OUTPUTS: usize = 64;
         const HEARD_MAX_BYTES: usize = 4 * 1024 * 1024;
+        let id = &run.id;
+        let defer_products =
+            face_state.is_some_and(|s| s.mode == face_workflow::FaceWorkflowMode::Lock);
+        let mut deferred_products: Vec<v1::Product> = Vec::new();
         let (mut batch, mut frames) = (Batch::default(), 0u64);
         let (mut batch_frames, mut batch_started): (usize, Option<Instant>) = (0, None);
         // Each text output's words as this stream heard them: one attached again hears them whole first (xs-209).
@@ -3147,7 +3292,11 @@ impl Calcifer {
                 Frame::Product(product) => {
                     tracing::info!(run = %id, phase = "output_received", sequence = durable,
                         machine_at_ms = frame.at_ms);
-                    batch.products.push(product);
+                    if defer_products {
+                        deferred_products.push(product);
+                    } else {
+                        batch.products.push(product);
+                    }
                 }
                 // Waiting for GPUs another run holds, named by its number, and about how long as its machine times it (cl-1187: Paul
                 // read a 96 s wait as a hang); granted, it waits no more. Its log says the wait once, its status each new minute.
@@ -3280,6 +3429,29 @@ impl Calcifer {
                     }
                     // What its ask does once the machine completed it, before it settles.
                     self.after(id, &mut outcome).await;
+                    // Step 3 (Post-step for `face_identity == "lock"` only): swap/lock faces on
+                    // Step 2's generated image(s) before settling; fail-soft preserves base render.
+                    if let Some(state) = face_state
+                        && state.mode == face_workflow::FaceWorkflowMode::Lock
+                    {
+                        if outcome.status == "succeeded" {
+                            if outcome.outputs.is_empty() && !deferred_products.is_empty() {
+                                outcome.outputs = std::mem::take(&mut deferred_products);
+                            }
+                            self.run_face_lock_post_step(
+                                run,
+                                machine,
+                                link,
+                                wake,
+                                state,
+                                &mut outcome,
+                                &mut batch,
+                            )
+                            .await;
+                        } else if !deferred_products.is_empty() {
+                            batch.products.extend(deferred_products.drain(..));
+                        }
+                    }
                     if let Ok(Some(row)) = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))
                         && let Some(machine) = row.machine.as_deref()
                     {
@@ -3806,8 +3978,18 @@ impl Calcifer {
 
     /// The spec as the machine is sent it, under the machine's send lock: a warm set merged into
     /// what the machine reported after the runs sent before it, then the access minted for it.
-    async fn sent_spec(&self, run: &RunRow) -> Result<v1::RunSpec, Stop> {
+    async fn sent_spec(
+        &self,
+        run: &RunRow,
+        face_crops: Option<&[face_workflow::ExtractedFaceArtifact]>,
+    ) -> Result<v1::RunSpec, Stop> {
         let mut spec = run.spec.clone();
+        if !face_workflow::is_face_identity_run(run) {
+            face_workflow::strip_face_identity_from_spec(&mut spec);
+            if let Some(crops) = face_crops {
+                let _ = face_workflow::attach_face_crops_to_spec(&mut spec, &run.target, crops);
+            }
+        }
         if let Some(machine) = &run.machine
             && let Some(warm) = lock(&self.warm).get_mut(&(run.project_root.as_ref().map(|_|run.owner.clone()),machine.clone()))
         {

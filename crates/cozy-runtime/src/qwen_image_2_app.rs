@@ -35,9 +35,6 @@ use tensorfs::store::Checkpoint;
 use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
 };
-use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgba8,
-};
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
     SharedLlmClientCache, resolve_hidden_states_cached, resolve_qwen_image_2_expander_caption,
@@ -170,8 +167,6 @@ pub struct QwenImage2RequestExtras {
     pub explicit_dimensions: bool,
     /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
     pub edit_frame: Option<EditFrame>,
-    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
-    pub face_identity: FaceIdentityMode,
     /// Opt-in official Qwen-Image 2.1 Prompt Enhancer (`expander_t2i` / `expander_i2i`, default `false`).
     pub prompt_upsampling: bool,
     /// Opt-in official Qwen-Image 2.1 native RGBA transparency prompt wrapper (default `false`).
@@ -197,7 +192,6 @@ impl Default for QwenImage2RequestExtras {
             megapixels: None,
             explicit_dimensions: true,
             edit_frame: None,
-            face_identity: FaceIdentityMode::Off,
             prompt_upsampling: false,
             transparent: false,
         }
@@ -599,7 +593,6 @@ impl QwenImage2RequestExtras {
                 .is_some_and(|s| !s.trim().is_empty());
 
         let edit_frame = EditFrame::parse_field(obj)?;
-        let face_identity = FaceIdentityMode::parse_field(obj)?;
         let prompt_upsampling = match obj.get("prompt_upsampling").filter(|v| !v.is_null()) {
             None => false,
             Some(v) => v
@@ -637,7 +630,6 @@ impl QwenImage2RequestExtras {
             megapixels,
             explicit_dimensions,
             edit_frame,
-            face_identity,
             prompt_upsampling,
             transparent,
         })
@@ -1089,7 +1081,6 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
     pipeline: &mut QwenImage2Pipeline,
     params: &GenerationParams,
     extras: &QwenImage2RequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     expander_slots: &QwenImage2ExpanderSlots,
     llm_cache: Option<&SharedLlmClientCache>,
@@ -1483,19 +1474,6 @@ pub(crate) fn execute_qwen_image_2_with_pipeline<W: Write + Send>(
             );
         }
 
-        if extras.face_identity.is_enabled() && !ref_rgb_for_llm.is_empty() {
-            rgba = apply_image_face_identity_post_pass_rgba8(
-                extras.face_identity,
-                rgba,
-                out_w,
-                out_h,
-                &ref_rgb_for_llm,
-                face_identity_bindings,
-                Some(Arc::clone(pipeline.engine())),
-                "qwen-image-2",
-            )?;
-        }
-
         let encoded_bytes = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         if cancel_flag.load(Ordering::Acquire) {
@@ -1705,7 +1683,6 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &QwenImage2RequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     expander_slots: &QwenImage2ExpanderSlots,
     llm_cache: Option<&SharedLlmClientCache>,
@@ -1827,7 +1804,6 @@ pub(crate) fn run_qwen_image_2_real_gpu_pipeline<W: Write + Send>(
         &mut warm.pipeline,
         params,
         extras,
-        face_identity_bindings,
         llm_cfg,
         expander_slots,
         llm_cache,
@@ -2053,7 +2029,6 @@ mod tests {
             &mut pipeline,
             &params,
             &extras,
-            &FaceIdentityBindings::default(),
             &llm_cfg,
             &QwenImage2ExpanderSlots::default(),
             None,

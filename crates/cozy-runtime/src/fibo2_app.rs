@@ -46,9 +46,6 @@ use tensorfs::store::Checkpoint;
 use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
 };
-use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgba8_rgb_images,
-};
 use crate::llm_client::{
     SharedLlmClientCache, LlmClientConfig, LlmRgbImage, resolve_fibo2_bundles_cached,
     resolve_fibo2_upsampler_caption,
@@ -228,8 +225,6 @@ pub struct Fibo2RequestExtras {
     pub explicit_dimensions: bool,
     /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
     pub edit_frame: Option<EditFrame>,
-    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
-    pub face_identity: FaceIdentityMode,
     /// When `Some`, runs `briaai/RMBG-3.0` generative 4-step soft alpha matting and composites
     /// the Lanczos-resized matte back onto the original input image.
     pub rmbg3_mode: Option<Rmbg3OutputMode>,
@@ -251,7 +246,6 @@ impl Default for Fibo2RequestExtras {
             megapixels: None,
             explicit_dimensions: true,
             edit_frame: None,
-            face_identity: FaceIdentityMode::Off,
             rmbg3_mode: None,
         }
     }
@@ -346,7 +340,6 @@ impl Fibo2RequestExtras {
                 megapixels: Some(1.0),
                 explicit_dimensions: false,
                 edit_frame: None,
-                face_identity: FaceIdentityMode::Off,
                 rmbg3_mode: Some(rmbg_mode),
             });
         }
@@ -490,7 +483,6 @@ impl Fibo2RequestExtras {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
         let edit_frame = EditFrame::parse_field(obj)?;
-        let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         Ok(Self {
             images,
@@ -506,7 +498,6 @@ impl Fibo2RequestExtras {
             megapixels,
             explicit_dimensions,
             edit_frame,
-            face_identity,
             rmbg3_mode: None,
         })
     }
@@ -718,8 +709,6 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
     pipeline: &mut Fibo2Pipeline,
     params: &GenerationParams,
     extras: &Fibo2RequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
-    face_identity_engine: Option<Arc<strassen::engine::Engine>>,
     llm_cfg: &LlmClientConfig,
     upsampler_binding: Option<&UpsamplerSlotBinding>,
     edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
@@ -1070,32 +1059,15 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send>(
             });
             continue;
         }
-        let apply_face_pass = extras.face_identity.is_enabled() && !edit_images.is_empty();
-        let encoded = if raw_edit_source.is_some() || apply_face_pass {
-            let mut rgba = if raw_edit_source.is_some() {
-                maybe_preserve_edit_rgba8_masked(
-                    raw_edit_source.as_ref(),
-                    outpaint_mask.as_deref(),
-                    out.image.rgba8,
-                    out_w,
-                    out_h,
-                    "fibo-2",
-                )?
-            } else {
-                out.image.rgba8
-            };
-            if apply_face_pass {
-                rgba = apply_image_face_identity_post_pass_rgba8_rgb_images(
-                    extras.face_identity,
-                    rgba,
-                    out_w,
-                    out_h,
-                    &edit_images,
-                    face_identity_bindings,
-                    face_identity_engine.clone(),
-                    "fibo-2",
-                )?;
-            }
+        let encoded = if raw_edit_source.is_some() {
+            let rgba = maybe_preserve_edit_rgba8_masked(
+                raw_edit_source.as_ref(),
+                outpaint_mask.as_deref(),
+                out.image.rgba8,
+                out_w,
+                out_h,
+                "fibo-2",
+            )?;
             encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?
         } else {
             match extras.output_format {
@@ -1219,7 +1191,6 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &Fibo2RequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     upsampler_binding: Option<&UpsamplerSlotBinding>,
     edit_upsampler_binding: Option<&UpsamplerSlotBinding>,
@@ -1359,8 +1330,6 @@ pub(crate) fn run_fibo2_real_gpu_pipeline<W: Write + Send>(
         &mut warm.pipeline,
         params,
         extras,
-        face_identity_bindings,
-        Some(Arc::clone(&warm.engine)),
         llm_cfg,
         upsampler_binding,
         edit_upsampler_binding,
@@ -1766,8 +1735,6 @@ mod tests {
             &mut pipe,
             &params,
             &t2i_extras,
-            &FaceIdentityBindings::default(),
-            None,
             &llm_cfg,
             Some(&upsampler_slot),
             None,

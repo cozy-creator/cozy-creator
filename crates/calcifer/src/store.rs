@@ -372,6 +372,11 @@ impl Sent {
         &self.0
     }
 
+    /// Derives a deterministic auxiliary sub-run id scoped to this attempt (e.g. `-face-pre`).
+    pub(crate) fn derived(&self, suffix: &str) -> Self {
+        Self(format!("{}-{suffix}", self.0))
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(id: impl Into<String>) -> Self {
         Self(id.into())
@@ -1911,6 +1916,50 @@ pub(crate) trait RunJournal {
                 params![run, name, index, rev as i64, seal_run_text(tx, run, &output_context(run, name, index, rev, "path"), &stored_output_path(tx,path)?)?, measured.width, measured.height, measured.duration_ms as i64],
             )?;
             export_settled(tx, run, name, index, rev, true)
+        })
+    }
+
+    /// Atomically inserts/updates `product` and marks it exported at `path` in a single SQLite
+    /// transaction so any earlier I/O or lock failure leaves `outputs` completely untouched.
+    fn record_landed_output(
+        &self,
+        run: &str,
+        product: &v1::Product,
+        path: &Path,
+        measured: Measured,
+    ) -> Result<Vec<Event>> {
+        self.journal_write(|tx| {
+            let Some(row) = run_in(tx, run)?.filter(|row| row.state == State::Accepted) else {
+                return Ok(vec![]);
+            };
+            let mut events = put_output(tx, &row, product)?;
+            tx.execute(
+                "UPDATE outputs SET exported_rev = ?4, path = ?5, width = ?6, height = ?7, measured_ms = ?8 WHERE run = ?1 AND name = ?2 AND idx = ?3",
+                params![
+                    run,
+                    product.output,
+                    product.index,
+                    product.rev as i64,
+                    seal_run_text(
+                        tx,
+                        run,
+                        &output_context(run, &product.output, product.index, product.rev, "path"),
+                        &stored_output_path(tx, path)?
+                    )?,
+                    measured.width,
+                    measured.height,
+                    measured.duration_ms as i64
+                ],
+            )?;
+            events.extend(export_settled(
+                tx,
+                run,
+                &product.output,
+                product.index,
+                product.rev,
+                true,
+            )?);
+            Ok(events)
         })
     }
 

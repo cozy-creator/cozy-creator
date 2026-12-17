@@ -260,7 +260,9 @@ fn is_post_processor(tool: &CatalogTool, constraints: PromptConstraints) -> bool
     if pkg == "birefnet" || func == "remove_background" {
         return !constraints.wants_bg_remove;
     }
-    if pkg == "face-identity" || matches!(func.as_str(), "refine_faces" | "swap_face") {
+    if pkg == "face-identity"
+        || matches!(func.as_str(), "extract_faces" | "refine_faces" | "swap_face")
+    {
         return !constraints.wants_face_tool;
     }
     if func == "upscale"

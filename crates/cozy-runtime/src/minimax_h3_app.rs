@@ -33,7 +33,6 @@ use minimax_h3::continuation::{
     export_context, unprotect_carried,
 };
 use minimax_h3::mux::splice_retake_mp4;
-use strassen_media::image::RgbImage;
 use strassen_media::mux::{
     Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, try_decode_wav_stereo_f32,
 };
@@ -104,9 +103,6 @@ use strassen::{Error, Result};
 use tensorfs::sha256::hex_digest;
 use tensorfs::store::Checkpoint;
 
-use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_video_face_identity_post_pass_flat_rgb,
-};
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
     LlmVideoClip, Qwen3VlMode, SharedLlmClientCache, decode_base64, resolve_hidden_states_cached,
@@ -235,8 +231,6 @@ pub struct MinimaxH3Request {
     pub profile: InferenceProfile,
     /// Optional explicit attention backend override (validated against GPU arch; retired keys fail loudly).
     pub attention_backend: Option<AttentionBackend>,
-    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
-    pub face_identity: FaceIdentityMode,
     /// Non-fatal prompt/reference normalization warnings emitted during request parsing
     /// (e.g. duplicate reference names, dropped references, or rewritten summary task tags).
     pub warnings: Vec<String>,
@@ -1058,8 +1052,6 @@ impl MinimaxH3Request {
             default_profile,
         )?;
 
-        let face_identity = FaceIdentityMode::parse_field(obj)?;
-
         Ok(Self {
             prompt,
             effective_prompt,
@@ -1087,7 +1079,6 @@ impl MinimaxH3Request {
             steppe_upscale,
             profile,
             attention_backend,
-            face_identity,
             warnings,
         })
     }
@@ -2056,7 +2047,6 @@ pub fn execute_minimax_h3_with_components<W: Write + Send>(
         video_decoder,
         audio_vae,
         audio_ctx,
-        &FaceIdentityBindings::default(),
         llm_cfg,
         llm_cache,
         pdd8_overlay_bytes,
@@ -2099,7 +2089,6 @@ pub fn execute_minimax_h3_with_components_and_steppe<W: Write + Send>(
         video_decoder,
         audio_vae,
         audio_ctx,
-        &FaceIdentityBindings::default(),
         llm_cfg,
         llm_cache,
         pdd8_overlay_bytes,
@@ -2155,7 +2144,6 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
     mut video_decoder: Option<&mut H3ViTDecoder>,
     audio_vae: Option<&H3AudioVae>,
     audio_ctx: &StepCtx,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     pdd8_overlay_bytes: Option<&[u8]>,
@@ -2985,114 +2973,34 @@ fn execute_minimax_h3_with_components_inner<W: Write + Send>(
             .map_err(|e| Error::Config(format!("Mp4StreamWriter::start failed: {e}")))?,
     );
 
-    let face_refs: Vec<RgbImage> = if req.face_identity.is_enabled() {
-        let mut refs = Vec::new();
-        for r in &req.references {
-            if r.kind == RefKind::Image {
-                let (rw, rh, rrgb) = decode_image_source(&r.source)?;
-                refs.push(
-                    RgbImage::new(rw as usize, rh as usize, rrgb)
-                        .map_err(|e| Error::Media(format!("minimax-h3 face reference: {e}")))?,
-                );
-            }
-        }
-        if refs.is_empty()
-            && let Some(ref first) = req.first_frame
-        {
-            let (rw, rh, rrgb) = decode_image_source(first)?;
-            refs.push(
-                RgbImage::new(rw as usize, rh as usize, rrgb)
-                    .map_err(|e| Error::Media(format!("minimax-h3 first_frame face ref: {e}")))?,
-            );
-        }
-        refs
-    } else {
-        Vec::new()
-    };
-    let apply_face_pass = req.face_identity.is_enabled() && !face_refs.is_empty();
-
     if let Some(ref mut vdec) = video_decoder {
         let latent_shape = [1, v_channels, decode_f_lat, decode_h_lat, decode_w_lat];
-        if apply_face_pass {
-            let mut face_buf: (Vec<u8>, usize) = (Vec::new(), 0usize);
-            decode_h3_video_with_canonical_tiling_and_oom_retry(
-                &engine,
-                vdec,
-                decode_video_ref,
-                latent_shape,
-                req.profile,
-                llm_cache,
-                &mp4_cfg,
-                &mut mp4_writer,
-                &mut face_buf,
-                |(rgb, total)| {
-                    rgb.clear();
-                    *total = 0;
-                },
-                |(rgb, total), _writer, chunk| {
-                    rgb.extend_from_slice(&chunk.data);
-                    *total = total.saturating_add(chunk.num_frames);
-                    Ok(())
-                },
-            )?;
-            let (all_rgb, total_frames) = face_buf;
-            let processed = apply_video_face_identity_post_pass_flat_rgb(
-                req.face_identity,
-                all_rgb,
-                total_frames as u32,
-                out_width,
-                out_height,
-                &face_refs,
-                face_identity_bindings,
-                Some(Arc::clone(&engine)),
-                "minimax-h3",
-            )?;
-            mp4_writer
-                .as_mut()
-                .expect("mp4_writer initialized")
-                .push_rgb8_chunk(&processed, total_frames)
-                .map_err(|e| Error::Config(format!("Mp4StreamWriter::push_rgb8_chunk failed: {e}")))?;
-        } else {
-            let mut stream_state = ();
-            decode_h3_video_with_canonical_tiling_and_oom_retry(
-                &engine,
-                vdec,
-                decode_video_ref,
-                latent_shape,
-                req.profile,
-                llm_cache,
-                &mp4_cfg,
-                &mut mp4_writer,
-                &mut stream_state,
-                |()| {},
-                |(), writer, chunk| {
-                    writer.push_rgb8_chunk(&chunk.data, chunk.num_frames)?;
-                    Ok(())
-                },
-            )?;
-        }
+        let mut stream_state = ();
+        decode_h3_video_with_canonical_tiling_and_oom_retry(
+            &engine,
+            vdec,
+            decode_video_ref,
+            latent_shape,
+            req.profile,
+            llm_cache,
+            &mp4_cfg,
+            &mut mp4_writer,
+            &mut stream_state,
+            |()| {},
+            |(), writer, chunk| {
+                writer.push_rgb8_chunk(&chunk.data, chunk.num_frames)?;
+                Ok(())
+            },
+        )?;
     } else if allow_synthetic_fallbacks {
         // Synthetic CPU fallback frame synthesis directly from denoised latents (used in
         // tiny-model CPU E2E tests where full 703-tensor Video VAE weights are not loaded).
-        let mut rgb_frames = synthesize_rgb8_frames_from_latents(
+        let rgb_frames = synthesize_rgb8_frames_from_latents(
             decode_video_ref,
             out_num_frames as usize,
             out_width,
             out_height,
         );
-        if apply_face_pass {
-            rgb_frames = apply_video_face_identity_post_pass_flat_rgb(
-                req.face_identity,
-                rgb_frames,
-                out_num_frames,
-                out_width,
-                out_height,
-                &face_refs,
-                face_identity_bindings,
-                Some(Arc::clone(&engine)),
-                "minimax-h3",
-            )?;
-        }
         mp4_writer
             .as_mut()
             .expect("mp4_writer initialized")
@@ -3540,7 +3448,6 @@ pub fn run_minimax_h3_gpu_pipeline<W: Write + Send>(
         vram_budget_bytes,
         Some(vram_budget_bytes),
         sidecar_path,
-        &FaceIdentityBindings::default(),
         llm_cfg,
         llm_cache,
         dist,
@@ -3586,7 +3493,6 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     dist: Option<Arc<ProcessGroup>>,
@@ -3946,7 +3852,6 @@ pub(crate) fn run_minimax_h3_gpu_pipeline_cached<W: Write + Send>(
         Some(&mut warm.video_decoder),
         Some(&warm.audio_vae),
         &warm.audio_ctx,
-        face_identity_bindings,
         llm_cfg,
         llm_cache,
         checkpoints.pdd8_overlay_bytes.as_deref(),

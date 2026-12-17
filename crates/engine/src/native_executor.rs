@@ -2623,15 +2623,15 @@ mod tests {
                 "moss-image/{parent_ep} must be scheduled on GPU after promotion"
             );
             let models = api::interface::models(ep);
-            // All 6 parent `weights: true` slots + 3 `on_demand` face_identity companion slots
-            // preserved verbatim + 2 promoted constructed slots (`model`, `text_encoder`).
-            assert_eq!(models.len(), 11, "moss-image/{parent_ep} models: {models:?}");
+            // All 6 parent `weights: true` slots + 2 promoted constructed slots (`model`, `text_encoder`).
+            assert_eq!(models.len(), 8, "moss-image/{parent_ep} models: {models:?}");
             for slot in ["face_detector", "face_embedder", "face_swapper"] {
-                let found = models
-                    .iter()
-                    .find(|m| m["path"] == format!("{parent_ep}.models.{slot}"))
-                    .unwrap_or_else(|| panic!("face_identity slot {slot} missing on {parent_ep}"));
-                assert_eq!(found["on_demand"], true, "face slot {slot} must be on_demand");
+                assert!(
+                    !models
+                        .iter()
+                        .any(|m| m["path"] == format!("{parent_ep}.models.{slot}")),
+                    "face_identity slot {slot} must not be duplicated on {parent_ep}"
+                );
             }
             for slot in ["edit_lora", "pose", "depth", "canny", "lineart", "sketch"] {
                 let found = models

@@ -34,9 +34,6 @@ use strassen::{Error, Result};
 use tensorfs::store::Checkpoint;
 
 use crate::edit_frame::{EditFrame, prepare_edit_frame};
-use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass_rgba8,
-};
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
     resolve_flux3_klein_upsampler_caption, resolve_hidden_states_cached,
@@ -103,8 +100,6 @@ pub struct Flux3KleinRequestExtras {
     pub explicit_dimensions: bool,
     /// Opt-in official FLUX.3 Klein Prompt Upsampler (`black-forest-labs/flux-3-klein-upsampler`).
     pub prompt_upsampling: bool,
-    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
-    pub face_identity: FaceIdentityMode,
 }
 
 impl Default for Flux3KleinRequestExtras {
@@ -128,7 +123,6 @@ impl Default for Flux3KleinRequestExtras {
             megapixels: None,
             explicit_dimensions: true,
             prompt_upsampling: false,
-            face_identity: FaceIdentityMode::Off,
         }
     }
 }
@@ -725,8 +719,6 @@ impl Flux3KleinRequestExtras {
 
         let (profile, attention_backend) = crate::parse_inference_profile_and_attention(obj)?;
 
-        let face_identity = FaceIdentityMode::parse_field(obj)?;
-
         Ok(Self {
             references,
             reference_keys,
@@ -746,7 +738,6 @@ impl Flux3KleinRequestExtras {
             megapixels,
             explicit_dimensions,
             prompt_upsampling,
-            face_identity,
         })
     }
 
@@ -982,7 +973,6 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
     pipeline: &mut Flux3KleinPipeline,
     params: &GenerationParams,
     extras: &Flux3KleinRequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     expander_slot: Option<&Flux3KleinExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
@@ -999,7 +989,6 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
     );
     let mut first_media_dims: Option<(u32, u32)> = None;
     let mut raw_edit_source: Option<qwen_image_2::SourceImage> = None;
-    let mut face_ref_images: Vec<(u32, u32, Vec<u8>)> = Vec::new();
     let mut pup_ref_images: Vec<(u32, u32, Vec<u8>)> =
         Vec::with_capacity(extras.references.len() + usize::from(extras.init_image.is_some()));
     if let Some(ref init_src) = extras.init_image {
@@ -1024,9 +1013,6 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
                 qwen_image_2::SourceImage::from_rgb8(w as usize, h as usize, rgb.clone())
                     .map_err(|e| Error::Config(e.to_string()))?,
             );
-        }
-        if extras.face_identity.is_enabled() {
-            face_ref_images.push((w, h, rgb.clone()));
         }
         if extras.prompt_upsampling && !extras.upscale && expander_slot.is_some() {
             pup_ref_images.push((w, h, rgb.clone()));
@@ -1195,16 +1181,6 @@ pub(crate) fn execute_flux3_klein_with_pipeline<W: Write + Send>(
             out_h,
             "flux-3-klein",
         )?;
-        let rgba = apply_image_face_identity_post_pass_rgba8(
-            extras.face_identity,
-            rgba,
-            out_w,
-            out_h,
-            &face_ref_images,
-            face_identity_bindings,
-            Some(Arc::clone(&engine)),
-            "flux-3-klein",
-        )?;
         let encoded = encode_rgba_with_format(&rgba, out_w, out_h, extras.output_format)?;
         let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
         send_progress_frame(
@@ -1291,7 +1267,6 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
     sidecar_path: &Path,
     params: &GenerationParams,
     extras: &Flux3KleinRequestExtras,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     expander_slot: Option<&Flux3KleinExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
@@ -1428,7 +1403,6 @@ pub(crate) fn run_flux3_klein_real_gpu_pipeline<W: Write + Send>(
         &mut warm.pipeline,
         params,
         extras,
-        face_identity_bindings,
         llm_cfg,
         expander_slot,
         llm_cache,
@@ -1548,7 +1522,6 @@ mod tests {
             &mut pipeline,
             &params,
             &Flux3KleinRequestExtras::default(),
-            &FaceIdentityBindings::default(),
             &llm_cfg,
             None,
             None,

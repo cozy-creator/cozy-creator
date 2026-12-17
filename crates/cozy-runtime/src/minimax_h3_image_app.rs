@@ -36,9 +36,6 @@ use strassen::{Error, Result};
 use crate::edit_frame::{
     EditFrame, aspect_ratio_mismatches, prepare_edit_frame, resolve_effective_edit_frame,
 };
-use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_image_face_identity_post_pass,
-};
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRefMedia, LlmRgbImage,
     SharedLlmClientCache, resolve_minimax_h3_image_expander_caption,
@@ -130,8 +127,6 @@ pub struct MinimaxH3ImageRequest {
     pub has_edit_target: bool,
     /// Optional normalized crop/outpaint framing rectangle in source image coordinates.
     pub edit_frame: Option<EditFrame>,
-    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
-    pub face_identity: FaceIdentityMode,
     pub prompt_upsampling: bool,
     pub seed: u64,
     pub num_images: u32,
@@ -463,7 +458,6 @@ impl MinimaxH3ImageRequest {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         let edit_frame = EditFrame::parse_field(obj)?;
-        let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         Ok(Self {
             prompt,
@@ -475,7 +469,6 @@ impl MinimaxH3ImageRequest {
             references,
             has_edit_target,
             edit_frame,
-            face_identity,
             prompt_upsampling,
             seed,
             num_images,
@@ -710,7 +703,6 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
     req: &MinimaxH3ImageRequest,
     pipeline: &mut MinimaxH3ImagePipeline,
     vae_bridge: &mut H3ImageVaeBridge,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     expander_slot: Option<&H3ImageExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
@@ -722,7 +714,6 @@ pub(crate) fn execute_minimax_h3_image_with_components<W: Write + Send>(
         req,
         pipeline,
         vae_bridge,
-        face_identity_bindings,
         llm_cfg,
         expander_slot,
         llm_cache,
@@ -739,7 +730,6 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
     req: &MinimaxH3ImageRequest,
     pipeline: &mut MinimaxH3ImagePipeline,
     vae_bridge: &mut H3ImageVaeBridge,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     expander_slot: Option<&H3ImageExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
@@ -1209,16 +1199,6 @@ fn execute_minimax_h3_image_with_components_inner<W: Write + Send>(
             chunk.height as u32,
             "minimax-h3-image",
         )?;
-        let rgb = apply_image_face_identity_post_pass(
-            req.face_identity,
-            rgb,
-            chunk.width as u32,
-            chunk.height as u32,
-            &ref_decoded,
-            face_identity_bindings,
-            Some(Arc::clone(&engine)),
-            "minimax-h3-image",
-        )?;
         let encoded = encode_rgb_with_format(
             &rgb,
             chunk.width as u32,
@@ -1360,7 +1340,6 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     expander_slot: Option<&H3ImageExpanderSlot>,
     llm_cache: Option<&SharedLlmClientCache>,
@@ -1516,7 +1495,6 @@ pub(crate) fn run_minimax_h3_image_real_gpu_pipeline<W: Write + Send>(
         req,
         &mut warm.pipeline,
         &mut warm.vae_bridge,
-        face_identity_bindings,
         llm_cfg,
         expander_slot,
         llm_cache,
@@ -1682,7 +1660,6 @@ mod tests {
             references: Vec::new(),
             has_edit_target: false,
             edit_frame: None,
-            face_identity: FaceIdentityMode::Off,
             prompt_upsampling: false,
             seed: 9,
             num_images: 1,
@@ -1695,7 +1672,6 @@ mod tests {
             &req,
             &mut pipeline,
             &mut bridge,
-            &FaceIdentityBindings::default(),
             &llm_cfg,
             None,
             None,
@@ -1890,7 +1866,6 @@ mod tests {
             references: Vec::new(),
             has_edit_target: false,
             edit_frame: None,
-            face_identity: FaceIdentityMode::Off,
             prompt_upsampling: false,
             seed: 5,
             num_images: 1,
@@ -1903,7 +1878,6 @@ mod tests {
             &t2i_req,
             &mut pipeline,
             &mut bridge,
-            &FaceIdentityBindings::default(),
             &llm_cfg,
             None,
             None,
@@ -2314,7 +2288,6 @@ mod tests {
             }],
             has_edit_target: false,
             edit_frame: None,
-            face_identity: FaceIdentityMode::Off,
             prompt_upsampling: true,
             seed: 42,
             num_images: 1,
@@ -2328,7 +2301,6 @@ mod tests {
             &req,
             &mut pipeline,
             &mut bridge,
-            &FaceIdentityBindings::default(),
             &llm_cfg,
             Some(&expander),
             Some(&cache),

@@ -1310,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_face_identity_companion_slots_are_on_demand_and_triggered_by_refine_or_lock() {
+    fn face_identity_slots_live_only_on_face_identity_builtin() {
         let targets: &[(&str, &[&str])] = &[
             ("anima", &["generate", "image"]),
             ("fibo-2", &["generate", "generate_turbo", "image"]),
@@ -1334,25 +1334,24 @@ mod tests {
             assert_eq!(faults(&doc), Vec::<String>::new(), "{pkg} has needs rule faults");
             for &ep_name in eps {
                 let entry = api::interface::entrypoint(&doc, ep_name).unwrap_or_else(|| panic!("{pkg} missing {ep_name}"));
-                for req in [json!({}), json!({"face_identity": "off"}), json!({"face_identity": Value::Null})] {
-                    let ans = answers(entry, &req);
-                    assert!(ans.unanswered.is_empty(), "{pkg}/{ep_name} unanswered for {req}: {:?}", ans.unanswered);
-                    for slot in face_slots {
-                        assert!(ans.unneeded.contains(slot), "{pkg}/{ep_name} must not need {slot} for {req}");
-                    }
-                }
-                let refine = answers(entry, &json!({"face_identity": "refine"}));
-                assert!(refine.unanswered.is_empty(), "{pkg}/{ep_name} unanswered for refine: {:?}", refine.unanswered);
-                assert!(refine.needed.contains("face_detector"), "{pkg}/{ep_name} must need face_detector for refine");
-                assert!(refine.needed.contains("face_embedder"), "{pkg}/{ep_name} must need face_embedder for refine");
-                assert!(refine.unneeded.contains("face_swapper"), "{pkg}/{ep_name} must not need face_swapper for refine");
-
-                let lock = answers(entry, &json!({"face_identity": "lock"}));
-                assert!(lock.unanswered.is_empty(), "{pkg}/{ep_name} unanswered for lock: {:?}", lock.unanswered);
+                let models = api::interface::models(entry);
                 for slot in face_slots {
-                    assert!(lock.needed.contains(slot), "{pkg}/{ep_name} must need {slot} for face_identity=lock");
+                    let forbidden = format!("{ep_name}.models.{slot}");
+                    assert!(
+                        !models.iter().any(|m| m["path"] == forbidden),
+                        "{pkg}/{ep_name} must not declare {forbidden}; face weights belong only on _/face-identity"
+                    );
                 }
             }
+        }
+
+        let face_doc = api::builtins::find("face-identity").expect("face-identity builtin").interface_value();
+        assert_eq!(faults(&face_doc), Vec::<String>::new(), "face-identity has needs rule faults");
+        let extract = api::interface::entrypoint(&face_doc, "extract_faces").expect("extract_faces");
+        assert!(api::interface::models(extract).iter().any(|m| m["path"] == "extract_faces.models.face_detector"));
+        let swap = api::interface::entrypoint(&face_doc, "swap_face").expect("swap_face");
+        for slot in face_slots {
+            assert!(api::interface::models(swap).iter().any(|m| m["path"] == format!("swap_face.models.{slot}")));
         }
     }
 }

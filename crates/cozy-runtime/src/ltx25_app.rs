@@ -40,16 +40,12 @@ use strassen::adapter::{AttentionPolicy, LoraAdapter, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::tensor::Tensor;
 use strassen::{Error, Result};
-use strassen_media::image::RgbImage;
 use strassen_media::mux::{
     Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, try_decode_wav_stereo_f32,
 };
 use tensorfs::sha256::hex_digest;
 
 use crate::dispatch::ModelFamily;
-use crate::face_identity_app::{
-    FaceIdentityBindings, FaceIdentityMode, apply_video_face_identity_post_pass_flat_rgb,
-};
 use crate::llm_client::{
     ExtractedHiddenStates, LlmClientConfig, LlmHiddenStateQuery, LlmRgbImage, SharedLlmClientCache,
     resolve_hidden_states_cached, resolve_ltx25_enhanced_prompt,
@@ -228,11 +224,6 @@ pub struct Ltx25Request {
     pub detailing_lora: Option<Ltx25LocalLoraSpec>,
     /// Opt-in Gemma-4 prompt enhancement (`base_encoder.py` + `gemma4_{t2v,i2v}_system_prompt.txt`).
     pub prompt_upsampling: bool,
-    /// Optional face reference images (from structured prompt `<name>` mentions or
-    /// `references`/`pictures` arrays) used when `face_identity` is enabled.
-    pub face_references: Vec<ImageInputSource>,
-    /// Universal post-generation face-identity preservation mode (`"off" | "refine" | "lock"`).
-    pub face_identity: FaceIdentityMode,
     pub hidden_states_path: Option<PathBuf>,
     pub aspect_ratio: Option<String>,
 }
@@ -267,29 +258,6 @@ impl Ltx25Request {
                 );
             }
         }
-        let mut face_references: Vec<ImageInputSource> = extracted_prompt
-            .image_references
-            .into_iter()
-            .map(|(_, src)| src)
-            .collect();
-        if face_references.is_empty()
-            && let Some(arr_val) = obj
-                .get("references")
-                .or_else(|| obj.get("pictures"))
-                .filter(|v| !v.is_null())
-        {
-            let arr = arr_val
-                .as_array()
-                .ok_or_else(|| "`references` must be a JSON array".to_owned())?;
-            for (idx, item) in arr.iter().enumerate() {
-                face_references.push(ImageInputSource::from_json(
-                    item,
-                    inputs_map,
-                    &format!("references[{idx}]"),
-                )?);
-            }
-        }
-        let face_identity = FaceIdentityMode::parse_field(obj)?;
 
         let resolution = match obj.get("resolution").and_then(Value::as_str) {
             None | Some("") | Some("720p") | Some("hd") => Ltx25Resolution::P720,
@@ -724,8 +692,6 @@ impl Ltx25Request {
             loras,
             detailing_lora,
             prompt_upsampling,
-            face_references,
-            face_identity,
             hidden_states_path,
             aspect_ratio,
         })
@@ -740,9 +706,6 @@ impl Ltx25Request {
         }
         for kf in &mut self.keyframes {
             kf.image.resolve_inputs(inputs_map);
-        }
-        for src in &mut self.face_references {
-            src.resolve_inputs(inputs_map);
         }
         if let Some(ref mut path) = self.audio_input {
             if let Some(mapped) = inputs_map.get("audio_input") {
@@ -1318,7 +1281,6 @@ pub fn execute_ltx25_with_components<W: Write + Send>(
     video_vae: &AutoencoderKLLTX2Video,
     audio_vae: &AutoencoderKLLTX2Audio,
     vocoder: &LTX2VocoderWithBWE,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
@@ -1338,7 +1300,6 @@ pub fn execute_ltx25_with_components<W: Write + Send>(
         None,
         None,
         Ltx25IcLoraMetadata::default(),
-        face_identity_bindings,
         llm_cfg,
         llm_cache,
         work_dir,
@@ -1373,7 +1334,6 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
     stage2_non_ic_loras: Option<Arc<LoraSet>>,
     detailing_loras: Option<Arc<LoraSet>>,
     detailing_ic_meta: Ltx25IcLoraMetadata,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
@@ -1777,36 +1737,8 @@ pub(crate) fn execute_ltx25_with_components_extended<W: Write + Send>(
 
     let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
     let mux_t0 = Instant::now();
-    let (decoded_frames, decoded_w, decoded_h, mut rgb_all) =
+    let (decoded_frames, decoded_w, decoded_h, rgb_all) =
         decoded_video_f32_to_rgb8_frames(&ts_out.decoded_video_f32, ts_out.decoded_video_shape)?;
-    if req.face_identity.is_enabled() {
-        let mut face_refs = Vec::new();
-        if !req.face_references.is_empty() {
-            for src in &req.face_references {
-                let (rw, rh, rrgb) = src.decode_rgb()?;
-                face_refs.push(
-                    RgbImage::new(rw as usize, rh as usize, rrgb)
-                        .map_err(|e| Error::Media(format!("ltx-2.5 face reference: {e}")))?,
-                );
-            }
-        } else if let Some((rw, rh, ref rrgb)) = decoded_first_frame {
-            face_refs.push(
-                RgbImage::new(rw as usize, rh as usize, rrgb.clone())
-                    .map_err(|e| Error::Media(format!("ltx-2.5 first_frame face ref: {e}")))?,
-            );
-        }
-        rgb_all = apply_video_face_identity_post_pass_flat_rgb(
-            req.face_identity,
-            rgb_all,
-            decoded_frames,
-            decoded_w,
-            decoded_h,
-            &face_refs,
-            face_identity_bindings,
-            Some(Arc::clone(&engine)),
-            "ltx-2.5",
-        )?;
-    }
     let audio_tuple = match (
         ts_out.decoded_audio_waveform_f32.as_deref(),
         ts_out.decoded_audio_shape,
@@ -2273,7 +2205,6 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
     vram_budget_bytes: u64,
     vram_cap_bytes: Option<u64>,
     sidecar_path: &Path,
-    face_identity_bindings: &FaceIdentityBindings,
     llm_cfg: &LlmClientConfig,
     llm_cache: Option<&SharedLlmClientCache>,
     work_dir: &Path,
@@ -2613,7 +2544,6 @@ pub(crate) fn run_ltx25_real_gpu_pipeline<W: Write + Send>(
         Some(Arc::clone(&warm.active_non_ic_loras)),
         detailing_loras,
         detailing_ic_meta,
-        face_identity_bindings,
         llm_cfg,
         llm_cache,
         work_dir,
@@ -2860,28 +2790,6 @@ mod tests {
                 &BTreeMap::new()
             )
             .is_ok()
-        );
-
-        // Universal `face_identity` and `face_references` parse cleanly and reject invalid modes.
-        let face_req = Ltx25Request::from_payload(
-            &json!({
-                "prompt": "close-up portrait",
-                "face_identity": "lock",
-                "references": ["/tmp/alice.png"]
-            }),
-            "generate",
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        assert_eq!(face_req.face_identity, FaceIdentityMode::Lock);
-        assert_eq!(face_req.face_references.len(), 1);
-        assert!(
-            Ltx25Request::from_payload(
-                &json!({"prompt": "portrait", "face_identity": "unknown"}),
-                "generate",
-                &BTreeMap::new()
-            )
-            .is_err()
         );
 
         // Live cozy-llama Gemma conditioning round-trip.
