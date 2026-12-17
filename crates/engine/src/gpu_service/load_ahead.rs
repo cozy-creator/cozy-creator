@@ -108,6 +108,11 @@ struct ItemState {
     staged: Option<Arc<crate::stage::Stage>>,
     /// Built at level `ram` by this executor: its GPU couldn't hold it whole.
     in_ram: Option<u32>,
+    /// Set when a `Level::Host` load succeeded on this item's executor, yet the executor reported
+    /// `Cold` with `needs_load: true` (neither `Pool::levels` nor `session.loaded` retained it at
+    /// `ram`). Prevents `try_load` from spinning in a 0 ms `Level::Host` retry loop until GPU
+    /// memory allows `Level::Gpu` or the prepare list replaces the item.
+    ram_settled: bool,
     /// Built at level `ram`, its GPU load failed with this much free on its GPU (another process held the rest): it waits, built,
     /// until more is free, and never reads as failed for it.
     gpu_short: Option<u64>,
@@ -296,12 +301,30 @@ impl Pool {
         Some(held.saturating_mul(10) >= most.saturating_mul(9))
     }
 
-    /// Whether the executor its load built it in at level `ram` holds it still, at that level.
+    /// Whether the executor its load built it in at level `ram` holds it still, at that level
+    /// (either resident in `Pool::levels` at `Level::Host`, or retained as a built non-GPU
+    /// construction on that live idle executor session — e.g. `cozy-runtime` reporting
+    /// `ResidencyTier::Cold` with `needs_load: false` after `Command::Map(Ram)`).
     fn in_ram(&self, item: &Item) -> bool {
         let Some(pid) = item.state.lock().unwrap().in_ram else { return false };
         let construction = &item.predicted.plan.construction;
-        self.levels.lock().unwrap().iter()
-            .any(|(key, entry)| parse_session_key(key).0 == construction.as_str() && entry.level == Level::Host && entry.owner.pid == pid)
+        let in_levels = self.levels.lock().unwrap().iter().any(|(key, entry)| {
+            parse_session_key(key).0 == construction.as_str()
+                && entry.level == Level::Host
+                && entry.owner.pid == pid
+        });
+        if in_levels {
+            return true;
+        }
+        self.sessions.lock().unwrap().values().any(|session| {
+            session.executor.birth.pid == pid
+                && session_holds_ram_build(
+                    session.loaded.get(construction).copied(),
+                    &session.built,
+                    construction,
+                    &item.predicted.build,
+                )
+        })
     }
 
     /// What process `pid` holds on GPU `device`, and of it what is idle, as varena's ledger says.
@@ -752,7 +775,9 @@ impl Pool {
         // Its GPU can't hold it whole now: its executor and models are built at level `ram`, once, beside what holds the room.
         let (level, fits) = match gpu.is_empty() {
             false => (Level::Gpu, gpu),
-            true if self.in_ram(item) => return Err((short, false)),
+            true if self.in_ram(item) || item.state.lock().unwrap().ram_settled => {
+                return Err((short, false));
+            }
             true => match fit(Level::Host, &mut None) {
                 ram if ram.is_empty() => return Err((short, false)),
                 ram => (Level::Host, ram),
@@ -829,6 +854,9 @@ impl Pool {
                     session.user = Some(item.scope());
                 }
                 item.state.lock().unwrap().in_ram = Some(pid);
+                if !self.in_ram(item) {
+                    item.state.lock().unwrap().ram_settled = true;
+                }
                 tracing::info!(run = %caller, "load ahead: its executor and models are built at level ram on GPU {gpus} in {ms} ms, its on-demand {:?} built ahead ({short})",
                     item.predicted.build);
                 self.notes.note(serde_json::json!({"event": "load_ahead_ram", "run": caller, "plan": construction, "gpus": gpus,
@@ -839,7 +867,11 @@ impl Pool {
                 if let Some(session) = self.sessions.lock().unwrap().get_mut(&session_key(&plan.executor, start)) {
                     session.user = Some(item.scope());
                 }
-                item.state.lock().unwrap().loaded = Some((pid, held));
+                {
+                    let mut state = item.state.lock().unwrap();
+                    state.loaded = Some((pid, held));
+                    state.ram_settled = false;
+                }
                 tracing::info!(run = %caller, "load ahead: its models are on GPU {gpus} in {ms} ms, its on-demand {:?} built ahead ({} free before)",
                     item.predicted.build, free.map_or("?".into(), gib));
                 self.notes.note(serde_json::json!({"event": "load_ahead", "run": caller, "plan": construction, "gpus": gpus,
@@ -939,6 +971,23 @@ fn serve(pool: &Weak<Pool>, woken: &Weak<Engine>) {
         }
         drop(this);
         engine.wait_activity(epoch, None);
+    }
+}
+
+/// Whether an idle executor session retains `construction` built below `Level::Gpu` (e.g.
+/// `Level::Host`, or `Level::Imported` when `cozy-runtime` reports `ResidencyTier::Cold` with
+/// `needs_load: false` after `Command::Map(Ram)`) together with all required on-demand builds.
+fn session_holds_ram_build(
+    loaded_level: Option<Level>,
+    built: &BTreeSet<String>,
+    construction: &str,
+    required_build: &[String],
+) -> bool {
+    match loaded_level {
+        Some(Level::Imported | Level::Host) => required_build
+            .iter()
+            .all(|parameter| built.contains(&format!("{construction}#{parameter}"))),
+        _ => false,
     }
 }
 
@@ -1329,5 +1378,49 @@ mod tests {
             rank_load_ahead_starts(0..3, &[(1, false)], &BTreeMap::new()),
             vec![1, 0, 2]
         );
+    }
+
+    #[test]
+    fn session_holds_ram_build_recognizes_cold_built_executor_and_prevents_spin_loop() {
+        let construction = "gpu-deadbeef";
+        let required = vec!["vae_encoder".to_owned(), "expander".to_owned()];
+        let built = BTreeSet::from([
+            "gpu-deadbeef#vae_encoder".to_owned(),
+            "gpu-deadbeef#expander".to_owned(),
+        ]);
+
+        // `cozy-runtime` reports `ResidencyTier::Cold` (`needs_load: false`) after `Map(Ram)`,
+        // recording `Level::Imported` in `session.loaded` while omitting `Pool::levels`.
+        // Must count as already built at `ram` so `load_ahead` parks instead of spinning 2,000x/s!
+        assert!(session_holds_ram_build(
+            Some(Level::Imported),
+            &built,
+            construction,
+            &required
+        ));
+        assert!(session_holds_ram_build(
+            Some(Level::Host),
+            &built,
+            construction,
+            &required
+        ));
+
+        // Missing on-demand build parameter must not be treated as built.
+        let partial_built = BTreeSet::from(["gpu-deadbeef#vae_encoder".to_owned()]);
+        assert!(!session_holds_ram_build(
+            Some(Level::Imported),
+            &partial_built,
+            construction,
+            &required
+        ));
+
+        // Evicted/unloaded construction or GPU-resident level must return false.
+        assert!(!session_holds_ram_build(None, &built, construction, &required));
+        assert!(!session_holds_ram_build(
+            Some(Level::Gpu),
+            &built,
+            construction,
+            &required
+        ));
     }
 }

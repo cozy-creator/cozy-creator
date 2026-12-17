@@ -1352,29 +1352,46 @@ fn parallel_pread_exact_uninit(
     start_offset: u64,
     dst: &mut [std::mem::MaybeUninit<u8>],
 ) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+
     const PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
     const MAX_WORKERS: usize = 8;
+    const BOUNCE_BYTES: usize = 4 * 1024 * 1024;
 
-    let read_exact_range = |mut off: u64, mut rem: &mut [std::mem::MaybeUninit<u8>]| -> std::io::Result<()> {
-        while !rem.is_empty() {
-            match rustix::io::pread(file, &mut *rem, off) {
-                Ok((init, _)) => {
-                    let n = init.len();
-                    if n == 0 {
+    let read_exact_range =
+        |mut off: u64, mut rem: &mut [std::mem::MaybeUninit<u8>]| -> std::io::Result<()> {
+            // Stage `pread()` through an ordinary pageable bounce buffer so kernel I/O NEVER
+            // writes directly into `cuMemHostAlloc` NVIDIA DMA-pinned pages (which stalls at
+            // ~16 MB/s on cloud VFIO H100s), then memcpy hot bytes into `rem`.
+            let mut bounce = vec![0u8; rem.len().min(BOUNCE_BYTES)];
+            while !rem.is_empty() {
+                let want = rem.len().min(bounce.len());
+                match file.read_at(&mut bounce[..want], off) {
+                    Ok(0) => {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
                             "unexpected EOF reading cached GGUF directly into pinned host RAM",
                         ));
                     }
-                    off = off.saturating_add(n as u64);
-                    rem = &mut rem[n..];
+                    Ok(n) => {
+                        // SAFETY: `bounce[..n]` holds `n` initialized bytes and `rem[..n]` holds
+                        // `n` disjoint writable bytes inside our `cuMemHostAlloc` slice.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                bounce.as_ptr(),
+                                rem.as_mut_ptr().cast::<u8>(),
+                                n,
+                            );
+                        }
+                        off = off.saturating_add(n as u64);
+                        rem = &mut rem[n..];
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
                 }
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(err) => return Err(std::io::Error::from(err)),
             }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
     let workers = if dst.len() >= PARALLEL_MIN_BYTES {
         std::thread::available_parallelism()
@@ -1821,6 +1838,22 @@ impl AlignedHostBuf {
     pub fn as_ptr(&self) -> *const u8 {
         match &self.backing {
             AlignedHostBacking::Empty => ALIGNED_HOST_BUF_ALIGN as *const u8,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            AlignedHostBacking::Mmap { ptr, .. } => ptr.as_ptr(),
+            AlignedHostBacking::Heap { ptr, .. } => ptr.as_ptr(),
+        }
+    }
+
+    /// Raw writable base pointer guaranteed to be aligned to [`ALIGNED_HOST_BUF_ALIGN`] (64 bytes),
+    /// retaining original read/write allocation provenance for controlled one-time cold-load
+    /// initialization of a freshly allocated `Arc<AlignedHostBuf>` before any reader observes it.
+    #[inline]
+    pub fn as_mut_ptr_raw(&self) -> *mut u8 {
+        match &self.backing {
+            AlignedHostBacking::Empty => ALIGNED_HOST_BUF_ALIGN as *mut u8,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")

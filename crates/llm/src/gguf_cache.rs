@@ -344,6 +344,59 @@ pub(crate) fn gguf_cache_key_with_schema(
     sha256_hex(&hasher.finish())
 }
 
+/// Returns `true` when `root` resides on an in-memory temporary filesystem (`tmpfs`/`ramfs`,
+/// e.g. `/dev/shm`) or inside an ephemeral per-executor scratch directory (`cozy-run-*` /
+/// `.../executors/<id>`) where writing a multi-GiB `.gguf` disk cache burns host RAM and is
+/// discarded on executor exit.
+pub fn is_ephemeral_cache_root(root: &Path) -> bool {
+    is_ephemeral_cache_root_with_fs_kind(root, |path| {
+        #[cfg(test)]
+        {
+            let _ = path;
+            "ext4"
+        }
+        #[cfg(not(test))]
+        {
+            platform::durable::filesystem(path).kind
+        }
+    })
+}
+
+fn is_ephemeral_cache_root_with_fs_kind(
+    root: &Path,
+    fs_kind: impl Fn(&Path) -> &'static str,
+) -> bool {
+    if root.starts_with(Path::new("/dev/shm")) {
+        return true;
+    }
+    let mut prev_was_executors = false;
+    for comp in root.components() {
+        if let Component::Normal(seg) = comp {
+            if let Some(s) = seg.to_str() {
+                if s.starts_with("cozy-run-") {
+                    return true;
+                }
+                if prev_was_executors {
+                    return true;
+                }
+                prev_was_executors = s == "executors";
+            } else {
+                prev_was_executors = false;
+            }
+        } else {
+            prev_was_executors = false;
+        }
+    }
+    let mut probe = Some(root);
+    while let Some(dir) = probe {
+        if dir.exists() {
+            return matches!(fs_kind(dir), "tmpfs" | "ramfs");
+        }
+        probe = dir.parent();
+    }
+    false
+}
+
 /// Validate `root` and `cache_key` and return `<root>/gguf-cache/<cache_key>_v1.gguf`.
 pub fn gguf_cache_path(root: &Path, cache_key: &str) -> io::Result<PathBuf> {
     if root.as_os_str().is_empty() {
@@ -718,8 +771,8 @@ impl GgufWriteThroughSession {
     /// Prepare disk space (with LRU eviction + OS free-space guard) and open an atomic temp
     /// file pre-populated with `layout.header_bytes`.
     ///
-    /// Returns `None` if caching is disabled, skipped for disk space, or if setup fails
-    /// (all non-fatal).
+    /// Returns `None` if caching is disabled, the plan has no CPU-transcoded tensors, `root` is an
+    /// ephemeral/tmpfs directory, disk space is insufficient, or setup fails (all non-fatal).
     pub fn begin(
         root: &Path,
         cache_key: &str,
@@ -727,12 +780,34 @@ impl GgufWriteThroughSession {
         layout: &GgufFileLayout,
         config: &GgufCacheConfig,
     ) -> Option<Self> {
-        Self::begin_with_free_probe(
+        Self::begin_with_lora_and_free_probe(
             root,
             cache_key,
             plan,
             layout,
             config,
+            false,
+            default_free_space_bytes,
+        )
+    }
+
+    /// Variant of [`Self::begin`] allowing write-through caching when a PEFT LoRA overlay requires
+    /// CPU FP32 baking on top of an otherwise native GGML checkpoint.
+    pub fn begin_with_lora(
+        root: &Path,
+        cache_key: &str,
+        plan: &GgufMetadataPlan,
+        layout: &GgufFileLayout,
+        config: &GgufCacheConfig,
+        has_lora_overlay: bool,
+    ) -> Option<Self> {
+        Self::begin_with_lora_and_free_probe(
+            root,
+            cache_key,
+            plan,
+            layout,
+            config,
+            has_lora_overlay,
             default_free_space_bytes,
         )
     }
@@ -747,7 +822,34 @@ impl GgufWriteThroughSession {
         config: &GgufCacheConfig,
         free_probe: impl FnOnce(&Path) -> Option<u64>,
     ) -> Option<Self> {
+        Self::begin_with_lora_and_free_probe(
+            root, cache_key, plan, layout, config, false, free_probe,
+        )
+    }
+
+    fn begin_with_lora_and_free_probe(
+        root: &Path,
+        cache_key: &str,
+        plan: &GgufMetadataPlan,
+        layout: &GgufFileLayout,
+        config: &GgufCacheConfig,
+        has_lora_overlay: bool,
+        free_probe: impl FnOnce(&Path) -> Option<u64>,
+    ) -> Option<Self> {
         if plan.tensors.is_empty() || (plan.version != 2 && plan.version != 3) {
+            return None;
+        }
+        if !plan.has_transcoded_tensors() && !has_lora_overlay {
+            tracing::debug!(
+                "skipping GGUF disk cache: checkpoint has no CPU-transcoded tensors"
+            );
+            return None;
+        }
+        if is_ephemeral_cache_root(root) {
+            tracing::debug!(
+                root = %root.display(),
+                "skipping GGUF disk cache: refusing tmpfs or ephemeral per-executor root"
+            );
             return None;
         }
         let dest = match gguf_cache_path(root, cache_key) {
@@ -2063,6 +2165,94 @@ mod tests {
         assert!(
             !concurrent_peer.exists(),
             "post-commit prune must evict concurrent overshoot entry to enforce max_cache_bytes"
+        );
+    }
+
+    #[test]
+    fn write_through_skips_non_transcoded_plans_and_ephemeral_tmpfs_roots() {
+        let (dir, ck) = make_transcoded_fixture_checkpoint();
+        let transcoded_plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).expect("plan");
+        assert!(transcoded_plan.has_transcoded_tensors());
+        let layout = transcoded_plan
+            .encode_gguf_header_and_layout()
+            .expect("layout");
+        let fp = "7".repeat(64);
+        let key = gguf_cache_key(&fp, &transcoded_plan, &layout);
+        let cfg = GgufCacheConfig {
+            enabled: true,
+            max_cache_bytes: Some(64 * 1024 * 1024),
+            min_free_headroom_bytes: 0,
+        };
+
+        // 1. Ephemeral / tmpfs / `/dev/shm` roots must always be detected and refused.
+        assert!(is_ephemeral_cache_root(Path::new(
+            "/dev/shm/cozy-run-123/executors/exec-1"
+        )));
+        assert!(is_ephemeral_cache_root(Path::new(
+            "/var/tmp/cozy-run-999/work"
+        )));
+        assert!(is_ephemeral_cache_root(Path::new(
+            "/var/lib/cozy/executors/exec-7"
+        )));
+        assert!(is_ephemeral_cache_root_with_fs_kind(dir.path(), |_| {
+            "tmpfs"
+        }));
+        assert!(is_ephemeral_cache_root_with_fs_kind(dir.path(), |_| {
+            "ramfs"
+        }));
+        assert!(!is_ephemeral_cache_root_with_fs_kind(dir.path(), |_| {
+            "ext4"
+        }));
+        assert!(!is_ephemeral_cache_root_with_fs_kind(dir.path(), |_| {
+            "overlayfs"
+        }));
+
+        // `GgufWriteThroughSession::begin` refuses ephemeral per-executor roots even for
+        // transcoded checkpoints.
+        let ephem_root = dir.path().join("executors").join("exec-42");
+        fs::create_dir_all(&ephem_root).unwrap();
+        assert!(
+            GgufWriteThroughSession::begin_with_free_probe(
+                &ephem_root,
+                &key,
+                &transcoded_plan,
+                &layout,
+                &cfg,
+                |_| Some(1024 * 1024 * 1024),
+            )
+            .is_none(),
+            "ephemeral per-executor root must never open a GGUF write-through session"
+        );
+        assert!(
+            !ephem_root.join(GGUF_CACHE_DIR).exists(),
+            "refused ephemeral root must not create gguf-cache directory"
+        );
+
+        // 2. Native GGML plans (`!has_transcoded_tensors()`) must never write-through.
+        let mut direct_plan = transcoded_plan.clone();
+        for t in &mut direct_plan.tensors {
+            t.read_mode = TensorReadMode::Direct;
+        }
+        assert!(!direct_plan.has_transcoded_tensors());
+        let direct_layout = direct_plan
+            .encode_gguf_header_and_layout()
+            .expect("direct layout");
+        let direct_key = gguf_cache_key(&fp, &direct_plan, &direct_layout);
+        assert!(
+            GgufWriteThroughSession::begin_with_free_probe(
+                dir.path(),
+                &direct_key,
+                &direct_plan,
+                &direct_layout,
+                &cfg,
+                |_| Some(1024 * 1024 * 1024),
+            )
+            .is_none(),
+            "native direct GGML plan must never write-through a duplicate .gguf file"
+        );
+        assert!(
+            !dir.path().join(GGUF_CACHE_DIR).exists(),
+            "refused direct plan must not create gguf-cache directory"
         );
     }
 }

@@ -5945,29 +5945,32 @@ pub struct PinnedModelWeightsBuilder {
     pageable_written: std::collections::HashSet<String>,
 }
 
+/// 4 KiB OS page alignment for each tensor slot inside [`PinnedModelWeightsBuilder`], ensuring
+/// adjacent tensors never share a 4 KiB DMA page or cache line when `AsyncH2dUploader` overlaps
+/// PCIe H2D transfers with CPU writes into the next tensor's slot.
+const PINNED_SLOT_ALIGN: usize = 4096;
+
 impl PinnedModelWeightsBuilder {
-    /// Compute the exact 32-byte-aligned packed byte size required to cache all GPU-resident
+    /// Compute the exact 4 KiB-slot-aligned packed byte size required to cache all GPU-resident
     /// tensors in `plan`, excluding CPU-resident PLE / Engram tables (`per_layer_token_embd.*`,
     /// `engram_embd.*`) so huge CPU-only tables are never page-locked in pinned host RAM.
     pub fn packed_byte_len(plan: &GgufMetadataPlan) -> Option<usize> {
-        let align = GGUF_DEFAULT_ALIGNMENT as usize;
         let mut cursor = 0usize;
         for t in &plan.tensors {
             if crate::engine::is_ple_embedding_tensor(&t.llama_name) {
                 continue;
             }
             let len = usize::try_from(t.nbytes).ok()?;
-            cursor = cursor.checked_next_multiple_of(align)?;
+            cursor = cursor.checked_next_multiple_of(PINNED_SLOT_ALIGN)?;
             cursor = cursor.checked_add(len)?;
         }
-        cursor.checked_next_multiple_of(align)
+        cursor.checked_next_multiple_of(GGUF_DEFAULT_ALIGNMENT as usize)
     }
 
     /// Create a builder backed by a pre-allocated [`crate::allocator::PinnedHostBuf`] large enough
     /// to hold [`Self::packed_byte_len`] bytes for `plan` (excluding CPU-resident PLE / Engram
     /// tables).
     pub fn new(plan: &GgufMetadataPlan, buf: crate::allocator::PinnedHostBuf) -> Option<Self> {
-        let align = GGUF_DEFAULT_ALIGNMENT as usize;
         let mut cursor = 0usize;
         let mut offsets = std::collections::HashMap::with_capacity(plan.tensors.len());
         for t in &plan.tensors {
@@ -5975,7 +5978,7 @@ impl PinnedModelWeightsBuilder {
                 continue;
             }
             let len = usize::try_from(t.nbytes).ok()?;
-            cursor = cursor.checked_next_multiple_of(align)?;
+            cursor = cursor.checked_next_multiple_of(PINNED_SLOT_ALIGN)?;
             let end = cursor.checked_add(len)?;
             if end > buf.len() {
                 return None;
@@ -7217,29 +7220,77 @@ pub mod live {
             // SAFETY: `tensor` is non-null and valid per `llama_model_init_from_user`.
             let nbytes = unsafe { ffi::ggml_nbytes(tensor) };
 
-            // Fast path: when a `PinnedModelWeightsBuilder` is attached, read/transcode directly
-            // into its page-locked slot (ZERO `Vec<u8>` bounce!) and pass the pinned pointer
-            // straight to `ggml_backend_tensor_set`!
+            // Fast path: when a `PinnedModelWeightsBuilder` is attached, read/transcode into
+            // ordinary pageable `st_ref.staging` (so kernel `pread()` NEVER touches
+            // `cuMemHostAlloc` NVIDIA DMA pages, which stalls at ~16 MB/s on cloud VFIO H100s!),
+            // memcpy hot bytes into the page-aligned pinned `slot`, and enqueue async H2D DMA!
             let st_ref = &mut *st;
             let mut handled_via_pinned = false;
             if let Some(builder) = st_ref.pinned_builder.as_deref_mut()
                 && let Some((already_written, slot)) = builder.slot_mut(&name, nbytes)
             {
                 if !already_written {
-                    let t_read = std::time::Instant::now();
-                    if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
-                        ctx.checkpoint,
-                        ctx.lora,
-                        &name,
-                        slot,
-                    ) {
-                        st_ref.error = Some(format!("{name}: {err}"));
-                        return;
-                    }
-                    let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(read_ns);
-                    if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
-                        writer.write_tensor(&name, slot);
+                    if nbytes > super::DIRECT_STREAM_THRESHOLD_BYTES
+                        && ctx.plan.can_stream_direct_tensor(&name, ctx.lora)
+                    {
+                        let chunk_cap = super::DIRECT_STREAM_CHUNK_BYTES.min(nbytes);
+                        if st_ref.staging.len() < chunk_cap {
+                            st_ref.staging.resize(chunk_cap, 0);
+                        }
+                        let mut disk_ns = 0u64;
+                        let mut chunk_start = std::time::Instant::now();
+                        let stream_res = ctx.plan.stream_direct_tensor_chunks(
+                            ctx.checkpoint,
+                            &name,
+                            nbytes as u64,
+                            &mut st_ref.staging[..chunk_cap],
+                            |offset, slice| {
+                                let read_elapsed = u64::try_from(chunk_start.elapsed().as_nanos())
+                                    .unwrap_or(u64::MAX);
+                                disk_ns = disk_ns.saturating_add(read_elapsed);
+                                let start = offset as usize;
+                                slot[start..start + slice.len()].copy_from_slice(slice);
+                                chunk_start = std::time::Instant::now();
+                                Ok(())
+                            },
+                        );
+                        if let Err(err) = stream_res {
+                            st_ref.error = Some(format!("{name}: {err}"));
+                            return;
+                        }
+                        st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(disk_ns);
+                        if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
+                            writer.write_tensor(&name, slot);
+                        }
+                    } else {
+                        if st_ref.staging.len() < nbytes {
+                            if st_ref.staging.capacity() < nbytes {
+                                st_ref.staging = Vec::new();
+                                if nbytes >= 16 * 1024 * 1024 {
+                                    st_ref.staging.reserve_exact(nbytes);
+                                } else {
+                                    st_ref.staging.reserve(nbytes);
+                                }
+                            }
+                            st_ref.staging.resize(nbytes, 0);
+                        }
+                        let t_read = std::time::Instant::now();
+                        if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
+                            ctx.checkpoint,
+                            ctx.lora,
+                            &name,
+                            &mut st_ref.staging[..nbytes],
+                        ) {
+                            st_ref.error = Some(format!("{name}: {err}"));
+                            return;
+                        }
+                        let read_ns =
+                            u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(read_ns);
+                        if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
+                            writer.write_tensor(&name, &st_ref.staging[..nbytes]);
+                        }
+                        slot.copy_from_slice(&st_ref.staging[..nbytes]);
                     }
                 }
                 let t_h2d = std::time::Instant::now();
@@ -7285,10 +7336,10 @@ pub mod live {
             }
 
             // Zero-copy CPU PLE cold-load path: when `BorrowedCpuBuftGuard` already placed
-            // `tensor->data` directly at `builder`'s 64-byte-aligned `Arc<AlignedHostBuf>`,
-            // populate `tensor` in place via bounded 32 MiB chunks (one single 13.4 GiB
-            // allocation shared between `llama_model` and `PinnedModelWeights`, zero duplicate
-            // host RAM and zero extra 13.4 GiB copy!).
+            // `tensor->data` directly at `builder`'s 64-byte-aligned `Arc<AlignedHostBuf>`
+            // (ordinary page-aligned anonymous mmap + THP, never `cuMemHostAlloc`), read TensorFS
+            // bytes straight into `arc_buf` in one parallel pass — ZERO 32 MiB staging bounce and
+            // ZERO extra 13.4 GiB `memcpy`!
             if !handled_via_pinned
                 && let Some(builder) = st_ref.pinned_builder.as_deref_mut()
                 && let Some((already_written, arc_buf)) =
@@ -7299,95 +7350,28 @@ pub mod live {
                 }
             {
                 if !already_written {
-                    if nbytes > super::DIRECT_STREAM_THRESHOLD_BYTES
-                        && ctx.plan.can_stream_direct_tensor(&name, ctx.lora)
-                    {
-                        let chunk_cap = super::DIRECT_STREAM_CHUNK_BYTES.min(nbytes);
-                        if st_ref.staging.len() < chunk_cap {
-                            st_ref.staging.resize(chunk_cap, 0);
-                        }
-                        let mut disk_ns = 0u64;
-                        let mut copy_ns = 0u64;
-                        let mut chunk_start = std::time::Instant::now();
-                        let stream_res = ctx.plan.stream_direct_tensor_chunks(
-                            ctx.checkpoint,
-                            &name,
-                            nbytes as u64,
-                            &mut st_ref.staging[..chunk_cap],
-                            |offset, slice| {
-                                let read_elapsed = u64::try_from(chunk_start.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX);
-                                disk_ns = disk_ns.saturating_add(read_elapsed);
-
-                                let t_copy = std::time::Instant::now();
-                                // SAFETY: `offset + slice.len() <= nbytes` is verified by
-                                // `stream_direct_tensor_chunks`; copies into `tensor->data` (the
-                                // borrowed `AlignedHostBuf`).
-                                unsafe {
-                                    ffi::ggml_backend_tensor_set(
-                                        tensor,
-                                        slice.as_ptr().cast(),
-                                        offset as usize,
-                                        slice.len(),
-                                    );
-                                }
-                                let copy_elapsed =
-                                    u64::try_from(t_copy.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                                copy_ns = copy_ns.saturating_add(copy_elapsed);
-                                chunk_start = std::time::Instant::now();
-                                Ok(())
-                            },
-                        );
-                        if let Err(err) = stream_res {
-                            st_ref.error = Some(format!("{name}: {err}"));
-                            return;
-                        }
-                        st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(disk_ns);
-                        st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(copy_ns);
-                        if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
-                            writer.write_tensor(&name, arc_buf.as_slice());
-                        }
-                    } else {
-                        if st_ref.staging.len() < nbytes {
-                            if st_ref.staging.capacity() < nbytes {
-                                st_ref.staging = Vec::new();
-                                if nbytes >= 16 * 1024 * 1024 {
-                                    st_ref.staging.reserve_exact(nbytes);
-                                } else {
-                                    st_ref.staging.reserve(nbytes);
-                                }
-                            }
-                            st_ref.staging.resize(nbytes, 0);
-                        }
-                        let t_read = std::time::Instant::now();
-                        if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
-                            ctx.checkpoint,
-                            ctx.lora,
-                            &name,
-                            &mut st_ref.staging[..nbytes],
-                        ) {
-                            st_ref.error = Some(format!("{name}: {err}"));
-                            return;
-                        }
-                        let read_ns =
-                            u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(read_ns);
-                        if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
-                            writer.write_tensor(&name, &st_ref.staging[..nbytes]);
-                        }
-                        let t_copy = std::time::Instant::now();
-                        // SAFETY: `st_ref.staging[..nbytes]` holds the exact bytes for `tensor`.
-                        unsafe {
-                            ffi::ggml_backend_tensor_set(
-                                tensor,
-                                st_ref.staging.as_ptr().cast(),
-                                0,
-                                nbytes,
-                            );
-                        }
-                        let copy_ns =
-                            u64::try_from(t_copy.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        st_ref.host_to_device_ns = st_ref.host_to_device_ns.saturating_add(copy_ns);
+                    let t_read = std::time::Instant::now();
+                    // SAFETY: `arc_buf` owns `nbytes` writable pageable bytes allocated with
+                    // read/write provenance (`mmap` / `alloc_zeroed`). `FillContext`'s mutex
+                    // serializes cold-load initialization, and neither `llama_model` (still under
+                    // construction) nor `PinnedModelWeights` (not yet finalized) reads `arc_buf`
+                    // until after this write completes and `dst` is dropped.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(arc_buf.as_mut_ptr_raw(), nbytes)
+                    };
+                    if let Err(err) = ctx.plan.read_tensor_bytes_with_lora(
+                        ctx.checkpoint,
+                        ctx.lora,
+                        &name,
+                        dst,
+                    ) {
+                        st_ref.error = Some(format!("{name}: {err}"));
+                        return;
+                    }
+                    let read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    st_ref.disk_to_host_ns = st_ref.disk_to_host_ns.saturating_add(read_ns);
+                    if let Some(writer) = st_ref.cache_writer.as_deref_mut() {
+                        writer.write_tensor(&name, arc_buf.as_slice());
                     }
                     builder.mark_pageable_written(&name);
                 }
