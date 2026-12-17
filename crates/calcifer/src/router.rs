@@ -1599,6 +1599,10 @@ pub(crate) async fn route_with_backend(
         images: input.images.clone(),
         max_tokens: ROUTER_MAX_TOKENS,
         temperature: ROUTER_TEMPERATURE,
+        top_p: None,
+        presence_penalty: None,
+        thinking: false,
+        stop: Vec::new(),
         timeout: vlm::DEFAULT_TIMEOUT,
         cancel,
     };
@@ -1770,6 +1774,10 @@ pub(crate) async fn route_with_api_options(
         images: prepared.input.images.clone(),
         max_tokens: ROUTER_MAX_TOKENS,
         temperature: ROUTER_TEMPERATURE,
+        top_p: None,
+        presence_penalty: None,
+        thinking: false,
+        stop: Vec::new(),
         timeout: vlm::DEFAULT_TIMEOUT,
         cancel,
     };

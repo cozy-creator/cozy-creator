@@ -3542,11 +3542,16 @@ impl ExecutorServer {
                 }
             }
             PreparedRequest::QwenVlm(vlm_req) => {
-                let turn_requests = match vlm_req.materialize_turns(
+                let arch = self
+                    .constructions
+                    .get(&invoke.construction)
+                    .and_then(|c| c.plan.architecture());
+                let turn_requests = match vlm_req.materialize_turns_for_arch(
                     &invoke.inputs,
                     None,
                     invoke.scratch.as_deref(),
                     Some(&cancel_flag),
+                    arch,
                 ) {
                     Ok(reqs) => reqs,
                     Err(detail) => {
@@ -4404,11 +4409,23 @@ impl OpenedBinding {
                     format!("failed to open checkpoint for {role} {label}: {err}"),
                 )
             })?;
+        let component = binding
+            .components
+            .iter()
+            .find(|name| checkpoint.component(name).is_ok())
+            .cloned()
+            .or_else(|| {
+                ["model", "prompt_upsampler", "text_encoder"]
+                    .into_iter()
+                    .find(|name| checkpoint.component(name).is_ok())
+                    .map(str::to_owned)
+            })
+            .or_else(|| binding.components.first().cloned());
         Ok(Self {
             label,
             store_path,
             checkpoint,
-            component: binding.components.first().cloned(),
+            component,
         })
     }
 }

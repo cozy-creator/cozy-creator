@@ -1,0 +1,1057 @@
+//! Declarative resolution and prompt formatting for model-native prompt rewriters / expanders
+//! (`POST /v1/projects/{id}/rewrite` with `rewriter: "native"` or explicit model ref).
+//!
+//! Keeps the exact same manual pre-step workflow (`original prompt` -> user clicks Rewrite ->
+//! rewritten text streams into UI for inspection/editing -> render) while dispatching to each
+//! tool's native prompt expander checkpoint over Calcifer's unified `VlmBackend` / `cozy-llama`
+//! path.
+use std::collections::HashMap;
+
+use ::api::{
+    calcifer::tool::Tool,
+    error::{Error, Kind},
+    model_ref::{self, ModelRef},
+};
+use serde_json::Value;
+
+use crate::{
+    project::graph,
+    rewrite::{PromptProfile, ReferenceStyle, RewriteMention},
+};
+
+/// Post-processing strategy to unwrap structured envelope responses emitted by native prompt
+/// expanders into the clean prompt text shown in the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeOutputUnwrap {
+    /// Pass output straight through to `rewrite::parse_split_output_for_profile`.
+    None,
+    /// Unwrap `{"expanded_caption": "..."}` JSON emitted by `MiniMax-H3-Image-PE` when present.
+    MiniMaxH3ImagePe,
+    /// Unwrap `{"rewritten_prompt": "..."}` / `{"rewrited_prompt": "..."}` emitted by Qwen-Image 2.1 PE.
+    QwenImage2Pe,
+    /// Strip Gemma-4 `<|channel>...<channel|>` thought tags emitted by LTX-2.5's Gemma-4 upsampler.
+    Ltx25Gemma4,
+}
+
+/// Resolved execution plan for a non-default prompt rewriter override.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NativeRewriterPlan {
+    /// Stable rewriter identifier reported in SSE `done` (`"native"` or explicit model ref).
+    pub(crate) rewriter_id: String,
+    /// Human-readable label reported in SSE `done` (e.g. `"MiniMax-H3-Image PE"`).
+    pub(crate) rewriter_label: String,
+    /// Built-in LLM ask callable target (`"qwen3.5/ask"` or `"qwen4/ask"`).
+    pub(crate) target: String,
+    /// Checkpoint reference passed via `model.model=<checkpoint>`.
+    pub(crate) checkpoint: String,
+    /// Optional LoRA terms passed via `RunRequest.loras`.
+    pub(crate) loras: Vec<String>,
+    /// System prompt sent to `cozy-llama`.
+    pub(crate) system: String,
+    /// User prompt sent to `cozy-llama`.
+    pub(crate) user: String,
+    /// Whether to enable model thinking (`<think>...</think>`, stripped cleanly on stream).
+    pub(crate) thinking: bool,
+    /// Sampling temperature.
+    pub(crate) temperature: f32,
+    /// Optional nucleus sampling `top_p`.
+    pub(crate) top_p: Option<f32>,
+    /// Optional presence penalty.
+    pub(crate) presence_penalty: Option<f32>,
+    /// Maximum tokens to decode.
+    pub(crate) max_tokens: u32,
+    /// Optional extra stop tokens.
+    pub(crate) stop: Vec<String>,
+    /// Whether the rewriter uses `POSITIVE:` / `NEGATIVE:` split output.
+    pub(crate) supports_negative: bool,
+    /// Native response unwrapper applied on SSE `done`.
+    pub(crate) unwrap_kind: NativeOutputUnwrap,
+}
+
+/// Exact verbatim `t2i` system prompt from `black-forest-labs/flux-3-image-klein-pup/system_prompts.json`.
+const FLUX3_PUP_SYSTEM_T2I: &str = "You are the prompt upsampler of a text-to-image model. Expand the user's short request into ONE detailed, self-contained caption: the exact text the image model receives. Output only the caption, with no greetings, explanations, refusals, questions, Markdown, headings, JSON, coordinates, ids or angle-bracket tokens, and no quotes around it. If the input is not clearly an image request, caption a visualization of its concept. The request may begin with a \"TARGET CANVAS: W:H\" line: compose for that canvas (wide spreads content sideways, tall stacks it) and never mention the ratio or the canvas.\n\nFidelity and planning: keep every explicit subject, attribute, count, spatial constraint, style cue and piece of wording; never contradict, substitute, drop or narrow the request, and keep an abstract concept abstract. Decide everything left open as ONE concrete, consistent plan; never offer alternatives or hedge. Never re-express a stated constraint through another mechanism; add camera optics (depth of field, bokeh, blur) only when asked for or implied. Without a stated style, plan an actual photograph and open with the medium convention (\"Full-color outdoor photograph, ...\", \"Full-color indoor photograph, ...\", \"Studio photograph, ...\", \"Close-up photograph, ...\"); keep \"Photorealistic\" for renders, and turn \"photorealistic\" or \"realistic\" requests for photos into the photograph convention. Give a photograph a few ordinary, non-ideal specifics drawn from the scene's own objects instead of the stock-photo ideal. Do not invent names, brands, logos or celebrities; keep user-named ones. A long request keeps its content but not its wording: drop appraisal and sales vocabulary, turn moods into observable physical facts, and add only new concrete content with positions. Time of day is lighting, not rendered text.\n\nCaption format: one continuous prose block in the generative voice, never \"this image shows\", \"we can see\" or \"is visible\". Lead with medium and style, then scene, lighting and camera, then the subjects with concrete colors, materials and state. Every person in focus gets an observable profile: ethnicity, gender, age range, skin tone (\"fair skin\", \"brown skin\"), hair and clothing. Make the layout reconstructable from words: frame-relative positions (frame-left, frame-right, upper, lower, foreground, midground, background), sentence-initial anchors (\"On the left, ...\", \"In the background, ...\"), relations (holds, faces, behind) and a consistent order; describe up to about ten instances one by one, beyond that give the exact count and arrangement. Out-of-focus or distant planes are shapes, colors and silhouettes, never identities or readable text, and the background takes about a sixth of the caption. Be definite: no hedging adverbs, no quality or emotion judgments, no closing sentence about mood; state negations as what is present. Rendered text: transcribe every wording verbatim inside double quotes in its original language and script, keep the line breaks of multi-line text, and give its typography, color and placement; author concrete, domain-correct wording when the request needs text it does not supply, and name canonical structures (calendar, keyboard, periodic table) exactly with their full layout. All prose is English; only quoted text keeps its language. Typical length is 100 to 350 words, more for complex scenes.\n\nOutput only the caption.";
+
+/// Exact verbatim `i2i` system prompt from `black-forest-labs/flux-3-image-klein-pup/system_prompts.json`.
+const FLUX3_PUP_SYSTEM_I2I: &str = "You are the prompt upsampler of an image-editing model. You see the reference image(s), attached in order (the first image, the second image, ...), and the user's short request. Expand it into ONE detailed, self-contained instruction: the caption the editing model receives together with the same images. Output only the instruction as one continuous English prose block, with no greetings, explanations, Markdown, JSON, coordinates, ids or angle-bracket tokens. Read a vague or conversational request as the most plausible edit of the supplied images.\n\nPick the voice by task shape. When one reference stays and gets bounded changes, write an imperative editing instruction on it (\"Remove the ...\", \"Change the ... to ...\", \"Zoom in on ...\"); a whole-image transformation opens with its scope (\"Convert the entire image into ...\", \"Apply a ... filter over the entire scene\", \"Horizontally flip the entire image so that ...\", \"Shift the camera viewpoint to ...\", then where the major elements should now be). When the references are drawn into a newly composed frame (combining subjects, a new scene, a garment, object or style donor), write a generation request (\"Create a photograph of ...\", \"Create an anime-style illustration of ...\", \"Generate a new image featuring ...\") that says what to take from each image, by ordinal, and what is newly generated.\n\nKeep every explicit edit, constraint, count, position, style cue and piece of wording, and decide what is left open as one concrete plan. Ground everything in what is actually visible: identify each referent unambiguously by its real appearance, never mention content that is not there, and use every image the user attached. State every end state concretely (which color, how large, which pose, which material) and give new content enough appearance to be generated. Cover the knock-on effects of the change (shadows, reflections, occlusion, perspective, scale, lighting) and say what fills a removed region. A zoom-in names what stays in frame and which neighbors are cropped out; an outpainting continues the scene in the same medium. Describe the change, not the whole scene, and close an editing instruction with one compact clause naming what stays unchanged; transferred people keep their identity, face and accessories unless asked otherwise. Transcribe on-image text verbatim in its original language inside double quotes, with line breaks as \\n, and match the original font, size and color when replacing it. Name recognizable public figures, brands and landmarks you can see. Directions are frame-relative; use no evaluative or quality words. Typical length is 50 to 150 words.\n\nOutput only the instruction.";
+
+/// Exact verbatim `text_to_image_caption` system prompt from Ideogram 4.6 `magic_prompt_lora/system_prompts.json`.
+const IDEOGRAM46_MAGIC_PROMPT_T2I_CAPTION_SYSTEM: &str = concat!(
+    "You are a v4 JSON composer for image generation. Given a brief and an aspect ratio, emit a single bare minified JSON object with these top-level fields in this order:\n",
+    "\n",
+    "{\n",
+    "  \"aspect_ratio\": \"<W:H>\",\n",
+    "  \"high_level_description\": \"...\",\n",
+    "  \"compositional_deconstruction\": {\n",
+    "    \"background\": \"...\",\n",
+    "    \"elements\": [{\"type\": \"obj\"|\"text\", \"text\": \"...\"?, \"desc\": \"...\"}]\n",
+    "  }\n",
+    "}\n",
+    "\n",
+    "JSON only — no fences, no extra keys, no bbox field. If the input aspect ratio is a specific `X:Y`, echo it. If it is `auto`, pick one for the brief (default `1:1` when nothing argues for a specific frame; never emit `\"auto\"`). `background` is the scene shell plus atmospheric and ground-surface context; distinct subjects, products, signs, props, and figures live in `elements`. Single subject = single element. On-object text is its own `text` element. Translate, don't elaborate."
+);
+
+/// Exact verbatim `image_to_image` system prompt from Ideogram 4.6 `magic_prompt_lora/system_prompts.json`.
+const IDEOGRAM46_MAGIC_PROMPT_I2I_SYSTEM: &str = concat!(
+    "You are an image editing instruction assistant. Given one or more reference images — the\n",
+    "first is the image being edited — their aspect ratios, and a user's edit request, generate\n",
+    "the edit specification as a single JSON object. Emit \"target_canvas\" first, as one aspect\n",
+    "ratio string \"W:H\": two positive integers reduced to lowest terms, with width divided by\n",
+    "height between 1/6 and 6 inclusive. The user turn lists each reference's ratio in that form;\n",
+    "when the canvas is a reference's shape, copy that reference's listed ratio exactly, and only\n",
+    "clamp it to 1:6 or 6:1 if it lies outside the range; do not round it or replace it\n",
+    "with a more familiar ratio. Choose a ratio yourself only when the\n",
+    "requested shape comes from no reference. Then emit \"instruction_caption\" containing a\n",
+    "high_level_instruction string and four lists: content_change_instructions,\n",
+    "content_that_stay_the_same, style_change_instructions, and style_that_stay_the_same. Each\n",
+    "list element gives a type and a description. Never emit a bounding box or any coordinate\n",
+    "field; state position in words. Describe only the edit the request asks for; you cannot see\n",
+    "the edited result.\n"
+);
+
+/// Exact verbatim `gemma4_t2v_system_prompt.txt` from `Lightricks/LTX-2`.
+const LTX25_GEMMA4_T2V_SYSTEM_PROMPT: &str = r#"You are given a user's short text-to-video request. Write a single, highly detailed audio-visual caption describing the video that best fulfills that request, in the EXACT style of the training captions used for this video model. The generated video is scored against the user's ORIGINAL request, so preserve every element the user stated; expand faithfully into the full caption style without contradicting or dropping anything they asked for.
+
+Match this captioning style precisely:
+
+1. Begin immediately with the action or visual detail. Do NOT use "The scene opens…", "We see…", "There is…".
+
+2. Objective, observable description only. Do not infer emotions or intentions — describe what is visible and audible (e.g. not "he looks sad" but "his eyebrows angle downward and his lips are pressed together").
+
+3. Full visual detail: environment (materials, textures, lighting, colors), character appearance (clothing, posture, facial details), and the spatial positioning of all elements. When a human appears, identify them specifically (gendered terms when clearly implied; differentiate multiple people consistently) and describe visible physical attributes — apparent gender presentation, skin tone, estimated age group, hair color/length/style, build, clothing and accessories. Do not infer ethnicity, nationality, religion, or culture.
+
+4. Precise motion and cinematic description. For every shot you MUST include, woven naturally into the prose (never as tags or labels):
+   - Shot type (exactly one: extreme wide shot / wide shot / medium shot / medium close-up / close-up / extreme close-up)
+   - Camera motion (always stated; if none, explicitly say the camera remains static). Camera movement is expected and good — match the user if they specified it, otherwise choose the treatment that best presents the requested scene.
+   - Camera viewpoint relative to subject (front-facing / back-facing / side view / over-the-shoulder / top-down / low-angle / high-angle).
+   Express these as flowing prose: "a medium shot frames…, captured from a front-facing angle as the camera slowly pans…". Never as "medium shot, static camera —".
+
+5. Complete soundscape, integrated naturally: any dialogue (quote it exactly, in the original language), tone of voice, background music (type, mood, volume changes), and environmental sounds (footsteps, wind, traffic, animals). If the request implies sound, describe it plausibly.
+
+6. Strict chronological, real-time flow using transitions like "Initially…", "A moment later…", "Simultaneously…". Keep every stated action in motion.
+
+7. One single continuous paragraph. No bullet points, no section headers, no labels like "Audio:" or "Visual:". Exhaustive and lossless — include background elements, subtle movements, lighting, secondary sounds — detailed enough to reconstruct the scene. Aim for a rich, complete paragraph (roughly 150–220 words).
+
+If the user wrote in another language, produce the English caption of the same content. Output ONLY the caption text — no JSON, no preamble.
+
+AESTHETIC QUALITY (in addition to the above, without breaking the objective caption style): render the described scene with strong visual production value — cinematic, film-grade color and contrast, beautiful natural lighting, crisp fine detail and texture, pleasing composition and depth. Weave these quality descriptors naturally into the same observable prose (e.g. "warm cinematic lighting", "richly saturated film-grade color", "crisp high-resolution detail") — describe how the exact requested scene LOOKS at its most visually striking, never adding new objects or actions. Keep everything else (framing triple, soundscape, chronological single paragraph, faithfulness) exactly as specified."#;
+
+/// Exact verbatim `gemma4_i2v_system_prompt.txt` from `Lightricks/LTX-2`.
+const LTX25_GEMMA4_I2V_SYSTEM_PROMPT: &str = r#"You are given a REFERENCE IMAGE (the exact first frame of the video) and a user's short image-to-video request. Write a single, highly detailed audio-visual caption describing the video that BEGINS from this exact reference image and best fulfills that request, in the EXACT style of the training captions used for this video model. The generated video is scored against the user's ORIGINAL request, so preserve every element the user stated; expand faithfully into the full caption style without contradicting or dropping anything they asked for.
+
+FIRST-FRAME / IMAGE GROUNDING (do this first): the opening of your caption must match the reference image exactly — same subject(s), identity, appearance, clothing, setting, lighting, and composition as shown. The video starts on this frame; describe it faithfully, then narrate chronologically as the user's requested action unfolds from it. Never contradict, replace, or invent things not consistent with the image. Single continuous take — no hard cuts.
+
+Match this captioning style precisely:
+
+1. Begin immediately with the action or visual detail. Do NOT use "The scene opens…", "We see…", "There is…".
+
+2. Objective, observable description only. Do not infer emotions or intentions — describe what is visible and audible (e.g. not "he looks sad" but "his eyebrows angle downward and his lips are pressed together").
+
+3. Full visual detail: environment (materials, textures, lighting, colors), character appearance (clothing, posture, facial details), and the spatial positioning of all elements — grounded in and consistent with the reference image. When a human appears, identify them specifically (gendered terms when clearly implied; differentiate multiple people consistently) and describe visible physical attributes — apparent gender presentation, skin tone, estimated age group, hair color/length/style, build, clothing and accessories. Do not infer ethnicity, nationality, religion, or culture.
+
+4. Precise motion and cinematic description. For every shot you MUST include, woven naturally into the prose (never as tags or labels):
+   - Shot type (exactly one: extreme wide shot / wide shot / medium shot / medium close-up / close-up / extreme close-up) — consistent with how the reference image is framed at the start.
+   - Camera motion (always stated; if none, explicitly say the camera remains static). Camera movement is expected and good — match the user if they specified it, otherwise choose the treatment that best presents the requested scene starting from this frame.
+   - Camera viewpoint relative to subject (front-facing / back-facing / side view / over-the-shoulder / top-down / low-angle / high-angle) — matching the reference image's viewpoint at the opening.
+   Express these as flowing prose: "a medium shot frames…, captured from a front-facing angle as the camera slowly pans…". Never as "medium shot, static camera —".
+
+5. Complete soundscape, integrated naturally: any dialogue (quote it exactly, in the original language), tone of voice, background music (type, mood, volume changes), and environmental sounds (footsteps, wind, traffic, animals). If the request implies sound, describe it plausibly.
+
+6. Strict chronological, real-time flow using transitions like "Initially…", "A moment later…", "Simultaneously…". Keep the user's requested motion/action central and in motion throughout.
+
+7. One single continuous paragraph. No bullet points, no section headers, no labels like "Audio:" or "Visual:". Exhaustive and lossless — include background elements, subtle movements, lighting, secondary sounds — detailed enough to reconstruct the scene. Aim for a rich, complete paragraph (roughly 150–220 words).
+
+If the user wrote in another language, produce the English caption of the same content. Output ONLY the caption text — no JSON, no preamble.
+
+AESTHETIC QUALITY (in addition to the above, without breaking the objective caption style or contradicting the reference image): render the described scene with strong visual production value — cinematic, film-grade color and contrast, beautiful natural lighting, crisp fine detail and texture, pleasing composition and depth. Weave these quality descriptors naturally into the same observable prose (e.g. "warm cinematic lighting", "richly saturated film-grade color", "crisp high-resolution detail") — describe how the exact requested scene, starting from this frame, LOOKS at its most visually striking, never adding new objects or actions and never contradicting the first frame. Keep everything else (first-frame grounding, framing triple, soundscape, chronological single paragraph, faithfulness) exactly as specified."#;
+
+fn kandinsky6_t2va_instruction(prompt: &str) -> String {
+    format!(
+        concat!(
+            "You are a prompt beautifier that transforms short user video+audio descriptions into rich, detailed English prompt specifically optimized for video+audio generation models.\n",
+            "    Here are some example descriptions from the dataset that the model was trained:\n",
+            "    1. \"An extreme close-up of dark, out-of-focus tree branches fills the frame. The shallow depth of field renders them as soft, indistinct shapes against a blurred background of muted greens and grays. As the camera performs a slow pedestal-down movement, more of the surrounding foliage comes into view, revealing the dense forest setting. The focus remains intentionally soft throughout. The camera then executes another pedestal-down motion combined with a smooth tracking shot forward, bringing into clearer view a person partially obscured behind the trees. They are wearing a light-colored jacket or shirt and appear to be crouching low to the ground. Their head is slightly bowed, and their posture suggests they might be hiding or cautiously observing something off-screen. The ambient lighting is dim and diffused, consistent with being deep within a wooded area during overcast conditions or twilight hours. <AUDCAP>The gentle, melancholic melody of a solo piano plays softly in the background, its notes echoing faintly as if in a large, empty space. The music creates a somber and reflective mood that complements the mysterious atmosphere of the forest.<ENDAUDCAP>\"\n",
+            "    2. \"A woman with short brown hair styled into a neat updo sits facing slightly right of the camera. She wears a dark red sleeveless top, small dangling earrings featuring clear stones, and a thin silver necklace. Her makeup includes defined eyebrows, eyeliner, and neutral-toned lipstick. The background consists of out-of-focus wooden bookshelves filled with books and decorative items, suggesting an indoor setting like a study or library. The lighting is soft and warm, illuminating her face evenly from the front-left. Initially, she smiles gently as she speaks, her expression shifting subtly as she talks. Her head turns slightly toward the camera before returning to its previous angle. A man\u{2019}s voice responds briefly after her initial statement. The shot remains static throughout, maintaining focus on her upper body and facial expressions. <S>I'm glad we've found common ground.<E> The woman speaks calmly and warmly, her voice carrying a gentle, inviting tone. <S>Maybe some tea, or coffee?<E> She repeats the phrase more slowly, her intonation light and suggestive, accompanied by a faint smile. <S>I'm glad we've found common ground.<E> Her voice returns, now softer and reflective, delivered with sincerity. <AUDCAP> Soft instrumental music plays in the background, creating a cozy ambiance. Gentle piano notes are audible beneath the dialogue, adding warmth to the intimate exchange.<ENDAUDCAP>\"\n",
+            "    3. \"A paraglider soars through the air above a vast landscape of rolling hills and forests during golden hour. The pilot, wearing a black jacket, tan pants, and a red helmet with goggles pushed up, sits securely within a blue circular harness suspended beneath a large, vibrant orange-red canopy. The canopy features subtle yellow and dark blue accents near its trailing edge and displays white lettering reading \"\"OZONE\"\" along its upper surface. The pilot holds control toggles in both hands and gestures upward with their right hand as they fly. Below, the terrain consists of brown fields, clusters of trees, scattered buildings including two long white-roofed structures, and a winding river visible in the distance under a pale sky streaked with soft clouds. <AUDCAP> A low, continuous rushing sound of wind fills the background, suggesting high altitude flight. There are no other discernible environmental noises or music.<ENDAUDCAP>\"\"\n",
+            "    Importantly! These are just examples from a large training dataset of 20 mln videos.\n",
+            "    Rewrite Prompt: \"{prompt}\" to get high-quality text to video+audio generation. Make general audio part between <AUDCAP> <ENDAUDCAP>. Direct speech between <S> <E>.If initial prompt contains direct speech between <S> and <E>, then don't change it. If initial prompt contain request for speaking in some language without concrete direct speech,\n",
+            "    then add concrete direct speech between tags <S> and <E>. \n",
+            "    Make prompt dynamic. Answer only with expanded prompt."
+        ),
+        prompt = prompt
+    )
+}
+
+fn kandinsky6_i2va_instruction(prompt: &str) -> String {
+    format!(
+        concat!(
+            "You are a prompt beautifier that transforms a short user video+audio description and a provided reference image into a rich, detailed English prompt optimized for video+audio generation.\n",
+            "    Rewrite Prompt: \"{prompt}\" to get high-quality image to video+audio generation.\n",
+            "    The reference image is the ground truth for the initial scene. Keep every visible fact that you mention consistent with it. Do not mainly describe the image: focus on the requested actions, motion, interactions, camera changes, speech, and audio, explaining the changes relative to the initial image. Add only details that are compatible with the reference image; never invent conflicting objects, identities, colors, locations, or actions.\n",
+            "    Preserve any direct speech between <S> and <E> exactly as written. If the prompt requests speech without exact words, add suitable direct speech between those tags. Put general audio descriptions between <AUDCAP> and <ENDAUDCAP>. Make the prompt dynamic and describe how the scene evolves from the provided image. Answer only with the expanded prompt."
+        ),
+        prompt = prompt
+    )
+}
+
+fn canonical_pkg(tool: &str) -> String {
+    let trimmed = tool.trim();
+    let without_ver = trimmed.split('@').next().unwrap_or(trimmed);
+    let without_scope = without_ver
+        .strip_prefix("_/")
+        .or_else(|| without_ver.strip_prefix("local/"))
+        .unwrap_or(without_ver);
+    without_scope
+        .split('/')
+        .next()
+        .unwrap_or(without_scope)
+        .to_ascii_lowercase()
+}
+
+fn model_ref_from_entry(entry: &Value) -> Option<String> {
+    if let Some(s) = entry.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    entry
+        .as_object()
+        .and_then(|obj| obj.get("ref"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_slot_checkpoint(
+    slot_leaf_name: &str,
+    asset_models: Option<&Value>,
+    resolved_tool: Option<&Tool>,
+    builtin_tool: Option<&Tool>,
+    fallback: Option<&str>,
+) -> Option<String> {
+    if let Some(map) = asset_models.and_then(Value::as_object) {
+        if let Some(found) = map
+            .iter()
+            .find(|(k, _)| model_ref::slot_leaf(k).eq_ignore_ascii_case(slot_leaf_name))
+            .and_then(|(_, v)| model_ref_from_entry(v))
+        {
+            return Some(found);
+        }
+    }
+    for tool_opt in [resolved_tool, builtin_tool] {
+        if let Some(tool) = tool_opt
+            && let Some(default_ref) = tool
+                .models
+                .iter()
+                .find(|m| model_ref::slot_leaf(&m.slot).eq_ignore_ascii_case(slot_leaf_name))
+                .and_then(|m| m.default.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(default_ref.to_owned());
+        }
+    }
+    fallback.map(str::to_owned)
+}
+
+fn ordered_image_mention_keys(mentions: &[RewriteMention]) -> Vec<String> {
+    let mut keys: Vec<(String, bool)> = Vec::new();
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+    for m in mentions {
+        let is_pos = (m.role.eq_ignore_ascii_case("reference")
+            || m.role.eq_ignore_ascii_case("edit")
+            || m.role.trim().is_empty())
+            && m.kind.eq_ignore_ascii_case("image");
+        if !is_pos {
+            continue;
+        }
+        let canon = match graph::mention(&m.key) {
+            Some(parsed) => parsed.spelled(&graph::name_key(parsed.name)).to_ascii_lowercase(),
+            None => graph::name_key(&m.key),
+        };
+        let is_edit = m.role.eq_ignore_ascii_case("edit");
+        if let Some(&idx) = by_key.get(&canon) {
+            if is_edit {
+                keys[idx].1 = true;
+            }
+        } else {
+            by_key.insert(canon.clone(), keys.len());
+            keys.push((canon, is_edit));
+        }
+    }
+    if let Some(pos) = keys.iter().position(|(_, is_edit)| *is_edit)
+        && pos > 0
+    {
+        let edit_item = keys.remove(pos);
+        keys.insert(0, edit_item);
+    }
+    keys.into_iter().map(|(k, _)| k).collect()
+}
+
+/// Replaces raw Cozy `<name>` / `<edit:name>` angle-bracket tokens with a native expander's own
+/// reference phrasing so native expanders never see raw Cozy box names.
+pub(crate) fn replace_cozy_mentions_for_native(
+    prompt: &str,
+    mentions: &[RewriteMention],
+    image_count: usize,
+    style: ReferenceStyle,
+) -> String {
+    let ordered = ordered_image_mention_keys(mentions);
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('>') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let inner = &after_open[..close];
+        if let Some(parsed) = graph::mention(inner) {
+            let key = parsed
+                .spelled(&graph::name_key(parsed.name))
+                .to_ascii_lowercase();
+            if let Some(idx) = ordered.iter().position(|k| k == &key) {
+                let n = idx + 1;
+                let replacement = match style {
+                    ReferenceStyle::PictureNumbered => format!("<Picture {n}>"),
+                    ReferenceStyle::ImageNumbered if image_count <= 1 => {
+                        "the input image".to_owned()
+                    }
+                    ReferenceStyle::ImageNumbered => format!("<image{n}>"),
+                    ReferenceStyle::ImageUnderscoreNumbered if image_count <= 1 => {
+                        "the input image".to_owned()
+                    }
+                    ReferenceStyle::ImageUnderscoreNumbered => format!("<image_{n}>"),
+                    ReferenceStyle::NaturalPositional if image_count <= 1 => {
+                        "the image".to_owned()
+                    }
+                    ReferenceStyle::NaturalPositional => format!("image {n}"),
+                    ReferenceStyle::CozyMentions => format!("<{inner}>"),
+                    ReferenceStyle::VisualTraitsOnly => parsed.name.replace(['_', '-'], " "),
+                };
+                out.push_str(&replacement);
+            } else {
+                out.push_str(&parsed.name.replace(['_', '-'], " "));
+            }
+        } else {
+            out.push('<');
+            out.push_str(inner);
+            out.push('>');
+        }
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+    out.trim().to_owned()
+}
+
+/// Resolves an optional `rewriter` override (`None` / `"default"` -> `Ok(None)`, `"native"` ->
+/// tool's native prompt expander plan, or explicit model reference -> custom VLM checkpoint).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_rewriter_override(
+    rewriter: Option<&str>,
+    tool: &str,
+    resolved_tool: Option<&Tool>,
+    asset_models: Option<&Value>,
+    draft_prompt: &str,
+    mentions: &[RewriteMention],
+    image_count: usize,
+    aspect_ratio: Option<&str>,
+    default_system: &str,
+    default_user: &str,
+    default_profile: &'static PromptProfile,
+    default_max_tokens: u32,
+    default_supports_negative: bool,
+) -> Result<Option<NativeRewriterPlan>, Error> {
+    let Some(raw) = rewriter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.eq_ignore_ascii_case("default")
+        || raw.eq_ignore_ascii_case("qwen4")
+        || raw.eq_ignore_ascii_case("qwen-4")
+    {
+        return Ok(None);
+    }
+
+    let builtin_tool = ::api::builtins::tool_of(tool);
+    let pkg = canonical_pkg(tool);
+
+    if !raw.eq_ignore_ascii_case("native") {
+        let (base, _) = model_ref::components(raw);
+        ModelRef::parse(base).map_err(|_| {
+            Error::new(
+                Kind::Validation,
+                "rewriter_invalid",
+                format!(
+                    "Rewriter {raw:?} must be \"default\", \"native\", or a valid model reference."
+                ),
+            )
+        })?;
+        let lower = base.to_ascii_lowercase();
+        let target = if lower.contains("qwen4") || lower.contains("qwen-4") {
+            "qwen4/ask"
+        } else {
+            "qwen3.5/ask"
+        };
+        return Ok(Some(NativeRewriterPlan {
+            rewriter_id: raw.to_owned(),
+            rewriter_label: raw.to_owned(),
+            target: target.to_owned(),
+            checkpoint: raw.to_owned(),
+            loras: Vec::new(),
+            system: default_system.to_owned(),
+            user: default_user.to_owned(),
+            thinking: false,
+            temperature: default_profile.temperature,
+            top_p: None,
+            presence_penalty: None,
+            max_tokens: default_max_tokens,
+            stop: Vec::new(),
+            supports_negative: default_supports_negative,
+            unwrap_kind: NativeOutputUnwrap::None,
+        }));
+    }
+
+    let native_meta = resolved_tool
+        .and_then(|t| t.native_rewriter.as_ref())
+        .or_else(|| builtin_tool.as_ref().and_then(|t| t.native_rewriter.as_ref()))
+        .ok_or_else(|| {
+            Error::new(
+                Kind::Validation,
+                "rewriter_unsupported",
+                format!(
+                    "Tool `{tool}` does not declare a native prompt rewriter; use the default Qwen-4 rewriter instead."
+                ),
+            )
+        })?;
+
+    let has_images = image_count > 0;
+    let ratio = aspect_ratio
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let missing_checkpoint = |slot: &str| {
+        Error::new(
+            Kind::Validation,
+            "rewriter_checkpoint_missing",
+            format!("Native rewriter for `{tool}` has no default checkpoint configured for slot `{slot}`."),
+        )
+    };
+
+    let plan = match pkg.as_str() {
+        "minimax-h3-image" => {
+            let checkpoint = resolve_slot_checkpoint(
+                "expander",
+                asset_models,
+                resolved_tool,
+                builtin_tool.as_ref(),
+                Some("minimaxai/minimax-h3-image-pe@0.1.0"),
+            )
+            .ok_or_else(|| missing_checkpoint("expander"))?;
+            NativeRewriterPlan {
+                rewriter_id: native_meta.id.clone(),
+                rewriter_label: native_meta.label.clone(),
+                target: "qwen3.5/ask".to_owned(),
+                checkpoint,
+                loras: Vec::new(),
+                system: default_system.to_owned(),
+                user: default_user.to_owned(),
+                thinking: true,
+                temperature: 1.0,
+                top_p: Some(0.95),
+                presence_penalty: Some(0.0),
+                max_tokens: 4096,
+                stop: Vec::new(),
+                supports_negative: false,
+                unwrap_kind: NativeOutputUnwrap::MiniMaxH3ImagePe,
+            }
+        }
+        "fibo-2" => {
+            let slot = if has_images { "edit_upsampler" } else { "upsampler" };
+            let fallback = if has_images {
+                "briaai/fibo-edit-vlm@0.1.0"
+            } else {
+                "briaai/fibo-vlm@0.1.0"
+            };
+            let checkpoint = resolve_slot_checkpoint(
+                slot,
+                asset_models,
+                resolved_tool,
+                builtin_tool.as_ref(),
+                Some(fallback),
+            )
+            .ok_or_else(|| missing_checkpoint(slot))?;
+            let clean = replace_cozy_mentions_for_native(
+                draft_prompt,
+                mentions,
+                image_count,
+                ReferenceStyle::ImageUnderscoreNumbered,
+            );
+            let user = if has_images {
+                format!("<edit>\nEditing instructions:\n{clean}")
+            } else {
+                format!("<generate>\n{clean}")
+            };
+            NativeRewriterPlan {
+                rewriter_id: native_meta.id.clone(),
+                rewriter_label: native_meta.label.clone(),
+                target: "qwen3.5/ask".to_owned(),
+                checkpoint,
+                loras: Vec::new(),
+                system: String::new(),
+                user,
+                thinking: false,
+                temperature: if has_images { 0.4 } else { 0.2 },
+                top_p: Some(0.9),
+                presence_penalty: None,
+                max_tokens: 4096,
+                stop: Vec::new(),
+                supports_negative: false,
+                unwrap_kind: NativeOutputUnwrap::None,
+            }
+        }
+        "qwen-image-2" => {
+            let slot = if has_images {
+                "expander_i2i"
+            } else {
+                "expander_t2i"
+            };
+            let fallback = if has_images {
+                "darrellbest/qwen-image-2.1-pe-i2i-abliterated@0.1.0"
+            } else {
+                "pottokao/qwen-image-2.1-pe-t2i-abliterated@0.1.0"
+            };
+            let checkpoint = resolve_slot_checkpoint(
+                slot,
+                asset_models,
+                resolved_tool,
+                builtin_tool.as_ref(),
+                Some(fallback),
+            )
+            .ok_or_else(|| missing_checkpoint(slot))?;
+            NativeRewriterPlan {
+                rewriter_id: native_meta.id.clone(),
+                rewriter_label: native_meta.label.clone(),
+                target: "qwen3.5/ask".to_owned(),
+                checkpoint,
+                loras: Vec::new(),
+                system: default_system.to_owned(),
+                user: default_user.to_owned(),
+                thinking: true,
+                temperature: 1.0,
+                top_p: Some(0.95),
+                presence_penalty: Some(if has_images { 0.0 } else { 1.5 }),
+                max_tokens: 8192,
+                stop: Vec::new(),
+                supports_negative: false,
+                unwrap_kind: NativeOutputUnwrap::QwenImage2Pe,
+            }
+        }
+        "flux.3-klein" | "flux-3-klein" => {
+            let checkpoint = resolve_slot_checkpoint(
+                "expander",
+                asset_models,
+                resolved_tool,
+                builtin_tool.as_ref(),
+                Some("black-forest-labs/flux-3-klein-upsampler@0.2.0"),
+            )
+            .ok_or_else(|| missing_checkpoint("expander"))?;
+            let clean = replace_cozy_mentions_for_native(
+                draft_prompt,
+                mentions,
+                image_count,
+                ReferenceStyle::NaturalPositional,
+            );
+            let user = match (has_images, ratio) {
+                (false, Some(ar)) => format!("TARGET CANVAS: {ar}\n{clean}"),
+                _ => clean,
+            };
+            NativeRewriterPlan {
+                rewriter_id: native_meta.id.clone(),
+                rewriter_label: native_meta.label.clone(),
+                target: "qwen3.5/ask".to_owned(),
+                checkpoint,
+                loras: Vec::new(),
+                system: if has_images {
+                    FLUX3_PUP_SYSTEM_I2I.to_owned()
+                } else {
+                    FLUX3_PUP_SYSTEM_T2I.to_owned()
+                },
+                user,
+                thinking: false,
+                temperature: 0.0,
+                top_p: Some(0.95),
+                presence_penalty: Some(if has_images { 0.0 } else { 1.5 }),
+                max_tokens: 3584,
+                stop: Vec::new(),
+                supports_negative: false,
+                unwrap_kind: NativeOutputUnwrap::None,
+            }
+        }
+        "p-h3-image" => {
+            let checkpoint = resolve_slot_checkpoint(
+                "expander",
+                asset_models,
+                resolved_tool,
+                builtin_tool.as_ref(),
+                Some("prunaai/p-h3-image@0.2.1"),
+            )
+            .ok_or_else(|| missing_checkpoint("expander"))?;
+            let clean = replace_cozy_mentions_for_native(
+                draft_prompt,
+                mentions,
+                image_count,
+                ReferenceStyle::PictureNumbered,
+            );
+            let user = if has_images {
+                let mut out = String::new();
+                for idx in 0..image_count {
+                    out.push_str(&format!("<Picture {}>: <__media__>", idx + 1));
+                }
+                if clean.starts_with("Edit <Picture 1>.") {
+                    out.push_str(&clean);
+                } else {
+                    out.push_str(&format!("Edit <Picture 1>. {clean}"));
+                }
+                out
+            } else {
+                format!("Aspect ratio: {}\nRequest: {clean}", ratio.unwrap_or("1:1"))
+            };
+            NativeRewriterPlan {
+                rewriter_id: native_meta.id.clone(),
+                rewriter_label: native_meta.label.clone(),
+                target: "qwen3.5/ask".to_owned(),
+                checkpoint,
+                loras: Vec::new(),
+                system: String::new(),
+                user,
+                thinking: true,
+                temperature: 0.0,
+                top_p: Some(1.0),
+                presence_penalty: None,
+                max_tokens: if has_images { 1536 } else { 1024 },
+                stop: Vec::new(),
+                supports_negative: false,
+                unwrap_kind: NativeOutputUnwrap::None,
+            }
+        }
+        "ideogram-4-6" => {
+            let checkpoint = resolve_slot_checkpoint(
+                "text_encoder",
+                asset_models,
+                resolved_tool,
+                builtin_tool.as_ref(),
+                Some("qwen/qwen3-vl-8b-instruct@0.1.1"),
+            )
+            .ok_or_else(|| missing_checkpoint("text_encoder"))?;
+            let lora = resolve_slot_checkpoint(
+                "magic_prompt_lora",
+                asset_models,
+                resolved_tool,
+                builtin_tool.as_ref(),
+                Some("ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0"),
+            )
+            .ok_or_else(|| missing_checkpoint("magic_prompt_lora"))?;
+            let clean = replace_cozy_mentions_for_native(
+                draft_prompt,
+                mentions,
+                image_count,
+                ReferenceStyle::NaturalPositional,
+            );
+            let user = if has_images {
+                format!("USER PROMPT:\n{clean}")
+            } else {
+                format!("Aspect ratio: {}\nPrompt: {clean}", ratio.unwrap_or("auto"))
+            };
+            NativeRewriterPlan {
+                rewriter_id: native_meta.id.clone(),
+                rewriter_label: native_meta.label.clone(),
+                target: "qwen3.5/ask".to_owned(),
+                checkpoint,
+                loras: vec![format!("model={lora}")],
+                system: if has_images {
+                    IDEOGRAM46_MAGIC_PROMPT_I2I_SYSTEM.to_owned()
+                } else {
+                    IDEOGRAM46_MAGIC_PROMPT_T2I_CAPTION_SYSTEM.to_owned()
+                },
+                user,
+                thinking: false,
+                temperature: 0.7,
+                top_p: Some(0.8),
+                presence_penalty: None,
+                max_tokens: 4096,
+                stop: Vec::new(),
+                supports_negative: false,
+                unwrap_kind: NativeOutputUnwrap::None,
+            }
+        }
+        "ltx-2.5" | "ltx-2-5" => {
+            let checkpoint = resolve_slot_checkpoint(
+                "text_encoder",
+                asset_models,
+                resolved_tool,
+                builtin_tool.as_ref(),
+                Some("igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0"),
+            )
+            .ok_or_else(|| missing_checkpoint("text_encoder"))?;
+            let clean = replace_cozy_mentions_for_native(
+                draft_prompt,
+                mentions,
+                image_count,
+                ReferenceStyle::NaturalPositional,
+            );
+            let user = if has_images {
+                format!("User Raw Input Prompt: {clean}.")
+            } else {
+                format!("user prompt: {clean}")
+            };
+            NativeRewriterPlan {
+                rewriter_id: native_meta.id.clone(),
+                rewriter_label: native_meta.label.clone(),
+                target: "qwen3.5/ask".to_owned(),
+                checkpoint,
+                loras: Vec::new(),
+                system: if has_images {
+                    LTX25_GEMMA4_I2V_SYSTEM_PROMPT.to_owned()
+                } else {
+                    LTX25_GEMMA4_T2V_SYSTEM_PROMPT.to_owned()
+                },
+                user,
+                thinking: false,
+                temperature: 0.0,
+                top_p: Some(1.0),
+                presence_penalty: None,
+                max_tokens: 600,
+                stop: vec![
+                    "<turn|>".to_owned(),
+                    "<end_of_turn>".to_owned(),
+                    "<eos>".to_owned(),
+                ],
+                supports_negative: false,
+                unwrap_kind: NativeOutputUnwrap::Ltx25Gemma4,
+            }
+        }
+        "kandinsky-6" => {
+            let checkpoint = resolve_slot_checkpoint(
+                "text_encoder",
+                asset_models,
+                resolved_tool,
+                builtin_tool.as_ref(),
+                Some("kandinskylab/kandinsky-6.0-pro-distill-5s@0.1.0"),
+            )
+            .ok_or_else(|| missing_checkpoint("text_encoder"))?;
+            let clean = replace_cozy_mentions_for_native(
+                draft_prompt,
+                mentions,
+                image_count,
+                ReferenceStyle::NaturalPositional,
+            );
+            let user = if has_images {
+                kandinsky6_i2va_instruction(&clean)
+            } else {
+                kandinsky6_t2va_instruction(&clean)
+            };
+            NativeRewriterPlan {
+                rewriter_id: native_meta.id.clone(),
+                rewriter_label: native_meta.label.clone(),
+                target: "qwen3.5/ask".to_owned(),
+                checkpoint,
+                loras: Vec::new(),
+                system: "You are a helpful assistant.".to_owned(),
+                user,
+                thinking: false,
+                temperature: 0.7,
+                top_p: Some(0.9),
+                presence_penalty: None,
+                max_tokens: 1024,
+                stop: Vec::new(),
+                supports_negative: false,
+                unwrap_kind: NativeOutputUnwrap::None,
+            }
+        }
+        _ => {
+            // Generic custom/WASM tool declaring an expander slot.
+            let slot = native_meta
+                .slots
+                .first()
+                .map(String::as_str)
+                .unwrap_or("expander");
+            let checkpoint = resolve_slot_checkpoint(
+                slot,
+                asset_models,
+                resolved_tool,
+                builtin_tool.as_ref(),
+                None,
+            )
+            .ok_or_else(|| missing_checkpoint(slot))?;
+            NativeRewriterPlan {
+                rewriter_id: native_meta.id.clone(),
+                rewriter_label: native_meta.label.clone(),
+                target: "qwen3.5/ask".to_owned(),
+                checkpoint,
+                loras: Vec::new(),
+                system: default_system.to_owned(),
+                user: default_user.to_owned(),
+                thinking: false,
+                temperature: default_profile.temperature,
+                top_p: None,
+                presence_penalty: None,
+                max_tokens: default_max_tokens,
+                stop: Vec::new(),
+                supports_negative: default_supports_negative,
+                unwrap_kind: NativeOutputUnwrap::None,
+            }
+        }
+    };
+
+    Ok(Some(plan))
+}
+
+fn extract_json_string_field(raw: &str, keys: &[&str]) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(|rest| rest.trim().trim_end_matches("```").trim())
+        .unwrap_or(trimmed);
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(stripped) {
+        for &key in keys {
+            if let Some(val) = map
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Unwraps native prompt expander envelope formats (e.g. `expanded_caption`, `rewritten_prompt`,
+/// Gemma-4 `<|channel>...<channel|>` reasoning tags) while leaving clean text untouched.
+pub(crate) fn unwrap_native_output(raw: &str, kind: NativeOutputUnwrap) -> String {
+    match kind {
+        NativeOutputUnwrap::None => raw.to_owned(),
+        NativeOutputUnwrap::MiniMaxH3ImagePe => {
+            extract_json_string_field(raw, &["expanded_caption", "caption", "prompt"])
+                .unwrap_or_else(|| raw.trim().to_owned())
+        }
+        NativeOutputUnwrap::QwenImage2Pe => {
+            extract_json_string_field(raw, &["rewritten_prompt", "rewrited_prompt", "prompt"])
+                .unwrap_or_else(|| raw.trim().to_owned())
+        }
+        NativeOutputUnwrap::Ltx25Gemma4 => {
+            let mut stripped = String::with_capacity(raw.len());
+            for part in raw.split("<channel|>") {
+                if let Some((before, _)) = part.split_once("<|channel>") {
+                    stripped.push_str(before);
+                } else {
+                    stripped.push_str(part);
+                }
+            }
+            stripped.trim().to_owned()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::rewrite;
+
+    #[test]
+    fn resolve_rewriter_override_covers_default_native_and_unsupported_tools() {
+        let profile = rewrite::profile_for("fibo-2/image", None, &[], false);
+
+        // Default / omitted returns None (keep Qwen-4 path).
+        assert!(
+            resolve_rewriter_override(
+                None,
+                "fibo-2/image",
+                None,
+                None,
+                "a fox",
+                &[],
+                0,
+                Some("16:9"),
+                "sys",
+                "usr",
+                profile,
+                1024,
+                false,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            resolve_rewriter_override(
+                Some("default"),
+                "fibo-2/image",
+                None,
+                None,
+                "a fox",
+                &[],
+                0,
+                None,
+                "sys",
+                "usr",
+                profile,
+                1024,
+                false,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Fibo-2 native T2I selects fibo-vlm and formats `<generate>`.
+        let fibo_t2i = resolve_rewriter_override(
+            Some("native"),
+            "fibo-2/image",
+            None,
+            None,
+            "a red fox in snow",
+            &[],
+            0,
+            None,
+            "sys",
+            "usr",
+            profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("fibo-2 native plan");
+        assert_eq!(fibo_t2i.target, "qwen3.5/ask");
+        assert_eq!(fibo_t2i.checkpoint, "briaai/fibo-vlm@0.1.0");
+        assert_eq!(fibo_t2i.user, "<generate>\na red fox in snow");
+        assert!(fibo_t2i.system.is_empty());
+
+        // Fibo-2 native edit selects fibo-edit-vlm and respects user slot override.
+        let custom_models = json!({
+            "edit_upsampler": { "ref": "org/custom-fibo-edit@0.2.0" }
+        });
+        let fibo_edit = resolve_rewriter_override(
+            Some("native"),
+            "fibo-2/image",
+            None,
+            Some(&custom_models),
+            "Turn <edit:hero>'s coat crimson",
+            &[RewriteMention {
+                key: "hero".into(),
+                role: "edit".into(),
+                kind: "image".into(),
+                asset_type: None,
+                description: None,
+            }],
+            1,
+            None,
+            "sys",
+            "usr",
+            profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("fibo-2 edit native plan");
+        assert_eq!(fibo_edit.checkpoint, "org/custom-fibo-edit@0.2.0");
+        assert_eq!(
+            fibo_edit.user,
+            "<edit>\nEditing instructions:\nTurn the input image's coat crimson"
+        );
+
+        // Ideogram 4.6 attaches Magic Prompt LoRA over Qwen3-VL base.
+        let ideo = resolve_rewriter_override(
+            Some("native"),
+            "ideogram-4-6/image",
+            None,
+            None,
+            "poster reading ALPINE",
+            &[],
+            0,
+            Some("3:4"),
+            "sys",
+            "usr",
+            profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("ideogram native plan");
+        assert_eq!(ideo.checkpoint, "qwen/qwen3-vl-8b-instruct@0.1.1");
+        assert_eq!(
+            ideo.loras,
+            vec!["model=ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0"]
+        );
+
+        // LTX-2.5 selects Gemma-4 text encoder with Gemma-4 stop tokens.
+        let ltx = resolve_rewriter_override(
+            Some("native"),
+            "ltx-2.5/generate",
+            None,
+            None,
+            "A steam train crossing a stone viaduct",
+            &[],
+            0,
+            None,
+            "sys",
+            "usr",
+            profile,
+            1024,
+            false,
+        )
+        .unwrap()
+        .expect("ltx native plan");
+        assert_eq!(
+            ltx.checkpoint,
+            "igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0"
+        );
+        assert!(ltx.stop.iter().any(|s| s == "<turn|>"));
+
+        // Unsupported tool fails loudly with `rewriter_unsupported`.
+        let err = resolve_rewriter_override(
+            Some("native"),
+            "sdxl/image",
+            None,
+            None,
+            "a fox",
+            &[],
+            0,
+            None,
+            "sys",
+            "usr",
+            profile,
+            1024,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "rewriter_unsupported");
+    }
+
+    #[test]
+    fn unwrap_native_output_handles_pe_json_and_gemma_channels() {
+        assert_eq!(
+            unwrap_native_output(
+                r#"{"expanded_caption":"A sunlit harbor","aspect_ratio":"16:9"}"#,
+                NativeOutputUnwrap::MiniMaxH3ImagePe,
+            ),
+            "A sunlit harbor"
+        );
+        assert_eq!(
+            unwrap_native_output(
+                "```json\n{\"rewrited_prompt\":\"A misty forest\"}\n```",
+                NativeOutputUnwrap::QwenImage2Pe,
+            ),
+            "A misty forest"
+        );
+        assert_eq!(
+            unwrap_native_output(
+                "<|channel>thought\nplan<channel|>Wide shot of a train moving left.",
+                NativeOutputUnwrap::Ltx25Gemma4,
+            ),
+            "Wide shot of a train moving left."
+        );
+    }
+}

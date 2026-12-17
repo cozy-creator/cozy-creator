@@ -91,6 +91,10 @@ pub(crate) struct ChatRequest {
     pub(crate) images: Vec<VlmImage>,
     pub(crate) max_tokens: u32,
     pub(crate) temperature: f32,
+    pub(crate) top_p: Option<f32>,
+    pub(crate) presence_penalty: Option<f32>,
+    pub(crate) thinking: bool,
+    pub(crate) stop: Vec<String>,
     pub(crate) timeout: Duration,
     /// Optional cancellation signal; when `true`, the request aborts promptly.
     pub(crate) cancel: Option<watch::Receiver<bool>>,
@@ -104,6 +108,10 @@ impl fmt::Debug for ChatRequest {
             .field("images", &self.images.len())
             .field("max_tokens", &self.max_tokens)
             .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("presence_penalty", &self.presence_penalty)
+            .field("thinking", &self.thinking)
+            .field("stop", &self.stop.len())
             .field("timeout", &self.timeout)
             .field("has_cancel", &self.cancel.is_some())
             .finish()
@@ -113,14 +121,17 @@ impl fmt::Debug for ChatRequest {
 /// Resolved backend for fast VLM chat completions.
 #[derive(Clone)]
 pub(crate) enum VlmBackend {
-    /// Calcifer `qwen4/ask` run placed through Calcifer's unified placement path (cl-1382).
+    /// Calcifer `qwen4/ask` (or overridden native rewriter `qwen3.5/ask`) run placed through
+    /// Calcifer's unified placement path (cl-1382).
     CalciferRun {
         api: Arc<Api>,
         project_id: Option<String>,
         on: Vec<On>,
         hub: String,
         agreed: Option<Agreed>,
+        target: String,
         checkpoint: String,
+        loras: Vec<String>,
     },
 }
 
@@ -131,14 +142,18 @@ impl fmt::Debug for VlmBackend {
                 project_id,
                 on,
                 hub,
+                target,
                 checkpoint,
+                loras,
                 ..
             } => f
                 .debug_struct("VlmBackend::CalciferRun")
                 .field("project_id", project_id)
                 .field("on", on)
                 .field("hub", hub)
+                .field("target", target)
                 .field("checkpoint", checkpoint)
+                .field("loras", loras)
                 .finish(),
         }
     }
@@ -173,8 +188,39 @@ impl VlmBackend {
             on,
             hub,
             agreed,
+            target: "qwen4/ask".to_owned(),
             checkpoint: default_qwen4_checkpoint().to_owned(),
+            loras: Vec::new(),
         })
+    }
+
+    /// Overrides the target callable, model checkpoint, and optional LoRA terms for a native
+    /// rewriter run while preserving unified Calcifer placement and vault isolation.
+    pub(crate) fn with_override(
+        self,
+        target: impl Into<String>,
+        checkpoint: impl Into<String>,
+        loras: Vec<String>,
+    ) -> Self {
+        match self {
+            Self::CalciferRun {
+                api,
+                project_id,
+                on,
+                hub,
+                agreed,
+                ..
+            } => Self::CalciferRun {
+                api,
+                project_id,
+                on,
+                hub,
+                agreed,
+                target: target.into(),
+                checkpoint: checkpoint.into(),
+                loras,
+            },
+        }
     }
 }
 
@@ -324,8 +370,23 @@ pub(crate) async fn stream_chat(
             on,
             hub,
             agreed,
+            target,
             checkpoint,
-        } => stream_calcifer_run(api, project_id.as_deref(), on, hub, agreed.as_ref(), checkpoint, req).await,
+            loras,
+        } => {
+            stream_calcifer_run(
+                api,
+                project_id.as_deref(),
+                on,
+                hub,
+                agreed.as_ref(),
+                target,
+                checkpoint,
+                loras,
+                req,
+            )
+            .await
+        }
     }
 }
 
@@ -639,13 +700,16 @@ fn reconcile_run_snapshot(st: &mut CalciferRunStreamState, include_live_text: bo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_calcifer_run(
     api: &Arc<Api>,
     project_id: Option<&str>,
     on: &[On],
     hub: &str,
     agreed: Option<&Agreed>,
+    target: &str,
     checkpoint: &str,
+    loras: &[String],
     req: ChatRequest,
 ) -> Result<BoxStream<'static, Result<String, Error>>, Error> {
     let mut image_digests = Vec::with_capacity(req.images.len());
@@ -685,19 +749,32 @@ async fn stream_calcifer_run(
             Value::Array(image_digests.into_iter().map(Value::String).collect()),
         );
     }
-    input.insert("thinking".into(), Value::Bool(false));
+    input.insert("thinking".into(), Value::Bool(req.thinking));
     input.insert("max_tokens".into(), Value::from(req.max_tokens));
     input.insert(
         "temperature".into(),
         Value::from(f64::from(req.temperature)),
     );
+    if let Some(top_p) = req.top_p {
+        input.insert("top_p".into(), Value::from(f64::from(top_p)));
+    }
+    if let Some(pp) = req.presence_penalty {
+        input.insert("presence_penalty".into(), Value::from(f64::from(pp)));
+    }
+    if !req.stop.is_empty() {
+        input.insert(
+            "stop".into(),
+            Value::Array(req.stop.into_iter().map(Value::String).collect()),
+        );
+    }
 
     let ask = RunRequest {
-        target: "qwen4/ask".to_owned(),
+        target: target.to_owned(),
         on: on.to_vec(),
         hub: hub.to_owned(),
         input: Some(input),
         terms: vec![format!("model.model={checkpoint}")],
+        loras: loras.to_vec(),
         project: project_id.map(str::to_owned),
         agreed: agreed.cloned(),
         ..Default::default()

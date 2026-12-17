@@ -22,7 +22,7 @@ use super::{
 /// The name that cancels every asset's work.
 pub(crate) const ALL: &str = "all";
 /// What the platform reads of an asset. Any other key is an input.
-const PLATFORM: [&str; 11] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED];
+const PLATFORM: [&str; 12] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
 /// What goes on a function's first call, beside its input.
 const MADE: [&str; 2] = ["models", "lora"];
 pub(super) const KINDS: [&str; 3] = ["image", "video", "audio"];
@@ -41,6 +41,8 @@ pub(super) const SELECTED_VERSION_ID: &str = "selected_version_id";
 pub(super) const STARRED: &str = "starred";
 /// Per-model enhanced prompt map (`enhanced[model_key] -> { prompt, negative_prompt }`).
 pub(super) const ENHANCED: &str = "enhanced";
+/// Optional prompt rewriter override (`"native"` or explicit model ref; absent/null means default Qwen-4).
+pub(super) const REWRITER: &str = "rewriter";
 /// Primary positive prompt field names recognized by `Doc` without a loaded tool schema.
 pub(super) const PRIMARY_PROMPT_FIELDS: [&str; 3] = ["summary", INSTRUCTIONS, "prompt"];
 /// Negative prompt field name recognized by `Doc` and `Binder`.
@@ -195,6 +197,37 @@ pub(super) fn selected_version_id(value: Option<&Value>) -> Result<Option<String
         Some(_) => Err(invalid(SELECTED_VERSION_ID, "selected_version_id must be a non-empty string.".into())),
     }
 }
+
+pub(super) fn rewriter_choice(value: Option<&Value>) -> Result<Option<String>, Error> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case("qwen4")
+                || trimmed.eq_ignore_ascii_case("qwen-4")
+            {
+                return Ok(None);
+            }
+            if trimmed.eq_ignore_ascii_case("native") {
+                return Ok(Some("native".to_owned()));
+            }
+            let (base, _) = api::model_ref::components(trimmed);
+            api::model_ref::ModelRef::parse(base).map_err(|_| {
+                invalid(
+                    REWRITER,
+                    format!("rewriter {trimmed:?} must be \"default\", \"native\", or a valid model reference."),
+                )
+            })?;
+            Ok(Some(trimmed.to_owned()))
+        }
+        Some(_) => Err(invalid(
+            REWRITER,
+            "rewriter must be \"default\", \"native\", a model reference, or null.".into(),
+        )),
+    }
+}
 /// The reserved package Calcifer runs itself.
 const COZY: &str = "cozy";
 const FRAME: &str = "cozy/frame";
@@ -287,6 +320,8 @@ pub(crate) struct Asset {
     pub written: Option<Map<String, Value>>,
     /// Per-model enhanced prompts (`enhanced[model_key] -> { prompt, negative_prompt }`), as authored.
     pub enhanced: BTreeMap<String, EnhancedPrompt>,
+    /// Optional prompt rewriter override (`"native"` or explicit model reference; `None` = default Qwen-4).
+    pub rewriter: Option<String>,
     /// Active model's enhanced prompt after `<text_box>` mention inlining, when it differs from `active_enhanced()`.
     pub active_enhanced_inlined: Option<EnhancedPrompt>,
     /// The text assets `inputs` took in, those they mention too: each is a part of its key, as a read is.
@@ -453,6 +488,7 @@ impl Doc {
             node_kind(body.get(NODE_KIND))?;
             asset_type(body.get(ASSET_TYPE))?;
             enhanced_map(body.get(ENHANCED))?;
+            rewriter_choice(body.get(REWRITER))?;
         }
         // A name holds no `.` (decision 4): one written with one reads as its `_` form, said.
         let read_as = |name: &String| if name.contains('.') { name.replace('.', "_") } else { name.clone() };
@@ -568,7 +604,8 @@ impl Doc {
         self.index.insert(key, self.assets.len());
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
         let enhanced = enhanced_map(body.get(ENHANCED)).expect("enhanced was validated");
-        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, active_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
+        let rewriter = rewriter_choice(body.get(REWRITER)).expect("rewriter was validated");
+        self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, rewriter, active_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
     }
 
     /// Each mention of a text asset in what a tool is given replaced by its words, and theirs in turn. Only here: what's read, what's sent and
@@ -867,6 +904,9 @@ impl Doc {
         if !asset.enhanced.is_empty() {
             fields.insert(ENHANCED.to_owned(), enhanced_to_value(&asset.enhanced));
         }
+        if let Some(rewriter) = &asset.rewriter {
+            fields.insert(REWRITER.to_owned(), json!(rewriter));
+        }
         fields
     }
 
@@ -884,6 +924,9 @@ impl Doc {
         }
         if !asset.enhanced.is_empty() {
             flat.insert(ENHANCED.to_owned(), enhanced_to_value(&asset.enhanced));
+        }
+        if let Some(rewriter) = &asset.rewriter {
+            flat.insert(REWRITER.to_owned(), json!(rewriter));
         }
         if let Some(tracks) = flat.remove("tracks") {
             let timeline = Timeline { tracks: vec![Track { clips: super::tools::clips_of(&tracks) }] };

@@ -43,6 +43,7 @@ const DISALLOWED_PIN_PARAM_KEYS = new Set([
   "negative_prompt",
   "neg_prompt",
   "enhanced",
+  "rewriter",
   "models",
   "lora",
   "loras",

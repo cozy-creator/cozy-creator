@@ -33,6 +33,7 @@ use super::{Doc, folder, format, graph, thumbs, vault};
 use crate::{
     api::{Api, Refusal, parse},
     rewrite::{self, RewriteMention, RewriteMode, RewriteRequest, SplitStreamParser, StreamChunk},
+    rewrite_native::{self, NativeOutputUnwrap},
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
 
@@ -121,6 +122,10 @@ struct RewriteHttpRequest {
     /// When omitted, Calcifer inspects the tool's declared fields authoritatively.
     #[serde(default)]
     supports_negative: Option<bool>,
+    /// Optional prompt rewriter override (`"default"`, `"native"`, or explicit model ref).
+    /// When omitted and `asset` is supplied, inherits the asset's saved `rewriter` override.
+    #[serde(default)]
+    rewriter: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -410,6 +415,8 @@ struct PreparedRewrite {
     user: String,
     max_tokens: u32,
     image_targets: Vec<(String, PathBuf)>,
+    rewriter: Option<String>,
+    asset_models: Option<Value>,
 }
 
 impl<'a> RewriteProject<'a> {
@@ -535,6 +542,14 @@ impl<'a> RewriteProject<'a> {
         // splits (e.g. `fibo-2/generate` uses structured JSON negatives internally).
         let supports_negative = supports_negative && !profile.json_output;
         rewrite_req.supports_negative = supports_negative;
+        let rewriter = asked
+            .rewriter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| asset_idx.and_then(|i| doc.assets[i].rewriter.clone()));
+        let asset_models = asset_idx.and_then(|i| doc.assets[i].made.get("models").cloned());
 
         PreparedRewrite {
             request: rewrite_req,
@@ -545,6 +560,8 @@ impl<'a> RewriteProject<'a> {
             user,
             image_targets,
             max_tokens: rewrite::max_tokens_for(profile, supports_negative),
+            rewriter,
+            asset_models,
         }
     }
 }
@@ -593,12 +610,77 @@ pub(super) async fn rewrite_prompt(
         user,
         max_tokens,
         image_targets,
+        rewriter,
+        asset_models,
     } = RewriteProject::new(&api, &project.folder, &doc, &lock).prepare(
         asked,
         tool,
         resolved_tool.as_ref(),
     );
-    let supports_negative = request.supports_negative;
+
+    let native_plan = rewrite_native::resolve_rewriter_override(
+        rewriter.as_deref(),
+        &request.tool,
+        resolved_tool.as_ref(),
+        asset_models.as_ref(),
+        &request.prompt,
+        &request.mentions,
+        image_targets.len(),
+        request.aspect_ratio.as_deref(),
+        &system,
+        &user,
+        profile,
+        max_tokens,
+        request.supports_negative,
+    )
+    .map_err(Refusal)?;
+
+    let (
+        backend,
+        system,
+        user,
+        max_tokens,
+        temperature,
+        top_p,
+        presence_penalty,
+        thinking,
+        stop,
+        supports_negative,
+        rewriter_id,
+        rewriter_label,
+        unwrap_kind,
+    ) = match native_plan {
+        Some(plan) => (
+            backend.with_override(plan.target, plan.checkpoint, plan.loras),
+            plan.system,
+            plan.user,
+            plan.max_tokens,
+            plan.temperature,
+            plan.top_p,
+            plan.presence_penalty,
+            plan.thinking,
+            plan.stop,
+            plan.supports_negative,
+            plan.rewriter_id,
+            plan.rewriter_label,
+            plan.unwrap_kind,
+        ),
+        None => (
+            backend,
+            system,
+            user,
+            max_tokens,
+            profile.temperature,
+            None,
+            None,
+            false,
+            Vec::new(),
+            request.supports_negative,
+            "default".to_owned(),
+            "Qwen-4".to_owned(),
+            NativeOutputUnwrap::None,
+        ),
+    };
 
     let images = load_vlm_images(&backend, image_targets).await.map_err(Refusal)?;
 
@@ -607,7 +689,11 @@ pub(super) async fn rewrite_prompt(
         user,
         images,
         max_tokens,
-        temperature: profile.temperature,
+        temperature,
+        top_p,
+        presence_penalty,
+        thinking,
+        stop,
         timeout: vlm::DEFAULT_TIMEOUT,
         cancel: Some(project_cancel_signal(&api, &project.root)),
     };
@@ -621,16 +707,23 @@ pub(super) async fn rewrite_prompt(
         profile,
         model_key,
         supports_negative,
+        rewriter_id,
+        rewriter_label,
+        unwrap_kind,
         REWRITE_SSE_KEEPALIVE_INTERVAL,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_sse_response(
     vlm_stream: futures_util::stream::BoxStream<'static, Result<String, Error>>,
     original_prompt: String,
     profile: &'static rewrite::PromptProfile,
     model_key: String,
     supports_negative: bool,
+    rewriter_id: String,
+    rewriter_label: String,
+    unwrap_kind: NativeOutputUnwrap,
     keep_alive_interval: Duration,
 ) -> Response {
     struct SseState {
@@ -640,6 +733,9 @@ fn rewrite_sse_response(
         profile_label: &'static str,
         model_key: String,
         supports_negative: bool,
+        rewriter_id: String,
+        rewriter_label: String,
+        unwrap_kind: NativeOutputUnwrap,
         parser: SplitStreamParser,
         pending_events: VecDeque<sse::Event>,
         accumulated: String,
@@ -653,6 +749,9 @@ fn rewrite_sse_response(
         profile_label: profile.label,
         model_key,
         supports_negative,
+        rewriter_id,
+        rewriter_label,
+        unwrap_kind,
         parser: SplitStreamParser::new(supports_negative),
         pending_events: VecDeque::new(),
         accumulated: String::new(),
@@ -695,13 +794,17 @@ fn rewrite_sse_response(
                     for chunk in st.parser.finish() {
                         st.pending_events.push_back(sse_delta_event(chunk));
                     }
+                    let unwrapped =
+                        rewrite_native::unwrap_native_output(&st.accumulated, st.unwrap_kind);
                     let done = rewrite_done_payload(
                         &st.original_prompt,
-                        &st.accumulated,
+                        &unwrapped,
                         st.profile_id,
                         st.profile_label,
                         &st.model_key,
                         st.supports_negative,
+                        &st.rewriter_id,
+                        &st.rewriter_label,
                     );
                     st.pending_events
                         .push_back(sse::Event::default().event("done").data(done.to_string()));
@@ -732,6 +835,7 @@ fn sse_delta_event(chunk: StreamChunk) -> sse::Event {
         .data(sse_delta_payload(chunk).to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_done_payload(
     original_prompt: &str,
     accumulated: &str,
@@ -739,6 +843,8 @@ fn rewrite_done_payload(
     profile_label: &str,
     model_key: &str,
     supports_negative: bool,
+    rewriter_id: &str,
+    rewriter_label: &str,
 ) -> Value {
     let (pos, neg) =
         rewrite::parse_split_output_for_profile(accumulated, supports_negative, Some(profile_id));
@@ -764,6 +870,8 @@ fn rewrite_done_payload(
         "profile_label": profile_label,
         "model_key": model_key,
         "supports_negative": supports_negative,
+        "rewriter": rewriter_id,
+        "rewriter_label": rewriter_label,
         "warnings": warnings,
     })
 }
@@ -826,6 +934,10 @@ pub(super) async fn caption_asset(
         images: vec![image],
         max_tokens: CAPTION_MAX_TOKENS,
         temperature: 0.25,
+        top_p: None,
+        presence_penalty: None,
+        thinking: false,
+        stop: Vec::new(),
         timeout: vlm::DEFAULT_TIMEOUT,
         cancel: Some(project_cancel_signal(&api, &project.root)),
     };
@@ -1333,12 +1445,16 @@ mod tests {
             "SDXL (Pony v6)",
             "sdxl/image@purplesmartai/pony-diffusion-v6-xl",
             true,
+            "default",
+            "Qwen-4",
         );
         assert_eq!(done["text"], json!("score_9, <hero>, moonlight"));
         assert_eq!(done["prompt"], json!("score_9, <hero>, moonlight"));
         assert_eq!(done["negative_prompt"], json!("score_4, blurry"));
         assert_eq!(done["model_key"], json!("sdxl/image@purplesmartai/pony-diffusion-v6-xl"));
         assert_eq!(done["supports_negative"], json!(true));
+        assert_eq!(done["rewriter"], json!("default"));
+        assert_eq!(done["rewriter_label"], json!("Qwen-4"));
         assert_eq!(done["warnings"], json!([]));
 
         let done_single = rewrite_done_payload(
@@ -1348,12 +1464,16 @@ mod tests {
             "Natural Visual",
             "flux.3-klein/image",
             false,
+            "native",
+            "FLUX.3 Klein Upsampler",
         );
         assert_eq!(done_single["text"], json!("A red fox in winter snow"));
         assert_eq!(done_single["prompt"], json!("A red fox in winter snow"));
         assert!(done_single["negative_prompt"].is_null());
         assert_eq!(done_single["model_key"], json!("flux.3-klein/image"));
         assert_eq!(done_single["supports_negative"], json!(false));
+        assert_eq!(done_single["rewriter"], json!("native"));
+        assert_eq!(done_single["rewriter_label"], json!("FLUX.3 Klein Upsampler"));
 
         let done_ideogram = rewrite_done_payload(
             "Poster reading \"ALPINE\"",
@@ -1362,6 +1482,8 @@ mod tests {
             "Ideogram 4.6",
             "ideogram-4-6/image",
             false,
+            "default",
+            "Qwen-4",
         );
         assert_eq!(
             done_ideogram["prompt"],
@@ -1392,6 +1514,8 @@ mod tests {
             "Ideogram 4.6 (Edit)",
             "ideogram-4-6/image",
             false,
+            "default",
+            "Qwen-4",
         );
         assert_eq!(
             done_ideogram_ref["prompt"],
@@ -1408,6 +1532,8 @@ mod tests {
             "MiniMax-H3 Video",
             "minimax-h3/generate",
             false,
+            "default",
+            "Qwen-4",
         );
         assert_eq!(
             done_h3_omitted["prompt"],
@@ -1473,6 +1599,9 @@ mod tests {
             profile,
             "flux.3-klein/image".to_owned(),
             false,
+            "default".to_owned(),
+            "Qwen-4".to_owned(),
+            NativeOutputUnwrap::None,
             Duration::from_millis(15),
         );
         assert_eq!(response.status(), StatusCode::OK);

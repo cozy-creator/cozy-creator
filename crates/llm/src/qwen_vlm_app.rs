@@ -317,9 +317,23 @@ impl QwenVlmRequest {
     pub fn materialize_turns(
         &self,
         invoke_inputs: &BTreeMap<String, InputFile>,
+        store_root: Option<&Path>,
+        scratch_dir: Option<&Path>,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<Vec<GenerationRequest>, String> {
+        self.materialize_turns_for_arch(invoke_inputs, store_root, scratch_dir, cancel_flag, None)
+    }
+
+    /// Architecture-aware variant of [`Self::materialize_turns`] so `qwen3.5/ask` overrides
+    /// pointing at Gemma-4 (`ltx-2.5`) or non-thinking Qwen3-VL / Qwen2.5-VL native expanders
+    /// (`fibo-vlm`, `ideogram-4-6-magic-prompt`, `kandinsky-6`) use their native chat framing.
+    pub fn materialize_turns_for_arch(
+        &self,
+        invoke_inputs: &BTreeMap<String, InputFile>,
         _store_root: Option<&Path>,
         _scratch_dir: Option<&Path>,
         cancel_flag: Option<&AtomicBool>,
+        architecture: Option<&str>,
     ) -> Result<Vec<GenerationRequest>, String> {
         let staged_inputs = StagedInputs::from_invoke(invoke_inputs);
         let mut out = Vec::with_capacity(self.turns.len());
@@ -332,6 +346,7 @@ impl QwenVlmRequest {
                 turn_idx,
                 &staged_inputs,
                 cancel_flag,
+                architecture,
             )?;
             out.push(gen_req);
         }
@@ -344,6 +359,7 @@ impl QwenVlmRequest {
         turn_idx: usize,
         staged_inputs: &StagedInputs,
         cancel_flag: Option<&AtomicBool>,
+        architecture: Option<&str>,
     ) -> Result<GenerationRequest, String> {
         if self.system.contains(DEFAULT_MEDIA_MARKER) {
             return Err(format!(
@@ -473,13 +489,23 @@ impl QwenVlmRequest {
             ));
         };
 
-        let prompt = if self.is_qwen4 {
+        let is_gemma4 = architecture.is_some_and(|a| a.eq_ignore_ascii_case("gemma4"));
+        let is_non_thinking_qwen_vl = !self.is_qwen4
+            && !self.thinking
+            && architecture.is_some_and(|a| {
+                a.eq_ignore_ascii_case("qwen3vl") || a.eq_ignore_ascii_case("qwen2")
+            });
+        let prompt = if is_gemma4 {
+            format_gemma4_chat_prompt(&self.system, &user_content, self.thinking)
+        } else if self.is_qwen4 {
             format_qwen4_chatml_prompt(
                 &self.system,
                 &user_content,
                 self.thinking,
                 self.reasoning_effort.as_deref(),
             )
+        } else if is_non_thinking_qwen_vl {
+            format_qwen_plain_chatml_prompt(&self.system, &user_content)
         } else {
             format_qwen_chatml_prompt(&self.system, &user_content, self.thinking)
         };
@@ -500,7 +526,12 @@ impl QwenVlmRequest {
         };
 
         let mut stop = self.stop.clone();
-        for default_stop in ["<|im_end|>", "<|endoftext|>"] {
+        let default_stops: &[&str] = if is_gemma4 {
+            &["<turn|>", "<end_of_turn>", "<eos>"]
+        } else {
+            &["<|im_end|>", "<|endoftext|>"]
+        };
+        for &default_stop in default_stops {
             if !stop.iter().any(|s| s == default_stop) {
                 stop.push(default_stop.to_owned());
             }
@@ -602,6 +633,38 @@ pub fn format_qwen_chatml_prompt(system: &str, user_content: &str, thinking: boo
         out.push_str("<think>\n");
     } else {
         out.push_str("<think>\n\n</think>\n\n");
+    }
+    out
+}
+
+/// Format a plain Qwen2.5-VL / Qwen3-VL ChatML prompt without `<think>` tags (used for
+/// non-thinking native expanders such as `fibo-vlm`, `ideogram-4-6-magic-prompt`, and `kandinsky-6`).
+pub fn format_qwen_plain_chatml_prompt(system: &str, user_content: &str) -> String {
+    let mut out = String::new();
+    if !system.is_empty() {
+        out.push_str("<|im_start|>system\n");
+        out.push_str(system);
+        out.push_str("<|im_end|>\n");
+    }
+    out.push_str("<|im_start|>user\n");
+    out.push_str(user_content);
+    out.push_str("<|im_end|>\n<|im_start|>assistant\n");
+    out
+}
+
+/// Format a Gemma-4 single-turn chat prompt matching `google/gemma-4` `chat_template.jinja`.
+pub fn format_gemma4_chat_prompt(system: &str, user_content: &str, thinking: bool) -> String {
+    let mut out = String::new();
+    if !system.is_empty() {
+        out.push_str("<|turn>system\n");
+        out.push_str(system);
+        out.push_str("<turn|>\n");
+    }
+    out.push_str("<|turn>user\n");
+    out.push_str(user_content);
+    out.push_str("<turn|>\n<|turn>model\n");
+    if !thinking {
+        out.push_str("<|channel>thought\n<channel|>");
     }
     out
 }

@@ -92,6 +92,7 @@ pub(super) async fn ready_new(api: &Arc<Api>, folder: &folder::Folder, asked: &m
     let hint = format::node_kind(asked.fields.get(format::NODE_KIND))?.map(str::to_owned);
     format::asset_type(asked.fields.get(format::ASSET_TYPE))?;
     format::enhanced_map(asked.fields.get(format::ENHANCED))?;
+    format::rewriter_choice(asked.fields.get(format::REWRITER))?;
     if asked.kind.as_deref().is_some_and(|kind| !format::KINDS.contains(&kind) && kind != format::TEXT) {
         return Err(Error::new(Kind::Validation, "asset_kind", "A box's kind must be text, image, video or audio."));
     }
@@ -431,6 +432,7 @@ pub(super) async fn ready_patch(api: &Arc<Api>, folder: &folder::Folder, name: &
     format::node_kind(asked.fields.get(format::NODE_KIND))?;
     format::asset_type(asked.fields.get(format::ASSET_TYPE))?;
     format::enhanced_map(asked.fields.get(format::ENHANCED))?;
+    format::rewriter_choice(asked.fields.get(format::REWRITER))?;
     let validated_tool = if ["models", "lora"].iter().any(|field| asked.fields.get(*field).is_some_and(|value| !value.is_null())) {
         let written = folder.written()?;
         let held = written.get(name).ok_or_else(|| own_lines(name))?;

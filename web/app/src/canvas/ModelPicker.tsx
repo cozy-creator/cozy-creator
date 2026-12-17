@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { motion, useIsPresent } from "framer-motion"
 import { useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from "react"
-import type { FoundModel, ModelDetail, Tool, ToolModel } from "../api/calcifer"
+import type { FoundModel, ModelDetail, Tool, ToolModel, ToolRewriter } from "../api/calcifer"
 import { useConnection } from "../app/Connection"
 import { Icon } from "../ui/Icon"
 import { PAGE_TRANSITION, POPOVER_TRANSITION } from "../ui/motion"
@@ -9,6 +9,7 @@ import { NSFW, isNsfw, useShowNsfw } from "../ui/Tags"
 import { useSignal } from "../ui/signal"
 import { useCanvasStore, useElement } from "./context"
 import { FACE_IDENTITY_UI_ENABLED } from "./faceIdentity"
+import { activeRewriterOverride, DEFAULT_REWRITER_LABEL, rewriterDisplayLabel } from "./rewrite"
 import { added, appended, promptOf } from "./triggers"
 import "./ModelPicker.css"
 
@@ -150,7 +151,10 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
   const visiblePrimary = primarySlots.length ? primarySlots : slots
   const advancedSlots = slots.filter((slot) => !visiblePrimary.includes(slot))
   const legacy = adaptersOf(store.valueOf(name, "lora"))
-  const singlePrimary = visiblePrimary.length === 1 && legacy.length === 0 ? visiblePrimary[0] : null
+  const nativeRewriter = tool?.native_rewriter ?? null
+  const rewriterField = store.valueOf(name, "rewriter")
+  const activeRewriter = activeRewriterOverride(rewriterField, tool)
+  const singlePrimary = visiblePrimary.length === 1 && legacy.length === 0 && !nativeRewriter ? visiblePrimary[0] : null
   const [page, setPage] = useState<string | null>(() => singlePrimary?.slot ?? null)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const slideDir = useRef<1 | -1>(1)
@@ -206,7 +210,9 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
     const focus = first ?? dialog.current
     focus?.focus()
   }, [page, isPresent])
-  useEffect(() => { if (page && page !== "__legacy" && !active) openPage(null) }, [page, active])
+  useEffect(() => {
+    if (page && page !== "__legacy" && !(page === "__rewriter" && nativeRewriter) && !active) openPage(null)
+  }, [page, active, nativeRewriter])
   // In Focus it rises over the picture from its button: as tall as the picture's room above the button, never off the screen.
   useLayoutEffect(() => {
     const element = dialog.current
@@ -247,7 +253,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
               <Icon name="back" />
             </button>
           )}
-          <div className="model-picker-title"><h2>{active ? slotName(active, qwen, slots) : page === "__legacy" ? "Existing LoRAs" : "Overrides"}</h2></div>
+          <div className="model-picker-title"><h2>{active ? slotName(active, qwen, slots) : page === "__rewriter" ? "Prompt Rewriter" : page === "__legacy" ? "Existing LoRAs" : "Overrides"}</h2></div>
           <button type="button" className="iconb" aria-label="Close model picker" title="Close" onClick={onClose}><Icon name="close" /></button>
         </header>
         <div className="model-picker-body">
@@ -259,7 +265,7 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
             transition={PAGE_TRANSITION}
           >
             {!page && <>
-              {!slots.length && <p className="muted">No model settings for this tool.</p>}
+              {!slots.length && !nativeRewriter && <p className="muted">No model settings for this tool.</p>}
               <ul className="model-picker-slots">
                 {visiblePrimary.map((slot) => (
                   <li key={slot.slot}>
@@ -269,6 +275,17 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
                     </button>
                   </li>
                 ))}
+                {nativeRewriter && (
+                  <li>
+                    <button type="button" data-model-slot="__rewriter" onClick={() => openPage("__rewriter")}>
+                      <span className="model-picker-slot-label">
+                        <span>Prompt Rewriter</span>
+                        <small>{rewriterDisplayLabel(rewriterField, tool)}</small>
+                      </span>
+                      <Icon name="forward" />
+                    </button>
+                  </li>
+                )}
                 {slots.length !== 1 && legacy.length > 0 && (
                   <li>
                     <button type="button" onClick={() => openPage("__legacy")}>
@@ -325,6 +342,9 @@ export function ModelPicker({ name, onClose }: { name: string; onClose(): void }
                   </div>
                 )}
               </>
+            )}
+            {page === "__rewriter" && nativeRewriter && (
+              <RewriterSlot name={name} nativeRewriter={nativeRewriter} active={activeRewriter} />
             )}
             {page === "__legacy" && <section className="model-picker-slot">
               <AdapterList name={name} slot={null} families={slots.flatMap((slot) => slot.family ? [slot.family] : [])} adapters={legacy} />
@@ -498,4 +518,40 @@ function Adapter({ value, families, slot, onRemove, onStrength }: { value: unkno
     <label className="model-picker-strength"><span>Strength</span><input className="field" type="number" step="0.05" aria-label={`Strength of ${word}`} disabled={!valid} value={draft ?? (strength === null ? "" : String(strength))} onChange={(event) => setDraft(event.target.value)} onBlur={commit} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); commit() } }} /></label>
     <button type="button" className="iconb" aria-label={`Remove ${word}`} title={`Remove ${word}`} onClick={onRemove}><Icon name="trash" /></button>
   </li>
+}
+
+function RewriterSlot({ name, nativeRewriter, active }: { name: string; nativeRewriter: ToolRewriter; active: ToolRewriter | null }) {
+  const store = useCanvasStore()
+  const useDefault = () => store.putOn(name, { rewriter: null })
+  const useNative = () => store.putOn(name, { rewriter: nativeRewriter.id })
+  return (
+    <section className="model-picker-slot" data-model-slot="__rewriter">
+      <ul className="model-picker-choices" role="radiogroup" aria-label="Prompt Rewriter">
+        <li>
+          <button type="button" role="radio" aria-checked={!active} onClick={useDefault}>
+            <span>
+              {DEFAULT_REWRITER_LABEL}
+              <small>Default · Cozy universal prompt rewriter</small>
+            </span>
+            <span className="model-picker-choice-mark" aria-hidden="true" />
+          </button>
+        </li>
+        <li>
+          <button type="button" role="radio" aria-checked={Boolean(active)} onClick={useNative}>
+            <span>
+              {nativeRewriter.label}
+              <small>Native{nativeRewriter.description ? ` · ${nativeRewriter.description}` : ""}</small>
+            </span>
+            <span className="model-picker-choice-mark" aria-hidden="true" />
+          </button>
+        </li>
+      </ul>
+      <p className="muted model-picker-note">Used when you click Rewrite — your prompt stays editable before generating.</p>
+      {active && (
+        <button type="button" className="tb model-picker-reset" title="Use Cozy default Qwen-4 rewriter" onClick={useDefault}>
+          Reset to default
+        </button>
+      )}
+    </section>
+  )
 }
