@@ -1177,13 +1177,147 @@ struct Ref2VaWarmGraphKey {
     lora_ptr: usize,
 }
 
-/// Fixed-VA persistent buffers and captured [`StepGraph`] cached across identical-shape
-/// `denoise_ref2va` requests so warm invokes replay from step 0 with zero warmup/recapture.
+/// Minimum live free VRAM required to retain BOTH `dense` (`slot_namespace = 0`) and `sparse`
+/// (`slot_namespace = 1`) captured [`StepGraph`] slots simultaneously inside
+/// [`Ref2VaWarmGraphState`] (`1 GiB`). Below this floor on tight GPUs, regime switches fall back
+/// to a single slot and evict the inactive regime's graph handles under memory pressure.
+const DUAL_REGIME_GRAPH_MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Attention regime key separating dense steps (e.g. H3 Turbo steps 0..4) from Sol sparse steps
+/// (e.g. H3 Turbo steps 4..8) so switching regimes retains distinct warm `StepGraph` slots instead
+/// of overwriting and recapturing all 50 block graphs on every run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum H3GraphRegime {
+    Dense,
+    Sparse,
+}
+
+impl H3GraphRegime {
+    #[inline]
+    fn from_sparse_flag(sparse_regime: usize) -> Self {
+        if sparse_regime != 0 {
+            Self::Sparse
+        } else {
+            Self::Dense
+        }
+    }
+}
+
+/// Whether the device has enough free VRAM headroom to retain distinct `dense` and `sparse`
+/// `StepGraph` slots simultaneously (always `true` on CPU for offline tests; requires
+/// `>= DUAL_REGIME_GRAPH_MIN_FREE_BYTES` live free VRAM on CUDA).
+#[inline]
+pub(crate) fn should_retain_dual_regime_graphs(
+    is_cuda: bool,
+    free_vram_bytes: Option<u64>,
+) -> bool {
+    if !is_cuda {
+        return true;
+    }
+    free_vram_bytes.is_some_and(|free| free >= DUAL_REGIME_GRAPH_MIN_FREE_BYTES)
+}
+
+/// Dual regime-keyed [`StepGraph`] container (`dense` at `slot_namespace = 0`, optional `sparse`
+/// at `slot_namespace = 1`) sharing one fixed-VA staging state.
+struct H3RegimeStepGraphs {
+    dense: StepGraph,
+    sparse: Option<StepGraph>,
+    enabled: bool,
+}
+
+impl H3RegimeStepGraphs {
+    fn new(enabled: bool) -> Self {
+        Self {
+            dense: StepGraph::with_slot_namespace(enabled, 0),
+            sparse: None,
+            enabled,
+        }
+    }
+
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        self.enabled && self.dense.is_enabled()
+    }
+
+    #[inline]
+    fn has_sparse_slot(&self) -> bool {
+        self.sparse.is_some()
+    }
+
+    fn invalidate_all(&mut self) {
+        self.dense.invalidate_all();
+        if let Some(ref mut sg) = self.sparse {
+            sg.invalidate_all();
+        }
+    }
+
+    fn combined_stats(&self) -> GraphStats {
+        let mut s = self.dense.stats();
+        if let Some(ref sg) = self.sparse {
+            let ss = sg.stats();
+            s.warmups += ss.warmups;
+            s.captures += ss.captures;
+            s.replays += ss.replays;
+            s.invalidations += ss.invalidations;
+            s.eager_runs += ss.eager_runs;
+            s.capture_fallbacks += ss.capture_fallbacks;
+        }
+        s
+    }
+
+    /// Prepare the active slot for `regime` given `allow_dual_slots`:
+    /// - When `allow_dual_slots` is `true`, allocates the dedicated `sparse` slot (`ns = 1`) on
+    ///   the first sparse step while preserving `dense` (`ns = 0`) intact across runs.
+    /// - When `allow_dual_slots` is `false` (tight VRAM / memory pressure), evicts the inactive
+    ///   regime's cached graph handles (syncing CUDA compute stream first) so at most one 50-block
+    ///   `CUgraphExec` set is retained concurrently.
+    fn prepare_for_regime(
+        &mut self,
+        regime: H3GraphRegime,
+        allow_dual_slots: bool,
+        sync_cuda: impl FnOnce(),
+    ) {
+        match regime {
+            H3GraphRegime::Dense => {
+                if !allow_dual_slots
+                    && let Some(mut sg) = self.sparse.take()
+                {
+                    sync_cuda();
+                    sg.invalidate_all();
+                    drop(sg);
+                }
+            }
+            H3GraphRegime::Sparse => {
+                if allow_dual_slots {
+                    if self.sparse.is_none() {
+                        self.sparse = Some(StepGraph::with_slot_namespace(self.enabled, 1));
+                    }
+                } else if self.sparse.is_some() {
+                    sync_cuda();
+                    self.dense.invalidate_all();
+                }
+            }
+        }
+    }
+
+    /// Return the active [`StepGraph`] for `regime` (after calling [`Self::prepare_for_regime`]).
+    #[inline]
+    fn active_mut(&mut self, regime: H3GraphRegime) -> &mut StepGraph {
+        match regime {
+            H3GraphRegime::Dense => &mut self.dense,
+            H3GraphRegime::Sparse => self.sparse.as_mut().unwrap_or(&mut self.dense),
+        }
+    }
+}
+
+/// Fixed-VA persistent buffers and dual regime-keyed captured [`StepGraph`] slots (`dense` +
+/// optional `sparse`) cached across identical-shape `denoise_ref2va` requests so warm invokes
+/// replay BOTH regimes from step 0 with zero regime-switch invalidation.
 ///
-/// Field declaration order is safety-critical: `graph` MUST drop before all persistent tensors so
-/// `cuGraphExecDestroy` always runs before freeing any device VAs baked into the captured graph.
+/// Field declaration order is safety-critical: `graphs` MUST drop before all persistent tensors so
+/// `cuGraphExecDestroy` always runs before freeing any device VAs baked into either captured graph.
 struct Ref2VaWarmGraphState {
-    graph: StepGraph,
+    graphs: H3RegimeStepGraphs,
     key: Ref2VaWarmGraphKey,
     captured_scratch_capacity: usize,
     packed_hidden: Tensor,
@@ -1261,7 +1395,7 @@ impl MinimaxH3Pipeline {
             if self.engine.is_cuda() {
                 let _ = self.engine.sync_compute();
             }
-            st.graph.invalidate_all();
+            st.graphs.invalidate_all();
             drop(st);
         }
     }
@@ -1276,6 +1410,14 @@ impl MinimaxH3Pipeline {
     /// Whether a warm fixed-VA `StepGraph` state is currently cached for `denoise_ref2va`.
     pub fn has_cached_ref2va_graph(&self) -> bool {
         self.warm_ref2va_graph.is_some()
+    }
+
+    /// Whether the cached warm `denoise_ref2va` graph state currently retains distinct `dense` and
+    /// `sparse` `StepGraph` slots simultaneously.
+    pub fn has_dual_regime_ref2va_graphs(&self) -> bool {
+        self.warm_ref2va_graph
+            .as_ref()
+            .is_some_and(|w| w.graphs.has_sparse_slot())
     }
 
     /// Total warm `StepGraph` cache hits across `denoise_ref2va` calls.
@@ -1635,7 +1777,7 @@ impl MinimaxH3Pipeline {
             None
         };
 
-        let mut step_graph = StepGraph::new(self.use_graphs);
+        let mut step_graphs = H3RegimeStepGraphs::new(self.use_graphs);
         let _plan_guard = self.engine.denoise_plan_guard();
         let protected_prefix =
             geom.text_tokens + geom.condition_video_tokens + geom.audio_tokens;
@@ -1742,12 +1884,23 @@ impl MinimaxH3Pipeline {
                 }
             }
 
-            // 3. Execute all 50 main DiT blocks via StreamedBlocks + StepGraph + StepCtx::chunked!
+            // 3. Execute all 50 main DiT blocks via StreamedBlocks + dual-regime StepGraph + StepCtx::chunked!
+            let regime = H3GraphRegime::from_sparse_flag(sparse_regime);
+            let free_vram = self
+                .engine
+                .mem_info()
+                .map(|(used, total)| total.saturating_sub(used));
+            let allow_dual = should_retain_dual_regime_graphs(self.engine.is_cuda(), free_vram);
+            step_graphs.prepare_for_regime(regime, allow_dual, || {
+                if self.engine.is_cuda() {
+                    let _ = self.engine.sync_compute();
+                }
+            });
             let mut active_hidden = packed_hidden.narrow(0, 0, s_r)?;
             self.weights.blocks.for_each_with_geometry(
                 &mut ctx,
                 gh,
-                Some(&mut step_graph),
+                Some(step_graphs.active_mut(regime)),
                 |c, idx, blk| {
                     let adaln_row = match &adaln_block_backing {
                         Some(backing) => Some(backing.narrow(0, idx, 1)?.squeeze(0)?),
@@ -2072,7 +2225,7 @@ impl MinimaxH3Pipeline {
             Some(mut cached)
                 if cached.key == target_key
                     && cached.captured_scratch_capacity == cur_scratch_cap
-                    && cached.graph.is_enabled() == self.use_graphs =>
+                    && cached.graphs.is_enabled() == self.use_graphs =>
             {
                 self.ref2va_graph_cache_hits += 1;
                 cached.refresh_rope(&ctx, plan, &cfg, rotary_dim)?;
@@ -2084,7 +2237,7 @@ impl MinimaxH3Pipeline {
                     if self.engine.is_cuda() {
                         let _ = self.engine.sync_compute();
                     }
-                    stale.graph.invalidate_all();
+                    stale.graphs.invalidate_all();
                     drop(stale);
                 }
                 Ref2VaWarmGraphState::allocate(
@@ -2100,7 +2253,7 @@ impl MinimaxH3Pipeline {
                 )?
             }
         };
-        let stats_before = warm.graph.stats();
+        let stats_before = warm.graphs.combined_stats();
         let mut warm_slot = Some(warm);
 
         let mut cond_video = upload_runs_bf16(
@@ -2209,7 +2362,7 @@ impl MinimaxH3Pipeline {
                             if self.engine.is_cuda() {
                                 let _ = self.engine.sync_compute();
                             }
-                            old_warm.graph.invalidate_all();
+                            old_warm.graphs.invalidate_all();
                             drop(old_warm);
                         }
                         warm_slot = Some(Ref2VaWarmGraphState::allocate(
@@ -2463,15 +2616,28 @@ impl MinimaxH3Pipeline {
                     }
                 }
 
-                // 3. Execute all 50 main DiT blocks via StreamedBlocks + cached StepGraph + StepCtx::chunked!
+                // 3. Execute all 50 main DiT blocks via StreamedBlocks + dual-regime cached StepGraph + StepCtx::chunked!
+                let regime = H3GraphRegime::from_sparse_flag(sparse_regime);
+                let free_vram = self
+                    .engine
+                    .mem_info()
+                    .map(|(used, total)| total.saturating_sub(used));
+                let allow_dual =
+                    should_retain_dual_regime_graphs(self.engine.is_cuda(), free_vram);
+                warm.graphs.prepare_for_regime(regime, allow_dual, || {
+                    if self.engine.is_cuda() {
+                        let _ = self.engine.sync_compute();
+                    }
+                });
                 let mut active_hidden = warm.packed_hidden.narrow(0, 0, stage.s_len)?;
                 let adaln_backing_ref = warm.adaln_block_backing.as_ref();
                 let rope_local_ref = &warm.rope_local;
                 let ulysses_bufs_ref = warm.ulysses_bufs.as_ref();
+                let active_graph = warm.graphs.active_mut(regime);
                 self.weights.blocks.for_each_with_geometry(
                     &mut ctx,
                     gh,
-                    Some(&mut warm.graph),
+                    Some(active_graph),
                     |c, idx, blk| {
                         let adaln_row = match adaln_backing_ref {
                             Some(backing) => Some(backing.narrow(0, idx, 1)?.squeeze(0)?),
@@ -2612,7 +2778,7 @@ impl MinimaxH3Pipeline {
                 if self.engine.is_cuda() {
                     let _ = self.engine.sync_compute();
                 }
-                warm.graph.invalidate_all();
+                warm.graphs.invalidate_all();
                 drop(warm);
             }
             return Err(err);
@@ -2621,7 +2787,7 @@ impl MinimaxH3Pipeline {
         let mut warm = warm_slot
             .take()
             .expect("warm Ref2VaWarmGraphState populated after loop");
-        let stats_after = warm.graph.stats();
+        let stats_after = warm.graphs.combined_stats();
         self.last_ref2va_graph_stats = if graph_rebuilds == 0 {
             let mut delta = GraphStats::default();
             delta.warmups = stats_after.warmups.saturating_sub(stats_before.warmups);
@@ -2668,7 +2834,7 @@ impl MinimaxH3Pipeline {
             if self.engine.is_cuda() {
                 let _ = self.engine.sync_compute();
             }
-            warm.graph.invalidate_all();
+            warm.graphs.invalidate_all();
             drop(warm);
         }
 
@@ -3065,7 +3231,7 @@ impl Ref2VaWarmGraphState {
         };
 
         Ok(Self {
-            graph: StepGraph::new(key.use_graphs),
+            graphs: H3RegimeStepGraphs::new(key.use_graphs),
             key,
             captured_scratch_capacity,
             packed_hidden,
@@ -4341,5 +4507,100 @@ mod tests {
         // `set_adaln_tables(None)` on already-None tables is also a no-op.
         pipe.set_adaln_tables(None);
         assert!(pipe.cached_ctx.is_some());
+    }
+
+    #[test]
+    fn dual_regime_warm_graph_slots_preserve_dense_and_sparse_across_runs_and_evict_under_pressure() {
+        use strassen::graph::GraphKey;
+
+        // 1. Headroom policy: CPU always allows dual slots; CUDA requires >= 1 GiB free VRAM.
+        assert!(should_retain_dual_regime_graphs(false, None));
+        assert!(should_retain_dual_regime_graphs(false, Some(0)));
+        assert!(should_retain_dual_regime_graphs(
+            true,
+            Some(DUAL_REGIME_GRAPH_MIN_FREE_BYTES)
+        ));
+        assert!(should_retain_dual_regime_graphs(
+            true,
+            Some(8 * DUAL_REGIME_GRAPH_MIN_FREE_BYTES)
+        ));
+        assert!(!should_retain_dual_regime_graphs(
+            true,
+            Some(DUAL_REGIME_GRAPH_MIN_FREE_BYTES - 1)
+        ));
+        assert!(!should_retain_dual_regime_graphs(true, None));
+
+        let engine = Engine::cpu(SmArch::Sm90);
+        let mut ctx = StepCtx::with_engine(engine, 1024 * 1024).unwrap();
+        let mut graphs = H3RegimeStepGraphs::new(true);
+        let num_blocks = 4usize;
+        let dense_gh = 0x1111_u64;
+        let sparse_gh = 0x2222_u64;
+
+        let run_regime_step = |graphs: &mut H3RegimeStepGraphs,
+                                   ctx: &mut StepCtx,
+                                   regime: H3GraphRegime,
+                                   gh: u64,
+                                   allow_dual: bool,
+                                   syncs: &mut usize| {
+            ctx.begin_step();
+            graphs.prepare_for_regime(regime, allow_dual, || *syncs += 1);
+            let active = graphs.active_mut(regime);
+            for blk in 0..num_blocks {
+                let _ = active
+                    .run(ctx, GraphKey::new(blk, 0, gh), |_c| Ok(()))
+                    .unwrap();
+            }
+        };
+
+        let mut syncs = 0usize;
+        // Run 1: 4 dense steps (0..4) followed by 4 sparse steps (4..8) with ample headroom.
+        for _ in 0..4 {
+            run_regime_step(&mut graphs, &mut ctx, H3GraphRegime::Dense, dense_gh, true, &mut syncs);
+        }
+        assert!(!graphs.has_sparse_slot());
+        for _ in 0..4 {
+            run_regime_step(&mut graphs, &mut ctx, H3GraphRegime::Sparse, sparse_gh, true, &mut syncs);
+        }
+        assert!(graphs.has_sparse_slot());
+        assert_eq!(graphs.dense.slot_namespace(), 0);
+        assert_eq!(graphs.sparse.as_ref().unwrap().slot_namespace(), 1);
+        let st1 = graphs.combined_stats();
+        assert_eq!(st1.warmups, (2 * num_blocks) as u64);
+        assert_eq!(st1.captures, (2 * num_blocks) as u64);
+        assert_eq!(st1.replays, (4 * num_blocks) as u64);
+        assert_eq!(
+            st1.invalidations, 0,
+            "switching dense -> sparse with headroom must NOT invalidate dense graphs"
+        );
+
+        // Run 2 (follow-up warm run!): BOTH dense (0..4) and sparse (4..8) replay from step 0 with
+        // ZERO warmups, ZERO captures, and ZERO invalidations!
+        for _ in 0..4 {
+            run_regime_step(&mut graphs, &mut ctx, H3GraphRegime::Dense, dense_gh, true, &mut syncs);
+        }
+        for _ in 0..4 {
+            run_regime_step(&mut graphs, &mut ctx, H3GraphRegime::Sparse, sparse_gh, true, &mut syncs);
+        }
+        let st2 = graphs.combined_stats();
+        assert_eq!(st2.warmups, st1.warmups, "Run 2 must have 0 warmups");
+        assert_eq!(st2.captures, st1.captures, "Run 2 must have 0 captures");
+        assert_eq!(st2.invalidations, 0, "Run 2 must have 0 invalidations");
+        assert_eq!(
+            st2.replays - st1.replays,
+            (8 * num_blocks) as u64,
+            "Run 2 must replay all 8 steps across both dense and sparse regimes"
+        );
+        assert_eq!(syncs, 0);
+
+        // Memory pressure arriving on Run 3 cleanly drops the inactive sparse slot before dense.
+        run_regime_step(&mut graphs, &mut ctx, H3GraphRegime::Dense, dense_gh, false, &mut syncs);
+        assert!(!graphs.has_sparse_slot());
+        assert_eq!(syncs, 1);
+
+        // Tight-VRAM single-slot fallback when entering sparse with `!allow_dual`: never allocates
+        // a second sparse slot.
+        run_regime_step(&mut graphs, &mut ctx, H3GraphRegime::Sparse, sparse_gh, false, &mut syncs);
+        assert!(!graphs.has_sparse_slot());
     }
 }

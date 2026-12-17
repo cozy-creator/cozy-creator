@@ -45,6 +45,8 @@ use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
 use crate::nccl_ffi::{NcclDataType, NcclWorld};
 #[cfg(feature = "cuda")]
+use crate::models::BlockGroupKind;
+#[cfg(feature = "cuda")]
 use crate::raw_weights::varena_bind::{ActiveRegionPin, BoundBlockRegion};
 #[cfg(feature = "cuda")]
 use crate::v1::graph::CaptureSegmentError;
@@ -93,6 +95,98 @@ pub(crate) fn vmm_round_up(bytes: usize, granularity: usize) -> Option<usize> {
     } else {
         bytes.checked_add(granularity - rem)
     }
+}
+
+/// Maximum physical bytes targeted per deficit-eviction batch before re-checking live free VRAM
+/// (`2 GiB`). Amortizes batched D2H pinned capture into one `stream_synchronize` per batch while
+/// stopping as soon as the caller's live headroom shortfall is satisfied.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+const VMM_DEFICIT_EVICT_BATCH_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Eviction candidate metadata for deficit-sized per-engine VMM weight reclamation.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VmmEvictCandidate {
+    pub index: usize,
+    pub region_id: u64,
+    pub name: String,
+    pub is_pinned_shared: bool,
+    pub has_host_backing: bool,
+    pub resident_bytes: usize,
+}
+
+/// Parse a trailing numeric block index from a region name (e.g. `"blocks.49"` -> `Some(49)`,
+/// `"layers.43"` -> `Some(43)`, `"pinned_shared"` -> `None`).
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) fn parse_trailing_block_index(name: &str) -> Option<usize> {
+    let tail = name.rsplit(['.', '_', '-', '/']).next()?;
+    if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    tail.parse::<usize>().ok()
+}
+
+/// Sort resident VMM weight regions in deficit-eviction priority order (best victim first):
+/// 1. `StreamedBlock` before `PinnedShared` (keep shared embedders/final heads resident).
+/// 2. Already host-backed (pinned or packed) before unpinned Direct-backed regions (0 D2H / 0 disk).
+/// 3. Farthest-next-use / highest trailing block index first (`blocks.49` before `blocks.0`),
+///    so early blocks run at full VRAM speed while `varena` prefetches evicted late blocks behind
+///    compute.
+/// 4. Highest `region_id` (later registered) then descending `name` as deterministic tie-breakers.
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) fn sort_vmm_evict_candidates(candidates: &mut [VmmEvictCandidate]) {
+    candidates.sort_by(|a, b| {
+        a.is_pinned_shared
+            .cmp(&b.is_pinned_shared)
+            .then_with(|| b.has_host_backing.cmp(&a.has_host_backing))
+            .then_with(|| {
+                parse_trailing_block_index(&b.name).cmp(&parse_trailing_block_index(&a.name))
+            })
+            .then_with(|| b.region_id.cmp(&a.region_id))
+            .then_with(|| b.name.cmp(&a.name))
+    });
+}
+
+/// Execute deficit-sized batched eviction over prioritized `candidates`, calling
+/// `remaining_shortfall(total_freed)` before every batch (so callers can re-check live free VRAM
+/// between batches) and stopping as soon as `remaining_shortfall(total_freed) == 0` or all
+/// candidates are exhausted.
+///
+/// Returning `usize::MAX` from `remaining_shortfall` evicts all remaining candidates in a single
+/// batch (preserving single-sync D2H capture for full sibling demotions).
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) fn run_deficit_eviction_batches(
+    candidates: &[VmmEvictCandidate],
+    mut remaining_shortfall: impl FnMut(usize) -> usize,
+    mut evict_batch: impl FnMut(&[VmmEvictCandidate]) -> usize,
+) -> usize {
+    let mut cursor = 0usize;
+    let mut total_freed = 0usize;
+    while cursor < candidates.len() {
+        let rem = remaining_shortfall(total_freed);
+        if rem == 0 {
+            break;
+        }
+        let end = if rem == usize::MAX {
+            candidates.len()
+        } else {
+            let batch_goal = rem.min(VMM_DEFICIT_EVICT_BATCH_MAX_BYTES);
+            let mut batch_bytes = 0usize;
+            let mut idx = cursor;
+            while idx < candidates.len() {
+                batch_bytes = batch_bytes.saturating_add(candidates[idx].resident_bytes);
+                idx += 1;
+                if batch_bytes >= batch_goal {
+                    break;
+                }
+            }
+            idx
+        };
+        let freed = evict_batch(&candidates[cursor..end]);
+        total_freed = total_freed.saturating_add(freed);
+        cursor = end;
+    }
+    total_freed
 }
 
 /// Low-level VMM page operations for deterministic CPU unit tests (`MockVmmOps`), keeping 100%
@@ -1661,6 +1755,41 @@ impl Engine {
     /// re-promoting this model reloads over PCIe into identical VAs with zero graph recapture.
     /// Returns exact physical bytes released (`0` on CPU / Metal).
     pub fn reclaim_own_vmm_weights(&self) -> usize {
+        self.reclaim_own_vmm_weights_deficit(|_| usize::MAX)
+    }
+
+    /// Deficit-sized per-engine VMM weight reclaim stopping once at least `target_bytes` of
+    /// physical VRAM have been reclaimed (leaving early / already-resident blocks warm in VRAM).
+    ///
+    /// Returns exact physical bytes released (`0` on CPU / Metal or when `target_bytes == 0`).
+    pub fn reclaim_own_vmm_weights_up_to(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 {
+            return 0;
+        }
+        self.reclaim_own_vmm_weights_deficit(|freed| target_bytes.saturating_sub(freed))
+    }
+
+    /// Deficit-sized per-engine VMM weight reclaim driven by a caller-provided
+    /// `remaining_shortfall(freed_so_far)` callback (which may re-query live free VRAM between
+    /// eviction batches).
+    ///
+    /// Prioritizes victims in eviction-friendly order:
+    /// 1. `StreamedBlock` before `PinnedShared` (preserving shared embedders/norms/final heads),
+    /// 2. Already host-backed (pinned or packed) regions before unpinned Direct-backed regions,
+    /// 3. Farthest-next-use / highest trailing block index first (e.g. `blocks.49` before
+    ///    `blocks.0`) so early blocks run at full VRAM speed while `varena` prefetches late blocks.
+    ///
+    /// Batched D2H pinned capture (Trigger 2) runs ONLY for the evicted batch, stopping as soon as
+    /// `remaining_shortfall(freed_so_far) == 0`. Returning `usize::MAX` performs a full single-batch
+    /// reclaim of all regions owned by this engine (identical to [`Self::reclaim_own_vmm_weights`]).
+    pub fn reclaim_own_vmm_weights_deficit(
+        &self,
+        mut remaining_shortfall: impl FnMut(usize) -> usize,
+    ) -> usize {
+        let initial_shortfall = remaining_shortfall(0);
+        if initial_shortfall == 0 {
+            return 0;
+        }
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(cuda) = &self.backend {
             let _ctx = cuda.driver.push_context(cuda.context).ok();
@@ -1676,94 +1805,156 @@ impl Engine {
                     .unwrap_or_else(|e| e.into_inner());
                 map.values().cloned().collect()
             };
-            let region_ids: Vec<u64> = bounds
-                .iter()
-                .filter_map(|bound| bound.varena_region().map(|r| r.id()))
-                .collect();
-            if region_ids.is_empty() {
+            if bounds.is_empty() {
                 return 0;
             }
 
-            // Trigger 2 (Fast D2H Capture before demotion): for resident Direct-backed VMM
-            // regions that do not yet hold a cached pinned slab, copy them from VRAM -> pinned
-            // host RAM via a single batched `cuMemcpyDtoHAsync_v2` pass on `copy_stream` (one
-            // `stream_synchronize` across the batch), gated strictly by GlobalPinnedHostBudget
-            // AND live `host::admission >= alloc_len + 6 GiB`. Any decline/OOM skips cleanly for
-            // remaining regions — never failing the demotion!
-            let pinned_budget = crate::raw_weights::global_pinned_host_budget();
-            let mut batch = PinnedDtoHBatch::new(Arc::clone(&cuda.driver), cuda.copy_stream);
-            for bound in &bounds {
-                let Some(alloc_len) = bound.needs_pinned_host_capture() else {
+            let full_reclaim = initial_shortfall == usize::MAX;
+            let mut candidates: Vec<VmmEvictCandidate> = Vec::with_capacity(bounds.len());
+            for (index, bound) in bounds.iter().enumerate() {
+                let Some(region) = bound.varena_region() else {
                     continue;
                 };
-                if bound.try_attach_existing_pool_pinned() {
-                    continue;
-                }
-                if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
-                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
-                        alloc_len,
-                        bound.pinned_owner_tag(),
-                    );
-                    if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
-                        break;
-                    }
-                }
-                if pinned_budget.remaining_bytes() < alloc_len {
-                    let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
-                        alloc_len,
-                        bound.pinned_owner_tag(),
-                    );
-                }
-                let Some(pin) = bound.begin_d2h_capture_pin(cuda.copy_stream) else {
-                    continue;
+                let is_resident = region.is_resident().unwrap_or(false);
+                let holds = region.holds_contents();
+                let resident_bytes = if is_resident {
+                    region.allocated_bytes()
+                } else if holds {
+                    region.allocated_bytes().max(bound.layout.aligned_bytes as usize)
+                } else {
+                    0
                 };
-                match batch.alloc_and_enqueue_budgeted(
-                    bound.stable_va,
-                    alloc_len,
-                    pinned_budget,
-                    (Arc::clone(bound), pin),
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        // Budget or host-RAM safety floor reached; stop capturing further blocks.
-                        break;
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            region = %bound.layout.name,
-                            error = %err,
-                            "skipping remaining D2H pinned captures on demotion"
-                        );
-                        break;
-                    }
+                if !full_reclaim && resident_bytes == 0 {
+                    continue;
                 }
-            }
-            if !batch.is_empty() {
-                match batch.finish() {
-                    Ok(captured) => {
-                        let captured_regions = captured.len();
-                        let mut captured_bytes = 0usize;
-                        for (buf, (bound, pin)) in captured {
-                            captured_bytes = captured_bytes.saturating_add(buf.len());
-                            bound.attach_captured_pinned_buf(buf);
-                            drop(pin);
-                        }
-                        tracing::debug!(
-                            captured_regions,
-                            captured_mib = captured_bytes / (1024 * 1024),
-                            "captured demoted VMM weight regions into pinned host RAM via batched D2H"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            error = %err,
-                            "batched D2H pinned capture sync failed; continuing VMM reclaim"
-                        );
-                    }
+                if bound.needs_pinned_host_capture().is_some() {
+                    let _ = bound.try_attach_existing_pool_pinned();
                 }
+                candidates.push(VmmEvictCandidate {
+                    index,
+                    region_id: region.id(),
+                    name: bound.layout.name.clone(),
+                    is_pinned_shared: bound.layout.kind == BlockGroupKind::PinnedShared,
+                    has_host_backing: bound.needs_pinned_host_capture().is_none(),
+                    resident_bytes,
+                });
             }
+            if candidates.is_empty() {
+                return 0;
+            }
+            sort_vmm_evict_candidates(&mut candidates);
 
-            return varena::reclaim_regions(cuda.device, &region_ids, true).unwrap_or(0);
+            let total_candidates = candidates.len();
+            let mut evicted_regions = 0usize;
+            let pinned_budget = crate::raw_weights::global_pinned_host_budget();
+            let mut first_batch = true;
+            let total_released = run_deficit_eviction_batches(
+                &candidates,
+                |freed| {
+                    if first_batch {
+                        first_batch = false;
+                        initial_shortfall
+                    } else if full_reclaim {
+                        usize::MAX
+                    } else {
+                        remaining_shortfall(freed)
+                    }
+                },
+                |batch_candidates| {
+                    // Trigger 2 (Fast D2H Capture before demotion): for resident Direct-backed VMM
+                    // regions in THIS batch that do not yet hold a cached pinned slab, copy them
+                    // from VRAM -> pinned host RAM via one batched `cuMemcpyDtoHAsync_v2` pass on
+                    // `copy_stream` (one `stream_synchronize` per batch), gated strictly by
+                    // GlobalPinnedHostBudget AND live `host::admission >= alloc_len + 6 GiB`.
+                    let batch_ids: Vec<u64> =
+                        batch_candidates.iter().map(|c| c.region_id).collect();
+                    let mut batch = PinnedDtoHBatch::new(Arc::clone(&cuda.driver), cuda.copy_stream);
+                    for cand in batch_candidates {
+                        let bound = &bounds[cand.index];
+                        let Some(alloc_len) = bound.needs_pinned_host_capture() else {
+                            continue;
+                        };
+                        if bound.try_attach_existing_pool_pinned() {
+                            continue;
+                        }
+                        if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
+                            let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
+                                alloc_len,
+                                bound.pinned_owner_tag(),
+                            );
+                            if !crate::raw_weights::live_host_admission_allows_pin(alloc_len) {
+                                break;
+                            }
+                        }
+                        if pinned_budget.remaining_bytes() < alloc_len {
+                            let _ = crate::raw_weights::evict_pinned_host_slabs_to_fit_excluding(
+                                alloc_len,
+                                bound.pinned_owner_tag(),
+                            );
+                        }
+                        let Some(pin) = bound.begin_d2h_capture_pin(cuda.copy_stream) else {
+                            continue;
+                        };
+                        match batch.alloc_and_enqueue_budgeted(
+                            bound.stable_va,
+                            alloc_len,
+                            pinned_budget,
+                            (Arc::clone(bound), pin),
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                // Budget or host-RAM safety floor reached; stop capturing further blocks.
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    region = %bound.layout.name,
+                                    error = %err,
+                                    "skipping remaining D2H pinned captures on demotion"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    if !batch.is_empty() {
+                        match batch.finish() {
+                            Ok(captured) => {
+                                let captured_regions = captured.len();
+                                let mut captured_bytes = 0usize;
+                                for (buf, (bound, pin)) in captured {
+                                    captured_bytes = captured_bytes.saturating_add(buf.len());
+                                    bound.attach_captured_pinned_buf(buf);
+                                    drop(pin);
+                                }
+                                tracing::debug!(
+                                    captured_regions,
+                                    captured_mib = captured_bytes / (1024 * 1024),
+                                    "captured demoted VMM weight regions into pinned host RAM via batched D2H"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "batched D2H pinned capture sync failed; continuing VMM reclaim"
+                                );
+                            }
+                        }
+                    }
+                    evicted_regions = evicted_regions.saturating_add(batch_ids.len());
+                    varena::reclaim_regions(cuda.device, &batch_ids, true).unwrap_or(0)
+                },
+            );
+            if !full_reclaim && evicted_regions > 0 {
+                tracing::debug!(
+                    evicted_regions,
+                    retained_regions = total_candidates.saturating_sub(evicted_regions),
+                    total_candidates,
+                    reclaimed_mib = total_released >> 20,
+                    target_mib = initial_shortfall >> 20,
+                    "deficit-sized VMM weight reclaim stopped early after meeting headroom shortfall"
+                );
+            }
+            return total_released;
         }
         0
     }
@@ -5653,5 +5844,126 @@ mod tests {
         drop(b2);
         cache.clear();
         assert_eq!(pool.used_bytes(), 0);
+    }
+
+    #[test]
+    fn deficit_vmm_eviction_prioritizes_backed_farthest_blocks_and_stops_at_shortfall() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+
+        assert_eq!(parse_trailing_block_index("blocks.49"), Some(49));
+        assert_eq!(parse_trailing_block_index("layers.0"), Some(0));
+        assert_eq!(parse_trailing_block_index("pinned_shared"), None);
+
+        // Simulate P-H3 Image's 89 resident regions (~24,030 MiB): 1 PinnedShared + 88 blocks
+        // (each 270 MiB). Blocks 0..44 are unpinned Direct; blocks 44..88 already have pinned host
+        // backing. A 5 GiB shortfall must evict ONLY ~19 already-backed late blocks, keeping
+        // early blocks and `pinned_shared` warm in VRAM!
+        let mut candidates = Vec::with_capacity(89);
+        candidates.push(VmmEvictCandidate {
+            index: 0,
+            region_id: 1,
+            name: "pinned_shared".into(),
+            is_pinned_shared: true,
+            has_host_backing: true,
+            resident_bytes: 270 * MIB,
+        });
+        for b in 0..88usize {
+            candidates.push(VmmEvictCandidate {
+                index: b + 1,
+                region_id: (b + 2) as u64,
+                name: format!("blocks.{b}"),
+                is_pinned_shared: false,
+                has_host_backing: b >= 44,
+                resident_bytes: 270 * MIB,
+            });
+        }
+        sort_vmm_evict_candidates(&mut candidates);
+
+        // Ordering invariants:
+        // - First victim: already-backed farthest-next-use block (`blocks.87`)
+        // - Then already-backed blocks descending down to `blocks.44`
+        // - Then unpinned blocks descending (`blocks.43` down to `blocks.0`)
+        // - Last victim: `pinned_shared`
+        assert_eq!(candidates[0].name, "blocks.87");
+        assert_eq!(candidates[43].name, "blocks.44");
+        assert_eq!(candidates[44].name, "blocks.43");
+        assert_eq!(candidates[87].name, "blocks.0");
+        assert_eq!(candidates[88].name, "pinned_shared");
+
+        let shortfall = 5 * GIB;
+        let mut evicted_names = Vec::new();
+        let mut batch_count = 0usize;
+        let freed = run_deficit_eviction_batches(
+            &candidates,
+            |so_far| shortfall.saturating_sub(so_far),
+            |batch| {
+                batch_count += 1;
+                let mut b_freed = 0usize;
+                for c in batch {
+                    evicted_names.push(c.name.clone());
+                    b_freed += c.resident_bytes;
+                }
+                b_freed
+            },
+        );
+        assert!(
+            freed >= shortfall,
+            "deficit reclaim must satisfy 5 GiB shortfall, got {} MiB",
+            freed >> 20
+        );
+        assert!(
+            batch_count >= 2,
+            "5 GiB deficit must run in bounded <=2 GiB batches so live VRAM is rechecked between batches"
+        );
+        // 5 GiB = 5120 MiB; 5120 / 270 = 18.96 -> 19 or 20 regions (far fewer than all 89!).
+        assert!(
+            evicted_names.len() <= 21,
+            "deficit reclaim must stop near 5 GiB (~19–21 regions), evicted {} of 89",
+            evicted_names.len()
+        );
+        assert_eq!(evicted_names[0], "blocks.87");
+        assert!(
+            !evicted_names.iter().any(|n| n == "blocks.0" || n == "pinned_shared"),
+            "early blocks and pinned_shared must stay resident"
+        );
+
+        // External VRAM relief arriving after batch 1 stops eviction immediately on recheck.
+        let mut external_batches = 0usize;
+        let freed_ext = run_deficit_eviction_batches(
+            &candidates,
+            |so_far| if so_far == 0 { 6 * GIB } else { 0 },
+            |batch| {
+                external_batches += 1;
+                batch.iter().map(|c| c.resident_bytes).sum()
+            },
+        );
+        assert_eq!(external_batches, 1);
+        assert!(freed_ext < 3 * GIB);
+
+        // Zero shortfall performs 0 batches; `usize::MAX` evicts all 89 regions in 1 single batch.
+        assert_eq!(
+            run_deficit_eviction_batches(&candidates, |_| 0, |_| panic!("must not evict")),
+            0
+        );
+        let mut full_batches = 0usize;
+        let mut full_evicted = 0usize;
+        let full_freed = run_deficit_eviction_batches(
+            &candidates,
+            |_| usize::MAX,
+            |batch| {
+                full_batches += 1;
+                full_evicted += batch.len();
+                batch.iter().map(|c| c.resident_bytes).sum()
+            },
+        );
+        assert_eq!(full_batches, 1);
+        assert_eq!(full_evicted, 89);
+        assert_eq!(full_freed, 89 * 270 * MIB);
+
+        // CPU Engine safely returns 0 on deficit APIs.
+        let cpu = Engine::cpu(SmArch::Sm90);
+        assert_eq!(cpu.reclaim_own_vmm_weights_up_to(0), 0);
+        assert_eq!(cpu.reclaim_own_vmm_weights_up_to(5 * GIB), 0);
     }
 }

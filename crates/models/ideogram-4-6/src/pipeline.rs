@@ -22,8 +22,8 @@ use crate::config::{
     IDEOGRAM46_DEFAULT_ALPHA, IDEOGRAM46_DEFAULT_MU, IDEOGRAM46_DEFAULT_STD,
     IDEOGRAM46_DEFAULT_STEPS, IDEOGRAM46_LATENT_SCALE, IDEOGRAM46_LATENT_SHIFT,
     IDEOGRAM46_MAX_REFERENCE_TOKENS, IDEOGRAM46_PATCH_SIZE, IDEOGRAM46_PIXEL_STRIDE,
-    IDEOGRAM46_REF_IN_CHANNELS, IDEOGRAM46_REF_PATCH_SIZE, IDEOGRAM46_REF_PIXEL_STRIDE,
-    IDEOGRAM46_VAE_CHANNELS, check_image_size, snap_reference_size, v4_6_turbo_12_timesteps,
+    IDEOGRAM46_REF_IN_CHANNELS, IDEOGRAM46_REF_PATCH_SIZE, IDEOGRAM46_VAE_CHANNELS,
+    check_image_size, snap_reference_size, snapped_reference_tokens, v4_6_turbo_12_timesteps,
 };
 use crate::dit::{
     Ideogram46PrecomputedCond, Ideogram46Transformer, build_ideogram46_mrope,
@@ -523,8 +523,7 @@ impl Ideogram46Pipeline {
         for (i, img) in images.iter().enumerate() {
             let (sw, sh) = snap_reference_size(img.width as u32, img.height as u32);
             check_image_size(&format!("reference image {i}"), sw, sh)?;
-            total_tokens +=
-                ((sw / IDEOGRAM46_REF_PIXEL_STRIDE) as usize) * ((sh / IDEOGRAM46_REF_PIXEL_STRIDE) as usize);
+            total_tokens += snapped_reference_tokens(sw, sh) as usize;
             snapped_sizes.push((sw, sh));
         }
         if total_tokens > IDEOGRAM46_MAX_REFERENCE_TOKENS {

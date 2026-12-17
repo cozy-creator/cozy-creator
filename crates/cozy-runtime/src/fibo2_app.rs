@@ -1067,6 +1067,7 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
         });
     }
 
+    let gstats = pipeline.last_graph_stats();
     tracing::info!(
         request_id,
         width = effective_w,
@@ -1075,6 +1076,14 @@ pub(crate) fn execute_fibo2_with_pipeline<W: Write + Send + ?Sized>(
         steps = params.steps,
         guidance = params.guidance_scale,
         refs = edit_images.len(),
+        prompt_tokens = cond.prompt.seq_len,
+        token_bucketing = pipeline.token_bucketing_active(),
+        graph_cache_hits = pipeline.graph_cache_hits(),
+        graph_cache_misses = pipeline.graph_cache_misses(),
+        graph_warmups = gstats.warmups,
+        graph_captures = gstats.captures,
+        graph_replays = gstats.replays,
+        graph_invalidations = gstats.invalidations,
         elapsed_ms = t_start.elapsed().as_millis() as u64,
         "fibo-2 generation complete"
     );

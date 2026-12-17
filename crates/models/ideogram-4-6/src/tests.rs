@@ -24,8 +24,8 @@ use crate::{
     ideogram46_compute_mrope_cos_sin, ideogram46_format_prompt, ideogram46_patchify_ref_norm_f32,
     ideogram46_sequence_position_ids, ideogram46_sinusoidal_embedding_f32, ideogram46_tensor_lane,
     ideogram46_tokens_to_flux2_bf16, ideogram46_unpatchify_denorm_f32,
-    looks_like_ideogram46_component, ndtri_f64, snap_reference_size, v4_6_turbo_12_timesteps,
-    verify_manifest_bijection, verify_manifest_bijection_fused,
+    looks_like_ideogram46_component, ndtri_f64, snap_reference_size, snapped_reference_tokens,
+    v4_6_turbo_12_timesteps, verify_manifest_bijection, verify_manifest_bijection_fused,
 };
 
 const IDEOGRAM46_FAMILY_JSON: &str = include_str!("../../../tensorfs/families/ideogram-4-6.json");
@@ -741,6 +741,9 @@ fn snap_reference_size_and_architecture_smoke() {
     assert_eq!(snap_reference_size(1024, 1024), (1024, 1024));
     assert_eq!(snap_reference_size(1000, 1000), (992, 992));
     assert_eq!(snap_reference_size(8192, 8192), (4096, 4096));
+    assert_eq!(snapped_reference_tokens(1024, 1024), 1024);
+    assert_eq!(snapped_reference_tokens(1000, 1000), 961);
+    assert_eq!(snapped_reference_tokens(8192, 8192), 16384);
 
     let model = Ideogram46Model::dev();
     let geom = DenoiseGeometry::image_1024();

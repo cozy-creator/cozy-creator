@@ -481,6 +481,30 @@ impl Fibo2Attention {
         step_idx: usize,
         total_steps: usize,
     ) -> Result<Tensor> {
+        self.forward_with_bias(
+            ctx,
+            hidden,
+            encoder_hidden,
+            rope,
+            None,
+            layer_idx,
+            step_idx,
+            total_steps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_bias(
+        &self,
+        ctx: &StepCtx,
+        hidden: &Tensor,
+        encoder_hidden: Option<&Tensor>,
+        rope: Option<&RopeTable>,
+        row_bias: Option<&Tensor>,
+        layer_idx: usize,
+        step_idx: usize,
+        total_steps: usize,
+    ) -> Result<Tensor> {
         let (b, sq, _d) = (hidden.dim(0)?, hidden.dim(1)?, hidden.dim(2)?);
         let kv_src = encoder_hidden.unwrap_or(hidden);
         let sk = kv_src.dim(1)?;
@@ -521,10 +545,13 @@ impl Fibo2Attention {
             k = self.norm_k.forward(ctx, &k)?;
         }
 
-        let spec = AttnSpec::new()
+        let mut spec = AttnSpec::new()
             .with_layer(layer_idx)
             .with_step(step_idx)
             .with_total_steps(total_steps);
+        if let Some(bias) = row_bias {
+            spec = spec.with_row_bias(bias);
+        }
         let attn_out = Attention::new(self.heads, self.head_dim)
             .forward(ctx, &q, &k, &v, spec)?
             .view([b, sq, self.heads * self.head_dim])?;
@@ -987,6 +1014,7 @@ impl Fibo2TransformerBlock {
         noisy_parts: &[Tensor; 4],
         clean_parts: Option<&[Tensor; 4]>,
         text_bundle: Option<&Tensor>,
+        text_bias: Option<&Tensor>,
         layer_idx: usize,
         step_idx: usize,
         total_steps: usize,
@@ -1035,11 +1063,12 @@ impl Fibo2TransformerBlock {
                     ))
                 })?;
                 let cn1 = inj.cross_attn_norm1.forward(s, x)?;
-                let ca = inj.cross_attention.forward(
+                let ca = inj.cross_attention.forward_with_bias(
                     s,
                     &cn1,
                     Some(bundle),
                     None,
+                    text_bias,
                     layer_idx,
                     step_idx,
                     total_steps,
@@ -1117,6 +1146,7 @@ impl Fibo2TransformerBlock {
                 &noisy_parts,
                 clean_parts.as_ref(),
                 text_bundle,
+                None,
                 layer_idx,
                 step_idx,
                 total_steps,
@@ -1178,16 +1208,25 @@ pub struct Fibo2Pinned {
     pub final_layer: Fibo2FinalLayer,
 }
 
+/// Additive logit bias applied to padded tail tokens in bucketed cross-injection attention
+/// (`exp(-1e9) == 0.0` in exact IEEE 754 FP32/BF16 with zero NaN risk in cuDNN Flash SDPA).
+pub const FIBO2_TEXT_PAD_LOGIT_BIAS: f32 = -1.0e9_f32;
+
 /// Precomputed prompt conditioning (persistent gist tokens + injection bundles `[1..=5]`) so the
 /// 2-layer Perceiver Resampler runs ONCE per prompt instead of once per denoising step.
 pub struct Fibo2PrecomputedText {
     /// Persistent gist tokens `[B, num_gist_tokens, dim]`.
     pub gist: Tensor,
-    /// Number of gist tokens computed via [`compute_gist_count`].
+    /// Number of gist tokens computed via [`compute_gist_count`] from the unpadded prompt length.
     pub num_gist_tokens: usize,
-    /// Persistent text bundles for sparse injection layers (`[B, S_txt, cap_feat_dim]` each,
+    /// Persistent text bundles for sparse injection layers (`[B, S_bucket, cap_feat_dim]` each,
     /// ordered to match `config.injection_layer_ids`).
     pub injection_bundles: Vec<Tensor>,
+    /// Optional additive attention logit mask `[1, 1, 1, S_bucket]` (`F32`, `0.0` for valid prompt
+    /// tokens `0..actual_text_len` and [`FIBO2_TEXT_PAD_LOGIT_BIAS`] for padded tail tokens).
+    /// Present whenever exact-masked text-token bucketing is active so bucketed cross-injection
+    /// produces exact parity with unpadded execution.
+    pub injection_bias: Option<Tensor>,
 }
 
 /// Deterministic fingerprint of active `AttentionPolicy` for `StepGraph` invalidation.
@@ -1337,6 +1376,21 @@ impl BriaFibo2Transformer2DModel {
         ctx: &StepCtx,
         bundles: &[Tensor],
     ) -> Result<Fibo2PrecomputedText> {
+        self.precompute_text_with_bucket(ctx, bundles, None)
+    }
+
+    /// Run `perceiver` once on unpadded `bundles[0]` (`[B, actual_text_len, cap_feat_dim]`) using
+    /// the exact unpadded `actual_text_len` for [`compute_gist_count`], and persist injection
+    /// bundles `[1..=5]` optionally zero-padded to `injection_bucket_len` with an exact additive
+    /// attention logit mask (`[1, 1, 1, bucket_len]` F32, `0.0` on valid prefix and
+    /// [`FIBO2_TEXT_PAD_LOGIT_BIAS`] on padded tail) so cross-injection produces exact unpadded
+    /// outputs while sharing captured CUDA Graphs across prompt lengths in the same bucket.
+    pub fn precompute_text_with_bucket(
+        &self,
+        ctx: &StepCtx,
+        bundles: &[Tensor],
+        injection_bucket_len: Option<usize>,
+    ) -> Result<Fibo2PrecomputedText> {
         let expected_bundles = self.config.num_text_bundles();
         if bundles.len() != expected_bundles {
             return Err(Error::Config(format!(
@@ -1344,21 +1398,77 @@ impl BriaFibo2Transformer2DModel {
                 bundles.len()
             )));
         }
+        let actual_text_len = bundles[0].dim(1)?;
+        if let Some(bucket_len) = injection_bucket_len
+            && bucket_len < actual_text_len
+        {
+            return Err(Error::Config(format!(
+                "Fibo2 injection_bucket_len ({bucket_len}) < actual text_len ({actual_text_len})"
+            )));
+        }
         let (gist, num_gist) = self.precompute_gist(ctx, &bundles[0])?;
 
         let mut injection_bundles = Vec::with_capacity(self.config.injection_layer_ids.len());
         for b in &bundles[1..] {
             b.validate_live()?;
-            if matches!(b.storage(), StorageRef::Persistent(_)) && b.is_contiguous() {
+            if let Some(bucket_len) = injection_bucket_len {
+                let b_len = b.dim(1)?;
+                if b_len == bucket_len {
+                    if matches!(b.storage(), StorageRef::Persistent(_)) && b.is_contiguous() {
+                        injection_bundles.push(b.clone());
+                    } else {
+                        injection_bundles.push(persist_tensor(ctx, b)?);
+                    }
+                } else if b_len < bucket_len {
+                    let batch = b.dim(0)?;
+                    let cap_dim = b.dim(2)?;
+                    let pad_len = bucket_len - b_len;
+                    let pad = match b.dtype() {
+                        DType::Bf16 => ctx.from_host_bf16(
+                            &vec![0u8; batch * pad_len * cap_dim * 2],
+                            [batch, pad_len, cap_dim],
+                        )?,
+                        DType::F32 => ctx.from_host_f32(
+                            &vec![0.0_f32; batch * pad_len * cap_dim],
+                            [batch, pad_len, cap_dim],
+                        )?,
+                        other => {
+                            let z = ctx.from_host_f32(
+                                &vec![0.0_f32; batch * pad_len * cap_dim],
+                                [batch, pad_len, cap_dim],
+                            )?;
+                            nn::to_dtype(ctx, &z, other)?
+                        }
+                    };
+                    let padded = nn::cat(ctx, &[b, &pad], 1)?;
+                    injection_bundles.push(persist_tensor(ctx, &padded)?);
+                } else {
+                    return Err(Error::Config(format!(
+                        "Fibo2 injection bundle seq_len ({b_len}) exceeds bucket_len ({bucket_len})"
+                    )));
+                }
+            } else if matches!(b.storage(), StorageRef::Persistent(_)) && b.is_contiguous() {
                 injection_bundles.push(b.clone());
             } else {
                 injection_bundles.push(persist_tensor(ctx, b)?);
             }
         }
+        let injection_bias = match injection_bucket_len {
+            Some(bucket_len) => {
+                let mut bias_vals = vec![0.0_f32; bucket_len];
+                for v in &mut bias_vals[actual_text_len..bucket_len] {
+                    *v = FIBO2_TEXT_PAD_LOGIT_BIAS;
+                }
+                let bias_tmp = ctx.from_host_f32(&bias_vals, [1, 1, 1, bucket_len])?;
+                Some(persist_tensor(ctx, &bias_tmp)?)
+            }
+            None => None,
+        };
         Ok(Fibo2PrecomputedText {
             gist,
             num_gist_tokens: num_gist,
             injection_bundles,
+            injection_bias,
         })
     }
 
@@ -1378,6 +1488,36 @@ impl BriaFibo2Transformer2DModel {
         neg_text_len: usize,
         do_cfg: bool,
     ) -> u64 {
+        self.compute_geometry_hash_ex(
+            ctx,
+            batch,
+            num_image_tokens,
+            num_context_tokens,
+            cond_gist_tokens,
+            cond_text_len,
+            false,
+            neg_gist_tokens,
+            neg_text_len,
+            false,
+            do_cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_geometry_hash_ex(
+        &self,
+        ctx: &StepCtx,
+        batch: usize,
+        num_image_tokens: usize,
+        num_context_tokens: usize,
+        cond_gist_tokens: usize,
+        cond_text_len: usize,
+        cond_has_bias: bool,
+        neg_gist_tokens: usize,
+        neg_text_len: usize,
+        neg_has_bias: bool,
+        do_cfg: bool,
+    ) -> u64 {
         let arena_id = ctx.scratch().arena_id();
         geometry_hash(&[
             (arena_id & 0xffff_ffff) as usize,
@@ -1387,8 +1527,10 @@ impl BriaFibo2Transformer2DModel {
             num_context_tokens,
             cond_gist_tokens,
             cond_text_len,
+            usize::from(cond_has_bias),
             neg_gist_tokens,
             neg_text_len,
+            usize::from(neg_has_bias),
             usize::from(do_cfg),
             self.config.dim,
             ctx.loras().len(),
@@ -1485,24 +1627,43 @@ impl BriaFibo2Transformer2DModel {
             .injection_bundles
             .first()
             .map_or(Ok(0), |t| t.dim(1))?;
+        if let Some(ref bias) = cond_text.injection_bias {
+            let bias_k = bias.dim(-1)?;
+            if bias_k != cond_text_len {
+                return Err(Error::Config(format!(
+                    "Fibo2 cond injection_bias key length ({bias_k}) != cond_text_len ({cond_text_len})"
+                )));
+            }
+        }
         let (neg_gist_tokens, neg_text_len) = match neg_text {
-            Some(nt) => (
-                nt.num_gist_tokens,
-                nt.injection_bundles
+            Some(nt) => {
+                let n_len = nt
+                    .injection_bundles
                     .first()
-                    .map_or(Ok(0), |t| t.dim(1))?,
-            ),
+                    .map_or(Ok(0), |t| t.dim(1))?;
+                if let Some(ref bias) = nt.injection_bias {
+                    let bias_k = bias.dim(-1)?;
+                    if bias_k != n_len {
+                        return Err(Error::Config(format!(
+                            "Fibo2 neg injection_bias key length ({bias_k}) != neg_text_len ({n_len})"
+                        )));
+                    }
+                }
+                (nt.num_gist_tokens, n_len)
+            }
             None => (0, 0),
         };
-        let geom_hash = self.compute_geometry_hash(
+        let geom_hash = self.compute_geometry_hash_ex(
             ctx,
             b,
             num_image_tokens,
             num_context_tokens,
             cond_text.num_gist_tokens,
             cond_text_len,
+            cond_text.injection_bias.is_some(),
             neg_gist_tokens,
             neg_text_len,
+            neg_text.is_some_and(|nt| nt.injection_bias.is_some()),
             neg_text.is_some(),
         );
 
@@ -1565,6 +1726,7 @@ impl BriaFibo2Transformer2DModel {
                             &noisy_parts,
                             clean_parts.as_ref(),
                             None,
+                            None,
                             idx,
                             step_idx,
                             total_steps,
@@ -1605,6 +1767,8 @@ impl BriaFibo2Transformer2DModel {
                         let cond_bundle = cfg
                             .injection_bundle_index(layer_id)
                             .map(|bundle_1based| &cond_text.injection_bundles[bundle_1based - 1]);
+                        let cond_bias = cond_bundle
+                            .and(cond_text.injection_bias.as_ref());
                         blk.forward_in_place_with_mod(
                             bs,
                             &mut hidden_cond,
@@ -1614,6 +1778,7 @@ impl BriaFibo2Transformer2DModel {
                             &noisy_parts,
                             clean_parts.as_ref(),
                             cond_bundle,
+                            cond_bias,
                             cfg.n_refiner_layers + layer_id,
                             step_idx,
                             total_steps,
@@ -1627,6 +1792,7 @@ impl BriaFibo2Transformer2DModel {
                             let neg_bundle = cfg
                                 .injection_bundle_index(layer_id)
                                 .map(|bundle_1based| &nt.injection_bundles[bundle_1based - 1]);
+                            let neg_bias = neg_bundle.and(nt.injection_bias.as_ref());
                             blk.forward_in_place_with_mod(
                                 bs,
                                 hu,
@@ -1636,6 +1802,7 @@ impl BriaFibo2Transformer2DModel {
                                 &noisy_parts,
                                 clean_parts.as_ref(),
                                 neg_bundle,
+                                neg_bias,
                                 cfg.n_refiner_layers + layer_id,
                                 step_idx,
                                 total_steps,

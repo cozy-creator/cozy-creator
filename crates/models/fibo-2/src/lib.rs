@@ -49,16 +49,18 @@ pub use config::{
 };
 pub use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae};
 pub use model::{
-    BriaFibo2Transformer2DModel, FIBO2_ROPE_NTK_ALPHA, FIBO2_ROPE_NTK_BETA, Fibo2Attention,
-    Fibo2CrossInjection, Fibo2FeedForward, Fibo2FinalLayer, Fibo2PerceiverLayer,
-    Fibo2PerceiverResampler, Fibo2Pinned, Fibo2PrecomputedText, Fibo2TimestepEmbedder,
-    Fibo2TransformerBlock, TokenModLayout, build_fibo2_image_rope, build_fibo2_image_rope_scaled,
-    build_fibo2_joint_rope, build_fibo2_joint_rope_scaled, compute_gist_count,
-    fibo2_image_rope_positions, fibo2_joint_rope_positions, patchify_nchw, unpatchify_to_nchw,
+    BriaFibo2Transformer2DModel, FIBO2_ROPE_NTK_ALPHA, FIBO2_ROPE_NTK_BETA,
+    FIBO2_TEXT_PAD_LOGIT_BIAS, Fibo2Attention, Fibo2CrossInjection, Fibo2FeedForward,
+    Fibo2FinalLayer, Fibo2PerceiverLayer, Fibo2PerceiverResampler, Fibo2Pinned,
+    Fibo2PrecomputedText, Fibo2TimestepEmbedder, Fibo2TransformerBlock, TokenModLayout,
+    build_fibo2_image_rope, build_fibo2_image_rope_scaled, build_fibo2_joint_rope,
+    build_fibo2_joint_rope_scaled, compute_gist_count, fibo2_image_rope_positions,
+    fibo2_joint_rope_positions, patchify_nchw, unpatchify_to_nchw,
 };
 pub use pipeline::{
-    FIBO2_HIRES_PASS2_SEED_SALT, Fibo2ContextLatent, Fibo2DenoiseConditioning, Fibo2DenoiseOutput,
-    Fibo2GenerateOutput, Fibo2GenerateParams, Fibo2HiFlowConfig, Fibo2HiresPass2Plan,
-    Fibo2Pipeline, Fibo2TextBundles, fibo2_gpu_cfg_euler_step_f32, fibo2_hires_base_size,
+    FIBO2_HIRES_PASS2_SEED_SALT, FIBO2_TEXT_TOKEN_BUCKET_STEP, Fibo2ContextLatent,
+    Fibo2DenoiseConditioning, Fibo2DenoiseOutput, Fibo2GenerateOutput, Fibo2GenerateParams,
+    Fibo2HiFlowConfig, Fibo2HiresPass2Plan, Fibo2Pipeline, Fibo2TextBundles,
+    bucket_fibo2_text_len, fibo2_gpu_cfg_euler_step_f32, fibo2_hires_base_size,
     fibo2_hires_pass2_plan,
 };
