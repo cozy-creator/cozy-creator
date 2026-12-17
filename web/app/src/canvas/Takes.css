@@ -68,6 +68,16 @@
   width: 18px;
   height: 18px;
 }
+/* In the image version panel, in-progress rows share the exact 3-column grid ([vN] [tile] [28px action])
+   as settled and failed rows so vN and the tile never jump when generation finishes. */
+.focus-viewport .focus-card > .here-side.image-history .image-version-entry:has(> .take.making) > .take-off {
+  width: 28px;
+  height: 28px;
+}
+.focus-viewport .focus-card > .here-side.image-history .image-version-entry:has(> .take.making) > .take-off .icon {
+  width: 16px;
+  height: 16px;
+}
 
 /* Pinned "New" draft tile at the top of the Focus takes rail: always present for editable drafts,
    highlighting active selection and in-flight prompt rewrites even while inspecting another take. */
